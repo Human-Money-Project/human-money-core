@@ -655,13 +655,11 @@ pub fn first_unconfirmed_hop_index(
     }
 
     for (idx, &(slot, child)) in slots_and_children.iter().enumerate().rev() {
-        let Some(qc) = quorum_certificates
-            .iter()
-            .find(|q| q.slot == slot && q.child_lock == child)
-        else {
-            continue;
-        };
-        if qc.verify_for_manifest(manifest, &anchor_id).is_ok() {
+        if quorum_certificates.iter().any(|q| {
+            q.slot == slot
+                && q.child_lock == child
+                && q.verify_for_manifest(manifest, &anchor_id).is_ok()
+        }) {
             return Ok(idx + 1);
         }
     }

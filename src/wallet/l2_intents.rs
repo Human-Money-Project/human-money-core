@@ -270,9 +270,11 @@ impl Wallet {
         (frontier_slots, non_archived_slots)
     }
 
-    /// Prunes stored `QuorumCertificate`s down to `cap` oldest-first:
-    /// 1) slots belonging only to archived splits, 2) older intermediate hops of active splits,
-    /// 3) oldest remaining entries except newly protected `incoming_keys`.
+    /// Prunes stored `QuorumCertificate`s down to `cap` oldest-first while ensuring active
+    /// `frontier_slots` strictly outrank superseded incoming intermediate hops:
+    /// 1) archived and not incoming, 2) non-frontier and not incoming,
+    /// 3) non-frontier (even if incoming, e.g. superseded ancestor hops),
+    /// 4) remaining entries not in `incoming_keys`, 5) oldest tail overflow.
     fn prune_qcs_to_cap(
         qcs: &mut Vec<humoco_proto::QuorumCertificate>,
         incoming_keys: &std::collections::HashSet<([u8; 32], [u8; 32])>,
@@ -289,8 +291,7 @@ impl Wallet {
                 return;
             }
             qcs.retain(|qc| {
-                if excess > 0 && !incoming_keys.contains(&(qc.slot, qc.child_lock)) && predicate(qc)
-                {
+                if excess > 0 && predicate(qc) {
                     excess -= 1;
                     false
                 } else {
@@ -299,9 +300,15 @@ impl Wallet {
             });
         };
 
-        evict_where(&|qc| !non_archived_slots.contains(&qc.slot));
+        evict_where(&|qc| {
+            !non_archived_slots.contains(&qc.slot)
+                && !incoming_keys.contains(&(qc.slot, qc.child_lock))
+        });
+        evict_where(&|qc| {
+            !frontier_slots.contains(&qc.slot) && !incoming_keys.contains(&(qc.slot, qc.child_lock))
+        });
         evict_where(&|qc| !frontier_slots.contains(&qc.slot));
-        evict_where(&|_| true);
+        evict_where(&|qc| !incoming_keys.contains(&(qc.slot, qc.child_lock)));
 
         if qcs.len() > cap {
             let overflow = qcs.len() - cap;
@@ -361,19 +368,20 @@ impl Wallet {
     ) -> Result<bool, crate::error::VoucherCoreError> {
         let (frontier_slots, non_archived_slots) =
             self.collect_protected_l2_qc_slots(init_t_id, anchor_id);
-        let incoming_keys: std::collections::HashSet<([u8; 32], [u8; 32])> = incoming_receipts
-            .iter()
-            .filter(|r| {
-                r.kind == humoco_proto::LockReceiptKind::FirstWrite
-                    && allowed_slots.is_none_or(|slots| slots.contains(&r.slot))
-            })
-            .map(|r| (r.slot, r.child_lock))
-            .collect();
         let entry = self
             .profile
             .l2_quorum_certificates
             .entry(init_t_id.to_string())
             .or_default();
+        let before: std::collections::HashMap<([u8; 32], [u8; 32]), (u64, usize)> = entry
+            .iter()
+            .map(|qc| {
+                (
+                    (qc.slot, qc.child_lock),
+                    (qc.manifest_revision().unwrap_or(0), qc.receipts.len()),
+                )
+            })
+            .collect();
         let changed = l2_gateway::merge_quorum_certificates(
             entry,
             incoming_receipts,
@@ -382,6 +390,14 @@ impl Wallet {
             allowed_slots,
             usize::MAX,
         )?;
+        let incoming_keys: std::collections::HashSet<([u8; 32], [u8; 32])> = entry
+            .iter()
+            .filter(|qc| {
+                let state = (qc.manifest_revision().unwrap_or(0), qc.receipts.len());
+                before.get(&(qc.slot, qc.child_lock)) != Some(&state)
+            })
+            .map(|qc| (qc.slot, qc.child_lock))
+            .collect();
         let pruned = Self::prune_qcs_to_cap(
             entry,
             &incoming_keys,

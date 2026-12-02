@@ -748,9 +748,6 @@ impl Wallet {
             force_accept,
         )?;
 
-        // Commit validated L2 sidecars only after all Layer 0/1/WoT/validation/replay gates pass.
-        self.commit_staged_l2_sidecars(staged_sidecars);
-
         // Take ownership of gossip data and capture metadata before consuming `bundle.vouchers`.
         let forwarded_fingerprints = std::mem::take(&mut bundle.forwarded_fingerprints);
         let quarantine_pairs = std::mem::take(&mut bundle.quarantine_pairs);
@@ -767,6 +764,10 @@ impl Wallet {
                 identity,
                 registry,
             )?;
+
+        // Commit validated L2 sidecars after voucher ingestion so incoming vouchers' frontier slots
+        // are present in `voucher_store` and protected during QC capacity pruning.
+        self.commit_staged_l2_sidecars(staged_sidecars);
 
         self.bundle_meta_store.insert(header.clone());
 

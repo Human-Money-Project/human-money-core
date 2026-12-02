@@ -1692,7 +1692,11 @@ fn split_qc_cap_prunes_archived_splits_preserves_active_frontiers_and_never_roll
                 .unwrap_or_default()
         })
         .unwrap();
-    assert!(stored.len() <= MAX_QUORUM_CERTIFICATES_PER_VOUCHER);
+    assert_eq!(stored.len(), MAX_QUORUM_CERTIFICATES_PER_VOUCHER);
+    assert!(
+        stored.iter().any(|qc| qc.slot == incoming_slot),
+        "new checkout QC must stay"
+    );
     assert!(
         stored.iter().any(|qc| qc.slot == active_change_slot),
         "active split frontier QC must stay"
@@ -1700,5 +1704,131 @@ fn split_qc_cap_prunes_archived_splits_preserves_active_frontiers_and_never_roll
     assert!(
         stored.iter().any(|qc| qc.slot == extra_slot),
         "newly merged catchup QC must stay"
+    );
+}
+
+#[test]
+fn qc_prune_prioritizes_active_frontiers_rejects_foreign_anchor_and_ignores_invalid_receipts_and_dup_qc()
+ {
+    let _guard = SigBypassGuard::strict();
+    let dir = TempDir::new().unwrap();
+    let pw = "pw-qc-prio";
+    let (mut alice, _) = test_utils::setup_service_with_profile(
+        &dir.path().join("alice"),
+        &ACTORS.alice,
+        "Alice",
+        pw,
+    );
+
+    let sk1 = SigningKey::from_bytes(&[95u8; 32]);
+    let sk_b = SigningKey::from_bytes(&[96u8; 32]);
+    let alice_mig = alice_mig_signing_key(b"qc-prio-a");
+    let retain_q = encode_quarter(2035, 4).unwrap();
+    let (manifest_a, tickets_a, anchor_a) = build_committee(
+        alice_mig.verifying_key().to_bytes(),
+        None,
+        std::slice::from_ref(&sk1),
+        1,
+        retain_q,
+    );
+    let (manifest_b, _, anchor_b) = build_committee(
+        alice_mig.verifying_key().to_bytes(),
+        None,
+        std::slice::from_ref(&sk_b),
+        1,
+        retain_q,
+    );
+    let (voucher, _) = mint_anchored_voucher(
+        &mut alice,
+        pw,
+        &alice_mig,
+        Some(b"qc-prio-a"),
+        &manifest_a,
+        &tickets_a,
+        anchor_a,
+        "50",
+    );
+    let init_t_id = voucher.transactions[0].t_id.clone();
+    let active_root_slot = derive_slot(
+        &anchor_a,
+        &derive_challenge_tag_bytes(&voucher.transactions[0]).unwrap(),
+    );
+    let active_child = decode_bs58_fixed::<32>(&voucher.transactions[0].t_id, "t_id").unwrap();
+    let mk_qc =
+        |sk: &SigningKey, aid: &[u8; 32], slot: [u8; 32], child: [u8; 32]| QuorumCertificate {
+            slot,
+            child_lock: child,
+            receipts: vec![sign_receipt(
+                sk, aid, slot, child, [0x61; 32], retain_q, 1, [0x31; 32],
+            )],
+        };
+
+    // 1. Forged duplicate QC before valid QC on same hop must not blind first_unconfirmed_hop_index.
+    let valid_root_qc = mk_qc(&sk1, &anchor_a, active_root_slot, active_child);
+    let mut bad_root_qc = valid_root_qc.clone();
+    bad_root_qc.receipts[0].sig[0] ^= 0xFF;
+    assert_eq!(
+        first_unconfirmed_hop_index(&voucher, &manifest_a, &[bad_root_qc, valid_root_qc.clone()])
+            .unwrap(),
+        1
+    );
+
+    // 2. record_l2_quorum_certificates with full 257-entry incoming batch must keep active frontier
+    //    and evict superseded non-frontier incoming entries instead!
+    let mut incoming_257 = Vec::with_capacity(MAX_QUORUM_CERTIFICATES_PER_VOUCHER);
+    for i in 0u16..(MAX_QUORUM_CERTIFICATES_PER_VOUCHER as u16) {
+        let mut s = [0u8; 32];
+        s[0..2].copy_from_slice(&i.to_le_bytes());
+        s[2] = 0x88;
+        incoming_257.push(mk_qc(&sk1, &anchor_a, s, [0xAC; 32]));
+    }
+    alice
+        .record_l2_quorum_certificates(&init_t_id, vec![valid_root_qc], Some(pw))
+        .unwrap();
+    alice
+        .record_l2_quorum_certificates(&init_t_id, incoming_257, Some(pw))
+        .unwrap();
+
+    // 3. Invalid receipt passed to merge_l2_receipts_for_voucher must not evict active frontier or mutate.
+    let mut forged_receipt = sign_receipt(
+        &sk1, &anchor_a, [0x88; 32], [0xCC; 32], [0x62; 32], retain_q, 1, [0x32; 32],
+    );
+    forged_receipt.sig[0] ^= 0xAA;
+    let changed = alice
+        .merge_l2_receipts_for_voucher(
+            &init_t_id,
+            &anchor_a,
+            &manifest_a,
+            &[forged_receipt],
+            Some(pw),
+        )
+        .unwrap();
+    assert!(!changed);
+
+    // 4. Foreign anchor_id for known init_t_id must fail with InvalidL2Proof.
+    let foreign_r = sign_receipt(
+        &sk_b, &anchor_b, [0x77; 32], [0x78; 32], [0x63; 32], retain_q, 1, [0x33; 32],
+    );
+    let foreign_err = alice
+        .merge_l2_receipts_for_voucher(&init_t_id, &anchor_b, &manifest_b, &[foreign_r], Some(pw))
+        .unwrap_err();
+    assert!(matches!(
+        foreign_err,
+        human_money_core::Error::Validation(ValidationError::InvalidL2Proof)
+    ));
+
+    let stored = alice
+        .with_wallet(|w| {
+            w.profile
+                .l2_quorum_certificates
+                .get(&init_t_id)
+                .cloned()
+                .unwrap_or_default()
+        })
+        .unwrap();
+    assert_eq!(stored.len(), MAX_QUORUM_CERTIFICATES_PER_VOUCHER);
+    assert!(
+        stored.iter().any(|qc| qc.slot == active_root_slot),
+        "active frontier QC must never be evicted by superseded non-frontier incoming batch"
     );
 }

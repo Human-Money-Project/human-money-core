@@ -565,6 +565,17 @@ impl AppService {
             .map_err(|_| Error::Validation(ValidationError::InvalidL2Proof))?;
         let key = init_t_id.to_string();
         self.with_transactional_mut(password, move |wallet, _, _, _| {
+            if let Some(inst) = wallet
+                .voucher_store
+                .vouchers
+                .values()
+                .find(|v| v.voucher.transactions.first().map(|t| t.t_id.as_str()) == Some(&key))
+                && inst.voucher.layer2_anchor != Some(*anchor_id)
+            {
+                return TransactionOutcome::Rollback(Error::Validation(
+                    ValidationError::InvalidL2Proof,
+                ));
+            }
             match wallet.merge_and_prune_l2_receipts(&key, receipts, manifest, anchor_id, None) {
                 Ok(true) => TransactionOutcome::Commit(true),
                 Ok(false) => TransactionOutcome::Abort(false),
