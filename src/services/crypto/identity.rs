@@ -37,6 +37,41 @@ pub fn get_prefix_from_user_id(user_id: &str) -> Option<&str> {
     }
 }
 
+/// Maximum allowed subaccount prefix length (leaves room for `-delta` in 63-char slot limits).
+pub const MAX_USER_PREFIX_LEN: usize = 55;
+
+/// Canonicalizes and validates an optional subaccount prefix (`None` / whitespace-only -> `Ok(None)`).
+pub fn normalize_and_validate_prefix(
+    user_prefix: Option<&str>,
+) -> Result<Option<String>, ValidationError> {
+    let Some(raw) = user_prefix else {
+        return Ok(None);
+    };
+    let prefix = raw.trim().to_ascii_lowercase();
+    if prefix.is_empty() {
+        return Ok(None);
+    }
+    if prefix.len() > MAX_USER_PREFIX_LEN {
+        return Err(ValidationError::PrefixTooLong(prefix.len()));
+    }
+    if !prefix
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    {
+        return Err(ValidationError::InvalidPrefixChars);
+    }
+    if prefix.starts_with('-') || prefix.ends_with('-') {
+        return Err(ValidationError::InvalidPrefixStartEnd);
+    }
+    if prefix.contains("--") {
+        return Err(ValidationError::PrefixHasConsecutiveSeparators);
+    }
+    if prefix == "delta" || prefix.ends_with("-delta") {
+        return Err(ValidationError::ReservedPrefix(prefix));
+    }
+    Ok(Some(prefix))
+}
+
 /// Generates a user ID with an optional prefix and a mandatory checksum.
 ///
 /// The format is:
@@ -82,33 +117,10 @@ pub fn create_user_id(
     bytes_to_encode.extend_from_slice(&public_key.to_bytes());
     let did_key = format!("did:key:z{}", bs58::encode(bytes_to_encode).into_string());
 
-    // Root account: No prefix, returns the pure did:key
-    if user_prefix.is_none() {
+    // Normalize and validate prefix (None or empty/whitespace-only -> Root account)
+    let Some(prefix) = normalize_and_validate_prefix(user_prefix)? else {
         return Ok(did_key);
-    }
-
-    // With prefix: Validation and checksum logic
-    let prefix_str = user_prefix.unwrap();
-    let prefix = prefix_str.to_lowercase();
-
-    if prefix.is_empty() {
-        return Ok(did_key); // Empty string is treated as a Root account
-    }
-    if prefix.len() > 63 {
-        return Err(ValidationError::PrefixTooLong(prefix.len()));
-    }
-    if !prefix
-        .chars()
-        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-    {
-        return Err(ValidationError::InvalidPrefixChars);
-    }
-    if prefix.starts_with('-') || prefix.ends_with('-') {
-        return Err(ValidationError::InvalidPrefixStartEnd);
-    }
-    if prefix.contains("--") {
-        return Err(ValidationError::PrefixHasConsecutiveSeparators);
-    }
+    };
 
     // Generate checksum
     let checksum_input = format!("{}{}", prefix, did_key);
@@ -183,13 +195,15 @@ pub enum GetPubkeyError {
 
 fn validate_prefix_grammar(prefix: &str) -> bool {
     !prefix.is_empty()
-        && prefix.len() <= 63
+        && prefix.len() <= MAX_USER_PREFIX_LEN
         && prefix
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
         && !prefix.starts_with('-')
         && !prefix.ends_with('-')
         && !prefix.contains("--")
+        && prefix != "delta"
+        && !prefix.ends_with("-delta")
 }
 
 fn parse_canonical_did_key(did_key_part: &str) -> Result<(String, EdPublicKey), GetPubkeyError> {

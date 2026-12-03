@@ -35,47 +35,67 @@ impl Wallet {
                 quarantined_events,
             );
 
-            // --- Role determination (victim vs. witness) ---
-            // Any locally quarantined branch means this wallet suffered a double-spend hit (Victim),
-            // even if the Earliest-Wins branch also remains Active locally.
-            let mut has_quarantined = false;
+            let same_own_root = |candidate: &str| -> bool {
+                if candidate == self.profile.user_id {
+                    return true;
+                }
+                let Ok(own_id) =
+                    crate::services::crypto::ValidatedUserId::parse(&self.profile.user_id)
+                else {
+                    return false;
+                };
+                crate::services::crypto::ValidatedUserId::parse(candidate)
+                    .is_ok_and(|c| c.same_root_identity(&own_id))
+            };
+            let is_own_spend = same_own_root(&proof.offender_id)
+                || proof
+                    .conflicting_transactions
+                    .iter()
+                    .any(|tx| tx.sender_id.as_deref().is_some_and(same_own_root));
 
-            for tx in &proof.conflicting_transactions {
-                for instance in self.voucher_store.vouchers.values() {
-                    if !instance
-                        .voucher
-                        .transactions
-                        .iter()
-                        .any(|l| l.t_id == tx.t_id)
-                    {
-                        continue;
+            if !is_own_spend {
+                // --- Role determination (victim vs. witness) ---
+                // Any locally quarantined branch means this wallet suffered a double-spend hit (Victim),
+                // even if the Earliest-Wins branch also remains Active locally.
+                let mut has_quarantined = false;
+
+                for tx in &proof.conflicting_transactions {
+                    for instance in self.voucher_store.vouchers.values() {
+                        if !instance
+                            .voucher
+                            .transactions
+                            .iter()
+                            .any(|l| l.t_id == tx.t_id)
+                        {
+                            continue;
+                        }
+                        if matches!(instance.status, VoucherStatus::Quarantined { .. }) {
+                            has_quarantined = true;
+                            break;
+                        }
                     }
-                    if matches!(instance.status, VoucherStatus::Quarantined { .. }) {
-                        has_quarantined = true;
+                    if has_quarantined {
                         break;
                     }
                 }
-                if has_quarantined {
-                    break;
-                }
+
+                let conflict_role = if has_quarantined {
+                    crate::models::conflict::ConflictRole::Victim
+                } else {
+                    crate::models::conflict::ConflictRole::Witness
+                };
+
+                // IMPORTANT: Persistently store the created proof in the wrapper while preserving
+                // any existing local_override/local_note/resolutions and enforcing MAX_PROOFS.
+                let entry = crate::models::conflict::ProofStoreEntry {
+                    proof: proof.clone(),
+                    local_override: false,
+                    local_note: None,
+                    conflict_role,
+                };
+
+                self.insert_or_merge_local_proof(entry);
             }
-
-            let conflict_role = if has_quarantined {
-                crate::models::conflict::ConflictRole::Victim
-            } else {
-                crate::models::conflict::ConflictRole::Witness
-            };
-
-            // IMPORTANT: Persistently store the created proof in the wrapper while preserving
-            // any existing local_override/local_note/resolutions and enforcing MAX_PROOFS.
-            let entry = crate::models::conflict::ProofStoreEntry {
-                proof: proof.clone(),
-                local_override: false,
-                local_note: None,
-                conflict_role,
-            };
-
-            self.insert_or_merge_local_proof(entry);
             pair
         } else {
             let pair = if fingerprints.len() >= 2 {

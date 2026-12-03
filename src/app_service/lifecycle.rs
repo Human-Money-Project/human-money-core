@@ -287,6 +287,9 @@ impl AppService {
             }));
         }
 
+        let normalized_prefix = crate::crypto::normalize_and_validate_prefix(user_prefix)?;
+        let normalized_prefix_ref = normalized_prefix.as_deref();
+
         let profiles = self.list_profiles()?;
         if profiles.iter().any(|p| p.profile_name == profile_name) {
             return Err(Error::ProfileAlreadyExists(format!(
@@ -295,7 +298,7 @@ impl AppService {
             )));
         }
 
-        let folder_name = Self::derive_folder_name(mnemonic, passphrase, user_prefix);
+        let folder_name = Self::derive_folder_name(mnemonic, passphrase, normalized_prefix_ref);
         let profile_path = self.base_storage_path.join(&folder_name);
 
         // --- SECURITY GUARD: Detect bad instance_id storage ---
@@ -310,7 +313,7 @@ impl AppService {
         let (mut wallet, identity) = Wallet::new_from_mnemonic(
             mnemonic,
             passphrase,
-            user_prefix,
+            normalized_prefix_ref,
             language,
             local_instance_id.clone(),
             retain_mnemonic,
@@ -532,6 +535,7 @@ impl AppService {
             language,
             local_instance_id,
             false,
+            None,
         )
         .map(|_| ())
     }
@@ -542,6 +546,7 @@ impl AppService {
     ///
     /// Returns `Ok(Some(lock_reason))` if a pre-existing seal lock was preserved on disk, or
     /// `Ok(None)` if no lock existed (in which case the profile is recovered and unlocked).
+    #[allow(clippy::too_many_arguments)]
     pub fn reset_local_password_with_mnemonic(
         &mut self,
         folder_name: &str,
@@ -550,6 +555,7 @@ impl AppService {
         new_password: &str,
         language: MnemonicLanguage,
         local_instance_id: String,
+        expected_user_id: Option<&str>,
     ) -> Result<Option<crate::models::seal::SealLockReason>, Error> {
         self.recover_wallet_and_set_new_password_inner(
             folder_name,
@@ -559,6 +565,7 @@ impl AppService {
             language,
             local_instance_id,
             true,
+            expected_user_id,
         )
     }
 
@@ -572,6 +579,7 @@ impl AppService {
         language: MnemonicLanguage,
         local_instance_id: String,
         preserve_lock_reason: bool,
+        expected_user_id: Option<&str>,
     ) -> Result<Option<crate::models::seal::SealLockReason>, Error> {
         Self::validate_profile_folder_name(folder_name)?;
         let profile_path = self.base_storage_path.join(folder_name);
@@ -599,6 +607,14 @@ impl AppService {
                     e
                 ))
             })?;
+
+        if let Some(exp) = expected_user_id {
+            if identity.user_id != exp {
+                return Err(Error::ValidationFailed(
+                    "Target profile identity does not match recovery user ID".to_string(),
+                ));
+            }
+        }
 
         // 2. Load any pre-existing seal fail-closed BEFORE mutating password/profile so a corrupt
         // or tampered seal.enc cannot silently reset the epoch counter or drop a seal lock.

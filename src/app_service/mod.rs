@@ -199,18 +199,41 @@ impl AppService {
         passphrase: Option<&str>,
         prefix: Option<&str>,
     ) -> String {
+        let normalized_prefix = prefix
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(|p| p.to_ascii_lowercase())
+            .unwrap_or_default();
         // 1. Create the unique, secret string for this account with domain separation.
         let secret_string = format!(
             "{}\0{}\0{}",
             mnemonic,
             passphrase.unwrap_or(""),
-            prefix.unwrap_or("")
+            normalized_prefix
         );
 
         // 2. Use Argon2id key stretching for the anonymous folder name (Mobile/WASM tuned).
         // This provides significantly higher protection against brute-force attacks on the folder name.
         crypto::derive_argon2_id(secret_string.as_bytes(), ARGON2_PROFILE_FOLDER_SALT)
             .unwrap_or_else(|_| crypto::get_hash(secret_string.as_bytes()))
+    }
+
+    /// Returns the anonymous local directory name of the currently unlocked profile.
+    pub fn active_profile_folder_name(&self) -> Result<String, crate::Error> {
+        let AppState::Unlocked { storage, .. } = &self.state else {
+            return Err(crate::Error::WalletLocked);
+        };
+        storage
+            .user_storage_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| {
+                crate::Error::App(crate::error::AppError::InvariantViolation {
+                    message: "Active profile storage path has no valid folder name".to_string(),
+                })
+            })
     }
 
     /// Computes the effective access mode from the immutable login `base_access_mode`

@@ -422,6 +422,7 @@ mod tests {
                 "new_password_unlocked",
                 MnemonicLanguage::English,
                 "test-id".to_string(),
+                None,
             )
             .expect("unlocked password reset must succeed");
         assert_eq!(unlocked_res, None);
@@ -464,6 +465,7 @@ mod tests {
                 "new_password_locked",
                 MnemonicLanguage::English,
                 "test-id".to_string(),
+                None,
             )
             .expect("lock-preserving password reset must persist new password and return lock");
         assert_eq!(

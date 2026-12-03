@@ -282,9 +282,13 @@ pub enum ValidationError {
     TestVoucherRequiredForStandard { standard_name: String, uuid: String },
 
     // --- User ID & Identity validation errors ---
-    /// The prefix is too long (maximum 63 characters allowed).
-    #[error("Prefix is too long: {0} characters (maximum is 63).")]
+    /// The prefix is too long (maximum 55 characters allowed).
+    #[error("Prefix is too long: {0} characters (maximum is 55).")]
     PrefixTooLong(usize),
+
+    /// The prefix uses a reserved slot channel suffix/token (such as `delta` or `*-delta`).
+    #[error("Prefix '{0}' is reserved and cannot be used.")]
+    ReservedPrefix(String),
 
     /// The prefix contains invalid characters.
     #[error(

@@ -1539,19 +1539,7 @@ impl Voucher {
                 }
             }
 
-            let is_same_identity = |a: &str, b: &str| -> bool {
-                if a == b {
-                    true
-                } else {
-                    match (
-                        crate::services::crypto::get_pubkey_from_user_id(a),
-                        crate::services::crypto::get_pubkey_from_user_id(b),
-                    ) {
-                        (Ok(pk_a), Ok(pk_b)) => pk_a == pk_b,
-                        _ => false,
-                    }
-                }
-            };
+            let is_same_identity = |a: &str, b: &str| -> bool { a.trim() == b.trim() };
 
             // C) Init transaction check for creator
             if last_tx.t_type == "init"

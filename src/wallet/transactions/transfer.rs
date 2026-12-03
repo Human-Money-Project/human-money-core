@@ -602,14 +602,14 @@ impl Wallet {
             }
         }
 
-        // Case C: Init (creator)
+        // Case C: Init (creator) — strict canonical user_id match (prefix isolation)
         let is_init_creator = if last_tx.t_type == "init" {
             if let Some(ref sender_id) = last_tx.sender_id {
                 match (
                     crate::services::crypto::ValidatedUserId::parse(sender_id),
                     crate::services::crypto::ValidatedUserId::parse(&identity.user_id),
                 ) {
-                    (Ok(vs), Ok(vi)) => vs.same_root_identity(&vi),
+                    (Ok(vs), Ok(vi)) => vs.as_str() == vi.as_str(),
                     _ => false,
                 }
             } else {

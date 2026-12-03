@@ -1139,3 +1139,104 @@ fn test_forged_prefix_and_checksum_rejected_at_transfer_claim_and_container_boun
         );
     }
 }
+
+#[test]
+fn test_rederive_secret_seed_init_and_offline_conflict_isolate_sibling_subaccounts() {
+    use crate::models::voucher::{Transaction, Voucher};
+    use crate::services::crypto::create_user_id;
+
+    let alice_root = &ACTORS.alice;
+    let mut privat_id = alice_root.identity.clone();
+    privat_id.user_id = create_user_id(&alice_root.public_key, Some("privat")).unwrap();
+    let mut firma_id = alice_root.identity.clone();
+    firma_id.user_id = create_user_id(&alice_root.public_key, Some("firma")).unwrap();
+
+    let nonce_b58 = bs58::encode([0x55u8; 32]).into_string();
+    let voucher = Voucher {
+        voucher_nonce: nonce_b58.clone(),
+        transactions: vec![Transaction {
+            t_type: "init".to_string(),
+            sender_id: Some(privat_id.user_id.clone()),
+            recipient_id: privat_id.user_id.clone(),
+            amount: "100".to_string(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    // Owning subaccount succeeds; sibling subaccount with same root key MUST fail Case C derivation.
+    let privat_wallet = setup_in_memory_wallet(&privat_id);
+    assert!(
+        privat_wallet
+            .rederive_secret_seed(&voucher, &privat_id)
+            .is_ok()
+    );
+
+    let firma_wallet = setup_in_memory_wallet(&firma_id);
+    let Err(crate::Error::Wallet(crate::error::WalletError::SeedDerivationFailed { reason })) =
+        firma_wallet.rederive_secret_seed(&voucher, &firma_id)
+    else {
+        panic!("sibling subaccount must not rederive another subaccount's init ephemeral seed");
+    };
+    assert!(reason.contains("No valid ownership strategy found"));
+
+    // Offline conflict with own root offender_id must quarantine/gossip WITHOUT self-accusing KnownOffender.
+    let mut conflict_wallet = setup_in_memory_wallet(&firma_id);
+    let own_proof = crate::models::conflict::ProofOfDoubleSpend {
+        proof_id: "p-own".to_string(),
+        offender_id: create_user_id(&alice_root.public_key, None).unwrap(),
+        ds_tag: "ds-1".to_string(),
+        fork_point_prev_hash: "prev-1".to_string(),
+        conflicting_transactions: vec![Transaction {
+            t_id: "tx-a".to_string(),
+            prev_hash: "prev-1".to_string(),
+            sender_id: Some(privat_id.user_id.clone()),
+            ..Default::default()
+        }],
+        fingerprints: Vec::new(),
+        reporter_id: firma_id.user_id.clone(),
+        report_timestamp: "1760000000".to_string(),
+        reporter_signature: String::new(),
+        resolutions: None,
+        relay_evidence: None,
+        deletable_at: String::new(),
+        affected_voucher_name: None,
+        voucher_standard_uuid: None,
+        non_redeemable_test_voucher: false,
+    };
+    let mut events = Vec::new();
+    conflict_wallet.handle_conflicts_and_quarantine(&[], Some(own_proof), &mut events);
+    assert!(
+        conflict_wallet.proof_store.proofs.is_empty(),
+        "own-root offline conflict must NOT store a self-accusing ProofStoreEntry"
+    );
+
+    // Foreign offender MUST still be persisted into proof_store.
+    let bob_proof = crate::models::conflict::ProofOfDoubleSpend {
+        proof_id: "p-bob".to_string(),
+        offender_id: ACTORS.bob.user_id.clone(),
+        ds_tag: "ds-2".to_string(),
+        fork_point_prev_hash: "prev-2".to_string(),
+        conflicting_transactions: vec![Transaction {
+            t_id: "tx-b".to_string(),
+            prev_hash: "prev-2".to_string(),
+            sender_id: Some(ACTORS.bob.user_id.clone()),
+            ..Default::default()
+        }],
+        fingerprints: Vec::new(),
+        reporter_id: firma_id.user_id.clone(),
+        report_timestamp: "1760000001".to_string(),
+        reporter_signature: "sig".to_string(),
+        resolutions: None,
+        relay_evidence: None,
+        deletable_at: String::new(),
+        affected_voucher_name: None,
+        voucher_standard_uuid: None,
+        non_redeemable_test_voucher: false,
+    };
+    conflict_wallet.handle_conflicts_and_quarantine(&[], Some(bob_proof), &mut events);
+    assert!(
+        conflict_wallet.proof_store.proofs.contains_key("p-bob"),
+        "foreign offline conflict must be persisted in proof_store"
+    );
+}
