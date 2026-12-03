@@ -920,6 +920,23 @@ pub fn is_past_l2_retention_ms(
 /// Maximum number of `LockEntry` items per single `POST /sync.php?lock` request (`SPEC.md` §6.6).
 pub const MAX_SYNC_LOCK_ENTRIES_PER_REQUEST: usize = 64;
 
+/// Returns `true` iff `r` is a cryptographically valid server receipt for `(srv_pub, srv_bucket)`
+/// and `retain_until_quarter` that both Rust and PHP `POST ?lock` accept as `known_head_receipt`.
+fn is_valid_known_head_receipt(
+    r: &LockReceipt,
+    srv_pub: &LockPubKey,
+    srv_bucket: &[u8; 32],
+    retain_until_quarter: u16,
+) -> bool {
+    r.lock_pub == *srv_pub
+        && r.bucket == *srv_bucket
+        && r.retain_until_quarter == retain_until_quarter
+        && r.manifest_revision >= 1
+        && r.recipient_nonce != [0u8; 32]
+        && (r.kind != LockReceiptKind::FirstWrite || r.write_seq > 0)
+        && r.verify_signature()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_server_batch_request_inner(
     anchor_id: &[u8; 32],
@@ -936,6 +953,9 @@ fn build_server_batch_request_inner(
         .iter()
         .find(|t| t.lock_pub == server.lock_pub && t.anchor_id == *anchor_id)
         .cloned();
+    let known_head_receipt = known_head_receipt.filter(|r| {
+        is_valid_known_head_receipt(r, &server.lock_pub, &bucket, manifest.retain_until_quarter)
+    });
     SyncLockBatchRequest {
         anchor_id: *anchor_id,
         bucket,
@@ -1307,11 +1327,8 @@ pub fn build_per_server_chunked_batch_requests(
 
     let is_valid_first_write = |r: &LockReceipt, srv_pub: &LockPubKey, srv_bucket: &[u8; 32]| {
         r.kind == LockReceiptKind::FirstWrite
-            && r.lock_pub == *srv_pub
-            && r.bucket == *srv_bucket
-            && r.retain_until_quarter == manifest.retain_until_quarter
-            && (1..=active_revision).contains(&r.manifest_revision)
-            && r.verify_signature()
+            && r.manifest_revision <= active_revision
+            && is_valid_known_head_receipt(r, srv_pub, srv_bucket, manifest.retain_until_quarter)
     };
 
     struct ServerBatchPlan<'a> {
@@ -1366,7 +1383,15 @@ pub fn build_per_server_chunked_batch_requests(
             })
             .max_by_key(|r| r.write_seq)
             .cloned();
-        let best_head = match (known_head_receipts.get(&srv.lock_pub), best_collected_head) {
+        let caller_known_head = known_head_receipts.get(&srv.lock_pub).filter(|r| {
+            is_valid_known_head_receipt(
+                r,
+                &srv.lock_pub,
+                &srv_bucket,
+                manifest.retain_until_quarter,
+            )
+        });
+        let best_head = match (caller_known_head, best_collected_head) {
             (Some(a), Some(b)) => Some(if a.write_seq >= b.write_seq {
                 a.clone()
             } else {
@@ -2584,5 +2609,657 @@ mod tests {
             !is_past_l2_retention_ms(&v, None, 1_767_225_600_000).unwrap(),
             "anchored voucher before deletable_at must report false"
         );
+    }
+
+    fn dummy_lock_entry(anchor_id: &[u8; 32], ds_seed: u8) -> LockEntry {
+        LockEntry {
+            slot: derive_slot(anchor_id, &[ds_seed; 32]),
+            parent_slot: [0u8; 32],
+            output_branch: 0,
+            depth: 0,
+            child_lock: [ds_seed; 32],
+            sender_pubkey: [0x44; 32],
+            receiver_pubkey_hash: [0x55; 32],
+            change_pubkey_hash: None,
+            causal_sig: [0x66; 64],
+            root_mig_sig: Some([0x77; 64]),
+            encrypted_payload: [0u8; 361],
+            pow_nonce: 0,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sign_custom_receipt(
+        sk: &SigningKey,
+        kind: LockReceiptKind,
+        lock_pub: LockPubKey,
+        bucket: [u8; 32],
+        slot_lock_hash: ([u8; 32], [u8; 32], [u8; 32]),
+        retain_until_quarter: u16,
+        manifest_revision: u64,
+        write_seq: u64,
+        recipient_nonce: [u8; 32],
+    ) -> LockReceipt {
+        let (slot, child_lock, entry_hash) = slot_lock_hash;
+        let mut r = LockReceipt {
+            kind,
+            lock_pub,
+            bucket,
+            slot,
+            child_lock,
+            entry_hash,
+            retain_until_quarter,
+            manifest_revision,
+            write_seq,
+            bucket_head: [0x22; 32],
+            recipient_nonce,
+            sig: [0; 64],
+        };
+        r.sig = sk.sign(&r.digest()).to_bytes();
+        r
+    }
+
+    #[test]
+    fn test_build_per_server_chunked_batch_requests_filters_cross_anchor_and_preserves_collected_head()
+     {
+        let creator_sk = SigningKey::from_bytes(&[0x11; 32]);
+        let g_sk = SigningKey::from_bytes(&[0x22; 32]);
+        let s1_sk = SigningKey::from_bytes(&[0x31; 32]);
+        let s2_sk = SigningKey::from_bytes(&[0x32; 32]);
+        let retain_q = encode_quarter(2035, 4).unwrap();
+        let m_a = sample_manifest_with_keys(
+            &creator_sk,
+            &g_sk,
+            &[
+                (s1_sk.clone(), NominatedBy::Creator),
+                (s2_sk.clone(), NominatedBy::Cosigner(0)),
+            ],
+            2,
+            retain_q,
+        );
+        let anchor_a = m_a.rev1_anchor_id().unwrap();
+        let anchor_b = [0xEE; 32];
+        let s1_pub = s1_sk.verifying_key().to_bytes();
+        let s2_pub = s2_sk.verifying_key().to_bytes();
+
+        let entry_0 = dummy_lock_entry(&anchor_a, 0x01);
+        let entry_1 = dummy_lock_entry(&anchor_a, 0x02);
+        let slot_tuple_0 = (
+            entry_0.slot,
+            entry_0.child_lock,
+            entry_0.entry_hash().unwrap(),
+        );
+        let nonce = [0x99; 32];
+
+        let r_cross_b_99 = sign_custom_receipt(
+            &s1_sk,
+            LockReceiptKind::FirstWrite,
+            s1_pub,
+            derive_bucket(&anchor_b, &s1_pub),
+            slot_tuple_0,
+            retain_q,
+            1,
+            99,
+            nonce,
+        );
+        let r_s2_a_7 = sign_custom_receipt(
+            &s2_sk,
+            LockReceiptKind::FirstWrite,
+            s2_pub,
+            derive_bucket(&anchor_a, &s2_pub),
+            slot_tuple_0,
+            retain_q,
+            1,
+            7,
+            nonce,
+        );
+        let r_s1_a_5 = sign_custom_receipt(
+            &s1_sk,
+            LockReceiptKind::FirstWrite,
+            s1_pub,
+            derive_bucket(&anchor_a, &s1_pub),
+            slot_tuple_0,
+            retain_q,
+            1,
+            5,
+            nonce,
+        );
+
+        let mut known_heads = HashMap::new();
+        known_heads.insert(s1_pub, r_cross_b_99);
+        known_heads.insert(s2_pub, r_s2_a_7.clone());
+
+        // 1. With no collected receipts, cross-anchor known_head for S1 must become None, while S2 stays.
+        let waves = build_per_server_chunked_batch_requests(
+            &anchor_a,
+            &m_a,
+            &[],
+            &[entry_0.clone(), entry_1.clone()],
+            &nonce,
+            &known_heads,
+            &[],
+            &[],
+            false,
+            0,
+        )
+        .unwrap();
+        let s1_req = waves[0]
+            .iter()
+            .find(|(s, _)| s.lock_pub == s1_pub)
+            .unwrap()
+            .1
+            .clone();
+        let s2_req = waves[0]
+            .iter()
+            .find(|(s, _)| s.lock_pub == s2_pub)
+            .unwrap()
+            .1
+            .clone();
+        assert_eq!(s1_req.known_head_receipt, None);
+        assert_eq!(s2_req.known_head_receipt, Some(r_s2_a_7));
+
+        // 2. Shadowing guard: higher-seq cross-anchor S1 head must NOT discard valid same-anchor collected head (seq 5).
+        let waves2 = build_per_server_chunked_batch_requests(
+            &anchor_a,
+            &m_a,
+            &[],
+            &[entry_0.clone(), entry_1.clone()],
+            &nonce,
+            &known_heads,
+            &[],
+            std::slice::from_ref(&r_s1_a_5),
+            false,
+            0,
+        )
+        .unwrap();
+        let s1_req2 = waves2[0]
+            .iter()
+            .find(|(s, _)| s.lock_pub == s1_pub)
+            .unwrap()
+            .1
+            .clone();
+        assert_eq!(s1_req2.known_head_receipt, Some(r_s1_a_5.clone()));
+
+        // 3. Valid caller known_head vs collected head: picks whichever has higher write_seq.
+        let r_s1_a_9 = sign_custom_receipt(
+            &s1_sk,
+            LockReceiptKind::FirstWrite,
+            s1_pub,
+            derive_bucket(&anchor_a, &s1_pub),
+            slot_tuple_0,
+            retain_q,
+            1,
+            9,
+            nonce,
+        );
+        known_heads.insert(s1_pub, r_s1_a_9.clone());
+        let waves3 = build_per_server_chunked_batch_requests(
+            &anchor_a,
+            &m_a,
+            &[],
+            &[entry_0.clone(), entry_1.clone()],
+            &nonce,
+            &known_heads,
+            &[],
+            std::slice::from_ref(&r_s1_a_5),
+            false,
+            0,
+        )
+        .unwrap();
+        let s1_req3 = waves3[0]
+            .iter()
+            .find(|(s, _)| s.lock_pub == s1_pub)
+            .unwrap()
+            .1
+            .clone();
+        assert_eq!(s1_req3.known_head_receipt, Some(r_s1_a_9));
+
+        let r_s1_a_3 = sign_custom_receipt(
+            &s1_sk,
+            LockReceiptKind::FirstWrite,
+            s1_pub,
+            derive_bucket(&anchor_a, &s1_pub),
+            slot_tuple_0,
+            retain_q,
+            1,
+            3,
+            nonce,
+        );
+        known_heads.insert(s1_pub, r_s1_a_3);
+        let waves4 = build_per_server_chunked_batch_requests(
+            &anchor_a,
+            &m_a,
+            &[],
+            &[entry_0, entry_1],
+            &nonce,
+            &known_heads,
+            &[],
+            std::slice::from_ref(&r_s1_a_5),
+            false,
+            0,
+        )
+        .unwrap();
+        let s1_req4 = waves4[0]
+            .iter()
+            .find(|(s, _)| s.lock_pub == s1_pub)
+            .unwrap()
+            .1
+            .clone();
+        assert_eq!(s1_req4.known_head_receipt, Some(r_s1_a_5));
+    }
+
+    #[test]
+    fn test_known_head_receipt_field_validation_matrix_matches_sync_lock_servers() {
+        let creator_sk = SigningKey::from_bytes(&[0x11; 32]);
+        let g_sk = SigningKey::from_bytes(&[0x22; 32]);
+        let s1_sk = SigningKey::from_bytes(&[0x31; 32]);
+        let s2_sk = SigningKey::from_bytes(&[0x32; 32]);
+        let retain_q = encode_quarter(2035, 4).unwrap();
+        let manifest = sample_manifest_with_keys(
+            &creator_sk,
+            &g_sk,
+            &[(s1_sk.clone(), NominatedBy::Creator)],
+            1,
+            retain_q,
+        );
+        let anchor_id = manifest.rev1_anchor_id().unwrap();
+        let s1_pub = s1_sk.verifying_key().to_bytes();
+        let s2_pub = s2_sk.verifying_key().to_bytes();
+        let s1_bucket = derive_bucket(&anchor_id, &s1_pub);
+        let entry = dummy_lock_entry(&anchor_id, 0x03);
+        let slot_tuple = (entry.slot, entry.child_lock, entry.entry_hash().unwrap());
+        let nonce = [0x77; 32];
+
+        let run_with_head = |r: LockReceipt| {
+            let mut m = HashMap::new();
+            m.insert(s1_pub, r);
+            let waves = build_per_server_chunked_batch_requests(
+                &anchor_id,
+                &manifest,
+                &[],
+                std::slice::from_ref(&entry),
+                &nonce,
+                &m,
+                &[],
+                &[],
+                false,
+                0,
+            )
+            .unwrap();
+            waves[0][0].1.known_head_receipt.clone()
+        };
+
+        // Accepted cases (including positive controls & S09-F2 / rotation parity)
+        let ok_fw_1 = sign_custom_receipt(
+            &s1_sk,
+            LockReceiptKind::FirstWrite,
+            s1_pub,
+            s1_bucket,
+            slot_tuple,
+            retain_q,
+            1,
+            1,
+            nonce,
+        );
+        assert_eq!(run_with_head(ok_fw_1.clone()), Some(ok_fw_1));
+
+        let ok_fw_rev2 = sign_custom_receipt(
+            &s1_sk,
+            LockReceiptKind::FirstWrite,
+            s1_pub,
+            s1_bucket,
+            slot_tuple,
+            retain_q,
+            2,
+            4,
+            nonce,
+        );
+        assert_eq!(run_with_head(ok_fw_rev2.clone()), Some(ok_fw_rev2));
+
+        let ok_cs_0 = sign_custom_receipt(
+            &s1_sk,
+            LockReceiptKind::ConflictSeen,
+            s1_pub,
+            s1_bucket,
+            slot_tuple,
+            retain_q,
+            1,
+            0,
+            nonce,
+        );
+        assert_eq!(run_with_head(ok_cs_0.clone()), Some(ok_cs_0));
+
+        let ok_cs_5 = sign_custom_receipt(
+            &s1_sk,
+            LockReceiptKind::ConflictSeen,
+            s1_pub,
+            s1_bucket,
+            slot_tuple,
+            retain_q,
+            1,
+            5,
+            nonce,
+        );
+        assert_eq!(run_with_head(ok_cs_5.clone()), Some(ok_cs_5));
+
+        // Rejected cases (single-field isolated mutations)
+        let bad_cases = [
+            (
+                "wrong_bucket",
+                sign_custom_receipt(
+                    &s1_sk,
+                    LockReceiptKind::FirstWrite,
+                    s1_pub,
+                    [0xFA; 32],
+                    slot_tuple,
+                    retain_q,
+                    1,
+                    2,
+                    nonce,
+                ),
+            ),
+            (
+                "wrong_lock_pub_same_bucket",
+                sign_custom_receipt(
+                    &s2_sk,
+                    LockReceiptKind::FirstWrite,
+                    s2_pub,
+                    s1_bucket,
+                    slot_tuple,
+                    retain_q,
+                    1,
+                    2,
+                    nonce,
+                ),
+            ),
+            (
+                "wrong_quarter",
+                sign_custom_receipt(
+                    &s1_sk,
+                    LockReceiptKind::FirstWrite,
+                    s1_pub,
+                    s1_bucket,
+                    slot_tuple,
+                    retain_q + 1,
+                    1,
+                    2,
+                    nonce,
+                ),
+            ),
+            (
+                "rev_zero",
+                sign_custom_receipt(
+                    &s1_sk,
+                    LockReceiptKind::FirstWrite,
+                    s1_pub,
+                    s1_bucket,
+                    slot_tuple,
+                    retain_q,
+                    0,
+                    2,
+                    nonce,
+                ),
+            ),
+            (
+                "zero_nonce",
+                sign_custom_receipt(
+                    &s1_sk,
+                    LockReceiptKind::FirstWrite,
+                    s1_pub,
+                    s1_bucket,
+                    slot_tuple,
+                    retain_q,
+                    1,
+                    2,
+                    [0u8; 32],
+                ),
+            ),
+            (
+                "first_write_seq_zero",
+                sign_custom_receipt(
+                    &s1_sk,
+                    LockReceiptKind::FirstWrite,
+                    s1_pub,
+                    s1_bucket,
+                    slot_tuple,
+                    retain_q,
+                    1,
+                    0,
+                    nonce,
+                ),
+            ),
+            ("tampered_sig", {
+                let mut r = sign_custom_receipt(
+                    &s1_sk,
+                    LockReceiptKind::FirstWrite,
+                    s1_pub,
+                    s1_bucket,
+                    slot_tuple,
+                    retain_q,
+                    1,
+                    2,
+                    nonce,
+                );
+                r.sig[0] ^= 0x01;
+                r
+            }),
+        ];
+        for (label, bad) in bad_cases {
+            assert_eq!(
+                run_with_head(bad),
+                None,
+                "expected None for invalid {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_all_batch_builders_filter_invalid_known_head_receipt_symmetrically() {
+        let creator_sk = SigningKey::from_bytes(&[0x11; 32]);
+        let g_sk = SigningKey::from_bytes(&[0x22; 32]);
+        let s1_sk = SigningKey::from_bytes(&[0x31; 32]);
+        let s2_sk = SigningKey::from_bytes(&[0x32; 32]);
+        let retain_q = encode_quarter(2035, 4).unwrap();
+        let manifest = sample_manifest_with_keys(
+            &creator_sk,
+            &g_sk,
+            &[
+                (s1_sk.clone(), NominatedBy::Creator),
+                (s2_sk.clone(), NominatedBy::Cosigner(0)),
+            ],
+            2,
+            retain_q,
+        );
+        let anchor_a = manifest.rev1_anchor_id().unwrap();
+        let s1_pub = s1_sk.verifying_key().to_bytes();
+        let s2_pub = s2_sk.verifying_key().to_bytes();
+        let entry = dummy_lock_entry(&anchor_a, 0x04);
+        let slot_tuple = (entry.slot, entry.child_lock, entry.entry_hash().unwrap());
+        let nonce = [0x55; 32];
+
+        let bad_s1 = sign_custom_receipt(
+            &s1_sk,
+            LockReceiptKind::FirstWrite,
+            s1_pub,
+            derive_bucket(&[0xBB; 32], &s1_pub),
+            slot_tuple,
+            retain_q,
+            1,
+            3,
+            nonce,
+        );
+        let good_s2 = sign_custom_receipt(
+            &s2_sk,
+            LockReceiptKind::FirstWrite,
+            s2_pub,
+            derive_bucket(&anchor_a, &s2_pub),
+            slot_tuple,
+            retain_q,
+            1,
+            3,
+            nonce,
+        );
+
+        let r1 = build_server_batch_request(
+            &anchor_a,
+            &manifest,
+            &manifest.servers[0],
+            &[],
+            std::slice::from_ref(&entry),
+            &nonce,
+            Some(bad_s1.clone()),
+        )
+        .unwrap();
+        assert_eq!(r1.known_head_receipt, None);
+
+        let r2 = build_server_batch_request_with_qcs(
+            &anchor_a,
+            &manifest,
+            &manifest.servers[1],
+            &[],
+            std::slice::from_ref(&entry),
+            &nonce,
+            Some(good_s2.clone()),
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(r2.known_head_receipt, Some(good_s2.clone()));
+
+        let mut map = HashMap::new();
+        map.insert(s1_pub, bad_s1);
+        map.insert(s2_pub, good_s2.clone());
+
+        let comm = build_committee_batch_requests(
+            &anchor_a,
+            &manifest,
+            &[],
+            std::slice::from_ref(&entry),
+            &nonce,
+            &map,
+        )
+        .unwrap();
+        assert_eq!(comm[0].1.known_head_receipt, None);
+        assert_eq!(comm[1].1.known_head_receipt, Some(good_s2.clone()));
+
+        let chunked = build_chunked_committee_batch_requests(
+            &anchor_a,
+            &manifest,
+            &[],
+            std::slice::from_ref(&entry),
+            &nonce,
+            &map,
+        )
+        .unwrap();
+        assert_eq!(chunked[0][0].1.known_head_receipt, None);
+        assert_eq!(chunked[0][1].1.known_head_receipt, Some(good_s2));
+    }
+
+    #[test]
+    fn test_build_per_server_chunked_batch_requests_ignores_invalid_collected_first_write_receipts()
+    {
+        let creator_sk = SigningKey::from_bytes(&[0x11; 32]);
+        let g_sk = SigningKey::from_bytes(&[0x22; 32]);
+        let s1_sk = SigningKey::from_bytes(&[0x31; 32]);
+        let retain_q = encode_quarter(2035, 4).unwrap();
+        let manifest = sample_manifest_with_keys(
+            &creator_sk,
+            &g_sk,
+            &[(s1_sk.clone(), NominatedBy::Creator)],
+            1,
+            retain_q,
+        );
+        let anchor_id = manifest.rev1_anchor_id().unwrap();
+        let s1_pub = s1_sk.verifying_key().to_bytes();
+        let s1_bucket = derive_bucket(&anchor_id, &s1_pub);
+        let entry = dummy_lock_entry(&anchor_id, 0x05);
+        let slot_tuple = (entry.slot, entry.child_lock, entry.entry_hash().unwrap());
+        let nonce = [0x66; 32];
+
+        let bad_seq0 = sign_custom_receipt(
+            &s1_sk,
+            LockReceiptKind::FirstWrite,
+            s1_pub,
+            s1_bucket,
+            slot_tuple,
+            retain_q,
+            1,
+            0,
+            nonce,
+        );
+        let bad_nonce0 = sign_custom_receipt(
+            &s1_sk,
+            LockReceiptKind::FirstWrite,
+            s1_pub,
+            s1_bucket,
+            slot_tuple,
+            retain_q,
+            1,
+            2,
+            [0u8; 32],
+        );
+        let bad_wrong_rev = sign_custom_receipt(
+            &s1_sk,
+            LockReceiptKind::FirstWrite,
+            s1_pub,
+            s1_bucket,
+            slot_tuple,
+            retain_q,
+            2,
+            9,
+            nonce,
+        );
+        let bad_conflict_same_rev = sign_custom_receipt(
+            &s1_sk,
+            LockReceiptKind::ConflictSeen,
+            s1_pub,
+            s1_bucket,
+            slot_tuple,
+            retain_q,
+            1,
+            9,
+            nonce,
+        );
+        let waves_bad = build_per_server_chunked_batch_requests(
+            &anchor_id,
+            &manifest,
+            &[],
+            std::slice::from_ref(&entry),
+            &nonce,
+            &HashMap::new(),
+            &[],
+            &[bad_seq0, bad_nonce0, bad_wrong_rev, bad_conflict_same_rev],
+            true,
+            0,
+        )
+        .unwrap();
+        assert_eq!(waves_bad.len(), 1);
+        assert_eq!(waves_bad[0][0].1.known_head_receipt, None);
+
+        // Positive control: valid FirstWrite on target slot skips server when only_missing_servers = true.
+        let valid = sign_custom_receipt(
+            &s1_sk,
+            LockReceiptKind::FirstWrite,
+            s1_pub,
+            s1_bucket,
+            slot_tuple,
+            retain_q,
+            1,
+            1,
+            nonce,
+        );
+        let waves_ok = build_per_server_chunked_batch_requests(
+            &anchor_id,
+            &manifest,
+            &[],
+            std::slice::from_ref(&entry),
+            &nonce,
+            &HashMap::new(),
+            &[],
+            &[valid],
+            true,
+            0,
+        )
+        .unwrap();
+        assert!(waves_ok.is_empty());
     }
 }

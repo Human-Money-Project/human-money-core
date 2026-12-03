@@ -284,8 +284,10 @@ impl Wallet {
 }
 
 impl Wallet {
-    /// Iterator over fingerprints for a single `ds_tag` across the three stores.
-    pub(crate) fn fingerprints_for_tag(
+    /// Iterator over fingerprints for a single `ds_tag` across local wallet histories
+    /// (`own_fingerprints.history` and `known_fingerprints.local_history`), excluding
+    /// passive gossip (`known_fingerprints.foreign_fingerprints`).
+    pub(crate) fn local_fingerprints_for_tag(
         &self,
         ds_tag: &str,
     ) -> impl Iterator<Item = &TransactionFingerprint> + '_ {
@@ -297,13 +299,6 @@ impl Wallet {
             .chain(
                 self.known_fingerprints
                     .local_history
-                    .get(ds_tag)
-                    .into_iter()
-                    .flatten(),
-            )
-            .chain(
-                self.known_fingerprints
-                    .foreign_fingerprints
                     .get(ds_tag)
                     .into_iter()
                     .flatten(),

@@ -1239,18 +1239,15 @@ impl Wallet {
     /// Internal helper function for Layer 2 replay protection.
     ///
     /// Checks the fingerprints of the latest transactions of all incoming vouchers
-    /// in a bundle against the entire known fingerprint history of the wallet.
+    /// in a bundle against local wallet histories (`own_fingerprints.history` and
+    /// `known_fingerprints.local_history`). Passive gossip (`foreign_fingerprints`)
+    /// is intentionally excluded because receiving gossip about an honest spend
+    /// ahead of its bundle does not mean this wallet already received the bundle.
     ///
-    /// # Errors
-    /// Returns `VoucherCoreError::TransactionFingerprintAlreadyKnown` if
-    /// an exact spend match (`same_spend_evidence`) is already present in
-    /// `own_fingerprints` or `known_fingerprints` (both `local_history` and
-    /// `foreign_fingerprints`).
-    ///
-    /// Both new-`t_id` double spends and same-`t_id` equivocations (diverging
-    /// `privacy_guard_hash` / trap shards / timestamp / container id) are
-    /// *intentionally permitted* so downstream conflict detection and offline
-    /// quarantine ("Earliest Wins") can handle them.
+    /// For `split` transactions, a local history match is permitted only when
+    /// `voucher_store` positively proves that every stored occurrence of that split
+    /// descended exclusively through its change output (`branch == 1`), meaning the
+    /// incoming receiver output (`branch == 0`) has not yet been received or spent.
     pub(crate) fn check_bundle_fingerprints_against_history(
         &self,
         vouchers: &[Voucher],
@@ -1264,11 +1261,11 @@ impl Wallet {
             let fingerprint =
                 conflict_manager::create_fingerprint_for_transaction(last_tx, voucher)?;
 
-            let is_exact_replay = self
-                .fingerprints_for_tag(&fingerprint.ds_tag)
+            let is_known_locally = self
+                .local_fingerprints_for_tag(&fingerprint.ds_tag)
                 .any(|known_fp| conflict_manager::same_spend_evidence(known_fp, &fingerprint));
 
-            if is_exact_replay {
+            if is_known_locally && !self.is_split_known_only_via_change_branch(last_tx) {
                 return Err(VoucherCoreError::TransactionFingerprintAlreadyKnown {
                     fingerprint_hash: fingerprint.ds_tag,
                 });
@@ -1276,6 +1273,48 @@ impl Wallet {
         }
 
         Ok(())
+    }
+
+    fn is_split_known_only_via_change_branch(
+        &self,
+        last_tx: &crate::models::voucher::Transaction,
+    ) -> bool {
+        if last_tx.t_type != "split" {
+            return false;
+        }
+
+        let mut saw_matching_instance = false;
+        for instance in self.voucher_store.vouchers.values() {
+            let txs = &instance.voucher.transactions;
+            for (idx, tx) in txs.iter().enumerate() {
+                if tx.t_id != last_tx.t_id {
+                    continue;
+                }
+                saw_matching_instance = true;
+                let Some(next_tx) = txs.get(idx + 1) else {
+                    return false;
+                };
+                let Some(next_eph_b58) = next_tx.sender_ephemeral_pub.as_deref() else {
+                    return false;
+                };
+                let Ok(next_eph_bytes) = crate::services::crypto::decode_bs58_fixed::<32>(
+                    next_eph_b58,
+                    "sender_ephemeral_pub",
+                ) else {
+                    return false;
+                };
+                if !matches!(
+                    crate::services::l2_gateway::resolve_parent_output_branch_and_commitment(
+                        tx,
+                        &next_eph_bytes,
+                    ),
+                    Ok((1, _))
+                ) {
+                    return false;
+                }
+            }
+        }
+        saw_matching_instance
     }
 
     /// Processes received fingerprints (active and implicit) and updates gossip queues and archives.

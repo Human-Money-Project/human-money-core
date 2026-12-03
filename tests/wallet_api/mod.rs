@@ -25,6 +25,7 @@ mod multi_identity_vulnerability;
 mod privacy_balance_checks;
 mod proof_persistence;
 mod role_integration;
+mod split_convergence_replay;
 mod transactionality;
 mod voucher_states;
 mod wallet_queries;

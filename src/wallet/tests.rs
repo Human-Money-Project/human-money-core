@@ -964,6 +964,146 @@ mod internal_logic {
         // Oldest two (tid_00, tid_01) must have been removed
         assert_eq!(remaining[0].t_id, expected_kept_first_tid);
     }
+
+    fn make_valid_replay_tx_and_voucher(
+        t_type: &str,
+        tid_byte: u8,
+    ) -> (
+        crate::models::voucher::Transaction,
+        crate::Voucher,
+        crate::models::conflict::TransactionFingerprint,
+    ) {
+        use crate::services::{conflict_manager, crypto, trap_manager};
+        let owner_sk = &ACTORS.alice.identity.signing_key;
+        let stealth =
+            crypto::derive_owned_ephemeral_key(owner_sk, &[tid_byte.wrapping_add(1); 32]).unwrap();
+        let eph_pub_32 = stealth.verifying_key().to_bytes();
+        let eph_b58 = bs58::encode(eph_pub_32).into_string();
+        let prev_hash = bs58::encode([tid_byte.wrapping_add(2); 32]).into_string();
+        let ds_tag = crypto::get_ds_tag(&prev_hash, &eph_b58).unwrap();
+        let init_tx = crate::models::voucher::Transaction {
+            t_id: prev_hash.clone(),
+            prev_hash: prev_hash.clone(),
+            t_type: "init".into(),
+            t_time: "2026-01-01T00:00:00Z".into(),
+            sender_ephemeral_pub: Some(eph_b58.clone()),
+            layer2_signature: Some(eph_b58.clone()),
+            ..Default::default()
+        };
+        let mut tx = crate::models::voucher::Transaction {
+            t_id: bs58::encode([tid_byte; 32]).into_string(),
+            prev_hash: prev_hash.clone(),
+            t_type: t_type.to_string(),
+            t_time: "2026-01-02T00:00:00Z".into(),
+            amount: "10".into(),
+            sender_remaining_amount: (t_type == "split").then(|| "10".to_string()),
+            recipient_id: ACTORS.bob.user_id.clone(),
+            sender_ephemeral_pub: Some(eph_b58),
+            privacy_guard: Some("guard-replay".into()),
+            ..Default::default()
+        };
+        let guard_hash =
+            crate::services::l2_gateway::privacy_guard_commitment(tx.privacy_guard.as_deref());
+        let trap = trap_manager::generate_sst_v5_proof(
+            owner_sk,
+            &stealth.blinding_scalar().unwrap(),
+            &stealth.public_point().unwrap(),
+            &stealth.commitment_point().unwrap(),
+            &ds_tag,
+            &tx.t_id,
+            &guard_hash,
+        )
+        .unwrap();
+        tx.trap_data = Some(trap.clone());
+        let enc_ts = conflict_manager::encrypt_transaction_timestamp(&tx).unwrap();
+        let mut voucher = crate::Voucher {
+            voucher_id: format!("v-{t_type}-{tid_byte}"),
+            valid_until: "2099-01-01T00:00:00Z".into(),
+            creation_date: "2026-01-01T00:00:00Z".into(),
+            transactions: vec![init_tx, tx.clone()],
+            ..Default::default()
+        };
+        let v_id = crate::services::l2_gateway::extract_layer2_voucher_id(&voucher).unwrap();
+        let digest = crate::services::l2_gateway::calculate_l2_payload_hash_raw(
+            &v_id,
+            &ds_tag,
+            &[tid_byte; 32],
+            &eph_pub_32,
+            &trap.commitment_c,
+            &trap.trap_p,
+            &trap.sigma_c,
+            &trap.sigma_z_x,
+            &trap.sigma_z_h,
+            enc_ts,
+            crate::services::utils::parse_timestamp_ms(&tx.t_time).unwrap_or(0),
+            None,
+            &guard_hash,
+        );
+        tx.layer2_signature = Some(bs58::encode(stealth.sign(&digest).to_bytes()).into_string());
+        voucher.transactions[1] = tx.clone();
+        let fp = conflict_manager::create_fingerprint_for_transaction(&tx, &voucher).unwrap();
+        (tx, voucher, fp)
+    }
+
+    #[test]
+    fn replay_check_matches_own_fingerprints_history_alone() {
+        let mut wallet = setup_in_memory_wallet(&ACTORS.alice);
+        let (_tx, v, fp) = make_valid_replay_tx_and_voucher("transfer", 0x51);
+        let ds_tag = fp.ds_tag.clone();
+        wallet
+            .own_fingerprints
+            .history
+            .insert(ds_tag.clone(), vec![fp]);
+
+        let res = wallet.check_bundle_fingerprints_against_history(&[v]);
+        assert!(
+            matches!(
+                res,
+                Err(crate::VoucherCoreError::TransactionFingerprintAlreadyKnown {
+                    ref fingerprint_hash
+                }) if fingerprint_hash == &ds_tag
+            ),
+            "own_fingerprints.history alone must trigger TransactionFingerprintAlreadyKnown, got {res:?}"
+        );
+    }
+
+    #[test]
+    fn replay_check_split_in_local_history_with_empty_voucher_store_fails_closed() {
+        let mut wallet = setup_in_memory_wallet(&ACTORS.alice);
+        let (_tx, v, fp) = make_valid_replay_tx_and_voucher("split", 0x52);
+        let ds_tag = fp.ds_tag.clone();
+        wallet
+            .known_fingerprints
+            .local_history
+            .insert(ds_tag.clone(), vec![fp]);
+
+        let res = wallet.check_bundle_fingerprints_against_history(&[v]);
+        assert!(
+            matches!(
+                res,
+                Err(crate::VoucherCoreError::TransactionFingerprintAlreadyKnown {
+                    ref fingerprint_hash
+                }) if fingerprint_hash == &ds_tag
+            ),
+            "split in local_history with empty voucher_store must fail closed as replay, got {res:?}"
+        );
+    }
+
+    #[test]
+    fn replay_check_ignores_foreign_fingerprints_only() {
+        let mut wallet = setup_in_memory_wallet(&ACTORS.alice);
+        let (_tx, v, fp) = make_valid_replay_tx_and_voucher("transfer", 0x53);
+        wallet
+            .known_fingerprints
+            .foreign_fingerprints
+            .insert(fp.ds_tag.clone(), vec![fp]);
+
+        let res = wallet.check_bundle_fingerprints_against_history(&[v]);
+        assert!(
+            res.is_ok(),
+            "foreign_fingerprints gossip alone must NOT trigger TransactionFingerprintAlreadyKnown, got {res:?}"
+        );
+    }
 }
 
 #[test]
