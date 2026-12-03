@@ -417,88 +417,41 @@ impl AppService {
     ) -> Result<PreparedCheckoutEntries, Error> {
         self.require_access_mode(crate::storage::AccessMode::ReceiveOnly, password)?;
         let context = self.begin_checkout_purchase(purchase_id, bundle_data, now_ms, password)?;
-        let (bundle, init_mig_sig, merged_causal, merged_qcs, merged_tickets) = self
-            .with_unlocked_ref(|wallet, identity, _storage| {
-                let bundle = bundle_processor::open_and_verify_bundle(identity, bundle_data)?;
-                if bundle.vouchers.len() != 1 {
-                    return Err(invalid(
-                        "automatic checkout requires one voucher addressed to this recipient",
-                    ));
-                }
-                let voucher = &bundle.vouchers[0];
-                let anchor_hex = hex::encode(context.anchor_id);
-                let init_tid = voucher.transactions.first().map(|t| t.t_id.as_str());
-                let init_mig_sig = init_tid.and_then(|id| {
-                    bundle.root_mig_sig_for(id).or_else(|| {
-                        wallet
-                            .profile
-                            .l2_root_mig_sigs
-                            .get(id)
-                            .and_then(|h| humoco_proto::types::decode_hex_fixed::<64>(h).ok())
-                    })
-                });
-                let mut merged_causal = bundle.causal_outputs.clone();
-                for tx in &voucher.transactions {
-                    if !merged_causal.contains_key(&tx.t_id)
-                        && let Some(co) = wallet.profile.l2_causal_outputs.get(&tx.t_id)
-                    {
-                        merged_causal.insert(tx.t_id.clone(), co.clone());
-                    }
-                }
-                let mut merged_qcs = Vec::new();
-                let _ = l2_gateway::merge_existing_quorum_certificates(
-                    &mut merged_qcs,
-                    &bundle.quorum_certificates,
-                    &context.manifest,
-                    &context.anchor_id,
-                    None,
-                    crate::services::bundle_processor::MAX_QUORUM_CERTIFICATES_PER_VOUCHER,
-                );
-                if let Some(profile_qcs) =
-                    init_tid.and_then(|id| wallet.profile.l2_quorum_certificates.get(id))
-                {
-                    let _ = l2_gateway::merge_existing_quorum_certificates(
-                        &mut merged_qcs,
-                        profile_qcs,
-                        &context.manifest,
-                        &context.anchor_id,
-                        None,
-                        crate::services::bundle_processor::MAX_QUORUM_CERTIFICATES_PER_VOUCHER,
-                    );
-                }
-                let mut merged_tickets = bundle.genesis_tickets.clone();
-                if let Some(profile_tickets) = wallet.profile.l2_genesis_tickets.get(&anchor_hex) {
-                    for pt in profile_tickets {
-                        if pt.anchor_id == context.anchor_id
-                            && !merged_tickets.iter().any(|t| t.lock_pub == pt.lock_pub)
-                        {
-                            merged_tickets.push(pt.clone());
-                        }
-                    }
-                }
-                Ok((
-                    bundle,
-                    init_mig_sig,
-                    merged_causal,
-                    merged_qcs,
-                    merged_tickets,
-                ))
-            })?;
+        let (bundle, sidecars) = self.with_unlocked_ref(|wallet, identity, _storage| {
+            let bundle = bundle_processor::open_and_verify_bundle(identity, bundle_data)?;
+            if bundle.vouchers.len() != 1 {
+                return Err(invalid(
+                    "automatic checkout requires one voucher addressed to this recipient",
+                ));
+            }
+            let voucher = &bundle.vouchers[0];
+            let sidecars = l2_gateway::merge_verified_voucher_l2_sidecars(
+                voucher,
+                &context.anchor_id,
+                &context.manifest,
+                &bundle,
+                Some(&wallet.profile),
+            );
+            Ok((bundle, sidecars))
+        })?;
         let voucher = &bundle.vouchers[0];
-        let first_unconfirmed =
-            l2_gateway::first_unconfirmed_hop_index(voucher, &context.manifest, &merged_qcs)?;
+        let first_unconfirmed = l2_gateway::first_unconfirmed_hop_index(
+            voucher,
+            &context.manifest,
+            &sidecars.quorum_certificates,
+        )?;
         let entries = l2_gateway::build_voucher_lock_batch_prefer_hop0(
             voucher,
             first_unconfirmed,
-            &merged_causal,
-            init_mig_sig,
+            &sidecars.causal_outputs,
+            sidecars.init_mig_sig,
             pow_base_bits,
         )?;
         Ok(PreparedCheckoutEntries {
             context,
-            genesis_tickets: merged_tickets,
+            genesis_tickets: sidecars.genesis_tickets,
             entries,
-            merged_qcs,
+            merged_qcs: sidecars.quorum_certificates,
         })
     }
 

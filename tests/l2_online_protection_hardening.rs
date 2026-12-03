@@ -1095,6 +1095,10 @@ fn cached_manifest_stages_sidecars_and_rejects_missing_manifest_sidecars() {
             )
         })
         .unwrap();
+    assert!(
+        expected_rms.is_some(),
+        "baseline positive: creator must have persisted root_mig_sig"
+    );
     assert_eq!(persisted_rms, expected_rms);
     assert_eq!(persisted_tickets, tickets.len());
 }
@@ -1986,5 +1990,380 @@ fn qc_prune_prioritizes_active_frontiers_rejects_foreign_anchor_and_ignores_inva
     assert!(
         stored.iter().any(|qc| qc.slot == active_root_slot),
         "active frontier QC must never be evicted by superseded non-frontier incoming batch"
+    );
+}
+
+#[test]
+fn offline_n0_bundle_rejects_l2_sidecars_and_accepts_clean_bundle() {
+    let _guard = SigBypassGuard::strict();
+    let dir = TempDir::new().unwrap();
+    let pw = "pw-n0-guard";
+    let (mut alice, _) = test_utils::setup_service_with_profile(
+        &dir.path().join("alice"),
+        &ACTORS.alice,
+        "Alice",
+        pw,
+    );
+    let (mut bob, _) =
+        test_utils::setup_service_with_profile(&dir.path().join("bob"), &ACTORS.bob, "Bob", pw);
+    let stds = freetaler_map();
+    let std_toml = human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML.clone();
+    let alice_id = alice.with_wallet_and_identity(|_, id| id.clone()).unwrap();
+    let bob_uid = bob.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+
+    // 1. Positive baseline: clean N=0 offline bundle succeeds
+    let v_ok = alice
+        .create_new_voucher(
+            &std_toml,
+            NewVoucherData {
+                creator_profile: PublicProfile {
+                    id: Some(alice_id.user_id.clone()),
+                    ..Default::default()
+                },
+                nominal_value: ValueDefinition {
+                    amount: "20".into(),
+                    unit: "FT".into(),
+                    ..Default::default()
+                },
+                layer2_anchor: None,
+                ..Default::default()
+            },
+            Some(pw),
+        )
+        .unwrap();
+    let lid_ok = alice
+        .with_wallet(|w| {
+            w.voucher_store
+                .vouchers
+                .iter()
+                .find(|(_, inst)| inst.voucher.voucher_id == v_ok.voucher_id)
+                .map(|(k, _)| k.clone())
+                .unwrap()
+        })
+        .unwrap();
+    let tx_ok = alice
+        .create_transfer_bundle_with_l2_intents(
+            MultiTransferRequest {
+                recipient_id: bob_uid.clone(),
+                sources: vec![SourceTransfer {
+                    local_instance_id: lid_ok,
+                    amount_to_send: "20".into(),
+                }],
+                notes: None,
+                sender_profile_name: None,
+                use_privacy_mode: Some(false),
+                wot_sync_json: None,
+                contact_card_json: None,
+            },
+            &stds,
+            None,
+            Some(pw),
+            0,
+        )
+        .unwrap();
+    assert!(
+        bob.receive_bundle(&tx_ok.bundle_bytes, &stds, None, Some(pw), true)
+            .is_ok()
+    );
+
+    // 2. N=0 bundle carrying L2 sidecars must fail closed with exact SecurityViolation
+    let mut poisoned = open_and_verify_bundle(
+        &bob.with_wallet_and_identity(|_, id| id.clone()).unwrap(),
+        &tx_ok.bundle_bytes,
+    )
+    .unwrap();
+    poisoned
+        .root_mig_sigs
+        .insert(v_ok.transactions[0].t_id.clone(), hex::encode([0x11u8; 64]));
+    let poisoned_bytes =
+        human_money_core::services::bundle_processor::create_and_encrypt_bundle_with_sync_locks(
+            &alice_id,
+            poisoned.vouchers,
+            &bob_uid,
+            None,
+            vec![],
+            vec![],
+            None,
+            poisoned.causal_outputs,
+            poisoned.anchor_manifests,
+            poisoned.genesis_tickets,
+            poisoned.root_mig_sigs,
+            poisoned.quorum_certificates,
+            None,
+            None,
+        )
+        .unwrap()
+        .0;
+    let err = bob
+        .receive_bundle(&poisoned_bytes, &stds, None, Some(pw), true)
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            human_money_core::Error::Validation(ValidationError::SecurityViolation(ref msg))
+                if msg.contains("offline (N=0) voucher bundle must not carry L2 voucher sidecars")
+        ),
+        "expected N=0 L2 sidecar SecurityViolation, got {:?}",
+        err
+    );
+}
+
+#[test]
+fn merge_verified_voucher_l2_sidecars_blocks_unverified_bundle_shadowing_and_series_qc_eviction() {
+    let _guard = SigBypassGuard::strict();
+    let dir = TempDir::new().unwrap();
+    let pw = "pw-sidecar-shadow";
+    let (mut alice, _) = test_utils::setup_service_with_profile(
+        &dir.path().join("alice"),
+        &ACTORS.alice,
+        "Alice",
+        pw,
+    );
+    let keys = [
+        SigningKey::from_bytes(&[181; 32]),
+        SigningKey::from_bytes(&[182; 32]),
+        SigningKey::from_bytes(&[183; 32]),
+    ];
+    let retain_q = encode_quarter(2035, 4).unwrap();
+    let mig_sk = alice_mig_signing_key(b"shadow-test");
+    let (manifest, tickets, anchor_id) =
+        build_committee(mig_sk.verifying_key().to_bytes(), None, &keys, 2, retain_q);
+    let (voucher, _) = mint_anchored_voucher(
+        &mut alice,
+        pw,
+        &mig_sk,
+        Some(b"shadow-test"),
+        &manifest,
+        &tickets,
+        anchor_id,
+        "30",
+    );
+    let init_t_id = voucher.transactions[0].t_id.clone();
+    let ds_tag = derive_challenge_tag_bytes(&voucher.transactions[0]).unwrap();
+    let voucher_root_slot = derive_slot(&anchor_id, &ds_tag);
+    let valid_qc = QuorumCertificate {
+        slot: voucher_root_slot,
+        child_lock: decode_bs58_fixed::<32>(&init_t_id, "t_id").unwrap(),
+        receipts: keys[..2]
+            .iter()
+            .map(|sk| {
+                sign_receipt(
+                    sk,
+                    &anchor_id,
+                    voucher_root_slot,
+                    decode_bs58_fixed::<32>(&init_t_id, "t_id").unwrap(),
+                    [0x77; 32],
+                    retain_q,
+                    1,
+                    [0x19; 32],
+                )
+            })
+            .collect(),
+    };
+    alice
+        .record_l2_quorum_certificates(&init_t_id, vec![valid_qc], Some(pw))
+        .unwrap();
+
+    // Poisoned bundle: bogus root_mig_sig + wrong-quarter GenesisTicket + 257 unrelated-slot QCs
+    let mut bad_ticket = tickets[0].clone();
+    bad_ticket.retain_until_quarter = encode_quarter(2021, 1).unwrap();
+    let unrelated_257: Vec<QuorumCertificate> = (0..MAX_QUORUM_CERTIFICATES_PER_VOUCHER)
+        .map(|i| {
+            let mut slot = [((i + 1) & 0xFF) as u8; 32];
+            slot[1] = (i >> 8) as u8;
+            let child = [0x99; 32];
+            QuorumCertificate {
+                slot,
+                child_lock: child,
+                receipts: keys[..2]
+                    .iter()
+                    .map(|sk| {
+                        sign_receipt(
+                            sk, &anchor_id, slot, child, [0x55; 32], retain_q, 1, [0x21; 32],
+                        )
+                    })
+                    .collect(),
+            }
+        })
+        .collect();
+    let poisoned_bundle = human_money_core::models::profile::TransactionBundle {
+        schema_version: 1,
+        bundle_id: "b-poison".into(),
+        sender_id: "did:key:zSender".into(),
+        recipient_id: "did:key:zRecipient".into(),
+        sender_signature: "00".repeat(64),
+        sender_profile_name: None,
+        vouchers: vec![voucher.clone()],
+        timestamp: "2026-01-01T00:00:00Z".into(),
+        notes: None,
+        forwarded_fingerprints: vec![],
+        quarantine_pairs: vec![],
+        wot_sync_json: None,
+        contact_card_json: None,
+        causal_outputs: BTreeMap::new(),
+        anchor_manifests: BTreeMap::from([(hex::encode(anchor_id), manifest.clone())]),
+        genesis_tickets: vec![bad_ticket],
+        root_mig_sigs: BTreeMap::from([(init_t_id.clone(), hex::encode([0u8; 64]))]),
+        quorum_certificates: unrelated_257,
+    };
+
+    let sidecars = alice
+        .with_wallet(|w| {
+            human_money_core::services::l2_gateway::merge_verified_voucher_l2_sidecars(
+                &voucher,
+                &anchor_id,
+                &manifest,
+                &poisoned_bundle,
+                Some(&w.profile),
+            )
+        })
+        .unwrap();
+    assert!(
+        sidecars.init_mig_sig.is_some() && sidecars.init_mig_sig != Some([0u8; 64]),
+        "forged bundle root_mig_sig must never shadow verified profile sig"
+    );
+    assert_eq!(sidecars.genesis_tickets.len(), 3);
+    assert!(
+        sidecars
+            .genesis_tickets
+            .iter()
+            .all(|t| t.retain_until_quarter == retain_q && t.verify()),
+        "bad bundle GenesisTicket must not shadow verified profile tickets"
+    );
+    assert_eq!(
+        sidecars.quorum_certificates.len(),
+        1,
+        "Some(&voucher_slots) must exclude unrelated series QCs from merged output"
+    );
+    assert!(
+        sidecars
+            .quorum_certificates
+            .iter()
+            .any(|qc| qc.slot == voucher_root_slot),
+        "unrelated series QCs must not evict voucher QC under capacity limit"
+    );
+}
+
+#[test]
+fn build_per_server_chunked_batch_requests_upgrades_pow_lazily_preserving_entry_hash() {
+    let _guard = SigBypassGuard::strict();
+    let dir = TempDir::new().unwrap();
+    let pw = "pw-pow-lazy";
+    let (mut alice, _) = test_utils::setup_service_with_profile(
+        &dir.path().join("alice"),
+        &ACTORS.alice,
+        "Alice",
+        pw,
+    );
+    let keys = [
+        SigningKey::from_bytes(&[191; 32]),
+        SigningKey::from_bytes(&[192; 32]),
+    ];
+    let retain_q = encode_quarter(2035, 4).unwrap();
+    let mig_sk = alice_mig_signing_key(b"lazy-pow");
+    let (manifest, tickets, anchor_id) =
+        build_committee(mig_sk.verifying_key().to_bytes(), None, &keys, 2, retain_q);
+    let (_, local_id) = mint_anchored_voucher(
+        &mut alice,
+        pw,
+        &mig_sk,
+        Some(b"lazy-pow"),
+        &manifest,
+        &tickets,
+        anchor_id,
+        "20",
+    );
+    let bob_uid = create_user_id(&keys[0].verifying_key(), None).unwrap();
+    alice
+        .create_transfer_bundle_with_l2_intents(
+            MultiTransferRequest {
+                recipient_id: bob_uid,
+                sources: vec![SourceTransfer {
+                    local_instance_id: local_id.clone(),
+                    amount_to_send: "20".into(),
+                }],
+                notes: None,
+                sender_profile_name: None,
+                use_privacy_mode: Some(false),
+                wot_sync_json: None,
+                contact_card_json: None,
+            },
+            &freetaler_map(),
+            None,
+            Some(pw),
+            0,
+        )
+        .unwrap();
+    let intent = alice.pending_l2_send_intent(&local_id).unwrap();
+    let orig_hashes: Vec<[u8; 32]> = intent
+        .entries
+        .iter()
+        .map(|e| e.entry_hash().unwrap())
+        .collect();
+
+    let waves = human_money_core::services::l2_gateway::build_per_server_chunked_batch_requests(
+        &anchor_id,
+        &manifest,
+        &tickets,
+        &intent.entries,
+        &[0x44; 32],
+        &HashMap::new(),
+        &[],
+        &[],
+        true,
+        8,
+    )
+    .unwrap();
+    assert_eq!(waves.len(), 1);
+    for (_, req) in &waves[0] {
+        for (i, hex_wire) in req.entries.iter().enumerate() {
+            let entry =
+                humoco_proto::LockEntry::from_wire_bytes(&hex::decode(hex_wire).unwrap()).unwrap();
+            let req_bits = humoco_proto::required_lock_pow_bits(8, entry.depth);
+            assert!(humoco_proto::verify_lock_pow(
+                &entry.slot,
+                &entry.child_lock,
+                entry.depth,
+                entry.pow_nonce,
+                req_bits
+            ));
+            assert_eq!(entry.entry_hash().unwrap(), orig_hashes[i]);
+        }
+    }
+
+    let last = intent.entries.last().unwrap();
+    let last_eh = last.entry_hash().unwrap();
+    let done_receipts: Vec<LockReceipt> = keys
+        .iter()
+        .map(|sk| {
+            sign_receipt(
+                sk,
+                &anchor_id,
+                last.slot,
+                last.child_lock,
+                last_eh,
+                retain_q,
+                1,
+                [0x44; 32],
+            )
+        })
+        .collect();
+    let empty_waves =
+        human_money_core::services::l2_gateway::build_per_server_chunked_batch_requests(
+            &anchor_id,
+            &manifest,
+            &tickets,
+            &intent.entries,
+            &[0x44; 32],
+            &HashMap::new(),
+            &[],
+            &done_receipts,
+            true,
+            16,
+        )
+        .unwrap();
+    assert!(
+        empty_waves.is_empty(),
+        "done_on_target across all servers must return empty waves without PoW work"
     );
 }

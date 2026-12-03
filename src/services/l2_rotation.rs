@@ -405,7 +405,7 @@ mod tests {
             from_rev: 1,
             to_rev: 2,
             new_threshold: 2,
-            new_servers: vec![s1.clone(), s3, s2_moved],
+            new_servers: vec![s1.clone(), s3.clone(), s2_moved],
             new_successors: Vec::new(),
             retain_until_quarter: quarter,
             proposed_at: 1_795_000_100,
@@ -420,7 +420,38 @@ mod tests {
         );
         assert_eq!(evaluate_cosigner_veto_reason(&prev, &prop_reloc, 0), None);
 
-        // Unauthorized replacement with undeclared server -> VETO
+        // Standby promotion with relocated URL matches declared successor via same_identity -> NO veto
+        let s2_standby = mk_srv(
+            14,
+            "https://s2-standby-old.example/sync.php",
+            NominatedBy::Cosigner(0),
+        );
+        let s2_standby_relocated = mk_srv(
+            14,
+            "https://s2-standby-new.example/sync.php",
+            NominatedBy::Cosigner(0),
+        );
+        let mut prev_with_standby = prev.clone();
+        prev_with_standby.successors = vec![s2_standby];
+        let prop_standby = MigrationProposal {
+            anchor_id: aid,
+            from_rev: 1,
+            to_rev: 2,
+            new_threshold: 2,
+            new_servers: vec![s1.clone(), s2_standby_relocated, s3],
+            new_successors: Vec::new(),
+            retain_until_quarter: quarter,
+            proposed_at: 1_795_000_120,
+            initiator: ProposalInitiator::HolderStandby,
+            proposer_sig: None,
+            cosigner_cosigs: Vec::new(),
+        };
+        assert_eq!(
+            evaluate_cosigner_veto_reason(&prev_with_standby, &prop_standby, 0),
+            None
+        );
+
+        // Unauthorized replacement with undeclared server -> exact VETO reason
         prev.successors.clear();
         let mut prop_hijack = prop_reloc;
         prop_hijack.new_servers = vec![s1, s2, s4_hijack];
@@ -429,6 +460,9 @@ mod tests {
                 .sign(&prop_hijack.core_digest().unwrap())
                 .to_bytes(),
         );
-        assert!(evaluate_cosigner_veto_reason(&prev, &prop_hijack, 0).is_some());
+        assert_eq!(
+            evaluate_cosigner_veto_reason(&prev, &prop_hijack, 0),
+            Some("replacement server is not in declared standby successors")
+        );
     }
 }

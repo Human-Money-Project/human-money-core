@@ -119,42 +119,10 @@ impl AppService {
             return Err(invalid("intent has no LockEntry"));
         }
 
-        // Collect verified ancestor/conflict QCs from profile storage and synthesize QCs from
-        // `intent.collected_receipts` whenever >= threshold committee receipts exist for a slot.
-        let mut heal_qcs: Vec<humoco_proto::QuorumCertificate> = Vec::new();
-        let mut seen_qcs: HashSet<([u8; 32], [u8; 32])> = HashSet::new();
-        let intent_slots: HashSet<[u8; 32]> = intent.entries.iter().map(|e| e.slot).collect();
-        if intent.manifest.verify_anchor_id(&intent.anchor_id).is_ok() {
-            let mut push_if_valid = |qc: humoco_proto::QuorumCertificate| {
-                if seen_qcs.contains(&(qc.slot, qc.child_lock)) {
-                    return;
-                }
-                if qc
-                    .verify_for_manifest(&intent.manifest, &intent.anchor_id)
-                    .is_ok()
-                {
-                    seen_qcs.insert((qc.slot, qc.child_lock));
-                    heal_qcs.push(qc);
-                }
-            };
-            for qcs in wallet.profile.l2_quorum_certificates.values() {
-                for qc in qcs {
-                    if intent_slots.contains(&qc.slot)
-                        || intent.entries.iter().any(|e| e.parent_slot == qc.slot)
-                    {
-                        push_if_valid(qc.clone());
-                    }
-                }
-            }
-            let _ = l2_gateway::merge_quorum_certificates(
-                &mut heal_qcs,
-                &intent.collected_receipts,
-                &intent.manifest,
-                &intent.anchor_id,
-                None,
-                crate::services::bundle_processor::MAX_QUORUM_CERTIFICATES_PER_VOUCHER,
-            );
-        }
+        let heal_qcs = l2_gateway::collect_verified_intent_heal_qcs(
+            &intent,
+            &wallet.profile.l2_quorum_certificates,
+        );
 
         l2_gateway::build_per_server_chunked_batch_requests(
             &intent.anchor_id,
