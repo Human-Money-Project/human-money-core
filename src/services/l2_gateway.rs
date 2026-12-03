@@ -38,7 +38,7 @@ use humoco_proto::{
     ServerEntry, compute_root_mig_auth_digest, derive_anchor_mig_seed, derive_bucket,
     derive_hop_aead_aad, derive_hop_aead_key, derive_hop_aead_nonce, derive_slot,
     evaluate_checkout_with_policy, required_lock_pow_bits, retention_covers, solve_lock_pow,
-    verify_root_mig_auth,
+    verify_lock_pow, verify_root_mig_auth,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -635,6 +635,36 @@ pub fn build_voucher_lock_batch(
     Ok(entries)
 }
 
+/// Builds an ordered `LockEntry` batch starting at hop `0` whenever `root_mig_sig` and all
+/// ancestor `0..fallback_start` `CausalOutputProof`s are present, falling back to `fallback_start`
+/// for partial-history wallets where older outputs were pruned.
+pub fn build_voucher_lock_batch_prefer_hop0(
+    voucher: &Voucher,
+    fallback_start: usize,
+    causal_outputs: &BTreeMap<String, CausalOutputProof>,
+    root_mig_sig: Option<[u8; 64]>,
+    pow_base_bits: u32,
+) -> Result<Vec<LockEntry>, VoucherCoreError> {
+    if voucher.transactions.is_empty() {
+        return Err(crate::Error::Wallet(
+            crate::error::WalletError::MissingTransactions,
+        ));
+    }
+    let fallback_start = fallback_start.min(voucher.transactions.len().saturating_sub(1));
+    let can_start_hop0 = root_mig_sig.is_some()
+        && voucher.transactions[..fallback_start]
+            .iter()
+            .all(|tx| causal_outputs.contains_key(&tx.t_id));
+    let batch_start = if can_start_hop0 { 0 } else { fallback_start };
+    build_voucher_lock_batch(
+        voucher,
+        batch_start,
+        causal_outputs,
+        if batch_start == 0 { root_mig_sig } else { None },
+        pow_base_bits,
+    )
+}
+
 /// Computes the starting unconfirmed hop index (`m`) given validated predecessor `QuorumCertificate`s.
 pub fn first_unconfirmed_hop_index(
     voucher: &Voucher,
@@ -875,11 +905,15 @@ pub fn compute_l2_deadline_ms(
 }
 
 /// Returns `true` when `now_ms` has reached or passed the authoritative L2 retention cutoff.
+/// Always returns `Ok(false)` for offline (`N = 0`) vouchers with `layer2_anchor == None`.
 pub fn is_past_l2_retention_ms(
     voucher: &Voucher,
     manifest: Option<&AnchorManifest>,
     now_ms: u64,
 ) -> Result<bool, VoucherCoreError> {
+    if voucher.layer2_anchor.is_none() {
+        return Ok(false);
+    }
     Ok(now_ms >= l2_retention_deadline_ms(voucher, manifest)?)
 }
 
@@ -1055,6 +1089,179 @@ pub fn build_chunked_committee_batch_requests(
         )?);
     }
     Ok(waves)
+}
+
+/// Builds per-server chunked (`<= 64`-entry) `SyncLockBatchRequest` waves using verified
+/// `heal_qcs` (`1..=active_revision`) and `collected_receipts` to skip confirmed ancestor hops
+/// per server while automatically starting lagging or newly added `N - Q` servers at index `0`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_per_server_chunked_batch_requests(
+    anchor_id: &[u8; 32],
+    manifest: &AnchorManifest,
+    genesis_tickets: &[GenesisTicket],
+    entries: &[LockEntry],
+    recipient_nonce: &[u8; 32],
+    known_head_receipts: &HashMap<LockPubKey, LockReceipt>,
+    heal_qcs: &[QuorumCertificate],
+    collected_receipts: &[LockReceipt],
+    only_missing_servers: bool,
+    min_pow_base_bits: u32,
+) -> Result<Vec<Vec<(ServerEntry, SyncLockBatchRequest)>>, VoucherCoreError> {
+    if entries.is_empty() {
+        return Err(invalid_l2("lock batch must contain at least one LockEntry"));
+    }
+    if *recipient_nonce == [0u8; 32] {
+        return Err(invalid_l2("recipient_nonce must be non-zero"));
+    }
+    manifest.verify_anchor_id(anchor_id).map_err(invalid_l2)?;
+
+    let mut upgraded_entries: Option<Vec<LockEntry>> = None;
+    if min_pow_base_bits > 0 {
+        for (idx, entry) in entries.iter().enumerate() {
+            let req_bits = required_lock_pow_bits(min_pow_base_bits, entry.depth);
+            if !verify_lock_pow(
+                &entry.slot,
+                &entry.child_lock,
+                entry.depth,
+                entry.pow_nonce,
+                req_bits,
+            ) {
+                let vec = upgraded_entries.get_or_insert_with(|| entries.to_vec());
+                vec[idx].pow_nonce = solve_lock_pow(
+                    &entry.slot,
+                    &entry.child_lock,
+                    entry.depth,
+                    req_bits,
+                    0,
+                    1u64 << 24,
+                )
+                .ok_or_else(|| {
+                    invalid_l2("failed to upgrade LockEntry proof-of-work within bound")
+                })?;
+            }
+        }
+    }
+    let entries_ref: &[LockEntry] = upgraded_entries.as_deref().unwrap_or(entries);
+
+    let active_revision = manifest.revision;
+    let target_idx = entries_ref.len() - 1;
+    let target_slot = entries_ref[target_idx].slot;
+    let target_child = entries_ref[target_idx].child_lock;
+
+    let valid_heal_qcs: Vec<QuorumCertificate> = heal_qcs
+        .iter()
+        .filter(|qc| qc.verify_for_manifest(manifest, anchor_id).is_ok())
+        .cloned()
+        .collect();
+
+    let is_valid_first_write = |r: &LockReceipt, srv_pub: &LockPubKey, srv_bucket: &[u8; 32]| {
+        r.kind == LockReceiptKind::FirstWrite
+            && r.lock_pub == *srv_pub
+            && r.bucket == *srv_bucket
+            && r.retain_until_quarter == manifest.retain_until_quarter
+            && (1..=active_revision).contains(&r.manifest_revision)
+            && r.verify_signature()
+    };
+
+    let mut per_server_waves: Vec<Vec<(ServerEntry, SyncLockBatchRequest)>> = Vec::new();
+    for srv in &manifest.servers {
+        let srv_bucket = derive_bucket(anchor_id, &srv.lock_pub);
+        let done_on_target = collected_receipts.iter().any(|r| {
+            r.slot == target_slot
+                && r.child_lock == target_child
+                && r.manifest_revision == active_revision
+                && is_valid_first_write(r, &srv.lock_pub, &srv_bucket)
+        });
+        if only_missing_servers && done_on_target {
+            continue;
+        }
+
+        let highest_confirmed_ancestor = entries_ref[..target_idx]
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(idx, entry)| {
+                let qc_proven = valid_heal_qcs.iter().any(|qc| {
+                    qc.slot == entry.slot
+                        && qc.child_lock == entry.child_lock
+                        && qc.receipts.iter().any(|r| {
+                            r.lock_pub == srv.lock_pub
+                                && (1..=active_revision).contains(&r.manifest_revision)
+                        })
+                });
+                let receipt_proven = collected_receipts.iter().any(|r| {
+                    r.slot == entry.slot
+                        && r.child_lock == entry.child_lock
+                        && is_valid_first_write(r, &srv.lock_pub, &srv_bucket)
+                });
+                (qc_proven || receipt_proven).then_some(idx)
+            });
+        let start = highest_confirmed_ancestor
+            .map(|idx| (idx + 1).min(target_idx))
+            .unwrap_or(0);
+
+        let best_collected_head = collected_receipts
+            .iter()
+            .filter(|r| {
+                r.manifest_revision == active_revision
+                    && is_valid_first_write(r, &srv.lock_pub, &srv_bucket)
+            })
+            .max_by_key(|r| r.write_seq)
+            .cloned();
+        let best_head = match (known_head_receipts.get(&srv.lock_pub), best_collected_head) {
+            (Some(a), Some(b)) => Some(if a.write_seq >= b.write_seq {
+                a.clone()
+            } else {
+                b
+            }),
+            (Some(a), None) => Some(a.clone()),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+
+        let mut srv_waves = Vec::new();
+        for (wave_idx, chunk) in entries_ref[start..]
+            .chunks(MAX_SYNC_LOCK_ENTRIES_PER_REQUEST)
+            .enumerate()
+        {
+            let chunk_qcs: Vec<QuorumCertificate> = valid_heal_qcs
+                .iter()
+                .filter(|qc| chunk.iter().any(|e| e.slot == qc.slot))
+                .cloned()
+                .collect();
+            let req = build_server_batch_request_with_qcs(
+                anchor_id,
+                manifest,
+                srv,
+                genesis_tickets,
+                chunk,
+                recipient_nonce,
+                if wave_idx == 0 {
+                    best_head.clone()
+                } else {
+                    None
+                },
+                chunk_qcs,
+            )?;
+            srv_waves.push((srv.clone(), req));
+        }
+        per_server_waves.push(srv_waves);
+    }
+
+    let max_waves = per_server_waves.iter().map(Vec::len).max().unwrap_or(0);
+    let mut grouped = Vec::with_capacity(max_waves);
+    for wave_idx in 0..max_waves {
+        let mut wave_reqs = Vec::new();
+        for srv_waves in &per_server_waves {
+            if let Some(pair) = srv_waves.get(wave_idx) {
+                wave_reqs.push(pair.clone());
+            }
+        }
+        if !wave_reqs.is_empty() {
+            grouped.push(wave_reqs);
+        }
+    }
+    Ok(grouped)
 }
 
 /// Strictly verifies a 701-byte `LockEntry` against `(anchor_id, ds_tag)`, PoW, `CausalOutputProof`,
@@ -2151,5 +2358,32 @@ mod tests {
                 ValidationError::SecurityViolation(_)
             ))
         ));
+    }
+
+    #[test]
+    fn test_is_past_l2_retention_ms_offline_n0_and_l2_cutoff() {
+        let mut v = Voucher {
+            layer2_anchor: None,
+            transactions: vec![Transaction {
+                t_type: "init".into(),
+                deletable_at: Some("2026-06-01T00:00:00Z".into()),
+                ..Transaction::default()
+            }],
+            ..Voucher::default()
+        };
+        let late_ms = 2_000_000_000_000u64; // year 2033, far past 2026 deletable_at
+        assert!(
+            !is_past_l2_retention_ms(&v, None, late_ms).unwrap(),
+            "offline N=0 voucher must never report past L2 retention"
+        );
+        v.layer2_anchor = Some([0xAB; 32]);
+        assert!(
+            is_past_l2_retention_ms(&v, None, late_ms).unwrap(),
+            "anchored voucher past deletable_at cutoff must report past retention"
+        );
+        assert!(
+            !is_past_l2_retention_ms(&v, None, 1_767_225_600_000).unwrap(),
+            "anchored voucher before deletable_at must report false"
+        );
     }
 }

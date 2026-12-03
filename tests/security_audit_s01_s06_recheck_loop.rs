@@ -447,7 +447,9 @@ fn make_endorsed_victim_proof_entry(
             tx.trap_data
                 .as_ref()
                 .map(|td| td.ds_tag.as_str())
-                .filter(|s| human_money_core::services::crypto::decode_bs58_fixed::<32>(s, "ds").is_ok())
+                .filter(|s| {
+                    human_money_core::services::crypto::decode_bs58_fixed::<32>(s, "ds").is_ok()
+                })
                 .map(str::to_string)
         })
         .unwrap_or_else(|| prev_b58.to_string());

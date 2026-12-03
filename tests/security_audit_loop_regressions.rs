@@ -601,8 +601,7 @@ fn a1_3_import_proof_fail_closed_and_tier_eviction() {
         let mut proof =
             build_signed_ephemeral_proof(&ACTORS.alice.identity, 1, "2026-01-01T00:00:00Z");
         proof.offender_id = bad_id.clone();
-        proof.proof_id =
-            derive_proof_id(&bad_id, &proof.ds_tag).unwrap_or_else(|_| "bad".into());
+        proof.proof_id = derive_proof_id(&bad_id, &proof.ds_tag).unwrap_or_else(|_| "bad".into());
         let sig = sign_ed25519(
             &ACTORS.alice.identity.signing_key,
             proof.proof_id.as_bytes(),
@@ -1898,7 +1897,7 @@ fn audit_p1_l2_chunking_handles_over_64_offline_hops_within_256_depth() {
         .unwrap();
 
     let all_chunks = app
-        .build_intent_committee_request_chunks("deep-intent", &nonce, &HashMap::new(), true)
+        .build_intent_committee_request_chunks("deep-intent", &nonce, &HashMap::new(), true, 0)
         .unwrap();
     assert_eq!(all_chunks.len(), 2);
     assert_eq!(all_chunks[0].len(), 3);

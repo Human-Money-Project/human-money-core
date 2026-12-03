@@ -325,11 +325,9 @@ fn test_conflict_override_persistence() {
         );
         tx
     };
-    let ds_tag = human_money_core::services::crypto::get_ds_tag(
-        &fork_point_prev_hash,
-        &ephemeral_pub,
-    )
-    .unwrap();
+    let ds_tag =
+        human_money_core::services::crypto::get_ds_tag(&fork_point_prev_hash, &ephemeral_pub)
+            .unwrap();
     let genuine_proof = human_money_core::services::conflict_manager::create_proof_of_double_spend(
         format!("ephemeral:{ephemeral_pub}"),
         fork_point_prev_hash.clone(),

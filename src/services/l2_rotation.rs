@@ -258,15 +258,19 @@ pub fn evaluate_cosigner_veto_reason(
         .iter()
         .filter(|s| s.nominated_by == role)
         .collect();
-    if prev_seats != next_seats {
+    let seats_unchanged = prev_seats.len() == next_seats.len()
+        && next_seats
+            .iter()
+            .all(|ns| prev_seats.iter().any(|ps| ps.same_identity(ns)));
+    if !seats_unchanged {
         // Check whether a purely standby promotion from the co-signer's own standby list explains the delta
         if verify_nomination_binding(prev_manifest, proposal).is_ok() {
             let valid_standby_only = next_seats.iter().all(|s| {
-                prev_seats.contains(s)
+                prev_seats.iter().any(|ps| ps.same_identity(s))
                     || prev_manifest
                         .successors
                         .iter()
-                        .any(|succ| succ == *s && succ.nominated_by == role)
+                        .any(|succ| succ.same_identity(s) && succ.nominated_by == role)
             }) && next_seats.len() == prev_seats.len();
             if !valid_standby_only {
                 return Some("unauthorized modification of cosigner-nominated server seat");
@@ -329,4 +333,102 @@ pub fn assemble_migrated_manifest(
         .map_err(rot_err)?;
     next_manifest.verify_anchor_id(anchor_id).map_err(rot_err)?;
     Ok((next_manifest, reduced))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use humoco_proto::AnchorAuthority;
+
+    fn mk_srv(seed: u8, write_url: &str, nom: NominatedBy) -> ServerEntry {
+        let admin_sk = SigningKey::from_bytes(&[seed; 32]);
+        let lock_sk = SigningKey::from_bytes(&[seed + 100; 32]);
+        let admin_pub = admin_sk.verifying_key().to_bytes();
+        let lock_pub = lock_sk.verifying_key().to_bytes();
+        let read_url = "https://read.example/data";
+        let msg = format!(
+            "HUMOCO-LOCK-DELEGATE-V1\n{}\n{}\n{}\n{}\n1795000000",
+            hex::encode(admin_pub),
+            hex::encode(lock_pub),
+            write_url,
+            read_url
+        );
+        let locator_sig = admin_sk.sign(msg.as_bytes()).to_bytes();
+        ServerEntry {
+            write_url: write_url.into(),
+            read_url: read_url.into(),
+            admin_pub,
+            lock_pub,
+            locator_issued_at: 1_795_000_000,
+            locator_sig,
+            nominated_by: nom,
+        }
+    }
+
+    #[test]
+    fn test_evaluate_cosigner_veto_reason_same_identity_handles_relocation_and_reorder() {
+        let creator_sk = SigningKey::from_bytes(&[1; 32]);
+        let cosigner_sk = SigningKey::from_bytes(&[2; 32]);
+        let s1 = mk_srv(10, "https://s1.example/sync.php", NominatedBy::Creator);
+        let s2 = mk_srv(
+            11,
+            "https://s2-old.example/sync.php",
+            NominatedBy::Cosigner(0),
+        );
+        let s3 = mk_srv(12, "https://s3.example/sync.php", NominatedBy::Cosigner(0));
+        let s4_hijack = mk_srv(13, "https://s4.example/sync.php", NominatedBy::Cosigner(0));
+
+        let quarter = humoco_proto::encode_quarter(2035, 1).unwrap();
+        let mut prev = AnchorManifest {
+            revision: 1,
+            threshold: 2,
+            servers: vec![s1.clone(), s2.clone(), s3.clone()],
+            successors: Vec::new(),
+            authority: AnchorAuthority {
+                creator_mig_pub: creator_sk.verifying_key().to_bytes(),
+                cosigner_mig_pubs: vec![cosigner_sk.verifying_key().to_bytes()],
+            },
+            migration_chain: Vec::new(),
+            issued_at_ms: 1_795_000_000_000,
+            retain_until_quarter: quarter,
+        };
+        let aid = prev.rev1_anchor_id().unwrap();
+
+        // Locator-URL update + seat order swap keeps identical server identities -> NO veto
+        let s2_moved = mk_srv(
+            11,
+            "https://s2-new.example/sync.php",
+            NominatedBy::Cosigner(0),
+        );
+        let mut prop_reloc = MigrationProposal {
+            anchor_id: aid,
+            from_rev: 1,
+            to_rev: 2,
+            new_threshold: 2,
+            new_servers: vec![s1.clone(), s3, s2_moved],
+            new_successors: Vec::new(),
+            retain_until_quarter: quarter,
+            proposed_at: 1_795_000_100,
+            initiator: ProposalInitiator::Creator,
+            proposer_sig: None,
+            cosigner_cosigs: Vec::new(),
+        };
+        prop_reloc.proposer_sig = Some(
+            creator_sk
+                .sign(&prop_reloc.core_digest().unwrap())
+                .to_bytes(),
+        );
+        assert_eq!(evaluate_cosigner_veto_reason(&prev, &prop_reloc, 0), None);
+
+        // Unauthorized replacement with undeclared server -> VETO
+        prev.successors.clear();
+        let mut prop_hijack = prop_reloc;
+        prop_hijack.new_servers = vec![s1, s2, s4_hijack];
+        prop_hijack.proposer_sig = Some(
+            creator_sk
+                .sign(&prop_hijack.core_digest().unwrap())
+                .to_bytes(),
+        );
+        assert!(evaluate_cosigner_veto_reason(&prev, &prop_hijack, 0).is_some());
+    }
 }

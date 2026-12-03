@@ -905,8 +905,15 @@ fn batch_start_clamp_when_all_hops_confirmed_keeps_target_slot_in_stage_and_conf
         serde_json::from_slice(&single_req_bytes).unwrap();
     assert_eq!(single_reqs.len(), 3);
     assert!(
-        single_reqs.iter().all(|(_, req)| req.entries.len() == 1),
-        "generate_l2_batch_requests must keep the target hop when all hops have local QCs"
+        single_reqs[..2]
+            .iter()
+            .all(|(_, req)| req.entries.len() == 1),
+        "Q-confirmed servers must skip confirmed ancestor hops and send 1 target entry"
+    );
+    assert_eq!(
+        single_reqs[2].1.entries.len(),
+        2,
+        "lagging N-Q server without ancestor QCs must receive full 0..=1 catchup"
     );
     let chunked_reqs = bob
         .generate_l2_batch_request_chunks(&bob_local, &[0x55; 32], 0, &head_receipts)
@@ -914,7 +921,8 @@ fn batch_start_clamp_when_all_hops_confirmed_keeps_target_slot_in_stage_and_conf
     assert_eq!(chunked_reqs.len(), 1);
     assert_eq!(chunked_reqs[0].len(), 3);
 
-    // 2. stage_l2_send_intent via create_transfer_bundle_with_l2_intents: MUST clamp batch_start to len - 1 (last hop only, NOT empty!)
+    // 2. stage_l2_send_intent via create_transfer_bundle_with_l2_intents: stores self-contained hop 0..=k
+    //    and build_intent_committee_request_chunks skips ancestors per server using QCs!
     let _ = bob
         .create_transfer_bundle_with_l2_intents(
             MultiTransferRequest {
@@ -938,9 +946,157 @@ fn batch_start_clamp_when_all_hops_confirmed_keeps_target_slot_in_stage_and_conf
     let carol_intent = bob.pending_l2_send_intent(&bob_local).unwrap();
     assert_eq!(
         carol_intent.entries.len(),
-        1,
-        "all-confirmed chain must clamp batch_start to len - 1 and stage the target spend hop"
+        3,
+        "L2SendIntent must store self-contained hops 0..=2 for lagging N-Q committee servers"
     );
+    let intent_chunks = bob
+        .build_intent_committee_request_chunks(&bob_local, &[0x66; 32], &head_receipts, true, 0)
+        .unwrap();
+    assert_eq!(intent_chunks.len(), 1);
+    assert_eq!(intent_chunks[0][0].1.entries.len(), 1);
+    assert_eq!(intent_chunks[0][1].1.entries.len(), 1);
+    assert_eq!(
+        intent_chunks[0][2].1.entries.len(),
+        3,
+        "lagging server keys[2] must automatically receive hops 0..=2 catchup"
+    );
+}
+
+#[test]
+fn cached_manifest_stages_sidecars_and_rejects_missing_manifest_sidecars() {
+    let _guard = SigBypassGuard::strict();
+    let dir = TempDir::new().unwrap();
+    let pw = "pw-cached-sidecars";
+    let (mut creator, _) = test_utils::setup_service_with_profile(
+        &dir.path().join("creator"),
+        &ACTORS.alice,
+        "Creator",
+        pw,
+    );
+    let (mut bob, _) =
+        test_utils::setup_service_with_profile(&dir.path().join("bob"), &ACTORS.bob, "Bob", pw);
+
+    let keys = [
+        SigningKey::from_bytes(&[171; 32]),
+        SigningKey::from_bytes(&[172; 32]),
+        SigningKey::from_bytes(&[173; 32]),
+    ];
+    let retain_q = encode_quarter(2035, 4).unwrap();
+    let anchor_nonce = b"cached-manifest-sidecars";
+    let mig_sk = alice_mig_signing_key(anchor_nonce);
+    let (manifest, tickets, anchor_id) =
+        build_committee(mig_sk.verifying_key().to_bytes(), None, &keys, 2, retain_q);
+    let (voucher, local_id) = mint_anchored_voucher(
+        &mut creator,
+        pw,
+        &mig_sk,
+        Some(anchor_nonce),
+        &manifest,
+        &tickets,
+        anchor_id,
+        "40",
+    );
+    let stds = freetaler_map();
+    let init_t_id = voucher.transactions[0].t_id.clone();
+    let expected_rms = creator
+        .with_wallet(|w| w.profile.l2_root_mig_sigs.get(&init_t_id).cloned())
+        .unwrap();
+    let bob_id = bob.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+
+    let tx_res = creator
+        .create_transfer_bundle_with_l2_intents(
+            MultiTransferRequest {
+                recipient_id: bob_id.clone(),
+                sources: vec![SourceTransfer {
+                    local_instance_id: local_id,
+                    amount_to_send: "40".into(),
+                }],
+                notes: None,
+                sender_profile_name: None,
+                use_privacy_mode: Some(false),
+                wot_sync_json: None,
+                contact_card_json: None,
+            },
+            &stds,
+            None,
+            Some(pw),
+            0,
+        )
+        .unwrap();
+    // Strip `anchor_manifests` cleanly using creator & bob wallet identities
+    let alice_identity = creator
+        .with_wallet_and_identity(|_, id| id.clone())
+        .unwrap();
+    let bob_identity = bob.with_wallet_and_identity(|_, id| id.clone()).unwrap();
+    let mut stripped_bundle = human_money_core::services::bundle_processor::open_and_verify_bundle(
+        &bob_identity,
+        &tx_res.bundle_bytes,
+    )
+    .unwrap();
+    stripped_bundle.anchor_manifests.clear();
+    let stripped_sealed =
+        human_money_core::services::bundle_processor::create_and_encrypt_bundle_with_sync_locks(
+            &alice_identity,
+            stripped_bundle.vouchers,
+            &bob_id,
+            None,
+            vec![],
+            vec![],
+            None,
+            stripped_bundle.causal_outputs,
+            stripped_bundle.anchor_manifests,
+            stripped_bundle.genesis_tickets,
+            stripped_bundle.root_mig_sigs,
+            stripped_bundle.quorum_certificates,
+            None,
+            None,
+        )
+        .unwrap()
+        .0;
+
+    // 1. Without a verified manifest in bundle or profile, offline L1 receive succeeds without
+    //    persisting any unverified L2 sidecars (`l2_root_mig_sigs` / `l2_genesis_tickets`).
+    let (mut bob_no_manifest, _) = test_utils::setup_service_with_profile(
+        &dir.path().join("bob_no_manifest"),
+        &ACTORS.bob,
+        "BobNoManifest",
+        pw,
+    );
+    let _ = bob_no_manifest
+        .receive_bundle(&stripped_sealed, &stds, None, Some(pw), true)
+        .unwrap();
+    assert!(
+        bob_no_manifest
+            .with_wallet(|w| {
+                w.profile.l2_root_mig_sigs.is_empty() && w.profile.l2_genesis_tickets.is_empty()
+            })
+            .unwrap(),
+        "unverified L2 sidecars must never be staged when no verified manifest is present"
+    );
+
+    // 2. Once Bob caches the manifest in profile.l2_anchor_manifests, the exact stripped bundle
+    //    stages verified root_mig_sigs and genesis_tickets cleanly without bundle.anchor_manifests!
+    assert_eq!(
+        bob.update_l2_anchor_manifest(manifest, Some(pw)).unwrap(),
+        anchor_id
+    );
+    let _ = bob
+        .receive_bundle(&stripped_sealed, &stds, None, Some(pw), false)
+        .unwrap();
+    let (persisted_rms, persisted_tickets) = bob
+        .with_wallet(|w| {
+            (
+                w.profile.l2_root_mig_sigs.get(&init_t_id).cloned(),
+                w.profile
+                    .l2_genesis_tickets
+                    .get(&hex::encode(anchor_id))
+                    .map(Vec::len)
+                    .unwrap_or(0),
+            )
+        })
+        .unwrap();
+    assert_eq!(persisted_rms, expected_rms);
+    assert_eq!(persisted_tickets, tickets.len());
 }
 
 #[test]

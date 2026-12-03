@@ -1384,8 +1384,7 @@ mod security_audit_module_01 {
 
             // Whitespace-obfuscated ephemeral and non-canonical "anonymous" claims fail closed.
             let mut ws_proof = build_structural_proof(format!(" {eph_offender}"), &reporter);
-            ws_proof.proof_id =
-                derive_proof_id(&ws_proof.offender_id, &ws_proof.ds_tag).unwrap();
+            ws_proof.proof_id = derive_proof_id(&ws_proof.offender_id, &ws_proof.ds_tag).unwrap();
             let sig = sign_ed25519(&reporter.signing_key, ws_proof.proof_id.as_bytes());
             ws_proof.reporter_signature = bs58::encode(sig.to_bytes()).into_string();
             let ws_res = wallet.import_proof(ws_proof);

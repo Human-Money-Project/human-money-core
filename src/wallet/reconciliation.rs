@@ -117,12 +117,9 @@ impl Wallet {
             VoucherCoreError::Validation(crate::error::ValidationError::SecurityViolation(e.into()))
         })?;
 
-        let last_tx = voucher
-            .transactions
-            .last()
-            .ok_or(crate::Error::Wallet(
-                crate::error::WalletError::MissingTransactions,
-            ))?;
+        let last_tx = voucher.transactions.last().ok_or(crate::Error::Wallet(
+            crate::error::WalletError::MissingTransactions,
+        ))?;
         let prev_hash =
             crate::services::crypto::get_hash(crate::services::utils::to_canonical_json(last_tx)?);
         let holder_ephem = self.rederive_secret_seed(voucher, identity)?;
@@ -321,9 +318,8 @@ impl Wallet {
         }
 
         let expected_l2_voucher_id = l2_gateway::extract_layer2_voucher_id(voucher)?;
-        let prev_hash = crate::services::crypto::get_hash(
-            crate::services::utils::to_canonical_json(last_tx)?,
-        );
+        let prev_hash =
+            crate::services::crypto::get_hash(crate::services::utils::to_canonical_json(last_tx)?);
         let holder_ephem = self.rederive_secret_seed(voucher, identity)?;
         let holder_pub_bytes = holder_ephem.verifying_key().to_bytes();
         let expected_holder_pub = bs58::encode(holder_pub_bytes).into_string();

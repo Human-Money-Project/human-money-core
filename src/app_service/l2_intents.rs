@@ -93,6 +93,7 @@ impl AppService {
             recipient_nonce,
             known_head_receipts,
             only_missing_servers,
+            0,
         )?;
         Ok(waves.into_iter().next().unwrap_or_default())
     }
@@ -105,6 +106,7 @@ impl AppService {
         recipient_nonce: &[u8; 32],
         known_head_receipts: &HashMap<LockPubKey, LockReceipt>,
         only_missing_servers: bool,
+        min_pow_base_bits: u32,
     ) -> Result<Vec<Vec<(ServerEntry, SyncLockBatchRequest)>>, Error> {
         let wallet = self.get_wallet()?;
         let intent = wallet
@@ -113,22 +115,9 @@ impl AppService {
             .get(local_id)
             .cloned()
             .ok_or_else(|| invalid("pending intent missing"))?;
-        let target_slot = intent
-            .entries
-            .last()
-            .ok_or_else(|| invalid("intent has no LockEntry"))?
-            .slot;
-        let active_revision = intent.manifest.revision;
-        let done_pubs: HashSet<LockPubKey> = intent
-            .collected_receipts
-            .iter()
-            .filter(|r| {
-                r.kind == LockReceiptKind::FirstWrite
-                    && r.slot == target_slot
-                    && r.manifest_revision == active_revision
-            })
-            .map(|r| r.lock_pub)
-            .collect();
+        if intent.entries.is_empty() {
+            return Err(invalid("intent has no LockEntry"));
+        }
 
         // Collect verified ancestor/conflict QCs from profile storage and synthesize QCs from
         // `intent.collected_receipts` whenever >= threshold committee receipts exist for a slot.
@@ -167,95 +156,18 @@ impl AppService {
             );
         }
 
-        let mut per_server_waves: Vec<Vec<(ServerEntry, SyncLockBatchRequest)>> = Vec::new();
-        let empty_tail_start = intent
-            .entries
-            .len()
-            .saturating_sub(l2_gateway::MAX_SYNC_LOCK_ENTRIES_PER_REQUEST);
-
-        for srv in &intent.manifest.servers {
-            if only_missing_servers && done_pubs.contains(&srv.lock_pub) {
-                continue;
-            }
-            let confirmed_slots: HashSet<[u8; 32]> = intent
-                .collected_receipts
-                .iter()
-                .filter(|r| {
-                    r.kind == LockReceiptKind::FirstWrite
-                        && r.lock_pub == srv.lock_pub
-                        && r.manifest_revision == active_revision
-                })
-                .map(|r| r.slot)
-                .collect();
-            let start = intent
-                .entries
-                .iter()
-                .position(|e| !confirmed_slots.contains(&e.slot))
-                .unwrap_or(empty_tail_start);
-
-            let best_collected_head = intent
-                .collected_receipts
-                .iter()
-                .filter(|r| {
-                    r.kind == LockReceiptKind::FirstWrite
-                        && r.lock_pub == srv.lock_pub
-                        && r.manifest_revision == active_revision
-                })
-                .max_by_key(|r| r.write_seq)
-                .cloned();
-            let best_head = match (known_head_receipts.get(&srv.lock_pub), best_collected_head) {
-                (Some(a), Some(b)) => Some(if a.write_seq >= b.write_seq {
-                    a.clone()
-                } else {
-                    b
-                }),
-                (Some(a), None) => Some(a.clone()),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
-            };
-
-            let mut srv_waves = Vec::new();
-            for (wave_idx, chunk) in intent.entries[start..]
-                .chunks(l2_gateway::MAX_SYNC_LOCK_ENTRIES_PER_REQUEST)
-                .enumerate()
-            {
-                let req = l2_gateway::build_server_batch_request_with_qcs(
-                    &intent.anchor_id,
-                    &intent.manifest,
-                    srv,
-                    &intent.genesis_tickets,
-                    chunk,
-                    recipient_nonce,
-                    if wave_idx == 0 {
-                        best_head.clone()
-                    } else {
-                        None
-                    },
-                    heal_qcs
-                        .iter()
-                        .filter(|qc| chunk.iter().any(|e| e.slot == qc.slot))
-                        .cloned()
-                        .collect(),
-                )?;
-                srv_waves.push((srv.clone(), req));
-            }
-            per_server_waves.push(srv_waves);
-        }
-
-        let max_waves = per_server_waves.iter().map(Vec::len).max().unwrap_or(0);
-        let mut grouped = Vec::with_capacity(max_waves);
-        for wave_idx in 0..max_waves {
-            let mut wave_reqs = Vec::new();
-            for srv_waves in &per_server_waves {
-                if let Some(pair) = srv_waves.get(wave_idx) {
-                    wave_reqs.push(pair.clone());
-                }
-            }
-            if !wave_reqs.is_empty() {
-                grouped.push(wave_reqs);
-            }
-        }
-        Ok(grouped)
+        l2_gateway::build_per_server_chunked_batch_requests(
+            &intent.anchor_id,
+            &intent.manifest,
+            &intent.genesis_tickets,
+            &intent.entries,
+            recipient_nonce,
+            known_head_receipts,
+            &heal_qcs,
+            &intent.collected_receipts,
+            only_missing_servers,
+            min_pow_base_bits,
+        )
     }
 
     /// Validates incoming committee server receipts for an unresolved `L2SendIntent`, persists
@@ -1227,8 +1139,31 @@ mod tests {
         let claim_intent = claim_intent_opt.expect("anchored guarantor claim must stage L2 intent");
         assert_eq!(
             claim_intent.entries.len(),
+            4,
+            "self-contained partial claim intent must cover init..=claim hops (0..=3)"
+        );
+        let claim_reqs = app_bob
+            .build_intent_committee_requests(
+                &claim_intent.local_instance_id,
+                &[0x44; 32],
+                &HashMap::new(),
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            claim_reqs[0].1.entries.len(),
             2,
-            "partial claim must cover split + claim hops"
+            "Q-server S1 gets split + claim"
+        );
+        assert_eq!(
+            claim_reqs[1].1.entries.len(),
+            2,
+            "Q-server S2 gets split + claim"
+        );
+        assert_eq!(
+            claim_reqs[2].1.entries.len(),
+            4,
+            "lagging server S3 gets full 0..=3 catchup"
         );
         let change_id = claim_intent
             .created_change_local_id
@@ -1265,8 +1200,8 @@ mod tests {
             "Expected exact blocked split-change SecurityViolation, got: {blocked_err:?}"
         );
 
-        // Server reports ConflictSeen on HOP 0 (split entry, entries[0].slot)!
-        let split_entry = &claim_intent.entries[0];
+        // Server reports ConflictSeen on the split entry (entries[2].slot)!
+        let split_entry = &claim_intent.entries[2];
         let nonce = [0x55; 32];
         let lock_pub = keys[0].verifying_key().to_bytes();
         let mut hop0_conflict = LockReceipt {
@@ -1621,7 +1556,7 @@ mod tests {
         .unwrap();
 
         let waves = app
-            .build_intent_committee_request_chunks(&local_id, &[0x55; 32], &HashMap::new(), true)
+            .build_intent_committee_request_chunks(&local_id, &[0x55; 32], &HashMap::new(), true, 0)
             .unwrap();
         assert_eq!(waves.len(), 2, "66 entries must split into 2 waves");
         assert!(

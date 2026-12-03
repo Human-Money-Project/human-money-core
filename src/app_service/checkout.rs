@@ -19,6 +19,13 @@ const CHECKOUT_CHALLENGE_TTL_MS: u64 = 30_000;
 /// Single wave of per-server `SyncLockBatchRequest` payloads (each bounded to `<= 64` entries).
 pub type CheckoutRequestWave = Vec<(ServerEntry, SyncLockBatchRequest)>;
 
+struct PreparedCheckoutEntries {
+    context: CheckoutChallengeContext,
+    genesis_tickets: Vec<humoco_proto::GenesisTicket>,
+    entries: Vec<humoco_proto::LockEntry>,
+    merged_qcs: Vec<humoco_proto::QuorumCertificate>,
+}
+
 /// Authoritative recipient-owned Sync Lock challenge context (`CORE-020`).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CheckoutChallengeContext {
@@ -407,47 +414,96 @@ impl AppService {
         pow_base_bits: u32,
         now_ms: u64,
         password: Option<&str>,
-    ) -> Result<
-        (
-            CheckoutChallengeContext,
-            Vec<humoco_proto::GenesisTicket>,
-            Vec<humoco_proto::LockEntry>,
-        ),
-        Error,
-    > {
+    ) -> Result<PreparedCheckoutEntries, Error> {
         self.require_access_mode(crate::storage::AccessMode::ReceiveOnly, password)?;
         let context = self.begin_checkout_purchase(purchase_id, bundle_data, now_ms, password)?;
-        let bundle = self.with_unlocked_ref(|_wallet, identity, _storage| {
-            bundle_processor::open_and_verify_bundle(identity, bundle_data)
-        })?;
-        if bundle.vouchers.len() != 1 {
-            return Err(invalid(
-                "automatic checkout requires one voucher addressed to this recipient",
-            ));
-        }
+        let (bundle, init_mig_sig, merged_causal, merged_qcs, merged_tickets) = self
+            .with_unlocked_ref(|wallet, identity, _storage| {
+                let bundle = bundle_processor::open_and_verify_bundle(identity, bundle_data)?;
+                if bundle.vouchers.len() != 1 {
+                    return Err(invalid(
+                        "automatic checkout requires one voucher addressed to this recipient",
+                    ));
+                }
+                let voucher = &bundle.vouchers[0];
+                let anchor_hex = hex::encode(context.anchor_id);
+                let init_tid = voucher.transactions.first().map(|t| t.t_id.as_str());
+                let init_mig_sig = init_tid.and_then(|id| {
+                    bundle.root_mig_sig_for(id).or_else(|| {
+                        wallet
+                            .profile
+                            .l2_root_mig_sigs
+                            .get(id)
+                            .and_then(|h| humoco_proto::types::decode_hex_fixed::<64>(h).ok())
+                    })
+                });
+                let mut merged_causal = bundle.causal_outputs.clone();
+                for tx in &voucher.transactions {
+                    if !merged_causal.contains_key(&tx.t_id)
+                        && let Some(co) = wallet.profile.l2_causal_outputs.get(&tx.t_id)
+                    {
+                        merged_causal.insert(tx.t_id.clone(), co.clone());
+                    }
+                }
+                let mut merged_qcs = Vec::new();
+                let _ = l2_gateway::merge_existing_quorum_certificates(
+                    &mut merged_qcs,
+                    &bundle.quorum_certificates,
+                    &context.manifest,
+                    &context.anchor_id,
+                    None,
+                    crate::services::bundle_processor::MAX_QUORUM_CERTIFICATES_PER_VOUCHER,
+                );
+                if let Some(profile_qcs) =
+                    init_tid.and_then(|id| wallet.profile.l2_quorum_certificates.get(id))
+                {
+                    let _ = l2_gateway::merge_existing_quorum_certificates(
+                        &mut merged_qcs,
+                        profile_qcs,
+                        &context.manifest,
+                        &context.anchor_id,
+                        None,
+                        crate::services::bundle_processor::MAX_QUORUM_CERTIFICATES_PER_VOUCHER,
+                    );
+                }
+                let mut merged_tickets = bundle.genesis_tickets.clone();
+                if let Some(profile_tickets) = wallet.profile.l2_genesis_tickets.get(&anchor_hex) {
+                    for pt in profile_tickets {
+                        if pt.anchor_id == context.anchor_id
+                            && !merged_tickets.iter().any(|t| t.lock_pub == pt.lock_pub)
+                        {
+                            merged_tickets.push(pt.clone());
+                        }
+                    }
+                }
+                Ok((
+                    bundle,
+                    init_mig_sig,
+                    merged_causal,
+                    merged_qcs,
+                    merged_tickets,
+                ))
+            })?;
         let voucher = &bundle.vouchers[0];
-        let first_unconfirmed = l2_gateway::first_unconfirmed_hop_index(
+        let first_unconfirmed =
+            l2_gateway::first_unconfirmed_hop_index(voucher, &context.manifest, &merged_qcs)?;
+        let entries = l2_gateway::build_voucher_lock_batch_prefer_hop0(
             voucher,
-            &context.manifest,
-            &bundle.quorum_certificates,
-        )?;
-        let batch_start = first_unconfirmed.min(voucher.transactions.len().saturating_sub(1));
-        let init_mig_sig = voucher
-            .transactions
-            .first()
-            .and_then(|init| bundle.root_mig_sig_for(&init.t_id));
-        let entries = l2_gateway::build_voucher_lock_batch(
-            voucher,
-            batch_start,
-            &bundle.causal_outputs,
-            if batch_start == 0 { init_mig_sig } else { None },
+            first_unconfirmed,
+            &merged_causal,
+            init_mig_sig,
             pow_base_bits,
         )?;
-        Ok((context, bundle.genesis_tickets, entries))
+        Ok(PreparedCheckoutEntries {
+            context,
+            genesis_tickets: merged_tickets,
+            entries,
+            merged_qcs,
+        })
     }
 
-    /// Prepares per-server `SyncLockBatchRequest` payloads (Leap-Lock `m..=k` from the first
-    /// hop without a verified QC) bound to the durable `CheckoutChallengeContext`.
+    /// Prepares per-server `SyncLockBatchRequest` payloads (starting at hop 0 for lagging servers
+    /// or `m` when confirmed via verified ancestor QCs) bound to `CheckoutChallengeContext`.
     pub fn prepare_checkout_requests(
         &mut self,
         purchase_id: &str,
@@ -463,22 +519,20 @@ impl AppService {
         ),
         Error,
     > {
-        let (context, genesis_tickets, entries) = self.prepare_checkout_entries(
+        let (context, waves) = self.prepare_checkout_request_chunks(
             purchase_id,
             bundle_data,
             pow_base_bits,
             now_ms,
+            known_head_receipts,
             password,
         )?;
-        let requests = l2_gateway::build_committee_batch_requests(
-            &context.anchor_id,
-            &context.manifest,
-            &genesis_tickets,
-            &entries,
-            &context.recipient_nonce,
-            known_head_receipts,
-        )?;
-        Ok((context, requests))
+        if waves.len() > 1 {
+            return Err(invalid(
+                "lock batch exceeds MAX_SYNC_LOCK_ENTRIES_PER_REQUEST (64); chunk via prepare_checkout_request_chunks",
+            ));
+        }
+        Ok((context, waves.into_iter().next().unwrap_or_default()))
     }
 
     /// Prepares sequential `<= 64`-entry `SyncLockBatchRequest` waves per server for deep offline
@@ -492,22 +546,26 @@ impl AppService {
         known_head_receipts: &HashMap<LockPubKey, LockReceipt>,
         password: Option<&str>,
     ) -> Result<(CheckoutChallengeContext, Vec<CheckoutRequestWave>), Error> {
-        let (context, genesis_tickets, entries) = self.prepare_checkout_entries(
+        let prepared = self.prepare_checkout_entries(
             purchase_id,
             bundle_data,
             pow_base_bits,
             now_ms,
             password,
         )?;
-        let waves = l2_gateway::build_chunked_committee_batch_requests(
-            &context.anchor_id,
-            &context.manifest,
-            &genesis_tickets,
-            &entries,
-            &context.recipient_nonce,
+        let waves = l2_gateway::build_per_server_chunked_batch_requests(
+            &prepared.context.anchor_id,
+            &prepared.context.manifest,
+            &prepared.genesis_tickets,
+            &prepared.entries,
+            &prepared.context.recipient_nonce,
             known_head_receipts,
+            &prepared.merged_qcs,
+            &[],
+            false,
+            0,
         )?;
-        Ok((context, waves))
+        Ok((prepared.context, waves))
     }
 
     /// Evaluates committee receipts under the Green-Rule and retention policy (`evaluate_checkout_with_policy`),

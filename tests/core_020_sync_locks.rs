@@ -555,19 +555,25 @@ fn test_leap_lock_0_to_k_and_m_to_k_with_bundle_sidecars() {
         )
         .unwrap();
     assert_eq!(reqs_m_to_k.len(), 3);
-    let first_entries: Vec<LockEntry> = reqs_m_to_k[0]
+    assert_eq!(
+        reqs_m_to_k[0].1.entries.len(),
+        3,
+        "lagging server_keys[0] absent from qc0/qc1 must receive full 0..=2 catchup"
+    );
+    let q_confirmed_entries: Vec<LockEntry> = reqs_m_to_k[1]
         .1
         .entries
         .iter()
         .map(|h| LockEntry::from_wire_hex(h).unwrap())
         .collect();
     assert_eq!(
-        first_entries.len(),
+        q_confirmed_entries.len(),
         1,
-        "m..=k batch must skip QC-covered hops 0 and 1"
+        "QC-covered Q-server m..=k batch must skip hops 0 and 1"
     );
-    assert_eq!(first_entries[0].depth, 2);
-    assert!(first_entries[0].root_mig_sig.is_none());
+    assert_eq!(q_confirmed_entries[0].depth, 2);
+    assert!(q_confirmed_entries[0].root_mig_sig.is_none());
+    assert_eq!(reqs_m_to_k[2].1.entries.len(), 1);
 
     // Receive bundle at Charlie and verify transferred Voucher has 2 QC-covered hops (`first_unconfirmed == 2`).
     charlie

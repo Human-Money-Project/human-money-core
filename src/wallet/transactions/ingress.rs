@@ -208,6 +208,11 @@ impl Wallet {
             ([u8; 32], Vec<humoco_proto::QuorumCertificate>),
         > = std::collections::BTreeMap::new();
 
+        let mut effective_manifests: std::collections::BTreeMap<
+            [u8; 32],
+            std::borrow::Cow<'_, humoco_proto::AnchorManifest>,
+        > = std::collections::BTreeMap::new();
+
         for (anchor_key, manifest) in &bundle.anchor_manifests {
             let expected_anchor = manifest.effective_anchor_id().map_err(|e| {
                 VoucherCoreError::Validation(crate::error::ValidationError::SecurityViolation(
@@ -269,15 +274,56 @@ impl Wallet {
                     manifests.insert(anchor_hex.clone(), manifest.clone());
                     std::borrow::Cow::Borrowed(manifest)
                 };
+            effective_manifests.insert(expected_anchor, effective_manifest);
+        }
 
+        // Resolve cached manifests from local profile for anchored vouchers whose bundles omitted
+        // `bundle.anchor_manifests` (e.g. second-time recipient or split-change transfer).
+        for v in &bundle.vouchers {
+            if let Some(expected_anchor) = v.layer2_anchor
+                && !effective_manifests.contains_key(&expected_anchor)
+            {
+                let anchor_hex = hex::encode(expected_anchor);
+                if let Some(existing) = self.profile.l2_anchor_manifests.get(&anchor_hex) {
+                    existing.verify_anchor_id(&expected_anchor).map_err(|e| {
+                        VoucherCoreError::Validation(
+                            crate::error::ValidationError::SecurityViolation(format!(
+                                "invalid cached AnchorManifest migration chain in wallet: {e}"
+                            )),
+                        )
+                    })?;
+                    effective_manifests
+                        .insert(expected_anchor, std::borrow::Cow::Borrowed(existing));
+                }
+            }
+        }
+
+        // Reject L2 sidecars carried by purely offline (N=0) bundles, while gracefully skipping
+        // L2 sidecar staging (without persisting unverified records) when an anchored voucher's
+        // manifest is absent from both bundle and wallet cache (preserves offline L1 receive).
+        if !bundle.vouchers.is_empty()
+            && bundle.vouchers.iter().all(|v| v.layer2_anchor.is_none())
+            && (!bundle.genesis_tickets.is_empty()
+                || !bundle.root_mig_sigs.is_empty()
+                || !bundle.quorum_certificates.is_empty())
+        {
+            return Err(VoucherCoreError::Validation(
+                ValidationError::SecurityViolation(
+                    "offline (N=0) voucher bundle must not carry L2 voucher sidecars".into(),
+                ),
+            ));
+        }
+
+        for (expected_anchor, effective_manifest) in &effective_manifests {
+            let anchor_hex = hex::encode(expected_anchor);
             let effective_committees = effective_manifest.verified_committees().ok();
             let valid_tickets: Vec<humoco_proto::GenesisTicket> = bundle
                 .genesis_tickets
                 .iter()
                 .filter(|t| {
                     t.verify()
-                        && t.anchor_id == expected_anchor
-                        && t.retain_until_quarter == manifest.retain_until_quarter
+                        && t.anchor_id == *expected_anchor
+                        && t.retain_until_quarter == effective_manifest.retain_until_quarter
                         && effective_committees
                             .as_ref()
                             .is_some_and(|cs| cs.iter().any(|c| c.members.contains(&t.lock_pub)))
@@ -291,7 +337,7 @@ impl Wallet {
             for anchored_v in bundle
                 .vouchers
                 .iter()
-                .filter(|v| v.layer2_anchor == Some(expected_anchor))
+                .filter(|v| v.layer2_anchor == Some(*expected_anchor))
             {
                 if let Some(init) = anchored_v.transactions.first()
                     && let Some(rms_sig) = bundle.root_mig_sig_for(&init.t_id)
@@ -310,9 +356,9 @@ impl Wallet {
                             }),
                     )
                 {
-                    let root_slot = humoco_proto::derive_slot(&expected_anchor, &slot_ds);
+                    let root_slot = humoco_proto::derive_slot(expected_anchor, &slot_ds);
                     if humoco_proto::verify_root_mig_auth(
-                        &expected_anchor,
+                        expected_anchor,
                         &root_slot,
                         &sender_pub,
                         &effective_manifest.authority.creator_mig_pub,
@@ -328,14 +374,14 @@ impl Wallet {
                     .quorum_certificates
                     .iter()
                     .filter(|qc| {
-                        qc.verify_for_manifest(&effective_manifest, &expected_anchor)
+                        qc.verify_for_manifest(effective_manifest, expected_anchor)
                             .is_ok()
                     })
                     .cloned()
                     .collect();
                 if !verified_qcs.is_empty() {
                     for v in &bundle.vouchers {
-                        if v.layer2_anchor == Some(expected_anchor)
+                        if v.layer2_anchor == Some(*expected_anchor)
                             && let Some(init) = v.transactions.first()
                         {
                             let voucher_slots: std::collections::HashSet<[u8; 32]> = v
@@ -344,17 +390,17 @@ impl Wallet {
                                 .filter_map(|tx| {
                                     crate::services::l2_gateway::derive_challenge_tag_bytes(tx)
                                         .ok()
-                                        .map(|ds| humoco_proto::derive_slot(&expected_anchor, &ds))
+                                        .map(|ds| humoco_proto::derive_slot(expected_anchor, &ds))
                                 })
                                 .collect();
                             let entry = qcs
                                 .entry(init.t_id.clone())
-                                .or_insert_with(|| (expected_anchor, Vec::new()));
+                                .or_insert_with(|| (*expected_anchor, Vec::new()));
                             let _ = crate::services::l2_gateway::merge_existing_quorum_certificates(
                                 &mut entry.1,
                                 &verified_qcs,
-                                &effective_manifest,
-                                &expected_anchor,
+                                effective_manifest,
+                                expected_anchor,
                                 Some(&voucher_slots),
                                 usize::MAX,
                             );
