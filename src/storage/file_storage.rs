@@ -587,6 +587,9 @@ impl FileStorage {
             .map_err(|e| StorageError::EncryptionFailed {
                 reason: e.to_string(),
             })?;
+        // DESIGN INTENT (not a vulnerability): CORE-017 cryptographically isolates ONLY MnemonicVaultPayload under
+        // master_password. DailyPay and ReceiveOnly both require file_key/signing_key for bundle decryption and
+        // WalletSeal signing; encrypted_scope_payload blocks blind/cross-profile tampering, not a PIN+disk attacker.
         let scope_key = Zeroizing::new(derive_scope_auth_key(&file_key));
         let binding = SecondaryScopeBinding {
             scope,

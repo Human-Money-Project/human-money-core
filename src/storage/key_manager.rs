@@ -295,6 +295,8 @@ pub(crate) fn derive_key_from_entropy(entropy: &[u8], salt: &[u8; SALT_SIZE]) ->
     key
 }
 
+// DESIGN INTENT (not a vulnerability): Scope AEAD derived from file_key prevents unauthenticated scope flips
+// and cross-profile transplants; ReceiveOnly/DailyPay are in-process AppService scopes (see DESIGN_INTENT_TRIAGE #7).
 /// Derives the AEAD key authenticating `.secondary_auth.json` scope binding from `file_key`.
 pub(crate) fn derive_scope_auth_key(file_key: &[u8; KEY_SIZE]) -> [u8; KEY_SIZE] {
     let mut key = [0u8; KEY_SIZE];

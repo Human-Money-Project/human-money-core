@@ -445,6 +445,8 @@ impl AppService {
         self.with_unlocked_ref(|wallet, _, _| Ok(f(wallet)))
     }
 
+    // DESIGN INTENT (not a vulnerability): Read-only host accessor required for stealth balance queries and
+    // L2 read-target derivation in ReceiveOnly sessions; privileged signing must use with_authorized_identity.
     /// Provides safe, read-only access to both the internal `Wallet` and `UserIdentity` instances.
     pub fn with_wallet_and_identity<F, R>(&self, f: F) -> Result<R, crate::Error>
     where

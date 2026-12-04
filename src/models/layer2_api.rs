@@ -216,6 +216,9 @@ impl CheckoutReleaseVerdict {
 pub enum ObservedSlotState<'a> {
     /// A 701-byte `LockEntry` returned by a committee server.
     Entry(&'a LockEntry),
+    // DESIGN INTENT (not a vulnerability): Core performs zero network I/O (DESIGN_INTENT_TRIAGE #6) and static
+    // PHP hosting cannot sign HTTP 404s; the trusted in-process host supplies observed 404 counts while Core
+    // validates committee quorum-intersection geometry against the verified AnchorManifest.
     /// Committee 404 responses observed with explicit coverage metadata.
     ConfirmedEmpty {
         responded_404: usize,

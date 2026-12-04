@@ -746,6 +746,8 @@ impl Wallet {
         Ok(check_result)
     }
 
+    // DESIGN INTENT (not a vulnerability): Crate-internal helper; every production caller wraps execution
+    // in a cloned Wallet rollback snapshot (process_encrypted_transaction_bundle or TransactionOrchestrator).
     /// Registry-aware inner that performs a single `open_and_verify_bundle`
     /// and delegates to [`ValidationPipeline::validate_incoming_bundle`] for the
     /// 4-step linearized validation (reusing the decrypted bundle).

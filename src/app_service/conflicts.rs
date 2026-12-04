@@ -402,6 +402,8 @@ impl AppService {
         pow_base_bits: u32,
         password: Option<&str>,
     ) -> Result<VoucherReconciliationResult, Error> {
+        // DESIGN INTENT (not a vulnerability): ReceiveOnly PIN sessions intentionally run background L2 reconciliation
+        // on login; ObservedSlotState is built exclusively by the trusted host process, never untrusted remote/UI input.
         self.require_access_mode(AccessMode::ReceiveOnly, password)?;
         let local_id = local_instance_id.to_string();
         TransactionOrchestrator::execute_with_policy(

@@ -1446,6 +1446,8 @@ impl AppService {
     where
         F: FnOnce(&str, &crate::wallet::Wallet) -> Result<Vec<(String, Vec<u8>)>, Error>,
     {
+        // DESIGN INTENT (not a vulnerability): DailyPay manages existing drafts and auto-attaches incoming
+        // guarantor signatures during inbox polling without creating new liability (minting & co-signing require Full).
         self.require_access_mode(AccessMode::DailyPay, wallet_password)?;
 
         self.with_transactional_mut(wallet_password, |temp_wallet, identity, _, _| {
@@ -1567,6 +1569,8 @@ impl AppService {
         standard_definitions_toml: &HashMap<String, String>,
         wallet_password: Option<&str>,
     ) -> Result<(), Error> {
+        // DESIGN INTENT (not a vulnerability): DailyPay manages existing drafts and auto-attaches incoming
+        // guarantor signatures during inbox polling without creating new liability (minting & co-signing require Full).
         self.require_access_mode(AccessMode::DailyPay, wallet_password)?;
         let registry = StandardRegistry::from_toml_map(standard_definitions_toml)?;
         let local_id = local_instance_id.to_string();
@@ -1618,6 +1622,8 @@ impl AppService {
         local_instance_id: &str,
         password: Option<&str>,
     ) -> Result<(), Error> {
+        // DESIGN INTENT (not a vulnerability): DailyPay manages existing drafts and auto-attaches incoming
+        // guarantor signatures during inbox polling without creating new liability (minting & co-signing require Full).
         self.require_access_mode(AccessMode::DailyPay, password)?;
         self.with_transactional_mut(password, |temp_wallet, identity, _, _| {
             match temp_wallet.delete_incomplete_voucher(local_instance_id, &identity.user_id) {

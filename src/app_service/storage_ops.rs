@@ -1076,6 +1076,8 @@ impl AppService {
         items: &[(&str, &[u8])],
         password: Option<&str>,
     ) -> Result<(), Error> {
+        // DESIGN INTENT (not a vulnerability): ReceiveOnly sessions must persist companion state for incoming
+        // payments, inbox sync, WoT, and L2 probe caches; blob deletions strictly require AccessMode::DailyPay.
         self.require_access_mode(AccessMode::ReceiveOnly, password)?;
         if tier == StorageTier::Sealed {
             return self.commit_sealed_changes(items, &[], password);
@@ -1223,6 +1225,8 @@ impl AppService {
         deletes: &[&str],
         password: Option<&str>,
     ) -> Result<(), Error> {
+        // DESIGN INTENT (not a vulnerability): ReceiveOnly sessions must persist companion state for incoming
+        // payments, inbox sync, WoT, and L2 probe caches; blob deletions strictly require AccessMode::DailyPay.
         let required = if deletes.is_empty() {
             AccessMode::ReceiveOnly
         } else {

@@ -1936,6 +1936,9 @@ pub fn evaluate_bundle_checkout(
     let Some(anchor_id) = voucher.layer2_anchor else {
         return L2ProcessingOutcome::OfflineOnly;
     };
+    // DESIGN INTENT (not a vulnerability): cosigner_protection_reduced intentionally does not hard-block
+    // Green-Rule checkout (#trusted >= N - Q + 1 + LÜCKE-03 govern mathematical safety); clients surface
+    // manifest.has_reduced_cosigner_protection() as a transparent warning (and auto-veto during timelock).
     if let Err(err) = manifest.verify_anchor_id(&anchor_id) {
         return L2ProcessingOutcome::Quarantined {
             reason: format!("invalid AnchorManifest: {err}"),
@@ -2002,6 +2005,8 @@ pub fn evaluate_bundle_checkout(
                 && hop_expected_child.contains_key(&r.slot)
                 && r.bucket == derive_bucket(&anchor_id, &r.lock_pub)
                 && r.write_seq > 0
+                // DESIGN INTENT (not a vulnerability): Checkout filters receipts to the active manifest.revision so stale
+                // pre-rotation ConflictSeen receipts from a losing minority branch cannot poison a settled post-rotation voucher.
                 && r.manifest_revision == manifest.revision
                 && r.verify_signature()
         })

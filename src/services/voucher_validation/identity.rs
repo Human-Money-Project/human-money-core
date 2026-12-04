@@ -83,6 +83,9 @@ pub fn verify_voucher_hash(voucher: &Voucher) -> Result<(), VoucherCoreError> {
     let mut voucher_to_hash = voucher.clone();
     voucher_to_hash.voucher_id = "".to_string();
     voucher_to_hash.transactions.clear();
+    // DESIGN INTENT (not a vulnerability): Voucher.signatures is intentionally not hashed into voucher_id or tx_1.
+    // Forging real guarantors is impossible (Ed25519), unknown Sybil signatures yield 0% WoT trust, and stripping
+    // real guarantors only degrades the holder's own acceptance (also enables offline detached co-signing).
     voucher_to_hash.signatures.clear();
 
     let calculated_hash = get_hash(to_canonical_json(&voucher_to_hash)?);

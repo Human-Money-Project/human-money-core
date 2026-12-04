@@ -217,6 +217,8 @@ pub(crate) fn verify_signing_request_voucher_integrity(
     Ok(())
 }
 
+// DESIGN INTENT (not a vulnerability): Attached signatures are verified independently against (voucher_id, init_t_id)
+// rather than frozen into tx_1; VoucherAlreadyInCirculation is a local UX/consistency guard, not a consensus boundary.
 /// Validates signature policy, per-signature roles/syntax/crypto/deduplication, creator
 /// signature presence, and upper signature bounds, without yet enforcing minimum counts.
 pub fn verify_attached_signatures_and_bounds<'a>(
