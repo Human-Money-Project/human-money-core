@@ -120,13 +120,11 @@ mod tests {
 
         let mut payload = RecipientPayload::default();
         payload.sender_permanent_did = mallory_id.to_string(); // SPOOFED!
-        payload.target_prefix = bob.identity.user_id.to_owned();
         payload.timestamp = 0;
         payload.next_key_seed = bs58::encode([0u8; 32]).into_string();
         let spoofed_guard = encrypt_recipient_payload(
             &serde_json::to_vec(&payload).unwrap(),
             &bob.identity.public_key,
-            &bob.identity.user_id,
         )
         .unwrap();
 

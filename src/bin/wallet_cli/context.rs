@@ -565,7 +565,6 @@ mod tests {
             "CliV8",
             &alice.mnemonic,
             alice.passphrase,
-            alice.prefix,
             "pw",
             MnemonicLanguage::English,
             "dev-cli-v8".to_string(),

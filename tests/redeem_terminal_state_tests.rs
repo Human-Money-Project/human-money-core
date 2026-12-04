@@ -1000,19 +1000,12 @@ fn test_creator_sibling_subaccount_split_and_transfer_blocked_under_firewall_whi
     );
 
     human_money_core::services::utils::set_mock_time(Some("2026-01-01T00:00:00.000000Z".into()));
-    let privat_uid = human_money_core::services::crypto::create_user_id(
-        &ACTORS.alice.public_key,
-        Some("privat"),
-    )
-    .unwrap();
-    let firma_uid =
-        human_money_core::services::crypto::create_user_id(&ACTORS.alice.public_key, Some("firma"))
-            .unwrap();
+    let alice_uid = ACTORS.alice.user_id.clone();
 
     let v0 = Voucher::create_with_key(
         human_money_core::models::voucher::NewVoucherData {
             creator_profile: PublicProfile {
-                id: Some(privat_uid.clone()),
+                id: Some(alice_uid.clone()),
                 ..Default::default()
             },
             nominal_value: ValueDefinition {
@@ -1034,16 +1027,16 @@ fn test_creator_sibling_subaccount_split_and_transfer_blocked_under_firewall_whi
     // Advance time to 2027-06-01 (only ~2.5Y remaining < P3Y).
     human_money_core::services::utils::set_mock_time(Some("2027-06-01T00:00:00.000000Z".into()));
 
-    // Both Public and Stealth sibling-subaccount split AND full transfer to Bob must be rejected at creation!
+    // Both Public and Stealth creator transfers (split to Bob / full transfer to Bob) must be rejected at creation!
     for (recipient, amount, kind) in [
-        (firma_uid.as_str(), "40", "split"),
+        (ACTORS.bob.user_id.as_str(), "40", "split"),
         (ACTORS.bob.user_id.as_str(), "100", "transfer"),
     ] {
         for use_stealth in [Some(false), Some(true)] {
             let err = Voucher::create_transaction(
                 &v0,
                 &standard,
-                &privat_uid,
+                &alice_uid,
                 &ACTORS.alice.identity.signing_key,
                 &holder_key,
                 recipient,
@@ -1058,18 +1051,18 @@ fn test_creator_sibling_subaccount_split_and_transfer_blocked_under_firewall_whi
         }
     }
 
-    // Full redeem from privat -> firma stays ALLOWED!
+    // Full redeem back to creator stays ALLOWED!
     let (redeemed, _) = Voucher::create_transaction(
         &v0,
         &standard,
-        &privat_uid,
+        &alice_uid,
         &ACTORS.alice.identity.signing_key,
         &holder_key,
-        &firma_uid,
+        &alice_uid,
         "100",
         Some(false),
     )
-    .expect("full creator sibling-subaccount redeem must stay allowed");
+    .expect("full creator redeem must stay allowed");
     assert_eq!(redeemed.transactions.last().unwrap().t_type, "redeem");
 }
 
@@ -1167,27 +1160,25 @@ fn test_creator_recirculation_hop2_blocked_in_chain_public_mode() {
 
     let mut voucher = build_base_voucher(&standard, &std_hash, "2030-01-01T00:00:00.000000Z");
     let creator_id = ACTORS.alice.identity.user_id.clone();
-    let firma_id =
-        human_money_core::services::crypto::create_user_id(&ACTORS.alice.public_key, Some("firma"))
-            .unwrap();
     let bob_id = ACTORS.bob.identity.user_id.clone();
+    let charlie_id = ACTORS.charlie.identity.user_id.clone();
 
     let (h_sk, h_blind, h_e, h_c, _, _) =
         stealth_output_for_index(&ACTORS.alice.identity.signing_key, 2);
-    let (a_sk, a_blind, a_e, a_c, a_hash, a_c_hash) =
-        stealth_output_for_index(&ACTORS.alice.identity.signing_key, 3);
+    let (b_sk, b_blind, b_e, b_c, b_hash, b_c_hash) =
+        stealth_output_for_index(&ACTORS.bob.identity.signing_key, 3);
     let prev_hash = get_hash(to_canonical_json(voucher.transactions.last().unwrap()).unwrap());
     let mut tx1 = Transaction {
         t_id: String::new(),
         prev_hash,
         t_type: "transfer".into(),
         t_time: t_time_for(1),
-        sender_id: Some(creator_id),
-        recipient_id: firma_id.clone(),
+        sender_id: Some(creator_id.clone()),
+        recipient_id: bob_id.clone(),
         amount: "100".into(),
         sender_remaining_amount: None,
-        receiver_ephemeral_pub_hash: Some(a_hash),
-        receiver_commitment_hash: Some(a_c_hash),
+        receiver_ephemeral_pub_hash: Some(b_hash),
+        receiver_commitment_hash: Some(b_c_hash),
         sender_ephemeral_pub: None,
         privacy_guard: None,
         trap_data: None,
@@ -1201,21 +1192,21 @@ fn test_creator_recirculation_hop2_blocked_in_chain_public_mode() {
     attach_v5_spend_trap(&mut tx1, &h_sk, &h_blind, &h_e, &h_c);
     voucher.transactions.push(tx1);
 
-    // Hop 2 at 2028-06-01 (< P3Y left): creator sibling subaccount `firma` sends to Bob -> MUST fail!
-    let (_, _, _, _, bob_hash, bob_c_hash) =
-        stealth_output_for_index(&ACTORS.bob.identity.signing_key, 4);
-    let prev_hash2 = get_hash(to_canonical_json(voucher.transactions.last().unwrap()).unwrap());
-    let mut tx2 = Transaction {
+    // Hop 2: Bob returns to Creator; Hop 3 at 2028-06-01 (< P3Y left): Creator sends to Charlie -> MUST fail!
+    let (c2_sk, c2_blind, c2_e, c2_c, c2_hash, c2_c_hash) =
+        stealth_output_for_index(&ACTORS.alice.identity.signing_key, 5);
+    let prev_hash_mid = get_hash(to_canonical_json(voucher.transactions.last().unwrap()).unwrap());
+    let mut tx_ret = Transaction {
         t_id: String::new(),
-        prev_hash: prev_hash2,
+        prev_hash: prev_hash_mid,
         t_type: "transfer".into(),
-        t_time: "2028-06-01T00:00:00.000000Z".into(),
-        sender_id: Some(firma_id),
-        recipient_id: bob_id,
+        t_time: t_time_for(2),
+        sender_id: Some(bob_id),
+        recipient_id: creator_id.clone(),
         amount: "100".into(),
         sender_remaining_amount: None,
-        receiver_ephemeral_pub_hash: Some(bob_hash),
-        receiver_commitment_hash: Some(bob_c_hash),
+        receiver_ephemeral_pub_hash: Some(c2_hash),
+        receiver_commitment_hash: Some(c2_c_hash),
         sender_ephemeral_pub: None,
         privacy_guard: None,
         trap_data: None,
@@ -1226,7 +1217,34 @@ fn test_creator_recirculation_hop2_blocked_in_chain_public_mode() {
         genesis_blinding_scalar: None,
         sender_identity_signature: Some("dummy_id_sig".into()),
     };
-    attach_v5_spend_trap(&mut tx2, &a_sk, &a_blind, &a_e, &a_c);
+    attach_v5_spend_trap(&mut tx_ret, &b_sk, &b_blind, &b_e, &b_c);
+    voucher.transactions.push(tx_ret);
+
+    let (_, _, _, _, ch_hash, ch_c_hash) =
+        stealth_output_for_index(&ACTORS.charlie.identity.signing_key, 4);
+    let prev_hash2 = get_hash(to_canonical_json(voucher.transactions.last().unwrap()).unwrap());
+    let mut tx2 = Transaction {
+        t_id: String::new(),
+        prev_hash: prev_hash2,
+        t_type: "transfer".into(),
+        t_time: "2028-06-01T00:00:00.000000Z".into(),
+        sender_id: Some(creator_id),
+        recipient_id: charlie_id,
+        amount: "100".into(),
+        sender_remaining_amount: None,
+        receiver_ephemeral_pub_hash: Some(ch_hash),
+        receiver_commitment_hash: Some(ch_c_hash),
+        sender_ephemeral_pub: None,
+        privacy_guard: None,
+        trap_data: None,
+        layer2_signature: Some("dummy_sig".into()),
+        deletable_at: None,
+        change_ephemeral_pub_hash: None,
+        change_commitment_hash: None,
+        genesis_blinding_scalar: None,
+        sender_identity_signature: Some("dummy_id_sig".into()),
+    };
+    attach_v5_spend_trap(&mut tx2, &c2_sk, &c2_blind, &c2_e, &c2_c);
     voucher.transactions.push(tx2);
 
     let err =

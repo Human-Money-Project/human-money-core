@@ -522,7 +522,6 @@ fn restore_wallet_from_diff(
             BackupRestoreCredentials::Mnemonic {
                 phrase: &ACTORS.alice.mnemonic,
                 passphrase: ACTORS.alice.passphrase,
-                prefix: ACTORS.alice.prefix,
                 language: MnemonicLanguage::English,
             },
             new_pw,

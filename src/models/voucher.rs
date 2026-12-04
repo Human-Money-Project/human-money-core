@@ -213,10 +213,8 @@ pub struct TrapData {
 /// The decrypted payload of the privacy guard.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default, Zeroize, ZeroizeOnDrop)]
 pub struct RecipientPayload {
-    /// The sender's full composite DID.
+    /// The sender's canonical DID.
     pub sender_permanent_did: String,
-    /// The target prefix (e.g. "creator:fY7") for validation.
-    pub target_prefix: String,
     /// Timestamp of creation.
     pub timestamp: u64,
     /// The seed for the next ephemeral key.
@@ -664,12 +662,10 @@ impl Voucher {
         }
         init_transaction.amount = format!("{:.1$}", initial_amount, decimal_places as usize);
 
-        let creator_prefix = crate::services::crypto::get_prefix_from_user_id(&creator_id);
         let (genesis_secret, genesis_public) = crate::services::crypto::derive_ephemeral_key_pair(
             creator_signing_key,
             &nonce_bytes,
             "genesis",
-            creator_prefix,
         )?;
         let genesis_pub_str = bs58::encode(genesis_public.to_bytes()).into_string();
         init_transaction.sender_ephemeral_pub = Some(genesis_pub_str.clone());
@@ -677,7 +673,6 @@ impl Voucher {
         let holder = crate::services::crypto::derive_holder_ephemeral_key(
             creator_signing_key,
             &nonce_bytes,
-            creator_prefix,
         )?;
         let holder_anchor_hash =
             crate::services::crypto::get_hash(holder.verifying_key().to_bytes());
@@ -1222,7 +1217,6 @@ impl Voucher {
             if t_type == "split" {
                 let change_signing_key = crate::services::crypto::derive_deterministic_change_key(
                     sender_permanent_key,
-                    sender_id,
                     &prev_hash,
                 )?;
                 let change_pub = change_signing_key.verifying_key();
@@ -1281,15 +1275,8 @@ impl Voucher {
 
         // Step 3: Encrypt lean RecipientPayload -> privacy_guard and compute guard_hash.
         let privacy_guard = if recipient_id.contains(":z") {
-            let target_prefix = recipient_id
-                .split(':')
-                .next()
-                .unwrap_or("unknown")
-                .to_string();
-
             let payload = RecipientPayload {
                 sender_permanent_did: sender_id.to_string(),
-                target_prefix,
                 timestamp: created_at_ms / 1000,
                 next_key_seed: (*encoded_recipient_seed).clone(),
                 input_key_seed: Some((*encoded_input_seed).clone()),
@@ -1298,11 +1285,8 @@ impl Voucher {
             let (ephemeral_pk, ephemeral_sk) =
                 crate::services::crypto::generate_ephemeral_x25519_keypair();
             let recipient_x_pk = crate::services::crypto::ed25519_pub_to_x25519(&recipient_ed_pk);
-            let shared_secret = crate::services::crypto::perform_diffie_hellman(
-                ephemeral_sk,
-                &recipient_x_pk,
-                recipient_id,
-            )?;
+            let shared_secret =
+                crate::services::crypto::perform_diffie_hellman(ephemeral_sk, &recipient_x_pk)?;
             let payload_json =
                 zeroize::Zeroizing::new(crate::services::utils::to_canonical_json(&payload)?);
             let encrypted_bytes =
@@ -1494,7 +1478,6 @@ impl Voucher {
                     crate::services::crypto::decrypt_recipient_payload(
                         guard_base64,
                         &id.signing_key,
-                        &id.user_id,
                     )
                 && let Ok(payload) =
                     serde_json::from_slice::<RecipientPayload>(&decrypted_payload_bytes)
@@ -1519,10 +1502,9 @@ impl Voucher {
                 }
             }
 
-            // B) Check the identity-bound change key
+            // B) Check the deterministic change key
             if let Ok(candidate_key) = crate::services::crypto::derive_deterministic_change_key(
                 &id.signing_key,
-                &id.user_id,
                 &last_tx.prev_hash,
             ) {
                 let candidate_hash =
@@ -1659,45 +1641,17 @@ impl Voucher {
         }
     }
 
-    /// Checks if a recipient ID belongs to the voucher creator (prefix/SAI-tolerant).
+    /// Checks if a recipient ID matches the voucher creator.
     pub fn is_to_creator(&self, recipient_id: &str) -> bool {
-        if let Some(creator_id) = &self.creator_profile.id {
-            if recipient_id == creator_id {
-                true
-            } else if recipient_id.contains(':') && creator_id.contains(':') {
-                matches!(
-                    (
-                        crate::services::crypto::get_pubkey_from_user_id(recipient_id),
-                        crate::services::crypto::get_pubkey_from_user_id(creator_id),
-                    ),
-                    (Ok(a), Ok(b)) if a == b
-                )
-            } else {
-                false
-            }
-        } else {
-            false
-        }
+        self.creator_profile.id.as_deref() == Some(recipient_id)
     }
 
-    /// Checks whether `user_id` matches any signed guarantor on this voucher (prefix/SAI-tolerant).
+    /// Checks whether `user_id` matches any signed guarantor on this voucher.
     pub fn is_guarantor_user_id(&self, user_id: &str) -> bool {
         self.signatures.iter().any(|sig| {
-            let allows_claim = crate::models::signature::KnownSignatureRole::parse(&sig.role)
-                .is_some_and(|r| r.allows_claim());
-            if !allows_claim {
-                return false;
-            }
-            if sig.signer_id == user_id {
-                return true;
-            }
-            match (
-                crate::services::crypto::get_pubkey_from_user_id(&sig.signer_id),
-                crate::services::crypto::get_pubkey_from_user_id(user_id),
-            ) {
-                (Ok(a), Ok(b)) => a == b,
-                _ => false,
-            }
+            crate::models::signature::KnownSignatureRole::parse(&sig.role)
+                .is_some_and(|r| r.allows_claim())
+                && sig.signer_id == user_id
         })
     }
 

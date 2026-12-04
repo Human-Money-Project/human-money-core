@@ -197,7 +197,6 @@ fn audit_issuer() -> UserIdentity {
     user_from_mnemonic_fast(
         "abandon abandon abandon abandon abandon abandon abandon abandon \
          abandon abandon abandon about",
-        Some("test"),
     )
     .identity
 }
@@ -208,7 +207,6 @@ fn audit_attacker() -> UserIdentity {
     user_from_mnemonic_fast(
         "legal winner thank year wave sausage worth useful legal winner \
          thank yellow",
-        Some("attacker"),
     )
     .identity
 }

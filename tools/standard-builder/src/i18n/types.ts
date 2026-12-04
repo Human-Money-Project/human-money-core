@@ -193,7 +193,6 @@ export interface Translations {
   phase3Subtitle: string;
   btnBackToEdit: string;
   securityNoticeText: string;
-  fieldIssuerPrefix: FieldExplanation;
   identityCardTitle: string;
   labelIssuerDid: string;
   derivedDidPlaceholder: string;

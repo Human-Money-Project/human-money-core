@@ -498,8 +498,9 @@ pub fn verify_transactions(
                     (None, None, None)
                 };
             if let (Some(owner), Some(sender)) = (owner, tx.sender_id.as_deref()) {
-                if let Ok(owner_pk) = crate::services::crypto::get_pubkey_from_user_id(owner) {
-                    if owner_pk != crate::services::crypto::get_pubkey_from_user_id(sender)? {
+                if owner != crate::models::voucher::ANONYMOUS_ID {
+                    let _ = crate::services::crypto::get_pubkey_from_user_id(sender)?;
+                    if owner != sender {
                         return Err(ValidationError::InvalidTransaction(
                             "Public sender differs from the spent output owner".into(),
                         )
@@ -902,24 +903,13 @@ pub fn verify_transaction_basics(
                 creator: String::new(),
             }
         })?;
-        if tx.recipient_id != crate::models::voucher::ANONYMOUS_ID {
-            let is_creator = tx.recipient_id == creator_id
-                || (tx.recipient_id.contains(':')
-                    && creator_id.contains(':')
-                    && matches!(
-                        (
-                            crate::services::crypto::get_pubkey_from_user_id(&tx.recipient_id),
-                            crate::services::crypto::get_pubkey_from_user_id(creator_id),
-                        ),
-                        (Ok(a), Ok(b)) if a == b
-                    ));
-            if !is_creator {
-                return Err(ValidationError::InvalidRedeemRecipient {
-                    recipient: tx.recipient_id.clone(),
-                    creator: creator_id.to_string(),
-                }
-                .into());
+        if tx.recipient_id != crate::models::voucher::ANONYMOUS_ID && tx.recipient_id != creator_id
+        {
+            return Err(ValidationError::InvalidRedeemRecipient {
+                recipient: tx.recipient_id.clone(),
+                creator: creator_id.to_string(),
             }
+            .into());
         }
     } else if tx.t_type == "claim" {
         if tx.sender_remaining_amount.is_some() {

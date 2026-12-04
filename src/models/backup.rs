@@ -14,12 +14,11 @@ pub enum BackupProtection<'a> {
     MnemonicOnly,
     CustomBackupPassword(&'a str),
 }
-/// Credentials for inspection and restoration. Prefix selects the SAI account.
+/// Credentials for inspection and restoration.
 pub enum BackupRestoreCredentials<'a> {
     Mnemonic {
         phrase: &'a str,
         passphrase: Option<&'a str>,
-        prefix: Option<&'a str>,
         language: crate::MnemonicLanguage,
     },
     BackupPassword(&'a str),

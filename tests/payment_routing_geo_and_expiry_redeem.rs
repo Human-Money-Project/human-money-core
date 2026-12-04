@@ -9,7 +9,7 @@ use human_money_core::models::voucher::{
 };
 use human_money_core::services::crypto::{
     decode_bs58_fixed, derive_ephemeral_key_pair, derive_holder_ephemeral_key, get_hash,
-    get_hash_from_slices, get_prefix_from_user_id, sign_ed25519,
+    get_hash_from_slices, sign_ed25519,
 };
 use human_money_core::services::geo::{
     canonicalize_geo_circle, compute_geo_proximity, haversine_km, parse_geo_circle,
@@ -1021,19 +1021,12 @@ fn create_backdated_signed_voucher(
         sender_identity_signature: None,
     };
 
-    let creator_prefix = get_prefix_from_user_id(&creator.user_id);
-    let (gen_sec, gen_pub) = derive_ephemeral_key_pair(
-        &creator.signing_key,
-        &nonce_bytes,
-        "genesis",
-        creator_prefix,
-    )
-    .unwrap();
+    let (gen_sec, gen_pub) =
+        derive_ephemeral_key_pair(&creator.signing_key, &nonce_bytes, "genesis").unwrap();
     let gen_pub_str = bs58::encode(gen_pub.to_bytes()).into_string();
     init_tx.sender_ephemeral_pub = Some(gen_pub_str.clone());
 
-    let holder =
-        derive_holder_ephemeral_key(&creator.signing_key, &nonce_bytes, creator_prefix).unwrap();
+    let holder = derive_holder_ephemeral_key(&creator.signing_key, &nonce_bytes).unwrap();
     init_tx.receiver_ephemeral_pub_hash = Some(get_hash(holder.verifying_key().to_bytes()));
     init_tx.receiver_commitment_hash = Some(get_hash(holder.commitment_bytes().unwrap()));
     init_tx.genesis_blinding_scalar =
@@ -1163,12 +1156,7 @@ fn setup_expired_voucher_for_bob(
     );
 
     let nonce_bytes = bs58::decode(&voucher.voucher_nonce).into_vec().unwrap();
-    let holder_key = derive_holder_ephemeral_key(
-        &alice.signing_key,
-        &nonce_bytes,
-        get_prefix_from_user_id(&alice.user_id),
-    )
-    .unwrap();
+    let holder_key = derive_holder_ephemeral_key(&alice.signing_key, &nonce_bytes).unwrap();
 
     human_money_core::services::utils::set_mock_time(Some(
         (now - Duration::days(20)).to_rfc3339_opts(chrono::SecondsFormat::Micros, true),

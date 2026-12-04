@@ -337,12 +337,17 @@ fn s02_f3_detached_signature_rejects_non_canonical_signer_and_creator_role() {
         "valid guarantor detached signature must validate"
     );
 
-    let bob_root_did = bob.user_id.split('@').next_back().unwrap();
+    let bob_root_did = &bob.user_id;
     for (bad_signer, expected_err_substr) in [
-        (format!("evil@evil@{}", bob.user_id), "Invalid prefix"),
-        (format!("bad:000@{}", bob.user_id), "Invalid prefix"),
-        (format!("bad:000@{}", bob_root_did), "checksum"),
-        (format!(" {}\n", bob.user_id), "whitespace"),
+        (
+            format!("evil@evil@{}", bob_root_did),
+            "Invalid user ID format",
+        ),
+        (
+            format!("bad:000@{}", bob_root_did),
+            "Invalid user ID format",
+        ),
+        (format!(" {}\n", bob_root_did), "whitespace"),
     ] {
         let sig = sign_detached_raw(
             VoucherSignature {
@@ -550,7 +555,7 @@ fn s02_f5_curve_point_firewall_rejects_identity_and_torsion_keys() {
             ),
             "S02-F5: derive_stealth_output_pair must reject {label} point, got: {stealth_res:?}"
         );
-        let uid_res = create_user_id(&weak_pk, None);
+        let uid_res = create_user_id(&weak_pk);
         assert!(
             matches!(
                 uid_res,
@@ -654,9 +659,8 @@ fn s02_f6_pre_decode_dos_guards_reject_oversized_inputs() {
         "S02-F6: get_ds_tag must reject oversized Base58 inputs, got: {res_ds:?}"
     );
 
-    let (pk, sk) = generate_ed25519_keypair_for_tests(Some("s02-f6-recipient"));
-    let uid = create_user_id(&pk, None).unwrap();
-    let res_guard = decrypt_recipient_payload(&"A".repeat(100_000), &sk, &uid);
+    let (_pk, sk) = generate_ed25519_keypair_for_tests(Some("s02-f6-recipient"));
+    let res_guard = decrypt_recipient_payload(&"A".repeat(100_000), &sk);
     assert!(
         matches!(
             res_guard,
@@ -801,7 +805,7 @@ fn s02_f8_secure_container_open_optional_identity_enforces_asymmetric_guard() {
     //    must fail closed when opened without an unlocked identity (`None`).
     let zero_seed_sk = SigningKey::from_bytes(&[0u8; 32]);
     let zero_seed_uid =
-        create_user_id(&zero_seed_sk.verifying_key(), None).expect("Zero-seed DID must build");
+        create_user_id(&zero_seed_sk.verifying_key()).expect("Zero-seed DID must build");
     let asym = SecureContainer::seal(
         alice,
         &ContainerConfig::TargetDid(zero_seed_uid, PrivacyMode::TrialDecryption),
@@ -822,38 +826,29 @@ fn s02_f8_secure_container_open_optional_identity_enforces_asymmetric_guard() {
 #[test]
 fn s02_f9_get_pubkey_from_user_id_enforces_strict_canonical_validation() {
     let (pk, _) = generate_ed25519_keypair_for_tests(Some("s02-f9-key"));
-    let root_id = create_user_id(&pk, None).expect("Root DID creation must succeed");
-    let sai_id = create_user_id(&pk, Some("alice-phone")).expect("SAI creation must succeed");
+    let root_id = create_user_id(&pk).expect("Root DID creation must succeed");
 
-    // 1. Canonical root and prefixed SAIs (including outer paste whitespace) resolve cleanly.
+    // 1. Canonical did:key (including outer paste whitespace) resolves cleanly.
     assert_eq!(
         get_pubkey_from_user_id(&format!("  {}\t\n", root_id)).unwrap(),
         pk
     );
-    assert_eq!(
-        get_pubkey_from_user_id(&format!("\n {} ", sai_id)).unwrap(),
-        pk
-    );
 
-    // 2. Hostile / non-canonical encodings must all be rejected with exact variants.
+    // 2. Hostile / non-canonical encodings (including any '@' prefixes) must be rejected.
     assert!(matches!(
         get_pubkey_from_user_id(&format!("evil@evil@{}", root_id)),
-        Err(GetPubkeyError::InvalidPrefix)
+        Err(GetPubkeyError::InvalidDidFormat)
     ));
     assert!(matches!(
         get_pubkey_from_user_id(&format!("alice@{}", root_id)),
-        Err(GetPubkeyError::InvalidPrefix)
+        Err(GetPubkeyError::InvalidDidFormat)
     ));
     assert!(matches!(
         get_pubkey_from_user_id(&format!("alice:BAD@{}", root_id)),
-        Err(GetPubkeyError::InvalidChecksum)
+        Err(GetPubkeyError::InvalidDidFormat)
     ));
     assert!(matches!(
         get_pubkey_from_user_id(&format!("{}\n{}", &root_id[..12], &root_id[12..])),
-        Err(GetPubkeyError::UnexpectedWhitespace)
-    ));
-    assert!(matches!(
-        get_pubkey_from_user_id(&format!("alice-phone:BAD {}", sai_id)),
         Err(GetPubkeyError::UnexpectedWhitespace)
     ));
 }

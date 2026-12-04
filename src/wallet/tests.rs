@@ -457,7 +457,6 @@ mod internal_logic {
         let pk_bytes = expected_point.compress().to_bytes();
         let expected_did = crate::services::crypto::create_user_id(
             &ed25519_dalek::VerifyingKey::from_bytes(&pk_bytes).unwrap(),
-            None,
         )
         .unwrap();
 
@@ -1155,7 +1154,7 @@ fn sst_v5_autonomous_did_proof_creation_and_import() {
     assert_eq!(proof.conflicting_transactions.len(), 2);
     assert_eq!(proof.fingerprints, fps);
     conflict_manager::verify_proof_structure(&proof).unwrap();
-    let expected_owner_did = crypto::create_user_id(&owner.public_key, None).unwrap();
+    let expected_owner_did = crypto::create_user_id(&owner.public_key).unwrap();
     assert_eq!(proof.offender_id, expected_owner_did);
     let pk = crypto::get_pubkey_from_user_id(&proof.offender_id).unwrap();
     assert_eq!(pk, owner.public_key);
@@ -1165,7 +1164,7 @@ fn sst_v5_autonomous_did_proof_creation_and_import() {
 }
 
 #[test]
-fn test_forged_prefix_and_checksum_rejected_at_transfer_claim_and_container_boundaries() {
+fn test_prefixed_user_ids_rejected_at_transfer_claim_and_container_boundaries() {
     use crate::L2TransferMode;
     use crate::models::profile::PublicProfile;
     use crate::models::secure_container::{
@@ -1180,7 +1179,7 @@ fn test_forged_prefix_and_checksum_rejected_at_transfer_claim_and_container_boun
 
     let alice = &ACTORS.alice.identity;
     let bob = &ACTORS.bob.identity;
-    let bob_root = create_user_id(&bob.public_key, None).unwrap();
+    let bob_root = create_user_id(&bob.public_key).unwrap();
     let forged_no_checksum = format!("forged@{}", bob_root);
     let forged_bad_checksum = format!("forged:BAD@{}", bob_root);
 
@@ -1281,60 +1280,57 @@ fn test_forged_prefix_and_checksum_rejected_at_transfer_claim_and_container_boun
 }
 
 #[test]
-fn test_rederive_secret_seed_init_and_offline_conflict_isolate_sibling_subaccounts() {
+fn test_rederive_secret_seed_init_and_offline_conflict_without_self_accusation() {
     use crate::models::voucher::{Transaction, Voucher};
     use crate::services::crypto::create_user_id;
 
-    let alice_root = &ACTORS.alice;
-    let mut privat_id = alice_root.identity.clone();
-    privat_id.user_id = create_user_id(&alice_root.public_key, Some("privat")).unwrap();
-    let mut firma_id = alice_root.identity.clone();
-    firma_id.user_id = create_user_id(&alice_root.public_key, Some("firma")).unwrap();
+    let alice_id = &ACTORS.alice.identity;
+    let bob_id = &ACTORS.bob.identity;
 
     let nonce_b58 = bs58::encode([0x55u8; 32]).into_string();
     let voucher = Voucher {
         voucher_nonce: nonce_b58.clone(),
         transactions: vec![Transaction {
             t_type: "init".to_string(),
-            sender_id: Some(privat_id.user_id.clone()),
-            recipient_id: privat_id.user_id.clone(),
+            sender_id: Some(alice_id.user_id.clone()),
+            recipient_id: alice_id.user_id.clone(),
             amount: "100".to_string(),
             ..Default::default()
         }],
         ..Default::default()
     };
 
-    // Owning subaccount succeeds; sibling subaccount with same root key MUST fail Case C derivation.
-    let privat_wallet = setup_in_memory_wallet(&privat_id);
+    // Owning creator succeeds; a non-creator identity MUST fail Case C derivation.
+    let alice_wallet = setup_in_memory_wallet(alice_id);
     assert!(
-        privat_wallet
-            .rederive_secret_seed(&voucher, &privat_id)
+        alice_wallet
+            .rederive_secret_seed(&voucher, alice_id)
             .is_ok()
     );
 
-    let firma_wallet = setup_in_memory_wallet(&firma_id);
+    let bob_wallet = setup_in_memory_wallet(bob_id);
     let Err(crate::Error::Wallet(crate::error::WalletError::SeedDerivationFailed { reason })) =
-        firma_wallet.rederive_secret_seed(&voucher, &firma_id)
+        bob_wallet.rederive_secret_seed(&voucher, bob_id)
     else {
-        panic!("sibling subaccount must not rederive another subaccount's init ephemeral seed");
+        panic!("non-creator identity must not rederive creator init ephemeral seed");
     };
     assert!(reason.contains("No valid ownership strategy found"));
 
-    // Offline conflict with own root offender_id must quarantine/gossip WITHOUT self-accusing KnownOffender.
-    let mut conflict_wallet = setup_in_memory_wallet(&firma_id);
+    // Offline conflict with own offender_id must quarantine/gossip WITHOUT self-accusing KnownOffender.
+    let mut conflict_wallet = setup_in_memory_wallet(alice_id);
     let own_proof = crate::models::conflict::ProofOfDoubleSpend {
         proof_id: "p-own".to_string(),
-        offender_id: create_user_id(&alice_root.public_key, None).unwrap(),
+        offender_id: create_user_id(&alice_id.public_key).unwrap(),
         ds_tag: "ds-1".to_string(),
         fork_point_prev_hash: "prev-1".to_string(),
         conflicting_transactions: vec![Transaction {
             t_id: "tx-a".to_string(),
             prev_hash: "prev-1".to_string(),
-            sender_id: Some(privat_id.user_id.clone()),
+            sender_id: Some(alice_id.user_id.clone()),
             ..Default::default()
         }],
         fingerprints: Vec::new(),
-        reporter_id: firma_id.user_id.clone(),
+        reporter_id: alice_id.user_id.clone(),
         report_timestamp: "1760000000".to_string(),
         reporter_signature: String::new(),
         resolutions: None,
@@ -1348,7 +1344,7 @@ fn test_rederive_secret_seed_init_and_offline_conflict_isolate_sibling_subaccoun
     conflict_wallet.handle_conflicts_and_quarantine(&[], Some(own_proof), &mut events);
     assert!(
         conflict_wallet.proof_store.proofs.is_empty(),
-        "own-root offline conflict must NOT store a self-accusing ProofStoreEntry"
+        "own-identity offline conflict must NOT store a self-accusing ProofStoreEntry"
     );
 
     // Foreign offender MUST still be persisted into proof_store.
@@ -1364,7 +1360,7 @@ fn test_rederive_secret_seed_init_and_offline_conflict_isolate_sibling_subaccoun
             ..Default::default()
         }],
         fingerprints: Vec::new(),
-        reporter_id: firma_id.user_id.clone(),
+        reporter_id: alice_id.user_id.clone(),
         report_timestamp: "1760000001".to_string(),
         reporter_signature: "sig".to_string(),
         resolutions: None,

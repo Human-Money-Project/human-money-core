@@ -381,7 +381,7 @@ fn sa06_03_cleartext_financial_containers_must_be_rejected_on_receipt() {
     let (_standard_def, standards_map) = setup_standard(PrivacyMode::Flexible);
 
     let mallory_pk_sk = generate_ed25519_keypair_for_tests(Some("mallory_seed"));
-    let mallory_id = create_user_id(&mallory_pk_sk.0, Some("mallory")).unwrap();
+    let mallory_id = create_user_id(&mallory_pk_sk.0).unwrap();
     let mallory = UserIdentity {
         user_id: mallory_id,
         signing_key: mallory_pk_sk.1,
@@ -693,12 +693,11 @@ fn sa06_06_jws_must_reject_tampered_typ_and_noncanonical_did() {
         alias_res
     );
 
-    // INVARIANT 3 (interop): prefixed SAI user ids must import successfully.
-    let prefixed_user_id =
-        human_money_core::services::crypto::create_user_id(&public_key, Some("community"))
-            .expect("valid prefixed SAI");
+    // INVARIANT 3: prefixed SAI user ids are rejected on profile import.
+    let canonical_did = human_money_core::services::crypto::create_user_id(&public_key)
+        .expect("valid canonical DID");
     let prefixed_profile = PublicProfile {
-        id: Some(prefixed_user_id),
+        id: Some(format!("community:chk@{canonical_did}")),
         first_name: Some("Prefixed".to_string()),
         ..Default::default()
     };
@@ -706,10 +705,12 @@ fn sa06_06_jws_must_reject_tampered_typ_and_noncanonical_did() {
         export_profile_as_jws(&signing_key, &prefixed_profile).expect("export failed");
     let imported = verify_and_import_jws_profile(&prefixed_jws);
     assert!(
-        imported.is_ok(),
-        "HMSEC-SA06-06 REGRESSION: legitimate prefixed SAI profile \
-         (prefix@did:key) must import for interoperability. Err: {:?}",
-        imported.err()
+        matches!(
+            imported,
+            Err(VoucherCoreError::KeyOrId(ref msg)) if msg.contains("Invalid user ID format")
+        ),
+        "Legacy prefixed SAI profile (prefix@did:key) must be rejected with Invalid user ID format, got: {:?}",
+        imported
     );
 }
 
@@ -758,8 +759,8 @@ fn sa06_06_jws_must_reject_tampered_typ_and_noncanonical_did() {
 fn sa06_07_trust_assertion_signature_must_bind_all_semantic_fields() {
     let (issuer_pk, issuer_sk) = generate_ed25519_keypair_for_tests(Some("sa06_07_issuer_seed"));
     let (subject_pk, _) = generate_ed25519_keypair_for_tests(Some("sa06_07_subject_seed"));
-    let issuer_did = create_user_id(&issuer_pk, Some("issuer")).expect("issuer id");
-    let subject_did = create_user_id(&subject_pk, Some("subject")).expect("subject id");
+    let issuer_did = create_user_id(&issuer_pk).expect("issuer id");
+    let subject_did = create_user_id(&subject_pk).expect("subject id");
 
     // --- Build a legitimate assertion under the HARDENED spec ---------------
     // assertion_id = SHA3-256 over the canonical JSON of ALL semantic fields;
@@ -1114,7 +1115,7 @@ fn sa06_09a_signing_request_must_rebind_container_integrity_id() {
 
     let mallory_kp = generate_ed25519_keypair_for_tests(Some("sa06_09_mallory"));
     let mallory = UserIdentity {
-        user_id: create_user_id(&mallory_kp.0, Some("mallory")).unwrap(),
+        user_id: create_user_id(&mallory_kp.0).unwrap(),
         signing_key: mallory_kp.1,
         public_key: mallory_kp.0,
         mnemonic_entropy: None,
@@ -1311,7 +1312,7 @@ fn sa06_10_received_display_name_must_be_sanitized_and_bounded() {
     // is a poisoned display name.
     let mallory_kp = generate_ed25519_keypair_for_tests(Some("sa06_10_mallory"));
     let mallory = UserIdentity {
-        user_id: create_user_id(&mallory_kp.0, Some("mallory")).unwrap(),
+        user_id: create_user_id(&mallory_kp.0).unwrap(),
         signing_key: mallory_kp.1,
         public_key: mallory_kp.0,
         mnemonic_entropy: None,
@@ -1760,7 +1761,7 @@ fn sa06_12_unverified_endorsements_and_verdicts_must_not_flip_reputation() {
 
     let attacker_kp = generate_ed25519_keypair_for_tests(Some("sa06_12_mallory"));
     let attacker = UserIdentity {
-        user_id: create_user_id(&attacker_kp.0, Some("mallory")).unwrap(),
+        user_id: create_user_id(&attacker_kp.0).unwrap(),
         signing_key: attacker_kp.1,
         public_key: attacker_kp.0,
         mnemonic_entropy: None,

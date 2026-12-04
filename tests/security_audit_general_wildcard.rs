@@ -396,7 +396,7 @@ fn audit_00_wildcard_21_detached_signature_must_not_attach_to_arbitrary_instance
 
     // Attacker (Alice) creates an honest guarantor signature for voucher_id
     let (alice_pub, alice_sk) = generate_ed25519_keypair_for_tests(Some("w21-alice"));
-    let alice_did = create_user_id(&alice_pub, Some("alice")).unwrap();
+    let alice_did = create_user_id(&alice_pub).unwrap();
     let init_t_id = base.transactions[0].t_id.clone();
     let sig_data = DetachedSignature::new(VoucherSignature {
         voucher_id: voucher_id.clone(),
@@ -503,7 +503,7 @@ fn audit_00_wildcard_22_trial_decryption_recipient_loop_must_be_bounded() {
     use human_money_core::services::crypto::{create_user_id, generate_ed25519_keypair_for_tests};
 
     let (victim_pub, _victim_sk) = generate_ed25519_keypair_for_tests(Some("w22-victim"));
-    let victim_did = create_user_id(&victim_pub, Some("victim")).unwrap();
+    let victim_did = create_user_id(&victim_pub).unwrap();
     let victim_identity = human_money_core::models::profile::UserIdentity {
         user_id: victim_did.clone(),
         signing_key: _victim_sk,
@@ -515,7 +515,7 @@ fn audit_00_wildcard_22_trial_decryption_recipient_loop_must_be_bounded() {
 
     // Honest container with one recipient
     let (sender_pub, sender_sk) = generate_ed25519_keypair_for_tests(Some("w22-sender"));
-    let sender_did = create_user_id(&sender_pub, Some("sender")).unwrap();
+    let sender_did = create_user_id(&sender_pub).unwrap();
     let sender = human_money_core::models::profile::UserIdentity {
         user_id: sender_did,
         signing_key: sender_sk,

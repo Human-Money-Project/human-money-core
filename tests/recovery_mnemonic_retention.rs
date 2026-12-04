@@ -110,7 +110,6 @@ fn test_create_profile_retain_mnemonic_and_password_verified_export() {
         "Alice Retained",
         &mnemonic,
         Some(secret_passphrase),
-        Some("al"),
         password,
         MnemonicLanguage::English,
         "device-a".into(),
@@ -177,7 +176,6 @@ fn test_silent_wipe_protection_after_voucher_mutation_and_relogin() {
         "Bob German",
         &mnemonic,
         None,
-        Some("bg"),
         password,
         MnemonicLanguage::German,
         "device-bob".into(),
@@ -250,7 +248,6 @@ fn test_backup_roundtrip_preserves_mnemonic_retention() {
         "Alice Backup",
         &mnemonic,
         Some("backup-passphrase"),
-        Some("ab"),
         local_password,
         MnemonicLanguage::English,
         "device-alpha".into(),
@@ -267,7 +264,6 @@ fn test_backup_roundtrip_preserves_mnemonic_retention() {
     let restore_credentials = BackupRestoreCredentials::Mnemonic {
         phrase: &mnemonic,
         passphrase: Some("backup-passphrase"),
-        prefix: Some("ab"),
         language: MnemonicLanguage::English,
     };
 
@@ -332,7 +328,6 @@ fn test_retain_mnemonic_false_expert_mode() {
         "Expert Zero Knowledge",
         &mnemonic,
         None,
-        Some("zk"),
         password,
         MnemonicLanguage::English,
         "device-zk".into(),
@@ -368,4 +363,81 @@ fn test_retain_mnemonic_false_expert_mode() {
         .check_integrity(Some(password))
         .expect("check_integrity must succeed");
     assert_eq!(post_login_integrity, IntegrityReport::Valid);
+}
+
+#[test]
+fn test_recovery_rejects_mismatched_expected_user_id() {
+    let dir = tempdir().unwrap();
+    let mut app = AppService::new(dir.path()).unwrap();
+    let mnemonic = AppService::generate_mnemonic(12, MnemonicLanguage::English).unwrap();
+    let other_mnemonic = AppService::generate_mnemonic(12, MnemonicLanguage::English).unwrap();
+
+    app.create_profile(
+        "Alice Recovery",
+        &mnemonic,
+        None,
+        "old-pw",
+        MnemonicLanguage::English,
+        "dev-1".into(),
+        true,
+        human_money_core::ProfileCreationOrigin::Fresh,
+    )
+    .unwrap();
+    let folder = app.list_profiles().unwrap()[0].folder_name.clone();
+    let alice_id = app.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+    app.logout();
+
+    // Positive baseline with matching expected_user_id must succeed.
+    app.reset_local_password_with_mnemonic(
+        &folder,
+        &mnemonic,
+        None,
+        "new-pw-1",
+        MnemonicLanguage::English,
+        "dev-1".into(),
+        Some(&alice_id),
+    )
+    .expect("matching expected_user_id must allow password reset");
+    app.logout();
+
+    // Wrong expected_user_id must fail cleanly without overwriting password.
+    let err = app
+        .recover_wallet_and_set_new_password(
+            &folder,
+            &mnemonic,
+            None,
+            "new-pw-2",
+            MnemonicLanguage::English,
+            "dev-1".into(),
+            Some("did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH"),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::ValidationFailed(ref msg)
+                if msg == "Target profile identity does not match recovery user ID"
+        ),
+        "mismatched expected_user_id must fail with ValidationFailed, got: {err:?}"
+    );
+
+    // Wrong mnemonic against matching expected_user_id must also fail.
+    let err2 = app
+        .reset_local_password_with_mnemonic(
+            &folder,
+            &other_mnemonic,
+            None,
+            "new-pw-3",
+            MnemonicLanguage::English,
+            "dev-1".into(),
+            Some(&alice_id),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            err2,
+            Error::Crypto(ref msg) if msg.contains("Invalid password or recovery identity")
+        ),
+        "mismatched mnemonic must fail recovery authentication, got: {err2:?}"
+    );
 }

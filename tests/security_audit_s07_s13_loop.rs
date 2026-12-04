@@ -244,7 +244,6 @@ fn s10_f1_terminal_redeem_and_claim_excluded_from_active_balance() {
     let mut wallet = Wallet::new_from_mnemonic(
         "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
         None,
-        Some("0"),
         human_money_core::MnemonicLanguage::English,
         "inst-1".to_string(),
         false,
@@ -316,12 +315,8 @@ fn s12_f1_and_f3_and_f4_wasm_cel_zeroize_and_privacy_fixture() {
             .len(),
         32
     );
-    let decrypted = crypto::decrypt_recipient_payload(
-        guard,
-        &ACTORS.bob.identity.signing_key,
-        &ACTORS.bob.user_id,
-    )
-    .unwrap();
+    let decrypted =
+        crypto::decrypt_recipient_payload(guard, &ACTORS.bob.identity.signing_key).unwrap();
     let payload: human_money_core::models::voucher::RecipientPayload =
         serde_json::from_slice(&decrypted).unwrap();
     let seed_bytes = bs58::decode(&payload.next_key_seed).into_vec().unwrap();

@@ -279,7 +279,7 @@ fn build_signed_proof_from_txs(
     let fp2 = create_fingerprint_for_transaction(tx_2, base_voucher).unwrap();
     let pt = extract_sst_v5_identity(&fp1, &fp2).unwrap();
     let pk = ed25519_dalek::VerifyingKey::from_bytes(&pt.compress().to_bytes()).unwrap();
-    let did = crypto::create_user_id(&pk, None).unwrap();
+    let did = crypto::create_user_id(&pk).unwrap();
     assert!(did.starts_with("did:key:z"));
 
     let ds_tag = fp1.ds_tag.clone();

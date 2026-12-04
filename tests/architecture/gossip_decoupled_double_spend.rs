@@ -124,8 +124,7 @@ mod tests {
         let (mut u1, p1, u1_id) = make_user(root_dir, &ACTORS.bob, "User1-Attacker", PASSWORD);
         let (mut u2, p2, u2_id) = make_user(root_dir, &ACTORS.charlie, "User2-LegitRecv", PASSWORD);
         let (mut u3, p3, u3_id) = make_user(root_dir, &ACTORS.david, "User3-ForkRecv", PASSWORD);
-        let actor4 =
-            actors::user_from_mnemonic_fast(&actors::generate_valid_mnemonic(), Some("u4"));
+        let actor4 = actors::user_from_mnemonic_fast(&actors::generate_valid_mnemonic());
         let (mut u4, p4, u4_id) = make_user(root_dir, &actor4, "User4-Observer", PASSWORD);
         let stds = standards_map();
         // Step 1: User 0 issues Voucher A and sends to User 1

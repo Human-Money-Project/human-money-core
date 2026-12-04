@@ -1,12 +1,18 @@
 ---
 project: human-money-core
-version: "0.5.7"
+version: "0.6.0"
 phase: "active-development"
 health: "green"
-last_updated: "2026-11-27"
+last_updated: "2026-12-05"
 blocks: []
 blocked_by: []
 priority_tasks:
+  - id: "CORE-029"
+    title: "Complete KISS Removal of Subaccount Prefix System (`1 Account = 1 Canonical did:key`)"
+    status: "completed"
+    priority: "high"
+    depends_on: ["CORE-028"]
+    description: "Removed the Separated Account Identity (SAI) subaccount prefix system (`<prefix>:<checksum>@`) cleanly under `zero-compat`: 1) Simplified `src/services/crypto/{identity,keys,dh,utils}.rs` and `src/error/{mod,validation}.rs` to canonical bare `did:key:z...` identifiers without prefix parsing, `same_root_identity`, or prefix-bound HKDF context; 2) Removed `RecipientPayload.target_prefix`, `user_prefix`, `verify_explicit_backup_prefix`, and all pubkey-sibling fallback paths in `voucher.rs`, `voucher_validation/`, `wallet/`, and `app_service/`, leaving `derive_folder_name` derived strictly from `(mnemonic, passphrase)` and updating profile collision errors to prefix-free guidance; 3) Re-signed `voucher_standards/{minuto_v1,freetaler_v1}/standard.toml` and all 10 test standards under bare `did:key` issuer IDs (`voucher-cli`, `sign_standards.sh`, `sign_test_standards.sh`), removed `--prefix` from CLI/WASM (`bindings/wasm` `0.4.0`)/`tools/standard-builder`, and regenerated `wire_format_golden_vectors.rs`; 4) Removed obsolete SAI-only tests and verified `cargo nextest run` (`1320` passed, `0` failed, `2` pre-existing ignored), doc-tests (`4` passed), `bindings/wasm` tests (`7` passed) + `wasm32-unknown-unknown` check, `cargo clippy --workspace --all-targets -- -D warnings` (`0` warnings), and `validate_standards.sh`."
   - id: "CORE-028"
     title: "v1.0 Future-Format Version Guards (`UnsupportedFutureFormat`) & Android Lock/TLS Readiness"
     status: "completed"

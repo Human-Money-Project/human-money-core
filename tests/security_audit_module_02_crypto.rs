@@ -177,14 +177,11 @@ mod security_audit_module_02 {
         // --- Setup: legitimate sender -> recipient channel ---
         let (recipient_pk, recipient_sk) =
             generate_ed25519_keypair_for_tests(Some("audit-02-01-recipient"));
-        let recipient_id =
-            create_user_id(&recipient_pk, None).expect("Root user id creation must succeed");
 
         // Sanity: the honest roundtrip works before we forge anything.
-        let honest_guard =
-            encrypt_recipient_payload(recipient_plaintext, &recipient_pk, &recipient_id)
-                .expect("Honest encryption must succeed");
-        let honest_opened = decrypt_recipient_payload(&honest_guard, &recipient_sk, &recipient_id)
+        let honest_guard = encrypt_recipient_payload(recipient_plaintext, &recipient_pk)
+            .expect("Honest encryption must succeed");
+        let honest_opened = decrypt_recipient_payload(&honest_guard, &recipient_sk)
             .expect("Honest decryption must succeed");
         assert_eq!(honest_opened.as_slice(), recipient_plaintext);
 
@@ -202,12 +199,10 @@ mod security_audit_module_02 {
             "Precondition broken: zero-point DH did not collapse to the neutral element"
         );
 
-        // Mirror build_hkdf_info exactly: LABEL | recipient_id | sorted(pk_a, pk_b).
+        // Mirror build_hkdf_info exactly: LABEL | sorted(pk_a, pk_b).
         let recipient_x = ed25519_pub_to_x25519(&recipient_pk);
         let mut info: Vec<u8> = Vec::new();
         info.extend_from_slice(HKDF_X25519_EXCHANGE_LABEL);
-        info.extend_from_slice(b"|");
-        info.extend_from_slice(recipient_id.as_bytes());
         info.extend_from_slice(b"|");
         let (key_a, key_b) = if recipient_x.as_bytes() < zero_pk.as_bytes() {
             (recipient_x.as_bytes(), zero_pk.as_bytes())
@@ -232,7 +227,7 @@ mod security_audit_module_02 {
         let forged_guard = encode_base64(&forged_guard_bytes);
 
         // --- SOLL-VERHALTEN: the forged guard MUST be rejected ---
-        match decrypt_recipient_payload(&forged_guard, &recipient_sk, &recipient_id) {
+        match decrypt_recipient_payload(&forged_guard, &recipient_sk) {
             Ok(poisoned) => panic!(
                 "SECURITY VIOLATION HMC-SEC-02-01: decrypt_recipient_payload accepted a \
                  privacy_guard derived from a NON-CONTRIBUTORY (low-order) DH exchange. \
@@ -259,7 +254,7 @@ mod security_audit_module_02 {
 
         let (attacker_pk, attacker_sk) =
             generate_ed25519_keypair_for_tests(Some("audit-02-02-attacker"));
-        let did_key = create_user_id(&attacker_pk, None).expect("Root did:key must be creatable");
+        let did_key = create_user_id(&attacker_pk).expect("Root did:key must be creatable");
 
         // Alias representation that the system itself considers INVALID...
         let malformed_signer_id = format!("evil@evil@{}", did_key);
@@ -273,9 +268,9 @@ mod security_audit_module_02 {
         assert!(
             matches!(
                 human_money_core::services::crypto::get_pubkey_from_user_id(&malformed_signer_id),
-                Err(human_money_core::services::crypto::GetPubkeyError::InvalidPrefix)
+                Err(human_money_core::services::crypto::GetPubkeyError::InvalidDidFormat)
             ),
-            "non-canonical double-'@' signer_id must fail with InvalidPrefix"
+            "non-canonical double-'@' signer_id must fail with InvalidDidFormat"
         );
 
         // Build a fully VALID detached-style signature bound to the alias string.
@@ -394,13 +389,12 @@ mod security_audit_module_02 {
         const VOUCHER_ID: &str = "audit_02_04_voucher_id";
 
         let (victim_pk, _) = generate_ed25519_keypair_for_tests(Some("audit-02-04-victim"));
-        let victim_did =
-            create_user_id(&victim_pk, None).expect("Victim root did:key must be creatable");
+        let victim_did = create_user_id(&victim_pk).expect("Victim root did:key must be creatable");
 
         let (attacker_pk, attacker_sk) =
             generate_ed25519_keypair_for_tests(Some("audit-02-04-attacker"));
         let attacker_did =
-            create_user_id(&attacker_pk, None).expect("Attacker root did:key must be creatable");
+            create_user_id(&attacker_pk).expect("Attacker root did:key must be creatable");
 
         assert_ne!(
             victim_pk.as_bytes(),
@@ -479,7 +473,7 @@ mod security_audit_module_02 {
     /// Builds a deterministic test identity for seal scenarios.
     fn audit_02_05_identity(seed: &str) -> UserIdentity {
         let (public_key, signing_key) = generate_ed25519_keypair_for_tests(Some(seed));
-        let user_id = create_user_id(&public_key, None).expect("Root did:key must be creatable");
+        let user_id = create_user_id(&public_key).expect("Root did:key must be creatable");
         UserIdentity {
             signing_key,
             public_key,
@@ -611,128 +605,40 @@ mod security_audit_module_02 {
     #[test]
     fn audit_02_06_empty_prefix_and_separator_less_aliases_must_be_rejected() {
         let (pk, _) = generate_ed25519_keypair_for_tests(Some("audit-02-06-forge"));
-        let did = create_user_id(&pk, None).expect("Root did:key must be creatable");
+        let did = create_user_id(&pk).expect("Root did:key must be creatable");
         assert!(
             validate_user_id(&did),
             "Precondition broken: root id must validate"
         );
 
-        // Mirror the checksum derivation exactly: last 3 base58 chars of
-        // SHA3-256(prefix || did_key_part). For both attack forms prefix = "",
-        // so any third party can compute a matching checksum.
         let hash = get_hash(did.as_bytes());
         let checksum = &hash[hash.len() - 3..];
 
-        // Attack form A: empty-prefix form ':checksum@did:key:...'
         let empty_prefix_form = format!(":{}@{}", checksum, did);
-
-        // Attack form B: separator-less form 'checksum@did:key:...' claiming an
-        // arbitrary prefix name under a checksum derived from the EMPTY prefix.
         let separator_less_form = format!("{}@{}", checksum, did);
+        let prefixed_form = format!("audit-context:{}@{}", checksum, did);
 
-        // Documented aliasing effect of form A on the UNPATCHED code path basis:
-        // get_prefix_from_user_id treats it as a root-equivalent identity.
-        assert_eq!(
-            human_money_core::services::crypto::identity::get_prefix_from_user_id(
-                &empty_prefix_form
-            ),
-            None,
-            "Precondition: the empty-prefix form resolves as a root alias"
-        );
-
-        // --- SOLL-VERHALTEN: neither alias form MAY pass validation ---
+        // --- SOLL-VERHALTEN: no '@' prefix form MAY pass validation ---
         assert!(
             !validate_user_id(&empty_prefix_form),
-            "SECURITY VIOLATION HMC-SEC-02-06: validate_user_id accepted the \
-             empty-prefix form '{}'. It bypasses the canonical grammar (no valid \
-             prefix exists that could produce it) and aliases to the ROOT identity.",
+            "SECURITY VIOLATION HMC-SEC-02-06: validate_user_id accepted empty-prefix form '{}'",
             empty_prefix_form
         );
         assert!(
             !validate_user_id(&separator_less_form),
-            "SECURITY VIOLATION HMC-SEC-02-06: validate_user_id accepted the \
-             separator-less form '{}' which claims an arbitrary prefix name under \
-             a checksum computed against the empty prefix.",
+            "SECURITY VIOLATION HMC-SEC-02-06: validate_user_id accepted separator-less form '{}'",
             separator_less_form
         );
-
-        // Positive control: the honestly produced prefixed ID still validates.
-        let honest =
-            create_user_id(&pk, Some("audit-context")).expect("Prefix id must be creatable");
         assert!(
-            validate_user_id(&honest),
-            "Honest prefixed id must remain valid"
+            !validate_user_id(&prefixed_form),
+            "validate_user_id must reject any '@'-prefixed form '{}'",
+            prefixed_form
         );
     }
 
-    // ===========================================================================
-    // HMC-SEC-02-07 — Mutation-gap regression guards (expected to PASS)
-    // ===========================================================================
-
-    /// ```text
-    /// Finding-ID:     HMC-SEC-02-07 (regression guards / mutant killers)
-    /// Title:          Identity grammar, HKDF SAI-binding and short-hash index
-    ///                 logic lack behavioral pinning (surviving mutants)
-    /// Severity:       MEDIUM
-    /// CWE:            CWE-345 (Insufficient Verification of Data Authenticity)
-    /// Target:         src/services/crypto_identity.rs::validate_user_id
-    ///                 src/services/crypto_dh.rs::build_hkdf_info
-    ///                 src/services/crypto_utils.rs::get_short_hash_from_user_id
-    /// Threat Model:   Mutation analysis reports surviving mutants in three
-    ///                 clusters: (a) inverted/skipped prefix grammar checks in
-    ///                 validate_user_id, (b) removed recipient_id binding or
-    ///                 broken pk canonical ordering in build_hkdf_info (would
-    ///                 enable cross-SAI key reuse), (c) corrupted tail-copy
-    ///                 index logic in get_short_hash_from_user_id silently
-    ///                 collapsing peer heuristics to constant values.
-    /// Impact:         Without behavioral pins, security-relevant refactors can
-    ///                 silently disable the canonical identity firewall, the
-    ///                 SAI separation of DH-derived keys, or deterministic peer
-    ///                 tracking without any failing test.
-    /// Root Cause:     Test gap, not a code defect: no assertions existed that
-    ///                 fail when these checks are mutated away.
-    /// Remediation:    Pin the secure behavior with deterministic invariant
-    ///                 assertions so every listed mutant class is killed.
-    /// Test Semantics: Control/regression suite asserting the SECURE baseline.
-    ///                 Expected to PASS on correct code; any failure indicates
-    ///                 a regression introduced by refactoring.
-    /// ```
     #[test]
     fn audit_02_07_identity_hkdf_and_short_hash_invariants_are_pinned() {
-        // --- (a) Canonical grammar negation class: validate_user_id ---
-        let (pk, _) = generate_ed25519_keypair_for_tests(Some("audit-02-07-grammar"));
-        let honest_prefixed =
-            create_user_id(&pk, Some("audit-context")).expect("Prefixed id must be creatable");
-
-        // Uppercase prefixes are unproducible (create_user_id lowercases input)
-        // and MUST be rejected by the validator.
-        let uppercased = {
-            let at = honest_prefixed.find('@').expect("'@' separator must exist");
-            format!(
-                "{}{}",
-                honest_prefixed[..at].to_uppercase(),
-                &honest_prefixed[at..]
-            )
-        };
-        assert!(
-            !validate_user_id(&uppercased),
-            "REGRESSION HMC-SEC-02-07a: validate_user_id accepted an uppercase \
-             prefix, which create_user_id can never produce."
-        );
-
-        // A checksum computed over a DIFFERENT did part must not validate for a
-        // substituted key (did/checksum swap attack).
-        let (other_pk, _) = generate_ed25519_keypair_for_tests(Some("audit-02-07-other"));
-        let other_did = create_user_id(&other_pk, None).expect("Root did:key must be creatable");
-        let at = honest_prefixed.find('@').unwrap();
-        let swapped_did = format!("{}@{}", &honest_prefixed[..at], other_did);
-        assert!(
-            !validate_user_id(&swapped_did),
-            "REGRESSION HMC-SEC-02-07a: validate_user_id accepted an id whose \
-             checksum was not derived from its did:key payload."
-        );
-
-        // --- (b) HKDF info SAI-binding and canonical key ordering ---
+        // --- (a) Canonical key ordering in build_hkdf_info & AEAD roundtrip ---
         let (ed_a, sk_a) = generate_ed25519_keypair_for_tests(Some("audit-02-07-hkdf-a"));
         let (ed_b, _) = generate_ed25519_keypair_for_tests(Some("audit-02-07-hkdf-b"));
         let x_a = ed25519_pub_to_x25519(&ed_a);
@@ -740,41 +646,25 @@ mod security_audit_module_02 {
 
         // Symmetry: sender and receiver must derive identical context strings.
         assert_eq!(
-            human_money_core::services::crypto::build_hkdf_info(&x_a, &x_b, "sai:one"),
-            human_money_core::services::crypto::build_hkdf_info(&x_b, &x_a, "sai:one"),
+            human_money_core::services::crypto::build_hkdf_info(&x_a, &x_b),
+            human_money_core::services::crypto::build_hkdf_info(&x_b, &x_a),
             "REGRESSION HMC-SEC-02-07b: build_hkdf_info lost argument-order symmetry"
         );
-        // Sensitivity: different SAI contexts MUST produce different info strings,
-        // otherwise keys derived for one account alias are reused across SAIs.
-        assert_ne!(
-            human_money_core::services::crypto::build_hkdf_info(&x_a, &x_b, "sai:one"),
-            human_money_core::services::crypto::build_hkdf_info(&x_a, &x_b, "sai:two"),
-            "REGRESSION HMC-SEC-02-07b: build_hkdf_info ignored the recipient_id \
-             (SAI-binding removed)"
-        );
 
-        // End-to-end: decrypting under a WRONG recipient_id must fail closed.
+        // End-to-end: encrypt & decrypt round-trip works cleanly.
         let plaintext = b"{\"next_key_seed\":\"audit-02-07\"}";
-        let guard = encrypt_recipient_payload(plaintext, &ed_a, "sai:correct")
-            .expect("Honest encryption must succeed");
-        assert!(
-            matches!(
-                decrypt_recipient_payload(&guard, &sk_a, "sai:wrong"),
-                Err(VoucherCoreError::SymmetricEncryption(_))
-            ),
-            "REGRESSION HMC-SEC-02-07b: decrypt_recipient_payload succeeded or failed wrong gate with differing SAI binding"
-        );
-        // Honest control: correct recipient_id still round-trips.
+        let guard =
+            encrypt_recipient_payload(plaintext, &ed_a).expect("Honest encryption must succeed");
         assert_eq!(
-            decrypt_recipient_payload(&guard, &sk_a, "sai:correct")
+            decrypt_recipient_payload(&guard, &sk_a)
                 .expect("Honest decryption must succeed")
                 .as_slice(),
             plaintext,
-            "Honest round-trip broke while wrong-id rejection is pinned"
+            "Honest round-trip failed"
         );
 
-        // --- (c) Short-hash index logic pinned against a reference computation ---
-        let user_id = "audit-context:some-checksum@did:key:zAudit0207Peer";
+        // --- (b) Short-hash index logic pinned against a reference computation ---
+        let user_id = "did:key:zAudit0207Peer";
         let short_hash = human_money_core::services::crypto::get_short_hash_from_user_id(user_id);
 
         // Reference: SHA3-256 -> Base58 string -> decode -> LAST 4 bytes.
@@ -1101,7 +991,6 @@ mod security_audit_module_02 {
         use human_money_core::ValueDefinition;
         use human_money_core::models::profile::PublicProfile;
         use human_money_core::services::conflict_manager::encrypt_transaction_timestamp;
-        use human_money_core::services::crypto::identity::get_prefix_from_user_id;
         use human_money_core::services::l2_gateway::{
             calculate_l2_payload_hash_raw, extract_layer2_voucher_id, privacy_guard_commitment,
         };
@@ -1245,7 +1134,6 @@ mod security_audit_module_02 {
         let input_secret = human_money_core::services::crypto::derive_holder_ephemeral_key(
             &ACTORS.alice.identity.signing_key,
             &nonce_bytes,
-            get_prefix_from_user_id(&id_alice),
         )
         .unwrap();
         assert_eq!(
@@ -1430,7 +1318,7 @@ mod security_audit_module_02 {
         let victim_identity = UserIdentity {
             signing_key: victim_sk,
             public_key: victim_pk,
-            user_id: create_user_id(&victim_pk, None).expect("victim did"),
+            user_id: create_user_id(&victim_pk).expect("victim did"),
             mnemonic_entropy: None,
             mnemonic_language: None,
             has_bip39_passphrase: false,

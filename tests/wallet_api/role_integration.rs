@@ -45,16 +45,12 @@ fn resign_role_transaction(
     payload.sender_permanent_did = tx
         .sender_id
         .clone()
-        .unwrap_or_else(|| crypto::create_user_id(&owner.verifying_key(), None).unwrap());
+        .unwrap_or_else(|| crypto::create_user_id(&owner.verifying_key()).unwrap());
     payload.next_key_seed = bs58::encode(seed).into_string();
     payload.input_key_seed = Some(bs58::encode(input.input_seed().unwrap()).into_string());
     tx.privacy_guard = Some(
-        crypto::encrypt_recipient_payload(
-            &serde_json::to_vec(&payload).unwrap(),
-            &recipient,
-            recipient_id,
-        )
-        .unwrap(),
+        crypto::encrypt_recipient_payload(&serde_json::to_vec(&payload).unwrap(), &recipient)
+            .unwrap(),
     );
     let guard = human_money_core::services::l2_gateway::privacy_guard_commitment(
         tx.privacy_guard.as_deref(),

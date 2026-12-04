@@ -503,7 +503,6 @@ fn restore_wallet_from_diff(
             BackupRestoreCredentials::Mnemonic {
                 phrase: &actor.mnemonic,
                 passphrase: actor.passphrase,
-                prefix: actor.prefix,
                 language: MnemonicLanguage::English,
             },
             new_pw,

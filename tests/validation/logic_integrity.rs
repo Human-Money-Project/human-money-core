@@ -141,7 +141,7 @@ fn test_signature_count_limits() {
 
     // In FreeTaler standard max_sigs is 0; adding a guarantor signature must exceed bounds.
     let (vk, _) = human_money_core::crypto::generate_ed25519_keypair_for_tests(Some("dummy"));
-    let dummy_id = human_money_core::crypto::create_user_id(&vk, Some("dummy")).unwrap();
+    let dummy_id = human_money_core::crypto::create_user_id(&vk).unwrap();
 
     let dummy_sig = human_money_core::models::voucher::VoucherSignature {
         voucher_id: "".to_string(),

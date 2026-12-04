@@ -2,9 +2,8 @@ use human_money_core::VoucherCoreError;
 use human_money_core::error::ValidationError;
 use human_money_core::models::voucher::RecipientPayload;
 use human_money_core::services::crypto::{
-    create_user_id, decode_base64, decode_bs58_fixed, decrypt_recipient_payload,
-    derive_stealth_output_pair, encode_base64, encrypt_recipient_payload,
-    generate_ed25519_keypair_for_tests, get_hash,
+    decode_base64, decode_bs58_fixed, decrypt_recipient_payload, derive_stealth_output_pair,
+    encode_base64, get_hash,
 };
 use human_money_core::services::voucher_validation::validate_voucher_against_standard;
 use human_money_core::test_utils::setup_voucher_with_one_tx;
@@ -27,9 +26,8 @@ fn test_privacy_guard_tampering() {
         .privacy_guard
         .as_deref()
         .expect("precondition: spend carries a privacy guard");
-    let baseline_bytes =
-        decrypt_recipient_payload(orig_guard, &recipient.signing_key, &recipient.user_id)
-            .expect("Positive baseline: untampered privacy_guard must decrypt");
+    let baseline_bytes = decrypt_recipient_payload(orig_guard, &recipient.signing_key)
+        .expect("Positive baseline: untampered privacy_guard must decrypt");
     let baseline_payload: RecipientPayload =
         serde_json::from_slice(&baseline_bytes).expect("RecipientPayload JSON must parse");
     assert_eq!(baseline_payload.sender_permanent_did, creator.user_id);
@@ -63,8 +61,7 @@ fn test_privacy_guard_tampering() {
         .privacy_guard
         .as_deref()
         .expect("tampered privacy guard missing");
-    let decrypt_result =
-        decrypt_recipient_payload(tampered_guard, &recipient.signing_key, &recipient.user_id);
+    let decrypt_result = decrypt_recipient_payload(tampered_guard, &recipient.signing_key);
     assert!(
         matches!(
             decrypt_result,
@@ -72,34 +69,6 @@ fn test_privacy_guard_tampering() {
         ),
         "Expected SymmetricEncryption AEAD error on tampered privacy guard, got: {:?}",
         decrypt_result
-    );
-}
-
-#[test]
-fn test_context_prefix_spoofing() {
-    // Invariant: A privacy_guard encrypted for one SAI prefix (`minuto:did:key:...`) must never
-    // decrypt under a different SAI prefix (`regiob:did:key:...`) sharing the same Ed25519
-    // keypair, failing closed with VoucherCoreError::SymmetricEncryption via HKDF context binding.
-    let (bob_pub, bob_sk) = generate_ed25519_keypair_for_tests(Some("prefix_spoof_bob"));
-    let bob_minuto = create_user_id(&bob_pub, Some("minuto")).unwrap();
-    let bob_regio = create_user_id(&bob_pub, Some("regiob")).unwrap();
-    assert_ne!(bob_minuto, bob_regio);
-
-    let plaintext = b"{\"ctx\":\"minuto\"}";
-    let guard = encrypt_recipient_payload(plaintext, &bob_pub, &bob_minuto)
-        .expect("encrypt_recipient_payload must succeed");
-
-    // Positive baseline: decryption succeeds under the exact bound SAI user_id.
-    let baseline = decrypt_recipient_payload(&guard, &bob_sk, &bob_minuto)
-        .expect("Positive baseline: matching SAI prefix must decrypt");
-    assert_eq!(baseline.as_slice(), plaintext);
-
-    // Attack: spoofing another SAI prefix with the same root keypair must fail AEAD auth.
-    let spoof_res = decrypt_recipient_payload(&guard, &bob_sk, &bob_regio);
-    assert!(
-        matches!(spoof_res, Err(VoucherCoreError::SymmetricEncryption(_))),
-        "Expected SymmetricEncryption when decrypting with mismatched SAI prefix, got: {:?}",
-        spoof_res
     );
 }
 
@@ -151,7 +120,7 @@ fn test_premature_reveal() {
         .privacy_guard
         .as_deref()
         .expect("spend transaction must carry privacy_guard");
-    let decrypted = decrypt_recipient_payload(guard, &recipient.signing_key, &recipient.user_id)
+    let decrypted = decrypt_recipient_payload(guard, &recipient.signing_key)
         .expect("Recipient must decrypt sealed privacy_guard");
     let payload: RecipientPayload =
         serde_json::from_slice(&decrypted).expect("RecipientPayload must deserialize");

@@ -10,7 +10,6 @@ pub struct TestUser {
     pub identity: UserIdentity,
     pub mnemonic: String,
     pub passphrase: Option<&'static str>,
-    pub prefix: Option<&'static str>,
 }
 
 impl Deref for TestUser {
@@ -23,16 +22,12 @@ impl Deref for TestUser {
 
 /// Creates a `TestUser` instance using the slow, production-grade key derivation.
 /// Necessary for tests verifying passphrases or recovery logic.
-pub fn user_from_mnemonic_slow(
-    mnemonic: &str,
-    passphrase: Option<&'static str>,
-    prefix: Option<&'static str>,
-) -> TestUser {
+pub fn user_from_mnemonic_slow(mnemonic: &str, passphrase: Option<&'static str>) -> TestUser {
     let (public_key, signing_key) =
         crypto::derive_ed25519_keypair(mnemonic, passphrase, MnemonicLanguage::English)
             .expect("Failed to derive keypair from test mnemonic");
 
-    let user_id = create_user_id(&public_key, prefix).unwrap();
+    let user_id = create_user_id(&public_key).unwrap();
 
     let (mnemonic_entropy, mnemonic_language) =
         crate::services::mnemonic::MnemonicProcessor::to_entropy(
@@ -56,16 +51,15 @@ pub fn user_from_mnemonic_slow(
         identity,
         mnemonic: mnemonic.to_string(),
         passphrase,
-        prefix,
     }
 }
 
 /// Creates a `TestUser` instance using fast key derivation intended only for tests.
 /// Keeps most tests performant. Ignores passphrases.
-pub fn user_from_mnemonic_fast(mnemonic: &str, prefix: Option<&'static str>) -> TestUser {
+pub fn user_from_mnemonic_fast(mnemonic: &str) -> TestUser {
     let (public_key, signing_key) = crypto::generate_ed25519_keypair_for_tests(Some(mnemonic));
 
-    let user_id = create_user_id(&public_key, prefix).unwrap();
+    let user_id = create_user_id(&public_key).unwrap();
 
     let identity = UserIdentity {
         signing_key,
@@ -80,7 +74,6 @@ pub fn user_from_mnemonic_fast(mnemonic: &str, prefix: Option<&'static str>) -> 
         identity,
         mnemonic: mnemonic.to_string(),
         passphrase: None,
-        prefix,
     }
 }
 
@@ -93,6 +86,7 @@ pub mod mnemonics {
         "letter advice cage absurd amount doctor acoustic avoid letter advice cage above";
     pub const DAVID: &str =
         "brother offer escape switch virtual school pet quiz point hurdle boil popular";
+    pub const ISSUER: &str = "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong";
     pub const HACKER: &str =
         "clog cloud attitude around people thought sad will cute police feature junior";
     pub const REPORTER: &str =
@@ -124,29 +118,28 @@ pub struct TestActors {
 pub fn init_test_issuer() -> TestUser {
     user_from_mnemonic_fast(
         "seek ethics foam novel hat faculty royal donkey burger frost advice visa",
-        Some("issuer"),
     )
 }
 
 #[allow(dead_code)]
 pub fn init_actors() -> TestActors {
     TestActors {
-        alice: user_from_mnemonic_slow(mnemonics::ALICE, None, Some("al")),
-        bob: user_from_mnemonic_fast(mnemonics::BOB, Some("bo")),
-        charlie: user_from_mnemonic_fast(mnemonics::CHARLIE, Some("ch")),
-        david: user_from_mnemonic_fast(mnemonics::DAVID, Some("da")),
-        issuer: user_from_mnemonic_fast(mnemonics::BOB, Some("is")),
-        guarantor1: user_from_mnemonic_fast(&generate_valid_mnemonic(), Some("g1")),
-        guarantor2: user_from_mnemonic_fast(&generate_valid_mnemonic(), Some("g2")),
-        male_guarantor: user_from_mnemonic_fast(&generate_valid_mnemonic(), Some("mg")),
-        female_guarantor: user_from_mnemonic_fast(&generate_valid_mnemonic(), Some("fg")),
-        sender: user_from_mnemonic_fast(&generate_valid_mnemonic(), Some("se")),
-        recipient1: user_from_mnemonic_fast(&generate_valid_mnemonic(), Some("r1")),
-        recipient2: user_from_mnemonic_fast(&generate_valid_mnemonic(), Some("r2")),
-        victim: user_from_mnemonic_fast(&generate_valid_mnemonic(), Some("vi")),
-        reporter: user_from_mnemonic_fast(mnemonics::REPORTER, Some("reporter")),
-        hacker: user_from_mnemonic_slow(mnemonics::HACKER, Some("wrong"), Some("ha")),
-        test_user: user_from_mnemonic_slow(&generate_valid_mnemonic(), Some("pass"), Some("tu")),
+        alice: user_from_mnemonic_slow(mnemonics::ALICE, None),
+        bob: user_from_mnemonic_fast(mnemonics::BOB),
+        charlie: user_from_mnemonic_fast(mnemonics::CHARLIE),
+        david: user_from_mnemonic_fast(mnemonics::DAVID),
+        issuer: user_from_mnemonic_fast(mnemonics::ISSUER),
+        guarantor1: user_from_mnemonic_fast(&generate_valid_mnemonic()),
+        guarantor2: user_from_mnemonic_fast(&generate_valid_mnemonic()),
+        male_guarantor: user_from_mnemonic_fast(&generate_valid_mnemonic()),
+        female_guarantor: user_from_mnemonic_fast(&generate_valid_mnemonic()),
+        sender: user_from_mnemonic_fast(&generate_valid_mnemonic()),
+        recipient1: user_from_mnemonic_fast(&generate_valid_mnemonic()),
+        recipient2: user_from_mnemonic_fast(&generate_valid_mnemonic()),
+        victim: user_from_mnemonic_fast(&generate_valid_mnemonic()),
+        reporter: user_from_mnemonic_fast(mnemonics::REPORTER),
+        hacker: user_from_mnemonic_slow(mnemonics::HACKER, Some("wrong")),
+        test_user: user_from_mnemonic_slow(&generate_valid_mnemonic(), Some("pass")),
     }
 }
 

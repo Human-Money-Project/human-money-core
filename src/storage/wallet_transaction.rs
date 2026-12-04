@@ -1392,7 +1392,6 @@ mod tests {
                 "RotTest",
                 mnemonic,
                 None,
-                Some("ro"),
                 old_pw,
                 crate::MnemonicLanguage::English,
                 "dev-rot".to_string(),

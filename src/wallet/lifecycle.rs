@@ -56,7 +56,6 @@ impl Wallet {
     pub fn new_from_mnemonic(
         mnemonic_phrase: &str,
         passphrase: Option<&str>,
-        user_prefix: Option<&str>,
         language: crate::services::mnemonic::MnemonicLanguage,
         local_instance_id: String,
         retain_mnemonic: bool,
@@ -64,8 +63,8 @@ impl Wallet {
         let (public_key, signing_key) =
             crate::services::crypto::derive_ed25519_keypair(mnemonic_phrase, passphrase, language)?;
 
-        let user_id = create_user_id(&public_key, user_prefix)
-            .map_err(|e| VoucherCoreError::Crypto(e.to_string()))?;
+        let user_id =
+            create_user_id(&public_key).map_err(|e| VoucherCoreError::Crypto(e.to_string()))?;
 
         let (mnemonic_entropy, mnemonic_language) = if retain_mnemonic {
             let entropy = crate::services::mnemonic::MnemonicProcessor::to_entropy(
@@ -412,12 +411,10 @@ impl Wallet {
             &new_voucher.voucher_nonce,
             "voucher_nonce",
         )?;
-        let prefix = crate::services::crypto::get_prefix_from_user_id(&identity.user_id);
         let (key, _) = crate::services::crypto::derive_ephemeral_key_pair(
             &identity.signing_key,
             &nonce,
             "genesis",
-            prefix,
         )?;
         let proof = crate::services::l2_causality::create_output_proof(&new_voucher, &key)?;
         let init_t_id = new_voucher.transactions[0].t_id.clone();

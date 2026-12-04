@@ -54,7 +54,7 @@ impl WalletSeal {
     /// - `epoch_start_time = now()`
     ///
     /// # Arguments
-    /// * `user_id` - The full user ID (incl. SAI prefix).
+    /// * `user_id` - The canonical `did:key` user ID.
     /// * `identity` - The cryptographic identity for signing.
     /// * `initial_state_hash` - Hash of the initial OwnFingerprints store.
     /// * `local_instance_id` - Unique ID of the local device.
@@ -571,7 +571,7 @@ impl WalletSeal {
 pub struct SealPayload {
     /// Schema version (currently 1). Allows future migration.
     pub version: u32,
-    /// The full user ID (incl. SAI prefix), e.g. `pc:aB3@did:key:z...`
+    /// The canonical `did:key` user ID, e.g. `did:key:z...`
     pub user_id: String,
     /// Epoch of the seal: 0 = Initial (new wallet), +1 on each recovery.
     /// Strictly incremented and never reset.
@@ -784,7 +784,7 @@ mod tests {
 
     fn test_identity() -> UserIdentity {
         let (public_key, signing_key) = generate_ed25519_keypair_for_tests(Some("seal_test_seed"));
-        let user_id = create_user_id(&public_key, Some("test")).unwrap();
+        let user_id = create_user_id(&public_key).unwrap();
         UserIdentity {
             signing_key,
             public_key,

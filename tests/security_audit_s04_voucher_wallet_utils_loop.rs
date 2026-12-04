@@ -116,14 +116,13 @@ fn append_flexible_transfer_hop(
     let created_at_ms = parse_timestamp_ms(&t_time).unwrap();
     let payload = RecipientPayload {
         sender_permanent_did: sender.user_id.clone(),
-        target_prefix: recipient.user_id.split(':').next().unwrap().to_string(),
         timestamp: created_at_ms / 1000,
         next_key_seed: encoded_recipient_seed,
         input_key_seed: Some(encoded_input_seed),
     };
     let (epk, esk) = generate_ephemeral_x25519_keypair();
     let rec_x_pk = ed25519_pub_to_x25519(&recipient_ed_pk);
-    let shared = perform_diffie_hellman(esk, &rec_x_pk, &recipient.user_id).unwrap();
+    let shared = perform_diffie_hellman(esk, &rec_x_pk).unwrap();
     let enc = encrypt_data(&shared, to_canonical_json(&payload).unwrap().as_bytes()).unwrap();
     let mut pg = Vec::with_capacity(32 + enc.len());
     pg.extend_from_slice(epk.as_bytes());

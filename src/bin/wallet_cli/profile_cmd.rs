@@ -59,10 +59,6 @@ pub enum ProfileCommand {
         #[arg(value_name = "NAME")]
         name_pos: Option<String>,
 
-        /// Optional user ID prefix for SAI (e.g. "0" for standard issuer).
-        #[arg(long)]
-        prefix: Option<String>,
-
         /// Existing mnemonic seed phrase (if omitted, a new phrase is generated).
         #[arg(long)]
         mnemonic: Option<String>,
@@ -342,7 +338,6 @@ pub fn handle_profile(ctx: &CliContext, cmd: ProfileCommand) -> Result<()> {
         ProfileCommand::Create {
             name,
             name_pos,
-            prefix,
             mnemonic,
             passphrase,
             words,
@@ -360,7 +355,6 @@ pub fn handle_profile(ctx: &CliContext, cmd: ProfileCommand) -> Result<()> {
         } => handle_create(
             ctx,
             resolve_name_arg(name, name_pos)?,
-            prefix,
             mnemonic,
             passphrase,
             words,
@@ -457,7 +451,6 @@ fn handle_list(ctx: &CliContext) -> Result<()> {
 fn handle_create(
     ctx: &CliContext,
     name: String,
-    prefix: Option<String>,
     mnemonic: Option<String>,
     passphrase: Option<String>,
     words: u32,
@@ -490,7 +483,6 @@ fn handle_create(
         &name,
         &mnemonic_str,
         passphrase.as_deref(),
-        prefix.as_deref(),
         password,
         lang_enum,
         ctx.device_id.clone(),

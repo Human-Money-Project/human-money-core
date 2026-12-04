@@ -247,7 +247,6 @@ fn restore_stale_device(
             BackupRestoreCredentials::Mnemonic {
                 phrase: &ACTORS.alice.mnemonic,
                 passphrase: ACTORS.alice.passphrase,
-                prefix: ACTORS.alice.prefix,
                 language: MnemonicLanguage::English,
             },
             new_pw,

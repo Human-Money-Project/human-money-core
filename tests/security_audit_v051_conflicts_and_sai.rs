@@ -73,16 +73,14 @@ use human_money_core::models::voucher_standard_definition::{
 use human_money_core::services::conflict_manager::{
     self, create_and_sign_resolution_endorsement, derive_proof_id,
 };
-use human_money_core::services::crypto::{self, create_user_id, sign_ed25519};
+use human_money_core::services::crypto::{self, sign_ed25519};
 use human_money_core::services::l2_gateway;
 use human_money_core::services::trap_manager::generate_sst_v5_proof;
 use human_money_core::services::utils::{self, to_canonical_json};
 use human_money_core::test_utils::{
     self, ACTORS, REGULAR_TEST_STANDARD, setup_in_memory_wallet, sign_proof_fingerprints,
 };
-use human_money_core::wallet::types::{CreateBundleResult, MultiTransferRequest, SourceTransfer};
 use human_money_core::{NewVoucherData, UserIdentity, VoucherStatus};
-use rust_decimal::Decimal;
 use std::collections::HashMap;
 
 // =============================================================================
@@ -189,176 +187,7 @@ fn setup_public_standard() -> (
     (standard_def, standard_hash, standards_map)
 }
 
-// =============================================================================
-// [VULNERABILITY 1] AUDIT-01-V051-01: SAI Prefix vs. Bare Root DID Desynchronization
-// =============================================================================
-
-#[test]
-fn test_v051_01_derive_proof_id_matches_bare_root_did_and_prefixed_sai() {
-    let mallory = &ACTORS.hacker;
-    let bare_did = create_user_id(&mallory.public_key, None).unwrap();
-    let prefixed_sai_1 = create_user_id(&mallory.public_key, Some("mallory")).unwrap();
-    let prefixed_sai_2 = create_user_id(&mallory.public_key, Some("mallory-shop")).unwrap();
-
-    let fork_prev = bs58::encode([42u8; 32]).into_string();
-
-    let id_bare = derive_proof_id(&bare_did, &fork_prev).unwrap();
-    let id_prefix_1 = derive_proof_id(&prefixed_sai_1, &fork_prev).unwrap();
-    let id_prefix_2 = derive_proof_id(&prefixed_sai_2, &fork_prev).unwrap();
-
-    assert_eq!(
-        id_bare, id_prefix_1,
-        "derive_proof_id for bare DID and prefixed SAI must produce identical 34-byte multicodec hash"
-    );
-    assert_eq!(
-        id_prefix_1, id_prefix_2,
-        "derive_proof_id across different SAI aliases of the same key must produce identical hash"
-    );
-}
-
-#[test]
-fn test_v051_01_check_reputation_detects_offender_via_prefixed_sai_alias() {
-    let alice = &ACTORS.alice;
-    let mut wallet = setup_in_memory_wallet(alice);
-
-    let mallory = &ACTORS.hacker;
-    let bare_mallory_did = create_user_id(&mallory.public_key, None).unwrap();
-    let prefixed_mallory_sai = create_user_id(&mallory.public_key, Some("mallory")).unwrap();
-
-    let fork = bs58::encode([99u8; 32]).into_string();
-    let proof = build_test_proof(&bare_mallory_did, &fork, Vec::new());
-    let proof_id = proof.proof_id.clone();
-
-    wallet.proof_store.proofs.insert(
-        proof_id.clone(),
-        ProofStoreEntry {
-            proof,
-            local_override: false,
-            local_note: None,
-            conflict_role: ConflictRole::Witness,
-        },
-    );
-
-    // Querying with bare DID must identify KnownOffender
-    let status_bare = wallet.check_reputation(&bare_mallory_did);
-    assert_eq!(
-        status_bare,
-        TrustStatus::KnownOffender(proof_id.clone()),
-        "Bare DID must match stored proof"
-    );
-
-    // Querying with prefixed SAI MUST also identify KnownOffender!
-    let status_prefixed = wallet.check_reputation(&prefixed_mallory_sai);
-    assert_eq!(
-        status_prefixed,
-        TrustStatus::KnownOffender(proof_id),
-        "Prefixed SAI alias must resolve to the same underlying public key and block offender"
-    );
-}
-
-#[test]
-fn test_v051_01_spendable_balance_matches_prefixed_sai_and_bare_did() {
-    let (standard_def, _standard_hash, standards_map) = setup_public_standard();
-
-    let mut alice_wallet = test_utils::setup_in_memory_wallet(&ACTORS.alice.identity);
-
-    // Alice creates voucher of 100 in public mode
-    let local_id = test_utils::add_voucher_to_wallet(
-        &mut alice_wallet,
-        &ACTORS.alice.identity,
-        "100",
-        &standard_def,
-        true,
-    )
-    .expect("Voucher creation failed");
-
-    let pub_init_voucher = alice_wallet
-        .voucher_store
-        .vouchers
-        .get(&local_id)
-        .unwrap()
-        .voucher
-        .clone();
-
-    // Alice transfers 40 to Bob's prefixed SAI (bo:xxx@did:key:z6MkBob...)
-    let mut bob_wallet = test_utils::setup_in_memory_wallet(&ACTORS.bob.identity);
-
-    let CreateBundleResult { bundle_bytes, .. } = alice_wallet
-        .execute_multi_transfer_and_bundle(
-            &ACTORS.alice.identity,
-            &standards_map,
-            MultiTransferRequest {
-                recipient_id: ACTORS.bob.user_id.clone(),
-                sources: vec![SourceTransfer {
-                    local_instance_id: local_id,
-                    amount_to_send: "40".to_string(),
-                }],
-                notes: None,
-                sender_profile_name: None,
-                use_privacy_mode: Some(false),
-                wot_sync_json: None,
-                contact_card_json: None,
-            },
-            None,
-        )
-        .expect("Alice transfer to Bob failed");
-
-    bob_wallet
-        .process_encrypted_transaction_bundle(
-            &ACTORS.bob.identity,
-            &bundle_bytes,
-            None,
-            &standards_map,
-        )
-        .unwrap();
-
-    let bare_alice_did = create_user_id(&ACTORS.alice.public_key, None).unwrap();
-    assert_eq!(
-        pub_init_voucher
-            .spendable_balance_for_user(&bare_alice_did, &standard_def, None)
-            .unwrap(),
-        Decimal::ZERO,
-        "Post-36faee0 SAI isolation: bare root DID must NOT see prefixed creator's init balance"
-    );
-    assert_eq!(
-        pub_init_voucher
-            .spendable_balance_for_user(&ACTORS.alice.user_id, &standard_def, None)
-            .unwrap(),
-        Decimal::new(10000, 2),
-        "Canonical creator subaccount must see its own init balance"
-    );
-    assert_eq!(
-        pub_init_voucher
-            .spendable_balance_for_user("ephemeral:attacker", &standard_def, None)
-            .unwrap(),
-        Decimal::ZERO,
-        "Non-DID colon strings must never collide via Option::None == Option::None"
-    );
-
-    let bob_voucher = &bob_wallet
-        .voucher_store
-        .vouchers
-        .values()
-        .next()
-        .unwrap()
-        .voucher;
-    let bare_bob_did = create_user_id(&ACTORS.bob.public_key, None).unwrap();
-
-    // Querying Bob's spendable balance using his prefixed SAI succeeds, while Root sub-account stays isolated (SAI design invariant)
-    let bal_with_prefixed_sai = bob_voucher
-        .spendable_balance_for_user(&ACTORS.bob.user_id, &standard_def, None)
-        .expect("balance query should succeed");
-    assert_eq!(bal_with_prefixed_sai, Decimal::new(4000, 2));
-
-    let bal_with_bare_did = bob_voucher
-        .spendable_balance_for_user(&bare_bob_did, &standard_def, None)
-        .expect("balance query should succeed");
-    assert_eq!(
-        bal_with_bare_did,
-        Decimal::ZERO,
-        "SAI sub-accounts remain isolated for spendable balances while sharing person-level reputation"
-    );
-}
+// (AUDIT-01-V051-01 SAI alias tests removed along with subaccount prefix system.)
 
 // =============================================================================
 // [VULNERABILITY 2] AUDIT-01-V051-02: Missing Victim Authorization in add_resolution_endorsement

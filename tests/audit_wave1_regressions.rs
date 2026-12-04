@@ -19,7 +19,6 @@ use human_money_core::models::voucher::{
 use human_money_core::services::bundle_processor::create_and_encrypt_bundle_with_sync_locks;
 use human_money_core::services::crypto::{
     decode_bs58_fixed, derive_ephemeral_key_pair, get_hash, get_hash_from_slices,
-    get_prefix_from_user_id,
 };
 use human_money_core::services::l2_causality::create_output_proof;
 use human_money_core::services::l2_gateway::{build_hop_lock_entry, sign_root_mig_auth};
@@ -484,7 +483,6 @@ fn test_k9_lock_lifecycle_drop_same_profile_relogin_and_handover() {
         "Alice",
         alice_m,
         test_utils::ACTORS.alice.passphrase,
-        test_utils::ACTORS.alice.prefix,
         PW,
         MnemonicLanguage::English,
         "dev-1".into(),
@@ -496,7 +494,6 @@ fn test_k9_lock_lifecycle_drop_same_profile_relogin_and_handover() {
         "Bob",
         bob_m,
         test_utils::ACTORS.bob.passphrase,
-        test_utils::ACTORS.bob.prefix,
         PW,
         MnemonicLanguage::English,
         "dev-1".into(),
@@ -735,12 +732,10 @@ fn build_backdated_anchored_spent_bundle(
     voucher.voucher_id = get_hash(to_canonical_json(&header).unwrap());
 
     let nonce_bytes = bs58::decode(&voucher.voucher_nonce).into_vec().unwrap();
-    let alice_prefix = get_prefix_from_user_id(sender_id);
     let (genesis_sk, _) = derive_ephemeral_key_pair(
         &test_utils::ACTORS.alice.identity.signing_key,
         &nonce_bytes,
         "genesis",
-        alice_prefix,
     )
     .unwrap();
 

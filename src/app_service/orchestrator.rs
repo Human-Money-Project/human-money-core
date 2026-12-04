@@ -880,7 +880,7 @@ mod tests {
         use crate::models::wallet_event::{EventBffData, WalletEvent, WalletEventType};
 
         let (pk, sk) = crate::services::crypto::generate_ed25519_keypair_for_tests(Some("f9"));
-        let uid = crate::services::crypto::create_user_id(&pk, None).unwrap();
+        let uid = crate::services::crypto::create_user_id(&pk).unwrap();
         let identity = crate::models::profile::UserIdentity {
             user_id: uid,
             signing_key: sk,

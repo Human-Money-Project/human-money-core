@@ -100,7 +100,7 @@ fn wh4_04_501_init_without_attributed_creator_must_fail_validation() {
     let female_guarantor_key = SigningKey::from_bytes(&[0x55u8; 32]);
 
     let attacker_did =
-        create_user_id(&attacker_key.verifying_key(), None).expect("attacker DID creation failed");
+        create_user_id(&attacker_key.verifying_key()).expect("attacker DID creation failed");
 
     // --- Decodable identifiers (16-byte nonce) ---
     let nonce_bytes: [u8; 16] = core::array::from_fn(|i| (i as u8) ^ 0x41);
@@ -202,7 +202,7 @@ fn wh4_04_501_init_without_attributed_creator_must_fail_validation() {
     // none of them is bound to any issuer identity.
     for (key, gender) in [(&male_guarantor_key, "1"), (&female_guarantor_key, "2")] {
         let guarantor_did =
-            create_user_id(&key.verifying_key(), None).expect("guarantor DID creation failed");
+            create_user_id(&key.verifying_key()).expect("guarantor DID creation failed");
         let mut sig = VoucherSignature {
             voucher_id: voucher.voucher_id.clone(),
             signature_id: String::new(),
@@ -305,7 +305,7 @@ fn build_wh4_502_two_tx_voucher(t_init: &str, t_transfer: &str) -> Voucher {
     let next_output_key = SigningKey::from_bytes(&[0x63u8; 32]); // transfer output anchor
 
     let attacker_did =
-        create_user_id(&attacker_key.verifying_key(), None).expect("attacker DID creation failed");
+        create_user_id(&attacker_key.verifying_key()).expect("attacker DID creation failed");
 
     // --- Decodable identifiers ---
     let nonce_bytes: [u8; 16] = core::array::from_fn(|i| (i as u8) ^ 0x72);
@@ -564,7 +564,6 @@ fn wh4_04_k4_committed_multi_send_must_not_silently_lose_forensics() {
 
     let recipient_did = human_money_core::services::crypto::create_user_id(
         &SigningKey::from_bytes(&[0x7Au8; 32]).verifying_key(),
-        None,
     )
     .expect("recipient DID creation failed");
 

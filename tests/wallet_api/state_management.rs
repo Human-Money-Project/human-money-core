@@ -230,12 +230,9 @@ fn build_test_v4_spend_tx(
     .unwrap();
 
     let (chg_pub_hash, chg_commit_hash) = if t_type == "split" {
-        let chg_sk = crypto::derive_deterministic_change_key(
-            &sender_identity.signing_key,
-            sender_id,
-            &prev_hash,
-        )
-        .unwrap();
+        let chg_sk =
+            crypto::derive_deterministic_change_key(&sender_identity.signing_key, &prev_hash)
+                .unwrap();
         (
             Some(crypto::get_hash(chg_sk.verifying_key().to_bytes())),
             Some(crypto::get_hash(chg_sk.commitment_bytes().unwrap())),
@@ -266,15 +263,13 @@ fn build_test_v4_spend_tx(
     let created_ms = utils::parse_timestamp_ms(t_time).unwrap();
     let payload = human_money_core::models::voucher::RecipientPayload {
         sender_permanent_did: sender_id.to_string(),
-        target_prefix: recipient_id.split(':').next().unwrap_or("").to_string(),
         timestamp: created_ms / 1000,
         next_key_seed: bs58::encode(recipient_seed).into_string(),
         input_key_seed: Some(bs58::encode(input_seed).into_string()),
     };
     let payload_bytes = utils::to_canonical_json(&payload).unwrap();
     new_tx.privacy_guard = Some(
-        crypto::encrypt_recipient_payload(payload_bytes.as_bytes(), &recipient_ed_pk, recipient_id)
-            .unwrap(),
+        crypto::encrypt_recipient_payload(payload_bytes.as_bytes(), &recipient_ed_pk).unwrap(),
     );
 
     let guard_hash = human_money_core::services::l2_gateway::privacy_guard_commitment(

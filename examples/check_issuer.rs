@@ -8,6 +8,6 @@ use human_money_core::services::crypto;
 
 fn main() {
     let (public_key, _) = crypto::generate_ed25519_keypair_for_tests(Some("freetaler-issuer"));
-    let user_id = crypto::create_user_id(&public_key, Some("0")).unwrap();
+    let user_id = crypto::create_user_id(&public_key).unwrap();
     println!("User ID: {}", user_id);
 }

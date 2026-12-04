@@ -1463,7 +1463,6 @@ mod tests {
         let mut bob_wallet = crate::Wallet::new_from_mnemonic(
             &ACTORS.bob.mnemonic,
             ACTORS.bob.passphrase,
-            ACTORS.bob.prefix,
             crate::MnemonicLanguage::English,
             "bob-dev".into(),
             false,

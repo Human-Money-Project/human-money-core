@@ -43,7 +43,6 @@ export const SigningView: React.FC<SigningViewProps> = ({
 }) => {
   const { t } = useLanguage();
   const [mnemonic, setMnemonic] = useState<string>('');
-  const [prefix, setPrefix] = useState<string>('0');
   const [derivedIssuerId, setDerivedIssuerId] = useState<string>('');
   const [isSigning, setIsSigning] = useState<boolean>(false);
   const [signError, setSignError] = useState<string | null>(null);
@@ -70,7 +69,7 @@ export const SigningView: React.FC<SigningViewProps> = ({
       try {
         const isValid = await wasm.validateMnemonic(trimmed);
         if (isValid) {
-          const id = await wasm.deriveIssuerId(trimmed, prefix.trim() || '0');
+          const id = await wasm.deriveIssuerId(trimmed);
           if (active) {
             setDerivedIssuerId(id);
             setSignError(null);
@@ -87,7 +86,7 @@ export const SigningView: React.FC<SigningViewProps> = ({
     return () => {
       active = false;
     };
-  }, [mnemonic, prefix, wasm]);
+  }, [mnemonic, wasm]);
 
   const handleSign = async () => {
     if (!mnemonic.trim()) {
@@ -106,7 +105,7 @@ export const SigningView: React.FC<SigningViewProps> = ({
         return;
       }
 
-      const res = await wasm.signStandard(standard, mnemonic.trim(), prefix.trim() || '0');
+      const res = await wasm.signStandard(standard, mnemonic.trim());
       onSigned(res);
 
       // Trigger automatic download of signed standard.toml
@@ -209,31 +208,9 @@ export const SigningView: React.FC<SigningViewProps> = ({
       </div>
 
       <div className="signing-grid">
-        {/* Left / Main Column: Configuration & Seed Vault */}
+        {/* Left / Main Column: Seed Vault & Derived Identity */}
         <div className="signing-main-col">
-          {/* 1. Issuer Prefix */}
-          <div className="card prefix-card">
-            <div className="form-group">
-              <label>
-                <span>{t.fieldIssuerPrefix.label}</span>
-                <FieldTooltip explanation={t.fieldIssuerPrefix} zone="crypto" />
-                <span className="help-text-inline">— {t.fieldIssuerPrefix.placeholder}</span>
-              </label>
-              <input
-                type="text"
-                value={prefix}
-                onChange={(e) => setPrefix(e.target.value)}
-                placeholder={t.fieldIssuerPrefix.placeholder}
-                maxLength={4}
-                style={{ width: '120px', fontFamily: 'var(--font-mono)' }}
-              />
-              <span className="help-text">
-                {t.fieldIssuerPrefix.helpText}
-              </span>
-            </div>
-          </div>
-
-          {/* 2. Seed Vault */}
+          {/* 1. Seed Vault */}
           <div className="card seed-vault-card">
             <SeedVault
               wasm={wasm}
@@ -242,7 +219,7 @@ export const SigningView: React.FC<SigningViewProps> = ({
             />
           </div>
 
-          {/* 3. Derived Identity Info Card */}
+          {/* 2. Derived Identity Info Card */}
           <div className="card identity-card">
             <div className="identity-header-row">
               <h3 style={{ fontSize: '0.95rem', fontWeight: 600, margin: 0, display: 'flex', alignItems: 'center', gap: '0.4rem', color: 'var(--text-secondary)' }}>

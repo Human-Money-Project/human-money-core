@@ -345,7 +345,6 @@ fn seed_recovery_profile(
         name,
         &actor.mnemonic,
         actor.passphrase,
-        actor.prefix,
         pw,
         MnemonicLanguage::English,
         format!("dev-{name}"),

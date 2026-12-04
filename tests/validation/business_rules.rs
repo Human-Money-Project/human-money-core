@@ -582,7 +582,6 @@ mod behavioral_rules {
         /// Sets up a test environment with the required actors and standards.
         struct TestSetup {
             creator_pc: &'static test_utils::TestUser,
-            creator_mobil: test_utils::TestUser,
             user_b: &'static test_utils::TestUser,
             user_c: &'static test_utils::TestUser,
             standard_a: (human_money_core::VoucherStandardDefinition, String), // P1Y Firewall
@@ -593,13 +592,6 @@ mod behavioral_rules {
             let creator_pc = &ACTORS.alice;
             let user_b = &ACTORS.bob;
             let user_c = &ACTORS.charlie;
-
-            // Creates a "mobile" actor with the same mnemonic (same PK), but different prefix.
-            let creator_mobil = test_utils::user_from_mnemonic_slow(
-                &creator_pc.mnemonic,
-                creator_pc.passphrase,
-                Some("am"), // "alice mobile"
-            );
 
             // Standard A: With 1-year firewall
             let (standard_a, hash_a) = create_custom_standard(&REGULAR_TEST_STANDARD.0, |s| {
@@ -617,7 +609,6 @@ mod behavioral_rules {
 
             TestSetup {
                 creator_pc,
-                creator_mobil,
                 user_b,
                 user_c,
                 standard_a: (standard_a, hash_a),
@@ -750,47 +741,6 @@ mod behavioral_rules {
                 VoucherCoreError::InvalidValidityDuration(msg)
                 if msg.contains("less than the required minimum remaining duration")
             ));
-        }
-
-        #[test]
-        /// Tests Case 2: Transaction (creator -> creator) succeeds despite expired deadline (SAI exception).
-        fn test_firewall_allows_internal_creator_transfer_when_expired() {
-            let setup = setup();
-            let (standard_a, hash_a) = (&setup.standard_a.0, &setup.standard_a.1);
-            let voucher_data = create_voucher_data(setup.creator_pc, "P2Y");
-            let mut voucher = human_money_core::models::voucher::Voucher::create_with_key(
-                voucher_data,
-                standard_a,
-                hash_a,
-                &setup.creator_pc.signing_key,
-            )
-            .unwrap();
-
-            // Simulate passage of time
-            let now = chrono::Utc::now();
-            let six_months_from_now =
-                human_money_core::services::utils::add_iso8601_duration(now, "P6M").unwrap();
-            let eighteen_months_ago = now - chrono::Duration::days(540); // ~1.5 years
-            voucher.creation_date =
-                eighteen_months_ago.to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
-            voucher.valid_until =
-                six_months_from_now.to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
-            voucher = update_voucher_hashes_for_test(voucher);
-
-            // Action: Send to Creator_Mobil (same PK, different prefix)
-            let result = SignatureBypassGuard::run(|| {
-                human_money_core::models::voucher::Transaction::create(
-                    &voucher,
-                    standard_a,
-                    &setup.creator_pc.user_id,
-                    &setup.creator_pc.signing_key,
-                    derive_holder_key(&voucher, &setup.creator_pc.signing_key), // Init->Tx1
-                    &setup.creator_mobil.user_id,
-                    "100",
-                    None,
-                )
-            });
-            assert!(result.is_ok());
         }
 
         #[test]

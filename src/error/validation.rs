@@ -281,29 +281,6 @@ pub enum ValidationError {
     )]
     TestVoucherRequiredForStandard { standard_name: String, uuid: String },
 
-    // --- User ID & Identity validation errors ---
-    /// The prefix is too long (maximum 55 characters allowed).
-    #[error("Prefix is too long: {0} characters (maximum is 55).")]
-    PrefixTooLong(usize),
-
-    /// The prefix uses a reserved slot channel suffix/token (such as `delta` or `*-delta`).
-    #[error("Prefix '{0}' is reserved and cannot be used.")]
-    ReservedPrefix(String),
-
-    /// The prefix contains invalid characters.
-    #[error(
-        "Prefix contains invalid characters. Only lowercase letters (a-z), numbers (0-9), and hyphens (-) are allowed."
-    )]
-    InvalidPrefixChars,
-
-    /// The prefix must not start or end with a hyphen.
-    #[error("Prefix must not start or end with a hyphen.")]
-    InvalidPrefixStartEnd,
-
-    /// The prefix must not contain two consecutive hyphens.
-    #[error("Prefix contains consecutive separators (- or :)")]
-    PrefixHasConsecutiveSeparators,
-
     // --- Phase 4: Typed transaction / chain errors ---
     /// Voucher has no transactions.
     #[error("Voucher has no transactions")]

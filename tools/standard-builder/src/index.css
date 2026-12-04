@@ -1103,10 +1103,6 @@ body {
   gap: 1.25rem;
 }
 
-.prefix-card {
-  padding: 1.25rem;
-}
-
 .help-text-inline {
   font-size: 0.75rem;
   color: var(--text-muted);

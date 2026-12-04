@@ -52,8 +52,6 @@ pub enum ScenarioStep {
     CreateProfile {
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        prefix: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         password: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mnemonic: Option<String>,
@@ -329,7 +327,6 @@ fn execute_step(
     match step {
         ScenarioStep::CreateProfile {
             name,
-            prefix,
             password,
             mnemonic,
             gender,
@@ -357,7 +354,6 @@ fn execute_step(
                 &name,
                 &phrase,
                 None,
-                prefix.as_deref(),
                 &pwd,
                 MnemonicLanguage::English,
                 device_id,
@@ -851,7 +847,6 @@ fn print_schema(ctx: &CliContext) -> Result<()> {
         steps: vec![
             ScenarioStep::CreateProfile {
                 name: "Alice".to_string(),
-                prefix: Some("issuer".to_string()),
                 password: Some("alice-pass-123".to_string()),
                 mnemonic: None,
                 gender: Some("female".to_string()),
@@ -860,7 +855,6 @@ fn print_schema(ctx: &CliContext) -> Result<()> {
             },
             ScenarioStep::CreateProfile {
                 name: "Bob".to_string(),
-                prefix: Some("trader".to_string()),
                 password: Some("bob-pass-123".to_string()),
                 mnemonic: None,
                 gender: Some("male".to_string()),
@@ -869,7 +863,6 @@ fn print_schema(ctx: &CliContext) -> Result<()> {
             },
             ScenarioStep::CreateProfile {
                 name: "GuarantorCharlie".to_string(),
-                prefix: Some("guarantor".to_string()),
                 password: Some("charlie-pass-123".to_string()),
                 mnemonic: None,
                 gender: Some("male".to_string()),

@@ -61,12 +61,6 @@ fn attach_test_privacy_guard(
     let seed_b58 = bs58::encode([0x42u8; 32]).into_string();
     let mut payload = human_money_core::models::voucher::RecipientPayload::default();
     payload.sender_permanent_did = sender_id.to_string();
-    payload.target_prefix = recipient
-        .user_id
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_string();
     payload.timestamp = 1625097600; // 2021-07-01 dummy timestamp
     payload.next_key_seed = seed_b58.clone();
     let payload_bytes = serde_json::to_vec(&payload).unwrap();
@@ -81,7 +75,6 @@ fn attach_test_privacy_guard(
         human_money_core::services::crypto::encrypt_recipient_payload(
             &payload_bytes,
             &recipient_pubkey,
-            &recipient.user_id,
         )
         .unwrap(),
     );
@@ -1084,7 +1077,7 @@ fn test_attack_full_transfer_amount_mismatch() {
     let (standard, _) = (&REGULAR_TEST_STANDARD.0, &REGULAR_TEST_STANDARD.1);
     let (public_key, signing_key) =
         crypto::generate_ed25519_keypair_for_tests(Some("creator_stub"));
-    let user_id = crypto::create_user_id(&public_key, Some("cs")).unwrap();
+    let user_id = crypto::create_user_id(&public_key).unwrap();
     let creator_identity = UserIdentity {
         signing_key,
         public_key,
@@ -1195,7 +1188,7 @@ fn test_attack_remainder_in_full_transfer() {
     let (standard, _) = (&REGULAR_TEST_STANDARD.0, &REGULAR_TEST_STANDARD.1);
     let (public_key, signing_key) =
         crypto::generate_ed25519_keypair_for_tests(Some("creator_stub_2"));
-    let user_id = crypto::create_user_id(&public_key, Some("cs2")).unwrap();
+    let user_id = crypto::create_user_id(&public_key).unwrap();
     let creator_identity = UserIdentity {
         signing_key,
         public_key,

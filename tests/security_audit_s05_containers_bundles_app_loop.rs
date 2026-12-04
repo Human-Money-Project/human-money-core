@@ -33,9 +33,9 @@ use humoco_proto::{AnchorAuthority, NominatedBy, derive_bucket, encode_quarter};
 use sha2::Sha256;
 use tempfile::TempDir;
 
-fn test_identity(seed: &str, prefix: Option<&str>) -> UserIdentity {
+fn test_identity(seed: &str) -> UserIdentity {
     let (public_key, signing_key) = generate_ed25519_keypair_for_tests(Some(seed));
-    let user_id = create_user_id(&public_key, prefix).expect("create user_id");
+    let user_id = create_user_id(&public_key).expect("create user_id");
     UserIdentity {
         user_id,
         signing_key,
@@ -105,8 +105,8 @@ fn build_forged_jwe_with_header(
 
 #[test]
 fn s05_f1_container_open_validates_payload_type_jwe_headers_and_plaintext_financial_rejection() {
-    let alice = test_identity("s05-f1-alice", Some("minuto"));
-    let bob = test_identity("s05-f1-bob", Some("minuto"));
+    let alice = test_identity("s05-f1-alice");
+    let bob = test_identity("s05-f1-bob");
 
     // 1. Hand-crafted EncryptionType::None + TransactionBundle must be rejected on open()
     let mut plaintext_bundle = SecureContainer::seal(
@@ -175,8 +175,8 @@ fn s05_f1_container_open_validates_payload_type_jwe_headers_and_plaintext_financ
 
 #[test]
 fn s05_f2_container_signature_integrity_and_bounds_and_debug_redaction() {
-    let alice = test_identity("s05-f2-alice", Some("minuto"));
-    let bob = test_identity("s05-f2-bob", Some("minuto"));
+    let alice = test_identity("s05-f2-alice");
+    let bob = test_identity("s05-f2-bob");
 
     // 1. ContainerConfig::Password Debug redaction
     let cfg = ContainerConfig::Password("super-secret-password-123".to_string());
@@ -260,8 +260,8 @@ fn s05_f2_container_signature_integrity_and_bounds_and_debug_redaction() {
 
 #[test]
 fn s05_f3_bundle_processor_caps_tickets_qcs_and_requires_container_sig_on_non_anonymous_bundle() {
-    let alice = test_identity("s05-f3-alice", Some("minuto"));
-    let bob = test_identity("s05-f3-bob", Some("minuto"));
+    let alice = test_identity("s05-f3-alice");
+    let bob = test_identity("s05-f3-bob");
 
     // 1. Send-side cap: > 5 genesis_tickets rejected
     let dummy_ticket = GenesisTicket {
@@ -332,7 +332,7 @@ fn s05_f3_bundle_processor_caps_tickets_qcs_and_requires_container_sig_on_non_an
 
 #[test]
 fn s05_f4_jws_profile_bounds_strict_header_and_exact_did_key() {
-    let alice = test_identity("s05-f4-alice", None);
+    let alice = test_identity("s05-f4-alice");
     let profile = PublicProfile {
         id: Some(alice.user_id.clone()),
         first_name: Some("Alice".to_string()),
@@ -606,7 +606,7 @@ fn s05_f6_open_voucher_signing_request_requires_non_empty_container_signature() 
         anchor_delegations_json: None,
     };
     let mut cleartext = SecureContainer::seal(
-        &test_identity("unsigned-cleartext", Some("minuto")),
+        &test_identity("unsigned-cleartext"),
         &ContainerConfig::Cleartext,
         serde_json::to_string(&sign_req_bundle).unwrap().as_bytes(),
         PayloadType::VoucherForSigning,
@@ -994,9 +994,9 @@ fn s05_q1_access_mode_gates_and_root_mig_sig_verification() {
 
 #[test]
 fn s05_q3_secure_container_kek_binds_epk_and_recipient_transcript() {
-    let alice = test_identity("s05-q3-alice", None);
-    let bob = test_identity("s05-q3-bob", None);
-    let carol = test_identity("s05-q3-carol", None);
+    let alice = test_identity("s05-q3-alice");
+    let bob = test_identity("s05-q3-bob");
+    let carol = test_identity("s05-q3-carol");
 
     let honest = SecureContainer::seal(
         &alice,

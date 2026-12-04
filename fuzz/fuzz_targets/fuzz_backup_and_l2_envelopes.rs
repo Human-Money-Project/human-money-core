@@ -43,7 +43,6 @@ fuzz_target!(|data: &[u8]| {
         &BackupRestoreCredentials::Mnemonic {
             phrase: "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
             passphrase: None,
-            prefix: None,
             language: human_money_core::MnemonicLanguage::English,
         },
     );

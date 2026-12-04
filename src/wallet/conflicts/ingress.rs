@@ -1197,7 +1197,7 @@ impl Wallet {
                     {
                         let pk_bytes = point.compress().to_bytes();
                         if let Ok(pk) = ed25519_dalek::VerifyingKey::from_bytes(&pk_bytes)
-                            && let Ok(did_id) = crate::services::crypto::create_user_id(&pk, None)
+                            && let Ok(did_id) = crate::services::crypto::create_user_id(&pk)
                         {
                             offender_id = did_id;
                             break 'extraction;

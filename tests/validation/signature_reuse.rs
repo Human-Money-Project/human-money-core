@@ -65,14 +65,8 @@ fn test_prevent_signature_reuse_in_init() {
     bad_tx.t_time = shifted_dt.to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
 
     let nonce_bytes = bs58::decode(&voucher2.voucher_nonce).into_vec().unwrap();
-    let creator_prefix = identity.user_id.split(':').next().unwrap();
-    let (genesis_secret, _) = derive_ephemeral_key_pair(
-        &identity.signing_key,
-        &nonce_bytes,
-        "genesis",
-        Some(creator_prefix),
-    )
-    .unwrap();
+    let (genesis_secret, _) =
+        derive_ephemeral_key_pair(&identity.signing_key, &nonce_bytes, "genesis").unwrap();
     bad_tx = resign_transaction_ext(
         bad_tx,
         &identity.signing_key,
@@ -103,77 +97,8 @@ fn test_prevent_signature_reuse_in_init() {
     }
 }
 
-/// Attack invariant: `verify_signatures` accepts distinct keys (baseline) and rejects a
-/// guarantor sharing the creator's public key under a different prefix with `DuplicateIdentityDetected`.
-#[test]
-fn test_reject_same_key_different_prefix() {
-    set_signature_bypass(false);
-    let (standard, standard_hash) = (BASE_STANDARD.0.clone(), BASE_STANDARD.1.clone());
-
-    let identity = &ACTORS.issuer;
-    let creator = human_money_core::models::profile::PublicProfile {
-        id: Some(identity.user_id.clone()),
-        ..Default::default()
-    };
-    let voucher_data = create_minuto_voucher_data(creator.clone());
-
-    let mut voucher = human_money_core::models::voucher::Voucher::create_with_key(
-        voucher_data,
-        &standard,
-        &standard_hash,
-        &identity.signing_key,
-    )
-    .unwrap();
-
-    let g1 = &ACTORS.guarantor1;
-    let g2 = &ACTORS.guarantor2;
-    voucher.signatures.push(create_guarantor_signature(
-        &voucher,
-        g1,
-        "G1",
-        "guarantor",
-        "1",
-    ));
-    voucher.signatures.push(create_guarantor_signature(
-        &voucher,
-        g2,
-        "G2",
-        "guarantor",
-        "2",
-    ));
-    validate_voucher_against_standard(&voucher, &standard)
-        .expect("distinct creator/guarantor keys baseline must pass");
-
-    voucher.signatures.pop();
-    let mut fake_g2 = identity.clone();
-    fake_g2.identity.user_id = human_money_core::services::crypto::create_user_id(
-        &fake_g2.identity.public_key,
-        Some("private-fake"),
-    )
-    .unwrap();
-
-    voucher.signatures.push(create_guarantor_signature(
-        &voucher,
-        &fake_g2,
-        "G2",
-        "guarantor",
-        "2",
-    ));
-
-    match validate_voucher_against_standard(&voucher, &standard) {
-        Err(VoucherCoreError::Validation(ValidationError::DuplicateIdentityDetected {
-            ref signer_id,
-        })) if signer_id == &fake_g2.identity.user_id => {}
-        other => panic!(
-            "Expected ValidationError::DuplicateIdentityDetected for '{}', got {:?}",
-            fake_g2.identity.user_id, other
-        ),
-    }
-}
-
 /// Attack invariant: `verify_signatures` accepts distinct guarantor keys (baseline) and
-/// rejects a second guarantor reusing the first guarantor's public key under a different
-/// prefix with `DuplicateIdentityDetected`.
+/// rejects a second guarantor reusing the first guarantor's identity with `DuplicateIdentityDetected`.
 #[test]
 fn test_reject_two_guarantors_same_key() {
     set_signature_bypass(false);
@@ -214,12 +139,7 @@ fn test_reject_two_guarantors_same_key() {
         .expect("distinct guarantor keys baseline must pass");
 
     voucher.signatures.pop();
-    let mut fake_g2 = g1.clone();
-    fake_g2.identity.user_id = human_money_core::services::crypto::create_user_id(
-        &fake_g2.identity.public_key,
-        Some("private-fake"),
-    )
-    .unwrap();
+    let fake_g2 = g1.clone();
 
     voucher.signatures.push(create_guarantor_signature(
         &voucher,

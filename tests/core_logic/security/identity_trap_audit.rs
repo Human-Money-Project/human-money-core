@@ -184,8 +184,8 @@ fn test_honest_double_spend_identity_always_recovered() {
         .expect("recovered point must decompress to a valid VerifyingKey");
     assert_eq!(ver_key, original_ver_key);
 
-    let expected_user_id = create_user_id(&original_ver_key, None).unwrap();
-    let reconstructed_user_id = create_user_id(&ver_key, None).unwrap();
+    let expected_user_id = create_user_id(&original_ver_key).unwrap();
+    let reconstructed_user_id = create_user_id(&ver_key).unwrap();
     assert_eq!(reconstructed_user_id, expected_user_id);
 }
 
@@ -299,19 +299,18 @@ fn test_forged_witness_without_key_knowledge_rejected() {
     }
 }
 
-/// Test 5: test_ds_tag_prefix_independent
+/// Test 5: test_ds_tag_and_collision_extraction
 #[test]
-fn test_ds_tag_prefix_independent() {
-    let (root_pub, root_sk) = generate_ed25519_keypair_for_tests(Some("sai_ds_tag_root"));
-    let mobile_id = create_user_id(&root_pub, Some("mobile")).unwrap();
-    let pc_id = create_user_id(&root_pub, Some("pc")).unwrap();
+fn test_ds_tag_and_collision_extraction() {
+    let (root_pub, root_sk) = generate_ed25519_keypair_for_tests(Some("sst_ds_tag_root"));
+    let root_id = create_user_id(&root_pub).unwrap();
     let expected_point = ed25519_pk_to_curve_point(&root_pub).unwrap();
 
     let (standard, standard_hash) = (&REGULAR_TEST_STANDARD.0, &REGULAR_TEST_STANDARD.1);
     let voucher = Voucher::create_with_key(
         NewVoucherData {
             creator_profile: PublicProfile {
-                id: Some(mobile_id.clone()),
+                id: Some(root_id.clone()),
                 ..Default::default()
             },
             nominal_value: ValueDefinition {
@@ -329,11 +328,11 @@ fn test_ds_tag_prefix_independent() {
 
     let holder_key = derive_holder_key(&voucher, &root_sk);
 
-    // Spend the exact same input under two different SAI prefixes for the same root keypair.
-    let (v_mobile, _) = Transaction::create(
+    // Spend the exact same input twice to distinct recipients.
+    let (v_bob, _) = Transaction::create(
         &voucher,
         standard,
-        &mobile_id,
+        &root_id,
         &root_sk,
         &holder_key,
         &ACTORS.bob.identity.user_id,
@@ -341,10 +340,10 @@ fn test_ds_tag_prefix_independent() {
         Some(false),
     )
     .unwrap();
-    let (v_pc, _) = Transaction::create(
+    let (v_charlie, _) = Transaction::create(
         &voucher,
         standard,
-        &pc_id,
+        &root_id,
         &root_sk,
         &holder_key,
         &ACTORS.charlie.identity.user_id,
@@ -353,31 +352,31 @@ fn test_ds_tag_prefix_independent() {
     )
     .unwrap();
 
-    let tx_mobile = v_mobile.transactions.last().unwrap();
-    let tx_pc = v_pc.transactions.last().unwrap();
-    let trap_mobile = tx_mobile.trap_data.as_ref().unwrap();
-    let trap_pc = tx_pc.trap_data.as_ref().unwrap();
+    let tx_bob = v_bob.transactions.last().unwrap();
+    let tx_charlie = v_charlie.transactions.last().unwrap();
+    let trap_bob = tx_bob.trap_data.as_ref().unwrap();
+    let trap_charlie = tx_charlie.trap_data.as_ref().unwrap();
 
     assert_eq!(
-        trap_mobile.ds_tag, trap_pc.ds_tag,
-        "Double-spends across distinct SAI prefixes must yield the exact same ds_tag"
+        trap_bob.ds_tag, trap_charlie.ds_tag,
+        "Double-spends of same input must yield identical ds_tag"
     );
     assert_eq!(
-        trap_mobile.ds_tag,
+        trap_bob.ds_tag,
         get_ds_tag(
-            &tx_mobile.prev_hash,
-            tx_mobile.sender_ephemeral_pub.as_deref().unwrap()
+            &tx_bob.prev_hash,
+            tx_bob.sender_ephemeral_pub.as_deref().unwrap()
         )
         .unwrap(),
         "ds_tag must commit exclusively to Base58-decoded (prev_hash, sender_ephemeral_pub)"
     );
 
-    let fp_mobile = create_fingerprint_for_transaction(tx_mobile, &v_mobile).unwrap();
-    let fp_pc = create_fingerprint_for_transaction(tx_pc, &v_pc).unwrap();
+    let fp_bob = create_fingerprint_for_transaction(tx_bob, &v_bob).unwrap();
+    let fp_charlie = create_fingerprint_for_transaction(tx_charlie, &v_charlie).unwrap();
     assert_eq!(
-        extract_sst_v5_identity(&fp_mobile, &fp_pc).unwrap(),
+        extract_sst_v5_identity(&fp_bob, &fp_charlie).unwrap(),
         expected_point,
-        "Autonomous collision extraction must recover the permanent root key across SAI prefixes"
+        "Autonomous collision extraction must recover the permanent root key"
     );
 }
 
@@ -735,7 +734,7 @@ fn test_wallet_gossip_drops_junk_proofs_and_unmasks_valid_conflict() {
         .unwrap();
     assert_eq!(
         proof.offender_id,
-        create_user_id(&sender.public_key, None).unwrap()
+        create_user_id(&sender.public_key).unwrap()
     );
 }
 

@@ -1391,7 +1391,6 @@ mod tests {
             "Test Profile",
             mnemonic,
             None,
-            Some("test"),
             "password123",
             MnemonicLanguage::English,
             "device-id".to_string(),
@@ -1416,7 +1415,7 @@ schema_version = 1
 [immutable.identity]
 uuid = "test-standard-uuid-12345"
 name = "Test Currency Standard"
-issuer_id = "0:riw@did:key:z6Mki8QqVMb66hjtTwcceVXbZuSHTk61jqiprRvEhuotZmSA"
+issuer_id = "did:key:z6Mki8QqVMb66hjtTwcceVXbZuSHTk61jqiprRvEhuotZmSA"
 
 [immutable.blueprint]
 unit = "TestUnit"
@@ -1731,7 +1730,6 @@ signature = "placeholder"
             "Bob Profile",
             bob_mnemonic,
             None,
-            Some("bob"),
             "password123",
             MnemonicLanguage::English,
             "device-bob".to_string(),
@@ -1774,7 +1772,6 @@ signature = "placeholder"
             "Bob Profile",
             bob_mnemonic,
             None,
-            Some("bob"),
             "password123",
             MnemonicLanguage::English,
             "device-bob".to_string(),
@@ -1825,7 +1822,6 @@ signature = "placeholder"
             "Bob Profile",
             bob_mnemonic,
             None,
-            Some("bob"),
             "password123",
             MnemonicLanguage::English,
             "device-bob".to_string(),

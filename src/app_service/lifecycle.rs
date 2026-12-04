@@ -244,7 +244,6 @@ impl AppService {
     /// * `profile_name` - The human-readable name for the new profile. Must be unique.
     /// * `mnemonic` - The BIP-39 mnemonic phrase for generating master keys.
     /// * `passphrase` - An optional additional passphrase for the mnemonic.
-    /// * `user_prefix` - An optional prefix for the `did:key`-based user ID.
     /// * `password` - The password used to encrypt the new wallet.
     #[allow(clippy::too_many_arguments)]
     pub fn create_profile(
@@ -252,7 +251,6 @@ impl AppService {
         profile_name: &str,
         mnemonic: &str,
         passphrase: Option<&str>,
-        user_prefix: Option<&str>,
         password: &str,
         language: MnemonicLanguage,
         local_instance_id: String,
@@ -268,9 +266,6 @@ impl AppService {
             }));
         }
 
-        let normalized_prefix = crate::crypto::normalize_and_validate_prefix(user_prefix)?;
-        let normalized_prefix_ref = normalized_prefix.as_deref();
-
         let profiles = self.list_profiles()?;
         if profiles.iter().any(|p| p.profile_name == profile_name) {
             return Err(Error::ProfileAlreadyExists(format!(
@@ -279,7 +274,7 @@ impl AppService {
             )));
         }
 
-        let folder_name = Self::derive_folder_name(mnemonic, passphrase, normalized_prefix_ref);
+        let folder_name = Self::derive_folder_name(mnemonic, passphrase);
         let profile_path = self.base_storage_path.join(&folder_name);
 
         // --- SECURITY GUARD: Detect bad instance_id storage ---
@@ -294,7 +289,6 @@ impl AppService {
         let (mut wallet, identity) = Wallet::new_from_mnemonic(
             mnemonic,
             passphrase,
-            normalized_prefix_ref,
             language,
             local_instance_id.clone(),
             retain_mnemonic,
@@ -1744,7 +1738,6 @@ mod tests {
                 "Bob",
                 &ACTORS.bob.mnemonic,
                 None,
-                Some("bo"),
                 "pw456",
                 MnemonicLanguage::English,
                 "test-id".to_string(),
@@ -1836,7 +1829,6 @@ mod tests {
                 "Beta",
                 &ACTORS.bob.mnemonic,
                 None,
-                Some("bo"),
                 "pw456",
                 MnemonicLanguage::English,
                 "test-id".to_string(),

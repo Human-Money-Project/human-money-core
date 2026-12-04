@@ -884,7 +884,7 @@ mod security_audit_module_01 {
 
         let offender_sk = fresh_key();
         let offender_did =
-            human_money_core::services::crypto::create_user_id(&offender_sk.verifying_key(), None)
+            human_money_core::services::crypto::create_user_id(&offender_sk.verifying_key())
                 .unwrap();
         let prev_hash_b58 = random_b58_32();
         let (trap_a, t_id_a, trap_b, t_id_b, ds_tag, eph_b58, eph_key) =
@@ -1862,7 +1862,7 @@ mod security_audit_module_01 {
             trap_manager::extract_sst_v5_identity(&fp_a, &fp_b).expect("honest pair must extract");
         assert_eq!(extracted, offender_point);
         let offender_did =
-            human_money_core::services::crypto::create_user_id(&offender_sk.verifying_key(), None)
+            human_money_core::services::crypto::create_user_id(&offender_sk.verifying_key())
                 .unwrap();
 
         // Third shard: structurally valid (decompressable point + canonical
@@ -2326,7 +2326,9 @@ mod security_audit_module_01 {
         recipient_id: &str,
     ) -> (human_money_core::Voucher, String, String) {
         let (carrier_std, carrier_hash) =
-            human_money_core::test_utils::create_custom_standard(&REGULAR_TEST_STANDARD.0, |_| {});
+            human_money_core::test_utils::create_custom_standard(&REGULAR_TEST_STANDARD.0, |s| {
+                s.immutable.identity.uuid = "gossip-carrier-v1".to_string();
+            });
         let v0 = human_money_core::Voucher::create_with_key(
             human_money_core::models::voucher::NewVoucherData {
                 creator_profile: human_money_core::models::profile::PublicProfile {
@@ -3025,7 +3027,7 @@ mod security_audit_module_01 {
         let offender_sk = fresh_key();
         let offender_point = identity_point_of(&offender_sk);
         let expected_did =
-            human_money_core::services::crypto::create_user_id(&offender_sk.verifying_key(), None)
+            human_money_core::services::crypto::create_user_id(&offender_sk.verifying_key())
                 .unwrap();
 
         // Genuine double spend: same input anchor, two distinct forks.

@@ -30,7 +30,6 @@ fn setup_creator_profile(
         "Alice Creator",
         &mnemonic,
         None,
-        Some("al"),
         master_pw,
         MnemonicLanguage::English,
         device_id.into(),
@@ -324,7 +323,6 @@ fn test_wipe_secondary_auth_slot_preserves_integrity_and_backups_exclude_seconda
             &BackupRestoreCredentials::Mnemonic {
                 phrase: &mnemonic,
                 passphrase: None,
-                prefix: Some("al"),
                 language: MnemonicLanguage::English,
             },
         )
@@ -347,7 +345,6 @@ fn test_wipe_secondary_auth_slot_preserves_integrity_and_backups_exclude_seconda
             BackupRestoreCredentials::Mnemonic {
                 phrase: &mnemonic,
                 passphrase: None,
-                prefix: Some("al"),
                 language: MnemonicLanguage::English,
             },
             "Restored-Master-99",

@@ -945,7 +945,7 @@ fn a2_2_begin_checkout_does_not_persist_manifest_on_error() {
 }
 
 #[test]
-fn a2_3_prefixed_sai_self_clone_detected_in_reconciliation() {
+fn a2_3_self_clone_detected_in_reconciliation_without_own_fingerprints() {
     let dir = tempdir().unwrap();
     let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 
@@ -955,7 +955,6 @@ fn a2_3_prefixed_sai_self_clone_detected_in_reconciliation() {
             "Cafe",
             mnemonic,
             None,
-            Some("cafe"),
             PW,
             MnemonicLanguage::English,
             "dev-cafe".into(),
@@ -969,7 +968,6 @@ fn a2_3_prefixed_sai_self_clone_detected_in_reconciliation() {
             "Shop",
             mnemonic,
             None,
-            Some("shop"),
             PW,
             MnemonicLanguage::English,
             "dev-shop".into(),
@@ -1054,7 +1052,7 @@ fn a2_3_prefixed_sai_self_clone_detected_in_reconciliation() {
     );
     let competing_entry = build_hop_lock_entry(&spent_competing, 1, &outputs, None, 0).unwrap();
 
-    // Put `spent_hop1` into `shop_app`'s wallet WITHOUT `own_fingerprints` so only `same_root_identity`
+    // Put `spent_hop1` into `shop_app`'s wallet WITHOUT `own_fingerprints` so only key-equality
     // recognizes that `cafe_app` and `shop_app` share the same permanent Ed25519 root key!
     let rec = {
         let (shop_w, shop_id) = shop_app.get_unlocked_mut_for_test();
@@ -1083,7 +1081,7 @@ fn a2_3_prefixed_sai_self_clone_detected_in_reconciliation() {
             ));
             assert!(
                 w.proof_store.proofs.is_empty(),
-                "Prefixed SAI sibling must be recognized via same_root_identity and must NOT store a self-accusing ProofStoreEntry"
+                "Cloned-seed device must recognize self-spend by user_id and must NOT store a self-accusing ProofStoreEntry"
             );
         })
         .unwrap();

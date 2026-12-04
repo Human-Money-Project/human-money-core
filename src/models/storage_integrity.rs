@@ -171,7 +171,7 @@ mod tests {
     fn test_identity() -> UserIdentity {
         let (public_key, signing_key) =
             generate_ed25519_keypair_for_tests(Some("integrity_test_seed"));
-        let user_id = create_user_id(&public_key, Some("test")).unwrap();
+        let user_id = create_user_id(&public_key).unwrap();
         UserIdentity {
             signing_key,
             public_key,
@@ -251,7 +251,7 @@ mod tests {
         // 6. Wrong signer identity and tampered payload must both yield InvalidSignature
         let (wrong_pub, _) =
             crate::services::crypto::generate_ed25519_keypair_for_tests(Some("wrong-signer"));
-        let wrong_user_id = crate::services::crypto::create_user_id(&wrong_pub, None).unwrap();
+        let wrong_user_id = crate::services::crypto::create_user_id(&wrong_pub).unwrap();
         let report_wrong_signer = record
             .verify(&seal, item_hashes.clone(), &wrong_user_id)
             .unwrap();

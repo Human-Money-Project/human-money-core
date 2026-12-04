@@ -212,7 +212,6 @@ impl Wallet {
                 match crate::services::crypto::decrypt_recipient_payload(
                     guard_base64,
                     &identity.signing_key,
-                    &identity.user_id,
                 ) {
                     Ok(decrypted_payload_bytes) => {
                         match serde_json::from_slice::<crate::models::voucher::RecipientPayload>(
@@ -472,22 +471,9 @@ impl Wallet {
 
         let mut resolved_overrides: Vec<(&str, Option<String>)> = Vec::new();
 
-        let is_same_identity = |a: &str, b: &str| -> bool {
-            if a == b {
-                true
-            } else {
-                match (
-                    crate::services::crypto::get_pubkey_from_user_id(a),
-                    crate::services::crypto::get_pubkey_from_user_id(b),
-                ) {
-                    (Ok(pk_a), Ok(pk_b)) => pk_a == pk_b,
-                    _ => false,
-                }
-            }
-        };
-
+        let target_offender = offender_id.trim();
         for entry in self.proof_store.proofs.values() {
-            if is_same_identity(&entry.proof.offender_id, offender_id) {
+            if entry.proof.offender_id.trim() == target_offender {
                 if entry.local_override {
                     resolved_overrides.push((&entry.proof.proof_id, entry.local_note.clone()));
                 } else {
@@ -1352,11 +1338,6 @@ fn resolve_pubkey_bytes(user_id: &str) -> Option<[u8; 32]> {
     crate::services::crypto::ValidatedUserId::parse_exact(user_id)
         .map(|v| v.public_key().to_bytes())
         .ok()
-        .or_else(|| {
-            crate::services::crypto::get_pubkey_from_user_id(user_id)
-                .map(|pk| pk.to_bytes())
-                .ok()
-        })
 }
 
 fn format_public_profile_name(profile: &crate::models::profile::PublicProfile) -> Option<String> {

@@ -324,27 +324,24 @@ impl ValidationPipeline {
             }
 
             let decoded_payload = if let Some(guard_base64) = &last_tx.privacy_guard {
-                let decrypted_payload_bytes = match decrypt_recipient_payload(
-                    guard_base64,
-                    &identity.signing_key,
-                    &identity.user_id,
-                ) {
-                    Ok(bytes) => bytes,
-                    Err(e) => {
-                        if last_tx.recipient_id == ANONYMOUS_ID {
-                            return Err(VoucherCoreError::BundleRecipientMismatch {
-                                expected: own_user_id.clone(),
-                                found: "anonymous_but_payload_decryption_failed".to_string(),
-                            });
+                let decrypted_payload_bytes =
+                    match decrypt_recipient_payload(guard_base64, &identity.signing_key) {
+                        Ok(bytes) => bytes,
+                        Err(e) => {
+                            if last_tx.recipient_id == ANONYMOUS_ID {
+                                return Err(VoucherCoreError::BundleRecipientMismatch {
+                                    expected: own_user_id.clone(),
+                                    found: "anonymous_but_payload_decryption_failed".to_string(),
+                                });
+                            }
+                            return Err(VoucherCoreError::Validation(
+                                ValidationError::PrivacyGuardDecryptionFailed(format!(
+                                    "Decryption failed: {}",
+                                    e
+                                )),
+                            ));
                         }
-                        return Err(VoucherCoreError::Validation(
-                            ValidationError::PrivacyGuardDecryptionFailed(format!(
-                                "Decryption failed: {}",
-                                e
-                            )),
-                        ));
-                    }
-                };
+                    };
 
                 let payload = serde_json::from_slice::<crate::models::voucher::RecipientPayload>(
                     &decrypted_payload_bytes,

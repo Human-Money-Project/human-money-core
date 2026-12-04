@@ -182,12 +182,9 @@ pub fn verify_and_import_jws_profile(
 ///   trailing-garbage aliases such as `did:key:z<valid-key><extra>` that map
 ///   to the same key but are different identity strings (malleable IDs would
 ///   break equality-based authorization logic).
-/// * It transparently supports prefixed SAI user IDs
-///   (`prefix:checksum@did:key:z...`), the normal output of `create_user_id`,
-///   so exported profiles can be re-imported losslessly.
 ///
 /// # Arguments
-/// * `did_key` - The did:key URI or prefixed SAI user ID.
+/// * `did_key` - The canonical `did:key:z...` URI.
 ///
 /// # Returns
 /// The EdPublicKey or an error.

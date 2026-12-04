@@ -29,9 +29,7 @@ use human_money_core::models::signature::DetachedSignature;
 use human_money_core::models::voucher::{
     Transaction, TrapData, ValueDefinition, Voucher, VoucherSignature,
 };
-use human_money_core::services::crypto::{
-    derive_ephemeral_key_pair, get_hash, get_prefix_from_user_id,
-};
+use human_money_core::services::crypto::{derive_ephemeral_key_pair, get_hash};
 use human_money_core::services::mnemonic::MnemonicLanguage;
 use human_money_core::services::utils::to_canonical_json;
 use human_money_core::test_utils::{
@@ -586,9 +584,8 @@ fn stage1_store_phantom_as_endorsed(
         let nonce_bytes = bs58::decode(&phantom.voucher_nonce)
             .into_vec()
             .expect("decode voucher_nonce");
-        let prefix = get_prefix_from_user_id(&minter.user_id);
         let (genesis_secret, _) =
-            derive_ephemeral_key_pair(&minter.signing_key, &nonce_bytes, "genesis", prefix)
+            derive_ephemeral_key_pair(&minter.signing_key, &nonce_bytes, "genesis")
                 .expect("derive genesis key");
         let mut tx = phantom.transactions[0].clone();
         tx.t_time = poisoned.to_string();

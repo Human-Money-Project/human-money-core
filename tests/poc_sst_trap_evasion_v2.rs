@@ -811,7 +811,7 @@ fn stealth_history_keeps_prior_senders_and_receipts_private() {
         .unwrap();
     let wire = serde_json::to_string(&third).unwrap();
     for prior in [bob, charlie] {
-        let root = crypto::create_user_id(&prior.public_key, None).unwrap();
+        let root = crypto::create_user_id(&prior.public_key).unwrap();
         assert!(
             !wire.contains(&root),
             "prior sender identities must stay inside encrypted handovers"
@@ -841,9 +841,8 @@ fn all_output_types_have_the_same_unambiguous_owner_binding() {
     let fake = &ACTORS.charlie.identity;
     let keys = [
         crypto::derive_owned_ephemeral_key(&owner.signing_key, &[41; 32]).unwrap(),
-        crypto::derive_deterministic_change_key(&owner.signing_key, &owner.user_id, "previous")
-            .unwrap(),
-        crypto::derive_holder_ephemeral_key(&owner.signing_key, &[42; 16], Some("bob")).unwrap(),
+        crypto::derive_deterministic_change_key(&owner.signing_key, "previous").unwrap(),
+        crypto::derive_holder_ephemeral_key(&owner.signing_key, &[42; 16]).unwrap(),
     ];
     for key in keys {
         let seed = key.input_seed().unwrap();

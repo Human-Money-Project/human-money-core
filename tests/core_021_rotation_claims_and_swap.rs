@@ -181,10 +181,8 @@ fn build_anchored_voucher_with_two_guarantors(
     }
 
     let nonce_bytes = decode_bs58_fixed::<16>(&voucher.voucher_nonce, "voucher_nonce").unwrap();
-    let id_prefix =
-        crypto::get_prefix_from_user_id(voucher.transactions[0].sender_id.as_deref().unwrap());
     let init_sender_ephem =
-        crypto::derive_holder_ephemeral_key(&creator.signing_key, &nonce_bytes, id_prefix).unwrap();
+        crypto::derive_holder_ephemeral_key(&creator.signing_key, &nonce_bytes).unwrap();
     (voucher, init_sender_ephem)
 }
 
@@ -461,7 +459,6 @@ fn test_core021_3rev_chain_drawer_voucher_and_monotonic_manifest() {
         &creator_id.signing_key,
         &decode_bs58_fixed::<16>(&voucher.voucher_nonce, "voucher_nonce").unwrap(),
         "genesis",
-        crypto::get_prefix_from_user_id(&creator_id.user_id),
     )
     .unwrap();
     let init_proof = human_money_core::services::l2_causality::create_output_proof(
@@ -572,7 +569,6 @@ fn test_core021_3rev_chain_drawer_voucher_and_monotonic_manifest() {
         "drawer-test",
         test_utils::mnemonics::BOB,
         None,
-        Some("bo"),
         "pw",
         MnemonicLanguage::English,
         "dev1".into(),
@@ -607,7 +603,6 @@ fn setup_bob_app_with_anchored_voucher(
             "bob",
             test_utils::mnemonics::BOB,
             None,
-            Some("bo"),
             "pw",
             MnemonicLanguage::English,
             "dev".into(),
@@ -1105,7 +1100,6 @@ fn require_access_mode_supports_timeout_zero_pin_and_master_override() {
         "PinTest",
         &phrase,
         None,
-        None,
         "master-secret-123",
         MnemonicLanguage::English,
         "dev-1".to_string(),
@@ -1197,7 +1191,6 @@ fn make_real_double_spend_proof(
             "offA",
             offender_mnemonic,
             None,
-            None,
             "pw",
             MnemonicLanguage::English,
             "d1".into(),
@@ -1210,7 +1203,6 @@ fn make_real_double_spend_proof(
         .create_profile(
             "offB",
             offender_mnemonic,
-            None,
             None,
             "pw",
             MnemonicLanguage::English,

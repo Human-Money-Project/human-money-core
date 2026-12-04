@@ -25,7 +25,6 @@ This file contains tests that harden the `AppService` against receiving hostile 
 -   `test_rejection_of_self_received_bundle`: Ensures that a bundle created for another recipient cannot be processed by the sender themselves.
 -   `test_rejection_of_identical_bundle_replay`: Verifies that an identical bundle received again is rejected based on its bundle ID (Layer 1 replay protection).
 -   `test_rejection_of_voucher_replay_in_new_bundle`: Ensures that a voucher already received cannot be replayed in a *new* bundle (Layer 2 fingerprint protection).
--   `test_rejection_of_bundle_for_different_prefix_same_identity`: Verifies that a bundle sent to a different prefix (e.g., "mobil") of the same identity is rejected by a wallet with another prefix (e.g., "pc"), enforcing Separated Account Identity (SAI).
 
 ### `tests/wallet_api/hostile_standards.rs`
 This file contains tests that harden the system against hostile or logically inconsistent voucher standard definitions.
@@ -229,7 +228,6 @@ This file contains integration tests that verify the correct application of comp
 -   `test_create_transaction_when_type_is_not_allowed_then_fails`: Verifies that `create_transaction` fails if the attempted transaction type (e.g., "transfer") is not allowed by the standard's behavior rules.
 -   `test_gatekeeper_blocks_creation_of_too_short_voucher`: Tests the "Gatekeeper" function, ensuring that `create_voucher` blocks the creation of a voucher if its validity duration is shorter than the minimum required by the standard.
 -   `test_firewall_blocks_expired_issuance_to_third_party`: Tests the "Firewall" function, ensuring that `create_transaction` blocks a transfer from the creator to a third party if the voucher's remaining validity is less than the minimum required by the standard.
--   `test_firewall_allows_internal_creator_transfer_when_expired`: Verifies that the "Firewall" allows internal transfers between different prefixes of the same creator, even if the voucher's remaining validity is below the minimum.
 -   `test_firewall_allows_non_creator_transfer_when_expired`: Ensures that the "Firewall" allows transfers from a non-creator to a third party, even if the voucher's remaining validity is below the minimum (the rule only applies to the original creator).
 -   `test_firewall_allows_valid_issuance_to_third_party`: Checks that the "Firewall" allows a transfer from the creator to a third party if the voucher's remaining validity meets the minimum requirement.
 -   `test_firewall_allows_transfer_if_rule_is_undefined`: Verifies that the "Firewall" allows a transfer if the `issuance_minimum_validity_duration` rule is not defined in the standard.
@@ -255,7 +253,6 @@ This file bundles all cryptographic tests, including the logic for the Secure Co
 -   `test_generate_mnemonic`: Tests the generation of BIP39 mnemonic phrases, ensuring they are not empty.
 -   `test_derive_ed25519_keypair`: Tests the derivation of Ed25519 key pairs from a mnemonic, verifying key lengths.
 -   `test_validate_mnemonic`: Tests the validation of BIP39 mnemonic phrases, including cases with valid phrases, invalid words, and bad checksums.
--   `test_user_id_creation_requires_prefix`: Ensures that user ID creation requires a non-empty prefix, enforcing the Separated Account Identity (SAI) security principle.
 -   `test_ed25519_to_x25519_conversion`: Tests the conversion of Ed25519 public keys to X25519 public keys.
 -   `test_ephemeral_dh_key_generation`: Tests the generation of ephemeral X25519 key pairs and the Diffie-Hellman key exchange, ensuring shared secrets match.
 -   `test_ed25519_signature`: Tests the signing and verification of messages using Ed25519 signatures, including a check for tampered messages.

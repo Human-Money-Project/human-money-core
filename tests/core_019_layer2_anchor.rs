@@ -264,12 +264,10 @@ fn test_layer2_anchor_mutation_breaks_voucher_id_and_guarantor_signatures() {
     let nonce_bytes = bs58::decode(&mutated_a_to_b.voucher_nonce)
         .into_vec()
         .unwrap();
-    let prefix = human_money_core::services::crypto::get_prefix_from_user_id(&creator.user_id);
     let (genesis_sk, _) = human_money_core::services::crypto::derive_ephemeral_key_pair(
         &creator.signing_key,
         &nonce_bytes,
         "genesis",
-        prefix,
     )
     .unwrap();
     let mut forged_init = mutated_a_to_b.transactions[0].to_owned();

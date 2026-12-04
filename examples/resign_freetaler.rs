@@ -25,7 +25,7 @@ fn main() {
     // Setup signer (TEST_ISSUER from test_utils)
     let mnemonic = "seek ethics foam novel hat faculty royal donkey burger frost advice visa";
     let (public_key, signing_key) = crypto::generate_ed25519_keypair_for_tests(Some(mnemonic));
-    let issuer_id = crypto::create_user_id(&public_key, Some("issuer")).unwrap();
+    let issuer_id = crypto::create_user_id(&public_key).unwrap();
 
     // Bind issuer_id inside [immutable.identity] and clear signature block for canonicalization
     standard.immutable.identity.issuer_id = issuer_id;

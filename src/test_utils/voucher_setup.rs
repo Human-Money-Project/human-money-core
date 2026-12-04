@@ -267,18 +267,12 @@ pub fn create_voucher_for_manipulation(
     let voucher_hash = crypto::get_hash(voucher_json);
     voucher.voucher_id = voucher_hash.clone();
 
-    let prefix = voucher
-        .creator_profile
-        .id
-        .as_ref()
-        .and_then(|id| crypto::get_prefix_from_user_id(id));
-
     let (genesis_secret, genesis_public) =
-        crypto::derive_ephemeral_key_pair(signing_key, &nonce_bytes, "genesis", prefix)
+        crypto::derive_ephemeral_key_pair(signing_key, &nonce_bytes, "genesis")
             .expect("Failed to derive genesis key");
     let genesis_pub_str = bs58::encode(genesis_public.to_bytes()).into_string();
 
-    let holder = crypto::derive_holder_ephemeral_key(signing_key, &nonce_bytes, prefix).unwrap();
+    let holder = crypto::derive_holder_ephemeral_key(signing_key, &nonce_bytes).unwrap();
     let holder_anchor_hash = crypto::get_hash(holder.verifying_key().to_bytes());
     let holder_commit_hash = crypto::get_hash(holder.commitment_bytes().unwrap());
     let holder_h0 = bs58::encode(holder.blinding_scalar().unwrap().to_bytes()).into_string();
@@ -539,7 +533,6 @@ pub fn attach_privacy_guard(tx: &mut Transaction, recipient_id: &str, sender_id:
     let seed = [0x42u8; 32];
     let mut payload = crate::models::voucher::RecipientPayload::default();
     payload.sender_permanent_did = sender_id.to_string();
-    payload.target_prefix = recipient_id.split(':').next().unwrap_or("").to_string();
     payload.timestamp = chrono::Utc::now().timestamp() as u64;
     payload.next_key_seed = bs58::encode(seed).into_string();
     let payload_bytes = serde_json::to_vec(&payload).unwrap();
@@ -551,9 +544,8 @@ pub fn attach_privacy_guard(tx: &mut Transaction, recipient_id: &str, sender_id:
         tx.receiver_commitment_hash = Some(crypto::get_hash(commit_point.compress().as_bytes()));
     }
 
-    tx.privacy_guard = Some(
-        crypto::encrypt_recipient_payload(&payload_bytes, &recipient_pubkey, recipient_id).unwrap(),
-    );
+    tx.privacy_guard =
+        Some(crypto::encrypt_recipient_payload(&payload_bytes, &recipient_pubkey).unwrap());
 }
 
 #[allow(dead_code)]
@@ -565,9 +557,10 @@ pub fn resign_transaction_with_privacy(
     recipient_id: &str,
 ) -> Transaction {
     if tx.recipient_id == crate::models::voucher::ANONYMOUS_ID && tx.privacy_guard.is_none() {
-        let sender_id = tx.sender_id.clone().unwrap_or_else(|| {
-            crypto::create_user_id(&signer_key.verifying_key(), Some("test")).unwrap()
-        });
+        let sender_id = tx
+            .sender_id
+            .clone()
+            .unwrap_or_else(|| crypto::create_user_id(&signer_key.verifying_key()).unwrap());
         attach_privacy_guard(&mut tx, recipient_id, &sender_id);
     }
     resign_transaction_ext(tx, signer_key, v_id, l2_signer_key)
@@ -578,12 +571,7 @@ pub fn derive_holder_key(
     creator_signing_key: &SigningKey,
 ) -> crypto::EphemeralKey {
     let nonce_bytes = bs58::decode(&voucher.voucher_nonce).into_vec().unwrap();
-    let prefix = voucher
-        .creator_profile
-        .id
-        .as_ref()
-        .and_then(|id| crypto::get_prefix_from_user_id(id));
-    crypto::derive_holder_ephemeral_key(creator_signing_key, &nonce_bytes, prefix).unwrap()
+    crypto::derive_holder_ephemeral_key(creator_signing_key, &nonce_bytes).unwrap()
 }
 
 /// Creates a fully self-authenticating SST V5 gossip fingerprint with valid Sigma proof

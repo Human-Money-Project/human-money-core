@@ -455,26 +455,13 @@ pub fn evaluate_signature_impact(
     let max_signatures_reached = additional_sig_count >= max_sigs;
 
     let candidate_raw_id = signer_id.map(str::trim).filter(|id| !id.is_empty());
-    let candidate_pk = candidate_raw_id
-        .and_then(|id| ValidatedUserId::parse_exact(id).ok())
-        .map(|parsed| parsed.public_key().to_bytes());
-    let already_signed = if let Some(pk_bytes) = candidate_pk {
-        voucher.signatures.iter().any(|sig| {
-            ValidatedUserId::parse_exact(&sig.signer_id)
-                .map(|p| p.public_key().to_bytes() == pk_bytes)
-                .unwrap_or_else(|_| candidate_raw_id == Some(sig.signer_id.as_str()))
-        }) || voucher
-            .creator_profile
-            .id
-            .as_deref()
-            .and_then(|cid| ValidatedUserId::parse_exact(cid).ok())
-            .is_some_and(|p| p.public_key().to_bytes() == pk_bytes)
-    } else if let Some(raw_id) = candidate_raw_id {
-        voucher.signatures.iter().any(|sig| sig.signer_id == raw_id)
-            || voucher.creator_profile.id.as_deref() == Some(raw_id)
-    } else {
-        false
-    };
+    let already_signed = candidate_raw_id.is_some_and(|raw_id| {
+        voucher
+            .signatures
+            .iter()
+            .any(|sig| sig.signer_id.trim() == raw_id)
+            || voucher.creator_profile.id.as_deref().map(str::trim) == Some(raw_id)
+    });
 
     let dummy_sig = VoucherSignature {
         signature_id: "dummy_id".to_string(),
@@ -1180,7 +1167,7 @@ mod tests {
         let make_signer = |seed_byte: u8| -> UserIdentity {
             let signing_key = ed25519_dalek::SigningKey::from_bytes(&[seed_byte; 32]);
             let public_key = signing_key.verifying_key();
-            let user_id = crate::services::crypto::create_user_id(&public_key, None).unwrap();
+            let user_id = crate::services::crypto::create_user_id(&public_key).unwrap();
             UserIdentity {
                 signing_key,
                 public_key,
@@ -1325,21 +1312,15 @@ mod tests {
         assert!(!bob_before.already_signed);
         assert!(!bob_before.max_signatures_reached);
 
-        // After Bob signs (max = 1), Bob (even without prefix) is already_signed, and Charlie hits max.
+        // After Bob signs (max = 1), Bob is already_signed, and Charlie hits max.
         voucher.signatures.push(test_sign_detached(
             bob,
             "guarantor",
             &voucher.voucher_id,
             &t_id,
         ));
-        let bob_did_only = bob
-            .user_id
-            .split('@')
-            .nth(1)
-            .unwrap_or(&bob.user_id)
-            .to_string();
         let bob_after =
-            evaluate_signature_impact(&voucher, &standard, "guarantor", Some(&bob_did_only), None)
+            evaluate_signature_impact(&voucher, &standard, "guarantor", Some(&bob.user_id), None)
                 .unwrap();
         assert!(bob_after.already_signed);
         assert!(bob_after.max_signatures_reached);

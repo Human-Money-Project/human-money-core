@@ -102,9 +102,7 @@ use human_money_core::{NewVoucherData, VoucherCoreError, VoucherInstance, Vouche
 fn audit_00_wildcard_01_signing_request_oversized_must_be_rejected() {
     let (alice_pk, alice_sk) =
         human_money_core::services::crypto::keys::generate_ed25519_keypair_for_tests(None);
-    let alice_id =
-        human_money_core::services::crypto::identity::create_user_id(&alice_pk, Some("alice"))
-            .unwrap();
+    let alice_id = human_money_core::services::crypto::identity::create_user_id(&alice_pk).unwrap();
     let identity = UserIdentity {
         user_id: alice_id,
         signing_key: alice_sk,
@@ -136,7 +134,6 @@ fn audit_00_wildcard_01_signing_request_oversized_must_be_rejected() {
         "Alice",
         mnemonic,
         None,
-        Some("alice"),
         "password123",
         human_money_core::MnemonicLanguage::English,
         "device-id".to_string(),
@@ -274,9 +271,7 @@ fn audit_00_wildcard_05_gossip_ingress_must_enforce_global_cap() {
     use std::collections::HashMap;
     let (alice_pk, alice_sk) =
         human_money_core::services::crypto::keys::generate_ed25519_keypair_for_tests(None);
-    let alice_id =
-        human_money_core::services::crypto::identity::create_user_id(&alice_pk, Some("alice"))
-            .unwrap();
+    let alice_id = human_money_core::services::crypto::identity::create_user_id(&alice_pk).unwrap();
     let identity = UserIdentity {
         user_id: alice_id,
         signing_key: alice_sk,
@@ -404,13 +399,9 @@ fn audit_00_wildcard_07_state_merge_must_not_preserve_attacker_l2_anchor_over_ho
     let (attacker_pk, attacker_sk) =
         human_money_core::services::crypto::keys::generate_ed25519_keypair_for_tests(None);
     let honest_id =
-        human_money_core::services::crypto::identity::create_user_id(&honest_pk, Some("honest"))
-            .unwrap();
-    let attacker_id = human_money_core::services::crypto::identity::create_user_id(
-        &attacker_pk,
-        Some("attacker"),
-    )
-    .unwrap();
+        human_money_core::services::crypto::identity::create_user_id(&honest_pk).unwrap();
+    let attacker_id =
+        human_money_core::services::crypto::identity::create_user_id(&attacker_pk).unwrap();
     let honest_identity = UserIdentity {
         user_id: honest_id,
         signing_key: honest_sk,
@@ -547,18 +538,8 @@ fn audit_00_wildcard_27_sai_pubkey_equality_in_balance_and_eigen() {
     };
     let voucher = Voucher::create(alice, standard, standard_hash, data).unwrap();
 
-    // Query with an alternative SAI prefix for the same public key
-    let alt_alice_id = human_money_core::services::crypto::identity::create_user_id(
-        &alice.public_key,
-        Some("altalias"),
-    )
-    .unwrap();
-
-    let is_creator = voucher.is_to_creator(&alt_alice_id);
-    assert!(
-        is_creator,
-        "AUDIT-00-WILDCARD-27: is_to_creator must recognize creator across SAI prefix variations"
-    );
+    assert!(voucher.is_to_creator(&alice.user_id));
+    assert!(!voucher.is_to_creator(&human_money_core::test_utils::ACTORS.bob.user_id));
 }
 
 // =============================================================================
@@ -654,9 +635,7 @@ fn audit_00_wildcard_r2_08_detached_signature_oversized_must_be_rejected() {
     };
     let (alice_pk, alice_sk) =
         human_money_core::services::crypto::keys::generate_ed25519_keypair_for_tests(None);
-    let alice_id =
-        human_money_core::services::crypto::identity::create_user_id(&alice_pk, Some("alice"))
-            .unwrap();
+    let alice_id = human_money_core::services::crypto::identity::create_user_id(&alice_pk).unwrap();
     let identity = UserIdentity {
         user_id: alice_id,
         signing_key: alice_sk,
@@ -766,20 +745,11 @@ fn audit_00_wildcard_r2_09_seal_persist_must_be_comprehensive() {
 }
 
 // =============================================================================
-// AUDIT-00-WILDCARD-R2-10: SAI Alias in spendable_balance_for_user
+// AUDIT-00-WILDCARD-R2-10: Canonical ID in spendable_balance_for_user
 // =============================================================================
-///
-/// ## Finding AUDIT-00-WILDCARD-R2-10 — String-Equality Misses SAI Aliases in Balance Check
-/// * **Finding-ID:** AUDIT-00-WILDCARD-R2-10
-/// * **Severity:** MEDIUM
-/// * **CWE:** CWE-345 / CWE-287
-/// * **Target Location:** `src/models/voucher.rs:1174` (`spendable_balance_for_user` — exact string equality)
-/// * **Threat Model:** User has two SAI aliases for same Ed25519 key (pc:cs@did:key:zABC and did:key:zABC). Voucher issued to did:key:zABC, queried with pc:cs@did:key:zABC → mismatch → balance 0 → valid funds appear unspendable (DoS).
-/// * **Remediation:** Use pubkey equality fallback when both IDs parse as did:key.
-/// * **Test:** spendable_balance_for_user with SAI alias must return same balance as canonical ID.
 
 #[test]
-fn audit_00_wildcard_r2_10_sai_alias_balance_must_match() {
+fn audit_00_wildcard_r2_10_spendable_balance_requires_canonical_id() {
     use human_money_core::models::profile::PublicProfile;
     use human_money_core::test_utils::ACTORS;
     let (standard, standard_hash) =
@@ -805,34 +775,21 @@ fn audit_00_wildcard_r2_10_sai_alias_balance_must_match() {
     };
     let voucher = Voucher::create(alice, standard, standard_hash, data).unwrap();
 
-    let alt_alice_id = human_money_core::services::crypto::identity::create_user_id(
-        &alice.public_key,
-        Some("otherprefix"),
-    )
-    .unwrap();
-    assert_ne!(alice.user_id, alt_alice_id);
-    assert_eq!(
-        human_money_core::services::crypto::get_pubkey_from_user_id(&alice.user_id).unwrap(),
-        human_money_core::services::crypto::get_pubkey_from_user_id(&alt_alice_id).unwrap()
-    );
-
     let bal_canonical = voucher
         .spendable_balance_for_user(&alice.user_id, standard, None)
         .unwrap();
-    let bal_alias = voucher
-        .spendable_balance_for_user(&alt_alice_id, standard, None)
+    let bal_other = voucher
+        .spendable_balance_for_user(&ACTORS.bob.user_id, standard, None)
         .unwrap();
     assert_eq!(bal_canonical, rust_decimal::Decimal::new(10000, 2));
+    assert_eq!(bal_other, rust_decimal::Decimal::ZERO);
+    let prefixed = format!("otherprefix:chk@{}", alice.user_id);
     assert_eq!(
-        bal_alias,
-        rust_decimal::Decimal::ZERO,
-        "post-36faee0 SAI subaccounts must stay strictly isolated on init spendable balance"
+        voucher
+            .spendable_balance_for_user(&prefixed, standard, None)
+            .unwrap(),
+        rust_decimal::Decimal::ZERO
     );
-    let ws_alias = format!(" {} ", alt_alice_id);
-    let bal_ws = voucher
-        .spendable_balance_for_user(&ws_alias, standard, None)
-        .unwrap();
-    assert_eq!(bal_ws, rust_decimal::Decimal::ZERO);
 }
 
 // =============================================================================
@@ -1009,7 +966,7 @@ fn audit_00_wildcard_37_tampered_envelope_signature_must_be_rejected() {
         generate_ed25519_keypair_for_tests, identity::create_user_id,
     };
     let (alice_pk, alice_sk) = generate_ed25519_keypair_for_tests(None);
-    let alice_id = create_user_id(&alice_pk, Some("alice")).unwrap();
+    let alice_id = create_user_id(&alice_pk).unwrap();
     let alice_identity = UserIdentity {
         user_id: alice_id.clone(),
         signing_key: alice_sk,
@@ -1073,7 +1030,6 @@ fn audit_00_wildcard_37_tampered_envelope_signature_must_be_rejected() {
         "Alice",
         mnemonic,
         None,
-        Some("alice"),
         "password123",
         human_money_core::MnemonicLanguage::English,
         "device-id".to_string(),
@@ -1103,9 +1059,8 @@ fn audit_00_wildcard_37_tampered_envelope_signature_must_be_rejected() {
 // AUDIT-00-WILDCARD-38 — derive_folder_name Collision
 // =============================================================================
 
-/// Attack invariant: `AppService::create_profile` domain-separates `(mnemonic, passphrase, prefix)`
-/// when deriving anonymous folder names so distinct `(passphrase, prefix)` splits produce
-/// distinct profile folders rather than colliding.
+/// Attack invariant: `AppService::create_profile` domain-separates `(mnemonic, passphrase)`
+/// when deriving anonymous folder names so distinct passphrases produce distinct folders.
 #[test]
 fn audit_00_wildcard_38_folder_name_collision_must_not_occur() {
     let dir = tempfile::tempdir().unwrap();
@@ -1116,28 +1071,26 @@ fn audit_00_wildcard_38_folder_name_collision_must_not_occur() {
         "AliceA",
         mnemonic,
         Some("ab"),
-        Some("c"),
         "password123",
         human_money_core::MnemonicLanguage::English,
         "device-a".to_string(),
         true,
         human_money_core::ProfileCreationOrigin::Fresh,
     )
-    .expect("first profile with (ab, c) must succeed");
+    .expect("first profile with passphrase 'ab' must succeed");
     app.logout();
 
     app.create_profile(
         "AliceB",
         mnemonic,
         Some("a"),
-        Some("bc"),
         "password123",
         human_money_core::MnemonicLanguage::English,
         "device-b".to_string(),
         true,
         human_money_core::ProfileCreationOrigin::Fresh,
     )
-    .expect("second profile with (a, bc) must not collide with (ab, c)");
+    .expect("second profile with passphrase 'a' must not collide with 'ab'");
 
     let profiles = app.list_profiles().unwrap();
     assert_eq!(
@@ -1170,7 +1123,6 @@ fn audit_00_wildcard_39_target_dir_traversal_must_be_rejected_or_contained() {
             "Alice",
             mnemonic,
             None,
-            Some("alice"),
             "password123",
             human_money_core::MnemonicLanguage::English,
             "device-id".to_string(),
@@ -1223,7 +1175,6 @@ fn audit_00_wildcard_40_foreign_gossip_must_survive_wallet_load() {
     let (mut wallet, identity) = human_money_core::wallet::Wallet::new_from_mnemonic(
         mnemonic,
         None,
-        Some("alice"),
         human_money_core::MnemonicLanguage::English,
         "device-40".to_string(),
         false,
@@ -1425,8 +1376,7 @@ fn w42_build_signed_proof(
     let (tx_a, fp_a) = mk_branch(1);
     let (tx_b, fp_b) = mk_branch(2);
     let offender_did =
-        human_money_core::services::crypto::create_user_id(&owner_sk.verifying_key(), None)
-            .expect("did");
+        human_money_core::services::crypto::create_user_id(&owner_sk.verifying_key()).expect("did");
     let mut proof = create_proof_of_double_spend(
         offender_did,
         fork,
@@ -1450,9 +1400,7 @@ fn audit_00_wildcard_42_proof_store_must_enforce_cap() {
         human_money_core::services::crypto::keys::generate_ed25519_keypair_for_tests(Some(
             "w42-reporter",
         ));
-    let alice_id =
-        human_money_core::services::crypto::identity::create_user_id(&alice_pk, Some("alice"))
-            .unwrap();
+    let alice_id = human_money_core::services::crypto::identity::create_user_id(&alice_pk).unwrap();
     let identity = UserIdentity {
         user_id: alice_id,
         signing_key: alice_sk,
@@ -1555,7 +1503,6 @@ fn audit_00_wildcard_43_l2_ephemeral_must_be_random() {
         "Alice",
         mnemonic,
         None,
-        Some("alice"),
         "password123",
         human_money_core::MnemonicLanguage::English,
         "device-id".to_string(),
@@ -1584,13 +1531,10 @@ fn audit_00_wildcard_43_l2_ephemeral_must_be_random() {
                 "vn",
             )
             .unwrap();
-            let prefix =
-                human_money_core::services::crypto::get_prefix_from_user_id(&alice.user_id);
             let (gk, _) = human_money_core::services::crypto::derive_ephemeral_key_pair(
                 &alice.signing_key,
                 &nonce,
                 "genesis",
-                prefix,
             )
             .unwrap();
             let p = human_money_core::services::l2_causality::create_output_proof(&voucher, &gk)

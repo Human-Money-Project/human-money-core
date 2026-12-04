@@ -190,9 +190,9 @@ pub enum Error {
         is_seed_recovery: bool,
     },
 
-    /// Concurrent active usage with the same seed and user prefix detected on another device without handover.
+    /// Concurrent active usage with the same account detected on another device without handover.
     #[error(
-        "Security Lockdown: Concurrent clone detected! Another device has performed transactions with the exact same prefix without a handover."
+        "Security Lockdown: Concurrent clone detected! Another device has performed transactions with the same account without a handover."
     )]
     WalletConcurrentCloneDetected,
 

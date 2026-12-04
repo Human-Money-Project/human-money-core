@@ -603,12 +603,9 @@ pub fn check_for_double_spend(
 /// identifier string are used as a deterministic fallback.
 ///
 /// # Security (AUDIT-01-F10)
-/// The offender_id is CANONICALIZED before hashing, exactly like
-/// [`crate::services::crypto::get_pubkey_from_user_id`] parses it:
-/// all whitespace is stripped and the LAST `@did:key:z` marker wins.
-/// Otherwise render variants of the same logical identity derive different
-/// proof_ids and the import immunity/dedup rule (keyed on proof_id) can be
-/// bypassed. Canonical inputs are unaffected (byte-for-byte compatible).
+/// The offender_id is normalized by stripping whitespace before decoding
+/// canonical `did:key:z...` identifiers.
+/// For anonymous/unresolvable offender identifiers the raw bytes are used.
 pub fn derive_proof_id(offender_id: &str, ds_tag: &str) -> Result<String, VoucherCoreError> {
     if offender_id.len() > 256 {
         return Err(VoucherCoreError::ProofImport(
@@ -616,17 +613,7 @@ pub fn derive_proof_id(offender_id: &str, ds_tag: &str) -> Result<String, Vouche
         ));
     }
     let sanitized: String = offender_id.chars().filter(|c| !c.is_whitespace()).collect();
-    let offender_pk_bytes = if let Some(pos) = sanitized.rfind("@did:key:z") {
-        let did_b58 = &sanitized[pos + 10..];
-        if did_b58.len() > 64 {
-            return Err(VoucherCoreError::ProofImport(
-                "Invalid offender_id did format".to_string(),
-            ));
-        }
-        bs58::decode(did_b58).into_vec().map_err(|_| {
-            VoucherCoreError::ProofImport("Invalid offender_id did format".to_string())
-        })?
-    } else if let Some(rest) = sanitized.strip_prefix("did:key:z") {
+    let offender_pk_bytes = if let Some(rest) = sanitized.strip_prefix("did:key:z") {
         if rest.len() > 64 {
             return Err(VoucherCoreError::ProofImport(
                 "Invalid offender_id did format".to_string(),

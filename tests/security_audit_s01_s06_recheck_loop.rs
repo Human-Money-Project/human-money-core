@@ -55,9 +55,9 @@ use humoco_proto::{AnchorAuthority, NominatedBy, derive_bucket, derive_slot, enc
 use std::collections::{BTreeMap, HashMap};
 use tempfile::tempdir;
 
-fn test_identity(signing_key: ed25519_dalek::SigningKey, prefix: Option<&str>) -> UserIdentity {
+fn test_identity(signing_key: ed25519_dalek::SigningKey) -> UserIdentity {
     let public_key = signing_key.verifying_key();
-    let user_id = human_money_core::services::crypto::create_user_id(&public_key, prefix).unwrap();
+    let user_id = human_money_core::services::crypto::create_user_id(&public_key).unwrap();
     UserIdentity {
         user_id,
         signing_key,
@@ -84,7 +84,7 @@ fn s02_r1_sst_scalar_matches_encoded_parts_hash_deterministically() {
 #[test]
 fn s02_r2_detached_signature_rejects_mixed_case_and_whitespace_roles() {
     let (_pk, sk) = generate_ed25519_keypair_for_tests(None);
-    let signer = test_identity(sk, None);
+    let signer = test_identity(sk);
 
     // Positive baseline: canonical lowercase trimmed role passes sign & validate.
     let valid_sig = DetachedSignature::new(VoucherSignature {
@@ -226,7 +226,6 @@ fn s03_r3_create_new_voucher_marks_missing_additional_signatures_incomplete() {
     let (mut wallet, identity) = Wallet::new_from_mnemonic(
         &alice.mnemonic,
         alice.passphrase,
-        alice.prefix,
         MnemonicLanguage::English,
         "dev-1".to_string(),
         false,
@@ -485,7 +484,6 @@ fn s01_r1_assert_no_upstream_conflict_ignores_foreign_endorsements_and_checks_ds
     let (mut wallet, _id) = Wallet::new_from_mnemonic(
         &alice.mnemonic,
         alice.passphrase,
-        alice.prefix,
         MnemonicLanguage::English,
         "dev-1".to_string(),
         false,
@@ -678,14 +676,10 @@ fn s01_r2_genesis_competing_entry_builds_valid_fingerprint() {
         setup_anchored_alice(&dir.path().join("a"), pw);
 
     let nonce_bytes = decode_bs58_fixed::<16>(&voucher.voucher_nonce, "voucher_nonce").unwrap();
-    let creator_prefix = human_money_core::services::crypto::get_prefix_from_user_id(
-        voucher.creator_profile.id.as_deref().unwrap(),
-    );
     let (genesis_secret, _) = human_money_core::services::crypto::derive_ephemeral_key_pair(
         &ACTORS.alice.signing_key,
         &nonce_bytes,
         "genesis",
-        creator_prefix,
     )
     .unwrap();
     let ip = create_output_proof(&voucher, &genesis_secret)
@@ -955,7 +949,7 @@ fn s01_r2_l2_upstream_conflict_proof_roundtrips_peer_import_and_preserves_local_
     let direct_proof = bob
         .get_proof_of_double_spend(&bob_conflicts[0].proof_id)
         .unwrap();
-    let expected_alice_did = create_user_id(&ACTORS.alice.public_key, None).unwrap();
+    let expected_alice_did = create_user_id(&ACTORS.alice.public_key).unwrap();
     assert_eq!(direct_proof.offender_id, expected_alice_did);
     assert!(
         direct_proof
@@ -1257,7 +1251,6 @@ fn s01_r5_get_proof_id_for_voucher_prioritizes_tx_id_over_recipient_id() {
     let (mut wallet, _id) = Wallet::new_from_mnemonic(
         &alice.mnemonic,
         alice.passphrase,
-        alice.prefix,
         MnemonicLanguage::English,
         "dev-1".to_string(),
         false,
@@ -1372,7 +1365,6 @@ fn s01_r5_phase2_cleanup_sorts_rfc3339_instants_without_collateral_equivocation_
     let (mut wallet, _id) = Wallet::new_from_mnemonic(
         &alice.mnemonic,
         alice.passphrase,
-        alice.prefix,
         MnemonicLanguage::English,
         "dev-r5-p2".to_string(),
         false,
@@ -1479,7 +1471,6 @@ fn s01_r6_minor_parity_and_access_mode() {
     let (mut wallet, _id) = Wallet::new_from_mnemonic(
         &alice.mnemonic,
         alice.passphrase,
-        alice.prefix,
         MnemonicLanguage::English,
         "dev-r6".to_string(),
         false,
@@ -1594,7 +1585,6 @@ fn memory_wallet(user: &human_money_core::test_utils::TestUser) -> Wallet {
     Wallet::new_from_mnemonic(
         &user.mnemonic,
         user.passphrase,
-        user.prefix,
         MnemonicLanguage::English,
         format!("dev-{}", user.user_id),
         false,
@@ -2190,13 +2180,13 @@ fn s04_r4_multi_transfer_canonical_recipient_and_deterministic_sig_attach() {
         !matches!(err_bad_id, VoucherCoreError::VoucherNotFound(_)),
         "Expected invalid user_id error, got {err_bad_id:?}"
     );
-    let canonical_alt_bob = create_user_id(&bob.public_key, Some("alt")).unwrap();
+    let canonical_bob = create_user_id(&bob.public_key).unwrap();
     alice_w
         .execute_multi_transfer_and_bundle(
             &alice.identity,
             &standards_map,
             MultiTransferRequest {
-                recipient_id: canonical_alt_bob,
+                recipient_id: canonical_bob,
                 sources: vec![SourceTransfer {
                     local_instance_id: "valid-src".into(),
                     amount_to_send: "10.00".into(),
@@ -2209,7 +2199,7 @@ fn s04_r4_multi_transfer_canonical_recipient_and_deterministic_sig_attach() {
             },
             None,
         )
-        .expect("Valid canonical alt-prefix recipient_id must succeed");
+        .expect("Valid canonical recipient_id must succeed");
 
     // Subcase B: process_and_attach_signature must deterministically pick Incomplete over Archived even when Archived has empty transactions
     let v_incomplete = Voucher::create(
@@ -2472,7 +2462,6 @@ fn s06_r1_s06_r2_s06_r3_storage_archive_backup_and_symlink_hardening() {
             BackupRestoreCredentials::Mnemonic {
                 phrase: &mnemonic,
                 passphrase: ACTORS.alice.passphrase,
-                prefix: ACTORS.alice.prefix,
                 language: MnemonicLanguage::English,
             },
             "restored-pw",
@@ -2577,7 +2566,7 @@ mod open_points_and_removals {
     use human_money_core::models::voucher_standard_definition::PrivacyMode as StdPrivacyMode;
     use human_money_core::models::wallet_event::WalletEventType;
     use human_money_core::services::bundle_processor::open_and_verify_bundle;
-    use human_money_core::services::crypto::{get_hash, get_prefix_from_user_id};
+    use human_money_core::services::crypto::get_hash;
     use human_money_core::services::utils::to_canonical_json;
     use human_money_core::test_utils::{
         create_custom_standard, make_signed_fingerprint, user_from_mnemonic_slow,
@@ -2847,11 +2836,7 @@ mod open_points_and_removals {
             )
             .unwrap();
 
-        let bob_slow = user_from_mnemonic_slow(
-            &ACTORS.bob.mnemonic,
-            ACTORS.bob.passphrase,
-            ACTORS.bob.prefix,
-        );
+        let bob_slow = user_from_mnemonic_slow(&ACTORS.bob.mnemonic, ACTORS.bob.passphrase);
 
         // P1-OP-07: creator_profile.id == None must fail closed even if transactions[0].recipient_id is populated.
         let mut missing_creator_v = created.clone();
@@ -3152,7 +3137,7 @@ mod open_points_and_removals {
     }
 
     #[test]
-    fn op_monotonic_frozen_clock_transfers_and_prefix_checksum_rejection() {
+    fn op_monotonic_frozen_clock_transfers() {
         human_money_core::set_signature_bypass(false);
 
         // P2-OP-03(2): Consecutive Wallet transfers under frozen clock advance strictly monotonically (+1ms)
@@ -3216,23 +3201,6 @@ mod open_points_and_removals {
         validate_voucher_against_standard(&step2, &REGULAR_TEST_STANDARD.0).unwrap();
         assert!(step2.transactions[2].t_time > step2.transactions[1].t_time);
         drop(_mock_guard);
-
-        // P1-REM-02: get_prefix_from_user_id rejects un-checksummed and multi-'@' inputs
-        assert_eq!(
-            get_prefix_from_user_id(&ACTORS.alice.user_id),
-            ACTORS.alice.prefix
-        );
-        let pure_did = create_user_id(&ACTORS.alice.public_key, None).unwrap();
-        assert_eq!(
-            get_prefix_from_user_id(&format!("alice@{pure_did}")),
-            None,
-            "P1-REM-02: legacy un-checksummed prefix@did must return None"
-        );
-        assert_eq!(
-            get_prefix_from_user_id(&format!("evil@{}", ACTORS.alice.user_id)),
-            None,
-            "P1-REM-02: multi-'@' user_id must return None"
-        );
     }
 
     #[test]
@@ -3240,12 +3208,8 @@ mod open_points_and_removals {
         human_money_core::set_signature_bypass(false);
         let dir = tempdir().unwrap();
         let pw = "pw-op4-auth";
-        let (mut alice, prof_a) = setup_service_with_profile(
-            &dir.path().join("a"),
-            &ACTORS.alice,
-            ACTORS.alice.prefix.unwrap_or("alice"),
-            pw,
-        );
+        let (mut alice, prof_a) =
+            setup_service_with_profile(&dir.path().join("a"), &ACTORS.alice, "alice", pw);
         let bob_id = ACTORS.bob.user_id.clone();
         let toml = human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML.clone();
 
@@ -3351,12 +3315,8 @@ mod open_points_and_removals {
         human_money_core::set_signature_bypass(false);
         let dir = tempdir().unwrap();
         let pw = "pw-op6-geom";
-        let (mut alice, prof_a) = setup_service_with_profile(
-            &dir.path().join("a"),
-            &ACTORS.alice,
-            ACTORS.alice.prefix.unwrap_or("alice"),
-            pw,
-        );
+        let (mut alice, prof_a) =
+            setup_service_with_profile(&dir.path().join("a"), &ACTORS.alice, "alice", pw);
         let toml = human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML.clone();
 
         let server_keys = [
@@ -3446,12 +3406,8 @@ mod open_points_and_removals {
         human_money_core::set_signature_bypass(false);
         let dir = tempdir().unwrap();
         let pw = "pw-op6-rec";
-        let (mut alice, prof_a) = setup_service_with_profile(
-            &dir.path().join("a"),
-            &ACTORS.alice,
-            ACTORS.alice.prefix.unwrap_or("alice"),
-            pw,
-        );
+        let (mut alice, prof_a) =
+            setup_service_with_profile(&dir.path().join("a"), &ACTORS.alice, "alice", pw);
         alice.logout();
 
         // P2-OP-06(4): RecoveryIdentity + reset_password must preserve encrypted 24-word mnemonic vault.

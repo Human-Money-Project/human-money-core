@@ -21,7 +21,7 @@ use human_money_core::models::secure_container::{
 };
 use human_money_core::models::storage_integrity::IntegrityReport;
 use human_money_core::models::voucher::{NewVoucherData, ValueDefinition};
-use human_money_core::services::crypto::{create_user_id, get_hash, sign_ed25519};
+use human_money_core::services::crypto::{get_hash, sign_ed25519};
 use human_money_core::services::dynamic_policy_engine::{DynamicPolicyEngine, PolicyEngineError};
 use human_money_core::services::utils::{set_mock_time, to_canonical_json};
 use human_money_core::set_signature_bypass;
@@ -570,12 +570,10 @@ fn fix_12a_self_transfer_exact_user_id_rejected_while_sai_subaccounts_allowed() 
             before_fp_len
         );
 
-        // 2. Positive baseline: sending to distinct SAI subaccount with same root key MUST remain allowed.
-        let sai_subaccount_id =
-            create_user_id(&ACTORS.alice.identity.public_key, Some("biz")).unwrap();
-        let sai_ok = alice.create_transfer_bundle(
+        // 2. Positive baseline: sending to another actor MUST remain allowed.
+        let bob_ok = alice.create_transfer_bundle(
             MultiTransferRequest::new(
-                sai_subaccount_id,
+                ACTORS.bob.user_id.clone(),
                 vec![SourceTransfer {
                     local_instance_id: flex_lid,
                     amount_to_send: "10.00".into(),
@@ -586,8 +584,8 @@ fn fix_12a_self_transfer_exact_user_id_rejected_while_sai_subaccounts_allowed() 
             Some(pw),
         );
         assert!(
-            sai_ok.is_ok(),
-            "transfer to distinct SAI subaccount must stay permitted: {sai_ok:?}"
+            bob_ok.is_ok(),
+            "transfer to another recipient must stay permitted: {bob_ok:?}"
         );
     });
 }

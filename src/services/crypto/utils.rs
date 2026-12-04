@@ -18,9 +18,6 @@ use zeroize::Zeroizing;
 
 use crate::error::VoucherCoreError;
 
-// Re-export for canonical change-key derivation (allows `super::utils::get_prefix_from_user_id` in keys.rs)
-pub use super::identity::get_prefix_from_user_id;
-
 /// Generates a mnemonic phrase with a specified word count and language.
 ///
 /// # Arguments

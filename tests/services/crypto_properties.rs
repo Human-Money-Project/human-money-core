@@ -123,7 +123,7 @@ fn test_hkdf_info_contains_key_material_and_differs_per_keypair() {
     let (pk1, _) = generate_ephemeral_x25519_keypair();
     let (pk2, _) = generate_ephemeral_x25519_keypair();
 
-    let info = build_hkdf_info(&pk1, &pk2, "test-id");
+    let info = build_hkdf_info(&pk1, &pk2);
 
     // Non-empty vector
     assert!(!info.is_empty(), "HKDF info must not be empty");
@@ -135,7 +135,7 @@ fn test_hkdf_info_contains_key_material_and_differs_per_keypair() {
 
     // Different keys -> different info vector
     let (pk3, _) = generate_ephemeral_x25519_keypair();
-    let info_different = build_hkdf_info(&pk1, &pk3, "test-id");
+    let info_different = build_hkdf_info(&pk1, &pk3);
     assert_ne!(
         info, info_different,
         "Different key pairs must produce different HKDF info"
@@ -156,8 +156,8 @@ fn test_hkdf_info_is_independent_of_argument_order() {
     let pk_a = ed25519_pub_to_x25519(&ed_a);
     let pk_b = ed25519_pub_to_x25519(&ed_b);
 
-    let info_ab = build_hkdf_info(&pk_a, &pk_b, "test-id");
-    let info_ba = build_hkdf_info(&pk_b, &pk_a, "test-id");
+    let info_ab = build_hkdf_info(&pk_a, &pk_b);
+    let info_ba = build_hkdf_info(&pk_b, &pk_a);
 
     assert_eq!(
         info_ab, info_ba,
@@ -193,15 +193,14 @@ fn test_recipient_payload_decryption_requires_minimum_byte_length() {
 
     let (pk, sk) = generate_ed25519_keypair_for_tests(Some("min-length-test"));
 
-    let valid_guard = encrypt_recipient_payload(b"ok-payload", &pk, "test-id").unwrap();
-    let decrypted = decrypt_recipient_payload(&valid_guard, &sk, "test-id")
-        .expect("valid recipient payload must decrypt");
+    let valid_guard = encrypt_recipient_payload(b"ok-payload", &pk).unwrap();
+    let decrypted =
+        decrypt_recipient_payload(&valid_guard, &sk).expect("valid recipient payload must decrypt");
     assert_eq!(decrypted.as_slice(), b"ok-payload");
 
     for short_len in [43usize, 20, 21, 0] {
         let short_payload = vec![0u8; short_len];
-        let err =
-            decrypt_recipient_payload(&encode_base64(&short_payload), &sk, "test-id").unwrap_err();
+        let err = decrypt_recipient_payload(&encode_base64(&short_payload), &sk).unwrap_err();
         assert!(
             matches!(
                 err,
@@ -217,8 +216,7 @@ fn test_recipient_payload_decryption_requires_minimum_byte_length() {
     let mut min_len_payload = Vec::with_capacity(44);
     min_len_payload.extend_from_slice(eph_pk.as_bytes());
     min_len_payload.extend_from_slice(&[0u8; 12]);
-    let err_44 =
-        decrypt_recipient_payload(&encode_base64(&min_len_payload), &sk, "test-id").unwrap_err();
+    let err_44 = decrypt_recipient_payload(&encode_base64(&min_len_payload), &sk).unwrap_err();
     assert!(
         matches!(
             err_44,
@@ -275,274 +273,38 @@ fn test_symmetric_decryption_distinguishes_length_error_from_decryption_error() 
 }
 
 // =============================================================================
-// Prefix Validation During User ID Creation
-// =============================================================================
-
-/// The prefix of a user ID may be at most 55 characters long.
-/// Exactly 55 characters are allowed; from 56 characters onward, `PrefixTooLong` is returned.
-/// Reserved slot suffix tokens (`delta`, `*-delta`) must fail with `ReservedPrefix`.
-#[test]
-fn test_user_id_prefix_length_is_enforced_at_55_chars() {
-    let (pub_key, _) = generate_ed25519_keypair_for_tests(Some("length-boundary"));
-
-    let result_55 = create_user_id(&pub_key, Some(&"a".repeat(55)));
-    assert!(
-        result_55.is_ok(),
-        "55-char prefix must be accepted, got: {:?}",
-        result_55.err()
-    );
-
-    let result_56 = create_user_id(&pub_key, Some(&"a".repeat(56)));
-    assert!(
-        matches!(result_56, Err(ValidationError::PrefixTooLong(56))),
-        "56-char prefix must be rejected as PrefixTooLong(56), got: {:?}",
-        result_56
-    );
-
-    for reserved in ["delta", "DELTA", "shop-delta"] {
-        let res = create_user_id(&pub_key, Some(reserved));
-        assert!(
-            matches!(res, Err(ValidationError::ReservedPrefix(_))),
-            "reserved prefix '{reserved}' must be rejected as ReservedPrefix, got: {res:?}"
-        );
-    }
-}
-
-/// The prefix may only contain lowercase letters (a–z), digits (0–9), and hyphens (-).
-/// Uppercase letters are automatically converted to lowercase.
-/// Spaces, '@', special characters, etc. are not allowed.
-#[test]
-fn test_user_id_prefix_only_allows_lowercase_digits_and_hyphens() {
-    let (pub_key, _) = generate_ed25519_keypair_for_tests(Some("charset-test"));
-
-    // Uppercase letters are normalized via to_lowercase -> valid
-    let result_upper = create_user_id(&pub_key, Some("ABC"));
-    assert!(
-        result_upper.is_ok(),
-        "Uppercase 'ABC' is normalized to 'abc' and must be accepted"
-    );
-
-    // Space -> invalid
-    let result_space = create_user_id(&pub_key, Some("my prefix"));
-    assert!(
-        matches!(result_space, Err(ValidationError::InvalidPrefixChars)),
-        "Space in prefix must be rejected as InvalidPrefixChars, got: {:?}",
-        result_space
-    );
-
-    // '@' character -> invalid (collides with the ID format delimiter)
-    let result_at = create_user_id(&pub_key, Some("pre@fix"));
-    assert!(
-        matches!(result_at, Err(ValidationError::InvalidPrefixChars)),
-        "'@' in prefix must be rejected as InvalidPrefixChars, got: {:?}",
-        result_at
-    );
-}
-
-/// Hyphens at the start or end of the prefix are not allowed,
-/// as they would result in confusing or hard-to-read IDs ("-account:...").
-/// Each of these positions must be rejected independently.
-#[test]
-fn test_user_id_prefix_cannot_start_or_end_with_hyphen() {
-    let (pub_key, _) = generate_ed25519_keypair_for_tests(Some("hyphen-position"));
-
-    let r_leading = create_user_id(&pub_key, Some("-prefix"));
-    assert!(
-        matches!(r_leading, Err(ValidationError::InvalidPrefixStartEnd)),
-        "Leading hyphen must be rejected, got: {:?}",
-        r_leading
-    );
-
-    let r_trailing = create_user_id(&pub_key, Some("prefix-"));
-    assert!(
-        matches!(r_trailing, Err(ValidationError::InvalidPrefixStartEnd)),
-        "Trailing hyphen must be rejected, got: {:?}",
-        r_trailing
-    );
-
-    // Hyphen in the middle is allowed (common separator in context names)
-    let r_middle = create_user_id(&pub_key, Some("my-prefix"));
-    assert!(
-        r_middle.is_ok(),
-        "Hyphen in the middle must be accepted, got: {:?}",
-        r_middle.err()
-    );
-}
-
-/// Consecutive delimiters (`--`) are not allowed, as they do not represent a reasonable naming pattern
-/// and could lead to parsing ambiguities.
-#[test]
-fn test_user_id_prefix_cannot_contain_consecutive_hyphens() {
-    let (pub_key, _) = generate_ed25519_keypair_for_tests(Some("consec-hyphens"));
-
-    let r_double = create_user_id(&pub_key, Some("my--prefix"));
-    assert!(
-        matches!(
-            r_double,
-            Err(ValidationError::PrefixHasConsecutiveSeparators)
-        ),
-        "Double hyphen '--' must be rejected, got: {:?}",
-        r_double
-    );
-
-    // Colons are also disallowed as characters
-    for bad in [":prefix", "ab::cd", "prefix:"] {
-        let err = create_user_id(&pub_key, Some(bad)).unwrap_err();
-        assert!(
-            matches!(err, ValidationError::InvalidPrefixChars),
-            "'{bad}' must fail with InvalidPrefixChars, got: {err:?}"
-        );
-    }
-
-    // Single hyphen remains allowed
-    let r_single = create_user_id(&pub_key, Some("my-prefix"));
-    assert!(r_single.is_ok(), "Single hyphen must still be accepted");
-}
-
-// =============================================================================
 // Validation of Existing User IDs
 // =============================================================================
 
-/// `validate_user_id` must reject clearly structurally invalid strings
-/// and accept a valid ID. In addition, a tampered checksum
-/// must be detected (integrity protection).
+/// `validate_user_id` must accept a canonical `did:key:z...` and reject structurally
+/// invalid or `@`-prefixed strings.
 #[test]
-fn test_user_id_validation_rejects_malformed_input_and_detects_tampering() {
-    // 1. Structurally invalid strings must be rejected
+fn test_user_id_validation_rejects_malformed_input_and_prefixed_forms() {
     assert!(!validate_user_id(""), "Empty string must fail");
     assert!(!validate_user_id("not-a-user-id"), "Plain string must fail");
     assert!(!validate_user_id("only@one"), "Missing DID part must fail");
     assert!(!validate_user_id("a@@did:key:z"), "Double '@' must fail");
     assert!(!validate_user_id("x@NOTADID"), "Non-DID suffix must fail");
 
-    // 2. Root account (pure did:key) must be accepted
     let (pub_key_root, _) = generate_ed25519_keypair_for_tests(Some("root-ok"));
-    let root_id = create_user_id(&pub_key_root, None).unwrap();
-    assert!(validate_user_id(&root_id), "Root account ID must be valid");
-
-    // 3. Correct prefix ID must be accepted
-    let (pub_key_prefix, _) = generate_ed25519_keypair_for_tests(Some("validate-ok"));
-    let valid_id = create_user_id(&pub_key_prefix, Some("test")).unwrap();
+    let root_id = create_user_id(&pub_key_root).unwrap();
     assert!(
-        validate_user_id(&valid_id),
-        "Correctly generated prefix ID must be valid"
+        validate_user_id(&root_id),
+        "Canonical did:key ID must be valid"
     );
+    assert!(root_id.starts_with("did:key:z"));
 
-    // Tampered checksum must be detected and rejected
-    let mut tampered = valid_id.clone();
-    let last = tampered.pop().unwrap();
-    tampered.push(if last == 'A' { 'B' } else { 'A' });
     assert!(
-        !validate_user_id(&tampered),
-        "Tampered checksum must be detected and rejected"
-    );
-}
-
-/// A prefix with more than 55 characters in a manually constructed ID
-/// (which can never be generated by `create_user_id`) must also be rejected
-/// by `validate_user_id`.
-///
-/// This ensures that the length limitation is enforced not only during creation,
-/// but also during validation of incoming IDs.
-#[test]
-fn test_user_id_validation_enforces_prefix_length_limit() {
-    let (pub_key, _) = generate_ed25519_keypair_for_tests(Some("pfx-len-validate"));
-
-    // Valid ID with max 55-char prefix must be accepted
-    let valid_id = create_user_id(&pub_key, Some(&"a".repeat(55))).unwrap();
-    assert!(
-        validate_user_id(&valid_id),
-        "Max-length (55-char) prefix must be valid"
-    );
-
-    // Manually constructed ID with 56-char prefix must be rejected
-    let at_pos = valid_id.find('@').unwrap();
-    let did_part = &valid_id[at_pos..];
-    let last_colon = valid_id[..at_pos].rfind(':').unwrap();
-    let checksum = &valid_id[last_colon + 1..at_pos];
-    let oversized = format!("{}:{}{}", "a".repeat(56), checksum, did_part);
-    assert!(
-        !validate_user_id(&oversized),
-        "Over-length prefix ID must be rejected by validator"
-    );
-}
-
-/// Each individual prefix format rule must independently trigger rejection.
-/// In particular: leading hyphen, trailing hyphen, and consecutive hyphens
-/// must each be sufficient on their own.
-///
-/// Background: The rules are connected with OR. If they were connected with AND,
-/// multiple errors would have to occur simultaneously — which is rarer in practice
-/// and would hide errors.
-#[test]
-fn test_user_id_validation_each_prefix_rule_independently_triggers_rejection() {
-    let (pub_key, _) = generate_ed25519_keypair_for_tests(Some("indep-rules"));
-    let valid_id = create_user_id(&pub_key, Some("valid")).unwrap();
-    let at_pos = valid_id.find('@').unwrap();
-    let did_part = &valid_id[at_pos..];
-    let last_colon = valid_id[..at_pos].rfind(':').unwrap();
-    let checksum = &valid_id[last_colon + 1..at_pos];
-
-    // Leading hyphen only -> must reject
-    assert!(
-        !validate_user_id(&format!("-valid:{checksum}{did_part}")),
-        "Leading hyphen alone must trigger rejection"
-    );
-
-    // Trailing hyphen only -> must reject
-    assert!(
-        !validate_user_id(&format!("valid-:{checksum}{did_part}")),
-        "Trailing hyphen alone must trigger rejection"
-    );
-
-    // Double hyphen only -> must reject
-    assert!(
-        !validate_user_id(&format!("val--id:{checksum}{did_part}")),
-        "Double hyphen alone must trigger rejection"
-    );
-
-    // Original valid ID still passes (positive control)
-    assert!(
-        validate_user_id(&valid_id),
-        "Original valid ID must still pass"
-    );
-}
-
-/// Hyphens and digits are explicitly allowed in the prefix.
-/// This verifies that these permitted characters are not mistakenly blocked.
-#[test]
-fn test_user_id_validation_accepts_hyphens_and_digits_in_prefix() {
-    let (pub_key, _) = generate_ed25519_keypair_for_tests(Some("allowed-charset"));
-
-    // Digits in prefix -> allowed
-    let id_digit = create_user_id(&pub_key, Some("pre1fix")).unwrap();
-    assert!(
-        validate_user_id(&id_digit),
-        "Prefix containing a digit must be valid"
-    );
-
-    // Hyphen in the middle -> allowed
-    let id_hyphen = create_user_id(&pub_key, Some("my-account")).unwrap();
-    assert!(
-        validate_user_id(&id_hyphen),
-        "Prefix 'my-account' with a middle hyphen must be valid"
-    );
-
-    // Multiple hyphens (non-consecutive) -> allowed
-    let id_multi = create_user_id(&pub_key, Some("my-long-id")).unwrap();
-    assert!(
-        validate_user_id(&id_multi),
-        "Prefix 'my-long-id' with multiple hyphens must be valid"
-    );
-
-    // Invalid characters in constructed IDs -> must be rejected
-    assert!(
-        !validate_user_id("pre@fix:abc@did:key:zabc"),
-        "Prefix with '@' must be rejected"
+        !validate_user_id(&format!("prefix@{root_id}")),
+        "Legacy '@' prefix form must be rejected"
     );
     assert!(
-        !validate_user_id("pre fix:abc@did:key:zabc"),
-        "Prefix with space must be rejected"
+        !validate_user_id(&format!("0:abc@{root_id}")),
+        "Checksummed '@' prefix form must be rejected"
+    );
+    assert!(
+        !validate_user_id(&format!("{root_id}extra")),
+        "Trailing garbage must be rejected"
     );
 }
 
@@ -555,11 +317,9 @@ fn test_user_id_validation_accepts_hyphens_and_digits_in_prefix() {
 #[test]
 fn test_user_id_error_variants_have_descriptive_messages() {
     let errors = [
-        ValidationError::PrefixTooLong(100),
-        ValidationError::ReservedPrefix("delta".to_string()),
-        ValidationError::InvalidPrefixChars,
-        ValidationError::InvalidPrefixStartEnd,
-        ValidationError::PrefixHasConsecutiveSeparators,
+        ValidationError::InvalidVoucherHash,
+        ValidationError::InvalidCreatorId("bad-did".to_string()),
+        ValidationError::InvalidSignatureId("sig-1".to_string()),
     ];
     for e in &errors {
         let msg = format!("{e}");
@@ -581,10 +341,12 @@ fn test_get_pubkey_error_has_readable_messages_and_correct_cause_chain() {
 
     // Display must provide a non-empty message for all terminal variants
     for e in [
-        GetPubkeyError::InvalidPrefix,
         GetPubkeyError::InvalidDidFormat,
+        GetPubkeyError::NonCanonicalEncoding,
+        GetPubkeyError::UnexpectedWhitespace,
         GetPubkeyError::InvalidMulticodec,
         GetPubkeyError::InvalidLength(10),
+        GetPubkeyError::NonPrimeOrderKey,
     ] {
         assert!(
             !format!("{e}").is_empty(),
@@ -594,12 +356,16 @@ fn test_get_pubkey_error_has_readable_messages_and_correct_cause_chain() {
 
     // Variants without cause -> source() == None
     assert!(
-        GetPubkeyError::InvalidPrefix.source().is_none(),
-        "No source for InvalidPrefix"
-    );
-    assert!(
         GetPubkeyError::InvalidDidFormat.source().is_none(),
         "No source for InvalidDidFormat"
+    );
+    assert!(
+        GetPubkeyError::NonCanonicalEncoding.source().is_none(),
+        "No source for NonCanonicalEncoding"
+    );
+    assert!(
+        GetPubkeyError::UnexpectedWhitespace.source().is_none(),
+        "No source for UnexpectedWhitespace"
     );
     assert!(
         GetPubkeyError::InvalidMulticodec.source().is_none(),
@@ -608,6 +374,10 @@ fn test_get_pubkey_error_has_readable_messages_and_correct_cause_chain() {
     assert!(
         GetPubkeyError::InvalidLength(0).source().is_none(),
         "No source for InvalidLength"
+    );
+    assert!(
+        GetPubkeyError::NonPrimeOrderKey.source().is_none(),
+        "No source for NonPrimeOrderKey"
     );
 
     // DecodingFailed wraps a bs58 error -> source() must forward the cause

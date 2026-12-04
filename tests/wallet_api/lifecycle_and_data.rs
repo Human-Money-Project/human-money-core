@@ -243,7 +243,6 @@ mod tests {
             "Invalid Mnemonic Profile",
             invalid_mnemonic,
             None,
-            Some("test"),
             PASSWORD,
             MnemonicLanguage::English,
             "test-id".to_string(),
@@ -269,7 +268,6 @@ mod tests {
         let (_, id1) = Wallet::new_from_mnemonic(
             mnemonic,
             None,
-            Some("test"),
             MnemonicLanguage::English,
             "test-id".to_string(),
             true,
@@ -278,7 +276,6 @@ mod tests {
         let (_, id2) = Wallet::new_from_mnemonic(
             mnemonic,
             Some("secret-passphrase"),
-            Some("test"),
             MnemonicLanguage::English,
             "test-id".to_string(),
             true,

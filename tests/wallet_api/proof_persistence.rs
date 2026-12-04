@@ -117,12 +117,6 @@ fn test_proof_is_created_even_when_transaction_missing_from_store() {
         "Expected exactly 1 persisted ProofOfDoubleSpend, got: {:?}",
         conflicts
     );
-    let expected_offender_did = alice
-        .identity
-        .user_id
-        .split('@')
-        .nth(1)
-        .expect("actor user_id must contain did:key suffix");
-    assert_eq!(conflicts[0].offender_id, expected_offender_did);
+    assert_eq!(conflicts[0].offender_id, alice.identity.user_id);
     assert!(!conflicts[0].proof_id.is_empty());
 }

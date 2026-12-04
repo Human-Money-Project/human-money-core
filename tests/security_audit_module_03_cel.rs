@@ -226,7 +226,6 @@ fn test_issuer() -> human_money_core::models::profile::UserIdentity {
     user_from_mnemonic_fast(
         "abandon abandon abandon abandon abandon abandon abandon abandon \
          abandon abandon abandon about",
-        Some("test"),
     )
     .identity
 }

@@ -3,7 +3,7 @@ schema_version = 1
 [immutable.identity]
 uuid = "CONFLICT-TEST-V1"
 name = "Conflicting Rules Standard"
-issuer_id = "0:8mp@did:key:z6Mkea1UhGgahJn59UEhv6CvYDPzYTofk32wbQcGjnDsNBsE"
+issuer_id = "did:key:z6Mkj6QSa92eE5E2g8cxEFgKWQAzmCLteqTCinfoQGRjSzjt"
 [immutable.blueprint]
 unit = "Unit"
 abbreviation = "CFT"
@@ -49,4 +49,4 @@ description = "Conflicting Rules Test"
 
 [signature]
 # The final Base58-encoded Ed25519 signature bound to immutable.identity.issuer_id.
-signature = "3yAKdkvoEB3EgZjs6kdZ4aB2j6UoUxZ51xLpJAJXpEHYDxqGKyAGXyw19XMAUTMApQYYZ46tirPkbpmiX6RLYHC4"
+signature = "5eTTiHKHwGZzXUky3jfUC3EMGETtML8ZKBtp2iw99VYmWLeHDFT9EUqfKEpJvYsvZpSfFdR7nfZyivoSw4kDv9Aw"

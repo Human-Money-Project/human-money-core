@@ -231,17 +231,10 @@ fn credentials_key(
         BackupRestoreCredentials::Mnemonic {
             phrase,
             passphrase,
-            prefix,
             language,
         } => {
-            let (_, identity) = Wallet::new_from_mnemonic(
-                phrase,
-                *passphrase,
-                *prefix,
-                *language,
-                String::new(),
-                false,
-            )?;
+            let (_, identity) =
+                Wallet::new_from_mnemonic(phrase, *passphrase, *language, String::new(), false)?;
             let recovery =
                 zeroize::Zeroizing::new(derive_backup_envelope_key_from_identity(&identity));
             match header.protection_mode.as_str() {
@@ -485,24 +478,6 @@ impl AppService {
         Ok(None)
     }
 
-    fn verify_explicit_backup_prefix(
-        manifest_user_id: &str,
-        credentials: &BackupRestoreCredentials<'_>,
-    ) -> Result<(), Error> {
-        if let BackupRestoreCredentials::Mnemonic {
-            prefix: Some(req_prefix),
-            ..
-        } = credentials
-        {
-            let expected = crypto::normalize_and_validate_prefix(Some(req_prefix))?;
-            let actual = crypto::get_prefix_from_user_id(manifest_user_id).map(str::to_string);
-            if expected != actual {
-                return Err(invalid("Backup belongs to a different subaccount prefix"));
-            }
-        }
-        Ok(())
-    }
-
     /// Decrypts and authenticates metadata before requesting blobs from the backup provider.
     pub fn inspect_backup(
         &self,
@@ -511,7 +486,6 @@ impl AppService {
     ) -> Result<BackupInspectionReport, Error> {
         let key = credentials_key(bytes, credentials)?;
         let manifest = open_with_key(bytes, &key)?;
-        Self::verify_explicit_backup_prefix(&manifest.seal.payload.user_id, credentials)?;
         let sync_state = self.compare_manifest_against_unlocked_seal(&manifest)?;
         Ok(BackupInspectionReport {
             manifest,
@@ -557,7 +531,6 @@ impl AppService {
         }
         let key = credentials_key(bytes, &credentials)?;
         let payload = open_with_key(bytes, &key)?;
-        Self::verify_explicit_backup_prefix(&payload.seal.payload.user_id, &credentials)?;
         if blobs.len() != payload.blob_map.len() {
             return Err(invalid("Backup blob set does not match manifest"));
         }
@@ -775,7 +748,6 @@ mod tests {
             "Backup test",
             PHRASE,
             None,
-            Some("pc"),
             "1234",
             crate::MnemonicLanguage::English,
             "device-a".into(),
@@ -789,7 +761,6 @@ mod tests {
         BackupRestoreCredentials::Mnemonic {
             phrase: PHRASE,
             passphrase: None,
-            prefix: Some("pc"),
             language: crate::MnemonicLanguage::English,
         }
     }

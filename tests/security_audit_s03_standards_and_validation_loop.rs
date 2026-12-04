@@ -16,8 +16,7 @@ use human_money_core::models::voucher_standard_definition::{DynamicRule, Privacy
 use human_money_core::services::conflict_manager::encrypt_transaction_timestamp;
 use human_money_core::services::crypto::{
     EphemeralKey, decode_bs58_fixed, derive_ephemeral_key_pair, derive_stealth_output_pair,
-    encrypt_recipient_payload, get_ds_tag, get_hash, get_hash_from_slices, get_prefix_from_user_id,
-    sign_ed25519,
+    encrypt_recipient_payload, get_ds_tag, get_hash, get_hash_from_slices, sign_ed25519,
 };
 use human_money_core::services::dynamic_policy_engine::{DynamicPolicyEngine, PolicyEngineError};
 use human_money_core::services::l2_gateway::{
@@ -522,13 +521,8 @@ fn s03_f4_validation_rejects_spoofed_standard_name_and_whitespace_test_prefix() 
     tx_id_tmp.sender_identity_signature = None;
     voucher.transactions[0].t_id = get_hash(to_canonical_json(&tx_id_tmp).unwrap());
     let t_id_32 = decode_bs58_fixed::<32>(&voucher.transactions[0].t_id, "t_id").unwrap();
-    let (genesis_secret, genesis_pub) = derive_ephemeral_key_pair(
-        &creator.signing_key,
-        &nonce_bytes,
-        "genesis",
-        get_prefix_from_user_id(&creator.user_id),
-    )
-    .unwrap();
+    let (genesis_secret, genesis_pub) =
+        derive_ephemeral_key_pair(&creator.signing_key, &nonce_bytes, "genesis").unwrap();
     let enc_ts = encrypt_transaction_timestamp(&voucher.transactions[0]).unwrap();
     let created_ms = parse_timestamp_ms(&voucher.transactions[0].t_time).unwrap();
     let l2_hash = calculate_l2_payload_hash_raw(
@@ -711,14 +705,12 @@ fn build_signed_crafted_tx(
 
     let payload = RecipientPayload {
         sender_permanent_did: sender_id.to_string(),
-        target_prefix: recipient_id.split(':').next().unwrap_or("").to_string(),
         timestamp: 1,
         next_key_seed: bs58::encode([0x5Au8; 32]).into_string(),
         input_key_seed: Some(bs58::encode(sender_eph_key.input_seed().unwrap()).into_string()),
     };
     let guard_bytes = to_canonical_json(&payload).unwrap().into_bytes();
-    tx.privacy_guard =
-        Some(encrypt_recipient_payload(&guard_bytes, recipient_pk, recipient_id).unwrap());
+    tx.privacy_guard = Some(encrypt_recipient_payload(&guard_bytes, recipient_pk).unwrap());
 
     let guard_hash = privacy_guard_commitment(tx.privacy_guard.as_deref());
     let trap = generate_sst_v5_proof(

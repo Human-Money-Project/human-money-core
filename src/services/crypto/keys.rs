@@ -71,30 +71,19 @@ pub fn derive_ed25519_keypair(
 
 /// Derives an ephemeral keypair deterministically from a master key and a seed.
 /// Uses HKDF-SHA256.
-///
-/// # Key Binding (Context Protection)
-/// To prevent context-hopping, the `context_prefix` (e.g., "minuto:regio")
-/// is incorporated into the derivation. This mathematically binds the resulting
-/// key to this specific context. Attempting to use the same seed in a different
-/// context yields a completely different key.
 pub fn derive_ephemeral_key_pair(
     master_key: &SigningKey,
     seed: &[u8],
     info: &str,
-    context_prefix: Option<&str>,
 ) -> Result<(SigningKey, EdPublicKey), VoucherCoreError> {
     let ikm = Zeroizing::new(master_key.to_bytes());
 
     // 1. HKDF Extract: Master Key + Seed
     let hkdf = Hkdf::<Sha256>::new(Some(seed), &*ikm);
 
-    // 2. HKDF Expand: Info (+ Context Binding)
-    let mut final_info = info.as_bytes().to_vec();
-    final_info.extend_from_slice(b"|");
-    final_info.extend_from_slice(context_prefix.unwrap_or("").as_bytes());
-
+    // 2. HKDF Expand
     let mut okm = Zeroizing::new([0u8; 32]);
-    hkdf.expand(&final_info, &mut *okm)
+    hkdf.expand(info.as_bytes(), &mut *okm)
         .map_err(|_| VoucherCoreError::Crypto("HKDF expansion failed".to_string()))?;
 
     let signing_key = SigningKey::from_bytes(&okm);
@@ -103,49 +92,40 @@ pub fn derive_ephemeral_key_pair(
     Ok((signing_key, public_key))
 }
 
-/// Derives an identity-bound change key from a context-bound HKDF blinding seed.
+/// Derives an identity-bound change key from a deterministic HKDF blinding seed.
 ///
 /// This is the canonical central implementation consolidating previously duplicated
 /// HKDF logic in `wallet/transactions.rs` and `models/voucher.rs`.
 pub fn derive_deterministic_change_key(
     signing_key: &SigningKey,
-    user_id: &str,
     prev_hash: &str,
 ) -> Result<EphemeralKey, VoucherCoreError> {
-    let seed = derive_deterministic_change_seed(signing_key, user_id, prev_hash)?;
+    let seed = derive_deterministic_change_seed(signing_key, prev_hash)?;
     derive_owned_ephemeral_key(signing_key, &seed)
 }
 
-/// Derives the private, context-bound blinding seed for a change output.
+/// Derives the private blinding seed for a change output.
 pub(crate) fn derive_deterministic_change_seed(
     signing_key: &SigningKey,
-    user_id: &str,
     prev_hash: &str,
 ) -> Result<Zeroizing<[u8; 32]>, VoucherCoreError> {
-    let sender_id_prefix = super::utils::get_prefix_from_user_id(user_id);
     let ikm = Zeroizing::new(signing_key.to_bytes());
     let (prk, _) = Hkdf::<Sha256>::extract(Some(prev_hash.as_bytes()), &*ikm);
     let prk_bytes: Zeroizing<[u8; 32]> = Zeroizing::new(prk.into());
     let hkdf = Hkdf::<Sha256>::from_prk(&*prk_bytes)
         .map_err(|_| VoucherCoreError::Crypto("Invalid PRK".to_string()))?;
-    let info = if let Some(p) = sender_id_prefix {
-        format!("{}change_seed", p)
-    } else {
-        "change_seed".to_string()
-    };
     let mut change_seed = Zeroizing::new([0u8; 32]);
-    hkdf.expand(info.as_bytes(), change_seed.as_mut())
+    hkdf.expand(b"change_seed", change_seed.as_mut())
         .map_err(|e| VoucherCoreError::Crypto(e.to_string()))?;
     Ok(change_seed)
 }
 
-/// Derives a holder key with the same identity binding and Pedersen commitment as received/change outputs.
+/// Derives a holder key with the same Pedersen commitment as received/change outputs.
 pub fn derive_holder_ephemeral_key(
     master: &SigningKey,
     nonce: &[u8],
-    prefix: Option<&str>,
 ) -> Result<EphemeralKey, VoucherCoreError> {
-    let (material, _) = derive_ephemeral_key_pair(master, nonce, "holder", prefix)?;
+    let (material, _) = derive_ephemeral_key_pair(master, nonce, "holder")?;
     let material_bytes = Zeroizing::new(material.to_bytes());
     derive_owned_ephemeral_key(master, &material_bytes)
 }
@@ -561,32 +541,21 @@ mod tests {
         let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
         let (_, signing_key) =
             derive_ed25519_keypair(mnemonic, None, MnemonicLanguage::English).unwrap();
-        let user_id = "test:abcd@did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwA8PhDU";
         let prev_hash = "5HueCGU8rMjxEXxiPuD5BDu4V9a2a3P8F6Z7xW9Y2qN3m";
 
         // Determinism: same inputs yield same key
-        let key1 = derive_deterministic_change_key(&signing_key, user_id, prev_hash).unwrap();
-        let key2 = derive_deterministic_change_key(&signing_key, user_id, prev_hash).unwrap();
+        let key1 = derive_deterministic_change_key(&signing_key, prev_hash).unwrap();
+        let key2 = derive_deterministic_change_key(&signing_key, prev_hash).unwrap();
         assert_eq!(
             key1.verifying_key().to_bytes(),
             key2.verifying_key().to_bytes()
         );
 
         // Different prev_hash yields different key
-        let key3 =
-            derive_deterministic_change_key(&signing_key, user_id, "different_prev_hash").unwrap();
+        let key3 = derive_deterministic_change_key(&signing_key, "different_prev_hash").unwrap();
         assert_ne!(
             key1.verifying_key().to_bytes(),
             key3.verifying_key().to_bytes()
-        );
-
-        // Different prefix yields different key (context binding)
-        let root_user_id = "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwA8PhDU";
-        let key_root =
-            derive_deterministic_change_key(&signing_key, root_user_id, prev_hash).unwrap();
-        assert_ne!(
-            key1.verifying_key().to_bytes(),
-            key_root.verifying_key().to_bytes()
         );
     }
 }

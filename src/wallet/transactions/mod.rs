@@ -74,11 +74,7 @@ pub(super) fn derive_deterministic_change_key(
     identity: &UserIdentity,
     prev_hash: &str,
 ) -> Result<crate::services::crypto::EphemeralKey, VoucherCoreError> {
-    crate::services::crypto::derive_deterministic_change_key(
-        &identity.signing_key,
-        &identity.user_id,
-        prev_hash,
-    )
+    crate::services::crypto::derive_deterministic_change_key(&identity.signing_key, prev_hash)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

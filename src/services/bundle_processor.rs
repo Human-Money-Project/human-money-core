@@ -507,7 +507,7 @@ mod tests {
     fn test_verify_container_signature_invalid() {
         let (pub_key1, sign_key1) = generate_ed25519_keypair_for_tests(None);
         let id1 = crate::models::profile::UserIdentity {
-            user_id: create_user_id(&pub_key1, Some("test")).unwrap(),
+            user_id: create_user_id(&pub_key1).unwrap(),
             signing_key: sign_key1,
             public_key: pub_key1,
             mnemonic_entropy: None,
@@ -516,7 +516,7 @@ mod tests {
         };
 
         let (pub_key2, _sign_key2) = generate_ed25519_keypair_for_tests(None);
-        let id2_str = create_user_id(&pub_key2, Some("test2")).unwrap();
+        let id2_str = create_user_id(&pub_key2).unwrap();
 
         let mut container = SecureContainer::seal(
             &id1,
@@ -551,7 +551,7 @@ mod tests {
     #[test]
     fn test_verify_bundle_signature_invalid() {
         let (pub_key, sign_key) = generate_ed25519_keypair_for_tests(None);
-        let user_id = create_user_id(&pub_key, Some("test")).unwrap();
+        let user_id = create_user_id(&pub_key).unwrap();
 
         let mut bundle = TransactionBundle {
             schema_version: crate::models::profile::CURRENT_BUNDLE_SCHEMA_VERSION,
@@ -594,7 +594,7 @@ mod tests {
     fn test_bundle_wot_sync_roundtrip_public() {
         let (pub_a, sign_a) = generate_ed25519_keypair_for_tests(None);
         let alice = UserIdentity {
-            user_id: create_user_id(&pub_a, Some("alice")).unwrap(),
+            user_id: create_user_id(&pub_a).unwrap(),
             signing_key: sign_a,
             public_key: pub_a,
             mnemonic_entropy: None,
@@ -603,7 +603,7 @@ mod tests {
         };
         let (pub_b, sign_b) = generate_ed25519_keypair_for_tests(None);
         let bob = UserIdentity {
-            user_id: create_user_id(&pub_b, Some("bob")).unwrap(),
+            user_id: create_user_id(&pub_b).unwrap(),
             signing_key: sign_b,
             public_key: pub_b,
             mnemonic_entropy: None,
@@ -643,7 +643,7 @@ mod tests {
     fn test_bundle_wot_sync_roundtrip_stealth() {
         let (pub_a, sign_a) = generate_ed25519_keypair_for_tests(None);
         let alice = UserIdentity {
-            user_id: create_user_id(&pub_a, Some("alice")).unwrap(),
+            user_id: create_user_id(&pub_a).unwrap(),
             signing_key: sign_a,
             public_key: pub_a,
             mnemonic_entropy: None,
@@ -652,7 +652,7 @@ mod tests {
         };
         let (pub_b, sign_b) = generate_ed25519_keypair_for_tests(None);
         let bob = UserIdentity {
-            user_id: create_user_id(&pub_b, Some("bob")).unwrap(),
+            user_id: create_user_id(&pub_b).unwrap(),
             signing_key: sign_b,
             public_key: pub_b,
             mnemonic_entropy: None,
@@ -704,7 +704,7 @@ mod tests {
     fn test_bundle_wot_sync_oversized_rejected() {
         let (pub_a, sign_a) = generate_ed25519_keypair_for_tests(None);
         let alice = UserIdentity {
-            user_id: create_user_id(&pub_a, Some("alice")).unwrap(),
+            user_id: create_user_id(&pub_a).unwrap(),
             signing_key: sign_a,
             public_key: pub_a,
             mnemonic_entropy: None,
@@ -713,7 +713,7 @@ mod tests {
         };
         let (pub_b, sign_b) = generate_ed25519_keypair_for_tests(None);
         let bob = UserIdentity {
-            user_id: create_user_id(&pub_b, Some("bob")).unwrap(),
+            user_id: create_user_id(&pub_b).unwrap(),
             signing_key: sign_b,
             public_key: pub_b,
             mnemonic_entropy: None,
@@ -819,7 +819,7 @@ mod tests {
     fn test_bundle_contact_card_roundtrip() {
         let (pub_a, sign_a) = generate_ed25519_keypair_for_tests(None);
         let alice = UserIdentity {
-            user_id: create_user_id(&pub_a, Some("alice")).unwrap(),
+            user_id: create_user_id(&pub_a).unwrap(),
             signing_key: sign_a,
             public_key: pub_a,
             mnemonic_entropy: None,
@@ -828,7 +828,7 @@ mod tests {
         };
         let (pub_b, sign_b) = generate_ed25519_keypair_for_tests(None);
         let bob = UserIdentity {
-            user_id: create_user_id(&pub_b, Some("bob")).unwrap(),
+            user_id: create_user_id(&pub_b).unwrap(),
             signing_key: sign_b,
             public_key: pub_b,
             mnemonic_entropy: None,
@@ -876,7 +876,7 @@ mod tests {
     fn test_bundle_contact_card_oversized_rejected_on_creation() {
         let (pub_a, sign_a) = generate_ed25519_keypair_for_tests(None);
         let alice = UserIdentity {
-            user_id: create_user_id(&pub_a, Some("alice")).unwrap(),
+            user_id: create_user_id(&pub_a).unwrap(),
             signing_key: sign_a,
             public_key: pub_a,
             mnemonic_entropy: None,
@@ -885,7 +885,7 @@ mod tests {
         };
         let (pub_b, sign_b) = generate_ed25519_keypair_for_tests(None);
         let bob = UserIdentity {
-            user_id: create_user_id(&pub_b, Some("bob")).unwrap(),
+            user_id: create_user_id(&pub_b).unwrap(),
             signing_key: sign_b,
             public_key: pub_b,
             mnemonic_entropy: None,
@@ -944,7 +944,7 @@ mod tests {
     fn test_bundle_contact_card_oversized_dropped_on_receive() {
         let (pub_a, sign_a) = generate_ed25519_keypair_for_tests(None);
         let alice = UserIdentity {
-            user_id: create_user_id(&pub_a, Some("alice")).unwrap(),
+            user_id: create_user_id(&pub_a).unwrap(),
             signing_key: sign_a,
             public_key: pub_a,
             mnemonic_entropy: None,
@@ -953,7 +953,7 @@ mod tests {
         };
         let (pub_b, sign_b) = generate_ed25519_keypair_for_tests(None);
         let bob = UserIdentity {
-            user_id: create_user_id(&pub_b, Some("bob")).unwrap(),
+            user_id: create_user_id(&pub_b).unwrap(),
             signing_key: sign_b,
             public_key: pub_b,
             mnemonic_entropy: None,
@@ -1008,7 +1008,7 @@ mod tests {
     fn test_bundle_contact_card_opaque_garbage_payload() {
         let (pub_a, sign_a) = generate_ed25519_keypair_for_tests(None);
         let alice = UserIdentity {
-            user_id: create_user_id(&pub_a, Some("alice")).unwrap(),
+            user_id: create_user_id(&pub_a).unwrap(),
             signing_key: sign_a,
             public_key: pub_a,
             mnemonic_entropy: None,
@@ -1017,7 +1017,7 @@ mod tests {
         };
         let (pub_b, sign_b) = generate_ed25519_keypair_for_tests(None);
         let bob = UserIdentity {
-            user_id: create_user_id(&pub_b, Some("bob")).unwrap(),
+            user_id: create_user_id(&pub_b).unwrap(),
             signing_key: sign_b,
             public_key: pub_b,
             mnemonic_entropy: None,
@@ -1055,7 +1055,7 @@ mod tests {
     fn test_bundle_contact_card_tampering_detected() {
         let (pub_a, sign_a) = generate_ed25519_keypair_for_tests(None);
         let alice = UserIdentity {
-            user_id: create_user_id(&pub_a, Some("alice")).unwrap(),
+            user_id: create_user_id(&pub_a).unwrap(),
             signing_key: sign_a,
             public_key: pub_a,
             mnemonic_entropy: None,
@@ -1064,7 +1064,7 @@ mod tests {
         };
         let (pub_b, sign_b) = generate_ed25519_keypair_for_tests(None);
         let bob = UserIdentity {
-            user_id: create_user_id(&pub_b, Some("bob")).unwrap(),
+            user_id: create_user_id(&pub_b).unwrap(),
             signing_key: sign_b,
             public_key: pub_b,
             mnemonic_entropy: None,

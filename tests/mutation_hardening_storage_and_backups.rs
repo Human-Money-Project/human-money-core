@@ -227,7 +227,6 @@ fn test_inspect_backup_sync_state_strictly_matches_unlocked_user() {
         "Alice",
         PHRASE_ALICE,
         None,
-        Some("sa"),
         PASSWORD,
         MnemonicLanguage::English,
         "dev-a".into(),
@@ -239,7 +238,6 @@ fn test_inspect_backup_sync_state_strictly_matches_unlocked_user() {
     let alice_cred = BackupRestoreCredentials::Mnemonic {
         phrase: PHRASE_ALICE,
         passphrase: None,
-        prefix: Some("sa"),
         language: MnemonicLanguage::English,
     };
 
@@ -265,7 +263,6 @@ fn test_inspect_backup_sync_state_strictly_matches_unlocked_user() {
             "Bob",
             PHRASE_BOB,
             None,
-            Some("sb"),
             PASSWORD,
             MnemonicLanguage::English,
             "dev-b".into(),
@@ -277,7 +274,6 @@ fn test_inspect_backup_sync_state_strictly_matches_unlocked_user() {
     let bob_cred = BackupRestoreCredentials::Mnemonic {
         phrase: PHRASE_BOB,
         passphrase: None,
-        prefix: Some("sb"),
         language: MnemonicLanguage::English,
     };
 
@@ -316,7 +312,6 @@ fn test_wallet_transaction_validate_header_field_boundaries() {
         "HeaderTest",
         PHRASE_ALICE,
         None,
-        Some("ht"),
         PASSWORD,
         MnemonicLanguage::English,
         "dev-1".into(),
@@ -491,7 +486,6 @@ fn test_wallet_transaction_validate_file_entry_bounds_and_paths() {
         "EntryTest",
         PHRASE_ALICE,
         None,
-        Some("et"),
         PASSWORD,
         MnemonicLanguage::English,
         "dev-1".into(),
@@ -637,7 +631,6 @@ fn test_wallet_transaction_recover_refuses_restoring_unlocked_seal_over_active_f
         "ForkLockTest",
         PHRASE_ALICE,
         None,
-        Some("fl"),
         PASSWORD,
         MnemonicLanguage::English,
         "dev-1".into(),
@@ -741,7 +734,6 @@ fn test_wallet_transaction_recover_idempotent_commit_invariants() {
         "IdempotentTest",
         PHRASE_ALICE,
         None,
-        Some("it"),
         PASSWORD,
         MnemonicLanguage::English,
         "dev-1".into(),

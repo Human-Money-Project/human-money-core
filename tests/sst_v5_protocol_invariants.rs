@@ -197,7 +197,6 @@ fn setup_l2_committee_for_alice(
         "Alice",
         &ACTORS.alice.mnemonic,
         ACTORS.alice.passphrase,
-        ACTORS.alice.prefix,
         pw,
         MnemonicLanguage::English,
         "alice-l2-test".to_string(),

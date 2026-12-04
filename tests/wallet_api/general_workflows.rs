@@ -187,7 +187,7 @@ fn api_app_service_lifecycle_with_passphrase() {
     let original_user_id = service
         .with_wallet(|w| w.get_user_id().to_string())
         .unwrap();
-    assert!(original_user_id.starts_with(actor_with_passphrase.prefix.unwrap()));
+    assert!(original_user_id.starts_with("did:key:z"));
     service.logout();
 
     // --- 3. Recovery without passphrase (must fail) ---
@@ -442,7 +442,6 @@ fn api_wallet_lifecycle() {
     let (mut wallet_a, identity_a) = Wallet::new_from_mnemonic(
         &test_user.mnemonic,
         test_user.passphrase,
-        test_user.prefix,
         MnemonicLanguage::English,
         "test-id".to_string(),
         true,
@@ -451,10 +450,9 @@ fn api_wallet_lifecycle() {
     let original_user_id = wallet_a.profile.user_id.clone();
     let folder_name = {
         let secret_string = format!(
-            "{}{}{}",
+            "{}{}",
             &test_user.mnemonic,
-            test_user.passphrase.unwrap_or(""),
-            test_user.prefix.unwrap_or("")
+            test_user.passphrase.unwrap_or("")
         );
         human_money_core::services::crypto::get_hash(secret_string.as_bytes())
     };
@@ -1116,7 +1114,6 @@ fn api_app_service_get_voucher_details_returns_correct_data() {
             "Alice Details",
             &mnemonic,
             None,
-            Some("alice"),
             "password",
             MnemonicLanguage::English,
             "test-id".to_string(),

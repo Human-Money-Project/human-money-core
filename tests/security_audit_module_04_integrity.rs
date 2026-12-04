@@ -244,7 +244,7 @@ fn craft_voucher_with_overflowing_split() -> Voucher {
         EphemeralKey::from_stealth_components(*sx, *sh, se, sc, split_seed).expect("eph");
 
     let creator_did =
-        create_user_id(&creator_key.verifying_key(), None).expect("creator DID creation failed");
+        create_user_id(&creator_key.verifying_key()).expect("creator DID creation failed");
 
     // Random-but-decodable identifiers (16-byte nonce, 32-byte id), as required
     // by verify_transaction_basics' bs58 decoding.
@@ -441,9 +441,8 @@ fn sa04_03_aborted_multi_transfer_must_leave_archive_untouched() {
     let id_b = add_voucher_to_wallet(&mut sender_wallet, &sender_identity, "100", standard, true)
         .expect("voucher B setup failed");
 
-    let recipient_did =
-        create_user_id(&SigningKey::from_bytes(&[0xE5u8; 32]).verifying_key(), None)
-            .expect("recipient DID creation failed");
+    let recipient_did = create_user_id(&SigningKey::from_bytes(&[0xE5u8; 32]).verifying_key())
+        .expect("recipient DID creation failed");
 
     // Source #2 requests more than its balance -> the OVERALL operation fails.
     let request = MultiTransferRequest {
@@ -711,7 +710,7 @@ fn craft_voucher_with_split_anchors(overlap: bool) -> Voucher {
     let single_branch_key = SigningKey::from_bytes(&[0x24u8; 32]); // controls receiver branch
 
     let creator_did =
-        create_user_id(&creator_key.verifying_key(), None).expect("creator DID creation failed");
+        create_user_id(&creator_key.verifying_key()).expect("creator DID creation failed");
 
     let nonce_bytes: [u8; 16] = core::array::from_fn(|i| (i as u8) ^ 0x6B);
     let voucher_nonce = bs58::encode(nonce_bytes).into_string();
@@ -917,8 +916,7 @@ fn sa04_06_forged_bundle_and_foreign_container_signatures_must_fail_end_to_end()
         Some("sa04-06-mallory-seed"),
     );
     let mallory = human_money_core::models::profile::UserIdentity {
-        user_id: create_user_id(&mallory_keys.0, Some("sa04-06-mallory"))
-            .expect("mallory DID creation failed"),
+        user_id: create_user_id(&mallory_keys.0).expect("mallory DID creation failed"),
         signing_key: mallory_keys.1,
         public_key: mallory_keys.0,
         mnemonic_entropy: None,
@@ -1089,7 +1087,7 @@ fn sa04_07_storage_formatting_is_exact_within_validated_precision_domain() {
     // 33.335), this assertion would expose resulting value inflation.
     let (freetaler, _hash) = &*REGULAR_TEST_STANDARD;
     let alice = &human_money_core::test_utils::ACTORS.alice.identity;
-    let bob_did = create_user_id(&SigningKey::from_bytes(&[0x37u8; 32]).verifying_key(), None)
+    let bob_did = create_user_id(&SigningKey::from_bytes(&[0x37u8; 32]).verifying_key())
         .expect("recipient DID creation failed");
 
     let mut defs = HashMap::new();
@@ -1455,7 +1453,7 @@ where
         EphemeralKey::from_stealth_components(*ix, *ih, ie, ic, input_seed).expect("eph");
 
     let creator_did =
-        create_user_id(&creator_key.verifying_key(), None).expect("creator DID creation failed");
+        create_user_id(&creator_key.verifying_key()).expect("creator DID creation failed");
 
     // Decodable identifiers (16-byte nonce, 32-byte id).
     let nonce_bytes: [u8; 16] = core::array::from_fn(|i| (i as u8) ^ 0x7C);

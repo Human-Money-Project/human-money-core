@@ -62,7 +62,7 @@ fn real_identity(actor: &test_utils::TestUser) -> UserIdentity {
     let (public_key, signing_key) =
         derive_ed25519_keypair(&actor.mnemonic, actor.passphrase, MnemonicLanguage::English)
             .unwrap();
-    let user_id = create_user_id(&public_key, actor.prefix).unwrap();
+    let user_id = create_user_id(&public_key).unwrap();
     UserIdentity {
         signing_key,
         public_key,
@@ -2276,7 +2276,7 @@ fn build_per_server_chunked_batch_requests_upgrades_pow_lazily_preserving_entry_
         anchor_id,
         "20",
     );
-    let bob_uid = create_user_id(&keys[0].verifying_key(), None).unwrap();
+    let bob_uid = create_user_id(&keys[0].verifying_key()).unwrap();
     alice
         .create_transfer_bundle_with_l2_intents(
             MultiTransferRequest {

@@ -29,7 +29,7 @@
 //!
 //! // 2. Create a new profile (this unlocks the wallet).
 //! let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
-//! app.create_profile("My Wallet", &mnemonic, None, Some("user"), "secure-password-123", MnemonicLanguage::English, "device-id".to_string(), true, human_money_core::ProfileCreationOrigin::Fresh)
+//! app.create_profile("My Wallet", &mnemonic, None, "secure-password-123", MnemonicLanguage::English, "device-id".to_string(), true, human_money_core::ProfileCreationOrigin::Fresh)
 //!    .expect("Profile could not be created.");
 //!
 //! // 3. Perform an action (e.g., check balance).
@@ -194,23 +194,9 @@ impl AppService {
     ///
     /// This method encapsulates the logic for generating a cryptographically secure,
     /// anonymous, and unique folder name for a new profile.
-    fn derive_folder_name(
-        mnemonic: &str,
-        passphrase: Option<&str>,
-        prefix: Option<&str>,
-    ) -> String {
-        let normalized_prefix = prefix
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .map(|p| p.to_ascii_lowercase())
-            .unwrap_or_default();
+    fn derive_folder_name(mnemonic: &str, passphrase: Option<&str>) -> String {
         // 1. Create the unique, secret string for this account with domain separation.
-        let secret_string = format!(
-            "{}\0{}\0{}",
-            mnemonic,
-            passphrase.unwrap_or(""),
-            normalized_prefix
-        );
+        let secret_string = format!("{}\0{}", mnemonic, passphrase.unwrap_or(""));
 
         // 2. Use Argon2id key stretching for the anonymous folder name (Mobile/WASM tuned).
         // This provides significantly higher protection against brute-force attacks on the folder name.

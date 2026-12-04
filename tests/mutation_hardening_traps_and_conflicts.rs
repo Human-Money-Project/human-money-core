@@ -189,24 +189,6 @@ fn test_derive_proof_id_whitespace_insensitivity() {
 }
 
 #[test]
-fn test_derive_proof_id_user_id_prefix_with_did() {
-    let raw_key = [77u8; 32];
-    let base58_key = bs58::encode(raw_key).into_string();
-    let full_user_id = format!("Alice@did:key:z{}", base58_key);
-    let bare_did = format!("did:key:z{}", base58_key);
-    let prev_hash = bs58::encode([2u8; 32]).into_string();
-
-    let id_from_user =
-        derive_proof_id(&full_user_id, &prev_hash).expect("user_id derivation failed");
-    let id_from_bare = derive_proof_id(&bare_did, &prev_hash).expect("bare did derivation failed");
-
-    assert_eq!(
-        id_from_user, id_from_bare,
-        "derive_proof_id with user profile prefix must resolve to same proof_id as bare did"
-    );
-}
-
-#[test]
 fn test_derive_proof_id_invalid_did_format() {
     let invalid_did = "did:key:z!!!NOT_VALID_BASE58###";
     let prev_hash = bs58::encode([3u8; 32]).into_string();
@@ -249,7 +231,7 @@ fn test_stealth_output_pair_input_authority_accepts_valid_and_rejects_corrupted(
     let input_key = derive_owned_ephemeral_key(&sk, &seed).expect("key derivation failed");
     let eph_pub = input_key.verifying_key().to_bytes();
     let commit_bytes = input_key.commitment_bytes().expect("commitment bytes");
-    let did = create_user_id(&sk.verifying_key(), None).expect("did creation failed");
+    let did = create_user_id(&sk.verifying_key()).expect("did creation failed");
 
     // 1. Valid case: derived (E, C) match input_key exactly
     let pk = get_pubkey_from_user_id(&did).expect("valid did");

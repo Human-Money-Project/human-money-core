@@ -117,7 +117,6 @@ use human_money_core::services::conflict_manager::{
     create_fingerprint_for_transaction, derive_proof_id, import_foreign_fingerprints,
     is_init_fingerprint,
 };
-use human_money_core::services::crypto::identity::get_prefix_from_user_id;
 use human_money_core::services::crypto::keys::{
     derive_ephemeral_key_pair, derive_stealth_secret_and_commitment,
 };
@@ -279,14 +278,9 @@ fn wh4_01_202_trap_bearing_init_must_not_classify_as_spend_claim() {
     let nonce_bytes = bs58::decode(&voucher.voucher_nonce)
         .into_vec()
         .expect("nonce b58");
-    let creator_prefix = get_prefix_from_user_id(&ACTORS.alice.user_id);
-    let (genesis_sk, _) = derive_ephemeral_key_pair(
-        &ACTORS.alice.identity.signing_key,
-        &nonce_bytes,
-        "genesis",
-        creator_prefix,
-    )
-    .expect("genesis key derivation");
+    let (genesis_sk, _) =
+        derive_ephemeral_key_pair(&ACTORS.alice.identity.signing_key, &nonce_bytes, "genesis")
+            .expect("genesis key derivation");
 
     // Attack: embed genuine (well-formed) SST shards under an ATTACKER-chosen
     // ds_tag into the INIT transaction. The t_id preimage excludes trap_data,

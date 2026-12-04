@@ -643,22 +643,12 @@ fn endorsement_overview_merges_sai_counterparties_and_classifies_expiry() {
         BTreeMap::new(),
         pw,
     );
-    let mut bob_prefixed_id = bob.get_unlocked_mut_for_test().1.clone();
-    bob_prefixed_id.user_id = human_money_core::crypto::create_user_id(
-        &bob_prefixed_id.signing_key.verifying_key(),
-        Some("alt"),
-    )
-    .unwrap();
-    let sig_prefixed = DetachedSignature::new(VoucherSignature {
+    let bob_id = bob.get_unlocked_mut_for_test().1.clone();
+    let sig2 = DetachedSignature::new(VoucherSignature {
         role: "guarantor".to_string(),
         ..Default::default()
     })
-    .complete_and_sign(
-        &bob_prefixed_id,
-        None,
-        &v2.voucher_id,
-        &v2.transactions[0].t_id,
-    )
+    .complete_and_sign(&bob_id, None, &v2.voucher_id, &v2.transactions[0].t_id)
     .unwrap();
     {
         let (w_a, _) = alice.get_unlocked_mut_for_test();
@@ -676,7 +666,7 @@ fn endorsement_overview_merges_sai_counterparties_and_classifies_expiry() {
             .unwrap()
             .voucher
             .signatures
-            .push(sig_prefixed.into_inner());
+            .push(sig2.into_inner());
         w_a.voucher_store.vouchers.get_mut(&lid2).unwrap().status = VoucherStatus::Active;
     }
 
@@ -691,7 +681,7 @@ fn endorsement_overview_merges_sai_counterparties_and_classifies_expiry() {
     assert_eq!(
         g.counterparties.len(),
         1,
-        "same 32-byte key with different SAI prefixes must merge into one counterparty"
+        "multiple endorsements from same guarantor must aggregate under one counterparty"
     );
 
     let expired_overview = alice

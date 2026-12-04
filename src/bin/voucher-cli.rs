@@ -5,6 +5,7 @@
 //! ## Commands:
 //! - `generate-keys`: Generates a new key pair for the issuer.
 //! - `sign-standard`: Signs a given standard definition file.
+//! - `validate-standard`: Parses and cryptographically validates a signed standard file.
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -30,11 +31,7 @@ struct Cli {
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Generates a new Ed25519 key pair and mnemonic phrase for the issuer.
-    GenerateKeys {
-        /// Prefix for the user ID (e.g. "0" for standard issuer).
-        #[arg(short, long)]
-        prefix: String,
-    },
+    GenerateKeys,
 
     /// Signs a standard definition file with a given private key.
     SignStandard {
@@ -42,11 +39,13 @@ enum Commands {
         #[arg(short, long)]
         key: PathBuf,
 
-        /// Prefix for user ID (e.g. "0" for standard issuer).
-        #[arg(short, long)]
-        prefix: String,
-
         /// Path to standard .toml file to be signed.
+        standard_file: PathBuf,
+    },
+
+    /// Validates a signed standard .toml file against its embedded issuer_id and signature.
+    ValidateStandard {
+        /// Path to standard .toml file to validate.
         standard_file: PathBuf,
     },
 }
@@ -56,12 +55,9 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::GenerateKeys { prefix } => generate_keys(&prefix)?,
-        Commands::SignStandard {
-            key,
-            prefix,
-            standard_file,
-        } => sign_standard(&key, &prefix, &standard_file)?,
+        Commands::GenerateKeys => generate_keys()?,
+        Commands::SignStandard { key, standard_file } => sign_standard(&key, &standard_file)?,
+        Commands::ValidateStandard { standard_file } => validate_standard(&standard_file)?,
     }
 
     Ok(())
@@ -89,7 +85,7 @@ fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 /// Logic for the `generate-keys` command.
-fn generate_keys(prefix: &str) -> Result<()> {
+fn generate_keys() -> Result<()> {
     let key_dir = Path::new("target/dev-keys");
     fs::create_dir_all(key_dir).context("Konnte target/dev-keys Verzeichnis nicht erstellen")?;
 
@@ -125,8 +121,8 @@ fn generate_keys(prefix: &str) -> Result<()> {
     })?;
 
     // 4. Generate and output Issuer ID
-    let issuer_id = crypto::create_user_id(&public_key, Some(prefix))
-        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let issuer_id =
+        crypto::create_user_id(&public_key).map_err(|e| anyhow::anyhow!(e.to_string()))?;
 
     println!("✅ Schlüssel erfolgreich generiert!");
     println!("   - Mnemonic gespeichert in: {}", mnemonic_path.display());
@@ -140,7 +136,7 @@ fn generate_keys(prefix: &str) -> Result<()> {
 }
 
 /// Logic for the `sign-standard` command.
-fn sign_standard(key_path: &Path, prefix: &str, standard_path: &Path) -> Result<()> {
+fn sign_standard(key_path: &Path, standard_path: &Path) -> Result<()> {
     println!("✍️  Signiere Standard: {}", standard_path.display());
 
     // 1. Load private key
@@ -168,8 +164,8 @@ fn sign_standard(key_path: &Path, prefix: &str, standard_path: &Path) -> Result<
     })?;
 
     // 3. Create Issuer ID and bind it into [immutable.identity] before canonical signing
-    let issuer_id = crypto::create_user_id(&public_key, Some(prefix))
-        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let issuer_id =
+        crypto::create_user_id(&public_key).map_err(|e| anyhow::anyhow!(e.to_string()))?;
 
     let mut toml_value: toml::Value = toml::from_str(&toml_content)?;
     if let Some(table) = toml_value.as_table_mut() {
@@ -218,6 +214,31 @@ fn sign_standard(key_path: &Path, prefix: &str, standard_path: &Path) -> Result<
     })?;
 
     println!("✅ Standard erfolgreich signiert.");
+    Ok(())
+}
+
+/// Logic for the `validate-standard` command.
+fn validate_standard(standard_path: &Path) -> Result<()> {
+    let toml_content = fs::read_to_string(standard_path).with_context(|| {
+        format!(
+            "Konnte Standard-Datei {} nicht laden",
+            standard_path.display()
+        )
+    })?;
+    let (def, std_hash) =
+        VoucherStandardDefinition::from_toml(&toml_content).with_context(|| {
+            format!(
+                "Standard-Validierung fehlgeschlagen für {}",
+                standard_path.display()
+            )
+        })?;
+    println!(
+        "✅ Standard gültig: {} (UUID: {}, Issuer: {}, Hash: {})",
+        def.immutable.identity.name,
+        def.immutable.identity.uuid,
+        def.immutable.identity.issuer_id,
+        std_hash
+    );
     Ok(())
 }
 

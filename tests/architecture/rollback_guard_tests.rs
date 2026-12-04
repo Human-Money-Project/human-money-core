@@ -8,8 +8,7 @@ mod tests {
     };
     use human_money_core::services::bundle_processor::create_and_encrypt_bundle;
     use human_money_core::services::crypto::{
-        decode_bs58_fixed, derive_ephemeral_key_pair, get_hash, get_hash_from_slices,
-        get_prefix_from_user_id, sign_ed25519,
+        decode_bs58_fixed, derive_ephemeral_key_pair, get_hash, get_hash_from_slices, sign_ed25519,
     };
     use human_money_core::services::utils::to_canonical_json;
     use human_money_core::services::voucher_validation::validate_voucher_against_standard;
@@ -230,13 +229,8 @@ mod tests {
         voucher.voucher_id = get_hash(to_canonical_json(&header).unwrap());
 
         let nonce_bytes = bs58::decode(&voucher.voucher_nonce).into_vec().unwrap();
-        let (genesis_sk, _) = derive_ephemeral_key_pair(
-            &ACTORS.alice.signing_key,
-            &nonce_bytes,
-            "genesis",
-            get_prefix_from_user_id(alice_id),
-        )
-        .unwrap();
+        let (genesis_sk, _) =
+            derive_ephemeral_key_pair(&ACTORS.alice.signing_key, &nonce_bytes, "genesis").unwrap();
 
         let mut init_tx = voucher.transactions[0].to_owned();
         init_tx.t_time = t_init.to_owned();

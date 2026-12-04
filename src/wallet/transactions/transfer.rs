@@ -69,7 +69,7 @@ impl Wallet {
             return Err(VoucherCoreError::VoucherNotActive(VoucherStatus::Expired));
         }
 
-        // Reject self-transfers to exact own `user_id` while permitting distinct SAI subaccounts.
+        // Reject self-transfers to own `user_id`.
         if validated_recipient.as_str() == identity.user_id {
             return Err(crate::Error::Wallet(
                 crate::error::WalletError::SelfTransferNotAllowed,
@@ -570,7 +570,6 @@ impl Wallet {
             && let Ok(decrypted_payload_bytes) = crate::services::crypto::decrypt_recipient_payload(
                 guard_base64,
                 &identity.signing_key,
-                &identity.user_id,
             )
             && let Ok(payload) = serde_json::from_slice::<crate::models::voucher::RecipientPayload>(
                 &decrypted_payload_bytes,
@@ -602,7 +601,7 @@ impl Wallet {
             }
         }
 
-        // Case C: Init (creator) — strict canonical user_id match (prefix isolation)
+        // Case C: Init (creator) — canonical user_id match
         let is_init_creator = if last_tx.t_type == "init" {
             if let Some(ref sender_id) = last_tx.sender_id {
                 match (
@@ -628,13 +627,9 @@ impl Wallet {
                     })
                 })?;
 
-            let id_for_prefix = last_tx.sender_id.as_deref().unwrap_or(&identity.user_id);
-            let sender_id_prefix = crate::services::crypto::get_prefix_from_user_id(id_for_prefix);
-
             let holder_secret = crate::services::crypto::derive_holder_ephemeral_key(
                 &identity.signing_key,
                 &nonce_bytes,
-                sender_id_prefix,
             )?;
             return Ok(holder_secret);
         }
@@ -661,7 +656,6 @@ impl Wallet {
             && let Ok(decrypted_payload_bytes) = crate::services::crypto::decrypt_recipient_payload(
                 guard_base64,
                 &identity.signing_key,
-                &identity.user_id,
             )
             && let Ok(payload) = serde_json::from_slice::<crate::models::voucher::RecipientPayload>(
                 &decrypted_payload_bytes,

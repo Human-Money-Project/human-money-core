@@ -36,7 +36,7 @@ fn setup_test_wallet(identity: &UserIdentity) -> Wallet {
 fn setup_creator() -> (SigningKey, human_money_core::models::profile::PublicProfile) {
     let (public_key, signing_key) =
         crypto::generate_ed25519_keypair_for_tests(Some("creator_stub"));
-    let user_id = create_user_id(&public_key, Some("cs")).unwrap();
+    let user_id = create_user_id(&public_key).unwrap();
     let creator = human_money_core::models::profile::PublicProfile {
         id: Some(user_id),
         first_name: Some("Stub".to_string()),

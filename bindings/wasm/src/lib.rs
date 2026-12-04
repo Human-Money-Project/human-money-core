@@ -175,19 +175,14 @@ pub fn validate_mnemonic(phrase: &str) -> Result<bool, JsError> {
     }
 }
 
-/// Derives the `did:key` issuer ID from a given mnemonic, optional prefix (defaults to "0"), and optional passphrase / extra words.
+/// Derives the `did:key` issuer ID from a given mnemonic and optional passphrase / extra words.
 #[wasm_bindgen]
-pub fn derive_issuer_id(
-    mnemonic: &str,
-    prefix: Option<String>,
-    passphrase: Option<String>,
-) -> Result<String, JsError> {
-    let pref = prefix.unwrap_or_else(|| "0".to_string());
+pub fn derive_issuer_id(mnemonic: &str, passphrase: Option<String>) -> Result<String, JsError> {
     let pass = passphrase.as_deref().filter(|p| !p.is_empty());
     let (public_key, _) = crypto::derive_ed25519_keypair(mnemonic, pass, MnemonicLanguage::English)
         .map_err(|e| JsError::new(&e.to_string()))?;
 
-    crypto::create_user_id(&public_key, Some(&pref)).map_err(|e| JsError::new(&e.to_string()))
+    crypto::create_user_id(&public_key).map_err(|e| JsError::new(&e.to_string()))
 }
 
 /// Validates a CEL (Common Expression Language) expression for syntax correctness.
@@ -416,7 +411,6 @@ pub fn to_toml_preview(standard_json: &str) -> Result<String, JsError> {
 fn sign_standard_impl(
     standard_json: &str,
     mnemonic: &str,
-    prefix: Option<String>,
     passphrase: Option<String>,
 ) -> Result<String, String> {
     // 1. Parse JSON standard definition
@@ -424,13 +418,12 @@ fn sign_standard_impl(
         serde_json::from_str(standard_json).map_err(|e| format!("Invalid standard JSON: {}", e))?;
 
     // 2. Validate mnemonic and derive Ed25519 keypair
-    let pref = prefix.unwrap_or_else(|| "0".to_string());
     let pass = passphrase.as_deref().filter(|p| !p.is_empty());
     let (public_key, signing_key) =
         crypto::derive_ed25519_keypair(mnemonic, pass, MnemonicLanguage::English)
             .map_err(|e| format!("Key derivation error: {}", e))?;
 
-    let issuer_id = crypto::create_user_id(&public_key, Some(&pref))
+    let issuer_id = crypto::create_user_id(&public_key)
         .map_err(|e| format!("Issuer ID generation error: {}", e))?;
 
     // 3. Bind issuer_id inside [immutable.identity], validate invariants, and clear signature block for canonical hash calculation
@@ -482,10 +475,9 @@ fn sign_standard_impl(
 pub fn sign_standard(
     standard_json: &str,
     mnemonic: &str,
-    prefix: Option<String>,
     passphrase: Option<String>,
 ) -> Result<String, JsError> {
-    sign_standard_impl(standard_json, mnemonic, prefix, passphrase).map_err(|e| JsError::new(&e))
+    sign_standard_impl(standard_json, mnemonic, passphrase).map_err(|e| JsError::new(&e))
 }
 
 /// Verifies a signed standard TOML string and returns logic_hash and issuer details.
@@ -716,13 +708,9 @@ name = "Future Standard"
 
         let mut std_zero = std_v1.clone();
         std_zero.schema_version = 0;
-        let err_zero = sign_standard_impl(
-            &serde_json::to_string(&std_zero).unwrap(),
-            mnemonic,
-            Some("0".to_string()),
-            None,
-        )
-        .unwrap_err();
+        let err_zero =
+            sign_standard_impl(&serde_json::to_string(&std_zero).unwrap(), mnemonic, None)
+                .unwrap_err();
         assert!(
             err_zero.contains("Invalid voucher_standard schema_version 0"),
             "sign_standard_impl must reject schema_version 0, got: {err_zero}"
@@ -730,21 +718,16 @@ name = "Future Standard"
 
         let mut std_future = std_v1.clone();
         std_future.schema_version = 2;
-        let err_future = sign_standard_impl(
-            &serde_json::to_string(&std_future).unwrap(),
-            mnemonic,
-            Some("0".to_string()),
-            None,
-        )
-        .unwrap_err();
+        let err_future =
+            sign_standard_impl(&serde_json::to_string(&std_future).unwrap(), mnemonic, None)
+                .unwrap_err();
         assert!(
             err_future.contains("Unsupported") && err_future.contains("voucher_standard"),
             "sign_standard_impl must reject schema_version 2, got: {err_future}"
         );
 
         let valid_json = serde_json::to_string(&std_v1).unwrap();
-        let out_json =
-            sign_standard_impl(&valid_json, mnemonic, Some("0".to_string()), None).unwrap();
+        let out_json = sign_standard_impl(&valid_json, mnemonic, None).unwrap();
         let parsed: SignStandardResult = serde_json::from_str(&out_json).unwrap();
         let verified_json = verify_standard(&parsed.toml).unwrap();
         let verified: VerifyStandardResult = serde_json::from_str(&verified_json).unwrap();

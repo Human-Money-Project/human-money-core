@@ -115,7 +115,7 @@ use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
 /// Builds a deterministic test identity for the Wave 4 scenarios.
 fn wave4_identity(seed: &str) -> UserIdentity {
     let (public_key, signing_key) = generate_ed25519_keypair_for_tests(Some(seed));
-    let user_id = create_user_id(&public_key, None).expect("Root did:key must be creatable");
+    let user_id = create_user_id(&public_key).expect("Root did:key must be creatable");
     UserIdentity {
         user_id,
         signing_key,

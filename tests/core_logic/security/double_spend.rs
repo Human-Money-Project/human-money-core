@@ -158,7 +158,6 @@ fn init_sender_app_with_freetaler(
             "sender",
             &ACTORS.sender.mnemonic,
             None,
-            ACTORS.sender.prefix,
             password,
             MnemonicLanguage::English,
             "test-id".to_string(),

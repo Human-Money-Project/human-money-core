@@ -35,23 +35,13 @@ impl Wallet {
                 quarantined_events,
             );
 
-            let same_own_root = |candidate: &str| -> bool {
-                if candidate == self.profile.user_id {
-                    return true;
-                }
-                let Ok(own_id) =
-                    crate::services::crypto::ValidatedUserId::parse(&self.profile.user_id)
-                else {
-                    return false;
-                };
-                crate::services::crypto::ValidatedUserId::parse(candidate)
-                    .is_ok_and(|c| c.same_root_identity(&own_id))
-            };
-            let is_own_spend = same_own_root(&proof.offender_id)
+            let own_user_id = self.profile.user_id.trim();
+            let is_own_id = |candidate: &str| candidate.trim() == own_user_id;
+            let is_own_spend = is_own_id(&proof.offender_id)
                 || proof
                     .conflicting_transactions
                     .iter()
-                    .any(|tx| tx.sender_id.as_deref().is_some_and(same_own_root));
+                    .any(|tx| tx.sender_id.as_deref().is_some_and(is_own_id));
 
             if !is_own_spend {
                 // --- Role determination (victim vs. witness) ---
@@ -200,7 +190,7 @@ impl Wallet {
         if let Ok(pt) =
             crate::services::trap_manager::extract_sst_v5_identity(&local_fp, &competing_fp)
             && let Ok(pk) = ed25519_dalek::VerifyingKey::from_bytes(&pt.compress().to_bytes())
-            && let Ok(did) = crate::services::crypto::create_user_id(&pk, None)
+            && let Ok(did) = crate::services::crypto::create_user_id(&pk)
         {
             offender_id = did;
         }
@@ -210,20 +200,11 @@ impl Wallet {
         // P1-OP-01: Own-slot / self-clone collisions must quarantine affected local vouchers,
         // retain competing fingerprint evidence, and propagate gossip, WITHOUT writing a
         // self-accusing ProofStoreEntry that flags `identity.user_id` as KnownOffender.
-        let same_own_root = |candidate: &str| -> bool {
-            if candidate == identity.user_id {
-                return true;
-            }
-            let Ok(own_id) = crate::services::crypto::ValidatedUserId::parse(&identity.user_id)
-            else {
-                return false;
-            };
-            crate::services::crypto::ValidatedUserId::parse(candidate)
-                .is_ok_and(|c| c.same_root_identity(&own_id))
-        };
+        let own_user_id = identity.user_id.trim();
+        let is_own_id = |candidate: &str| candidate.trim() == own_user_id;
         let is_own_spend = self.own_fingerprints.history.contains_key(&local_fp.ds_tag)
-            || hop_tx.sender_id.as_deref().is_some_and(same_own_root)
-            || same_own_root(&offender_id);
+            || hop_tx.sender_id.as_deref().is_some_and(is_own_id)
+            || is_own_id(&offender_id);
 
         if !is_own_spend {
             let competing_tx = crate::models::voucher::Transaction {

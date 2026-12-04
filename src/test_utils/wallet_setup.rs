@@ -41,8 +41,8 @@ pub fn create_test_wallet(
     local_instance_id: String,
 ) -> Result<(Wallet, UserIdentity), VoucherCoreError> {
     let (public_key, signing_key) = generate_ed25519_keypair_for_tests(Some(seed_phrase_extra));
-    let user_id = create_user_id(&public_key, Some("test"))
-        .map_err(|e| VoucherCoreError::Crypto(e.to_string()))?;
+    let user_id =
+        create_user_id(&public_key).map_err(|e| VoucherCoreError::Crypto(e.to_string()))?;
 
     let identity = UserIdentity {
         signing_key,
@@ -178,7 +178,6 @@ pub fn setup_service_with_profile(
             profile_name,
             &user.mnemonic,
             user.passphrase,
-            user.prefix,
             password,
             MnemonicLanguage::English,
             "test-id".to_string(),

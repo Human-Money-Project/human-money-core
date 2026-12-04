@@ -1296,7 +1296,6 @@ fn s01_q2_conflict_app_service_enforces_access_mode_tiers() {
         "Alice Q2",
         &mnemonic,
         None,
-        Some("al"),
         master_pw,
         MnemonicLanguage::English,
         "dev-q2".into(),
@@ -1396,9 +1395,9 @@ fn s01_q2_conflict_app_service_enforces_access_mode_tiers() {
 // S01-Q1 Fail-First Regression Tests: Subjective WoT Endorsements (6 Invariants)
 // =============================================================================
 
-fn make_synthetic_identity(label: &str, prefix: Option<&str>) -> human_money_core::UserIdentity {
+fn make_synthetic_identity(label: &str) -> human_money_core::UserIdentity {
     let (public_key, signing_key) = crypto::generate_ed25519_keypair_for_tests(Some(label));
-    let user_id = crypto::create_user_id(&public_key, prefix).unwrap();
+    let user_id = crypto::create_user_id(&public_key).unwrap();
     human_money_core::UserIdentity {
         signing_key,
         public_key,
@@ -1517,7 +1516,7 @@ fn s01_q1_invariant_2_eviction_priority_independent_of_foreign_endorsements() {
 
     // Fill proof_store up to MAX_PROOFS (1000) with did:key witness proofs.
     for idx in 0..1000usize {
-        let offender_id = make_synthetic_identity(&format!("evict-off-{idx}"), None)
+        let offender_id = make_synthetic_identity(&format!("evict-off-{idx}"))
             .user_id
             .clone();
         let fork = crypto::get_hash(format!("evict-fork-{idx}"));
@@ -1577,26 +1576,11 @@ fn s01_q1_invariant_2_eviction_priority_independent_of_foreign_endorsements() {
     assert!(wallet.proof_store.proofs.contains_key(&new_proof.proof_id));
 }
 
-fn with_user_prefix(
-    base: &human_money_core::UserIdentity,
-    prefix: &str,
-) -> human_money_core::UserIdentity {
-    human_money_core::UserIdentity {
-        signing_key: base.signing_key.clone(),
-        public_key: base.public_key,
-        user_id: crypto::create_user_id(&base.public_key, Some(prefix)).unwrap(),
-        mnemonic_entropy: None,
-        mnemonic_language: None,
-        has_bip39_passphrase: false,
-    }
-}
-
 #[test]
 fn s01_q1_invariant_4_open_auth_stealth_gossip_non_self_and_field_bounds() {
     let offender = &ACTORS.hacker.identity;
     let victim_b3 = &ACTORS.victim.identity;
     let third_party = &ACTORS.charlie.identity;
-    let offender_alias = make_synthetic_identity("s01-offender-alias", Some("alias"));
 
     // (a) Stealth proof (ANONYMOUS_ID recipients) + third-party witness X + victim B3
     {
@@ -1631,18 +1615,16 @@ fn s01_q1_invariant_4_open_auth_stealth_gossip_non_self_and_field_bounds() {
         );
     }
 
-    // (b) Offender self-endorsement rejected for offender_id (including prefix alias) AND suspected_identity
+    // (b) Offender self-endorsement rejected for offender_id AND suspected_identity
     {
         let mut wallet = setup_in_memory_wallet(&ACTORS.alice.identity);
         let proof = build_verified_sst_proof(105, offender, victim_b3);
         wallet.import_proof(proof.clone()).unwrap();
 
-        // Prefix alias of the exact same offender signing key
-        let offender_prefixed = with_user_prefix(offender, "alias");
         let self_endorse = create_and_sign_resolution_endorsement(
             &proof.proof_id,
-            &offender_prefixed,
-            Some("self alias".into()),
+            offender,
+            Some("self endorse".into()),
         )
         .unwrap();
         let err = wallet.add_resolution_endorsement(self_endorse).unwrap_err();
@@ -1653,7 +1635,7 @@ fn s01_q1_invariant_4_open_auth_stealth_gossip_non_self_and_field_bounds() {
                     human_money_core::ValidationError::SecurityViolation(_)
                 )
             ),
-            "Invariant 4: offender self-forgiveness (even via prefix alias) must be rejected, got {err:?}"
+            "Invariant 4: offender self-forgiveness must be rejected, got {err:?}"
         );
 
         // Ephemeral proof self-endorsement check uses `offender_id`; a non-offender witness endorsement succeeds cleanly
@@ -1679,7 +1661,7 @@ fn s01_q1_invariant_4_open_auth_stealth_gossip_non_self_and_field_bounds() {
         );
         let witness_endorse = create_and_sign_resolution_endorsement(
             &suspect_proof.proof_id,
-            &offender_alias,
+            third_party,
             Some("third-party check".into()),
         )
         .unwrap();
@@ -1760,9 +1742,8 @@ fn s01_q1_invariant_5_single_per_pk_immutable_cap_and_wot_priority_eviction() {
     let proof_id = proof.proof_id.clone();
     wallet.import_proof(proof.clone()).unwrap();
 
-    // (a) Single Sybil DID (including prefix alias) gets max 1 slot & stays First-Seen-Immutable
-    let sybil = make_synthetic_identity("single-sybil", None);
-    let sybil_prefixed = with_user_prefix(&sybil, "alias2");
+    // (a) Single Sybil DID gets max 1 slot & stays First-Seen-Immutable
+    let sybil = make_synthetic_identity("single-sybil");
     let e_first = sign_endorsement_with_custom_timestamp(
         &proof_id,
         &sybil,
@@ -1771,7 +1752,7 @@ fn s01_q1_invariant_5_single_per_pk_immutable_cap_and_wot_priority_eviction() {
     );
     let e_second = sign_endorsement_with_custom_timestamp(
         &proof_id,
-        &sybil_prefixed,
+        &sybil,
         "2026-06-01T00:00:02Z",
         Some("second".into()),
     );
@@ -1811,7 +1792,7 @@ fn s01_q1_invariant_5_single_per_pk_immutable_cap_and_wot_priority_eviction() {
     // (c) Fill remaining 31 slots with unknown Sybils (total = 32), then test priority eviction:
     //     Own (Alice) and Trusted (Bob) evict oldest unknown Sybils; further unknown Sybil is rejected.
     for i in 0..31usize {
-        let s = make_synthetic_identity(&format!("flood-sybil-{i}"), None);
+        let s = make_synthetic_identity(&format!("flood-sybil-{i}"));
         let e = sign_endorsement_with_custom_timestamp(
             &proof_id,
             &s,
@@ -1861,7 +1842,7 @@ fn s01_q1_invariant_5_single_per_pk_immutable_cap_and_wot_priority_eviction() {
             .expect("Own identity must evict an unknown Sybil even without is_trusted callback")
     );
 
-    let extra_sybil = make_synthetic_identity("extra-sybil-33", None);
+    let extra_sybil = make_synthetic_identity("extra-sybil-33");
     let e_extra = sign_endorsement_with_custom_timestamp(
         &proof_id,
         &extra_sybil,

@@ -11,5 +11,5 @@ echo "🔍 Suche nach Standards zur Validierung..."
 for standard_file in voucher_standards/*/standard.toml; do
   echo ""
   # Das Rust-CLI-Tool aufrufen, um jede gefundene Datei zu validieren.
-  cargo run --bin validate-standard -- validate-standard "$standard_file"
+  cargo run --bin voucher-cli -- validate-standard "$standard_file"
 done
