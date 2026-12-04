@@ -142,9 +142,7 @@ pub fn create_and_encrypt_bundle_with_sync_locks(
             )),
         ));
     }
-    // ARCHITECTURE (KISS-Immune): Base envelope floor (.max(1)) permits pure gossip / security
-    // frames without vouchers (up to 10 fps and 3 qps), while scaling dynamically up to V * 10 / V * 3.
-    let max_forwarded_fps = vouchers.len().max(1) * MAX_FINGERPRINTS_PER_VOUCHER;
+    let max_forwarded_fps = vouchers.len() * MAX_FINGERPRINTS_PER_VOUCHER;
     if forwarded_fingerprints.len() > max_forwarded_fps {
         return Err(VoucherCoreError::Validation(
             ValidationError::InvalidTransaction(format!(
@@ -155,7 +153,7 @@ pub fn create_and_encrypt_bundle_with_sync_locks(
             )),
         ));
     }
-    let max_quarantine = vouchers.len().max(1) * MAX_QUARANTINE_PAIRS_PER_VOUCHER;
+    let max_quarantine = vouchers.len() * MAX_QUARANTINE_PAIRS_PER_VOUCHER;
     if quarantine_pairs.len() > max_quarantine {
         return Err(VoucherCoreError::Validation(
             ValidationError::SecurityViolation(format!(
@@ -406,9 +404,7 @@ pub fn open_and_verify_bundle(
             ValidationError::InvalidL2Proof,
         ));
     }
-    // ARCHITECTURE (KISS-Immune): Base envelope floor (.max(1)) permits pure gossip / security
-    // frames without vouchers (up to 10 fps and 3 qps), while scaling dynamically up to V * 10 / V * 3.
-    let max_forwarded_fps = bundle.vouchers.len().max(1) * MAX_FINGERPRINTS_PER_VOUCHER;
+    let max_forwarded_fps = bundle.vouchers.len() * MAX_FINGERPRINTS_PER_VOUCHER;
     if bundle.forwarded_fingerprints.len() > max_forwarded_fps {
         return Err(VoucherCoreError::Validation(
             ValidationError::InvalidTransaction(format!(
@@ -419,7 +415,7 @@ pub fn open_and_verify_bundle(
             )),
         ));
     }
-    let max_quarantine = bundle.vouchers.len().max(1) * MAX_QUARANTINE_PAIRS_PER_VOUCHER;
+    let max_quarantine = bundle.vouchers.len() * MAX_QUARANTINE_PAIRS_PER_VOUCHER;
     if bundle.quarantine_pairs.len() > max_quarantine {
         return Err(VoucherCoreError::Validation(
             ValidationError::SecurityViolation(format!(
@@ -1156,5 +1152,178 @@ mod tests {
                 ValidationError::InvalidBundleSignature
             ))
         ));
+    }
+
+    #[test]
+    fn test_zero_voucher_bundle_rejects_forwarded_fingerprints_on_create_and_open() {
+        let alice = crate::test_utils::ACTORS.alice.identity.clone();
+        let bob = crate::test_utils::ACTORS.bob.identity.clone();
+        let fp = crate::models::conflict::TransactionFingerprint {
+            ds_tag: "ds_zero".into(),
+            t_id: "tx_zero".into(),
+            encrypted_timestamp: 1,
+            layer2_signature: String::new(),
+            sender_ephemeral_pub: String::new(),
+            deletable_at: String::new(),
+            commitment_c: "c".into(),
+            trap_p: "p".into(),
+            sigma_c: "sc".into(),
+            sigma_z_x: "zx".into(),
+            sigma_z_h: "zh".into(),
+            layer2_voucher_id: "v".into(),
+            privacy_guard_hash: String::new(),
+            created_at_ms: 1,
+        };
+        let create_err = create_and_encrypt_bundle_with_sync_locks(
+            &alice,
+            vec![],
+            &bob.user_id,
+            None,
+            vec![fp.clone()],
+            vec![],
+            None,
+            std::collections::BTreeMap::new(),
+            std::collections::BTreeMap::new(),
+            vec![],
+            std::collections::BTreeMap::new(),
+            vec![],
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                create_err,
+                VoucherCoreError::Validation(ValidationError::InvalidTransaction(_))
+            ),
+            "0-voucher bundle creation with forwarded_fingerprints must fail, got: {create_err:?}"
+        );
+
+        let bundle = TransactionBundle {
+            schema_version: 1,
+            bundle_id: String::new(),
+            sender_id: alice.user_id.clone(),
+            recipient_id: bob.user_id.clone(),
+            vouchers: vec![],
+            timestamp: "2026-01-01T00:00:00Z".into(),
+            notes: None,
+            sender_signature: String::new(),
+            forwarded_fingerprints: vec![fp],
+            quarantine_pairs: vec![],
+            sender_profile_name: None,
+            wot_sync_json: None,
+            contact_card_json: None,
+            causal_outputs: std::collections::BTreeMap::new(),
+            anchor_manifests: std::collections::BTreeMap::new(),
+            genesis_tickets: vec![],
+            root_mig_sigs: std::collections::BTreeMap::new(),
+            quorum_certificates: vec![],
+        };
+        let mut signed = bundle;
+        signed.bundle_id = get_hash(to_canonical_json(&signed).unwrap());
+        let sig = sign_ed25519(&alice.signing_key, signed.bundle_id.as_bytes());
+        signed.sender_signature = bs58::encode(sig.to_bytes()).into_string();
+        let container = SecureContainer::seal(
+            &alice,
+            &ContainerConfig::TargetDid(bob.user_id.clone(), PrivacyMode::TrialDecryption),
+            &serde_json::to_vec(&signed).unwrap(),
+            PayloadType::TransactionBundle,
+        )
+        .unwrap();
+        let open_err =
+            open_and_verify_bundle(&bob, &serde_json::to_vec(&container).unwrap()).unwrap_err();
+        assert!(
+            matches!(
+                open_err,
+                VoucherCoreError::Validation(ValidationError::InvalidTransaction(_))
+            ),
+            "opening 0-voucher bundle with forwarded_fingerprints must fail, got: {open_err:?}"
+        );
+    }
+
+    #[test]
+    fn test_zero_voucher_bundle_rejects_quarantine_pairs_on_create_and_open() {
+        let alice = crate::test_utils::ACTORS.alice.identity.clone();
+        let bob = crate::test_utils::ACTORS.bob.identity.clone();
+        let fp = crate::models::conflict::TransactionFingerprint {
+            ds_tag: "ds_qp".into(),
+            t_id: "tx_qp".into(),
+            encrypted_timestamp: 1,
+            layer2_signature: String::new(),
+            sender_ephemeral_pub: String::new(),
+            deletable_at: String::new(),
+            commitment_c: "c".into(),
+            trap_p: "p".into(),
+            sigma_c: "sc".into(),
+            sigma_z_x: "zx".into(),
+            sigma_z_h: "zh".into(),
+            layer2_voucher_id: "v".into(),
+            privacy_guard_hash: String::new(),
+            created_at_ms: 1,
+        };
+        let create_err = create_and_encrypt_bundle_with_sync_locks(
+            &alice,
+            vec![],
+            &bob.user_id,
+            None,
+            vec![],
+            vec![[fp.clone(), fp.clone()]],
+            None,
+            std::collections::BTreeMap::new(),
+            std::collections::BTreeMap::new(),
+            vec![],
+            std::collections::BTreeMap::new(),
+            vec![],
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                create_err,
+                VoucherCoreError::Validation(ValidationError::SecurityViolation(_))
+            ),
+            "0-voucher bundle creation with quarantine_pairs must fail, got: {create_err:?}"
+        );
+
+        let mut signed = TransactionBundle {
+            schema_version: 1,
+            bundle_id: String::new(),
+            sender_id: alice.user_id.clone(),
+            recipient_id: bob.user_id.clone(),
+            vouchers: vec![],
+            timestamp: "2026-01-01T00:00:00Z".into(),
+            notes: None,
+            sender_signature: String::new(),
+            forwarded_fingerprints: vec![],
+            quarantine_pairs: vec![[fp.clone(), fp]],
+            sender_profile_name: None,
+            wot_sync_json: None,
+            contact_card_json: None,
+            causal_outputs: std::collections::BTreeMap::new(),
+            anchor_manifests: std::collections::BTreeMap::new(),
+            genesis_tickets: vec![],
+            root_mig_sigs: std::collections::BTreeMap::new(),
+            quorum_certificates: vec![],
+        };
+        signed.bundle_id = get_hash(to_canonical_json(&signed).unwrap());
+        let sig = sign_ed25519(&alice.signing_key, signed.bundle_id.as_bytes());
+        signed.sender_signature = bs58::encode(sig.to_bytes()).into_string();
+        let container = SecureContainer::seal(
+            &alice,
+            &ContainerConfig::TargetDid(bob.user_id.clone(), PrivacyMode::TrialDecryption),
+            &serde_json::to_vec(&signed).unwrap(),
+            PayloadType::TransactionBundle,
+        )
+        .unwrap();
+        let open_err =
+            open_and_verify_bundle(&bob, &serde_json::to_vec(&container).unwrap()).unwrap_err();
+        assert!(
+            matches!(
+                open_err,
+                VoucherCoreError::Validation(ValidationError::SecurityViolation(_))
+            ),
+            "opening 0-voucher bundle with quarantine_pairs must fail, got: {open_err:?}"
+        );
     }
 }

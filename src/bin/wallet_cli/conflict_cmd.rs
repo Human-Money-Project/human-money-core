@@ -981,15 +981,7 @@ fn sync_l2(ctx: &CliContext, profile: &str, local_id: &str) -> Result<()> {
         });
         match resp_res {
             Ok(resp) => {
-                collected.extend(resp.receipts);
-                if let Some(c) = resp.conflict {
-                    collected.push(c.receipt);
-                    if let Ok(entry) =
-                        human_money_core::humoco_proto::LockEntry::from_wire_hex(&c.competing_entry)
-                    {
-                        competing = Some(entry);
-                    }
-                }
+                collect_batch_response_receipts(resp, &mut collected, &mut competing);
             }
             Err(e) => {
                 server_errors.push(format!("{url}: {e:#}"));
@@ -1039,11 +1031,13 @@ fn sync_l2(ctx: &CliContext, profile: &str, local_id: &str) -> Result<()> {
                 let target_entry = intent.entries.last().ok_or_else(|| {
                     anyhow::anyhow!("L2SendIntent for '{}' has no entries", local_id)
                 })?;
+                let target_eh = target_entry.entry_hash().map_err(|e| anyhow::anyhow!(e))?;
                 l2_gateway::evaluate_bundle_checkout(
                     &v,
                     &intent.manifest,
                     &target_entry.slot,
                     &target_entry.child_lock,
+                    &target_eh,
                     &nonce,
                     &collected,
                     "",
@@ -1069,4 +1063,87 @@ fn sync_l2(ctx: &CliContext, profile: &str, local_id: &str) -> Result<()> {
         )
     })?;
     Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn collect_batch_response_receipts(
+    resp: SyncLockBatchResponse,
+    collected: &mut Vec<human_money_core::models::layer2_api::LockReceipt>,
+    competing: &mut Option<human_money_core::humoco_proto::LockEntry>,
+) {
+    collected.extend(
+        resp.receipts
+            .into_iter()
+            .filter(|r| r.kind == human_money_core::humoco_proto::LockReceiptKind::FirstWrite),
+    );
+    if let Some(c) = resp.conflict
+        && c.receipt.kind == human_money_core::humoco_proto::LockReceiptKind::ConflictSeen
+        && let Ok(entry) =
+            human_money_core::humoco_proto::LockEntry::from_wire_hex(&c.competing_entry)
+        && entry.slot == c.receipt.slot
+        && entry.child_lock == c.receipt.child_lock
+        && entry.entry_hash().ok() == Some(c.receipt.entry_hash)
+    {
+        collected.push(c.receipt);
+        *competing = Some(entry);
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::collect_batch_response_receipts;
+    use ed25519_dalek::{Signer, SigningKey};
+    use human_money_core::humoco_proto::{LockEntry, LockReceipt, LockReceiptKind, derive_bucket};
+    use human_money_core::models::layer2_api::{SyncLockBatchResponse, SyncLockConflict};
+
+    #[test]
+    fn collect_batch_response_receipts_drops_healed_ancestor_conflict_and_unparseable_competing_entry()
+     {
+        let sk = SigningKey::from_bytes(&[7; 32]);
+        let lp = sk.verifying_key().to_bytes();
+        let anchor_id = [0x11; 32];
+        let bucket = derive_bucket(&anchor_id, &lp);
+        let slot = [0x22; 32];
+        let mut fw = LockReceipt {
+            kind: LockReceiptKind::FirstWrite,
+            lock_pub: lp,
+            bucket,
+            slot,
+            child_lock: [0x33; 32],
+            entry_hash: [0x44; 32],
+            retain_until_quarter: 8159,
+            manifest_revision: 1,
+            write_seq: 1,
+            bucket_head: [0x55; 32],
+            recipient_nonce: [0x66; 32],
+            sig: [0; 64],
+        };
+        fw.sig = sk.sign(&fw.digest()).to_bytes();
+        let mut spoofed_cs = fw.clone();
+        spoofed_cs.kind = LockReceiptKind::ConflictSeen;
+        spoofed_cs.sig = sk.sign(&spoofed_cs.digest()).to_bytes();
+
+        let bad_resp = SyncLockBatchResponse {
+            status: "conflict".into(),
+            bucket,
+            retain_until_quarter: 8159,
+            receipts: vec![fw.clone(), spoofed_cs.clone()],
+            conflict: Some(SyncLockConflict {
+                entry_index: 0,
+                slot,
+                receipt: spoofed_cs,
+                competing_entry: "not-valid-hex".into(),
+            }),
+        };
+        let mut collected = Vec::new();
+        let mut competing: Option<LockEntry> = None;
+        collect_batch_response_receipts(bad_resp, &mut collected, &mut competing);
+        assert_eq!(
+            collected.len(),
+            1,
+            "must keep only FirstWrite from receipts and drop unparseable conflict: {collected:?}"
+        );
+        assert_eq!(collected[0].kind, LockReceiptKind::FirstWrite);
+        assert!(competing.is_none());
+    }
 }

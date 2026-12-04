@@ -36,6 +36,53 @@ const MAX_LOCK_FILE_BYTES: usize = 64;
 lazy_static::lazy_static! {
     static ref PROCESS_LOCK_TABLE: std::sync::Mutex<std::collections::HashSet<PathBuf>> =
         std::sync::Mutex::new(std::collections::HashSet::new());
+    static ref SESSION_LOCK_COUNTS: std::sync::Mutex<std::collections::HashMap<PathBuf, usize>> =
+        std::sync::Mutex::new(std::collections::HashMap::new());
+}
+
+pub(crate) fn register_session_lock(storage: &FileStorage) -> PathBuf {
+    let canonical = get_canonical_path(storage);
+    let mut counts = SESSION_LOCK_COUNTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *counts.entry(canonical.clone()).or_insert(0) += 1;
+    canonical
+}
+
+pub(crate) fn has_active_session_lock(canonical: &Path) -> bool {
+    SESSION_LOCK_COUNTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(canonical)
+        .copied()
+        .unwrap_or(0)
+        > 0
+}
+
+pub(crate) fn release_session_lock(
+    storage: &FileStorage,
+    canonical: PathBuf,
+) -> Result<(), StorageError> {
+    let still_active = {
+        let mut counts = SESSION_LOCK_COUNTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match counts.get_mut(&canonical) {
+            Some(count) if *count > 1 => {
+                *count -= 1;
+                true
+            }
+            Some(_) => {
+                counts.remove(&canonical);
+                false
+            }
+            None => false,
+        }
+    };
+    if !still_active {
+        release_lock(storage)?;
+    }
+    Ok(())
 }
 
 fn get_canonical_path(storage: &FileStorage) -> PathBuf {
@@ -232,8 +279,10 @@ impl WalletLockGuard {
 
 impl Drop for WalletLockGuard {
     fn drop(&mut self) {
-        // 1. Delete the PID lock file ONLY if we created it ourselves.
+        // 1. Delete the PID lock file ONLY if we created it ourselves and no live
+        // in-process session still holds a reference-counted lock on this wallet.
         if !self.was_already_locked
+            && !has_active_session_lock(&self.canonical_path)
             && let Err(e) = release_lock_at(&self.lock_file_path)
         {
             // IMPORTANT: Never panic in `drop`!

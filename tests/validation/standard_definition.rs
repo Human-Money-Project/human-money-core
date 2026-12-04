@@ -1047,4 +1047,49 @@ mod specific_parameter_constraints {
             Some("Default custom rule fallback")
         );
     }
+
+    #[test]
+    fn validate_invariants_and_draft_reject_invalid_schema_versions() {
+        let mut std_zero = FREETALER_STANDARD.0.clone();
+        std_zero.schema_version = 0;
+        assert!(matches!(
+            std_zero.validate_invariants().unwrap_err(),
+            human_money_core::error::VoucherCoreError::InvalidPayload(_)
+        ));
+        assert!(matches!(
+            std_zero.validate_draft_invariants().unwrap_err(),
+            human_money_core::error::VoucherCoreError::InvalidPayload(_)
+        ));
+
+        for bad_version in [2u32, u32::MAX] {
+            let mut std_def = FREETALER_STANDARD.0.clone();
+            std_def.schema_version = bad_version;
+
+            let full_err = std_def.validate_invariants().unwrap_err();
+            assert!(
+                matches!(
+                    full_err,
+                    human_money_core::error::VoucherCoreError::UnsupportedFutureFormat {
+                        ref component,
+                        found,
+                        max_supported: 1,
+                    } if component == "voucher_standard" && found == bad_version
+                ),
+                "validate_invariants must reject schema_version {bad_version}, got: {full_err:?}"
+            );
+
+            let draft_err = std_def.validate_draft_invariants().unwrap_err();
+            assert!(
+                matches!(
+                    draft_err,
+                    human_money_core::error::VoucherCoreError::UnsupportedFutureFormat {
+                        ref component,
+                        found,
+                        max_supported: 1,
+                    } if component == "voucher_standard" && found == bad_version
+                ),
+                "validate_draft_invariants must reject schema_version {bad_version}, got: {draft_err:?}"
+            );
+        }
+    }
 }

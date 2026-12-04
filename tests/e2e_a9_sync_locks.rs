@@ -1202,6 +1202,7 @@ async fn a9_scenario_3_three_way_tie_1_1_1_hard_freeze() {
             &manifest,
             &ctx.target_slot,
             &ctx.target_child_lock,
+            &ctx.target_entry_hash,
             &ctx.recipient_nonce,
             &slot_r,
             merchant_did,
@@ -1312,6 +1313,7 @@ async fn a9_scenario_4_lying_server_equivocation_proof() {
         &manifest,
         &ctx.target_slot,
         &ctx.target_child_lock,
+        &ctx.target_entry_hash,
         &ctx.recipient_nonce,
         &target_r,
         &bob_did,
@@ -1426,6 +1428,7 @@ async fn a9_scenario_5_outage_green_yellow_and_recovery_catchup() {
     let intent_before = alice.pending_l2_send_intent(&local_a2).unwrap();
     let target_slot = intent_before.entries.last().unwrap().slot;
     let target_child = intent_before.entries.last().unwrap().child_lock;
+    let target_eh = intent_before.entries.last().unwrap().entry_hash().unwrap();
 
     s2.stop();
     s3.stop();
@@ -1441,6 +1444,7 @@ async fn a9_scenario_5_outage_green_yellow_and_recovery_catchup() {
         &m2,
         &target_slot,
         &target_child,
+        &target_eh,
         &nonce_y,
         &target_r_outage,
         &bob_did,

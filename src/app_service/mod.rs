@@ -263,6 +263,11 @@ impl AppService {
     ) -> Result<crate::storage::AuthMethod<'a>, crate::Error> {
         match password {
             Some(pwd) => {
+                if pwd.is_empty() {
+                    return Err(crate::Error::Storage(
+                        crate::storage::StorageError::EmptyPassword,
+                    ));
+                }
                 if base_access_mode == AccessMode::Full || storage.verify_password(pwd).is_ok() {
                     Ok(crate::storage::AuthMethod::Password(pwd))
                 } else {
@@ -317,7 +322,12 @@ impl AppService {
             AppState::Locked => return Err(crate::Error::WalletLocked),
         };
 
-        if let Some(pwd) = secret_override.filter(|p| !p.is_empty()) {
+        if let Some(pwd) = secret_override {
+            if pwd.is_empty() {
+                return Err(crate::Error::Storage(
+                    crate::storage::StorageError::EmptyPassword,
+                ));
+            }
             if storage.verify_password(pwd).is_ok() {
                 return Ok(());
             }

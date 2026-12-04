@@ -1214,28 +1214,15 @@ pub fn merge_verified_voucher_l2_sidecars(
         max_certs,
     );
 
-    let effective_committees = manifest.verified_committees().ok();
-    let is_valid_ticket = |t: &GenesisTicket| -> bool {
-        t.verify()
-            && t.anchor_id == *anchor_id
-            && t.retain_until_quarter == manifest.retain_until_quarter
-            && effective_committees
-                .as_ref()
-                .is_some_and(|cs| cs.iter().any(|c| c.members.contains(&t.lock_pub)))
+    let valid_tickets: Vec<GenesisTicket> = {
+        let mut combined_candidates = Vec::new();
+        if let Some(profile_tickets) = profile.and_then(|p| p.l2_genesis_tickets.get(&anchor_hex)) {
+            combined_candidates.extend(profile_tickets.iter().cloned());
+        }
+        combined_candidates.extend(bundle.genesis_tickets.iter().cloned());
+        filter_valid_genesis_tickets_for_voucher(&combined_candidates, voucher, anchor_id, manifest)
     };
-    let mut genesis_tickets: Vec<GenesisTicket> = Vec::new();
-    if let Some(profile_tickets) = profile.and_then(|p| p.l2_genesis_tickets.get(&anchor_hex)) {
-        for pt in profile_tickets {
-            if is_valid_ticket(pt) && !genesis_tickets.iter().any(|e| e.lock_pub == pt.lock_pub) {
-                genesis_tickets.push(pt.clone());
-            }
-        }
-    }
-    for bt in &bundle.genesis_tickets {
-        if is_valid_ticket(bt) && !genesis_tickets.iter().any(|e| e.lock_pub == bt.lock_pub) {
-            genesis_tickets.push(bt.clone());
-        }
-    }
+    let genesis_tickets = valid_tickets;
 
     VerifiedVoucherL2Sidecars {
         init_mig_sig,
@@ -1450,7 +1437,10 @@ pub fn build_per_server_chunked_batch_requests(
         {
             let chunk_qcs: Vec<QuorumCertificate> = valid_heal_qcs
                 .iter()
-                .filter(|qc| chunk.iter().any(|e| e.slot == qc.slot))
+                .filter(|qc| {
+                    qc.manifest_revision() == Ok(active_revision)
+                        && chunk.iter().any(|e| e.slot == qc.slot)
+                })
                 .cloned()
                 .collect();
             let req = build_server_batch_request_with_qcs(
@@ -1892,8 +1882,96 @@ pub fn effective_trusted_servers_for_voucher(
         .collect()
 }
 
+/// Derives the root-slot identifier `[u8; 32]` from a voucher's `init` transaction and `anchor_id`.
+pub fn voucher_root_slot(voucher: &Voucher, anchor_id: &[u8; 32]) -> Option<[u8; 32]> {
+    let init = voucher.transactions.first()?;
+    let ds = crypto::decode_bs58_fixed::<32>(&init.t_id, "init.t_id").ok()?;
+    Some(derive_slot(anchor_id, &ds))
+}
+
+/// Validates a `GenesisTicket` against an active `AnchorManifest` and set of allowed root slots.
+pub fn is_valid_genesis_ticket_for_manifest_and_slots(
+    ticket: &GenesisTicket,
+    anchor_id: &[u8; 32],
+    manifest: &AnchorManifest,
+    allowed_root_slots: &[[u8; 32]],
+) -> bool {
+    let is_active_member = manifest
+        .servers
+        .iter()
+        .any(|s| s.lock_pub == ticket.lock_pub);
+    let slot_ok = match ticket.bound_root_slot {
+        Some(slot) => allowed_root_slots.contains(&slot),
+        None => manifest.authority.cosigner_mig_pubs.is_empty(),
+    };
+    is_active_member
+        && slot_ok
+        && ticket.anchor_id == *anchor_id
+        && ticket.retain_until_quarter == manifest.retain_until_quarter
+        && ticket.verify()
+}
+
+/// Selects at most one valid `GenesisTicket` per active server in `manifest.servers` (preferring
+/// `bound_root_slot: None` on creator-only anchors to keep multi-voucher bundle sidecars bounded).
+pub fn select_outbound_tickets_for_manifest_and_slots(
+    tickets: &[GenesisTicket],
+    anchor_id: &[u8; 32],
+    manifest: &AnchorManifest,
+    allowed_root_slots: &[[u8; 32]],
+) -> Vec<GenesisTicket> {
+    let creator_only = manifest.authority.cosigner_mig_pubs.is_empty();
+    let mut best_by_server: std::collections::HashMap<LockPubKey, GenesisTicket> =
+        std::collections::HashMap::new();
+    for ticket in tickets {
+        if !is_valid_genesis_ticket_for_manifest_and_slots(
+            ticket,
+            anchor_id,
+            manifest,
+            allowed_root_slots,
+        ) {
+            continue;
+        }
+        match best_by_server.entry(ticket.lock_pub) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(ticket.clone());
+            }
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                let existing = e.get();
+                let replace = if creator_only {
+                    (ticket.bound_root_slot.is_none() && existing.bound_root_slot.is_some())
+                        || (ticket.bound_root_slot.is_none() == existing.bound_root_slot.is_none()
+                            && ticket.issued_at > existing.issued_at)
+                } else {
+                    ticket.issued_at > existing.issued_at
+                };
+                if replace {
+                    e.insert(ticket.clone());
+                }
+            }
+        }
+    }
+    manifest
+        .servers
+        .iter()
+        .filter_map(|srv| best_by_server.remove(&srv.lock_pub))
+        .collect()
+}
+
+/// Filters `GenesisTicket`s down to at most one valid ticket per active server matching `voucher`.
+pub fn filter_valid_genesis_tickets_for_voucher(
+    tickets: &[GenesisTicket],
+    voucher: &Voucher,
+    anchor_id: &[u8; 32],
+    manifest: &AnchorManifest,
+) -> Vec<GenesisTicket> {
+    let Some(root_slot) = voucher_root_slot(voucher, anchor_id) else {
+        return Vec::new();
+    };
+    select_outbound_tickets_for_manifest_and_slots(tickets, anchor_id, manifest, &[root_slot])
+}
+
 /// Scans `receipts` for two validly signed `FirstWrite` claims by the same `lock_pub` on the
-/// same `slot` committing distinct `(child_lock, entry_hash)` values.
+/// same `slot` and `manifest_revision` committing distinct `(child_lock, entry_hash)` values.
 pub fn detect_equivocation(receipts: &[LockReceipt]) -> Option<EquivocationProof> {
     for i in 0..receipts.len() {
         let a = &receipts[i];
@@ -1904,6 +1982,7 @@ pub fn detect_equivocation(receipts: &[LockReceipt]) -> Option<EquivocationProof
             if b.kind != LockReceiptKind::FirstWrite
                 || b.lock_pub != a.lock_pub
                 || b.slot != a.slot
+                || b.manifest_revision != a.manifest_revision
                 || (b.child_lock == a.child_lock && b.entry_hash == a.entry_hash)
             {
                 continue;
@@ -1927,6 +2006,7 @@ pub fn evaluate_bundle_checkout(
     manifest: &AnchorManifest,
     target_slot: &[u8; 32],
     target_child_lock: &[u8; 32],
+    target_entry_hash: &[u8; 32],
     expected_recipient_nonce: &[u8; 32],
     receipts: &[LockReceipt],
     merchant_id: &str,
@@ -2004,9 +2084,10 @@ pub fn evaluate_bundle_checkout(
             committee.contains(&r.lock_pub)
                 && hop_expected_child.contains_key(&r.slot)
                 && r.bucket == derive_bucket(&anchor_id, &r.lock_pub)
-                && r.write_seq > 0
+                && (r.kind != LockReceiptKind::FirstWrite || r.write_seq > 0)
                 // DESIGN INTENT (not a vulnerability): Checkout filters receipts to the active manifest.revision so stale
-                // pre-rotation ConflictSeen receipts from a losing minority branch cannot poison a settled post-rotation voucher.
+                // pre-rotation ConflictSeen or honest losing-branch minority FirstWrite receipts cannot poison a settled post-rotation voucher
+                // (whose authoritative slots were resolved via resolve_import_union during migration).
                 && r.manifest_revision == manifest.revision
                 && r.verify_signature()
         })
@@ -2019,11 +2100,81 @@ pub fn evaluate_bundle_checkout(
         };
     }
 
+    let trusted = effective_trusted_servers_for_voucher(
+        voucher,
+        manifest,
+        merchant_id,
+        base_trusted_keys,
+        independently_pinned_creator_keys,
+    );
+    let trusted_set: std::collections::HashSet<LockPubKey> = trusted.iter().copied().collect();
+
+    let target_confirmed_pubs: std::collections::HashSet<LockPubKey> = voucher_committee_receipts
+        .iter()
+        .filter(|r| {
+            r.kind == LockReceiptKind::FirstWrite
+                && r.slot == *target_slot
+                && r.child_lock == *target_child_lock
+                && r.entry_hash == *target_entry_hash
+                && r.recipient_nonce == *expected_recipient_nonce
+                && r.retain_until_quarter == manifest.retain_until_quarter
+                && retention_covers(init_del_ms, r.retain_until_quarter)
+        })
+        .map(|r| r.lock_pub)
+        .collect();
+
+    let ancestor_slot_is_green_healed = |slot: &[u8; 32]| -> bool {
+        let Some(expected_child) = hop_expected_child.get(slot) else {
+            return false;
+        };
+        let mut by_entry_hash: std::collections::HashMap<
+            [u8; 32],
+            std::collections::HashSet<LockPubKey>,
+        > = std::collections::HashMap::new();
+        for r in &voucher_committee_receipts {
+            if r.kind == LockReceiptKind::FirstWrite
+                && r.slot == *slot
+                && r.child_lock == *expected_child
+                && r.recipient_nonce != [0u8; 32]
+                && r.retain_until_quarter == manifest.retain_until_quarter
+                && retention_covers(init_del_ms, r.retain_until_quarter)
+            {
+                by_entry_hash
+                    .entry(r.entry_hash)
+                    .or_default()
+                    .insert(r.lock_pub);
+            }
+        }
+        by_entry_hash.values().any(|pubs| {
+            let trusted_count = pubs.iter().filter(|k| trusted_set.contains(*k)).count();
+            pubs.len() >= usize::from(committee.threshold)
+                && trusted_count >= committee.needed_trusted()
+        })
+    };
+
     for r in &voucher_committee_receipts {
-        if r.kind == LockReceiptKind::ConflictSeen
-            || hop_expected_child.get(&r.slot) != Some(&r.child_lock)
-            || r.retain_until_quarter != manifest.retain_until_quarter
+        if r.retain_until_quarter != manifest.retain_until_quarter
             || !retention_covers(init_del_ms, r.retain_until_quarter)
+        {
+            return L2ProcessingOutcome::Quarantined {
+                reason: "ConflictSeen, equivocation, wrong child_lock, or retention violation"
+                    .to_string(),
+            };
+        }
+        if r.kind == LockReceiptKind::ConflictSeen {
+            if r.slot != *target_slot
+                && target_confirmed_pubs.contains(&r.lock_pub)
+                && ancestor_slot_is_green_healed(&r.slot)
+            {
+                continue;
+            }
+            return L2ProcessingOutcome::Quarantined {
+                reason: "ConflictSeen, equivocation, wrong child_lock, or retention violation"
+                    .to_string(),
+            };
+        }
+        if hop_expected_child.get(&r.slot) != Some(&r.child_lock)
+            || (r.slot == *target_slot && r.entry_hash != *target_entry_hash)
         {
             return L2ProcessingOutcome::Quarantined {
                 reason: "ConflictSeen, equivocation, wrong child_lock, or retention violation"
@@ -2038,19 +2189,12 @@ pub fn evaluate_bundle_checkout(
         .cloned()
         .collect();
 
-    let trusted = effective_trusted_servers_for_voucher(
-        voucher,
-        manifest,
-        merchant_id,
-        base_trusted_keys,
-        independently_pinned_creator_keys,
-    );
-
     let verdict = evaluate_checkout_with_policy(
         &committee,
         &anchor_id,
         target_slot,
         target_child_lock,
+        target_entry_hash,
         init_del_ms,
         manifest.retain_until_quarter,
         manifest.revision,
@@ -2078,6 +2222,7 @@ pub fn evaluate_bundle_checkout(
                 if r.kind == LockReceiptKind::FirstWrite
                     && r.slot == *target_slot
                     && r.child_lock == *target_child_lock
+                    && r.entry_hash == *target_entry_hash
                     && committee.contains(&r.lock_pub)
                     && r.verify_signature()
                     && seen.insert(r.lock_pub)
@@ -2349,6 +2494,7 @@ mod tests {
             &manifest,
             &slot,
             &child_lock,
+            &eh,
             &nonce,
             &[r1.clone(), r2.clone()],
             &ACTORS.bob.identity.user_id,
@@ -2363,6 +2509,7 @@ mod tests {
             &manifest,
             &slot,
             &child_lock,
+            &eh,
             &nonce,
             &[r2, r3],
             &ACTORS.bob.identity.user_id,
@@ -2395,6 +2542,41 @@ mod tests {
         );
         let proof = detect_equivocation(&[r_a, r_b]).expect("must detect equivocation");
         assert_eq!(proof.verify().unwrap(), sk.verifying_key().to_bytes());
+    }
+
+    #[test]
+    fn test_detect_equivocation_ignores_cross_revision_first_writes() {
+        let sk = SigningKey::from_bytes(&[9; 32]);
+        let anchor_id = [0x01; 32];
+        let slot = [0x02; 32];
+        let r_rev1 = sign_receipt(
+            &sk,
+            LockReceiptKind::FirstWrite,
+            &anchor_id,
+            (slot, [0xAA; 32], [0x10; 32]),
+            8159,
+            [0x31; 32],
+        );
+        let lock_pub = sk.verifying_key().to_bytes();
+        let mut r_rev2 = LockReceipt {
+            kind: LockReceiptKind::FirstWrite,
+            lock_pub,
+            bucket: derive_bucket(&anchor_id, &lock_pub),
+            slot,
+            child_lock: [0xBB; 32],
+            entry_hash: [0x20; 32],
+            retain_until_quarter: 8159,
+            manifest_revision: 2,
+            write_seq: 1,
+            bucket_head: [0x22; 32],
+            recipient_nonce: [0x32; 32],
+            sig: [0; 64],
+        };
+        r_rev2.sig = sk.sign(&r_rev2.digest()).to_bytes();
+        assert!(
+            detect_equivocation(&[r_rev1, r_rev2]).is_none(),
+            "cross-revision FirstWrite receipts cannot form an equivocation proof"
+        );
     }
 
     #[test]
@@ -3266,5 +3448,642 @@ mod tests {
         )
         .unwrap();
         assert!(waves_ok.is_empty());
+    }
+
+    #[test]
+    fn test_evaluate_bundle_checkout_quarantines_conflict_seen_with_write_seq_zero() {
+        let creator_sk = SigningKey::from_bytes(&[10; 32]);
+        let g_sk = SigningKey::from_bytes(&[11; 32]);
+        let s1 = SigningKey::from_bytes(&[1; 32]);
+        let s2 = SigningKey::from_bytes(&[2; 32]);
+        let retain_q = encode_quarter(2035, 4).unwrap();
+        let manifest = sample_manifest_with_keys(
+            &creator_sk,
+            &g_sk,
+            &[
+                (s1.clone(), NominatedBy::Cosigner(0)),
+                (s2.clone(), NominatedBy::Cosigner(0)),
+            ],
+            2,
+            retain_q,
+        );
+        let anchor_id = manifest.rev1_anchor_id().unwrap();
+        let (std_def, std_hash) = (*crate::test_utils::REGULAR_TEST_STANDARD).clone();
+        let voucher = Voucher::create_with_key(
+            NewVoucherData {
+                creator_profile: PublicProfile {
+                    id: Some(ACTORS.alice.identity.user_id.clone()),
+                    ..Default::default()
+                },
+                nominal_value: ValueDefinition {
+                    amount: "50.00".to_string(),
+                    ..Default::default()
+                },
+                validity_duration: Some("P2Y".to_string()),
+                layer2_anchor: Some(anchor_id),
+                ..Default::default()
+            },
+            &std_def,
+            &std_hash,
+            &ACTORS.alice.identity.signing_key,
+        )
+        .unwrap();
+        let init = &voucher.transactions[0];
+        let child_lock = crypto::decode_bs58_fixed::<32>(&init.t_id, "id").unwrap();
+        let slot = derive_slot(&anchor_id, &child_lock);
+        let eh = [0x77; 32];
+        let nonce = [0x42; 32];
+        let trusted = vec![s1.verifying_key().to_bytes(), s2.verifying_key().to_bytes()];
+
+        let r1 = sign_receipt(
+            &s1,
+            LockReceiptKind::FirstWrite,
+            &anchor_id,
+            (slot, child_lock, eh),
+            retain_q,
+            nonce,
+        );
+        let r2 = sign_receipt(
+            &s2,
+            LockReceiptKind::FirstWrite,
+            &anchor_id,
+            (slot, child_lock, eh),
+            retain_q,
+            nonce,
+        );
+        assert!(matches!(
+            evaluate_bundle_checkout(
+                &voucher,
+                &manifest,
+                &slot,
+                &child_lock,
+                &eh,
+                &nonce,
+                &[r1.clone(), r2],
+                &ACTORS.bob.identity.user_id,
+                &trusted,
+                &[],
+            ),
+            L2ProcessingOutcome::Confirmed { .. }
+        ));
+
+        let c_seq0 = sign_custom_receipt(
+            &s2,
+            LockReceiptKind::ConflictSeen,
+            s2.verifying_key().to_bytes(),
+            derive_bucket(&anchor_id, s2.verifying_key().as_bytes()),
+            (slot, [0x99; 32], eh),
+            retain_q,
+            1,
+            0,
+            nonce,
+        );
+        let out = evaluate_bundle_checkout(
+            &voucher,
+            &manifest,
+            &slot,
+            &child_lock,
+            &eh,
+            &nonce,
+            &[r1, c_seq0],
+            &ACTORS.bob.identity.user_id,
+            &trusted,
+            &[],
+        );
+        assert!(
+            matches!(out, L2ProcessingOutcome::Quarantined { .. }),
+            "ConflictSeen with write_seq == 0 must quarantine, got: {out:?}"
+        );
+    }
+
+    #[test]
+    fn test_evaluate_bundle_checkout_quarantines_any_wrong_entry_hash_including_untrusted() {
+        let creator_sk = SigningKey::from_bytes(&[10; 32]);
+        let g_sk = SigningKey::from_bytes(&[11; 32]);
+        let s1 = SigningKey::from_bytes(&[1; 32]);
+        let s2 = SigningKey::from_bytes(&[2; 32]);
+        let s3 = SigningKey::from_bytes(&[3; 32]);
+        let retain_q = encode_quarter(2035, 4).unwrap();
+        let manifest = sample_manifest_with_keys(
+            &creator_sk,
+            &g_sk,
+            &[
+                (s1.clone(), NominatedBy::Cosigner(0)),
+                (s2.clone(), NominatedBy::Cosigner(0)),
+                (s3.clone(), NominatedBy::Creator),
+            ],
+            2,
+            retain_q,
+        );
+        let anchor_id = manifest.rev1_anchor_id().unwrap();
+        let (std_def, std_hash) = (*crate::test_utils::REGULAR_TEST_STANDARD).clone();
+        let voucher = Voucher::create_with_key(
+            NewVoucherData {
+                creator_profile: PublicProfile {
+                    id: Some(ACTORS.alice.identity.user_id.clone()),
+                    ..Default::default()
+                },
+                nominal_value: ValueDefinition {
+                    amount: "50.00".to_string(),
+                    ..Default::default()
+                },
+                validity_duration: Some("P2Y".to_string()),
+                layer2_anchor: Some(anchor_id),
+                ..Default::default()
+            },
+            &std_def,
+            &std_hash,
+            &ACTORS.alice.identity.signing_key,
+        )
+        .unwrap();
+        let child_lock =
+            crypto::decode_bs58_fixed::<32>(&voucher.transactions[0].t_id, "id").unwrap();
+        let slot = derive_slot(&anchor_id, &child_lock);
+        let eh = [0x77; 32];
+        let nonce = [0x42; 32];
+        // Trust only s1 + s2; s3 is untrusted creator server!
+        let trusted = vec![s1.verifying_key().to_bytes(), s2.verifying_key().to_bytes()];
+        let r1 = sign_receipt(
+            &s1,
+            LockReceiptKind::FirstWrite,
+            &anchor_id,
+            (slot, child_lock, eh),
+            retain_q,
+            nonce,
+        );
+        let r2 = sign_receipt(
+            &s2,
+            LockReceiptKind::FirstWrite,
+            &anchor_id,
+            (slot, child_lock, eh),
+            retain_q,
+            nonce,
+        );
+        assert!(matches!(
+            evaluate_bundle_checkout(
+                &voucher,
+                &manifest,
+                &slot,
+                &child_lock,
+                &eh,
+                &nonce,
+                &[r1.clone(), r2.clone()],
+                &ACTORS.bob.identity.user_id,
+                &trusted,
+                &[],
+            ),
+            L2ProcessingOutcome::Confirmed { .. }
+        ));
+
+        let r3_wrong_eh = sign_receipt(
+            &s3,
+            LockReceiptKind::FirstWrite,
+            &anchor_id,
+            (slot, child_lock, [0x99; 32]),
+            retain_q,
+            nonce,
+        );
+        let out = evaluate_bundle_checkout(
+            &voucher,
+            &manifest,
+            &slot,
+            &child_lock,
+            &eh,
+            &nonce,
+            &[r1, r2, r3_wrong_eh],
+            &ACTORS.bob.identity.user_id,
+            &trusted,
+            &[],
+        );
+        assert!(
+            matches!(out, L2ProcessingOutcome::Quarantined { .. }),
+            "uniform Red: untrusted server with wrong entry_hash must quarantine, got: {out:?}"
+        );
+    }
+
+    #[test]
+    fn test_evaluate_bundle_checkout_excuses_green_qc_healed_ancestor_conflict_and_rejects_unhealed()
+     {
+        let creator_sk = SigningKey::from_bytes(&[10; 32]);
+        let g_sk = SigningKey::from_bytes(&[11; 32]);
+        let s1 = SigningKey::from_bytes(&[1; 32]);
+        let s2 = SigningKey::from_bytes(&[2; 32]);
+        let s3 = SigningKey::from_bytes(&[3; 32]);
+        let retain_q = encode_quarter(2035, 4).unwrap();
+        let manifest = sample_manifest_with_keys(
+            &creator_sk,
+            &g_sk,
+            &[
+                (s1.clone(), NominatedBy::Cosigner(0)),
+                (s2.clone(), NominatedBy::Cosigner(0)),
+                (s3.clone(), NominatedBy::Creator),
+            ],
+            2,
+            retain_q,
+        );
+        let anchor_id = manifest.rev1_anchor_id().unwrap();
+        let (std_def, std_hash) = (*crate::test_utils::REGULAR_TEST_STANDARD).clone();
+        let mut voucher = Voucher::create_with_key(
+            NewVoucherData {
+                creator_profile: PublicProfile {
+                    id: Some(ACTORS.alice.identity.user_id.clone()),
+                    ..Default::default()
+                },
+                nominal_value: ValueDefinition {
+                    amount: "50.00".to_string(),
+                    ..Default::default()
+                },
+                validity_duration: Some("P2Y".to_string()),
+                layer2_anchor: Some(anchor_id),
+                ..Default::default()
+            },
+            &std_def,
+            &std_hash,
+            &ACTORS.alice.identity.signing_key,
+        )
+        .unwrap();
+        let holder_key =
+            crate::test_utils::derive_holder_key(&voucher, &ACTORS.alice.identity.signing_key);
+        voucher = Voucher::create_transaction(
+            &voucher,
+            &std_def,
+            &ACTORS.alice.identity.user_id,
+            &ACTORS.alice.identity.signing_key,
+            &holder_key,
+            &ACTORS.bob.identity.user_id,
+            "50.00",
+            None,
+        )
+        .unwrap()
+        .0;
+        let hop0_child =
+            crypto::decode_bs58_fixed::<32>(&voucher.transactions[0].t_id, "id0").unwrap();
+        let slot0 = derive_slot(&anchor_id, &hop0_child);
+        let eh0 = [0x31; 32];
+        let hop1_ds = derive_challenge_tag_bytes(&voucher.transactions[1]).unwrap();
+        let slot1 = derive_slot(&anchor_id, &hop1_ds);
+        let hop1_child =
+            crypto::decode_bs58_fixed::<32>(&voucher.transactions[1].t_id, "id1").unwrap();
+        let eh1 = [0x32; 32];
+        let nonce_tgt = [0x42; 32];
+        let nonce_anc = [0x51; 32];
+        let trusted_all = vec![
+            s1.verifying_key().to_bytes(),
+            s2.verifying_key().to_bytes(),
+            s3.verifying_key().to_bytes(),
+        ];
+
+        let r1_t = sign_receipt(
+            &s1,
+            LockReceiptKind::FirstWrite,
+            &anchor_id,
+            (slot1, hop1_child, eh1),
+            retain_q,
+            nonce_tgt,
+        );
+        let r2_t = sign_receipt(
+            &s2,
+            LockReceiptKind::FirstWrite,
+            &anchor_id,
+            (slot1, hop1_child, eh1),
+            retain_q,
+            nonce_tgt,
+        );
+        let c1_anc = sign_receipt(
+            &s1,
+            LockReceiptKind::ConflictSeen,
+            &anchor_id,
+            (slot0, [0x99; 32], [0x98; 32]),
+            retain_q,
+            nonce_tgt,
+        );
+        let qc_a1 = sign_receipt(
+            &s1,
+            LockReceiptKind::FirstWrite,
+            &anchor_id,
+            (slot0, hop0_child, eh0),
+            retain_q,
+            nonce_anc,
+        );
+        let qc_a2 = sign_receipt(
+            &s2,
+            LockReceiptKind::FirstWrite,
+            &anchor_id,
+            (slot0, hop0_child, eh0),
+            retain_q,
+            nonce_anc,
+        );
+
+        // Case A: Green healed ancestor QC (s1+s2 guarantor) + target FirstWrite on s1 -> Confirmed
+        let out_a = evaluate_bundle_checkout(
+            &voucher,
+            &manifest,
+            &slot1,
+            &hop1_child,
+            &eh1,
+            &nonce_tgt,
+            &[
+                r1_t.clone(),
+                r2_t.clone(),
+                c1_anc.clone(),
+                qc_a1.clone(),
+                qc_a2.clone(),
+            ],
+            &ACTORS.bob.identity.user_id,
+            &trusted_all,
+            &[],
+        );
+        assert!(
+            matches!(out_a, L2ProcessingOutcome::Confirmed { .. }),
+            "Case A expected Confirmed, got: {out_a:?}"
+        );
+
+        // Case B: Aborted without s1 target FirstWrite -> Quarantined
+        let out_b = evaluate_bundle_checkout(
+            &voucher,
+            &manifest,
+            &slot1,
+            &hop1_child,
+            &eh1,
+            &nonce_tgt,
+            &[r2_t.clone(), c1_anc.clone(), qc_a1.clone(), qc_a2.clone()],
+            &ACTORS.bob.identity.user_id,
+            &trusted_all,
+            &[],
+        );
+        assert!(
+            matches!(out_b, L2ProcessingOutcome::Quarantined { .. }),
+            "Case B expected Quarantined, got: {out_b:?}"
+        );
+
+        // Case C: Unhealed ancestor ConflictSeen -> Quarantined
+        let out_c = evaluate_bundle_checkout(
+            &voucher,
+            &manifest,
+            &slot1,
+            &hop1_child,
+            &eh1,
+            &nonce_tgt,
+            &[r1_t.clone(), r2_t.clone(), c1_anc.clone()],
+            &ACTORS.bob.identity.user_id,
+            &trusted_all,
+            &[],
+        );
+        assert!(
+            matches!(out_c, L2ProcessingOutcome::Quarantined { .. }),
+            "Case C expected Quarantined, got: {out_c:?}"
+        );
+
+        // Case D: Ancestor QC uses creator server s3 unpinned (fails LÜCKE-03) -> Quarantined
+        let qc_a3 = sign_receipt(
+            &s3,
+            LockReceiptKind::FirstWrite,
+            &anchor_id,
+            (slot0, hop0_child, eh0),
+            retain_q,
+            nonce_anc,
+        );
+        let out_d = evaluate_bundle_checkout(
+            &voucher,
+            &manifest,
+            &slot1,
+            &hop1_child,
+            &eh1,
+            &nonce_tgt,
+            &[
+                r1_t.clone(),
+                r2_t.clone(),
+                c1_anc.clone(),
+                qc_a1.clone(),
+                qc_a3,
+            ],
+            &ACTORS.bob.identity.user_id,
+            &trusted_all,
+            &[],
+        );
+        assert!(
+            matches!(out_d, L2ProcessingOutcome::Quarantined { .. }),
+            "Case D expected Quarantined, got: {out_d:?}"
+        );
+
+        // Case E: Target-slot ConflictSeen -> NEVER healed -> Quarantined
+        let c1_tgt = sign_receipt(
+            &s1,
+            LockReceiptKind::ConflictSeen,
+            &anchor_id,
+            (slot1, [0x99; 32], [0x98; 32]),
+            retain_q,
+            nonce_tgt,
+        );
+        let out_e = evaluate_bundle_checkout(
+            &voucher,
+            &manifest,
+            &slot1,
+            &hop1_child,
+            &eh1,
+            &nonce_tgt,
+            &[
+                r1_t.clone(),
+                r2_t.clone(),
+                c1_tgt,
+                qc_a1.clone(),
+                qc_a2.clone(),
+            ],
+            &ACTORS.bob.identity.user_id,
+            &trusted_all,
+            &[],
+        );
+        assert!(
+            matches!(out_e, L2ProcessingOutcome::Quarantined { .. }),
+            "Case E expected Quarantined, got: {out_e:?}"
+        );
+
+        // Case F: Ancestor FirstWrite with zero recipient_nonce -> Quarantined
+        let qc_a1_zero = sign_receipt(
+            &s1,
+            LockReceiptKind::FirstWrite,
+            &anchor_id,
+            (slot0, hop0_child, eh0),
+            retain_q,
+            [0u8; 32],
+        );
+        let qc_a2_zero = sign_receipt(
+            &s2,
+            LockReceiptKind::FirstWrite,
+            &anchor_id,
+            (slot0, hop0_child, eh0),
+            retain_q,
+            [0u8; 32],
+        );
+        let out_f = evaluate_bundle_checkout(
+            &voucher,
+            &manifest,
+            &slot1,
+            &hop1_child,
+            &eh1,
+            &nonce_tgt,
+            &[r1_t, r2_t, c1_anc, qc_a1_zero, qc_a2_zero],
+            &ACTORS.bob.identity.user_id,
+            &trusted_all,
+            &[],
+        );
+        assert!(
+            matches!(out_f, L2ProcessingOutcome::Quarantined { .. }),
+            "Case F expected Quarantined, got: {out_f:?}"
+        );
+    }
+
+    #[test]
+    fn test_build_per_server_chunked_batch_requests_only_attaches_active_revision_qcs() {
+        let creator_sk = SigningKey::from_bytes(&[0x11; 32]);
+        let g_sk = SigningKey::from_bytes(&[0x22; 32]);
+        let s1_sk = SigningKey::from_bytes(&[0x31; 32]);
+        let s2_sk = SigningKey::from_bytes(&[0x32; 32]);
+        let s3_sk = SigningKey::from_bytes(&[0x33; 32]);
+        let retain_q = encode_quarter(2035, 4).unwrap();
+        let mut rev1 = sample_manifest_with_keys(
+            &creator_sk,
+            &g_sk,
+            &[
+                (s1_sk.clone(), NominatedBy::Cosigner(0)),
+                (s2_sk.clone(), NominatedBy::Cosigner(0)),
+            ],
+            2,
+            retain_q,
+        );
+        let anchor_id = rev1.rev1_anchor_id().unwrap();
+        let s1 = rev1.servers[0].clone();
+        let s2 = rev1.servers[1].clone();
+        let s3 = crate::test_utils::signed_server_entry(
+            "https://s3.example/sync.php",
+            "https://s3.example/locks",
+            &s3_sk,
+            s3_sk.verifying_key().to_bytes(),
+            NominatedBy::Creator,
+        );
+        let mut prop = humoco_proto::MigrationProposal {
+            anchor_id,
+            from_rev: 1,
+            to_rev: 2,
+            new_threshold: 2,
+            new_servers: vec![s1, s2, s3],
+            new_successors: vec![],
+            retain_until_quarter: retain_q,
+            proposed_at: 1_760_050_000,
+            initiator: humoco_proto::ProposalInitiator::Creator,
+            proposer_sig: None,
+            cosigner_cosigs: vec![],
+        };
+        let pd = prop.core_digest().unwrap();
+        prop.proposer_sig = Some(creator_sk.sign(&pd).to_bytes());
+        prop.cosigner_cosigs = vec![humoco_proto::CosignerCosig {
+            cosigner_index: 0,
+            sig: g_sk.sign(&pd).to_bytes(),
+        }];
+        let state_h =
+            humoco_proto::compute_import_union_state_hash(&anchor_id, 2, None, &Default::default())
+                .unwrap();
+        let acks: Vec<_> = [&s1_sk, &s2_sk, &s3_sk]
+            .iter()
+            .map(|sk| {
+                let mut ack = humoco_proto::ImportAck {
+                    anchor_id,
+                    proposal_hash: pd,
+                    to_rev: 2,
+                    imported_state_hash: state_h,
+                    retain_until_quarter: retain_q,
+                    acked_at: 1_760_050_050,
+                    lock_pub: sk.verifying_key().to_bytes(),
+                    sig: [0; 64],
+                };
+                ack.sig = sk.sign(&ack.digest()).to_bytes();
+                ack
+            })
+            .collect();
+        let commit_d = humoco_proto::MigrationCert::commit_digest(&anchor_id, &pd, 2, &state_h);
+        let cert = humoco_proto::MigrationCert {
+            anchor_id,
+            proposal: prop,
+            genesis_manifest: Some(Box::new(rev1.clone())),
+            imported_state_hash: state_h,
+            import_acks: acks,
+            commit_sigs: [&s1_sk, &s2_sk]
+                .iter()
+                .map(|sk| humoco_proto::CommitteeSignature {
+                    lock_pub: sk.verifying_key().to_bytes(),
+                    committed_at: 1_760_050_100,
+                    sig: sk.sign(&commit_d).to_bytes(),
+                })
+                .collect(),
+        };
+        rev1.issued_at_ms = 1_760_000_000_000;
+        let (rev2, _) = cert.verify_step(&anchor_id, &rev1).unwrap();
+
+        let e0 = dummy_lock_entry(&anchor_id, 0x01);
+        let e1 = dummy_lock_entry(&anchor_id, 0x02);
+        let e2 = dummy_lock_entry(&anchor_id, 0x03);
+        let nonce = [0x99; 32];
+        let qc_rev1 = QuorumCertificate {
+            slot: e0.slot,
+            child_lock: e0.child_lock,
+            receipts: [&s1_sk, &s2_sk]
+                .iter()
+                .map(|sk| {
+                    sign_custom_receipt(
+                        sk,
+                        LockReceiptKind::FirstWrite,
+                        sk.verifying_key().to_bytes(),
+                        derive_bucket(&anchor_id, sk.verifying_key().as_bytes()),
+                        (e0.slot, e0.child_lock, e0.entry_hash().unwrap()),
+                        retain_q,
+                        1,
+                        1,
+                        nonce,
+                    )
+                })
+                .collect(),
+        };
+        let qc_rev2 = QuorumCertificate {
+            slot: e1.slot,
+            child_lock: e1.child_lock,
+            receipts: [&s1_sk, &s2_sk]
+                .iter()
+                .map(|sk| {
+                    sign_custom_receipt(
+                        sk,
+                        LockReceiptKind::FirstWrite,
+                        sk.verifying_key().to_bytes(),
+                        derive_bucket(&anchor_id, sk.verifying_key().as_bytes()),
+                        (e1.slot, e1.child_lock, e1.entry_hash().unwrap()),
+                        retain_q,
+                        2,
+                        1,
+                        nonce,
+                    )
+                })
+                .collect(),
+        };
+        let waves = build_per_server_chunked_batch_requests(
+            &anchor_id,
+            &rev2,
+            &[],
+            &[e0.clone(), e1.clone(), e2.clone()],
+            &nonce,
+            &HashMap::new(),
+            &[qc_rev1, qc_rev2],
+            &[],
+            false,
+            0,
+        )
+        .unwrap();
+        // Skip only e0 (since highest_confirmed_ancestor stops or skips confirmed entries) and wire req ONLY attaches rev=2 QC!
+        let req0 = &waves[0][0].1;
+        assert!(
+            req0.quorum_certificates
+                .iter()
+                .all(|qc| qc.manifest_revision() == Ok(2)),
+            "wire request must only attach active rev=2 QCs: {:?}",
+            req0.quorum_certificates
+        );
     }
 }

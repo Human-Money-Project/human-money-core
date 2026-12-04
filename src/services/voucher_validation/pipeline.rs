@@ -464,30 +464,20 @@ impl ValidationPipeline {
                     }
                     .into());
                 }
-                let min_duration_str = &std.immutable.issuance.issuance_minimum_validity_duration;
-                if !min_duration_str.is_empty() {
-                    let tx_time_dt =
-                        crate::services::voucher_validation::chain::parse_rfc3339_instant(
-                            &last_tx.t_time,
-                            "Transaction",
-                            &last_tx.t_id,
-                        )?
-                        .with_timezone(&chrono::Utc);
-                    let min_required_dt =
-                        crate::services::utils::add_iso8601_duration(tx_time_dt, min_duration_str)?;
-                    let valid_until_dt = chrono::DateTime::parse_from_rfc3339(&voucher.valid_until)
-                        .map_err(|_| ValidationError::InvalidDateLogic {
-                            creation: voucher.creation_date.clone(),
-                            valid_until: voucher.valid_until.clone(),
-                        })?
-                        .with_timezone(&chrono::Utc);
-                    if valid_until_dt < min_required_dt {
-                        return Err(ValidationError::RedeemRequiredForExpiredIssuance {
-                            valid_until: voucher.valid_until.clone(),
-                            min_required: min_required_dt.to_rfc3339(),
-                        }
-                        .into());
+                if let Some(min_required) =
+                    crate::services::voucher_validation::chain::check_min_issuance_validity(
+                        &last_tx.t_time,
+                        &last_tx.t_id,
+                        &voucher.valid_until,
+                        &voucher.creation_date,
+                        &std.immutable.issuance.issuance_minimum_validity_duration,
+                    )?
+                {
+                    return Err(ValidationError::RedeemRequiredForExpiredIssuance {
+                        valid_until: voucher.valid_until.clone(),
+                        min_required,
                     }
+                    .into());
                 }
             }
 
@@ -497,6 +487,24 @@ impl ValidationPipeline {
                 return Err(ValidationError::IssuerRecirculationForbidden {
                     depth: last_tx_idx,
                     threshold: crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD,
+                }
+                .into());
+            }
+
+            if matches!(last_tx.t_type.as_str(), "transfer" | "split")
+                && voucher.is_to_creator(&bundle.sender_id)
+                && let Some(min_required) =
+                    crate::services::voucher_validation::chain::check_min_issuance_validity(
+                        &last_tx.t_time,
+                        &last_tx.t_id,
+                        &voucher.valid_until,
+                        &voucher.creation_date,
+                        &std.immutable.issuance.issuance_minimum_validity_duration,
+                    )?
+            {
+                return Err(ValidationError::IssuanceMinimumValidityViolated {
+                    valid_until: voucher.valid_until.clone(),
+                    min_required,
                 }
                 .into());
             }

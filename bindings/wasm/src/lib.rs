@@ -413,39 +413,36 @@ pub fn to_toml_preview(standard_json: &str) -> Result<String, JsError> {
         .map_err(|e| JsError::new(&format!("TOML serialization error: {}", e)))
 }
 
-/// Signs a VoucherStandardDefinition JSON string using an Ed25519 key derived from a mnemonic phrase and optional passphrase.
-/// Returns a JSON string containing the final signed TOML, signature, issuer_id, and logic_hash.
-#[wasm_bindgen]
-pub fn sign_standard(
+fn sign_standard_impl(
     standard_json: &str,
     mnemonic: &str,
     prefix: Option<String>,
     passphrase: Option<String>,
-) -> Result<String, JsError> {
+) -> Result<String, String> {
     // 1. Parse JSON standard definition
-    let mut standard: VoucherStandardDefinition = serde_json::from_str(standard_json)
-        .map_err(|e| JsError::new(&format!("Invalid standard JSON: {}", e)))?;
+    let mut standard: VoucherStandardDefinition =
+        serde_json::from_str(standard_json).map_err(|e| format!("Invalid standard JSON: {}", e))?;
 
     // 2. Validate mnemonic and derive Ed25519 keypair
     let pref = prefix.unwrap_or_else(|| "0".to_string());
     let pass = passphrase.as_deref().filter(|p| !p.is_empty());
     let (public_key, signing_key) =
         crypto::derive_ed25519_keypair(mnemonic, pass, MnemonicLanguage::English)
-            .map_err(|e| JsError::new(&format!("Key derivation error: {}", e)))?;
+            .map_err(|e| format!("Key derivation error: {}", e))?;
 
     let issuer_id = crypto::create_user_id(&public_key, Some(&pref))
-        .map_err(|e| JsError::new(&format!("Issuer ID generation error: {}", e)))?;
+        .map_err(|e| format!("Issuer ID generation error: {}", e))?;
 
     // 3. Bind issuer_id inside [immutable.identity], validate invariants, and clear signature block for canonical hash calculation
     standard.immutable.identity.issuer_id = issuer_id.clone();
     standard
         .validate_invariants()
-        .map_err(|e| JsError::new(&format!("Standard invariant error: {}", e)))?;
+        .map_err(|e| format!("Standard invariant error: {}", e))?;
     standard.signature = None;
 
     // 4. Create canonical JSON representation of entire standard
-    let canonical_json_all = to_canonical_json(&standard)
-        .map_err(|e| JsError::new(&format!("Canonical JSON error: {}", e)))?;
+    let canonical_json_all =
+        to_canonical_json(&standard).map_err(|e| format!("Canonical JSON error: {}", e))?;
 
     // 5. Compute hash to sign
     let hash_to_sign = get_hash(canonical_json_all.as_bytes());
@@ -462,12 +459,12 @@ pub fn sign_standard(
 
     // 8. Compute immutable logic_hash
     let canonical_json_immutable = to_canonical_json(&standard.immutable)
-        .map_err(|e| JsError::new(&format!("Immutable canonical JSON error: {}", e)))?;
+        .map_err(|e| format!("Immutable canonical JSON error: {}", e))?;
     let logic_hash = get_hash(canonical_json_immutable.as_bytes());
 
     // 9. Format as TOML
-    let toml_str = toml::to_string_pretty(&standard)
-        .map_err(|e| JsError::new(&format!("TOML formatting error: {}", e)))?;
+    let toml_str =
+        toml::to_string_pretty(&standard).map_err(|e| format!("TOML formatting error: {}", e))?;
 
     let result = SignStandardResult {
         toml: toml_str,
@@ -476,7 +473,19 @@ pub fn sign_standard(
         logic_hash,
     };
 
-    serde_json::to_string(&result).map_err(|e| JsError::new(&format!("JSON response error: {}", e)))
+    serde_json::to_string(&result).map_err(|e| format!("JSON response error: {}", e))
+}
+
+/// Signs a VoucherStandardDefinition JSON string using an Ed25519 key derived from a mnemonic phrase and optional passphrase.
+/// Returns a JSON string containing the final signed TOML, signature, issuer_id, and logic_hash.
+#[wasm_bindgen]
+pub fn sign_standard(
+    standard_json: &str,
+    mnemonic: &str,
+    prefix: Option<String>,
+    passphrase: Option<String>,
+) -> Result<String, JsError> {
+    sign_standard_impl(standard_json, mnemonic, prefix, passphrase).map_err(|e| JsError::new(&e))
 }
 
 /// Verifies a signed standard TOML string and returns logic_hash and issuer details.
@@ -697,5 +706,48 @@ name = "Future Standard"
             "signed standard with invalid signature must populate errors, got warnings: {:?}",
             diag.warnings
         );
+    }
+
+    #[test]
+    fn test_sign_standard_impl_rejects_bad_schema_version_and_signs_v1() {
+        let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        let signed_toml = include_str!("../../../voucher_standards/freetaler_v1/standard.toml");
+        let (std_v1, _) = VoucherStandardDefinition::from_toml(signed_toml).unwrap();
+
+        let mut std_zero = std_v1.clone();
+        std_zero.schema_version = 0;
+        let err_zero = sign_standard_impl(
+            &serde_json::to_string(&std_zero).unwrap(),
+            mnemonic,
+            Some("0".to_string()),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err_zero.contains("Invalid voucher_standard schema_version 0"),
+            "sign_standard_impl must reject schema_version 0, got: {err_zero}"
+        );
+
+        let mut std_future = std_v1.clone();
+        std_future.schema_version = 2;
+        let err_future = sign_standard_impl(
+            &serde_json::to_string(&std_future).unwrap(),
+            mnemonic,
+            Some("0".to_string()),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err_future.contains("Unsupported") && err_future.contains("voucher_standard"),
+            "sign_standard_impl must reject schema_version 2, got: {err_future}"
+        );
+
+        let valid_json = serde_json::to_string(&std_v1).unwrap();
+        let out_json =
+            sign_standard_impl(&valid_json, mnemonic, Some("0".to_string()), None).unwrap();
+        let parsed: SignStandardResult = serde_json::from_str(&out_json).unwrap();
+        let verified_json = verify_standard(&parsed.toml).unwrap();
+        let verified: VerifyStandardResult = serde_json::from_str(&verified_json).unwrap();
+        assert!(verified.valid);
     }
 }

@@ -316,17 +316,22 @@ impl Wallet {
 
         for (expected_anchor, effective_manifest) in &effective_manifests {
             let anchor_hex = hex::encode(expected_anchor);
-            let effective_committees = effective_manifest.verified_committees().ok();
+            let allowed_root_slots: Vec<[u8; 32]> = bundle
+                .vouchers
+                .iter()
+                .filter(|v| v.layer2_anchor == Some(*expected_anchor))
+                .filter_map(|v| crate::services::l2_gateway::voucher_root_slot(v, expected_anchor))
+                .collect();
             let valid_tickets: Vec<humoco_proto::GenesisTicket> = bundle
                 .genesis_tickets
                 .iter()
                 .filter(|t| {
-                    t.verify()
-                        && t.anchor_id == *expected_anchor
-                        && t.retain_until_quarter == effective_manifest.retain_until_quarter
-                        && effective_committees
-                            .as_ref()
-                            .is_some_and(|cs| cs.iter().any(|c| c.members.contains(&t.lock_pub)))
+                    crate::services::l2_gateway::is_valid_genesis_ticket_for_manifest_and_slots(
+                        t,
+                        expected_anchor,
+                        effective_manifest,
+                        &allowed_root_slots,
+                    )
                 })
                 .cloned()
                 .collect();
@@ -518,10 +523,15 @@ impl Wallet {
                 .entry(anchor_hex)
                 .or_default();
             for ticket in tickets {
-                if !entry
-                    .iter()
-                    .any(|e| e.anchor_id == ticket.anchor_id && e.lock_pub == ticket.lock_pub)
-                {
+                if let Some(existing) = entry.iter_mut().find(|e| {
+                    e.anchor_id == ticket.anchor_id
+                        && e.lock_pub == ticket.lock_pub
+                        && e.bound_root_slot == ticket.bound_root_slot
+                }) {
+                    if ticket.issued_at >= existing.issued_at {
+                        *existing = ticket;
+                    }
+                } else {
                     entry.push(ticket);
                 }
             }

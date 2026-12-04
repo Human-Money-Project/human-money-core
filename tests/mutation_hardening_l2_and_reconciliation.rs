@@ -54,7 +54,7 @@ impl TestPoSFixture {
                     bucket: derive_bucket(&ctx.anchor_id, &lp),
                     slot: ctx.target_slot,
                     child_lock: ctx.target_child_lock,
-                    entry_hash: [0x55; 32],
+                    entry_hash: ctx.target_entry_hash,
                     retain_until_quarter: ctx.manifest.retain_until_quarter,
                     manifest_revision: ctx.manifest.revision,
                     write_seq: 1,

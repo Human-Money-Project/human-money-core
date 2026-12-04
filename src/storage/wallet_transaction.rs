@@ -562,7 +562,17 @@ impl FileStorage {
         } else {
             None
         };
-        let key_vec = get_file_key_with_secondary(auth, &profile, secondary_slot.as_ref())?;
+        let key_vec = match get_file_key_with_secondary(auth, &profile, secondary_slot.as_ref()) {
+            Ok(key_vec) => key_vec,
+            Err(StorageError::AuthenticationFailed) => {
+                let disk_profile = self.load_profile_container().map_err(|e| match e {
+                    StorageError::NotFound => StorageError::AuthenticationFailed,
+                    other => other,
+                })?;
+                get_file_key_with_secondary(auth, &disk_profile, secondary_slot.as_ref())?
+            }
+            Err(e) => return Err(e),
+        };
         let key_arr: [u8; 32] = key_vec
             .as_slice()
             .try_into()
@@ -1366,6 +1376,119 @@ mod tests {
             "committed journal recovery must succeed cleanly"
         );
         assert!(!storage_mut.user_storage_path.join(JOURNAL).exists());
+        drop(guard);
+    }
+
+    #[test]
+    fn recover_wallet_transaction_uses_disk_salt_on_password_rotation_and_maps_missing_profile_to_auth_failed()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let old_pw = "old-pass-123";
+        let new_pw = "new-pass-456";
+        let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        let (mut service, folder) = {
+            let mut svc = crate::app_service::AppService::new(dir.path()).unwrap();
+            svc.create_profile(
+                "RotTest",
+                mnemonic,
+                None,
+                Some("ro"),
+                old_pw,
+                crate::MnemonicLanguage::English,
+                "dev-rot".to_string(),
+                false,
+                crate::ProfileCreationOrigin::Fresh,
+            )
+            .unwrap();
+            let list = svc.list_profiles().unwrap();
+            (svc, list[0].folder_name.clone())
+        };
+        let profile_dir = dir.path().join(&folder);
+        let old_profile_bytes = fs::read(profile_dir.join("profile.enc")).unwrap();
+        service
+            .reset_local_password_with_mnemonic(
+                &folder,
+                mnemonic,
+                None,
+                new_pw,
+                crate::MnemonicLanguage::English,
+                "dev-rot".to_string(),
+                None,
+            )
+            .unwrap();
+        service.logout();
+
+        let mut storage = FileStorage::new(&profile_dir);
+        let auth_new = AuthMethod::Password(new_pw);
+        let disk_container = storage.load_profile_container().unwrap();
+        let master_key_vec =
+            crate::storage::key_manager::get_file_key(&auth_new, &disk_container).unwrap();
+        let mut master_arr = [0u8; 32];
+        master_arr.copy_from_slice(&master_key_vec);
+        let key = Zeroizing::new(master_arr);
+        let journal_key = derive_file_subkey(&key, JOURNAL);
+
+        // 1. Committed journal whose envelope header holds OLD profile.enc while disk holds NEW profile.enc:
+        // recover_wallet_transaction(&AuthMethod::Password(new_pw)) must fall back to disk profile.enc!
+        let guard = crate::storage::WalletLockGuard::new(&storage).unwrap();
+        let mut tx_committed = storage.begin_wallet_transaction(&auth_new).unwrap();
+        tx_committed.undo.files.insert(
+            "profile.enc".to_string(),
+            SavedFile(old_profile_bytes.clone()),
+        );
+        let committed_plain = encode(&tx_committed.undo).unwrap();
+        let cur_gen = storage.read_generation().unwrap();
+        storage.advance_generation(cur_gen).unwrap();
+        tx_committed.commit(&storage).unwrap();
+        let env_committed = Envelope {
+            key_profile: old_profile_bytes.clone(),
+            encrypted_store_payload: crypto::encrypt_data(&journal_key, &committed_plain).unwrap(),
+        };
+        fs::write(profile_dir.join(JOURNAL), encode(&env_committed).unwrap()).unwrap();
+
+        let recovered = storage
+            .recover_wallet_transaction(&auth_new)
+            .expect("recover_wallet_transaction must authenticate via on-disk profile.enc when journal salt differs");
+        assert!(recovered);
+        assert!(!profile_dir.join(JOURNAL).exists());
+
+        // 2. Uncommitted interrupted password change: disk profile.enc already replaced with `new_pw`,
+        // while journal carries old_profile_bytes in header AND undo.files["profile.enc"].
+        // AppService::login with `old_pw` must roll back profile.enc BEFORE derive_key_for_session!
+        let mut tx_uncommitted = storage.begin_wallet_transaction(&auth_new).unwrap();
+        tx_uncommitted.undo.files.insert(
+            "profile.enc".to_string(),
+            SavedFile(old_profile_bytes.clone()),
+        );
+        let uncommitted_env = Envelope {
+            key_profile: old_profile_bytes,
+            encrypted_store_payload: crypto::encrypt_data(
+                &journal_key,
+                &encode(&tx_uncommitted.undo).unwrap(),
+            )
+            .unwrap(),
+        };
+        drop(guard);
+        fs::write(profile_dir.join(JOURNAL), encode(&uncommitted_env).unwrap()).unwrap();
+
+        let mut app_login = crate::app_service::AppService::new(dir.path()).unwrap();
+        app_login
+            .login(&folder, old_pw, false, "dev-rot".to_string())
+            .expect("AppService::login with old_pw must recover uncommitted password-change journal before derive_key_for_session");
+        assert!(!profile_dir.join(JOURNAL).exists());
+        app_login.logout();
+
+        // 3. Missing on-disk profile.enc with non-matching auth must return AuthenticationFailed (not NotFound).
+        let guard = crate::storage::WalletLockGuard::new(&storage).unwrap();
+        fs::write(profile_dir.join(JOURNAL), encode(&env_committed).unwrap()).unwrap();
+        fs::remove_file(profile_dir.join("profile.enc")).unwrap();
+        let missing_err = storage
+            .recover_wallet_transaction(&AuthMethod::Password("wrong-or-missing-disk"))
+            .unwrap_err();
+        assert!(
+            matches!(missing_err, StorageError::AuthenticationFailed),
+            "missing disk profile.enc during fallback must yield AuthenticationFailed, got: {missing_err:?}"
+        );
         drop(guard);
     }
 }

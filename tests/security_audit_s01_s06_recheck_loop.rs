@@ -1493,7 +1493,7 @@ fn s01_r6_minor_parity_and_access_mode() {
         "Extreme archive_grace_period_years must saturate cleanly instead of panicking"
     );
 
-    // 2. process_received_fingerprints with 0 vouchers and 1 quarantine pair uses max(1)*3 = 3.
+    // 2. process_received_fingerprints with 0 vouchers and 1 quarantine pair rejects with SecurityViolation.
     let dummy_fp = TransactionFingerprint {
         ds_tag: "d".into(),
         t_id: "t".into(),
@@ -1517,8 +1517,13 @@ fn s01_r6_minor_parity_and_access_mode() {
         &[[dummy_fp.clone(), dummy_fp]],
     );
     assert!(
-        res.is_ok(),
-        "process_received_fingerprints must admit up to 3 quarantine pairs even on 0-voucher gossip frames"
+        matches!(
+            res,
+            Err(VoucherCoreError::Validation(
+                ValidationError::SecurityViolation(_)
+            ))
+        ),
+        "process_received_fingerprints must reject quarantine pairs on 0-voucher frames, got: {res:?}"
     );
 }
 
@@ -1754,6 +1759,27 @@ fn s04_r1_bundle_l2_sidecar_staging_ticket_committee_check_and_non_destructive_m
         &sent_bundle_bytes,
     )
     .unwrap();
+    let root_slot = {
+        let ds = human_money_core::services::l2_gateway::derive_challenge_tag_bytes(
+            &opened.vouchers[0].transactions[0],
+        )
+        .unwrap();
+        humoco_proto::derive_slot(&anchor_id, &ds)
+    };
+    let sign_bound = |sk: &SigningKey| {
+        let mut t = GenesisTicket {
+            anchor_id,
+            retain_until_quarter: retain_q,
+            issued_at: 1_760_000_000,
+            lock_pub: sk.verifying_key().to_bytes(),
+            bound_root_slot: Some(root_slot),
+            sig: [0; 64],
+        };
+        t.sig = sk.sign(&t.digest()).to_bytes();
+        t
+    };
+    let t0_bound = sign_bound(&srv_keys[0]);
+    let t1_bound = sign_bound(&srv_keys[1]);
     let (bundle_with_rogue, _) = create_and_encrypt_bundle_with_sync_locks(
         &alice.identity,
         opened.vouchers,
@@ -1764,7 +1790,7 @@ fn s04_r1_bundle_l2_sidecar_staging_ticket_committee_check_and_non_destructive_m
         None,
         opened.causal_outputs,
         opened.anchor_manifests,
-        vec![tickets[1].clone(), rogue_ticket],
+        vec![t1_bound.clone(), rogue_ticket],
         opened.root_mig_sigs,
         opened.quorum_certificates,
         None,
@@ -1777,7 +1803,7 @@ fn s04_r1_bundle_l2_sidecar_staging_ticket_committee_check_and_non_destructive_m
     bob_w
         .profile
         .l2_genesis_tickets
-        .insert(anchor_hex.clone(), vec![tickets[0].clone()]);
+        .insert(anchor_hex.clone(), vec![t0_bound.clone()]);
     bob_w
         .process_encrypted_transaction_bundle(
             &bob.identity,
@@ -1794,10 +1820,10 @@ fn s04_r1_bundle_l2_sidecar_staging_ticket_committee_check_and_non_destructive_m
     assert!(
         stored_tickets
             .iter()
-            .any(|t| t.lock_pub == tickets[0].lock_pub)
+            .any(|t| t.lock_pub == t0_bound.lock_pub)
             && stored_tickets
                 .iter()
-                .any(|t| t.lock_pub == tickets[1].lock_pub),
+                .any(|t| t.lock_pub == t1_bound.lock_pub),
         "Existing GenesisTickets must merge cleanly instead of being overwritten by a subset bundle"
     );
 }
@@ -3476,6 +3502,7 @@ mod open_points_and_removals {
                 "recovered-pw-2",
                 MnemonicLanguage::English,
                 "test-id".into(),
+                None,
             )
             .expect_err(
                 "P2-OP-06(2): corrupted seal.enc must fail closed during password recovery",

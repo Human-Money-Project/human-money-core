@@ -70,22 +70,19 @@ impl Wallet {
             .collect();
         let mut anchor_manifests = std::collections::BTreeMap::new();
         let mut genesis_tickets = Vec::new();
-        let mut seen_tickets = std::collections::HashSet::new();
         let mut root_mig_sigs = std::collections::BTreeMap::new();
         let mut quorum_certificates = Vec::new();
         let mut seen_qcs = std::collections::HashSet::new();
+        let mut slots_by_anchor: std::collections::BTreeMap<[u8; 32], Vec<[u8; 32]>> =
+            std::collections::BTreeMap::new();
         for v in &vouchers {
             if let Some(aid) = v.layer2_anchor {
                 let anchor_hex = hex::encode(aid);
                 if let Some(manifest) = self.profile.l2_anchor_manifests.get(&anchor_hex) {
                     anchor_manifests.insert(anchor_hex.clone(), manifest.clone());
                 }
-                if let Some(tickets) = self.profile.l2_genesis_tickets.get(&anchor_hex) {
-                    for ticket in tickets {
-                        if seen_tickets.insert((ticket.anchor_id, ticket.lock_pub)) {
-                            genesis_tickets.push(ticket.clone());
-                        }
-                    }
+                if let Some(slot) = crate::services::l2_gateway::voucher_root_slot(v, &aid) {
+                    slots_by_anchor.entry(aid).or_default().push(slot);
                 }
                 if let Some(init) = v.transactions.first() {
                     if let Some(sig_hex) = self.profile.l2_root_mig_sigs.get(&init.t_id)
@@ -123,6 +120,21 @@ impl Wallet {
                         }
                     }
                 }
+            }
+        }
+        for (aid, allowed_slots) in &slots_by_anchor {
+            let anchor_hex = hex::encode(aid);
+            if let Some(tickets) = self.profile.l2_genesis_tickets.get(&anchor_hex)
+                && let Some(manifest) = anchor_manifests.get(&anchor_hex)
+            {
+                genesis_tickets.extend(
+                    crate::services::l2_gateway::select_outbound_tickets_for_manifest_and_slots(
+                        tickets,
+                        aid,
+                        manifest,
+                        allowed_slots,
+                    ),
+                );
             }
         }
         let (container_bytes, bundle) =

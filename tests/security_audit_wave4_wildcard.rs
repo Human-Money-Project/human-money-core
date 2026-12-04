@@ -353,6 +353,7 @@ fn w4_wc_001_poisoned_endorsed_voucher_must_not_brick_mnemonic_recovery() {
         RECOVERY_PASSWORD,
         MnemonicLanguage::English,
         INSTANCE_ID.to_string(),
+        None,
     );
     assert!(
         recovered.is_ok(),

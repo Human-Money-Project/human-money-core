@@ -154,25 +154,6 @@ impl AppService {
 
     // --- Lifecycle Management ---
 
-    /// Replaces `self.state` with a newly unlocked profile state without letting the previous
-    /// `FileStorage::drop` unlink the live `.wallet.lock` when re-authenticating the same profile.
-    fn install_unlocked_state(&mut self, new_state: AppState) {
-        let new_lock_path = match &new_state {
-            AppState::Unlocked { storage, .. } => Some(storage.get_lock_file_path().clone()),
-            AppState::Locked => None,
-        };
-        if let AppState::Unlocked {
-            storage: old_storage,
-            ..
-        } = &self.state
-        {
-            if new_lock_path.as_ref() == Some(old_storage.get_lock_file_path()) {
-                old_storage.disarm_session_lock();
-            }
-        }
-        self.state = new_state;
-    }
-
     /// Initializes a new `AppService` in the `Locked` state.
     ///
     /// # Arguments
@@ -413,13 +394,13 @@ impl AppService {
         storage.adopt_session_lock();
         drop(create_guard);
 
-        self.install_unlocked_state(AppState::Unlocked {
+        self.state = AppState::Unlocked {
             storage,
             wallet,
             identity,
             session_cache: None,
             base_access_mode: AccessMode::Full,
-        });
+        };
 
         Ok(())
     }
@@ -470,13 +451,15 @@ impl AppService {
 
         // Lock before recovery, authentication gates, or wallet reads.
         let mut login_guard = crate::storage::WalletLockGuard::new(&storage)?;
+        // Recover interrupted wallet transactions (including password-rotation journals)
+        // BEFORE deriving the session key from on-disk `profile.enc`.
+        storage.recover_wallet_transaction(&AuthMethod::Password(password))?;
         let derived_pk = zeroize::Zeroizing::new(
             storage
                 .derive_key_for_session(password)
                 .map_err(|e| Error::Crypto(format!("Login failed (check password): {}", e)))?,
         );
         let auth = AuthMethod::SessionKey(*derived_pk);
-        storage.recover_wallet_transaction(&auth)?;
 
         let (mut wallet, identity) = Wallet::load(&storage, &auth, local_instance_id.clone())
             .map_err(|e| Error::Crypto(format!("Login failed (check password): {}", e)))?;
@@ -499,13 +482,13 @@ impl AppService {
         storage.adopt_session_lock();
         drop(login_guard);
 
-        self.install_unlocked_state(AppState::Unlocked {
+        self.state = AppState::Unlocked {
             storage,
             wallet,
             identity,
             session_cache: None,
             base_access_mode: AccessMode::Full,
-        });
+        };
 
         Ok(())
     }
@@ -518,6 +501,8 @@ impl AppService {
     /// * `mnemonic` - The mnemonic phrase for wallet recovery.
     /// * `passphrase` - Optional passphrase used during creation.
     /// * `new_password` - The new password with which to encrypt the wallet.
+    /// * `expected_user_id` - Optional canonical user ID verifying the recovered profile identity.
+    #[allow(clippy::too_many_arguments)]
     pub fn recover_wallet_and_set_new_password(
         &mut self,
         folder_name: &str,
@@ -526,6 +511,7 @@ impl AppService {
         new_password: &str,
         language: MnemonicLanguage,
         local_instance_id: String,
+        expected_user_id: Option<&str>,
     ) -> Result<(), Error> {
         self.recover_wallet_and_set_new_password_inner(
             folder_name,
@@ -535,7 +521,7 @@ impl AppService {
             language,
             local_instance_id,
             false,
-            None,
+            expected_user_id,
         )
         .map(|_| ())
     }
@@ -724,13 +710,13 @@ impl AppService {
         storage.adopt_session_lock();
         drop(recovery_guard);
 
-        self.install_unlocked_state(AppState::Unlocked {
+        self.state = AppState::Unlocked {
             storage,
             wallet,
             identity,
             session_cache: None,
             base_access_mode: AccessMode::Full,
-        });
+        };
 
         Ok(None)
     }
@@ -995,13 +981,13 @@ impl AppService {
         storage.adopt_session_lock();
         drop(login_guard);
 
-        self.install_unlocked_state(AppState::Unlocked {
+        self.state = AppState::Unlocked {
             storage,
             wallet,
             identity,
             session_cache: None,
             base_access_mode: granted_mode,
-        });
+        };
 
         Ok(granted_mode)
     }
@@ -1206,13 +1192,13 @@ impl AppService {
         storage.adopt_session_lock();
         drop(handover_guard);
 
-        self.install_unlocked_state(AppState::Unlocked {
+        self.state = AppState::Unlocked {
             storage,
             wallet,
             identity,
             session_cache: None,
             base_access_mode: AccessMode::Full,
-        });
+        };
 
         Ok(())
     }

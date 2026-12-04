@@ -379,6 +379,7 @@ mod tests {
                 "new_password",
                 MnemonicLanguage::English,
                 "test-id".to_string(),
+                None,
             )
             .expect("Recovery should succeed");
 

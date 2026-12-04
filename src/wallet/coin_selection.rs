@@ -181,6 +181,27 @@ pub struct TransferPlan {
     pub round_up_options: Vec<RoundUpOption>,
 }
 
+impl TransferPlan {
+    /// Converts this `TransferPlan` into concrete [`crate::wallet::SourceTransfer`] requests
+    /// capped at `self.target`.
+    pub fn to_source_transfers(&self) -> Vec<crate::wallet::SourceTransfer> {
+        let mut remaining = self.target;
+        let mut sources = Vec::with_capacity(self.selected.len());
+        for rv in &self.selected {
+            if remaining <= Decimal::ZERO {
+                break;
+            }
+            let amt = rv.amount.min(remaining);
+            sources.push(crate::wallet::SourceTransfer {
+                local_instance_id: rv.local_instance_id.clone(),
+                amount_to_send: amt.to_string(),
+            });
+            remaining -= amt;
+        }
+        sources
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Scoring
 // ---------------------------------------------------------------------------

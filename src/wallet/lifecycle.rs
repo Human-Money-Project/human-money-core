@@ -233,7 +233,12 @@ impl Wallet {
                                     .unwrap_or(&instance.voucher.nominal_value.unit),
                                 instance.voucher.non_redeemable_test_voucher,
                             ),
-                            amount: instance.voucher.nominal_value.amount.clone(),
+                            amount: wallet
+                                .resolve_last_tx_spendable_amount(
+                                    Some(&identity),
+                                    &instance.voucher,
+                                )
+                                .unwrap_or_else(|| "0".to_string()),
                             is_test_voucher: instance.voucher.non_redeemable_test_voucher,
                             counterparty_id: None,
                             counterparty_name: None,

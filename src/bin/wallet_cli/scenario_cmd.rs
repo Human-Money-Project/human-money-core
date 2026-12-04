@@ -601,34 +601,14 @@ fn execute_step(
             let toml_map = ctx.load_standards_toml_map(&[])?;
             let needed = Decimal::from_str(&amount).context("Invalid transfer amount")?;
 
-            // Greedy coin selection from sender's active vouchers
+            // V8 gravitational coin selection from sender's active vouchers
             let sources = {
                 let from_actor = get_or_unlock_actor(actors, known_actors, ctx, &from)?;
-                let summaries = from_actor
-                    .app
-                    .with_wallet_and_identity(|wallet, identity| {
-                        wallet.list_vouchers(
-                            Some(identity),
-                            Some(std::slice::from_ref(&std_info.uuid)),
-                            Some(&[VoucherStatus::Active]),
-                            None,
-                        )
-                    })?;
-
-                let mut available = Vec::new();
-                for s in summaries {
-                    if let Ok(val) = Decimal::from_str(&s.current_amount) {
-                        if val > Decimal::ZERO {
-                            available.push((s.local_instance_id, val));
-                        }
-                    }
-                }
-
-                crate::context::select_source_transfers(
-                    available,
+                crate::context::select_sources_via_v8(
+                    &from_actor.app,
+                    &std_info,
                     needed,
-                    std_info.allow_partial_transfers,
-                    &std_info.name,
+                    &recipient_id,
                 )?
             };
 

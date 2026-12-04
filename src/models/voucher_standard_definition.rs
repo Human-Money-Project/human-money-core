@@ -421,6 +421,11 @@ impl VoucherStandardDefinition {
     /// Validates structural bounds and numeric invariants of an unsigned draft standard
     /// definition without requiring `issuer_id` or `uuid` to already be populated.
     pub fn validate_draft_invariants(&self) -> Result<(), VoucherCoreError> {
+        crate::services::utils::check_schema_version(
+            "voucher_standard",
+            self.schema_version,
+            CURRENT_STANDARD_SCHEMA_VERSION,
+        )?;
         if self.mutable.revision < 1 {
             return Err(VoucherCoreError::Standard(
                 StandardDefinitionError::InvalidFormat("mutable.revision must be >= 1".to_string()),

@@ -1325,8 +1325,21 @@ impl Wallet {
         forwarded_fingerprints: &[TransactionFingerprint],
         quarantine_pairs: &[[TransactionFingerprint; 2]],
     ) -> Result<(), VoucherCoreError> {
-        // --- Ingress Firewall: Hard rejection if quarantine pairs exceed V * 3 ---
-        let max_allowed_q_pairs = vouchers.len().max(1) * 3;
+        // --- Ingress Firewall: Hard rejection if forwarded fps exceed V * 10 or quarantine pairs exceed V * 3 ---
+        let max_allowed_fps =
+            vouchers.len() * crate::services::bundle_processor::MAX_FINGERPRINTS_PER_VOUCHER;
+        if forwarded_fingerprints.len() > max_allowed_fps {
+            return Err(VoucherCoreError::Validation(
+                ValidationError::SecurityViolation(format!(
+                    "Ingress rejected: forwarded fingerprints ({}) exceed maximum allowed ratio of {} per voucher ({})",
+                    forwarded_fingerprints.len(),
+                    crate::services::bundle_processor::MAX_FINGERPRINTS_PER_VOUCHER,
+                    max_allowed_fps
+                )),
+            ));
+        }
+        let max_allowed_q_pairs =
+            vouchers.len() * crate::services::bundle_processor::MAX_QUARANTINE_PAIRS_PER_VOUCHER;
         if quarantine_pairs.len() > max_allowed_q_pairs {
             return Err(VoucherCoreError::Validation(
                 ValidationError::SecurityViolation(format!(
@@ -1467,13 +1480,20 @@ impl Wallet {
             conflict_manager::assign_local_retention_to_wire_entry(&mut fp_admitted);
 
             // Push to FreshGossipPool for 70% lottery on future payments (bounded FIFO)
-            const MAX_FRESH_GOSSIP_POOL: usize = 3000;
-            while self.active_gossip.fresh_gossip_pool.len() >= MAX_FRESH_GOSSIP_POOL {
-                self.active_gossip.fresh_gossip_pool.pop_front();
-            }
-            self.active_gossip
+            if !self
+                .active_gossip
                 .fresh_gossip_pool
-                .push_back(fp_admitted.clone());
+                .iter()
+                .any(|e| conflict_manager::same_spend_evidence(e, &fp_admitted))
+            {
+                const MAX_FRESH_GOSSIP_POOL: usize = 3000;
+                while self.active_gossip.fresh_gossip_pool.len() >= MAX_FRESH_GOSSIP_POOL {
+                    self.active_gossip.fresh_gossip_pool.pop_front();
+                }
+                self.active_gossip
+                    .fresh_gossip_pool
+                    .push_back(fp_admitted.clone());
+            }
 
             // Also persist to foreign_fingerprints archive under caps
             if current_total_foreign < conflict_manager::MAX_TOTAL_FOREIGN_FINGERPRINTS {

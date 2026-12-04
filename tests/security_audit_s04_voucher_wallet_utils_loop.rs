@@ -1269,21 +1269,38 @@ fn s04_q5_multi_anchor_bundle_delivers_all_manifests_tickets_sigs_and_qcs() {
     let retain_q = encode_quarter(2035, 4).unwrap();
     let mig_sk_a = derive_anchor_mig_signing_key(alice, b"s04-q5-a").unwrap();
     let mig_sk_b = derive_anchor_mig_signing_key(alice, b"s04-q5-b").unwrap();
-    let (manifest_a, tickets_a, anchor_a) =
+    let (manifest_a, _, anchor_a) =
         build_test_committee(mig_sk_a.verifying_key().to_bytes(), &srv_keys, retain_q);
     let (mut manifest_b, _, _) =
         build_test_committee(mig_sk_b.verifying_key().to_bytes(), &srv_keys, retain_q);
     manifest_b.issued_at_ms += 1000;
     let anchor_b = manifest_b.rev1_anchor_id().unwrap();
-    let tickets_b = sign_genesis_tickets(
-        &srv_keys,
-        anchor_b,
-        retain_q,
-        manifest_b.issued_at_ms / 1000,
-    );
 
     let v_a = create_ft_voucher(alice, "20.00", "P2Y", Some(anchor_a));
     let v_b = create_ft_voucher(alice, "30.00", "P2Y", Some(anchor_b));
+    let sign_bound = |anchor: [u8; 32], v: &Voucher, issued_at: u64| -> Vec<GenesisTicket> {
+        let slot = derive_slot(
+            &anchor,
+            &derive_challenge_tag_bytes(&v.transactions[0]).unwrap(),
+        );
+        srv_keys
+            .iter()
+            .map(|sk| {
+                let mut t = GenesisTicket {
+                    anchor_id: anchor,
+                    retain_until_quarter: retain_q,
+                    issued_at,
+                    lock_pub: sk.verifying_key().to_bytes(),
+                    bound_root_slot: Some(slot),
+                    sig: [0; 64],
+                };
+                t.sig = sk.sign(&t.digest()).to_bytes();
+                t
+            })
+            .collect()
+    };
+    let tickets_a = sign_bound(anchor_a, &v_a, 1_760_000_000);
+    let tickets_b = sign_bound(anchor_b, &v_b, manifest_b.issued_at_ms / 1000);
 
     let mut alice_w = setup_in_memory_wallet(alice);
     alice_w

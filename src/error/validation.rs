@@ -411,6 +411,14 @@ pub enum ValidationError {
         min_required: String,
     },
 
+    #[error(
+        "Issuance minimum validity violated: Transaction from creator requires valid_until >= '{min_required}', got '{valid_until}'."
+    )]
+    IssuanceMinimumValidityViolated {
+        valid_until: String,
+        min_required: String,
+    },
+
     /// A `PublicProfile.geo` list contains invalid geo circles (`lat:lon:radius_km`), duplicates, or exceeds 3 entries.
     #[error("Invalid geo field: {0}")]
     InvalidGeo(String),

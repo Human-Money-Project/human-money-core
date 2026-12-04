@@ -303,11 +303,13 @@ fn send_anchored_voucher_at(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sign_first_write_receipt(
     sk: &SigningKey,
     anchor_id: &[u8; 32],
     slot: [u8; 32],
     child_lock: [u8; 32],
+    entry_hash: [u8; 32],
     retain_until_quarter: u16,
     manifest_revision: u64,
     recipient_nonce: [u8; 32],
@@ -319,7 +321,7 @@ fn sign_first_write_receipt(
         bucket: derive_bucket(anchor_id, &lp),
         slot,
         child_lock,
-        entry_hash: [0x55; 32],
+        entry_hash,
         retain_until_quarter,
         manifest_revision,
         write_seq: 1,
@@ -695,6 +697,7 @@ fn force_accept_tolerance_bundle_requires_full_access_mode() {
                     &ctx.anchor_id,
                     ctx.target_slot,
                     ctx.target_child_lock,
+                    ctx.target_entry_hash,
                     ctx.manifest.retain_until_quarter,
                     ctx.manifest.revision,
                     ctx.recipient_nonce,
@@ -1440,6 +1443,7 @@ fn checkout_force_accept_enforces_outgoing_slot_and_missing_manifest_graceful_fa
                     &ctx.anchor_id,
                     ctx.target_slot,
                     ctx.target_child_lock,
+                    ctx.target_entry_hash,
                     ctx.manifest.retain_until_quarter,
                     ctx.manifest.revision,
                     ctx.recipient_nonce,
@@ -1555,5 +1559,398 @@ fn checkout_force_accept_enforces_outgoing_slot_and_missing_manifest_graceful_fa
             }
         );
         let _ = (manifest, anchor_id);
+    });
+}
+
+#[test]
+fn outgoing_slot_entry_rejected_when_epoch_is_zero() {
+    SignatureBypassGuard::run(|| {
+        let dir = tempdir().unwrap();
+        let pw = "pw-10b-epoch0";
+        let standards = standards_map();
+        let t_now = Utc::now();
+        let keys = [
+            SigningKey::from_bytes(&[81; 32]),
+            SigningKey::from_bytes(&[82; 32]),
+            SigningKey::from_bytes(&[83; 32]),
+        ];
+
+        let (mut alice, _) = MockTimeGuard::at(t_now, || {
+            setup_actor(&dir.path().join("alice"), &ACTORS.alice, "Alice", pw)
+        });
+        let (mut charlie, charlie_id) = MockTimeGuard::at(t_now, || {
+            setup_actor(&dir.path().join("charlie"), &ACTORS.charlie, "Charlie", pw)
+        });
+        let _ = &mut charlie;
+
+        let mut bob_old = MockTimeGuard::at(t_now, || {
+            seed_recovery_profile(
+                &dir.path().join("bob_old"),
+                &ACTORS.bob,
+                "BobOld",
+                pw,
+                ProfileCreationOrigin::Fresh,
+            )
+        });
+        let bob_id = bob_old
+            .with_wallet(|w| w.get_user_id().to_string())
+            .unwrap();
+
+        let (_, lid, _, _) =
+            mint_anchored_voucher_at(&mut alice, pw, b"plan06-10b-e0", &keys, 2, "25.00", t_now);
+        let bundle_bytes = send_anchored_voucher_at(
+            &mut alice, &lid, &bob_id, &standards, pw, "25.00", false, t_now,
+        );
+        let (spent_lid, vid, spent_entry) = build_outgoing_entry_via_old_device(
+            &mut bob_old,
+            &charlie_id,
+            &bundle_bytes,
+            &standards,
+            pw,
+            t_now + Duration::minutes(1),
+            false,
+        );
+
+        let mut bob_fresh = MockTimeGuard::at(t_now, || {
+            seed_recovery_profile(
+                &dir.path().join("bob_fresh"),
+                &ACTORS.bob,
+                "BobFresh",
+                pw,
+                ProfileCreationOrigin::Fresh,
+            )
+        });
+        let obs = [(spent_lid.clone(), ObservedSlotState::Entry(&spent_entry))];
+        let ev = ReceiveL2Evidence {
+            quorum_certificates: &[],
+            competing_entries: &[],
+            outgoing_slot_states: &obs,
+        };
+        let err = bob_fresh
+            .receive_bundle_with_companions(
+                &bundle_bytes,
+                &standards,
+                None,
+                Some(pw),
+                false,
+                Some(&ev),
+                |_, _| Ok(Vec::new()),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, VoucherCoreError::BundleAlreadySpentOnL2 { ref voucher_id, .. } if voucher_id == &vid),
+            "epoch == 0 must still reject outgoing Entry with BundleAlreadySpentOnL2, got {err:?}"
+        );
+    });
+}
+
+#[test]
+fn outgoing_slot_entry_rejected_when_preceded_by_confirmed_empty_for_same_local_id() {
+    SignatureBypassGuard::run(|| {
+        let dir = tempdir().unwrap();
+        let pw = "pw-10b-dup";
+        let standards = standards_map();
+        let t_now = Utc::now();
+        let keys = [
+            SigningKey::from_bytes(&[84; 32]),
+            SigningKey::from_bytes(&[85; 32]),
+            SigningKey::from_bytes(&[86; 32]),
+        ];
+
+        let (mut alice, _) = MockTimeGuard::at(t_now, || {
+            setup_actor(&dir.path().join("alice"), &ACTORS.alice, "Alice", pw)
+        });
+        let (_, charlie_id) = MockTimeGuard::at(t_now, || {
+            setup_actor(&dir.path().join("charlie"), &ACTORS.charlie, "Charlie", pw)
+        });
+        let mut bob_old = MockTimeGuard::at(t_now - Duration::minutes(10), || {
+            seed_recovery_profile(
+                &dir.path().join("bob_old"),
+                &ACTORS.bob,
+                "BobOld",
+                pw,
+                ProfileCreationOrigin::Fresh,
+            )
+        });
+        let bob_id = bob_old
+            .with_wallet(|w| w.get_user_id().to_string())
+            .unwrap();
+        let (_, lid, _, _) = mint_anchored_voucher_at(
+            &mut alice,
+            pw,
+            b"plan06-10b-dup",
+            &keys,
+            2,
+            "25.00",
+            t_now - Duration::minutes(5),
+        );
+        let bundle_bytes = send_anchored_voucher_at(
+            &mut alice,
+            &lid,
+            &bob_id,
+            &standards,
+            pw,
+            "25.00",
+            false,
+            t_now - Duration::minutes(4),
+        );
+        let (spent_lid, vid, spent_entry) = build_outgoing_entry_via_old_device(
+            &mut bob_old,
+            &charlie_id,
+            &bundle_bytes,
+            &standards,
+            pw,
+            t_now - Duration::minutes(3),
+            false,
+        );
+
+        let mut bob = MockTimeGuard::at(t_now, || {
+            seed_recovery_profile(
+                &dir.path().join("bob"),
+                &ACTORS.bob,
+                "Bob",
+                pw,
+                ProfileCreationOrigin::SeedOnlyRecovery,
+            )
+        });
+        // Preceding ConfirmedEmpty for the same local_id must NOT shadow a following Entry!
+        let obs = [
+            (
+                spent_lid.clone(),
+                ObservedSlotState::ConfirmedEmpty {
+                    responded_404: 3,
+                    total_servers: 3,
+                    threshold: 2,
+                },
+            ),
+            (spent_lid, ObservedSlotState::Entry(&spent_entry)),
+        ];
+        let ev = ReceiveL2Evidence {
+            quorum_certificates: &[],
+            competing_entries: &[],
+            outgoing_slot_states: &obs,
+        };
+        let err = bob
+            .receive_bundle_with_companions(
+                &bundle_bytes,
+                &standards,
+                None,
+                Some(pw),
+                true,
+                Some(&ev),
+                |_, _| Ok(Vec::new()),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, VoucherCoreError::BundleAlreadySpentOnL2 { ref voucher_id, .. } if voucher_id == &vid),
+            "ConfirmedEmpty followed by Entry for same local_id must reject with BundleAlreadySpentOnL2, got {err:?}"
+        );
+    });
+}
+
+#[test]
+fn outgoing_slot_entry_rejected_for_post_epoch_transaction_and_partial_404_stays_active() {
+    SignatureBypassGuard::run(|| {
+        let dir = tempdir().unwrap();
+        let pw = "pw-10b-post";
+        let standards = standards_map();
+        let t_epoch = Utc::now();
+        let keys = [
+            SigningKey::from_bytes(&[87; 32]),
+            SigningKey::from_bytes(&[88; 32]),
+            SigningKey::from_bytes(&[89; 32]),
+        ];
+
+        let (mut alice, _) = MockTimeGuard::at(t_epoch, || {
+            setup_actor(&dir.path().join("alice"), &ACTORS.alice, "Alice", pw)
+        });
+        let (_, charlie_id) = MockTimeGuard::at(t_epoch, || {
+            setup_actor(&dir.path().join("charlie"), &ACTORS.charlie, "Charlie", pw)
+        });
+        let mut bob_old = MockTimeGuard::at(t_epoch, || {
+            seed_recovery_profile(
+                &dir.path().join("bob_old"),
+                &ACTORS.bob,
+                "BobOld",
+                pw,
+                ProfileCreationOrigin::Fresh,
+            )
+        });
+        let bob_id = bob_old
+            .with_wallet(|w| w.get_user_id().to_string())
+            .unwrap();
+
+        let mut bob = MockTimeGuard::at(t_epoch, || {
+            seed_recovery_profile(
+                &dir.path().join("bob"),
+                &ACTORS.bob,
+                "Bob",
+                pw,
+                ProfileCreationOrigin::SeedOnlyRecovery,
+            )
+        });
+
+        let (_, lid, _, _) = mint_anchored_voucher_at(
+            &mut alice,
+            pw,
+            b"plan06-10b-post",
+            &keys,
+            2,
+            "25.00",
+            t_epoch + Duration::minutes(1),
+        );
+        let bundle_bytes = send_anchored_voucher_at(
+            &mut alice,
+            &lid,
+            &bob_id,
+            &standards,
+            pw,
+            "25.00",
+            false,
+            t_epoch + Duration::minutes(2),
+        );
+        let (spent_lid, vid, spent_entry) = build_outgoing_entry_via_old_device(
+            &mut bob_old,
+            &charlie_id,
+            &bundle_bytes,
+            &standards,
+            pw,
+            t_epoch + Duration::minutes(3),
+            false,
+        );
+
+        // Partial 404 on post-epoch tx stays Active (no false PendingReconciliation downgrade).
+        let partial_obs = [(
+            spent_lid.clone(),
+            ObservedSlotState::ConfirmedEmpty {
+                responded_404: 1,
+                total_servers: 3,
+                threshold: 2,
+            },
+        )];
+        let ev_partial = ReceiveL2Evidence {
+            quorum_certificates: &[],
+            competing_entries: &[],
+            outgoing_slot_states: &partial_obs,
+        };
+        let proc_ok = MockTimeGuard::at(t_epoch + Duration::minutes(4), || {
+            bob.receive_bundle_with_companions(
+                &bundle_bytes,
+                &standards,
+                None,
+                Some(pw),
+                false,
+                Some(&ev_partial),
+                |_, _| Ok(Vec::new()),
+            )
+            .unwrap()
+        });
+        assert_eq!(
+            bob.with_wallet(|w| w.voucher_store.vouchers[&proc_ok.involved_vouchers[0]]
+                .status
+                .clone())
+                .unwrap(),
+            VoucherStatus::Active
+        );
+
+        // Now second fresh recovered wallet receives same post-epoch bundle WITH spent Entry -> must reject!
+        let mut bob2 = MockTimeGuard::at(t_epoch, || {
+            seed_recovery_profile(
+                &dir.path().join("bob2"),
+                &ACTORS.bob,
+                "Bob2",
+                pw,
+                ProfileCreationOrigin::SeedOnlyRecovery,
+            )
+        });
+        let entry_obs = [(spent_lid, ObservedSlotState::Entry(&spent_entry))];
+        let ev_spent = ReceiveL2Evidence {
+            quorum_certificates: &[],
+            competing_entries: &[],
+            outgoing_slot_states: &entry_obs,
+        };
+        let err = MockTimeGuard::at(t_epoch + Duration::minutes(4), || {
+            bob2.receive_bundle_with_companions(
+                &bundle_bytes,
+                &standards,
+                None,
+                Some(pw),
+                false,
+                Some(&ev_spent),
+                |_, _| Ok(Vec::new()),
+            )
+            .unwrap_err()
+        });
+        assert!(
+            matches!(err, VoucherCoreError::BundleAlreadySpentOnL2 { ref voucher_id, .. } if voucher_id == &vid),
+            "post-epoch tx with Entry must reject with BundleAlreadySpentOnL2, got {err:?}"
+        );
+    });
+}
+
+#[test]
+fn unanchored_voucher_rejects_outgoing_slot_state_when_epoch_is_zero() {
+    SignatureBypassGuard::run(|| {
+        let dir = tempdir().unwrap();
+        let pw = "pw-10b-n0";
+        let standards = standards_map();
+        let t_now = Utc::now();
+        let (mut alice, alice_id) = MockTimeGuard::at(t_now, || {
+            setup_actor(&dir.path().join("alice"), &ACTORS.alice, "Alice", pw)
+        });
+        let mut bob = MockTimeGuard::at(t_now, || {
+            seed_recovery_profile(
+                &dir.path().join("bob"),
+                &ACTORS.bob,
+                "Bob",
+                pw,
+                ProfileCreationOrigin::Fresh,
+            )
+        });
+        let bob_id = bob.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+        let offline_bytes = create_offline_voucher_and_transfer(
+            &mut alice, &alice_id, &bob_id, &standards, pw, "15.00", t_now,
+        );
+        let opened = open_and_verify_bundle(
+            &bob.with_wallet_and_identity(|_, id| id.clone()).unwrap(),
+            &offline_bytes,
+        )
+        .unwrap();
+        let local_id =
+            human_money_core::Wallet::calculate_local_instance_id(&opened.vouchers[0], &bob_id)
+                .unwrap();
+        let obs = [(
+            local_id,
+            ObservedSlotState::ConfirmedEmpty {
+                responded_404: 3,
+                total_servers: 3,
+                threshold: 2,
+            },
+        )];
+        let ev = ReceiveL2Evidence {
+            quorum_certificates: &[],
+            competing_entries: &[],
+            outgoing_slot_states: &obs,
+        };
+        let err = bob
+            .receive_bundle_with_companions(
+                &offline_bytes,
+                &standards,
+                None,
+                Some(pw),
+                false,
+                Some(&ev),
+                |_, _| Ok(Vec::new()),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                VoucherCoreError::Validation(
+                    human_money_core::error::ValidationError::InvalidL2Proof
+                )
+            ),
+            "unanchored voucher must reject ObservedSlotState even at epoch == 0, got {err:?}"
+        );
     });
 }

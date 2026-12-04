@@ -314,8 +314,8 @@ pub struct FileStorage {
     pub user_storage_path: PathBuf,
     /// The path to the lock file for this wallet.
     lock_file_path: PathBuf,
-    /// Tracks whether this `FileStorage` instance owns the session `.wallet.lock`.
-    owns_lock: std::sync::atomic::AtomicBool,
+    /// Canonical lock path if this `FileStorage` owns a reference-counted session lock.
+    owned_lock_key: std::sync::Mutex<Option<PathBuf>>,
 }
 
 impl FileStorage {
@@ -325,7 +325,7 @@ impl FileStorage {
         FileStorage {
             lock_file_path: path_buf.join(LOCK_FILE_NAME),
             user_storage_path: path_buf,
-            owns_lock: std::sync::atomic::AtomicBool::new(false),
+            owned_lock_key: std::sync::Mutex::new(None),
         }
     }
 
@@ -1675,26 +1675,32 @@ impl FileStorage {
     pub fn lock(&self) -> Result<bool, StorageError> {
         let newly_locked = crate::storage::lock::acquire_lock(self)?;
         if newly_locked {
-            self.owns_lock
-                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.adopt_session_lock();
         }
         Ok(newly_locked)
     }
 
     pub(crate) fn adopt_session_lock(&self) {
-        self.owns_lock
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    pub(crate) fn disarm_session_lock(&self) {
-        self.owns_lock
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let mut owned = self
+            .owned_lock_key
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if owned.is_none() {
+            *owned = Some(crate::storage::lock::register_session_lock(self));
+        }
     }
 
     pub fn unlock(&self) -> Result<(), StorageError> {
-        self.owns_lock
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-        crate::storage::lock::release_lock(self)
+        let owned = self
+            .owned_lock_key
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(canonical) = owned {
+            crate::storage::lock::release_session_lock(self, canonical)
+        } else {
+            crate::storage::lock::release_lock(self)
+        }
     }
 
     pub fn get_lock_file_path(&self) -> &std::path::PathBuf {
@@ -1916,7 +1922,12 @@ impl FileStorage {
 
 impl Drop for FileStorage {
     fn drop(&mut self) {
-        if *self.owns_lock.get_mut() {
+        if self
+            .owned_lock_key
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
             let _ = self.unlock();
         }
     }

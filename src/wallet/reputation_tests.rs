@@ -801,7 +801,8 @@ mod tests {
             ..Default::default()
         };
 
-        // Send 3500 foreign gossip fingerprints (cap is 3000)
+        // Send 3500 foreign gossip fingerprints accompanied by 350 carrier vouchers (cap 3000 in pool)
+        let carrier_vouchers = vec![Voucher::default(); 350];
         let fps_3500: Vec<TransactionFingerprint> = (0..3500)
             .map(|i| {
                 make_signed_fingerprint(&format!("ds_bound_{}", i), &format!("tx_bound_{}", i), 0)
@@ -809,7 +810,7 @@ mod tests {
             .collect();
 
         wallet
-            .process_received_fingerprints(&header, &[], &fps_3500, &[])
+            .process_received_fingerprints(&header, &carrier_vouchers, &fps_3500, &[])
             .unwrap();
 
         assert_eq!(
@@ -1488,6 +1489,85 @@ mod tests {
             bob_wallet.profile.l2_anchor_manifests.is_empty()
                 && bob_wallet.profile.l2_genesis_tickets.is_empty(),
             "Direct process_bundle_with_registry_inner failure must not leave L2 sidecars staged in Wallet.profile"
+        );
+    }
+
+    #[test]
+    fn test_process_received_fingerprints_rejects_gossip_on_zero_vouchers() {
+        let mut wallet = setup_in_memory_wallet(&ACTORS.alice.identity);
+        let header = TransactionBundleHeader {
+            sender_id: "sender".to_string(),
+            ..Default::default()
+        };
+        let fp = make_signed_fingerprint("ds_0v", "tx_0v", 0);
+        let err_fp = wallet
+            .process_received_fingerprints(&header, &[], std::slice::from_ref(&fp), &[])
+            .unwrap_err();
+        assert!(matches!(
+            err_fp,
+            VoucherCoreError::Validation(ValidationError::SecurityViolation(_))
+        ));
+        let err_qp = wallet
+            .process_received_fingerprints(&header, &[], &[], &[[fp.clone(), fp]])
+            .unwrap_err();
+        assert!(matches!(
+            err_qp,
+            VoucherCoreError::Validation(ValidationError::SecurityViolation(_))
+        ));
+    }
+
+    #[test]
+    fn test_fresh_gossip_pool_deduplicates_and_prevents_fifo_eviction() {
+        let mut wallet = setup_in_memory_wallet(&ACTORS.alice.identity);
+        let header = TransactionBundleHeader {
+            sender_id: "sender".to_string(),
+            ..Default::default()
+        };
+        // Seed 3000 distinct entries using 300 batches of (10 fps + 1 dummy voucher).
+        for batch in 0..300 {
+            let fps: Vec<TransactionFingerprint> = (0..10)
+                .map(|j| {
+                    let idx = batch * 10 + j;
+                    make_signed_fingerprint(&format!("ds_uniq_{idx}"), &format!("tx_uniq_{idx}"), 0)
+                })
+                .collect();
+            wallet
+                .process_received_fingerprints(&header, &[Voucher::default()], &fps, &[])
+                .unwrap();
+        }
+        assert_eq!(wallet.active_gossip.fresh_gossip_pool.len(), 3000);
+        let head_before = wallet.active_gossip.fresh_gossip_pool[0].clone();
+
+        // Replay the same fingerprint repeated 500 times -> MUST deduplicate and preserve oldest entry!
+        let dup_fps = vec![head_before.clone(); 10];
+        for _ in 0..50 {
+            wallet
+                .process_received_fingerprints(&header, &[Voucher::default()], &dup_fps, &[])
+                .unwrap();
+        }
+        assert_eq!(wallet.active_gossip.fresh_gossip_pool.len(), 3000);
+        assert_eq!(
+            wallet.active_gossip.fresh_gossip_pool[0].ds_tag, head_before.ds_tag,
+            "duplicate gossip replay must not evict oldest entry from fresh_gossip_pool"
+        );
+    }
+
+    #[test]
+    fn test_fresh_gossip_pool_admits_conflicting_spend_under_same_ds_tag() {
+        let mut wallet = setup_in_memory_wallet(&ACTORS.alice.identity);
+        let header = TransactionBundleHeader {
+            sender_id: "sender".to_string(),
+            ..Default::default()
+        };
+        let fp1 = make_signed_fingerprint("ds_same", "tx_fork_1", 1);
+        let fp2 = make_signed_fingerprint("ds_same", "tx_fork_2", 2);
+        wallet
+            .process_received_fingerprints(&header, &[Voucher::default()], &[fp1, fp2], &[])
+            .unwrap();
+        assert_eq!(
+            wallet.active_gossip.fresh_gossip_pool.len(),
+            2,
+            "conflicting spends sharing ds_tag must both be admitted"
         );
     }
 }

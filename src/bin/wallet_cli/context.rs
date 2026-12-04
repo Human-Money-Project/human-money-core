@@ -503,195 +503,223 @@ fn collect_toml_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-/// Selects active voucher instances covering `target`, respecting `allow_partial`.
+/// Selects active voucher instances covering `target` using Core's official
+/// `V8_Firewall_Redeem` gravitational coin selection (`prepare_transfer_with_rules`).
 ///
-/// Sorts candidates descending by amount (with deterministic ID tie-break). When `allow_partial`
-/// is `false`, selects only whole vouchers summing *exactly* to `target` without splitting or
-/// over-sending.
-pub fn select_source_transfers(
-    mut candidates: Vec<(String, rust_decimal::Decimal)>,
+/// Passes `is_test_filter: None` so both live vouchers and explicit `--test-voucher`
+/// workflows are selectable under the same standard rules.
+pub fn select_sources_via_v8(
+    app: &AppService,
+    std_def: &LoadedStandard,
     target: rust_decimal::Decimal,
-    allow_partial: bool,
-    standard_name: &str,
+    recipient_id: &str,
 ) -> Result<Vec<human_money_core::wallet::types::SourceTransfer>> {
-    use human_money_core::wallet::types::SourceTransfer;
-    use rust_decimal::Decimal;
+    use human_money_core::wallet::coin_selection::StandardSelectionRules;
 
-    if target <= Decimal::ZERO {
-        bail!("Transfer amount must be positive, got {}", target);
-    }
-    if candidates.is_empty() {
-        bail!(
-            "No active '{}' vouchers with positive balance available",
-            standard_name
-        );
-    }
+    let (parsed_std, _) = VoucherStandardDefinition::from_toml(&std_def.toml_content)
+        .with_context(|| format!("Failed to parse standard '{}'", std_def.name))?;
+    let rules = StandardSelectionRules::from_standard(&parsed_std)?;
+    let mut rules_map = HashMap::new();
+    rules_map.insert(std_def.uuid.clone(), rules);
 
-    candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-    let total_available = candidates
-        .iter()
-        .try_fold(Decimal::ZERO, |acc, (_, amt)| acc.checked_add(*amt))
-        .ok_or_else(|| {
-            anyhow!(
-                "Decimal overflow summing available '{}' voucher amounts",
-                standard_name
-            )
-        })?;
-    if total_available < target {
-        bail!(
-            "Insufficient funds in active '{}' vouchers: available {}, requested {}",
-            standard_name,
-            total_available,
-            target
-        );
-    }
-
-    if allow_partial {
-        let mut remaining = target;
-        let mut chosen = Vec::new();
-        for (lid, amt) in candidates {
-            if remaining <= Decimal::ZERO {
-                break;
-            }
-            let to_take = amt.min(remaining);
-            chosen.push(SourceTransfer {
-                local_instance_id: lid,
-                amount_to_send: to_take.to_string(),
-            });
-            remaining -= to_take;
-        }
-        return Ok(chosen);
-    }
-
-    // Whole-voucher selection: greedy pass first (skipping candidates exceeding `remaining`).
-    let mut remaining = target;
-    let mut greedy_chosen = Vec::new();
-    for (lid, amt) in &candidates {
-        if remaining <= Decimal::ZERO {
-            break;
-        }
-        if *amt <= remaining {
-            greedy_chosen.push(SourceTransfer {
-                local_instance_id: lid.clone(),
-                amount_to_send: amt.to_string(),
-            });
-            remaining -= *amt;
-        }
-    }
-    if remaining == Decimal::ZERO {
-        return Ok(greedy_chosen);
-    }
-
-    // Bounded exact subset-sum fallback avoids greedy traps (e.g. [60, 50, 50] for target 100).
-    let eligible: Vec<&(String, Decimal)> = candidates
-        .iter()
-        .filter(|(_, amt)| *amt <= target)
-        .collect();
-    let mut suffix_sums = vec![Decimal::ZERO; eligible.len() + 1];
-    for i in (0..eligible.len()).rev() {
-        suffix_sums[i] = suffix_sums[i + 1]
-            .checked_add(eligible[i].1)
-            .ok_or_else(|| anyhow!("Decimal overflow during whole-voucher coin selection"))?;
-    }
-
-    fn search_exact(
-        idx: usize,
-        remaining: Decimal,
-        eligible: &[&(String, Decimal)],
-        suffix_sums: &[Decimal],
-        picked: &mut Vec<usize>,
-        steps: &mut usize,
-    ) -> bool {
-        if remaining == Decimal::ZERO {
-            return true;
-        }
-        if *steps >= 10_000 || idx >= eligible.len() || remaining > suffix_sums[idx] {
-            return false;
-        }
-        *steps += 1;
-        let amt = eligible[idx].1;
-        if amt <= remaining {
-            picked.push(idx);
-            if search_exact(
-                idx + 1,
-                remaining - amt,
-                eligible,
-                suffix_sums,
-                picked,
-                steps,
-            ) {
-                return true;
-            }
-            picked.pop();
-        }
-        search_exact(idx + 1, remaining, eligible, suffix_sums, picked, steps)
-    }
-
-    let mut picked = Vec::new();
-    let mut steps = 0usize;
-    if search_exact(0, target, &eligible, &suffix_sums, &mut picked, &mut steps) {
-        return Ok(picked
-            .into_iter()
-            .map(|i| SourceTransfer {
-                local_instance_id: eligible[i].0.clone(),
-                amount_to_send: eligible[i].1.to_string(),
-            })
-            .collect());
-    }
-
-    bail!(
-        "Standard '{}' does not allow partial transfers, and no exact combination of whole vouchers sums to requested amount {}",
-        standard_name,
-        target
-    )
+    let plan = app.prepare_transfer_with_rules(
+        &target.to_string(),
+        Some(&std_def.uuid),
+        None,
+        recipient_id,
+        None,
+        Some(&rules_map),
+        None,
+    )?;
+    Ok(plan.to_source_transfers())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::select_source_transfers;
+    use super::{LoadedStandard, select_sources_via_v8};
+    use human_money_core::ProfileCreationOrigin;
+    use human_money_core::app_service::AppService;
+    use human_money_core::models::profile::PublicProfile;
+    use human_money_core::models::voucher::{NewVoucherData, ValueDefinition, Voucher};
+    use human_money_core::services::bundle_processor::create_and_encrypt_bundle;
+    use human_money_core::services::mnemonic::MnemonicLanguage;
+    use human_money_core::test_utils::{
+        ACTORS, REGULAR_TEST_STANDARD, REGULAR_TEST_STANDARD_TOML, create_custom_standard,
+        derive_holder_key,
+    };
     use rust_decimal::Decimal;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
     use std::str::FromStr;
 
-    #[test]
-    fn select_source_transfers_enforces_exact_whole_vouchers_and_partial_splits() {
-        let dec = |s: &str| Decimal::from_str(s).unwrap();
-
-        // Exact subset sum fallback when greedy picks 60 first and gets stuck on [50, 50] for 100
-        let chosen = select_source_transfers(
-            vec![
-                ("v60".to_string(), dec("60")),
-                ("v50a".to_string(), dec("50")),
-                ("v50b".to_string(), dec("50")),
-            ],
-            dec("100"),
+    fn setup_cli_v8_app(
+        dir: &tempfile::TempDir,
+        std_def: &human_money_core::models::voucher_standard_definition::VoucherStandardDefinition,
+        std_hash: &str,
+        std_toml: &str,
+        amounts: &[&str],
+    ) -> (AppService, Vec<String>) {
+        let mut app = AppService::new(dir.path()).unwrap();
+        let alice = &ACTORS.alice;
+        app.create_profile(
+            "CliV8",
+            &alice.mnemonic,
+            alice.passphrase,
+            alice.prefix,
+            "pw",
+            MnemonicLanguage::English,
+            "dev-cli-v8".to_string(),
             false,
-            "TestNoSplit",
+            ProfileCreationOrigin::Fresh,
         )
         .unwrap();
-        assert_eq!(chosen.len(), 2);
-        assert_eq!(chosen[0].local_instance_id, "v50a");
-        assert_eq!(chosen[1].local_instance_id, "v50b");
+        let alice_id = app.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+        let mut vouchers = Vec::with_capacity(amounts.len());
+        let mut lids = Vec::with_capacity(amounts.len());
+        for amt in amounts {
+            let v = Voucher::create_with_key(
+                NewVoucherData {
+                    creator_profile: PublicProfile {
+                        id: Some(ACTORS.bob.identity.user_id.clone()),
+                        ..Default::default()
+                    },
+                    nominal_value: ValueDefinition {
+                        amount: (*amt).into(),
+                        unit: std_def.immutable.blueprint.unit.clone(),
+                        ..Default::default()
+                    },
+                    validity_duration: Some("P3Y".into()),
+                    non_redeemable_test_voucher: true,
+                    ..Default::default()
+                },
+                std_def,
+                std_hash,
+                &ACTORS.bob.identity.signing_key,
+            )
+            .unwrap();
+            let hk = derive_holder_key(&v, &ACTORS.bob.identity.signing_key);
+            let (tv, _) = Voucher::create_transaction(
+                &v,
+                std_def,
+                &ACTORS.bob.identity.user_id,
+                &ACTORS.bob.identity.signing_key,
+                &hk,
+                &alice_id,
+                amt,
+                Some(false),
+            )
+            .unwrap();
+            lids.push(
+                human_money_core::Wallet::calculate_local_instance_id(&tv, &alice_id).unwrap(),
+            );
+            vouchers.push(tv);
+        }
+        let (bundle_bytes, _) = create_and_encrypt_bundle(
+            &ACTORS.bob.identity,
+            vouchers,
+            &alice_id,
+            None,
+            vec![],
+            vec![],
+            None,
+        )
+        .unwrap();
+        let map = HashMap::from([(
+            std_def.immutable.identity.uuid.clone(),
+            std_toml.to_string(),
+        )]);
+        app.receive_bundle(&bundle_bytes, &map, None, Some("pw"), false)
+            .unwrap();
+        (app, lids)
+    }
 
-        // Rejects partial split / over-send when !allow_partial
-        let err = select_source_transfers(
-            vec![("v100".to_string(), dec("100"))],
-            dec("50"),
-            false,
-            "TestNoSplit",
+    fn loaded_std_for(
+        def: &human_money_core::models::voucher_standard_definition::VoucherStandardDefinition,
+        toml_str: String,
+    ) -> LoadedStandard {
+        LoadedStandard {
+            uuid: def.immutable.identity.uuid.clone(),
+            name: def.immutable.identity.name.clone(),
+            abbreviation: "RT".into(),
+            unit: def.immutable.blueprint.unit.clone(),
+            decimals: def.immutable.features.amount_decimal_places,
+            allow_partial_transfers: def.immutable.features.allow_partial_transfers,
+            default_validity: None,
+            min_signatures: 0,
+            path: PathBuf::new(),
+            toml_content: toml_str,
+        }
+    }
+
+    #[test]
+    fn select_sources_via_v8_honors_exact_subset_partial_splits_and_test_vouchers() {
+        let dir = tempfile::tempdir().unwrap();
+        let std_def = &REGULAR_TEST_STANDARD.0;
+        let (app, lids) = setup_cli_v8_app(
+            &dir,
+            std_def,
+            &REGULAR_TEST_STANDARD.1,
+            &REGULAR_TEST_STANDARD_TOML,
+            &["60.00", "50.00", "50.00"],
+        );
+        let loaded = loaded_std_for(std_def, REGULAR_TEST_STANDARD_TOML.clone());
+
+        let sources = select_sources_via_v8(
+            &app,
+            &loaded,
+            Decimal::from_str("100.00").unwrap(),
+            &ACTORS.charlie.user_id,
+        )
+        .unwrap();
+        assert_eq!(sources.len(), 2);
+        let picked: Vec<&str> = sources
+            .iter()
+            .map(|s| s.local_instance_id.as_str())
+            .collect();
+        assert!(!picked.contains(&lids[0].as_str()));
+        assert!(picked.contains(&lids[1].as_str()));
+        assert!(picked.contains(&lids[2].as_str()));
+
+        let split_sources = select_sources_via_v8(
+            &app,
+            &loaded,
+            Decimal::from_str("40.00").unwrap(),
+            &ACTORS.charlie.user_id,
+        )
+        .unwrap();
+        assert_eq!(split_sources.len(), 1);
+        assert_eq!(
+            Decimal::from_str(&split_sources[0].amount_to_send).unwrap(),
+            Decimal::from_str("40.00").unwrap()
+        );
+    }
+
+    #[test]
+    fn select_sources_via_v8_rejects_partial_split_when_disallowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (no_split_std, no_split_hash) = create_custom_standard(&REGULAR_TEST_STANDARD.0, |s| {
+            s.immutable.features.allow_partial_transfers = false
+        });
+        let no_split_toml = toml::to_string(&no_split_std).unwrap();
+        let (app, _) = setup_cli_v8_app(
+            &dir,
+            &no_split_std,
+            &no_split_hash,
+            &no_split_toml,
+            &["100.00"],
+        );
+        let no_split_loaded = loaded_std_for(&no_split_std, no_split_toml);
+        let err = select_sources_via_v8(
+            &app,
+            &no_split_loaded,
+            Decimal::from_str("50.00").unwrap(),
+            &ACTORS.charlie.user_id,
         )
         .unwrap_err();
-        assert!(err.to_string().contains("does not allow partial transfers"));
-
-        // Allows partial split when allow_partial == true
-        let partial = select_source_transfers(
-            vec![("v100".to_string(), dec("100"))],
-            dec("50"),
-            true,
-            "TestSplit",
-        )
-        .unwrap();
-        assert_eq!(partial.len(), 1);
-        assert_eq!(partial[0].amount_to_send, "50");
+        assert!(
+            err.to_string()
+                .contains("No active vouchers available for selection"),
+            "non-splittable 100.00 voucher with target 50.00 must be filtered out when allow_partial_transfers=false, got: {err}"
+        );
     }
 }

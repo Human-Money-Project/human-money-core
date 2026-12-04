@@ -849,10 +849,8 @@ impl Wallet {
             })?
             .with_timezone(&chrono::Utc);
 
-        let own_pk_bytes =
-            crate::services::crypto::ValidatedUserId::parse_exact(&self.profile.user_id)?
-                .public_key()
-                .to_bytes();
+        let own_uid = crate::services::crypto::ValidatedUserId::parse_exact(&self.profile.user_id)?;
+        let own_pk_bytes = own_uid.public_key().to_bytes();
 
         // 1. Group all wallet instances deterministically by `voucher_id`.
         let mut buckets: BTreeMap<&str, Vec<&crate::wallet::instance::VoucherInstance>> =
@@ -944,7 +942,7 @@ impl Wallet {
                     .and_then(|tx| tx.sender_id.as_deref())
             });
             let creator_pk = creator_id_opt.and_then(resolve_pubkey_bytes);
-            let is_own_voucher = creator_pk == Some(own_pk_bytes);
+            let is_own_voucher = creator_id_opt == Some(own_uid.as_str());
 
             let mut pending_entries: Vec<(String, String, EndorsementVoucherEntry)> = Vec::new();
 
@@ -1028,7 +1026,7 @@ impl Wallet {
                         if sig.role.eq_ignore_ascii_case("creator") {
                             continue;
                         }
-                        if resolve_pubkey_bytes(&sig.signer_id) == Some(own_pk_bytes) {
+                        if sig.signer_id == own_uid.as_str() {
                             let role_key = sig.role.trim().to_ascii_lowercase();
                             if role_key.is_empty() {
                                 continue;

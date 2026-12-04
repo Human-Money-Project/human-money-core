@@ -945,7 +945,7 @@ fn test_h12_complete_checkout_with_companions_honors_force_accept_tolerance_bund
                 bucket: derive_bucket(&ctx.anchor_id, &lp),
                 slot: ctx.target_slot,
                 child_lock: ctx.target_child_lock,
-                entry_hash: [0x55; 32],
+                entry_hash: ctx.target_entry_hash,
                 retain_until_quarter: ctx.manifest.retain_until_quarter,
                 manifest_revision: ctx.manifest.revision,
                 write_seq: 1,
@@ -1012,5 +1012,39 @@ fn test_h12_complete_checkout_with_companions_honors_force_accept_tolerance_bund
             )
             .unwrap(),
         b"hist-ok"
+    );
+}
+
+#[test]
+fn overlapping_session_storages_keep_wallet_lock_alive_until_last_drop() {
+    let dir = tempdir().unwrap();
+    let (mut app1, profile) = test_utils::setup_service_with_profile(
+        dir.path(),
+        &test_utils::ACTORS.alice,
+        "AliceLock",
+        PW,
+    );
+    let folder = profile.folder_name;
+    let lock_path = dir.path().join(&folder).join(".wallet.lock");
+    assert!(lock_path.exists(), "login must establish .wallet.lock");
+
+    // Second in-process AppService opens the same profile while app1 stays unlocked.
+    let mut app2 = AppService::new(dir.path()).unwrap();
+    app2.login(&folder, PW, false, "test-id".to_string())
+        .unwrap();
+    assert!(lock_path.exists());
+
+    // Dropping/logging out app1 while app2 still holds an active session MUST preserve .wallet.lock!
+    app1.logout();
+    assert!(
+        lock_path.exists(),
+        ".wallet.lock must remain on disk while another FileStorage session owns the lock"
+    );
+
+    // Once app2 also releases the lock, .wallet.lock is removed cleanly.
+    app2.logout();
+    assert!(
+        !lock_path.exists(),
+        ".wallet.lock must be unlinked once the last owning session drops/logs out"
     );
 }

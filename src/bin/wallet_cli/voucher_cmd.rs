@@ -1067,31 +1067,7 @@ pub fn handle_tx(ctx: &CliContext, cmd: TxCommand) -> Result<()> {
                 }
 
                 let std_def = ctx.resolve_standard(std_spec, &standard_file)?;
-
-                let summaries = app.with_wallet_and_identity(|w, id| {
-                    w.list_vouchers(
-                        Some(id),
-                        Some(std::slice::from_ref(&std_def.uuid)),
-                        Some(&[VoucherStatus::Active]),
-                        None,
-                    )
-                })?;
-
-                let mut candidates: Vec<(String, Decimal)> = Vec::new();
-                for s in summaries {
-                    if let Ok(d) = Decimal::from_str(&s.current_amount) {
-                        if d > Decimal::ZERO {
-                            candidates.push((s.local_instance_id, d));
-                        }
-                    }
-                }
-
-                crate::context::select_source_transfers(
-                    candidates,
-                    target,
-                    std_def.allow_partial_transfers,
-                    &std_def.name,
-                )?
+                crate::context::select_sources_via_v8(&app, &std_def, target, &recipient_id)?
             };
 
             let standards_map = ctx.load_standards_toml_map(&standard_file)?;

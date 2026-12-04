@@ -126,19 +126,21 @@ pub(super) fn apply_pre_epoch_outgoing_slot_guard(
     epoch_start_time: Option<&str>,
     outgoing_slot_states: &[(String, crate::models::layer2_api::ObservedSlotState<'_>)],
 ) -> Result<(), Error> {
-    if epoch == 0 {
-        return Ok(());
-    }
-    let Some(epoch_str) = epoch_start_time else {
-        return Ok(());
-    };
-    let epoch_dt = chrono::DateTime::parse_from_rfc3339(epoch_str)
-        .map_err(|e| {
-            Error::Wallet(crate::error::WalletError::InvalidTimestamp {
-                reason: format!("Failed to parse epoch_start_time: {e}"),
+    let epoch_dt_opt = if epoch > 0 {
+        epoch_start_time
+            .map(|epoch_str| {
+                chrono::DateTime::parse_from_rfc3339(epoch_str)
+                    .map_err(|e| {
+                        Error::Wallet(crate::error::WalletError::InvalidTimestamp {
+                            reason: format!("Failed to parse epoch_start_time: {e}"),
+                        })
+                    })
+                    .map(|dt| dt.with_timezone(&chrono::Utc))
             })
-        })?
-        .with_timezone(&chrono::Utc);
+            .transpose()?
+    } else {
+        None
+    };
 
     for local_id in involved_vouchers {
         let Some(instance) = wallet.voucher_store.vouchers.get(local_id).cloned() else {
@@ -160,17 +162,19 @@ pub(super) fn apply_pre_epoch_outgoing_slot_guard(
                 })
             })?
             .with_timezone(&chrono::Utc);
-        if tx_dt >= epoch_dt {
-            continue;
-        }
+        let is_pre_epoch = epoch_dt_opt.is_some_and(|epoch_dt| tx_dt < epoch_dt);
 
-        let observed_opt = outgoing_slot_states
-            .iter()
-            .find(|(id, _)| id == local_id)
-            .map(|(_, obs)| obs);
+        let matching_obs: Vec<&crate::models::layer2_api::ObservedSlotState<'_>> =
+            outgoing_slot_states
+                .iter()
+                .filter(|(id, _)| id == local_id)
+                .map(|(_, obs)| obs)
+                .collect();
+
         if instance.voucher.layer2_anchor.is_some() {
-            match observed_opt {
-                Some(crate::models::layer2_api::ObservedSlotState::Entry(entry)) => {
+            // Check ALL observations for this voucher first so ConfirmedEmpty cannot mask an Entry!
+            for obs in &matching_obs {
+                if let crate::models::layer2_api::ObservedSlotState::Entry(entry) = obs {
                     let successor_t_id = wallet.verify_outgoing_slot_entry(
                         identity,
                         &instance.voucher,
@@ -183,47 +187,40 @@ pub(super) fn apply_pre_epoch_outgoing_slot_guard(
                         successor_t_id,
                     });
                 }
-                Some(crate::models::layer2_api::ObservedSlotState::ConfirmedEmpty {
-                    responded_404,
-                    total_servers,
-                    threshold,
-                }) => {
-                    let verified_empty = wallet
-                        .verify_confirmed_empty_slot(
-                            &instance.voucher,
-                            (*responded_404, *total_servers, *threshold),
-                            None,
-                            false,
-                            true,
-                        )
-                        .is_ok();
-                    if !verified_empty
-                        && instance.status == crate::wallet::instance::VoucherStatus::Active
-                    {
-                        wallet.update_voucher_status(
-                            local_id,
-                            crate::wallet::instance::VoucherStatus::PendingReconciliation {
-                                has_l2_anchor: true,
-                            },
-                        );
-                    }
-                }
-                None => {
-                    if instance.status == crate::wallet::instance::VoucherStatus::Active {
-                        wallet.update_voucher_status(
-                            local_id,
-                            crate::wallet::instance::VoucherStatus::PendingReconciliation {
-                                has_l2_anchor: true,
-                            },
-                        );
-                    }
+            }
+            if is_pre_epoch && instance.status == crate::wallet::instance::VoucherStatus::Active {
+                let verified_empty = matching_obs.iter().any(|obs| {
+                    matches!(
+                        obs,
+                        crate::models::layer2_api::ObservedSlotState::ConfirmedEmpty {
+                            responded_404,
+                            total_servers,
+                            threshold,
+                        } if wallet
+                            .verify_confirmed_empty_slot(
+                                &instance.voucher,
+                                (*responded_404, *total_servers, *threshold),
+                                None,
+                                false,
+                                true,
+                            )
+                            .is_ok()
+                    )
+                });
+                if !verified_empty {
+                    wallet.update_voucher_status(
+                        local_id,
+                        crate::wallet::instance::VoucherStatus::PendingReconciliation {
+                            has_l2_anchor: true,
+                        },
+                    );
                 }
             }
         } else {
-            if observed_opt.is_some() {
+            if !matching_obs.is_empty() {
                 return Err(Error::Validation(ValidationError::InvalidL2Proof));
             }
-            if instance.status == crate::wallet::instance::VoucherStatus::Active {
+            if is_pre_epoch && instance.status == crate::wallet::instance::VoucherStatus::Active {
                 wallet.update_voucher_status(
                     local_id,
                     crate::wallet::instance::VoucherStatus::PendingReconciliation {

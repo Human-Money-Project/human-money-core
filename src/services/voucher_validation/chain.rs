@@ -166,6 +166,37 @@ pub fn validate_privacy_mode(
     Ok(())
 }
 
+/// Checks whether `valid_until` satisfies `tx_time + min_duration_str`.
+///
+/// Returns `Ok(Some(min_required_rfc3339))` if `valid_until < tx_time + min_duration_str`,
+/// `Ok(None)` if satisfied or `min_duration_str` is empty.
+pub(crate) fn check_min_issuance_validity(
+    tx_time: &str,
+    tx_id: &str,
+    valid_until: &str,
+    creation_date: &str,
+    min_duration_str: &str,
+) -> Result<Option<String>, VoucherCoreError> {
+    if min_duration_str.is_empty() {
+        return Ok(None);
+    }
+    let tx_time_dt =
+        parse_rfc3339_instant(tx_time, "Transaction", tx_id)?.with_timezone(&chrono::Utc);
+    let min_required_dt =
+        crate::services::utils::add_iso8601_duration(tx_time_dt, min_duration_str)?;
+    let valid_until_dt = chrono::DateTime::parse_from_rfc3339(valid_until)
+        .map_err(|_| ValidationError::InvalidDateLogic {
+            creation: creation_date.to_string(),
+            valid_until: valid_until.to_string(),
+        })?
+        .with_timezone(&chrono::Utc);
+    if valid_until_dt < min_required_dt {
+        Ok(Some(min_required_dt.to_rfc3339()))
+    } else {
+        Ok(None)
+    }
+}
+
 pub fn verify_transactions(
     voucher: &Voucher,
     standard: &VoucherStandardDefinition,
@@ -263,23 +294,7 @@ pub fn verify_transactions(
             redeem_depth = Some(i);
         }
 
-        let is_to_creator = if let Some(creator_id) = &voucher.creator_profile.id {
-            if tx.recipient_id == *creator_id {
-                true
-            } else if tx.recipient_id.contains(':') && creator_id.contains(':') {
-                matches!(
-                    (
-                        crate::services::crypto::get_pubkey_from_user_id(&tx.recipient_id),
-                        crate::services::crypto::get_pubkey_from_user_id(creator_id),
-                    ),
-                    (Ok(a), Ok(b)) if a == b
-                )
-            } else {
-                false
-            }
-        } else {
-            false
-        };
+        let is_to_creator = voucher.is_to_creator(&tx.recipient_id);
 
         if is_to_creator && tx.t_type == "transfer" {
             if i >= crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD {
@@ -290,28 +305,21 @@ pub fn verify_transactions(
                 .into());
             }
 
-            let min_duration_str = &standard
-                .immutable
-                .issuance
-                .issuance_minimum_validity_duration;
-            if !min_duration_str.is_empty() {
-                let tx_time_dt = parse_rfc3339_instant(&tx.t_time, "Transaction", &tx.t_id)?
-                    .with_timezone(&chrono::Utc);
-                let min_required_dt =
-                    crate::services::utils::add_iso8601_duration(tx_time_dt, min_duration_str)?;
-                let valid_until_dt = chrono::DateTime::parse_from_rfc3339(&voucher.valid_until)
-                    .map_err(|_| ValidationError::InvalidDateLogic {
-                        creation: voucher.creation_date.clone(),
-                        valid_until: voucher.valid_until.clone(),
-                    })?
-                    .with_timezone(&chrono::Utc);
-                if valid_until_dt < min_required_dt {
-                    return Err(ValidationError::RedeemRequiredForExpiredIssuance {
-                        valid_until: voucher.valid_until.clone(),
-                        min_required: min_required_dt.to_rfc3339(),
-                    }
-                    .into());
+            if let Some(min_required) = check_min_issuance_validity(
+                &tx.t_time,
+                &tx.t_id,
+                &voucher.valid_until,
+                &voucher.creation_date,
+                &standard
+                    .immutable
+                    .issuance
+                    .issuance_minimum_validity_duration,
+            )? {
+                return Err(ValidationError::RedeemRequiredForExpiredIssuance {
+                    valid_until: voucher.valid_until.clone(),
+                    min_required,
                 }
+                .into());
             }
         }
 
@@ -323,39 +331,40 @@ pub fn verify_transactions(
                 }
                 .into());
             }
-            // SECURITY (AUDIT-00-WILDCARD — novel SAI recirculation bypass):
-            // Use pubkey equality (prefix-tolerant) instead of raw string equality.
-            // A voucher issued by `did:key:zABC` and later spent by
-            // `evil@did:key:zABC` is the same key — string check would miss it,
-            // letting the issuer `transfer` past the consolidation threshold
-            // instead of being forced to `redeem`.
-            let is_issuer = if let (Some(sid), Some(cid)) = (
-                tx.sender_id.as_deref(),
-                voucher.creator_profile.id.as_deref(),
-            ) {
-                if sid == cid {
-                    true
-                } else if sid.contains(':') && cid.contains(':') {
-                    matches!(
-                        (
-                            crate::services::crypto::get_pubkey_from_user_id(sid),
-                            crate::services::crypto::get_pubkey_from_user_id(cid),
-                        ),
-                        (Ok(a), Ok(b)) if a == b
-                    )
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-            if is_issuer {
+            if tx
+                .sender_id
+                .as_deref()
+                .is_some_and(|sid| voucher.is_to_creator(sid))
+            {
                 return Err(ValidationError::IssuerRecirculationForbidden {
                     depth: i,
                     threshold: crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD,
                 }
                 .into());
             }
+        }
+
+        if matches!(tx.t_type.as_str(), "transfer" | "split")
+            && tx
+                .sender_id
+                .as_deref()
+                .is_some_and(|sid| voucher.is_to_creator(sid))
+            && let Some(min_required) = check_min_issuance_validity(
+                &tx.t_time,
+                &tx.t_id,
+                &voucher.valid_until,
+                &voucher.creation_date,
+                &standard
+                    .immutable
+                    .issuance
+                    .issuance_minimum_validity_duration,
+            )?
+        {
+            return Err(ValidationError::IssuanceMinimumValidityViolated {
+                valid_until: voucher.valid_until.clone(),
+                min_required,
+            }
+            .into());
         }
         if let Some(min_str) = &standard.immutable.features.min_transfer_amount {
             let min_amt = Decimal::from_str(min_str)?;

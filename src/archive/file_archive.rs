@@ -79,6 +79,26 @@ const MANIFEST_FORMAT_ID_V2: &str = "hmc-archive-manifest-v2";
 /// Maximum archive file size read into memory (matches storage file limit).
 const MAX_ARCHIVE_FILE_BYTES: usize = MAX_STORAGE_FILE_BYTES;
 
+/// Prefix for temporary staging directories used during atomic first-record
+/// publication in [`FileVoucherArchive::archive_voucher`].
+const STAGING_DIR_PREFIX: &str = ".staging-";
+
+fn is_staging_dir_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|s| s.starts_with(STAGING_DIR_PREFIX))
+}
+
+#[cfg(all(not(target_arch = "wasm32"), unix))]
+fn fsync_dir(dir: &Path) -> Result<(), StorageError> {
+    fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+#[cfg(not(all(not(target_arch = "wasm32"), unix)))]
+fn fsync_dir(_dir: &Path) -> Result<(), StorageError> {
+    Ok(())
+}
+
 /// Reads an archive file strictly from a non-symlink regular file with an
 /// explicit upper size bound so symlinks or oversized files cannot exhaust memory.
 fn read_archive_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, StorageError> {
@@ -695,18 +715,9 @@ impl FileVoucherArchive {
         };
 
         if !manifest_exists {
-            if actual.len() <= 1 {
-                for id in &actual {
-                    let path = voucher_dir.join(format!("{}.json", id));
-                    self.read_record(&path)?;
-                }
-                return self
-                    .write_manifest(voucher_dir, Self::collect_manifest_entries(voucher_dir)?);
-            }
             return Err(StorageError::IntegrityViolation(format!(
-                "Refusing to bootstrap archive manifest for {}: directory \
-                 holds multiple records but no manifest; deletion of records \
-                 and manifest cannot be ruled out.",
+                "Refusing to update archive manifest for {}: sealed manifest is missing; \
+                 deletion of records and manifest cannot be ruled out.",
                 voucher_dir.display()
             )));
         }
@@ -805,6 +816,46 @@ fn validate_archive_id(id: &str, field_name: &str) -> Result<(), StorageError> {
 }
 
 impl FileVoucherArchive {
+    /// Atomically publishes a voucher's first archived state together with its
+    /// initial sealed manifest so no unmanifested voucher directory can ever be
+    /// observed on disk, even across a crash.
+    fn publish_first_record_atomically(
+        &self,
+        voucher_dir: &Path,
+        t_id: &str,
+        envelope_bytes: &[u8],
+    ) -> Result<(), StorageError> {
+        create_dir_all_restricted(&self.archive_directory)?;
+
+        let mut nonce = [0u8; 16];
+        OsRng.fill_bytes(&mut nonce);
+        let staging_name = format!(
+            "{}{}",
+            STAGING_DIR_PREFIX,
+            nonce
+                .iter()
+                .map(|b| format!("{:02x}", b))
+                .collect::<String>()
+        );
+        let staging_dir = self.archive_directory.join(staging_name);
+        create_dir_all_restricted(&staging_dir)?;
+
+        let publish = (|| -> Result<(), StorageError> {
+            let staged_file = staging_dir.join(format!("{}.json", t_id));
+            write_atomic_archive(&staged_file, envelope_bytes)?;
+            self.write_manifest(&staging_dir, Self::collect_manifest_entries(&staging_dir)?)?;
+            fsync_dir(&staging_dir)?;
+            fs::rename(&staging_dir, voucher_dir)?;
+            fsync_dir(&self.archive_directory)?;
+            Ok(())
+        })();
+
+        if publish.is_err() {
+            let _ = fs::remove_dir_all(&staging_dir);
+        }
+        publish
+    }
+
     pub fn archive_voucher(
         &self,
         voucher: &Voucher,
@@ -850,12 +901,10 @@ impl FileVoucherArchive {
             match fs::symlink_metadata(&manifest_path) {
                 Ok(_) => self.sync_manifest(&voucher_dir)?,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    if !Self::collect_record_ids(&voucher_dir)?.is_empty() {
-                        return Err(StorageError::IntegrityViolation(format!(
-                            "Refusing to archive into {}: directory already contains records without a sealed manifest; deletion of records and manifest cannot be ruled out.",
-                            voucher_dir.display()
-                        )));
-                    }
+                    return Err(StorageError::IntegrityViolation(format!(
+                        "Refusing to archive into {}: directory already contains records without a sealed manifest; deletion of records and manifest cannot be ruled out.",
+                        voucher_dir.display()
+                    )));
                 }
                 Err(e) => return Err(e.into()),
             }
@@ -884,20 +933,17 @@ impl FileVoucherArchive {
         let envelope_bytes = serde_json::to_vec(&envelope)?;
 
         if !dir_existed {
-            create_dir_all_restricted(&voucher_dir)?;
-            #[cfg(all(not(target_arch = "wasm32"), unix))]
-            fs::File::open(&self.archive_directory)?.sync_all()?;
+            return self.publish_first_record_atomically(
+                &voucher_dir,
+                &last_tx.t_id,
+                &envelope_bytes,
+            );
         }
 
         let file_path = voucher_dir.join(format!("{}.json", &last_tx.t_id));
 
         // Atomic write with random nonce + O_EXCL + 0o600 + fsync (AUDIT-00-WILDCARD-07)
-        if let Err(e) = write_atomic_archive(&file_path, &envelope_bytes) {
-            if !dir_existed {
-                let _ = fs::remove_dir(&voucher_dir);
-            }
-            return Err(e);
-        }
+        write_atomic_archive(&file_path, &envelope_bytes)?;
 
         // Manifest bookkeeping (HMSEC-SA05-09): keep the sealed record list and
         // per-record SHA-3 hashes in sync with disk contents.
@@ -1047,6 +1093,9 @@ impl FileVoucherArchive {
         let mut voucher_dir_paths = Vec::new();
         for entry in fs::read_dir(&self.archive_directory)? {
             let entry = entry?;
+            if is_staging_dir_name(&entry.file_name()) {
+                continue;
+            }
             let ft = entry.file_type()?;
             let path = entry.path();
             if ft.is_symlink() {
@@ -1108,5 +1157,70 @@ mod tests {
             ArchiveKeySource::Password(s) => assert!(s.is_empty()),
             ArchiveKeySource::RawKey(_) => unreachable!(),
         }
+    }
+
+    #[test]
+    fn empty_voucher_dir_without_manifest_is_rejected_and_staging_dirs_are_ignored() {
+        use crate::models::profile::PublicProfile;
+        use crate::models::voucher::{NewVoucherData, ValueDefinition, Voucher};
+        use crate::test_utils::{ACTORS, REGULAR_TEST_STANDARD};
+
+        let dir = tempfile::tempdir().unwrap();
+        let archive = super::FileVoucherArchive::with_key(dir.path(), [0x42u8; 32]);
+        let voucher = Voucher::create_with_key(
+            NewVoucherData {
+                creator_profile: PublicProfile {
+                    id: Some(ACTORS.alice.identity.user_id.clone()),
+                    ..Default::default()
+                },
+                nominal_value: ValueDefinition {
+                    amount: "10".into(),
+                    unit: REGULAR_TEST_STANDARD.0.immutable.blueprint.unit.clone(),
+                    ..Default::default()
+                },
+                validity_duration: Some("P3Y".into()),
+                ..Default::default()
+            },
+            &REGULAR_TEST_STANDARD.0,
+            &REGULAR_TEST_STANDARD.1,
+            &ACTORS.alice.identity.signing_key,
+        )
+        .unwrap();
+
+        // Pre-create an empty voucher_dir with NO manifest -> must fail closed!
+        let voucher_dir = dir.path().join(&voucher.voucher_id);
+        std::fs::create_dir_all(&voucher_dir).unwrap();
+        let err = archive
+            .archive_voucher(
+                &voucher,
+                &ACTORS.alice.identity.user_id,
+                &REGULAR_TEST_STANDARD.0,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, crate::storage::StorageError::IntegrityViolation(ref m) if m.contains("directory already contains records without a sealed manifest")),
+            "empty pre-existing voucher_dir without manifest must fail closed, got: {err:?}"
+        );
+
+        // Remove the tampered empty dir, then archive legitimately -> atomic publish creates dir + record + manifest.
+        std::fs::remove_dir(&voucher_dir).unwrap();
+        archive
+            .archive_voucher(
+                &voucher,
+                &ACTORS.alice.identity.user_id,
+                &REGULAR_TEST_STANDARD.0,
+            )
+            .unwrap();
+        assert!(voucher_dir.join(super::MANIFEST_FILE_NAME).exists());
+
+        // Leftover `.staging-*` dir inside archive root must be ignored by find_transaction_by_id.
+        let leftover_staging = dir.path().join(".staging-abandoned-123");
+        std::fs::create_dir_all(&leftover_staging).unwrap();
+        let (found_v, found_tx) = archive
+            .find_transaction_by_id(&voucher.transactions.last().unwrap().t_id)
+            .expect("leftover staging dir must not break find_transaction_by_id")
+            .expect("archived voucher transaction must still be found");
+        assert_eq!(found_v.voucher_id, voucher.voucher_id);
+        assert_eq!(found_tx.t_id, voucher.transactions.last().unwrap().t_id);
     }
 }

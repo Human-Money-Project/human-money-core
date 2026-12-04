@@ -172,6 +172,7 @@ fn test_gateway_retry_preserves_identical_payload_and_handles_200_and_201() {
         &manifest,
         &entry1.slot,
         &entry1.child_lock,
+        &eh,
         &nonce,
         &receipts,
         &ACTORS.bob.identity.user_id,

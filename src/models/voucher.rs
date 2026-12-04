@@ -959,8 +959,6 @@ impl Voucher {
         let sender_id = validated_sender.as_str();
         let recipient_id = validated_recipient.as_str();
 
-        self.validate_issuance_firewall(standard, sender_id, recipient_id)?;
-
         let decimal_places = standard.immutable.features.amount_decimal_places as u32;
 
         let revealed_pub_bytes = sender_ephemeral_key.verifying_key().to_bytes();
@@ -1129,6 +1127,10 @@ impl Voucher {
                 }
             }
         };
+
+        if matches!(t_type.as_str(), "transfer" | "split") {
+            self.validate_issuance_firewall(standard, sender_id, recipient_id)?;
+        }
 
         if is_post_expiry && t_type != "redeem" {
             return Err(crate::error::ValidationError::VoucherExpired {
@@ -1393,7 +1395,7 @@ impl Voucher {
         &self,
         standard: &VoucherStandardDefinition,
         sender_id: &str,
-        recipient_id: &str,
+        _recipient_id: &str,
     ) -> Result<(), VoucherCoreError> {
         let min_duration_str = match Some(
             &standard
@@ -1407,15 +1409,6 @@ impl Voucher {
 
         if self.creator_profile.id.is_none() || !self.is_to_creator(sender_id) {
             return Ok(());
-        }
-
-        if recipient_id.contains(':') {
-            let sender_pk = crate::services::crypto::get_pubkey_from_user_id(sender_id)?;
-            let recipient_pk = crate::services::crypto::get_pubkey_from_user_id(recipient_id)?;
-
-            if sender_pk == recipient_pk {
-                return Ok(());
-            }
         }
 
         let now_str = crate::services::utils::get_current_timestamp();
@@ -1616,19 +1609,6 @@ impl Voucher {
             .ok_or_else(|| crate::Error::Wallet(crate::error::WalletError::MissingTransactions))?;
         let decimal_places = standard.immutable.features.amount_decimal_places as u32;
 
-        let is_same_user_id = |a: &str, b: &str| -> bool {
-            if a == b {
-                true
-            } else {
-                match (
-                    crate::services::crypto::get_pubkey_from_user_id(a),
-                    crate::services::crypto::get_pubkey_from_user_id(b),
-                ) {
-                    (Ok(pk_a), Ok(pk_b)) => pk_a == pk_b,
-                    _ => false,
-                }
-            }
-        };
         let balance_str = if let Some(hash) = current_holder_pub_hash {
             if Some(hash) == last_tx.receiver_ephemeral_pub_hash.as_deref() {
                 &last_tx.amount
@@ -1638,7 +1618,7 @@ impl Voucher {
                 "0"
             }
         } else {
-            if last_tx.t_type == "init" && is_same_user_id(&last_tx.recipient_id, user_id) {
+            if last_tx.t_type == "init" && last_tx.recipient_id == user_id {
                 &last_tx.amount
             } else if last_tx.t_type == "init" {
                 "0"

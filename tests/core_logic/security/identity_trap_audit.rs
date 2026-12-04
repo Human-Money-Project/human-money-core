@@ -613,10 +613,49 @@ fn test_wallet_gossip_drops_junk_proofs_and_unmasks_valid_conflict() {
         ))
     ));
 
+    let make_carrier = || {
+        let (std_def, std_hash) = (
+            &human_money_core::test_utils::REGULAR_TEST_STANDARD.0,
+            &human_money_core::test_utils::REGULAR_TEST_STANDARD.1,
+        );
+        let base = Voucher::create_with_key(
+            human_money_core::models::voucher::NewVoucherData {
+                creator_profile: human_money_core::models::profile::PublicProfile {
+                    id: Some(sender.user_id.clone()),
+                    ..Default::default()
+                },
+                nominal_value: human_money_core::models::voucher::ValueDefinition {
+                    amount: "10".into(),
+                    unit: std_def.immutable.blueprint.unit.clone(),
+                    ..Default::default()
+                },
+                validity_duration: Some("P3Y".into()),
+                ..Default::default()
+            },
+            std_def,
+            std_hash,
+            &sender.signing_key,
+        )
+        .unwrap();
+        let hk = derive_holder_key(&base, &sender.signing_key);
+        let (tx_v, _) = Voucher::create_transaction(
+            &base,
+            std_def,
+            &sender.user_id,
+            &sender.signing_key,
+            &hk,
+            &observer.user_id,
+            "10",
+            None,
+        )
+        .unwrap();
+        tx_v
+    };
+
     let (junk_bundle, _) = alice_wallet
         .create_and_encrypt_transaction_bundle(
             sender,
-            vec![],
+            vec![make_carrier()],
             &observer.user_id,
             None,
             vec![fp_j1, fp_j2],
@@ -629,6 +668,17 @@ fn test_wallet_gossip_drops_junk_proofs_and_unmasks_valid_conflict() {
     standards.insert(
         MINUTO_STANDARD.0.immutable.identity.uuid.clone(),
         MINUTO_STANDARD.0.clone(),
+    );
+    standards.insert(
+        human_money_core::test_utils::REGULAR_TEST_STANDARD
+            .0
+            .immutable
+            .identity
+            .uuid
+            .clone(),
+        human_money_core::test_utils::REGULAR_TEST_STANDARD
+            .0
+            .clone(),
     );
     observer_wallet
         .process_encrypted_transaction_bundle(observer, &junk_bundle, None, &standards)
@@ -666,7 +716,7 @@ fn test_wallet_gossip_drops_junk_proofs_and_unmasks_valid_conflict() {
     let (valid_bundle, _) = alice_wallet
         .create_and_encrypt_transaction_bundle(
             sender,
-            vec![],
+            vec![make_carrier()],
             &observer.user_id,
             None,
             vec![fp_v1, fp_v2],

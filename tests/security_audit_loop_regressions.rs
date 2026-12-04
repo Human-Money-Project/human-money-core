@@ -243,7 +243,7 @@ impl LocalPoSFixture {
             bucket: derive_bucket(&ctx.anchor_id, &lp),
             slot: ctx.target_slot,
             child_lock,
-            entry_hash: [0x55; 32],
+            entry_hash: ctx.target_entry_hash,
             retain_until_quarter,
             manifest_revision: ctx.manifest.revision,
             write_seq,
@@ -559,10 +559,11 @@ fn a1_2_cross_tag_tid_injection_immune() {
         timestamp: Utc::now().to_rfc3339(),
         ..Default::default()
     };
+    let dummy_carriers = [human_money_core::Voucher::default()];
     wallet
         .process_received_fingerprints(
             &header,
-            &[],
+            &dummy_carriers,
             &[fp_early.clone(), fp_spoofed.clone()],
             &[[fp_early, fp_spoofed]],
         )
@@ -811,6 +812,7 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
         &pos.manifest,
         &ctx.target_slot,
         &ctx.target_child_lock,
+        &ctx.target_entry_hash,
         &ctx.recipient_nonce,
         &[r0.clone(), r1.clone(), conflict_r2],
         &rec_id,
@@ -834,6 +836,7 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
         &pos.manifest,
         &ctx.target_slot,
         &ctx.target_child_lock,
+        &ctx.target_entry_hash,
         &ctx.recipient_nonce,
         &[r0.clone(), r1.clone(), wrong_child_r2],
         &rec_id,
@@ -857,6 +860,7 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
         &pos.manifest,
         &ctx.target_slot,
         &ctx.target_child_lock,
+        &ctx.target_entry_hash,
         &ctx.recipient_nonce,
         &[r0.clone(), r1.clone(), bad_ret_r2],
         &rec_id,
@@ -882,6 +886,7 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
         &pos.manifest,
         &ctx.target_slot,
         &ctx.target_child_lock,
+        &ctx.target_entry_hash,
         &ctx.recipient_nonce,
         &[r0, r1, eq_r1],
         &rec_id,

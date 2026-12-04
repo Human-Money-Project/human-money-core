@@ -503,13 +503,14 @@ fn audit_00_wildcard_32_multi_node_quorum_must_not_collapse_syncd_and_leap() {
         sign(&sks[1], child_a),
         sign(&sks[2], child_b),
     ];
-    let verdict = evaluate_checkout(&committee, &slot, &child_a, &mixed, &members);
+    let eh = [0x77; 32];
+    let verdict = evaluate_checkout(&committee, &slot, &child_a, &eh, &mixed, &members);
     assert_eq!(verdict, CheckoutVerdict::Red);
 
     // Only 2/5 receipts for child_a (threshold = 3) -> MUST be Yellow, never Green!
     let partial = vec![sign(&sks[0], child_a), sign(&sks[1], child_a)];
     assert_eq!(
-        evaluate_checkout(&committee, &slot, &child_a, &partial, &members),
+        evaluate_checkout(&committee, &slot, &child_a, &eh, &partial, &members),
         CheckoutVerdict::Yellow
     );
 }
@@ -821,18 +822,17 @@ fn audit_00_wildcard_r2_10_sai_alias_balance_must_match() {
     let bal_alias = voucher
         .spendable_balance_for_user(&alt_alice_id, standard, None)
         .unwrap();
+    assert_eq!(bal_canonical, rust_decimal::Decimal::new(10000, 2));
     assert_eq!(
-        bal_canonical, bal_alias,
-        "AUDIT-00-WILDCARD-R2-10: SAI alias must yield same spendable balance"
+        bal_alias,
+        rust_decimal::Decimal::ZERO,
+        "post-36faee0 SAI subaccounts must stay strictly isolated on init spendable balance"
     );
     let ws_alias = format!(" {} ", alt_alice_id);
     let bal_ws = voucher
         .spendable_balance_for_user(&ws_alias, standard, None)
         .unwrap();
-    assert_eq!(
-        bal_canonical, bal_ws,
-        "AUDIT-00-WILDCARD-R2-10: whitespace variant must also match via pubkey"
-    );
+    assert_eq!(bal_ws, rust_decimal::Decimal::ZERO);
 }
 
 // =============================================================================

@@ -317,8 +317,15 @@ fn test_v051_01_spendable_balance_matches_prefixed_sai_and_bare_did() {
         pub_init_voucher
             .spendable_balance_for_user(&bare_alice_did, &standard_def, None)
             .unwrap(),
+        Decimal::ZERO,
+        "Post-36faee0 SAI isolation: bare root DID must NOT see prefixed creator's init balance"
+    );
+    assert_eq!(
+        pub_init_voucher
+            .spendable_balance_for_user(&ACTORS.alice.user_id, &standard_def, None)
+            .unwrap(),
         Decimal::new(10000, 2),
-        "Init creator balance must resolve across prefixed SAI and bare root DID"
+        "Canonical creator subaccount must see its own init balance"
     );
     assert_eq!(
         pub_init_voucher

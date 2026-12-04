@@ -20,9 +20,9 @@ use human_money_core::services::crypto::{
 };
 use human_money_core::services::l2_causality;
 use human_money_core::services::l2_gateway::{
-    derive_challenge_tag_bytes, evaluate_bundle_checkout, first_unconfirmed_hop_index,
-    is_creator_redeem_for_recipient, is_past_l2_retention_ms, l2_retention_deadline_ms,
-    merge_quorum_certificates, sign_root_mig_auth,
+    build_hop_lock_entry, derive_challenge_tag_bytes, evaluate_bundle_checkout,
+    first_unconfirmed_hop_index, is_creator_redeem_for_recipient, is_past_l2_retention_ms,
+    l2_retention_deadline_ms, merge_quorum_certificates, sign_root_mig_auth,
 };
 use human_money_core::services::utils::{current_unix_timestamp_ms, parse_timestamp_ms};
 use human_money_core::test_utils::{self, ACTORS, REGULAR_TEST_STANDARD};
@@ -429,6 +429,7 @@ fn merge_quorum_certificates_combines_late_server_receipts_and_multi_hop_eval() 
         &manifest,
         &e1.slot,
         &e1.child_lock,
+        &e1.entry_hash().unwrap(),
         &nonce1,
         &batch1,
         &bob_id_str,
@@ -723,7 +724,7 @@ fn phase_a_creator_redeem_checkout_succeeds_public_and_stealth_while_non_creator
                     &ctx.anchor_id,
                     ctx.target_slot,
                     ctx.target_child_lock,
-                    [0x44; 32],
+                    ctx.target_entry_hash,
                     retain_q,
                     1,
                     ctx.recipient_nonce,
@@ -1310,6 +1311,7 @@ fn pure_growth_manifest_revision_downgrade_rejected_in_record_qc_and_evaluate_ch
         &rev2,
         &target.slot,
         &target.child_lock,
+        &target_eh,
         &nonce,
         &[old_rev1_s1, old_rev1_s2],
         &bob_id,
@@ -1370,6 +1372,7 @@ fn pure_growth_manifest_revision_downgrade_rejected_in_record_qc_and_evaluate_ch
         &rev2,
         &target.slot,
         &target.child_lock,
+        &target_eh,
         &nonce,
         &rev2_receipts,
         &bob_id,
@@ -1814,7 +1817,7 @@ fn split_qc_cap_prunes_archived_splits_preserves_active_frontiers_and_never_roll
         &anchor_id,
         incoming_slot,
         ctx.target_child_lock,
-        [0x52; 32],
+        ctx.target_entry_hash,
         retain_q,
         1,
         ctx.recipient_nonce,
@@ -2365,5 +2368,1303 @@ fn build_per_server_chunked_batch_requests_upgrades_pow_lazily_preserving_entry_
     assert!(
         empty_waves.is_empty(),
         "done_on_target across all servers must return empty waves without PoW work"
+    );
+}
+
+#[test]
+fn evaluate_checkout_ignores_stale_rev1_minority_first_write_but_quarantines_same_rev2_equivocation()
+ {
+    let _guard = SigBypassGuard::strict();
+    let dir = TempDir::new().unwrap();
+    let pw = "pw-rev-equiv";
+    let (mut creator, _) =
+        test_utils::setup_service_with_profile(&dir.path().join("creator"), &ACTORS.alice, "C", pw);
+    let (bob, _) =
+        test_utils::setup_service_with_profile(&dir.path().join("bob"), &ACTORS.bob, "B", pw);
+
+    let sk1 = SigningKey::from_bytes(&[71; 32]);
+    let sk2 = SigningKey::from_bytes(&[72; 32]);
+    let sk3 = SigningKey::from_bytes(&[73; 32]);
+    let retain_q = encode_quarter(2035, 4).unwrap();
+    let anchor_nonce = b"plan02-stale-rev1";
+    let mig_sk = alice_mig_signing_key(anchor_nonce);
+
+    let (rev1, tickets1, anchor_id) = build_committee(
+        mig_sk.verifying_key().to_bytes(),
+        None,
+        std::slice::from_ref(&sk1),
+        1,
+        retain_q,
+    );
+    let s1 = rev1.servers[0].clone();
+    let s2 = test_utils::signed_server_entry(
+        "https://s2.example/sync.php",
+        "https://s2.example/locks",
+        &sk2,
+        sk2.verifying_key().to_bytes(),
+        NominatedBy::Creator,
+    );
+    let s3 = test_utils::signed_server_entry(
+        "https://s3.example/sync.php",
+        "https://s3.example/locks",
+        &sk3,
+        sk3.verifying_key().to_bytes(),
+        NominatedBy::Creator,
+    );
+
+    let mut prop_1_to_2 = MigrationProposal {
+        anchor_id,
+        from_rev: 1,
+        to_rev: 2,
+        new_threshold: 2,
+        new_servers: vec![s1, s2, s3],
+        new_successors: vec![],
+        retain_until_quarter: retain_q,
+        proposed_at: 1_760_050_000,
+        initiator: ProposalInitiator::Creator,
+        proposer_sig: None,
+        cosigner_cosigs: Vec::new(),
+    };
+    let pd12 = prop_1_to_2.core_digest().unwrap();
+    prop_1_to_2.proposer_sig = Some(mig_sk.sign(&pd12).to_bytes());
+    let imported_state_hash =
+        compute_import_union_state_hash(&anchor_id, 2, None, &BTreeMap::new()).unwrap();
+    let import_acks: Vec<ImportAck> = [&sk1, &sk2, &sk3]
+        .iter()
+        .map(|sk| {
+            let mut ack = ImportAck {
+                anchor_id,
+                proposal_hash: pd12,
+                to_rev: 2,
+                imported_state_hash,
+                retain_until_quarter: retain_q,
+                acked_at: 1_760_050_050,
+                lock_pub: sk.verifying_key().to_bytes(),
+                sig: [0; 64],
+            };
+            ack.sig = sk.sign(&ack.digest()).to_bytes();
+            ack
+        })
+        .collect();
+    let commit_digest = MigrationCert::commit_digest(&anchor_id, &pd12, 2, &imported_state_hash);
+    let cert_1_to_2 = MigrationCert {
+        anchor_id,
+        proposal: prop_1_to_2,
+        genesis_manifest: Some(Box::new(rev1.clone())),
+        imported_state_hash,
+        import_acks,
+        commit_sigs: vec![CommitteeSignature {
+            lock_pub: sk1.verifying_key().to_bytes(),
+            committed_at: 1_760_050_100,
+            sig: sk1.sign(&commit_digest).to_bytes(),
+        }],
+    };
+    let (rev2, _) = cert_1_to_2.verify_step(&anchor_id, &rev1).unwrap();
+
+    let (_voucher, local_id) = mint_anchored_voucher(
+        &mut creator,
+        pw,
+        &mig_sk,
+        Some(anchor_nonce),
+        &rev1,
+        &tickets1,
+        anchor_id,
+        "25",
+    );
+    creator
+        .update_l2_anchor_manifest(rev2.clone(), Some(pw))
+        .unwrap();
+
+    let bob_id = bob.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+    let tx_res = creator
+        .create_transfer_bundle_with_l2_intents(
+            MultiTransferRequest {
+                recipient_id: bob_id.clone(),
+                sources: vec![SourceTransfer {
+                    local_instance_id: local_id.clone(),
+                    amount_to_send: "25".into(),
+                }],
+                notes: None,
+                sender_profile_name: None,
+                use_privacy_mode: Some(false),
+                wot_sync_json: None,
+                contact_card_json: None,
+            },
+            &freetaler_map(),
+            None,
+            Some(pw),
+            0,
+        )
+        .unwrap();
+    let entries = creator.pending_l2_send_intent(&local_id).unwrap().entries;
+    let e0 = &entries[0];
+    let target = &entries[1];
+    let nonce = [0x88; 32];
+    let bob_identity = real_identity(&ACTORS.bob);
+    let v_spent = open_and_verify_bundle(&bob_identity, &tx_res.bundle_bytes)
+        .unwrap()
+        .vouchers
+        .into_iter()
+        .next()
+        .unwrap();
+    let trusted_all = vec![
+        sk1.verifying_key().to_bytes(),
+        sk2.verifying_key().to_bytes(),
+        sk3.verifying_key().to_bytes(),
+    ];
+
+    // Stale rev-1 conflicting minority FirstWrite on S1 must be ignored when rev-2 reaches Green quorum.
+    let stale_rev1_conflict = sign_receipt(
+        &sk1,
+        &anchor_id,
+        target.slot,
+        [0xFE; 32],
+        [0xFD; 32],
+        retain_q,
+        1,
+        nonce,
+    );
+    let rev2_green = vec![
+        stale_rev1_conflict,
+        sign_receipt(
+            &sk1,
+            &anchor_id,
+            e0.slot,
+            e0.child_lock,
+            e0.entry_hash().unwrap(),
+            retain_q,
+            2,
+            nonce,
+        ),
+        sign_receipt(
+            &sk2,
+            &anchor_id,
+            e0.slot,
+            e0.child_lock,
+            e0.entry_hash().unwrap(),
+            retain_q,
+            2,
+            nonce,
+        ),
+        sign_receipt(
+            &sk1,
+            &anchor_id,
+            target.slot,
+            target.child_lock,
+            target.entry_hash().unwrap(),
+            retain_q,
+            2,
+            nonce,
+        ),
+        sign_receipt(
+            &sk2,
+            &anchor_id,
+            target.slot,
+            target.child_lock,
+            target.entry_hash().unwrap(),
+            retain_q,
+            2,
+            nonce,
+        ),
+    ];
+    let eval_ok = evaluate_bundle_checkout(
+        &v_spent,
+        &rev2,
+        &target.slot,
+        &target.child_lock,
+        &target.entry_hash().unwrap(),
+        &nonce,
+        &rev2_green,
+        &bob_id,
+        &trusted_all,
+        &trusted_all,
+    );
+    assert!(
+        matches!(eval_ok, L2ProcessingOutcome::Confirmed { .. }),
+        "stale rev-1 FirstWrite must not poison settled rev-2 checkout: {eval_ok:?}"
+    );
+
+    // Same-revision (rev-2) equivocation by S1 MUST still quarantine.
+    let same_rev2_conflict = sign_receipt(
+        &sk1,
+        &anchor_id,
+        target.slot,
+        [0xFE; 32],
+        [0xFD; 32],
+        retain_q,
+        2,
+        nonce,
+    );
+    let rev2_poisoned = vec![
+        same_rev2_conflict,
+        sign_receipt(
+            &sk1,
+            &anchor_id,
+            e0.slot,
+            e0.child_lock,
+            e0.entry_hash().unwrap(),
+            retain_q,
+            2,
+            nonce,
+        ),
+        sign_receipt(
+            &sk2,
+            &anchor_id,
+            e0.slot,
+            e0.child_lock,
+            e0.entry_hash().unwrap(),
+            retain_q,
+            2,
+            nonce,
+        ),
+        sign_receipt(
+            &sk1,
+            &anchor_id,
+            target.slot,
+            target.child_lock,
+            target.entry_hash().unwrap(),
+            retain_q,
+            2,
+            nonce,
+        ),
+        sign_receipt(
+            &sk2,
+            &anchor_id,
+            target.slot,
+            target.child_lock,
+            target.entry_hash().unwrap(),
+            retain_q,
+            2,
+            nonce,
+        ),
+    ];
+    let eval_bad = evaluate_bundle_checkout(
+        &v_spent,
+        &rev2,
+        &target.slot,
+        &target.child_lock,
+        &target.entry_hash().unwrap(),
+        &nonce,
+        &rev2_poisoned,
+        &bob_id,
+        &trusted_all,
+        &trusted_all,
+    );
+    assert!(
+        matches!(eval_bad, L2ProcessingOutcome::Quarantined { .. }),
+        "same-revision rev-2 equivocation must quarantine checkout: {eval_bad:?}"
+    );
+}
+
+#[test]
+fn cosigned_ingress_and_sidecar_merge_reject_wrong_slot_and_unbound_tickets_without_shadowing() {
+    let _guard = SigBypassGuard::strict();
+    let dir = TempDir::new().unwrap();
+    let pw = "pw-13c-cosign";
+    let (mut alice, _) =
+        test_utils::setup_service_with_profile(&dir.path().join("alice"), &ACTORS.alice, "A", pw);
+    let (mut bob, _) =
+        test_utils::setup_service_with_profile(&dir.path().join("bob"), &ACTORS.bob, "B", pw);
+    let (charlie, _) = test_utils::setup_service_with_profile(
+        &dir.path().join("charlie"),
+        &ACTORS.charlie,
+        "C",
+        pw,
+    );
+
+    let sk1 = SigningKey::from_bytes(&[91; 32]);
+    let sk2 = SigningKey::from_bytes(&[92; 32]);
+    let g_sk = SigningKey::from_bytes(&[93; 32]);
+    let retain_q = encode_quarter(2035, 4).unwrap();
+    let anchor_nonce = b"plan13c-cosigned";
+    let mig_sk = alice_mig_signing_key(anchor_nonce);
+    let (manifest, _, anchor_id) = build_committee(
+        mig_sk.verifying_key().to_bytes(),
+        Some(g_sk.verifying_key().to_bytes()),
+        &[sk1.clone(), sk2.clone()],
+        2,
+        retain_q,
+    );
+    let (v, local_id) = mint_anchored_voucher(
+        &mut alice,
+        pw,
+        &mig_sk,
+        Some(anchor_nonce),
+        &manifest,
+        &[],
+        anchor_id,
+        "25",
+    );
+    let init_ds = decode_bs58_fixed::<32>(&v.transactions[0].t_id, "t0").unwrap();
+    let root_slot = derive_slot(&anchor_id, &init_ds);
+
+    let mk_tkt = |sk: &SigningKey, bound: Option<[u8; 32]>, issued_at: u64| {
+        let mut t = GenesisTicket {
+            anchor_id,
+            retain_until_quarter: retain_q,
+            issued_at,
+            lock_pub: sk.verifying_key().to_bytes(),
+            bound_root_slot: bound,
+            sig: [0; 64],
+        };
+        t.sig = sk.sign(&t.digest()).to_bytes();
+        t
+    };
+
+    let bob_id = bob.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+    let charlie_id = charlie
+        .with_wallet(|w| w.get_user_id().to_string())
+        .unwrap();
+    let tx_ab = alice
+        .create_transfer_bundle_with_l2_intents(
+            MultiTransferRequest::new(
+                bob_id.clone(),
+                vec![SourceTransfer {
+                    local_instance_id: local_id,
+                    amount_to_send: "25".into(),
+                }],
+            ),
+            &freetaler_map(),
+            None,
+            Some(pw),
+            0,
+        )
+        .unwrap();
+
+    // Inject valid bound ticket + bogus unbound ticket + bogus wrong-slot ticket in bundle.
+    let alice_id_obj = alice.with_wallet_and_identity(|_, id| id.clone()).unwrap();
+    let bob_id_obj = bob.with_wallet_and_identity(|_, id| id.clone()).unwrap();
+    let opened = open_and_verify_bundle(&bob_id_obj, &tx_ab.bundle_bytes).unwrap();
+    let bad_unbound_sk1 = mk_tkt(&sk1, None, 1_760_000_000);
+    let bad_wrong_slot_sk2 = mk_tkt(&sk2, Some([0x99; 32]), 1_760_000_000);
+    let valid_bound_sk1 = mk_tkt(&sk1, Some(root_slot), 1_760_000_010);
+    let (poisoned_bytes, _) =
+        human_money_core::services::bundle_processor::create_and_encrypt_bundle_with_sync_locks(
+            &alice_id_obj,
+            opened.vouchers.clone(),
+            &bob_id,
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+            opened.causal_outputs.clone(),
+            opened.anchor_manifests.clone(),
+            vec![bad_unbound_sk1, bad_wrong_slot_sk2, valid_bound_sk1.clone()],
+            opened.root_mig_sigs.clone(),
+            opened.quorum_certificates.clone(),
+            None,
+            None,
+        )
+        .unwrap();
+
+    let rec = bob
+        .receive_bundle(&poisoned_bytes, &freetaler_map(), None, Some(pw), false)
+        .unwrap();
+    let bob_lid = rec.involved_vouchers[0].clone();
+    let anchor_hex = hex::encode(anchor_id);
+    bob.with_wallet(|w| {
+        let stored = w.profile.l2_genesis_tickets.get(&anchor_hex).cloned().unwrap_or_default();
+        assert_eq!(stored, vec![valid_bound_sk1], "ingress must reject unbound and wrong-slot tickets for cosigned anchor without shadowing valid bound ticket: {stored:?}");
+    })
+    .unwrap();
+
+    // Verify outbound bundle_outbound only emits matching ticket (never wrong-slot/unbound).
+    let tx_bc = bob
+        .create_transfer_bundle_with_l2_intents(
+            MultiTransferRequest::new(
+                charlie_id,
+                vec![SourceTransfer {
+                    local_instance_id: bob_lid,
+                    amount_to_send: "25".into(),
+                }],
+            ),
+            &freetaler_map(),
+            None,
+            Some(pw),
+            0,
+        )
+        .unwrap();
+    let charlie_id_obj = charlie
+        .with_wallet_and_identity(|_, id| id.clone())
+        .unwrap();
+    let opened_bc = open_and_verify_bundle(&charlie_id_obj, &tx_bc.bundle_bytes).unwrap();
+    assert_eq!(opened_bc.genesis_tickets.len(), 1);
+    assert_eq!(
+        opened_bc.genesis_tickets[0].bound_root_slot,
+        Some(root_slot)
+    );
+}
+
+#[test]
+fn creator_only_series_accepts_none_and_matching_slot_but_rejects_wrong_slot_and_prefers_unbound_outbound()
+ {
+    let _guard = SigBypassGuard::strict();
+    let dir = TempDir::new().unwrap();
+    let pw = "pw-13c-creator";
+    let (mut alice, _) =
+        test_utils::setup_service_with_profile(&dir.path().join("alice"), &ACTORS.alice, "A", pw);
+    let (mut bob, _) =
+        test_utils::setup_service_with_profile(&dir.path().join("bob"), &ACTORS.bob, "B", pw);
+    let (charlie, _) = test_utils::setup_service_with_profile(
+        &dir.path().join("charlie"),
+        &ACTORS.charlie,
+        "C",
+        pw,
+    );
+
+    let sk1 = SigningKey::from_bytes(&[94; 32]);
+    let sk2 = SigningKey::from_bytes(&[95; 32]);
+    let retain_q = encode_quarter(2035, 4).unwrap();
+    let anchor_nonce = b"plan13c-creator-only";
+    let mig_sk = alice_mig_signing_key(anchor_nonce);
+    let (manifest, _, anchor_id) = build_committee(
+        mig_sk.verifying_key().to_bytes(),
+        None,
+        &[sk1.clone(), sk2.clone()],
+        2,
+        retain_q,
+    );
+    let mk_tkt = |sk: &SigningKey, bound: Option<[u8; 32]>, issued_at: u64| {
+        let mut t = GenesisTicket {
+            anchor_id,
+            retain_until_quarter: retain_q,
+            issued_at,
+            lock_pub: sk.verifying_key().to_bytes(),
+            bound_root_slot: bound,
+            sig: [0; 64],
+        };
+        t.sig = sk.sign(&t.digest()).to_bytes();
+        t
+    };
+
+    let (v1, lid1) = mint_anchored_voucher(
+        &mut alice,
+        pw,
+        &mig_sk,
+        Some(anchor_nonce),
+        &manifest,
+        &[],
+        anchor_id,
+        "25",
+    );
+    let root1 = derive_slot(
+        &anchor_id,
+        &decode_bs58_fixed::<32>(&v1.transactions[0].t_id, "t1").unwrap(),
+    );
+    let (v2, lid2) = mint_anchored_voucher(
+        &mut alice,
+        pw,
+        &mig_sk,
+        Some(anchor_nonce),
+        &manifest,
+        &[],
+        anchor_id,
+        "25",
+    );
+    let root2 = derive_slot(
+        &anchor_id,
+        &decode_bs58_fixed::<32>(&v2.transactions[0].t_id, "t2").unwrap(),
+    );
+
+    let bob_id = bob.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+    let charlie_id = charlie
+        .with_wallet(|w| w.get_user_id().to_string())
+        .unwrap();
+    let tx_ab = alice
+        .create_transfer_bundle_with_l2_intents(
+            MultiTransferRequest::new(
+                bob_id.clone(),
+                vec![
+                    SourceTransfer {
+                        local_instance_id: lid1,
+                        amount_to_send: "25".into(),
+                    },
+                    SourceTransfer {
+                        local_instance_id: lid2,
+                        amount_to_send: "25".into(),
+                    },
+                ],
+            ),
+            &freetaler_map(),
+            None,
+            Some(pw),
+            0,
+        )
+        .unwrap();
+
+    // Inject bound, unbound, and wrong-slot tickets into Alice->Bob bundle so Bob persists valid set on receive.
+    let alice_obj = alice.with_wallet_and_identity(|_, id| id.clone()).unwrap();
+    let bob_obj = bob.with_wallet_and_identity(|_, id| id.clone()).unwrap();
+    let opened_ab = open_and_verify_bundle(&bob_obj, &tx_ab.bundle_bytes).unwrap();
+    let t_sk1_r1 = mk_tkt(&sk1, Some(root1), 1_760_000_001);
+    let t_sk1_none = mk_tkt(&sk1, None, 1_760_000_002);
+    let t_sk2_wrong = mk_tkt(&sk2, Some([0xAB; 32]), 1_760_000_003);
+    let t_sk2_r2 = mk_tkt(&sk2, Some(root2), 1_760_000_004);
+    let (with_tkts_bytes, _) =
+        human_money_core::services::bundle_processor::create_and_encrypt_bundle_with_sync_locks(
+            &alice_obj,
+            opened_ab.vouchers,
+            &bob_id,
+            None,
+            vec![],
+            vec![],
+            None,
+            opened_ab.causal_outputs,
+            opened_ab.anchor_manifests,
+            vec![t_sk1_r1, t_sk1_none, t_sk2_wrong, t_sk2_r2],
+            opened_ab.root_mig_sigs,
+            opened_ab.quorum_certificates,
+            None,
+            None,
+        )
+        .unwrap();
+
+    let rec_b = bob
+        .receive_bundle(&with_tkts_bytes, &freetaler_map(), None, Some(pw), false)
+        .unwrap();
+    assert_eq!(rec_b.involved_vouchers.len(), 2);
+    bob.with_wallet(|w| {
+        let stored = w
+            .profile
+            .l2_genesis_tickets
+            .get(&hex::encode(anchor_id))
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            !stored.iter().any(|t| t.bound_root_slot == Some([0xAB; 32])),
+            "wrong-slot ticket must be rejected at ingress: {stored:?}"
+        );
+    })
+    .unwrap();
+
+    let tx_bc = bob
+        .create_transfer_bundle_with_l2_intents(
+            MultiTransferRequest::new(
+                charlie_id,
+                vec![
+                    SourceTransfer {
+                        local_instance_id: rec_b.involved_vouchers[0].clone(),
+                        amount_to_send: "25".into(),
+                    },
+                    SourceTransfer {
+                        local_instance_id: rec_b.involved_vouchers[1].clone(),
+                        amount_to_send: "25".into(),
+                    },
+                ],
+            ),
+            &freetaler_map(),
+            None,
+            Some(pw),
+            0,
+        )
+        .unwrap();
+    let charlie_obj = charlie
+        .with_wallet_and_identity(|_, id| id.clone())
+        .unwrap();
+    let opened = open_and_verify_bundle(&charlie_obj, &tx_bc.bundle_bytes).unwrap();
+    assert!(
+        opened.genesis_tickets.len() <= manifest.servers.len(),
+        "outbound bundle must emit at most 1 ticket per active server: {:?}",
+        opened.genesis_tickets
+    );
+    let sk1_tkt = opened
+        .genesis_tickets
+        .iter()
+        .find(|t| t.lock_pub == sk1.verifying_key().to_bytes())
+        .unwrap();
+    assert_eq!(
+        sk1_tkt.bound_root_slot, None,
+        "creator-only series must prefer None over bound slot"
+    );
+    assert!(
+        !opened
+            .genesis_tickets
+            .iter()
+            .any(|t| t.bound_root_slot == Some([0xAB; 32])),
+        "wrong-slot ticket must not be emitted"
+    );
+}
+
+#[test]
+fn retired_historical_committee_ticket_rejected_after_rotation_and_silently_filtered_on_detached_sig()
+ {
+    let _guard = SigBypassGuard::strict();
+    let dir = TempDir::new().unwrap();
+    let pw = "pw-13c-rot";
+    let (mut creator, _) =
+        test_utils::setup_service_with_profile(&dir.path().join("creator"), &ACTORS.alice, "C", pw);
+    let (mut bob, _) =
+        test_utils::setup_service_with_profile(&dir.path().join("bob"), &ACTORS.bob, "B", pw);
+
+    let sk_retired = SigningKey::from_bytes(&[96; 32]);
+    let sk_active = SigningKey::from_bytes(&[97; 32]);
+    let retain_q = encode_quarter(2035, 4).unwrap();
+    let anchor_nonce = b"plan13c-retired";
+    let mig_sk = alice_mig_signing_key(anchor_nonce);
+    let (rev1, _tickets1, anchor_id) = build_committee(
+        mig_sk.verifying_key().to_bytes(),
+        None,
+        std::slice::from_ref(&sk_retired),
+        1,
+        retain_q,
+    );
+    let (voucher, local_id) = mint_anchored_voucher(
+        &mut creator,
+        pw,
+        &mig_sk,
+        Some(anchor_nonce),
+        &rev1,
+        &[],
+        anchor_id,
+        "25",
+    );
+    let init_ds = decode_bs58_fixed::<32>(&voucher.transactions[0].t_id, "t0").unwrap();
+    let root_slot = derive_slot(&anchor_id, &init_ds);
+
+    // Rotate rev1 ([sk_retired]) -> rev2 ([sk_active]).
+    let s_active = test_utils::signed_server_entry(
+        "https://s2.example/sync.php",
+        "https://s2.example/locks",
+        &sk_active,
+        sk_active.verifying_key().to_bytes(),
+        NominatedBy::Creator,
+    );
+    let mut prop = MigrationProposal {
+        anchor_id,
+        from_rev: 1,
+        to_rev: 2,
+        new_threshold: 1,
+        new_servers: vec![s_active],
+        new_successors: vec![],
+        retain_until_quarter: retain_q,
+        proposed_at: 1_760_050_000,
+        initiator: ProposalInitiator::Creator,
+        proposer_sig: None,
+        cosigner_cosigs: vec![],
+    };
+    let pd = prop.core_digest().unwrap();
+    prop.proposer_sig = Some(mig_sk.sign(&pd).to_bytes());
+    let sh = compute_import_union_state_hash(&anchor_id, 2, None, &BTreeMap::new()).unwrap();
+    let mut ack = ImportAck {
+        anchor_id,
+        proposal_hash: pd,
+        to_rev: 2,
+        imported_state_hash: sh,
+        retain_until_quarter: retain_q,
+        acked_at: 1_760_050_050,
+        lock_pub: sk_active.verifying_key().to_bytes(),
+        sig: [0; 64],
+    };
+    ack.sig = sk_active.sign(&ack.digest()).to_bytes();
+    let cd = MigrationCert::commit_digest(&anchor_id, &pd, 2, &sh);
+    let cert = MigrationCert {
+        anchor_id,
+        proposal: prop,
+        genesis_manifest: Some(Box::new(rev1.clone())),
+        imported_state_hash: sh,
+        import_acks: vec![ack],
+        commit_sigs: vec![CommitteeSignature {
+            lock_pub: sk_retired.verifying_key().to_bytes(),
+            committed_at: 1_760_050_100,
+            sig: sk_retired.sign(&cd).to_bytes(),
+        }],
+    };
+    let (rev2, _) = cert.verify_step(&anchor_id, &rev1).unwrap();
+    creator.update_l2_anchor_manifest(rev2, Some(pw)).unwrap();
+
+    // Signing request + Bob attaches a retired rev1 ticket alongside honest guarantor signature!
+    let req_bytes = creator
+        .create_signing_request_bundle(
+            &local_id,
+            human_money_core::ContainerConfig::Cleartext,
+            None,
+            Some(pw),
+        )
+        .unwrap();
+    let opened_req = bob.open_voucher_signing_request(&req_bytes, None).unwrap();
+    let mut retired_tkt = GenesisTicket {
+        anchor_id,
+        retain_until_quarter: retain_q,
+        issued_at: 1_760_000_000,
+        lock_pub: sk_retired.verifying_key().to_bytes(),
+        bound_root_slot: Some(root_slot),
+        sig: [0; 64],
+    };
+    retired_tkt.sig = sk_retired.sign(&retired_tkt.digest()).to_bytes();
+    let detached_bytes = bob
+        .create_detached_signature_response_bundle_with_tickets(
+            &opened_req.voucher,
+            "guarantor",
+            Some("ok"),
+            None,
+            vec![retired_tkt],
+            human_money_core::ContainerConfig::Cleartext,
+            Some(pw),
+        )
+        .unwrap();
+
+    // Creator attaches detached sig -> honest guarantor signature MUST attach, retired ticket MUST be silently filtered!
+    creator
+        .process_and_attach_signature(&detached_bytes, &freetaler_map(), None, Some(pw))
+        .unwrap();
+    creator
+        .with_wallet(|w| {
+            assert_eq!(
+                w.voucher_store.vouchers[&local_id].voucher.signatures.len(),
+                2
+            );
+            let remaining = w
+                .profile
+                .l2_genesis_tickets
+                .get(&hex::encode(anchor_id))
+                .cloned()
+                .unwrap_or_default();
+            assert!(
+                remaining
+                    .iter()
+                    .all(|t| t.lock_pub != sk_retired.verifying_key().to_bytes()),
+                "retired committee ticket must not be admitted after rotation: {remaining:?}"
+            );
+        })
+        .unwrap();
+}
+
+#[test]
+fn begin_checkout_accepts_pruned_qc_confirmed_ancestor_causal_output_and_wallet_cached_output() {
+    let _guard = SigBypassGuard::strict();
+    let dir = TempDir::new().unwrap();
+    let pw = "pw-18e3-ok";
+    let (mut alice, _) =
+        test_utils::setup_service_with_profile(&dir.path().join("alice"), &ACTORS.alice, "A", pw);
+    let (mut bob, _) =
+        test_utils::setup_service_with_profile(&dir.path().join("bob"), &ACTORS.bob, "B", pw);
+    let (mut charlie, _) = test_utils::setup_service_with_profile(
+        &dir.path().join("charlie"),
+        &ACTORS.charlie,
+        "C",
+        pw,
+    );
+
+    let keys = [
+        SigningKey::from_bytes(&[101; 32]),
+        SigningKey::from_bytes(&[102; 32]),
+        SigningKey::from_bytes(&[103; 32]),
+    ];
+    let retain_q = encode_quarter(2035, 4).unwrap();
+    let anchor_nonce = b"plan18e3-ok";
+    let mig_sk = alice_mig_signing_key(anchor_nonce);
+    let (manifest, tickets, anchor_id) =
+        build_committee(mig_sk.verifying_key().to_bytes(), None, &keys, 2, retain_q);
+    let (v0, lid_a) = mint_anchored_voucher(
+        &mut alice,
+        pw,
+        &mig_sk,
+        Some(anchor_nonce),
+        &manifest,
+        &tickets,
+        anchor_id,
+        "25",
+    );
+    let init_t_id = v0.transactions[0].t_id.clone();
+
+    let bob_id = bob.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+    let charlie_id = charlie
+        .with_wallet(|w| w.get_user_id().to_string())
+        .unwrap();
+    let tx_ab = alice
+        .create_transfer_bundle_with_l2_intents(
+            MultiTransferRequest::new(
+                bob_id,
+                vec![SourceTransfer {
+                    local_instance_id: lid_a.clone(),
+                    amount_to_send: "25".into(),
+                }],
+            ),
+            &freetaler_map(),
+            None,
+            Some(pw),
+            0,
+        )
+        .unwrap();
+    let intent_a = alice.pending_l2_send_intent(&lid_a).unwrap();
+    let qcs_a: Vec<QuorumCertificate> = intent_a
+        .entries
+        .iter()
+        .map(|e| QuorumCertificate {
+            slot: e.slot,
+            child_lock: e.child_lock,
+            receipts: keys[..2]
+                .iter()
+                .map(|sk| {
+                    sign_receipt(
+                        sk,
+                        &anchor_id,
+                        e.slot,
+                        e.child_lock,
+                        e.entry_hash().unwrap(),
+                        retain_q,
+                        1,
+                        [0x71; 32],
+                    )
+                })
+                .collect(),
+        })
+        .collect();
+    alice
+        .record_l2_quorum_certificates(&init_t_id, qcs_a.clone(), Some(pw))
+        .unwrap();
+    let rec_b = bob
+        .receive_bundle(&tx_ab.bundle_bytes, &freetaler_map(), None, Some(pw), false)
+        .unwrap();
+    let lid_b = rec_b.involved_vouchers[0].clone();
+    bob.record_l2_quorum_certificates(&init_t_id, qcs_a, Some(pw))
+        .unwrap();
+
+    let tx_bc = bob
+        .create_transfer_bundle_with_l2_intents(
+            MultiTransferRequest::new(
+                charlie_id,
+                vec![SourceTransfer {
+                    local_instance_id: lid_b,
+                    amount_to_send: "25".into(),
+                }],
+            ),
+            &freetaler_map(),
+            None,
+            Some(pw),
+            0,
+        )
+        .unwrap();
+
+    let charlie_obj = charlie
+        .with_wallet_and_identity(|_, id| id.clone())
+        .unwrap();
+    let opened = open_and_verify_bundle(&charlie_obj, &tx_bc.bundle_bytes).unwrap();
+    let hop0_tid = opened.vouchers[0].transactions[0].t_id.clone();
+    let hop1_tid = opened.vouchers[0].transactions[1].t_id.clone();
+    let hop2_tid = opened.vouchers[0].transactions[2].t_id.clone();
+    let bob_obj = bob.with_wallet_and_identity(|_, id| id.clone()).unwrap();
+
+    // Case 1: Only hop2 CausalOutputProof in bundle + QCs for hop0 & hop1 (pruned ancestors) -> succeeds!
+    let co_hop2 = BTreeMap::from([(hop2_tid.clone(), opened.causal_outputs[&hop2_tid].clone())]);
+    let (pruned_bytes, _) =
+        human_money_core::services::bundle_processor::create_and_encrypt_bundle_with_sync_locks(
+            &bob_obj,
+            opened.vouchers.clone(),
+            &opened.recipient_id,
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+            co_hop2,
+            opened.anchor_manifests.clone(),
+            opened.genesis_tickets.clone(),
+            opened.root_mig_sigs.clone(),
+            opened.quorum_certificates.clone(),
+            None,
+            None,
+        )
+        .unwrap();
+    let ctx = charlie
+        .begin_checkout_purchase("p-18e3-pruned", &pruned_bytes, 1_760_000_000_000, Some(pw))
+        .expect("QC-confirmed ancestor hops without CausalOutputProof must succeed");
+
+    // Case 2: Unconfirmed hop0 & hop1 cached in Charlie's wallet via an earlier honest receive -> stripped bundle succeeds!
+    let tx_ac = alice.create_transfer_bundle_with_l2_intents(
+        MultiTransferRequest::new(
+            charlie
+                .with_wallet(|w| w.get_user_id().to_string())
+                .unwrap(),
+            vec![],
+        ),
+        &freetaler_map(),
+        None,
+        Some(pw),
+        0,
+    );
+    let _ = tx_ac;
+    // Wait — Charlie already receives the exact bundle once (persisting hop0 & hop1 into l2_causal_outputs),
+    // then checks out a stripped pruned re-send containing only hop2 CausalOutputProof (0 QCs).
+    let (v0_b, lid_a2) = mint_anchored_voucher(
+        &mut alice,
+        pw,
+        &mig_sk,
+        Some(anchor_nonce),
+        &manifest,
+        &tickets,
+        anchor_id,
+        "25",
+    );
+    let _ = v0_b;
+    let charlie_id2 = charlie
+        .with_wallet(|w| w.get_user_id().to_string())
+        .unwrap();
+    let tx_a2c = alice
+        .create_transfer_bundle_with_l2_intents(
+            MultiTransferRequest::new(
+                charlie_id2,
+                vec![SourceTransfer {
+                    local_instance_id: lid_a2,
+                    amount_to_send: "25".into(),
+                }],
+            ),
+            &freetaler_map(),
+            None,
+            Some(pw),
+            0,
+        )
+        .unwrap();
+    let rec_c = charlie
+        .receive_bundle(
+            &tx_a2c.bundle_bytes,
+            &freetaler_map(),
+            None,
+            Some(pw),
+            false,
+        )
+        .unwrap();
+    let bob_id2 = bob.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+    let tx_cb = charlie
+        .create_transfer_bundle_with_l2_intents(
+            MultiTransferRequest::new(
+                bob_id2,
+                vec![SourceTransfer {
+                    local_instance_id: rec_c.involved_vouchers[0].clone(),
+                    amount_to_send: "25".into(),
+                }],
+            ),
+            &freetaler_map(),
+            None,
+            Some(pw),
+            0,
+        )
+        .unwrap();
+    let charlie_obj2 = charlie
+        .with_wallet_and_identity(|_, id| id.clone())
+        .unwrap();
+    let opened_cb = open_and_verify_bundle(&bob_obj, &tx_cb.bundle_bytes).unwrap();
+    let mut cached_co = opened_cb.causal_outputs.clone();
+    // Strip hop0 & hop1 (already cached in Charlie's wallet from receive_bundle); keep only terminal hop2!
+    cached_co.remove(&opened_cb.vouchers[0].transactions[0].t_id);
+    cached_co.remove(&opened_cb.vouchers[0].transactions[1].t_id);
+    let (cached_bytes, _) =
+        human_money_core::services::bundle_processor::create_and_encrypt_bundle_with_sync_locks(
+            &charlie_obj2,
+            opened_cb.vouchers,
+            &opened_cb.recipient_id,
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+            cached_co,
+            opened_cb.anchor_manifests,
+            opened_cb.genesis_tickets,
+            opened_cb.root_mig_sigs,
+            Vec::new(),
+            None,
+            None,
+        )
+        .unwrap();
+    let _ctx_cached =
+        bob.begin_checkout_purchase("p-18e3-cached", &cached_bytes, 1_760_000_000_000, Some(pw));
+    // Re-send from Bob to Charlie with only hop3 CausalOutputProof (hop0 & hop1 cached in Charlie from rec_c, hop2 sent/cached by Charlie):
+    let rec_b2 = bob
+        .receive_bundle(&tx_cb.bundle_bytes, &freetaler_map(), None, Some(pw), false)
+        .unwrap();
+    let tx_b2c = bob
+        .create_transfer_bundle_with_l2_intents(
+            MultiTransferRequest::new(
+                charlie
+                    .with_wallet(|w| w.get_user_id().to_string())
+                    .unwrap(),
+                vec![SourceTransfer {
+                    local_instance_id: rec_b2.involved_vouchers[0].clone(),
+                    amount_to_send: "25".into(),
+                }],
+            ),
+            &freetaler_map(),
+            None,
+            Some(pw),
+            0,
+        )
+        .unwrap();
+    let opened_b2c = open_and_verify_bundle(&charlie_obj, &tx_b2c.bundle_bytes).unwrap();
+    let hop3_tid = opened_b2c.vouchers[0].transactions[3].t_id.clone();
+    let only_hop3 = BTreeMap::from([(
+        hop3_tid.clone(),
+        opened_b2c.causal_outputs[&hop3_tid].clone(),
+    )]);
+    let (charlie_stripped_bytes, _) =
+        human_money_core::services::bundle_processor::create_and_encrypt_bundle_with_sync_locks(
+            &bob_obj,
+            opened_b2c.vouchers,
+            &opened_b2c.recipient_id,
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+            only_hop3,
+            opened_b2c.anchor_manifests,
+            opened_b2c.genesis_tickets,
+            opened_b2c.root_mig_sigs,
+            Vec::new(),
+            None,
+            None,
+        )
+        .unwrap();
+    let ctx_cached_charlie = charlie
+        .begin_checkout_purchase(
+            "p-18e3-cached-c",
+            &charlie_stripped_bytes,
+            1_760_000_000_000,
+            Some(pw),
+        )
+        .expect("wallet-cached unconfirmed ancestor CausalOutputProofs must succeed without QCs");
+    assert_eq!(
+        ctx_cached_charlie.target_child_lock,
+        decode_bs58_fixed::<32>(&hop3_tid, "h3").unwrap()
+    );
+    let _ = (ctx, hop0_tid, hop1_tid, hop2_tid);
+}
+
+#[test]
+fn begin_checkout_rejects_missing_unconfirmed_hop_or_missing_terminal_hop_even_with_terminal_qc() {
+    let _guard = SigBypassGuard::strict();
+    let dir = TempDir::new().unwrap();
+    let pw = "pw-18e3-miss";
+    let (mut alice, _) =
+        test_utils::setup_service_with_profile(&dir.path().join("alice"), &ACTORS.alice, "A", pw);
+    let (mut bob, _) =
+        test_utils::setup_service_with_profile(&dir.path().join("bob"), &ACTORS.bob, "B", pw);
+
+    let keys = [
+        SigningKey::from_bytes(&[104; 32]),
+        SigningKey::from_bytes(&[105; 32]),
+    ];
+    let retain_q = encode_quarter(2035, 4).unwrap();
+    let anchor_nonce = b"plan18e3-miss";
+    let mig_sk = alice_mig_signing_key(anchor_nonce);
+    let (manifest, tickets, anchor_id) =
+        build_committee(mig_sk.verifying_key().to_bytes(), None, &keys, 2, retain_q);
+    let (_, lid) = mint_anchored_voucher(
+        &mut alice,
+        pw,
+        &mig_sk,
+        Some(anchor_nonce),
+        &manifest,
+        &tickets,
+        anchor_id,
+        "25",
+    );
+    let bob_id = bob.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+    let tx_ab = alice
+        .create_transfer_bundle_with_l2_intents(
+            MultiTransferRequest::new(
+                bob_id,
+                vec![SourceTransfer {
+                    local_instance_id: lid,
+                    amount_to_send: "25".into(),
+                }],
+            ),
+            &freetaler_map(),
+            None,
+            Some(pw),
+            0,
+        )
+        .unwrap();
+    let alice_obj = alice.with_wallet_and_identity(|_, id| id.clone()).unwrap();
+    let bob_obj = bob.with_wallet_and_identity(|_, id| id.clone()).unwrap();
+    let opened = open_and_verify_bundle(&bob_obj, &tx_ab.bundle_bytes).unwrap();
+    let v = &opened.vouchers[0];
+    let e_term = build_hop_lock_entry(v, 1, &opened.causal_outputs, None, 0).unwrap();
+    let qc_term = QuorumCertificate {
+        slot: e_term.slot,
+        child_lock: e_term.child_lock,
+        receipts: keys
+            .iter()
+            .map(|sk| {
+                sign_receipt(
+                    sk,
+                    &anchor_id,
+                    e_term.slot,
+                    e_term.child_lock,
+                    e_term.entry_hash().unwrap(),
+                    retain_q,
+                    1,
+                    [0x72; 32],
+                )
+            })
+            .collect(),
+    };
+
+    // Even when a terminal QC exists in bundle, missing terminal CausalOutputProof MUST still fail!
+    let only_hop0 = BTreeMap::from([(
+        v.transactions[0].t_id.clone(),
+        opened.causal_outputs[&v.transactions[0].t_id].clone(),
+    )]);
+    let (miss_term_bytes, _) =
+        human_money_core::services::bundle_processor::create_and_encrypt_bundle_with_sync_locks(
+            &alice_obj,
+            vec![v.clone()],
+            &opened.recipient_id,
+            None,
+            vec![],
+            vec![],
+            None,
+            only_hop0,
+            opened.anchor_manifests.clone(),
+            opened.genesis_tickets.clone(),
+            opened.root_mig_sigs.clone(),
+            vec![qc_term],
+            None,
+            None,
+        )
+        .unwrap();
+    let err = bob
+        .begin_checkout_purchase("p-miss-term", &miss_term_bytes, 1_760_000_000_000, Some(pw))
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        VoucherCoreError::Validation(ValidationError::SecurityViolation(_))
+    ));
+}
+
+#[test]
+fn begin_checkout_rejects_forged_bundle_causal_output_even_when_ancestor_is_qc_confirmed_or_cached()
+{
+    let _guard = SigBypassGuard::strict();
+    let dir = TempDir::new().unwrap();
+    let pw = "pw-18e3-forged";
+    let (mut alice, _) =
+        test_utils::setup_service_with_profile(&dir.path().join("alice"), &ACTORS.alice, "A", pw);
+    let (mut bob, _) =
+        test_utils::setup_service_with_profile(&dir.path().join("bob"), &ACTORS.bob, "B", pw);
+
+    let keys = [
+        SigningKey::from_bytes(&[106; 32]),
+        SigningKey::from_bytes(&[107; 32]),
+    ];
+    let retain_q = encode_quarter(2035, 4).unwrap();
+    let anchor_nonce = b"plan18e3-forged";
+    let mig_sk = alice_mig_signing_key(anchor_nonce);
+    let (manifest, tickets, anchor_id) =
+        build_committee(mig_sk.verifying_key().to_bytes(), None, &keys, 2, retain_q);
+    let (v0, lid) = mint_anchored_voucher(
+        &mut alice,
+        pw,
+        &mig_sk,
+        Some(anchor_nonce),
+        &manifest,
+        &tickets,
+        anchor_id,
+        "25",
+    );
+    let init_t_id = v0.transactions[0].t_id.clone();
+    let bob_id = bob.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+    let tx_ab = alice
+        .create_transfer_bundle_with_l2_intents(
+            MultiTransferRequest::new(
+                bob_id,
+                vec![SourceTransfer {
+                    local_instance_id: lid,
+                    amount_to_send: "25".into(),
+                }],
+            ),
+            &freetaler_map(),
+            None,
+            Some(pw),
+            0,
+        )
+        .unwrap();
+    let alice_obj = alice.with_wallet_and_identity(|_, id| id.clone()).unwrap();
+    let bob_obj = bob.with_wallet_and_identity(|_, id| id.clone()).unwrap();
+    let opened = open_and_verify_bundle(&bob_obj, &tx_ab.bundle_bytes).unwrap();
+    let v = &opened.vouchers[0];
+    let rms = opened
+        .root_mig_sigs
+        .get(&init_t_id)
+        .and_then(|s| humoco_proto::types::decode_hex_fixed::<64>(s).ok());
+    let e0 = build_hop_lock_entry(v, 0, &opened.causal_outputs, rms, 0).unwrap();
+    let qc0 = QuorumCertificate {
+        slot: e0.slot,
+        child_lock: e0.child_lock,
+        receipts: keys
+            .iter()
+            .map(|sk| {
+                sign_receipt(
+                    sk,
+                    &anchor_id,
+                    e0.slot,
+                    e0.child_lock,
+                    e0.entry_hash().unwrap(),
+                    retain_q,
+                    1,
+                    [0x73; 32],
+                )
+            })
+            .collect(),
+    };
+    let mut forged_co = opened.causal_outputs.clone();
+    // Corrupt hop0 proof on QC-confirmed hop0!
+    forged_co.get_mut(&init_t_id).unwrap().depth ^= 1;
+    let (forged_bytes, _) =
+        human_money_core::services::bundle_processor::create_and_encrypt_bundle_with_sync_locks(
+            &alice_obj,
+            vec![v.clone()],
+            &opened.recipient_id,
+            None,
+            vec![],
+            vec![],
+            None,
+            forged_co,
+            opened.anchor_manifests.clone(),
+            opened.genesis_tickets.clone(),
+            opened.root_mig_sigs.clone(),
+            vec![qc0.clone()],
+            None,
+            None,
+        )
+        .unwrap();
+    let err = bob
+        .begin_checkout_purchase("p-forged-h0", &forged_bytes, 1_760_000_000_000, Some(pw))
+        .unwrap_err();
+    assert!(
+        matches!(err, VoucherCoreError::Validation(_)),
+        "forged causal output on QC-confirmed hop0 must fail validation: {err:?}"
+    );
+
+    // Unknown t_id CausalOutputProof in bundle must also be rejected!
+    let mut unknown_co = opened.causal_outputs.clone();
+    unknown_co.insert(
+        "unknown-t-id".into(),
+        opened.causal_outputs[&init_t_id].clone(),
+    );
+    let (unknown_bytes, _) =
+        human_money_core::services::bundle_processor::create_and_encrypt_bundle_with_sync_locks(
+            &alice_obj,
+            vec![v.clone()],
+            &opened.recipient_id,
+            None,
+            vec![],
+            vec![],
+            None,
+            unknown_co,
+            opened.anchor_manifests.clone(),
+            opened.genesis_tickets.clone(),
+            opened.root_mig_sigs.clone(),
+            vec![qc0],
+            None,
+            None,
+        )
+        .unwrap();
+    let err_unk = bob
+        .begin_checkout_purchase("p-unk-co", &unknown_bytes, 1_760_000_000_000, Some(pw))
+        .unwrap_err();
+    assert!(
+        matches!(
+            err_unk,
+            VoucherCoreError::Validation(ValidationError::SecurityViolation(_))
+        ),
+        "unknown t_id CausalOutputProof must fail validation: {err_unk:?}"
     );
 }

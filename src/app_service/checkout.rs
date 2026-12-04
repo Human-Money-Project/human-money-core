@@ -36,6 +36,8 @@ pub struct CheckoutChallengeContext {
     #[serde(with = "humoco_proto::types::serde_hex_32")]
     pub target_child_lock: [u8; 32],
     #[serde(with = "humoco_proto::types::serde_hex_32")]
+    pub target_entry_hash: [u8; 32],
+    #[serde(with = "humoco_proto::types::serde_hex_32")]
     pub recipient_nonce: [u8; 32],
     pub init_deletable_at_ms: u64,
     pub manifest: AnchorManifest,
@@ -336,15 +338,6 @@ impl AppService {
                     ));
                 }
 
-                // Validate all carried CausalOutputProofs against L1.
-                for tx in &voucher.transactions {
-                    let proof = bundle
-                        .causal_outputs
-                        .get(&tx.t_id)
-                        .ok_or_else(|| invalid("bundle missing CausalOutputProof for hop"))?;
-                    crate::services::l2_causality::validate_output_proof(voucher, tx, proof)?;
-                }
-
                 // Validate any carried QuorumCertificates (0..m) against their exact declared committee revision.
                 for qc in &bundle.quorum_certificates {
                     if qc.verify_for_manifest(&manifest, &anchor_id).is_err() {
@@ -354,10 +347,57 @@ impl AppService {
                     }
                 }
 
+                // Validate every CausalOutputProof present in the bundle (even if its hop is QC-confirmed).
+                for (t_id, proof) in &bundle.causal_outputs {
+                    let Some(tx) = voucher.transactions.iter().find(|t| t.t_id == *t_id) else {
+                        return Err(invalid("bundle contains unknown CausalOutputProof"));
+                    };
+                    crate::services::l2_causality::validate_output_proof(voucher, tx, proof)?;
+                }
+
+                // Merge bundle + cached wallet sidecars once, then require valid proofs for every hop
+                // from the earliest unconfirmed frontier (clamped to terminal hop) onward.
+                let sidecars = l2_gateway::merge_verified_voucher_l2_sidecars(
+                    voucher,
+                    &anchor_id,
+                    &manifest,
+                    &bundle,
+                    Some(&wallet.profile),
+                );
+                let first_unconfirmed = l2_gateway::first_unconfirmed_hop_index(
+                    voucher,
+                    &manifest,
+                    &sidecars.quorum_certificates,
+                )?;
+                let required_from =
+                    first_unconfirmed.min(voucher.transactions.len().saturating_sub(1));
+                for tx in &voucher.transactions[required_from..] {
+                    let proof = sidecars
+                        .causal_outputs
+                        .get(&tx.t_id)
+                        .ok_or_else(|| invalid("bundle missing CausalOutputProof for hop"))?;
+                    crate::services::l2_causality::validate_output_proof(voucher, tx, proof)?;
+                }
+
                 let target_ds_tag = l2_gateway::derive_challenge_tag_bytes(last)?;
                 let target_slot = derive_slot(&anchor_id, &target_ds_tag);
                 let target_child_lock =
                     crate::services::crypto::decode_bs58_fixed::<32>(&last.t_id, "last.t_id")?;
+                let last_idx = voucher.transactions.len() - 1;
+                let root_mig_sig = if last_idx == 0 {
+                    sidecars.init_mig_sig
+                } else {
+                    None
+                };
+                let target_entry_hash = l2_gateway::build_hop_lock_entry(
+                    voucher,
+                    last_idx,
+                    &sidecars.causal_outputs,
+                    root_mig_sig,
+                    0,
+                )?
+                .entry_hash()
+                .map_err(invalid)?;
                 let l2_deadline_ms = l2_gateway::compute_l2_deadline_ms(
                     voucher,
                     &identity.user_id,
@@ -372,6 +412,7 @@ impl AppService {
                     anchor_id,
                     target_slot,
                     target_child_lock,
+                    target_entry_hash,
                     recipient_nonce: nonce,
                     init_deletable_at_ms,
                     manifest,
@@ -634,13 +675,37 @@ impl AppService {
                     return TransactionOutcome::Rollback(invalid("purchase challenge expired"));
                 }
 
+                let eval_receipts: std::borrow::Cow<'_, [LockReceipt]> =
+                    if receipts.iter().any(|r| {
+                        r.kind == humoco_proto::LockReceiptKind::ConflictSeen
+                            && r.slot != purchase.context.target_slot
+                    }) {
+                        let sidecars = l2_gateway::merge_verified_voucher_l2_sidecars(
+                            &voucher_for_eval,
+                            &purchase.context.anchor_id,
+                            &purchase.context.manifest,
+                            &bundle,
+                            Some(&wallet.profile),
+                        );
+                        let mut combined = receipts.to_vec();
+                        for qc in sidecars.quorum_certificates {
+                            if qc.slot != purchase.context.target_slot {
+                                combined.extend(qc.receipts);
+                            }
+                        }
+                        std::borrow::Cow::Owned(combined)
+                    } else {
+                        std::borrow::Cow::Borrowed(receipts)
+                    };
+
                 let eval_outcome = l2_gateway::evaluate_bundle_checkout(
                     &voucher_for_eval,
                     &purchase.context.manifest,
                     &purchase.context.target_slot,
                     &purchase.context.target_child_lock,
+                    &purchase.context.target_entry_hash,
                     &purchase.context.recipient_nonce,
-                    receipts,
+                    eval_receipts.as_ref(),
                     &identity.user_id,
                     base_trusted_servers,
                     independently_pinned_creator_keys,
@@ -1035,7 +1100,7 @@ mod tests {
                     bucket: humoco_proto::derive_bucket(&ctx.anchor_id, &lock_pub),
                     slot: ctx.target_slot,
                     child_lock: ctx.target_child_lock,
-                    entry_hash: [0x55; 32],
+                    entry_hash: ctx.target_entry_hash,
                     retain_until_quarter: ctx.manifest.retain_until_quarter,
                     manifest_revision: ctx.manifest.revision,
                     write_seq: 1,
@@ -1083,7 +1148,7 @@ mod tests {
                     bucket: humoco_proto::derive_bucket(&ctx.anchor_id, &lock_pub),
                     slot: ctx.target_slot,
                     child_lock: ctx.target_child_lock,
-                    entry_hash: [0x55; 32],
+                    entry_hash: ctx.target_entry_hash,
                     retain_until_quarter: ctx.manifest.retain_until_quarter,
                     manifest_revision: ctx.manifest.revision,
                     write_seq: 1,
@@ -1567,5 +1632,175 @@ mod tests {
                 .unwrap(),
             proc.header.bundle_id.as_bytes()
         );
+    }
+
+    #[test]
+    fn complete_checkout_purchase_binds_target_entry_hash_and_heals_ancestor_via_bundle_qc() {
+        let mut fix = checkout_fixture();
+        let tx_res1 = create_anchored_bundle(&mut fix);
+        let intent = fix
+            .sender
+            .unresolved_l2_send_intents()
+            .unwrap()
+            .pop()
+            .unwrap();
+        let e0 = intent.entries[0].clone();
+        let e1 = intent.entries[1].clone();
+        let init_t_id = fix
+            .sender
+            .with_wallet(|w| {
+                w.voucher_store
+                    .vouchers
+                    .values()
+                    .next()
+                    .unwrap()
+                    .voucher
+                    .transactions[0]
+                    .t_id
+                    .clone()
+            })
+            .unwrap();
+        let mut qcs_sender = Vec::new();
+        for e in [&e0, &e1] {
+            let eh = e.entry_hash().unwrap();
+            let rs: Vec<LockReceipt> = fix.server_keys[1..3]
+                .iter()
+                .map(|sk| {
+                    let lp = sk.verifying_key().to_bytes();
+                    let mut r = LockReceipt {
+                        kind: LockReceiptKind::FirstWrite,
+                        lock_pub: lp,
+                        bucket: humoco_proto::derive_bucket(&fix.anchor_id, &lp),
+                        slot: e.slot,
+                        child_lock: e.child_lock,
+                        entry_hash: eh,
+                        retain_until_quarter: fix.manifest.retain_until_quarter,
+                        manifest_revision: fix.manifest.revision,
+                        write_seq: 1,
+                        bucket_head: [0x11; 32],
+                        recipient_nonce: [0x21; 32],
+                        sig: [0; 64],
+                    };
+                    r.sig = sk.sign(&r.digest()).to_bytes();
+                    r
+                })
+                .collect();
+            qcs_sender.push(humoco_proto::QuorumCertificate {
+                slot: e.slot,
+                child_lock: e.child_lock,
+                receipts: rs,
+            });
+        }
+        fix.sender
+            .record_l2_quorum_certificates(&init_t_id, qcs_sender, Some(fix.sender_pw))
+            .unwrap();
+
+        let rec1 = fix
+            .receiver
+            .receive_bundle(&tx_res1, &fix.standards, None, Some(fix.receiver_pw), false)
+            .unwrap();
+        let tx_res2 = fix
+            .receiver
+            .create_transfer_bundle_with_l2_intents(
+                crate::wallet::types::MultiTransferRequest::new(
+                    fix.sender_id.clone(),
+                    vec![crate::wallet::types::SourceTransfer {
+                        local_instance_id: rec1.involved_vouchers[0].clone(),
+                        amount_to_send: "50.00".into(),
+                    }],
+                ),
+                &fix.standards,
+                None,
+                Some(fix.receiver_pw),
+                0,
+            )
+            .unwrap();
+
+        let now_ms = crate::services::utils::current_unix_timestamp_ms();
+        let (ctx_pow0, _) = fix
+            .sender
+            .prepare_checkout_requests(
+                "p-bind-0",
+                &tx_res2.bundle_bytes,
+                0,
+                now_ms,
+                &HashMap::new(),
+                Some(fix.sender_pw),
+            )
+            .unwrap();
+        let (ctx_pow8, _) = fix
+            .sender
+            .prepare_checkout_requests(
+                "p-bind-8",
+                &tx_res2.bundle_bytes,
+                8,
+                now_ms,
+                &HashMap::new(),
+                Some(fix.sender_pw),
+            )
+            .unwrap();
+        assert_eq!(
+            ctx_pow0.target_entry_hash, ctx_pow8.target_entry_hash,
+            "target_entry_hash must be PoW-invariant"
+        );
+
+        let all_trusted: Vec<LockPubKey> = fix
+            .server_keys
+            .iter()
+            .map(|k| k.verifying_key().to_bytes())
+            .collect();
+        let mut wrong_eh = sign_receipts(&fix, &ctx_pow0);
+        wrong_eh[0].entry_hash = [0x99; 32];
+        wrong_eh[0].sig = fix.server_keys[1].sign(&wrong_eh[0].digest()).to_bytes();
+        assert!(matches!(
+            fix.sender.complete_checkout_purchase(
+                "p-bind-0",
+                &tx_res2.bundle_bytes,
+                &wrong_eh,
+                &all_trusted,
+                &[],
+                &fix.standards,
+                now_ms + 50,
+                Some(fix.sender_pw)
+            ),
+            Err(Error::Validation(
+                crate::error::ValidationError::SecurityViolation(_)
+            ))
+        ));
+
+        // Add ancestor ConflictSeen on e1.slot alongside valid s1+s2 target FirstWrite; heals via bundle QC!
+        let mut with_healed_conflict = sign_receipts(&fix, &ctx_pow0);
+        let sk1 = &fix.server_keys[1];
+        let lp1 = sk1.verifying_key().to_bytes();
+        let mut anc_c = LockReceipt {
+            kind: LockReceiptKind::ConflictSeen,
+            lock_pub: lp1,
+            bucket: humoco_proto::derive_bucket(&fix.anchor_id, &lp1),
+            slot: e1.slot,
+            child_lock: [0xFE; 32],
+            entry_hash: [0xFD; 32],
+            retain_until_quarter: fix.manifest.retain_until_quarter,
+            manifest_revision: fix.manifest.revision,
+            write_seq: 2,
+            bucket_head: [0x77; 32],
+            recipient_nonce: ctx_pow0.recipient_nonce,
+            sig: [0; 64],
+        };
+        anc_c.sig = sk1.sign(&anc_c.digest()).to_bytes();
+        with_healed_conflict.push(anc_c);
+        let comp = fix
+            .sender
+            .complete_checkout_purchase(
+                "p-bind-0",
+                &tx_res2.bundle_bytes,
+                &with_healed_conflict,
+                &all_trusted,
+                &[],
+                &fix.standards,
+                now_ms + 60,
+                Some(fix.sender_pw),
+            )
+            .expect("healed ancestor ConflictSeen backed by bundle QC must succeed");
+        assert!(comp.newly_committed);
     }
 }

@@ -210,7 +210,7 @@ impl AppService {
                 if !committee.contains(&r.lock_pub)
                     || r.bucket != derive_bucket(&intent_snapshot.anchor_id, &r.lock_pub)
                     || r.recipient_nonce != *expected_nonce
-                    || r.write_seq == 0
+                    || (r.kind == LockReceiptKind::FirstWrite && r.write_seq == 0)
                     || r.retain_until_quarter != intent_snapshot.manifest.retain_until_quarter
                     || r.manifest_revision != intent_snapshot.manifest.revision
                     || !r.verify_signature()
@@ -1533,5 +1533,56 @@ mod tests {
         );
         assert_eq!(waves[1][0].1.quorum_certificates.len(), 1);
         assert_eq!(waves[1][0].1.quorum_certificates[0].slot, wave1_slot);
+    }
+
+    #[test]
+    fn record_intent_server_receipts_accepts_verified_conflict_seen_with_write_seq_zero() {
+        let dir = tempdir().unwrap();
+        let (mut app, keys, manifest, standards) = intent_fixture(dir.path());
+        let local_id = app
+            .with_wallet(|w| w.voucher_store.vouchers.keys().next().cloned())
+            .unwrap()
+            .unwrap();
+        app.create_transfer_bundle_with_l2_intents(
+            crate::wallet::types::MultiTransferRequest::new(
+                ACTORS.bob.identity.user_id.clone(),
+                vec![crate::wallet::types::SourceTransfer {
+                    local_instance_id: local_id.clone(),
+                    amount_to_send: "40.00".into(),
+                }],
+            ),
+            &standards,
+            None,
+            Some("pw"),
+            0,
+        )
+        .unwrap();
+        let intent = app.pending_l2_send_intent(&local_id).unwrap();
+        let target = intent.entries.last().unwrap();
+        let nonce = [0x33; 32];
+        let sk0 = &keys[0];
+        let lp0 = sk0.verifying_key().to_bytes();
+        let mut c0 = LockReceipt {
+            kind: LockReceiptKind::ConflictSeen,
+            lock_pub: lp0,
+            bucket: derive_bucket(&intent.anchor_id, &lp0),
+            slot: target.slot,
+            child_lock: [0xAB; 32],
+            entry_hash: [0xCD; 32],
+            retain_until_quarter: manifest.retain_until_quarter,
+            manifest_revision: manifest.revision,
+            write_seq: 0,
+            bucket_head: [0x11; 32],
+            recipient_nonce: nonce,
+            sig: [0; 64],
+        };
+        c0.sig = sk0.sign(&c0.digest()).to_bytes();
+        let (term, _) = app
+            .record_intent_server_receipts(&local_id, &nonce, &[c0], None, 0, 999, Some("pw"))
+            .unwrap();
+        assert!(
+            matches!(term, Some(IntentTerminalResolution::Conflicted { .. })),
+            "ConflictSeen with write_seq == 0 must resolve intent as Conflicted, got: {term:?}"
+        );
     }
 }

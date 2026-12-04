@@ -199,6 +199,7 @@ fn api_app_service_lifecycle_with_passphrase() {
             "any-new-password",
             MnemonicLanguage::English,
             "test-id".to_string(),
+            None,
         )
         .expect_err(
             "Recovery with mnemonic only (when passphrase was used for creation) should fail.",
@@ -302,6 +303,7 @@ fn api_app_service_password_recovery() {
             new_password,
             MnemonicLanguage::English,
             "test-id".to_string(),
+            None,
         )
         .expect_err("Recovery with wrong mnemonic must fail");
     assert!(
@@ -325,6 +327,7 @@ fn api_app_service_password_recovery() {
             new_password,
             MnemonicLanguage::English,
             "test-id".to_string(),
+            None,
         )
         .expect("Recovery with correct mnemonic should succeed");
     assert!(
@@ -386,6 +389,7 @@ fn api_app_service_password_recovery_with_passphrase() {
             new_password,
             MnemonicLanguage::English,
             "test-id".to_string(),
+            None,
         )
         .expect_err("Recovery without the correct passphrase should fail");
     assert!(
@@ -402,6 +406,7 @@ fn api_app_service_password_recovery_with_passphrase() {
             new_password,
             MnemonicLanguage::English,
             "test-id".to_string(),
+            None,
         )
         .expect("Recovery with correct passphrase should succeed");
 

@@ -727,3 +727,86 @@ fn test_cli_freetaler_requires_test_voucher_flag() {
     ]);
     assert_eq!(ok_data["status"], "Active");
 }
+
+#[test]
+fn test_cli_tx_send_uses_v8_selection_prioritizing_boomerang_over_larger_neutral_voucher() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let cli = CliRunner::new(tmp.path().to_path_buf());
+    cli.create_simple_profile("Alice", "1");
+    cli.create_simple_profile("Bob", "1");
+    cli.create_simple_profile("Charlie", "1");
+
+    // 1. Charlie creates 80.00 (neutral) -> sends to Alice
+    let c80 = cli.run_ok(&[
+        "voucher",
+        "create",
+        "--profile",
+        "Charlie",
+        "--standard",
+        "freetaler",
+        "--amount",
+        "80.00",
+        "--validity",
+        "P1Y",
+        "--test-voucher",
+    ]);
+    let c_id = c80["local_instance_id"].as_str().unwrap().to_string();
+    let ca_bundle = tmp.path().join("ca.humoco");
+    cli.send_and_receive(&ca_bundle, "Charlie", "Alice", "freetaler", "80.00");
+
+    // 2. Bob creates 50.00 -> sends to Alice (boomerang source when Alice pays Bob)
+    cli.run_ok(&[
+        "voucher",
+        "create",
+        "--profile",
+        "Bob",
+        "--standard",
+        "freetaler",
+        "--amount",
+        "50.00",
+        "--validity",
+        "P1Y",
+        "--test-voucher",
+    ]);
+    let ba_bundle = tmp.path().join("ba.humoco");
+    cli.send_and_receive(&ba_bundle, "Bob", "Alice", "freetaler", "50.00");
+
+    let alice_before = cli.run_ok(&["voucher", "list", "--profile", "Alice"]);
+    let bob_boomerang_lid = alice_before
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["current_amount"] == "50.00")
+        .expect("50.00 Bob voucher at Alice")["local_instance_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let charlie_neutral_lid = alice_before
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["current_amount"] == "80.00")
+        .expect("80.00 Charlie voucher at Alice")["local_instance_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _ = c_id;
+
+    // 3. Alice pays Bob 40.00: V8 prefers the 50.00 Bob-creator/boomerang voucher (closing loop to creator),
+    // whereas naive descending amount sort (`select_source_transfers`) would grab 80.00 Charlie first!
+    let ab_pay = tmp.path().join("ab_pay.humoco");
+    cli.send_and_receive(&ab_pay, "Alice", "Bob", "freetaler", "40.00");
+
+    let alice_after = cli.run_ok(&["voucher", "list", "--profile", "Alice"]);
+    let active_after: Vec<String> = alice_after
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|v| v["status"] == "Active")
+        .map(|v| v["local_instance_id"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        active_after.contains(&charlie_neutral_lid),
+        "V8 coin selection must spare Charlie's 80.00 neutral voucher and spend Bob's 50.00 boomerang voucher first; active after: {active_after:?}, spent boomerang lid: {bob_boomerang_lid}"
+    );
+}

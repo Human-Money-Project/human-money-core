@@ -592,9 +592,43 @@ fn historical_junk_shard_must_not_evade_attribution_through_a_sockpuppet() {
     let mut forwarded =
         human_money_core::test_utils::sign_proof_fingerprints(&mut foreign_txs, &foreign_key);
     forwarded.push(valid_fork_fp);
+    let carrier0 = human_money_core::models::voucher::Voucher::create_with_key(
+        human_money_core::models::voucher::NewVoucherData {
+            creator_profile: human_money_core::models::profile::PublicProfile {
+                id: Some(victim.user_id.clone()),
+                ..Default::default()
+            },
+            nominal_value: human_money_core::models::voucher::ValueDefinition {
+                amount: "10".into(),
+                unit: standard.immutable.blueprint.unit.clone(),
+                ..Default::default()
+            },
+            validity_duration: Some("P3Y".into()),
+            ..Default::default()
+        },
+        standard,
+        &human_money_core::services::crypto::get_hash(
+            human_money_core::services::utils::to_canonical_json(&standard.immutable).unwrap(),
+        ),
+        &victim.signing_key,
+    )
+    .unwrap();
+    let carrier_key =
+        human_money_core::test_utils::derive_holder_key(&carrier0, &victim.signing_key);
+    let (carrier, _) = human_money_core::models::voucher::Voucher::create_transaction(
+        &carrier0,
+        standard,
+        &victim.user_id,
+        &victim.signing_key,
+        &carrier_key,
+        &alice.user_id,
+        "10",
+        None,
+    )
+    .unwrap();
     let (wire, _) = human_money_core::services::bundle_processor::create_and_encrypt_bundle(
         victim,
-        vec![],
+        vec![carrier],
         &alice.user_id,
         None,
         forwarded,

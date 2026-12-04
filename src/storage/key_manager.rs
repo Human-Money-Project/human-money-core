@@ -68,6 +68,9 @@ pub(crate) fn get_file_key_with_secondary(
 ) -> Result<zeroize::Zeroizing<Vec<u8>>, StorageError> {
     match auth {
         AuthMethod::Password(password) => {
+            if password.is_empty() {
+                return Err(StorageError::EmptyPassword);
+            }
             let password_key = zeroize::Zeroizing::new(derive_key_from_password(
                 password,
                 &container.password_kdf_salt,

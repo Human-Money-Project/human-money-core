@@ -71,12 +71,18 @@ impl Wallet {
             .get(&anchor_hex)
             .cloned()
             .ok_or_else(|| invalid("missing AnchorManifest for voucher layer2_anchor"))?;
-        let genesis_tickets = self
+        let stored_tickets = self
             .profile
             .l2_genesis_tickets
             .get(&anchor_hex)
-            .cloned()
-            .unwrap_or_default();
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        let genesis_tickets = crate::services::l2_gateway::filter_valid_genesis_tickets_for_voucher(
+            stored_tickets,
+            voucher,
+            &anchor_id,
+            &manifest,
+        );
 
         let root = voucher
             .transactions

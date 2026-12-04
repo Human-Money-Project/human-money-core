@@ -603,10 +603,12 @@ mod security_audit_module_01 {
 
         // Attacker ships the poison inside an otherwise harmless bundle.
         let (hacker_wallet, hacker_identity) = hacker.get_unlocked_mut_for_test();
+        let (carrier, carrier_uuid, carrier_toml) =
+            make_gossip_carrier(hacker_identity, &id_victim);
         let (poison_bundle, _) = hacker_wallet
             .create_and_encrypt_transaction_bundle(
                 hacker_identity,
-                vec![],
+                vec![carrier],
                 &id_victim,
                 None,
                 vec![poison_fp],
@@ -615,16 +617,21 @@ mod security_audit_module_01 {
             )
             .expect("attacker bundle creation failed");
 
-        // Victim processes the hostile fingerprint-only bundle.
+        // Victim processes the hostile gossip bundle alongside the carrier voucher.
+        let mut rx_standards = standards_map.clone();
+        rx_standards.insert(carrier_uuid, carrier_toml);
         victim.unlock_session(PASSWORD, 300).unwrap();
         victim
-            .receive_bundle(&poison_bundle, &standards_map, None, Some(PASSWORD), false)
+            .receive_bundle(&poison_bundle, &rx_standards, None, Some(PASSWORD), false)
             .expect("processing a fingerprint-only bundle must succeed");
 
         // SECURE INVARIANT (Soll-Verhalten): the victim's voucher must NOT be
         // quarantined by unauthenticated gossip data.
+        let target_uuids: Vec<String> = standards_map.keys().cloned().collect();
         let status_after = victim
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+            .with_wallet_and_identity(|w, id| {
+                w.list_vouchers(Some(id), Some(&target_uuids), None, None)
+            })
             .unwrap()[0]
             .status
             .clone();
@@ -1234,10 +1241,12 @@ mod security_audit_module_01 {
             setup_service_with_profile(dir.path(), &ACTORS.hacker, "H10", PASSWORD);
         hacker.unlock_session(PASSWORD, 300).unwrap();
         let (hacker_wallet, hacker_identity) = hacker.get_unlocked_mut_for_test();
+        let (carrier, carrier_uuid, carrier_toml) =
+            make_gossip_carrier(hacker_identity, &victim_did);
         let (poison_bundle, _) = hacker_wallet
             .create_and_encrypt_transaction_bundle(
                 hacker_identity,
-                vec![],
+                vec![carrier],
                 &victim_did,
                 None,
                 vec![poison_fp],
@@ -1246,16 +1255,12 @@ mod security_audit_module_01 {
             )
             .expect("attacker bundle creation failed");
 
-        // Victim processes the hostile fingerprint-only bundle.
+        // Victim processes the hostile gossip bundle alongside the carrier voucher.
+        let mut rx_standards = standards_map_for(standard_def, &standard_toml);
+        rx_standards.insert(carrier_uuid, carrier_toml);
         victim.unlock_session(PASSWORD, 300).unwrap();
         victim
-            .receive_bundle(
-                &poison_bundle,
-                &standards_map_for(standard_def, &standard_toml),
-                None,
-                Some(PASSWORD),
-                false,
-            )
+            .receive_bundle(&poison_bundle, &rx_standards, None, Some(PASSWORD), false)
             .expect("processing a fingerprint-only bundle must succeed");
 
         // SECURE INVARIANT (Soll-Verhalten): unverified gossip must never
@@ -2028,8 +2033,11 @@ mod security_audit_module_01 {
         // SECURE INVARIANT (Soll-Verhalten): a decrypted timestamp of 1970
         // (+1 microsecond-scale) is implausible for a genuine transaction —
         // the candidate must be discarded and the honest branch stays Active.
+        let target_uuids: Vec<String> = standards_map.keys().cloned().collect();
         let status_after = victim
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+            .with_wallet_and_identity(|w, id| {
+                w.list_vouchers(Some(id), Some(&target_uuids), None, None)
+            })
             .unwrap()[0]
             .status
             .clone();
@@ -2311,7 +2319,51 @@ mod security_audit_module_01 {
         )
     }
 
-    /// Sends fingerprint-only gossip to `victim` as the hacker actor.
+    /// Creates a minimal valid carrier voucher using an isolated standard UUID so
+    /// gossip tests satisfy `#14b-Spam` (`>= 1` voucher) without colliding with target vouchers.
+    fn make_gossip_carrier(
+        sender: &human_money_core::models::profile::UserIdentity,
+        recipient_id: &str,
+    ) -> (human_money_core::Voucher, String, String) {
+        let (carrier_std, carrier_hash) =
+            human_money_core::test_utils::create_custom_standard(&REGULAR_TEST_STANDARD.0, |_| {});
+        let v0 = human_money_core::Voucher::create_with_key(
+            human_money_core::models::voucher::NewVoucherData {
+                creator_profile: human_money_core::models::profile::PublicProfile {
+                    id: Some(sender.user_id.clone()),
+                    ..Default::default()
+                },
+                nominal_value: human_money_core::models::voucher::ValueDefinition {
+                    amount: "10".into(),
+                    unit: carrier_std.immutable.blueprint.unit.clone(),
+                    ..Default::default()
+                },
+                validity_duration: Some("P3Y".into()),
+                ..Default::default()
+            },
+            &carrier_std,
+            &carrier_hash,
+            &sender.signing_key,
+        )
+        .unwrap();
+        let hk = human_money_core::test_utils::derive_holder_key(&v0, &sender.signing_key);
+        let (carrier, _) = human_money_core::Voucher::create_transaction(
+            &v0,
+            &carrier_std,
+            &sender.user_id,
+            &sender.signing_key,
+            &hk,
+            recipient_id,
+            "10",
+            None,
+        )
+        .unwrap();
+        let uuid = carrier_std.immutable.identity.uuid.clone();
+        let toml = toml::to_string(&carrier_std).unwrap();
+        (carrier, uuid, toml)
+    }
+
+    /// Sends gossip accompanied by a neutral carrier voucher to `victim` as the hacker actor.
     fn send_gossip(
         victim: &mut human_money_core::app_service::AppService,
         hacker: &mut human_money_core::app_service::AppService,
@@ -2321,10 +2373,11 @@ mod security_audit_module_01 {
     ) {
         hacker.unlock_session(PASSWORD, 300).unwrap();
         let (hw, hidentity) = hacker.get_unlocked_mut_for_test();
+        let (carrier, carrier_uuid, carrier_toml) = make_gossip_carrier(hidentity, id_victim);
         let (bundle, _) = hw
             .create_and_encrypt_transaction_bundle(
                 hidentity,
-                vec![],
+                vec![carrier],
                 id_victim,
                 None,
                 fps,
@@ -2332,9 +2385,11 @@ mod security_audit_module_01 {
                 None,
             )
             .expect("gossip bundle creation failed");
+        let mut rx_standards = standards_map.clone();
+        rx_standards.insert(carrier_uuid, carrier_toml);
         victim.unlock_session(PASSWORD, 300).unwrap();
         victim
-            .receive_bundle(&bundle, standards_map, None, Some(PASSWORD), false)
+            .receive_bundle(&bundle, &rx_standards, None, Some(PASSWORD), false)
             .expect("processing gossip bundle must succeed");
     }
 
@@ -2380,8 +2435,11 @@ mod security_audit_module_01 {
             &standards_map,
         );
 
+        let target_uuids: Vec<String> = standards_map.keys().cloned().collect();
         let status_after = victim
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+            .with_wallet_and_identity(|w, id| {
+                w.list_vouchers(Some(id), Some(&target_uuids), None, None)
+            })
             .unwrap()[0]
             .status
             .clone();
@@ -2426,8 +2484,11 @@ mod security_audit_module_01 {
             &standards_map,
         );
 
+        let target_uuids: Vec<String> = standards_map.keys().cloned().collect();
         let status_after = victim
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+            .with_wallet_and_identity(|w, id| {
+                w.list_vouchers(Some(id), Some(&target_uuids), None, None)
+            })
             .unwrap()[0]
             .status
             .clone();
@@ -2536,8 +2597,11 @@ mod security_audit_module_01 {
             &standards_map,
         );
 
+        let target_uuids: Vec<String> = standards_map.keys().cloned().collect();
         let status_after = victim
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+            .with_wallet_and_identity(|w, id| {
+                w.list_vouchers(Some(id), Some(&target_uuids), None, None)
+            })
             .unwrap()[0]
             .status
             .clone();

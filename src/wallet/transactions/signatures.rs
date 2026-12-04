@@ -396,7 +396,7 @@ impl Wallet {
             )
         };
 
-        let incoming_tickets = signature.genesis_tickets.clone();
+        let mut incoming_tickets = signature.genesis_tickets.clone();
         if !incoming_tickets.is_empty() {
             Self::validate_detached_genesis_tickets(
                 &incoming_tickets,
@@ -413,19 +413,11 @@ impl Wallet {
             let committees_opt = manifest_opt.and_then(|m| m.verified_committees().ok());
 
             for ticket in &incoming_tickets {
-                if let Some(manifest) = manifest_opt {
-                    if ticket.retain_until_quarter != manifest.retain_until_quarter {
-                        return Err(VoucherCoreError::Validation(
-                            ValidationError::SecurityViolation(
-                                "DetachedSignature GenesisTicket retain_until_quarter mismatches manifest"
-                                    .into(),
-                            ),
-                        ));
-                    }
-                    let in_committee = committees_opt
+                if manifest_opt.is_some() {
+                    let in_any_committee = committees_opt
                         .as_ref()
                         .is_some_and(|cs| cs.iter().any(|c| c.members.contains(&ticket.lock_pub)));
-                    if !in_committee {
+                    if !in_any_committee {
                         return Err(VoucherCoreError::Validation(
                             ValidationError::SecurityViolation(
                                 "DetachedSignature GenesisTicket lock_pub is not in voucher committee"
@@ -434,6 +426,20 @@ impl Wallet {
                         ));
                     }
                 }
+            }
+            if let Some(manifest) = manifest_opt
+                && manifest.verify_anchor_id(&anchor_id).is_ok()
+            {
+                let ds = crate::services::crypto::decode_bs58_fixed::<32>(&init_t_id, "init.t_id")?;
+                let root_slot = humoco_proto::derive_slot(&anchor_id, &ds);
+                incoming_tickets.retain(|ticket| {
+                    crate::services::l2_gateway::is_valid_genesis_ticket_for_manifest_and_slots(
+                        ticket,
+                        &anchor_id,
+                        manifest,
+                        &[root_slot],
+                    )
+                });
             }
         }
 
@@ -473,10 +479,11 @@ impl Wallet {
                 .entry(anchor_hex)
                 .or_default();
             for ticket in incoming_tickets {
-                if let Some(existing) = stored
-                    .iter_mut()
-                    .find(|e| e.anchor_id == ticket.anchor_id && e.lock_pub == ticket.lock_pub)
-                {
+                if let Some(existing) = stored.iter_mut().find(|e| {
+                    e.anchor_id == ticket.anchor_id
+                        && e.lock_pub == ticket.lock_pub
+                        && e.bound_root_slot == ticket.bound_root_slot
+                }) {
                     if ticket.issued_at >= existing.issued_at {
                         *existing = ticket;
                     }
@@ -544,10 +551,10 @@ impl Wallet {
             .as_ref()
             .ok_or_else(|| crate::Error::Wallet(crate::error::WalletError::MissingCreatorId))?;
         let is_creator = match (
-            crate::services::crypto::ValidatedUserId::parse(&identity.user_id),
-            crate::services::crypto::ValidatedUserId::parse(creator_id),
+            crate::services::crypto::ValidatedUserId::parse_exact(&identity.user_id),
+            crate::services::crypto::ValidatedUserId::parse_exact(creator_id),
         ) {
-            (Ok(vi), Ok(vc)) => vi.same_root_identity(&vc),
+            (Ok(vi), Ok(vc)) => vi.as_str() == vc.as_str(),
             _ => false,
         };
         if !is_creator {

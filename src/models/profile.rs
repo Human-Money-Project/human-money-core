@@ -579,6 +579,7 @@ mod tests {
             anchor_id: [1u8; 32],
             target_slot: [2u8; 32],
             target_child_lock: [3u8; 32],
+            target_entry_hash: [5u8; 32],
             recipient_nonce: [4u8; 32],
             init_deletable_at_ms: l2_deadline_ms,
             manifest: AnchorManifest {

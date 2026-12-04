@@ -556,6 +556,7 @@ fn test_core021_3rev_chain_drawer_voucher_and_monotonic_manifest() {
         &rev4,
         &slot0,
         &child0,
+        &eh0,
         &nonce_now,
         &rcpts_rev4,
         creator_id.user_id.as_str(),

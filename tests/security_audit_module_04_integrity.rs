@@ -1885,11 +1885,45 @@ fn sa04_10_fingerprint_ingress_must_bind_to_local_input_context() {
         .collect();
 
     hacker.unlock_session(password, 300).unwrap();
+    let (carrier_std, carrier_hash) =
+        human_money_core::test_utils::create_custom_standard(&REGULAR_TEST_STANDARD.0, |_| {});
+    let carrier_toml = toml::to_string(&carrier_std).unwrap();
     let (attack_bundle, _) = {
         let (hw, hidentity) = hacker.get_unlocked_mut_for_test();
+        let c0 = Voucher::create_with_key(
+            human_money_core::models::voucher::NewVoucherData {
+                creator_profile: human_money_core::models::profile::PublicProfile {
+                    id: Some(hidentity.user_id.clone()),
+                    ..Default::default()
+                },
+                nominal_value: human_money_core::models::voucher::ValueDefinition {
+                    amount: "10".into(),
+                    unit: carrier_std.immutable.blueprint.unit.clone(),
+                    ..Default::default()
+                },
+                validity_duration: Some("P3Y".into()),
+                ..Default::default()
+            },
+            &carrier_std,
+            &carrier_hash,
+            &hidentity.signing_key,
+        )
+        .unwrap();
+        let hk = human_money_core::test_utils::derive_holder_key(&c0, &hidentity.signing_key);
+        let (carrier, _) = Voucher::create_transaction(
+            &c0,
+            &carrier_std,
+            &hidentity.user_id,
+            &hidentity.signing_key,
+            &hk,
+            &id_victim,
+            "10",
+            None,
+        )
+        .unwrap();
         hw.create_and_encrypt_transaction_bundle(
             hidentity,
-            vec![],
+            vec![carrier],
             &id_victim,
             None,
             attack_fps,
@@ -1898,13 +1932,18 @@ fn sa04_10_fingerprint_ingress_must_bind_to_local_input_context() {
         )
         .expect("attacker gossip bundle creation failed")
     };
+    let mut rx_standards = standards_map.clone();
+    rx_standards.insert(carrier_std.immutable.identity.uuid.clone(), carrier_toml);
     victim.unlock_session(password, 300).unwrap();
     victim
-        .receive_bundle(&attack_bundle, &standards_map, None, Some(password), false)
-        .expect("processing a fingerprint-only gossip bundle must succeed");
+        .receive_bundle(&attack_bundle, &rx_standards, None, Some(password), false)
+        .expect("processing a gossip bundle must succeed");
 
+    let target_uuids: Vec<String> = standards_map.keys().cloned().collect();
     let status_after = victim
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| {
+            w.list_vouchers(Some(id), Some(&target_uuids), None, None)
+        })
         .unwrap()[0]
         .status
         .clone();

@@ -1340,7 +1340,7 @@ impl AppService {
         }
 
         let identity = self.get_identity()?;
-        let container: SecureContainer = serde_json::from_slice(container_bytes)?;
+        let container = SecureContainer::from_json_bytes(container_bytes)?;
 
         if container.c != PayloadType::TrustAssertion {
             return Err(Error::InvalidPayloadType);
@@ -1353,6 +1353,15 @@ impl AppService {
         container.verify_integrity()?;
 
         let plaintext = container.open(Some(identity), password)?;
+        if plaintext.len() > crate::services::bundle_processor::MAX_DECRYPTED_BUNDLE_BYTES {
+            return Err(Error::Validation(
+                crate::error::ValidationError::InvalidTransaction(format!(
+                    "Decrypted trust container exceeds maximum allowed size ({} > {} bytes)",
+                    plaintext.len(),
+                    crate::services::bundle_processor::MAX_DECRYPTED_BUNDLE_BYTES
+                )),
+            ));
+        }
 
         let sender_id = extract_sender_id(&plaintext)?;
 
@@ -2412,5 +2421,125 @@ signature = "placeholder"
         assert!(!target_standards_dir.join(&uuid).exists());
         let updated_disk = fs::read_to_string(builtin_dir.join("standard.toml")).unwrap();
         assert_eq!(updated_disk, rev2_toml);
+    }
+
+    #[test]
+    fn open_trust_container_rejects_bad_schema_version_and_oversized_plaintext() {
+        use crate::PrivacyMode;
+        use crate::test_utils::ACTORS;
+        use tempfile::tempdir;
+        let dir_a = tempdir().unwrap();
+        let dir_b = tempdir().unwrap();
+        let (alice, _) = crate::test_utils::setup_service_with_profile(
+            dir_a.path(),
+            &ACTORS.alice,
+            "Alice",
+            "pw",
+        );
+        let (bob, _) =
+            crate::test_utils::setup_service_with_profile(dir_b.path(), &ACTORS.bob, "Bob", "pw");
+        let alice_id = alice.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+
+        let sealed = alice
+            .seal_trust_container(
+                b"hello",
+                ContainerConfig::TargetDid(
+                    bob.with_wallet(|w| w.get_user_id().to_string()).unwrap(),
+                    PrivacyMode::TrialDecryption,
+                ),
+                Some("pw"),
+            )
+            .unwrap();
+        let mut val_zero: serde_json::Value = serde_json::from_slice(&sealed).unwrap();
+        val_zero["schema_version"] = serde_json::json!(0);
+        let err_zero = bob
+            .open_trust_container(&serde_json::to_vec(&val_zero).unwrap(), None, |_| {
+                Ok(alice_id.clone())
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err_zero, Error::InvalidPayload(ref m) if m.contains("schema_version 0")),
+            "open_trust_container must reject schema_version 0 via InvalidPayload, got: {err_zero:?}"
+        );
+
+        let mut val_future: serde_json::Value = serde_json::from_slice(&sealed).unwrap();
+        val_future["schema_version"] = serde_json::json!(2);
+        let err_future = bob
+            .open_trust_container(&serde_json::to_vec(&val_future).unwrap(), None, |_| {
+                Ok(alice_id.clone())
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err_future, Error::UnsupportedFutureFormat { .. }),
+            "open_trust_container must reject schema_version 2 via UnsupportedFutureFormat, got: {err_future:?}"
+        );
+
+        // Exact plaintext boundary MAX_DECRYPTED_BUNDLE_BYTES succeeds, +1 fails.
+        let exact_plain = vec![b'y'; crate::services::bundle_processor::MAX_DECRYPTED_BUNDLE_BYTES];
+        let exact_plain_container = alice
+            .seal_trust_container(
+                &exact_plain,
+                ContainerConfig::Password("pw-exact".into()),
+                Some("pw"),
+            )
+            .unwrap();
+        assert_eq!(
+            bob.open_trust_container(&exact_plain_container, Some("pw-exact"), |_| Ok(
+                alice_id.clone()
+            ))
+            .unwrap()
+            .len(),
+            crate::services::bundle_processor::MAX_DECRYPTED_BUNDLE_BYTES
+        );
+
+        // Exact outer container boundary MAX_CONTAINER_BYTES succeeds, +1 fails before decryption.
+        let mut padded_ok = sealed.clone();
+        padded_ok.resize(crate::services::bundle_processor::MAX_CONTAINER_BYTES, b' ');
+        assert_eq!(
+            bob.open_trust_container(&padded_ok, None, |_| Ok(alice_id.clone()))
+                .unwrap(),
+            b"hello"
+        );
+        let mut padded_too_big = padded_ok;
+        padded_too_big.push(b' ');
+        let container_cap_err = bob
+            .open_trust_container(&padded_too_big, None, |_| Ok(alice_id.clone()))
+            .unwrap_err();
+        assert!(matches!(
+            container_cap_err,
+            Error::Validation(crate::error::ValidationError::InvalidTransaction(_))
+        ));
+
+        // Plaintext > MAX_DECRYPTED_BUNDLE_BYTES (2 MiB) whose encrypted JSON container is still < MAX_CONTAINER_BYTES (3 MiB)
+        let oversized_plain =
+            vec![b'x'; crate::services::bundle_processor::MAX_DECRYPTED_BUNDLE_BYTES + 1];
+        let oversized_container = alice
+            .seal_trust_container(
+                &oversized_plain,
+                ContainerConfig::Password("pw-cap".into()),
+                Some("pw"),
+            )
+            .unwrap();
+        assert!(
+            oversized_container.len() <= crate::services::bundle_processor::MAX_CONTAINER_BYTES
+        );
+        let mut invoked_extractor = false;
+        let size_err = bob
+            .open_trust_container(&oversized_container, Some("pw-cap"), |_| {
+                invoked_extractor = true;
+                Ok(alice_id.clone())
+            })
+            .unwrap_err();
+        assert!(
+            !invoked_extractor,
+            "extract_sender_id must not run on oversized plaintext"
+        );
+        assert!(
+            matches!(
+                size_err,
+                Error::Validation(crate::error::ValidationError::InvalidTransaction(_))
+            ),
+            "oversized decrypted trust payload must fail InvalidTransaction, got: {size_err:?}"
+        );
     }
 }
