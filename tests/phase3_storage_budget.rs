@@ -209,8 +209,12 @@ fn p3_17c1_shrinking_and_cleanup_escape_hatch_recovers_from_oversized_l1() {
         )
         .unwrap_err();
     assert!(
-        matches!(grow_err, Error::Storage(_)),
-        "growing L1 write above 16 MiB must fail closed, got {grow_err:?}"
+        matches!(
+            &grow_err,
+            Error::Storage(StorageError::StateConflict(msg))
+                if msg.contains("exceeds undo snapshot limit")
+        ),
+        "growing L1 write above 16 MiB must fail closed with scoped budget error, got {grow_err:?}"
     );
 
     // Shrinking recovery: `run_storage_cleanup` MUST succeed and bring L1 back under 16 MiB!
@@ -397,8 +401,191 @@ fn p3_17c1_restore_backup_enforces_per_file_and_l1_scope_budget() {
         )
         .unwrap_err();
     assert!(
-        matches!(err, Error::Storage(StorageError::IntegrityViolation(_))),
-        "oversized backup blob must be rejected before activation, got {err:?}"
+        matches!(
+            &err,
+            Error::Storage(StorageError::IntegrityViolation(msg))
+                if msg.contains("exceeds maximum file size limit")
+        ),
+        "oversized backup blob must be rejected by MAX_STORAGE_FILE_BYTES before activation, got {err:?}"
     );
     assert_eq!(dst_app.list_profiles().unwrap().len(), before_profiles);
+}
+
+fn seed_oversized_l1_wallet_18mib(
+    base_dir: &std::path::Path,
+    app: &mut AppService,
+    alice_id: &str,
+    with_newly_expired_active_voucher: bool,
+) {
+    let old_vu = (Utc::now()
+        - Duration::days(
+            365 * human_money_core::app_service::DEFAULT_ARCHIVE_GRACE_PERIOD_YEARS + 60,
+        ))
+    .to_rfc3339_opts(SecondsFormat::Micros, true);
+    let past_vu = (Utc::now() - Duration::days(5)).to_rfc3339_opts(SecondsFormat::Micros, true);
+    let padding_str = "X".repeat(2048);
+    {
+        let (w, _) = app.get_unlocked_mut_for_test();
+        for i in 0..4_000 {
+            w.bundle_meta_store.history.insert(
+                format!("l1_bndl_{i}"),
+                human_money_core::models::profile::TransactionBundleHeader {
+                    bundle_id: format!("l1_bndl_{i}"),
+                    notes: Some(padding_str.clone()),
+                    ..Default::default()
+                },
+            );
+        }
+        let mut base_arch = human_money_core::test_utils::create_voucher_for_manipulation(
+            NewVoucherData {
+                creator_profile: PublicProfile {
+                    id: Some(alice_id.to_string()),
+                    ..Default::default()
+                },
+                nominal_value: ValueDefinition {
+                    amount: "5.00".into(),
+                    description: Some(padding_str),
+                    ..Default::default()
+                },
+                validity_duration: Some("P1Y".into()),
+                ..Default::default()
+            },
+            &human_money_core::test_utils::REGULAR_TEST_STANDARD.0,
+            &human_money_core::test_utils::REGULAR_TEST_STANDARD.1,
+            &ACTORS.alice.signing_key,
+        );
+        base_arch.valid_until = old_vu;
+        for i in 0..2_500 {
+            let mut v = base_arch.clone();
+            v.voucher_id = format!("arch_oversized_rec_{i}");
+            w.add_voucher_instance(
+                format!("arch_rec_lid_{i}"),
+                v,
+                human_money_core::VoucherStatus::Archived,
+            );
+        }
+        if with_newly_expired_active_voucher {
+            let mut stale_active = base_arch;
+            stale_active.voucher_id = "stale_active_on_login".into();
+            stale_active.valid_until = past_vu;
+            w.add_voucher_instance(
+                "stale_active_lid".into(),
+                stale_active,
+                human_money_core::VoucherStatus::Active,
+            );
+        }
+    }
+    app.flush_wallet_and_seal_for_test(Some(PW)).unwrap();
+    let prof_dir = app
+        .list_profiles()
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap()
+        .folder_name;
+    let base = base_dir.join(&prof_dir);
+    let vs_len = fs::metadata(base.join("vouchers.enc")).unwrap().len();
+    let bm_len = fs::metadata(base.join("bundles.meta.enc")).unwrap().len();
+    assert!(
+        vs_len <= TEST_MAX_FILE_BYTES as u64
+            && bm_len <= TEST_MAX_FILE_BYTES as u64
+            && vs_len + bm_len > TEST_MAX_FILE_BYTES as u64,
+        "oversized L1 fixture must stay <=16 MiB per file and >16 MiB combined, got vs={vs_len}, bm={bm_len}"
+    );
+}
+
+#[test]
+fn p3_17c1_restore_backup_rejects_oversized_l1_scope_above_16mib() {
+    let dir = tempdir().unwrap();
+    let (mut src_app, _) = setup_service_with_profile(dir.path(), &ACTORS.alice, "AliceBakL1", PW);
+    let alice_id = src_app
+        .with_wallet(|w| w.get_user_id().to_string())
+        .unwrap();
+    seed_oversized_l1_wallet_18mib(dir.path(), &mut src_app, &alice_id, false);
+    let diff = src_app
+        .create_differential_backup(
+            None,
+            BackupProtection::CustomBackupPassword("BakPw123!"),
+            Some(PW),
+        )
+        .unwrap();
+
+    let restore_dir = tempdir().unwrap();
+    let mut dst_app = AppService::new(restore_dir.path()).unwrap();
+    let before_profiles = dst_app.list_profiles().unwrap().len();
+    let err = dst_app
+        .restore_backup(
+            &diff.encrypted_manifest_bytes,
+            &diff.put_blobs,
+            BackupRestoreCredentials::BackupPassword("BakPw123!"),
+            "NewLocalPw123!",
+            "restored-dev-l1".into(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            Error::Storage(StorageError::InvalidFormat(msg))
+                if msg.contains("exceeds scoped undo snapshot limit")
+        ),
+        "restore_backup must reject >16 MiB L1 scope fail-closed, got {err:?}"
+    );
+    assert_eq!(dst_app.list_profiles().unwrap().len(), before_profiles);
+}
+
+#[test]
+fn p3_17c1_recovery_mode_allows_login_and_reconciliation_on_oversized_l1() {
+    let dir = tempdir().unwrap();
+    let (mut app, prof) =
+        setup_service_with_profile(dir.path(), &ACTORS.alice, "AliceL1NonShrinkingRec", PW);
+    let alice_id = app.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+    seed_oversized_l1_wallet_18mib(dir.path(), &mut app, &alice_id, true);
+    app.logout();
+
+    // 1. Login with cleanup_on_login=false sweeps stale_active -> Expired + emits event (non-shrinking commit).
+    let mut reopened = AppService::new(dir.path()).unwrap();
+    reopened
+        .login(&prof.folder_name, PW, false, "test-id".into())
+        .expect("BudgetMode::Recovery must allow login lifecycle/event persist on (16 MiB, 32 MiB] L1 wallet");
+    assert_eq!(
+        reopened
+            .with_wallet(|w| w.voucher_store.vouchers["stale_active_lid"].status.clone())
+            .unwrap(),
+        human_money_core::VoucherStatus::Expired
+    );
+
+    // 2. Rollback reconciliation (non-shrinking seal/state update) must also succeed on oversized L1.
+    reopened
+        .reconcile_rollback_with_diagnostics(&[], Some(1), Some(PW))
+        .expect(
+            "BudgetMode::Recovery must allow rollback reconciliation on (16 MiB, 32 MiB] L1 wallet",
+        );
+
+    // 3. Normal growing writes must STILL fail closed above 16 MiB.
+    let grow_err = reopened
+        .create_new_voucher(
+            &REGULAR_TEST_STANDARD_TOML,
+            NewVoucherData {
+                creator_profile: PublicProfile {
+                    id: Some(alice_id),
+                    ..Default::default()
+                },
+                nominal_value: ValueDefinition {
+                    amount: "10.00".into(),
+                    ..Default::default()
+                },
+                validity_duration: Some("P2Y".into()),
+                ..Default::default()
+            },
+            Some(PW),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            &grow_err,
+            Error::Storage(StorageError::StateConflict(msg))
+                if msg.contains("exceeds undo snapshot limit")
+        ),
+        "BudgetMode::Normal must still fail closed on >16 MiB L1, got {grow_err:?}"
+    );
 }

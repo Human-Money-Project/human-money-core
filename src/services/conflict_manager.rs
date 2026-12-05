@@ -44,6 +44,16 @@ pub const MAX_CONFLICT_BRANCHES: usize = 16;
 /// Maximum UTF-8 byte length allowed for `ResolutionEndorsement::resolution_timestamp`.
 const MAX_ENDORSEMENT_TIMESTAMP_BYTES: usize = 64;
 
+/// Returns `true` when `c` is a non-empty, non-placeholder spend trap commitment.
+pub(crate) fn is_valid_spend_commitment(c: &str) -> bool {
+    !c.is_empty() && c != crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER
+}
+
+/// Returns `true` when both spend commitment values are valid (non-empty, non-`"none"`) and equal.
+pub(crate) fn spend_commitment_matches(tx_c: &str, fp_c: &str) -> bool {
+    is_valid_spend_commitment(fp_c) && tx_c == fp_c
+}
+
 /// Rounds an RFC3339 timestamp to the microsecond end of its UTC calendar month
 /// (`YYYY-MM-DDT23:59:59.999999Z`), aligning archived-voucher retention with
 /// month-rounded transaction fingerprints.

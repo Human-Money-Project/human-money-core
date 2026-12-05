@@ -111,20 +111,17 @@ impl AppService {
             return Ok(());
         }
 
-        if !wallet.pending_events.is_empty() || wallet.needs_lifecycle_persist {
-            Self::persist_lifecycle_wallet_and_seal(storage, wallet, identity, auth)?;
-        }
-
+        let mut cleanup_removed = false;
         if cleanup_on_login {
             let report =
                 wallet.run_storage_cleanup(None, super::DEFAULT_ARCHIVE_GRACE_PERIOD_YEARS)?;
-
-            if report.expired_fingerprints_removed > 0
+            cleanup_removed = report.expired_fingerprints_removed > 0
                 || report.limit_based_fingerprints_removed > 0
-                || report.archived_items_removed > 0
-            {
-                Self::persist_lifecycle_wallet_and_seal(storage, wallet, identity, auth)?;
-            }
+                || report.archived_items_removed > 0;
+        }
+
+        if !wallet.pending_events.is_empty() || wallet.needs_lifecycle_persist || cleanup_removed {
+            Self::persist_lifecycle_wallet_and_seal(storage, wallet, identity, auth)?;
         }
         Ok(())
     }
@@ -145,7 +142,7 @@ impl AppService {
             companion_writes: Vec::new(),
             companion_deletes: Vec::new(),
         };
-        let budget = crate::storage::wallet_transaction::BudgetMode::ShrinkingOrRecovery;
+        let budget = crate::storage::wallet_transaction::BudgetMode::Recovery;
         let tx = storage.begin_wallet_transaction_scoped(auth, &scope, budget)?;
         let pre_scope_bytes = tx.pre_scope_bytes();
         let res = (|| -> Result<(), Error> {
@@ -639,7 +636,7 @@ impl AppService {
                 deletes: Vec::new(),
             }
         };
-        let budget = crate::storage::wallet_transaction::BudgetMode::ShrinkingOrRecovery;
+        let budget = crate::storage::wallet_transaction::BudgetMode::Recovery;
         let tx = storage.begin_wallet_transaction_scoped(&auth_method, &scope, budget)?;
         let pre_scope_bytes = tx.pre_scope_bytes();
         let recovery_res = (|| -> Result<(), Error> {
@@ -1196,7 +1193,7 @@ impl AppService {
                 deletes: Vec::new(),
             }
         };
-        let budget = crate::storage::wallet_transaction::BudgetMode::ShrinkingOrRecovery;
+        let budget = crate::storage::wallet_transaction::BudgetMode::Recovery;
         let tx = storage.begin_wallet_transaction_scoped(&auth, &scope, budget)?;
         let pre_scope_bytes = tx.pre_scope_bytes();
         let handover_res = (|| -> Result<(), Error> {

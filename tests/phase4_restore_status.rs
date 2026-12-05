@@ -590,3 +590,91 @@ fn p4_10c_unlock_clamps_active_and_incomplete_to_expired_after_valid_until_passe
         VoucherStatus::Expired
     );
 }
+
+#[test]
+fn p4_10c_restore_backup_includes_preexisting_pending_anchored_voucher_ids() {
+    use human_money_core::models::backup::{BackupProtection, BackupRestoreCredentials};
+    use human_money_core::test_utils::signed_server_entry;
+    use human_money_core::wallet::instance::PendingRestoreStatus;
+    use humoco_proto::{AnchorAuthority, AnchorManifest, NominatedBy, encode_quarter};
+
+    human_money_core::set_signature_bypass(false);
+    let dir = tempfile::tempdir().unwrap();
+    let (mut src, _) = setup_service_with_profile(dir.path(), &ACTORS.alice, "AlicePrePend", PW);
+    let uid = src.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+
+    src.create_new_voucher(
+        &REGULAR_TEST_STANDARD_TOML,
+        NewVoucherData {
+            creator_profile: PublicProfile {
+                id: Some(uid),
+                ..Default::default()
+            },
+            nominal_value: ValueDefinition {
+                amount: "30.00".into(),
+                ..Default::default()
+            },
+            validity_duration: Some("P2Y".into()),
+            ..Default::default()
+        },
+        Some(PW),
+    )
+    .unwrap();
+    let sk_srv = ed25519_dalek::SigningKey::from_bytes(&[71u8; 32]);
+    let manifest = AnchorManifest {
+        revision: 1,
+        threshold: 1,
+        servers: vec![signed_server_entry(
+            "https://s0.example/sync.php",
+            "https://s0.example/locks",
+            &sk_srv,
+            sk_srv.verifying_key().to_bytes(),
+            NominatedBy::Creator,
+        )],
+        successors: Vec::new(),
+        authority: AnchorAuthority {
+            creator_mig_pub: sk_srv.verifying_key().to_bytes(),
+            cosigner_mig_pubs: Vec::new(),
+        },
+        migration_chain: Vec::new(),
+        issued_at_ms: 1_760_000_000_000,
+        retain_until_quarter: encode_quarter(2035, 4).unwrap(),
+    };
+    let lid = {
+        let (w, _) = src.get_unlocked_mut_for_test();
+        let (lid, inst) = w.voucher_store.vouchers.iter_mut().next().unwrap();
+        let id_clone = lid.clone();
+        inst.voucher.layer2_anchor = Some(manifest.rev1_anchor_id().unwrap());
+        inst.status = VoucherStatus::PendingReconciliation {
+            has_l2_anchor: true,
+            restore_status: PendingRestoreStatus::Active,
+        };
+        id_clone
+    };
+    src.flush_wallet_and_seal_for_test(Some(PW)).unwrap();
+
+    let diff = src
+        .create_differential_backup(
+            None,
+            BackupProtection::CustomBackupPassword("BakPrePend1!"),
+            Some(PW),
+        )
+        .unwrap();
+
+    let dst_dir = tempfile::tempdir().unwrap();
+    let mut dst = human_money_core::app_service::AppService::new(dst_dir.path()).unwrap();
+    let outcome = dst
+        .restore_backup(
+            &diff.encrypted_manifest_bytes,
+            &diff.put_blobs,
+            BackupRestoreCredentials::BackupPassword("BakPrePend1!"),
+            "NewLocalPw1!",
+            "restored-pre-pending".into(),
+        )
+        .unwrap();
+    assert!(
+        outcome.voucher_ids_to_check.contains(&lid),
+        "restore_backup must include pre-existing PendingReconciliation {{ has_l2_anchor: true }} voucher ID {lid} in voucher_ids_to_check, got {:?}",
+        outcome.voucher_ids_to_check
+    );
+}

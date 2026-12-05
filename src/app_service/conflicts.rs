@@ -249,7 +249,7 @@ impl AppService {
             self,
             password,
             ReloadPolicy::IfGenerationMismatch,
-            crate::storage::wallet_transaction::BudgetMode::ShrinkingOrRecovery,
+            crate::storage::wallet_transaction::BudgetMode::Shrinking,
             |wallet, _, _, _| match wallet
                 .run_storage_cleanup(None, super::DEFAULT_ARCHIVE_GRACE_PERIOD_YEARS)
             {

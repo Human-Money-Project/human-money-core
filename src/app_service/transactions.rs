@@ -1570,7 +1570,7 @@ impl AppService {
             self,
             password,
             crate::app_service::orchestrator::ReloadPolicy::IfGenerationMismatch,
-            crate::storage::wallet_transaction::BudgetMode::ShrinkingOrRecovery,
+            crate::storage::wallet_transaction::BudgetMode::Shrinking,
             |temp_wallet, identity, _, _| match temp_wallet
                 .delete_incomplete_voucher(local_instance_id, &identity.user_id)
             {

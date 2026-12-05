@@ -917,3 +917,125 @@ fn phase5b_14b_default_archive_grace_period_is_one_year_and_import_clamps_deleta
         "#14b: 9999 deletable_at must clamp to [now+180d, now+10y], got {stored_future}"
     );
 }
+
+#[test]
+fn p5b_14b_foreign_proof_replay_does_not_extend_deletable_at_and_hits_fast_path() {
+    struct MockTimeReset;
+    impl Drop for MockTimeReset {
+        fn drop(&mut self) {
+            human_money_core::services::utils::set_mock_time(None);
+        }
+    }
+    let _reset = MockTimeReset;
+    human_money_core::set_signature_bypass(false);
+
+    let dir = TempDir::new().unwrap();
+    let (mut app, _) = setup_service_with_profile(dir.path(), &ACTORS.alice, "AliceReplay", "pw-r");
+    let bob = &ACTORS.bob.identity;
+    let charlie = &ACTORS.charlie.identity;
+    let hacker = &ACTORS.hacker.identity;
+    let (std_def, std_hash) = (&REGULAR_TEST_STANDARD.0, &REGULAR_TEST_STANDARD.1);
+
+    let t0 = Utc::now();
+    human_money_core::services::utils::set_mock_time(Some(
+        (t0 - Duration::seconds(2)).to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+    ));
+
+    let base = Voucher::create_with_key(
+        NewVoucherData {
+            creator_profile: PublicProfile {
+                id: Some(hacker.user_id.clone()),
+                ..Default::default()
+            },
+            nominal_value: ValueDefinition {
+                amount: "50.00".into(),
+                ..Default::default()
+            },
+            validity_duration: Some("P2Y".into()),
+            ..Default::default()
+        },
+        std_def,
+        std_hash,
+        &hacker.signing_key,
+    )
+    .unwrap();
+    human_money_core::services::utils::set_mock_time(Some(
+        t0.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+    ));
+    let holder = derive_holder_key(&base, &hacker.signing_key);
+    let (v1, _) = base
+        .create_transfer_transaction(
+            std_def,
+            &hacker.user_id,
+            &hacker.signing_key,
+            holder.clone(),
+            &bob.user_id,
+            "50.00",
+            None,
+        )
+        .unwrap();
+    let (v2, _) = base
+        .create_transfer_transaction(
+            std_def,
+            &hacker.user_id,
+            &hacker.signing_key,
+            holder.clone(),
+            &charlie.user_id,
+            "50.00",
+            None,
+        )
+        .unwrap();
+    let tx1 = v1.transactions.last().unwrap().clone();
+    let tx2 = v2.transactions.last().unwrap().clone();
+    let fork = base.transactions[0].t_id.clone();
+    let eph_b58 = bs58::encode(holder.verifying_key().to_bytes()).into_string();
+    let ds_tag = human_money_core::services::crypto::get_ds_tag(&fork, &eph_b58).unwrap();
+    let fp1 =
+        human_money_core::services::conflict_manager::create_fingerprint_for_transaction(&tx1, &v1)
+            .unwrap();
+    let fp2 =
+        human_money_core::services::conflict_manager::create_fingerprint_for_transaction(&tx2, &v2)
+            .unwrap();
+    let mut proof = create_proof_of_double_spend(
+        hacker.user_id.clone(),
+        fork,
+        ds_tag,
+        vec![tx1, tx2],
+        base.valid_until,
+        bob,
+        false,
+    )
+    .unwrap();
+    proof.fingerprints = vec![fp1, fp2];
+    proof.deletable_at = "1970-01-01T00:00:00Z".to_string();
+    let proof_id = proof.proof_id.clone();
+
+    let first = app
+        .import_proof_with_trust_check(proof.clone(), |_| false, Some("pw-r"))
+        .unwrap();
+    assert!(!first.already_known);
+    let del_initial = app
+        .with_wallet(|w| w.proof_store.proofs[&proof_id].proof.deletable_at.clone())
+        .unwrap();
+
+    // Advance wall clock by +30d and replay exact same foreign proof:
+    // deletable_at must stay pinned to del_initial and fast-path must trigger.
+    let t1 = t0 + Duration::days(30);
+    human_money_core::services::utils::set_mock_time(Some(
+        t1.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+    ));
+    let second = app
+        .import_proof_with_trust_check(proof, |_| false, Some("pw-r"))
+        .unwrap();
+    assert!(
+        second.already_known,
+        "re-importing unchanged foreign proof must hit fast-path already_known=true"
+    );
+    let del_after = app
+        .with_wallet(|w| w.proof_store.proofs[&proof_id].proof.deletable_at.clone())
+        .unwrap();
+    assert_eq!(
+        del_after, del_initial,
+        "re-importing foreign proof must not slide deletable_at forward"
+    );
+}

@@ -392,7 +392,7 @@ impl TransactionOrchestrator {
         };
         let effective_budget =
             if matches!(commit_mode, CommitMode::CompanionOnly) && !companion_deletes.is_empty() {
-                crate::storage::wallet_transaction::BudgetMode::ShrinkingOrRecovery
+                crate::storage::wallet_transaction::BudgetMode::Shrinking
             } else {
                 budget_mode
             };
@@ -557,7 +557,7 @@ impl TransactionOrchestrator {
         let transaction = match storage.begin_wallet_transaction_scoped(
             &auth,
             &crate::storage::wallet_transaction::TransactionScope::SealOnly,
-            crate::storage::wallet_transaction::BudgetMode::ShrinkingOrRecovery,
+            crate::storage::wallet_transaction::BudgetMode::Recovery,
         ) {
             Ok(transaction) => transaction,
             Err(error) => {
@@ -790,7 +790,7 @@ impl TransactionOrchestrator {
             companion_writes: Vec::new(),
             companion_deletes: Vec::new(),
         };
-        let budget = crate::storage::wallet_transaction::BudgetMode::ShrinkingOrRecovery;
+        let budget = crate::storage::wallet_transaction::BudgetMode::Recovery;
         let transaction = match storage.begin_wallet_transaction_scoped(&auth, &scope, budget) {
             Ok(value) => value,
             Err(error) => {

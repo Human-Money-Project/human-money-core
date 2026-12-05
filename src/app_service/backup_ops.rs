@@ -599,6 +599,14 @@ impl AppService {
                     if has_l2_anchor {
                         voucher_ids_to_check.push(id.clone());
                     }
+                } else if matches!(
+                    instance.status,
+                    crate::wallet::instance::VoucherStatus::PendingReconciliation {
+                        has_l2_anchor: true,
+                        ..
+                    }
+                ) {
+                    voucher_ids_to_check.push(id.clone());
                 }
             }
             wallet

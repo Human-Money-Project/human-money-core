@@ -25,6 +25,8 @@ const MAX_PLAIN_BYTES: usize = 48 * 1024 * 1024;
 pub(crate) const MAX_NORMAL_SCOPE_BYTES: usize = 16 * 1024 * 1024;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) const MAX_RECOVERY_SCOPE_BYTES: usize = 32 * 1024 * 1024;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+const MAX_RECOVERY_OVERHEAD_BYTES: usize = 256 * 1024;
 const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_FILES: usize = 4096;
 
@@ -46,7 +48,8 @@ pub(crate) enum TransactionScope {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BudgetMode {
     Normal,
-    ShrinkingOrRecovery,
+    Shrinking,
+    Recovery,
 }
 
 fn invalid(message: &str) -> StorageError {
@@ -114,7 +117,7 @@ pub(crate) const L1_CORE_FILES: [&str; 6] = [
 fn budget_limit(mode: BudgetMode) -> usize {
     match mode {
         BudgetMode::Normal => MAX_NORMAL_SCOPE_BYTES,
-        BudgetMode::ShrinkingOrRecovery => MAX_RECOVERY_SCOPE_BYTES,
+        BudgetMode::Shrinking | BudgetMode::Recovery => MAX_RECOVERY_SCOPE_BYTES,
     }
 }
 
@@ -122,9 +125,14 @@ fn budget_limit(mode: BudgetMode) -> usize {
 fn budget_post_ok(mode: BudgetMode, post_total: usize, pre_scope_bytes: usize) -> bool {
     match mode {
         BudgetMode::Normal => post_total <= MAX_NORMAL_SCOPE_BYTES,
-        BudgetMode::ShrinkingOrRecovery => {
+        BudgetMode::Shrinking => {
             post_total <= MAX_NORMAL_SCOPE_BYTES
                 || (post_total <= MAX_RECOVERY_SCOPE_BYTES && post_total < pre_scope_bytes)
+        }
+        BudgetMode::Recovery => {
+            post_total <= MAX_NORMAL_SCOPE_BYTES
+                || (post_total <= MAX_RECOVERY_SCOPE_BYTES
+                    && post_total <= pre_scope_bytes.saturating_add(MAX_RECOVERY_OVERHEAD_BYTES))
         }
     }
 }

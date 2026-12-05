@@ -407,7 +407,7 @@ impl Wallet {
                     && let Ok(ex_dt) =
                         chrono::DateTime::parse_from_rfc3339(&existing.proof.deletable_at)
                 {
-                    clamped.min(ex_dt.with_timezone(&chrono::Utc).max(min_del))
+                    clamped.min(ex_dt.with_timezone(&chrono::Utc))
                 } else {
                     clamped
                 };
@@ -1296,12 +1296,16 @@ impl Wallet {
                 .filter(|v| {
                     v.transactions.iter().any(|vtx| {
                         let none = crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER;
-                        let c_ok = context.2.is_empty()
-                            || context.2 == none
-                            || vtx
-                                .trap_data
-                                .as_ref()
-                                .is_some_and(|td| td.commitment_c == context.2);
+                        let c_ok = if vtx.t_type == "init" {
+                            context.2.is_empty() || context.2 == none
+                        } else {
+                            vtx.trap_data.as_ref().is_some_and(|td| {
+                                conflict_manager::spend_commitment_matches(
+                                    &td.commitment_c,
+                                    &context.2,
+                                )
+                            })
+                        };
                         vtx.t_id == tx.t_id
                             && vtx.sender_ephemeral_pub.as_deref() == Some(context.1.as_str())
                             && c_ok
