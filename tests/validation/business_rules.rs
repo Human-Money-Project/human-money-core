@@ -280,7 +280,7 @@ mod behavioral_rules {
                 id: Some(creator_identity.user_id.clone()),
                 ..Default::default()
             },
-            validity_duration: Some("P1Y".to_string()),
+            validity_duration: Some("P2Y".to_string()),
             nominal_value: ValueDefinition {
                 amount: "100.00".to_string(),
                 ..Default::default()
@@ -294,7 +294,7 @@ mod behavioral_rules {
             &creator_identity.signing_key,
         );
         SignatureBypassGuard::run(|| validate_voucher_against_standard(&voucher, &standard))
-            .expect("baseline P1Y voucher must pass validity check before extending");
+            .expect("baseline P2Y voucher must pass validity check before extending");
         let creation_dt = chrono::DateTime::parse_from_rfc3339(&voucher.creation_date).unwrap();
         let long_validity_dt = creation_dt + chrono::Duration::days(365 * 6);
         voucher.valid_until = long_validity_dt.to_rfc3339();
@@ -332,7 +332,7 @@ mod behavioral_rules {
                 id: Some(creator_identity.user_id.clone()),
                 ..Default::default()
             },
-            validity_duration: Some("P1Y".to_string()),
+            validity_duration: Some("P2Y".to_string()),
             nominal_value: ValueDefinition {
                 amount: "100.123".to_string(),
                 ..Default::default()
@@ -357,7 +357,7 @@ mod behavioral_rules {
                     id: Some(creator_identity.user_id.clone()),
                     ..Default::default()
                 },
-                validity_duration: Some("P1Y".to_string()),
+                validity_duration: Some("P2Y".to_string()),
                 nominal_value: ValueDefinition {
                     amount: "100.00".to_string(),
                     ..Default::default()
@@ -852,6 +852,82 @@ mod behavioral_rules {
                 None,
             );
             assert!(result.is_ok());
+        }
+
+        #[test]
+        /// Rejects zero-margin exact minimum validity creation so creators never mint unspendable vouchers.
+        fn test_gatekeeper_rejects_zero_margin_exact_minimum_validity() {
+            let setup = setup();
+            let (standard_a, hash_a) = (&setup.standard_a.0, &setup.standard_a.1);
+
+            // Positive baseline: duration strictly above minimum (P2Y > P1Y) succeeds and is spendable
+            let spendable = human_money_core::models::voucher::Voucher::create_with_key(
+                create_voucher_data(setup.creator_pc, "P2Y"),
+                standard_a,
+                hash_a,
+                &setup.creator_pc.signing_key,
+            )
+            .expect("P2Y > P1Y must succeed at creation");
+            let send_res = human_money_core::models::voucher::Transaction::create(
+                &spendable,
+                standard_a,
+                &setup.creator_pc.user_id,
+                &setup.creator_pc.signing_key,
+                derive_holder_key(&spendable, &setup.creator_pc.signing_key),
+                &setup.user_b.user_id,
+                "100",
+                None,
+            );
+            assert!(
+                send_res.is_ok(),
+                "P2Y voucher must pass issuance firewall immediately after creation: {:?}",
+                send_res.err()
+            );
+
+            // Attack / zero-margin boundary: exact P1Y without rounding leaves 0s margin after creation
+            let err = human_money_core::models::voucher::Voucher::create_with_key(
+                create_voucher_data(setup.creator_pc, "P1Y"),
+                standard_a,
+                hash_a,
+                &setup.creator_pc.signing_key,
+            )
+            .expect_err("exact P1Y without rounding must be rejected to avoid dead-on-arrival voucher");
+            assert!(
+                matches!(err, VoucherCoreError::InvalidValidityDuration(ref msg) if msg.contains("must exceed")),
+                "Expected zero-margin InvalidValidityDuration error, got: {:?}",
+                err
+            );
+
+            // Rounding control: on a year-end rounded standard, P1Y keeps positive margin in non-Dec31-end instants
+            let (rounded_std, rounded_hash) = create_custom_standard(standard_a, |s| {
+                s.immutable.issuance.round_up_validity_to = Some("P1Y".to_string());
+            });
+            let rounded_voucher = MockTimeGuard::run("2026-06-15T12:00:00Z".to_string(), || {
+                human_money_core::models::voucher::Voucher::create_with_key(
+                    create_voucher_data(setup.creator_pc, "P1Y"),
+                    &rounded_std,
+                    &rounded_hash,
+                    &setup.creator_pc.signing_key,
+                )
+            })
+            .expect("rounded P1Y away from year-end must have positive margin and succeed");
+            let rounded_send = MockTimeGuard::run("2026-06-15T12:00:01Z".to_string(), || {
+                human_money_core::models::voucher::Transaction::create(
+                    &rounded_voucher,
+                    &rounded_std,
+                    &setup.creator_pc.user_id,
+                    &setup.creator_pc.signing_key,
+                    derive_holder_key(&rounded_voucher, &setup.creator_pc.signing_key),
+                    &setup.user_b.user_id,
+                    "100",
+                    None,
+                )
+            });
+            assert!(
+                rounded_send.is_ok(),
+                "rounded P1Y voucher must pass issuance firewall: {:?}",
+                rounded_send.err()
+            );
         }
     }
 

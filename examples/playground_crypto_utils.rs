@@ -5,7 +5,7 @@
 //! - Conversions from Ed25519 to X25519 key formats
 //! - Diffie-Hellman ephemeral key exchange
 //! - Ed25519 message signing and verification
-//! - User ID generation, checksumming, and key recovery
+//! - Canonical User ID (`did:key`) generation and key recovery
 //!
 //! Run with: `cargo run --example playground_crypto_utils`
 
@@ -39,7 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let user_id = create_user_id(&ed_pub).unwrap();
     println!("User ID: {}", user_id);
 
-    // Check checksum / canonical format of generated user_id
+    // Check canonical format of generated user_id
     let is_valid = validate_user_id(&user_id);
     println!("Validation for user_id: {}", is_valid);
 

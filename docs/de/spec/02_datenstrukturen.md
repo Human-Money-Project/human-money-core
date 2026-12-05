@@ -8,6 +8,8 @@ tags:
 ---
 # 02. Datenstrukturen & Privacy Modes
 
+> **Archiv-Hinweis (Stand v0.6.0):** Diese frühe Gesamtspezifikation (Februar 2026) ist in Teilen überholt: Zusammengesetzte Bezeichner (`[PRÄFIX]:[CHECKSUMME]@[DID-KEY]`) und `RecipientPayload.target_prefix` wurden in `v0.6.0` (`CORE-029`) vollständig entfernt — alle Identitäten sind reine kanonische `did:key`-Strings, und SST nutzt heute **SST V5**. Maßgebliche aktuelle Struktur-Referenz: [`src/models/readme_de.md`](../../../src/models/readme_de.md).
+
 **Kontext:** Teil 2 der Human Money Core Spezifikation.
 
 ## 1. Privacy Modes & Transaktionsstruktur

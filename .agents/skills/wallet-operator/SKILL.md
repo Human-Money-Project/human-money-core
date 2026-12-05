@@ -25,7 +25,7 @@ Operational guide for controlling `human_money_core` wallets via `wallet-cli` (s
 - **Mnemonic & Profiles:**
   - `wallet-cli mnemonic generate [--words 12|24] [--lang en|de] --json` / `validate --phrase "..." --json`
   - `wallet-cli profile list|info|update|events|delete` (most take `--profile/-u <NAME>`)
-  - `wallet-cli profile create --name "Alice" [--prefix ...] [--gender <0|1|2|9>] [--mnemonic ...] --password "..." --json`
+  - `wallet-cli profile create --name "Alice" [--gender <0|1|2|9>] [--mnemonic ...] --password "..." --json`
 - **Standards, Balances & Vouchers:**
   - `wallet-cli standards [--standard-file <TOML>...] --json`
   - `wallet-cli balance -u "Alice" --json`
@@ -91,7 +91,7 @@ $CLI snapshot restore -u Bob --tag pre-spend
 # Next: open Bob in Tauri UI and send 50.00 to trigger Spend #2.
 ```
 
-### Recipe C: Inspecting & Resolving V4 SST Double-Spend Proofs (`conflict`)
+### Recipe C: Inspecting & Resolving SST V5 Double-Spend Proofs (`conflict`)
 1. Find proof: `voucher list -u Charlie --status quarantined --json` → `conflict for-voucher -u Charlie <LOCAL_ID> --json` → `conflict show -u Charlie <PROOF_ID> --json`.
 2. Check & propagate: `conflict reputation -u Charlie "did:key:z6Mk..." --json` (`KnownOffender`), `conflict export -u Charlie <PROOF_ID> --out /tmp/proof.json --json`, `conflict import -u Alice --in /tmp/proof.json --json`.
 3. Out-of-band settlement:

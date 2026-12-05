@@ -23,8 +23,8 @@ While the Core (Layer 1) functions offline and primarily focuses on detection, t
 
 ## Technical Features
 
-* **Storage Agnostic:** The core logic is decoupled from persistence via a `Storage` trait. A secure, encrypted file-based implementation (`FileStorage`) is provided out-of-the-box.
-* **Separated Account Identity (SAI):** Supports strict account separation (e.g., PC vs. Mobile) derived from a single mnemonic, preventing state inconsistencies.
+* **Concrete Encrypted Persistence:** Uses `FileStorage` directly (`cfg(not(target_arch = "wasm32"))`) with atomic `WalletSeal` + SHA3-256 integrity checks and OS file locking (`wasm32` targets stay persistence-agnostic).
+* **Canonical Single-Identity Accounts:** Every account maps 1:1 to a bare canonical `did:key:z...` derived from `(mnemonic, passphrase)` (no subaccount prefixes).
 * **Voucher Standards:** Supports flexible, TOML-defined standards for different types of vouchers (e.g., Minuto, FreeTaler, etc.).
 * **Robust Cryptography:** Implements secure cryptography using Ed25519 for signatures and X25519/ChaCha20-Poly1305 for encrypted data containers (`SecureContainer`).
 
@@ -34,7 +34,7 @@ The library is structured into several key modules:
 
 * **`wallet`**: The central facade managing the user's state, voucher storage, and transaction history.
 * **`app_service`**: A high-level API wrapper designed for client applications (like Tauri apps). It handles locking/unlocking, profile management, and session security.
-* **`storage`**: Defines the abstract `Storage` trait and provides the default encrypted `FileStorage`.
+* **`storage`**: Implements concrete encrypted `FileStorage`, `WalletSeal` rollback protection, and OS file locking (`cfg(not(target_arch = "wasm32"))`).
 * **`services`**: Contains the stateless business logic for cryptography, voucher validation, conflict management, and standard parsing.
 
 ## Getting Started

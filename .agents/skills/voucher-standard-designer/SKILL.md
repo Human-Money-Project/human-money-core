@@ -19,7 +19,7 @@ Use this skill when designing or validating signed voucher standards (`VoucherSt
 - `uuid` *(String, required)*: Stable UUID / economic identifier across standard revisions.
 - `name` *(String, required)*: Official currency/standard name.
 - `abbreviation` *(String, required)*: Currency abbreviation (max ~5 chars recommended).
-- `issuer_id` *(String, required for signing)*: Canonical `did:key` (or SAI ID) of the authoritative standard issuer; bound into `[immutable]` so only this key can verify `[signature]`.
+- `issuer_id` *(String, required for signing)*: Canonical bare `did:key` of the authoritative standard issuer; bound into `[immutable]` so only this key can verify `[signature]`.
 
 ### `[immutable.blueprint]`
 - `unit` *(String, required)*: Countable nominal unit (e.g. `"Minuto"`, `"Taler"`).
@@ -32,7 +32,7 @@ Use this skill when designing or validating signed voucher standards (`VoucherSt
 - `amount_decimal_places` *(u8, required, `<= 18`)*: e.g. `0` (Minuto), `2` (FreeTaler).
 - `privacy_mode` *(Enum, required)*:
   - `"public"`: Requires `sender_id`, `sender_identity_signature`, and explicit `recipient_id`.
-  - `"stealth"`: Enforces ephemeral P2PKH keys + X25519 encrypted `privacy_guard` + SST V4 shards (`sender_id` forbidden, `recipient_id = "anonymous"` — **no** general zero-knowledge proofs).
+  - `"stealth"`: Enforces ephemeral P2PKH keys + X25519 encrypted `privacy_guard` + SST V5 proofs (`sender_id` forbidden, `recipient_id = "anonymous"` — **no** general zero-knowledge proofs).
   - `"flexible"`: Sender chooses public or stealth per transaction (`init` is always public).
 - `allowed_t_types` *(Array[String], required)*: e.g. `["init", "transfer", "split", "redeem", "claim"]`.
 - `min_transfer_amount` *(String, optional)*: Optional minimum decimal transfer floor.

@@ -8,6 +8,8 @@ tags:
 ---
 # 04. Kryptographie & Mathematik
 
+> **Archiv-Hinweis (Stand v0.6.0):** Diese frühe Gesamtspezifikation (Februar 2026) ist in Teilen überholt: `context_prefix` / Unteraccounts existieren seit `v0.6.0` (`CORE-029`) nicht mehr, und das Fallen-Protokoll nutzt heute **SST V5 (`HMC_TX_AUTH_V5`, Pedersen-VRF-Sigma-Beweise)**. Maßgebliche aktuelle Krypto-Referenz: [`src/models/readme_de.md`](../../../src/models/readme_de.md).
+
 **Kontext:** Teil 4 der Human Money Core Spezifikation.
 
 ## 1. Verwendete Algorithmen

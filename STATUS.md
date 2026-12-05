@@ -187,9 +187,11 @@ priority_tasks:
 
 ## Current Focus
 
-Slot Uniqueness Property Tests (`CORE-018`, 2026-11-17):
-- **Foundation Tests (`tests/sync_locks_slot_uniqueness.rs`)**: Added three real-signature `proptest` invariants verifying identical `ds_tag` derivation + SST V4 identity recovery on conflicting spends, pairwise disjoint `ds_tag`s across split trees, and full `0..=k` slot and `CausalOutputProof` reconstruction by a merchant receiving a `TransactionBundle`.
-- **Validation**: `cargo nextest run --workspace --offline` (967 passed, 6 pre-existing skipped), 4 doctests passed, `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings).
+**v0.6.0 / `CORE-029` Completed (2026-12-05) — Prefix-Free Bare `did:key` Protocol, `V8_Firewall_Redeem`, `ManualGeo`, and `v1.0` Format Guards:**
+- **Subaccount Prefix Removal (`CORE-029`):** Removed the entire SAI subaccount prefix system (`zero-compat`), enforcing strictly bare canonical `did:key:z...` IDs across crypto/identity, `RecipientPayload`, storage paths, CLI/WASM (`bindings/wasm` `0.4.0`), and all re-signed voucher standards.
+- **Zero-Margin Minimum Validity Guard:** `Voucher::create_with_key` now rejects drafts where `final_valid_until_dt <= required_end_dt` (`InvalidValidityDuration`), preventing unspendable exact-boundary vouchers (`CHAOS` `FIND-03`).
+- **`v1.0` Format Guards & Android Readiness (`CORE-028`):** Added `UnsupportedFutureFormat` guards for backup/seal/integrity versions `> 1`, SELinux-safe lock checks, and `webpki-root-certs` TLS roots on Android.
+- **Routing & Expiry Upgrades (`CORE-027`):** `PublicProfile.geo` geohash gravitation (`ManualGeo`), `V8_Firewall_Redeem`, and terminal post-expiry courtesy `redeem`.
 
 Opaque Contact Card Piggybacking Transport Field (`CORE-014`, 2026-11-08):
 - **Opaque Transport Field (`contact_card_json`)**: Added `contact_card_json: Option<String>` (`MAX_CONTACT_CARD_JSON_BYTES = 8192` / 8 KiB) to `TransactionBundle`, `MultiTransferRequest`, and `ProcessBundleResult` right next to `wot_sync_json`. The field is an opaque payload not interpreted by `human-money-core`.
@@ -337,9 +339,12 @@ The core library is stable and feature-rich. Current focus areas:
 - **RESOLVED HMC-SEC-02-02 (MEDIUM, CWE-20/172)**: `verify_signatures` now enforces canonical identity grammar (`validate_user_id`) before key extraction; non-canonical alias representations (e.g. double-'@') are rejected. Regression-proof: `tests/security_audit_module_02_crypto.rs::audit_02_02_*` passes.
 - **RESOLVED CORE-001 (2026-08-28)**: WoT integration traits defined in `services/trust_provider.rs` (`TrustProvider: Send+Sync`, `NoopTrustProvider`, `Fn` delegation, `Wallet::check_reputation_with_provider(mit Local-First-Semantik)`); konkrete WoT-Graph-/Scoring-/Filterlogik verbleibt in `humoco-web-of-trust`, **not in core** (WASM-kompatibel, kein schweres Dependency).
 - **Note**: WoT implementation code lives in `humoco-web-of-trust`, NOT in this repo. Core only defines trait interfaces.
-- L2 integration uses mock/playground setup (no real L2 node exists yet)
+- Launch Layer 2 uses voucher-pinned `humoco-sync` Sync-Lock committees via `humoco-proto` (`AnchorManifest`, `701B` `LockEntry`, 3-phase rotation); `human-money-node` (`ADR-001`) remains frozen as an optional future P2P upgrade path.
 
 ## Recent Milestones
+
+- [x] **Subaccount Prefix System Removal (`CORE-029`, `v0.6.0`, 2026-12-05)**: Removed SAI prefix parsing/routing (`target_prefix`, `user_prefix`, `--prefix`), enforced bare `did:key:z...`, re-signed `minuto_v1` / `freetaler_v1` + 10 test standards, updated `bindings/wasm` to `0.4.0`, and rejected zero-margin exact-minimum validity drafts at creation.
+- [x] **Future-Format Guards, `ManualGeo` & `V8_Firewall_Redeem` (`CORE-027`/`028`, 2026-11–12)**: Added `UnsupportedFutureFormat`, Android lock/TLS support, geohash routing (`PublicProfile.geo`), post-expiry courtesy `redeem`, and `CORE-019`..`026` Sync-Lock + SST V5 upgrades.
 
 - [x] **Multi-Recipient SecureContainer Scaling (`CORE-011`, 2026-11-01)**: Raised `MAX_RECIPIENTS` to `256` (`MAX_RECIPIENT_SLOTS = 257` preserving sender Double-Key-Wrapping) in `models::secure_container` and fuzz targets so a single encrypted `.wot` `TrustAssertion` container can address all rated personal contacts (`PrivacyMode::TrialDecryption`) without requiring a file password. Verified with 32- and 256-recipient roundtrip unit tests and full integration suite.
 

@@ -496,7 +496,7 @@ impl Voucher {
                 .issuance_minimum_validity_duration,
         );
 
-        if let Some(min_duration_str) = min_duration_opt
+        let min_required_end_dt = if let Some(min_duration_str) = min_duration_opt
             && !min_duration_str.is_empty()
         {
             let required_end_dt =
@@ -508,7 +508,10 @@ impl Voucher {
                     required_end_dt.to_rfc3339()
                 )));
             }
-        }
+            Some(required_end_dt)
+        } else {
+            None
+        };
 
         if let Some(min_duration_str) = verified_standard
             .immutable
@@ -553,6 +556,15 @@ impl Voucher {
         } else {
             initial_valid_until_dt
         };
+        if let Some(required_end_dt) = min_required_end_dt
+            && final_valid_until_dt <= required_end_dt
+        {
+            return Err(VoucherCoreError::InvalidValidityDuration(format!(
+                "Final validity ({}) must exceed the required minimum issuance validity ({}) to allow spending.",
+                final_valid_until_dt.to_rfc3339(),
+                required_end_dt.to_rfc3339()
+            )));
+        }
         let mut final_nominal_value = data.nominal_value;
         final_nominal_value.unit = verified_standard.immutable.blueprint.unit.clone();
 

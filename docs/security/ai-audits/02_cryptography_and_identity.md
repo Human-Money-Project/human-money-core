@@ -7,7 +7,7 @@ You are a senior cryptographic engineer, zero-knowledge protocol auditor, and di
 ### System Context & Threat Model
 `human_money_core` uses a hybrid security model designed for decentralized, offline-first digital cash:
 1. **Post-Quantum Forward Secrecy:** Idle vouchers store receiver identity as cryptographic hash commitments (`receiver_ephemeral_pub_hash` using SHA3-256). The actual public key is concealed until spending time, protecting cold balances against quantum preimage attacks.
-2. **Public Key Firewall & Role Obfuscation Defense:** Identities are Ed25519 (`did:key`). On Layer-1, the engine operates on raw 32-byte public keys. A single cryptographic key may not assume conflicting roles (e.g. Creator and Guarantor) on the same voucher container, regardless of sub-account prefixes (`company:xyz@did...` vs `personal:abc@did...`).
+2. **Public Key Firewall & Role Obfuscation Defense:** Identities are bare canonical Ed25519 DIDs (`did:key:z...`; `@`-prefixed or non-canonical representations are rejected). On Layer-1, the engine also compares raw 32-byte public keys so a single cryptographic key may never assume conflicting roles (e.g. Creator and Guarantor) on the same voucher container.
 3. **Deterministic Canonicalization:** Signatures and hashes must operate on unambiguously canonicalized payloads (RFC 8785 JSON canonicalization) to prevent signature malleability and parsing desyncs.
 
 ---
@@ -37,7 +37,7 @@ Inspect the following files:
 2. **Hypothesis Generation & Vulnerability Scan:**
    - **Signature Malleability:** Can valid Ed25519 signatures or container seals be modified or re-encoded without invalidating the verification?
    - **Payload Completeness:** Are all critical structural fields (amounts, dates, identities, standard IDs, parent hashes) included in the signing payload, or can unsigned metadata be swapped?
-   - **Role Obfuscation Bypass:** Can an actor sign as both Creator and Guarantor by manipulating did:key prefix encodings or alias representations?
+   - **Role Obfuscation Bypass:** Can an actor sign as both Creator and Guarantor by manipulating `did:key` canonicalization, legacy `@`-prefixed aliases, or Base58/multicodec encodings?
    - **Side-Channel & Key Derivation:** Does HKDF derivation or ChaCha20-Poly1305 nonce handling have risks of nonce reuse, weak entropy, or key leakage?
    - **Preimage Exposure:** Is the ephemeral public key exposed in plaintext prior to transaction authorization?
    - **Open Exploration & Assumption-Busting:** The vectors above are non-exhaustive seeds. Explore any novel anomaly, unexpected cryptographic edge case, or unstated assumption you encounter in this domain.

@@ -435,7 +435,7 @@ impl Wallet {
     ) -> Result<(), VoucherCoreError> {
         // --- LAYER 0: BUNDLE-RECIPIENT CHECK ---
         // Prevents a wallet from accepting a bundle explicitly addressed to another
-        // instance (e.g. mobile vs. PC) of the same user (SAI).
+        // recipient identity.
         if bundle.recipient_id != identity.user_id
             && bundle.recipient_id != crate::models::voucher::ANONYMOUS_ID
         {

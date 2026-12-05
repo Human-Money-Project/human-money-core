@@ -719,12 +719,11 @@ impl AppService {
             crate::models::seal::SealValidationResult::DeviceMismatch { expected, actual } => {
                 let err_msg = format!(
                     "Device Mismatch: This wallet is bound to device '{}', but you are on '{}'. \
-                    To prevent double-spending and permanent reputation loss, a wallet profile (specific User Prefix) \
+                    To prevent double-spending and permanent reputation loss, a wallet profile \
                     must only be active on ONE device at a time.\n\n\
                     - OPTION A (Move): Perform a 'Device Handover' to permanently move the wallet here. \
                     IMPORTANT: Once handed over, you MUST NOT use this profile on the old device anymore. Please delete the wallet folder on the old device to prevent accidental usage.\n\
-                    - OPTION B (Concurrent): Create a NEW profile on this device \
-                    with the same Seed Phrase but a DIFFERENT 'User Prefix', then transfer vouchers between them.",
+                    - OPTION B (Concurrent): Create a NEW independent profile (separate seed phrase or distinct BIP-39 passphrase) on this device, then transfer vouchers between them.",
                     expected, actual
                 );
                 return Err(Error::App(crate::error::AppError::DeviceMismatch {

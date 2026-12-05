@@ -92,8 +92,7 @@ impl Wallet {
             bs58::encode(sender_ephemeral_key.verifying_key().to_bytes()).into_string();
 
         // CHECK AGAINST ALL KNOWN FINGERPRINTS:
-        // We use the 'ds_tag', which is calculated identically in voucher_math
-        // (now independent of prefix).
+        // We use the 'ds_tag', which is calculated identically in voucher_math.
         // This makes proactive checking 100% consistent with the mathematical trap.
         let ds_tag = crate::services::crypto::get_ds_tag(&prev_hash, &ephem_pub_str)?;
 

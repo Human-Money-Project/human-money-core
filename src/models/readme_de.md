@@ -57,7 +57,7 @@ Die `human_money_core`-Bibliothek erlaubt einer übergeordneten Anwendung, eine 
 
 Um einen Double-Spend global zu erkennen, muss ein Server wissen, ob ein Sender versucht, vom selben Zustand (`prev_hash`) zweimal auszugeben. Dafür wird ein anonymer Fingerabdruck erzeugt.
 
-- **Fingerprint-ID:** `ds_tag = hash(prev_hash || sender_ephemeral_pub)` (SHA3 über die rohen 32-Byte-Hashes, längenpräfixiert via `get_hash_from_slices`). Die Bindung erfolgt **ausschließlich** an den **enthüllten Einmalschlüssel** `sender_ephemeral_pub`, **präfixunabhängig**. Unterschiedliche logische Präfixe (`creator:fY7@did:key:...` vs. `mobile:xyz@did:key:...`) leiten bereits unterschiedliche ephemere Schlüssel ab; das Präfix im Tag wäre redundant und würde Identity-Hopping ermöglichen.
+- **Fingerprint-ID:** `ds_tag = hash(prev_hash || sender_ephemeral_pub)` (SHA3 über die rohen 32-Byte-Hashes, längenpräfixiert via `get_hash_from_slices`). Die Bindung erfolgt **ausschließlich** an Vorgänger-Hash und den **enthüllten Einmalschlüssel** `sender_ephemeral_pub`.
 
 - **Server-Upload (V5):** Ein Client lädt ein **`TransactionFingerprint`**-Objekt hoch. Schema (V5 SST):
 
