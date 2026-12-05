@@ -707,6 +707,7 @@ mod security_audit_module_01 {
         let ds_tag = human_money_core::services::crypto::get_ds_tag(&fork_point, &shared_eph)
             .expect("ds_tag");
 
+        let shared_c = random_b58_32();
         let make_tx = |t_id: String| {
             let mut tx = human_money_core::models::voucher::Transaction::default();
             tx.t_id = t_id;
@@ -715,6 +716,11 @@ mod security_audit_module_01 {
             tx.t_time = "2026-08-24T12:00:00Z".to_string();
             tx.amount = "5.00".to_string();
             tx.recipient_id = "did:key:zSomeRecipient".to_string();
+            tx.trap_data = Some(TrapData {
+                ds_tag: ds_tag.clone(),
+                commitment_c: shared_c.clone(),
+                ..Default::default()
+            });
             tx
         };
 
@@ -2644,9 +2650,9 @@ mod security_audit_module_01 {
         let (mut witness, _) = setup_service_with_profile(dir.path(), &ACTORS.david, "W", PASSWORD);
         let (mut hacker, _) = setup_service_with_profile(dir.path(), &ACTORS.hacker, "H", PASSWORD);
 
-        // Build two valid SST V5 gossip fingerprints sharing revealed key E_1 == E_2
-        // but with distinct commitments C_1 != C_2 (CommitmentMismatchInConflict), so
-        // both pass verify_fingerprint_signature while conservative fallback stays `ephemeral:`.
+        // Build two valid SST V5 gossip fingerprints sharing revealed key E and
+        // commitment C signed by owner_sk_a so autonomous extraction recovers owner_sk_a's did:key.
+        // Also keep a distinct-commitment C_2 pair to confirm #2 Option 2A blocks mismatched commitments.
         let owner_sk_a = SigningKey::generate(&mut OsRng);
         let owner_sk_b = SigningKey::generate(&mut OsRng);
         let seed_a = [0xA1u8; 32];
@@ -2679,13 +2685,23 @@ mod security_audit_module_01 {
             "",
         )
         .unwrap();
-        let trap_b = trap_manager::generate_sst_v5_proof(
+        let trap_b_same_c = trap_manager::generate_sst_v5_proof(
+            &owner_sk_a,
+            &h_a,
+            &e_pt,
+            &c_a,
+            &collision_tag,
+            &bs58::encode([2u8; 32]).into_string(),
+            "",
+        )
+        .unwrap();
+        let trap_b_diff_c = trap_manager::generate_sst_v5_proof(
             &owner_sk_b,
             &h_b,
             &e_pt,
             &c_b,
             &collision_tag,
-            &bs58::encode([2u8; 32]).into_string(),
+            &bs58::encode([3u8; 32]).into_string(),
             "",
         )
         .unwrap();
@@ -2699,15 +2715,24 @@ mod security_audit_module_01 {
         fp_a.encrypted_timestamp = 1000;
         fp_a.layer2_voucher_id = "none".to_string();
         sign_fp_v5(&mut fp_a, &eph_key_a);
-        let mut fp_b = shard_fp(
+        let mut fp_b_same_c = shard_fp(
             &collision_tag,
             &bs58::encode([2u8; 32]).into_string(),
             &eph_b58,
-            &trap_b,
+            &trap_b_same_c,
         );
-        fp_b.encrypted_timestamp = 2000;
-        fp_b.layer2_voucher_id = "none".to_string();
-        sign_fp_v5(&mut fp_b, &eph_key_b);
+        fp_b_same_c.encrypted_timestamp = 2000;
+        fp_b_same_c.layer2_voucher_id = "none".to_string();
+        sign_fp_v5(&mut fp_b_same_c, &eph_key_a);
+        let mut fp_b_diff_c = shard_fp(
+            &collision_tag,
+            &bs58::encode([3u8; 32]).into_string(),
+            &eph_b58,
+            &trap_b_diff_c,
+        );
+        fp_b_diff_c.encrypted_timestamp = 3000;
+        fp_b_diff_c.layer2_voucher_id = "none".to_string();
+        sign_fp_v5(&mut fp_b_diff_c, &eph_key_b);
 
         let id_witness = witness
             .with_wallet(|w| w.get_user_id().to_string())
@@ -2716,7 +2741,23 @@ mod security_audit_module_01 {
             &mut witness,
             &mut hacker,
             &id_witness,
-            vec![fp_a, fp_b],
+            vec![fp_a.clone(), fp_b_diff_c],
+            &standards_map,
+        );
+        {
+            let (ww, _) = witness.get_unlocked_mut_for_test();
+            assert_eq!(
+                ww.proof_store.proofs.len(),
+                0,
+                "#2 Option 2A: distinct commitment_c fingerprints must not create a false conflict proof"
+            );
+        }
+
+        send_gossip(
+            &mut witness,
+            &mut hacker,
+            &id_witness,
+            vec![fp_a, fp_b_same_c],
             &standards_map,
         );
 
@@ -2726,20 +2767,12 @@ mod security_audit_module_01 {
             assert_eq!(ww.proof_store.proofs.len(), 1, "soft proof must be created");
             ww.proof_store.proofs.values().next().unwrap().proof.clone()
         };
-        assert!(
-            proof.offender_id.starts_with("ephemeral:"),
-            "ANTI-FRAMING FIREWALL (AUDIT-01-F05): Gossip soft proof without unique C \
-             must NEVER claim an unproven did:key identity as offender_id; got '{}'",
-            proof.offender_id
-        );
-        let claimed_eph = proof
-            .offender_id
-            .strip_prefix("ephemeral:")
-            .unwrap()
-            .to_string();
+        let expected_owner_did =
+            human_money_core::services::crypto::create_user_id(&owner_sk_a.verifying_key())
+                .unwrap();
         assert_eq!(
-            claimed_eph, eph_b58,
-            "canonical linkage must name the revealed ephemeral key"
+            proof.offender_id, expected_owner_did,
+            "matching commitment_c SST V5 shards must extract the true signer did:key"
         );
         assert!(
             proof.conflicting_transactions.iter().all(|tx| {
@@ -2773,7 +2806,6 @@ mod security_audit_module_01 {
         let (mut hacker, _) = setup_service_with_profile(dir.path(), &ACTORS.hacker, "H", PASSWORD);
 
         let owner_sk_a = SigningKey::generate(&mut OsRng);
-        let owner_sk_b = SigningKey::generate(&mut OsRng);
         let seed_a = [0xB1u8; 32];
         let (x_eph_a, h_a, e_pt, c_a, _) =
             human_money_core::services::crypto::derive_stealth_secret_and_commitment(
@@ -2781,15 +2813,8 @@ mod security_audit_module_01 {
                 &seed_a,
             )
             .unwrap();
-        let x_b = human_money_core::services::crypto::get_secret_scalar(&owner_sk_b);
-        let h_b = *x_eph_a - x_b;
-        let c_b = ED25519_BASEPOINT_POINT * x_b + trap_manager::pedersen_generator_b() * h_b;
         let eph_key_a = human_money_core::services::crypto::EphemeralKey::from_stealth_components(
             *x_eph_a, *h_a, e_pt, c_a, seed_a,
-        )
-        .unwrap();
-        let eph_key_b = human_money_core::services::crypto::EphemeralKey::from_stealth_components(
-            *x_eph_a, h_b, e_pt, c_b, seed_a,
         )
         .unwrap();
         let tag = random_b58_32();
@@ -2805,10 +2830,10 @@ mod security_audit_module_01 {
         )
         .unwrap();
         let trap_b = trap_manager::generate_sst_v5_proof(
-            &owner_sk_b,
-            &h_b,
+            &owner_sk_a,
+            &h_a,
             &e_pt,
-            &c_b,
+            &c_a,
             &tag,
             &bs58::encode([4u8; 32]).into_string(),
             "",
@@ -2831,7 +2856,7 @@ mod security_audit_module_01 {
         );
         fp_b.encrypted_timestamp = 20;
         fp_b.layer2_voucher_id = "none".to_string();
-        sign_fp_v5(&mut fp_b, &eph_key_b);
+        sign_fp_v5(&mut fp_b, &eph_key_a);
         let fps = vec![fp_a, fp_b];
         let id_witness = witness
             .with_wallet(|w| w.get_user_id().to_string())
@@ -2847,7 +2872,7 @@ mod security_audit_module_01 {
         importer.unlock_session(PASSWORD, 300).unwrap();
         importer
             .import_proof(proof.clone(), Some(PASSWORD))
-            .expect("baseline unmodified ephemeral soft proof must import cleanly");
+            .expect("baseline unmodified extracted did:key proof must import cleanly");
 
         // An attacker rewrites the attribution onto an innocent did:key and
         // re-signs the report as a colluding reporter so Gates 1–3 pass and

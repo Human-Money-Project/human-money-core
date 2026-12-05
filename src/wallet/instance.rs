@@ -26,6 +26,56 @@ pub enum ValidationFailureReason {
 /// Represents the high-level lifecycle state of a voucher in the wallet.
 /// This status is not stored in the voucher itself, but is
 /// metadata managed by the wallet.
+/// Status that a locked `PendingReconciliation` voucher returns to once reconciliation confirms no conflict.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub enum PendingRestoreStatus {
+    Incomplete {
+        reasons: Vec<ValidationFailureReason>,
+    },
+    Active,
+    Expired,
+}
+
+impl PendingRestoreStatus {
+    /// Converts a restorable voucher status into a typed pre-lock state.
+    pub fn from_restorable_status(status: &VoucherStatus) -> Option<Self> {
+        match status {
+            VoucherStatus::Active => Some(Self::Active),
+            VoucherStatus::Expired => Some(Self::Expired),
+            VoucherStatus::Incomplete { reasons } => Some(Self::Incomplete {
+                reasons: reasons.clone(),
+            }),
+            VoucherStatus::Archived
+            | VoucherStatus::Quarantined { .. }
+            | VoucherStatus::Endorsed { .. }
+            | VoucherStatus::PendingReconciliation { .. } => None,
+        }
+    }
+
+    /// Resolves the target status after unspent confirmation, clamping to `Expired` if expiry passed.
+    pub fn resolve_for_voucher(&self, voucher: &Voucher) -> VoucherStatus {
+        match self {
+            Self::Expired => VoucherStatus::Expired,
+            Self::Active => {
+                if voucher.is_expired(None) {
+                    VoucherStatus::Expired
+                } else {
+                    VoucherStatus::Active
+                }
+            }
+            Self::Incomplete { reasons } => {
+                if voucher.is_expired(None) {
+                    VoucherStatus::Expired
+                } else {
+                    VoucherStatus::Incomplete {
+                        reasons: reasons.clone(),
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
 pub enum VoucherStatus {
     /// The voucher is structurally valid, but does not yet satisfy all
@@ -51,7 +101,10 @@ pub enum VoucherStatus {
     Expired,
     /// Restored from a backup or rollback recovery and blocked from spending until
     /// confirmed unspent via full N-of-N L2 committee 404 verification (or explicit user confirmation).
-    PendingReconciliation { has_l2_anchor: bool },
+    PendingReconciliation {
+        has_l2_anchor: bool,
+        restore_status: PendingRestoreStatus,
+    },
 }
 
 /// Serves as a wrapper in the wallet combining raw `Voucher` data with its

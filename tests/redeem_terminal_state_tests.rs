@@ -296,7 +296,7 @@ fn test_terminal_state_transaction_after_redeem_forbidden() {
     let (bob_sk, bob_blind, bob_e, bob_c, bob_hash, bob_c_hash) =
         stealth_output_for_index(&ACTORS.bob.identity.signing_key, 3);
     let prev_tx = voucher.transactions.last().unwrap();
-    let prev_hash = get_hash(to_canonical_json(prev_tx).unwrap());
+    let prev_hash = prev_tx.t_id.clone();
 
     let mut tx1 = Transaction {
         t_id: String::new(),
@@ -324,7 +324,7 @@ fn test_terminal_state_transaction_after_redeem_forbidden() {
 
     // Tx 2: Redeem to Creator (Alice)
     let prev_tx2 = voucher.transactions.last().unwrap();
-    let prev_hash2 = get_hash(to_canonical_json(prev_tx2).unwrap());
+    let prev_hash2 = prev_tx2.t_id.clone();
     let (a_sk, a_blind, a_e, a_c, alice_recv_hash, alice_recv_c_hash) =
         stealth_output_for_index(&ACTORS.alice.identity.signing_key, 4);
 
@@ -358,7 +358,7 @@ fn test_terminal_state_transaction_after_redeem_forbidden() {
 
     // Tx 3: Attempt another transaction AFTER redeem (Forbidden!)
     let prev_tx3 = voucher.transactions.last().unwrap();
-    let prev_hash3 = get_hash(to_canonical_json(prev_tx3).unwrap());
+    let prev_hash3 = prev_tx3.t_id.clone();
     let (_, _, _, _, charlie_hash, charlie_c_hash) =
         stealth_output_for_index(&ACTORS.charlie.identity.signing_key, 5);
 
@@ -419,7 +419,7 @@ fn test_redeem_to_non_creator_fails() {
     let (bob_sk, bob_blind, bob_e, bob_c, bob_hash, bob_c_hash) =
         stealth_output_for_index(&ACTORS.bob.identity.signing_key, 3);
     let prev_tx = voucher.transactions.last().unwrap();
-    let prev_hash = get_hash(to_canonical_json(prev_tx).unwrap());
+    let prev_hash = prev_tx.t_id.clone();
 
     let mut tx1 = Transaction {
         t_id: String::new(),
@@ -447,7 +447,7 @@ fn test_redeem_to_non_creator_fails() {
 
     // Tx 2: Redeem to Charlie (Non-creator!) -> MUST FAIL
     let prev_tx2 = voucher.transactions.last().unwrap();
-    let prev_hash2 = get_hash(to_canonical_json(prev_tx2).unwrap());
+    let prev_hash2 = prev_tx2.t_id.clone();
     let (_, _, _, _, charlie_hash, charlie_c_hash) =
         stealth_output_for_index(&ACTORS.charlie.identity.signing_key, 4);
 
@@ -513,7 +513,7 @@ fn test_consolidation_zone_to_creator_requires_redeem() {
         let receiver_hash = next_state.4.clone();
         let receiver_c_hash = next_state.5.clone();
         let prev_tx = voucher.transactions.last().unwrap();
-        let prev_hash = get_hash(to_canonical_json(prev_tx).unwrap());
+        let prev_hash = prev_tx.t_id.clone();
         let sender_id = if i == 1 {
             creator_id.clone()
         } else if i % 2 == 1 {
@@ -560,7 +560,7 @@ fn test_consolidation_zone_to_creator_requires_redeem() {
     let (_, _, _, _, creator_recv_hash, creator_recv_c_hash) =
         stealth_output_for_index(&ACTORS.alice.identity.signing_key, 9999);
     let prev_tx = voucher.transactions.last().unwrap();
-    let prev_hash = get_hash(to_canonical_json(prev_tx).unwrap());
+    let prev_hash = prev_tx.t_id.clone();
 
     let mut transfer_tx = Transaction {
         t_id: String::new(),
@@ -659,7 +659,7 @@ fn test_expired_issuance_to_creator_requires_redeem() {
     let (bob_sk, bob_blind, bob_e, bob_c, bob_hash, bob_c_hash) =
         stealth_output_for_index(&ACTORS.bob.identity.signing_key, 3);
     let prev_tx = voucher.transactions.last().unwrap();
-    let prev_hash = get_hash(to_canonical_json(prev_tx).unwrap());
+    let prev_hash = prev_tx.t_id.clone();
 
     let mut tx1 = Transaction {
         t_id: String::new(),
@@ -687,7 +687,7 @@ fn test_expired_issuance_to_creator_requires_redeem() {
 
     // Tx 2: Transfer back to Creator at 2028-01-01 (remaining validity 2Y < 3 years) -> MUST FAIL
     let prev_tx2 = voucher.transactions.last().unwrap();
-    let prev_hash2 = get_hash(to_canonical_json(prev_tx2).unwrap());
+    let prev_hash2 = prev_tx2.t_id.clone();
     let (_, _, _, _, alice_hash, alice_c_hash) =
         stealth_output_for_index(&ACTORS.alice.identity.signing_key, 4);
 
@@ -785,7 +785,7 @@ fn test_spendable_balance_and_split_before_redeem() {
     let (bob_sk, bob_blind, bob_e, bob_c, bob_hash, bob_c_hash) =
         stealth_output_for_index(&ACTORS.bob.identity.signing_key, 3);
     let prev_tx = voucher.transactions.last().unwrap();
-    let prev_hash = get_hash(to_canonical_json(prev_tx).unwrap());
+    let prev_hash = prev_tx.t_id.clone();
 
     let mut tx1 = Transaction {
         t_id: String::new(),
@@ -813,7 +813,7 @@ fn test_spendable_balance_and_split_before_redeem() {
 
     // 3. Bob splits: 70 to redeem branch, 30 to change branch
     let prev_tx2 = voucher.transactions.last().unwrap();
-    let prev_hash2 = get_hash(to_canonical_json(prev_tx2).unwrap());
+    let prev_hash2 = prev_tx2.t_id.clone();
     let (r_sk, r_blind, r_e, r_c, redeem_branch_hash, redeem_branch_c_hash) =
         stealth_output_for_index(&ACTORS.bob.identity.signing_key, 4);
     let (_, _, _, _, change_hash, change_c_hash) =
@@ -856,7 +856,7 @@ fn test_spendable_balance_and_split_before_redeem() {
     // 4. Redeem branch (70.00) is redeemed to Creator (Alice)
     let mut redeemed_voucher = voucher.clone();
     let prev_tx3 = redeemed_voucher.transactions.last().unwrap();
-    let prev_hash3 = get_hash(to_canonical_json(prev_tx3).unwrap());
+    let prev_hash3 = prev_tx3.t_id.clone();
     let (_, _, _, _, creator_final_hash, creator_final_c_hash) =
         stealth_output_for_index(&ACTORS.alice.identity.signing_key, 6);
 
@@ -931,7 +931,7 @@ fn test_tx1_issuance_firewall_enforced_in_chain_public_and_stealth() {
             stealth_output_for_index(&ACTORS.alice.identity.signing_key, 2);
         let (_, _, _, _, bob_hash, bob_c_hash) =
             stealth_output_for_index(&ACTORS.bob.identity.signing_key, 3);
-        let prev_hash = get_hash(to_canonical_json(voucher.transactions.last().unwrap()).unwrap());
+        let prev_hash = voucher.transactions.last().unwrap().t_id.clone();
         let mut tx1 = Transaction {
             t_id: String::new(),
             prev_hash,
@@ -1087,7 +1087,7 @@ fn test_issuance_firewall_exempts_redeem_claim_and_non_creator_secondary_circula
         stealth_output_for_index(&ACTORS.alice.identity.signing_key, 2);
     let (bob_sk, bob_blind, bob_e, bob_c, bob_hash, bob_c_hash) =
         stealth_output_for_index(&ACTORS.bob.identity.signing_key, 3);
-    let prev_hash = get_hash(to_canonical_json(voucher.transactions.last().unwrap()).unwrap());
+    let prev_hash = voucher.transactions.last().unwrap().t_id.clone();
     let mut tx1 = Transaction {
         t_id: String::new(),
         prev_hash,
@@ -1114,7 +1114,7 @@ fn test_issuance_firewall_exempts_redeem_claim_and_non_creator_secondary_circula
 
     let (_, _, _, _, ch_hash, ch_c_hash) =
         stealth_output_for_index(&ACTORS.charlie.identity.signing_key, 4);
-    let prev_hash2 = get_hash(to_canonical_json(voucher.transactions.last().unwrap()).unwrap());
+    let prev_hash2 = voucher.transactions.last().unwrap().t_id.clone();
     let mut tx2 = Transaction {
         t_id: String::new(),
         prev_hash: prev_hash2,
@@ -1167,7 +1167,7 @@ fn test_creator_recirculation_hop2_blocked_in_chain_public_mode() {
         stealth_output_for_index(&ACTORS.alice.identity.signing_key, 2);
     let (b_sk, b_blind, b_e, b_c, b_hash, b_c_hash) =
         stealth_output_for_index(&ACTORS.bob.identity.signing_key, 3);
-    let prev_hash = get_hash(to_canonical_json(voucher.transactions.last().unwrap()).unwrap());
+    let prev_hash = voucher.transactions.last().unwrap().t_id.clone();
     let mut tx1 = Transaction {
         t_id: String::new(),
         prev_hash,
@@ -1195,7 +1195,7 @@ fn test_creator_recirculation_hop2_blocked_in_chain_public_mode() {
     // Hop 2: Bob returns to Creator; Hop 3 at 2028-06-01 (< P3Y left): Creator sends to Charlie -> MUST fail!
     let (c2_sk, c2_blind, c2_e, c2_c, c2_hash, c2_c_hash) =
         stealth_output_for_index(&ACTORS.alice.identity.signing_key, 5);
-    let prev_hash_mid = get_hash(to_canonical_json(voucher.transactions.last().unwrap()).unwrap());
+    let prev_hash_mid = voucher.transactions.last().unwrap().t_id.clone();
     let mut tx_ret = Transaction {
         t_id: String::new(),
         prev_hash: prev_hash_mid,
@@ -1222,7 +1222,7 @@ fn test_creator_recirculation_hop2_blocked_in_chain_public_mode() {
 
     let (_, _, _, _, ch_hash, ch_c_hash) =
         stealth_output_for_index(&ACTORS.charlie.identity.signing_key, 4);
-    let prev_hash2 = get_hash(to_canonical_json(voucher.transactions.last().unwrap()).unwrap());
+    let prev_hash2 = voucher.transactions.last().unwrap().t_id.clone();
     let mut tx2 = Transaction {
         t_id: String::new(),
         prev_hash: prev_hash2,

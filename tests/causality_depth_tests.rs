@@ -237,7 +237,7 @@ fn build_voucher(
         let receiver_hash = get_hash(receiver_key.verifying_key().to_bytes());
         let receiver_commit_hash = get_hash(receiver_key.commitment_bytes().unwrap());
         let prev_tx = voucher.transactions.last().unwrap();
-        let prev_hash = get_hash(to_canonical_json(prev_tx).unwrap());
+        let prev_hash = prev_tx.t_id.clone();
         let ds_tag =
             human_money_core::services::crypto::get_ds_tag(&prev_hash, &sender_pub_str).unwrap();
         let t_time = t_time_for(i);

@@ -86,7 +86,7 @@ fn test_audit_07_05b_reconcile_rollback_preserves_quarantined_vouchers() {
     }
 
     // Persist seal and state
-    app.update_seal_after_state_change(Some(PASSWORD)).unwrap();
+    app.flush_wallet_and_seal_for_test(Some(PASSWORD)).unwrap();
 
     // Reconcile rollback where v_id1 is reported in spent_voucher_ids
     let report = app
@@ -119,7 +119,8 @@ fn test_audit_07_05b_reconcile_rollback_preserves_quarantined_vouchers() {
     assert_eq!(
         inst2.status,
         VoucherStatus::PendingReconciliation {
-            has_l2_anchor: false
+            has_l2_anchor: false,
+            restore_status: human_money_core::wallet::instance::PendingRestoreStatus::Active,
         }
     );
 }

@@ -174,6 +174,7 @@ fn wh4_01_201_import_rejects_unverified_ephemeral_offender_claims() {
         rand::thread_rng().fill_bytes(&mut s);
         (bs58::encode(r).into_string(), bs58::encode(s).into_string())
     };
+    let shared_c = random_b58_32();
     let make_tx = |t_id: String| {
         let (_trap_r, _trap_s) = forge_shard();
         let mut tx = human_money_core::models::voucher::Transaction::default();
@@ -185,7 +186,7 @@ fn wh4_01_201_import_rejects_unverified_ephemeral_offender_claims() {
         tx.amount = "0.00 (Gossip)".to_string();
         tx.trap_data = Some(TrapData {
             ds_tag: ds_tag.clone(),
-            commitment_c: random_b58_32(),
+            commitment_c: shared_c.clone(),
             trap_p: random_b58_32(),
             sigma_c: random_b58_32(),
             sigma_z_x: random_b58_32(),

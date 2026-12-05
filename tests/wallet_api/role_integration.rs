@@ -230,8 +230,7 @@ fn test_integration_detects_victim_role() {
         .voucher
         .clone();
     let prev_tx = voucher_base.transactions.last().unwrap();
-    let prev_tx_hash =
-        crypto::get_hash(human_money_core::services::utils::to_canonical_json(prev_tx).unwrap());
+    let prev_tx_hash = prev_tx.t_id.clone();
     let alice_holder_key =
         test_utils::derive_holder_key(&voucher_base, &identity_alice.signing_key);
     let alice_holder_pub = bs58::encode(alice_holder_key.verifying_key().to_bytes()).into_string();
@@ -315,6 +314,9 @@ fn test_integration_detects_victim_role() {
             reason: "test".to_string(),
         };
     }
+    service_alice
+        .flush_wallet_and_seal_for_test(Some("pwd"))
+        .unwrap();
 
     // --- 5. Import proof ---
     service_alice
@@ -353,8 +355,7 @@ fn test_integration_detects_victim_role_and_keeps_active_survivor_on_split_win()
 
     // --- 3. Bob creates two competing paths to Alice ---
     let prev_tx = voucher_base.transactions.last().unwrap();
-    let prev_tx_hash =
-        crypto::get_hash(human_money_core::services::utils::to_canonical_json(prev_tx).unwrap());
+    let prev_tx_hash = prev_tx.t_id.clone();
     let bob_holder_key = test_utils::derive_holder_key(&voucher_base, &identity_bob.signing_key);
     let bob_holder_pub = bs58::encode(bob_holder_key.verifying_key().to_bytes()).into_string();
 
@@ -489,8 +490,7 @@ fn test_integration_detects_victim_role_on_loser_only() {
 
     // Retrieve cryptographic data
     let prev_tx = voucher_base.transactions.last().unwrap();
-    let prev_tx_hash =
-        crypto::get_hash(human_money_core::services::utils::to_canonical_json(prev_tx).unwrap());
+    let prev_tx_hash = prev_tx.t_id.clone();
     let bob_holder_key = test_utils::derive_holder_key(&voucher_base, &identity_bob.signing_key);
     let bob_holder_pub = bs58::encode(bob_holder_key.verifying_key().to_bytes()).into_string();
     let v_id = human_money_core::services::l2_gateway::calculate_layer2_voucher_id(

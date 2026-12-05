@@ -73,7 +73,7 @@ fn append_flexible_transfer_hop(
     t_time: String,
 ) -> EphemeralKey {
     let last_tx = voucher.transactions.last().unwrap().clone();
-    let prev_hash = get_hash(to_canonical_json(&last_tx).unwrap());
+    let prev_hash = last_tx.t_id.clone();
     let sender_ephemeral_pub = bs58::encode(sender_eph.verifying_key().to_bytes()).into_string();
 
     let mut recipient_seed = [0u8; 32];
@@ -1480,6 +1480,7 @@ fn s04_f6_coin_selection_overflow_guard_and_unspendable_exclusion() {
     v_victim.transactions[0].sender_ephemeral_pub = Some(victim_eph.clone());
     v_victim.transactions[0].trap_data = Some(human_money_core::models::voucher::TrapData {
         ds_tag: "ds-victim".into(),
+        commitment_c: "c-victim".into(),
         ..Default::default()
     });
     wallet.add_voucher_instance("v_victim".into(), v_victim, VoucherStatus::Active);
@@ -1498,6 +1499,7 @@ fn s04_f6_coin_selection_overflow_guard_and_unspendable_exclusion() {
                         sender_ephemeral_pub: Some(victim_eph.clone()),
                         trap_data: Some(human_money_core::models::voucher::TrapData {
                             ds_tag: "ds-victim".into(),
+                            commitment_c: "c-victim".into(),
                             ..Default::default()
                         }),
                         ..Default::default()
@@ -1508,6 +1510,7 @@ fn s04_f6_coin_selection_overflow_guard_and_unspendable_exclusion() {
                         sender_ephemeral_pub: Some(victim_eph),
                         trap_data: Some(human_money_core::models::voucher::TrapData {
                             ds_tag: "ds-victim".into(),
+                            commitment_c: "c-victim".into(),
                             ..Default::default()
                         }),
                         ..Default::default()

@@ -538,6 +538,9 @@ impl AppService {
             let data = blobs
                 .get(name)
                 .ok_or_else(|| invalid("Missing backup blob"))?;
+            if data.len() > crate::storage::file_storage::MAX_STORAGE_FILE_BYTES {
+                return Err(invalid("Backup blob exceeds maximum file size limit"));
+            }
             if crypto::get_hash(data) != payload.integrity.payload.item_hashes[path] {
                 return Err(invalid("Backup blob hash mismatch"));
             }
@@ -582,11 +585,16 @@ impl AppService {
             }
             let mut voucher_ids_to_check = Vec::new();
             for (id, instance) in &mut wallet.voucher_store.vouchers {
-                if instance.status == crate::wallet::instance::VoucherStatus::Active {
+                if let Some(restore_status) =
+                    crate::wallet::instance::PendingRestoreStatus::from_restorable_status(
+                        &instance.status,
+                    )
+                {
                     let has_l2_anchor = instance.voucher.layer2_anchor.is_some();
                     instance.status =
                         crate::wallet::instance::VoucherStatus::PendingReconciliation {
                             has_l2_anchor,
+                            restore_status,
                         };
                     if has_l2_anchor {
                         voucher_ids_to_check.push(id.clone());
@@ -679,6 +687,15 @@ impl AppService {
                 &seal,
                 storage.get_all_item_hashes()?,
             )?)?;
+            storage.verify_scope_snapshot_budget(
+                &crate::storage::wallet_transaction::TransactionScope::FullWallet {
+                    event_months: std::collections::BTreeSet::new(),
+                    companion_writes: Vec::new(),
+                    companion_deletes: Vec::new(),
+                },
+                crate::storage::wallet_transaction::BudgetMode::Normal,
+                0,
+            )?;
             // Validate the staged wallet with the same checks as normal login before activation.
             let mut probe = AppService::new(&self.base_storage_path)?;
             probe.login(

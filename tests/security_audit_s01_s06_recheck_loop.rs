@@ -584,7 +584,7 @@ fn s01_r1_assert_no_upstream_conflict_ignores_foreign_endorsements_and_checks_ds
                 sender_ephemeral_pub: Some(eph_b58.clone()),
                 trap_data: Some(TrapData {
                     ds_tag: ds_shared.clone(),
-                    commitment_c: "c2".into(),
+                    commitment_c: "c1".into(),
                     trap_p: "p2".into(),
                     sigma_c: "sc2".into(),
                     sigma_z_x: "zx2".into(),
@@ -599,7 +599,7 @@ fn s01_r1_assert_no_upstream_conflict_ignores_foreign_endorsements_and_checks_ds
                 sender_ephemeral_pub: Some(eph_b58),
                 trap_data: Some(TrapData {
                     ds_tag: ds_shared,
-                    commitment_c: "c3".into(),
+                    commitment_c: "c1".into(),
                     trap_p: "p3".into(),
                     sigma_c: "sc3".into(),
                     sigma_z_x: "zx3".into(),
@@ -1299,6 +1299,7 @@ fn s01_r5_get_proof_id_for_voucher_prioritizes_tx_id_over_recipient_id() {
         sender_ephemeral_pub: Some(eph_m1.clone()),
         trap_data: Some(TrapData {
             ds_tag: "ds-m1".into(),
+            commitment_c: "c-m1".into(),
             ..Default::default()
         }),
         ..Default::default()
@@ -1359,6 +1360,7 @@ fn s01_r5_get_proof_id_for_voucher_prioritizes_tx_id_over_recipient_id() {
                         sender_ephemeral_pub: Some(eph_m1.clone()),
                         trap_data: Some(TrapData {
                             ds_tag: "ds-m1".into(),
+                            commitment_c: "c-m1".into(),
                             ..Default::default()
                         }),
                         ..Default::default()

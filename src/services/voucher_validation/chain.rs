@@ -257,7 +257,7 @@ pub fn verify_transactions(
     verify_transaction_integrity_and_signature(init_tx, &layer2_voucher_id)?;
     verify_transaction_output_anchors(init_tx)?;
 
-    let mut last_tx_hash = get_hash(to_canonical_json(init_tx)?);
+    let mut last_tx_id = init_tx.t_id.clone();
     let mut last_tx_time = init_tx.t_time.clone();
 
     let valid_until_dt = chrono::DateTime::parse_from_rfc3339(&voucher.valid_until)
@@ -296,7 +296,7 @@ pub fn verify_transactions(
 
         let is_to_creator = voucher.is_to_creator(&tx.recipient_id);
 
-        if is_to_creator && tx.t_type == "transfer" {
+        if is_to_creator && matches!(tx.t_type.as_str(), "transfer" | "split") {
             if i >= crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD {
                 return Err(ValidationError::RedeemRequiredInConsolidationZone {
                     depth: i,
@@ -394,9 +394,9 @@ pub fn verify_transactions(
         verify_transaction_integrity_and_signature(tx, &layer2_voucher_id)?;
         verify_transaction_output_anchors(tx)?;
 
-        if tx.prev_hash != last_tx_hash {
+        if tx.prev_hash != last_tx_id {
             return Err(ValidationError::InvalidTransaction(
-                "Transaction chain broken: prev_hash does not match hash of previous transaction."
+                "Transaction chain broken: prev_hash does not match t_id of previous transaction."
                     .to_string(),
             )
             .into());
@@ -698,7 +698,7 @@ pub fn verify_transactions(
             }
         }
 
-        last_tx_hash = get_hash(to_canonical_json(tx)?);
+        last_tx_id = tx.t_id.clone();
         last_tx_time = tx.t_time.clone();
     }
 

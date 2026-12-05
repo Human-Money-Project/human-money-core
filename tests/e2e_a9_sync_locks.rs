@@ -535,7 +535,8 @@ fn restore_wallet_from_diff(
             svc.with_wallet(|w| w.get_voucher_instance(id).unwrap().status.clone())
                 .unwrap(),
             human_money_core::wallet::instance::VoucherStatus::PendingReconciliation {
-                has_l2_anchor: true
+                has_l2_anchor: true,
+                restore_status: human_money_core::wallet::instance::PendingRestoreStatus::Active,
             }
         );
         svc.confirm_restored_voucher_unspent(id, Some(new_pw))

@@ -393,6 +393,9 @@ fn audit_00_wildcard_21_detached_signature_must_not_attach_to_arbitrary_instance
         );
         assert_eq!(wallet.voucher_store.vouchers.len(), 2);
     }
+    service
+        .flush_wallet_and_seal_for_test(Some("pw-w21-12345"))
+        .unwrap();
 
     // Attacker (Alice) creates an honest guarantor signature for voucher_id
     let (alice_pub, alice_sk) = generate_ed25519_keypair_for_tests(Some("w21-alice"));

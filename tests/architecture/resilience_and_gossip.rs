@@ -234,8 +234,10 @@ mod tests {
 
         let storage = human_money_core::storage::FileStorage::new(&wallet_path);
         let auth = human_money_core::storage::AuthMethod::Password(PASSWORD);
-        let (wallet, _identity) =
+        let (mut wallet, _identity) =
             human_money_core::wallet::Wallet::load(&storage, &auth, "test-id".to_string()).unwrap();
+        assert_eq!(wallet.own_fingerprints.history.len(), 0);
+        wallet.scan_and_rebuild_fingerprints().unwrap();
         assert_eq!(wallet.own_fingerprints.history.len(), 1);
     }
 

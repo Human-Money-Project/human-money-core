@@ -197,7 +197,7 @@ fn seed_poisoned_endorsed_after_frontdoor_reject(
         );
     }
     service_victim
-        .update_seal_after_state_change(Some(PASSWORD))
+        .flush_wallet_and_seal_for_test(Some(PASSWORD))
         .expect("persist poisoned Endorsed instance for defense-in-depth check");
 }
 
@@ -439,7 +439,7 @@ fn w4_wc_002_endorsed_voucher_must_not_pollute_own_fingerprints_at_load_rebuild(
         t_id: String::new(),
         t_type: "transfer".to_string(),
         t_time: next_time,
-        prev_hash: get_hash(to_canonical_json(&hostile.transactions[0]).expect("canonical init")),
+        prev_hash: hostile.transactions[0].t_id.clone(),
         sender_id: Some(victim_did.clone()),
         recipient_id: attacker.user_id.clone(),
         amount: "1.00".to_string(),

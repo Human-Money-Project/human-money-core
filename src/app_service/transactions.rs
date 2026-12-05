@@ -179,7 +179,12 @@ pub(super) fn apply_pre_epoch_outgoing_slot_guard(
                     });
                 }
             }
-            if is_pre_epoch && instance.status == crate::wallet::instance::VoucherStatus::Active {
+            if is_pre_epoch
+                && let Some(restore_status) =
+                    crate::wallet::instance::PendingRestoreStatus::from_restorable_status(
+                        &instance.status,
+                    )
+            {
                 let verified_empty = matching_obs.iter().any(|obs| {
                     matches!(
                         obs,
@@ -203,6 +208,7 @@ pub(super) fn apply_pre_epoch_outgoing_slot_guard(
                         local_id,
                         crate::wallet::instance::VoucherStatus::PendingReconciliation {
                             has_l2_anchor: true,
+                            restore_status,
                         },
                     );
                 }
@@ -211,11 +217,17 @@ pub(super) fn apply_pre_epoch_outgoing_slot_guard(
             if !matching_obs.is_empty() {
                 return Err(Error::Validation(ValidationError::InvalidL2Proof));
             }
-            if is_pre_epoch && instance.status == crate::wallet::instance::VoucherStatus::Active {
+            if is_pre_epoch
+                && let Some(restore_status) =
+                    crate::wallet::instance::PendingRestoreStatus::from_restorable_status(
+                        &instance.status,
+                    )
+            {
                 wallet.update_voucher_status(
                     local_id,
                     crate::wallet::instance::VoucherStatus::PendingReconciliation {
                         has_l2_anchor: false,
+                        restore_status,
                     },
                 );
             }
@@ -1554,12 +1566,18 @@ impl AppService {
         // DESIGN INTENT (not a vulnerability): DailyPay manages existing drafts and auto-attaches incoming
         // guarantor signatures during inbox polling without creating new liability (minting & co-signing require Full).
         self.require_access_mode(AccessMode::DailyPay, password)?;
-        self.with_transactional_mut(password, |temp_wallet, identity, _, _| {
-            match temp_wallet.delete_incomplete_voucher(local_instance_id, &identity.user_id) {
+        crate::app_service::orchestrator::TransactionOrchestrator::execute_with_policy_and_budget(
+            self,
+            password,
+            crate::app_service::orchestrator::ReloadPolicy::IfGenerationMismatch,
+            crate::storage::wallet_transaction::BudgetMode::ShrinkingOrRecovery,
+            |temp_wallet, identity, _, _| match temp_wallet
+                .delete_incomplete_voucher(local_instance_id, &identity.user_id)
+            {
                 Ok(()) => TransactionOutcome::Commit(()),
                 Err(e) => TransactionOutcome::Rollback(e),
-            }
-        })
+            },
+        )
     }
 
     // --- Gravitational Coin Selection ---

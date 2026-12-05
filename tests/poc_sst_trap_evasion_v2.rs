@@ -298,6 +298,7 @@ fn same_transaction_id_with_distinct_guards_is_valid_conflict_evidence() {
         privacy_guard: Some("guard A".into()),
         trap_data: Some(TrapData {
             ds_tag: ds_tag.clone(),
+            commitment_c: bs58::encode([7u8; 32]).into_string(),
             ..Default::default()
         }),
         ..Default::default()

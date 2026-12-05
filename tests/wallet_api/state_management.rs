@@ -215,7 +215,7 @@ fn build_test_v4_spend_tx(
     recipient_seed: [u8; 32],
 ) -> Transaction {
     let prev_tx = voucher.transactions.last().unwrap();
-    let prev_hash = crypto::get_hash(utils::to_canonical_json(prev_tx).unwrap());
+    let prev_hash = prev_tx.t_id.clone();
     let holder_pub_32 = sender_holder_key.verifying_key().to_bytes();
     let holder_pub = bs58::encode(holder_pub_32).into_string();
     let ds_tag = crypto::get_ds_tag(&prev_hash, &holder_pub).unwrap();

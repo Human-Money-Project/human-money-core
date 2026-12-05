@@ -262,6 +262,7 @@ mod tests {
         let ds_tag = crate::services::crypto::get_ds_tag(&fork_point_prev_hash, &eph_b58).unwrap();
         let mk_trap = || crate::models::voucher::TrapData {
             ds_tag: ds_tag.clone(),
+            commitment_c: bs58::encode([5u8; 32]).into_string(),
             ..Default::default()
         };
 

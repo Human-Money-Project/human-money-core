@@ -10,7 +10,7 @@ use super::{AuthMethod, FileStorage, StorageError};
 use crate::services::crypto;
 use rand_core::RngCore;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -18,9 +18,36 @@ use zeroize::Zeroizing;
 
 const JOURNAL: &str = ".wallet.undo.enc";
 const MARKER: &str = ".wallet.commit.enc";
-const MAX_JOURNAL_BYTES: usize = 64 * 1024 * 1024;
+const MAX_JOURNAL_BYTES: usize = 96 * 1024 * 1024;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+const MAX_PLAIN_BYTES: usize = 48 * 1024 * 1024;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) const MAX_NORMAL_SCOPE_BYTES: usize = 16 * 1024 * 1024;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) const MAX_RECOVERY_SCOPE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_FILES: usize = 4096;
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[derive(Debug, Clone)]
+pub(crate) enum TransactionScope {
+    FullWallet {
+        event_months: BTreeSet<String>,
+        companion_writes: Vec<String>,
+        companion_deletes: Vec<String>,
+    },
+    CompanionOnly {
+        writes: Vec<String>,
+        deletes: Vec<String>,
+    },
+    SealOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BudgetMode {
+    Normal,
+    ShrinkingOrRecovery,
+}
 
 fn invalid(message: &str) -> StorageError {
     StorageError::StateConflict(format!("Wallet transaction: {message}"))
@@ -39,6 +66,7 @@ struct Undo {
     generation: u64,
     previous_commit: Option<String>,
     files: BTreeMap<String, SavedFile>,
+    untouched_files: BTreeSet<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -63,6 +91,114 @@ struct Commit {
 pub(crate) struct WalletTransaction {
     key: Zeroizing<[u8; 32]>,
     undo: Undo,
+    pre_scope_bytes: usize,
+}
+
+impl WalletTransaction {
+    pub(crate) fn pre_scope_bytes(&self) -> usize {
+        self.pre_scope_bytes
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) const L1_CORE_FILES: [&str; 6] = [
+    "vouchers.enc",
+    "bundles.meta.enc",
+    "known_fingerprints.enc",
+    "own_fingerprints.enc",
+    "proofs.enc",
+    "active_gossip.enc",
+];
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn budget_limit(mode: BudgetMode) -> usize {
+    match mode {
+        BudgetMode::Normal => MAX_NORMAL_SCOPE_BYTES,
+        BudgetMode::ShrinkingOrRecovery => MAX_RECOVERY_SCOPE_BYTES,
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn budget_post_ok(mode: BudgetMode, post_total: usize, pre_scope_bytes: usize) -> bool {
+    match mode {
+        BudgetMode::Normal => post_total <= MAX_NORMAL_SCOPE_BYTES,
+        BudgetMode::ShrinkingOrRecovery => {
+            post_total <= MAX_NORMAL_SCOPE_BYTES
+                || (post_total <= MAX_RECOVERY_SCOPE_BYTES && post_total < pre_scope_bytes)
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_scope_touched_files(
+    storage: &FileStorage,
+    scope: &TransactionScope,
+) -> Result<BTreeSet<String>, StorageError> {
+    let mut touched = BTreeSet::new();
+    touched.insert("profile.enc".to_string());
+    touched.insert("seal.enc".to_string());
+    touched.insert(".wallet.generation".to_string());
+    if !matches!(scope, TransactionScope::SealOnly) {
+        touched.insert("storage_integrity.json".to_string());
+    }
+    let insert_companions = |touched: &mut BTreeSet<String>,
+                             writes: &[String],
+                             deletes: &[String]|
+     -> Result<(), StorageError> {
+        for name in writes.iter().chain(deletes.iter()) {
+            FileStorage::validate_data_block_name(name)?;
+            touched.insert(format!("generic_{name}.enc"));
+        }
+        Ok(())
+    };
+    match scope {
+        TransactionScope::SealOnly => {}
+        TransactionScope::CompanionOnly { writes, deletes } => {
+            insert_companions(&mut touched, writes, deletes)?;
+        }
+        TransactionScope::FullWallet {
+            event_months,
+            companion_writes,
+            companion_deletes,
+        } => {
+            for core_file in L1_CORE_FILES {
+                touched.insert(core_file.to_string());
+            }
+            insert_companions(&mut touched, companion_writes, companion_deletes)?;
+            if !event_months.is_empty() {
+                let events_dir = storage.user_storage_path.join("events");
+                if let Ok(meta) = fs::symlink_metadata(&events_dir)
+                    && meta.file_type().is_dir()
+                {
+                    let mut latest_by_month: BTreeMap<String, (u32, String)> = BTreeMap::new();
+                    for entry in fs::read_dir(&events_dir)? {
+                        let entry = entry?;
+                        let ft = entry.file_type()?;
+                        if ft.is_symlink() || !ft.is_file() {
+                            continue;
+                        }
+                        if let Some(fname) = entry.file_name().to_str()
+                            && let Some((month, idx)) =
+                                super::event_store::parse_chunk_sort_key(fname)
+                            && event_months.contains(month)
+                        {
+                            let replace = latest_by_month
+                                .get(month)
+                                .is_none_or(|(curr_idx, _)| idx > *curr_idx);
+                            if replace {
+                                latest_by_month
+                                    .insert(month.to_string(), (idx, format!("events/{fname}")));
+                            }
+                        }
+                    }
+                    for (_, rel_path) in latest_by_month.into_values() {
+                        touched.insert(rel_path);
+                    }
+                }
+            }
+        }
+    }
+    Ok(touched)
 }
 
 fn read_bounded(path: &Path, max: usize) -> Result<Vec<u8>, StorageError> {
@@ -350,14 +486,16 @@ impl FileStorage {
         self.write_atomic(MARKER, &bytes)
     }
 
-    /// Pre-checks companion writes and deletes, encrypted per-file bounds (`<= MAX_FILE_BYTES`),
-    /// and projected post-commit managed storage footprint (`<= MAX_JOURNAL_BYTES / 4`)
-    /// BEFORE any wallet mutation hits disk.
+    /// Pre-checks scoped companion writes and deletes, encrypted per-file bounds (`<= MAX_FILE_BYTES`),
+    /// and projected post-commit scoped storage footprint BEFORE any wallet mutation hits disk.
     ///
-    /// Deletions are subtracted from `managed_sizes` before writes are added so users can delete
-    /// or replace large sealed blobs even when the profile is close to the 16 MiB snapshot cap.
-    pub(crate) fn precheck_companion_changes(
+    /// Deletions are subtracted from scoped sizes before writes are added so users can delete
+    /// or replace large sealed blobs without interference from unrelated sealed media blobs.
+    pub(crate) fn precheck_companion_changes_scoped(
         &self,
+        _scope: &TransactionScope,
+        _mode: BudgetMode,
+        _pre_scope_bytes: usize,
         _writes: &[(String, Vec<u8>)],
         _deletes: &[String],
     ) -> Result<(), StorageError> {
@@ -370,8 +508,14 @@ impl FileStorage {
             if writes.is_empty() && deletes.is_empty() {
                 return Ok(());
             }
-            let mut managed_sizes: BTreeMap<String, usize> = BTreeMap::new();
+            let touched = resolve_scope_touched_files(self, _scope)?;
+            let mut scoped_sizes: BTreeMap<String, usize> = BTreeMap::new();
+            let mut total_managed_count = 0usize;
             for name in list_managed(self)? {
+                total_managed_count += 1;
+                if !touched.contains(&name) {
+                    continue;
+                }
                 let meta = fs::symlink_metadata(self.user_storage_path.join(&name))?;
                 if !meta.file_type().is_file() {
                     return Err(invalid("expected a regular file"));
@@ -381,11 +525,17 @@ impl FileStorage {
                 if len > MAX_FILE_BYTES {
                     return Err(invalid("existing managed file exceeds limit"));
                 }
-                managed_sizes.insert(name, len);
+                scoped_sizes.insert(name, len);
             }
+            let mut existing_names_after_deletes = total_managed_count;
             for name in deletes {
                 Self::validate_data_block_name(name)?;
-                managed_sizes.remove(&format!("generic_{name}.enc"));
+                if scoped_sizes
+                    .remove(&format!("generic_{name}.enc"))
+                    .is_some()
+                {
+                    existing_names_after_deletes = existing_names_after_deletes.saturating_sub(1);
+                }
             }
             for (name, bytes) in writes {
                 Self::validate_data_block_name(name)?;
@@ -401,36 +551,50 @@ impl FileStorage {
                         name, MAX_FILE_BYTES, enc_len
                     )));
                 }
-                managed_sizes.insert(format!("generic_{name}.enc"), enc_len);
+                if scoped_sizes
+                    .insert(format!("generic_{name}.enc"), enc_len)
+                    .is_none()
+                {
+                    existing_names_after_deletes += 1;
+                }
             }
-            if managed_sizes.len() > MAX_FILES {
+            if existing_names_after_deletes > MAX_FILES {
                 return Err(invalid("companion blobs exceed managed file count limit"));
             }
             let mut total = 0usize;
-            for len in managed_sizes.into_values() {
+            for len in scoped_sizes.into_values() {
                 total = total
                     .checked_add(len)
                     .ok_or_else(|| invalid("snapshot size overflow"))?;
-                if total > MAX_JOURNAL_BYTES / 4 {
-                    return Err(StorageError::InvalidFormat(format!(
-                        "Companion batch would exceed undo snapshot limit ({total} > {} bytes)",
-                        MAX_JOURNAL_BYTES / 4
-                    )));
-                }
+            }
+            if !budget_post_ok(_mode, total, _pre_scope_bytes) {
+                return Err(StorageError::InvalidFormat(format!(
+                    "Companion batch would exceed scoped undo snapshot limit ({total} > {} bytes)",
+                    budget_limit(_mode)
+                )));
             }
             Ok(())
         }
     }
 
-    /// Verifies post-write that all managed wallet files remain within the per-file and
-    /// `MAX_JOURNAL_BYTES / 4` undo-journal recovery budget before committing the transaction.
-    pub(crate) fn verify_managed_snapshot_budget(&self) -> Result<(), StorageError> {
+    /// Verifies post-write that all scoped transaction files remain within per-file and
+    /// scoped undo-journal recovery budget before committing the transaction.
+    pub(crate) fn verify_scope_snapshot_budget(
+        &self,
+        _scope: &TransactionScope,
+        _mode: BudgetMode,
+        _pre_scope_bytes: usize,
+    ) -> Result<(), StorageError> {
         #[cfg(target_arch = "wasm32")]
         return Ok(());
         #[cfg(not(target_arch = "wasm32"))]
         {
+            let touched = resolve_scope_touched_files(self, _scope)?;
             let mut total = 0usize;
             for name in list_managed(self)? {
+                if !touched.contains(&name) {
+                    continue;
+                }
                 let meta = fs::symlink_metadata(self.user_storage_path.join(&name))?;
                 if !meta.file_type().is_file() {
                     return Err(invalid("expected a regular file"));
@@ -443,22 +607,40 @@ impl FileStorage {
                 total = total
                     .checked_add(len)
                     .ok_or_else(|| invalid("snapshot size overflow"))?;
-                if total > MAX_JOURNAL_BYTES / 4 {
-                    return Err(StorageError::InvalidFormat(format!(
-                        "Wallet transaction exceeds undo snapshot limit ({total} > {} bytes)",
-                        MAX_JOURNAL_BYTES / 4
-                    )));
-                }
+            }
+            if !budget_post_ok(_mode, total, _pre_scope_bytes) {
+                return Err(StorageError::InvalidFormat(format!(
+                    "Wallet transaction exceeds scoped undo snapshot limit ({total} > {} bytes)",
+                    budget_limit(_mode)
+                )));
             }
             Ok(())
         }
     }
 
-    /// Starts a bounded undo transaction before invoking a mutating closure.
-    /// Requires the caller's exclusive `WalletLockGuard`.
+    #[cfg(test)]
     pub(crate) fn begin_wallet_transaction(
         &self,
+        auth: &AuthMethod,
+    ) -> Result<WalletTransaction, StorageError> {
+        self.begin_wallet_transaction_scoped(
+            auth,
+            &TransactionScope::FullWallet {
+                event_months: BTreeSet::new(),
+                companion_writes: Vec::new(),
+                companion_deletes: Vec::new(),
+            },
+            BudgetMode::Normal,
+        )
+    }
+
+    /// Starts a scoped, bounded undo transaction capturing pre-images ONLY for touched files.
+    /// Untouched managed files are recorded by filename only in `Undo::untouched_files`.
+    pub(crate) fn begin_wallet_transaction_scoped(
+        &self,
         _auth: &AuthMethod,
+        _scope: &TransactionScope,
+        _mode: BudgetMode,
     ) -> Result<WalletTransaction, StorageError> {
         #[cfg(target_arch = "wasm32")]
         return Err(invalid(
@@ -482,28 +664,36 @@ impl FileStorage {
             generation
                 .checked_add(1)
                 .ok_or_else(|| invalid("generation exhausted"))?;
+            let touched = resolve_scope_touched_files(self, _scope)?;
+            let scope_cap = budget_limit(_mode);
             let mut files = BTreeMap::new();
+            let mut untouched_files = BTreeSet::new();
             let mut total = 0usize;
             for name in list_managed(self)? {
-                let bytes = read_bounded(&self.user_storage_path.join(&name), MAX_FILE_BYTES)?;
-                total = total
-                    .checked_add(bytes.len())
-                    .ok_or_else(|| invalid("snapshot size overflow"))?;
-                if total > MAX_JOURNAL_BYTES / 4 {
-                    return Err(invalid("wallet exceeds undo snapshot limit"));
+                if touched.contains(&name) {
+                    let bytes = read_bounded(&self.user_storage_path.join(&name), MAX_FILE_BYTES)?;
+                    total = total
+                        .checked_add(bytes.len())
+                        .ok_or_else(|| invalid("snapshot size overflow"))?;
+                    if total > scope_cap {
+                        return Err(invalid("wallet exceeds undo snapshot limit"));
+                    }
+                    files.insert(name, SavedFile(bytes));
+                } else {
+                    untouched_files.insert(name);
                 }
-                files.insert(name, SavedFile(bytes));
             }
             let undo = Undo {
-                version: 1,
+                version: 2,
                 wallet_path: wallet_path(self)?,
                 id: uuid::Uuid::new_v4().to_string(),
                 generation,
                 previous_commit: previous.map(|m| m.id),
                 files,
+                untouched_files,
             };
             let plain = Zeroizing::new(encode(&undo)?);
-            if plain.len() > MAX_JOURNAL_BYTES / 2 {
+            if plain.len() > MAX_PLAIN_BYTES {
                 return Err(invalid("encoded snapshot exceeds limit"));
             }
             let key_profile = undo
@@ -533,7 +723,11 @@ impl FileStorage {
                 self.sync_directory(parent)?;
             }
             checkpoint("journal-ready");
-            Ok(WalletTransaction { key, undo })
+            Ok(WalletTransaction {
+                key,
+                undo,
+                pre_scope_bytes: total,
+            })
         }
     }
 
@@ -587,7 +781,11 @@ impl FileStorage {
         if undo.files.get("profile.enc").map(|file| &file.0) != Some(&envelope.key_profile) {
             return Err(invalid("unauthenticated profile header"));
         }
-        let transaction = WalletTransaction { key, undo };
+        let transaction = WalletTransaction {
+            key,
+            undo,
+            pre_scope_bytes: 0,
+        };
         transaction.recover(self)?;
         Ok(true)
     }
@@ -595,9 +793,14 @@ impl FileStorage {
 
 impl WalletTransaction {
     fn validate(&self, storage: &FileStorage) -> Result<Vec<String>, StorageError> {
-        if self.undo.version != 1
+        let total_tracked = self
+            .undo
+            .files
+            .len()
+            .saturating_add(self.undo.untouched_files.len());
+        if self.undo.version != 2
             || self.undo.wallet_path != wallet_path(storage)?
-            || self.undo.files.len() > MAX_FILES
+            || total_tracked > MAX_FILES
             || self.undo.id.len() != 36
         {
             return Err(invalid("foreign or invalid undo journal"));
@@ -610,6 +813,16 @@ impl WalletTransaction {
                     .any(|c| !matches!(c, Component::Normal(_)))
             {
                 return Err(invalid("invalid undo entry"));
+            }
+        }
+        for name in &self.undo.untouched_files {
+            if !managed_base(name)
+                || self.undo.files.contains_key(name)
+                || Path::new(name)
+                    .components()
+                    .any(|c| !matches!(c, Component::Normal(_)))
+            {
+                return Err(invalid("invalid untouched undo entry"));
             }
         }
         let generation = storage.read_generation()?;
@@ -673,7 +886,7 @@ impl WalletTransaction {
             checkpoint(&format!("recover:{name}"));
         }
         for name in current_files {
-            if !self.undo.files.contains_key(&name) {
+            if !self.undo.files.contains_key(&name) && !self.undo.untouched_files.contains(&name) {
                 storage.remove_durable(&name)?;
                 checkpoint(&format!("recover-delete:{name}"));
             }
@@ -977,7 +1190,8 @@ mod tests {
         let storage = FileStorage::new(dir.path().join(folder));
         let guard = crate::storage::WalletLockGuard::new(&storage).expect("guard");
         let before_generation = storage.read_generation().expect("generation");
-        let path = storage.user_storage_path.join("generic_large.enc");
+        let path = storage.user_storage_path.join("vouchers.enc");
+        let orig_bytes = fs::read(&path).expect("vouchers");
         fs::File::create(&path)
             .expect("file")
             .set_len(MAX_FILE_BYTES as u64 + 1)
@@ -996,9 +1210,10 @@ mod tests {
             before_generation
         );
         assert_eq!(
-            fs::metadata(path).expect("metadata").len(),
+            fs::metadata(&path).expect("metadata").len(),
             MAX_FILE_BYTES as u64 + 1
         );
+        fs::write(&path, orig_bytes).expect("restore");
         drop(guard);
     }
 
@@ -1298,12 +1513,13 @@ mod tests {
 
         // 1. Undo::validate must reject `.tmp.<nonce>` managed entries
         let mut bad_undo = Undo {
-            version: 1,
+            version: 2,
             wallet_path: wallet_path(&storage).expect("wallet_path"),
             id: uuid::Uuid::new_v4().to_string(),
             generation: storage.read_generation().expect("gen"),
             previous_commit: None,
             files: BTreeMap::new(),
+            untouched_files: BTreeSet::new(),
         };
         bad_undo.files.insert(
             ".wallet.undo.enc.tmp.0123456789abcdef0123456789abcdef".to_string(),
@@ -1312,6 +1528,7 @@ mod tests {
         let tx = WalletTransaction {
             key: key.clone(),
             undo: bad_undo,
+            pre_scope_bytes: 0,
         };
         let validate_err = tx
             .validate(&storage)

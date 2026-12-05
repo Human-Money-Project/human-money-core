@@ -1045,13 +1045,15 @@ fn l2_partial_or_missing_404_enters_pending_reconciliation_only_full_is_active()
         assert_eq!(
             receive_l2(&mut bob, &mut alice, b"plan06-partial-404", Some((2, 3, 2))),
             VoucherStatus::PendingReconciliation {
-                has_l2_anchor: true
+                has_l2_anchor: true,
+                restore_status: human_money_core::wallet::instance::PendingRestoreStatus::Active,
             }
         );
         assert_eq!(
             receive_l2(&mut bob, &mut alice, b"plan06-missing-obs", None),
             VoucherStatus::PendingReconciliation {
-                has_l2_anchor: true
+                has_l2_anchor: true,
+                restore_status: human_money_core::wallet::instance::PendingRestoreStatus::Active,
             }
         );
     });
@@ -1092,7 +1094,8 @@ fn offline_tolerance_bundle_enters_pending_reconciliation_until_confirmed() {
             bob.with_wallet(|w| w.voucher_store.vouchers[&bob_lid_d].status.clone())
                 .unwrap(),
             VoucherStatus::PendingReconciliation {
-                has_l2_anchor: false
+                has_l2_anchor: false,
+                restore_status: human_money_core::wallet::instance::PendingRestoreStatus::Active,
             }
         );
         let spend_before = bob.create_transfer_bundle(
@@ -1113,7 +1116,8 @@ fn offline_tolerance_bundle_enters_pending_reconciliation_until_confirmed() {
                 spend_before,
                 Err(VoucherCoreError::VoucherNotActive(
                     VoucherStatus::PendingReconciliation {
-                        has_l2_anchor: false
+                        has_l2_anchor: false,
+                        ..
                     }
                 ))
             ),
@@ -1554,7 +1558,8 @@ fn checkout_force_accept_enforces_outgoing_slot_and_missing_manifest_graceful_fa
                 })
                 .unwrap(),
             VoucherStatus::PendingReconciliation {
-                has_l2_anchor: true
+                has_l2_anchor: true,
+                restore_status: human_money_core::wallet::instance::PendingRestoreStatus::Active,
             }
         );
         let _ = (manifest, anchor_id);

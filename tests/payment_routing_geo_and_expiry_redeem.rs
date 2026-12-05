@@ -1348,3 +1348,439 @@ fn test_post_expiry_courtesy_redeem_succeeds_for_full_amount_to_creator() {
         );
     }
 }
+
+#[test]
+fn test_l1_rejects_direct_partial_split_to_creator_in_time_firewall() {
+    set_signature_bypass(false);
+    let alice = &ACTORS.alice.identity;
+    let bob = &ACTORS.bob.identity;
+    let (std_def, std_hash) = create_custom_standard(&MINUTO_STANDARD.0, |s| {
+        s.immutable.identity.uuid = "MINUTO-FIREWALL-L1-TEST".to_string();
+        s.immutable.issuance.issuance_minimum_validity_duration = "P3Y".to_string();
+        s.immutable.features.allow_partial_transfers = true;
+    });
+
+    struct ResetMockTime;
+    impl Drop for ResetMockTime {
+        fn drop(&mut self) {
+            human_money_core::services::utils::set_mock_time(None);
+        }
+    }
+    let _reset = ResetMockTime;
+    let now = Utc::now();
+    // Voucher created 3.5 years ago with 5Y lifetime (`valid_until = now + 1.5Y`).
+    human_money_core::services::utils::set_mock_time(Some(
+        (now - Duration::days(3 * 365 + 180)).to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+    ));
+    let mut v = create_backdated_signed_voucher(
+        alice,
+        &std_def,
+        &std_hash,
+        now - Duration::days(3 * 365 + 180),
+        now + Duration::days(365 + 180),
+    );
+    let alice_holder = derive_holder_ephemeral_key(
+        &alice.signing_key,
+        &bs58::decode(&v.voucher_nonce).into_vec().unwrap(),
+    )
+    .unwrap();
+    human_money_core::services::utils::set_mock_time(Some(
+        (now - Duration::days(3 * 365)).to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+    ));
+    let (to_bob, bob_secrets) = v
+        .create_transfer_transaction(
+            &std_def,
+            &alice.user_id,
+            &alice.signing_key,
+            alice_holder,
+            &bob.user_id,
+            "60.00",
+            None,
+        )
+        .unwrap();
+
+    // Advance into Year 3.5 (inside P3Y Time-Firewall, NOT expired).
+    drop(_reset);
+    let bob_w = setup_in_memory_wallet(bob);
+    let bob_holder = bob_w.rederive_secret_seed(&to_bob, bob).unwrap();
+    let _ = bob_secrets;
+
+    // 1. Direct L1 partial split to creator MUST fail closed with RedeemRequiredForExpiredIssuance.
+    let err = Transaction::create(
+        &to_bob,
+        &std_def,
+        &bob.user_id,
+        &bob.signing_key,
+        bob_holder,
+        &alice.user_id,
+        "20.00",
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            VoucherCoreError::Validation(ValidationError::RedeemRequiredForExpiredIssuance { .. })
+        ),
+        "#15a: L1 create_transaction_monotonic must reject direct partial split to creator in Time-Firewall, got {err:?}"
+    );
+    v = to_bob;
+    let _ = v;
+}
+
+#[test]
+fn test_wallet_partial_return_to_creator_in_time_firewall_uses_self_split_and_redeem() {
+    set_signature_bypass(false);
+    let alice = &ACTORS.alice.identity;
+    let bob = &ACTORS.bob.identity;
+    let charlie = &ACTORS.charlie.identity;
+    let (std_def, std_hash) = create_custom_standard(&MINUTO_STANDARD.0, |s| {
+        s.immutable.identity.uuid = "MINUTO-FIREWALL-WALLET-TEST".to_string();
+        s.immutable.issuance.issuance_minimum_validity_duration = "P3Y".to_string();
+        s.immutable.features.allow_partial_transfers = true;
+    });
+    let standards_map = HashMap::from([(std_def.immutable.identity.uuid.clone(), std_def.clone())]);
+
+    struct ResetMockTime;
+    impl Drop for ResetMockTime {
+        fn drop(&mut self) {
+            human_money_core::services::utils::set_mock_time(None);
+        }
+    }
+    let _reset = ResetMockTime;
+    let now = Utc::now();
+    human_money_core::services::utils::set_mock_time(Some(
+        (now - Duration::days(3 * 365 + 180)).to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+    ));
+    let v = create_backdated_signed_voucher(
+        alice,
+        &std_def,
+        &std_hash,
+        now - Duration::days(3 * 365 + 180),
+        now + Duration::days(365 + 180),
+    );
+    let alice_holder = derive_holder_ephemeral_key(
+        &alice.signing_key,
+        &bs58::decode(&v.voucher_nonce).into_vec().unwrap(),
+    )
+    .unwrap();
+    human_money_core::services::utils::set_mock_time(Some(
+        (now - Duration::days(3 * 365)).to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+    ));
+    let (to_bob, _) = v
+        .create_transfer_transaction(
+            &std_def,
+            &alice.user_id,
+            &alice.signing_key,
+            alice_holder,
+            &bob.user_id,
+            "60.00",
+            None,
+        )
+        .unwrap();
+
+    let mut alice_w = setup_in_memory_wallet(alice);
+    let (init_bundle, _) = alice_w
+        .create_and_encrypt_transaction_bundle(
+            alice,
+            vec![to_bob],
+            &bob.user_id,
+            None,
+            vec![],
+            vec![],
+            None,
+        )
+        .unwrap();
+    let mut bob_w = setup_in_memory_wallet(bob);
+    let bob_recv = bob_w
+        .process_encrypted_transaction_bundle(bob, &init_bundle, None, &standards_map)
+        .unwrap();
+    let bob_lid = bob_recv.involved_vouchers[0].clone();
+    drop(_reset);
+
+    // Year 3.5: Bob pays creator Alice "20.00" from his 60.00 voucher in Time-Firewall.
+    let res = bob_w
+        .execute_multi_transfer_and_bundle(
+            bob,
+            &standards_map,
+            MultiTransferRequest {
+                recipient_id: alice.user_id.clone(),
+                sources: vec![SourceTransfer {
+                    local_instance_id: bob_lid,
+                    amount_to_send: "20.00".into(),
+                }],
+                notes: None,
+                sender_profile_name: None,
+                use_privacy_mode: None,
+                wot_sync_json: None,
+                contact_card_json: None,
+            },
+            None,
+        )
+        .expect("#15a Opt B2: partial return to creator in Time-Firewall must succeed via self-split -> redeem");
+
+    // 1. Alice receives a clean Archived `redeem` (ZERO unspendable Active ghost balance!).
+    let recv_alice = alice_w
+        .process_encrypted_transaction_bundle(alice, &res.bundle_bytes, None, &standards_map)
+        .unwrap();
+    let alice_lid = &recv_alice.involved_vouchers[0];
+    assert_eq!(
+        alice_w.voucher_store.vouchers[alice_lid].status,
+        VoucherStatus::Archived,
+        "#15a Opt B2: creator partial return must arrive as Archived redeem, not Active ghost balance"
+    );
+    assert_eq!(
+        alice_w.voucher_store.vouchers[alice_lid]
+            .voucher
+            .transactions
+            .last()
+            .unwrap()
+            .t_type,
+        "redeem"
+    );
+    assert!(
+        alice_w
+            .get_total_balance_by_currency(Some(alice))
+            .is_empty(),
+        "#15a Opt B2: creator must have zero ghost Active balance after partial return"
+    );
+
+    // 2. Bob keeps his 40.00 Active change and can still spend it to Charlie.
+    let bob_change_lid = bob_w
+        .voucher_store
+        .vouchers
+        .iter()
+        .find(|(_, i)| i.status == VoucherStatus::Active)
+        .map(|(k, _)| k.clone())
+        .expect("Bob must retain 40.00 Active change");
+    bob_w
+        .execute_multi_transfer_and_bundle(
+            bob,
+            &standards_map,
+            MultiTransferRequest {
+                recipient_id: charlie.user_id.clone(),
+                sources: vec![SourceTransfer {
+                    local_instance_id: bob_change_lid,
+                    amount_to_send: "40.00".into(),
+                }],
+                notes: None,
+                sender_profile_name: None,
+                use_privacy_mode: None,
+                wot_sync_json: None,
+                contact_card_json: None,
+            },
+            None,
+        )
+        .expect("Bob's 40.00 change from self-split must remain spendable to third parties");
+}
+
+struct TimeFirewallL2Fixture {
+    _alice_dir: tempfile::TempDir,
+    _bob_dir: tempfile::TempDir,
+    alice: human_money_core::app_service::AppService,
+    bob: human_money_core::app_service::AppService,
+    alice_id: String,
+    bob_lid: String,
+    standards_toml: HashMap<String, String>,
+}
+
+fn setup_time_firewall_l2_fixture() -> TimeFirewallL2Fixture {
+    use ed25519_dalek::{Signer, SigningKey};
+    use human_money_core::test_utils::{self, setup_service_with_profile};
+    use humoco_proto::{
+        AnchorAuthority, AnchorManifest, GenesisTicket, NominatedBy, encode_quarter,
+    };
+
+    set_signature_bypass(false);
+    let pw = "PwL2Firewall1!";
+    let (mut std_def, _) = create_custom_standard(&REGULAR_TEST_STANDARD.0, |s| {
+        s.immutable.identity.uuid = "MINUTO-FIREWALL-L2-TEST".to_string();
+        s.immutable.issuance.issuance_minimum_validity_duration = "P3Y".to_string();
+        s.immutable.features.allow_partial_transfers = true;
+    });
+    // Ensure blueprint/signature hash matches serialized TOML.
+    let std_toml = toml::to_string(&std_def).unwrap();
+    std_def = toml::from_str(&std_toml).unwrap();
+    let standards_toml = HashMap::from([(std_def.immutable.identity.uuid.clone(), std_toml)]);
+
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            human_money_core::services::utils::set_mock_time(None);
+        }
+    }
+    let _reset = ResetGuard;
+    let now = Utc::now();
+    human_money_core::services::utils::set_mock_time(Some(
+        (now - Duration::days(3 * 365 + 180)).to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+    ));
+
+    let alice_dir = tempfile::tempdir().unwrap();
+    let bob_dir = tempfile::tempdir().unwrap();
+    let (mut alice, _) = setup_service_with_profile(alice_dir.path(), &ACTORS.alice, "Alice", pw);
+    let (mut bob, _) = setup_service_with_profile(bob_dir.path(), &ACTORS.bob, "Bob", pw);
+    let alice_id = alice.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+    let bob_id = bob.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+
+    let anchor_nonce = b"test-firewall-l2-nonce";
+    let srv_sk = SigningKey::from_bytes(&[71u8; 32]);
+    let creator_mig = SigningKey::from_bytes(
+        &humoco_proto::derive_anchor_mig_seed(
+            &ACTORS.alice.identity.signing_key.to_bytes(),
+            anchor_nonce,
+        )
+        .unwrap(),
+    );
+    let g_mig = SigningKey::from_bytes(&[73u8; 32]);
+    let retain_q = encode_quarter(2035, 4).unwrap();
+    let manifest = AnchorManifest {
+        revision: 1,
+        threshold: 1,
+        servers: vec![test_utils::signed_server_entry(
+            "https://s1.example/sync.php",
+            "https://s1.example/locks",
+            &srv_sk,
+            srv_sk.verifying_key().to_bytes(),
+            NominatedBy::Creator,
+        )],
+        successors: vec![],
+        authority: AnchorAuthority {
+            creator_mig_pub: creator_mig.verifying_key().to_bytes(),
+            cosigner_mig_pubs: vec![g_mig.verifying_key().to_bytes()],
+        },
+        migration_chain: vec![],
+        issued_at_ms: u64::try_from((now - Duration::days(3 * 365 + 180)).timestamp_millis())
+            .unwrap(),
+        retain_until_quarter: retain_q,
+    };
+    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let mut ticket = GenesisTicket {
+        anchor_id,
+        retain_until_quarter: retain_q,
+        issued_at: u64::try_from((now - Duration::days(3 * 365 + 180)).timestamp()).unwrap(),
+        lock_pub: srv_sk.verifying_key().to_bytes(),
+        bound_root_slot: None,
+        sig: [0; 64],
+    };
+    ticket.sig = srv_sk.sign(&ticket.digest()).to_bytes();
+    alice
+        .register_l2_anchor_template_with_nonce(
+            manifest,
+            vec![ticket],
+            Some(anchor_nonce),
+            Some(pw),
+        )
+        .unwrap();
+
+    let v = alice
+        .create_new_voucher(
+            &standards_toml[&std_def.immutable.identity.uuid],
+            NewVoucherData {
+                creator_profile: PublicProfile {
+                    id: Some(alice_id.clone()),
+                    ..Default::default()
+                },
+                nominal_value: ValueDefinition {
+                    amount: "60.00".into(),
+                    ..Default::default()
+                },
+                validity_duration: Some("P4Y".into()),
+                layer2_anchor: Some(anchor_id),
+                ..Default::default()
+            },
+            Some(pw),
+        )
+        .unwrap();
+    let alice_lid = human_money_core::Wallet::calculate_local_instance_id(&v, &alice_id).unwrap();
+
+    human_money_core::services::utils::set_mock_time(Some(
+        (now - Duration::days(3 * 365)).to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+    ));
+    let send_res = alice
+        .create_transfer_bundle_with_l2_intents(
+            MultiTransferRequest::new(
+                bob_id,
+                vec![SourceTransfer {
+                    local_instance_id: alice_lid,
+                    amount_to_send: "60.00".into(),
+                }],
+            ),
+            &standards_toml,
+            None,
+            Some(pw),
+            0,
+        )
+        .unwrap();
+    let bob_recv = bob
+        .receive_bundle_with_companions(
+            &send_res.bundle_bytes,
+            &standards_toml,
+            None,
+            Some(pw),
+            false,
+            None,
+            |_, _| Ok(Vec::new()),
+        )
+        .unwrap();
+    TimeFirewallL2Fixture {
+        _alice_dir: alice_dir,
+        _bob_dir: bob_dir,
+        alice,
+        bob,
+        alice_id,
+        bob_lid: bob_recv.involved_vouchers[0].clone(),
+        standards_toml,
+    }
+}
+
+#[test]
+fn test_l2_partial_return_to_creator_in_time_firewall_stages_two_lock_entries_with_change() {
+    let pw = "PwL2Firewall1!";
+    let mut f = setup_time_firewall_l2_fixture();
+    f.bob
+        .create_transfer_bundle_with_l2_intents(
+            MultiTransferRequest::new(
+                f.alice_id.clone(),
+                vec![SourceTransfer {
+                    local_instance_id: f.bob_lid.clone(),
+                    amount_to_send: "20.00".into(),
+                }],
+            ),
+            &f.standards_toml,
+            None,
+            Some(pw),
+            0,
+        )
+        .expect("L2 Time-Firewall self-split -> redeem must stage DurableIntent");
+
+    let intents = f
+        .bob
+        .with_wallet(|w| {
+            w.profile
+                .l2_send_intents
+                .values()
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .unwrap();
+    assert_eq!(intents.len(), 1);
+    let change_lid = intents[0].created_change_local_id.clone().expect(
+        "#15a Opt B2 L2 intent must record created_change_local_id for Active 40.00 change",
+    );
+    // Unconfirmed hops 0..=3: init (0), to-bob (1), self-split (2), and redeem (3).
+    assert_eq!(
+        intents[0].entries.len(),
+        4,
+        "#15a Opt B2 L2 intent must include lock entries for all unconfirmed hops including self-split and redeem"
+    );
+    f.bob
+        .with_wallet(|w| {
+            let change_inst = &w.voucher_store.vouchers[&change_lid];
+            assert_eq!(change_inst.status, VoucherStatus::Active);
+            let split_tx = change_inst.voucher.transactions.last().unwrap();
+            assert_eq!(split_tx.t_type, "split");
+            assert_eq!(split_tx.amount, "20.00");
+        })
+        .unwrap();
+    drop(f.alice);
+}

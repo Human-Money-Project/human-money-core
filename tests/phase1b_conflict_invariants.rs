@@ -361,6 +361,9 @@ fn mint_and_transfer_l2_pair(
             .insert(init.t_id.clone(), cp);
     }
     clone_wallet.add_voucher_instance("v0-clone".into(), v0.clone(), VoucherStatus::Active);
+    hacker_clone
+        .flush_wallet_and_seal_for_test(Some(pw))
+        .unwrap();
 
     let lid = hacker
         .with_wallet(|w| {

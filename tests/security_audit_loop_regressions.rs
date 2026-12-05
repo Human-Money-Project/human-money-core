@@ -1310,7 +1310,7 @@ fn a3_f3_login_flushes_expired_pending_events_preserving_integrity() {
             },
         );
     }
-    svc.update_seal_after_state_change(Some(PW)).unwrap();
+    svc.flush_wallet_and_seal_for_test(Some(PW)).unwrap();
     svc.logout();
 
     // login() detects expiration -> creates VoucherExpired pending_event -> flushes via

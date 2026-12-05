@@ -311,8 +311,7 @@ fn test_p2pkh_recipient_match() {
     tx2.layer2_signature = None;
     tx2.sender_identity_signature = None;
     tx2.t_id = "".to_string();
-    tx2.prev_hash =
-        human_money_core::crypto::get_hash(human_money_core::to_canonical_json(tx1).unwrap());
+    tx2.prev_hash = tx1.t_id.clone();
     tx2.t_type = "transfer".to_string();
     tx2.t_time = (chrono::DateTime::parse_from_rfc3339(&tx1.t_time).unwrap()
         + chrono::Duration::seconds(10))
@@ -378,8 +377,7 @@ fn test_p2pkh_change_output_verification() {
     tx2.change_ephemeral_pub_hash = None;
     tx2.change_commitment_hash = None;
     tx2.t_id = "".to_string();
-    tx2.prev_hash =
-        human_money_core::crypto::get_hash(human_money_core::to_canonical_json(tx1).unwrap());
+    tx2.prev_hash = tx1.t_id.clone();
     tx2.t_type = "transfer".to_string();
     tx2.t_time = (chrono::DateTime::parse_from_rfc3339(&tx1.t_time).unwrap()
         + chrono::Duration::seconds(10))
@@ -422,9 +420,7 @@ fn test_p2pkh_recipient_id_fallback() {
     tx2.layer2_signature = None;
     tx2.sender_identity_signature = None;
     tx2.t_id = "".to_string();
-    tx2.prev_hash = human_money_core::crypto::get_hash(
-        human_money_core::to_canonical_json(&bad_voucher.transactions[0]).unwrap(),
-    );
+    tx2.prev_hash = bad_voucher.transactions[0].t_id.clone();
     tx2.t_type = "transfer".to_string();
     tx2.t_time = (chrono::DateTime::parse_from_rfc3339(&bad_voucher.transactions[0].t_time)
         .unwrap()
@@ -506,9 +502,7 @@ fn test_p2pkh_hash_fallback_match() {
     tx2.layer2_signature = None;
     tx2.sender_identity_signature = None;
     tx2.t_id = "".to_string();
-    tx2.prev_hash = human_money_core::crypto::get_hash(
-        human_money_core::to_canonical_json(&bad_voucher.transactions[0]).unwrap(),
-    );
+    tx2.prev_hash = bad_voucher.transactions[0].t_id.clone();
     tx2.t_type = "transfer".to_string();
     tx2.t_time = (chrono::DateTime::parse_from_rfc3339(&bad_voucher.transactions[0].t_time)
         .unwrap()

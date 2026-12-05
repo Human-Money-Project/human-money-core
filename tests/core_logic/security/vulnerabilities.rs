@@ -827,9 +827,7 @@ fn test_attack_create_inconsistent_transaction() {
     // ### SZENARIO 3a: OVERSPENDING ###
     let mut overspend_voucher = voucher_in_hacker_wallet.clone();
     let mut overspend_tx_unsigned = Transaction {
-        prev_hash: get_hash(
-            to_canonical_json(overspend_voucher.transactions.last().unwrap()).unwrap(),
-        ),
+        prev_hash: overspend_voucher.transactions.last().unwrap().t_id.clone(),
         t_time: get_current_timestamp(),
         sender_id: Some(ACTORS.hacker.user_id.clone()),
         recipient_id: human_money_core::models::voucher::ANONYMOUS_ID.to_string(),
@@ -909,9 +907,12 @@ fn test_attack_inconsistent_split_transaction() {
 
     // Hacker creates a split transaction with incorrect sum (100 -> 30 + 80 = 110)
     let mut inconsistent_tx_unsigned = Transaction {
-        prev_hash: get_hash(
-            to_canonical_json(inconsistent_split_voucher.transactions.last().unwrap()).unwrap(),
-        ),
+        prev_hash: inconsistent_split_voucher
+            .transactions
+            .last()
+            .unwrap()
+            .t_id
+            .clone(),
         t_time: get_current_timestamp(),
         sender_id: Some(hacker_identity.user_id.clone()),
         recipient_id: human_money_core::models::voucher::ANONYMOUS_ID.to_string(),
@@ -1005,7 +1006,7 @@ fn test_attack_negative_or_zero_amount_transaction() {
     // ### ATTACK 1: Negative Amount ###
     let negative_tx_unsigned = Transaction {
         amount: "-10.00".to_string(),
-        prev_hash: get_hash(to_canonical_json(voucher.transactions.last().unwrap()).unwrap()),
+        prev_hash: voucher.transactions.last().unwrap().t_id.clone(),
         t_time: get_current_timestamp(),
         sender_id: Some(hacker_identity.user_id.clone()),
         recipient_id: human_money_core::models::voucher::ANONYMOUS_ID.to_string(),
@@ -1029,7 +1030,7 @@ fn test_attack_negative_or_zero_amount_transaction() {
     // ### ATTACK 2: Zero Amount ###
     let zero_tx_unsigned = Transaction {
         amount: "0.00".to_string(),
-        prev_hash: get_hash(to_canonical_json(voucher.transactions.last().unwrap()).unwrap()),
+        prev_hash: voucher.transactions.last().unwrap().t_id.clone(),
         t_time: get_current_timestamp(),
         sender_id: Some(hacker_identity.user_id.clone()),
         recipient_id: human_money_core::models::voucher::ANONYMOUS_ID.to_string(),
@@ -1104,7 +1105,7 @@ fn test_attack_full_transfer_amount_mismatch() {
     let holder_key =
         human_money_core::test_utils::derive_holder_key(&voucher, &creator_identity.signing_key);
     let eph_pub_str = bs58::encode(holder_key.verifying_key().to_bytes()).into_string();
-    let prev_hash = get_hash(to_canonical_json(voucher.transactions.last().unwrap()).unwrap());
+    let prev_hash = voucher.transactions.last().unwrap().t_id.clone();
     let ds_tag = crypto::get_ds_tag(&prev_hash, &eph_pub_str).unwrap();
     let (recv_e, recv_c) =
         crypto::derive_stealth_output_pair(&creator_identity.public_key, &[0x44u8; 32]).unwrap();
@@ -1214,7 +1215,7 @@ fn test_attack_remainder_in_full_transfer() {
 
     let malicious_tx = Transaction {
         t_id: String::new(),
-        prev_hash: get_hash(to_canonical_json(voucher.transactions.last().unwrap()).unwrap()),
+        prev_hash: voucher.transactions.last().unwrap().t_id.clone(),
         t_type: "transfer".to_string(),
         amount: "100.00".to_string(),
         sender_remaining_amount: Some("0.01".to_string()),

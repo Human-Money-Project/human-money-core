@@ -1674,7 +1674,7 @@ fn build_sa06_soft_proof(
         let mut tx = Transaction {
             trap_data: Some(TrapData {
                 ds_tag: ds_tag.clone(),
-                commitment_c: bs58_encode_helper(&[seed; 32]),
+                commitment_c: bs58_encode_helper(&[0x33; 32]),
                 trap_p: bs58_encode_helper(&[seed.wrapping_add(0x40); 32]),
                 sigma_c: bs58_encode_helper(&[seed.wrapping_add(0x60); 32]),
                 sigma_z_x: bs58_encode_helper(&[seed.wrapping_add(0x80); 32]),

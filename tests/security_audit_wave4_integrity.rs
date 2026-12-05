@@ -390,8 +390,7 @@ fn build_wh4_502_two_tx_voucher(t_init: &str, t_transfer: &str) -> Voucher {
     );
 
     // --- transfer transaction with caller-specified t_time ---
-    let transfer_prev_hash =
-        get_hash(to_canonical_json(&signed_init).expect("canonicalize signed init"));
+    let transfer_prev_hash = signed_init.t_id.clone();
     let input_pub_bytes = holder_key.verifying_key().to_bytes();
     let (next_e, next_c) =
         derive_stealth_output_pair(&next_output_key.verifying_key(), &[0x55u8; 32]).unwrap();

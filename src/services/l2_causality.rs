@@ -4,7 +4,7 @@
 use crate::{
     Error,
     models::voucher::{MAX_PATH_DEPTH, Transaction, Voucher},
-    services::{crypto, utils},
+    services::crypto,
 };
 use humoco_proto::{
     causal::CausalOutputProof,
@@ -41,7 +41,7 @@ impl<'a> VoucherCausalIndex<'a> {
         }
         let anchor_id = voucher.layer2_anchor.unwrap_or([0u8; 32]);
         let mut t_id_to_first_idx = HashMap::with_capacity(voucher.transactions.len());
-        let mut latest_idx_by_hash: HashMap<String, usize> =
+        let mut latest_idx_by_tid: HashMap<&'a str, usize> =
             HashMap::with_capacity(voucher.transactions.len());
         let mut parent_and_depth: Vec<Result<Option<(usize, u32)>, &'static str>> =
             Vec::with_capacity(voucher.transactions.len());
@@ -52,7 +52,7 @@ impl<'a> VoucherCausalIndex<'a> {
                 Ok(None)
             } else if idx == 0 {
                 Err("non-init transaction cannot appear at index 0")
-            } else if let Some(&parent_idx) = latest_idx_by_hash.get(&tx.prev_hash) {
+            } else if let Some(&parent_idx) = latest_idx_by_tid.get(tx.prev_hash.as_str()) {
                 match &parent_and_depth[parent_idx] {
                     Ok(None) => Ok(Some((parent_idx, 1))),
                     Ok(Some((_, p_depth))) => match p_depth.checked_add(1) {
@@ -65,8 +65,7 @@ impl<'a> VoucherCausalIndex<'a> {
                 Err("parent transaction matching prev_hash not found")
             };
             parent_and_depth.push(res);
-            let tx_hash = crypto::get_hash(utils::to_canonical_json(tx)?);
-            latest_idx_by_hash.insert(tx_hash, idx);
+            latest_idx_by_tid.insert(tx.t_id.as_str(), idx);
         }
 
         Ok(Self {

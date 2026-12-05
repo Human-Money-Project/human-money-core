@@ -13,7 +13,6 @@ use crate::services::conflict_manager;
 use crate::wallet::conflicts::proofs::{EndorsementInsertOutcome, insert_verified_endorsement};
 use crate::wallet::instance::VoucherStatus;
 use crate::wallet::{DoubleSpendCheckResult, ProofImportOutcome, Wallet};
-use std::collections::HashMap;
 
 fn is_placeholder_proof(proof: &ProofOfDoubleSpend) -> bool {
     proof
@@ -51,24 +50,77 @@ where
 }
 
 impl Wallet {
-    pub(crate) fn collect_local_input_keys(
-        &self,
-    ) -> HashMap<String, std::collections::HashSet<String>> {
-        let mut local_input_keys: HashMap<String, std::collections::HashSet<String>> =
-            HashMap::new();
-        let mut record_local_key = |tag: &str, eph_pub: &str| {
-            local_input_keys
-                .entry(tag.to_string())
-                .or_default()
-                .insert(eph_pub.to_string());
-        };
+    pub(crate) fn collect_local_input_bindings(&self) -> conflict_manager::LocalInputBindings {
+        let none = crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER;
+        let mut bindings = conflict_manager::LocalInputBindings::default();
+        fn record_tag_binding(
+            bindings: &mut conflict_manager::LocalInputBindings,
+            none: &str,
+            tag: &str,
+            eph_pub: &str,
+            commitment_c: &str,
+        ) {
+            if !eph_pub.is_empty() {
+                bindings
+                    .ephs_by_ds_tag
+                    .entry(tag.to_string())
+                    .or_default()
+                    .insert(eph_pub.to_string());
+            }
+            if !commitment_c.is_empty() && commitment_c != none {
+                bindings
+                    .by_ds_tag
+                    .entry(tag.to_string())
+                    .or_default()
+                    .insert((eph_pub.to_string(), commitment_c.to_string()));
+                if let (Ok(eph_bytes), Ok(c_bytes)) = (
+                    crate::services::crypto::decode_bs58_fixed::<32>(
+                        eph_pub,
+                        "sender_ephemeral_pub",
+                    ),
+                    crate::services::crypto::decode_bs58_fixed::<32>(commitment_c, "commitment_c"),
+                ) {
+                    bindings
+                        .by_eph_hash
+                        .entry(crate::services::crypto::get_hash(eph_bytes))
+                        .or_default()
+                        .insert(crate::services::crypto::get_hash(c_bytes));
+                }
+            }
+        }
+        fn record_output_anchor(
+            bindings: &mut conflict_manager::LocalInputBindings,
+            eph_hash_opt: &Option<String>,
+            c_hash_opt: &Option<String>,
+        ) {
+            if let (Some(eh), Some(ch)) = (eph_hash_opt, c_hash_opt)
+                && !eh.is_empty()
+                && !ch.is_empty()
+            {
+                bindings
+                    .by_eph_hash
+                    .entry(eh.clone())
+                    .or_default()
+                    .insert(ch.clone());
+            }
+        }
         for instance in self.voucher_store.vouchers.values() {
             for tx in &instance.voucher.transactions {
                 if let Some(trap) = &tx.trap_data
                     && let Some(eph) = &tx.sender_ephemeral_pub
                 {
-                    record_local_key(&trap.ds_tag, eph);
+                    record_tag_binding(&mut bindings, none, &trap.ds_tag, eph, &trap.commitment_c);
                 }
+                record_output_anchor(
+                    &mut bindings,
+                    &tx.receiver_ephemeral_pub_hash,
+                    &tx.receiver_commitment_hash,
+                );
+                record_output_anchor(
+                    &mut bindings,
+                    &tx.change_ephemeral_pub_hash,
+                    &tx.change_commitment_hash,
+                );
             }
         }
         for source in [
@@ -77,20 +129,24 @@ impl Wallet {
         ] {
             for (tag, fps) in source.iter() {
                 for fp in fps {
-                    record_local_key(tag, &fp.sender_ephemeral_pub);
+                    record_tag_binding(
+                        &mut bindings,
+                        none,
+                        tag,
+                        &fp.sender_ephemeral_pub,
+                        &fp.commitment_c,
+                    );
                 }
             }
         }
-        local_input_keys
+        bindings
     }
 
-    /// Admits a verified foreign fingerprint under local-key binding, global/per-bucket caps,
-    /// and `same_spend_evidence` dedup.
+    /// Admits a verified foreign fingerprint under local-key + commitment_c binding,
+    /// global/per-bucket caps, and `same_spend_evidence` dedup.
     pub(crate) fn admit_foreign_fingerprint(&mut self, fp: TransactionFingerprint) -> bool {
-        let local_keys = self.collect_local_input_keys();
-        if let Some(keys) = local_keys.get(&fp.ds_tag)
-            && !keys.contains(&fp.sender_ephemeral_pub)
-        {
+        let local_bindings = self.collect_local_input_bindings();
+        if !local_bindings.allows(&fp.ds_tag, &fp.sender_ephemeral_pub, &fp.commitment_c) {
             return false;
         }
         let total_foreign: usize = self
@@ -270,11 +326,11 @@ impl Wallet {
 
     /// Imports and merges foreign fingerprints into storage.
     pub fn import_foreign_fingerprints(&mut self, data: &[u8]) -> Result<usize, VoucherCoreError> {
-        let local_input_keys = self.collect_local_input_keys();
+        let local_input_bindings = self.collect_local_input_bindings();
         conflict_manager::import_foreign_fingerprints_with_local_keys(
             &mut self.known_fingerprints,
             data,
-            Some(&local_input_keys),
+            Some(&local_input_bindings),
         )
     }
 
@@ -321,6 +377,44 @@ impl Wallet {
     where
         F: Fn(&str) -> bool,
     {
+        let now_utc = chrono::Utc::now();
+        if chrono::DateTime::parse_from_rfc3339(&proof.deletable_at).is_ok() {
+            let local_valid_until =
+                self.voucher_store
+                    .vouchers
+                    .values()
+                    .filter(|inst| {
+                        inst.voucher.transactions.iter().any(|local_tx| {
+                            conflict_manager::tx_matches_proof_fork(local_tx, &proof)
+                        })
+                    })
+                    .filter_map(|inst| {
+                        chrono::DateTime::parse_from_rfc3339(&inst.voucher.valid_until)
+                            .ok()
+                            .map(|dt| dt.with_timezone(&chrono::Utc))
+                    })
+                    .max();
+            proof.deletable_at = if let Some(vu) = local_valid_until {
+                vu.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+            } else {
+                let min_del = now_utc
+                    + chrono::Duration::days(conflict_manager::FOREIGN_FINGERPRINT_RETENTION_DAYS);
+                let max_del = now_utc + chrono::Duration::days(3650);
+                let clamped = chrono::DateTime::parse_from_rfc3339(&proof.deletable_at)
+                    .map(|dt| dt.with_timezone(&chrono::Utc).clamp(min_del, max_del))
+                    .unwrap_or(min_del);
+                let bounded = if let Some(existing) = self.proof_store.proofs.get(&proof.proof_id)
+                    && let Ok(ex_dt) =
+                        chrono::DateTime::parse_from_rfc3339(&existing.proof.deletable_at)
+                {
+                    clamped.min(ex_dt.with_timezone(&chrono::Utc).max(min_del))
+                } else {
+                    clamped
+                };
+                bounded.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+            };
+        }
+
         let existing_entry_opt = self.proof_store.proofs.get(&proof.proof_id);
         let is_existing_entry = existing_entry_opt.is_some();
         let needs_proof_merge = if let Some(existing) = existing_entry_opt {
@@ -704,6 +798,15 @@ impl Wallet {
                     },
                 ));
             }
+        }
+
+        if let Some((p_ds, p_eph, p_c)) = conflict_manager::proof_fork_key(&proof)
+            && !self.collect_local_input_bindings().allows(p_ds, p_eph, p_c)
+        {
+            return Err(VoucherCoreError::ProofImport(
+                "Cannot import proof: commitment_c mismatch against local voucher input/output context."
+                    .to_string(),
+            ));
         }
 
         let matches_local_tx_or_fork = |local_tx: &crate::models::voucher::Transaction| -> bool {
@@ -1112,8 +1215,16 @@ impl Wallet {
         let Some(context) = context else {
             return Ok(None);
         };
-        let context = (context.ds_tag.clone(), context.sender_ephemeral_pub.clone());
-        selected.retain(|fp| fp.ds_tag == context.0 && fp.sender_ephemeral_pub == context.1);
+        let context = (
+            context.ds_tag.clone(),
+            context.sender_ephemeral_pub.clone(),
+            context.commitment_c.clone(),
+        );
+        selected.retain(|fp| {
+            fp.ds_tag == context.0
+                && fp.sender_ephemeral_pub == context.1
+                && fp.commitment_c == context.2
+        });
         if selected.len() > conflict_manager::MAX_CONFLICT_BRANCHES {
             if let Some(anchor) = local_anchor {
                 if let Some(index) = selected.iter().position(|fp| fp == &anchor) {
@@ -1184,8 +1295,16 @@ impl Wallet {
                 .flatten()
                 .filter(|v| {
                     v.transactions.iter().any(|vtx| {
+                        let none = crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER;
+                        let c_ok = context.2.is_empty()
+                            || context.2 == none
+                            || vtx
+                                .trap_data
+                                .as_ref()
+                                .is_some_and(|td| td.commitment_c == context.2);
                         vtx.t_id == tx.t_id
                             && vtx.sender_ephemeral_pub.as_deref() == Some(context.1.as_str())
+                            && c_ok
                             && (vtx
                                 .trap_data
                                 .as_ref()
@@ -1517,7 +1636,7 @@ impl Wallet {
         }
 
         // --- Phase 2: Foreign Gossip -> FreshGossipPool ---
-        let local_input_keys = self.collect_local_input_keys();
+        let local_input_bindings = self.collect_local_input_bindings();
 
         let mut current_total_foreign: usize = self
             .known_fingerprints
@@ -1532,10 +1651,9 @@ impl Wallet {
             {
                 continue;
             }
-            if let Some(keys) = local_input_keys.get(&fp.ds_tag) {
-                if !keys.contains(&fp.sender_ephemeral_pub) {
-                    continue;
-                }
+            if !local_input_bindings.allows(&fp.ds_tag, &fp.sender_ephemeral_pub, &fp.commitment_c)
+            {
+                continue;
             }
 
             let mut fp_admitted = fp.clone();
@@ -1600,10 +1718,9 @@ impl Wallet {
             {
                 continue;
             }
-            if let Some(keys) = local_input_keys.get(&f1.ds_tag) {
-                if !keys.contains(&f1.sender_ephemeral_pub) {
-                    continue;
-                }
+            if !local_input_bindings.allows(&f1.ds_tag, &f1.sender_ephemeral_pub, &f1.commitment_c)
+            {
+                continue;
             }
 
             let mut p0 = f1.clone();
@@ -1698,16 +1815,25 @@ pub(crate) fn resolve_conflict_offline_with_protected(
 ) {
     use crate::services::conflict_manager::{parse_rfc3339_nanos, strict_max_floor};
 
+    let none = crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER;
     let mut groups: std::collections::BTreeMap<
-        (&str, &str),
+        (&str, &str, &str),
         Vec<&crate::models::conflict::TransactionFingerprint>,
     > = std::collections::BTreeMap::new();
     for fp in fingerprints {
-        if fp.ds_tag.is_empty() || fp.sender_ephemeral_pub.is_empty() {
+        if fp.ds_tag.is_empty()
+            || fp.sender_ephemeral_pub.is_empty()
+            || fp.commitment_c.is_empty()
+            || fp.commitment_c == none
+        {
             continue;
         }
         groups
-            .entry((fp.ds_tag.as_str(), fp.sender_ephemeral_pub.as_str()))
+            .entry((
+                fp.ds_tag.as_str(),
+                fp.sender_ephemeral_pub.as_str(),
+                fp.commitment_c.as_str(),
+            ))
             .or_default()
             .push(fp);
     }
@@ -1758,7 +1884,7 @@ pub(crate) fn resolve_conflict_offline_with_protected(
     let max_plausible_nanos = now_nanos.saturating_add(CLOCK_SKEW_NANOS);
     const DEFAULT_LOOKBACK_NANOS: u128 = 365 * 24 * 3600 * 1_000_000_000;
 
-    for ((group_ds_tag, group_eph), group_fps) in groups {
+    for ((group_ds_tag, group_eph, group_c), group_fps) in groups {
         // --- 1. Read phase: Find the winner without mutating the store ---
         let conflicting_txs: Vec<_> = voucher_store
             .vouchers
@@ -1767,7 +1893,7 @@ pub(crate) fn resolve_conflict_offline_with_protected(
             .filter(|tx| {
                 tx.trap_data
                     .as_ref()
-                    .is_some_and(|td| td.ds_tag == group_ds_tag)
+                    .is_some_and(|td| td.ds_tag == group_ds_tag && td.commitment_c == group_c)
                     && tx.sender_ephemeral_pub.as_deref() == Some(group_eph)
             })
             .collect();
@@ -1789,7 +1915,7 @@ pub(crate) fn resolve_conflict_offline_with_protected(
                 inst.voucher.transactions.iter().any(|tx| {
                     tx.trap_data
                         .as_ref()
-                        .is_some_and(|td| td.ds_tag == group_ds_tag)
+                        .is_some_and(|td| td.ds_tag == group_ds_tag && td.commitment_c == group_c)
                         && tx.sender_ephemeral_pub.as_deref() == Some(group_eph)
                 })
             })
@@ -1800,7 +1926,7 @@ pub(crate) fn resolve_conflict_offline_with_protected(
             if let Some(pos) = inst.voucher.transactions.iter().position(|tx| {
                 tx.trap_data
                     .as_ref()
-                    .is_some_and(|td| td.ds_tag == group_ds_tag)
+                    .is_some_and(|td| td.ds_tag == group_ds_tag && td.commitment_c == group_c)
                     && tx.sender_ephemeral_pub.as_deref() == Some(group_eph)
             }) {
                 if let Some(c_nanos) = parse_rfc3339_nanos(&inst.voucher.creation_date) {
@@ -1907,7 +2033,7 @@ pub(crate) fn resolve_conflict_offline_with_protected(
                 if let Some(tx) = instance.voucher.transactions.iter().find(|tx| {
                     tx.trap_data
                         .as_ref()
-                        .is_some_and(|td| td.ds_tag == group_ds_tag)
+                        .is_some_and(|td| td.ds_tag == group_ds_tag && td.commitment_c == group_c)
                         && tx.sender_ephemeral_pub.as_deref() == Some(group_eph)
                 }) {
                     let is_winner = tx.t_id == *winner_id;

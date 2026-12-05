@@ -221,12 +221,17 @@ impl Wallet {
                             if hop_tx.t_type == "init" {
                                 tx.t_id == hop_tx.t_id
                             } else {
+                                let none = crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER;
+                                let c_matches = |td_c: &str| {
+                                    competing_fp.commitment_c.is_empty()
+                                        || competing_fp.commitment_c == none
+                                        || td_c == competing_fp.commitment_c
+                                };
                                 tx.sender_ephemeral_pub.as_deref()
                                     == Some(competing_fp.sender_ephemeral_pub.as_str())
-                                    && tx
-                                        .trap_data
-                                        .as_ref()
-                                        .is_some_and(|td| td.ds_tag == ds_tag_str)
+                                    && tx.trap_data.as_ref().is_some_and(|td| {
+                                        td.ds_tag == ds_tag_str && c_matches(&td.commitment_c)
+                                    })
                             }
                         })
             })
@@ -415,7 +420,13 @@ impl Wallet {
             .vouchers
             .iter()
             .filter_map(|(lid, inst)| {
+                let none = crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER;
                 let protected = fingerprints.iter().any(|fp| {
+                    let c_ok = |td_c: &str| {
+                        fp.commitment_c.is_empty()
+                            || fp.commitment_c == none
+                            || td_c == fp.commitment_c
+                    };
                     inst.voucher
                         .transactions
                         .iter()
@@ -423,10 +434,9 @@ impl Wallet {
                         .any(|(pos, tx)| {
                             tx.sender_ephemeral_pub.as_deref()
                                 == Some(fp.sender_ephemeral_pub.as_str())
-                                && tx
-                                    .trap_data
-                                    .as_ref()
-                                    .is_some_and(|td| td.ds_tag == fp.ds_tag)
+                                && tx.trap_data.as_ref().is_some_and(|td| {
+                                    td.ds_tag == fp.ds_tag && c_ok(&td.commitment_c)
+                                })
                                 && self.is_hop_l2_qc_confirmed(&inst.voucher, pos)
                         })
                 });
@@ -611,19 +621,24 @@ impl Wallet {
         qc_protected_lids: &HashSet<String>,
         quarantined_events: &mut Vec<(String, String, crate::models::wallet_event::EventBffData)>,
     ) {
+        let none = crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER;
         let pre_statuses: HashMap<String, VoucherStatus> = voucher_store
             .vouchers
             .iter()
             .filter(|(lid, inst)| {
                 !qc_protected_lids.contains(*lid)
                     && fingerprints.iter().any(|fp| {
+                        let c_ok = |td_c: &str| {
+                            fp.commitment_c.is_empty()
+                                || fp.commitment_c == none
+                                || td_c == fp.commitment_c
+                        };
                         inst.voucher.transactions.iter().any(|tx| {
                             tx.sender_ephemeral_pub.as_deref()
                                 == Some(fp.sender_ephemeral_pub.as_str())
-                                && tx
-                                    .trap_data
-                                    .as_ref()
-                                    .is_some_and(|td| td.ds_tag == fp.ds_tag)
+                                && tx.trap_data.as_ref().is_some_and(|td| {
+                                    td.ds_tag == fp.ds_tag && c_ok(&td.commitment_c)
+                                })
                         })
                     })
             })

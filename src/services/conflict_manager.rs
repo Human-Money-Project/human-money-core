@@ -337,36 +337,88 @@ pub fn is_own_transaction(tx: &Transaction, user_id: &str) -> bool {
         || (tx.sender_id.is_none() && tx.recipient_id == crate::models::voucher::ANONYMOUS_ID)
 }
 
-/// Extracts `(ds_tag, sender_ephemeral_pub)` identifying the exact double-spend fork of `proof`.
-pub(crate) fn proof_fork_key(proof: &ProofOfDoubleSpend) -> Option<(&str, &str)> {
+/// Local `(ds_tag -> {(eph, commitment_c)})` and output anchor `(H(E) -> {H(C)})` bindings
+/// preventing commitment re-splitting across local ingress paths.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LocalInputBindings {
+    pub(crate) ephs_by_ds_tag: HashMap<String, std::collections::HashSet<String>>,
+    pub(crate) by_ds_tag: HashMap<String, std::collections::HashSet<(String, String)>>,
+    pub(crate) by_eph_hash: HashMap<String, std::collections::HashSet<String>>,
+}
+
+impl LocalInputBindings {
+    pub(crate) fn allows(&self, ds_tag: &str, eph_pub: &str, commitment_c: &str) -> bool {
+        let none = crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER;
+        if commitment_c.is_empty() || commitment_c == none {
+            return false;
+        }
+        if let Some(allowed_ephs) = self.ephs_by_ds_tag.get(ds_tag)
+            && !allowed_ephs.contains(eph_pub)
+        {
+            return false;
+        }
+        if let Some(allowed_pairs) = self.by_ds_tag.get(ds_tag)
+            && !allowed_pairs
+                .iter()
+                .any(|(e, c)| e == eph_pub && c == commitment_c)
+        {
+            return false;
+        }
+        if let Ok(eph_bytes) =
+            crate::services::crypto::decode_bs58_fixed::<32>(eph_pub, "sender_ephemeral_pub")
+        {
+            let eph_hash = crate::services::crypto::get_hash(eph_bytes);
+            if let Some(allowed_c_hashes) = self.by_eph_hash.get(&eph_hash) {
+                let Ok(c_bytes) =
+                    crate::services::crypto::decode_bs58_fixed::<32>(commitment_c, "commitment_c")
+                else {
+                    return false;
+                };
+                if !allowed_c_hashes.contains(&crate::services::crypto::get_hash(c_bytes)) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Extracts `(ds_tag, sender_ephemeral_pub, commitment_c)` identifying the exact double-spend fork of `proof`.
+pub(crate) fn proof_fork_key(proof: &ProofOfDoubleSpend) -> Option<(&str, &str, &str)> {
+    let none = crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER;
     if proof.ds_tag.is_empty() {
         return None;
     }
-    let eph = proof
+    let (eph, c) = proof
         .conflicting_transactions
         .iter()
-        .filter_map(|tx| tx.sender_ephemeral_pub.as_deref())
-        .chain(
-            proof
-                .fingerprints
-                .iter()
-                .map(|fp| fp.sender_ephemeral_pub.as_str()),
-        )
-        .find(|s| !s.is_empty())?;
-    Some((proof.ds_tag.as_str(), eph))
+        .filter_map(|tx| {
+            let e = tx.sender_ephemeral_pub.as_deref()?;
+            let c = tx.trap_data.as_ref().map(|td| td.commitment_c.as_str())?;
+            (!e.is_empty() && !c.is_empty() && c != none).then_some((e, c))
+        })
+        .chain(proof.fingerprints.iter().filter_map(|fp| {
+            (!fp.sender_ephemeral_pub.is_empty()
+                && !fp.commitment_c.is_empty()
+                && fp.commitment_c != none)
+                .then_some((fp.sender_ephemeral_pub.as_str(), fp.commitment_c.as_str()))
+        }))
+        .next()?;
+    Some((proof.ds_tag.as_str(), eph, c))
 }
 
-/// Returns `true` iff `tx` binds cryptographically to the same `(ds_tag, sender_ephemeral_pub)`
-/// spend fork as `proof` (via stored `trap_data.ds_tag` or recomputed `get_ds_tag(prev_hash, eph)`).
+/// Returns `true` iff `tx` binds cryptographically to the same `(ds_tag, sender_ephemeral_pub, commitment_c)`
+/// spend fork as `proof` (via stored `trap_data` or recomputed `get_ds_tag(prev_hash, eph)`).
 pub(crate) fn tx_matches_proof_fork(tx: &Transaction, proof: &ProofOfDoubleSpend) -> bool {
-    let Some((proof_ds_tag, proof_eph)) = proof_fork_key(proof) else {
+    let Some((proof_ds_tag, proof_eph, proof_c)) = proof_fork_key(proof) else {
+        return false;
+    };
+    let Some(trap) = tx.trap_data.as_ref() else {
         return false;
     };
     tx.sender_ephemeral_pub.as_deref() == Some(proof_eph)
-        && (tx
-            .trap_data
-            .as_ref()
-            .is_some_and(|td| td.ds_tag == proof_ds_tag)
+        && trap.commitment_c == proof_c
+        && (trap.ds_tag == proof_ds_tag
             || crate::services::crypto::get_ds_tag(&tx.prev_hash, proof_eph)
                 .is_ok_and(|t| t == proof_ds_tag))
 }
@@ -444,10 +496,12 @@ pub(crate) fn purge_unauthenticated_foreign_fingerprints(
 }
 
 /// True when two fingerprints represent the exact same spend transaction content
-/// on `(ds_tag, sender_ephemeral_pub, t_id)`. Re-encrypting `privacy_guard` keeps `t_id`
-/// and output commitments identical, so it deduplicates cleanly and is never a conflict.
+/// on `(ds_tag, sender_ephemeral_pub, commitment_c, t_id)`.
 pub(crate) fn same_spend_evidence(a: &TransactionFingerprint, b: &TransactionFingerprint) -> bool {
-    a.ds_tag == b.ds_tag && a.sender_ephemeral_pub == b.sender_ephemeral_pub && a.t_id == b.t_id
+    a.ds_tag == b.ds_tag
+        && a.sender_ephemeral_pub == b.sender_ephemeral_pub
+        && a.commitment_c == b.commitment_c
+        && a.t_id == b.t_id
 }
 
 /// Stable spend-content ordering; signature/guard-reencryption variants deduplicate on
@@ -620,11 +674,15 @@ pub fn check_for_double_spend(
         // the remaining authenticated fields as deterministic tie-breakers.
         sort_and_dedup_fingerprints(&mut fps_vec);
 
-        let mut groups: std::collections::BTreeMap<&str, Vec<TransactionFingerprint>> =
+        let none = crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER;
+        let mut groups: std::collections::BTreeMap<(&str, &str), Vec<TransactionFingerprint>> =
             std::collections::BTreeMap::new();
         for fp in &fps_vec {
+            if fp.commitment_c.is_empty() || fp.commitment_c == none {
+                continue;
+            }
             groups
-                .entry(fp.sender_ephemeral_pub.as_str())
+                .entry((fp.sender_ephemeral_pub.as_str(), fp.commitment_c.as_str()))
                 .or_default()
                 .push(fp.clone());
         }
@@ -779,6 +837,8 @@ pub fn verify_proof_structure(proof: &ProofOfDoubleSpend) -> Result<(), VoucherC
     let mut seen_t_ids = std::collections::HashSet::new();
     let mut input_keys = std::collections::HashSet::new();
     let mut ds_tags = std::collections::HashSet::new();
+    let mut commitments = std::collections::HashSet::new();
+    let none = crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER;
 
     for tx in txs {
         input_keys.insert(tx.sender_ephemeral_pub.as_deref());
@@ -799,13 +859,18 @@ pub fn verify_proof_structure(proof: &ProofOfDoubleSpend) -> Result<(), VoucherC
                     "Cannot import proof: gossip soft placeholder missing trap_data.".to_string(),
                 )
             })?;
-            let none = crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER;
             if trap.commitment_c == none && trap.trap_p == none && trap.sigma_c == none {
                 return Err(VoucherCoreError::ProofImport(
                     "Cannot import proof: init placeholder cannot prove a spend collision."
                         .to_string(),
                 ));
             }
+            if trap.commitment_c.is_empty() || trap.commitment_c == none {
+                return Err(VoucherCoreError::ProofImport(
+                    "Cannot import proof: placeholder missing valid commitment_c.".to_string(),
+                ));
+            }
+            commitments.insert(trap.commitment_c.clone());
             let expected_tag = if tx.prev_hash == trap.ds_tag {
                 trap.ds_tag.clone()
             } else {
@@ -849,11 +914,22 @@ pub fn verify_proof_structure(proof: &ProofOfDoubleSpend) -> Result<(), VoucherC
             crate::services::crypto::decode_bs58_fixed::<32>(eph_pub_raw, "sender_ephemeral_pub")
                 .map_err(|e| VoucherCoreError::ProofImport(e.to_string()))?;
 
+        let trap = tx.trap_data.as_ref().ok_or_else(|| {
+            VoucherCoreError::ProofImport(
+                "Cannot import proof: conflicting transaction missing trap_data.".to_string(),
+            )
+        })?;
+        if trap.commitment_c.is_empty() || trap.commitment_c == none {
+            return Err(VoucherCoreError::ProofImport(
+                "Cannot import proof: conflicting transaction missing valid commitment_c."
+                    .to_string(),
+            ));
+        }
+        commitments.insert(trap.commitment_c.clone());
+
         let recomputed_ds_tag = crate::services::crypto::get_ds_tag(&tx.prev_hash, eph_pub_raw)
             .map_err(|e| VoucherCoreError::ProofImport(e.to_string()))?;
-        if let Some(trap) = &tx.trap_data
-            && trap.ds_tag != recomputed_ds_tag
-        {
+        if trap.ds_tag != recomputed_ds_tag {
             return Err(VoucherCoreError::ProofImport(
                 "Cannot import proof: trap_data.ds_tag does not match recomputed input tag."
                     .to_string(),
@@ -867,6 +943,13 @@ pub fn verify_proof_structure(proof: &ProofOfDoubleSpend) -> Result<(), VoucherC
             "Conflicting evidence must share one ephemeral input key".into(),
         ));
     }
+    if commitments.len() != 1 {
+        return Err(VoucherCoreError::ProofImport(
+            "Cannot import proof: conflicting transactions must share a single commitment_c."
+                .into(),
+        ));
+    }
+    let expected_commitment = commitments.iter().next().expect("len == 1");
     if ds_tags.len() != 1 || !ds_tags.contains(&proof.ds_tag) {
         return Err(VoucherCoreError::ProofImport(
             "Cannot import proof: transactions do not collide on a single ds_tag matching proof.ds_tag."
@@ -876,10 +959,10 @@ pub fn verify_proof_structure(proof: &ProofOfDoubleSpend) -> Result<(), VoucherC
     if proof
         .fingerprints
         .iter()
-        .any(|fp| fp.ds_tag != proof.ds_tag)
+        .any(|fp| fp.ds_tag != proof.ds_tag || &fp.commitment_c != expected_commitment)
     {
         return Err(VoucherCoreError::ProofImport(
-            "Cannot import proof: fingerprint ds_tag does not match proof.ds_tag.".to_string(),
+            "Cannot import proof: fingerprint ds_tag or commitment_c mismatches proof.".to_string(),
         ));
     }
     let expected_proof_id = derive_proof_id(&proof.offender_id, &proof.ds_tag)?;
@@ -959,6 +1042,24 @@ pub fn merge_proof_of_double_spend(
     if existing.proof_id != incoming.proof_id || existing.ds_tag != incoming.ds_tag {
         return Err(VoucherCoreError::ProofImport(
             "Cannot merge proofs with differing proof_id or ds_tag".to_string(),
+        ));
+    }
+    let none = crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER;
+    let extract_c = |p: &ProofOfDoubleSpend| -> Option<String> {
+        proof_fork_key(p).map(|k| k.2.to_string()).or_else(|| {
+            p.fingerprints
+                .iter()
+                .map(|fp| fp.commitment_c.clone())
+                .find(|c| !c.is_empty() && c != none)
+        })
+    };
+    if let (Some(ex_c), Some(in_c)) = (extract_c(existing), extract_c(&incoming))
+        && ex_c != in_c
+    {
+        return Err(VoucherCoreError::Validation(
+            crate::error::ValidationError::CommitmentMismatchInConflict {
+                ds_tag: existing.ds_tag.clone(),
+            },
         ));
     }
 
@@ -1454,7 +1555,7 @@ pub fn import_foreign_fingerprints(
 pub(crate) fn import_foreign_fingerprints_with_local_keys(
     known_fingerprints: &mut KnownFingerprints,
     data: &[u8],
-    local_input_keys: Option<&HashMap<String, std::collections::HashSet<String>>>,
+    local_input_bindings: Option<&LocalInputBindings>,
 ) -> Result<usize, VoucherCoreError> {
     const MAX_RAW_IMPORT_BYTES: usize = 1024 * 1024;
     if data.len() > MAX_RAW_IMPORT_BYTES {
@@ -1487,16 +1588,16 @@ pub(crate) fn import_foreign_fingerprints_with_local_keys(
             // borrowing the entry mutably, to avoid double-borrow and to
             // enforce both per-bucket and global limits.
             if let Some(local_fps) = known_fingerprints.local_history.get(&fp.ds_tag)
-                && !local_fps
-                    .iter()
-                    .any(|local| local.sender_ephemeral_pub == fp.sender_ephemeral_pub)
+                && !local_fps.iter().any(|local| {
+                    local.sender_ephemeral_pub == fp.sender_ephemeral_pub
+                        && local.commitment_c == fp.commitment_c
+                })
             {
                 rejected_count += 1;
                 continue;
             }
-            if let Some(keys_map) = local_input_keys
-                && let Some(keys) = keys_map.get(&fp.ds_tag)
-                && !keys.contains(&fp.sender_ephemeral_pub)
+            if let Some(bindings) = local_input_bindings
+                && !bindings.allows(&fp.ds_tag, &fp.sender_ephemeral_pub, &fp.commitment_c)
             {
                 rejected_count += 1;
                 continue;

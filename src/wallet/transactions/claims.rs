@@ -5,7 +5,6 @@ use crate::models::voucher::Voucher;
 use crate::models::voucher_standard_definition::VoucherStandardDefinition;
 use crate::services::conflict_manager;
 use crate::services::crypto::get_hash;
-use crate::services::utils::to_canonical_json;
 use crate::wallet::Wallet;
 use crate::wallet::instance::VoucherStatus;
 use crate::wallet::types::CreateBundleResult;
@@ -87,7 +86,7 @@ impl Wallet {
             .transactions
             .last()
             .ok_or_else(|| crate::Error::Wallet(crate::error::WalletError::MissingTransactions))?;
-        let prev_hash = get_hash(to_canonical_json(last_tx)?);
+        let prev_hash = last_tx.t_id.clone();
         let ephem_pub_str =
             bs58::encode(sender_ephemeral_key.verifying_key().to_bytes()).into_string();
         let ds_tag = crate::services::crypto::get_ds_tag(&prev_hash, &ephem_pub_str)?;

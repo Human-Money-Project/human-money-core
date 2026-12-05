@@ -318,8 +318,7 @@ fn craft_voucher_with_overflowing_split() -> Voucher {
     );
     let split_c_change = get_hash(b"overflow-chg-c");
 
-    let split_prev_hash =
-        get_hash(to_canonical_json(&signed_init).expect("canonicalize signed init"));
+    let split_prev_hash = signed_init.t_id.clone();
     let split_ds_tag = get_hash_from_slices(&[
         &bs58::decode(&split_prev_hash)
             .into_vec()
@@ -788,8 +787,7 @@ fn craft_voucher_with_split_anchors(overlap: bool) -> Voucher {
     );
 
     // --- split transaction ---
-    let split_prev_hash =
-        get_hash(to_canonical_json(&signed_init).expect("canonicalize signed init"));
+    let split_prev_hash = signed_init.t_id.clone();
     let ds_tag = get_hash_from_slices(&[
         &bs58::decode(&split_prev_hash)
             .into_vec()
@@ -1520,7 +1518,7 @@ where
     );
 
     // --- transfer transaction ---
-    let prev_hash = get_hash(to_canonical_json(&signed_init).expect("canonicalize signed init"));
+    let prev_hash = signed_init.t_id.clone();
     let ds_tag = get_hash_from_slices(&[
         &bs58::decode(&prev_hash)
             .into_vec()

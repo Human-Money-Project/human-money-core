@@ -383,7 +383,7 @@ fn s01_f3_whitespace_obfuscated_ephemeral_offender_cannot_bypass_gate_3c() {
         layer2_signature: Some("invalid_sig".into()),
         trap_data: Some(TrapData {
             ds_tag,
-            commitment_c: "c2".into(),
+            commitment_c: "c1".into(),
             trap_p: "p2".into(),
             sigma_c: "sc2".into(),
             sigma_z_x: "zx2".into(),
@@ -817,14 +817,25 @@ fn s01_f5_quarantine_pairs_propagate_junk_shard_and_fresh_nonce_conflicts() {
     )
     .unwrap();
 
-    // Construct a second keypair sharing E_1 = (x_2 + h_2) * G with distinct commitment C_2 != C_1.
+    // Distinct-commitment pair C_2 != C_1 MUST be rejected under strict commitment_c binding (#2).
+    let trap_2 = generate_sst_v5_proof(
+        &ACTORS.hacker.signing_key,
+        &h_1,
+        &e_1,
+        &c_1,
+        &ds_tag,
+        &t2,
+        "",
+    )
+    .unwrap();
     let eph_2_sk = ed25519_dalek::SigningKey::from_bytes(&[0x65u8; 32]);
     let x_2 = crypto::get_secret_scalar(&eph_2_sk);
     let e_scalar = crypto::get_secret_scalar(&ACTORS.hacker.signing_key) + *h_1;
     let h_2 = e_scalar - x_2;
     let c_2 = ED25519_BASEPOINT_POINT * x_2
         + human_money_core::services::trap_manager::pedersen_generator_b() * h_2;
-    let trap_2 = generate_sst_v5_proof(&eph_2_sk, &h_2, &e_1, &c_2, &ds_tag, &t2, "").unwrap();
+    let trap_mismatched =
+        generate_sst_v5_proof(&eph_2_sk, &h_2, &e_1, &c_2, &ds_tag, &t2, "").unwrap();
 
     let mut fp_honest = TransactionFingerprint {
         ds_tag: ds_tag.clone(),
@@ -840,7 +851,40 @@ fn s01_f5_quarantine_pairs_propagate_junk_shard_and_fresh_nonce_conflicts() {
     };
     sign_fp_with_eph_key(&mut fp_honest, &eph_1, None);
 
-    let mut fp_distinct_commit = TransactionFingerprint {
+    let mut fp_mismatched_commit = TransactionFingerprint {
+        ds_tag: ds_tag.clone(),
+        t_id: t2.clone(),
+        commitment_c: trap_mismatched.commitment_c,
+        trap_p: trap_mismatched.trap_p,
+        sigma_c: trap_mismatched.sigma_c,
+        sigma_z_x: trap_mismatched.sigma_z_x,
+        sigma_z_h: trap_mismatched.sigma_z_h,
+        layer2_voucher_id: "none".into(),
+        deletable_at: "2099-01-01T00:00:00Z".into(),
+        ..Default::default()
+    };
+    sign_fp_with_eph_key(&mut fp_mismatched_commit, &eph_1, None);
+
+    wallet
+        .process_received_fingerprints(
+            &TransactionBundleHeader::default(),
+            std::slice::from_ref(&dummy_voucher),
+            &[],
+            &[[fp_honest.clone(), fp_mismatched_commit]],
+        )
+        .unwrap();
+    assert_eq!(
+        wallet
+            .known_fingerprints
+            .foreign_fingerprints
+            .get(&ds_tag)
+            .map(|v| v.len())
+            .unwrap_or(0),
+        0,
+        "#2 Option 2A: distinct commitment_c quarantine pair must not be admitted"
+    );
+
+    let mut fp_same_commit = TransactionFingerprint {
         ds_tag: ds_tag.clone(),
         t_id: t2,
         commitment_c: trap_2.commitment_c,
@@ -852,14 +896,14 @@ fn s01_f5_quarantine_pairs_propagate_junk_shard_and_fresh_nonce_conflicts() {
         deletable_at: "2099-01-01T00:00:00Z".into(),
         ..Default::default()
     };
-    sign_fp_with_eph_key(&mut fp_distinct_commit, &eph_1, None);
+    sign_fp_with_eph_key(&mut fp_same_commit, &eph_1, None);
 
     wallet
         .process_received_fingerprints(
             &TransactionBundleHeader::default(),
             &[dummy_voucher],
             &[],
-            &[[fp_honest, fp_distinct_commit]],
+            &[[fp_honest, fp_same_commit]],
         )
         .unwrap();
 
@@ -871,12 +915,12 @@ fn s01_f5_quarantine_pairs_propagate_junk_shard_and_fresh_nonce_conflicts() {
             .map(|v| v.len())
             .unwrap_or(0),
         2,
-        "S01-F5: junk-shard conflict pair must still be stored in foreign_fingerprints"
+        "S01-F5: valid conflict pair sharing commitment_c must be stored in foreign_fingerprints"
     );
     assert_eq!(
         wallet.active_gossip.quarantine_relay_pool.len(),
         1,
-        "S01-F5: non-extractable conflict pair must still propagate via quarantine_relay_pool"
+        "S01-F5: valid conflict pair sharing commitment_c must propagate via quarantine_relay_pool"
     );
 }
 

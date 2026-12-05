@@ -751,12 +751,12 @@ impl Wallet {
                 continue;
             }
             let mut subgroups: std::collections::BTreeMap<
-                String,
+                (String, String),
                 Vec<crate::models::conflict::TransactionFingerprint>,
             > = std::collections::BTreeMap::new();
             for fp in fingerprints {
                 subgroups
-                    .entry(fp.sender_ephemeral_pub.clone())
+                    .entry((fp.sender_ephemeral_pub.clone(), fp.commitment_c.clone()))
                     .or_default()
                     .push(fp);
             }

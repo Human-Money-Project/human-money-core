@@ -432,6 +432,7 @@ fn three_way_and_n_way_fork_merges_branches_without_losing_victim_or_exceeding_c
             let (w, _) = dave.get_unlocked_mut_for_test();
             w.add_voucher_instance(dave_lid.clone(), v_dave, VoucherStatus::Active);
         }
+        dave.flush_wallet_and_seal_for_test(Some(pw)).unwrap();
 
         // 1. Import {TxA, TxB} then {TxA, TxC}: must retain all 3 branches + Victim + reporter sig
         dave.import_proof(proof_ab.clone(), Some(pw)).unwrap();
@@ -563,6 +564,7 @@ fn fingerprint_only_proof_quarantines_local_third_branch_by_ds_tag() {
             let (w, _) = iss.get_unlocked_mut_for_test();
             w.add_voucher_instance(iss_lid.clone(), v_third, VoucherStatus::Active);
         }
+        iss.flush_wallet_and_seal_for_test(Some(pw)).unwrap();
 
         // Control: ensure FingerprintOnly proof resolves cleanly and quarantines local TxC
         iss.import_proof(ph_ab.clone(), Some(pw)).unwrap();

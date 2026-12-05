@@ -795,3 +795,125 @@ fn phase5b_18c1_resolve_last_tx_spendable_amount_public_stealth_split() {
         "#18c-1: public resolve_last_tx_spendable_amount must resolve stealth receiver 40.00"
     );
 }
+
+#[test]
+fn phase5b_14b_default_archive_grace_period_is_one_year_and_import_clamps_deletable_at() {
+    use human_money_core::services::conflict_manager::FOREIGN_FINGERPRINT_RETENTION_DAYS;
+
+    assert_eq!(
+        human_money_core::app_service::DEFAULT_ARCHIVE_GRACE_PERIOD_YEARS,
+        1,
+        "#14b: default archive grace period must be 1 year"
+    );
+
+    let bob = &ACTORS.bob.identity;
+    let charlie = &ACTORS.charlie.identity;
+    let hacker = &ACTORS.hacker.identity;
+    let dir = TempDir::new().unwrap();
+    let (mut app, _) = setup_service_with_profile(dir.path(), &ACTORS.alice, "Grace1Y", "pw-1y");
+    let now = Utc::now();
+    let (std_def, std_hash) = (&REGULAR_TEST_STANDARD.0, &REGULAR_TEST_STANDARD.1);
+
+    let build_extractable_proof = |bad_deletable_at: &str| {
+        let base = Voucher::create_with_key(
+            NewVoucherData {
+                creator_profile: PublicProfile {
+                    id: Some(hacker.user_id.clone()),
+                    ..Default::default()
+                },
+                nominal_value: ValueDefinition {
+                    amount: "50.00".into(),
+                    ..Default::default()
+                },
+                validity_duration: Some("P2Y".into()),
+                ..Default::default()
+            },
+            std_def,
+            std_hash,
+            &hacker.signing_key,
+        )
+        .unwrap();
+        let holder = derive_holder_key(&base, &hacker.signing_key);
+        let (v1, _) = base
+            .create_transfer_transaction(
+                std_def,
+                &hacker.user_id,
+                &hacker.signing_key,
+                holder.clone(),
+                &bob.user_id,
+                "50.00",
+                None,
+            )
+            .unwrap();
+        let (v2, _) = base
+            .create_transfer_transaction(
+                std_def,
+                &hacker.user_id,
+                &hacker.signing_key,
+                holder.clone(),
+                &charlie.user_id,
+                "50.00",
+                None,
+            )
+            .unwrap();
+        let tx1 = v1.transactions.last().unwrap().clone();
+        let tx2 = v2.transactions.last().unwrap().clone();
+        let fork = base.transactions[0].t_id.clone();
+        let eph_b58 = bs58::encode(holder.verifying_key().to_bytes()).into_string();
+        let ds_tag = human_money_core::services::crypto::get_ds_tag(&fork, &eph_b58).unwrap();
+        let fp1 = human_money_core::services::conflict_manager::create_fingerprint_for_transaction(
+            &tx1, &v1,
+        )
+        .unwrap();
+        let fp2 = human_money_core::services::conflict_manager::create_fingerprint_for_transaction(
+            &tx2, &v2,
+        )
+        .unwrap();
+        let mut p = create_proof_of_double_spend(
+            hacker.user_id.clone(),
+            fork,
+            ds_tag,
+            vec![tx1, tx2],
+            base.valid_until,
+            bob,
+            false,
+        )
+        .unwrap();
+        p.fingerprints = vec![fp1, fp2];
+        // Tamper unsigned deletable_at directly after creation
+        p.deletable_at = bad_deletable_at.to_string();
+        p
+    };
+
+    // 1. Offender self-erasure attempt via 1970-01-01 must clamp up to >= now + 180d.
+    let past_proof = build_extractable_proof("1970-01-01T00:00:00Z");
+    let past_id = past_proof.proof_id.clone();
+    app.import_proof(past_proof, Some("pw-1y")).unwrap();
+    let stored_past = app
+        .with_wallet(|w| w.proof_store.proofs[&past_id].proof.deletable_at.clone())
+        .unwrap();
+    let past_dt = chrono::DateTime::parse_from_rfc3339(&stored_past)
+        .unwrap()
+        .with_timezone(&Utc);
+    assert!(
+        past_dt >= now + Duration::days(FOREIGN_FINGERPRINT_RETENTION_DAYS - 1)
+            && past_dt <= now + Duration::days(3651),
+        "#14b: 1970 deletable_at must clamp to [now+180d, now+10y], got {stored_past}"
+    );
+
+    // 2. Immortal spam attempt via 9999-12-31 must clamp down to <= now + 10y.
+    let future_proof = build_extractable_proof("9999-12-31T23:59:59Z");
+    let future_id = future_proof.proof_id.clone();
+    app.import_proof(future_proof, Some("pw-1y")).unwrap();
+    let stored_future = app
+        .with_wallet(|w| w.proof_store.proofs[&future_id].proof.deletable_at.clone())
+        .unwrap();
+    let future_dt = chrono::DateTime::parse_from_rfc3339(&stored_future)
+        .unwrap()
+        .with_timezone(&Utc);
+    assert!(
+        future_dt <= now + Duration::days(3651)
+            && future_dt >= now + Duration::days(FOREIGN_FINGERPRINT_RETENTION_DAYS - 1),
+        "#14b: 9999 deletable_at must clamp to [now+180d, now+10y], got {stored_future}"
+    );
+}

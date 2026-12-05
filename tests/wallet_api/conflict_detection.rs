@@ -65,7 +65,7 @@ fn make_fingerprint(ds_tag: &str, t_id: &str, deletable_at: &str) -> Transaction
     TransactionFingerprint {
         ds_tag: ds_tag.to_string(),
         t_id: t_id.to_string(),
-        commitment_c: "none".to_string(),
+        commitment_c: "shared_c".to_string(),
         trap_p: "none".to_string(),
         sigma_c: "none".to_string(),
         sigma_z_x: "none".to_string(),

@@ -135,12 +135,25 @@ impl AppService {
         identity: &crate::models::profile::UserIdentity,
         auth: &AuthMethod<'_>,
     ) -> Result<(), Error> {
-        let tx = storage.begin_wallet_transaction(auth)?;
+        let event_months: std::collections::BTreeSet<String> = wallet
+            .pending_events
+            .iter()
+            .map(|ev| ev.timestamp.format("%Y_%m").to_string())
+            .collect();
+        let scope = crate::storage::wallet_transaction::TransactionScope::FullWallet {
+            event_months,
+            companion_writes: Vec::new(),
+            companion_deletes: Vec::new(),
+        };
+        let budget = crate::storage::wallet_transaction::BudgetMode::ShrinkingOrRecovery;
+        let tx = storage.begin_wallet_transaction_scoped(auth, &scope, budget)?;
+        let pre_scope_bytes = tx.pre_scope_bytes();
         let res = (|| -> Result<(), Error> {
             wallet.save(storage, identity, auth)?;
             crate::storage::seal_service::SealService::persist_seal_for_wallet_state(
                 storage, identity, auth, wallet,
             )?;
+            storage.verify_scope_snapshot_budget(&scope, budget, pre_scope_bytes)?;
             tx.commit(storage)?;
             Ok(())
         })();
@@ -458,8 +471,8 @@ impl AppService {
         let (mut wallet, identity) = Wallet::load(&storage, &auth, local_instance_id.clone())
             .map_err(|e| Error::Crypto(format!("Login failed (check password): {}", e)))?;
 
-        // --- WALLET SEAL: Load seal and verify RAW state hash ---
-        Self::verify_seal_on_login_with_auth(&storage, &auth, &local_instance_id)?;
+        // --- WALLET SEAL: Load seal and verify RAW state hash & loaded wallet state ---
+        Self::verify_seal_on_login_with_auth(&storage, &auth, &local_instance_id, &wallet)?;
         // --- WALLET SEAL: Pre-Check END ---
 
         Self::flush_pending_events_and_cleanup_if_intact(
@@ -605,12 +618,32 @@ impl AppService {
             None
         };
 
-        // 3. Wrap multi-file password reset, seal update, and integrity update in an
+        // 3. Wrap multi-file password reset, seal update, and integrity update in a scoped
         // undo-journaled WalletTransaction.
         let initial_gen = storage.read_generation()?;
-        let tx = storage.begin_wallet_transaction(&auth_method)?;
+        let needs_wallet_save = !wallet.pending_events.is_empty() || wallet.needs_lifecycle_persist;
+        let scope = if needs_wallet_save {
+            let event_months: std::collections::BTreeSet<String> = wallet
+                .pending_events
+                .iter()
+                .map(|ev| ev.timestamp.format("%Y_%m").to_string())
+                .collect();
+            crate::storage::wallet_transaction::TransactionScope::FullWallet {
+                event_months,
+                companion_writes: Vec::new(),
+                companion_deletes: Vec::new(),
+            }
+        } else {
+            crate::storage::wallet_transaction::TransactionScope::CompanionOnly {
+                writes: Vec::new(),
+                deletes: Vec::new(),
+            }
+        };
+        let budget = crate::storage::wallet_transaction::BudgetMode::ShrinkingOrRecovery;
+        let tx = storage.begin_wallet_transaction_scoped(&auth_method, &scope, budget)?;
+        let pre_scope_bytes = tx.pre_scope_bytes();
         let recovery_res = (|| -> Result<(), Error> {
-            if !wallet.pending_events.is_empty() || wallet.needs_lifecycle_persist {
+            if needs_wallet_save {
                 wallet.save(&mut storage, &identity, &auth_method)?;
             }
 
@@ -682,6 +715,7 @@ impl AppService {
                 let new_gen = storage.advance_generation(initial_gen)?;
                 wallet.loaded_generation = new_gen;
             }
+            storage.verify_scope_snapshot_budget(&scope, budget, pre_scope_bytes)?;
             tx.commit(&storage)?;
             Ok(())
         })();
@@ -957,7 +991,7 @@ impl AppService {
         let (mut wallet, identity) = Wallet::load(&storage, &auth, local_instance_id.clone())
             .map_err(|e| Error::Crypto(format!("Secondary login failed: {}", e)))?;
 
-        Self::verify_seal_on_login_with_auth(&storage, &auth, &local_instance_id)?;
+        Self::verify_seal_on_login_with_auth(&storage, &auth, &local_instance_id, &wallet)?;
 
         let scope = storage.load_secondary_scope(&auth, &identity.user_id)?;
         let granted_mode = AccessMode::from(scope);
@@ -1135,13 +1169,38 @@ impl AppService {
             }
         }
         Self::verify_raw_state_matches_seal(&storage, &auth, &old_record.seal)?;
+        if !wallet.needs_lifecycle_persist {
+            crate::storage::seal_service::SealService::verify_state_matches_seal(
+                &storage, &auth, &wallet,
+            )?;
+        }
 
-        // 2. Wrap conditional pending_events flush, handover seal, and integrity update in an
+        // 2. Wrap conditional pending_events flush, handover seal, and integrity update in a scoped
         // undo-journaled WalletTransaction.
         let initial_gen = storage.read_generation()?;
-        let tx = storage.begin_wallet_transaction(&auth)?;
+        let needs_wallet_save = !wallet.pending_events.is_empty() || wallet.needs_lifecycle_persist;
+        let scope = if needs_wallet_save {
+            let event_months: std::collections::BTreeSet<String> = wallet
+                .pending_events
+                .iter()
+                .map(|ev| ev.timestamp.format("%Y_%m").to_string())
+                .collect();
+            crate::storage::wallet_transaction::TransactionScope::FullWallet {
+                event_months,
+                companion_writes: Vec::new(),
+                companion_deletes: Vec::new(),
+            }
+        } else {
+            crate::storage::wallet_transaction::TransactionScope::CompanionOnly {
+                writes: Vec::new(),
+                deletes: Vec::new(),
+            }
+        };
+        let budget = crate::storage::wallet_transaction::BudgetMode::ShrinkingOrRecovery;
+        let tx = storage.begin_wallet_transaction_scoped(&auth, &scope, budget)?;
+        let pre_scope_bytes = tx.pre_scope_bytes();
         let handover_res = (|| -> Result<(), Error> {
-            if !wallet.pending_events.is_empty() || wallet.needs_lifecycle_persist {
+            if needs_wallet_save {
                 wallet.save(&mut storage, &identity, &auth)?;
             }
 
@@ -1170,6 +1229,7 @@ impl AppService {
                 let new_gen = storage.advance_generation(initial_gen)?;
                 wallet.loaded_generation = new_gen;
             }
+            storage.verify_scope_snapshot_budget(&scope, budget, pre_scope_bytes)?;
             tx.commit(&storage)?;
             Ok(())
         })();

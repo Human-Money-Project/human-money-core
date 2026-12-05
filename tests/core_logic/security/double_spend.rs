@@ -49,7 +49,7 @@ impl MockTimeGuard {
 fn new_dummy_fingerprint(t_id: &str) -> TransactionFingerprint {
     TransactionFingerprint {
         ds_tag: "".to_string(),
-        commitment_c: "".to_string(),
+        commitment_c: "shared_c".to_string(),
         trap_p: "".to_string(),
         sigma_c: "".to_string(),
         sigma_z_x: "".to_string(),

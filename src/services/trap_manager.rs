@@ -645,8 +645,12 @@ pub fn extract_sst_v5_identity(
 
 /// Checks whether two [`TransactionFingerprint`]s represent conflicting spends of the same input.
 pub fn fingerprints_conflict(fp1: &TransactionFingerprint, fp2: &TransactionFingerprint) -> bool {
+    let none = crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER;
     fp1.ds_tag == fp2.ds_tag
         && fp1.sender_ephemeral_pub == fp2.sender_ephemeral_pub
+        && fp1.commitment_c == fp2.commitment_c
+        && !fp1.commitment_c.is_empty()
+        && fp1.commitment_c != none
         && fp1.t_id != fp2.t_id
 }
 

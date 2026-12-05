@@ -1137,6 +1137,28 @@ impl Voucher {
 
         if matches!(t_type.as_str(), "transfer" | "split") {
             self.validate_issuance_firewall(standard, sender_id, recipient_id)?;
+            if is_to_creator {
+                if in_consolidation_zone {
+                    return Err(
+                        crate::error::ValidationError::RedeemRequiredInConsolidationZone {
+                            depth: self.transactions.len(),
+                            threshold: crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD,
+                        }
+                        .into(),
+                    );
+                }
+                if is_expired_issuance {
+                    let min_required =
+                        crate::services::utils::add_iso8601_duration(t_time_dt, min_duration_str)?;
+                    return Err(
+                        crate::error::ValidationError::RedeemRequiredForExpiredIssuance {
+                            valid_until: self.valid_until.clone(),
+                            min_required: min_required.to_rfc3339(),
+                        }
+                        .into(),
+                    );
+                }
+            }
         }
 
         if is_post_expiry && t_type != "redeem" {
@@ -1164,8 +1186,7 @@ impl Voucher {
             .transactions
             .last()
             .ok_or_else(|| crate::Error::Wallet(crate::error::WalletError::MissingTransactions))?;
-        let prev_hash =
-            crate::services::crypto::get_hash(crate::services::utils::to_canonical_json(last_tx)?);
+        let prev_hash = last_tx.t_id.clone();
 
         let (final_sender_id, recipient_id_check) = match standard.immutable.features.privacy_mode {
             crate::models::voucher_standard_definition::PrivacyMode::Stealth => {

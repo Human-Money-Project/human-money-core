@@ -24,7 +24,7 @@ type EventsStorageContainer = EncryptedStorageContainer;
 
 /// Extracts numeric `(YYYY_MM, chunk_index)` sort key for canonical month chunks
 /// (`YYYY_MM.json.enc` -> index `1`, `YYYY_MM_NN.json.enc` -> index `NN >= 2`).
-fn parse_chunk_sort_key(name: &str) -> Option<(&str, u32)> {
+pub(crate) fn parse_chunk_sort_key(name: &str) -> Option<(&str, u32)> {
     let stem = name.strip_suffix(".json.enc")?;
     if stem.len() == 7 {
         let b = stem.as_bytes();

@@ -120,8 +120,7 @@ impl Wallet {
         let last_tx = voucher.transactions.last().ok_or(crate::Error::Wallet(
             crate::error::WalletError::MissingTransactions,
         ))?;
-        let prev_hash =
-            crate::services::crypto::get_hash(crate::services::utils::to_canonical_json(last_tx)?);
+        let prev_hash = last_tx.t_id.clone();
         let holder_ephem = self.rederive_secret_seed(voucher, identity)?;
         let holder_pub_bs58 = bs58::encode(holder_ephem.verifying_key().to_bytes()).into_string();
         let ds_tag_str = crate::services::crypto::get_ds_tag(&prev_hash, &holder_pub_bs58)?;
@@ -235,8 +234,13 @@ impl Wallet {
                 total_servers,
                 threshold,
             } => {
-                let require_full_committee =
-                    matches!(instance.status, VoucherStatus::PendingReconciliation { .. });
+                let pending_restore = match &instance.status {
+                    VoucherStatus::PendingReconciliation { restore_status, .. } => {
+                        Some(restore_status.clone())
+                    }
+                    _ => None,
+                };
+                let require_full_committee = pending_restore.is_some();
                 match self.verify_confirmed_empty_slot(
                     &instance.voucher,
                     (responded_404, total_servers, threshold),
@@ -245,12 +249,8 @@ impl Wallet {
                     require_full_committee,
                 ) {
                     Ok(()) => {
-                        if require_full_committee {
-                            let next_status = if instance.voucher.is_expired(None) {
-                                VoucherStatus::Expired
-                            } else {
-                                VoucherStatus::Active
-                            };
+                        if let Some(restore_status) = pending_restore {
+                            let next_status = restore_status.resolve_for_voucher(&instance.voucher);
                             self.update_voucher_status(&local_id, next_status);
                         }
                         Ok(VoucherReconciliationResult::UnspentSafe)
@@ -318,8 +318,7 @@ impl Wallet {
         }
 
         let expected_l2_voucher_id = l2_gateway::extract_layer2_voucher_id(voucher)?;
-        let prev_hash =
-            crate::services::crypto::get_hash(crate::services::utils::to_canonical_json(last_tx)?);
+        let prev_hash = last_tx.t_id.clone();
         let holder_ephem = self.rederive_secret_seed(voucher, identity)?;
         let holder_pub_bytes = holder_ephem.verifying_key().to_bytes();
         let expected_holder_pub = bs58::encode(holder_pub_bytes).into_string();

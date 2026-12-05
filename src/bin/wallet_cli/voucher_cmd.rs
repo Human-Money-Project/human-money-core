@@ -503,7 +503,7 @@ pub fn handle_voucher(ctx: &CliContext, cmd: VoucherCommand) -> Result<()> {
                         VoucherStatus::Quarantined { .. } => "Quarantined".to_string(),
                         VoucherStatus::Endorsed { role } => format!("Endorsed ({role})"),
                         VoucherStatus::Expired => "Expired".to_string(),
-                        VoucherStatus::PendingReconciliation { has_l2_anchor } => {
+                        VoucherStatus::PendingReconciliation { has_l2_anchor, .. } => {
                             if *has_l2_anchor {
                                 "PendingL2Check".to_string()
                             } else {

@@ -11,6 +11,7 @@ use crate::models::{
     profile::{BundleMetadataStore, UserIdentity, UserProfile, VoucherStore},
     voucher::NewVoucherData,
 };
+use crate::services::conflict_manager;
 use crate::services::crypto::create_user_id;
 use crate::services::voucher_validation;
 use crate::storage::{AuthMethod, FileStorage, StorageError};
@@ -322,7 +323,9 @@ impl Wallet {
         }
         // --- END PROTOCOL-EPOCH SWEEP ---
 
-        wallet.rebuild_derived_stores()?;
+        crate::services::conflict_manager::purge_unauthenticated_foreign_fingerprints(
+            &mut wallet.known_fingerprints.foreign_fingerprints,
+        );
         Ok((wallet, identity))
     }
 
@@ -488,8 +491,35 @@ impl Wallet {
             bff_data,
         );
 
-        // 5. IMPORTANT: Rebuild the derived stores (fingerprints, metadata).
-        self.rebuild_derived_stores()?;
+        // 5. Persist the genesis init fingerprint incrementally without rebuilding the whole store.
+        if let Some(init_tx) = new_voucher.transactions.first() {
+            let fp = conflict_manager::create_fingerprint_for_transaction(init_tx, &new_voucher)?;
+            let own_bucket = self
+                .own_fingerprints
+                .history
+                .entry(fp.ds_tag.clone())
+                .or_default();
+            if !own_bucket
+                .iter()
+                .any(|e| conflict_manager::same_spend_evidence(e, &fp))
+            {
+                own_bucket.push(fp.clone());
+            }
+            conflict_manager::sort_and_dedup_fingerprints(own_bucket);
+
+            let local_bucket = self
+                .known_fingerprints
+                .local_history
+                .entry(fp.ds_tag.clone())
+                .or_default();
+            if !local_bucket
+                .iter()
+                .any(|e| conflict_manager::same_spend_evidence(e, &fp))
+            {
+                local_bucket.push(fp);
+            }
+            conflict_manager::sort_and_dedup_fingerprints(local_bucket);
+        }
 
         Ok(new_voucher)
     }
@@ -506,10 +536,9 @@ impl Wallet {
     ) -> Result<crate::models::seal::WalletSeal, VoucherCoreError> {
         let merkle_root =
             crate::models::seal::calculate_voucher_merkle_root(&self.voucher_store.vouchers);
-        let own_fp_hash = {
-            let canonical = crate::services::utils::to_canonical_json(&self.own_fingerprints)?;
-            crate::services::crypto::get_hash(canonical.as_bytes())
-        };
+        let own_fp_hash = crate::storage::seal_service::SealService::calculate_state_hash(
+            &self.own_fingerprints,
+        )?;
         let next_epoch = old_seal.map_or(1, |s| (s.payload.epoch as u64) + 1);
         let next_nonce = 0;
         let comp_hash =

@@ -63,7 +63,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-pub const DEFAULT_ARCHIVE_GRACE_PERIOD_YEARS: i64 = 2;
+pub const DEFAULT_ARCHIVE_GRACE_PERIOD_YEARS: i64 = 1;
 
 pub use crate::error::Error as AppFacadeError;
 
@@ -543,7 +543,7 @@ impl AppService {
         F: FnOnce(
             &mut Wallet,
             &UserIdentity,
-            &mut FileStorage,
+            &FileStorage,
             &crate::storage::AuthMethod,
         ) -> TransactionOutcome<R, crate::Error>,
     {

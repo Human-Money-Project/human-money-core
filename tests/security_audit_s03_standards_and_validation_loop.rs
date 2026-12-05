@@ -652,7 +652,7 @@ fn build_signed_crafted_tx(
     use_anonymous_recipient: bool,
 ) -> Transaction {
     let prev_tx = voucher.transactions.last().unwrap();
-    let prev_hash = get_hash(to_canonical_json(prev_tx).unwrap());
+    let prev_hash = prev_tx.t_id.clone();
     let prev_dt = DateTime::parse_from_rfc3339(&prev_tx.t_time)
         .unwrap()
         .with_timezone(&Utc);

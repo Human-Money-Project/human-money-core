@@ -245,8 +245,14 @@ impl AppService {
     /// or an error if the process fails.
     pub fn run_storage_cleanup(&mut self, password: Option<&str>) -> Result<CleanupReport, Error> {
         self.require_access_mode(AccessMode::ReceiveOnly, password)?;
-        self.with_transactional_mut(password, |wallet, _, _, _| {
-            match wallet.run_storage_cleanup(None, super::DEFAULT_ARCHIVE_GRACE_PERIOD_YEARS) {
+        crate::app_service::orchestrator::TransactionOrchestrator::execute_with_policy_and_budget(
+            self,
+            password,
+            ReloadPolicy::IfGenerationMismatch,
+            crate::storage::wallet_transaction::BudgetMode::ShrinkingOrRecovery,
+            |wallet, _, _, _| match wallet
+                .run_storage_cleanup(None, super::DEFAULT_ARCHIVE_GRACE_PERIOD_YEARS)
+            {
                 Ok(report) => {
                     if report.expired_fingerprints_removed > 0
                         || report.limit_based_fingerprints_removed > 0
@@ -258,8 +264,8 @@ impl AppService {
                     }
                 }
                 Err(e) => TransactionOutcome::Rollback(e),
-            }
-        })
+            },
+        )
     }
 
     /// Finds the associated double-spend conflict proof ID for a voucher using cascading match strategies.
@@ -427,7 +433,7 @@ impl AppService {
         TransactionOrchestrator::execute_with_policy(
             self,
             password,
-            ReloadPolicy::ReconcileReload,
+            ReloadPolicy::VoucherReconcile,
             move |temp_wallet, identity, _storage, _auth| match temp_wallet.reconcile_voucher_state(
                 identity,
                 &local_id,
@@ -456,7 +462,7 @@ impl AppService {
         TransactionOrchestrator::execute_with_policy(
             self,
             password,
-            ReloadPolicy::ReconcileReload,
+            ReloadPolicy::VoucherReconcile,
             move |temp_wallet, identity, _storage, _auth| match temp_wallet
                 .reconcile_voucher_hop_entry(
                     identity,

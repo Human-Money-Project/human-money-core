@@ -457,7 +457,7 @@ fn test_scalar_malleability_no_bypass() {
 
     // Over-long Base58 (> 44 chars) is caught by parse_scalar_bs58 DoS guard.
     let mut over_long_bytes = s2_bytes.to_vec();
-    over_long_bytes.push(0x00);
+    over_long_bytes.extend_from_slice(&[0x01, 0x02]);
     let mut fp_over_long = make_signed_fp(&t2, &trap2, &input);
     fp_over_long.sigma_z_x = bs58::encode(over_long_bytes).into_string();
 

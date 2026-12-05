@@ -554,6 +554,7 @@ fn endorsement_overview_deduplicates_splits_and_tracks_partial_vs_full_redeem() 
     };
 
     let redeemed_partial = redeem_to_alice(&mut charlie, &charlie_lid1, "40.00");
+    charlie.flush_wallet_and_seal_for_test(Some(pw)).unwrap();
     {
         let (w_a, _) = alice.get_unlocked_mut_for_test();
         w_a.add_voucher_instance(
@@ -562,6 +563,7 @@ fn endorsement_overview_deduplicates_splits_and_tracks_partial_vs_full_redeem() 
             VoucherStatus::Archived,
         );
     }
+    alice.flush_wallet_and_seal_for_test(Some(pw)).unwrap();
 
     let now = human_money_core::services::utils::get_current_timestamp();
     let after_partial = alice
@@ -588,6 +590,7 @@ fn endorsement_overview_deduplicates_splits_and_tracks_partial_vs_full_redeem() 
         .unwrap();
     let charlie_lid2 = send_and_recv(&mut alice, &mut charlie, alice_change_lid, "60.00");
     let redeemed_rest = redeem_to_alice(&mut charlie, &charlie_lid2, "60.00");
+    charlie.flush_wallet_and_seal_for_test(Some(pw)).unwrap();
     {
         let (w_a, _) = alice.get_unlocked_mut_for_test();
         w_a.add_voucher_instance(
@@ -596,6 +599,7 @@ fn endorsement_overview_deduplicates_splits_and_tracks_partial_vs_full_redeem() 
             VoucherStatus::Archived,
         );
     }
+    alice.flush_wallet_and_seal_for_test(Some(pw)).unwrap();
 
     let after_full = alice
         .with_wallet(|w| w.get_endorsement_overview(&now))

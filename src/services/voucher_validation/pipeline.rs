@@ -453,7 +453,9 @@ impl ValidationPipeline {
             }
 
             let last_tx_idx = voucher.transactions.len() - 1;
-            if last_tx.t_type == "transfer" && voucher.is_to_creator(own_user_id) {
+            if matches!(last_tx.t_type.as_str(), "transfer" | "split")
+                && voucher.is_to_creator(own_user_id)
+            {
                 if last_tx_idx >= crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD {
                     return Err(ValidationError::RedeemRequiredInConsolidationZone {
                         depth: last_tx_idx,

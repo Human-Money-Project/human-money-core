@@ -502,17 +502,14 @@ impl AppService {
             let Some(inst) = temp_wallet.voucher_store.vouchers.get(&local_id).cloned() else {
                 return TransactionOutcome::Rollback(Error::VoucherNotFound(local_id));
             };
-            if !matches!(
-                inst.status,
-                crate::wallet::instance::VoucherStatus::PendingReconciliation { .. }
-            ) {
+            let crate::wallet::instance::VoucherStatus::PendingReconciliation {
+                restore_status,
+                ..
+            } = inst.status
+            else {
                 return TransactionOutcome::Rollback(Error::VoucherNotActive(inst.status));
-            }
-            let next_status = if inst.voucher.is_expired(None) {
-                crate::wallet::instance::VoucherStatus::Expired
-            } else {
-                crate::wallet::instance::VoucherStatus::Active
             };
+            let next_status = restore_status.resolve_for_voucher(&inst.voucher);
             temp_wallet.update_voucher_status(&local_id, next_status.clone());
             TransactionOutcome::Commit(next_status)
         })
@@ -558,13 +555,15 @@ impl AppService {
                     {
                         instance.status = crate::wallet::instance::VoucherStatus::Archived;
                         archived.push(id.clone());
-                    } else if matches!(
-                        instance.status,
-                        crate::wallet::instance::VoucherStatus::Active
-                    ) {
+                    } else if let Some(restore_status) =
+                        crate::wallet::instance::PendingRestoreStatus::from_restorable_status(
+                            &instance.status,
+                        )
+                    {
                         instance.status =
                             crate::wallet::instance::VoucherStatus::PendingReconciliation {
                                 has_l2_anchor: instance.voucher.layer2_anchor.is_some(),
+                                restore_status,
                             };
                         retained.push(id.clone());
                     }
@@ -694,6 +693,7 @@ impl AppService {
         storage: &FileStorage,
         auth: &AuthMethod<'_>,
         local_instance_id: &str,
+        wallet: &crate::wallet::Wallet,
     ) -> Result<(), Error> {
         let record = storage
             .load_seal(auth)?
@@ -738,7 +738,55 @@ impl AppService {
         }
 
         Self::verify_raw_state_matches_seal(storage, auth, &record.seal)?;
+        if !wallet.needs_lifecycle_persist {
+            crate::storage::seal_service::SealService::verify_state_matches_seal(
+                storage, auth, wallet,
+            )?;
+        }
         Ok(())
+    }
+
+    /// Test-only helper persisting direct in-memory `wallet` mutations alongside seal,
+    /// integrity record, and generation advance without triggering the strict `prepare()` seal gate.
+    #[cfg(feature = "test-utils")]
+    pub fn flush_wallet_and_seal_for_test(&mut self, password: Option<&str>) -> Result<(), Error> {
+        let old_state = std::mem::replace(&mut self.state, AppState::Locked);
+        let AppState::Unlocked {
+            mut storage,
+            mut wallet,
+            identity,
+            session_cache,
+            base_access_mode,
+        } = old_state
+        else {
+            self.state = old_state;
+            return Err(Error::WalletLocked);
+        };
+        let res = (|| -> Result<(), Error> {
+            let _guard = WalletLockGuard::new(&storage)?;
+            let auth = Self::resolve_auth_method_for_state(
+                password,
+                &session_cache,
+                base_access_mode,
+                &storage,
+            )?;
+            storage.commit_wallet_atomic(&mut wallet, &identity, &auth)?;
+            crate::storage::seal_service::SealService::persist_seal_for_wallet_state(
+                &mut storage,
+                &identity,
+                &auth,
+                &wallet,
+            )?;
+            Ok(())
+        })();
+        self.state = AppState::Unlocked {
+            storage,
+            wallet,
+            identity,
+            session_cache,
+            base_access_mode,
+        };
+        res
     }
 
     pub fn update_seal_after_state_change(&mut self, password: Option<&str>) -> Result<(), Error> {
