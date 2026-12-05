@@ -526,18 +526,20 @@ impl Wallet {
                 }
             };
 
+            let mut saw_competing_branch = false;
             for tx in &proof.conflicting_transactions {
                 if tx.t_id == hop_tx.t_id || tx.t_type.contains("placeholder") {
                     continue;
                 }
-                if let Some(cand_nanos) = parse_rfc3339_nanos(&tx.t_time) {
-                    if !within_floor(cand_nanos) {
-                        continue;
-                    }
-                    if cand_nanos < hop_nanos || (cand_nanos == hop_nanos && tx.t_id < hop_tx.t_id)
-                    {
-                        return false;
-                    }
+                let Some(cand_nanos) = parse_rfc3339_nanos(&tx.t_time) else {
+                    return false;
+                };
+                saw_competing_branch = true;
+                if !within_floor(cand_nanos) {
+                    continue;
+                }
+                if cand_nanos < hop_nanos || (cand_nanos == hop_nanos && tx.t_id < hop_tx.t_id) {
+                    return false;
                 }
             }
 
@@ -558,6 +560,7 @@ impl Wallet {
                     &synthetic,
                     fp.encrypted_timestamp,
                 ) {
+                    saw_competing_branch = true;
                     if cand_nanos == 0
                         || cand_nanos > max_plausible_nanos
                         || cand_nanos < min_plausible_nanos
@@ -570,6 +573,9 @@ impl Wallet {
                         return false;
                     }
                 }
+            }
+            if !saw_competing_branch {
+                return false;
             }
         }
 

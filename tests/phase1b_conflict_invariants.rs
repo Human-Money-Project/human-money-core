@@ -1111,3 +1111,80 @@ fn test_4b_cross_voucher_tid_framing_leaves_unrelated_vouchers_clean() {
         ConflictRole::Witness
     );
 }
+
+#[test]
+fn single_sided_offline_witness_proof_blocks_until_local_override() {
+    let clock = MockTimeGuard::set("2026-01-01T10:00:00Z");
+    let creator = &ACTORS.guarantor1.identity;
+    let alice = &ACTORS.alice.identity;
+    let bob = &ACTORS.bob.identity;
+    let (std_def, std_hash) = setup_public_standard();
+    let v_mint = Voucher::create_with_key(
+        NewVoucherData {
+            creator_profile: PublicProfile {
+                id: Some(creator.user_id.clone()),
+                ..Default::default()
+            },
+            nominal_value: ValueDefinition {
+                amount: "100".into(),
+                ..Default::default()
+            },
+            validity_duration: Some("P1Y".into()),
+            ..Default::default()
+        },
+        &std_def,
+        &std_hash,
+        &creator.signing_key,
+    )
+    .unwrap();
+    let creator_k = derive_holder_key(&v_mint, &creator.signing_key);
+    clock.advance("2026-06-01T09:00:00Z");
+    let (v_alice, _) = spend_and_decrypt(&v_mint, creator, &creator_k, alice, "100", Some(false));
+    drop(clock);
+
+    let last_tx = v_alice.transactions.last().unwrap().clone();
+    let proof_id = "witness-single-sided-offline".to_string();
+    let mut wallet = setup_in_memory_wallet(&ACTORS.bob);
+    wallet.add_voucher_instance("v-alice".into(), v_alice.clone(), VoucherStatus::Active);
+    wallet.proof_store.proofs.insert(
+        proof_id.clone(),
+        human_money_core::models::conflict::ProofStoreEntry {
+            proof: ProofOfDoubleSpend {
+                proof_id: proof_id.clone(),
+                offender_id: "ephemeral:dummy".into(),
+                fork_point_prev_hash: last_tx.prev_hash.clone(),
+                ds_tag: last_tx.trap_data.as_ref().unwrap().ds_tag.clone(),
+                conflicting_transactions: vec![last_tx],
+                fingerprints: Vec::new(),
+                relay_evidence: None,
+                deletable_at: "2099-01-01T00:00:00Z".into(),
+                reporter_id: bob.user_id.clone(),
+                report_timestamp: "2026-01-01T00:00:00Z".into(),
+                reporter_signature: "sig".into(),
+                affected_voucher_name: None,
+                voucher_standard_uuid: None,
+                resolutions: None,
+                non_redeemable_test_voucher: false,
+            },
+            local_override: false,
+            local_note: None,
+            conflict_role: ConflictRole::Witness,
+        },
+    );
+
+    assert_eq!(
+        wallet.assert_no_upstream_conflict(&v_alice),
+        Err(VoucherCoreError::VoucherInQuarantine),
+        "single-sided Witness proof without competing branch must fail closed"
+    );
+
+    wallet
+        .proof_store
+        .proofs
+        .get_mut(&proof_id)
+        .unwrap()
+        .local_override = true;
+    wallet
+        .assert_no_upstream_conflict(&v_alice)
+        .expect("local_override = true must lift the block");
+}
