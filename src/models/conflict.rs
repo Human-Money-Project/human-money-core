@@ -138,6 +138,9 @@ pub struct ActiveGossipState {
     /// Relayed fraud pairs from foreign peers (70% one-shot lottery).
     #[serde(default)]
     pub quarantine_relay_pool: VecDeque<[TransactionFingerprint; 2]>,
+    /// Bounded FIFO ring of already-queued quarantine pair digests (prevents endless 3x re-queuing).
+    #[serde(default)]
+    pub dispatched_quarantine_pairs: VecDeque<String>,
 }
 
 //==============================================================================

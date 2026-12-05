@@ -111,7 +111,7 @@ impl AppService {
             return Ok(());
         }
 
-        if !wallet.pending_events.is_empty() {
+        if !wallet.pending_events.is_empty() || wallet.needs_lifecycle_persist {
             Self::persist_lifecycle_wallet_and_seal(storage, wallet, identity, auth)?;
         }
 
@@ -610,7 +610,7 @@ impl AppService {
         let initial_gen = storage.read_generation()?;
         let tx = storage.begin_wallet_transaction(&auth_method)?;
         let recovery_res = (|| -> Result<(), Error> {
-            if !wallet.pending_events.is_empty() {
+            if !wallet.pending_events.is_empty() || wallet.needs_lifecycle_persist {
                 wallet.save(&mut storage, &identity, &auth_method)?;
             }
 
@@ -1141,7 +1141,7 @@ impl AppService {
         let initial_gen = storage.read_generation()?;
         let tx = storage.begin_wallet_transaction(&auth)?;
         let handover_res = (|| -> Result<(), Error> {
-            if !wallet.pending_events.is_empty() {
+            if !wallet.pending_events.is_empty() || wallet.needs_lifecycle_persist {
                 wallet.save(&mut storage, &identity, &auth)?;
             }
 

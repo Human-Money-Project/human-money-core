@@ -156,53 +156,31 @@ impl Wallet {
         let mut entries: Vec<_> = self.proof_store.proofs.values().collect();
         entries.sort_by(|a, b| a.proof.proof_id.cmp(&b.proof.proof_id));
 
-        // Match 1: Direct transaction ID match (Checks all non-empty transaction IDs in the voucher)
+        // Match 1: Direct transaction ID + fork `(ds_tag, sender_ephemeral_pub)` match
         for entry in &entries {
             let proof = &entry.proof;
             if proof
                 .conflicting_transactions
                 .iter()
                 .filter(|tx| !tx.t_id.is_empty())
-                .any(|tx| voucher_txs.iter().any(|vtx| vtx.t_id == tx.t_id))
+                .any(|tx| {
+                    voucher_txs.iter().any(|vtx| {
+                        vtx.t_id == tx.t_id && conflict_manager::tx_matches_proof_fork(vtx, proof)
+                    })
+                })
             {
-                log::info!("  ✅ Match 1 (t_id) found!");
                 return Some(proof.proof_id.to_string());
             }
         }
 
-        // Match 2: DS-Tag match (Very robust)
+        // Match 2: Cryptographic fork `(ds_tag, sender_ephemeral_pub)` match (covers both stored
+        // `trap_data.ds_tag` and recomputed `get_ds_tag(prev_hash, eph)`).
         for entry in &entries {
             let proof = &entry.proof;
-            let proof_ds_tags: Vec<&str> = proof
-                .conflicting_transactions
+            if voucher_txs
                 .iter()
-                .filter_map(|tx| {
-                    tx.trap_data
-                        .as_ref()
-                        .map(|td| td.ds_tag.as_str())
-                        .filter(|tag| !tag.is_empty())
-                })
-                .collect();
-            if voucher_txs.iter().any(|vtx| {
-                vtx.trap_data
-                    .as_ref()
-                    .is_some_and(|td| proof_ds_tags.contains(&td.ds_tag.as_str()))
-            }) {
-                log::info!("  ✅ Match 2 (ds_tag) found!");
-                return Some(proof.proof_id.to_string());
-            }
-        }
-
-        // Match 3: Deep Fork Point match (Scans entire chain)
-        for entry in &entries {
-            let proof = &entry.proof;
-            if !proof.fork_point_prev_hash.is_empty()
-                && voucher_txs.iter().any(|vtx| {
-                    vtx.prev_hash == proof.fork_point_prev_hash
-                        || vtx.t_id == proof.fork_point_prev_hash
-                })
+                .any(|vtx| conflict_manager::tx_matches_proof_fork(vtx, proof))
             {
-                log::info!("  ✅ Match 3 (fork_point) found!");
                 return Some(proof.proof_id.to_string());
             }
         }

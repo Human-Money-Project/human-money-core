@@ -964,10 +964,10 @@ fn test_conflicting_server_receipts_emit_verifiable_equivocation_proof() {
             Some(pw_a),
         )
         .unwrap();
-    assert!(matches!(
-        term_eq,
-        Some(IntentTerminalResolution::Conflicted { .. })
-    ));
+    assert!(
+        term_eq.is_none(),
+        "server equivocation must not falsely resolve honest intent as Conflicted, got: {term_eq:?}"
+    );
     let proof = proof_opt.expect("double-signing server must emit verifiable EquivocationProof");
     assert_eq!(
         proof.verify().unwrap(),

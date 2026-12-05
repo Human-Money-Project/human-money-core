@@ -1473,7 +1473,15 @@ fn s04_f6_coin_selection_overflow_guard_and_unspendable_exclusion() {
 
     // 4. Unresolved Victim double-spend proof must exclude v_victim.
     let mut v_victim = create_ft_voucher(alice, "10.00", "P2Y", None);
+    let victim_eph = bs58::encode([0x42u8; 32]).into_string();
+    v_victim.creation_date = "2025-12-01T00:00:00Z".into();
     v_victim.transactions[0].t_id = "victim-conflicting-tx".into();
+    v_victim.transactions[0].t_time = "2026-01-02T00:00:00Z".into();
+    v_victim.transactions[0].sender_ephemeral_pub = Some(victim_eph.clone());
+    v_victim.transactions[0].trap_data = Some(human_money_core::models::voucher::TrapData {
+        ds_tag: "ds-victim".into(),
+        ..Default::default()
+    });
     wallet.add_voucher_instance("v_victim".into(), v_victim, VoucherStatus::Active);
     wallet.proof_store.proofs.insert(
         "proof-victim".into(),
@@ -1483,15 +1491,33 @@ fn s04_f6_coin_selection_overflow_guard_and_unspendable_exclusion() {
                 offender_id: charlie.user_id.clone(),
                 fork_point_prev_hash: "prev".into(),
                 ds_tag: "ds-victim".into(),
-                conflicting_transactions: vec![Transaction {
-                    t_id: "victim-conflicting-tx".into(),
-                    ..Default::default()
-                }],
+                conflicting_transactions: vec![
+                    Transaction {
+                        t_id: "victim-conflicting-tx".into(),
+                        t_time: "2026-01-02T00:00:00Z".into(),
+                        sender_ephemeral_pub: Some(victim_eph.clone()),
+                        trap_data: Some(human_money_core::models::voucher::TrapData {
+                            ds_tag: "ds-victim".into(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    Transaction {
+                        t_id: "earlier-winner-tx".into(),
+                        t_time: "2026-01-01T00:00:00Z".into(),
+                        sender_ephemeral_pub: Some(victim_eph),
+                        trap_data: Some(human_money_core::models::voucher::TrapData {
+                            ds_tag: "ds-victim".into(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                ],
                 fingerprints: vec![],
                 relay_evidence: None,
                 deletable_at: "2099-01-01T00:00:00Z".into(),
                 reporter_id: alice.user_id.clone(),
-                report_timestamp: "2026-01-01T00:00:00Z".into(),
+                report_timestamp: "2026-01-02T00:00:00Z".into(),
                 reporter_signature: "sig".into(),
                 affected_voucher_name: None,
                 voucher_standard_uuid: None,

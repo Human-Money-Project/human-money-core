@@ -891,7 +891,9 @@ mod behavioral_rules {
                 hash_a,
                 &setup.creator_pc.signing_key,
             )
-            .expect_err("exact P1Y without rounding must be rejected to avoid dead-on-arrival voucher");
+            .expect_err(
+                "exact P1Y without rounding must be rejected to avoid dead-on-arrival voucher",
+            );
             assert!(
                 matches!(err, VoucherCoreError::InvalidValidityDuration(ref msg) if msg.contains("must exceed")),
                 "Expected zero-margin InvalidValidityDuration error, got: {:?}",

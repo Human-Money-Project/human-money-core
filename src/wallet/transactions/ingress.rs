@@ -168,22 +168,39 @@ impl Wallet {
                 crate::error::ValidationError::SecurityViolation("excess output sidecars".into()),
             ));
         }
-        for (id, proof) in &bundle.causal_outputs {
-            let (voucher, tx) = bundle
-                .vouchers
-                .iter()
-                .find_map(|v| {
-                    v.transactions
-                        .iter()
-                        .find(|tx| &tx.t_id == id)
-                        .map(|tx| (v, tx))
-                })
-                .ok_or_else(|| {
-                    VoucherCoreError::Validation(crate::error::ValidationError::SecurityViolation(
-                        "unknown output sidecar".into(),
-                    ))
-                })?;
-            crate::services::l2_causality::validate_output_proof(voucher, tx, proof)?;
+        if !bundle.causal_outputs.is_empty() {
+            let mut tx_lookup: HashMap<&str, usize> = HashMap::with_capacity(tx_count);
+            for (v_idx, v) in bundle.vouchers.iter().enumerate() {
+                for tx in &v.transactions {
+                    tx_lookup.entry(tx.t_id.as_str()).or_insert(v_idx);
+                }
+            }
+            let mut causal_indices: Vec<
+                Option<crate::services::l2_causality::VoucherCausalIndex<'_>>,
+            > = (0..bundle.vouchers.len()).map(|_| None).collect();
+            for (id, proof) in &bundle.causal_outputs {
+                let Some(&v_idx) = tx_lookup.get(id.as_str()) else {
+                    return Err(VoucherCoreError::Validation(
+                        crate::error::ValidationError::SecurityViolation(
+                            "unknown output sidecar".into(),
+                        ),
+                    ));
+                };
+                if causal_indices[v_idx].is_none() {
+                    causal_indices[v_idx] =
+                        Some(crate::services::l2_causality::VoucherCausalIndex::new(
+                            &bundle.vouchers[v_idx],
+                        )?);
+                }
+                let index = causal_indices[v_idx].as_ref().unwrap();
+                if !index.validate_output_proof_by_id(id, proof)? {
+                    return Err(VoucherCoreError::Validation(
+                        crate::error::ValidationError::SecurityViolation(
+                            "unknown output sidecar".into(),
+                        ),
+                    ));
+                }
+            }
         }
         if bundle.vouchers.is_empty()
             && (!bundle.anchor_manifests.is_empty()
@@ -375,40 +392,53 @@ impl Wallet {
             }
 
             if !bundle.quorum_certificates.is_empty() {
-                let verified_qcs: Vec<humoco_proto::QuorumCertificate> = bundle
-                    .quorum_certificates
-                    .iter()
-                    .filter(|qc| {
-                        qc.verify_for_manifest(effective_manifest, expected_anchor)
-                            .is_ok()
-                    })
-                    .cloned()
-                    .collect();
-                if !verified_qcs.is_empty() {
-                    for v in &bundle.vouchers {
-                        if v.layer2_anchor == Some(*expected_anchor)
-                            && let Some(init) = v.transactions.first()
-                        {
-                            let voucher_slots: std::collections::HashSet<[u8; 32]> = v
-                                .transactions
-                                .iter()
-                                .filter_map(|tx| {
-                                    crate::services::l2_gateway::derive_challenge_tag_bytes(tx)
-                                        .ok()
-                                        .map(|ds| humoco_proto::derive_slot(expected_anchor, &ds))
-                                })
-                                .collect();
+                let mut per_voucher_slots: Vec<(&str, std::collections::HashSet<[u8; 32]>)> =
+                    Vec::new();
+                let mut anchor_slots: std::collections::HashSet<[u8; 32]> =
+                    std::collections::HashSet::new();
+                for v in &bundle.vouchers {
+                    if v.layer2_anchor == Some(*expected_anchor)
+                        && let Some(init) = v.transactions.first()
+                    {
+                        let voucher_slots: std::collections::HashSet<[u8; 32]> = v
+                            .transactions
+                            .iter()
+                            .filter_map(|tx| {
+                                crate::services::l2_gateway::derive_challenge_tag_bytes(tx)
+                                    .ok()
+                                    .map(|ds| humoco_proto::derive_slot(expected_anchor, &ds))
+                            })
+                            .collect();
+                        anchor_slots.extend(voucher_slots.iter().copied());
+                        per_voucher_slots.push((init.t_id.as_str(), voucher_slots));
+                    }
+                }
+                if !anchor_slots.is_empty() {
+                    let verified_qcs: Vec<humoco_proto::QuorumCertificate> = bundle
+                        .quorum_certificates
+                        .iter()
+                        .filter(|qc| {
+                            anchor_slots.contains(&qc.slot)
+                                && qc
+                                    .verify_for_manifest(effective_manifest, expected_anchor)
+                                    .is_ok()
+                        })
+                        .cloned()
+                        .collect();
+                    if !verified_qcs.is_empty() {
+                        for (init_t_id, voucher_slots) in per_voucher_slots {
                             let entry = qcs
-                                .entry(init.t_id.clone())
+                                .entry(init_t_id.to_string())
                                 .or_insert_with(|| (*expected_anchor, Vec::new()));
-                            let _ = crate::services::l2_gateway::merge_existing_quorum_certificates(
-                                &mut entry.1,
-                                &verified_qcs,
-                                effective_manifest,
-                                expected_anchor,
-                                Some(&voucher_slots),
-                                usize::MAX,
-                            );
+                            let _ =
+                                crate::services::l2_gateway::merge_preverified_quorum_certificates(
+                                    &mut entry.1,
+                                    &verified_qcs,
+                                    effective_manifest,
+                                    expected_anchor,
+                                    Some(&voucher_slots),
+                                    usize::MAX,
+                                );
                         }
                     }
                 }
@@ -509,12 +539,21 @@ impl Wallet {
         Ok(())
     }
 
-    fn commit_staged_l2_sidecars(&mut self, staged: StagedBundleL2Sidecars) {
+    fn commit_staged_l2_sidecars(
+        &mut self,
+        staged: StagedBundleL2Sidecars,
+    ) -> Result<(), VoucherCoreError> {
         self.profile.l2_causal_outputs.extend(staged.causal_outputs);
         for (anchor_hex, manifest) in staged.manifests {
-            self.profile
-                .l2_anchor_manifests
-                .insert(anchor_hex, manifest);
+            if let Ok(anchor_bytes) = hex::decode(&anchor_hex)
+                && let Ok(anchor_id) = <[u8; 32]>::try_from(anchor_bytes.as_slice())
+            {
+                self.propagate_l2_anchor_manifest(anchor_id, manifest)?;
+            } else {
+                self.profile
+                    .l2_anchor_manifests
+                    .insert(anchor_hex, manifest);
+            }
         }
         for (anchor_hex, tickets) in staged.tickets {
             let entry = self
@@ -545,6 +584,7 @@ impl Wallet {
                 let _ = self.merge_and_prune_l2_qcs(&init_t_id, &qcs, &manifest, &aid);
             }
         }
+        Ok(())
     }
 
     fn ingest_bundle_vouchers_and_emit_received(
@@ -677,6 +717,7 @@ impl Wallet {
         identity: &UserIdentity,
         archive: Option<&FileVoucherArchive>,
         involved_vouchers: &[String],
+        newly_added_ds_tags: &std::collections::HashSet<String>,
     ) -> Result<crate::wallet::DoubleSpendCheckResult, VoucherCoreError> {
         let check_result = conflict_manager::check_for_double_spend(
             &self.own_fingerprints,
@@ -697,16 +738,27 @@ impl Wallet {
             crate::models::wallet_event::EventBffData,
         )> = Vec::new();
 
-        for fingerprints in all_conflicts.values() {
+        for (ds_tag, fingerprints) in all_conflicts {
+            // #14a: Skip already-stored historical conflicts unless this bundle added a genuinely
+            // new fingerprint on this `ds_tag`.
+            if !newly_added_ds_tags.contains(&ds_tag)
+                && self
+                    .proof_store
+                    .proofs
+                    .values()
+                    .any(|e| e.proof.ds_tag == ds_tag)
+            {
+                continue;
+            }
             let mut subgroups: std::collections::BTreeMap<
-                &str,
+                String,
                 Vec<crate::models::conflict::TransactionFingerprint>,
             > = std::collections::BTreeMap::new();
             for fp in fingerprints {
                 subgroups
-                    .entry(fp.sender_ephemeral_pub.as_str())
+                    .entry(fp.sender_ephemeral_pub.clone())
                     .or_default()
-                    .push(fp.clone());
+                    .push(fp);
             }
             for sub_fps in subgroups.into_values() {
                 if !sub_fps.iter().any(|a| {
@@ -790,13 +842,14 @@ impl Wallet {
         }
 
         let mut bundle = bundle_processor::open_and_verify_bundle(identity, container_bytes)?;
-        let staged_sidecars = self.stage_validated_l2_sidecars(&bundle)?;
 
         // HMSEC-SA06-10 / HMSEC-AUDIT-W4-PRIV-701: Sanitize attacker-controlled
         // display metadata once at ingestion after bundle signature verification.
         bundle.sender_profile_name = sanitize_display_name(bundle.sender_profile_name);
         bundle.notes = sanitize_display_name(bundle.notes);
 
+        // #18d: Run fast O(1) recipient / replay / KnownOffender / L1 gates BEFORE
+        // expensive per-sidecar causal / manifest / QC verification.
         self.verify_bundle_ingress_gates(
             &bundle,
             identity,
@@ -805,6 +858,7 @@ impl Wallet {
             epoch,
             force_accept,
         )?;
+        let staged_sidecars = self.stage_validated_l2_sidecars(&bundle)?;
 
         // Take ownership of gossip data and capture metadata before consuming `bundle.vouchers`.
         let forwarded_fingerprints = std::mem::take(&mut bundle.forwarded_fingerprints);
@@ -825,12 +879,12 @@ impl Wallet {
 
         // Commit validated L2 sidecars after voucher ingestion so incoming vouchers' frontier slots
         // are present in `voucher_store` and protected during QC capacity pruning.
-        self.commit_staged_l2_sidecars(staged_sidecars);
+        self.commit_staged_l2_sidecars(staged_sidecars)?;
 
         self.bundle_meta_store.insert(header.clone());
 
         // NEW: Process all received fingerprints (active and implicit)
-        self.process_received_fingerprints(
+        let newly_added_ds_tags = self.process_received_fingerprints_with_delta(
             &header,
             &received_vouchers,
             &forwarded_fingerprints,
@@ -845,6 +899,7 @@ impl Wallet {
             identity,
             archive,
             &involved_vouchers,
+            &newly_added_ds_tags,
         )?;
 
         Ok(ProcessBundleResult {

@@ -1,11 +1,53 @@
 use crate::error::VoucherCoreError;
 use crate::models::profile::UserIdentity;
 use crate::models::voucher::Voucher;
-use crate::services::conflict_manager;
+use crate::services::conflict_manager::{self, parse_rfc3339_nanos, strict_max_floor};
 use crate::wallet::Wallet;
-use crate::wallet::conflicts::resolve_conflict_offline;
+use crate::wallet::conflicts::resolve_conflict_offline_with_protected;
 use crate::wallet::instance::VoucherStatus;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+fn quarantine_pair_key(
+    p0: &crate::models::conflict::TransactionFingerprint,
+    p1: &crate::models::conflict::TransactionFingerprint,
+) -> String {
+    let key_a = (
+        p0.ds_tag.as_str(),
+        p0.sender_ephemeral_pub.as_str(),
+        p0.t_id.as_str(),
+    );
+    let key_b = (
+        p1.ds_tag.as_str(),
+        p1.sender_ephemeral_pub.as_str(),
+        p1.t_id.as_str(),
+    );
+    let (first, second) = if key_a <= key_b {
+        (key_a, key_b)
+    } else {
+        (key_b, key_a)
+    };
+    let len0 = (first.0.len() as u64).to_le_bytes();
+    let len1 = (first.1.len() as u64).to_le_bytes();
+    let len2 = (first.2.len() as u64).to_le_bytes();
+    let len3 = (second.0.len() as u64).to_le_bytes();
+    let len4 = (second.1.len() as u64).to_le_bytes();
+    let len5 = (second.2.len() as u64).to_le_bytes();
+    crate::services::crypto::get_hash_from_slices(&[
+        b"HMC_QPAIR_V1",
+        &len0,
+        first.0.as_bytes(),
+        &len1,
+        first.1.as_bytes(),
+        &len2,
+        first.2.as_bytes(),
+        &len3,
+        second.0.as_bytes(),
+        &len4,
+        second.1.as_bytes(),
+        &len5,
+        second.2.as_bytes(),
+    ])
+}
 
 impl Wallet {
     /// Unified conflict and quarantine handler.
@@ -29,9 +71,11 @@ impl Wallet {
             } else {
                 None
             };
+            let qc_protected_lids = self.qc_protected_lids_for_fps(resolution_fps);
             Self::apply_offline_resolution_and_collect(
                 &mut self.voucher_store,
                 resolution_fps,
+                &qc_protected_lids,
                 quarantined_events,
             );
 
@@ -47,27 +91,15 @@ impl Wallet {
                 // --- Role determination (victim vs. witness) ---
                 // Any locally quarantined branch means this wallet suffered a double-spend hit (Victim),
                 // even if the Earliest-Wins branch also remains Active locally.
-                let mut has_quarantined = false;
-
-                for tx in &proof.conflicting_transactions {
-                    for instance in self.voucher_store.vouchers.values() {
-                        if !instance
-                            .voucher
-                            .transactions
-                            .iter()
-                            .any(|l| l.t_id == tx.t_id)
-                        {
-                            continue;
-                        }
-                        if matches!(instance.status, VoucherStatus::Quarantined { .. }) {
-                            has_quarantined = true;
-                            break;
-                        }
-                    }
-                    if has_quarantined {
-                        break;
-                    }
-                }
+                let has_quarantined = self.voucher_store.vouchers.values().any(|instance| {
+                    matches!(instance.status, VoucherStatus::Quarantined { .. })
+                        && proof.conflicting_transactions.iter().any(|tx| {
+                            instance.voucher.transactions.iter().any(|l| {
+                                l.t_id == tx.t_id
+                                    && conflict_manager::tx_matches_proof_fork(l, &proof)
+                            })
+                        })
+                });
 
                 let conflict_role = if has_quarantined {
                     crate::models::conflict::ConflictRole::Victim
@@ -95,9 +127,11 @@ impl Wallet {
             };
             // Fallback: If no strict cryptographic proof can be created
             // (e.g. because data is missing), local cleanup MUST still be performed.
+            let qc_protected_lids = self.qc_protected_lids_for_fps(fingerprints);
             Self::apply_offline_resolution_and_collect(
                 &mut self.voucher_store,
                 fingerprints,
+                &qc_protected_lids,
                 quarantined_events,
             );
             pair
@@ -115,14 +149,21 @@ impl Wallet {
         p0: crate::models::conflict::TransactionFingerprint,
         p1: crate::models::conflict::TransactionFingerprint,
     ) {
+        let pair_key = quarantine_pair_key(&p0, &p1);
+        let already_dispatched = self
+            .active_gossip
+            .dispatched_quarantine_pairs
+            .iter()
+            .any(|k| k == &pair_key);
         let already_enqueued = self.active_gossip.quarantine_direct_queue.iter().any(|q| {
             (conflict_manager::same_spend_evidence(&q.pair[0], &p0)
                 && conflict_manager::same_spend_evidence(&q.pair[1], &p1))
                 || (conflict_manager::same_spend_evidence(&q.pair[0], &p1)
                     && conflict_manager::same_spend_evidence(&q.pair[1], &p0))
         });
-        if !already_enqueued {
+        if !already_dispatched && !already_enqueued {
             const MAX_QUARANTINE_DIRECT_QUEUE: usize = 500;
+            const MAX_DISPATCHED_QUARANTINE_PAIRS: usize = 1000;
             if self.active_gossip.quarantine_direct_queue.len() >= MAX_QUARANTINE_DIRECT_QUEUE {
                 self.active_gossip.quarantine_direct_queue.remove(0);
             }
@@ -132,6 +173,14 @@ impl Wallet {
                     sent_to: Vec::new(),
                 },
             );
+            while self.active_gossip.dispatched_quarantine_pairs.len()
+                >= MAX_DISPATCHED_QUARANTINE_PAIRS
+            {
+                self.active_gossip.dispatched_quarantine_pairs.pop_front();
+            }
+            self.active_gossip
+                .dispatched_quarantine_pairs
+                .push_back(pair_key);
         }
     }
 
@@ -150,21 +199,36 @@ impl Wallet {
         let ds_tag_str = competing_fp.ds_tag.clone();
         let _ = self.admit_foreign_fingerprint(competing_fp.clone());
 
-        // Deterministically quarantine all local voucher instances that descend from or share the
-        // conflicting hop (cannot be defeated by attacker-crafted timestamps).
+        // Deterministically quarantine all local non-QC-confirmed losing voucher instances that
+        // share the conflicting hop's `(sender_ephemeral_pub, ds_tag)`, excluding `competing_fp.t_id`.
         let affected_local_ids: Vec<String> = self
             .voucher_store
             .vouchers
             .iter()
             .filter(|(_, inst)| {
                 !matches!(inst.status, VoucherStatus::Quarantined { .. })
-                    && inst.voucher.transactions.iter().any(|tx| {
-                        tx.t_id == hop_tx.t_id
-                            || tx
-                                .trap_data
-                                .as_ref()
-                                .is_some_and(|td| td.ds_tag == ds_tag_str)
-                    })
+                    && inst
+                        .voucher
+                        .transactions
+                        .iter()
+                        .enumerate()
+                        .any(|(pos, tx)| {
+                            if tx.t_id == competing_fp.t_id
+                                || self.is_hop_l2_qc_confirmed(&inst.voucher, pos)
+                            {
+                                return false;
+                            }
+                            if hop_tx.t_type == "init" {
+                                tx.t_id == hop_tx.t_id
+                            } else {
+                                tx.sender_ephemeral_pub.as_deref()
+                                    == Some(competing_fp.sender_ephemeral_pub.as_str())
+                                    && tx
+                                        .trap_data
+                                        .as_ref()
+                                        .is_some_and(|td| td.ds_tag == ds_tag_str)
+                            }
+                        })
             })
             .map(|(lid, _)| lid.clone())
             .collect();
@@ -197,14 +261,14 @@ impl Wallet {
 
         let fps = vec![local_fp.clone(), competing_fp.clone()];
 
-        // P1-OP-01: Own-slot / self-clone collisions must quarantine affected local vouchers,
+        // P1-OP-01 (#3a): Own-slot / self-clone collisions must quarantine affected local vouchers,
         // retain competing fingerprint evidence, and propagate gossip, WITHOUT writing a
-        // self-accusing ProofStoreEntry that flags `identity.user_id` as KnownOffender.
+        // self-accusing ProofStoreEntry. Rely on cryptographic SST extraction + explicit sender_id
+        // rather than `own_fingerprints.history` (which also contains received stealth spends).
         let own_user_id = identity.user_id.trim();
         let is_own_id = |candidate: &str| candidate.trim() == own_user_id;
-        let is_own_spend = self.own_fingerprints.history.contains_key(&local_fp.ds_tag)
-            || hop_tx.sender_id.as_deref().is_some_and(is_own_id)
-            || is_own_id(&offender_id);
+        let is_own_spend =
+            is_own_id(&offender_id) || hop_tx.sender_id.as_deref().is_some_and(is_own_id);
 
         if !is_own_spend {
             let competing_tx = crate::models::voucher::Transaction {
@@ -317,57 +381,199 @@ impl Wallet {
         Ok(false)
     }
 
-    /// Returns `true` when this wallet locally holds BOTH an `Active` Earliest-Wins branch matching
-    /// `voucher` AND a competing `Quarantined` branch of the same proof (so the victim keeps their
-    /// valid branch spendable while the duplicate remains quarantined).
-    fn is_local_earliest_wins_survivor(
+    /// Returns `true` when `hop_pos` is already covered by a stored Sync-Lock QuorumCertificate
+    /// frontier for this L2-anchored voucher.
+    pub(crate) fn is_hop_l2_qc_confirmed(&self, voucher: &Voucher, hop_pos: usize) -> bool {
+        let Some(anchor_id) = voucher.layer2_anchor else {
+            return false;
+        };
+        let Some(manifest) = self
+            .profile
+            .l2_anchor_manifests
+            .get(&hex::encode(anchor_id))
+        else {
+            return false;
+        };
+        let Some(root) = voucher.transactions.first() else {
+            return false;
+        };
+        let qcs = self
+            .profile
+            .l2_quorum_certificates
+            .get(&root.t_id)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        crate::services::l2_gateway::first_unconfirmed_hop_index(voucher, manifest, qcs)
+            .is_ok_and(|first_unconfirmed| hop_pos < first_unconfirmed)
+    }
+
+    pub(in crate::wallet) fn qc_protected_lids_for_fps(
+        &self,
+        fingerprints: &[crate::models::conflict::TransactionFingerprint],
+    ) -> HashSet<String> {
+        self.voucher_store
+            .vouchers
+            .iter()
+            .filter_map(|(lid, inst)| {
+                let protected = fingerprints.iter().any(|fp| {
+                    inst.voucher
+                        .transactions
+                        .iter()
+                        .enumerate()
+                        .any(|(pos, tx)| {
+                            tx.sender_ephemeral_pub.as_deref()
+                                == Some(fp.sender_ephemeral_pub.as_str())
+                                && tx
+                                    .trap_data
+                                    .as_ref()
+                                    .is_some_and(|td| td.ds_tag == fp.ds_tag)
+                                && self.is_hop_l2_qc_confirmed(&inst.voucher, pos)
+                        })
+                });
+                protected.then(|| lid.clone())
+            })
+            .collect()
+    }
+
+    /// Returns `true` when `voucher` represents the wallet's own non-quarantined (`Active` or
+    /// `Expired`) winning branch of `proof` — either confirmed by a local L2 QC (`layer2_anchor`
+    /// set) or verified as the deterministic offline Earliest-Wins winner (`layer2_anchor == None`).
+    fn is_local_surviving_winner(
         &self,
         voucher: &Voucher,
-        tx_ids: &std::collections::HashSet<&str>,
         proof: &crate::models::conflict::ProofOfDoubleSpend,
     ) -> bool {
-        let proof_tx_ids: std::collections::HashSet<&str> = proof
-            .conflicting_transactions
+        let matching_hops: Vec<(usize, &crate::models::voucher::Transaction)> = voucher
+            .transactions
             .iter()
-            .map(|tx| tx.t_id.as_str())
-            .chain(proof.fingerprints.iter().map(|fp| fp.t_id.as_str()))
+            .enumerate()
+            .filter(|(_, tx)| conflict_manager::tx_matches_proof_fork(tx, proof))
             .collect();
-        let voucher_conflicting_tids: std::collections::HashSet<&str> =
-            tx_ids.intersection(&proof_tx_ids).copied().collect();
-        if voucher_conflicting_tids.is_empty() {
+        if matching_hops.is_empty() {
             return false;
         }
 
-        let mut has_active_this_branch = false;
-        let mut has_quarantined_other_branch = false;
+        let now_nanos = chrono::Utc::now()
+            .timestamp_nanos_opt()
+            .and_then(|n| u128::try_from(n).ok())
+            .unwrap_or_default();
+        const CLOCK_SKEW_NANOS: u128 = 24 * 3600 * 1_000_000_000;
+        const DEFAULT_LOOKBACK_NANOS: u128 = 365 * 24 * 3600 * 1_000_000_000;
+        let max_plausible_nanos = now_nanos.saturating_add(CLOCK_SKEW_NANOS);
 
-        for inst in self.voucher_store.vouchers.values() {
-            let matches_voucher_tx = inst
-                .voucher
-                .transactions
-                .iter()
-                .any(|tx| voucher_conflicting_tids.contains(tx.t_id.as_str()));
-            if matches!(inst.status, VoucherStatus::Quarantined { .. }) {
-                if matches_voucher_tx {
+        for (hop_pos, hop_tx) in matching_hops {
+            let known_branch = (!hop_tx.t_id.is_empty())
+                && (proof
+                    .conflicting_transactions
+                    .iter()
+                    .any(|tx| tx.t_id == hop_tx.t_id)
+                    || proof.fingerprints.iter().any(|fp| fp.t_id == hop_tx.t_id));
+            if !known_branch {
+                return false;
+            }
+
+            let mut has_local_non_quarantined_owner = false;
+            for inst in self.voucher_store.vouchers.values() {
+                let carries_branch = inst.voucher.transactions.iter().any(|tx| {
+                    tx.t_id == hop_tx.t_id && conflict_manager::tx_matches_proof_fork(tx, proof)
+                });
+                if !carries_branch {
+                    continue;
+                }
+                if matches!(inst.status, VoucherStatus::Quarantined { .. }) {
                     return false;
                 }
-                if inst
-                    .voucher
-                    .transactions
-                    .iter()
-                    .any(|tx| proof_tx_ids.contains(tx.t_id.as_str()))
+                if inst.voucher.voucher_id == voucher.voucher_id
+                    && matches!(inst.status, VoucherStatus::Active | VoucherStatus::Expired)
                 {
-                    has_quarantined_other_branch = true;
+                    has_local_non_quarantined_owner = true;
                 }
-            } else if matches!(inst.status, VoucherStatus::Active)
-                && inst.voucher.voucher_id == voucher.voucher_id
-                && matches_voucher_tx
+            }
+            if !has_local_non_quarantined_owner {
+                return false;
+            }
+
+            if voucher.layer2_anchor.is_some() {
+                if !self.is_hop_l2_qc_confirmed(voucher, hop_pos) {
+                    return false;
+                }
+                continue;
+            }
+
+            // Offline N=0 voucher: deterministically verify hop_tx is Earliest-Wins against
+            // every plausible competing branch recorded in `proof`.
+            let Some(hop_nanos) = parse_rfc3339_nanos(&hop_tx.t_time) else {
+                return false;
+            };
+            let mut floor_nanos: Option<(u128, bool)> = None;
+            if let Some(c_nanos) = parse_rfc3339_nanos(&voucher.creation_date) {
+                floor_nanos = strict_max_floor(floor_nanos, c_nanos, false);
+            }
+            if hop_pos > 0
+                && let Some(p_nanos) =
+                    parse_rfc3339_nanos(&voucher.transactions[hop_pos - 1].t_time)
             {
-                has_active_this_branch = true;
+                floor_nanos = strict_max_floor(floor_nanos, p_nanos, true);
+            }
+            let min_plausible_nanos = hop_nanos
+                .min(now_nanos)
+                .saturating_sub(DEFAULT_LOOKBACK_NANOS);
+            let within_floor = |cand: u128| -> bool {
+                match floor_nanos {
+                    Some((f, true)) => cand > f,
+                    Some((f, false)) => cand >= f,
+                    None => true,
+                }
+            };
+
+            for tx in &proof.conflicting_transactions {
+                if tx.t_id == hop_tx.t_id || tx.t_type.contains("placeholder") {
+                    continue;
+                }
+                if let Some(cand_nanos) = parse_rfc3339_nanos(&tx.t_time) {
+                    if !within_floor(cand_nanos) {
+                        continue;
+                    }
+                    if cand_nanos < hop_nanos || (cand_nanos == hop_nanos && tx.t_id < hop_tx.t_id)
+                    {
+                        return false;
+                    }
+                }
+            }
+
+            for fp in &proof.fingerprints {
+                if fp.t_id == hop_tx.t_id
+                    || conflict_manager::is_init_fingerprint(fp)
+                    || !conflict_manager::verify_fingerprint_signature(fp)
+                    || fp.ds_tag != proof.ds_tag
+                {
+                    continue;
+                }
+                let synthetic = crate::models::voucher::Transaction {
+                    t_id: fp.t_id.clone(),
+                    prev_hash: hop_tx.prev_hash.clone(),
+                    ..Default::default()
+                };
+                if let Ok(cand_nanos) = conflict_manager::decrypt_transaction_timestamp(
+                    &synthetic,
+                    fp.encrypted_timestamp,
+                ) {
+                    if cand_nanos == 0
+                        || cand_nanos > max_plausible_nanos
+                        || cand_nanos < min_plausible_nanos
+                        || !within_floor(cand_nanos)
+                    {
+                        continue;
+                    }
+                    if cand_nanos < hop_nanos || (cand_nanos == hop_nanos && fp.t_id < hop_tx.t_id)
+                    {
+                        return false;
+                    }
+                }
             }
         }
 
-        has_active_this_branch && has_quarantined_other_branch
+        true
     }
 
     /// Defense-in-depth spend & ingress gate blocking vouchers when any hop in `voucher`
@@ -376,36 +582,13 @@ impl Wallet {
     /// Per `S01-F12`, `local_override == true` is the sole truth overriding a block;
     /// third-party `ResolutionEndorsement`s are advisory only and never disable this gate.
     pub fn assert_no_upstream_conflict(&self, voucher: &Voucher) -> Result<(), VoucherCoreError> {
-        let tx_ids: std::collections::HashSet<&str> = voucher
-            .transactions
-            .iter()
-            .map(|tx| tx.t_id.as_str())
-            .collect();
-        let mut ds_tags: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for tx in &voucher.transactions {
-            if let Some(td) = &tx.trap_data {
-                ds_tags.insert(td.ds_tag.clone());
-            }
-            if let Some(eph) = tx.sender_ephemeral_pub.as_deref()
-                && let Ok(recomputed) = crate::services::crypto::get_ds_tag(&tx.prev_hash, eph)
-            {
-                ds_tags.insert(recomputed);
-            }
-        }
         let has_blocking_proof = self.proof_store.proofs.values().any(|entry| {
             let matches_voucher = !entry.local_override
-                && (ds_tags.contains(&entry.proof.ds_tag)
-                    || entry.proof.conflicting_transactions.iter().any(|tx| {
-                        tx_ids.contains(tx.t_id.as_str())
-                            || tx
-                                .trap_data
-                                .as_ref()
-                                .is_some_and(|td| ds_tags.contains(&td.ds_tag))
-                    })
-                    || entry.proof.fingerprints.iter().any(|fp| {
-                        tx_ids.contains(fp.t_id.as_str()) || ds_tags.contains(&fp.ds_tag)
-                    }));
-            matches_voucher && !self.is_local_earliest_wins_survivor(voucher, &tx_ids, &entry.proof)
+                && voucher
+                    .transactions
+                    .iter()
+                    .any(|tx| conflict_manager::tx_matches_proof_fork(tx, &entry.proof));
+            matches_voucher && !self.is_local_surviving_winner(voucher, &entry.proof)
         });
         if has_blocking_proof {
             return Err(VoucherCoreError::VoucherInQuarantine);
@@ -414,32 +597,34 @@ impl Wallet {
     }
 
     /// Offline resolution helper that captures pre-statuses, runs the
-    /// `Earliest Wins` heuristic, and collects newly quarantined events.
+    /// `Earliest Wins` heuristic (respecting L2 QC-protected instances), and collects
+    /// newly quarantined events.
     pub(in crate::wallet) fn apply_offline_resolution_and_collect(
         voucher_store: &mut crate::models::profile::VoucherStore,
         fingerprints: &[crate::models::conflict::TransactionFingerprint],
+        qc_protected_lids: &HashSet<String>,
         quarantined_events: &mut Vec<(String, String, crate::models::wallet_event::EventBffData)>,
     ) {
         let pre_statuses: HashMap<String, VoucherStatus> = voucher_store
             .vouchers
             .iter()
-            .filter(|(_, inst)| {
-                fingerprints.iter().any(|fp| {
-                    inst.voucher.transactions.iter().any(|tx| {
-                        tx.t_id == fp.t_id
-                            || (tx.sender_ephemeral_pub.as_deref()
+            .filter(|(lid, inst)| {
+                !qc_protected_lids.contains(*lid)
+                    && fingerprints.iter().any(|fp| {
+                        inst.voucher.transactions.iter().any(|tx| {
+                            tx.sender_ephemeral_pub.as_deref()
                                 == Some(fp.sender_ephemeral_pub.as_str())
                                 && tx
                                     .trap_data
                                     .as_ref()
-                                    .is_some_and(|td| td.ds_tag == fp.ds_tag))
+                                    .is_some_and(|td| td.ds_tag == fp.ds_tag)
+                        })
                     })
-                })
             })
             .map(|(lid, inst)| (lid.clone(), inst.status.clone()))
             .collect();
 
-        resolve_conflict_offline(voucher_store, fingerprints);
+        resolve_conflict_offline_with_protected(voucher_store, fingerprints, qc_protected_lids);
 
         for (lid, prev_status) in pre_statuses {
             if let Some(inst) = voucher_store.vouchers.get(&lid)

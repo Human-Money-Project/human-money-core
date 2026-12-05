@@ -207,19 +207,27 @@ impl AppService {
                         .get(&anchor_hex)
                         .filter(|m| m.verify_anchor_id(&purchase.context.anchor_id).is_ok())
                         .cloned();
-                    let upgraded_manifest = cached_manifest.and_then(|cached| {
+                    let upgraded_manifest = if let Some(cached) = cached_manifest {
                         if cached.revision > purchase.context.manifest.revision {
                             Some(cached)
                         } else if cached.revision == purchase.context.manifest.revision {
                             let mut merged = purchase.context.manifest.clone();
                             match merged.merge_same_revision_locators(&cached) {
                                 Ok(true) => Some(merged),
-                                _ => None,
+                                Ok(false) => None,
+                                Err(e) => {
+                                    return Err(invalid(&format!(
+                                        "conflicting AnchorManifest at revision {}: {e}",
+                                        cached.revision
+                                    )));
+                                }
                             }
                         } else {
                             None
                         }
-                    });
+                    } else {
+                        None
+                    };
 
                     if now_ms < purchase.expires_at_ms && now_ms < purchase.context.l2_deadline_ms {
                         if let Some(newer) = upgraded_manifest {
@@ -269,6 +277,23 @@ impl AppService {
                     ));
                 }
                 let voucher = &bundle.vouchers[0];
+                if let crate::models::conflict::TrustStatus::KnownOffender(proof_id) =
+                    wallet.check_reputation(&bundle.sender_id)
+                {
+                    return Err(Error::KnownOffenderTransactionBlocked {
+                        id: bundle.sender_id.clone(),
+                        proof_id,
+                    });
+                }
+                if let Some(creator_id) = &voucher.creator_profile.id
+                    && let crate::models::conflict::TrustStatus::KnownOffender(proof_id) =
+                        wallet.check_reputation(creator_id)
+                {
+                    return Err(Error::KnownOffenderTransactionBlocked {
+                        id: creator_id.clone(),
+                        proof_id,
+                    });
+                }
                 let anchor_id = voucher.layer2_anchor.ok_or_else(|| {
                     invalid("offline voucher (N=0) cannot use automatic online checkout")
                 })?;
@@ -347,12 +372,14 @@ impl AppService {
                     }
                 }
 
-                // Validate every CausalOutputProof present in the bundle (even if its hop is QC-confirmed).
+                // Validate every CausalOutputProof present in the bundle once using VoucherCausalIndex
+                // (even if its hop is QC-confirmed), then only verify additional cached wallet proofs
+                // for required frontier hops.
+                let causal_index = crate::services::l2_causality::VoucherCausalIndex::new(voucher)?;
                 for (t_id, proof) in &bundle.causal_outputs {
-                    let Some(tx) = voucher.transactions.iter().find(|t| t.t_id == *t_id) else {
+                    if !causal_index.validate_output_proof_by_id(t_id, proof)? {
                         return Err(invalid("bundle contains unknown CausalOutputProof"));
-                    };
-                    crate::services::l2_causality::validate_output_proof(voucher, tx, proof)?;
+                    }
                 }
 
                 // Merge bundle + cached wallet sidecars once, then require valid proofs for every hop
@@ -376,7 +403,10 @@ impl AppService {
                         .causal_outputs
                         .get(&tx.t_id)
                         .ok_or_else(|| invalid("bundle missing CausalOutputProof for hop"))?;
-                    crate::services::l2_causality::validate_output_proof(voucher, tx, proof)?;
+                    if bundle.causal_outputs.get(&tx.t_id) == Some(proof) {
+                        continue;
+                    }
+                    causal_index.validate_output_proof(tx, proof)?;
                 }
 
                 let target_ds_tag = l2_gateway::derive_challenge_tag_bytes(last)?;
@@ -418,11 +448,8 @@ impl AppService {
                     manifest,
                     l2_deadline_ms,
                 };
-                if let Some((anchor_key, validated_manifest)) = manifest_to_cache {
-                    wallet
-                        .profile
-                        .l2_anchor_manifests
-                        .insert(anchor_key, validated_manifest);
+                if let Some((_anchor_key, validated_manifest)) = manifest_to_cache {
+                    wallet.propagate_l2_anchor_manifest(anchor_id, validated_manifest)?;
                 }
                 wallet.profile.l2_checkout_purchases.insert(
                     purchase_id.into(),

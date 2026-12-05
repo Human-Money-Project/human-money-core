@@ -28,9 +28,9 @@ use chrono::{DateTime, Datelike, NaiveDate, SecondsFormat};
 pub const MAX_FOREIGN_BUCKET_CAP: usize = 150;
 
 /// Maximum TOTAL number of foreign fingerprints retained across ALL `ds_tag` buckets.
-/// SECURITY (AUDIT-00-WILDCARD-19): Bounds memory usage against unbounded DoS flooding.
-/// Set to 50,000 entries (~6-7 MB) for vast offline double-spend detection history.
-pub const MAX_TOTAL_FOREIGN_FINGERPRINTS: usize = 50_000;
+/// SECURITY (AUDIT-00-WILDCARD-19 / #17c-1): Bounds memory usage against unbounded DoS flooding,
+/// aligned with Sealed-tier container ceiling (`MAX_CONTAINER_BYTES`) and archival budgets.
+pub const MAX_TOTAL_FOREIGN_FINGERPRINTS: usize = 10_000;
 
 /// Maximum number of `ResolutionEndorsement` entries stored per `ProofOfDoubleSpend`.
 pub const MAX_RESOLUTION_ENDORSEMENTS: usize = 32;
@@ -44,6 +44,38 @@ pub const MAX_CONFLICT_BRANCHES: usize = 16;
 /// Maximum UTF-8 byte length allowed for `ResolutionEndorsement::resolution_timestamp`.
 const MAX_ENDORSEMENT_TIMESTAMP_BYTES: usize = 64;
 
+/// Rounds an RFC3339 timestamp to the microsecond end of its UTC calendar month
+/// (`YYYY-MM-DDT23:59:59.999999Z`), aligning archived-voucher retention with
+/// month-rounded transaction fingerprints.
+pub(crate) fn end_of_month_rfc3339(rfc3339: &str) -> Result<String, VoucherCoreError> {
+    let parsed_date = DateTime::parse_from_rfc3339(rfc3339).map_err(|e| {
+        VoucherCoreError::InvalidTimestamp(format!("Failed to parse valid_until: {}", e))
+    })?;
+
+    let year = parsed_date.year();
+    let month = parsed_date.month();
+
+    let first_of_next_month = if month == 12 {
+        NaiveDate::from_ymd_opt(year + 1, 1, 1)
+    } else {
+        NaiveDate::from_ymd_opt(year, month + 1, 1)
+    }
+    .ok_or_else(|| {
+        VoucherCoreError::InvalidTimestamp("Failed to calculate next month's date".to_string())
+    })?;
+
+    let last_day_of_month = first_of_next_month.pred_opt().ok_or_else(|| {
+        VoucherCoreError::InvalidTimestamp("Failed to get last day of month".to_string())
+    })?;
+    let end_of_month_dt = last_day_of_month
+        .and_hms_micro_opt(23, 59, 59, 999999)
+        .ok_or_else(|| {
+            VoucherCoreError::InvalidTimestamp("Failed to set time for end of month".to_string())
+        })?
+        .and_utc();
+    Ok(end_of_month_dt.to_rfc3339_opts(SecondsFormat::Micros, true))
+}
+
 /// Creates a single, self-authenticating fingerprint for a given transaction.
 /// Contains the logic for anonymizing the `valid_until` timestamp.
 pub fn create_fingerprint_for_transaction(
@@ -51,36 +83,7 @@ pub fn create_fingerprint_for_transaction(
     voucher: &Voucher,
 ) -> Result<TransactionFingerprint, VoucherCoreError> {
     // 1. Anonymize the `valid_until` timestamp by rounding to the end of the month.
-    let valid_until_rounded = {
-        let parsed_date = DateTime::parse_from_rfc3339(&voucher.valid_until).map_err(|e| {
-            VoucherCoreError::InvalidTimestamp(format!("Failed to parse valid_until: {}", e))
-        })?;
-
-        let year = parsed_date.year();
-        let month = parsed_date.month();
-
-        let first_of_next_month = if month == 12 {
-            NaiveDate::from_ymd_opt(year + 1, 1, 1)
-        } else {
-            NaiveDate::from_ymd_opt(year, month + 1, 1)
-        }
-        .ok_or_else(|| {
-            VoucherCoreError::InvalidTimestamp("Failed to calculate next month's date".to_string())
-        })?;
-
-        let last_day_of_month = first_of_next_month.pred_opt().ok_or_else(|| {
-            VoucherCoreError::InvalidTimestamp("Failed to get last day of month".to_string())
-        })?;
-        let end_of_month_dt = last_day_of_month
-            .and_hms_micro_opt(23, 59, 59, 999999)
-            .ok_or_else(|| {
-                VoucherCoreError::InvalidTimestamp(
-                    "Failed to set time for end of month".to_string(),
-                )
-            })?
-            .and_utc();
-        end_of_month_dt.to_rfc3339_opts(SecondsFormat::Micros, true)
-    };
+    let valid_until_rounded = end_of_month_rfc3339(&voucher.valid_until)?;
 
     // 2. Build the fingerprint carrying the full SST V5 zero-knowledge proof
     // (`commitment_c`, `trap_p`, `sigma_c`, `sigma_z_x`, `sigma_z_h`), or canonical
@@ -305,9 +308,67 @@ pub fn is_init_fingerprint(fp: &TransactionFingerprint) -> bool {
 /// as own as well. This errs toward MORE protective self-double-spend
 /// detection and richer evidence custody; distinct per-input ds_tags make
 /// spurious guard trips cryptographically impossible.
+pub(crate) fn parse_rfc3339_nanos(s: &str) -> Option<u128> {
+    chrono::DateTime::parse_from_rfc3339(s)
+        .ok()
+        .and_then(|dt| dt.timestamp_nanos_opt())
+        .and_then(|n| u128::try_from(n).ok())
+}
+
+pub(crate) fn strict_max_floor(
+    current: Option<(u128, bool)>,
+    nanos: u128,
+    strict: bool,
+) -> Option<(u128, bool)> {
+    Some(match current {
+        None => (nanos, strict),
+        Some((c_nanos, c_strict)) => {
+            if nanos > c_nanos || (nanos == c_nanos && strict && !c_strict) {
+                (nanos, strict)
+            } else {
+                (c_nanos, c_strict)
+            }
+        }
+    })
+}
+
 pub fn is_own_transaction(tx: &Transaction, user_id: &str) -> bool {
     tx.sender_id.as_deref() == Some(user_id)
         || (tx.sender_id.is_none() && tx.recipient_id == crate::models::voucher::ANONYMOUS_ID)
+}
+
+/// Extracts `(ds_tag, sender_ephemeral_pub)` identifying the exact double-spend fork of `proof`.
+pub(crate) fn proof_fork_key(proof: &ProofOfDoubleSpend) -> Option<(&str, &str)> {
+    if proof.ds_tag.is_empty() {
+        return None;
+    }
+    let eph = proof
+        .conflicting_transactions
+        .iter()
+        .filter_map(|tx| tx.sender_ephemeral_pub.as_deref())
+        .chain(
+            proof
+                .fingerprints
+                .iter()
+                .map(|fp| fp.sender_ephemeral_pub.as_str()),
+        )
+        .find(|s| !s.is_empty())?;
+    Some((proof.ds_tag.as_str(), eph))
+}
+
+/// Returns `true` iff `tx` binds cryptographically to the same `(ds_tag, sender_ephemeral_pub)`
+/// spend fork as `proof` (via stored `trap_data.ds_tag` or recomputed `get_ds_tag(prev_hash, eph)`).
+pub(crate) fn tx_matches_proof_fork(tx: &Transaction, proof: &ProofOfDoubleSpend) -> bool {
+    let Some((proof_ds_tag, proof_eph)) = proof_fork_key(proof) else {
+        return false;
+    };
+    tx.sender_ephemeral_pub.as_deref() == Some(proof_eph)
+        && (tx
+            .trap_data
+            .as_ref()
+            .is_some_and(|td| td.ds_tag == proof_ds_tag)
+            || crate::services::crypto::get_ds_tag(&tx.prev_hash, proof_eph)
+                .is_ok_and(|t| t == proof_ds_tag))
 }
 
 /// Scans the `VoucherStore` and builds the current fingerprint collections.
@@ -363,6 +424,12 @@ pub fn scan_and_rebuild_fingerprints(
             }
         }
     }
+    for fps in known.local_history.values_mut() {
+        sort_and_dedup_fingerprints(fps);
+    }
+    for fps in own.history.values_mut() {
+        sort_and_dedup_fingerprints(fps);
+    }
     Ok((own, known))
 }
 
@@ -404,6 +471,7 @@ pub(crate) fn sort_and_dedup_fingerprints(fingerprints: &mut Vec<TransactionFing
                 a.layer2_voucher_id.as_str(),
                 a.privacy_guard_hash.as_str(),
                 a.layer2_signature.as_str(),
+                a.deletable_at.as_str(),
             ),
         )
             .cmp(&(
@@ -423,6 +491,7 @@ pub(crate) fn sort_and_dedup_fingerprints(fingerprints: &mut Vec<TransactionFing
                     b.layer2_voucher_id.as_str(),
                     b.privacy_guard_hash.as_str(),
                     b.layer2_signature.as_str(),
+                    b.deletable_at.as_str(),
                 ),
             ))
     });
@@ -822,6 +891,11 @@ pub fn verify_proof_structure(proof: &ProofOfDoubleSpend) -> Result<(), VoucherC
             },
         ));
     }
+    if DateTime::parse_from_rfc3339(&proof.deletable_at).is_err() {
+        return Err(VoucherCoreError::ProofImport(
+            "Cannot import proof: invalid RFC3339 deletable_at timestamp.".to_string(),
+        ));
+    }
     Ok(())
 }
 
@@ -835,6 +909,11 @@ pub fn create_proof_of_double_spend(
     reporter_identity: &UserIdentity,
     non_redeemable_test_voucher: bool,
 ) -> Result<ProofOfDoubleSpend, VoucherCoreError> {
+    if DateTime::parse_from_rfc3339(&deletable_at).is_err() {
+        return Err(VoucherCoreError::ProofImport(
+            "Cannot create proof: invalid RFC3339 deletable_at timestamp.".to_string(),
+        ));
+    }
     let proof_id = derive_proof_id(&offender_id, &ds_tag)?;
     let reporter_signature_bytes =
         sign_ed25519(&reporter_identity.signing_key, proof_id.as_bytes());

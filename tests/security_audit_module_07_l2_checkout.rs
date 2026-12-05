@@ -8,7 +8,6 @@ use human_money_core::app_service::AppService;
 use human_money_core::app_service::checkout::CheckoutChallengeContext;
 use human_money_core::error::{ValidationError, VoucherCoreError};
 use human_money_core::models::backup::{BackupProtection, BackupRestoreCredentials};
-use human_money_core::models::l2_intent::IntentTerminalResolution;
 use human_money_core::models::layer2_api::{
     AnchorManifest, GenesisTicket, L2ProcessingOutcome, LockPubKey, LockReceipt, LockReceiptKind,
     ObservedSlotState, VoucherReconciliationResult,
@@ -449,10 +448,17 @@ fn audit_07_03_zero_child_lock_rejected_split_change_quarantined_and_confirmed_s
             Some(pos.sender_pw),
         )
         .unwrap();
-    assert!(matches!(
-        term,
-        Some(IntentTerminalResolution::Conflicted { .. })
-    ));
+    // #12: All-zero child_lock in FirstWrite without a corroborated competing LockEntry MUST be
+    // rejected from accepted receipts / Confirmed without falsely quarantining honest change_id!
+    assert!(
+        term.is_none(),
+        "mismatched FirstWrite without competing LockEntry must not mark Conflicted or Confirmed, got: {term:?}"
+    );
+    let intent_after = pos.sender.pending_l2_send_intent(&pos.local_id).unwrap();
+    assert!(
+        intent_after.collected_receipts.is_empty(),
+        "mismatched FirstWrite must be dropped from collected_receipts"
+    );
     assert!(matches!(
         pos.sender
             .with_wallet(|w| w
@@ -463,7 +469,7 @@ fn audit_07_03_zero_child_lock_rejected_split_change_quarantined_and_confirmed_s
                 .status
                 .clone())
             .unwrap(),
-        VoucherStatus::Quarantined { .. }
+        VoucherStatus::Active
     ));
 }
 

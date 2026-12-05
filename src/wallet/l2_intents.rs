@@ -412,4 +412,110 @@ impl Wallet {
         );
         Ok(changed || pruned)
     }
+
+    /// Validates, caches, and propagates an `AnchorManifest` (including same-revision locator
+    /// additions) across cached manifests, incomplete checkout purchases, and unresolved L2 send
+    /// intents. Returns `Ok(true)` if any wallet state changed.
+    pub(crate) fn propagate_l2_anchor_manifest(
+        &mut self,
+        anchor_id: [u8; 32],
+        manifest: humoco_proto::AnchorManifest,
+    ) -> Result<bool, Error> {
+        manifest.verify_anchor_id(&anchor_id).map_err(invalid)?;
+        let anchor_hex = hex::encode(anchor_id);
+        let mut changed = false;
+
+        let effective_manifest =
+            if let Some(existing) = self.profile.l2_anchor_manifests.get(&anchor_hex) {
+                if manifest.revision > existing.revision {
+                    self.profile
+                        .l2_anchor_manifests
+                        .insert(anchor_hex, manifest.clone());
+                    changed = true;
+                    manifest
+                } else if manifest.revision == existing.revision {
+                    let mut merged = existing.clone();
+                    match merged.merge_same_revision_locators(&manifest) {
+                        Ok(true) => {
+                            self.profile
+                                .l2_anchor_manifests
+                                .insert(anchor_hex, merged.clone());
+                            changed = true;
+                            merged
+                        }
+                        Ok(false) => existing.clone(),
+                        Err(reason) => {
+                            return Err(invalid(&format!(
+                                "Conflicting AnchorManifest at identical revision {}: {reason}",
+                                manifest.revision
+                            )));
+                        }
+                    }
+                } else {
+                    existing.clone()
+                }
+            } else {
+                self.profile
+                    .l2_anchor_manifests
+                    .insert(anchor_hex, manifest.clone());
+                changed = true;
+                manifest
+            };
+
+        let eff_committee = effective_manifest.committee().map_err(invalid)?;
+
+        for purchase in self.profile.l2_checkout_purchases.values_mut() {
+            if !purchase.completed && purchase.context.anchor_id == anchor_id {
+                if effective_manifest.revision > purchase.context.manifest.revision {
+                    purchase.context.manifest = effective_manifest.clone();
+                    changed = true;
+                } else if effective_manifest.revision == purchase.context.manifest.revision {
+                    let mut merged = purchase.context.manifest.clone();
+                    match merged.merge_same_revision_locators(&effective_manifest) {
+                        Ok(true) => {
+                            purchase.context.manifest = merged;
+                            changed = true;
+                        }
+                        Ok(false) => {}
+                        Err(reason) => {
+                            return Err(invalid(&format!(
+                                "Conflicting AnchorManifest at identical revision {} on checkout purchase: {reason}",
+                                effective_manifest.revision
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+
+        for intent in self.profile.l2_send_intents.values_mut() {
+            if intent.terminal_resolution.is_none() && intent.anchor_id == anchor_id {
+                if effective_manifest.revision > intent.manifest.revision {
+                    intent.manifest = effective_manifest.clone();
+                    intent.collected_receipts.retain(|r| {
+                        eff_committee.contains(&r.lock_pub)
+                            && r.manifest_revision == effective_manifest.revision
+                    });
+                    changed = true;
+                } else if effective_manifest.revision == intent.manifest.revision {
+                    let mut merged = intent.manifest.clone();
+                    match merged.merge_same_revision_locators(&effective_manifest) {
+                        Ok(true) => {
+                            intent.manifest = merged;
+                            changed = true;
+                        }
+                        Ok(false) => {}
+                        Err(reason) => {
+                            return Err(invalid(&format!(
+                                "Conflicting AnchorManifest at identical revision {} on send intent: {reason}",
+                                effective_manifest.revision
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(changed)
+    }
 }

@@ -393,6 +393,17 @@ pub fn open_and_verify_bundle(
             )),
         ));
     }
+    for voucher in &bundle.vouchers {
+        let depth = voucher.hop_depth();
+        if depth > crate::models::voucher::MAX_PATH_DEPTH {
+            return Err(VoucherCoreError::Validation(
+                ValidationError::HopLimitExceeded {
+                    depth,
+                    max: crate::models::voucher::MAX_PATH_DEPTH,
+                },
+            ));
+        }
+    }
     if bundle.anchor_manifests.len() > MAX_VOUCHERS_PER_BUNDLE
         || bundle.root_mig_sigs.len() > MAX_VOUCHERS_PER_BUNDLE
         || bundle.genesis_tickets.len()

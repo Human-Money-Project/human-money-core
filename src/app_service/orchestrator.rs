@@ -272,7 +272,7 @@ impl TransactionOrchestrator {
     {
         let TxPreamble {
             mut storage,
-            wallet: current_wallet,
+            wallet: mut current_wallet,
             identity,
             auth,
             _guard,
@@ -345,8 +345,8 @@ impl TransactionOrchestrator {
                     storage.commit_wallet_atomic(&mut temp_wallet, &identity, &auth)?;
                 }
                 CommitMode::CompanionOnly => {
-                    let next_gen = storage.advance_generation(temp_wallet.loaded_generation)?;
-                    temp_wallet.loaded_generation = next_gen;
+                    let next_gen = storage.advance_generation(current_wallet.loaded_generation)?;
+                    current_wallet.loaded_generation = next_gen;
                 }
             }
             for name in &companion_deletes {
@@ -355,11 +355,15 @@ impl TransactionOrchestrator {
             for (name, bytes) in &companion_writes {
                 storage.save_blob(crate::storage::StorageTier::Sealed, &auth, name, bytes)?;
             }
+            let seal_wallet = match commit_mode {
+                CommitMode::FullWallet => &temp_wallet,
+                CommitMode::CompanionOnly => &current_wallet,
+            };
             SealService::persist_seal_for_wallet_state(
                 &mut storage,
                 &identity,
                 &auth,
-                &temp_wallet,
+                seal_wallet,
             )?;
             storage.verify_managed_snapshot_budget()?;
             transaction.commit(&storage)?;
@@ -369,7 +373,10 @@ impl TransactionOrchestrator {
             Ok(()) => {
                 service.state = AppState::Unlocked {
                     storage,
-                    wallet: temp_wallet,
+                    wallet: match commit_mode {
+                        CommitMode::FullWallet => temp_wallet,
+                        CommitMode::CompanionOnly => current_wallet,
+                    },
                     identity,
                     session_cache,
                     base_access_mode,

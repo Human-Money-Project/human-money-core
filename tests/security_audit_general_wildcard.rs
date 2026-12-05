@@ -657,9 +657,24 @@ fn w23_run_sibling_scenario(
         (*standard).clone(),
     );
 
-    let v_target =
-        add_voucher_to_wallet(&mut alice_wallet, &alice_id, "100", standard, true).unwrap();
-    let v_trig = add_voucher_to_wallet(&mut alice_wallet, &alice_id, "50", standard, true).unwrap();
+    struct MockTimeResetGuard;
+    impl Drop for MockTimeResetGuard {
+        fn drop(&mut self) {
+            human_money_core::services::utils::set_mock_time(None);
+        }
+    }
+
+    let (v_target, v_trig) = {
+        let _mock_guard = MockTimeResetGuard;
+        let past_creation = (chrono::Utc::now() - chrono::Duration::seconds(120))
+            .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+        human_money_core::services::utils::set_mock_time(Some(past_creation));
+        let v_target =
+            add_voucher_to_wallet(&mut alice_wallet, &alice_id, "100", standard, true).unwrap();
+        let v_trig =
+            add_voucher_to_wallet(&mut alice_wallet, &alice_id, "50", standard, true).unwrap();
+        (v_target, v_trig)
+    };
 
     let eph_sk = derive_holder_key(
         &alice_wallet.voucher_store.vouchers[&v_target].voucher,

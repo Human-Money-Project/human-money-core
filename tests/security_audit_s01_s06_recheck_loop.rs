@@ -508,12 +508,15 @@ fn s01_r1_assert_no_upstream_conflict_ignores_foreign_endorsements_and_checks_ds
         &alice.signing_key,
     );
     let prev_b58 = bs58::encode([0x11u8; 32]).into_string();
+    let eph_b58 = bs58::encode([0x22u8; 32]).into_string();
+    let ds_shared = human_money_core::services::crypto::get_ds_tag(&prev_b58, &eph_b58).unwrap();
     voucher.transactions.push(Transaction {
         t_id: "tx-local-spend".into(),
         prev_hash: prev_b58.clone(),
         t_type: "transfer".into(),
+        sender_ephemeral_pub: Some(eph_b58.clone()),
         trap_data: Some(TrapData {
-            ds_tag: "ds-tag-shared".into(),
+            ds_tag: ds_shared.clone(),
             commitment_c: "c1".into(),
             trap_p: "p1".into(),
             sigma_c: "sc1".into(),
@@ -538,12 +541,22 @@ fn s01_r1_assert_no_upstream_conflict_ignores_foreign_endorsements_and_checks_ds
                 t_id: "tx-local-spend".into(),
                 prev_hash: prev_b58.clone(),
                 t_type: "transfer".into(),
+                sender_ephemeral_pub: Some(eph_b58.clone()),
+                trap_data: Some(TrapData {
+                    ds_tag: ds_shared.clone(),
+                    commitment_c: "c1".into(),
+                    trap_p: "p1".into(),
+                    sigma_c: "sc1".into(),
+                    sigma_z_x: "zx1".into(),
+                    sigma_z_h: "zh1".into(),
+                }),
                 ..Default::default()
             },
             Transaction {
                 t_id: "tx-evil-fork".into(),
                 prev_hash: prev_b58.clone(),
                 t_type: "transfer".into(),
+                sender_ephemeral_pub: Some(eph_b58.clone()),
                 ..Default::default()
             },
         ],
@@ -558,7 +571,7 @@ fn s01_r1_assert_no_upstream_conflict_ignores_foreign_endorsements_and_checks_ds
         "Foreign ResolutionEndorsement must fail with VoucherInQuarantine when local_override is false, got {direct_err:?}"
     );
 
-    // 2. Sibling ds_tag overlap (without direct t_id overlap) MUST also block when local_override is false.
+    // 2. Sibling ds_tag + sender_ephemeral_pub overlap (without direct t_id overlap) MUST also block when local_override is false.
     let sibling_entry = make_endorsed_victim_proof_entry(
         &alice.identity,
         &bob.identity,
@@ -568,8 +581,9 @@ fn s01_r1_assert_no_upstream_conflict_ignores_foreign_endorsements_and_checks_ds
                 t_id: "tx-sibling-a".into(),
                 prev_hash: prev_b58.clone(),
                 t_type: "transfer".into(),
+                sender_ephemeral_pub: Some(eph_b58.clone()),
                 trap_data: Some(TrapData {
-                    ds_tag: "ds-tag-shared".into(),
+                    ds_tag: ds_shared.clone(),
                     commitment_c: "c2".into(),
                     trap_p: "p2".into(),
                     sigma_c: "sc2".into(),
@@ -582,8 +596,9 @@ fn s01_r1_assert_no_upstream_conflict_ignores_foreign_endorsements_and_checks_ds
                 t_id: "tx-sibling-b".into(),
                 prev_hash: prev_b58.clone(),
                 t_type: "transfer".into(),
+                sender_ephemeral_pub: Some(eph_b58),
                 trap_data: Some(TrapData {
-                    ds_tag: "ds-tag-shared".into(),
+                    ds_tag: ds_shared,
                     commitment_c: "c3".into(),
                     trap_p: "p3".into(),
                     sigma_c: "sc3".into(),
@@ -1275,11 +1290,17 @@ fn s01_r5_get_proof_id_for_voucher_prioritizes_tx_id_over_recipient_id() {
         &REGULAR_TEST_STANDARD.1,
         &alice.signing_key,
     );
+    let eph_m1 = bs58::encode([0x55u8; 32]).into_string();
     v.transactions.push(Transaction {
         t_id: "tx-exact-match1".into(),
         prev_hash: "prev-m1".into(),
         t_type: "transfer".into(),
         recipient_id: bob.user_id.clone(),
+        sender_ephemeral_pub: Some(eph_m1.clone()),
+        trap_data: Some(TrapData {
+            ds_tag: "ds-m1".into(),
+            ..Default::default()
+        }),
         ..Default::default()
     });
     wallet.add_voucher_instance(
@@ -1335,6 +1356,11 @@ fn s01_r5_get_proof_id_for_voucher_prioritizes_tx_id_over_recipient_id() {
                     ds_tag: "ds-m1".into(),
                     conflicting_transactions: vec![Transaction {
                         t_id: "tx-exact-match1".into(),
+                        sender_ephemeral_pub: Some(eph_m1.clone()),
+                        trap_data: Some(TrapData {
+                            ds_tag: "ds-m1".into(),
+                            ..Default::default()
+                        }),
                         ..Default::default()
                     }],
                     deletable_at: "2099-01-01T00:00:00Z".into(),
@@ -1399,7 +1425,7 @@ fn s01_r5_phase2_cleanup_sorts_rfc3339_instants_without_collateral_equivocation_
 
     wallet
         .known_fingerprints
-        .local_history
+        .foreign_fingerprints
         .insert("tag-tz".into(), vec![fp_oldest_plus5]);
     wallet
         .known_fingerprints
@@ -1411,7 +1437,7 @@ fn s01_r5_phase2_cleanup_sorts_rfc3339_instants_without_collateral_equivocation_
     assert!(
         !wallet
             .known_fingerprints
-            .local_history
+            .foreign_fingerprints
             .contains_key("tag-tz"),
         "Chronologically oldest +05:00 instant must be evicted before later Z instant"
     );

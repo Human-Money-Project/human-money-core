@@ -130,6 +130,7 @@ impl Wallet {
             local_instance_id,
             pending_events: Vec::new(),
             loaded_generation: 0,
+            needs_lifecycle_persist: false,
         };
 
         Ok((wallet, identity))
@@ -177,6 +178,7 @@ impl Wallet {
             local_instance_id,
             pending_events: Vec::new(),
             loaded_generation,
+            needs_lifecycle_persist: false,
         };
 
         // --- EXPIRATION SWEEP ---
@@ -255,6 +257,7 @@ impl Wallet {
             for (local_id, voucher_id, bff_data) in expired_local_ids {
                 if let Some(instance) = wallet.voucher_store.vouchers.get_mut(&local_id) {
                     instance.status = VoucherStatus::Expired;
+                    wallet.needs_lifecycle_persist = true;
                 }
                 wallet.emit_event(
                     crate::models::wallet_event::WalletEventType::VoucherExpired,
@@ -314,6 +317,7 @@ impl Wallet {
                             .to_string(),
                     }],
                 };
+                wallet.needs_lifecycle_persist = true;
             }
         }
         // --- END PROTOCOL-EPOCH SWEEP ---
@@ -334,7 +338,9 @@ impl Wallet {
         identity: &UserIdentity,
         auth: &AuthMethod,
     ) -> Result<(), StorageError> {
-        storage.commit_wallet_atomic(self, identity, auth)
+        storage.commit_wallet_atomic(self, identity, auth)?;
+        self.needs_lifecycle_persist = false;
+        Ok(())
     }
 
     /// Resets the password for a wallet in a `Storage` backend.
@@ -563,7 +569,34 @@ impl Wallet {
             ));
         }
 
+        let init_cleanup_info = instance.voucher.transactions.first().map(|tx| {
+            let ds = crate::services::crypto::get_ds_tag(
+                &tx.prev_hash,
+                tx.sender_ephemeral_pub.as_deref().unwrap_or(""),
+            )
+            .ok();
+            (tx.t_id.clone(), ds)
+        });
+
         self.voucher_store.vouchers.remove(local_instance_id);
+        if let Some((init_t_id, init_ds_tag)) = init_cleanup_info {
+            self.profile.l2_causal_outputs.remove(&init_t_id);
+            self.profile.l2_root_mig_sigs.remove(&init_t_id);
+            if let Some(ds_tag) = init_ds_tag {
+                if let Some(bucket) = self.own_fingerprints.history.get_mut(&ds_tag) {
+                    bucket.retain(|fp| fp.t_id != init_t_id);
+                    if bucket.is_empty() {
+                        self.own_fingerprints.history.remove(&ds_tag);
+                    }
+                }
+                if let Some(bucket) = self.known_fingerprints.local_history.get_mut(&ds_tag) {
+                    bucket.retain(|fp| fp.t_id != init_t_id);
+                    if bucket.is_empty() {
+                        self.known_fingerprints.local_history.remove(&ds_tag);
+                    }
+                }
+            }
+        }
         self.scan_and_rebuild_fingerprints()?;
         Ok(())
     }

@@ -2064,12 +2064,7 @@ fn offline_n0_bundle_rejects_l2_sidecars_and_accepts_clean_bundle() {
             0,
         )
         .unwrap();
-    assert!(
-        bob.receive_bundle(&tx_ok.bundle_bytes, &stds, None, Some(pw), true)
-            .is_ok()
-    );
-
-    // 2. N=0 bundle carrying L2 sidecars must fail closed with exact SecurityViolation
+    // 1. N=0 bundle carrying L2 sidecars must fail closed with exact SecurityViolation
     let mut poisoned = open_and_verify_bundle(
         &bob.with_wallet_and_identity(|_, id| id.clone()).unwrap(),
         &tx_ok.bundle_bytes,
@@ -2108,6 +2103,12 @@ fn offline_n0_bundle_rejects_l2_sidecars_and_accepts_clean_bundle() {
         ),
         "expected N=0 L2 sidecar SecurityViolation, got {:?}",
         err
+    );
+
+    // 2. Clean N=0 bundle is accepted
+    assert!(
+        bob.receive_bundle(&tx_ok.bundle_bytes, &stds, None, Some(pw), true)
+            .is_ok()
     );
 }
 

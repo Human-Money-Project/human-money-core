@@ -60,6 +60,9 @@ pub struct Wallet {
     /// The generation counter read during loading.
     /// Checked against disk during save().
     pub(crate) loaded_generation: u64,
+    /// True when an expiration or protocol-epoch sweep during `Wallet::load`
+    /// mutated in-memory voucher statuses that still need persisting to disk.
+    pub(crate) needs_lifecycle_persist: bool,
 }
 
 impl Wallet {

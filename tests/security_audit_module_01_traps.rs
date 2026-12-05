@@ -2227,25 +2227,37 @@ mod security_audit_module_01 {
         let id_alice = alice.with_wallet(|w| w.get_user_id().to_string()).unwrap();
         let id_victim = victim.with_wallet(|w| w.get_user_id().to_string()).unwrap();
 
-        alice.unlock_session(PASSWORD, 300).unwrap();
-        alice
-            .create_new_voucher(
-                &standard_toml,
-                NewVoucherData {
-                    nominal_value: ValueDefinition {
-                        amount: "100".to_string(),
+        struct MockTimeResetGuard;
+        impl Drop for MockTimeResetGuard {
+            fn drop(&mut self) {
+                human_money_core::services::utils::set_mock_time(None);
+            }
+        }
+        {
+            let _mock_guard = MockTimeResetGuard;
+            let past_creation = (chrono::Utc::now() - chrono::Duration::hours(2))
+                .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+            human_money_core::services::utils::set_mock_time(Some(past_creation));
+            alice.unlock_session(PASSWORD, 300).unwrap();
+            alice
+                .create_new_voucher(
+                    &standard_toml,
+                    NewVoucherData {
+                        nominal_value: ValueDefinition {
+                            amount: "100".to_string(),
+                            ..Default::default()
+                        },
+                        creator_profile: PublicProfile {
+                            id: Some(id_alice.clone()),
+                            ..Default::default()
+                        },
+                        validity_duration: Some("P4Y".to_string()),
                         ..Default::default()
                     },
-                    creator_profile: PublicProfile {
-                        id: Some(id_alice.clone()),
-                        ..Default::default()
-                    },
-                    validity_duration: Some("P4Y".to_string()),
-                    ..Default::default()
-                },
-                Some(PASSWORD),
-            )
-            .expect("voucher creation failed");
+                    Some(PASSWORD),
+                )
+                .expect("voucher creation failed");
+        }
 
         // Reconstruct the holder (input) key Alice retains after spending.
         let init_voucher = {

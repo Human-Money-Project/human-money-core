@@ -11,4 +11,6 @@ mod ingress;
 mod maintenance;
 mod proofs;
 
+#[cfg(test)]
 pub(crate) use ingress::resolve_conflict_offline;
+pub(crate) use ingress::resolve_conflict_offline_with_protected;

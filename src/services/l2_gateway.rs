@@ -708,7 +708,63 @@ pub fn merge_quorum_certificates(
     allowed_slots: Option<&std::collections::HashSet<[u8; 32]>>,
     max_certs: usize,
 ) -> Result<bool, VoucherCoreError> {
+    merge_quorum_certificates_inner(
+        target,
+        incoming_receipts,
+        manifest,
+        anchor_id,
+        allowed_slots,
+        max_certs,
+        true,
+    )
+}
+
+/// Merges receipts already verified as part of `QuorumCertificate::verify_for_manifest`,
+/// avoiding redundant Ed25519 verifications across callers.
+pub(crate) fn merge_preverified_quorum_certificates(
+    target: &mut Vec<QuorumCertificate>,
+    incoming_qcs: &[QuorumCertificate],
+    manifest: &AnchorManifest,
+    anchor_id: &[u8; 32],
+    allowed_slots: Option<&std::collections::HashSet<[u8; 32]>>,
+    max_certs: usize,
+) -> Result<bool, VoucherCoreError> {
+    let mut receipts_to_merge: Vec<LockReceipt> = Vec::new();
+    for qc in incoming_qcs {
+        if let Some(slots) = allowed_slots
+            && !slots.contains(&qc.slot)
+        {
+            continue;
+        }
+        receipts_to_merge.extend(qc.receipts.iter().cloned());
+    }
+    if receipts_to_merge.is_empty() {
+        return Ok(false);
+    }
+    merge_quorum_certificates_inner(
+        target,
+        &receipts_to_merge,
+        manifest,
+        anchor_id,
+        allowed_slots,
+        max_certs,
+        false,
+    )
+}
+
+fn merge_quorum_certificates_inner(
+    target: &mut Vec<QuorumCertificate>,
+    incoming_receipts: &[LockReceipt],
+    manifest: &AnchorManifest,
+    anchor_id: &[u8; 32],
+    allowed_slots: Option<&std::collections::HashSet<[u8; 32]>>,
+    max_certs: usize,
+    verify_receipt_sigs: bool,
+) -> Result<bool, VoucherCoreError> {
     manifest.verify_anchor_id(anchor_id).map_err(invalid_l2)?;
+    if humoco_proto::decode_quarter(manifest.retain_until_quarter).is_err() {
+        return Err(invalid_l2("invalid retain_until_quarter in AnchorManifest"));
+    }
     let mut changed = false;
 
     type QcMergeGroupKey = ([u8; 32], [u8; 32], u64, [u8; 32]);
@@ -738,10 +794,13 @@ pub fn merge_quorum_certificates(
         let Ok(committee) = manifest.committee_for_revision(rev) else {
             continue;
         };
+        if committee.validate().is_err() {
+            continue;
+        }
         let mut valid_rs: Vec<LockReceipt> = Vec::new();
         let mut seen_pubs = std::collections::HashSet::new();
         for r in rs {
-            if !committee.contains(&r.lock_pub) || !r.verify_signature() {
+            if !committee.contains(&r.lock_pub) || (verify_receipt_sigs && !r.verify_signature()) {
                 continue;
             }
             if !seen_pubs.insert(r.lock_pub) {
@@ -778,42 +837,20 @@ pub fn merge_quorum_certificates(
                     }
                 }
             } else if rev > existing_rev && valid_rs.len() >= usize::from(committee.threshold) {
-                let candidate = QuorumCertificate {
+                target[existing_idx] = QuorumCertificate {
                     slot,
                     child_lock,
                     receipts: valid_rs,
                 };
-                if candidate
-                    .verify_with_anchor_and_revision(
-                        &committee,
-                        anchor_id,
-                        manifest.retain_until_quarter,
-                        rev,
-                    )
-                    .is_ok()
-                {
-                    target[existing_idx] = candidate;
-                    changed = true;
-                }
+                changed = true;
             }
         } else if valid_rs.len() >= usize::from(committee.threshold) && target.len() < max_certs {
-            let candidate = QuorumCertificate {
+            target.push(QuorumCertificate {
                 slot,
                 child_lock,
                 receipts: valid_rs,
-            };
-            if candidate
-                .verify_with_anchor_and_revision(
-                    &committee,
-                    anchor_id,
-                    manifest.retain_until_quarter,
-                    rev,
-                )
-                .is_ok()
-            {
-                target.push(candidate);
-                changed = true;
-            }
+            });
+            changed = true;
         }
     }
 
@@ -845,13 +882,14 @@ pub fn merge_existing_quorum_certificates(
     if receipts_to_merge.is_empty() {
         return Ok(false);
     }
-    merge_quorum_certificates(
+    merge_quorum_certificates_inner(
         target,
         &receipts_to_merge,
         manifest,
         anchor_id,
         allowed_slots,
         max_certs,
+        false,
     )
 }
 

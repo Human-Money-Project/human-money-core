@@ -662,6 +662,38 @@ fn test_complete_intent_reconciliation_conflict_quarantines_only_matching_tx_id(
 
     let intent = pos.sender.pending_l2_send_intent(&local_id).unwrap();
     let entry = intent.entries.last().unwrap();
+    let change_id = intent.created_change_local_id.as_ref().unwrap();
+    let mut base_v = pos
+        .sender
+        .with_wallet(|w| w.voucher_store.vouchers[change_id].voucher.clone())
+        .unwrap();
+    base_v.transactions.truncate(1);
+    let holder_key = test_utils::derive_holder_key(&base_v, &ACTORS.alice.identity.signing_key);
+    let (comp_v, _) = base_v
+        .create_transaction(
+            &REGULAR_TEST_STANDARD.0,
+            &ACTORS.alice.identity.user_id,
+            &ACTORS.alice.identity.signing_key,
+            &holder_key,
+            &ACTORS.charlie.user_id,
+            "20",
+            Some(false),
+        )
+        .unwrap();
+    let mut causal = std::collections::BTreeMap::new();
+    let out_proof =
+        human_money_core::services::l2_causality::create_output_proof(&comp_v, &holder_key)
+            .unwrap();
+    causal.insert(comp_v.transactions[1].t_id.clone(), out_proof);
+    let competing_entry = human_money_core::services::l2_gateway::build_voucher_lock_batch(
+        &comp_v, 1, &causal, None, 0,
+    )
+    .unwrap()
+    .into_iter()
+    .next()
+    .unwrap();
+    assert_eq!(competing_entry.slot, entry.slot);
+
     let nonce = [0xCD; 32];
     let lp = pos.keys[1].verifying_key().to_bytes();
     let mut cr = LockReceipt {
@@ -669,8 +701,8 @@ fn test_complete_intent_reconciliation_conflict_quarantines_only_matching_tx_id(
         lock_pub: lp,
         bucket: derive_bucket(&intent.anchor_id, &lp),
         slot: entry.slot,
-        child_lock: [0xAB; 32],
-        entry_hash: [0xCD; 32],
+        child_lock: competing_entry.child_lock,
+        entry_hash: competing_entry.entry_hash().unwrap(),
         retain_until_quarter: intent.manifest.retain_until_quarter,
         manifest_revision: intent.manifest.revision,
         write_seq: 1,
@@ -685,7 +717,7 @@ fn test_complete_intent_reconciliation_conflict_quarantines_only_matching_tx_id(
             &local_id,
             &nonce,
             &[cr],
-            None,
+            Some(&competing_entry),
             0,
             pos.now + 31_000,
             Some(pos.sender_pw),

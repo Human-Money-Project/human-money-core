@@ -32,6 +32,7 @@ pub fn setup_in_memory_wallet(identity: &UserIdentity) -> Wallet {
         local_instance_id: "memory-instance".to_string(),
         pending_events: Vec::new(),
         loaded_generation: 0,
+        needs_lifecycle_persist: false,
     }
 }
 
@@ -69,6 +70,7 @@ pub fn create_test_wallet(
         local_instance_id,
         pending_events: Vec::new(),
         loaded_generation: 0,
+        needs_lifecycle_persist: false,
     };
 
     Ok((wallet, identity))

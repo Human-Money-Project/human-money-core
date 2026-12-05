@@ -95,27 +95,18 @@ fn verify_and_insert_qcs(
     Ok(())
 }
 
-fn select_best_verified_manifest_for_voucher<'a>(
-    wallet: &'a crate::wallet::Wallet,
-    bundle: &'a crate::models::profile::TransactionBundle,
+fn select_best_verified_manifest_for_voucher(
+    wallet: &crate::wallet::Wallet,
+    bundle: &crate::models::profile::TransactionBundle,
     anchor_id: &[u8; 32],
-) -> Option<&'a humoco_proto::AnchorManifest> {
+) -> Result<Option<humoco_proto::AnchorManifest>, Error> {
     let anchor_hex = hex::encode(anchor_id);
-    let mut best: Option<&humoco_proto::AnchorManifest> = None;
-    for candidate in [
+    humoco_proto::AnchorManifest::merge_verified_pair(
+        anchor_id,
         bundle.anchor_manifests.get(&anchor_hex),
         wallet.profile.l2_anchor_manifests.get(&anchor_hex),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if candidate.verify_anchor_id(anchor_id).is_ok()
-            && best.is_none_or(|b| candidate.revision > b.revision)
-        {
-            best = Some(candidate);
-        }
-    }
-    best
+    )
+    .map_err(|e| Error::Validation(ValidationError::SecurityViolation(e.into())))
 }
 
 pub(super) fn apply_pre_epoch_outgoing_slot_guard(
@@ -415,25 +406,8 @@ impl AppService {
                     ));
                 }
             }
-            if let Some(existing) = wallet.profile.l2_anchor_manifests.get(&anchor_hex) {
-                if existing.revision == manifest.revision && *existing != manifest {
-                    return TransactionOutcome::Rollback(Error::Validation(
-                        ValidationError::SecurityViolation(
-                            "conflicting AnchorManifest for same revision".into(),
-                        ),
-                    ));
-                }
-                if existing.revision < manifest.revision {
-                    wallet
-                        .profile
-                        .l2_anchor_manifests
-                        .insert(anchor_hex.clone(), manifest.clone());
-                }
-            } else {
-                wallet
-                    .profile
-                    .l2_anchor_manifests
-                    .insert(anchor_hex.clone(), manifest.clone());
+            if let Err(e) = wallet.propagate_l2_anchor_manifest(anchor_id, manifest.clone()) {
+                return TransactionOutcome::Rollback(e);
             }
             if let Some(ref nh) = nonce_hex {
                 wallet
@@ -600,67 +574,23 @@ impl AppService {
             .verified_committees()
             .map_err(|e| Error::Validation(ValidationError::SecurityViolation(e.into())))?;
         let anchor_hex = hex::encode(anchor_id);
-        let new_committee = manifest
-            .committee()
-            .map_err(|e| Error::Validation(ValidationError::SecurityViolation(e.into())))?;
 
         self.with_transactional_mut(password, move |wallet, _, _, _| {
-            let manifest_to_store = if let Some(existing) =
-                wallet.profile.l2_anchor_manifests.get(&anchor_hex)
+            if let Some(existing) = wallet.profile.l2_anchor_manifests.get(&anchor_hex)
+                && manifest.revision < existing.revision
             {
-                if manifest.revision < existing.revision {
-                    return TransactionOutcome::Rollback(Error::Validation(
-                        ValidationError::SecurityViolation(format!(
-                            "Cannot downgrade AnchorManifest from revision {} to {}",
-                            existing.revision, manifest.revision
-                        )),
-                    ));
-                }
-                if manifest.revision == existing.revision {
-                    let mut merged = existing.clone();
-                    match merged.merge_same_revision_locators(&manifest) {
-                        Ok(false) => return TransactionOutcome::Abort(anchor_id),
-                        Ok(true) => merged,
-                        Err(reason) => {
-                            return TransactionOutcome::Rollback(Error::Validation(
-                                ValidationError::SecurityViolation(format!(
-                                    "Conflicting AnchorManifest at identical revision {}: {reason}",
-                                    manifest.revision
-                                )),
-                            ));
-                        }
-                    }
-                } else {
-                    manifest.clone()
-                }
-            } else {
-                manifest.clone()
-            };
-            wallet
-                .profile
-                .l2_anchor_manifests
-                .insert(anchor_hex.clone(), manifest_to_store.clone());
-            for purchase in wallet.profile.l2_checkout_purchases.values_mut() {
-                if !purchase.completed
-                    && purchase.context.anchor_id == anchor_id
-                    && manifest_to_store.revision >= purchase.context.manifest.revision
-                {
-                    purchase.context.manifest = manifest_to_store.clone();
-                }
+                return TransactionOutcome::Rollback(Error::Validation(
+                    ValidationError::SecurityViolation(format!(
+                        "Cannot downgrade AnchorManifest from revision {} to {}",
+                        existing.revision, manifest.revision
+                    )),
+                ));
             }
-            for intent in wallet.profile.l2_send_intents.values_mut() {
-                if intent.terminal_resolution.is_none()
-                    && intent.anchor_id == anchor_id
-                    && manifest_to_store.revision >= intent.manifest.revision
-                {
-                    intent.manifest = manifest_to_store.clone();
-                    intent.collected_receipts.retain(|r| {
-                        new_committee.contains(&r.lock_pub)
-                            && r.manifest_revision == manifest_to_store.revision
-                    });
-                }
+            match wallet.propagate_l2_anchor_manifest(anchor_id, manifest.clone()) {
+                Ok(true) => TransactionOutcome::Commit(anchor_id),
+                Ok(false) => TransactionOutcome::Abort(anchor_id),
+                Err(e) => TransactionOutcome::Rollback(e),
             }
-            TransactionOutcome::Commit(anchor_id)
         })
     }
 
@@ -884,7 +814,7 @@ impl AppService {
             for voucher in &bundle.vouchers {
                 if let Some(anchor_id) = voucher.layer2_anchor {
                     let Some(manifest) =
-                        select_best_verified_manifest_for_voucher(wallet, &bundle, &anchor_id)
+                        select_best_verified_manifest_for_voucher(wallet, &bundle, &anchor_id)?
                     else {
                         continue;
                     };
@@ -895,7 +825,7 @@ impl AppService {
                     let target = wallet.build_voucher_read_targets_for_voucher(
                         identity,
                         voucher,
-                        Some(manifest),
+                        Some(&manifest),
                     )?;
                     targets.push((local_id, target));
                 }
@@ -927,12 +857,14 @@ impl AppService {
                 .ok_or_else(|| Error::VoucherNotFound(local_instance_id.to_string()))?;
             let manifest = voucher
                 .layer2_anchor
-                .and_then(|aid| select_best_verified_manifest_for_voucher(wallet, &bundle, &aid));
+                .map(|aid| select_best_verified_manifest_for_voucher(wallet, &bundle, &aid))
+                .transpose()?
+                .flatten();
             wallet.verify_outgoing_slot_entry(
                 identity,
                 voucher,
                 entry,
-                manifest,
+                manifest.as_ref(),
                 humoco_proto::crypto::DEFAULT_LOCK_POW_BASE_BITS,
             )
         })

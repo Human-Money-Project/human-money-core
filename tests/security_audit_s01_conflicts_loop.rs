@@ -2105,6 +2105,7 @@ fn s01_r2_double_victim_keeps_active_survivor_spendable_and_blocks_quarantined_b
         t_id: "tx-unrecorded-third-fork".into(),
         prev_hash: proof.fork_point_prev_hash.clone(),
         t_type: "transfer".into(),
+        sender_ephemeral_pub: tx_a.sender_ephemeral_pub.clone(),
         trap_data: tx_a.trap_data.clone(),
         ..Default::default()
     });

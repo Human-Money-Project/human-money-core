@@ -177,14 +177,31 @@ impl Wallet {
         // a temporary wallet clone inside a simulated transaction; archiving is
         // a side effect that cannot be rolled back and therefore happens in
         // `execute_multi_transfer_and_bundle` only AFTER the commit succeeded.
+        let known_entry = self
+            .known_fingerprints
+            .local_history
+            .entry(fingerprint.ds_tag.clone())
+            .or_default();
+        if !known_entry
+            .iter()
+            .any(|e| conflict_manager::same_spend_evidence(e, &fingerprint))
+        {
+            known_entry.push(fingerprint.clone());
+        }
+        conflict_manager::sort_and_dedup_fingerprints(known_entry);
+
         let history_entry = self
             .own_fingerprints
             .history
             .entry(fingerprint.ds_tag.clone())
             .or_default();
-        if !history_entry.contains(&fingerprint) {
+        if !history_entry
+            .iter()
+            .any(|e| conflict_manager::same_spend_evidence(e, &fingerprint))
+        {
             history_entry.push(fingerprint);
         }
+        conflict_manager::sort_and_dedup_fingerprints(history_entry);
 
         // Generate TransferSent event for UI history.
         // ARCHITECTURAL DESIGN REQUIREMENT (Offline Forensics & Hop-by-Hop Traceability):

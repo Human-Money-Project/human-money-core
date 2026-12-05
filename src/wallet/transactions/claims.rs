@@ -113,14 +113,31 @@ impl Wallet {
                 .l2_causal_outputs
                 .insert(tx.t_id.clone(), output_proof);
             let fp = conflict_manager::create_fingerprint_for_transaction(tx, v)?;
+            let known_entry = w
+                .known_fingerprints
+                .local_history
+                .entry(fp.ds_tag.clone())
+                .or_default();
+            if !known_entry
+                .iter()
+                .any(|e| conflict_manager::same_spend_evidence(e, &fp))
+            {
+                known_entry.push(fp.clone());
+            }
+            conflict_manager::sort_and_dedup_fingerprints(known_entry);
+
             let entry = w
                 .own_fingerprints
                 .history
                 .entry(fp.ds_tag.clone())
                 .or_default();
-            if !entry.contains(&fp) {
+            if !entry
+                .iter()
+                .any(|e| conflict_manager::same_spend_evidence(e, &fp))
+            {
                 entry.push(fp);
             }
+            conflict_manager::sort_and_dedup_fingerprints(entry);
             Ok(())
         };
 

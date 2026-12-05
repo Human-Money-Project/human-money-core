@@ -757,7 +757,8 @@ pub fn prepare_transfer_with_rules(
         });
     }
 
-    if let Some((selected, plan_reason)) = select_exact_plan(&ranked, target) {
+    let (exact_plan_opt, tried_full_subset) = select_exact_plan(&ranked, target);
+    if let Some((selected, plan_reason)) = exact_plan_opt {
         return Ok(TransferPlan {
             total_selected: target,
             target,
@@ -768,70 +769,89 @@ pub fn prepare_transfer_with_rules(
         });
     }
 
-    // Stage 3: Greedy-Split
+    // Stage 3: Greedy-Split (Primary prioritized order)
     let max_per_bundle = crate::services::bundle_processor::MAX_VOUCHERS_PER_BUNDLE;
     let can_split = |lid: &str| {
         wallet.voucher_store.vouchers.get(lid).is_some_and(|inst| {
             inst.voucher.transactions.len() < crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD
         })
     };
-    let mut selected = Vec::new();
-    let mut acc = Decimal::ZERO;
-    for (idx, rv) in ranked.iter().enumerate() {
-        if acc >= target || selected.len() >= max_per_bundle {
-            break;
+    let mut selected_opt =
+        run_greedy_split(&ranked, target, max_per_bundle, &can_split, standard_rules);
+
+    // Fallback Cascade ONLY when primary Greedy-Split could not satisfy `target`
+    if selected_opt.is_none() {
+        // Fallback A: Full-wallet single exact match outside TRUST_BAND_MARGIN
+        if let Some(exact) = ranked.iter().find(|r| r.amount == target) {
+            let mut chosen = exact.clone();
+            chosen.reason = SelectionReason::ExactMatch;
+            return Ok(TransferPlan {
+                total_selected: target,
+                target,
+                needs_split: false,
+                plan_reason: SelectionReason::ExactMatch,
+                selected: vec![chosen],
+                round_up_options: Vec::new(),
+            });
         }
-        let remaining = target - acc;
-        let rule = standard_rules.and_then(|m| m.get(&rv.standard_uuid));
-        if rv.amount > remaining {
-            if !can_split(&rv.local_instance_id) || !rule.is_none_or(|r| r.allow_partial_transfers)
-            {
-                continue;
+
+        // Fallback B1: Full-wallet subset match if Stage 2 skipped it due to trusted_band_total >= target
+        if !tried_full_subset && let Some(mut subset) = find_exact_subset(&ranked, target) {
+            for r in &mut subset {
+                r.reason = SelectionReason::SubsetExact;
             }
-            if let Some(min_amt) = rule.and_then(|r| r.min_transfer_amount) {
-                let sender_remainder = rv.amount - remaining;
-                if remaining < min_amt || sender_remainder < min_amt {
-                    continue;
-                }
-            }
-        } else if rv.amount < remaining {
-            let after = remaining - rv.amount;
-            if let Some(min_amt) = rule.and_then(|r| r.min_transfer_amount)
-                && after < min_amt
-            {
-                let later_can_satisfy = ranked[idx + 1..].iter().any(|later| {
-                    let l_rule = standard_rules.and_then(|m| m.get(&later.standard_uuid));
-                    let l_min_ok = l_rule.and_then(|r| r.min_transfer_amount).is_none_or(|m| {
-                        after >= m && (later.amount <= after || (later.amount - after) >= m)
-                    });
-                    let l_split_ok = later.amount <= after
-                        || (can_split(&later.local_instance_id)
-                            && l_rule.is_none_or(|r| r.allow_partial_transfers));
-                    l_min_ok && l_split_ok
-                });
-                if !later_can_satisfy {
-                    continue;
-                }
-            }
+            return Ok(TransferPlan {
+                total_selected: target,
+                target,
+                needs_split: false,
+                plan_reason: SelectionReason::SubsetExact,
+                selected: subset,
+                round_up_options: Vec::new(),
+            });
         }
-        let covers_remaining = rv.amount >= remaining;
-        let mut chosen = rv.clone();
-        chosen.reason = SelectionReason::Greedy;
-        acc = acc.saturating_add(chosen.amount);
-        selected.push(chosen);
-        if covers_remaining {
-            // This voucher covers or splits remaining.
-            break;
+
+        // Largest-first view (lazy: built only when primary path + Fallbacks A/B1 failed)
+        let mut by_amount_desc = ranked.clone();
+        by_amount_desc.sort_by(|a, b| {
+            b.amount
+                .cmp(&a.amount)
+                .then_with(|| b.score.cmp(&a.score))
+                .then_with(|| a.local_instance_id.cmp(&b.local_instance_id))
+        });
+
+        // Fallback B2: Largest-first exact subset match when > 20 vouchers exist
+        if ranked.len() > 20
+            && let Some(mut subset) = find_exact_subset(&by_amount_desc, target)
+        {
+            for r in &mut subset {
+                r.reason = SelectionReason::SubsetExact;
+            }
+            return Ok(TransferPlan {
+                total_selected: target,
+                target,
+                needs_split: false,
+                plan_reason: SelectionReason::SubsetExact,
+                selected: subset,
+                round_up_options: Vec::new(),
+            });
         }
+
+        // Fallback C: Largest-first Greedy-Split
+        selected_opt = run_greedy_split(
+            &by_amount_desc,
+            target,
+            max_per_bundle,
+            &can_split,
+            standard_rules,
+        );
     }
 
-    // If greedy didn't reach target (should not happen due to earlier check), error
-    if acc < target {
+    let Some(selected) = selected_opt else {
         return Err(crate::error::VoucherCoreError::InsufficientFunds {
             available: total_available,
             needed: target,
         });
-    }
+    };
 
     // total_selected is sum of selected voucher amounts (before split)
     let total_selected: Decimal = selected
@@ -854,12 +874,75 @@ pub fn prepare_transfer_with_rules(
     })
 }
 
+/// Pure Greedy-Split pass over an ordered slice of candidate vouchers.
+fn run_greedy_split(
+    ordered: &[RankedVoucher],
+    target: Decimal,
+    max_per_bundle: usize,
+    can_split: &dyn Fn(&str) -> bool,
+    standard_rules: Option<&HashMap<String, StandardSelectionRules>>,
+) -> Option<Vec<RankedVoucher>> {
+    let mut selected = Vec::new();
+    let mut acc = Decimal::ZERO;
+    for (idx, rv) in ordered.iter().enumerate() {
+        if acc >= target || selected.len() >= max_per_bundle {
+            break;
+        }
+        let remaining = target - acc;
+        if rv.amount < remaining && selected.len() + 1 >= max_per_bundle {
+            continue;
+        }
+        let rule = standard_rules.and_then(|m| m.get(&rv.standard_uuid));
+        if rv.amount > remaining {
+            if !can_split(&rv.local_instance_id) || !rule.is_none_or(|r| r.allow_partial_transfers)
+            {
+                continue;
+            }
+            if let Some(min_amt) = rule.and_then(|r| r.min_transfer_amount) {
+                let sender_remainder = rv.amount - remaining;
+                if remaining < min_amt || sender_remainder < min_amt {
+                    continue;
+                }
+            }
+        } else if rv.amount < remaining {
+            let after = remaining - rv.amount;
+            let later_can_satisfy = ordered[idx + 1..].iter().any(|later| {
+                let l_rule = standard_rules.and_then(|m| m.get(&later.standard_uuid));
+                let l_min_ok = l_rule.and_then(|r| r.min_transfer_amount).is_none_or(|m| {
+                    after >= m && (later.amount <= after || (later.amount - after) >= m)
+                });
+                let l_split_ok = later.amount <= after
+                    || (can_split(&later.local_instance_id)
+                        && l_rule.is_none_or(|r| r.allow_partial_transfers));
+                l_min_ok && l_split_ok
+            });
+            if !later_can_satisfy {
+                continue;
+            }
+        }
+        let covers_remaining = rv.amount >= remaining;
+        let mut chosen = rv.clone();
+        chosen.reason = SelectionReason::Greedy;
+        acc = acc.saturating_add(chosen.amount);
+        selected.push(chosen);
+        if covers_remaining {
+            break;
+        }
+    }
+    (acc >= target).then_some(selected)
+}
+
 /// Runs Stage 1 (ExactMatch) and Stage 2 (SubsetExact) on a sorted `ranked` list for `target`.
+///
+/// The returned `bool` indicates whether full-`ranked` subset search already ran in Stage 2.
 fn select_exact_plan(
     ranked: &[RankedVoucher],
     target: Decimal,
-) -> Option<(Vec<RankedVoucher>, SelectionReason)> {
-    let best_score = ranked.first()?.score;
+) -> (Option<(Vec<RankedVoucher>, SelectionReason)>, bool) {
+    let Some(first) = ranked.first() else {
+        return (None, false);
+    };
+    let best_score = first.score;
 
     // Stage 1: Exact-Match-First (single voucher within trust band of top candidate)
     if let Some(exact) = ranked
@@ -868,7 +951,7 @@ fn select_exact_plan(
     {
         let mut selected = vec![exact.clone()];
         selected[0].reason = SelectionReason::ExactMatch;
-        return Some((selected, SelectionReason::ExactMatch));
+        return (Some((selected, SelectionReason::ExactMatch)), false);
     }
 
     // Stage 2: Subset-Sum (exact combination without split, respecting trust band)
@@ -885,19 +968,20 @@ fn select_exact_plan(
         for r in &mut subset {
             r.reason = SelectionReason::SubsetExact;
         }
-        return Some((subset, SelectionReason::SubsetExact));
+        return (Some((subset, SelectionReason::SubsetExact)), false);
     }
 
-    if trusted_band_total < target
-        && let Some(mut subset) = find_exact_subset(ranked, target)
-    {
-        for r in &mut subset {
-            r.reason = SelectionReason::SubsetExact;
+    if trusted_band_total < target {
+        if let Some(mut subset) = find_exact_subset(ranked, target) {
+            for r in &mut subset {
+                r.reason = SelectionReason::SubsetExact;
+            }
+            return (Some((subset, SelectionReason::SubsetExact)), true);
         }
-        return Some((subset, SelectionReason::SubsetExact));
+        return (None, true);
     }
 
-    None
+    (None, false)
 }
 
 fn score_without_fit(rv: &RankedVoucher) -> i64 {
@@ -1206,7 +1290,7 @@ fn find_round_up_options(
 
     for cand in shortlisted {
         let rescored = rescore_ranked_for_target(ranked, cand);
-        let Some((verified_sel, _)) = select_exact_plan(&rescored, cand) else {
+        let (Some((verified_sel, _)), _) = select_exact_plan(&rescored, cand) else {
             continue;
         };
         let verified_sum = verified_sel
@@ -2219,5 +2303,231 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn assert_plan_covers_target(plan: &TransferPlan, target: Decimal, min_amt: Option<Decimal>) {
+        assert!(
+            plan.selected.len() <= crate::services::bundle_processor::MAX_VOUCHERS_PER_BUNDLE,
+            "plan exceeds MAX_VOUCHERS_PER_BUNDLE: {}",
+            plan.selected.len()
+        );
+        assert!(plan.total_selected >= target);
+        let src_sum: Decimal = plan
+            .to_source_transfers()
+            .into_iter()
+            .map(|s| Decimal::from_str(&s.amount_to_send).unwrap())
+            .sum();
+        assert_eq!(src_sum, target, "to_source_transfers sum must equal target");
+        if let Some(min) = min_amt
+            && plan.needs_split
+        {
+            let remainder = plan.total_selected - target;
+            assert!(
+                remainder >= min,
+                "split remainder {remainder} violates min_transfer_amount {min}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_stage3_handles_more_than_32_small_vouchers_plus_large_voucher() {
+        use crate::test_utils::{ACTORS, setup_in_memory_wallet};
+        let mut wallet = setup_in_memory_wallet(&ACTORS.alice.identity);
+        for i in 0..35 {
+            wallet.add_voucher_instance(
+                format!("s-{i}"),
+                make_test_voucher(&format!("sv-{i}"), "std-c5", "1.00", None),
+                crate::wallet::instance::VoucherStatus::Active,
+            );
+        }
+        wallet.add_voucher_instance(
+            "big".into(),
+            make_test_voucher("bv", "std-c5", "200.00", None),
+            crate::wallet::instance::VoucherStatus::Active,
+        );
+        let plan =
+            prepare_transfer(&wallet, dec!(100), Some("std-c5"), &ACTORS.bob.user_id).unwrap();
+        assert!(plan.total_selected >= dec!(100));
+        assert_plan_covers_target(&plan, dec!(100), None);
+    }
+
+    #[test]
+    fn test_stage3_handles_more_than_32_small_vouchers_plus_two_non_splittable_large() {
+        use crate::test_utils::{ACTORS, setup_in_memory_wallet};
+        let mut wallet = setup_in_memory_wallet(&ACTORS.alice.identity);
+        for i in 0..35 {
+            wallet.add_voucher_instance(
+                format!("s-{i}"),
+                make_test_voucher(&format!("sv-{i}"), "std-c5-ns", "1.00", None),
+                crate::wallet::instance::VoucherStatus::Active,
+            );
+        }
+        for id in ["z-big-a", "z-big-b"] {
+            wallet.add_voucher_instance(
+                id.into(),
+                make_test_voucher(id, "std-c5-ns", "50.00", None),
+                crate::wallet::instance::VoucherStatus::Active,
+            );
+        }
+        let mut rules = HashMap::new();
+        rules.insert(
+            "std-c5-ns".into(),
+            StandardSelectionRules {
+                allow_partial_transfers: false,
+                ..Default::default()
+            },
+        );
+        let plan = prepare_transfer_with_rules(
+            &wallet,
+            None,
+            dec!(100),
+            Some("std-c5-ns"),
+            None,
+            &ACTORS.bob.user_id,
+            None,
+            Some(&rules),
+            None,
+        )
+        .unwrap();
+        assert!(!plan.needs_split);
+        assert_eq!(plan.selected.len(), 2);
+        assert_plan_covers_target(&plan, dec!(100), None);
+    }
+
+    #[test]
+    fn test_stage3_min_transfer_amount_avoids_dead_end_prefix_and_finds_valid_combination() {
+        use crate::test_utils::{ACTORS, setup_in_memory_wallet};
+        let mut wallet = setup_in_memory_wallet(&ACTORS.alice.identity);
+        for i in 0..20 {
+            wallet.add_voucher_instance(
+                format!("d-{i}"),
+                make_test_voucher(&format!("dv-{i}"), "std-c5-min", "14.00", None),
+                crate::wallet::instance::VoucherStatus::Active,
+            );
+        }
+        wallet.add_voucher_instance(
+            "ok-12".into(),
+            make_test_voucher("o12", "std-c5-min", "12.00", None),
+            crate::wallet::instance::VoucherStatus::Active,
+        );
+        wallet.add_voucher_instance(
+            "ok-13".into(),
+            make_test_voucher("o13", "std-c5-min", "13.00", None),
+            crate::wallet::instance::VoucherStatus::Active,
+        );
+        let mut wot = HashMap::new();
+        for i in 0..20 {
+            wot.insert(format!("d-{i}"), 4_000);
+        }
+        wot.insert("ok-12".into(), 500);
+        wot.insert("ok-13".into(), 500);
+        let mut rules = HashMap::new();
+        rules.insert(
+            "std-c5-min".into(),
+            StandardSelectionRules {
+                allow_partial_transfers: true,
+                min_transfer_amount: Some(dec!(10)),
+                ..Default::default()
+            },
+        );
+        let plan = prepare_transfer_with_rules(
+            &wallet,
+            None,
+            dec!(25),
+            Some("std-c5-min"),
+            None,
+            &ACTORS.bob.user_id,
+            Some(&wot),
+            Some(&rules),
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan.total_selected, dec!(25));
+        assert_plan_covers_target(&plan, dec!(25), Some(dec!(10)));
+    }
+
+    #[test]
+    fn test_stage3_outside_trust_band_exact_single_match_when_non_splittable() {
+        use crate::test_utils::{ACTORS, setup_in_memory_wallet};
+        let mut wallet = setup_in_memory_wallet(&ACTORS.alice.identity);
+        for id in ["hi-a", "hi-b"] {
+            wallet.add_voucher_instance(
+                id.into(),
+                make_test_voucher(id, "std-c5-tb", "15.00", None),
+                crate::wallet::instance::VoucherStatus::Active,
+            );
+        }
+        wallet.add_voucher_instance(
+            "low-exact".into(),
+            make_test_voucher("le", "std-c5-tb", "25.00", None),
+            crate::wallet::instance::VoucherStatus::Active,
+        );
+        let mut wot = HashMap::new();
+        wot.insert("hi-a".into(), 4_000);
+        wot.insert("hi-b".into(), 4_000);
+        wot.insert("low-exact".into(), 100);
+        let mut rules = HashMap::new();
+        rules.insert(
+            "std-c5-tb".into(),
+            StandardSelectionRules {
+                allow_partial_transfers: false,
+                ..Default::default()
+            },
+        );
+        let plan = prepare_transfer_with_rules(
+            &wallet,
+            None,
+            dec!(25),
+            Some("std-c5-tb"),
+            None,
+            &ACTORS.bob.user_id,
+            Some(&wot),
+            Some(&rules),
+            None,
+        )
+        .unwrap();
+        assert!(!plan.needs_split);
+        assert_eq!(plan.selected.len(), 1);
+        assert_eq!(plan.selected[0].local_instance_id, "low-exact");
+        assert_plan_covers_target(&plan, dec!(25), None);
+    }
+
+    #[test]
+    fn test_stage3_truly_unsolvable_min_transfer_amount_still_returns_insufficient_funds() {
+        use crate::test_utils::{ACTORS, setup_in_memory_wallet};
+        let mut wallet = setup_in_memory_wallet(&ACTORS.alice.identity);
+        for (id, amt) in [("a", "18.00"), ("b", "18.00"), ("c", "30.00")] {
+            wallet.add_voucher_instance(
+                id.into(),
+                make_test_voucher(id, "std-c5-neg", amt, None),
+                crate::wallet::instance::VoucherStatus::Active,
+            );
+        }
+        let mut rules = HashMap::new();
+        rules.insert(
+            "std-c5-neg".into(),
+            StandardSelectionRules {
+                allow_partial_transfers: true,
+                min_transfer_amount: Some(dec!(10)),
+                ..Default::default()
+            },
+        );
+        let err = prepare_transfer_with_rules(
+            &wallet,
+            None,
+            dec!(25),
+            Some("std-c5-neg"),
+            None,
+            &ACTORS.bob.user_id,
+            None,
+            Some(&rules),
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            crate::error::VoucherCoreError::InsufficientFunds { available, needed }
+                if available == dec!(66) && needed == dec!(25)
+        ));
     }
 }

@@ -309,7 +309,7 @@ fn same_transaction_id_with_distinct_guards_is_valid_conflict_evidence() {
         prev_hash,
         ds_tag,
         vec![tx.clone(), other],
-        String::new(),
+        "2099-01-01T00:00:00Z".into(),
         &human_money_core::test_utils::ACTORS.alice.identity,
         false,
     )

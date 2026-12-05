@@ -43,7 +43,8 @@ impl Wallet {
         max_fingerprints_override: Option<usize>,
         archive_grace_period_years: i64,
     ) -> Result<CleanupReport, VoucherCoreError> {
-        const MAX_FINGERPRINTS_CONST: usize = 50_000;
+        const MAX_FINGERPRINTS_CONST: usize =
+            crate::services::conflict_manager::MAX_TOTAL_FOREIGN_FINGERPRINTS;
         const CLEANUP_PERCENTAGE: f32 = 0.10;
 
         let mut report = CleanupReport::default();
@@ -145,9 +146,10 @@ impl Wallet {
                 }
             }
             candidates.sort_by(|a, b| {
-                a.ts.cmp(&b.ts)
+                b.is_foreign
+                    .cmp(&a.is_foreign)
+                    .then_with(|| a.ts.cmp(&b.ts))
                     .then_with(|| a.t_id.cmp(&b.t_id))
-                    .then_with(|| a.is_foreign.cmp(&b.is_foreign))
                     .then_with(|| a.ds_tag.cmp(&b.ds_tag))
                     .then_with(|| a.vec_idx.cmp(&b.vec_idx))
             });
@@ -226,7 +228,10 @@ impl Wallet {
             if !matches!(instance.status, VoucherStatus::Archived) {
                 return true;
             }
-            if let Ok(valid_until) = DateTime::parse_from_rfc3339(&instance.voucher.valid_until) {
+            if let Ok(rounded_eom) = crate::services::conflict_manager::end_of_month_rfc3339(
+                &instance.voucher.valid_until,
+            ) && let Ok(valid_until) = DateTime::parse_from_rfc3339(&rounded_eom)
+            {
                 return match valid_until
                     .with_timezone(&Utc)
                     .checked_add_signed(grace_period)
@@ -242,16 +247,25 @@ impl Wallet {
         // 3. Clean up old double-spend proofs
         let before_proofs = self.proof_store.proofs.len();
         self.proof_store.proofs.retain(|_, entry| {
-            if let Ok(valid_until) = DateTime::parse_from_rfc3339(&entry.proof.deletable_at) {
-                return match valid_until
-                    .with_timezone(&Utc)
-                    .checked_add_signed(grace_period)
-                {
+            let retention_ts = DateTime::parse_from_rfc3339(&entry.proof.deletable_at)
+                .map(|dt| dt.with_timezone(&Utc))
+                .ok()
+                .or_else(|| {
+                    DateTime::parse_from_rfc3339(&entry.proof.report_timestamp)
+                        .ok()
+                        .and_then(|dt| {
+                            dt.with_timezone(&Utc).checked_add_signed(chrono::Duration::days(
+                                crate::services::conflict_manager::FOREIGN_FINGERPRINT_RETENTION_DAYS,
+                            ))
+                        })
+                });
+            match retention_ts {
+                None => false,
+                Some(ts) => match ts.checked_add_signed(grace_period) {
                     Some(purge_date) => now < purge_date,
                     None => true,
-                };
+                },
             }
-            true
         });
         archived_removed += before_proofs - self.proof_store.proofs.len();
 

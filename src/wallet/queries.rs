@@ -272,7 +272,7 @@ impl Wallet {
     ///
     /// Returns `None` if `voucher.transactions` is empty so callers can decide whether to
     /// default to `"0"` or the voucher's nominal value.
-    pub(crate) fn resolve_last_tx_spendable_amount(
+    pub fn resolve_last_tx_spendable_amount(
         &self,
         identity: Option<&crate::models::profile::UserIdentity>,
         voucher: &crate::models::voucher::Voucher,

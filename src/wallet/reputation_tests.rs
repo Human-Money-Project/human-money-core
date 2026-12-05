@@ -257,6 +257,14 @@ mod tests {
         let mut wallet = setup_in_memory_wallet(identity);
 
         let tx_id_victim = "tx_local_victim_123";
+        let fork_point_prev_hash = bs58::encode([3u8; 32]).into_string();
+        let eph_b58 = bs58::encode([4u8; 32]).into_string();
+        let ds_tag = crate::services::crypto::get_ds_tag(&fork_point_prev_hash, &eph_b58).unwrap();
+        let mk_trap = || crate::models::voucher::TrapData {
+            ds_tag: ds_tag.clone(),
+            ..Default::default()
+        };
+
         let mut instance = crate::wallet::instance::VoucherInstance {
             local_instance_id: "inst_1".to_string(),
             status: VoucherStatus::Quarantined {
@@ -265,8 +273,13 @@ mod tests {
             ..Default::default()
         };
         instance.voucher.voucher_id = "v-conflict-role-test".to_string();
+        instance.voucher.creation_date = "2026-06-01T09:00:00Z".to_string();
         instance.voucher.transactions.push(Transaction {
             t_id: tx_id_victim.to_string(),
+            prev_hash: fork_point_prev_hash.clone(),
+            t_time: "2026-06-01T11:00:00Z".to_string(),
+            sender_ephemeral_pub: Some(eph_b58.clone()),
+            trap_data: Some(mk_trap()),
             ..Default::default()
         });
         wallet
@@ -275,17 +288,23 @@ mod tests {
             .insert("inst_1".to_string(), instance);
 
         let mut proof = create_signed_proof("offender");
-        let fork_point_prev_hash = bs58::encode([3u8; 32]).into_string();
         proof.fork_point_prev_hash = fork_point_prev_hash.clone();
+        proof.ds_tag = ds_tag.clone();
         proof.conflicting_transactions = vec![
             Transaction {
                 t_id: tx_id_victim.to_string(),
                 prev_hash: fork_point_prev_hash.clone(),
+                t_time: "2026-06-01T11:00:00Z".to_string(),
+                sender_ephemeral_pub: Some(eph_b58.clone()),
+                trap_data: Some(mk_trap()),
                 ..Default::default()
             },
             Transaction {
                 t_id: "tx_foreign_456".to_string(),
-                prev_hash: fork_point_prev_hash,
+                prev_hash: fork_point_prev_hash.clone(),
+                t_time: "2026-06-01T10:00:00Z".to_string(),
+                sender_ephemeral_pub: Some(eph_b58.clone()),
+                trap_data: Some(mk_trap()),
                 ..Default::default()
             },
         ];
@@ -311,8 +330,13 @@ mod tests {
             ..Default::default()
         };
         active_winner.voucher.voucher_id = "v-conflict-role-test".to_string();
+        active_winner.voucher.creation_date = "2026-06-01T09:00:00Z".to_string();
         active_winner.voucher.transactions.push(Transaction {
             t_id: "tx_foreign_456".to_string(),
+            prev_hash: fork_point_prev_hash,
+            t_time: "2026-06-01T10:00:00Z".to_string(),
+            sender_ephemeral_pub: Some(eph_b58),
+            trap_data: Some(mk_trap()),
             ..Default::default()
         });
         let active_winner_voucher = active_winner.voucher.clone();
@@ -1567,6 +1591,123 @@ mod tests {
             wallet.active_gossip.fresh_gossip_pool.len(),
             2,
             "conflicting spends sharing ds_tag must both be admitted"
+        );
+    }
+
+    #[test]
+    fn phase5b_14a_own_spend_and_l2_retry_not_requeued_after_3x_delivery() {
+        let mut wallet = setup_in_memory_wallet(&ACTORS.alice.identity);
+        let p0 = make_signed_fingerprint("ds-own", "tx-a", 10);
+        let p1 = make_signed_fingerprint("ds-own", "tx-b", 20);
+        wallet.enqueue_quarantine_direct_pair(p0.clone(), p1.clone());
+        assert_eq!(wallet.active_gossip.quarantine_direct_queue.len(), 1);
+
+        let dummy_v = vec![Voucher::default()];
+        for r in ["did:key:r1", "did:key:r2", "did:key:r3"] {
+            let (_fps, pairs) = wallet.select_fingerprints_for_bundle(r, &dummy_v).unwrap();
+            assert_eq!(pairs.len(), 1);
+        }
+        assert!(wallet.active_gossip.quarantine_direct_queue.is_empty());
+
+        // Reversed pair re-enqueue (e.g. L2 retry / repeated detection without proof_store) MUST be suppressed
+        wallet.enqueue_quarantine_direct_pair(p1, p0);
+        assert!(
+            wallet.active_gossip.quarantine_direct_queue.is_empty(),
+            "#14a: already-dispatched quarantine pair must not re-enqueue"
+        );
+    }
+
+    #[test]
+    fn phase5b_14b_gossip_witness_proof_derives_rfc3339_deletable_at_from_fingerprints() {
+        let wallet = setup_in_memory_wallet(&ACTORS.bob.identity);
+        let (std_def, std_hash) = (
+            &crate::test_utils::REGULAR_TEST_STANDARD.0,
+            &crate::test_utils::REGULAR_TEST_STANDARD.1,
+        );
+        let base = Voucher::create_with_key(
+            crate::models::voucher::NewVoucherData {
+                creator_profile: crate::models::profile::PublicProfile {
+                    id: Some(ACTORS.hacker.user_id.clone()),
+                    ..Default::default()
+                },
+                nominal_value: crate::models::voucher::ValueDefinition {
+                    amount: "50".into(),
+                    ..Default::default()
+                },
+                validity_duration: Some("P2Y".into()),
+                ..Default::default()
+            },
+            std_def,
+            std_hash,
+            &ACTORS.hacker.identity.signing_key,
+        )
+        .unwrap();
+        let holder =
+            crate::test_utils::derive_holder_key(&base, &ACTORS.hacker.identity.signing_key);
+        let v1 = Transaction::create(
+            &base,
+            std_def,
+            &ACTORS.hacker.user_id,
+            &ACTORS.hacker.identity.signing_key,
+            holder.clone(),
+            &ACTORS.alice.user_id,
+            "50",
+            Some(false),
+        )
+        .unwrap()
+        .0;
+        let v2 = Transaction::create(
+            &base,
+            std_def,
+            &ACTORS.hacker.user_id,
+            &ACTORS.hacker.identity.signing_key,
+            holder,
+            &ACTORS.charlie.user_id,
+            "50",
+            Some(false),
+        )
+        .unwrap()
+        .0;
+
+        let earlier = (chrono::Utc::now() + chrono::Duration::days(60))
+            .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+        let later = (chrono::Utc::now() + chrono::Duration::days(120))
+            .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+        let mut fp1 = crate::services::conflict_manager::create_fingerprint_for_transaction(
+            v1.transactions.last().unwrap(),
+            &v1,
+        )
+        .unwrap();
+        fp1.deletable_at = earlier;
+        let mut fp2 = crate::services::conflict_manager::create_fingerprint_for_transaction(
+            v2.transactions.last().unwrap(),
+            &v2,
+        )
+        .unwrap();
+        fp2.deletable_at = later.clone();
+
+        let proof1 = wallet
+            .verify_and_create_proof(&ACTORS.bob.identity, &[fp1.clone(), fp2.clone()], None)
+            .unwrap()
+            .expect("conflicting fingerprints must yield witness proof");
+        assert_eq!(proof1.deletable_at, later);
+
+        let mut fp1_e = fp1;
+        let mut fp2_e = fp2;
+        fp1_e.deletable_at.clear();
+        fp2_e.deletable_at.clear();
+        let proof2 = wallet
+            .verify_and_create_proof(&ACTORS.bob.identity, &[fp1_e, fp2_e], None)
+            .unwrap()
+            .expect("conflicting empty-deadline fingerprints must yield witness proof");
+        let parsed = chrono::DateTime::parse_from_rfc3339(&proof2.deletable_at)
+            .expect("#14b: must never emit 'unknown'")
+            .with_timezone(&chrono::Utc);
+        let diff_days = (parsed - chrono::Utc::now()).num_days();
+        assert!(
+            (crate::services::conflict_manager::FOREIGN_FINGERPRINT_RETENTION_DAYS - 1
+                ..=crate::services::conflict_manager::FOREIGN_FINGERPRINT_RETENTION_DAYS + 1)
+                .contains(&diff_days)
         );
     }
 }
