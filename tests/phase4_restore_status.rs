@@ -578,16 +578,20 @@ fn p4_10c_unlock_clamps_active_and_incomplete_to_expired_after_valid_until_passe
     human_money_core::services::utils::set_mock_time(None);
     assert!(v.is_expired(None));
 
+    // M7d: Active clamps to Expired after valid_until, whereas an unsigned Incomplete draft
+    // stays Incomplete so it remains deletable and never looks like a live expired voucher.
     assert_eq!(
         PendingRestoreStatus::Active.resolve_for_voucher(&v),
         VoucherStatus::Expired
     );
     assert_eq!(
         PendingRestoreStatus::Incomplete {
-            reasons: inc_reasons,
+            reasons: inc_reasons.clone(),
         }
         .resolve_for_voucher(&v),
-        VoucherStatus::Expired
+        VoucherStatus::Incomplete {
+            reasons: inc_reasons,
+        }
     );
 }
 

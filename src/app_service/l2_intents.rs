@@ -1355,8 +1355,27 @@ mod tests {
 
         app_bob
             .with_wallet(|w| {
+                assert_eq!(
+                    claim_intent.local_instance_id, bob_local_id,
+                    "M7c: claim intent must be keyed by the input local_instance_id"
+                );
+                let target_tid =
+                    bs58::encode(claim_intent.entries.last().unwrap().child_lock).into_string();
+                let claimed_inst = w
+                    .voucher_store
+                    .vouchers
+                    .values()
+                    .find(|inst| {
+                        inst.voucher
+                            .transactions
+                            .iter()
+                            .any(|t| t.t_id == target_tid)
+                    })
+                    .expect(
+                        "archived claimed voucher instance must remain present and quarantined",
+                    );
                 assert!(matches!(
-                    w.voucher_store.vouchers[&claim_intent.local_instance_id].status,
+                    claimed_inst.status,
                     crate::wallet::instance::VoucherStatus::Quarantined { .. }
                 ));
                 assert!(matches!(

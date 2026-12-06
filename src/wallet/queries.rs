@@ -227,16 +227,28 @@ impl Wallet {
                     }
                     Err(_) => {
                         // SECURITY CHECK: Distinguish between outbound and inbound.
-                        // If we are the SENDER (e.g. we sent a split),
-                        // it is expected that we cannot read the guard (for the other recipient).
-                        let is_sender = tx.sender_id.as_deref() == Some(&identity.user_id);
+                        // If we are the SENDER (public or private split change), it is expected
+                        // that we cannot read the recipient's privacy_guard.
+                        let is_public_sender = tx.sender_id.as_deref() == Some(&identity.user_id);
+                        let is_private_change_sender = tx.sender_id.is_none()
+                            && tx.sender_remaining_amount.is_some()
+                            && tx.change_ephemeral_pub_hash.as_deref().is_some_and(|exp| {
+                                crate::wallet::transactions::derive_deterministic_change_key(
+                                    identity,
+                                    &tx.prev_hash,
+                                )
+                                .is_ok_and(|k| {
+                                    crate::services::crypto::get_hash(k.verifying_key().to_bytes())
+                                        == exp
+                                })
+                            });
 
                         // If we are the RECIPIENT (explicit or anonymous) but cannot decrypt,
                         // there is a data/key issue with a transaction addressed to us.
                         let is_recipient = tx.recipient_id == identity.user_id
                             || tx.recipient_id == crate::models::voucher::ANONYMOUS_ID;
 
-                        if is_sender {
+                        if is_public_sender || is_private_change_sender {
                             continue; // Outbound -> Continue search
                         } else if is_recipient {
                             // Inbound, but unreadable -> Abort (spoofing protection)
@@ -280,26 +292,28 @@ impl Wallet {
     ) -> Option<String> {
         let tx = voucher.transactions.last()?;
 
-        if let Some(id) = identity
-            && let Ok(key) = self.rederive_secret_seed(voucher, id)
-        {
-            let hash = crate::services::crypto::get_hash(key.verifying_key().to_bytes());
-            if Some(&hash) == tx.receiver_ephemeral_pub_hash.as_ref() {
-                return Some(tx.amount.clone());
-            } else if Some(&hash) == tx.change_ephemeral_pub_hash.as_ref() {
-                return Some(
-                    tx.sender_remaining_amount
-                        .clone()
-                        .unwrap_or_else(|| "0".to_string()),
-                );
-            } else {
-                // Identity derived an active key that matches neither output: fail closed.
-                return Some("0".to_string());
-            }
+        if let Some(id) = identity {
+            return match self.rederive_secret_seed(voucher, id) {
+                Ok(key) => {
+                    let hash = crate::services::crypto::get_hash(key.verifying_key().to_bytes());
+                    if Some(&hash) == tx.receiver_ephemeral_pub_hash.as_ref() {
+                        Some(tx.amount.clone())
+                    } else if Some(&hash) == tx.change_ephemeral_pub_hash.as_ref() {
+                        Some(
+                            tx.sender_remaining_amount
+                                .clone()
+                                .unwrap_or_else(|| "0".to_string()),
+                        )
+                    } else {
+                        // Identity derived an active key that matches neither output: fail closed.
+                        Some("0".to_string())
+                    }
+                }
+                Err(_) => Some("0".to_string()),
+            };
         }
 
-        let is_own_sender = tx.sender_id.as_ref() == Some(&self.profile.user_id)
-            || identity.is_some_and(|id| tx.sender_id.as_ref() == Some(&id.user_id));
+        let is_own_sender = tx.sender_id.as_ref() == Some(&self.profile.user_id);
         if is_own_sender && tx.sender_remaining_amount.is_some() {
             Some(
                 tx.sender_remaining_amount
@@ -312,6 +326,58 @@ impl Wallet {
         } else {
             Some(tx.amount.clone())
         }
+    }
+
+    /// Returns `true` iff `inst` is unconditionally spendable (active, non-expired, unredeemed,
+    /// not blocked by a pending/conflicted L2 send intent or upstream conflict, below max hop
+    /// depth, not issued by a `KnownOffender`, and not an own voucher in the consolidation zone).
+    pub fn is_instance_spendable(
+        &self,
+        local_id: &str,
+        inst: &crate::wallet::instance::VoucherInstance,
+        now: Option<&str>,
+    ) -> bool {
+        if !matches!(inst.effective_status(now), VoucherStatus::Active) {
+            return false;
+        }
+        if inst
+            .voucher
+            .transactions
+            .iter()
+            .any(|tx| tx.t_type == "redeem" || tx.t_type == "claim")
+        {
+            return false;
+        }
+        if self.assert_no_blocking_l2_intent(local_id).is_err()
+            || self.assert_no_upstream_conflict(&inst.voucher).is_err()
+        {
+            return false;
+        }
+        if inst.voucher.hop_depth() >= crate::models::voucher::MAX_PATH_DEPTH {
+            return false;
+        }
+        if inst
+            .voucher
+            .creator_profile
+            .id
+            .as_deref()
+            .is_some_and(|cid| {
+                matches!(
+                    self.check_reputation(cid),
+                    crate::models::conflict::TrustStatus::KnownOffender(_)
+                )
+            })
+        {
+            return false;
+        }
+        let is_eigen = inst.voucher.is_to_creator(&self.profile.user_id);
+        if is_eigen
+            && inst.voucher.transactions.len()
+                >= crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD
+        {
+            return false;
+        }
+        true
     }
 
     /// Returns aggregated balances across all active vouchers.
@@ -337,16 +403,9 @@ impl Wallet {
         // Value: (total_amount, standard_name)
         let mut balances: HashMap<AssetClass, (Decimal, String)> = HashMap::new();
 
-        for instance in self.voucher_store.vouchers.values() {
-            if matches!(instance.effective_status(None), VoucherStatus::Active) {
+        for (local_id, instance) in &self.voucher_store.vouchers {
+            if self.is_instance_spendable(local_id, instance, None) {
                 let voucher = &instance.voucher;
-                if voucher
-                    .transactions
-                    .iter()
-                    .any(|tx| tx.t_type == "redeem" || tx.t_type == "claim")
-                {
-                    continue;
-                }
                 let amount_str = self
                     .resolve_last_tx_spendable_amount(identity, voucher)
                     .unwrap_or_else(|| "0".to_string());
@@ -1416,6 +1475,14 @@ mod block_3d2_tests {
         let alice = &ACTORS.alice.identity;
         let mut wallet = setup_in_memory_wallet(alice);
 
+        let nonce_bytes = [7u8; 32];
+        let nonce_b58 = bs58::encode(nonce_bytes).into_string();
+        let holder_key =
+            crate::services::crypto::derive_holder_ephemeral_key(&alice.signing_key, &nonce_bytes)
+                .unwrap();
+        let holder_pub_hash =
+            crate::services::crypto::get_hash(holder_key.verifying_key().to_bytes());
+
         for (id, uuid, name, unit) in [
             (
                 "v-std-a",
@@ -1432,6 +1499,7 @@ mod block_3d2_tests {
         ] {
             let mut v = Voucher::default();
             v.voucher_id = id.into();
+            v.voucher_nonce = nonce_b58.clone();
             v.voucher_standard.uuid = uuid.into();
             v.voucher_standard.name = name.into();
             v.nominal_value = ValueDefinition {
@@ -1444,7 +1512,9 @@ mod block_3d2_tests {
             v.transactions.push(Transaction {
                 t_type: "init".into(),
                 amount: "25.00".into(),
+                sender_id: Some(alice.user_id.clone()),
                 recipient_id: alice.user_id.clone(),
+                receiver_ephemeral_pub_hash: Some(holder_pub_hash.clone()),
                 ..Default::default()
             });
             wallet.add_voucher_instance(id.into(), v, VoucherStatus::Active);
@@ -1453,6 +1523,7 @@ mod block_3d2_tests {
         // Same standard UUID & same test flag with mismatched stored unit label must aggregate into ONE AssetClass.
         let mut v_same_std = Voucher::default();
         v_same_std.voucher_id = "v-std-a-2".into();
+        v_same_std.voucher_nonce = nonce_b58;
         v_same_std.voucher_standard.uuid = "11111111-1111-1111-1111-111111111111".into();
         v_same_std.voucher_standard.name = "Minuto".into();
         v_same_std.nominal_value = ValueDefinition {
@@ -1465,7 +1536,9 @@ mod block_3d2_tests {
         v_same_std.transactions.push(Transaction {
             t_type: "init".into(),
             amount: "10.00".into(),
+            sender_id: Some(alice.user_id.clone()),
             recipient_id: alice.user_id.clone(),
+            receiver_ephemeral_pub_hash: Some(holder_pub_hash),
             ..Default::default()
         });
         wallet.add_voucher_instance("v-std-a-2".into(), v_same_std, VoucherStatus::Active);
@@ -1488,9 +1561,17 @@ mod block_3d2_tests {
         let alice = &ACTORS.alice.identity;
         let mut wallet = setup_in_memory_wallet(alice);
 
+        let nonce_bytes = [8u8; 32];
+        let holder_key =
+            crate::services::crypto::derive_holder_ephemeral_key(&alice.signing_key, &nonce_bytes)
+                .unwrap();
+        let holder_pub_hash =
+            crate::services::crypto::get_hash(holder_key.verifying_key().to_bytes());
+
         let (std_def, _) = create_custom_standard(&REGULAR_TEST_STANDARD.0, |_| {});
         let mut stale_expired = Voucher::default();
         stale_expired.voucher_id = "stale-exp-1".into();
+        stale_expired.voucher_nonce = bs58::encode(nonce_bytes).into_string();
         stale_expired.voucher_standard.uuid = std_def.immutable.identity.uuid.clone();
         stale_expired.voucher_standard.name = std_def.immutable.identity.name.clone();
         stale_expired.nominal_value = ValueDefinition {
@@ -1504,7 +1585,9 @@ mod block_3d2_tests {
         stale_expired.transactions.push(Transaction {
             t_type: "init".into(),
             amount: "50.00".into(),
+            sender_id: Some(alice.user_id.clone()),
             recipient_id: alice.user_id.clone(),
+            receiver_ephemeral_pub_hash: Some(holder_pub_hash),
             ..Default::default()
         });
 

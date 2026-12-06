@@ -71,7 +71,7 @@ pub(super) fn sanitize_display_name(raw: Option<String>) -> Option<String> {
 /// transaction's `prev_hash`.
 ///
 /// Delegates to the canonical implementation in `crate::services::crypto`.
-pub(super) fn derive_deterministic_change_key(
+pub(crate) fn derive_deterministic_change_key(
     identity: &UserIdentity,
     prev_hash: &str,
 ) -> Result<crate::services::crypto::EphemeralKey, VoucherCoreError> {

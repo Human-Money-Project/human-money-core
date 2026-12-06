@@ -27,9 +27,9 @@ impl SignatureBypassGuard {
     }
 }
 
-/// Attack invariant: equal timestamps `valid_until == creation_date` must satisfy
-/// the `<` date-order check (pass when standard min-duration is empty), while
-/// `valid_until < creation_date` (even by 1 second) must fail with `InvalidDateLogic`.
+/// Attack invariant (M7f): `valid_until` must be strictly after `creation_date`.
+/// `+1s` must pass validation, while `valid_until == creation_date` (zero-duration P0D)
+/// and `valid_until < creation_date` (`-1s`) must both fail with `InvalidDateLogic`.
 #[test]
 fn test_valid_until_matches_creation_date() {
     let (standard, _standard_hash, _, _, mut voucher, _) = setup_voucher_with_one_tx();
@@ -70,15 +70,32 @@ fn test_valid_until_matches_creation_date() {
         v.transactions[0].sender_identity_signature = id_sig;
     };
 
-    // Positive equality boundary: valid_until == creation_date must validate cleanly.
+    let creation_dt = chrono::DateTime::parse_from_rfc3339(&voucher.creation_date).unwrap();
+
+    // Positive strict boundary: valid_until == creation_date + 1s must validate cleanly.
+    let mut after_voucher = voucher.clone();
+    after_voucher.valid_until = (creation_dt + chrono::Duration::seconds(1)).to_rfc3339();
+    rebuild_init_hashes(&mut after_voucher);
+    SignatureBypassGuard::run(|| validate_voucher_against_standard(&after_voucher, &modified_std))
+        .expect("strictly later valid_until (+1s) must pass validation");
+
+    // Negative zero-duration boundary (M7f): valid_until == creation_date must fail with InvalidDateLogic.
     voucher.valid_until = voucher.creation_date.clone();
     rebuild_init_hashes(&mut voucher);
-
-    SignatureBypassGuard::run(|| validate_voucher_against_standard(&voucher, &modified_std))
-        .expect("equal valid_until == creation_date must pass validation");
+    let eq_res =
+        SignatureBypassGuard::run(|| validate_voucher_against_standard(&voucher, &modified_std));
+    assert!(
+        matches!(
+            eq_res,
+            Err(VoucherCoreError::Validation(
+                ValidationError::InvalidDateLogic { .. }
+            ))
+        ),
+        "Expected InvalidDateLogic when valid_until == creation_date, got: {:?}",
+        eq_res
+    );
 
     // Negative control: 1 second earlier must trigger ValidationError::InvalidDateLogic.
-    let creation_dt = chrono::DateTime::parse_from_rfc3339(&voucher.creation_date).unwrap();
     let mut earlier_voucher = voucher;
     earlier_voucher.valid_until = (creation_dt - chrono::Duration::seconds(1)).to_rfc3339();
     rebuild_init_hashes(&mut earlier_voucher);

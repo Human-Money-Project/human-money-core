@@ -63,15 +63,9 @@ impl PendingRestoreStatus {
                     VoucherStatus::Active
                 }
             }
-            Self::Incomplete { reasons } => {
-                if voucher.is_expired(None) {
-                    VoucherStatus::Expired
-                } else {
-                    VoucherStatus::Incomplete {
-                        reasons: reasons.clone(),
-                    }
-                }
-            }
+            Self::Incomplete { reasons } => VoucherStatus::Incomplete {
+                reasons: reasons.clone(),
+            },
         }
     }
 }
@@ -129,11 +123,7 @@ impl VoucherInstance {
     /// Dynamically treats overdue `Active` or `Incomplete` instances as `VoucherStatus::Expired`
     /// even when no login sweep ran (e.g., long-running sessions or skipped sweeps under drift).
     pub fn effective_status(&self, now: Option<&str>) -> VoucherStatus {
-        if matches!(
-            self.status,
-            VoucherStatus::Active | VoucherStatus::Incomplete { .. }
-        ) && self.voucher.is_expired(now)
-        {
+        if matches!(self.status, VoucherStatus::Active) && self.voucher.is_expired(now) {
             VoucherStatus::Expired
         } else {
             self.status.clone()

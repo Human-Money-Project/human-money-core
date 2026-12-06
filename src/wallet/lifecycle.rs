@@ -225,10 +225,8 @@ impl Wallet {
             )> = {
                 let mut expired = Vec::new();
                 for instance in wallet.voucher_store.vouchers.values() {
-                    if matches!(
-                        instance.status,
-                        VoucherStatus::Active | VoucherStatus::Incomplete { .. }
-                    ) && instance.voucher.is_expired(Some(&now_str))
+                    if matches!(instance.status, VoucherStatus::Active)
+                        && instance.voucher.is_expired(Some(&now_str))
                     {
                         let bff_data = crate::models::wallet_event::EventBffData {
                             display_currency: crate::wallet::format_bff_name(

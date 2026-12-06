@@ -47,7 +47,7 @@ pub fn validate_voucher_structure(
         })?
         .with_timezone(&chrono::Utc);
 
-    if valid_until_dt < creation_dt {
+    if valid_until_dt <= creation_dt {
         return Err(ValidationError::InvalidDateLogic {
             creation: voucher.creation_date.clone(),
             valid_until: voucher.valid_until.clone(),

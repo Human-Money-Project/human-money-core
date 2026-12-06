@@ -305,25 +305,7 @@ impl CliContext {
                         continue;
                     }
                     seen_uuids.insert(uuid.clone(), path.clone());
-                    let default_validity = def
-                        .mutable
-                        .app_config
-                        .default_validity_duration
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                        .or_else(|| {
-                            def.immutable
-                                .issuance
-                                .validity_duration_range
-                                .first()
-                                .cloned()
-                        })
-                        .or_else(|| {
-                            let min_v = &def.immutable.issuance.issuance_minimum_validity_duration;
-                            (!min_v.is_empty()).then(|| min_v.clone())
-                        });
+                    let default_validity = Self::extract_default_validity(&def);
                     let min_signatures = def
                         .immutable
                         .issuance
@@ -360,6 +342,27 @@ impl CliContext {
         Ok(loaded)
     }
 
+    fn extract_default_validity(def: &VoucherStandardDefinition) -> Option<String> {
+        def.mutable
+            .app_config
+            .default_validity_duration
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                def.immutable
+                    .issuance
+                    .validity_duration_range
+                    .first()
+                    .cloned()
+            })
+            .or_else(|| {
+                let min_v = &def.immutable.issuance.issuance_minimum_validity_duration;
+                (!min_v.is_empty()).then(|| min_v.clone())
+            })
+    }
+
     /// Builds the `HashMap<uuid, toml_content>` required by `AppService` transfer/receive operations.
     pub fn load_standards_toml_map(
         &self,
@@ -382,16 +385,7 @@ impl CliContext {
                         candidate_path.display()
                     )
                 })?;
-            let default_validity = def
-                .immutable
-                .issuance
-                .validity_duration_range
-                .first()
-                .cloned()
-                .or_else(|| {
-                    let min_v = &def.immutable.issuance.issuance_minimum_validity_duration;
-                    (!min_v.is_empty()).then(|| min_v.clone())
-                });
+            let default_validity = Self::extract_default_validity(&def);
             let min_signatures = def
                 .immutable
                 .issuance
@@ -759,6 +753,34 @@ mod tests {
             loaded[0].default_validity.as_deref(),
             Some("P3Y"),
             "load_standards must prefer mutable.app_config.default_validity_duration over range.first()"
+        );
+    }
+
+    #[test]
+    fn m7f_resolve_standard_direct_toml_prefers_default_validity_duration() {
+        let dir = tempfile::tempdir().unwrap();
+        let (std_def, _) = create_custom_standard(&REGULAR_TEST_STANDARD.0, |s| {
+            s.immutable.issuance.validity_duration_range = vec!["P1Y".into(), "P5Y".into()];
+            s.mutable.app_config.default_validity_duration = Some("P3Y".into());
+        });
+        let std_path = dir.path().join("direct.toml");
+        std::fs::write(&std_path, toml::to_string(&std_def).unwrap()).unwrap();
+
+        let ctx = super::CliContext::from_args(
+            Some(dir.path().to_path_buf()),
+            Some(dir.path().to_path_buf()),
+            None,
+            None,
+            false,
+            false,
+        );
+        let resolved = ctx
+            .resolve_standard(std_path.to_str().unwrap(), &[])
+            .unwrap();
+        assert_eq!(
+            resolved.default_validity.as_deref(),
+            Some("P3Y"),
+            "M7f: resolve_standard on direct .toml path must prefer default_validity_duration over range.first()"
         );
     }
 }

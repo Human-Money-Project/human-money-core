@@ -25,7 +25,6 @@ use std::collections::HashMap;
 use std::str::FromStr;
 
 use crate::models::profile::UserIdentity;
-use crate::wallet::instance::VoucherStatus;
 
 /// Maximum recipient-perspective WoT bonus in coin selection.
 pub const MAX_WOT_BONUS: i64 = 6_000;
@@ -394,8 +393,9 @@ fn rank_vouchers_internal(
 ) -> Vec<RankedVoucher> {
     let mut candidates: Vec<CandidateVoucher<'_>> = Vec::new();
 
+    let now_str = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     for (lid, inst) in &wallet.voucher_store.vouchers {
-        if !matches!(inst.status, VoucherStatus::Active) {
+        if !wallet.is_instance_spendable(lid, inst, Some(&now_str)) {
             continue;
         }
         if let Some(filter) = standard_uuid_filter
@@ -414,29 +414,9 @@ fn rank_vouchers_internal(
         {
             continue;
         }
-        if wallet.assert_no_blocking_l2_intent(lid).is_err()
-            || wallet.assert_no_upstream_conflict(&inst.voucher).is_err()
-        {
-            continue;
-        }
         let hop_depth = inst.voucher.hop_depth();
-        if hop_depth >= crate::models::voucher::MAX_PATH_DEPTH
-            || (hop_depth + 1 == crate::models::voucher::MAX_PATH_DEPTH
-                && (recipient_id.is_empty() || !inst.voucher.is_to_creator(recipient_id)))
-        {
-            continue;
-        }
-        if inst
-            .voucher
-            .creator_profile
-            .id
-            .as_deref()
-            .is_some_and(|cid| {
-                matches!(
-                    wallet.check_reputation(cid),
-                    crate::models::conflict::TrustStatus::KnownOffender(_)
-                )
-            })
+        if hop_depth + 1 == crate::models::voucher::MAX_PATH_DEPTH
+            && (recipient_id.is_empty() || !inst.voucher.is_to_creator(recipient_id))
         {
             continue;
         }
@@ -518,11 +498,21 @@ fn rank_vouchers_internal(
             && !recipient_id.is_empty()
             && !is_eigen
             && inst.voucher.is_guarantor_user_id(recipient_id);
-        let is_boomerang = if is_creator_return || is_guarantor_return {
+        let is_boomerang = if is_creator_return || is_guarantor_return || recipient_id.is_empty() {
             false
+        } else if let Some(id) = identity {
+            wallet
+                .get_voucher_source_sender(lid, id)
+                .ok()
+                .flatten()
+                .as_deref()
+                == Some(recipient_id)
         } else {
             let mut found_boomerang = false;
             for tx in inst.voucher.transactions.iter().rev() {
+                if tx.privacy_guard.is_some() && tx.sender_id.is_none() {
+                    break;
+                }
                 if tx.sender_identity_signature.is_some()
                     && let Some(ref sid) = tx.sender_id
                 {
@@ -1728,6 +1718,29 @@ mod tests {
         tx.sender_id = Some(bob_id.clone());
         tx.amount = "10.00".to_string();
         tx.sender_remaining_amount = Some("90.00".to_string());
+        let seed_arr = [0x42u8; 32];
+        let recv_key =
+            crate::services::crypto::derive_owned_ephemeral_key(&alice.signing_key, &seed_arr)
+                .unwrap();
+        let payload = crate::models::voucher::RecipientPayload {
+            next_key_seed: bs58::encode(seed_arr).into_string(),
+            sender_permanent_did: bob_id.clone(),
+            timestamp: 1_704_067_200,
+            input_key_seed: None,
+        };
+        tx.privacy_guard = Some(
+            crate::services::crypto::encrypt_recipient_payload(
+                &serde_json::to_vec(&payload).unwrap(),
+                &alice.signing_key.verifying_key(),
+            )
+            .unwrap(),
+        );
+        tx.receiver_ephemeral_pub_hash = Some(crate::services::crypto::get_hash(
+            recv_key.verifying_key().to_bytes(),
+        ));
+        tx.receiver_commitment_hash = Some(crate::services::crypto::get_hash(
+            recv_key.commitment_bytes().unwrap(),
+        ));
         v.transactions.push(tx);
 
         wallet.add_voucher_instance(

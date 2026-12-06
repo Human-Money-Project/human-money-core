@@ -460,10 +460,16 @@ pub fn handle_voucher(ctx: &CliContext, cmd: VoucherCommand) -> Result<()> {
                 let s_lower = status_req.to_lowercase();
                 if !matches!(
                     s_lower.as_str(),
-                    "active" | "incomplete" | "quarantined" | "archived" | "endorsed" | "expired"
+                    "active"
+                        | "pending_reconciliation"
+                        | "incomplete"
+                        | "quarantined"
+                        | "archived"
+                        | "endorsed"
+                        | "expired"
                 ) {
                     bail!(
-                        "Invalid status filter '{}'. Valid statuses: active, incomplete, quarantined, archived, endorsed, expired",
+                        "Invalid status filter '{}'. Valid statuses: active, pending_reconciliation, incomplete, quarantined, archived, endorsed, expired",
                         status_req
                     );
                 }
@@ -1306,5 +1312,52 @@ mod tests {
         ])
         .expect_err("E8: --with-l2-intents and --offline-only together must be rejected");
         assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn m7f_voucher_list_accepts_pending_reconciliation_status_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("wallets");
+        let std_dir = dir.path().join("standards");
+        std::fs::create_dir_all(&std_dir).unwrap();
+        let pw = "pw-cli-m7f";
+        let (mut svc, folder) = human_money_core::test_utils::setup_service_with_profile(
+            &data_dir,
+            &human_money_core::test_utils::ACTORS.alice,
+            "AliceCli",
+            pw,
+        );
+        svc.logout();
+
+        let ctx = crate::context::CliContext::from_args(
+            Some(data_dir),
+            Some(std_dir),
+            Some(pw.to_string()),
+            None,
+            true,
+            false,
+        );
+        let ok_res = super::handle_voucher(
+            &ctx,
+            super::VoucherCommand::List {
+                profile: folder.folder_name.clone(),
+                status: Some("pending_reconciliation".to_string()),
+                standard: None,
+            },
+        );
+        assert!(
+            ok_res.is_ok(),
+            "M7f: --status pending_reconciliation must be accepted by voucher list, got: {ok_res:?}"
+        );
+        let bad_err = super::handle_voucher(
+            &ctx,
+            super::VoucherCommand::List {
+                profile: folder.folder_name,
+                status: Some("bogus_status".to_string()),
+                standard: None,
+            },
+        )
+        .expect_err("unknown status filter must be rejected");
+        assert!(bad_err.to_string().contains("Invalid status filter"));
     }
 }

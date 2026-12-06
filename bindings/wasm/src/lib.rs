@@ -91,54 +91,91 @@ pub struct StandardDiagnosticResult {
     pub standard: Option<VoucherStandardDefinition>,
 }
 
-/// Sanitizes raw input by stripping Markdown code fences or surrounding text.
+/// Sanitizes raw input by stripping Markdown code fences or surrounding prose,
+/// while preserving already-valid TOML documents (including `# [header]` comments
+/// and embedded triple-backticks inside string values) verbatim.
 pub fn sanitize_toml_content(raw: &str) -> String {
     let text = raw.trim().replace("\r\n", "\n");
+    if text.is_empty() || toml::from_str::<toml::Value>(&text).is_ok() {
+        return text;
+    }
 
-    // Case 1: Markdown code fence ```toml ... ``` or ``` ... ```
-    if let Some(start_fence) = text.find("```") {
-        let after_start = &text[start_fence + 3..];
-        // Skip possible "toml" or language identifier on the same line
-        let content_start = if let Some(newline_pos) = after_start.find('\n') {
-            &after_start[newline_pos + 1..]
-        } else {
-            after_start
-        };
-
-        if let Some(end_fence) = content_start.find("```") {
-            let extracted = content_start[..end_fence].trim();
-            if !extracted.is_empty() {
-                return extracted.to_string();
-            }
+    // Case 1: Line-anchored Markdown code fence ```toml ... ``` or ``` ... ```
+    let lines: Vec<&str> = text.lines().collect();
+    if let Some(open_idx) = lines
+        .iter()
+        .position(|line| line.trim_start().starts_with("```"))
+        && let Some(rel_close) = lines[open_idx + 1..]
+            .iter()
+            .position(|line| line.trim_start().starts_with("```"))
+    {
+        let extracted = lines[open_idx + 1..open_idx + 1 + rel_close]
+            .join("\n")
+            .trim()
+            .to_string();
+        if !extracted.is_empty() {
+            return extracted;
         }
     }
 
-    // Case 2: Extract text starting from `schema_version = ...` (if present before '[')
-    // or from first section header '[' if present
-    if let Some(first_bracket) = text.find('[') {
-        let start_idx = text[..first_bracket]
-            .match_indices('\n')
-            .map(|(idx, _)| idx + 1)
-            .chain(std::iter::once(0))
-            .filter(|&line_start| {
-                text[line_start..first_bracket]
+    // Case 2: Extract starting from line-anchored `schema_version = ...` or `[section]`
+    // (never matching `[` inside comments or mid-line prose).
+    let start_line = lines
+        .iter()
+        .position(|line| {
+            let trimmed = line.trim_start();
+            trimmed.starts_with("schema_version")
+                && trimmed["schema_version".len()..]
                     .trim_start()
-                    .starts_with("schema_version")
-            })
-            .min()
-            .unwrap_or(first_bracket);
-        let candidate = text[start_idx..].trim();
-        // Check if there are trailing markdown blocks or fences
-        if let Some(end_fence) = candidate.find("```") {
-            let extracted = candidate[..end_fence].trim();
-            if !extracted.is_empty() {
-                return extracted.to_string();
-            }
+                    .starts_with('=')
+        })
+        .or_else(|| {
+            lines
+                .iter()
+                .position(|line| line.trim_start().starts_with('['))
+        });
+    if let Some(start_idx) = start_line {
+        let slice = &lines[start_idx..];
+        let end_idx = slice
+            .iter()
+            .position(|line| line.trim_start().starts_with("```"))
+            .unwrap_or(slice.len());
+        let candidate = slice[..end_idx].join("\n").trim().to_string();
+        if !candidate.is_empty() {
+            return candidate;
         }
-        return candidate.to_string();
     }
 
     text
+}
+
+/// Parses an optional mnemonic language name or ISO code into one of the 11 supported
+/// [`MnemonicLanguage`] variants (defaulting to [`MnemonicLanguage::English`] when omitted/empty).
+pub fn parse_mnemonic_language(language: Option<&str>) -> Result<MnemonicLanguage, String> {
+    let Some(raw) = language.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(MnemonicLanguage::English);
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "en" | "english" => Ok(MnemonicLanguage::English),
+        "de" | "german" | "deutsch" => Ok(MnemonicLanguage::German),
+        "fr" | "french" | "français" | "francais" => Ok(MnemonicLanguage::French),
+        "es" | "spanish" | "español" | "espanol" => Ok(MnemonicLanguage::Spanish),
+        "it" | "italian" | "italiano" => Ok(MnemonicLanguage::Italian),
+        "pt" | "portuguese" | "português" | "portugues" => Ok(MnemonicLanguage::Portuguese),
+        "cs" | "cz" | "czech" | "čeština" | "cestina" => Ok(MnemonicLanguage::Czech),
+        "ja" | "jp" | "japanese" => Ok(MnemonicLanguage::Japanese),
+        "ko" | "kr" | "korean" => Ok(MnemonicLanguage::Korean),
+        "zh-hans" | "zh_hans" | "zh-cn" | "zh_cn" | "chinese_simplified" | "chinesesimplified" => {
+            Ok(MnemonicLanguage::ChineseSimplified)
+        }
+        "zh-hant"
+        | "zh_hant"
+        | "zh-tw"
+        | "zh_tw"
+        | "chinese_traditional"
+        | "chinesetraditional" => Ok(MnemonicLanguage::ChineseTraditional),
+        _ => Err(format!("Unsupported mnemonic language: '{raw}'")),
+    }
 }
 
 /// Safely validates CEL expression without panicking even on malformed antlr tokens,
@@ -162,27 +199,33 @@ pub fn safe_validate_cel(expr: &str) -> Result<(), String> {
     }
 }
 
-/// Generates a new BIP-39 mnemonic phrase (12 or 24 words).
+/// Generates a new BIP-39 mnemonic phrase (12 or 24 words) in the requested language (default: English).
 #[wasm_bindgen]
-pub fn generate_mnemonic(word_count: u32) -> Result<String, JsError> {
-    crypto::generate_mnemonic(word_count as usize, MnemonicLanguage::English)
-        .map_err(|e| JsError::new(&e.to_string()))
+pub fn generate_mnemonic(word_count: u32, language: Option<String>) -> Result<String, JsError> {
+    let lang = parse_mnemonic_language(language.as_deref()).map_err(|e| JsError::new(&e))?;
+    crypto::generate_mnemonic(word_count as usize, lang).map_err(|e| JsError::new(&e.to_string()))
 }
 
-/// Validates a BIP-39 mnemonic phrase in English.
+/// Validates a BIP-39 mnemonic phrase in the requested language (default: English).
 #[wasm_bindgen]
-pub fn validate_mnemonic(phrase: &str) -> Result<bool, JsError> {
-    match crypto::validate_mnemonic_phrase(phrase, MnemonicLanguage::English) {
+pub fn validate_mnemonic(phrase: &str, language: Option<String>) -> Result<bool, JsError> {
+    let lang = parse_mnemonic_language(language.as_deref()).map_err(|e| JsError::new(&e))?;
+    match crypto::validate_mnemonic_phrase(phrase, lang) {
         Ok(()) => Ok(true),
         Err(e) => Err(JsError::new(&e)),
     }
 }
 
-/// Derives the `did:key` issuer ID from a given mnemonic and optional passphrase / extra words.
+/// Derives the `did:key` issuer ID from a given mnemonic, optional passphrase, and optional language (default: English).
 #[wasm_bindgen]
-pub fn derive_issuer_id(mnemonic: &str, passphrase: Option<String>) -> Result<String, JsError> {
+pub fn derive_issuer_id(
+    mnemonic: &str,
+    passphrase: Option<String>,
+    language: Option<String>,
+) -> Result<String, JsError> {
+    let lang = parse_mnemonic_language(language.as_deref()).map_err(|e| JsError::new(&e))?;
     let pass = passphrase.as_deref().filter(|p| !p.is_empty());
-    let (public_key, _) = crypto::derive_ed25519_keypair(mnemonic, pass, MnemonicLanguage::English)
+    let (public_key, _) = crypto::derive_ed25519_keypair(mnemonic, pass, lang)
         .map_err(|e| JsError::new(&e.to_string()))?;
 
     crypto::create_user_id(&public_key).map_err(|e| JsError::new(&e.to_string()))
@@ -295,13 +338,13 @@ pub fn parse_and_diagnose_standard(raw_input: &str) -> Result<String, JsError> {
         // Sort CEL diagnostics by rule_id for deterministic order
         cel_diagnostics.sort_by(|a, b| a.rule_id.cmp(&b.rule_id));
 
-        // 4. Check Signature and invariants if signed
+        // 4. Check Signature and invariants independently if signed
         let is_signed = standard.signature.is_some();
         let (signature_valid, issuer_id) = if standard.signature.is_some() {
             if let Err(e) = standard.validate_invariants() {
                 errors.push(format!("Invariante verletzt: {}", e));
             }
-            let is_valid = VoucherStandardDefinition::from_toml(&clean_toml).is_ok();
+            let is_valid = matches!(standard.verify_signature(), Ok(true));
             let id_opt = (!standard.immutable.identity.issuer_id.is_empty())
                 .then(|| standard.immutable.identity.issuer_id.clone());
             (Some(is_valid), id_opt)
@@ -416,16 +459,17 @@ fn sign_standard_impl(
     standard_json: &str,
     mnemonic: &str,
     passphrase: Option<String>,
+    language: Option<&str>,
 ) -> Result<String, String> {
     // 1. Parse JSON standard definition
     let mut standard: VoucherStandardDefinition =
         serde_json::from_str(standard_json).map_err(|e| format!("Invalid standard JSON: {}", e))?;
 
     // 2. Validate mnemonic and derive Ed25519 keypair
+    let lang = parse_mnemonic_language(language)?;
     let pass = passphrase.as_deref().filter(|p| !p.is_empty());
-    let (public_key, signing_key) =
-        crypto::derive_ed25519_keypair(mnemonic, pass, MnemonicLanguage::English)
-            .map_err(|e| format!("Key derivation error: {}", e))?;
+    let (public_key, signing_key) = crypto::derive_ed25519_keypair(mnemonic, pass, lang)
+        .map_err(|e| format!("Key derivation error: {}", e))?;
 
     let issuer_id = crypto::create_user_id(&public_key)
         .map_err(|e| format!("Issuer ID generation error: {}", e))?;
@@ -458,15 +502,17 @@ fn sign_standard_impl(
     serde_json::to_string(&result).map_err(|e| format!("JSON response error: {}", e))
 }
 
-/// Signs a VoucherStandardDefinition JSON string using an Ed25519 key derived from a mnemonic phrase and optional passphrase.
+/// Signs a VoucherStandardDefinition JSON string using an Ed25519 key derived from a mnemonic phrase, optional passphrase, and optional language (default: English).
 /// Returns a JSON string containing the final signed TOML, signature, issuer_id, and logic_hash.
 #[wasm_bindgen]
 pub fn sign_standard(
     standard_json: &str,
     mnemonic: &str,
     passphrase: Option<String>,
+    language: Option<String>,
 ) -> Result<String, JsError> {
-    sign_standard_impl(standard_json, mnemonic, passphrase).map_err(|e| JsError::new(&e))
+    sign_standard_impl(standard_json, mnemonic, passphrase, language.as_deref())
+        .map_err(|e| JsError::new(&e))
 }
 
 /// Verifies a signed standard TOML string and returns logic_hash and issuer details.
@@ -697,9 +743,13 @@ name = "Future Standard"
 
         let mut std_zero = std_v1.clone();
         std_zero.schema_version = 0;
-        let err_zero =
-            sign_standard_impl(&serde_json::to_string(&std_zero).unwrap(), mnemonic, None)
-                .unwrap_err();
+        let err_zero = sign_standard_impl(
+            &serde_json::to_string(&std_zero).unwrap(),
+            mnemonic,
+            None,
+            None,
+        )
+        .unwrap_err();
         assert!(
             err_zero.contains("Invalid voucher_standard schema_version 0"),
             "sign_standard_impl must reject schema_version 0, got: {err_zero}"
@@ -707,16 +757,20 @@ name = "Future Standard"
 
         let mut std_future = std_v1.clone();
         std_future.schema_version = 2;
-        let err_future =
-            sign_standard_impl(&serde_json::to_string(&std_future).unwrap(), mnemonic, None)
-                .unwrap_err();
+        let err_future = sign_standard_impl(
+            &serde_json::to_string(&std_future).unwrap(),
+            mnemonic,
+            None,
+            None,
+        )
+        .unwrap_err();
         assert!(
             err_future.contains("Unsupported") && err_future.contains("voucher_standard"),
             "sign_standard_impl must reject schema_version 2, got: {err_future}"
         );
 
         let valid_json = serde_json::to_string(&std_v1).unwrap();
-        let out_json = sign_standard_impl(&valid_json, mnemonic, None).unwrap();
+        let out_json = sign_standard_impl(&valid_json, mnemonic, None, None).unwrap();
         let parsed: SignStandardResult = serde_json::from_str(&out_json).unwrap();
         let verified_json = verify_standard(&parsed.toml).unwrap();
         let verified: VerifyStandardResult = serde_json::from_str(&verified_json).unwrap();
@@ -742,5 +796,100 @@ name = "Future Standard"
             Some("10"),
             "StandardSummary must expose exact min_transfer_amount when set in standard"
         );
+    }
+
+    #[test]
+    fn m7e_sanitize_preserves_valid_toml_with_header_brackets_and_backticks() {
+        let valid_toml = "# [v1] Official Standard Header\nschema_version = 1\n\n[mutable.i18n.en]\ndescription = \"\"\"\nExample:\n```text\nhello\n```\n\"\"\"\n";
+        let clean = sanitize_toml_content(valid_toml);
+        assert_eq!(
+            clean,
+            valid_toml.trim(),
+            "M7e: valid TOML containing header [brackets] or triple-backticks in strings must not be mangled"
+        );
+    }
+
+    #[test]
+    fn m7e_parse_and_diagnose_separates_valid_signature_from_invariant_error() {
+        let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        let signed_toml = include_str!("../../../voucher_standards/freetaler_v1/standard.toml");
+        let (mut std_def, _) = VoucherStandardDefinition::from_toml(signed_toml).unwrap();
+        let (pk, sk) =
+            crypto::derive_ed25519_keypair(mnemonic, None, MnemonicLanguage::English).unwrap();
+        std_def.immutable.identity.issuer_id = crypto::create_user_id(&pk).unwrap();
+        // Inject a broken CEL rule, then cryptographically sign the standard so signature IS valid
+        // while invariants/CEL fail.
+        std_def.immutable.custom_rules.insert(
+            "bad_rule".to_string(),
+            human_money_core::models::voucher_standard_definition::DynamicRule {
+                expression: "Voucher.amount <<<<< '1'".to_string(),
+                message: "Broken".to_string(),
+            },
+        );
+        std_def.sign(&sk).unwrap();
+        let signed_bad_cel_toml = toml::to_string_pretty(&std_def).unwrap();
+
+        let diag_json = parse_and_diagnose_standard(&signed_bad_cel_toml).unwrap();
+        let diag: StandardDiagnosticResult = serde_json::from_str(&diag_json).unwrap();
+        assert!(diag.is_signed);
+        assert!(
+            !diag.valid,
+            "broken CEL rule must keep overall valid == false"
+        );
+        assert_eq!(
+            diag.signature_valid,
+            Some(true),
+            "M7e: cryptographically valid signature must report signature_valid == Some(true) despite CEL/invariant error"
+        );
+        assert!(
+            !diag
+                .errors
+                .iter()
+                .any(|e| e.contains("Signatur ist ungültig")),
+            "M7e: must not emit misleading invalid-signature error when signature is valid: {:?}",
+            diag.errors
+        );
+    }
+
+    #[test]
+    fn m7e_mnemonic_functions_support_all_11_languages_and_german_signing() {
+        for (code, expected) in [
+            ("en", MnemonicLanguage::English),
+            ("de", MnemonicLanguage::German),
+            ("fr", MnemonicLanguage::French),
+            ("es", MnemonicLanguage::Spanish),
+            ("it", MnemonicLanguage::Italian),
+            ("pt", MnemonicLanguage::Portuguese),
+            ("cs", MnemonicLanguage::Czech),
+            ("ja", MnemonicLanguage::Japanese),
+            ("ko", MnemonicLanguage::Korean),
+            ("zh-hans", MnemonicLanguage::ChineseSimplified),
+            ("zh-hant", MnemonicLanguage::ChineseTraditional),
+        ] {
+            assert_eq!(parse_mnemonic_language(Some(code)).unwrap(), expected);
+        }
+        assert_eq!(
+            parse_mnemonic_language(None).unwrap(),
+            MnemonicLanguage::English
+        );
+        let err_lang = parse_mnemonic_language(Some("klingon")).unwrap_err();
+        assert!(err_lang.contains("Unsupported mnemonic language"));
+
+        let german_phrase = crypto::generate_mnemonic(12, MnemonicLanguage::German).unwrap();
+        assert!(crypto::validate_mnemonic_phrase(&german_phrase, MnemonicLanguage::German).is_ok());
+
+        let signed_toml = include_str!("../../../voucher_standards/freetaler_v1/standard.toml");
+        let (std_v1, _) = VoucherStandardDefinition::from_toml(signed_toml).unwrap();
+        let out_json = sign_standard_impl(
+            &serde_json::to_string(&std_v1).unwrap(),
+            &german_phrase,
+            None,
+            Some("german"),
+        )
+        .expect("M7e: German mnemonic must sign standards cleanly");
+        let signed: SignStandardResult = serde_json::from_str(&out_json).unwrap();
+        let verified: VerifyStandardResult =
+            serde_json::from_str(&verify_standard(&signed.toml).unwrap()).unwrap();
+        assert!(verified.valid);
     }
 }

@@ -1255,7 +1255,7 @@ fn audit_00_wildcard_41_saturating_add_must_not_hide_overflow() {
             t_type: "init".to_string(),
             t_time: "2026-01-01T00:00:01Z".to_string(),
             prev_hash: get_hash(format!("w41-prev-{nonce_byte}").as_bytes()),
-            sender_id: Some("did:key:zOtherCreator".to_string()),
+            sender_id: Some(alice.user_id.clone()),
             recipient_id: alice.user_id.clone(),
             amount: half_plus.to_string(),
             receiver_ephemeral_pub_hash: Some(get_hash(holder_pk)),

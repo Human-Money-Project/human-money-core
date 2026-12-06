@@ -370,6 +370,27 @@ fn build_synthetic_voucher(
         });
     }
 
+    let alice = &ACTORS.alice.identity;
+    let seed_arr = [0x33u8; 32];
+    let recv_key = human_money_core::services::crypto::derive_owned_ephemeral_key(
+        &alice.signing_key,
+        &seed_arr,
+    )
+    .unwrap();
+    let recv_pub_hash = get_hash(recv_key.verifying_key().to_bytes());
+    let recv_commit_hash = get_hash(recv_key.commitment_bytes().unwrap());
+    let payload = human_money_core::models::voucher::RecipientPayload {
+        sender_permanent_did: prev_sender_id.to_string(),
+        timestamp: 1_717_200_000,
+        next_key_seed: bs58::encode(seed_arr).into_string(),
+        input_key_seed: None,
+    };
+    let guard = human_money_core::services::crypto::encrypt_recipient_payload(
+        &serde_json::to_vec(&payload).unwrap(),
+        &alice.signing_key.verifying_key(),
+    )
+    .unwrap();
+
     for i in 0..tx_count {
         let is_last = i + 1 == tx_count;
         v.transactions.push(Transaction {
@@ -388,6 +409,9 @@ fn build_synthetic_voucher(
             sender_identity_signature: Some("sig".to_string()),
             recipient_id: "dummy".to_string(),
             amount: "20.00".to_string(),
+            privacy_guard: is_last.then(|| guard.clone()),
+            receiver_ephemeral_pub_hash: is_last.then(|| recv_pub_hash.clone()),
+            receiver_commitment_hash: is_last.then(|| recv_commit_hash.clone()),
             ..Default::default()
         });
     }

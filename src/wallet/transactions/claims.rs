@@ -221,7 +221,7 @@ impl Wallet {
             L2TransferMode::DurableIntent(pow_base_bits) => {
                 if claim_voucher.layer2_anchor.is_some() {
                     Some(temp_wallet.stage_l2_send_intent_with_change(
-                        &claim_local_id,
+                        local_instance_id,
                         &claim_voucher,
                         pow_base_bits,
                         change_local_id_opt,

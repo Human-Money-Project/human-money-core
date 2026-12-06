@@ -564,6 +564,13 @@ impl Voucher {
         } else {
             initial_valid_until_dt
         };
+        if final_valid_until_dt <= creation_dt {
+            return Err(VoucherCoreError::InvalidValidityDuration(format!(
+                "Final validity ({}) must be strictly after creation_date ({}).",
+                final_valid_until_dt.to_rfc3339(),
+                creation_dt.to_rfc3339()
+            )));
+        }
         if let Some(required_end_dt) = min_required_end_dt
             && final_valid_until_dt <= required_end_dt
         {
