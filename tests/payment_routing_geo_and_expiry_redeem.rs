@@ -1054,11 +1054,21 @@ fn create_backdated_signed_voucher(
         created_ms,
         init_tx.deletable_at.as_deref(),
         "",
+        v.non_redeemable_test_voucher,
     );
     init_tx.layer2_signature =
         Some(bs58::encode(sign_ed25519(&gen_sec, &payload_hash).to_bytes()).into_string());
-    init_tx.sender_identity_signature =
-        Some(bs58::encode(sign_ed25519(&creator.signing_key, &t_id_32).to_bytes()).into_string());
+    init_tx.sender_identity_signature = Some(
+        bs58::encode(
+            human_money_core::services::crypto::sign_ed25519_domain(
+                &creator.signing_key,
+                human_money_core::services::crypto::SIG_DOMAIN_TX_SENDER,
+                &t_id_32,
+            )
+            .to_bytes(),
+        )
+        .into_string(),
+    );
 
     let init_tx_hash = get_hash(to_canonical_json(&init_tx).unwrap());
     let mut creator_sig = VoucherSignature {
@@ -1073,7 +1083,12 @@ fn create_backdated_signed_voucher(
     };
     creator_sig.signature_id = creator_sig.calculate_signature_id(&init_tx_hash).unwrap();
     creator_sig.signature = bs58::encode(
-        sign_ed25519(&creator.signing_key, creator_sig.signature_id.as_bytes()).to_bytes(),
+        human_money_core::services::crypto::sign_ed25519_domain(
+            &creator.signing_key,
+            human_money_core::services::crypto::SIG_DOMAIN_VOUCHER_SIG,
+            creator_sig.signature_id.as_bytes(),
+        )
+        .to_bytes(),
     )
     .into_string();
 
@@ -1784,4 +1799,221 @@ fn test_l2_partial_return_to_creator_in_time_firewall_stages_two_lock_entries_wi
         })
         .unwrap();
     drop(f.alice);
+}
+
+#[test]
+fn e1_courtesy_redeem_boundary_180d_exact_allowed_before_rejected_at_cutoff() {
+    struct ResetMockTime;
+    impl Drop for ResetMockTime {
+        fn drop(&mut self) {
+            human_money_core::services::utils::set_mock_time(None);
+        }
+    }
+    let _reset = ResetMockTime;
+
+    let alice = &ACTORS.alice.identity;
+    let bob = &ACTORS.bob.identity;
+    let (std_def, standards_map, alice_w, mut bob_w, bob_lid) =
+        setup_expired_voucher_for_bob(VoucherStatus::Expired);
+    let voucher = bob_w.voucher_store.vouchers[&bob_lid].voucher.clone();
+    let valid_until_dt = chrono::DateTime::parse_from_rfc3339(&voucher.valid_until)
+        .unwrap()
+        .with_timezone(&Utc);
+
+    // 1. Positive control at valid_until + 180d - 1s: allowed across L1, Wallet, Validation & Creator Ingress
+    let before_cutoff = valid_until_dt + Duration::days(180) - Duration::seconds(1);
+    human_money_core::services::utils::set_mock_time(Some(
+        before_cutoff.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+    ));
+    let mut bob_w_ok = bob_w.clone();
+    let ok_bundle = bob_w_ok
+        .execute_multi_transfer_and_bundle(
+            bob,
+            &standards_map,
+            MultiTransferRequest {
+                recipient_id: alice.user_id.clone(),
+                sources: vec![SourceTransfer {
+                    local_instance_id: bob_lid.clone(),
+                    amount_to_send: "60.00".into(),
+                }],
+                notes: None,
+                sender_profile_name: None,
+                use_privacy_mode: None,
+                wot_sync_json: None,
+                contact_card_json: None,
+            },
+            None,
+        )
+        .expect("E1: courtesy redeem 1s before 180d cutoff must succeed");
+    let mut alice_w_ok = alice_w.clone();
+    alice_w_ok
+        .process_encrypted_transaction_bundle(alice, &ok_bundle.bundle_bytes, None, &standards_map)
+        .expect("E1: creator ingress 1s before 180d cutoff must succeed");
+
+    // 2. Negative control at exact valid_until + 180d: rejected at L1, Wallet & chain verification
+    let at_cutoff = valid_until_dt + Duration::days(180);
+    human_money_core::services::utils::set_mock_time(Some(
+        at_cutoff.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+    ));
+
+    let wallet_err = bob_w
+        .execute_multi_transfer_and_bundle(
+            bob,
+            &standards_map,
+            MultiTransferRequest {
+                recipient_id: alice.user_id.clone(),
+                sources: vec![SourceTransfer {
+                    local_instance_id: bob_lid,
+                    amount_to_send: "60.00".into(),
+                }],
+                notes: None,
+                sender_profile_name: None,
+                use_privacy_mode: None,
+                wot_sync_json: None,
+                contact_card_json: None,
+            },
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(
+        wallet_err,
+        VoucherCoreError::VoucherNotActive(VoucherStatus::Expired),
+        "E1: courtesy redeem at exact valid_until + 180d must be rejected by Wallet"
+    );
+
+    let l1_err = Voucher::create_redeem_transaction(
+        &voucher,
+        &std_def,
+        &bob.user_id,
+        &bob.signing_key,
+        bob_w.rederive_secret_seed(&voucher, bob).unwrap(),
+        &alice.user_id,
+        "60.00",
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            l1_err,
+            VoucherCoreError::Validation(ValidationError::VoucherExpired { .. })
+        ),
+        "E1: L1 create_redeem_transaction at exact 180d cutoff must fail VoucherExpired, got: {l1_err:?}"
+    );
+
+    // Crafted redeem whose t_time is exact cutoff fails verify_transactions/validate_voucher_against_standard
+    let mut crafted = bob_w_ok
+        .voucher_store
+        .vouchers
+        .values()
+        .find(|inst| {
+            inst.voucher
+                .transactions
+                .last()
+                .is_some_and(|t| t.t_type == "redeem")
+        })
+        .expect("redeemed voucher from positive control")
+        .voucher
+        .clone();
+    crafted.transactions.last_mut().unwrap().t_time =
+        at_cutoff.to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+    let chain_err =
+        human_money_core::services::voucher_validation::verify_transactions(&crafted, &std_def)
+            .unwrap_err();
+    assert!(
+        matches!(
+            chain_err,
+            VoucherCoreError::Validation(ValidationError::VoucherExpired { .. })
+        ),
+        "E1: historical chain verification must reject redeem with t_time >= valid_until + 180d, got: {chain_err:?}"
+    );
+    assert!(alice_w_ok.voucher_store.vouchers.values().any(|inst| {
+        inst.voucher
+            .transactions
+            .last()
+            .is_some_and(|t| t.t_type == "redeem")
+    }));
+}
+
+#[test]
+fn e1_backdated_courtesy_redeem_delivered_after_180d_rejected_at_ingress_while_historical_validation_remains_ok()
+ {
+    struct ResetMockTime;
+    impl Drop for ResetMockTime {
+        fn drop(&mut self) {
+            human_money_core::services::utils::set_mock_time(None);
+        }
+    }
+    let _reset = ResetMockTime;
+
+    let alice = &ACTORS.alice.identity;
+    let bob = &ACTORS.bob.identity;
+    let (std_def, standards_map, mut alice_w, mut bob_w, bob_lid) =
+        setup_expired_voucher_for_bob(VoucherStatus::Expired);
+    let voucher = bob_w.voucher_store.vouchers[&bob_lid].voucher.clone();
+    let valid_until_dt = chrono::DateTime::parse_from_rfc3339(&voucher.valid_until)
+        .unwrap()
+        .with_timezone(&Utc);
+
+    // Honestly redeem at valid_until + 179d
+    let redeem_time = valid_until_dt + Duration::days(179);
+    human_money_core::services::utils::set_mock_time(Some(
+        redeem_time.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+    ));
+    let redeem_bundle = bob_w
+        .execute_multi_transfer_and_bundle(
+            bob,
+            &standards_map,
+            MultiTransferRequest {
+                recipient_id: alice.user_id.clone(),
+                sources: vec![SourceTransfer {
+                    local_instance_id: bob_lid,
+                    amount_to_send: "60.00".into(),
+                }],
+                notes: None,
+                sender_profile_name: None,
+                use_privacy_mode: None,
+                wot_sync_json: None,
+                contact_card_json: None,
+            },
+            None,
+        )
+        .unwrap();
+    let redeemed_voucher = bob_w
+        .voucher_store
+        .vouchers
+        .values()
+        .find(|inst| {
+            inst.voucher
+                .transactions
+                .last()
+                .is_some_and(|t| t.t_type == "redeem")
+        })
+        .unwrap()
+        .voucher
+        .clone();
+
+    // Advance clock past grace (+400d): historical validation must still succeed...
+    let after_grace = valid_until_dt + Duration::days(400);
+    human_money_core::services::utils::set_mock_time(Some(
+        after_grace.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+    ));
+    validate_voucher_against_standard(&redeemed_voucher, &std_def)
+        .expect("E1: historical courtesy redeem created inside 180d must remain valid after 400d");
+
+    // ...but late delivery to creator at valid_until + 180d / +400d must be rejected at ingress
+    let ingress_err = alice_w
+        .process_encrypted_transaction_bundle(
+            alice,
+            &redeem_bundle.bundle_bytes,
+            None,
+            &standards_map,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            ingress_err,
+            VoucherCoreError::Validation(ValidationError::VoucherExpired { .. })
+        ),
+        "E1: creator ingress after 180d grace must reject past-grace/backdated redeem with VoucherExpired, got: {ingress_err:?}"
+    );
 }

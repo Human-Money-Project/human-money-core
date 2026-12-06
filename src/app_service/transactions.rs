@@ -260,7 +260,12 @@ impl AppService {
         })
     }
 
-    /// Creates a transfer bundle for one or more transactions and saves the new wallet state.
+    /// Creates a **strictly offline-only (`L2TransferMode::Offline`)** transfer bundle for one or
+    /// more transactions and saves the new wallet state.
+    ///
+    /// Stages **no** durable Layer-2 Sync Lock intents, even for vouchers with `layer2_anchor.is_some()`.
+    /// L2-anchored hosts and CLIs MUST use [`AppService::create_transfer_bundle_with_l2_intents`] or
+    /// [`AppService::create_transfer_bundle_with_l2_intents_and_companions`].
     pub fn create_transfer_bundle(
         &mut self,
         request: MultiTransferRequest,

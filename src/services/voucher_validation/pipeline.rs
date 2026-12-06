@@ -467,9 +467,10 @@ impl ValidationPipeline {
                 .into());
             }
 
-            if voucher.is_expired(None)
-                && !(last_tx.t_type == "redeem" && voucher.is_to_creator(own_user_id))
-            {
+            let is_valid_courtesy_redeem = last_tx.t_type == "redeem"
+                && voucher.is_to_creator(own_user_id)
+                && !voucher.is_past_courtesy_redeem_grace(None);
+            if voucher.is_expired(None) && !is_valid_courtesy_redeem {
                 return Err(ValidationError::VoucherExpired {
                     valid_until: voucher.valid_until.clone(),
                     tx_time: last_tx.t_time.clone(),

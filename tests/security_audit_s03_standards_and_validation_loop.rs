@@ -15,8 +15,10 @@ use human_money_core::models::voucher::{
 use human_money_core::models::voucher_standard_definition::{DynamicRule, PrivacyMode};
 use human_money_core::services::conflict_manager::encrypt_transaction_timestamp;
 use human_money_core::services::crypto::{
-    EphemeralKey, decode_bs58_fixed, derive_ephemeral_key_pair, derive_stealth_output_pair,
+    EphemeralKey, SIG_DOMAIN_STANDARD, SIG_DOMAIN_TX_SENDER, SIG_DOMAIN_VOUCHER_SIG,
+    decode_bs58_fixed, derive_ephemeral_key_pair, derive_stealth_output_pair,
     encrypt_recipient_payload, get_ds_tag, get_hash, get_hash_from_slices, sign_ed25519,
+    sign_ed25519_domain,
 };
 use human_money_core::services::dynamic_policy_engine::{DynamicPolicyEngine, PolicyEngineError};
 use human_money_core::services::l2_gateway::{
@@ -539,11 +541,16 @@ fn s03_f4_validation_rejects_spoofed_standard_name_and_whitespace_test_prefix() 
         created_ms,
         voucher.transactions[0].deletable_at.as_deref(),
         "",
+        voucher.non_redeemable_test_voucher,
     );
     voucher.transactions[0].layer2_signature =
         Some(bs58::encode(sign_ed25519(&genesis_secret, &l2_hash).to_bytes()).into_string());
-    voucher.transactions[0].sender_identity_signature =
-        Some(bs58::encode(sign_ed25519(&creator.signing_key, &t_id_32).to_bytes()).into_string());
+    voucher.transactions[0].sender_identity_signature = Some(
+        bs58::encode(
+            sign_ed25519_domain(&creator.signing_key, SIG_DOMAIN_TX_SENDER, &t_id_32).to_bytes(),
+        )
+        .into_string(),
+    );
     let init_tx_hash = get_hash(to_canonical_json(&voucher.transactions[0]).unwrap());
     let mut csig = VoucherSignature {
         voucher_id: voucher.voucher_id.clone(),
@@ -556,9 +563,15 @@ fn s03_f4_validation_rejects_spoofed_standard_name_and_whitespace_test_prefix() 
         statement: None,
     };
     csig.signature_id = csig.calculate_signature_id(&init_tx_hash).unwrap();
-    csig.signature =
-        bs58::encode(sign_ed25519(&creator.signing_key, csig.signature_id.as_bytes()).to_bytes())
-            .into_string();
+    csig.signature = bs58::encode(
+        sign_ed25519_domain(
+            &creator.signing_key,
+            SIG_DOMAIN_VOUCHER_SIG,
+            csig.signature_id.as_bytes(),
+        )
+        .to_bytes(),
+    )
+    .into_string();
     voucher.signatures = vec![csig];
 
     let res_name = validate_voucher_against_standard(&voucher, standard);
@@ -742,12 +755,17 @@ fn build_signed_crafted_tx(
         parse_timestamp_ms(&tx.t_time).unwrap(),
         tx.deletable_at.as_deref(),
         &guard_hash,
+        voucher.non_redeemable_test_voucher,
     );
     tx.layer2_signature =
         Some(bs58::encode(sender_eph_key.sign(&payload_hash).to_bytes()).into_string());
     if tx.sender_id.is_some() {
-        tx.sender_identity_signature =
-            Some(bs58::encode(sign_ed25519(sender_perm_sk, &t_id_32).to_bytes()).into_string());
+        tx.sender_identity_signature = Some(
+            bs58::encode(
+                sign_ed25519_domain(sender_perm_sk, SIG_DOMAIN_TX_SENDER, &t_id_32).to_bytes(),
+            )
+            .into_string(),
+        );
     }
     tx
 }
@@ -1226,7 +1244,11 @@ fn s03_f7_standard_issuer_id_and_rounding_bound_to_immutable_hash() {
     forged.mutable.metadata.issuer_name = "Forged Name".to_string();
     forged.signature = None;
     let hash_to_sign = get_hash(to_canonical_json(&forged).unwrap());
-    let foreign_sig = sign_ed25519(&alice.signing_key, hash_to_sign.as_bytes());
+    let foreign_sig = human_money_core::services::crypto::sign_ed25519_domain(
+        &alice.signing_key,
+        SIG_DOMAIN_STANDARD,
+        hash_to_sign.as_bytes(),
+    );
     forged.signature = Some(
         human_money_core::models::voucher_standard_definition::SignatureBlock {
             signature: bs58::encode(foreign_sig.to_bytes()).into_string(),
@@ -1253,7 +1275,11 @@ fn s03_f7_standard_issuer_id_and_rounding_bound_to_immutable_hash() {
     swapped_issuer.immutable.identity.issuer_id = alice.user_id.clone();
     swapped_issuer.signature = None;
     let swapped_sign_hash = get_hash(to_canonical_json(&swapped_issuer).unwrap());
-    let alice_sig = sign_ed25519(&alice.signing_key, swapped_sign_hash.as_bytes());
+    let alice_sig = human_money_core::services::crypto::sign_ed25519_domain(
+        &alice.signing_key,
+        SIG_DOMAIN_STANDARD,
+        swapped_sign_hash.as_bytes(),
+    );
     swapped_issuer.signature = Some(
         human_money_core::models::voucher_standard_definition::SignatureBlock {
             signature: bs58::encode(alice_sig.to_bytes()).into_string(),

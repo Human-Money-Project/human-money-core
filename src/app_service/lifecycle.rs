@@ -528,8 +528,10 @@ impl AppService {
         Ok(())
     }
 
-    /// Recovers a wallet using the mnemonic phrase and sets a new password, clearing any lock reason
-    /// and advancing the seal epoch.
+    /// Recovers a wallet using the mnemonic phrase and sets a new password, lifting `ForkDetected`
+    /// (or recovering a missing/unlocked seal) and advancing the seal epoch.
+    /// Hard-locks (`SupersededByHandover`, `ConcurrentCloneDetected`) fail closed and require
+    /// backup restore / full seed recovery.
     ///
     /// # Arguments
     /// * `folder_name` - The anonymous folder name of the profile to recover.
@@ -640,6 +642,12 @@ impl AppService {
         // 2. Load any pre-existing seal fail-closed BEFORE mutating password/profile so a corrupt
         // or tampered seal.enc cannot silently reset the epoch counter or drop a seal lock.
         let existing_seal = storage.load_seal(&auth_method)?;
+        if !preserve_lock_reason
+            && let Some(reason) = existing_seal.as_ref().and_then(|r| r.lock_reason.as_ref())
+            && !matches!(reason, crate::models::seal::SealLockReason::ForkDetected)
+        {
+            return Err(reason.to_error());
+        }
         let preserved_lock_reason = if preserve_lock_reason {
             existing_seal.as_ref().and_then(|r| r.lock_reason.clone())
         } else {
@@ -719,7 +727,7 @@ impl AppService {
                 let mut new_record = LocalSealRecord {
                     seal: recovered_seal.clone(),
                     sync_status: SyncStatus::PendingUpload,
-                    lock_reason: None, // Explicit recovery lifts any fork/lock reason!
+                    lock_reason: None, // Explicit recovery lifts ForkDetected (other locks fail closed above).
                     recent_seals: Vec::new(),
                 };
                 new_record.recent_seals = std::mem::take(&mut recent_seals);

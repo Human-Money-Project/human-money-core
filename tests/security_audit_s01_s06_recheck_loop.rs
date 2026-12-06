@@ -783,10 +783,12 @@ fn s01_r2_genesis_competing_entry_builds_valid_fingerprint() {
         created_ms,
         Some(del_str),
         "",
+        voucher.non_redeemable_test_voucher,
     );
     let l2_sig = genesis_secret.sign(&payload_hash).to_bytes();
     let pt = l2_gateway::HopPlaintextPayload {
         is_genesis: true,
+        non_redeemable_test_voucher: voucher.non_redeemable_test_voucher,
         l2_voucher_id: l2_gateway::extract_layer2_voucher_id_bytes(&voucher).unwrap(),
         commitment_c: [0u8; 32],
         trap_p: [0u8; 32],
@@ -1519,6 +1521,7 @@ fn s01_r6_minor_parity_and_access_mode() {
         layer2_voucher_id: "v".into(),
         privacy_guard_hash: String::new(),
         created_at_ms: 1,
+        non_redeemable_test_voucher: false,
     };
     let res = wallet.process_received_fingerprints(
         &TransactionBundleHeader::default(),

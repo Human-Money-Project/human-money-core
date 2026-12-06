@@ -4,7 +4,6 @@ use human_money_core::models::secure_container::{
     MAX_RECIPIENT_SLOTS, PayloadType, SecureContainer,
 };
 use human_money_core::services::bundle_processor::MAX_CONTAINER_BYTES;
-use human_money_core::services::jws_profile_service::verify_and_import_jws_profile;
 use human_money_core::test_utils::ACTORS;
 use libfuzzer_sys::fuzz_target;
 
@@ -12,11 +11,6 @@ fuzz_target!(|data: &[u8]| {
     // Untrusted ingress boundary: enforce MAX_CONTAINER_BYTES cap
     if data.len() > MAX_CONTAINER_BYTES {
         return;
-    }
-
-    // JWS Profile compact token fuzzing (S05)
-    if let Ok(s) = std::str::from_utf8(data) {
-        let _ = verify_and_import_jws_profile(s);
     }
 
     if let Ok(mut container) = serde_json::from_slice::<SecureContainer>(data) {

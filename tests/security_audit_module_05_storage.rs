@@ -945,6 +945,7 @@ fn sa05_08_setup_legacy_v2_store(
             sigma_z_h: "control-sigma-zh".to_string(),
             layer2_voucher_id: String::new(),
             privacy_guard_hash: String::new(),
+            non_redeemable_test_voucher: false,
         }],
     );
     storage

@@ -88,7 +88,10 @@ impl Wallet {
                 }
             };
 
-        if is_expired && !instance.voucher.is_to_creator(validated_recipient.as_str()) {
+        if is_expired
+            && (!instance.voucher.is_to_creator(validated_recipient.as_str())
+                || instance.voucher.is_past_courtesy_redeem_grace(None))
+        {
             return Err(VoucherCoreError::VoucherNotActive(VoucherStatus::Expired));
         }
 

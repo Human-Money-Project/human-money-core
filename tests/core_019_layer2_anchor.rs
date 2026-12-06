@@ -279,12 +279,14 @@ fn test_layer2_anchor_mutation_breaks_voucher_id_and_guarantor_signatures() {
         .unwrap(),
         &nonce_bytes,
     ]);
-    mutated_a_to_b.transactions[0] = human_money_core::test_utils::resign_transaction_ext(
-        forged_init,
-        &creator.signing_key,
-        "",
-        Some(&genesis_sk),
-    );
+    mutated_a_to_b.transactions[0] =
+        human_money_core::test_utils::resign_transaction_with_test_flag(
+            forged_init,
+            &creator.signing_key,
+            "",
+            Some(&genesis_sk),
+            mutated_a_to_b.non_redeemable_test_voucher,
+        );
     let err_forged_init = validate_voucher_against_standard(&mutated_a_to_b, standard);
     assert!(
         matches!(

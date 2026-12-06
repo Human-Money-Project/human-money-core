@@ -1002,8 +1002,11 @@ mod behavioral_rules {
                 "init transaction must carry sender_id for creator signature"
             );
             let t_id_raw = bs58::decode(&manual_tx.t_id).into_vec().unwrap();
-            let id_sig =
-                human_money_core::services::crypto::sign_ed25519(&creator.signing_key, &t_id_raw);
+            let id_sig = human_money_core::services::crypto::sign_ed25519_domain(
+                &creator.signing_key,
+                human_money_core::services::crypto::SIG_DOMAIN_TX_SENDER,
+                &t_id_raw,
+            );
             manual_tx.sender_identity_signature =
                 Some(bs58::encode(id_sig.to_bytes()).into_string());
 

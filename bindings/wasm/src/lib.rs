@@ -10,7 +10,7 @@ use human_money_core::{
     MnemonicLanguage,
     crypto::{self, get_hash},
     models::voucher_standard_definition::{
-        CURRENT_STANDARD_SCHEMA_VERSION, SignatureBlock, VoucherStandardDefinition,
+        CURRENT_STANDARD_SCHEMA_VERSION, VoucherStandardDefinition,
     },
     services::utils::probe_future_toml_schema_version,
     to_canonical_json,
@@ -430,29 +430,14 @@ fn sign_standard_impl(
     let issuer_id = crypto::create_user_id(&public_key)
         .map_err(|e| format!("Issuer ID generation error: {}", e))?;
 
-    // 3. Bind issuer_id inside [immutable.identity], validate invariants, and clear signature block for canonical hash calculation
+    // 3. Bind issuer_id inside [immutable.identity], validate invariants, and sign under SIG_DOMAIN_STANDARD
     standard.immutable.identity.issuer_id = issuer_id.clone();
     standard
         .validate_invariants()
         .map_err(|e| format!("Standard invariant error: {}", e))?;
-    standard.signature = None;
-
-    // 4. Create canonical JSON representation of entire standard
-    let canonical_json_all =
-        to_canonical_json(&standard).map_err(|e| format!("Canonical JSON error: {}", e))?;
-
-    // 5. Compute hash to sign
-    let hash_to_sign = get_hash(canonical_json_all.as_bytes());
-
-    // 6. Produce Ed25519 signature
-    let signature = crypto::sign_ed25519(&signing_key, hash_to_sign.as_bytes());
-    let signature_b58 = bs58::encode(signature.to_bytes()).into_string();
-
-    // 7. Attach signature block
-    let sig_block = SignatureBlock {
-        signature: signature_b58.clone(),
-    };
-    standard.signature = Some(sig_block);
+    let signature_b58 = standard
+        .sign(&signing_key)
+        .map_err(|e| format!("Standard signing error: {}", e))?;
 
     // 8. Compute immutable logic_hash
     let canonical_json_immutable = to_canonical_json(&standard.immutable)

@@ -13,7 +13,7 @@ use human_money_core::models::secure_container::{
 use human_money_core::models::voucher::{
     Collateral, Transaction, ValueDefinition, Voucher, VoucherSignature,
 };
-use human_money_core::services::crypto::{get_hash, get_hash_from_slices, sign_ed25519};
+use human_money_core::services::crypto::{get_hash, get_hash_from_slices};
 use human_money_core::services::utils::get_current_timestamp;
 use human_money_core::services::voucher_validation::{self};
 use human_money_core::test_utils::derive_holder_key;
@@ -216,8 +216,9 @@ fn create_guarantor_signature(
     ]);
 
     sig_obj.signature_id = id_hash;
-    let signature = sign_ed25519(
+    let signature = human_money_core::services::crypto::sign_ed25519_domain(
         &guarantor_identity.signing_key,
+        human_money_core::services::crypto::SIG_DOMAIN_VOUCHER_SIG,
         sig_obj.signature_id.as_bytes(),
     );
     sig_obj.signature = bs58::encode(signature.to_bytes()).into_string();
@@ -252,7 +253,11 @@ fn create_hacked_bundle_and_container(
     };
     let bundle_json_for_id = to_canonical_json(&bundle).unwrap();
     bundle.bundle_id = get_hash(bundle_json_for_id);
-    let signature = sign_ed25519(&hacker_identity.signing_key, bundle.bundle_id.as_bytes());
+    let signature = human_money_core::services::crypto::sign_ed25519_domain(
+        &hacker_identity.signing_key,
+        human_money_core::services::crypto::SIG_DOMAIN_BUNDLE,
+        bundle.bundle_id.as_bytes(),
+    );
     bundle.sender_signature = bs58::encode(signature.to_bytes()).into_string();
     let signed_bundle_bytes = serde_json::to_vec(&bundle).unwrap();
     let secure_container = SecureContainer::seal(
@@ -359,6 +364,7 @@ fn create_hacked_tx(
         &human_money_core::services::l2_gateway::privacy_guard_commitment(
             hacked_tx.privacy_guard.as_deref(),
         ),
+        false,
     );
 
     let l2_sig = signer_key.sign(&payload_hash);
@@ -368,7 +374,11 @@ fn create_hacked_tx(
     if let Some(id_key) = identity_key
         && hacked_tx.sender_id.is_some()
     {
-        let sig = sign_ed25519(id_key, &t_id_raw);
+        let sig = human_money_core::services::crypto::sign_ed25519_domain(
+            id_key,
+            human_money_core::services::crypto::SIG_DOMAIN_TX_SENDER,
+            &t_id_raw,
+        );
         hacked_tx.sender_identity_signature = Some(bs58::encode(sig.to_bytes()).into_string());
     }
 
@@ -1369,8 +1379,9 @@ fn build_fuzzing_master_voucher(
         to_canonical_json(&sig_obj_for_id).unwrap().as_bytes(),
         init_t_id.as_bytes(),
     ]);
-    let signature = sign_ed25519(
+    let signature = human_money_core::services::crypto::sign_ed25519_domain(
         &ACTORS.victim.signing_key,
+        human_money_core::services::crypto::SIG_DOMAIN_VOUCHER_SIG,
         additional_sig.signature_id.as_bytes(),
     );
     additional_sig.signature = bs58::encode(signature.to_bytes()).into_string();

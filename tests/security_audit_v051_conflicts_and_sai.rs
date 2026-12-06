@@ -73,7 +73,7 @@ use human_money_core::models::voucher_standard_definition::{
 use human_money_core::services::conflict_manager::{
     self, create_and_sign_resolution_endorsement, derive_proof_id,
 };
-use human_money_core::services::crypto::{self, sign_ed25519};
+use human_money_core::services::crypto;
 use human_money_core::services::l2_gateway;
 use human_money_core::services::trap_manager::generate_sst_v5_proof;
 use human_money_core::services::utils::{self, to_canonical_json};
@@ -420,8 +420,17 @@ fn resign_spend_timestamp(
     tx.t_id = crypto::get_hash(to_canonical_json(&tx_for_tid).unwrap());
 
     let t_id_raw = crypto::decode_bs58_fixed::<32>(&tx.t_id, "t_id").unwrap();
-    tx.sender_identity_signature =
-        Some(bs58::encode(sign_ed25519(&owner.signing_key, &t_id_raw).to_bytes()).into_string());
+    tx.sender_identity_signature = Some(
+        bs58::encode(
+            crypto::sign_ed25519_domain(
+                &owner.signing_key,
+                crypto::SIG_DOMAIN_TX_SENDER,
+                &t_id_raw,
+            )
+            .to_bytes(),
+        )
+        .into_string(),
+    );
 
     let eph_str = tx.sender_ephemeral_pub.clone().unwrap();
     let eph_bytes = crypto::decode_bs58_fixed::<32>(&eph_str, "sender_ephemeral_pub").unwrap();
@@ -456,6 +465,7 @@ fn resign_spend_timestamp(
         created_at_ms,
         None,
         &guard,
+        branch.non_redeemable_test_voucher,
     );
     tx.layer2_signature = Some(bs58::encode(holder.sign(&l2_hash).to_bytes()).into_string());
 
@@ -811,7 +821,11 @@ fn test_v051_04_proof_store_eviction_protects_known_offender_against_ephemeral_s
         soft_proof.fingerprints = fps;
         soft_proof.report_timestamp = report_timestamp;
         let digest = conflict_manager::compute_proof_reporter_digest(&soft_proof).unwrap();
-        let sig = sign_ed25519(&ACTORS.charlie.signing_key, digest.as_bytes());
+        let sig = crypto::sign_ed25519_domain(
+            &ACTORS.charlie.signing_key,
+            crypto::SIG_DOMAIN_CONFLICT_PROOF,
+            digest.as_bytes(),
+        );
         soft_proof.reporter_signature = bs58::encode(sig.to_bytes()).into_string();
         soft_proof
     };
@@ -907,7 +921,12 @@ fn test_v051_04_import_proof_clamps_future_report_timestamp() {
     proof.report_timestamp = "9999-12-31T23:59:59Z".to_string();
     let digest_future = conflict_manager::compute_proof_reporter_digest(&proof).unwrap();
     proof.reporter_signature = bs58::encode(
-        sign_ed25519(&ACTORS.charlie.signing_key, digest_future.as_bytes()).to_bytes(),
+        crypto::sign_ed25519_domain(
+            &ACTORS.charlie.signing_key,
+            crypto::SIG_DOMAIN_CONFLICT_PROOF,
+            digest_future.as_bytes(),
+        )
+        .to_bytes(),
     )
     .into_string();
 
@@ -926,9 +945,15 @@ fn test_v051_04_import_proof_clamps_future_report_timestamp() {
     let valid_ts = (Utc::now() + Duration::minutes(2)).to_rfc3339();
     proof.report_timestamp = valid_ts.clone();
     let digest_ok = conflict_manager::compute_proof_reporter_digest(&proof).unwrap();
-    proof.reporter_signature =
-        bs58::encode(sign_ed25519(&ACTORS.charlie.signing_key, digest_ok.as_bytes()).to_bytes())
-            .into_string();
+    proof.reporter_signature = bs58::encode(
+        crypto::sign_ed25519_domain(
+            &ACTORS.charlie.signing_key,
+            crypto::SIG_DOMAIN_CONFLICT_PROOF,
+            digest_ok.as_bytes(),
+        )
+        .to_bytes(),
+    )
+    .into_string();
     let proof_id = proof.proof_id.clone();
     wallet.import_proof(proof).unwrap();
     assert_eq!(

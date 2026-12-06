@@ -125,6 +125,7 @@ fn s08_f4_calculate_layer2_voucher_id_rejects_malformed_receiver_hash() {
 fn s08_f5_hop_plaintext_to_bytes_enforces_invariants() {
     let mut pt = HopPlaintextPayload {
         is_genesis: false,
+        non_redeemable_test_voucher: false,
         l2_voucher_id: [1u8; 32],
         commitment_c: [0u8; 32],
         trap_p: [2u8; 32],
@@ -191,6 +192,7 @@ fn s08_f5_hop_plaintext_to_bytes_enforces_invariants() {
 
     let genesis_pt = HopPlaintextPayload {
         is_genesis: true,
+        non_redeemable_test_voucher: false,
         l2_voucher_id: pt.l2_voucher_id,
         commitment_c: [0u8; 32],
         trap_p: [0u8; 32],

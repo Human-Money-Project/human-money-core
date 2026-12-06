@@ -254,7 +254,11 @@ pub fn verify_transactions(
     let layer2_voucher_id = crate::services::l2_gateway::extract_layer2_voucher_id(voucher)?;
 
     verify_transaction_basics(init_tx, voucher, true)?;
-    verify_transaction_integrity_and_signature(init_tx, &layer2_voucher_id)?;
+    verify_transaction_integrity_and_signature(
+        init_tx,
+        &layer2_voucher_id,
+        voucher.non_redeemable_test_voucher,
+    )?;
     verify_transaction_output_anchors(init_tx)?;
 
     let mut last_tx_id = init_tx.t_id.clone();
@@ -266,6 +270,7 @@ pub fn verify_transactions(
             valid_until: voucher.valid_until.clone(),
         })?
         .with_timezone(&chrono::Utc);
+    let courtesy_deadline_dt = voucher.courtesy_redeem_deadline();
 
     let mut valid_previous_outputs = vec![Decimal::from_str(&init_tx.amount)?];
     let mut redeem_depth: Option<usize> = None;
@@ -275,10 +280,12 @@ pub fn verify_transactions(
 
         let tx_time_dt =
             parse_rfc3339_instant(&tx.t_time, "Transaction", &tx.t_id)?.with_timezone(&chrono::Utc);
-        // DESIGN INTENT (not a vulnerability): `redeem` back to the creator is intentionally
-        // exempt from the `tx_time_dt >= valid_until_dt` cutoff, whereas `transfer`, `split`, and
-        // guarantor `claim` MUST be created strictly before `valid_until_dt`.
-        if tx.t_type != "redeem" && tx_time_dt >= valid_until_dt {
+        let tx_expired = if tx.t_type == "redeem" {
+            courtesy_deadline_dt.is_none_or(|dl| tx_time_dt >= dl)
+        } else {
+            tx_time_dt >= valid_until_dt
+        };
+        if tx_expired {
             return Err(ValidationError::VoucherExpired {
                 valid_until: voucher.valid_until.clone(),
                 tx_time: tx.t_time.clone(),
@@ -409,7 +416,11 @@ pub fn verify_transactions(
         }
 
         verify_transaction_basics(tx, voucher, false)?;
-        verify_transaction_integrity_and_signature(tx, &layer2_voucher_id)?;
+        verify_transaction_integrity_and_signature(
+            tx,
+            &layer2_voucher_id,
+            voucher.non_redeemable_test_voucher,
+        )?;
         verify_transaction_output_anchors(tx)?;
 
         if tx.prev_hash != last_tx_id {
@@ -1296,7 +1307,12 @@ pub fn verify_transaction_core_integrity(
 
         let t_id_raw = crate::services::crypto::decode_bs58_fixed::<32>(&transaction.t_id, "t_id")
             .map_err(|e| ValidationError::SignatureDecodeError(e.to_string()))?;
-        if pub_key.verify_strict(&t_id_raw, &signature).is_err() {
+        if !crate::services::crypto::verify_ed25519_domain(
+            pub_key,
+            crate::services::crypto::SIG_DOMAIN_TX_SENDER,
+            &t_id_raw,
+            &signature,
+        ) {
             return Err(ValidationError::InvalidTransaction(
                 "Invalid sender_identity_signature".to_string(),
             )
@@ -1310,6 +1326,7 @@ pub fn verify_transaction_core_integrity(
 pub fn verify_transaction_integrity_and_signature(
     transaction: &Transaction,
     layer2_voucher_id: &str,
+    non_redeemable_test_voucher: bool,
 ) -> Result<(), VoucherCoreError> {
     #[cfg(feature = "test-utils")]
     if crate::is_signature_bypass_active() {
@@ -1391,6 +1408,7 @@ pub fn verify_transaction_integrity_and_signature(
                 &crate::services::l2_gateway::privacy_guard_commitment(
                     transaction.privacy_guard.as_deref(),
                 ),
+                non_redeemable_test_voucher,
             );
 
             if ephem_key.verify_strict(&payload_hash, &signature).is_err() {
@@ -1484,6 +1502,7 @@ mod block_3f_tests {
             created_ms,
             None,
             &guard_hash,
+            false,
         );
         tx.layer2_signature =
             Some(bs58::encode(eph_key.sign(&payload_hash).to_bytes()).into_string());
@@ -1538,8 +1557,8 @@ mod block_3f_tests {
             alice,
         );
 
-        let err =
-            verify_transaction_integrity_and_signature(&sybil_tx, &v_spent.voucher_id).unwrap_err();
+        let err = verify_transaction_integrity_and_signature(&sybil_tx, &v_spent.voucher_id, false)
+            .unwrap_err();
         assert!(
             matches!(
                 err,
@@ -1664,8 +1683,12 @@ mod block_3f_tests {
             crate::services::utils::to_canonical_json(&to_sign).unwrap(),
         );
         bundle.sender_signature = bs58::encode(
-            crate::services::crypto::sign_ed25519(&charlie.signing_key, digest.as_bytes())
-                .to_bytes(),
+            crate::services::crypto::sign_ed25519_domain(
+                &charlie.signing_key,
+                crate::services::crypto::SIG_DOMAIN_BUNDLE,
+                digest.as_bytes(),
+            )
+            .to_bytes(),
         )
         .into_string();
 

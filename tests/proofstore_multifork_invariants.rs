@@ -655,6 +655,7 @@ fn merged_ephemeral_proof_without_fingerprints_reimports_and_synthesizes_rfc3339
                     created_ms,
                     None,
                     "",
+                    false,
                 );
             tx.layer2_signature = Some(
                 bs58::encode(ed25519_dalek::Signer::sign(&stealth, &payload_hash).to_bytes())
@@ -676,6 +677,7 @@ fn merged_ephemeral_proof_without_fingerprints_reimports_and_synthesizes_rfc3339
                 encrypted_timestamp: enc_ts,
                 created_at_ms: created_ms,
                 deletable_at: "2099-01-01T00:00:00Z".to_string(),
+                non_redeemable_test_voucher: false,
             };
             (tx, fp)
         };

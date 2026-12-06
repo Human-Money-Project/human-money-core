@@ -468,11 +468,20 @@ fn build_canonical_spend_tx(
         created_ms,
         None,
         "",
+        false,
     );
     tx.layer2_signature =
         Some(bs58::encode(crypto::sign_ed25519(eph_key, &payload_hash).to_bytes()).into_string());
     tx.sender_identity_signature = Some(
-        bs58::encode(crypto::sign_ed25519(&signer.signing_key, &t_id_32).to_bytes()).into_string(),
+        bs58::encode(
+            crypto::sign_ed25519_domain(
+                &signer.signing_key,
+                crypto::SIG_DOMAIN_TX_SENDER,
+                &t_id_32,
+            )
+            .to_bytes(),
+        )
+        .into_string(),
     );
     tx
 }
@@ -756,6 +765,7 @@ fn sign_fp_with_eph_key(
         fp.created_at_ms,
         None,
         &fp.privacy_guard_hash,
+        fp.non_redeemable_test_voucher,
     );
     let sig_bytes = if let Some(r) = randomized_nonce {
         use sha2::{Digest, Sha512};
@@ -1469,7 +1479,11 @@ fn sign_endorsement_with_custom_timestamp(
         "notes": notes,
     });
     let endorsement_id = crypto::get_hash(to_canonical_json(&payload).unwrap());
-    let sig = crypto::sign_ed25519(&endorser.signing_key, endorsement_id.as_bytes());
+    let sig = crypto::sign_ed25519_domain(
+        &endorser.signing_key,
+        crypto::SIG_DOMAIN_ENDORSEMENT,
+        endorsement_id.as_bytes(),
+    );
     human_money_core::models::conflict::ResolutionEndorsement {
         endorsement_id,
         proof_id: proof_id.to_string(),

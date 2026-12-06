@@ -7,7 +7,10 @@
 use crate::error::VoucherCoreError;
 use crate::models::profile::UserIdentity;
 use crate::models::seal::WalletSeal;
-use crate::services::crypto::{get_hash, get_pubkey_from_user_id, sign_ed25519, verify_ed25519};
+use crate::services::crypto::{
+    SIG_DOMAIN_INTEGRITY, get_hash, get_pubkey_from_user_id, sign_ed25519_domain,
+    verify_ed25519_domain,
+};
 use crate::services::utils::{get_current_timestamp, to_canonical_json};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -46,13 +49,44 @@ impl LocalIntegrityRecord {
 
         let payload_canonical = to_canonical_json(&payload)?;
         let payload_hash = get_hash(payload_canonical.as_bytes());
-        let signature = sign_ed25519(&identity.signing_key, payload_hash.as_bytes());
+        let signature = sign_ed25519_domain(
+            &identity.signing_key,
+            SIG_DOMAIN_INTEGRITY,
+            payload_hash.as_bytes(),
+        );
         let signature_str = bs58::encode(signature.to_bytes()).into_string();
 
         Ok(Self {
             payload,
             signature: signature_str,
         })
+    }
+
+    /// Verifies the Ed25519 signature over the canonical integrity payload hash
+    /// under [`SIG_DOMAIN_INTEGRITY`].
+    pub fn verify_signature(
+        &self,
+        expected_pubkey_user_id: &str,
+    ) -> Result<bool, VoucherCoreError> {
+        let pubkey = get_pubkey_from_user_id(expected_pubkey_user_id)?;
+        let payload_canonical = to_canonical_json(&self.payload)?;
+        let payload_hash = get_hash(payload_canonical.as_bytes());
+
+        let signature_bytes = crate::services::crypto::decode_bs58_fixed::<64>(
+            &self.signature,
+            "integrity signature",
+        )
+        .map_err(|e| {
+            VoucherCoreError::Bs58Decode(format!("Failed to decode integrity signature: {}", e))
+        })?;
+
+        let signature = ed25519_dalek::Signature::from_bytes(&signature_bytes);
+        Ok(verify_ed25519_domain(
+            &pubkey,
+            SIG_DOMAIN_INTEGRITY,
+            payload_hash.as_bytes(),
+            &signature,
+        ))
     }
 
     /// Verifies an Integrity Record and creates an integrity report.
@@ -82,21 +116,7 @@ impl LocalIntegrityRecord {
         }
 
         // 1. Verify signature of Integrity Record
-        let pubkey = get_pubkey_from_user_id(expected_pubkey_user_id)?;
-        let payload_canonical = to_canonical_json(&self.payload)?;
-        let payload_hash = get_hash(payload_canonical.as_bytes());
-
-        let signature_bytes = crate::services::crypto::decode_bs58_fixed::<64>(
-            &self.signature,
-            "integrity signature",
-        )
-        .map_err(|e| {
-            VoucherCoreError::Bs58Decode(format!("Failed to decode integrity signature: {}", e))
-        })?;
-
-        let signature = ed25519_dalek::Signature::from_bytes(&signature_bytes);
-
-        if !verify_ed25519(&pubkey, payload_hash.as_bytes(), &signature) {
+        if !self.verify_signature(expected_pubkey_user_id)? {
             return Ok(IntegrityReport::InvalidSignature);
         }
 

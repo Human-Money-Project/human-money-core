@@ -727,25 +727,32 @@ fn phase_a_creator_redeem_checkout_succeeds_public_and_stealth_while_non_creator
         other => panic!("expected SecurityViolation('purchase root expired'), got: {other:?}"),
     }
 
-    // 2) Creator Public AND Stealth redeem MUST succeed up to L2 retention deadline!
-    for (label, pid, bundle_bytes, t_after_exp) in [
+    // 2) Creator Public AND Stealth redeem MUST succeed up to L2 retention deadline (capped by courtesy grace)!
+    for (label, pid, bundle_bytes, t_after_exp, vu_ms) in [
         (
             "public",
             "p-creator-pub",
             &redeem_pub_bytes,
             vu_ms_1 + 60_000,
+            vu_ms_1,
         ),
         (
             "stealth",
             "p-creator-stealth",
             &redeem_stealth_bytes,
             vu_ms_2 + 60_000,
+            vu_ms_2,
         ),
     ] {
         let ctx = creator
             .begin_checkout_purchase(pid, bundle_bytes, t_after_exp, Some(pw))
             .unwrap_or_else(|e| panic!("{label} creator redeem begin failed: {e:?}"));
-        assert_eq!(ctx.l2_deadline_ms, ret_ms_1);
+        let expected_deadline = ret_ms_1.min(
+            vu_ms
+                + (human_money_core::models::voucher::COURTESY_REDEEM_GRACE_DAYS as u64)
+                    * 86_400_000,
+        );
+        assert_eq!(ctx.l2_deadline_ms, expected_deadline);
 
         let receipts: Vec<LockReceipt> = keys[..2]
             .iter()

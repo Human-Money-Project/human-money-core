@@ -1,8 +1,7 @@
 use super::{ACTORS, TEST_ISSUER};
-use crate::models::voucher_standard_definition::{SignatureBlock, VoucherStandardDefinition};
-use crate::services::crypto::{get_hash, sign_ed25519};
+use crate::models::voucher_standard_definition::VoucherStandardDefinition;
+use crate::services::crypto::get_hash;
 use crate::services::utils::to_canonical_json;
-use ed25519_dalek::Signer;
 use lazy_static::lazy_static;
 use std::path::PathBuf;
 use toml;
@@ -16,17 +15,7 @@ lazy_static! {
         let mut standard: VoucherStandardDefinition = toml::from_str(toml_str)
             .expect("Failed to parse Minuto TOML template for tests");
 
-        standard.immutable.identity.issuer_id = issuer.identity.user_id.clone();
-        standard.signature = None;
-        let canonical_json_for_signing = to_canonical_json(&standard)
-            .expect("Failed to create canonical JSON for Minuto standard");
-        let hash_to_sign = get_hash(canonical_json_for_signing.as_bytes());
-
-        let signature = sign_ed25519(&issuer.identity.signing_key, hash_to_sign.as_bytes());
-        let signature_block = SignatureBlock {
-            signature: bs58::encode(signature.to_bytes()).into_string(),
-        };
-        standard.signature = Some(signature_block);
+        standard.sign(&issuer.identity.signing_key).expect("sign MINUTO_STANDARD");
         let canonical_json_immutable = to_canonical_json(&standard.immutable).unwrap();
         let logic_hash = get_hash(canonical_json_immutable.as_bytes());
         (standard, logic_hash)
@@ -40,14 +29,7 @@ lazy_static! {
         let mut standard: VoucherStandardDefinition = toml::from_str(toml_str)
             .expect("Failed to parse FreeTaler TOML template for tests");
 
-        standard.immutable.identity.issuer_id = issuer.identity.user_id.clone();
-        standard.signature = None;
-        let canonical_json = to_canonical_json(&standard).unwrap();
-        let hash = get_hash(canonical_json.as_bytes());
-        let signature = sign_ed25519(&issuer.identity.signing_key, hash.as_bytes());
-        standard.signature = Some(SignatureBlock {
-            signature: bs58::encode(signature.to_bytes()).into_string(),
-        });
+        standard.sign(&issuer.identity.signing_key).expect("sign FREETALER_STANDARD");
         let canonical_json_immutable = to_canonical_json(&standard.immutable).unwrap();
         let logic_hash = get_hash(canonical_json_immutable.as_bytes());
         (standard, logic_hash)
@@ -99,17 +81,7 @@ lazy_static! {
         let mut standard: VoucherStandardDefinition = standard_value.try_into()
             .expect("Failed to deserialize modified TOML value into VoucherStandardDefinition");
 
-        standard.immutable.identity.issuer_id = issuer_for_signing.identity.user_id.clone();
-        standard.signature = None;
-        let canonical_json_for_signing = to_canonical_json(&standard)
-            .expect("Failed to create canonical JSON for Required Sig standard");
-        let hash_to_sign = get_hash(canonical_json_for_signing.as_bytes());
-
-        let signature = sign_ed25519(&issuer_for_signing.identity.signing_key, hash_to_sign.as_bytes());
-        let signature_block = SignatureBlock {
-            signature: bs58::encode(signature.to_bytes()).into_string(),
-        };
-        standard.signature = Some(signature_block);
+        standard.sign(&issuer_for_signing.identity.signing_key).expect("sign REQUIRED_SIG_STANDARD");
         let canonical_json_immutable = to_canonical_json(&standard.immutable).unwrap();
         let logic_hash = get_hash(canonical_json_immutable.as_bytes());
         (standard, logic_hash)
@@ -133,17 +105,9 @@ pub fn generate_signed_standard_toml(template_path: &str) -> String {
     let mut standard: VoucherStandardDefinition =
         toml::from_str(&toml_str).expect("Failed to parse TOML template for signing");
 
-    standard.immutable.identity.issuer_id = issuer.identity.user_id.clone();
-    standard.signature = None;
-    let canonical_json_for_signing =
-        to_canonical_json(&standard).expect("Failed to create canonical JSON for standard");
-    let hash_to_sign = get_hash(canonical_json_for_signing.as_bytes());
-
-    let signature = sign_ed25519(&issuer.identity.signing_key, hash_to_sign.as_bytes());
-    let signature_block = SignatureBlock {
-        signature: bs58::encode(signature.to_bytes()).into_string(),
-    };
-    standard.signature = Some(signature_block);
+    standard
+        .sign(&issuer.identity.signing_key)
+        .expect("sign template standard");
 
     toml::to_string(&standard).expect("Failed to serialize standard back to TOML string")
 }
@@ -155,17 +119,9 @@ pub fn create_custom_standard(
 ) -> (VoucherStandardDefinition, String) {
     let mut standard = base_standard.clone();
     modifier(&mut standard);
-    standard.immutable.identity.issuer_id = TEST_ISSUER.identity.user_id.clone();
-
-    standard.signature = None;
-    let canonical_json = to_canonical_json(&standard).unwrap();
-    let hash = get_hash(canonical_json.as_bytes());
-
-    let signature = TEST_ISSUER.identity.signing_key.sign(hash.as_bytes());
-
-    standard.signature = Some(SignatureBlock {
-        signature: bs58::encode(signature.to_bytes()).into_string(),
-    });
+    standard
+        .sign(&TEST_ISSUER.identity.signing_key)
+        .expect("sign custom standard");
 
     let canonical_json_immutable = to_canonical_json(&standard.immutable).unwrap();
     let logic_hash = get_hash(canonical_json_immutable.as_bytes());

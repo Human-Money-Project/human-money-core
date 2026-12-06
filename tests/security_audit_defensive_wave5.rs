@@ -63,6 +63,7 @@ fn build_signed_v5_fingerprint(
         created_at_ms,
         None,
         privacy_guard_hash,
+        false,
     );
     let sig = eph_key.sign(&payload);
     TransactionFingerprint {
@@ -80,6 +81,7 @@ fn build_signed_v5_fingerprint(
         layer2_voucher_id: "none".to_string(),
         privacy_guard_hash: privacy_guard_hash.to_string(),
         created_at_ms,
+        non_redeemable_test_voucher: false,
     }
 }
 

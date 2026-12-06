@@ -339,7 +339,7 @@ pub enum TxCommand {
         privacy_mode: Option<bool>,
 
         /// Create bundle with Sync Lock send intents (using specified PoW base bits, default 8).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "offline_only")]
         with_l2_intents: Option<u32>,
 
         /// Send strictly offline without staging Sync Lock intents even for L2-anchored vouchers.
@@ -1238,4 +1238,62 @@ pub fn handle_tx(ctx: &CliContext, cmd: TxCommand) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TxCommand;
+    use clap::{Parser, error::ErrorKind};
+
+    #[derive(Debug, Parser)]
+    struct TestTxCli {
+        #[command(subcommand)]
+        cmd: TxCommand,
+    }
+
+    #[test]
+    fn e8_wallet_cli_send_rejects_conflicting_with_l2_intents_and_offline_only() {
+        let ok_cli = TestTxCli::try_parse_from([
+            "wallet-cli",
+            "send",
+            "--profile",
+            "Alice",
+            "--to",
+            "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH",
+            "--out",
+            "/tmp/out.bundle",
+            "--amount",
+            "10.00",
+        ])
+        .expect("default send flags without conflict must parse");
+        match ok_cli.cmd {
+            TxCommand::Send {
+                with_l2_intents,
+                offline_only,
+                ..
+            } => {
+                assert_eq!(with_l2_intents, None);
+                assert!(!offline_only);
+            }
+            other => panic!("expected Send subcommand, got {other:?}"),
+        }
+
+        let err = TestTxCli::try_parse_from([
+            "wallet-cli",
+            "send",
+            "--profile",
+            "Alice",
+            "--to",
+            "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH",
+            "--out",
+            "/tmp/out.bundle",
+            "--amount",
+            "10.00",
+            "--with-l2-intents",
+            "8",
+            "--offline-only",
+        ])
+        .expect_err("E8: --with-l2-intents and --offline-only together must be rejected");
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+    }
 }

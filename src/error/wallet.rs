@@ -53,10 +53,6 @@ pub enum WalletError {
     #[error("Endorsement error: {reason}")]
     EndorsementError { reason: String },
 
-    /// JWS profile import/export error.
-    #[error("JWS error: {reason}")]
-    JwsError { reason: String },
-
     /// Missing `sender_ephemeral_pub` for L2 lock request.
     #[error("Missing sender_ephemeral_pub for L2 lock request")]
     MissingSenderEphemeralPub,

@@ -12,9 +12,8 @@ use clap::{Parser, Subcommand};
 use ed25519_dalek::SigningKey;
 use human_money_core::{
     MnemonicLanguage,
-    crypto::{self, get_hash},
+    crypto::{self},
     models::voucher_standard_definition::VoucherStandardDefinition,
-    to_canonical_json,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -180,18 +179,12 @@ fn sign_standard(key_path: &Path, standard_path: &Path) -> Result<()> {
         }
     }
 
-    // 4. Create canonical form for signature
+    // 4. Sign with domain-separated SIG_DOMAIN_STANDARD
     let mut standard_def: VoucherStandardDefinition =
         toml::from_str(&toml::to_string(&toml_value)?)?;
-    standard_def.immutable.identity.issuer_id = issuer_id.clone();
-    standard_def.signature = None; // Ensure signature is empty for canonicalization
-    let canonical_json = to_canonical_json(&standard_def)
-        .context("Kanonisches JSON konnte nicht erstellt werden")?;
-
-    // 5. Compute hash and sign
-    let hash_to_sign = get_hash(canonical_json.as_bytes());
-    let signature = crypto::sign_ed25519(&signing_key, hash_to_sign.as_bytes());
-    let signature_b58 = bs58::encode(signature.to_bytes()).into_string();
+    let signature_b58 = standard_def
+        .sign(&signing_key)
+        .context("Standard konnte nicht signiert werden")?;
 
     // 6. Create new signature block
     let signature_block = format!(

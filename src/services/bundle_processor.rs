@@ -14,7 +14,7 @@ use crate::models::secure_container::{
     ContainerConfig, EncryptionType, PayloadType, PrivacyMode, SecureContainer,
 };
 use crate::models::voucher::Voucher;
-use crate::services::crypto::{ValidatedUserId, get_hash, sign_ed25519, verify_ed25519};
+use crate::services::crypto::{ValidatedUserId, get_hash};
 use crate::services::utils::{get_current_timestamp, to_canonical_json};
 use zeroize::Zeroizing;
 
@@ -222,7 +222,11 @@ pub fn create_and_encrypt_bundle_with_sync_locks(
     let bundle_json_for_id = to_canonical_json(&bundle)?;
     bundle.bundle_id = get_hash(bundle_json_for_id);
 
-    let signature = sign_ed25519(&identity.signing_key, bundle.bundle_id.as_bytes());
+    let signature = crate::services::crypto::sign_ed25519_domain(
+        &identity.signing_key,
+        crate::services::crypto::SIG_DOMAIN_BUNDLE,
+        bundle.bundle_id.as_bytes(),
+    );
     bundle.sender_signature = bs58::encode(signature.to_bytes()).into_string();
     let signed_bundle_bytes = Zeroizing::new(serde_json::to_vec(&bundle)?);
     if signed_bundle_bytes.len() > MAX_DECRYPTED_BUNDLE_BYTES {
@@ -499,7 +503,12 @@ fn verify_bundle_signature(bundle: &TransactionBundle) -> Result<(), VoucherCore
     .map_err(|e| ValidationError::SignatureDecodeError(e.to_string()))?;
     let signature = Signature::from_bytes(&signature_bytes);
 
-    if !verify_ed25519(sender_pubkey_ed, bundle.bundle_id.as_bytes(), &signature) {
+    if !crate::services::crypto::verify_ed25519_domain(
+        sender_pubkey_ed,
+        crate::services::crypto::SIG_DOMAIN_BUNDLE,
+        bundle.bundle_id.as_bytes(),
+        &signature,
+    ) {
         return Err(ValidationError::InvalidBundleSignature.into());
     }
 
@@ -512,6 +521,7 @@ mod tests {
     use crate::models::secure_container::ContainerConfig;
     use crate::services::crypto::{
         create_user_id, decode_base64, encode_base64, generate_ed25519_keypair_for_tests,
+        sign_ed25519_domain,
     };
 
     #[test]
@@ -585,7 +595,11 @@ mod tests {
             quorum_certificates: vec![],
         };
 
-        let signature = sign_ed25519(&sign_key, b"different_data");
+        let signature = sign_ed25519_domain(
+            &sign_key,
+            crate::services::crypto::SIG_DOMAIN_BUNDLE,
+            b"different_data",
+        );
         bundle.sender_signature = bs58::encode(signature.to_bytes()).into_string();
 
         let err = verify_bundle_signature(&bundle);
@@ -801,7 +815,11 @@ mod tests {
             quorum_certificates: vec![],
         };
         bundle.bundle_id = get_hash(to_canonical_json(&bundle).unwrap());
-        let sig = sign_ed25519(&alice.signing_key, bundle.bundle_id.as_bytes());
+        let sig = sign_ed25519_domain(
+            &alice.signing_key,
+            crate::services::crypto::SIG_DOMAIN_BUNDLE,
+            bundle.bundle_id.as_bytes(),
+        );
         bundle.sender_signature = bs58::encode(sig.to_bytes()).into_string();
         let bundle_bytes = serde_json::to_vec(&bundle).unwrap();
 
@@ -995,7 +1013,11 @@ mod tests {
             quorum_certificates: vec![],
         };
         bundle.bundle_id = get_hash(to_canonical_json(&bundle).unwrap());
-        let sig = sign_ed25519(&alice.signing_key, bundle.bundle_id.as_bytes());
+        let sig = sign_ed25519_domain(
+            &alice.signing_key,
+            crate::services::crypto::SIG_DOMAIN_BUNDLE,
+            bundle.bundle_id.as_bytes(),
+        );
         bundle.sender_signature = bs58::encode(sig.to_bytes()).into_string();
         let bundle_bytes = serde_json::to_vec(&bundle).unwrap();
 
@@ -1106,7 +1128,11 @@ mod tests {
             quorum_certificates: vec![],
         };
         bundle.bundle_id = get_hash(to_canonical_json(&bundle).unwrap());
-        let sig = sign_ed25519(&alice.signing_key, bundle.bundle_id.as_bytes());
+        let sig = sign_ed25519_domain(
+            &alice.signing_key,
+            crate::services::crypto::SIG_DOMAIN_BUNDLE,
+            bundle.bundle_id.as_bytes(),
+        );
         bundle.sender_signature = bs58::encode(sig.to_bytes()).into_string();
 
         // 0. Positive baseline: unmodified signed bundle opens cleanly with exact card payload
@@ -1184,6 +1210,7 @@ mod tests {
             layer2_voucher_id: "v".into(),
             privacy_guard_hash: String::new(),
             created_at_ms: 1,
+            non_redeemable_test_voucher: false,
         };
         let create_err = create_and_encrypt_bundle_with_sync_locks(
             &alice,
@@ -1232,7 +1259,11 @@ mod tests {
         };
         let mut signed = bundle;
         signed.bundle_id = get_hash(to_canonical_json(&signed).unwrap());
-        let sig = sign_ed25519(&alice.signing_key, signed.bundle_id.as_bytes());
+        let sig = sign_ed25519_domain(
+            &alice.signing_key,
+            crate::services::crypto::SIG_DOMAIN_BUNDLE,
+            signed.bundle_id.as_bytes(),
+        );
         signed.sender_signature = bs58::encode(sig.to_bytes()).into_string();
         let container = SecureContainer::seal(
             &alice,
@@ -1271,6 +1302,7 @@ mod tests {
             layer2_voucher_id: "v".into(),
             privacy_guard_hash: String::new(),
             created_at_ms: 1,
+            non_redeemable_test_voucher: false,
         };
         let create_err = create_and_encrypt_bundle_with_sync_locks(
             &alice,
@@ -1318,7 +1350,11 @@ mod tests {
             quorum_certificates: vec![],
         };
         signed.bundle_id = get_hash(to_canonical_json(&signed).unwrap());
-        let sig = sign_ed25519(&alice.signing_key, signed.bundle_id.as_bytes());
+        let sig = sign_ed25519_domain(
+            &alice.signing_key,
+            crate::services::crypto::SIG_DOMAIN_BUNDLE,
+            signed.bundle_id.as_bytes(),
+        );
         signed.sender_signature = bs58::encode(sig.to_bytes()).into_string();
         let container = SecureContainer::seal(
             &alice,

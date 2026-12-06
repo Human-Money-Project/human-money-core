@@ -8,7 +8,6 @@ use super::test_utils;
 use human_money_core::NewVoucherData;
 use human_money_core::error::ValidationError;
 use human_money_core::models::voucher::{ValueDefinition, Voucher, VoucherSignature};
-use human_money_core::services::crypto::sign_ed25519;
 use human_money_core::services::utils::get_current_timestamp;
 use human_money_core::{VoucherCoreError, validate_voucher_against_standard};
 
@@ -78,7 +77,11 @@ mod required_signatures_validation {
         sig.signature_id = sig
             .calculate_signature_id(&voucher.transactions[0].t_id)
             .unwrap();
-        let digital_sig = sign_ed25519(&signer.signing_key, sig.signature_id.as_bytes());
+        let digital_sig = human_money_core::services::crypto::sign_ed25519_domain(
+            &signer.signing_key,
+            human_money_core::services::crypto::SIG_DOMAIN_VOUCHER_SIG,
+            sig.signature_id.as_bytes(),
+        );
         sig.signature = bs58::encode(digital_sig.to_bytes()).into_string();
         sig
     }
@@ -126,8 +129,9 @@ mod required_signatures_validation {
         wrong_sig.signature_id = wrong_sig
             .calculate_signature_id(&voucher.transactions[0].t_id)
             .unwrap();
-        let digital_sig = sign_ed25519(
+        let digital_sig = human_money_core::services::crypto::sign_ed25519_domain(
             &hacker_identity.signing_key,
+            human_money_core::services::crypto::SIG_DOMAIN_VOUCHER_SIG,
             wrong_sig.signature_id.as_bytes(),
         );
         wrong_sig.signature = bs58::encode(digital_sig.to_bytes()).into_string();
@@ -157,7 +161,11 @@ mod required_signatures_validation {
         wrong_desc_sig.signature_id = wrong_desc_sig
             .calculate_signature_id(&voucher.transactions[0].t_id)
             .unwrap();
-        let digital_sig = sign_ed25519(&signer.signing_key, wrong_desc_sig.signature_id.as_bytes());
+        let digital_sig = human_money_core::services::crypto::sign_ed25519_domain(
+            &signer.signing_key,
+            human_money_core::services::crypto::SIG_DOMAIN_VOUCHER_SIG,
+            wrong_desc_sig.signature_id.as_bytes(),
+        );
         wrong_desc_sig.signature = bs58::encode(digital_sig.to_bytes()).into_string();
         voucher.signatures.push(wrong_desc_sig);
 

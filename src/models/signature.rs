@@ -6,7 +6,7 @@
 use crate::error::{ValidationError, VoucherCoreError};
 use crate::models::profile::{PublicProfile, UserIdentity};
 use crate::models::voucher::{Voucher, VoucherSignature};
-use crate::services::crypto::{ValidatedUserId, sign_ed25519, verify_ed25519};
+use crate::services::crypto::ValidatedUserId;
 use crate::services::utils::get_current_timestamp;
 use serde::{Deserialize, Serialize};
 
@@ -523,7 +523,11 @@ impl DetachedSignature {
         let signature_time = get_current_timestamp();
         self.signature.signature_time = signature_time;
         let signature_id = self.signature.calculate_signature_id(init_t_id)?;
-        let digital_signature = sign_ed25519(&signer_identity.signing_key, signature_id.as_bytes());
+        let digital_signature = crate::services::crypto::sign_ed25519_domain(
+            &signer_identity.signing_key,
+            crate::services::crypto::SIG_DOMAIN_VOUCHER_SIG,
+            signature_id.as_bytes(),
+        );
         let signature_str = bs58::encode(digital_signature.to_bytes()).into_string();
 
         self.signature.signature_id = signature_id;
@@ -590,7 +594,12 @@ impl DetachedSignature {
         })?;
         let signature = ed25519_dalek::Signature::from_bytes(&signature_array);
 
-        if !verify_ed25519(&public_key, expected_sig_id.as_bytes(), &signature) {
+        if !crate::services::crypto::verify_ed25519_domain(
+            &public_key,
+            crate::services::crypto::SIG_DOMAIN_VOUCHER_SIG,
+            expected_sig_id.as_bytes(),
+            &signature,
+        ) {
             return Err(VoucherCoreError::Validation(
                 ValidationError::InvalidSignature {
                     signer_id: signer_id.to_string(),

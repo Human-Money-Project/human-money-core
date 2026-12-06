@@ -126,6 +126,7 @@ fn spend_and_decrypt(
 
 fn resign_tx_with_key(voucher: &mut Voucher, tx_idx: usize, key: &EphemeralKey) {
     let l2_voucher_id = extract_layer2_voucher_id(voucher).unwrap();
+    let is_test_voucher = voucher.non_redeemable_test_voucher;
     let is_init = tx_idx == 0;
     let mut tx_for_id = voucher.transactions[tx_idx].clone();
     tx_for_id.t_id.clear();
@@ -184,6 +185,7 @@ fn resign_tx_with_key(voucher: &mut Voucher, tx_idx: usize, key: &EphemeralKey) 
             None
         },
         &guard_hash,
+        is_test_voucher,
     );
     tx.layer2_signature = Some(bs58::encode(key.sign(&payload_hash).to_bytes()).into_string());
 }
@@ -1089,6 +1091,7 @@ fn test_v5_l2_lock_entry_rejects_mismatched_parent_commitment_c() {
         0,
         f.v_bob_to_david.transactions[0].deletable_at.as_deref(),
         expected_commit_hash,
+        f.v_bob_to_david.non_redeemable_test_voucher,
     )
     .expect("positive baseline");
 
@@ -1103,6 +1106,7 @@ fn test_v5_l2_lock_entry_rejects_mismatched_parent_commitment_c() {
         0,
         f.v_bob_to_david.transactions[0].deletable_at.as_deref(),
         Some(&wrong_commit_hash),
+        f.v_bob_to_david.non_redeemable_test_voucher,
     )
     .expect_err("mismatched parent commitment_c hash must fail");
     assert!(
@@ -1208,8 +1212,12 @@ fn test_v5_import_proof_rejects_cross_fork_replay() {
     let valid_digest =
         human_money_core::services::conflict_manager::compute_proof_reporter_digest(&valid_proof)
             .unwrap();
-    valid_proof.reporter_signature =
-        bs58::encode(charlie.signing_key.sign(valid_digest.as_bytes()).to_bytes()).into_string();
+    let valid_sig = human_money_core::services::crypto::sign_ed25519_domain(
+        &charlie.signing_key,
+        human_money_core::services::crypto::SIG_DOMAIN_CONFLICT_PROOF,
+        valid_digest.as_bytes(),
+    );
+    valid_proof.reporter_signature = bs58::encode(valid_sig.to_bytes()).into_string();
     let mut wallet_ok = setup_in_memory_wallet(david);
     wallet_ok
         .import_proof_with_priority(valid_proof, |_| true)
@@ -1518,10 +1526,12 @@ fn craft_depth0_spoof_entry_for_spend_slot(
         created_ms,
         Some(genesis_del_str),
         "",
+        false,
     );
     let l2_sig = holder_key.sign(&payload_hash).to_bytes();
     let pt = l2_gateway::HopPlaintextPayload {
         is_genesis: true,
+        non_redeemable_test_voucher: false,
         l2_voucher_id,
         commitment_c: [0u8; 32],
         trap_p: [0u8; 32],
@@ -1714,6 +1724,7 @@ fn test_v5_l2_competing_entry_rejects_depth0_genesis_spoof_on_spend_slot() {
         0,
         Some(gen_del),
         expected_commit,
+        v_to_bob.non_redeemable_test_voucher,
     )
     .expect_err("verify_lock_entry_proof must reject depth=0 when spend commitment expected");
     assert!(matches!(

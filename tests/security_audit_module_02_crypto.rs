@@ -290,7 +290,11 @@ mod security_audit_module_02 {
                 .as_bytes(),
             INIT_T_ID.as_bytes(),
         ]);
-        let digital_sig = sign_ed25519(&attacker_sk, sig.signature_id.as_bytes());
+        let digital_sig = human_money_core::services::crypto::sign_ed25519_domain(
+            &attacker_sk,
+            human_money_core::services::crypto::SIG_DOMAIN_VOUCHER_SIG,
+            sig.signature_id.as_bytes(),
+        );
         sig.signature = bs58::encode(digital_sig.to_bytes()).into_string();
 
         let voucher = Voucher {
@@ -419,7 +423,11 @@ mod security_audit_module_02 {
                 .as_bytes(),
             INIT_T_ID.as_bytes(),
         ]);
-        let digital_sig = sign_ed25519(&attacker_sk, sig.signature_id.as_bytes());
+        let digital_sig = human_money_core::services::crypto::sign_ed25519_domain(
+            &attacker_sk,
+            human_money_core::services::crypto::SIG_DOMAIN_VOUCHER_SIG,
+            sig.signature_id.as_bytes(),
+        );
         sig.signature = bs58::encode(digital_sig.to_bytes()).into_string();
 
         // ...embedded in a voucher whose creator PROFILE names the VICTIM.
@@ -1128,6 +1136,7 @@ mod security_audit_module_02 {
             created_at_ms,
             stripped.deletable_at.as_deref(),
             &privacy_guard_commitment(stripped.privacy_guard.as_deref()),
+            voucher.non_redeemable_test_voucher,
         );
 
         let nonce_bytes = bs58::decode(&voucher.voucher_nonce).into_vec().unwrap();
@@ -1477,6 +1486,7 @@ mod security_audit_module_02 {
             0,
             None,
             "",
+            false,
         );
         let l2_signature = spender_stealth.sign(&payload_hash).to_bytes();
         let vk = VerifyingKey::from_bytes(&spender_pk).expect("spender pk");
@@ -1502,6 +1512,7 @@ mod security_audit_module_02 {
 
         let pt = HopPlaintextPayload {
             is_genesis: false,
+            non_redeemable_test_voucher: false,
             l2_voucher_id: [0xA1u8; 32],
             commitment_c: commitment_c_bytes,
             trap_p: trap_p_bytes,
@@ -1551,6 +1562,7 @@ mod security_audit_module_02 {
                 0,
                 None,
                 Some(&expected_commit_hash),
+                false,
             )
             .is_ok()
         );
@@ -1566,6 +1578,7 @@ mod security_audit_module_02 {
             0,
             None,
             Some(&expected_commit_hash),
+            false,
         )
         .expect_err("transplanted LockEntry must fail for foreign voucher");
         assert!(

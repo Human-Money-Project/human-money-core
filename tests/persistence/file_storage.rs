@@ -705,6 +705,7 @@ fn dummy_fingerprint(key: &str) -> TransactionFingerprint {
         deletable_at: "2099-01-01".to_string(),
         layer2_voucher_id: String::new(),
         privacy_guard_hash: String::new(),
+        non_redeemable_test_voucher: false,
     }
 }
 

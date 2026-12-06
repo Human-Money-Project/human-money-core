@@ -13,7 +13,7 @@ use crate::models::conflict::{
 };
 use crate::models::profile::{UserIdentity, VoucherStore};
 use crate::models::voucher::{Transaction, Voucher};
-use crate::services::crypto::{get_hash, get_hash_from_slices, sign_ed25519, verify_ed25519};
+use crate::services::crypto::{get_hash, get_hash_from_slices};
 use crate::services::utils::{get_current_timestamp, to_canonical_json};
 use crate::wallet::DoubleSpendCheckResult;
 use chrono::{DateTime, Datelike, NaiveDate, SecondsFormat};
@@ -169,6 +169,7 @@ pub fn create_fingerprint_for_transaction(
             transaction.privacy_guard.as_deref(),
         ),
         created_at_ms,
+        non_redeemable_test_voucher: voucher.non_redeemable_test_voucher,
     })
 }
 
@@ -237,6 +238,7 @@ pub(crate) fn verify_fingerprint_l2_signature(fp: &TransactionFingerprint) -> bo
         fp.created_at_ms,
         deletable_at,
         &fp.privacy_guard_hash,
+        fp.non_redeemable_test_voucher,
     );
 
     let is_valid =
@@ -543,6 +545,7 @@ pub(crate) fn same_spend_evidence(a: &TransactionFingerprint, b: &TransactionFin
     a.ds_tag == b.ds_tag
         && a.sender_ephemeral_pub == b.sender_ephemeral_pub
         && a.commitment_c == b.commitment_c
+        && a.non_redeemable_test_voucher == b.non_redeemable_test_voucher
         && a.t_id == b.t_id
 }
 
@@ -555,6 +558,7 @@ pub(crate) fn sort_and_dedup_fingerprints(fingerprints: &mut Vec<TransactionFing
                 a.ds_tag.as_str(),
                 a.sender_ephemeral_pub.as_str(),
                 a.t_id.as_str(),
+                a.non_redeemable_test_voucher,
                 a.commitment_c.as_str(),
                 a.trap_p.as_str(),
                 a.sigma_c.as_str(),
@@ -575,6 +579,7 @@ pub(crate) fn sort_and_dedup_fingerprints(fingerprints: &mut Vec<TransactionFing
                     b.ds_tag.as_str(),
                     b.sender_ephemeral_pub.as_str(),
                     b.t_id.as_str(),
+                    b.non_redeemable_test_voucher,
                     b.commitment_c.as_str(),
                     b.trap_p.as_str(),
                     b.sigma_c.as_str(),
@@ -600,6 +605,7 @@ pub(crate) fn synthesize_fingerprint_from_tx(
     tx: &Transaction,
     layer2_voucher_id: String,
     deletable_at: String,
+    non_redeemable_test_voucher: bool,
 ) -> Option<TransactionFingerprint> {
     let (Some(eph), Some(sig), Some(trap)) = (
         &tx.sender_ephemeral_pub,
@@ -632,6 +638,7 @@ pub(crate) fn synthesize_fingerprint_from_tx(
         encrypted_timestamp,
         created_at_ms,
         deletable_at,
+        non_redeemable_test_voucher,
     })
 }
 
@@ -696,6 +703,7 @@ pub fn check_for_double_spend(
                     tx,
                     inferred_vid,
                     entry.proof.deletable_at.clone(),
+                    entry.proof.non_redeemable_test_voucher,
                 ) {
                     all_fingerprints_map
                         .entry(fp.ds_tag.clone())
@@ -717,14 +725,20 @@ pub fn check_for_double_spend(
         sort_and_dedup_fingerprints(&mut fps_vec);
 
         let none = crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER;
-        let mut groups: std::collections::BTreeMap<(&str, &str), Vec<TransactionFingerprint>> =
-            std::collections::BTreeMap::new();
+        let mut groups: std::collections::BTreeMap<
+            (&str, &str, bool),
+            Vec<TransactionFingerprint>,
+        > = std::collections::BTreeMap::new();
         for fp in &fps_vec {
             if fp.commitment_c.is_empty() || fp.commitment_c == none {
                 continue;
             }
             groups
-                .entry((fp.sender_ephemeral_pub.as_str(), fp.commitment_c.as_str()))
+                .entry((
+                    fp.sender_ephemeral_pub.as_str(),
+                    fp.commitment_c.as_str(),
+                    fp.non_redeemable_test_voucher,
+                ))
                 .or_default()
                 .push(fp.clone());
         }
@@ -871,7 +885,11 @@ pub fn resign_proof_of_double_spend(
     proof.reporter_id = reporter_identity.user_id.clone();
     proof.report_timestamp = get_current_timestamp();
     let digest = compute_proof_reporter_digest(proof)?;
-    let sig_bytes = sign_ed25519(&reporter_identity.signing_key, digest.as_bytes());
+    let sig_bytes = crate::services::crypto::sign_ed25519_domain(
+        &reporter_identity.signing_key,
+        crate::services::crypto::SIG_DOMAIN_CONFLICT_PROOF,
+        digest.as_bytes(),
+    );
     proof.reporter_signature = bs58::encode(sig_bytes.to_bytes()).into_string();
     Ok(())
 }
@@ -909,7 +927,12 @@ pub fn verify_reporter_signature(proof: &ProofOfDoubleSpend) -> Result<(), Vouch
     let signature = ed25519_dalek::Signature::from_bytes(&sig_bytes);
     let digest = compute_proof_reporter_digest(proof)?;
 
-    if !verify_ed25519(&reporter_pk, digest.as_bytes(), &signature) {
+    if !crate::services::crypto::verify_ed25519_domain(
+        &reporter_pk,
+        crate::services::crypto::SIG_DOMAIN_CONFLICT_PROOF,
+        digest.as_bytes(),
+        &signature,
+    ) {
         return Err(VoucherCoreError::ProofImport(
             "Cannot import proof: reporter_signature does not verify over proof contents."
                 .to_string(),
@@ -1100,6 +1123,16 @@ pub fn verify_proof_structure(proof: &ProofOfDoubleSpend) -> Result<(), VoucherC
     {
         return Err(VoucherCoreError::ProofImport(
             "Cannot import proof: fingerprint ds_tag or commitment_c mismatches proof.".to_string(),
+        ));
+    }
+    if proof
+        .fingerprints
+        .iter()
+        .any(|fp| fp.non_redeemable_test_voucher != proof.non_redeemable_test_voucher)
+    {
+        return Err(VoucherCoreError::ProofImport(
+            "Cannot import proof: fingerprint non_redeemable_test_voucher mismatches proof."
+                .to_string(),
         ));
     }
     if !proof.fingerprints.is_empty() {
@@ -1504,7 +1537,11 @@ pub fn create_and_sign_resolution_endorsement(
 
     // 2. Generate ID and signature
     let endorsement_id = get_hash(to_canonical_json(&endorsement_data)?);
-    let signature_bytes = sign_ed25519(&endorser_identity.signing_key, endorsement_id.as_bytes());
+    let signature_bytes = crate::services::crypto::sign_ed25519_domain(
+        &endorser_identity.signing_key,
+        crate::services::crypto::SIG_DOMAIN_ENDORSEMENT,
+        endorsement_id.as_bytes(),
+    );
     let endorser_signature = bs58::encode(signature_bytes.to_bytes()).into_string();
 
     // 3. Assemble final object
@@ -1585,8 +1622,9 @@ pub(crate) fn verify_resolution_endorsement_integrity(
         })
     })?;
     let signature = ed25519_dalek::Signature::from_bytes(&sig_bytes);
-    if !verify_ed25519(
+    if !crate::services::crypto::verify_ed25519_domain(
         &endorser_pk,
+        crate::services::crypto::SIG_DOMAIN_ENDORSEMENT,
         endorsement.endorsement_id.as_bytes(),
         &signature,
     ) {
@@ -1732,6 +1770,19 @@ pub const NEUTRAL_WIRE_DEADLINE: &str = "";
 /// existing string-comparison cleanup keeps working without carrying any
 /// sender-controlled time information.
 pub const FOREIGN_FINGERPRINT_RETENTION_DAYS: i64 = 180;
+
+/// Retention floor in days for extracted permanent `did:key` witness proofs (`#16c`: 5y + 1y grace = 6y).
+pub const WITNESS_PROOF_RETENTION_DAYS: i64 = 5 * 365;
+
+/// Returns the local witness proof retention floor in days: 5 years for extracted permanent
+/// `did:key` offenders, and 180 days for unextracted `ephemeral:` placeholders.
+pub fn proof_retention_floor_days(offender_id: &str) -> i64 {
+    if crate::services::crypto::get_pubkey_from_user_id(offender_id).is_ok() {
+        WITNESS_PROOF_RETENTION_DAYS
+    } else {
+        FOREIGN_FINGERPRINT_RETENTION_DAYS
+    }
+}
 
 /// Replaces a foreign fingerprint's wire retention claim with the uniform
 /// locally chosen deadline ([`FOREIGN_FINGERPRINT_RETENTION_DAYS`]).

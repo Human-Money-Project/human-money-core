@@ -114,6 +114,7 @@ fn audit_00_wildcard_19_unbounded_foreign_ingress_must_be_bounded() {
             0,
             None,
             "",
+            false,
         );
         let sig = eph_key.sign(&payload_hash);
         let fp = TransactionFingerprint {
@@ -131,6 +132,7 @@ fn audit_00_wildcard_19_unbounded_foreign_ingress_must_be_bounded() {
             layer2_voucher_id: TRAP_NONE_PLACEHOLDER.to_string(),
             privacy_guard_hash: String::new(),
             created_at_ms: 0,
+            non_redeemable_test_voucher: false,
         };
         blob.entry(ds_tag).or_default().push(fp);
     }
@@ -613,6 +615,7 @@ fn w23_build_signed_sibling(
         created_at_ms,
         None,
         "",
+        false,
     );
     let fp = TransactionFingerprint {
         ds_tag: ds_tag.to_string(),
@@ -629,6 +632,7 @@ fn w23_build_signed_sibling(
         sigma_z_x: trap.sigma_z_x,
         sigma_z_h: trap.sigma_z_h,
         privacy_guard_hash: String::new(),
+        non_redeemable_test_voucher: false,
     };
     assert!(
         verify_fingerprint_signature(&fp),

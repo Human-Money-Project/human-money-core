@@ -3,7 +3,7 @@ schema_version = 1
 [immutable.identity]
 uuid = "PNF-TEST-V1"
 name = "Path Not Found Standard"
-issuer_id = "did:key:z6Mkj6QSa92eE5E2g8cxEFgKWQAzmCLteqTCinfoQGRjSzjt"
+issuer_id = "did:key:z6MkvRbEPKKVHmhKacp7KaXwxoHqHE45cedCcXj6s6om2A8N"
 [immutable.blueprint]
 unit = "Unit"
 abbreviation = "PNF"
@@ -42,4 +42,4 @@ description = "Path Not Found Test"
 
 [signature]
 # The final Base58-encoded Ed25519 signature bound to immutable.identity.issuer_id.
-signature = "4uroWbRfKRp6Gb8YcV64Fh8gKf7N4rwLsnhK1XNADfT6y4te57rWsTTpsfd4kXYxYH5GDJUK29dw6CqAEyvaSJv9"
+signature = "3rxre5gtwqB8wx35bz1YhVBLuGWpmHA1XLvRJEXhxe6n5E1MK7qizCHXFGpz4ZLS9Xd7K8bCpnckz616tqGE7tKh"

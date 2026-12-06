@@ -302,6 +302,7 @@ fn audit_00_wildcard_05_gossip_ingress_must_enforce_global_cap() {
                 layer2_voucher_id: "none".to_string(),
                 privacy_guard_hash: "".to_string(),
                 deletable_at: "2099-01-01T00:00:00Z".to_string(),
+                non_redeemable_test_voucher: false,
             }],
         );
     }
@@ -322,6 +323,7 @@ fn audit_00_wildcard_05_gossip_ingress_must_enforce_global_cap() {
         layer2_voucher_id: "none".to_string(),
         privacy_guard_hash: "".to_string(),
         deletable_at: "2099-01-01T00:00:00Z".to_string(),
+        non_redeemable_test_voucher: false,
     };
 
     let mut incoming = HashMap::new();
@@ -1342,6 +1344,7 @@ fn w42_build_signed_proof(
             0,
             None,
             "",
+            false,
         );
         let sig = bs58::encode(stealth.sign(&digest).to_bytes()).into_string();
         let tx = Transaction {
@@ -1369,6 +1372,7 @@ fn w42_build_signed_proof(
             sigma_z_h: trap.sigma_z_h,
             layer2_voucher_id: "none".to_string(),
             privacy_guard_hash: String::new(),
+            non_redeemable_test_voucher: false,
         };
         (tx, fp)
     };
@@ -1393,8 +1397,12 @@ fn w42_build_signed_proof(
         human_money_core::services::conflict_manager::compute_proof_reporter_digest(&proof)
             .unwrap();
     proof.reporter_signature = bs58::encode(
-        human_money_core::services::crypto::sign_ed25519(&identity.signing_key, digest.as_bytes())
-            .to_bytes(),
+        human_money_core::services::crypto::sign_ed25519_domain(
+            &identity.signing_key,
+            human_money_core::services::crypto::SIG_DOMAIN_CONFLICT_PROOF,
+            digest.as_bytes(),
+        )
+        .to_bytes(),
     )
     .into_string();
     proof

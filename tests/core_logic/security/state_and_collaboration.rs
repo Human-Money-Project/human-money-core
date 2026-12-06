@@ -10,7 +10,7 @@ use ed25519_dalek::SigningKey;
 use human_money_core::NewVoucherData;
 use human_money_core::crypto;
 use human_money_core::models::voucher::{Collateral, ValueDefinition, Voucher, VoucherSignature};
-use human_money_core::services::crypto::{create_user_id, get_hash_from_slices, sign_ed25519};
+use human_money_core::services::crypto::{create_user_id, get_hash_from_slices};
 use human_money_core::services::utils::get_current_timestamp;
 
 use human_money_core::to_canonical_json;
@@ -412,7 +412,11 @@ fn test_serialization_roundtrip_with_special_chars() {
         to_canonical_json(&sig_obj_for_id).unwrap().as_bytes(),
         init_t_id.as_bytes(),
     ]);
-    let signature = sign_ed25519(&g1_identity.signing_key, sig_obj.signature_id.as_bytes());
+    let signature = human_money_core::services::crypto::sign_ed25519_domain(
+        &g1_identity.signing_key,
+        human_money_core::services::crypto::SIG_DOMAIN_VOUCHER_SIG,
+        sig_obj.signature_id.as_bytes(),
+    );
     sig_obj.signature = bs58::encode(signature.to_bytes()).into_string();
     original_voucher.signatures.push(sig_obj);
 
@@ -441,8 +445,9 @@ fn test_serialization_roundtrip_with_special_chars() {
         to_canonical_json(&sig_obj_for_id).unwrap().as_bytes(),
         init_t_id.as_bytes(),
     ]);
-    let signature = sign_ed25519(
+    let signature = human_money_core::services::crypto::sign_ed25519_domain(
         &second_guarantor_identity.signing_key,
+        human_money_core::services::crypto::SIG_DOMAIN_VOUCHER_SIG,
         sig_obj.signature_id.as_bytes(),
     );
     sig_obj.signature = bs58::encode(signature.to_bytes()).into_string();

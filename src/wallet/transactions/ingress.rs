@@ -761,12 +761,16 @@ impl Wallet {
                 .contains(&ds_tag)
                 .then_some(delta.sender_id.as_str());
             let mut subgroups: std::collections::BTreeMap<
-                (String, String),
+                (String, String, bool),
                 Vec<crate::models::conflict::TransactionFingerprint>,
             > = std::collections::BTreeMap::new();
             for fp in fingerprints {
                 subgroups
-                    .entry((fp.sender_ephemeral_pub.clone(), fp.commitment_c.clone()))
+                    .entry((
+                        fp.sender_ephemeral_pub.clone(),
+                        fp.commitment_c.clone(),
+                        fp.non_redeemable_test_voucher,
+                    ))
                     .or_default()
                     .push(fp);
             }

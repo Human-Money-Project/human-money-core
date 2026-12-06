@@ -1,13 +1,13 @@
 use chrono::Duration;
 use human_money_core::error::{ValidationError, VoucherCoreError};
-use human_money_core::services::crypto::{derive_ephemeral_key_pair, get_hash, sign_ed25519};
+use human_money_core::services::crypto::{derive_ephemeral_key_pair, get_hash};
 use human_money_core::services::l2_gateway::TRAP_NONE_PLACEHOLDER;
 use human_money_core::services::utils::to_canonical_json;
 use human_money_core::services::voucher_validation::validate_voucher_against_standard;
 use human_money_core::set_signature_bypass;
 use human_money_core::test_utils::{
     ACTORS, MINUTO_STANDARD as BASE_STANDARD, create_guarantor_signature,
-    create_minuto_voucher_data, resign_transaction_ext,
+    create_minuto_voucher_data, resign_transaction_with_test_flag,
 };
 
 /// Attack invariant: `verify_signatures` accepts an untampered multi-guarantor voucher
@@ -67,11 +67,12 @@ fn test_prevent_signature_reuse_in_init() {
     let nonce_bytes = bs58::decode(&voucher2.voucher_nonce).into_vec().unwrap();
     let (genesis_secret, _) =
         derive_ephemeral_key_pair(&identity.signing_key, &nonce_bytes, "genesis").unwrap();
-    bad_tx = resign_transaction_ext(
+    bad_tx = resign_transaction_with_test_flag(
         bad_tx,
         &identity.signing_key,
         TRAP_NONE_PLACEHOLDER,
         Some(&genesis_secret),
+        voucher2.non_redeemable_test_voucher,
     );
     voucher2.transactions[0] = bad_tx;
 
@@ -81,7 +82,11 @@ fn test_prevent_signature_reuse_in_init() {
     creator_sig.signature_id = creator_sig
         .calculate_signature_id(&new_init_tx_hash)
         .unwrap();
-    let re_sig = sign_ed25519(&identity.signing_key, creator_sig.signature_id.as_bytes());
+    let re_sig = human_money_core::services::crypto::sign_ed25519_domain(
+        &identity.signing_key,
+        human_money_core::services::crypto::SIG_DOMAIN_VOUCHER_SIG,
+        creator_sig.signature_id.as_bytes(),
+    );
     creator_sig.signature = bs58::encode(re_sig.to_bytes()).into_string();
 
     assert_ne!(voucher1.transactions[0].t_id, voucher2.transactions[0].t_id);

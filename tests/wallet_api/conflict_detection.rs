@@ -77,6 +77,7 @@ fn make_fingerprint(ds_tag: &str, t_id: &str, deletable_at: &str) -> Transaction
         created_at_ms: 0,
         layer2_voucher_id: String::new(),
         privacy_guard_hash: String::new(),
+        non_redeemable_test_voucher: false,
     }
 }
 

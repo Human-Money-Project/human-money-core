@@ -209,6 +209,7 @@ fn ed25519_sign_randomized(sk: &ed25519_dalek::SigningKey, msg: &[u8]) -> [u8; 6
     let mut h = Sha512::new();
     h.update(big_r.as_bytes());
     h.update(sk.verifying_key().as_bytes());
+    h.update(human_money_core::services::crypto::SIG_DOMAIN_TX_SENDER);
     h.update(msg);
     let k = Scalar::from_hash(h);
     let s = r + k * a;

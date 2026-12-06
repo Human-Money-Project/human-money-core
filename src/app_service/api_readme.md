@@ -97,7 +97,7 @@ These methods modify the wallet state and require authentication.
 * **Auth:** Requires `password: Option<&str>`.
 
 #### `pub fn create_transfer_bundle(...) -> Result<CreateBundleResult, String>`
-* **Description:** The primary function for **sending** value. It bundles one or more voucher `sources` into an encrypted `SecureContainer` (returned as `bundle_bytes: Vec<u8>`) for the recipient.
+* **Description:** Strictly **offline-only (`L2TransferMode::Offline`)** value transfer: bundles one or more voucher `sources` into an encrypted `SecureContainer` (`bundle_bytes: Vec<u8>`) without staging durable Layer-2 Sync Lock intents even when `layer2_anchor.is_some()`. L2-anchored hosts and CLIs MUST call `create_transfer_bundle_with_l2_intents` or `create_transfer_bundle_with_l2_intents_and_companions`.
 * **Payload Piggybacking (`MultiTransferRequest`):**
     * `wot_sync_json`: Optional serialized Web of Trust sync package (max 64 KiB, `MAX_WOT_SYNC_BYTES`).
     * `contact_card_json`: Optional serialized contact card JSON for marketplace piggybacking (max 8 KiB, `MAX_CONTACT_CARD_JSON_BYTES`). Opaque transport payload not interpreted by core. Exceeding 8192 bytes fails creation with `ValidationError::InvalidTransaction`.

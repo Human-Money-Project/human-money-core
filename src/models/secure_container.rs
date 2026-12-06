@@ -485,7 +485,11 @@ impl SecureContainer {
         container.i = get_hash(container_json_for_id);
 
         // Sign the container_id
-        let signature = crypto::sign_ed25519(&sender_identity.signing_key, container.i.as_bytes());
+        let signature = crypto::sign_ed25519_domain(
+            &sender_identity.signing_key,
+            crypto::SIG_DOMAIN_CONTAINER,
+            container.i.as_bytes(),
+        );
         container.signature = encode_base64(&signature.to_bytes());
 
         Ok(container)
@@ -524,7 +528,12 @@ impl SecureContainer {
         let signature_bytes = decode_base64(&self.signature)?;
         let signature = ed25519_dalek::Signature::from_slice(&signature_bytes)?;
 
-        if !crypto::verify_ed25519(sender_pubkey_ed, self.i.as_bytes(), &signature) {
+        if !crypto::verify_ed25519_domain(
+            sender_pubkey_ed,
+            crypto::SIG_DOMAIN_CONTAINER,
+            self.i.as_bytes(),
+            &signature,
+        ) {
             return Err(crate::error::ValidationError::InvalidContainerSignature.into());
         }
 

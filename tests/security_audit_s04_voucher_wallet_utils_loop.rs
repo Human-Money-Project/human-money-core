@@ -27,7 +27,7 @@ use human_money_core::services::conflict_manager::encrypt_transaction_timestamp;
 use human_money_core::services::crypto::{
     EphemeralKey, decode_bs58_fixed, derive_stealth_output_pair,
     derive_stealth_secret_and_commitment, ed25519_pub_to_x25519, encode_base64, encrypt_data,
-    generate_ephemeral_x25519_keypair, get_ds_tag, get_hash, perform_diffie_hellman, sign_ed25519,
+    generate_ephemeral_x25519_keypair, get_ds_tag, get_hash, perform_diffie_hellman,
 };
 use human_money_core::services::l2_gateway::{
     calculate_l2_payload_hash_raw, derive_anchor_mig_signing_key, derive_challenge_tag_bytes,
@@ -164,11 +164,21 @@ fn append_flexible_transfer_hop(
         created_at_ms,
         new_tx.deletable_at.as_deref(),
         &guard_hash,
+        voucher.non_redeemable_test_voucher,
     );
     new_tx.layer2_signature =
         Some(bs58::encode(sender_eph.sign(&payload_hash).to_bytes()).into_string());
-    new_tx.sender_identity_signature =
-        Some(bs58::encode(sign_ed25519(&sender.signing_key, &t_id_32).to_bytes()).into_string());
+    new_tx.sender_identity_signature = Some(
+        bs58::encode(
+            human_money_core::services::crypto::sign_ed25519_domain(
+                &sender.signing_key,
+                human_money_core::services::crypto::SIG_DOMAIN_TX_SENDER,
+                &t_id_32,
+            )
+            .to_bytes(),
+        )
+        .into_string(),
+    );
 
     voucher.transactions.push(new_tx);
 

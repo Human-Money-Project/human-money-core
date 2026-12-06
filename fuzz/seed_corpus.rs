@@ -150,6 +150,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         layer2_voucher_id: "v_id".into(),
         privacy_guard_hash: "guard_hash".into(),
         created_at_ms: 1234567890,
+        non_redeemable_test_voucher: false,
     };
     fs::write(
         c4_dir.join("seed_fingerprint.json"),

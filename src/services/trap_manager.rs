@@ -583,6 +583,12 @@ pub fn extract_sst_v5_identity(
             fp1.ds_tag, fp2.ds_tag
         )));
     }
+    if fp1.non_redeemable_test_voucher != fp2.non_redeemable_test_voucher {
+        return Err(VoucherCoreError::Crypto(
+            "Conflicting fingerprints have mismatched non_redeemable_test_voucher classification"
+                .to_string(),
+        ));
+    }
     if fp1.sender_ephemeral_pub != fp2.sender_ephemeral_pub {
         return Err(VoucherCoreError::Crypto(
             "Conflicting fingerprints do not share the same ephemeral key E".to_string(),
@@ -650,6 +656,7 @@ pub fn extract_sst_v5_identity(
 pub fn fingerprints_conflict(fp1: &TransactionFingerprint, fp2: &TransactionFingerprint) -> bool {
     let none = crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER;
     fp1.ds_tag == fp2.ds_tag
+        && fp1.non_redeemable_test_voucher == fp2.non_redeemable_test_voucher
         && fp1.sender_ephemeral_pub == fp2.sender_ephemeral_pub
         && fp1.commitment_c == fp2.commitment_c
         && !fp1.commitment_c.is_empty()
@@ -722,6 +729,7 @@ mod tests {
                 ts_ms,
                 None,
                 guard_hash,
+                false,
             );
             bs58::encode(key.sign(&payload_hash).to_bytes()).into_string()
         } else {
@@ -742,6 +750,7 @@ mod tests {
             layer2_voucher_id: l2_voucher_id,
             privacy_guard_hash: guard_hash.to_string(),
             created_at_ms: ts_ms,
+            non_redeemable_test_voucher: false,
         }
     }
 

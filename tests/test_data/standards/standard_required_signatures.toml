@@ -3,7 +3,7 @@ schema_version = 1
 [immutable.identity]
 uuid = "REQSIG-TEST-V1"
 name = "Required Signatures Standard"
-issuer_id = "did:key:z6Mkj6QSa92eE5E2g8cxEFgKWQAzmCLteqTCinfoQGRjSzjt"
+issuer_id = "did:key:z6MkvRbEPKKVHmhKacp7KaXwxoHqHE45cedCcXj6s6om2A8N"
 [immutable.blueprint]
 unit = "RSGUnit"
 abbreviation = "RSG"
@@ -39,4 +39,4 @@ description = "Required Signatures Test"
 
 [signature]
 # The final Base58-encoded Ed25519 signature bound to immutable.identity.issuer_id.
-signature = "4FnxYrKNrB5XSFCAaamccX9X4Fq8ajJGZ1L2oyUYKNArxxAH5xdsbTFx4Xjpp3Y7ZJx8fn23LRR1gxhtmjuxqGqM"
+signature = "4xrEX8Kt6MJYZJXdLFUt5FwD3rkfLrwVYzjhADfiLAseNKFoZLrPaX6ZJYn2xdGRFgaT8sGxGUu41KAnktDyvqSL"

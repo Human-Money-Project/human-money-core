@@ -687,7 +687,12 @@ fn historical_junk_shard_must_not_evade_attribution_through_a_sockpuppet() {
     )
     .unwrap();
     mixed.reporter_signature = bs58::encode(
-        crypto::sign_ed25519(&alice.signing_key, mixed.proof_id.as_bytes()).to_bytes(),
+        crypto::sign_ed25519_domain(
+            &alice.signing_key,
+            crypto::SIG_DOMAIN_CONFLICT_PROOF,
+            mixed.proof_id.as_bytes(),
+        )
+        .to_bytes(),
     )
     .into_string();
     let mut mixed_receiver = human_money_core::test_utils::setup_in_memory_wallet(victim);

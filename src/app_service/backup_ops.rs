@@ -343,6 +343,9 @@ impl AppService {
         let seal_record = storage
             .load_seal(&auth)?
             .ok_or_else(|| invalid("Missing local seal"))?;
+        if let Some(reason) = &seal_record.lock_reason {
+            return Err(reason.to_error());
+        }
         let seal = seal_record.seal;
         let seal_chain = seal_record.recent_seals;
         verify_raw_state(storage, &auth, &seal)?;
@@ -1644,5 +1647,288 @@ mod tests {
             "existing sibling profile of same identity must be locked SupersededByHandover after restore_backup, got: {sibling_err:?}"
         );
         let _ = dir;
+    }
+
+    #[test]
+    fn test_e3_create_differential_backup_blocks_all_lock_reasons_with_and_without_previous_manifest()
+     {
+        let (dir, mut app) = setup();
+
+        // Positive control: unlocked wallet exports cleanly with None (both modes) and Some(&prev).
+        let base_backup = app
+            .create_differential_backup(None, BackupProtection::MnemonicOnly, Some("1234"))
+            .expect("unlocked baseline MnemonicOnly backup must succeed");
+        let _custom_backup = app
+            .create_differential_backup(
+                None,
+                BackupProtection::CustomBackupPassword("bkp-pw"),
+                Some("1234"),
+            )
+            .expect("unlocked baseline CustomBackupPassword backup must succeed");
+        let _delta_backup = app
+            .create_differential_backup(
+                Some(&base_backup.encrypted_manifest_bytes),
+                BackupProtection::MnemonicOnly,
+                Some("1234"),
+            )
+            .expect("unlocked baseline delta backup must succeed");
+
+        // Invariant 1: ForkDetected blocks both None (base) and Some(&prev) (delta).
+        app.persist_seal_lock_reason(
+            crate::models::seal::SealLockReason::ForkDetected,
+            Some("1234"),
+        )
+        .unwrap();
+        for (label, prev, prot) in [
+            ("none-mnemonic", None, BackupProtection::MnemonicOnly),
+            (
+                "none-password",
+                None,
+                BackupProtection::CustomBackupPassword("bkp-pw"),
+            ),
+            (
+                "delta-mnemonic",
+                Some(base_backup.encrypted_manifest_bytes.as_slice()),
+                BackupProtection::MnemonicOnly,
+            ),
+        ] {
+            let err = app
+                .create_differential_backup(prev, prot, Some("1234"))
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::WalletLockedDueToFork),
+                "E3 ({label}): ForkDetected must block create_differential_backup with WalletLockedDueToFork, got: {err:?}"
+            );
+        }
+
+        // Invariant 2: SupersededByHandover blocks both None and Some(&prev).
+        let (_dir2, mut app2) = setup();
+        let base_backup2 = app2
+            .create_differential_backup(None, BackupProtection::MnemonicOnly, Some("1234"))
+            .unwrap();
+        app2.persist_seal_lock_reason(
+            crate::models::seal::SealLockReason::SupersededByHandover {
+                target_epoch: 2,
+                is_seed_recovery: true,
+                detected_at: "2026-06-01T00:00:00Z".into(),
+            },
+            Some("1234"),
+        )
+        .unwrap();
+        for prev in [None, Some(base_backup2.encrypted_manifest_bytes.as_slice())] {
+            let err = app2
+                .create_differential_backup(prev, BackupProtection::MnemonicOnly, Some("1234"))
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    Error::WalletSupersededByHandover {
+                        target_epoch: 2,
+                        is_seed_recovery: true
+                    }
+                ),
+                "E3: SupersededByHandover must fail closed on backup export, got: {err:?}"
+            );
+        }
+
+        // Invariant 3: ConcurrentCloneDetected blocks both None and Some(&prev).
+        let (_dir3, mut app3) = setup();
+        let base_backup3 = app3
+            .create_differential_backup(None, BackupProtection::MnemonicOnly, Some("1234"))
+            .unwrap();
+        app3.persist_seal_lock_reason(
+            crate::models::seal::SealLockReason::ConcurrentCloneDetected {
+                detected_at: "2026-06-01T00:00:00Z".into(),
+            },
+            Some("1234"),
+        )
+        .unwrap();
+        for prev in [None, Some(base_backup3.encrypted_manifest_bytes.as_slice())] {
+            let err = app3
+                .create_differential_backup(prev, BackupProtection::MnemonicOnly, Some("1234"))
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::WalletConcurrentCloneDetected),
+                "E3: ConcurrentCloneDetected must fail closed on backup export, got: {err:?}"
+            );
+        }
+        let _ = dir;
+    }
+
+    fn setup_e4_anchored_restored_app() -> (
+        tempfile::TempDir,
+        AppService,
+        humoco_proto::AnchorManifest,
+        String,
+    ) {
+        use crate::wallet::instance::{VoucherInstance, VoucherStatus};
+        use ed25519_dalek::SigningKey;
+        use humoco_proto::{AnchorAuthority, AnchorManifest};
+
+        let (dir, mut app) = setup();
+        let (std_def, std_hash) = (
+            &crate::test_utils::REGULAR_TEST_STANDARD.0,
+            &crate::test_utils::REGULAR_TEST_STANDARD.1,
+        );
+        let creator_sk = SigningKey::from_bytes(&[0x51; 32]);
+        let s1_sk = SigningKey::from_bytes(&[0x52; 32]);
+        let manifest = AnchorManifest {
+            revision: 1,
+            threshold: 1,
+            servers: vec![crate::test_utils::signed_server_entry(
+                "https://s1.example/sync.php",
+                "https://s1.example/d",
+                &s1_sk,
+                s1_sk.verifying_key().to_bytes(),
+                humoco_proto::NominatedBy::Creator,
+            )],
+            successors: vec![],
+            authority: AnchorAuthority {
+                creator_mig_pub: creator_sk.verifying_key().to_bytes(),
+                cosigner_mig_pubs: vec![],
+            },
+            migration_chain: vec![],
+            issued_at_ms: 1_760_000_000_000,
+            retain_until_quarter: humoco_proto::encode_quarter(2028, 4).unwrap(),
+        };
+        let aid = manifest.rev1_anchor_id().unwrap();
+        let lid = "lid-e4-post-gc".to_string();
+        let alice = &crate::test_utils::ACTORS.alice.identity;
+        let voucher = crate::models::voucher::Voucher::create_with_key(
+            crate::models::voucher::NewVoucherData {
+                creator_profile: crate::models::profile::PublicProfile {
+                    id: Some(alice.user_id.clone()),
+                    ..Default::default()
+                },
+                nominal_value: crate::models::voucher::ValueDefinition {
+                    unit: std_def.immutable.blueprint.unit.clone(),
+                    amount: "50.00".into(),
+                    ..Default::default()
+                },
+                validity_duration: Some("P2Y".into()),
+                non_redeemable_test_voucher: true,
+                layer2_anchor: Some(aid),
+                ..Default::default()
+            },
+            std_def,
+            std_hash,
+            &alice.signing_key,
+        )
+        .unwrap();
+
+        app.with_transactional_mut(Some("1234"), |w, _, _, _| {
+            w.profile
+                .l2_anchor_manifests
+                .insert(hex::encode(aid), manifest.clone());
+            w.voucher_store.vouchers.insert(
+                lid.clone(),
+                VoucherInstance {
+                    voucher: voucher.clone(),
+                    status: VoucherStatus::Active,
+                    local_instance_id: lid.clone(),
+                },
+            );
+            crate::app_service::TransactionOutcome::Commit(())
+        })
+        .unwrap();
+
+        let backup = app
+            .create_differential_backup(None, BackupProtection::MnemonicOnly, Some("1234"))
+            .unwrap();
+        let restore_dir = dir.path().join("restored");
+        std::fs::create_dir_all(&restore_dir).unwrap();
+        let mut restored_app = AppService::new(&restore_dir).unwrap();
+        restored_app
+            .restore_backup(
+                &backup.encrypted_manifest_bytes,
+                &backup.put_blobs,
+                mnemonic(),
+                "restored-pw",
+                "device-e4".into(),
+            )
+            .unwrap();
+        (dir, restored_app, manifest, lid)
+    }
+
+    #[test]
+    fn e4_2c_restored_post_gc_pending_reconciliation_never_auto_archives_and_requires_manual_confirm()
+     {
+        use crate::models::layer2_api::{ObservedSlotState, VoucherReconciliationResult};
+        use crate::wallet::instance::{PendingRestoreStatus, VoucherStatus};
+
+        let (_dir, mut restored_app, manifest, lid) = setup_e4_anchored_restored_app();
+
+        // 1. After restore, anchored voucher must be PendingReconciliation (never auto-Archived).
+        let status_after_restore = restored_app
+            .with_wallet(|w| w.voucher_store.vouchers[&lid].status.clone())
+            .unwrap();
+        assert_eq!(
+            status_after_restore,
+            VoucherStatus::PendingReconciliation {
+                has_l2_anchor: true,
+                restore_status: PendingRestoreStatus::Active,
+            }
+        );
+
+        // 2. Post-GC (e.g., 2035-06-01, past 2028-Q4 + 30d) ConfirmedEmpty returns Inconclusive
+        //    and MUST keep status PendingReconciliation (fail-closed, no auto-archive).
+        struct ResetMockTime;
+        impl Drop for ResetMockTime {
+            fn drop(&mut self) {
+                crate::services::utils::set_mock_time(None);
+            }
+        }
+        let _mock_guard = ResetMockTime;
+        crate::services::utils::set_mock_time(Some("2035-06-01T00:00:00Z".into()));
+        let rec_res = restored_app
+            .with_transactional_mut(Some("restored-pw"), |w, id, _, _| {
+                let res = w
+                    .reconcile_voucher_state(
+                        id,
+                        &lid,
+                        ObservedSlotState::ConfirmedEmpty {
+                            responded_404: 3,
+                            total_servers: 3,
+                            threshold: 2,
+                        },
+                        Some(&manifest),
+                        0,
+                    )
+                    .unwrap();
+                crate::app_service::TransactionOutcome::Commit(res)
+            })
+            .unwrap();
+        assert!(
+            matches!(rec_res, VoucherReconciliationResult::Inconclusive { .. }),
+            "E4: post-GC ConfirmedEmpty must return Inconclusive fail-closed, got: {rec_res:?}"
+        );
+        let status_after_gc_probe = restored_app
+            .with_wallet(|w| w.voucher_store.vouchers[&lid].status.clone())
+            .unwrap();
+        assert!(
+            matches!(
+                status_after_gc_probe,
+                VoucherStatus::PendingReconciliation {
+                    has_l2_anchor: true,
+                    ..
+                }
+            ),
+            "E4: post-GC probe must leave PendingReconciliation intact, got: {status_after_gc_probe:?}"
+        );
+
+        // 3. Explicit manual user confirmation resolves cleanly without archiving.
+        let confirmed_status = restored_app
+            .confirm_restored_voucher_unspent(&lid, Some("restored-pw"))
+            .unwrap();
+        assert_eq!(
+            restored_app
+                .with_wallet(|w| w.voucher_store.vouchers[&lid].status.clone())
+                .unwrap(),
+            confirmed_status
+        );
+        assert!(!matches!(
+            confirmed_status,
+            VoucherStatus::Archived | VoucherStatus::PendingReconciliation { .. }
+        ));
     }
 }

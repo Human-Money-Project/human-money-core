@@ -15,7 +15,7 @@
 
 use crate::error::VoucherCoreError;
 use crate::models::profile::UserIdentity;
-use crate::services::crypto::{get_hash, get_pubkey_from_user_id, sign_ed25519, verify_ed25519};
+use crate::services::crypto::{get_hash, get_pubkey_from_user_id};
 use crate::services::utils::{get_current_timestamp, to_canonical_json};
 use serde::{Deserialize, Serialize};
 
@@ -229,7 +229,12 @@ impl WalletSeal {
 
         let signature = ed25519_dalek::Signature::from_bytes(&signature_bytes);
 
-        if !verify_ed25519(&pubkey, payload_hash.as_bytes(), &signature) {
+        if !crate::services::crypto::verify_ed25519_domain(
+            &pubkey,
+            crate::services::crypto::SIG_DOMAIN_SEAL,
+            payload_hash.as_bytes(),
+            &signature,
+        ) {
             return Ok(SealValidationResult::InvalidSignature);
         }
 
@@ -558,7 +563,11 @@ impl WalletSeal {
     ) -> Result<Self, VoucherCoreError> {
         let payload_canonical = to_canonical_json(&payload)?;
         let payload_hash = get_hash(payload_canonical.as_bytes());
-        let signature = sign_ed25519(&identity.signing_key, payload_hash.as_bytes());
+        let signature = crate::services::crypto::sign_ed25519_domain(
+            &identity.signing_key,
+            crate::services::crypto::SIG_DOMAIN_SEAL,
+            payload_hash.as_bytes(),
+        );
         let signature_str = bs58::encode(signature.to_bytes()).into_string();
 
         Ok(Self {

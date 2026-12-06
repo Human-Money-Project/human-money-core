@@ -4,7 +4,7 @@ schema_version = 1
 [immutable.identity]
 uuid = "TEST-NO-SPLIT-V1"
 name = "No Split Standard"
-issuer_id = "did:key:z6Mkj6QSa92eE5E2g8cxEFgKWQAzmCLteqTCinfoQGRjSzjt"
+issuer_id = "did:key:z6MkvRbEPKKVHmhKacp7KaXwxoHqHE45cedCcXj6s6om2A8N"
 [immutable.blueprint]
 unit = "Unit"
 abbreviation = "NST"
@@ -40,4 +40,4 @@ description = "No Split Test"
 
 [signature]
 # The final Base58-encoded Ed25519 signature bound to immutable.identity.issuer_id.
-signature = "m1HvSNCLJoZWrcsVYsCbEJTEnwCiEXfT2FGdvTMdxaMU9Kum4dsHET9XdLbZd7DxGP1WxN9Bkh6NwH1zPTga4yS"
+signature = "5PsmkRvdy4hPu9xxiAhNNvWqYQskkzANCTeYZRXZPqa9iJdg52SzV1vHmuLTV4AsCceSkATxLFAnL99d7xLfnjYJ"

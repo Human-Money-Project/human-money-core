@@ -61,6 +61,9 @@ pub const ANONYMOUS_ID: &str = "anonymous";
 
 pub const MAX_PATH_DEPTH: usize = 256;
 pub const CONSOLIDATION_ZONE_THRESHOLD: usize = 128;
+/// Post-expiry grace period (in days) during which full-balance `redeem` back to the voucher
+/// creator remains accepted before expiring completely.
+pub const COURTESY_REDEEM_GRACE_DAYS: i64 = 180;
 
 /// Defines the standard to which a voucher belongs.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
@@ -728,14 +731,18 @@ impl Voucher {
             created_at_ms,
             init_transaction.deletable_at.as_deref(),
             "",
+            temp_voucher.non_redeemable_test_voucher,
         );
 
         let l2_sig_bytes = crate::services::crypto::sign_ed25519(&genesis_secret, &payload_hash);
         init_transaction.layer2_signature =
             Some(bs58::encode(l2_sig_bytes.to_bytes()).into_string());
 
-        let identity_sig_bytes =
-            crate::services::crypto::sign_ed25519(creator_signing_key, &t_id_32);
+        let identity_sig_bytes = crate::services::crypto::sign_ed25519_domain(
+            creator_signing_key,
+            crate::services::crypto::SIG_DOMAIN_TX_SENDER,
+            &t_id_32,
+        );
         init_transaction.sender_identity_signature =
             Some(bs58::encode(identity_sig_bytes.to_bytes()).into_string());
 
@@ -759,8 +766,9 @@ impl Voucher {
         };
 
         creator_sig_obj.signature_id = creator_sig_obj.calculate_signature_id(&init_tx_hash)?;
-        let creator_signature = crate::services::crypto::sign_ed25519(
+        let creator_signature = crate::services::crypto::sign_ed25519_domain(
             creator_signing_key,
+            crate::services::crypto::SIG_DOMAIN_VOUCHER_SIG,
             creator_sig_obj.signature_id.as_bytes(),
         );
         creator_sig_obj.signature = bs58::encode(creator_signature.to_bytes()).into_string();
@@ -1056,12 +1064,12 @@ impl Voucher {
             false
         };
 
-        // DESIGN INTENT (not a vulnerability): Post-expiry `redeem` back to the voucher creator
-        // remains intentionally valid after `valid_until` so holders can return expired local cash
-        // for final courtesy redemption (unlike transfers/splits/guarantor claims which freeze at expiry).
+        // Post-expiry `redeem` back to the voucher creator remains valid only within the
+        // `COURTESY_REDEEM_GRACE_DAYS` (180d) grace window (unlike transfers/splits/claims which
+        // freeze strictly at `valid_until`).
         let is_post_expiry = chrono::DateTime::parse_from_rfc3339(&self.valid_until)
             .ok()
-            .is_some_and(|vu| vu.with_timezone(&chrono::Utc) <= t_time_dt);
+            .is_none_or(|vu| vu.with_timezone(&chrono::Utc) <= t_time_dt);
 
         let auto_redeem = is_to_creator && (enters_consolidation_zone || is_expired_issuance);
 
@@ -1189,7 +1197,12 @@ impl Voucher {
             }
         }
 
-        if is_post_expiry && t_type != "redeem" {
+        let is_expired_for_type = if t_type == "redeem" {
+            self.is_past_courtesy_redeem_grace(Some(&t_time))
+        } else {
+            is_post_expiry
+        };
+        if is_expired_for_type {
             return Err(crate::error::ValidationError::VoucherExpired {
                 valid_until: self.valid_until.clone(),
                 tx_time: t_time,
@@ -1409,6 +1422,7 @@ impl Voucher {
             created_at_ms,
             new_transaction.deletable_at.as_deref(),
             &guard_hash,
+            self.non_redeemable_test_voucher,
         );
 
         let l2_sig_bytes = sender_ephemeral_key.sign(&payload_hash);
@@ -1416,8 +1430,11 @@ impl Voucher {
             Some(bs58::encode(l2_sig_bytes.to_bytes()).into_string());
 
         if new_transaction.sender_id.is_some() {
-            let identity_sig_bytes =
-                crate::services::crypto::sign_ed25519(sender_permanent_key, &t_id_32);
+            let identity_sig_bytes = crate::services::crypto::sign_ed25519_domain(
+                sender_permanent_key,
+                crate::services::crypto::SIG_DOMAIN_TX_SENDER,
+                &t_id_32,
+            );
             new_transaction.sender_identity_signature =
                 Some(bs58::encode(identity_sig_bytes.to_bytes()).into_string());
         }
@@ -1683,20 +1700,50 @@ impl Voucher {
         Ok(balance.round_dp(decimal_places))
     }
 
+    fn resolve_utc_now(current_time: Option<&str>) -> Option<chrono::DateTime<chrono::Utc>> {
+        if let Some(ct) = current_time {
+            chrono::DateTime::parse_from_rfc3339(ct)
+                .ok()
+                .map(|dt| dt.with_timezone(&chrono::Utc))
+        } else {
+            Some(
+                chrono::DateTime::parse_from_rfc3339(
+                    &crate::services::utils::get_current_timestamp(),
+                )
+                .map(|dt| dt.with_timezone(&chrono::Utc))
+                .unwrap_or_else(|_| chrono::Utc::now()),
+            )
+        }
+    }
+
+    /// Returns the exclusive UTC cutoff (`valid_until + COURTESY_REDEEM_GRACE_DAYS`) after which
+    /// post-expiry creator courtesy `redeem`s are rejected, or `None` on malformed/overflowing dates.
+    pub fn courtesy_redeem_deadline(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        let vu = chrono::DateTime::parse_from_rfc3339(&self.valid_until)
+            .ok()?
+            .with_timezone(&chrono::Utc);
+        vu.checked_add_signed(chrono::Duration::days(COURTESY_REDEEM_GRACE_DAYS))
+    }
+
+    /// Checks whether `current_time` (or now if `None`) is at or past the courtesy redeem deadline.
+    /// Fail-closed: malformed `valid_until` or `current_time` returns `true`.
+    pub fn is_past_courtesy_redeem_grace(&self, current_time: Option<&str>) -> bool {
+        let Some(now_dt) = Self::resolve_utc_now(current_time) else {
+            return true;
+        };
+        let Some(deadline) = self.courtesy_redeem_deadline() else {
+            return true;
+        };
+        now_dt >= deadline
+    }
+
     /// Checks whether this voucher is expired relative to `current_time` (or now if `None`).
     ///
     /// SECURITY (AUDIT-00-WILDCARD-19 + AUDIT-00-WILDCARD-03): Malformed `valid_until`
     /// or `current_time` is treated as expired (fail-closed).
     pub fn is_expired(&self, current_time: Option<&str>) -> bool {
-        let now_dt = if let Some(ct) = current_time {
-            match chrono::DateTime::parse_from_rfc3339(ct) {
-                Ok(dt) => dt.with_timezone(&chrono::Utc),
-                Err(_) => return true, // Fail-closed: unparseable current_time is treated as expired
-            }
-        } else {
-            chrono::DateTime::parse_from_rfc3339(&crate::services::utils::get_current_timestamp())
-                .map(|dt| dt.with_timezone(&chrono::Utc))
-                .unwrap_or_else(|_| chrono::Utc::now())
+        let Some(now_dt) = Self::resolve_utc_now(current_time) else {
+            return true; // Fail-closed: unparseable current_time is treated as expired
         };
 
         if let Ok(valid_until_dt) = chrono::DateTime::parse_from_rfc3339(&self.valid_until) {
@@ -2045,5 +2092,20 @@ mod tests {
             last_tx.privacy_guard.is_some(),
             "PrivacyMode::Flexible with use_privacy_mode=None must encrypt privacy_guard"
         );
+    }
+
+    #[test]
+    fn e1_is_past_courtesy_redeem_grace_fails_closed_on_malformed_timestamps() {
+        let mut v = Voucher {
+            valid_until: "2030-01-01T00:00:00Z".into(),
+            ..Default::default()
+        };
+        assert!(!v.is_past_courtesy_redeem_grace(Some("2030-06-29T23:59:59Z")));
+        assert!(v.is_past_courtesy_redeem_grace(Some("2030-06-30T00:00:00Z")));
+        assert!(v.is_past_courtesy_redeem_grace(Some("not-a-timestamp")));
+
+        v.valid_until = "not-a-timestamp".into();
+        assert_eq!(v.courtesy_redeem_deadline(), None);
+        assert!(v.is_past_courtesy_redeem_grace(Some("2020-01-01T00:00:00Z")));
     }
 }

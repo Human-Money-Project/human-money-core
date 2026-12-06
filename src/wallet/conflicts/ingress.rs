@@ -532,7 +532,9 @@ impl Wallet {
                 vu.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
             } else {
                 let min_del = now_utc
-                    + chrono::Duration::days(conflict_manager::FOREIGN_FINGERPRINT_RETENTION_DAYS);
+                    + chrono::Duration::days(conflict_manager::proof_retention_floor_days(
+                        &proof.offender_id,
+                    ));
                 let max_del = now_utc + chrono::Duration::days(3650);
                 let clamped = chrono::DateTime::parse_from_rfc3339(&proof.deletable_at)
                     .map(|dt| dt.with_timezone(&chrono::Utc).clamp(min_del, max_del))
@@ -915,6 +917,7 @@ impl Wallet {
                                 created_at_ms,
                                 deletable_at,
                                 &guard_commitment,
+                                proof.non_redeemable_test_voucher,
                             );
                         crate::services::crypto::verify_ed25519(
                             &ephem_key,
@@ -975,18 +978,28 @@ impl Wallet {
 
         // --- SECURITY GATE 4: cryptographically verify conflicting transactions ---
         let mut layer2_voucher_id: Option<String> = None;
+        let mut local_is_test: Option<bool> = None;
         for instance in self.voucher_store.vouchers.values() {
             if instance
                 .voucher
                 .transactions
                 .iter()
                 .any(matches_local_tx_or_fork)
-                && let Ok(vid) =
-                    crate::services::l2_gateway::extract_layer2_voucher_id(&instance.voucher)
             {
-                layer2_voucher_id = Some(vid);
+                local_is_test = Some(instance.voucher.non_redeemable_test_voucher);
+                if let Ok(vid) =
+                    crate::services::l2_gateway::extract_layer2_voucher_id(&instance.voucher)
+                {
+                    layer2_voucher_id = Some(vid);
+                }
                 break;
             }
+        }
+        if local_is_test.is_some_and(|v| v != proof.non_redeemable_test_voucher) {
+            return Err(VoucherCoreError::ProofImport(
+                "Cannot import proof: non_redeemable_test_voucher mismatches local voucher."
+                    .to_string(),
+            ));
         }
 
         enum VerificationOutcome {
@@ -1002,7 +1015,9 @@ impl Wallet {
             }
             if let Some(vid) = layer2_voucher_id.as_deref() {
                 if crate::services::voucher_validation::verify_transaction_integrity_and_signature(
-                    tx, vid,
+                    tx,
+                    vid,
+                    proof.non_redeemable_test_voucher,
                 )
                 .is_err()
                 {
@@ -1200,6 +1215,7 @@ impl Wallet {
                             tx,
                             resolved_vid.clone(),
                             proof.deletable_at.clone(),
+                            proof.non_redeemable_test_voucher,
                         ) {
                             fp_candidates.push(fp);
                         }
@@ -1437,11 +1453,13 @@ impl Wallet {
             context.ds_tag.clone(),
             context.sender_ephemeral_pub.clone(),
             context.commitment_c.clone(),
+            context.non_redeemable_test_voucher,
         );
         selected.retain(|fp| {
             fp.ds_tag == context.0
                 && fp.sender_ephemeral_pub == context.1
                 && fp.commitment_c == context.2
+                && fp.non_redeemable_test_voucher == context.3
         });
         if selected.len() > conflict_manager::MAX_CONFLICT_BRANCHES {
             let now_nanos = chrono::Utc::now()
@@ -1540,6 +1558,16 @@ impl Wallet {
             conflict_manager::sort_and_dedup_fingerprints(&mut selected);
         }
         let fingerprints = selected.as_slice();
+        if fingerprints.is_empty() {
+            return Ok(None);
+        }
+        let derived_is_test_voucher = fingerprints[0].non_redeemable_test_voucher;
+        if fingerprints
+            .iter()
+            .any(|fp| fp.non_redeemable_test_voucher != derived_is_test_voucher)
+        {
+            return Ok(None);
+        }
         if !fingerprints.iter().any(|a| {
             fingerprints
                 .iter()
@@ -1589,7 +1617,7 @@ impl Wallet {
         let mut voucher_valid_until: Option<String> = None;
         let mut affected_voucher_name = None;
         let mut voucher_standard_uuid = None;
-        let mut is_test_voucher = false;
+        let is_test_voucher = derived_is_test_voucher;
 
         let context_voucher = conflicting_transactions.iter().find_map(|tx| {
             if conflict_manager::is_gossip_placeholder_tx(tx) {
@@ -1599,56 +1627,34 @@ impl Wallet {
                 .get(&tx.t_id)
                 .map(|(v, _)| v.clone())
                 .filter(|v| {
-                    v.transactions.iter().any(|vtx| {
-                        let none = crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER;
-                        let c_ok = if vtx.t_type == "init" {
-                            context.2.is_empty() || context.2 == none
-                        } else {
-                            vtx.trap_data.as_ref().is_some_and(|td| {
-                                conflict_manager::spend_commitment_matches(
-                                    &td.commitment_c,
-                                    &context.2,
-                                )
-                            })
-                        };
-                        vtx.t_id == tx.t_id
-                            && vtx.sender_ephemeral_pub.as_deref() == Some(context.1.as_str())
-                            && c_ok
-                            && (vtx
-                                .trap_data
-                                .as_ref()
-                                .is_some_and(|td| td.ds_tag == context.0)
-                                || crate::services::crypto::get_ds_tag(&vtx.prev_hash, &context.1)
+                    v.non_redeemable_test_voucher == context.3
+                        && v.transactions.iter().any(|vtx| {
+                            let none = crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER;
+                            let c_ok = if vtx.t_type == "init" {
+                                context.2.is_empty() || context.2 == none
+                            } else {
+                                vtx.trap_data.as_ref().is_some_and(|td| {
+                                    conflict_manager::spend_commitment_matches(
+                                        &td.commitment_c,
+                                        &context.2,
+                                    )
+                                })
+                            };
+                            vtx.t_id == tx.t_id
+                                && vtx.sender_ephemeral_pub.as_deref() == Some(context.1.as_str())
+                                && c_ok
+                                && (vtx
+                                    .trap_data
+                                    .as_ref()
+                                    .is_some_and(|td| td.ds_tag == context.0)
+                                    || crate::services::crypto::get_ds_tag(
+                                        &vtx.prev_hash,
+                                        &context.1,
+                                    )
                                     .is_ok_and(|t| t == context.0))
-                    })
+                        })
                 })
         });
-
-        if let Some(voucher) = &context_voucher {
-            if chrono::DateTime::parse_from_rfc3339(&voucher.valid_until).is_ok() {
-                voucher_valid_until = Some(voucher.valid_until.clone());
-            }
-            affected_voucher_name = Some(voucher.voucher_standard.name.clone());
-            voucher_standard_uuid = Some(voucher.voucher_standard.uuid.clone());
-            is_test_voucher = voucher.non_redeemable_test_voucher;
-        }
-        let voucher_valid_until = voucher_valid_until
-            .or_else(|| {
-                fingerprints
-                    .iter()
-                    .filter_map(|fp| {
-                        chrono::DateTime::parse_from_rfc3339(&fp.deletable_at)
-                            .ok()
-                            .map(|dt| (dt.with_timezone(&chrono::Utc), fp.deletable_at.clone()))
-                    })
-                    .max_by_key(|(dt, _)| *dt)
-                    .map(|(_, raw)| raw)
-            })
-            .unwrap_or_else(|| {
-                (chrono::Utc::now()
-                    + chrono::Duration::days(conflict_manager::FOREIGN_FINGERPRINT_RETENTION_DAYS))
-                .to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
-            });
 
         // Autonomous third-party verifiable SST V5 permanent identity extraction
         // over any colliding spend fingerprint pair (requires no VictimWitnessDisclosure).
@@ -1678,6 +1684,36 @@ impl Wallet {
                 }
             }
         }
+
+        if let Some(voucher) = &context_voucher {
+            if voucher.non_redeemable_test_voucher != is_test_voucher {
+                return Ok(None);
+            }
+            if chrono::DateTime::parse_from_rfc3339(&voucher.valid_until).is_ok() {
+                voucher_valid_until = Some(voucher.valid_until.clone());
+            }
+            affected_voucher_name = Some(voucher.voucher_standard.name.clone());
+            voucher_standard_uuid = Some(voucher.voucher_standard.uuid.clone());
+        }
+        let voucher_valid_until = voucher_valid_until.unwrap_or_else(|| {
+            let now_utc = chrono::Utc::now();
+            let floor_dt = now_utc
+                + chrono::Duration::days(conflict_manager::proof_retention_floor_days(
+                    &offender_id,
+                ));
+            let max_dt = now_utc + chrono::Duration::days(3650);
+            let fp_max_dt = fingerprints
+                .iter()
+                .filter_map(|fp| {
+                    chrono::DateTime::parse_from_rfc3339(&fp.deletable_at)
+                        .ok()
+                        .map(|dt| dt.with_timezone(&chrono::Utc))
+                })
+                .max();
+            fp_max_dt
+                .map_or(floor_dt, |dt| dt.clamp(floor_dt, max_dt))
+                .to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+        });
 
         let fork_point_prev_hash = conflicting_transactions[0].prev_hash.clone();
         let ds_tag = fingerprints[0].ds_tag.clone();
@@ -2184,7 +2220,7 @@ pub(crate) fn resolve_conflict_offline_with_protected(
 
     let none = crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER;
     let mut groups: std::collections::BTreeMap<
-        (&str, &str, &str),
+        (&str, &str, &str, bool),
         Vec<&crate::models::conflict::TransactionFingerprint>,
     > = std::collections::BTreeMap::new();
     for fp in fingerprints {
@@ -2200,6 +2236,7 @@ pub(crate) fn resolve_conflict_offline_with_protected(
                 fp.ds_tag.as_str(),
                 fp.sender_ephemeral_pub.as_str(),
                 fp.commitment_c.as_str(),
+                fp.non_redeemable_test_voucher,
             ))
             .or_default()
             .push(fp);
@@ -2248,11 +2285,12 @@ pub(crate) fn resolve_conflict_offline_with_protected(
         .and_then(|n| u128::try_from(n).ok())
         .unwrap_or_default();
 
-    for ((group_ds_tag, group_eph, group_c), group_fps) in groups {
+    for ((group_ds_tag, group_eph, group_c, group_is_test), group_fps) in groups {
         // --- 1. Read phase: Find the winner without mutating the store ---
         let conflicting_txs: Vec<_> = voucher_store
             .vouchers
             .values()
+            .filter(|inst| inst.voucher.non_redeemable_test_voucher == group_is_test)
             .flat_map(|inst| &inst.voucher.transactions)
             .filter(|tx| {
                 tx.trap_data
@@ -2276,17 +2314,20 @@ pub(crate) fn resolve_conflict_offline_with_protected(
             .vouchers
             .values()
             .filter(|inst| {
-                inst.voucher.transactions.iter().any(|tx| {
-                    tx.trap_data
-                        .as_ref()
-                        .is_some_and(|td| td.ds_tag == group_ds_tag && td.commitment_c == group_c)
-                        && tx.sender_ephemeral_pub.as_deref() == Some(group_eph)
-                })
+                inst.voucher.non_redeemable_test_voucher == group_is_test
+                    && inst.voucher.transactions.iter().any(|tx| {
+                        tx.trap_data.as_ref().is_some_and(|td| {
+                            td.ds_tag == group_ds_tag && td.commitment_c == group_c
+                        }) && tx.sender_ephemeral_pub.as_deref() == Some(group_eph)
+                    })
             })
             .filter_map(|inst| parse_rfc3339_nanos(&inst.voucher.creation_date))
             .min();
         let mut predecessor_floor_nanos: Option<(u128, bool)> = None;
         for inst in voucher_store.vouchers.values() {
+            if inst.voucher.non_redeemable_test_voucher != group_is_test {
+                continue;
+            }
             if let Some(pos) = inst.voucher.transactions.iter().position(|tx| {
                 tx.trap_data
                     .as_ref()
@@ -2555,6 +2596,7 @@ mod block_3c_tests {
             created_ms,
             None,
             &pg_commit,
+            false,
         );
         let l2_sig = bs58::encode(eph_key.sign(&payload_hash).to_bytes()).into_string();
         spend_tx.layer2_signature = Some(l2_sig);
@@ -2623,6 +2665,7 @@ mod block_3c_tests {
             created_ms,
             None,
             &pg_commit,
+            false,
         );
         let sig = bs58::encode(eph_key.sign(&payload_hash).to_bytes()).into_string();
         let fp = TransactionFingerprint {
@@ -2640,6 +2683,7 @@ mod block_3c_tests {
             layer2_voucher_id: crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER.to_string(),
             privacy_guard_hash: pg_commit,
             created_at_ms: created_ms,
+            non_redeemable_test_voucher: false,
         };
         assert!(
             conflict_manager::verify_fingerprint_signature(&fp),
@@ -2854,7 +2898,7 @@ mod block_3c_tests {
             .import_proof_with_priority(ph_proof.clone(), |_| false)
             .unwrap();
 
-        let long_del = (chrono::Utc::now() + Duration::days(1800))
+        let long_del = (chrono::Utc::now() + Duration::days(2200))
             .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
         full_tx2.trap_data = Some(crate::services::trap_manager::trap_data_from_fingerprint(
             &fp2,

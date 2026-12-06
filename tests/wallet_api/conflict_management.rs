@@ -35,7 +35,11 @@ fn create_mock_proof(offender_id: &str) -> ProofOfDoubleSpend {
     let reporter = &ACTORS.victim;
     let fork_point_prev_hash = "fork_hash_123".to_string();
     let proof_id = crypto::get_hash(format!("{}{}", offender_id, fork_point_prev_hash));
-    let signature = crypto::sign_ed25519(&reporter.signing_key, proof_id.as_bytes());
+    let signature = crypto::sign_ed25519_domain(
+        &reporter.signing_key,
+        crypto::SIG_DOMAIN_CONFLICT_PROOF,
+        proof_id.as_bytes(),
+    );
 
     ProofOfDoubleSpend {
         fingerprints: Vec::new(),
@@ -329,6 +333,7 @@ fn test_conflict_override_persistence() {
             created_ms,
             None,
             "",
+            false,
         );
         tx.layer2_signature = Some(
             bs58::encode(ed25519_dalek::Signer::sign(&stealth, &payload_hash).to_bytes())

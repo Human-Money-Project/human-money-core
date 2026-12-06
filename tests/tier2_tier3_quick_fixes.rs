@@ -21,7 +21,7 @@ use human_money_core::models::secure_container::{
 };
 use human_money_core::models::storage_integrity::IntegrityReport;
 use human_money_core::models::voucher::{NewVoucherData, ValueDefinition};
-use human_money_core::services::crypto::{get_hash, sign_ed25519};
+use human_money_core::services::crypto::get_hash;
 use human_money_core::services::dynamic_policy_engine::{DynamicPolicyEngine, PolicyEngineError};
 use human_money_core::services::utils::{set_mock_time, to_canonical_json};
 use human_money_core::set_signature_bypass;
@@ -602,9 +602,15 @@ fn reseal_bundle_with_note(
     for_hash.bundle_id = String::new();
     for_hash.sender_signature = String::new();
     inner.bundle_id = get_hash(to_canonical_json(&for_hash).unwrap());
-    inner.sender_signature =
-        bs58::encode(sign_ed25519(&bob_ident.signing_key, inner.bundle_id.as_bytes()).to_bytes())
-            .into_string();
+    inner.sender_signature = bs58::encode(
+        human_money_core::services::crypto::sign_ed25519_domain(
+            &bob_ident.signing_key,
+            human_money_core::services::crypto::SIG_DOMAIN_BUNDLE,
+            inner.bundle_id.as_bytes(),
+        )
+        .to_bytes(),
+    )
+    .into_string();
     let sealed = SecureContainer::seal(
         bob_ident,
         &ContainerConfig::TargetDid(alice_id.to_string(), PrivacyMode::CleartextRouting),

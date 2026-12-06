@@ -217,9 +217,12 @@ impl Wallet {
                     DateTime::parse_from_rfc3339(&entry.proof.report_timestamp)
                         .ok()
                         .and_then(|dt| {
-                            dt.with_timezone(&Utc).checked_add_signed(chrono::Duration::days(
-                                crate::services::conflict_manager::FOREIGN_FINGERPRINT_RETENTION_DAYS,
-                            ))
+                            dt.with_timezone(&Utc)
+                                .checked_add_signed(chrono::Duration::days(
+                                    crate::services::conflict_manager::proof_retention_floor_days(
+                                        &entry.proof.offender_id,
+                                    ),
+                                ))
                         })
                 });
             match retention_ts {

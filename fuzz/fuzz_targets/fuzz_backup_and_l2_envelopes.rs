@@ -92,6 +92,7 @@ fuzz_target!(|data: &[u8]| {
             0,
             None,
             None,
+            false,
         );
     }
 

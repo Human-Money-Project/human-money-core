@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use ed25519_dalek::{Signer, SigningKey};
 use hkdf::Hkdf;
-use human_money_core::error::{AppError, ValidationError, VoucherCoreError, WalletError};
+use human_money_core::error::{AppError, ValidationError, VoucherCoreError};
 use human_money_core::models::layer2_api::{
     AnchorManifest, GenesisTicket, LockReceipt, LockReceiptKind, QuorumCertificate,
     ReceiveL2Evidence,
@@ -19,10 +19,7 @@ use human_money_core::services::bundle_processor::{
 };
 use human_money_core::services::crypto::{
     create_user_id, ed25519_pub_to_x25519, encode_base64, encrypt_data, encrypt_data_with_aad,
-    generate_ed25519_keypair_for_tests, get_hash, sign_ed25519,
-};
-use human_money_core::services::jws_profile_service::{
-    export_profile_as_jws, verify_and_import_jws_profile,
+    generate_ed25519_keypair_for_tests, get_hash,
 };
 use human_money_core::services::utils::to_canonical_json;
 use human_money_core::storage::{AccessMode, SecondaryScope};
@@ -98,7 +95,11 @@ fn build_forged_jwe_with_header(
         c: content_type,
     };
     c.i = get_hash(to_canonical_json(&c).unwrap());
-    let sig = sign_ed25519(&sender.signing_key, c.i.as_bytes());
+    let sig = human_money_core::services::crypto::sign_ed25519_domain(
+        &sender.signing_key,
+        human_money_core::services::crypto::SIG_DOMAIN_CONTAINER,
+        c.i.as_bytes(),
+    );
     c.signature = encode_base64(&sig.to_bytes());
     c
 }
@@ -327,82 +328,6 @@ fn s05_f3_bundle_processor_caps_tickets_qcs_and_requires_container_sig_on_non_an
             VoucherCoreError::Validation(ValidationError::InvalidContainerSignature)
         ),
         "expected InvalidContainerSignature, got {err:?}"
-    );
-}
-
-#[test]
-fn s05_f4_jws_profile_bounds_strict_header_and_exact_did_key() {
-    let alice = test_identity("s05-f4-alice");
-    let profile = PublicProfile {
-        id: Some(alice.user_id.clone()),
-        first_name: Some("Alice".to_string()),
-        ..Default::default()
-    };
-
-    // Valid roundtrip still works
-    let valid_jws = export_profile_as_jws(&alice.signing_key, &profile).unwrap();
-    verify_and_import_jws_profile(&valid_jws).expect("valid JWS imports cleanly");
-
-    let sign_parts = |header_json: serde_json::Value, prof: &PublicProfile| -> String {
-        let h_b64 = encode_base64(serde_json::to_string(&header_json).unwrap().as_bytes());
-        let p_b64 = encode_base64(serde_json::to_string(prof).unwrap().as_bytes());
-        let signing_input = format!("{h_b64}.{p_b64}");
-        let sig = sign_ed25519(&alice.signing_key, signing_input.as_bytes());
-        let s_b64 = encode_base64(&sig.to_bytes());
-        format!("{signing_input}.{s_b64}")
-    };
-
-    // 1. Unknown header field (e.g. "crit") rejected by deny_unknown_fields
-    let unknown_hdr = sign_parts(
-        serde_json::json!({ "alg": "EdDSA", "cty": "application/json", "typ": "JWT", "crit": ["b64"] }),
-        &profile,
-    );
-    let err_unknown = verify_and_import_jws_profile(&unknown_hdr);
-    assert!(
-        matches!(err_unknown, Err(VoucherCoreError::Json(ref msg)) if msg.contains("unknown field")),
-        "unknown JWS header field must be rejected by deny_unknown_fields, got: {err_unknown:?}"
-    );
-
-    // 2. Wrong cty rejected
-    let wrong_cty = sign_parts(
-        serde_json::json!({ "alg": "EdDSA", "cty": "text/plain", "typ": "JWT" }),
-        &profile,
-    );
-    let err_cty = verify_and_import_jws_profile(&wrong_cty);
-    assert!(
-        matches!(
-            err_cty,
-            Err(VoucherCoreError::Crypto(ref msg)) if msg.contains("Unsupported content-type header")
-        ),
-        "wrong JWS cty must be rejected with Crypto error, got: {err_cty:?}"
-    );
-
-    // 3. Whitespace-padded did:key rejected by ValidatedUserId::parse_exact
-    let mut padded_profile = profile.clone();
-    padded_profile.id = Some(format!(" {} ", alice.user_id));
-    let padded_did_jws = sign_parts(
-        serde_json::json!({ "alg": "EdDSA", "cty": "application/json", "typ": "JWT" }),
-        &padded_profile,
-    );
-    let err_padded = verify_and_import_jws_profile(&padded_did_jws);
-    assert!(
-        matches!(
-            err_padded,
-            Err(VoucherCoreError::KeyOrId(ref msg)) if msg.to_lowercase().contains("whitespace")
-        ),
-        "whitespace-padded did:key must be rejected with KeyOrId whitespace error, got: {err_padded:?}"
-    );
-
-    // 4. Oversized JWS rejected (> 65_536)
-    let huge_jws = format!("a.b.{}", "c".repeat(65_540));
-    let err_huge = verify_and_import_jws_profile(&huge_jws);
-    assert!(
-        matches!(
-            err_huge,
-            Err(VoucherCoreError::Wallet(WalletError::JwsError { ref reason }))
-                if reason.contains("exceeds maximum size")
-        ),
-        "oversized JWS must be rejected with WalletError::JwsError, got: {err_huge:?}"
     );
 }
 
@@ -1056,8 +981,14 @@ fn s05_q3_secure_container_kek_binds_epk_and_recipient_transcript() {
     };
     let canon = to_canonical_json(&crafted).unwrap();
     crafted.i = get_hash(canon);
-    crafted.signature =
-        encode_base64(&sign_ed25519(&alice.signing_key, crafted.i.as_bytes()).to_bytes());
+    crafted.signature = encode_base64(
+        &human_money_core::services::crypto::sign_ed25519_domain(
+            &alice.signing_key,
+            human_money_core::services::crypto::SIG_DOMAIN_CONTAINER,
+            crafted.i.as_bytes(),
+        )
+        .to_bytes(),
+    );
 
     let err = crafted
         .open(Some(&bob), None)

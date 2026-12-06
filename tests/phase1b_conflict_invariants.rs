@@ -948,6 +948,7 @@ fn make_framed_fp(
         forged.created_at_ms,
         None,
         &forged.privacy_guard_hash,
+        forged.non_redeemable_test_voucher,
     );
     forged.layer2_signature = bs58::encode(hack_k.sign(&digest).to_bytes()).into_string();
     forged

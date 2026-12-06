@@ -400,6 +400,7 @@ impl Wallet {
             pow_base_bits,
             None,
             expected_commitment_hash,
+            voucher.non_redeemable_test_voucher,
         )?;
         Ok(lock_t_id_str)
     }
@@ -537,6 +538,7 @@ impl Wallet {
             pow_base_bits,
             genesis_del,
             expected_commitment_hash,
+            instance.voucher.non_redeemable_test_voucher,
         )?;
 
         let local_hop_t_id =

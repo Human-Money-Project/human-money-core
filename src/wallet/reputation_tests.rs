@@ -204,6 +204,7 @@ mod tests {
                     created_ms,
                     None,
                     "",
+                    false,
                 );
                 tx.layer2_signature = Some(
                     bs58::encode(ed25519_dalek::Signer::sign(&stealth, &payload_hash).to_bytes())
@@ -1153,6 +1154,7 @@ mod tests {
             sender_ephemeral_pub: eph_pub,
             layer2_voucher_id: String::new(),
             privacy_guard_hash: String::new(),
+            non_redeemable_test_voucher: false,
         };
 
         let local_enc_ts =
@@ -1718,7 +1720,7 @@ mod tests {
 
         let earlier = (chrono::Utc::now() + chrono::Duration::days(60))
             .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
-        let later = (chrono::Utc::now() + chrono::Duration::days(120))
+        let later = (chrono::Utc::now() + chrono::Duration::days(2200))
             .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
         let mut fp1 = crate::services::conflict_manager::create_fingerprint_for_transaction(
             v1.transactions.last().unwrap(),
@@ -1752,9 +1754,258 @@ mod tests {
             .with_timezone(&chrono::Utc);
         let diff_days = (parsed - chrono::Utc::now()).num_days();
         assert!(
-            (crate::services::conflict_manager::FOREIGN_FINGERPRINT_RETENTION_DAYS - 1
-                ..=crate::services::conflict_manager::FOREIGN_FINGERPRINT_RETENTION_DAYS + 1)
+            (crate::services::conflict_manager::WITNESS_PROOF_RETENTION_DAYS - 1
+                ..=crate::services::conflict_manager::WITNESS_PROOF_RETENTION_DAYS + 1)
                 .contains(&diff_days)
         );
+    }
+
+    #[test]
+    fn e6_witness_did_key_proof_retains_5y_floor_on_create_and_import() {
+        use crate::test_utils::{
+            ACTORS, REGULAR_TEST_STANDARD, derive_holder_key, setup_in_memory_wallet,
+            sign_proof_fingerprints,
+        };
+        crate::set_signature_bypass(false);
+
+        let alice = &ACTORS.alice.identity;
+        let bob = &ACTORS.bob.identity;
+        let charlie = &ACTORS.charlie.identity;
+        let hacker = &ACTORS.hacker.identity;
+        let mut wallet = setup_in_memory_wallet(alice);
+        let now = chrono::Utc::now();
+        let (std_def, std_hash) = (&REGULAR_TEST_STANDARD.0, &REGULAR_TEST_STANDARD.1);
+
+        let base = crate::models::voucher::Voucher::create_with_key(
+            crate::models::voucher::NewVoucherData {
+                creator_profile: crate::models::profile::PublicProfile {
+                    id: Some(hacker.user_id.clone()),
+                    ..Default::default()
+                },
+                nominal_value: crate::models::voucher::ValueDefinition {
+                    amount: "50.00".into(),
+                    ..Default::default()
+                },
+                validity_duration: Some("P2Y".into()),
+                ..Default::default()
+            },
+            std_def,
+            std_hash,
+            &hacker.signing_key,
+        )
+        .unwrap();
+        let holder = derive_holder_key(&base, &hacker.signing_key);
+        let (v1, _) = base
+            .create_transfer_transaction(
+                std_def,
+                &hacker.user_id,
+                &hacker.signing_key,
+                holder.clone(),
+                &bob.user_id,
+                "50.00",
+                None,
+            )
+            .unwrap();
+        let (v2, _) = base
+            .create_transfer_transaction(
+                std_def,
+                &hacker.user_id,
+                &hacker.signing_key,
+                holder.clone(),
+                &charlie.user_id,
+                "50.00",
+                None,
+            )
+            .unwrap();
+        let tx1 = v1.transactions.last().unwrap().clone();
+        let tx2 = v2.transactions.last().unwrap().clone();
+        let mut fp1 =
+            crate::services::conflict_manager::create_fingerprint_for_transaction(&tx1, &v1)
+                .unwrap();
+        let mut fp2 =
+            crate::services::conflict_manager::create_fingerprint_for_transaction(&tx2, &v2)
+                .unwrap();
+        let short_del = (now + chrono::Duration::days(180))
+            .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+        fp1.deletable_at = short_del.clone();
+        fp2.deletable_at = short_del;
+
+        // 1. Pure witness verify_and_create_proof (SST V5 extracts did:key) must floor deletable_at at >= 5y (1825d).
+        let created = wallet
+            .verify_and_create_proof(bob, &[fp1.clone(), fp2.clone()], None)
+            .unwrap()
+            .expect("witness proof creation must succeed");
+        assert_eq!(created.offender_id, hacker.user_id);
+        let created_del = chrono::DateTime::parse_from_rfc3339(&created.deletable_at)
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert!(
+            created_del >= now + chrono::Duration::days(1824),
+            "E6: extracted did:key witness proof deletable_at must be floored to >= 5y (1825d), got {}",
+            created.deletable_at
+        );
+
+        // 2. Imported did:key proof with backdated deletable_at=1970 must clamp up to >= 5y (1825d).
+        let mut backdated_did = created.clone();
+        backdated_did.deletable_at = "1970-01-01T00:00:00Z".into();
+        let did_id = backdated_did.proof_id.clone();
+        wallet
+            .import_proof_with_priority(backdated_did, |_| false)
+            .unwrap();
+        let stored_did_del = wallet.proof_store.proofs[&did_id]
+            .proof
+            .deletable_at
+            .clone();
+        let stored_did_dt = chrono::DateTime::parse_from_rfc3339(&stored_did_del)
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert!(
+            stored_did_dt >= now + chrono::Duration::days(1824)
+                && stored_did_dt <= now + chrono::Duration::days(3651),
+            "E6: imported did:key witness proof must clamp 1970 deletable_at into [5y, 10y], got {stored_did_del}"
+        );
+
+        // 3. Control: unextracted ephemeral: witness proof keeps ~180d floor (not inflated to 5y).
+        let mut eph_txs = vec![tx1, tx2];
+        let eph_fps = sign_proof_fingerprints(&mut eph_txs, &holder);
+        let mut eph_proof = crate::services::conflict_manager::create_proof_of_double_spend(
+            format!("ephemeral:{}", eph_fps[0].sender_ephemeral_pub),
+            base.transactions[0].t_id.clone(),
+            eph_fps[0].ds_tag.clone(),
+            eph_txs,
+            "1970-01-01T00:00:00Z".into(),
+            bob,
+            false,
+        )
+        .unwrap();
+        eph_proof.fingerprints = vec![];
+        crate::services::conflict_manager::resign_proof_of_double_spend(&mut eph_proof, bob)
+            .unwrap();
+        let eph_id = eph_proof.proof_id.clone();
+        wallet
+            .import_proof_with_priority(eph_proof, |_| false)
+            .unwrap();
+        let stored_eph_del = wallet.proof_store.proofs[&eph_id]
+            .proof
+            .deletable_at
+            .clone();
+        let stored_eph_dt = chrono::DateTime::parse_from_rfc3339(&stored_eph_del)
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert!(
+            stored_eph_dt >= now + chrono::Duration::days(179)
+                && stored_eph_dt < now + chrono::Duration::days(200),
+            "E6: ephemeral witness proof must keep ~180d floor, got {stored_eph_del}"
+        );
+    }
+
+    #[test]
+    fn e6_phase3_cleanup_keeps_did_key_witness_for_6y_and_purges_ephemeral_after_180d_plus_grace() {
+        use crate::models::conflict::{
+            ConflictRole, ProofOfDoubleSpend, ProofOrigin, ProofStoreEntry,
+        };
+        use crate::test_utils::{ACTORS, setup_in_memory_wallet};
+
+        let alice = &ACTORS.alice.identity;
+        let hacker = &ACTORS.hacker.identity;
+        let mut w = setup_in_memory_wallet(alice);
+        let now = chrono::Utc::now();
+
+        let mk_entry = |id: &str,
+                        offender_id: &str,
+                        report_ts: chrono::DateTime<chrono::Utc>,
+                        del_at: String| ProofStoreEntry {
+            proof: ProofOfDoubleSpend {
+                proof_id: id.to_string(),
+                offender_id: offender_id.to_string(),
+                fork_point_prev_hash: "fork".to_string(),
+                ds_tag: "ds".to_string(),
+                conflicting_transactions: vec![],
+                fingerprints: vec![],
+                relay_evidence: None,
+                reporter_id: alice.user_id.clone(),
+                report_timestamp: report_ts.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+                reporter_signature: String::new(),
+                deletable_at: del_at,
+                affected_voucher_name: None,
+                voucher_standard_uuid: None,
+                non_redeemable_test_voucher: false,
+                resolutions: None,
+            },
+            local_override: false,
+            local_note: None,
+            conflict_role: ConflictRole::Witness,
+            origin: ProofOrigin::Local,
+        };
+
+        w.proof_store.proofs.insert(
+            "did-keep".into(),
+            mk_entry(
+                "did-keep",
+                &hacker.user_id,
+                now - chrono::Duration::days(1825 + 364),
+                (now - chrono::Duration::days(364))
+                    .to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+            ),
+        );
+        w.proof_store.proofs.insert(
+            "did-purge".into(),
+            mk_entry(
+                "did-purge",
+                &hacker.user_id,
+                now - chrono::Duration::days(1825 + 366),
+                (now - chrono::Duration::days(366))
+                    .to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+            ),
+        );
+        w.run_storage_cleanup(None, 1).unwrap();
+        assert!(w.proof_store.proofs.contains_key("did-keep"));
+        assert!(!w.proof_store.proofs.contains_key("did-purge"));
+
+        w.proof_store.proofs.clear();
+        w.proof_store.proofs.insert(
+            "did-fb-keep".into(),
+            mk_entry(
+                "did-fb-keep",
+                &hacker.user_id,
+                now - chrono::Duration::days(1800),
+                "unknown".into(),
+            ),
+        );
+        w.proof_store.proofs.insert(
+            "did-fb-purge".into(),
+            mk_entry(
+                "did-fb-purge",
+                &hacker.user_id,
+                now - chrono::Duration::days(1826),
+                "unknown".into(),
+            ),
+        );
+        w.proof_store.proofs.insert(
+            "eph-fb-keep".into(),
+            mk_entry(
+                "eph-fb-keep",
+                "ephemeral:ds",
+                now - chrono::Duration::days(179),
+                "unknown".into(),
+            ),
+        );
+        w.proof_store.proofs.insert(
+            "eph-fb-purge".into(),
+            mk_entry(
+                "eph-fb-purge",
+                "ephemeral:ds",
+                now - chrono::Duration::days(181),
+                "unknown".into(),
+            ),
+        );
+        w.run_storage_cleanup(None, 0).unwrap();
+        assert!(
+            w.proof_store.proofs.contains_key("did-fb-keep"),
+            "E6: fallback retention must keep did:key witness proof at report + 1800d (< 1825d)"
+        );
+        assert!(!w.proof_store.proofs.contains_key("did-fb-purge"));
+        assert!(w.proof_store.proofs.contains_key("eph-fb-keep"));
+        assert!(!w.proof_store.proofs.contains_key("eph-fb-purge"));
     }
 }

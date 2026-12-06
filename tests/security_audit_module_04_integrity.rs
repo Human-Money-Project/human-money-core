@@ -37,7 +37,7 @@ use human_money_core::services::utils::to_canonical_json;
 use human_money_core::services::voucher_validation::verify_transactions;
 use human_money_core::test_utils::{
     MINUTO_STANDARD, REGULAR_TEST_STANDARD, add_voucher_to_wallet, create_test_wallet,
-    resign_transaction_ext, setup_in_memory_wallet, setup_service_with_profile,
+    resign_transaction_with_test_flag, setup_in_memory_wallet, setup_service_with_profile,
 };
 use human_money_core::wallet::{MultiTransferRequest, SourceTransfer, Wallet};
 use rand::RngCore;
@@ -305,11 +305,12 @@ fn craft_voucher_with_overflowing_split() -> Voucher {
     init_tx.t_id = get_hash(to_canonical_json(&init_tx).expect("canonicalize init tx"));
     let layer2_voucher_id =
         calculate_layer2_voucher_id(&init_tx).expect("l2 voucher id derivation failed");
-    let signed_init = resign_transaction_ext(
+    let signed_init = resign_transaction_with_test_flag(
         init_tx,
         &creator_key,
         &layer2_voucher_id,
         Some(&genesis_key),
+        true,
     );
 
     let split_anchor_change = get_hash(
@@ -368,11 +369,12 @@ fn craft_voucher_with_overflowing_split() -> Voucher {
     );
     // The split input is held by split_input_key (revealed via sender_ephemeral_pub),
     // so its L2 signature must be produced by that key; challenge = trap ds_tag.
-    let signed_split = resign_transaction_ext(
+    let signed_split = resign_transaction_with_test_flag(
         split_tx,
         &creator_key,
         &layer2_voucher_id,
         Some(&split_input_key),
+        true,
     );
 
     Voucher {
@@ -782,11 +784,12 @@ fn craft_voucher_with_split_anchors(overlap: bool) -> Voucher {
     init_tx.t_id = get_hash(to_canonical_json(&init_tx).expect("canonicalize init tx"));
     let layer2_voucher_id =
         calculate_layer2_voucher_id(&init_tx).expect("l2 voucher id derivation failed");
-    let signed_init = resign_transaction_ext(
+    let signed_init = resign_transaction_with_test_flag(
         init_tx,
         &creator_key,
         &layer2_voucher_id,
         Some(&genesis_key),
+        true,
     );
 
     // --- split transaction ---
@@ -827,11 +830,12 @@ fn craft_voucher_with_split_anchors(overlap: bool) -> Voucher {
         generate_sst_v5_proof(&creator_key, &sh, &se, &sc, &ds_tag, &split_tx.t_id, "")
             .expect("sst v5 proof"),
     );
-    let signed_split = resign_transaction_ext(
+    let signed_split = resign_transaction_with_test_flag(
         split_tx,
         &creator_key,
         &layer2_voucher_id,
         Some(&split_input_key),
+        true,
     );
 
     Voucher {
@@ -1515,11 +1519,12 @@ where
     init_tx.t_id = get_hash(to_canonical_json(&init_tx).expect("canonicalize init tx"));
     let layer2_voucher_id =
         calculate_layer2_voucher_id(&init_tx).expect("l2 voucher id derivation failed");
-    let signed_init = resign_transaction_ext(
+    let signed_init = resign_transaction_with_test_flag(
         init_tx,
         &creator_key,
         &layer2_voucher_id,
         Some(&genesis_key),
+        true,
     );
 
     // --- transfer transaction ---
@@ -1561,11 +1566,12 @@ where
             .expect("sst v5 proof");
     mutate(&mut trap);
     transfer_tx.trap_data = Some(trap);
-    let signed_transfer = resign_transaction_ext(
+    let signed_transfer = resign_transaction_with_test_flag(
         transfer_tx,
         &creator_key,
         &layer2_voucher_id,
         Some(&input_key),
+        true,
     );
 
     Voucher {
@@ -1729,6 +1735,7 @@ fn sa04_10_make_foreign_fp(
         0,
         None,
         "",
+        false,
     );
     let sig = eph_key.sign(&payload_hash);
     TransactionFingerprint {
@@ -1746,6 +1753,7 @@ fn sa04_10_make_foreign_fp(
         layer2_voucher_id: TRAP_NONE_PLACEHOLDER.to_string(),
         privacy_guard_hash: String::new(),
         created_at_ms: 0,
+        non_redeemable_test_voucher: false,
     }
 }
 

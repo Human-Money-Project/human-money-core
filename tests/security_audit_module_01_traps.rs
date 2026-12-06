@@ -443,6 +443,7 @@ mod security_audit_module_01 {
             fp.created_at_ms,
             None,
             &fp.privacy_guard_hash,
+            fp.non_redeemable_test_voucher,
         );
         fp.sender_ephemeral_pub = bs58::encode(eph_pub).into_string();
         fp.layer2_signature = bs58::encode(eph_key.sign(&payload).to_bytes()).into_string();
@@ -599,6 +600,7 @@ mod security_audit_module_01 {
             sender_ephemeral_pub: String::new(),
             layer2_voucher_id: "none".to_string(),
             privacy_guard_hash: String::new(),
+            non_redeemable_test_voucher: false,
         };
 
         // Attacker ships the poison inside an otherwise harmless bundle.
@@ -808,6 +810,7 @@ mod security_audit_module_01 {
                     created_ms,
                     None,
                     "",
+                    false,
                 );
             tx.trap_data = Some(trap);
             tx.layer2_signature =
@@ -1306,6 +1309,7 @@ mod security_audit_module_01 {
             sender_ephemeral_pub: String::new(),
             layer2_voucher_id: "none".to_string(),
             privacy_guard_hash: String::new(),
+            non_redeemable_test_voucher: false,
         };
 
         let (mut hacker, _) =
@@ -1775,10 +1779,15 @@ mod security_audit_module_01 {
             created_at_ms,
             tx.deletable_at.as_deref(),
             &privacy_guard_commitment(tx.privacy_guard.as_deref()),
+            poisoned.non_redeemable_test_voucher,
         );
         let l2_sig = sign_ed25519(input_key, &payload_hash);
         tx.layer2_signature = Some(bs58::encode(l2_sig.to_bytes()).into_string());
-        let id_sig = sign_ed25519(&ACTORS.alice.identity.signing_key, &t_id_bytes);
+        let id_sig = human_money_core::services::crypto::sign_ed25519_domain(
+            &ACTORS.alice.identity.signing_key,
+            human_money_core::services::crypto::SIG_DOMAIN_TX_SENDER,
+            &t_id_bytes,
+        );
         tx.sender_identity_signature = Some(bs58::encode(id_sig.to_bytes()).into_string());
         *poisoned.transactions.last_mut().unwrap() = tx;
 
@@ -2246,6 +2255,7 @@ mod security_audit_module_01 {
             0,
             None,
             "",
+            false,
         );
         let sig = eph_key.sign(&payload_hash);
         TransactionFingerprint {
@@ -2263,6 +2273,7 @@ mod security_audit_module_01 {
             layer2_voucher_id: "none".to_string(),
             privacy_guard_hash: String::new(),
             created_at_ms: 0,
+            non_redeemable_test_voucher: false,
         }
     }
 

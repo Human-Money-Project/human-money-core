@@ -79,15 +79,19 @@ fn test_verify_transactions_empty_list_no_panic() {
 fn test_verify_integrity_malformed_base58_no_panic() {
     let (_standard, _, _, _, voucher, _) = setup_voucher_with_one_tx();
     let l2_vid = extract_layer2_voucher_id(&voucher).expect("valid l2 voucher id");
-    verify_transaction_integrity_and_signature(&voucher.transactions[0], &l2_vid)
-        .expect("valid signed transaction baseline must pass");
+    verify_transaction_integrity_and_signature(
+        &voucher.transactions[0],
+        &l2_vid,
+        voucher.non_redeemable_test_voucher,
+    )
+    .expect("valid signed transaction baseline must pass");
 
     let mut tx = Transaction::default();
     tx.sender_ephemeral_pub = Some("Invalid Base58!O0Il".to_string());
     tx.layer2_signature = Some(bs58::encode(vec![0u8; 64]).into_string());
     tx.t_id = compute_canonical_tid(&tx);
 
-    match verify_transaction_integrity_and_signature(&tx, "dummy_v_id") {
+    match verify_transaction_integrity_and_signature(&tx, "dummy_v_id", false) {
         Err(VoucherCoreError::Validation(ValidationError::SignatureDecodeError(ref msg)))
             if msg.contains("sender_ephemeral_pub") => {}
         other => panic!(
@@ -107,7 +111,7 @@ fn test_verify_integrity_wrong_length_no_panic() {
     tx.layer2_signature = Some(bs58::encode(vec![0u8; 64]).into_string());
     tx.t_id = compute_canonical_tid(&tx);
 
-    match verify_transaction_integrity_and_signature(&tx, "dummy_v_id") {
+    match verify_transaction_integrity_and_signature(&tx, "dummy_v_id", false) {
         Err(VoucherCoreError::Validation(ValidationError::SignatureDecodeError(ref msg)))
             if msg.contains("sender_ephemeral_pub") && msg.contains("32 bytes, got 3") => {}
         other => panic!(

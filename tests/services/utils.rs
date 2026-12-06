@@ -173,7 +173,11 @@ fn test_chronological_validation_with_timezones() {
     tx.layer2_signature = Some(bs58::encode(l2_sig.to_bytes()).into_string());
 
     // CORRECTION: Sign t_id raw for identity (social)
-    let identity_sig = crypto::sign_ed25519(&test_user.signing_key, &t_id_raw);
+    let identity_sig = crypto::sign_ed25519_domain(
+        &test_user.signing_key,
+        crypto::SIG_DOMAIN_TX_SENDER,
+        &t_id_raw,
+    );
     tx.sender_identity_signature = Some(bs58::encode(identity_sig.to_bytes()).into_string());
 
     voucher.transactions[0] = tx;

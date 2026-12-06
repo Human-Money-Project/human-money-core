@@ -62,6 +62,7 @@ fn new_dummy_fingerprint(t_id: &str) -> TransactionFingerprint {
         sender_ephemeral_pub: String::new(),
         layer2_voucher_id: String::new(),
         privacy_guard_hash: String::new(),
+        non_redeemable_test_voucher: false,
     }
 }
 

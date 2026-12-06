@@ -132,6 +132,7 @@ mod internal_logic {
             sender_ephemeral_pub: "eph".to_string(),
             layer2_voucher_id: String::new(),
             privacy_guard_hash: String::new(),
+            non_redeemable_test_voucher: false,
         };
         let fp_late = TransactionFingerprint {
             t_id: t_id_late,
@@ -148,6 +149,7 @@ mod internal_logic {
             sender_ephemeral_pub: "eph".to_string(),
             layer2_voucher_id: String::new(),
             privacy_guard_hash: String::new(),
+            non_redeemable_test_voucher: false,
         };
 
         // resolve_conflict_offline is pub(crate), hence directly testable here.
@@ -218,6 +220,7 @@ mod internal_logic {
                 sender_ephemeral_pub: "eph".to_string(),
                 layer2_voucher_id: String::new(),
                 privacy_guard_hash: String::new(),
+                non_redeemable_test_voucher: false,
             }
         }
 
@@ -441,6 +444,7 @@ mod internal_logic {
                 0,
                 None,
                 "",
+                false,
             );
             fp.layer2_signature = bs58::encode(input.sign(&digest).to_bytes()).into_string();
         }
@@ -557,6 +561,7 @@ mod internal_logic {
             sender_ephemeral_pub: "eph".to_string(),
             layer2_voucher_id: String::new(),
             privacy_guard_hash: String::new(),
+            non_redeemable_test_voucher: false,
         };
         let fp_b = TransactionFingerprint {
             t_id: t_id_b.clone(),
@@ -573,6 +578,7 @@ mod internal_logic {
             sender_ephemeral_pub: "eph".to_string(),
             layer2_voucher_id: String::new(),
             privacy_guard_hash: String::new(),
+            non_redeemable_test_voucher: false,
         };
 
         // Test with order [A, B]
@@ -745,6 +751,7 @@ mod internal_logic {
             layer2_voucher_id: "none".into(),
             privacy_guard_hash: String::new(),
             created_at_ms: 0,
+            non_redeemable_test_voucher: false,
         };
         let mut fp_winner_verified = fp_winner_unverified.clone();
         let digest = calculate_l2_payload_hash_raw(
@@ -761,6 +768,7 @@ mod internal_logic {
             fp_winner_verified.created_at_ms,
             None,
             &fp_winner_verified.privacy_guard_hash,
+            fp_winner_verified.non_redeemable_test_voucher,
         );
         fp_winner_verified.layer2_signature =
             bs58::encode(ed25519_dalek::Signer::sign(&stealth, &digest).to_bytes()).into_string();
@@ -781,6 +789,7 @@ mod internal_logic {
             layer2_voucher_id: "none".into(),
             privacy_guard_hash: String::new(),
             created_at_ms: 0,
+            non_redeemable_test_voucher: false,
         };
 
         crate::wallet::conflicts::resolve_conflict_offline(
@@ -874,6 +883,7 @@ mod internal_logic {
                 crate::services::utils::parse_timestamp_ms(&tx.t_time).unwrap_or(0),
                 None,
                 &guard_hash,
+                voucher.non_redeemable_test_voucher,
             );
             tx.layer2_signature =
                 Some(bs58::encode(stealth.sign(&digest).to_bytes()).into_string());
@@ -1037,6 +1047,7 @@ mod internal_logic {
             crate::services::utils::parse_timestamp_ms(&tx.t_time).unwrap_or(0),
             None,
             &guard_hash,
+            voucher.non_redeemable_test_voucher,
         );
         tx.layer2_signature = Some(bs58::encode(stealth.sign(&digest).to_bytes()).into_string());
         voucher.transactions[1] = tx.clone();

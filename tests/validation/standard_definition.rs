@@ -98,7 +98,11 @@ mod parsing_and_verification {
         standard.immutable.features.min_transfer_amount = Some("0.50".to_string());
         standard.signature = None;
         let hash_to_sign = crypto::get_hash(utils::to_canonical_json(&standard).unwrap());
-        let sig = TEST_ISSUER.signing_key.sign(hash_to_sign.as_bytes());
+        let sig = crypto::sign_ed25519_domain(
+            &TEST_ISSUER.signing_key,
+            crypto::SIG_DOMAIN_STANDARD,
+            hash_to_sign.as_bytes(),
+        );
         standard.signature = Some(
             human_money_core::models::voucher_standard_definition::SignatureBlock {
                 signature: bs58::encode(sig.to_bytes()).into_string(),
@@ -115,7 +119,11 @@ mod parsing_and_verification {
         standard.immutable.features.min_transfer_amount = Some("abc".to_string());
         standard.signature = None;
         let hash_to_sign = crypto::get_hash(utils::to_canonical_json(&standard).unwrap());
-        let sig = TEST_ISSUER.signing_key.sign(hash_to_sign.as_bytes());
+        let sig = crypto::sign_ed25519_domain(
+            &TEST_ISSUER.signing_key,
+            crypto::SIG_DOMAIN_STANDARD,
+            hash_to_sign.as_bytes(),
+        );
         standard.signature = Some(
             human_money_core::models::voucher_standard_definition::SignatureBlock {
                 signature: bs58::encode(sig.to_bytes()).into_string(),
@@ -136,7 +144,11 @@ mod parsing_and_verification {
             standard.immutable.features.min_transfer_amount = Some(invalid_amt.to_string());
             standard.signature = None;
             let hash_to_sign = crypto::get_hash(utils::to_canonical_json(&standard).unwrap());
-            let sig = TEST_ISSUER.signing_key.sign(hash_to_sign.as_bytes());
+            let sig = crypto::sign_ed25519_domain(
+                &TEST_ISSUER.signing_key,
+                crypto::SIG_DOMAIN_STANDARD,
+                hash_to_sign.as_bytes(),
+            );
             standard.signature = Some(
                 human_money_core::models::voucher_standard_definition::SignatureBlock {
                     signature: bs58::encode(sig.to_bytes()).into_string(),
@@ -158,7 +170,11 @@ mod parsing_and_verification {
         standard.immutable.features.min_transfer_amount = Some("0.001".to_string()); // scale 3 > 2
         standard.signature = None;
         let hash_to_sign = crypto::get_hash(utils::to_canonical_json(&standard).unwrap());
-        let sig = TEST_ISSUER.signing_key.sign(hash_to_sign.as_bytes());
+        let sig = crypto::sign_ed25519_domain(
+            &TEST_ISSUER.signing_key,
+            crypto::SIG_DOMAIN_STANDARD,
+            hash_to_sign.as_bytes(),
+        );
         standard.signature = Some(
             human_money_core::models::voucher_standard_definition::SignatureBlock {
                 signature: bs58::encode(sig.to_bytes()).into_string(),
@@ -253,7 +269,11 @@ mod parsing_and_verification {
         standard.immutable.features.amount_decimal_places = 19;
         standard.signature = None;
         let hash_to_sign = crypto::get_hash(utils::to_canonical_json(&standard).unwrap());
-        let sig = TEST_ISSUER.signing_key.sign(hash_to_sign.as_bytes());
+        let sig = crypto::sign_ed25519_domain(
+            &TEST_ISSUER.signing_key,
+            crypto::SIG_DOMAIN_STANDARD,
+            hash_to_sign.as_bytes(),
+        );
         standard.signature = Some(
             human_money_core::models::voucher_standard_definition::SignatureBlock {
                 signature: bs58::encode(sig.to_bytes()).into_string(),
@@ -273,7 +293,11 @@ mod parsing_and_verification {
         standard.immutable.identity.uuid = "custom::standard::uuid".to_string();
         standard.signature = None;
         let hash_to_sign = crypto::get_hash(utils::to_canonical_json(&standard).unwrap());
-        let sig = TEST_ISSUER.signing_key.sign(hash_to_sign.as_bytes());
+        let sig = crypto::sign_ed25519_domain(
+            &TEST_ISSUER.signing_key,
+            crypto::SIG_DOMAIN_STANDARD,
+            hash_to_sign.as_bytes(),
+        );
         standard.signature = Some(
             human_money_core::models::voucher_standard_definition::SignatureBlock {
                 signature: bs58::encode(sig.to_bytes()).into_string(),

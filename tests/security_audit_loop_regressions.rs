@@ -416,6 +416,7 @@ fn build_signed_ephemeral_proof(
             created_ms,
             None,
             "",
+            false,
         );
         tx.layer2_signature =
             Some(bs58::encode(eph_key.sign(&payload_hash).to_bytes()).into_string());
@@ -535,6 +536,7 @@ fn a1_2_cross_tag_tid_injection_immune() {
             0,
             None,
             "",
+            false,
         );
         let sig = bs58::encode(sign_ed25519(&eph_a_sk, &hash).to_bytes()).into_string();
         human_money_core::models::conflict::TransactionFingerprint {
@@ -613,7 +615,11 @@ fn a1_3_import_proof_fail_closed_and_tier_eviction() {
         let digest =
             human_money_core::services::conflict_manager::compute_proof_reporter_digest(&proof)
                 .unwrap();
-        let sig = sign_ed25519(&ACTORS.alice.identity.signing_key, digest.as_bytes());
+        let sig = human_money_core::services::crypto::sign_ed25519_domain(
+            &ACTORS.alice.identity.signing_key,
+            human_money_core::services::crypto::SIG_DOMAIN_CONFLICT_PROOF,
+            digest.as_bytes(),
+        );
         proof.reporter_signature = bs58::encode(sig.to_bytes()).into_string();
         let res = wallet.import_proof_with_priority(proof, |_| false);
         match res {
@@ -1516,6 +1522,7 @@ fn audit_p5_placeholder_proof_upgrades_to_full_proof_preserving_local_override()
             created_ms,
             None,
             "",
+            false,
         );
         tx.layer2_signature =
             Some(bs58::encode(eph_key.sign(&payload_hash).to_bytes()).into_string());

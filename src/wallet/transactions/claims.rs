@@ -615,7 +615,12 @@ mod block_3d1_tests {
             sig0.signature_time = created_str;
             sig0.signature_id = sig0.calculate_signature_id(&init_tx_hash).unwrap();
             sig0.signature = bs58::encode(
-                crypto::sign_ed25519(&alice.signing_key, sig0.signature_id.as_bytes()).to_bytes(),
+                crypto::sign_ed25519_domain(
+                    &alice.signing_key,
+                    crypto::SIG_DOMAIN_VOUCHER_SIG,
+                    sig0.signature_id.as_bytes(),
+                )
+                .to_bytes(),
             )
             .into_string();
             v.transactions.push(signed_init);

@@ -8,7 +8,7 @@
 //! holds permanently against past exploit vectors. They are NOT open vulnerabilities.
 //!
 //! Audit scope: src/services/bundle_processor.rs, src/services/secure_container_manager.rs,
-//! src/services/jws_profile_service.rs, src/wallet/signature_handler.rs,
+//! src/wallet/signature_handler.rs,
 //! src/wallet/transaction_handler.rs, src/models/wallet_event.rs.
 //!
 //! ## Finding Summary
@@ -20,7 +20,7 @@
 //! | HMSEC-SA06-03  | High     | 311         | services/secure_container_manager.rs:341 (`et = None`) |
 //! | HMSEC-SA06-04  | Medium   | 617/125     | wallet/signature_handler.rs:101,167 (`transactions[0]`) |
 //! | HMSEC-SA06-05  | Medium   | 359/778     | wallet/transaction_handler.rs:917,454 (event metadata) |
-//! | HMSEC-SA06-06  | Medium   | 347/20      | services/jws_profile_service.rs (typ / did parsing) |
+//! | HMSEC-SA06-06  | Medium   | 347/20      | legacy jws_profile_service.rs (removed as dead code) |
 //! | HMSEC-SA06-07  | High     | 347         | protocols/trust/1.0/assertion.md (unsigned semantic fields) |
 //! | HMSEC-SA06-08  | High     | 359/202     | services/bundle_processor.rs::is_anonymous_bundle (mixed bundles) |
 //! | HMSEC-SA06-09  | High     | 347         | signing paths missing container `i` rebinding |
@@ -46,9 +46,6 @@ use human_money_core::models::voucher_standard_definition::{
 use human_money_core::services::crypto::identity::create_user_id;
 use human_money_core::services::crypto::keys::generate_ed25519_keypair_for_tests;
 use human_money_core::services::crypto::{encode_base64, get_hash, sign_ed25519, verify_ed25519};
-use human_money_core::services::jws_profile_service::{
-    export_profile_as_jws, verify_and_import_jws_profile,
-};
 use human_money_core::services::utils::to_canonical_json;
 use human_money_core::test_utils::{self, ACTORS, REGULAR_TEST_STANDARD, create_custom_standard};
 use human_money_core::wallet::Wallet;
@@ -413,7 +410,11 @@ fn sa06_03_cleartext_financial_containers_must_be_rejected_on_receipt() {
         quorum_certificates: Vec::new(),
     };
     bundle.bundle_id = get_hash(to_canonical_json(&bundle).unwrap());
-    let bundle_sig = sign_ed25519(&mallory.signing_key, bundle.bundle_id.as_bytes());
+    let bundle_sig = human_money_core::services::crypto::sign_ed25519_domain(
+        &mallory.signing_key,
+        human_money_core::services::crypto::SIG_DOMAIN_BUNDLE,
+        bundle.bundle_id.as_bytes(),
+    );
     bundle.sender_signature = bs58_encode_helper(bundle_sig.to_bytes().as_slice());
 
     let mut container = SecureContainer {
@@ -432,7 +433,11 @@ fn sa06_03_cleartext_financial_containers_must_be_rejected_on_receipt() {
     };
     let container_hash = get_hash(to_canonical_json(&container).unwrap());
     container.i = container_hash;
-    let sig = sign_ed25519(&mallory.signing_key, container.i.as_bytes());
+    let sig = human_money_core::services::crypto::sign_ed25519_domain(
+        &mallory.signing_key,
+        human_money_core::services::crypto::SIG_DOMAIN_CONTAINER,
+        container.i.as_bytes(),
+    );
     container.signature = encode_base64(sig.to_bytes().as_slice());
 
     let attack_bytes = serde_json::to_vec(&container).unwrap();
@@ -594,123 +599,6 @@ fn sa06_05_events_must_retain_counterparty_did_in_private_mode_for_offline_foren
          double-spend investigations, but found: {:?}",
         alice.user_id,
         received_event.bff_data.counterparty_id
-    );
-}
-
-// =============================================================================
-// FINDING HMSEC-SA06-06
-// -----------------------------------------------------------------------------
-// Finding-ID:    HMSEC-SA06-06
-// Severity:      Medium
-// CWE:           CWE-347 / CWE-20 (Improper Input Validation)
-// Target:        src/services/jws_profile_service.rs — (a) `typ`/`cty` JWS
-//                header members are never validated (only `alg`); (b) the
-//                bespoke did:key parser slices decoded[2..34], IGNORING
-//                trailing bytes, and rejects prefixed SAI user IDs.
-// Threat Model:  (a) Cross-type confusion: the same verifier will guard other
-//                artifact classes (e.g. TrustAssertion); accepting arbitrary
-//                `typ` values invites header-confusion attacks. (b)
-//                `did:key:z<valid><garbage>` maps to the same key but is a
-//                DIFFERENT string — malleable identities break equality-based
-//                authorization (dedupe maps, creator checks), while legitimate
-//                prefixed profiles (`prefix@did:key:z...`) fail import.
-// Impact:        Identity aliasing + future protocol confusion in the QR /
-//                profile exchange channel.
-// Root Cause:    Only `alg` is pinned; DID parsing reimplements instead of
-//                delegating to the canonical `get_pubkey_from_user_id`.
-// Test Semantics: (1) JWS with tampered `typ` must be rejected. (2) A JWS
-//                 whose profile id carries trailing garbage after the valid
-//                 multicodec key must be rejected. (3) A prefixed SAI user id
-//                 must import SUCCESSFULLY (interop). FAILS partially on
-//                 unpatched code ((1),(2) accepted today).
-// =============================================================================
-#[test]
-fn sa06_06_jws_must_reject_tampered_typ_and_noncanonical_did() {
-    use human_money_core::models::profile::PublicProfile;
-
-    let (public_key, signing_key) = generate_ed25519_keypair_for_tests(Some("sa06_06_seed"));
-    const ED25519_MULTICODEC_PREFIX: [u8; 2] = [0xed, 0x01];
-    let mut bytes = Vec::with_capacity(34);
-    bytes.extend_from_slice(&ED25519_MULTICODEC_PREFIX);
-    bytes.extend_from_slice(&public_key.to_bytes());
-    let did_key = format!("did:key:z{}", bs58_encode_helper(&bytes));
-
-    let profile = PublicProfile {
-        id: Some(did_key.clone()),
-        first_name: Some("Audit".to_string()),
-        ..Default::default()
-    };
-    let jws = export_profile_as_jws(&signing_key, &profile).expect("export failed");
-
-    // Baseline: untampered JWS imports.
-    assert!(
-        verify_and_import_jws_profile(&jws).is_ok(),
-        "test setup: untampered JWS must import"
-    );
-
-    // INVARIANT 1: tampered `typ` header must be rejected (type confusion).
-    let parts: Vec<&str> = jws.split('.').collect();
-    let tampered_header_json = {
-        let header_bytes = base64_decode_urlsafe(parts[0]);
-        let mut v: serde_json::Value = serde_json::from_slice(&header_bytes).unwrap();
-        v["typ"] = serde_json::Value::String("application/trust-assertion+json".to_string());
-        serde_json::to_vec(&v).unwrap()
-    };
-    let tampered_typ_jws = format!(
-        "{}.{}.{}",
-        base64_encode_urlsafe(&tampered_header_json),
-        parts[1],
-        parts[2]
-    );
-    let tampered_typ_res = verify_and_import_jws_profile(&tampered_typ_jws);
-    assert!(
-        matches!(
-            tampered_typ_res,
-            Err(VoucherCoreError::Crypto(ref msg)) if msg.contains("Unsupported type header")
-        ),
-        "HMSEC-SA06-06 VIOLATION: expected Unsupported type header error, got: {:?}",
-        tampered_typ_res
-    );
-
-    // INVARIANT 2: trailing-garbage did:key aliasing must be rejected. The
-    // attacker signs their own profile whose id is <valid-key><extra>.
-    let mut alias_bytes = bytes.clone();
-    alias_bytes.extend_from_slice(b"9mF"); // extra base58 chars appended
-    let alias_did = format!("did:key:z{}", bs58_encode_helper(&alias_bytes));
-    let alias_profile = PublicProfile {
-        id: Some(alias_did),
-        first_name: Some("Alias".to_string()),
-        ..Default::default()
-    };
-    let alias_jws = export_profile_as_jws(&signing_key, &alias_profile).expect("export failed");
-    let alias_res = verify_and_import_jws_profile(&alias_jws);
-    assert!(
-        matches!(
-            alias_res,
-            Err(VoucherCoreError::KeyOrId(ref msg)) if msg.contains("expected 32, got 35")
-        ),
-        "HMSEC-SA06-06 VIOLATION: expected KeyOrId InvalidLength(35), got: {:?}",
-        alias_res
-    );
-
-    // INVARIANT 3: prefixed SAI user ids are rejected on profile import.
-    let canonical_did = human_money_core::services::crypto::create_user_id(&public_key)
-        .expect("valid canonical DID");
-    let prefixed_profile = PublicProfile {
-        id: Some(format!("community:chk@{canonical_did}")),
-        first_name: Some("Prefixed".to_string()),
-        ..Default::default()
-    };
-    let prefixed_jws =
-        export_profile_as_jws(&signing_key, &prefixed_profile).expect("export failed");
-    let imported = verify_and_import_jws_profile(&prefixed_jws);
-    assert!(
-        matches!(
-            imported,
-            Err(VoucherCoreError::KeyOrId(ref msg)) if msg.contains("Invalid user ID format")
-        ),
-        "Legacy prefixed SAI profile (prefix@did:key) must be rejected with Invalid user ID format, got: {:?}",
-        imported
     );
 }
 
@@ -1578,6 +1466,7 @@ fn sa06_11_placeholder_shard_spend_must_fail_reception_validation() {
     // so the chain id stays untouched.
     let mut attacked = voucher.clone();
     {
+        let attacked_is_test = attacked.non_redeemable_test_voucher;
         let layer2_voucher_id =
             human_money_core::services::l2_gateway::extract_layer2_voucher_id(&attacked)
                 .expect("layer2 voucher id");
@@ -1618,6 +1507,7 @@ fn sa06_11_placeholder_shard_spend_must_fail_reception_validation() {
             created_at_ms,
             spend.deletable_at.as_deref(),
             guard_commitment.as_str(),
+            attacked_is_test,
         );
         let l2_sig = human_money_core::services::crypto::sign_ed25519(&holder_key, &payload_hash);
         spend.layer2_signature = Some(bs58::encode(l2_sig.to_bytes()).into_string());
@@ -1821,8 +1711,9 @@ fn sa06_12_unverified_endorsements_and_verdicts_must_not_flip_reputation() {
         }))
         .unwrap(),
     );
-    let bad_sig = sign_ed25519(
+    let bad_sig = human_money_core::services::crypto::sign_ed25519_domain(
         &attacker.signing_key,
+        human_money_core::services::crypto::SIG_DOMAIN_ENDORSEMENT,
         recomputed_forged.endorsement_id.as_bytes(),
     );
     recomputed_forged.endorser_signature = bs58_encode_helper(bad_sig.to_bytes().as_slice());
@@ -1936,6 +1827,7 @@ fn sa06_14_l2_lock_request_anchors_must_be_absent_or_digest_bound() {
         .unwrap();
     let pt = HopPlaintextPayload {
         is_genesis: false,
+        non_redeemable_test_voucher: false,
         l2_voucher_id: [0x11u8; 32],
         commitment_c: [0x01u8; 32],
         trap_p: [0x02u8; 32],
@@ -2146,16 +2038,4 @@ fn sa06_15_gossip_wireformat_must_not_link_family_spends_via_deletable_at() {
 
 fn bs58_encode_helper(bytes: &[u8]) -> String {
     bs58::encode(bytes).into_string()
-}
-
-fn base64_encode_urlsafe(bytes: &[u8]) -> String {
-    use base64::Engine;
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
-}
-
-fn base64_decode_urlsafe(s: &str) -> Vec<u8> {
-    use base64::Engine;
-    base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(s)
-        .unwrap_or_default()
 }

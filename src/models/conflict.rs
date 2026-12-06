@@ -67,6 +67,10 @@ pub struct TransactionFingerprint {
     /// Layer-2 lock creation / transaction timestamp in milliseconds (`HMC_TX_AUTH_V5` binding).
     #[serde(default)]
     pub created_at_ms: u64,
+
+    /// Cryptographic separation flag (`HMC_TX_AUTH_V5_TEST` vs `HMC_TX_AUTH_V5`) binding test vouchers.
+    #[serde(default)]
+    pub non_redeemable_test_voucher: bool,
 }
 
 /// Serves as a storage container for all known transaction fingerprints (local voucher history and foreign gossip).

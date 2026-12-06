@@ -138,6 +138,7 @@ fn p3_17c1_shrinking_and_cleanup_escape_hatch_recovers_from_oversized_l1() {
                 created_at_ms: 1,
                 layer2_voucher_id: "vid".into(),
                 privacy_guard_hash: String::new(),
+                non_redeemable_test_voucher: false,
             });
         }
         let mut base_arch = human_money_core::test_utils::create_voucher_for_manipulation(

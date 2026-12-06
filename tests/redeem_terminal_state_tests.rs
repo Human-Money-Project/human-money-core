@@ -213,8 +213,9 @@ fn build_base_voucher(
         statement: None,
     };
     creator_sig.signature_id = creator_sig.calculate_signature_id(&init_tx_hash).unwrap();
-    let sig_bytes = human_money_core::services::crypto::sign_ed25519(
+    let sig_bytes = human_money_core::services::crypto::sign_ed25519_domain(
         &ACTORS.alice.signing_key,
+        human_money_core::services::crypto::SIG_DOMAIN_VOUCHER_SIG,
         creator_sig.signature_id.as_bytes(),
     );
     creator_sig.signature = bs58::encode(sig_bytes.to_bytes()).into_string();

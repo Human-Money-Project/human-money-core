@@ -294,11 +294,12 @@ fn build_test_v4_spend_tx(
         .unwrap(),
     );
 
-    test_utils::resign_transaction_ext(
+    test_utils::resign_transaction_with_test_flag(
         new_tx,
         &sender_identity.signing_key,
         &v_id,
         Some(sender_holder_key),
+        voucher.non_redeemable_test_voucher,
     )
 }
 

@@ -303,6 +303,7 @@ impl Wallet {
                 crate::services::voucher_validation::verify_transaction_integrity_and_signature(
                     tx,
                     &layer2_voucher_id,
+                    instance.voucher.non_redeemable_test_voucher,
                 )
                 .is_err()
             });

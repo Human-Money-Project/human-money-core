@@ -1471,7 +1471,7 @@ fn test_app_service_receive_oversized_contact_card_succeeds_and_drops_field() {
     use human_money_core::models::secure_container::{
         ContainerConfig, PayloadType, PrivacyMode, SecureContainer,
     };
-    use human_money_core::services::crypto::{get_hash, sign_ed25519};
+    use human_money_core::services::crypto::get_hash;
     use human_money_core::services::utils::to_canonical_json;
 
     let freetaler_standard_toml = human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML.clone();
@@ -1558,7 +1558,11 @@ fn test_app_service_receive_oversized_contact_card_succeeds_and_drops_field() {
             bundle.bundle_id = String::new();
             bundle.sender_signature = String::new();
             bundle.bundle_id = get_hash(to_canonical_json(&bundle).unwrap());
-            let sig = sign_ed25519(&alice_id.signing_key, bundle.bundle_id.as_bytes());
+            let sig = human_money_core::services::crypto::sign_ed25519_domain(
+                &alice_id.signing_key,
+                human_money_core::services::crypto::SIG_DOMAIN_BUNDLE,
+                bundle.bundle_id.as_bytes(),
+            );
             bundle.sender_signature = bs58::encode(sig.to_bytes()).into_string();
 
             let bundle_bytes = serde_json::to_vec(&bundle).unwrap();

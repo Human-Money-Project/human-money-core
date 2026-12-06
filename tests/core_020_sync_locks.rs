@@ -1312,7 +1312,7 @@ fn plan03_detached_signature_carries_bound_tickets_and_resends_idempotently() {
 fn plan03_14b_past_retention_courtesy_redeem_skips_l2_intent() {
     human_money_core::set_signature_bypass(false);
     let _mock_guard = MockTimeResetGuard;
-    human_money_core::services::utils::set_mock_time(Some("2030-01-15T12:00:00Z".to_string()));
+    human_money_core::services::utils::set_mock_time(Some("2030-03-15T12:00:00Z".to_string()));
 
     let dir = TempDir::new().unwrap();
     let pw_a = "pw-14b-a";
@@ -1322,7 +1322,7 @@ fn plan03_14b_past_retention_courtesy_redeem_skips_l2_intent() {
     let (mut bob, _) =
         test_utils::setup_service_with_profile(&dir.path().join("b"), &ACTORS.bob, "Bob", pw_b);
 
-    let retain_q = encode_quarter(2035, 1).unwrap();
+    let retain_q = encode_quarter(2032, 2).unwrap();
     let (_, local_a, _manifest, _anchor_id, _server_keys) =
         create_anchored_voucher_for_alice(&mut alice, pw_a, retain_q, "40.00");
     let standards = freetaler_map();
@@ -1365,8 +1365,9 @@ fn plan03_14b_past_retention_courtesy_redeem_skips_l2_intent() {
         .unwrap()
         .unwrap();
 
-    // Advance mock clock PAST valid_until AND PAST bucket_purge_after_secs(2035-Q1) (~2035-04-30)
-    human_money_core::services::utils::set_mock_time(Some("2036-06-01T00:00:00Z".to_string()));
+    // Advance mock clock PAST bucket_purge_after_secs(2032-Q2) (~2032-07-30) while staying
+    // inside the 180-day courtesy redeem grace window (valid_until 2032-03-31 + 152d < 180d).
+    human_money_core::services::utils::set_mock_time(Some("2032-08-30T00:00:00Z".to_string()));
     let redeem_res = bob
         .create_transfer_bundle_with_l2_intents(
             MultiTransferRequest {

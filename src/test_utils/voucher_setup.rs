@@ -7,7 +7,7 @@ use crate::models::voucher::{
     VoucherSignature,
 };
 use crate::models::voucher_standard_definition::VoucherStandardDefinition;
-use crate::services::crypto::{self, get_hash, get_hash_from_slices, sign_ed25519};
+use crate::services::crypto::{self, get_hash, get_hash_from_slices};
 use crate::services::utils::{get_timestamp, to_canonical_json};
 use crate::{UserIdentity, VoucherCoreError};
 use ed25519_dalek::SigningKey;
@@ -335,8 +335,11 @@ pub fn create_voucher_for_manipulation(
         .calculate_signature_id(&init_tx_hash)
         .unwrap();
 
-    let digital_signature =
-        crypto::sign_ed25519(signing_key, creator_sig_obj.signature_id.as_bytes());
+    let digital_signature = crypto::sign_ed25519_domain(
+        signing_key,
+        crypto::SIG_DOMAIN_VOUCHER_SIG,
+        creator_sig_obj.signature_id.as_bytes(),
+    );
     creator_sig_obj.signature = bs58::encode(digital_signature.to_bytes()).into_string();
 
     voucher.signatures.push(creator_sig_obj);
@@ -379,8 +382,9 @@ pub fn create_guarantor_signature_with_time(
         init_t_id.as_bytes(),
     ]);
 
-    let digital_signature = sign_ed25519(
+    let digital_signature = crypto::sign_ed25519_domain(
         &guarantor_identity.signing_key,
+        crypto::SIG_DOMAIN_VOUCHER_SIG,
         signature_data.signature_id.as_bytes(),
     );
     signature_data.signature = bs58::encode(digital_signature.to_bytes()).into_string();
@@ -436,12 +440,23 @@ pub fn resign_transaction(tx: Transaction, signer_key: &SigningKey, v_id: &str) 
 
 #[allow(dead_code)]
 pub fn resign_transaction_ext(
+    tx: Transaction,
+    signer_key: &SigningKey,
+    v_id: &str,
+    l2_signer_key: Option<&dyn ed25519_dalek::Signer<ed25519_dalek::Signature>>,
+) -> Transaction {
+    resign_transaction_with_test_flag(tx, signer_key, v_id, l2_signer_key, false)
+}
+
+#[allow(dead_code)]
+pub fn resign_transaction_with_test_flag(
     mut tx: Transaction,
     signer_key: &SigningKey,
     // V3 Protocol (audit_02_11): the voucher id is signature-bound again.
     // Genesis transactions sign the canonical "none" placeholder.
     v_id: &str,
     l2_signer_key: Option<&dyn ed25519_dalek::Signer<ed25519_dalek::Signature>>,
+    non_redeemable_test_voucher: bool,
 ) -> Transaction {
     // V3 Protocol (SST): the t_id preimage excludes `trap_data` and
     // `privacy_guard` — both are attached only after t_id computation at
@@ -516,6 +531,7 @@ pub fn resign_transaction_ext(
         created_at_ms,
         tx.deletable_at.as_deref(),
         &crate::services::l2_gateway::privacy_guard_commitment(tx.privacy_guard.as_deref()),
+        non_redeemable_test_voucher,
     );
 
     let proof_key = l2_signer_key.unwrap_or(signer_key);
@@ -523,7 +539,8 @@ pub fn resign_transaction_ext(
     tx.layer2_signature = Some(bs58::encode(l2_sig.to_bytes()).into_string());
 
     if tx.sender_id.is_some() {
-        let identity_sig = crypto::sign_ed25519(signer_key, &t_id_raw);
+        let identity_sig =
+            crypto::sign_ed25519_domain(signer_key, crypto::SIG_DOMAIN_TX_SENDER, &t_id_raw);
         tx.sender_identity_signature = Some(bs58::encode(identity_sig.to_bytes()).into_string());
     }
 
@@ -639,6 +656,7 @@ pub fn make_signed_fingerprint(
         0,
         None,
         "",
+        false,
     );
     let sig = stealth.sign(&payload_hash);
 
@@ -657,6 +675,7 @@ pub fn make_signed_fingerprint(
         layer2_voucher_id: crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER.to_string(),
         privacy_guard_hash: String::new(),
         created_at_ms: 0,
+        non_redeemable_test_voucher: false,
     }
 }
 
@@ -709,6 +728,7 @@ pub fn sign_fingerprint_in_place(fp: &mut TransactionFingerprint) {
             fp.created_at_ms,
             Some(fp.deletable_at.as_str()),
             &fp.privacy_guard_hash,
+            fp.non_redeemable_test_voucher,
         );
         let sig = crypto::sign_ed25519(&eph_key, &payload_hash);
         fp.layer2_signature = bs58::encode(sig.to_bytes()).into_string();
@@ -751,6 +771,7 @@ pub fn sign_fingerprint_in_place(fp: &mut TransactionFingerprint) {
         fp.created_at_ms,
         None,
         &fp.privacy_guard_hash,
+        fp.non_redeemable_test_voucher,
     );
     let sig = stealth.sign(&payload_hash);
     fp.layer2_signature = bs58::encode(sig.to_bytes()).into_string();
@@ -802,6 +823,7 @@ pub fn sign_proof_fingerprints(
                 created_at_ms,
                 None,
                 &guard,
+                false,
             );
             let signature = bs58::encode(key.sign(&digest).to_bytes()).into_string();
             tx.layer2_signature = Some(signature.clone());
@@ -857,6 +879,7 @@ pub fn sign_fingerprint_with_key(fp: &mut TransactionFingerprint, key: &crypto::
         fp.created_at_ms,
         deletable_at,
         &fp.privacy_guard_hash,
+        fp.non_redeemable_test_voucher,
     );
     fp.layer2_signature = bs58::encode(key.sign(&digest).to_bytes()).into_string();
 }
@@ -910,6 +933,7 @@ pub fn make_conflicting_fingerprint_pair(
             layer2_voucher_id: crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER.to_string(),
             privacy_guard_hash: String::new(),
             created_at_ms: 1_700_000_000_000 + branch,
+            non_redeemable_test_voucher: false,
         };
         sign_fingerprint_with_key(&mut fp, &eph);
         fp

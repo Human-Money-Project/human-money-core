@@ -48,6 +48,9 @@ pub use humoco_proto::crypto::{
     DEFAULT_LOCK_POW_BASE_BITS, HMC_TX_AUTH_V5_DOMAIN, MAX_LOCK_POW_BITS, TRAP_NONE_PLACEHOLDER,
 };
 
+/// Domain-separation tag for V5 transaction-authentication digests on `non_redeemable_test_voucher == true`.
+pub const HMC_TX_AUTH_V5_TEST_DOMAIN: &[u8] = b"HMC_TX_AUTH_V5_TEST";
+
 /// Plaintext payload size (321 bytes) inside `LockEntry::encrypted_payload` (`SPEC.md` §6.4).
 pub const HOP_PLAINTEXT_LEN: usize = humoco_proto::causal::HOP_PLAINTEXT_LEN;
 
@@ -65,6 +68,7 @@ fn invalid_l2(msg: impl Into<String>) -> VoucherCoreError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HopPlaintextPayload {
     pub is_genesis: bool,
+    pub non_redeemable_test_voucher: bool,
     pub l2_voucher_id: [u8; 32],
     pub commitment_c: [u8; 32],
     pub trap_p: [u8; 32],
@@ -119,6 +123,9 @@ impl HopPlaintextPayload {
         if self.privacy_guard_hash.is_some() {
             flags |= 0x02;
         }
+        if self.non_redeemable_test_voucher {
+            flags |= 0x04;
+        }
 
         let mut buf = [0u8; HOP_PLAINTEXT_LEN];
         buf[0] = flags;
@@ -144,11 +151,12 @@ impl HopPlaintextPayload {
             return Err(invalid_l2("hop plaintext length must be 321 bytes"));
         }
         let flags = buf[0];
-        if (flags & !0x03) != 0 {
+        if (flags & !0x07) != 0 {
             return Err(invalid_l2("hop plaintext carries unknown flag bits"));
         }
         let is_genesis = (flags & 0x01) != 0;
         let has_privacy_guard = (flags & 0x02) != 0;
+        let non_redeemable_test_voucher = (flags & 0x04) != 0;
 
         let mut l2_voucher_id = [0u8; 32];
         l2_voucher_id.copy_from_slice(&buf[1..33]);
@@ -233,6 +241,7 @@ impl HopPlaintextPayload {
 
         Ok(Self {
             is_genesis,
+            non_redeemable_test_voucher,
             l2_voucher_id,
             commitment_c,
             trap_p,
@@ -315,9 +324,15 @@ pub fn calculate_l2_payload_hash_raw(
     created_at_ms: u64,
     deletable_at: Option<&str>,
     privacy_guard_commitment: &str,
+    non_redeemable_test_voucher: bool,
 ) -> [u8; 32] {
+    let domain = if non_redeemable_test_voucher {
+        HMC_TX_AUTH_V5_TEST_DOMAIN
+    } else {
+        HMC_TX_AUTH_V5_DOMAIN
+    };
     crypto::get_raw_hash_from_slices(&[
-        HMC_TX_AUTH_V5_DOMAIN,
+        domain,
         layer2_voucher_id.as_bytes(),
         challenge_ds_tag.as_bytes(),
         t_id_bytes,
@@ -552,6 +567,7 @@ pub fn build_hop_lock_entry(
 
     let plaintext = HopPlaintextPayload {
         is_genesis,
+        non_redeemable_test_voucher: voucher.non_redeemable_test_voucher,
         l2_voucher_id,
         commitment_c,
         trap_p,
@@ -943,8 +959,14 @@ pub fn compute_l2_deadline_ms(
         && voucher.layer2_anchor.is_some()
         && manifest.is_some()
     {
+        let courtesy_ms = voucher
+            .courtesy_redeem_deadline()
+            .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
+            .ok_or_else(|| {
+                invalid_l2("invalid voucher valid_until for courtesy redeem deadline")
+            })?;
         let retention_ms = l2_retention_deadline_ms(voucher, manifest)?;
-        return Ok(valid_until_ms.max(retention_ms));
+        return Ok(valid_until_ms.max(retention_ms.min(courtesy_ms)));
     }
     Ok(valid_until_ms)
 }
@@ -1589,6 +1611,7 @@ pub fn verify_lock_entry_proof(
     pow_base_bits: u32,
     genesis_deletable_at: Option<&str>,
     expected_commitment_hash: Option<&str>,
+    expected_non_redeemable_test_voucher: bool,
 ) -> Result<HopPlaintextPayload, VoucherCoreError> {
     let _ = lock_entry.to_wire_bytes().map_err(invalid_l2)?;
 
@@ -1642,6 +1665,11 @@ pub fn verify_lock_entry_proof(
     }
 
     let pt = decrypt_hop_payload(anchor_id, ds_tag, lock_entry)?;
+    if pt.non_redeemable_test_voucher != expected_non_redeemable_test_voucher {
+        return Err(invalid_l2(
+            "hop plaintext non_redeemable_test_voucher flag mismatches expected voucher classification",
+        ));
+    }
     if expected_commitment_hash.is_some() && pt.is_genesis {
         return Err(invalid_l2(
             "spend slot plaintext cannot carry is_genesis == true",
@@ -1698,6 +1726,7 @@ pub fn verify_lock_entry_proof(
                 pt.created_at_ms,
                 Some(del_str),
                 &pg_bs58,
+                pt.non_redeemable_test_voucher,
             );
             #[cfg(feature = "test-utils")]
             {
@@ -1769,6 +1798,7 @@ pub fn verify_lock_entry_proof(
             pt.created_at_ms,
             None,
             &pg_bs58,
+            pt.non_redeemable_test_voucher,
         );
         #[cfg(feature = "test-utils")]
         {
@@ -1876,6 +1906,7 @@ pub fn verify_competing_entry_and_build_fingerprint(
         pow_base_bits,
         genesis_del,
         expected_commitment_hash,
+        local_voucher.non_redeemable_test_voucher,
     )?;
 
     let (commitment_c, trap_p, sigma_c, sigma_z_x, sigma_z_h) = if pt.is_genesis {
@@ -1931,6 +1962,7 @@ pub fn verify_competing_entry_and_build_fingerprint(
             .map(|h| bs58::encode(h).into_string())
             .unwrap_or_default(),
         created_at_ms: pt.created_at_ms,
+        non_redeemable_test_voucher: pt.non_redeemable_test_voucher,
     })
 }
 
@@ -2499,6 +2531,7 @@ mod tests {
 
         let pt = HopPlaintextPayload {
             is_genesis: false,
+            non_redeemable_test_voucher: false,
             l2_voucher_id: [0x55; 32],
             commitment_c: [0x66; 32],
             trap_p: [0x77; 32],
@@ -2737,6 +2770,7 @@ mod tests {
     fn test_hop_plaintext_payload_genesis_partial_proof_rejected() {
         let base_genesis = HopPlaintextPayload {
             is_genesis: true,
+            non_redeemable_test_voucher: false,
             l2_voucher_id: [0x11; 32],
             commitment_c: [0u8; 32],
             trap_p: [0u8; 32],
@@ -2790,6 +2824,7 @@ mod tests {
     fn test_hop_plaintext_payload_spend_partial_zero_proof_rejected() {
         let base_spend = HopPlaintextPayload {
             is_genesis: false,
+            non_redeemable_test_voucher: false,
             l2_voucher_id: [0x22; 32],
             commitment_c: [1u8; 32],
             trap_p: [2u8; 32],
@@ -2856,6 +2891,7 @@ mod tests {
             1_700_000_000_000,
             Some("2099-01-01T00:00:00Z"),
             "pg-08",
+            false,
         );
 
         let ts_bytes = 123_456_789u128.to_le_bytes();
@@ -2891,6 +2927,7 @@ mod tests {
     fn test_hop_plaintext_payload_rejects_spend_deletable_at_ms() {
         let mut payload = HopPlaintextPayload {
             is_genesis: false,
+            non_redeemable_test_voucher: false,
             l2_voucher_id: [0x22; 32],
             commitment_c: [1u8; 32],
             trap_p: [2u8; 32],
@@ -4723,6 +4760,84 @@ mod tests {
                 )) if msg.contains("init.deletable_at must be >= voucher.valid_until")
             ),
             "#2b: init.deletable_at < valid_until must fail even when retain_until_quarter covers both, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn e1_compute_l2_deadline_ms_caps_creator_redeem_at_180d_even_when_manifest_retention_longer() {
+        let (std_def, std_hash) = (
+            &crate::test_utils::REGULAR_TEST_STANDARD.0,
+            &crate::test_utils::REGULAR_TEST_STANDARD.1,
+        );
+        let alice = &ACTORS.alice.identity;
+        let bob = &ACTORS.bob.identity;
+        let creator_sk = SigningKey::from_bytes(&[0x75; 32]);
+        let g_sk = SigningKey::from_bytes(&[0x76; 32]);
+        let s1_sk = SigningKey::from_bytes(&[0x77; 32]);
+        let long_q = encode_quarter(2040, 4).unwrap();
+        let manifest = sample_manifest_with_keys(
+            &creator_sk,
+            &g_sk,
+            &[(s1_sk, NominatedBy::Creator)],
+            1,
+            long_q,
+        );
+        let anchor_id = manifest.rev1_anchor_id().unwrap();
+        let v0 = Voucher::create_with_key(
+            crate::models::voucher::NewVoucherData {
+                creator_profile: crate::models::profile::PublicProfile {
+                    id: Some(alice.user_id.clone()),
+                    ..Default::default()
+                },
+                nominal_value: crate::models::voucher::ValueDefinition {
+                    unit: std_def.immutable.blueprint.unit.clone(),
+                    amount: "50.00".into(),
+                    ..Default::default()
+                },
+                validity_duration: Some("P2Y".into()),
+                non_redeemable_test_voucher: true,
+                layer2_anchor: Some(anchor_id),
+                ..Default::default()
+            },
+            std_def,
+            std_hash,
+            &alice.signing_key,
+        )
+        .unwrap();
+        let hk = crate::test_utils::derive_holder_key(&v0, &alice.signing_key);
+        let (v1, _) = Voucher::create_transaction(
+            &v0,
+            std_def,
+            &alice.user_id,
+            &alice.signing_key,
+            &hk,
+            &bob.user_id,
+            "50.00",
+            Some(false),
+        )
+        .unwrap();
+        let bob_hk = crate::test_utils::setup_in_memory_wallet(bob)
+            .rederive_secret_seed(&v1, bob)
+            .unwrap();
+        let (v2, _) = Voucher::create_redeem_transaction(
+            &v1,
+            std_def,
+            &bob.user_id,
+            &bob.signing_key,
+            bob_hk,
+            &alice.user_id,
+            "50.00",
+            Some(false),
+        )
+        .unwrap();
+
+        let expected_grace_ms = crate::services::utils::parse_timestamp_ms(&v2.valid_until)
+            .unwrap()
+            + (crate::models::voucher::COURTESY_REDEEM_GRACE_DAYS as u64) * 86_400_000;
+        let deadline_ms = compute_l2_deadline_ms(&v2, &alice.user_id, Some(&manifest)).unwrap();
+        assert_eq!(
+            deadline_ms, expected_grace_ms,
+            "E1: creator courtesy redeem L2 deadline must be capped at valid_until + 180d even when manifest retention is 2040-Q4"
         );
     }
 }

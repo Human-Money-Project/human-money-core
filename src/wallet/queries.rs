@@ -6,7 +6,6 @@
 use super::types::format_bff_name;
 use super::{AggregatedBalance, AssetClass, VoucherDetails, VoucherSummary, Wallet};
 use crate::error::VoucherCoreError;
-use crate::services::jws_profile_service::export_profile_as_jws;
 use crate::wallet::instance::VoucherStatus;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::Zero;
@@ -518,24 +517,6 @@ impl Wallet {
         }
 
         latest_resolved.unwrap_or(TrustStatus::Clean)
-    }
-
-    /// Exports own profile as a JWS Compact Serialization string.
-    ///
-    /// This follows RFC 7515 and produces a string in the format:
-    /// base64url(header).base64url(payload).base64url(signature)
-    ///
-    /// # Arguments
-    /// * `identity` - The UserIdentity containing the private signing key.
-    ///
-    /// # Returns
-    /// A JWS compact string or an error.
-    pub fn export_profile_jws(
-        &self,
-        identity: &crate::models::profile::UserIdentity,
-    ) -> Result<String, VoucherCoreError> {
-        let public_profile = self.profile.to_public_profile();
-        export_profile_as_jws(&identity.signing_key, &public_profile)
     }
 
     /// Loads the event history of the wallet, combining persistent and RAM-based events.
@@ -1651,8 +1632,11 @@ mod block_3d2_tests {
             payload.timestamp = seal_ts.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
             let canonical = crate::services::utils::to_canonical_json(&payload).unwrap();
             let digest = crate::services::crypto::get_hash(canonical.as_bytes());
-            let sig =
-                crate::services::crypto::sign_ed25519(&identity.signing_key, digest.as_bytes());
+            let sig = crate::services::crypto::sign_ed25519_domain(
+                &identity.signing_key,
+                crate::services::crypto::SIG_DOMAIN_SEAL,
+                digest.as_bytes(),
+            );
             let resigned_seal = WalletSeal {
                 payload,
                 signature: bs58::encode(sig.to_bytes()).into_string(),

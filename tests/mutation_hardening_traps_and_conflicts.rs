@@ -36,6 +36,7 @@ fn sample_base_fingerprint(ds_tag: &str, t_id: &str) -> TransactionFingerprint {
         layer2_voucher_id: "voucher_uuid_1".to_string(),
         privacy_guard_hash: "guard_commitment_hash_1".to_string(),
         created_at_ms: 1_700_000_000_000,
+        non_redeemable_test_voucher: false,
     }
 }
 

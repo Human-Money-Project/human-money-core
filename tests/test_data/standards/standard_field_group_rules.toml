@@ -3,7 +3,7 @@ schema_version = 1
 [immutable.identity]
 uuid = "FGR-TEST-V1"
 name = "Field Group Rules Standard"
-issuer_id = "did:key:z6Mkj6QSa92eE5E2g8cxEFgKWQAzmCLteqTCinfoQGRjSzjt"
+issuer_id = "did:key:z6MkvRbEPKKVHmhKacp7KaXwxoHqHE45cedCcXj6s6om2A8N"
 [immutable.blueprint]
 unit = "Unit"
 abbreviation = "FGR"
@@ -45,4 +45,4 @@ description = "Field Group Rules Test"
 
 [signature]
 # The final Base58-encoded Ed25519 signature bound to immutable.identity.issuer_id.
-signature = "4yJmMzRkBSYrD8KjcgtqGsYCKZmYoWGHSGTnUNeME4WcAi96z7HbKYFd2WrVFcLFqjPWV25cGrox94z3CBBawa8M"
+signature = "TRTHRnHi66JtADHo2SAoRfRAHqWuCmCwpJsKwTvhkgGTqrvFQ5uMW857EdH94o5TXUqiMBQe3ZwDps9ojMAVwRG"

@@ -109,7 +109,7 @@ fn test_legacy_wallet_migration() {
 
     // Overwrite seal with empty instance_id to simulate a legacy seal on disk
     {
-        use human_money_core::services::crypto::{get_hash, sign_ed25519};
+        use human_money_core::services::crypto::get_hash;
         use human_money_core::services::utils::to_canonical_json;
         let auth = human_money_core::storage::AuthMethod::Password(password);
         let mut storage = human_money_core::storage::file_storage::FileStorage::new(
@@ -127,7 +127,11 @@ fn test_legacy_wallet_migration() {
             .unwrap();
         let payload_canonical = to_canonical_json(&seal_record.seal.payload).unwrap();
         let payload_hash = get_hash(payload_canonical.as_bytes());
-        let signature = sign_ed25519(&signing_key, payload_hash.as_bytes());
+        let signature = human_money_core::services::crypto::sign_ed25519_domain(
+            &signing_key,
+            human_money_core::services::crypto::SIG_DOMAIN_SEAL,
+            payload_hash.as_bytes(),
+        );
         seal_record.seal.signature = bs58::encode(signature.to_bytes()).into_string();
         storage.save_seal(&auth, &seal_record).unwrap();
     }

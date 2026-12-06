@@ -24,7 +24,7 @@ use human_money_core::services::crypto::{
     decrypt_symmetric_password, derive_ed25519_keypair, derive_owned_ephemeral_key,
     derive_stealth_output_pair, ed25519_pk_to_curve_point, encrypt_data,
     encrypt_symmetric_password, generate_ed25519_keypair_for_tests, get_ds_tag,
-    get_pubkey_from_user_id, sign_ed25519, sign_ed25519_scalar, validate_user_id, verify_ed25519,
+    get_pubkey_from_user_id, sign_ed25519_scalar, validate_user_id, verify_ed25519,
 };
 use human_money_core::services::mnemonic::{MnemonicLanguage, MnemonicProcessor};
 use human_money_core::services::voucher_validation::{
@@ -198,7 +198,11 @@ fn sign_detached_raw(
     init_t_id: &str,
 ) -> VoucherSignature {
     sig.signature_id = sig.calculate_signature_id(init_t_id).unwrap();
-    let raw = sign_ed25519(sk, sig.signature_id.as_bytes());
+    let raw = human_money_core::services::crypto::sign_ed25519_domain(
+        sk,
+        human_money_core::services::crypto::SIG_DOMAIN_VOUCHER_SIG,
+        sig.signature_id.as_bytes(),
+    );
     sig.signature = bs58::encode(raw.to_bytes()).into_string();
     sig
 }

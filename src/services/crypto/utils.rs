@@ -138,7 +138,11 @@ pub fn ed25519_pk_to_curve_point(ed_pub: &EdPublicKey) -> Result<EdwardsPoint, V
     crate::services::trap_manager::parse_strict_point_bytes(ed_pub.as_bytes(), "Ed25519 public key")
 }
 
-/// Signs a message with an Ed25519 signing key.
+/// Signs a message with an Ed25519 signing key without an extra domain prefix.
+///
+/// NOTE: All Core domain objects MUST use [`sign_ed25519_domain`] with a `SIG_DOMAIN_*` constant.
+/// Raw `sign_ed25519` is strictly reserved for pre-domain-hashed L2 digests (`layer2_signature`),
+/// RFC 7515 JWS signatures, and external `humoco-wot` trait adapters.
 ///
 /// # Arguments
 ///
@@ -150,6 +154,18 @@ pub fn ed25519_pk_to_curve_point(ed_pub: &EdPublicKey) -> Result<EdwardsPoint, V
 /// The signature.
 pub fn sign_ed25519(signing_key: &(impl Signer<Signature> + ?Sized), message: &[u8]) -> Signature {
     signing_key.sign(message)
+}
+
+/// Signs `domain || message` with an Ed25519 signing key to prevent cross-context signature replay.
+pub fn sign_ed25519_domain(
+    signing_key: &(impl Signer<Signature> + ?Sized),
+    domain: &[u8],
+    message: &[u8],
+) -> Signature {
+    let mut buf = Zeroizing::new(Vec::with_capacity(domain.len() + message.len()));
+    buf.extend_from_slice(domain);
+    buf.extend_from_slice(message);
+    signing_key.sign(&buf)
 }
 
 /// Signs a message with an Ed25519 secret scalar and public point using standard RFC 8032 equations.
@@ -180,7 +196,11 @@ pub fn sign_ed25519_scalar(
     Signature::from_components(r_bytes, s.to_bytes())
 }
 
-/// Verifies an Ed25519 signature.
+/// Verifies an Ed25519 signature without an extra domain prefix (strict RFC 8032 check).
+///
+/// NOTE: All Core domain objects MUST use [`verify_ed25519_domain`] with a `SIG_DOMAIN_*` constant.
+/// Raw `verify_ed25519` is strictly reserved for pre-domain-hashed L2 digests (`layer2_signature`),
+/// RFC 7515 JWS signatures, and external `humoco-wot` trait adapters.
 ///
 /// # Arguments
 ///
@@ -193,6 +213,19 @@ pub fn sign_ed25519_scalar(
 /// `true` if the signature is valid, `false` otherwise.
 pub fn verify_ed25519(public_key: &EdPublicKey, message: &[u8], signature: &Signature) -> bool {
     public_key.verify_strict(message, signature).is_ok()
+}
+
+/// Verifies an Ed25519 signature over `domain || message` using strict verification.
+pub fn verify_ed25519_domain(
+    public_key: &EdPublicKey,
+    domain: &[u8],
+    message: &[u8],
+    signature: &Signature,
+) -> bool {
+    let mut buf = Vec::with_capacity(domain.len() + message.len());
+    buf.extend_from_slice(domain);
+    buf.extend_from_slice(message);
+    public_key.verify_strict(&buf, signature).is_ok()
 }
 
 /// Encodes byte data into a URL-safe Base64 string.

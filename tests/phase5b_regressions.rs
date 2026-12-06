@@ -797,8 +797,6 @@ fn phase5b_18c1_resolve_last_tx_spendable_amount_public_stealth_split() {
 
 #[test]
 fn phase5b_14b_default_archive_grace_period_is_one_year_and_import_clamps_deletable_at() {
-    use human_money_core::services::conflict_manager::FOREIGN_FINGERPRINT_RETENTION_DAYS;
-
     assert_eq!(
         human_money_core::app_service::DEFAULT_ARCHIVE_GRACE_PERIOD_YEARS,
         1,
@@ -897,9 +895,13 @@ fn phase5b_14b_default_archive_grace_period_is_one_year_and_import_clamps_deleta
         .unwrap()
         .with_timezone(&Utc);
     assert!(
-        past_dt >= now + Duration::days(FOREIGN_FINGERPRINT_RETENTION_DAYS - 1)
+        past_dt
+            >= now
+                + Duration::days(
+                    human_money_core::services::conflict_manager::WITNESS_PROOF_RETENTION_DAYS - 1
+                )
             && past_dt <= now + Duration::days(3651),
-        "#14b: 1970 deletable_at must clamp to [now+180d, now+10y], got {stored_past}"
+        "#14b: 1970 deletable_at must clamp to [now+5y, now+10y], got {stored_past}"
     );
 
     // 2. Immortal spam attempt via 9999-12-31 must clamp down to <= now + 10y.
@@ -914,8 +916,13 @@ fn phase5b_14b_default_archive_grace_period_is_one_year_and_import_clamps_deleta
         .with_timezone(&Utc);
     assert!(
         future_dt <= now + Duration::days(3651)
-            && future_dt >= now + Duration::days(FOREIGN_FINGERPRINT_RETENTION_DAYS - 1),
-        "#14b: 9999 deletable_at must clamp to [now+180d, now+10y], got {stored_future}"
+            && future_dt
+                >= now
+                    + Duration::days(
+                        human_money_core::services::conflict_manager::WITNESS_PROOF_RETENTION_DAYS
+                            - 1
+                    ),
+        "#14b: 9999 deletable_at must clamp to [now+5y, now+10y], got {stored_future}"
     );
 }
 

@@ -98,6 +98,7 @@ fn craft_resplit_fingerprint(
         1_767_225_600_000,
         None,
         &pg_hash,
+        false,
     );
     let sig = base_eph.sign(&payload_hash);
 
@@ -116,6 +117,7 @@ fn craft_resplit_fingerprint(
         created_at_ms: 1_767_225_600_000,
         deletable_at: (Utc::now() + Duration::days(180)).to_rfc3339(),
         privacy_guard_hash: pg_hash,
+        non_redeemable_test_voucher: false,
     };
     assert!(verify_fingerprint_signature(&fp));
     fp

@@ -19,7 +19,7 @@ use human_money_core::models::voucher::{
 };
 use human_money_core::services::crypto::{
     EphemeralKey, create_user_id, derive_stealth_output_pair, derive_stealth_secret_and_commitment,
-    get_hash, get_hash_from_slices, sign_ed25519,
+    get_hash, get_hash_from_slices,
 };
 use human_money_core::services::l2_gateway::{
     calculate_layer2_voucher_id, privacy_guard_commitment,
@@ -31,7 +31,7 @@ use human_money_core::services::voucher_validation::{
 };
 use human_money_core::test_utils::{
     MINUTO_STANDARD, REGULAR_TEST_STANDARD, add_voucher_to_wallet, create_test_wallet,
-    resign_transaction_ext,
+    resign_transaction_with_test_flag,
 };
 use human_money_core::wallet::{MultiTransferRequest, SourceTransfer};
 use human_money_core::{StorageError, VoucherCoreError};
@@ -189,11 +189,12 @@ fn wh4_04_501_init_without_attributed_creator_must_fail_validation() {
     // L2 signature computed EXACTLY like production creation.rs / the shared
     // test helper resign_transaction_ext (V3 digest, genesis placeholders
     // "none"/"none"); identity signature over t_id by the attacker key.
-    let signed_init = resign_transaction_ext(
+    let signed_init = resign_transaction_with_test_flag(
         init_tx,
         &attacker_key,
         &layer2_voucher_id,
         Some(&genesis_key),
+        true,
     );
 
     voucher.transactions.push(signed_init);
@@ -223,8 +224,15 @@ fn wh4_04_501_init_without_attributed_creator_must_fail_validation() {
                 .as_bytes(),
             voucher.transactions[0].t_id.as_bytes(),
         ]);
-        sig.signature =
-            bs58::encode(sign_ed25519(key, sig.signature_id.as_bytes()).to_bytes()).into_string();
+        sig.signature = bs58::encode(
+            human_money_core::services::crypto::sign_ed25519_domain(
+                key,
+                human_money_core::services::crypto::SIG_DOMAIN_VOUCHER_SIG,
+                sig.signature_id.as_bytes(),
+            )
+            .to_bytes(),
+        )
+        .into_string();
         voucher.signatures.push(sig);
     }
 
@@ -384,11 +392,12 @@ fn build_wh4_502_two_tx_voucher(t_init: &str, t_transfer: &str) -> Voucher {
 
     let layer2_voucher_id =
         calculate_layer2_voucher_id(&init_tx).expect("l2 voucher id derivation failed");
-    let signed_init = resign_transaction_ext(
+    let signed_init = resign_transaction_with_test_flag(
         init_tx,
         &attacker_key,
         &layer2_voucher_id,
         Some(&genesis_key),
+        true,
     );
 
     // --- transfer transaction with caller-specified t_time ---
@@ -443,11 +452,12 @@ fn build_wh4_502_two_tx_voucher(t_init: &str, t_transfer: &str) -> Voucher {
     // L2 signature recomputed over the final tx (challenge = trap ds_tag,
     // shards + encrypted timestamp bound); resign_transaction_ext re-derives
     // t_id identically because trap_data is excluded from the preimage.
-    let signed_transfer = resign_transaction_ext(
+    let signed_transfer = resign_transaction_with_test_flag(
         transfer_tx,
         &attacker_key,
         &layer2_voucher_id,
         Some(&holder_key),
+        true,
     );
 
     voucher.transactions.push(signed_init);

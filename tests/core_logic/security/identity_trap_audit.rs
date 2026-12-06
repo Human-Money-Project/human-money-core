@@ -583,6 +583,7 @@ fn test_wallet_gossip_drops_junk_proofs_and_unmasks_valid_conflict() {
             100,
             None,
             &guard_hash,
+            false,
         );
         let sig = sign_ed25519(&eph_key, &digest);
         TransactionFingerprint {
@@ -600,6 +601,7 @@ fn test_wallet_gossip_drops_junk_proofs_and_unmasks_valid_conflict() {
             sender_ephemeral_pub: eph_b58.clone(),
             layer2_voucher_id: "none".to_string(),
             privacy_guard_hash: guard_hash,
+            non_redeemable_test_voucher: false,
         }
     };
 
@@ -804,6 +806,7 @@ fn test_manipulated_shard_rejected_by_recipient_witness_check() {
     let l2_voucher_id = extract_layer2_voucher_id(&voucher_for_bob).unwrap();
 
     // Tamper with trap_data: generate a proof for a different t_id ("manipulated_evaluation_point")
+    let is_test_voucher = voucher_for_bob.non_redeemable_test_voucher;
     let last_tx = voucher_for_bob.transactions.last_mut().unwrap();
     let original_trap = last_tx.trap_data.clone().unwrap();
     let fake_trap = generate_sst_v5_proof(
@@ -844,6 +847,7 @@ fn test_manipulated_shard_rejected_by_recipient_witness_check() {
         created_at_ms,
         last_tx.deletable_at.as_deref(),
         &privacy_guard_commitment(last_tx.privacy_guard.as_deref()),
+        is_test_voucher,
     );
     let l2_sig = sign_ed25519(&holder_key, &payload_hash);
     last_tx.layer2_signature = Some(bs58::encode(l2_sig.to_bytes()).into_string());

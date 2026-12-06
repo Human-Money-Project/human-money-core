@@ -213,7 +213,7 @@
 use human_money_core::app_service::AppService;
 use human_money_core::models::profile::UserIdentity;
 use human_money_core::models::voucher_standard_definition::VoucherStandardDefinition;
-use human_money_core::services::crypto::{get_hash, sign_ed25519};
+use human_money_core::services::crypto::get_hash;
 use human_money_core::services::dynamic_policy_engine::{DynamicPolicyEngine, PolicyEngineError};
 use human_money_core::services::utils::to_canonical_json;
 use human_money_core::test_utils::actors::user_from_mnemonic_fast;
@@ -290,7 +290,11 @@ fn signed_standard_toml(
     definition.signature = None;
     let canonical_json = to_canonical_json(&definition).expect("canonicalization failed");
     let signature_hash = get_hash(canonical_json.as_bytes());
-    let signature = sign_ed25519(&issuer.signing_key, signature_hash.as_bytes());
+    let signature = human_money_core::services::crypto::sign_ed25519_domain(
+        &issuer.signing_key,
+        human_money_core::services::crypto::SIG_DOMAIN_STANDARD,
+        signature_hash.as_bytes(),
+    );
     definition.signature = Some(
         human_money_core::models::voucher_standard_definition::SignatureBlock {
             signature: bs58::encode(signature.to_bytes()).into_string(),
@@ -635,7 +639,11 @@ fn reimport_with_sibling_folder_formatting_change_returns_already_installed_and_
     def.signature = None;
     let canonical_json = to_canonical_json(&def).expect("canonicalization failed");
     let sig_hash = get_hash(canonical_json.as_bytes());
-    let sig = sign_ed25519(&issuer.signing_key, sig_hash.as_bytes());
+    let sig = human_money_core::services::crypto::sign_ed25519_domain(
+        &issuer.signing_key,
+        human_money_core::services::crypto::SIG_DOMAIN_STANDARD,
+        sig_hash.as_bytes(),
+    );
     def.signature = Some(
         human_money_core::models::voucher_standard_definition::SignatureBlock {
             signature: bs58::encode(sig.to_bytes()).into_string(),

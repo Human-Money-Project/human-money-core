@@ -2,7 +2,7 @@ use crate::error::{ValidationError, VoucherCoreError};
 use crate::models::profile::PublicProfile;
 use crate::models::voucher::{Voucher, VoucherSignature};
 use crate::models::voucher_standard_definition::VoucherStandardDefinition;
-use crate::services::crypto::{ValidatedUserId, verify_ed25519};
+use crate::services::crypto::ValidatedUserId;
 use ed25519_dalek::{Signature, VerifyingKey as EdPublicKey};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -177,7 +177,11 @@ pub(crate) fn verify_signing_request_voucher_integrity(
     let init_tx = &voucher.transactions[0];
     let l2_vid = crate::services::l2_gateway::extract_layer2_voucher_id(voucher)?;
     super::chain::verify_transaction_basics(init_tx, voucher, true)?;
-    super::chain::verify_transaction_integrity_and_signature(init_tx, &l2_vid)?;
+    super::chain::verify_transaction_integrity_and_signature(
+        init_tx,
+        &l2_vid,
+        voucher.non_redeemable_test_voucher,
+    )?;
     super::chain::verify_transaction_output_anchors(init_tx)?;
 
     let init_tx_hash =
@@ -397,8 +401,9 @@ fn is_signature_valid(
             .map_err(|e| ValidationError::SignatureDecodeError(e.to_string()))?;
     let signature = Signature::from_bytes(&signature_array);
 
-    if !verify_ed25519(
+    if !crate::services::crypto::verify_ed25519_domain(
         public_key,
+        crate::services::crypto::SIG_DOMAIN_VOUCHER_SIG,
         signature_obj.signature_id.as_bytes(),
         &signature,
     ) {

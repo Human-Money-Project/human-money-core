@@ -394,6 +394,7 @@ fn wh4_01_203_foreign_ingress_admission_must_be_capacity_bounded() {
             0,
             None,
             "",
+            false,
         );
         let sig = eph_key.sign(&payload);
         let fp = TransactionFingerprint {
@@ -411,6 +412,7 @@ fn wh4_01_203_foreign_ingress_admission_must_be_capacity_bounded() {
             layer2_voucher_id: "none".to_string(),
             privacy_guard_hash: String::new(),
             created_at_ms: 0,
+            non_redeemable_test_voucher: false,
         };
         fps.push(fp);
     }

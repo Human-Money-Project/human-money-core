@@ -19,7 +19,7 @@ use human_money_core::models::wallet_event::WalletEventType;
 use human_money_core::services::conflict_manager::{
     create_fingerprint_for_transaction, derive_proof_id,
 };
-use human_money_core::services::crypto::{self, EphemeralKey, sign_ed25519};
+use human_money_core::services::crypto::{self, EphemeralKey};
 use human_money_core::services::trap_manager::generate_sst_v5_proof;
 use human_money_core::test_utils::{
     self, ACTORS, REGULAR_TEST_STANDARD, create_guarantor_signature_data, derive_holder_key,
@@ -582,8 +582,17 @@ fn resign_spend_timestamp(
     );
 
     let t_id_raw = crypto::decode_bs58_fixed::<32>(&tx.t_id, "t_id").unwrap();
-    tx.sender_identity_signature =
-        Some(bs58::encode(sign_ed25519(&owner.signing_key, &t_id_raw).to_bytes()).into_string());
+    tx.sender_identity_signature = Some(
+        bs58::encode(
+            crypto::sign_ed25519_domain(
+                &owner.signing_key,
+                crypto::SIG_DOMAIN_TX_SENDER,
+                &t_id_raw,
+            )
+            .to_bytes(),
+        )
+        .into_string(),
+    );
 
     let eph_str = tx.sender_ephemeral_pub.clone().unwrap();
     let eph_bytes = crypto::decode_bs58_fixed::<32>(&eph_str, "sender_ephemeral_pub").unwrap();
@@ -621,6 +630,7 @@ fn resign_spend_timestamp(
         created_at_ms,
         None,
         &guard,
+        branch.non_redeemable_test_voucher,
     );
     tx.layer2_signature = Some(bs58::encode(holder.sign(&l2_hash).to_bytes()).into_string());
     *branch.transactions.last_mut().unwrap() = tx.clone();
@@ -887,6 +897,7 @@ fn malleated_winner_fingerprint_after_dedup_never_quarantines_real_winner() {
         fp_win_malleated.created_at_ms,
         None,
         &fp_win_malleated.privacy_guard_hash,
+        fp_win_malleated.non_redeemable_test_voucher,
     );
     fp_win_malleated.layer2_signature =
         bs58::encode(holder.sign(&sig_digest).to_bytes()).into_string();
