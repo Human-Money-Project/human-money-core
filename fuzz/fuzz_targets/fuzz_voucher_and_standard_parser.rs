@@ -1,5 +1,8 @@
 #![no_main]
 
+#[path = "../common.rs"]
+mod common;
+
 use chrono::DateTime;
 use human_money_core::models::signature::DetachedSignature;
 use human_money_core::models::voucher::Voucher;
@@ -11,12 +14,12 @@ use human_money_core::services::dynamic_policy_engine::DynamicPolicyEngine;
 use human_money_core::services::mnemonic::{MnemonicLanguage, MnemonicProcessor};
 use human_money_core::services::utils::{add_iso8601_duration, round_up_date};
 use human_money_core::services::voucher_validation;
-use human_money_core::test_utils::{ACTORS, FREETALER_STANDARD};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
-    let alice = &ACTORS.alice.identity;
-    let bob = &ACTORS.bob.identity;
+    let alice = common::alice();
+    let bob = common::bob();
+    let freetaler = common::freetaler_standard();
 
     // Raw entropy fuzzing for MnemonicProcessor
     let _ = MnemonicProcessor::from_entropy(data, MnemonicLanguage::English);
@@ -29,7 +32,7 @@ fuzz_target!(|data: &[u8]| {
         let _ = MnemonicProcessor::validate(json_str, MnemonicLanguage::German);
         let _ = MnemonicProcessor::to_entropy(json_str, MnemonicLanguage::English);
         let _ = MnemonicProcessor::to_entropy(json_str, MnemonicLanguage::German);
-        let _ = crypto::decrypt_recipient_payload(json_str, &alice.signing_key, &alice.user_id);
+        let _ = crypto::decrypt_recipient_payload(json_str, &alice.signing_key);
 
         if let Ok(detached) = serde_json::from_str::<DetachedSignature>(json_str) {
             let _ = detached.validate("dummy_init_t_id");
@@ -38,20 +41,20 @@ fuzz_target!(|data: &[u8]| {
         if let Ok(voucher) = Voucher::from_json_str(json_str) {
             let _ = voucher.hop_depth();
             let _ = voucher.is_expired(None);
-            let _ = voucher.spendable_balance_for_user(&alice.user_id, &FREETALER_STANDARD.0, None);
+            let _ = voucher.spendable_balance_for_user(&alice.user_id, &freetaler.0, None);
             let _ = voucher.validate_issuance_firewall(
-                &FREETALER_STANDARD.0,
-                &FREETALER_STANDARD.1,
+                &freetaler.0,
+                &freetaler.1,
                 &alice.user_id,
             );
             let _ = voucher_validation::validate_voucher_against_standard(
                 &voucher,
-                &FREETALER_STANDARD.0,
+                &freetaler.0,
             );
-            let _ = voucher_validation::verify_transactions(&voucher, &FREETALER_STANDARD.0);
+            let _ = voucher_validation::verify_transactions(&voucher, &freetaler.0);
             let _ = voucher_validation::verify_signatures(
                 &voucher,
-                &FREETALER_STANDARD.0,
+                &freetaler.0,
             );
             let _ = voucher_validation::validate_privacy_mode(
                 &voucher,

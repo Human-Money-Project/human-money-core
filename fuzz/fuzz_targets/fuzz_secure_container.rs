@@ -1,10 +1,12 @@
 #![no_main]
 
+#[path = "../common.rs"]
+mod common;
+
 use human_money_core::models::secure_container::{
     MAX_RECIPIENT_SLOTS, PayloadType, SecureContainer,
 };
 use human_money_core::services::bundle_processor::MAX_CONTAINER_BYTES;
-use human_money_core::test_utils::ACTORS;
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
@@ -22,8 +24,8 @@ fuzz_target!(|data: &[u8]| {
         }
 
         // Invariant 2: Envelope signature verification must never panic
-        let alice = &ACTORS.alice.identity;
-        let bob = &ACTORS.bob.identity;
+        let alice = common::alice();
+        let bob = common::bob();
         let _ = container.verify_container_signature(&alice.user_id);
         let _ = container.verify_container_signature(&bob.user_id);
         let _ = container.verify_container_signature("did:key:invalid_or_corrupt_id_structure");

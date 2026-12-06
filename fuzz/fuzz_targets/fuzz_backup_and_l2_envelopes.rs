@@ -13,21 +13,30 @@ use humoco_proto::{
 use libfuzzer_sys::fuzz_target;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 static APP_BASE: OnceLock<PathBuf> = OnceLock::new();
+static APP_SERVICE: OnceLock<Mutex<AppService>> = OnceLock::new();
 
-fn get_app() -> AppService {
-    let path = APP_BASE.get_or_init(|| {
-        let p = std::env::temp_dir().join(format!("hmc_fuzz_backup_{}", std::process::id()));
+fn scratch_dir() -> &'static PathBuf {
+    APP_BASE.get_or_init(|| {
+        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("hmc_fuzz_backup_scratch");
+        let _ = std::fs::remove_dir_all(&p);
         let _ = std::fs::create_dir_all(&p);
         p
-    });
-    AppService::new(path).expect("AppService initialization")
+    })
+}
+
+fn app_service() -> &'static Mutex<AppService> {
+    APP_SERVICE.get_or_init(|| {
+        Mutex::new(AppService::new(scratch_dir()).expect("AppService initialization"))
+    })
 }
 
 fuzz_target!(|data: &[u8]| {
-    let app = get_app();
+    let mut app = app_service().lock().expect("app mutex");
 
     // =========================================================================
     // Part A: Differential Backup Inspection & Archive Parsing Entrypoints
@@ -63,15 +72,21 @@ fuzz_target!(|data: &[u8]| {
     if data.len() <= 64 * 1024 {
         let mut blobs = HashMap::new();
         blobs.insert("blob_test.enc".to_string(), data.to_vec());
-        let mut app_restore = get_app();
-        let _ = app_restore.restore_backup(
+        let _ = app.restore_backup(
             data,
             &blobs,
             BackupRestoreCredentials::BackupPassword("fuzz_password"),
             "new_local_password",
             "fuzz_instance_id".into(),
         );
+        if app.is_wallet_unlocked() {
+            app.logout();
+            let dir = scratch_dir();
+            let _ = std::fs::remove_dir_all(dir);
+            let _ = std::fs::create_dir_all(dir);
+        }
     }
+    drop(app);
 
     // =========================================================================
     // Part B: Sync Lock Wire Formats, Proofs & Checkout Verifiers

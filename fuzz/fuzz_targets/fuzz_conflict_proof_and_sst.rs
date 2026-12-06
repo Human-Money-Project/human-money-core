@@ -1,5 +1,8 @@
 #![no_main]
 
+#[path = "../common.rs"]
+mod common;
+
 use human_money_core::models::conflict::{ProofOfDoubleSpend, TransactionFingerprint};
 use human_money_core::models::voucher::TrapData;
 use human_money_core::services::conflict_manager::{
@@ -8,7 +11,6 @@ use human_money_core::services::conflict_manager::{
 use human_money_core::services::trap_manager::{
     extract_sst_v5_identity, fingerprints_conflict, verify_sst_v5_proof,
 };
-use human_money_core::test_utils::{ACTORS, setup_in_memory_wallet};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
@@ -18,7 +20,7 @@ fuzz_target!(|data: &[u8]| {
         let _ = verify_reporter_signature(&proof);
 
         // Invariant: importing into wallet must handle all invariants without panicking
-        let mut wallet = setup_in_memory_wallet(&ACTORS.alice.identity);
+        let mut wallet = common::base_alice_wallet().clone();
         let _ = wallet.import_proof(proof);
     }
 

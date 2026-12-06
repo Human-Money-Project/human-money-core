@@ -49,8 +49,7 @@ clap = { version = "4.5", features = ["derive"] }
 regex = "1.10.4"
 uuid = { version = "1.8.0", features = ["v4", "serde"] }
 lazy_static = "1.4.0"
-cel-interpreter = "0.10.0"
-cel-parser = "0.10"
+cel = "0.12"
 log = "0.4"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

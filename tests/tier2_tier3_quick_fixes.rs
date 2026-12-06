@@ -1167,3 +1167,54 @@ fn fix_19a_5_cel_empty_parens_rejected_without_panic() {
     );
     assert!(DynamicPolicyEngine::validate_cel_syntax("[].all(x, x)").is_ok());
 }
+
+#[test]
+fn fuzz_cel_empty_or_comment_only_rejected_without_panic() {
+    let dummy_state = serde_json::json!({ "ok": true });
+    for expr in ["", "   \t\n\r ", "// comment only", " // c1\n  // c2\n"] {
+        let syn = DynamicPolicyEngine::validate_cel_syntax(expr);
+        assert!(
+            matches!(&syn, Err(PolicyEngineError::CompilationError(msg)) if !msg.contains("aborted")),
+            "{expr:?} must fail cleanly in pre-parse budget scan before cel-parser panic/abort, got {syn:?}"
+        );
+        let eval = DynamicPolicyEngine::evaluate_rule(expr, &dummy_state);
+        assert!(
+            matches!(&eval, Err(PolicyEngineError::CompilationError(msg)) if !msg.contains("aborted")),
+            "{expr:?} evaluate_rule must fail cleanly before cel-parser panic/abort, got {eval:?}"
+        );
+    }
+
+    assert_eq!(DynamicPolicyEngine::evaluate_rule("true", &dummy_state), Ok(true));
+}
+
+#[test]
+fn fuzz_cel_malformed_syntax_cve_2025_62162_no_panic() {
+    let dummy_state = serde_json::json!({ "ok": true });
+    for expr in [
+        "-",
+        "!",
+        "x(1,",
+        "1 +",
+        "Voucher.",
+        "(",
+        "[1,",
+        "a ? b",
+        "Voucher.nominal_value. == 'Minuto'",
+    ] {
+        let syn = DynamicPolicyEngine::validate_cel_syntax(expr);
+        assert!(
+            matches!(&syn, Err(PolicyEngineError::CompilationError(msg)) if !msg.contains("aborted")),
+            "{expr:?} validate_cel_syntax must return CompilationError cleanly without antlr4rust panic, got {syn:?}"
+        );
+        let eval = DynamicPolicyEngine::evaluate_rule(expr, &dummy_state);
+        assert!(
+            matches!(&eval, Err(PolicyEngineError::CompilationError(msg)) if !msg.contains("aborted")),
+            "{expr:?} evaluate_rule must return CompilationError cleanly without antlr4rust panic, got {eval:?}"
+        );
+    }
+
+    assert_eq!(
+        DynamicPolicyEngine::evaluate_rule("1 + 2 == 3 && Voucher.ok", &dummy_state),
+        Ok(true)
+    );
+}

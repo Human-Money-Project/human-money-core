@@ -1,8 +1,7 @@
-use cel_interpreter::{Context, Program, Value};
+use cel::Program;
 use regex::RegexBuilder;
 use rust_decimal::Decimal;
 use serde_json::Value as JsonValue;
-use std::collections::HashMap;
 use std::str::FromStr;
 
 /// Result enum for policy evaluation
@@ -109,20 +108,14 @@ impl<'a> AstEnv<'a> {
 pub struct DynamicPolicyEngine;
 
 impl DynamicPolicyEngine {
-    /// Checks static expression budgets, compiles & parses `expression` while shielding callers
-    /// from internal `antlr4rust`/`cel-parser` panics on malformed tokens, and validates the AST.
-    fn compile_and_validate_ast(
-        expression: &str,
-    ) -> Result<(Program, cel_parser::Expression), PolicyEngineError> {
+    /// Checks static expression budgets, compiles `expression` via `cel::Program::compile`
+    /// (with `catch_unwind` defense-in-depth on unwind targets), and statically validates the AST.
+    fn compile_and_validate_ast(expression: &str) -> Result<Program, PolicyEngineError> {
         Self::check_expression_budget(expression)?;
 
-        let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let program = Program::compile(expression)
-                .map_err(|e| PolicyEngineError::CompilationError(format!("{:?}", e)))?;
-            let ast = cel_parser::Parser::new()
-                .parse(expression)
-                .map_err(|e| PolicyEngineError::CompilationError(format!("{:?}", e)))?;
-            Ok::<_, PolicyEngineError>((program, ast))
+        let program = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Program::compile(expression)
+                .map_err(|e| PolicyEngineError::CompilationError(format!("{:?}", e)))
         }))
         .map_err(|_| {
             PolicyEngineError::CompilationError(
@@ -133,8 +126,8 @@ impl DynamicPolicyEngine {
         // S03-F3: statically validate the entire AST (including short-circuited
         // branches) before execution so unsupported syntax/types cannot hide
         // behind dead branches.
-        Self::validate_ast_static(&parsed.1, 0)?;
-        Ok(parsed)
+        Self::validate_ast_static(program.expression(), 0)?;
+        Ok(program)
     }
 
     /// Evaluates a single CEL expression against the provided voucher JSON state.
@@ -142,40 +135,23 @@ impl DynamicPolicyEngine {
         expression: &str,
         voucher_state: &JsonValue,
     ) -> Result<bool, PolicyEngineError> {
-        let (program, ast) = Self::compile_and_validate_ast(expression)?;
+        let program = Self::compile_and_validate_ast(expression)?;
 
         let env = AstEnv::Root {
             voucher: voucher_state,
         };
 
-        // Run AST strict pre-check (validates missing keys, OOB indices,
-        // short-circuit paths, and exact type/numeric parity) under a hard
-        // comprehension-iteration budget.
+        // Evaluate the validated AST under strict recursion, memory, regex, and
+        // comprehension-iteration budgets with deterministic fail-closed semantics.
         let mut iteration_budget = MAX_COMPREHENSION_ITERATIONS;
-        let pre_val = Self::eval_and_check_ast(&ast, &env, 0, &mut iteration_budget)?;
-        let JsonValue::Bool(pre_bool) = pre_val else {
-            return Err(PolicyEngineError::TypeMismatch(
-                "Expression did not evaluate to a boolean".into(),
-            ));
-        };
-
-        let mut context = Context::default();
-
-        let v_val = Self::json_to_cel(voucher_state)?;
-        let _ = context.add_variable("Voucher", v_val);
-
-        // Register custom functions
-        Self::register_custom_functions(&mut context);
-
-        let result = program
-            .execute(&context)
-            .map_err(|e| PolicyEngineError::EvaluationError(format!("{:?}", e)))?;
-
-        match result {
-            Value::Bool(b) if b == pre_bool => Ok(b),
-            Value::Bool(_) => Err(PolicyEngineError::EvaluationError(
-                "Policy evaluator divergence detected".into(),
-            )),
+        let val = Self::eval_and_check_ast(
+            program.expression(),
+            &env,
+            0,
+            &mut iteration_budget,
+        )?;
+        match val {
+            JsonValue::Bool(b) => Ok(b),
             _ => Err(PolicyEngineError::TypeMismatch(
                 "Expression did not evaluate to a boolean".into(),
             )),
@@ -337,6 +313,7 @@ impl DynamicPolicyEngine {
         let mut ternary_count = 0usize;
         let mut op_count = 0usize;
         let mut prev_token_was_ident = false;
+        let mut has_token = false;
 
         while i < bytes.len() {
             // Skip ASCII whitespace without changing `prev_token_was_ident` (allows `func ()`).
@@ -353,6 +330,8 @@ impl DynamicPolicyEngine {
                 }
                 continue;
             }
+
+            has_token = true;
 
             // Validate backtick-escaped identifiers (`...`) strictly against `CEL.g4` (`ESC_IDENTIFIER`).
             if bytes[i] == b'`' {
@@ -568,6 +547,12 @@ impl DynamicPolicyEngine {
             i += 1;
         }
 
+        if !has_token {
+            return Err(PolicyEngineError::CompilationError(
+                "Empty CEL expression is not allowed".into(),
+            ));
+        }
+
         Ok(())
     }
 
@@ -622,11 +607,11 @@ impl DynamicPolicyEngine {
     /// `eval_and_check_ast`. Rejects unsupported AST nodes, literals, operators,
     /// and invalid arities even inside dead short-circuit branches.
     fn validate_ast_static(
-        ided_expr: &cel_parser::ast::IdedExpr,
+        ided_expr: &cel::IdedExpr,
         depth: usize,
     ) -> Result<(), PolicyEngineError> {
-        use cel_parser::ast::{EntryExpr, Expr};
-        use cel_parser::reference::Val;
+        use cel::common::ast::{EntryExpr, Expr};
+        use cel::common::value::CelVal;
 
         if depth > MAX_AST_RECURSION_DEPTH {
             return Err(PolicyEngineError::EvaluationError(format!(
@@ -643,13 +628,21 @@ impl DynamicPolicyEngine {
             )),
             Expr::Ident(_) => Ok(()),
             Expr::Literal(val) => match val {
-                Val::Bytes(_) => Err(PolicyEngineError::EvaluationError(
+                CelVal::Bytes(_) => Err(PolicyEngineError::EvaluationError(
                     "Bytes literals are not supported by the policy engine".into(),
                 )),
-                Val::Double(d) if !d.is_finite() => Err(PolicyEngineError::EvaluationError(
+                CelVal::Double(d) if !d.is_finite() => Err(PolicyEngineError::EvaluationError(
                     "Non-finite float literals are not supported".into(),
                 )),
-                _ => Ok(()),
+                CelVal::Boolean(_)
+                | CelVal::Double(_)
+                | CelVal::Int(_)
+                | CelVal::Null
+                | CelVal::String(_)
+                | CelVal::UInt(_) => Ok(()),
+                _ => Err(PolicyEngineError::EvaluationError(
+                    "Unsupported CEL literal type".into(),
+                )),
             },
             Expr::Select(select) => Self::validate_ast_static(&select.operand, depth + 1),
             Expr::List(list) => {
@@ -725,13 +718,13 @@ impl DynamicPolicyEngine {
     /// Evaluates the parsed AST strictly against JSON environment to enforce fail-closed semantics
     /// for missing keys, out-of-bounds indices, unsupported operations, and resource budgets.
     fn eval_and_check_ast(
-        ided_expr: &cel_parser::ast::IdedExpr,
+        ided_expr: &cel::IdedExpr,
         env: &AstEnv,
         depth: usize,
         iter_budget: &mut usize,
     ) -> Result<JsonValue, PolicyEngineError> {
-        use cel_parser::ast::{EntryExpr, Expr};
-        use cel_parser::reference::Val;
+        use cel::common::ast::{EntryExpr, Expr};
+        use cel::common::value::CelVal;
 
         // AUDIT-M03-005 defense-in-depth: bound our own recursion regardless of
         // what the parser accepted.
@@ -746,11 +739,11 @@ impl DynamicPolicyEngine {
                 "Unspecified expression is not supported".into(),
             )),
             Expr::Literal(val) => match val {
-                Val::String(s) => Ok(JsonValue::String(s.clone())),
-                Val::Boolean(b) => Ok(JsonValue::Bool(*b)),
-                Val::Int(i) => Ok(JsonValue::Number((*i).into())),
-                Val::UInt(u) => Ok(JsonValue::Number((*u).into())),
-                Val::Double(d) => {
+                CelVal::String(s) => Ok(JsonValue::String(s.clone())),
+                CelVal::Boolean(b) => Ok(JsonValue::Bool(*b)),
+                CelVal::Int(i) => Ok(JsonValue::Number((*i).into())),
+                CelVal::UInt(u) => Ok(JsonValue::Number((*u).into())),
+                CelVal::Double(d) => {
                     if let Some(n) = serde_json::Number::from_f64(*d) {
                         Ok(JsonValue::Number(n))
                     } else {
@@ -759,10 +752,13 @@ impl DynamicPolicyEngine {
                         ))
                     }
                 }
-                Val::Bytes(_) => Err(PolicyEngineError::EvaluationError(
+                CelVal::Bytes(_) => Err(PolicyEngineError::EvaluationError(
                     "Bytes literals are not supported by the policy engine".into(),
                 )),
-                Val::Null => Ok(JsonValue::Null),
+                CelVal::Null => Ok(JsonValue::Null),
+                _ => Err(PolicyEngineError::EvaluationError(
+                    "Unsupported CEL literal type".into(),
+                )),
             },
             Expr::Ident(name) => {
                 if let Some(val) = env.get(name) {
@@ -1554,60 +1550,6 @@ impl DynamicPolicyEngine {
             }
             _ => false,
         }
-    }
-
-    /// Recursively converts `serde_json::Value` to `cel_interpreter::Value`
-    fn json_to_cel(json: &JsonValue) -> Result<Value, PolicyEngineError> {
-        match json {
-            JsonValue::Null => Ok(Value::Null),
-            JsonValue::Bool(b) => Ok(Value::Bool(*b)),
-            JsonValue::Number(n) => {
-                if let Some(i) = n.as_i64() {
-                    Ok(Value::Int(i))
-                } else if let Some(u) = n.as_u64() {
-                    // CEL natively supports UInt (u64) for large positive limits
-                    Ok(Value::UInt(u))
-                } else if let Some(f) = n.as_f64() {
-                    Ok(Value::Float(f))
-                } else {
-                    Err(PolicyEngineError::TypeMismatch(
-                        "Unsupported number type".into(),
-                    ))
-                }
-            }
-            JsonValue::String(s) => Ok(Value::String(s.clone().into())),
-            JsonValue::Array(arr) => {
-                let mut cel_arr = Vec::new();
-                for item in arr {
-                    cel_arr.push(Self::json_to_cel(item)?);
-                }
-                Ok(Value::List(cel_arr.into()))
-            }
-            JsonValue::Object(obj) => {
-                let mut cel_map: HashMap<String, Value> = HashMap::new();
-                for (k, v) in obj {
-                    cel_map.insert(k.clone(), Self::json_to_cel(v)?);
-                }
-                Ok(Value::Map(cel_map.into()))
-            }
-        }
-    }
-
-    /// Registers the custom functions needed for checking domains (like Decimal checks)
-    fn register_custom_functions(context: &mut Context) {
-        // Implementation of the custom function specified in .dev/Business Rules Engines.md
-        context.add_function(
-            "check_decimals",
-            |amount_str: std::sync::Arc<String>, max_places: i64| -> bool {
-                if !(0..=18).contains(&max_places) {
-                    return false;
-                }
-                if let Ok(dec) = Decimal::from_str(&amount_str) {
-                    return dec.scale() <= max_places as u32;
-                }
-                false
-            },
-        );
     }
 }
 

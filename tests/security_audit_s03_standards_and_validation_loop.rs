@@ -122,17 +122,17 @@ fn s03_f1_budget_scan_blocks_comment_raw_triple_string_and_ternary_nesting_bypas
         DynamicPolicyEngine::evaluate_rule("\"\"\"multi\nline\"\"\" == 'multi\\nline'", &voucher,),
         Ok(true)
     );
-    // `cel-parser` lexes `// ...` on the default channel as an extraneous token and recovers
-    // to parse subsequent expressions, so our budget scan MUST still skip `//` comments
-    // (proven by `res_comment` hitting "maximum nesting depth" above) while `Program::compile`
-    // rejects standalone `//` syntax errors cleanly.
-    assert!(matches!(
+    // `cel` >= 0.12 properly skips `// ...` line comments per CEL spec, so a line comment
+    // with quotes/brackets before a valid expression evaluates cleanly to `Ok(true)`, while
+    // `res_comment` above still proves the static budget scan skips `//` comments and blocks
+    // nesting bypasses (and standalone `// ...` is rejected as an empty expression).
+    assert_eq!(
         DynamicPolicyEngine::evaluate_rule(
             "// comment with ' ? ( [ {\nVoucher.nominal_value.unit == 'Minuto'",
             &voucher,
         ),
-        Err(PolicyEngineError::CompilationError(_))
-    ));
+        Ok(true)
+    );
 }
 
 // ===========================================================================

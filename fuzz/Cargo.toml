@@ -22,7 +22,6 @@ humoco-proto = { path = "../../humoco-proto" }
 
 [dependencies.human_money_core]
 path = ".."
-features = ["test-utils"]
 
 [[bin]]
 name = "seed_corpus"
