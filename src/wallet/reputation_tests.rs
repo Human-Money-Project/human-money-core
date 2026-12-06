@@ -1055,6 +1055,7 @@ mod tests {
             sync_status: crate::models::seal::SyncStatus::Synced,
             lock_reason: None,
             recent_seals: Vec::new(),
+            pinned_backup_hashes: Vec::new(),
         };
         storage.save_seal(&auth, &seal_record).unwrap();
 
@@ -1089,6 +1090,7 @@ mod tests {
             sync_status: crate::models::seal::SyncStatus::Synced,
             lock_reason: None,
             recent_seals: Vec::new(),
+            pinned_backup_hashes: Vec::new(),
         };
         storage.save_seal(&auth, &seal_record_past).unwrap();
 

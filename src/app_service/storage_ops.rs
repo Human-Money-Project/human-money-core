@@ -342,12 +342,51 @@ impl AppService {
                         if current_hash != uploaded {
                             return Err(Error::SealSyncRaceCondition);
                         }
+                        record.pin_backup_hash(uploaded);
                         record.sync_status = SyncStatus::Synced;
                         storage.save_seal(auth, &record)?;
                         Ok(())
                     }
                     None => Err(Error::RequiresSealRecovery),
                 }
+            },
+        )
+    }
+
+    /// Pins `seal_hash` in the local `LocalSealRecord` before uploading or writing a backup so
+    /// lagging cloud mirrors or USB backups (> `MAX_RECENT_SEALS` behind) remain `LocalIsNewer`.
+    pub fn pin_backup_seal_hash(
+        &mut self,
+        seal_hash: &str,
+        password: Option<&str>,
+    ) -> Result<(), Error> {
+        self.require_access_mode(AccessMode::ReceiveOnly, password)?;
+        let target = seal_hash.to_string();
+        TransactionOrchestrator::execute_seal_only(
+            self,
+            password,
+            |storage, auth, _wallet, _identity| {
+                let mut record = storage
+                    .load_seal(auth)?
+                    .ok_or(Error::RequiresSealRecovery)?;
+                let mut is_known = record.seal.compute_hash()? == target;
+                if !is_known {
+                    for s in &record.recent_seals {
+                        if s.compute_hash()? == target {
+                            is_known = true;
+                            break;
+                        }
+                    }
+                }
+                if !is_known {
+                    return Err(Error::ValidationFailed(
+                        "Requested backup seal hash is not present in local seal history"
+                            .to_string(),
+                    ));
+                }
+                record.pin_backup_hash(target);
+                storage.save_seal(auth, &record)?;
+                Ok(())
             },
         )
     }
@@ -411,15 +450,10 @@ impl AppService {
                     None => return Err(Error::App(crate::error::AppError::MissingLocalSeal)),
                 };
 
-                let sync_state = match remote_chain_owned.as_deref() {
-                    Some(chain) => WalletSeal::compare_seals_with_chain(
-                        &record.seal,
-                        &record.recent_seals,
-                        &remote_seal,
-                        chain,
-                    ),
-                    None => record.seal.compare_with(&remote_seal),
-                };
+                let sync_state = record.compare_with_remote(
+                    &remote_seal,
+                    remote_chain_owned.as_deref().unwrap_or(&[]),
+                );
 
                 let wrote_lock = if sync_state == SealSyncState::ForkDetected {
                     let mut locked_record = record;
@@ -486,19 +520,41 @@ impl AppService {
         }
     }
 
-    /// Explicitly archives a voucher and marks the state for debounced anchor update.
+    /// Explicitly archives an `Active` or `Expired` voucher under `BudgetMode::Recovery`.
+    /// Fails closed on missing instances or protected statuses (`Quarantined`, `Endorsed`,
+    /// `PendingReconciliation`, `Incomplete`), and is a no-op if already `Archived`.
     pub fn archive_voucher(
         &mut self,
         local_instance_id: &str,
         password: Option<&str>,
     ) -> Result<(), Error> {
-        self.require_access_mode(AccessMode::DailyPay, password)?;
+        self.require_access_mode(AccessMode::Full, password)?;
         let local_id = local_instance_id.to_string();
-        self.with_transactional_mut(password, |temp_wallet, _, _, _| {
-            temp_wallet
-                .update_voucher_status(&local_id, crate::wallet::instance::VoucherStatus::Archived);
-            TransactionOutcome::Commit(())
-        })
+        super::orchestrator::TransactionOrchestrator::execute_with_policy_and_budget(
+            self,
+            password,
+            super::orchestrator::ReloadPolicy::IfGenerationMismatch,
+            crate::storage::wallet_transaction::BudgetMode::Recovery,
+            |temp_wallet, _, _, _| {
+                let Some(inst) = temp_wallet.voucher_store.vouchers.get(&local_id) else {
+                    return TransactionOutcome::Rollback(Error::VoucherNotFound(local_id));
+                };
+                match &inst.status {
+                    crate::wallet::instance::VoucherStatus::Archived => {
+                        TransactionOutcome::Abort(())
+                    }
+                    crate::wallet::instance::VoucherStatus::Active
+                    | crate::wallet::instance::VoucherStatus::Expired => {
+                        temp_wallet.update_voucher_status(
+                            &local_id,
+                            crate::wallet::instance::VoucherStatus::Archived,
+                        );
+                        TransactionOutcome::Commit(())
+                    }
+                    other => TransactionOutcome::Rollback(Error::VoucherNotActive(other.clone())),
+                }
+            },
+        )
     }
 
     /// Confirms an unspent restored/rollback-recovered voucher manually (escape hatch for
@@ -582,6 +638,11 @@ impl AppService {
                         crate::wallet::instance::VoucherStatus::Quarantined { .. }
                     ) {
                         quarantined.push(id.clone());
+                    } else if matches!(
+                        instance.status,
+                        crate::wallet::instance::VoucherStatus::Endorsed { .. }
+                    ) {
+                        // Preserve guarantor endorsement audit records across rollback reconciliation.
                     } else if spent_ids.contains(id)
                         || spent_ids.contains(&instance.voucher.voucher_id)
                     {
@@ -600,6 +661,7 @@ impl AppService {
                         retained.push(id.clone());
                     }
                 }
+                temp_wallet.clear_pending_l2_recovery_state();
 
                 // Load existing seal and initiate a fresh recovery epoch (`epoch + 1`) so
                 // reconciled rollback states are unmistakably separated from normal epochs.
@@ -641,11 +703,16 @@ impl AppService {
                     .as_ref()
                     .map(|r| r.recent_seals.clone())
                     .unwrap_or_default();
+                let pinned_backup_hashes = record_opt
+                    .as_ref()
+                    .map(|r| r.pinned_backup_hashes.clone())
+                    .unwrap_or_default();
                 let mut new_record = crate::models::seal::LocalSealRecord {
                     seal: updated_seal.clone(),
                     sync_status: SyncStatus::PendingUpload,
                     lock_reason: None,
                     recent_seals: Vec::new(),
+                    pinned_backup_hashes,
                 };
                 new_record.recent_seals = std::mem::take(&mut recent_seals);
                 if new_record.recent_seals.is_empty()
@@ -811,13 +878,7 @@ impl AppService {
             )?;
             Ok(())
         })();
-        self.state = AppState::Unlocked {
-            storage,
-            wallet,
-            identity,
-            session_cache,
-            base_access_mode,
-        };
+        self.state = AppState::unlocked(storage, wallet, identity, session_cache, base_access_mode);
         res
     }
 

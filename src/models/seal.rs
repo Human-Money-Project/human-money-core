@@ -647,6 +647,10 @@ impl SealLockReason {
 /// Maximum number of signed seals retained in `LocalSealRecord` / backup manifests.
 pub const MAX_RECENT_SEALS: usize = 256;
 
+/// Maximum number of backup-pinned seal hashes retained in `LocalSealRecord` so
+/// mirrors or USB folders can lag > `MAX_RECENT_SEALS` offline steps without false fork locks.
+pub const MAX_PINNED_BACKUP_HASHES: usize = 64;
+
 /// The local storage wrapper for disk (storage format).
 ///
 /// Contains the pure cryptographic seal plus local metadata that
@@ -661,6 +665,8 @@ pub struct LocalSealRecord {
     pub lock_reason: Option<SealLockReason>,
     /// Linear history of recent signed seals (bounded to `MAX_RECENT_SEALS`).
     pub recent_seals: Vec<WalletSeal>,
+    /// Local backup-pinned ancestor seal hashes (FIFO-bounded to `MAX_PINNED_BACKUP_HASHES`).
+    pub pinned_backup_hashes: Vec<String>,
 }
 
 impl LocalSealRecord {
@@ -677,6 +683,60 @@ impl LocalSealRecord {
             let excess = self.recent_seals.len() - MAX_RECENT_SEALS;
             self.recent_seals.drain(0..excess);
         }
+    }
+
+    /// Pins a verified historical seal hash as a legitimate local ancestor for backup sync.
+    pub fn pin_backup_hash(&mut self, hash: String) {
+        if hash.is_empty() {
+            return;
+        }
+        self.pinned_backup_hashes.retain(|h| h != &hash);
+        self.pinned_backup_hashes.push(hash);
+        if self.pinned_backup_hashes.len() > MAX_PINNED_BACKUP_HASHES {
+            let excess = self.pinned_backup_hashes.len() - MAX_PINNED_BACKUP_HASHES;
+            self.pinned_backup_hashes.drain(0..excess);
+        }
+    }
+
+    /// Unified remote seal comparison using signed chain proof and local pinned backup anchors.
+    pub fn compare_with_remote(
+        &self,
+        remote: &WalletSeal,
+        remote_chain: &[WalletSeal],
+    ) -> SealSyncState {
+        if self.seal.payload == remote.payload {
+            return SealSyncState::Synchronized;
+        }
+        if self.seal.payload.epoch == remote.payload.epoch
+            && self.seal.payload.instance_id != remote.payload.instance_id
+        {
+            return SealSyncState::ForkDetected;
+        }
+        let base = WalletSeal::compare_seals_with_chain(
+            &self.seal,
+            &self.recent_seals,
+            remote,
+            remote_chain,
+        );
+        if base != SealSyncState::ForkDetected {
+            return base;
+        }
+        if (self.seal.payload.epoch, self.seal.payload.tx_nonce)
+            > (remote.payload.epoch, remote.payload.tx_nonce)
+            && remote
+                .verify_integrity(
+                    &self.seal.payload.user_id,
+                    &self.seal.payload.user_id,
+                    &remote.payload.instance_id,
+                )
+                .is_ok_and(|r| r == SealValidationResult::Valid)
+            && remote
+                .compute_hash()
+                .is_ok_and(|h| self.pinned_backup_hashes.contains(&h))
+        {
+            return SealSyncState::LocalIsNewer;
+        }
+        SealSyncState::ForkDetected
     }
 }
 

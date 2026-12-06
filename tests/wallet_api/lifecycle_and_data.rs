@@ -1030,7 +1030,8 @@ mod tests {
             human_money_core::models::storage_integrity::IntegrityReport::Valid
         );
 
-        // Positive control 2: Missing seal.enc recovers cleanly at epoch 1 with no lock.
+        // Negative control (#5): Deleting seal.enc must FAIL CLOSED with MissingLocalSeal so
+        // deleting seal.enc can never bypass SupersededByHandover / ConcurrentCloneDetected locks.
         let missing_dir = dir.path().join("missing_seal");
         let (mut miss_svc, miss_profile) =
             test_utils::setup_service_with_profile(&missing_dir, &ACTORS.bob, "E2Miss", PASSWORD);
@@ -1038,7 +1039,7 @@ mod tests {
         let miss_seal_path = missing_dir.join(&miss_profile.folder_name).join("seal.enc");
         std::fs::remove_file(&miss_seal_path).unwrap();
 
-        miss_svc
+        let err = miss_svc
             .recover_wallet_and_set_new_password(
                 &miss_profile.folder_name,
                 &ACTORS.bob.mnemonic,
@@ -1048,24 +1049,14 @@ mod tests {
                 "device-missing".to_string(),
                 None,
             )
-            .expect("E2: recovery with missing seal.enc must succeed");
-        assert!(miss_svc.is_wallet_unlocked());
-        let miss_storage = human_money_core::storage::FileStorage::new(
-            missing_dir.join(&miss_profile.folder_name),
+            .expect_err("Missing seal.enc must fail closed instead of minting epoch 1");
+        assert!(
+            matches!(
+                err,
+                Error::App(human_money_core::error::AppError::MissingLocalSeal)
+            ),
+            "expected AppError::MissingLocalSeal, got: {err:?}"
         );
-        let new_seal = miss_storage
-            .load_seal(&human_money_core::storage::AuthMethod::Password(
-                "recovered-missing-pw",
-            ))
-            .unwrap()
-            .unwrap();
-        assert_eq!(new_seal.lock_reason, None);
-        assert_eq!(new_seal.seal.payload.epoch, 1);
-        assert_eq!(
-            miss_svc
-                .check_integrity(Some("recovered-missing-pw"))
-                .unwrap(),
-            human_money_core::models::storage_integrity::IntegrityReport::Valid
-        );
+        assert!(!miss_svc.is_wallet_unlocked());
     }
 }

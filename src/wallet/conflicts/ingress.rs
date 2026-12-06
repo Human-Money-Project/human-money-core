@@ -1565,6 +1565,17 @@ impl Wallet {
         })
     }
 
+    /// Test-only public wrapper around `verify_and_create_proof`.
+    #[doc(hidden)]
+    pub fn verify_and_create_proof_for_test(
+        &self,
+        identity: &UserIdentity,
+        fingerprints: &[TransactionFingerprint],
+        archive: Option<&FileVoucherArchive>,
+    ) -> Result<Option<crate::models::conflict::ProofOfDoubleSpend>, VoucherCoreError> {
+        self.verify_and_create_proof(identity, fingerprints, archive)
+    }
+
     /// Verifies a conflict and creates a proof. Internal method.
     pub(crate) fn verify_and_create_proof(
         &self,
@@ -1633,10 +1644,7 @@ impl Wallet {
                         }
                     }
                     Err(e) => {
-                        log::warn!(
-                            "Archive batch lookup skipped during conflict proof creation: {:?}",
-                            e
-                        );
+                        return Err(e.into());
                     }
                 }
             }

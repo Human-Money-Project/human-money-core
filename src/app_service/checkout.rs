@@ -288,28 +288,13 @@ impl AppService {
                     return Err(invalid("bundle contains invalid AnchorManifest sidecar"));
                 }
                 let sidecar_manifest = bundle.anchor_manifest_for(&anchor_id).cloned();
-                let (manifest, manifest_to_cache) = match (sidecar_manifest, cached_manifest) {
-                    (Some(sidecar), Some(cached)) => {
-                        let merged = AnchorManifest::merge_verified_pair(
-                            &anchor_id,
-                            Some(&cached),
-                            Some(&sidecar),
-                        )
-                        .map_err(|e| invalid(&format!("conflicting AnchorManifest: {e}")))?
-                        .expect("non-empty manifest inputs");
-                        let staged =
-                            (merged != cached).then(|| (anchor_hex.clone(), merged.clone()));
-                        (merged, staged)
-                    }
-                    (Some(sidecar), None) => {
-                        let staged = Some((anchor_hex.clone(), sidecar.clone()));
-                        (sidecar, staged)
-                    }
-                    (None, Some(cached)) => (cached, None),
-                    (None, None) => {
-                        return Err(invalid("bundle missing AnchorManifest sidecar"));
-                    }
-                };
+                let manifest = AnchorManifest::merge_verified_pair(
+                    &anchor_id,
+                    cached_manifest.as_ref(),
+                    sidecar_manifest.as_ref(),
+                )
+                .map_err(|e| invalid(&format!("conflicting AnchorManifest: {e}")))?
+                .ok_or_else(|| invalid("bundle missing AnchorManifest sidecar"))?;
 
                 l2_gateway::verify_voucher_l2_retention_coverage(voucher, &manifest)?;
                 let init = voucher
@@ -414,8 +399,19 @@ impl AppService {
                     manifest,
                     l2_deadline_ms,
                 };
-                if let Some((_anchor_key, validated_manifest)) = manifest_to_cache {
-                    wallet.propagate_l2_anchor_manifest(anchor_id, validated_manifest)?;
+                let anchor_already_tracked = cached_manifest.is_some()
+                    || wallet
+                        .profile
+                        .l2_send_intents
+                        .values()
+                        .any(|i| i.anchor_id == anchor_id)
+                    || wallet
+                        .voucher_store
+                        .vouchers
+                        .values()
+                        .any(|v| v.voucher.layer2_anchor == Some(anchor_id));
+                if anchor_already_tracked && Some(&context.manifest) != cached_manifest.as_ref() {
+                    wallet.propagate_l2_anchor_manifest(anchor_id, context.manifest.clone())?;
                 }
                 wallet.profile.l2_checkout_purchases.insert(
                     purchase_id.into(),
@@ -737,6 +733,13 @@ impl AppService {
                     if !hop_map.is_empty() {
                         extra_finalized.insert(init_t_id, hop_map);
                     }
+                }
+
+                if let Err(e) = wallet.propagate_l2_anchor_manifest(
+                    purchase.context.anchor_id,
+                    purchase.context.manifest.clone(),
+                ) {
+                    return TransactionOutcome::Rollback(e);
                 }
 
                 let outcome = match wallet.process_bundle_with_registry_inner_with_l2(

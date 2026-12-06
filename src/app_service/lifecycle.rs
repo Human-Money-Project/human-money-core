@@ -144,13 +144,13 @@ impl AppService {
         };
         let budget = crate::storage::wallet_transaction::BudgetMode::Recovery;
         let tx = storage.begin_wallet_transaction_scoped(auth, &scope, budget)?;
-        let pre_scope_bytes = tx.pre_scope_bytes();
+        let pre_budget = tx.pre_budget_snapshot();
         let res = (|| -> Result<(), Error> {
             wallet.save(storage, identity, auth)?;
             crate::storage::seal_service::SealService::persist_seal_for_wallet_state(
                 storage, identity, auth, wallet,
             )?;
-            storage.verify_scope_snapshot_budget(&scope, budget, pre_scope_bytes)?;
+            storage.verify_scope_snapshot_budget(&scope, budget, pre_budget)?;
             tx.commit(storage)?;
             Ok(())
         })();
@@ -357,6 +357,7 @@ impl AppService {
                 sync_status: SyncStatus::PendingUpload,
                 lock_reason: None,
                 recent_seals: vec![initial_seal],
+                pinned_backup_hashes: Vec::new(),
             };
             storage.save_seal(&AuthMethod::Password(password), &seal_record)?;
             let initial_hashes = storage.get_all_item_hashes()?;
@@ -429,13 +430,8 @@ impl AppService {
             }
         };
 
-        self.state = AppState::Unlocked {
-            storage: committed_storage,
-            wallet,
-            identity,
-            session_cache: None,
-            base_access_mode: AccessMode::Full,
-        };
+        self.state =
+            AppState::unlocked(committed_storage, wallet, identity, None, AccessMode::Full);
 
         Ok(())
     }
@@ -517,13 +513,7 @@ impl AppService {
         storage.adopt_session_lock();
         drop(login_guard);
 
-        self.state = AppState::Unlocked {
-            storage,
-            wallet,
-            identity,
-            session_cache: None,
-            base_access_mode: AccessMode::Full,
-        };
+        self.state = AppState::unlocked(storage, wallet, identity, None, AccessMode::Full);
 
         Ok(())
     }
@@ -550,12 +540,11 @@ impl AppService {
         local_instance_id: String,
         expected_user_id: Option<&str>,
     ) -> Result<(), Error> {
-        self.recover_wallet_and_set_new_password_inner(
+        let recovery_auth = AuthMethod::Mnemonic(mnemonic, passphrase, language);
+        self.recover_wallet_and_set_new_password_with_auth_inner(
             folder_name,
-            mnemonic,
-            passphrase,
+            &recovery_auth,
             new_password,
-            language,
             local_instance_id,
             false,
             expected_user_id,
@@ -580,12 +569,11 @@ impl AppService {
         local_instance_id: String,
         expected_user_id: Option<&str>,
     ) -> Result<Option<crate::models::seal::SealLockReason>, Error> {
-        self.recover_wallet_and_set_new_password_inner(
+        let recovery_auth = AuthMethod::Mnemonic(mnemonic, passphrase, language);
+        self.recover_wallet_and_set_new_password_with_auth_inner(
             folder_name,
-            mnemonic,
-            passphrase,
+            &recovery_auth,
             new_password,
-            language,
             local_instance_id,
             true,
             expected_user_id,
@@ -593,13 +581,11 @@ impl AppService {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn recover_wallet_and_set_new_password_inner(
+    pub(super) fn recover_wallet_and_set_new_password_with_auth_inner(
         &mut self,
         folder_name: &str,
-        mnemonic: &str,
-        passphrase: Option<&str>,
+        auth_method: &AuthMethod<'_>,
         new_password: &str,
-        language: MnemonicLanguage,
         local_instance_id: String,
         preserve_lock_reason: bool,
         expected_user_id: Option<&str>,
@@ -618,46 +604,103 @@ impl AppService {
         let mut storage = FileStorage::new(profile_path);
 
         let mut recovery_guard = crate::storage::WalletLockGuard::new(&storage)?;
-        let recovery_auth = AuthMethod::Mnemonic(mnemonic, passphrase, language);
-        storage.recover_wallet_transaction(&recovery_auth)?;
+        storage.recover_wallet_transaction(auth_method)?;
 
-        // 1. Load the wallet with the mnemonic phrase (opens the "second lock").
-        let auth_method = AuthMethod::Mnemonic(mnemonic, passphrase, language);
-        let (mut wallet, identity) =
-            Wallet::load(&storage, &auth_method, local_instance_id.clone()).map_err(|e| {
+        // 1. Load the wallet with the recovery credential (opens the "second lock").
+        let (mut wallet, identity) = Wallet::load(&storage, auth_method, local_instance_id.clone())
+            .map_err(|e| {
                 Error::Crypto(format!(
                     "Recovery failed (check mnemonic phrase and passphrase): {}",
                     e
                 ))
             })?;
 
-        if let Some(exp) = expected_user_id {
-            if identity.user_id != exp {
-                return Err(Error::ValidationFailed(
-                    "Target profile identity does not match recovery user ID".to_string(),
-                ));
-            }
+        if let Some(exp) = expected_user_id
+            && identity.user_id != exp
+        {
+            return Err(Error::ValidationFailed(
+                "Target profile identity does not match recovery user ID".to_string(),
+            ));
         }
 
-        // 2. Load any pre-existing seal fail-closed BEFORE mutating password/profile so a corrupt
-        // or tampered seal.enc cannot silently reset the epoch counter or drop a seal lock.
-        let existing_seal = storage.load_seal(&auth_method)?;
-        if !preserve_lock_reason
-            && let Some(reason) = existing_seal.as_ref().and_then(|r| r.lock_reason.as_ref())
-            && !matches!(reason, crate::models::seal::SealLockReason::ForkDetected)
-        {
-            return Err(reason.to_error());
+        // 2. Load the pre-existing seal and integrity record fail-closed BEFORE mutating disk state.
+        let existing_record = storage
+            .load_seal(auth_method)?
+            .ok_or(Error::App(crate::error::AppError::MissingLocalSeal))?;
+
+        if preserve_lock_reason {
+            match existing_record.seal.verify_integrity(
+                &identity.user_id,
+                &identity.user_id,
+                &local_instance_id,
+            )? {
+                crate::models::seal::SealValidationResult::Valid => {}
+                crate::models::seal::SealValidationResult::DeviceMismatch { expected, actual } => {
+                    return Err(Error::App(crate::error::AppError::DeviceMismatch {
+                        message: format!(
+                            "Device Mismatch: wallet is bound to '{}', cannot reset local password from '{}'.",
+                            expected, actual
+                        ),
+                    }));
+                }
+                other => {
+                    return Err(Error::App(crate::error::AppError::SealIntegrityFailed {
+                        details: format!("{:?}", other),
+                    }));
+                }
+            }
+            Self::verify_raw_state_matches_seal(&storage, auth_method, &existing_record.seal)?;
+            if !wallet.needs_lifecycle_persist {
+                crate::storage::seal_service::SealService::verify_state_matches_seal(
+                    &storage,
+                    auth_method,
+                    &wallet,
+                )?;
+            }
+            super::orchestrator::verify_storage_integrity_for_storage(
+                &storage,
+                Some(&existing_record.seal),
+                &identity.user_id,
+            )?;
+        } else {
+            if let Some(reason) = &existing_record.lock_reason
+                && !matches!(reason, crate::models::seal::SealLockReason::ForkDetected)
+            {
+                return Err(reason.to_error());
+            }
+            match existing_record.seal.verify_integrity(
+                &identity.user_id,
+                &identity.user_id,
+                &existing_record.seal.payload.instance_id,
+            )? {
+                crate::models::seal::SealValidationResult::Valid => {}
+                other => {
+                    return Err(Error::App(crate::error::AppError::SealIntegrityFailed {
+                        details: format!("{:?}", other),
+                    }));
+                }
+            }
+            super::orchestrator::verify_storage_integrity_for_storage(
+                &storage,
+                Some(&existing_record.seal),
+                &identity.user_id,
+            )?;
+            let _ = wallet.prepare_for_recovery_restore();
         }
+
         let preserved_lock_reason = if preserve_lock_reason {
-            existing_seal.as_ref().and_then(|r| r.lock_reason.clone())
+            existing_record.lock_reason.clone()
         } else {
             None
         };
+        let is_locked_reset = preserve_lock_reason && existing_record.is_locked();
 
-        // 3. Wrap multi-file password reset, seal update, and integrity update in a scoped
-        // undo-journaled WalletTransaction.
+        // 3. Wrap conditional wallet save, password reset, seal update, and integrity update in a
+        // scoped undo-journaled WalletTransaction.
         let initial_gen = storage.read_generation()?;
-        let needs_wallet_save = !wallet.pending_events.is_empty() || wallet.needs_lifecycle_persist;
+        let needs_wallet_save = !preserve_lock_reason
+            || (!is_locked_reset
+                && (!wallet.pending_events.is_empty() || wallet.needs_lifecycle_persist));
         let scope = if needs_wallet_save {
             let event_months: std::collections::BTreeSet<String> = wallet
                 .pending_events
@@ -676,24 +719,65 @@ impl AppService {
             }
         };
         let budget = crate::storage::wallet_transaction::BudgetMode::Recovery;
-        let tx = storage.begin_wallet_transaction_scoped(&auth_method, &scope, budget)?;
-        let pre_scope_bytes = tx.pre_scope_bytes();
+        let tx = storage.begin_wallet_transaction_scoped(auth_method, &scope, budget)?;
+        let pre_budget = tx.pre_budget_snapshot();
         let recovery_res = (|| -> Result<(), Error> {
             if needs_wallet_save {
-                wallet.save(&mut storage, &identity, &auth_method)?;
+                wallet.save(&mut storage, &identity, auth_method)?;
             }
 
             Wallet::reset_password(&mut storage, &identity, new_password)?;
 
             let auth_for_seal = AuthMethod::Password(new_password);
-            let sealed_record = if preserved_lock_reason.is_some() {
-                // Keep the locked seal, epoch, recent_seals, and lock_reason completely intact,
-                // re-encrypted under the new password within the same atomic transaction.
-                let existing_record = existing_seal
-                    .as_ref()
-                    .expect("preserved_lock_reason implies existing_seal");
-                storage.save_seal(&auth_for_seal, existing_record)?;
+            let sealed_record = if is_locked_reset {
+                // Keep the locked seal, epoch, recent_seals, pinned_backup_hashes, and lock_reason
+                // intact, re-encrypted under the new password within the same atomic transaction.
+                storage.save_seal(&auth_for_seal, &existing_record)?;
                 existing_record.seal.clone()
+            } else if preserve_lock_reason {
+                if needs_wallet_save {
+                    let merkle_root = crate::models::seal::calculate_voucher_merkle_root(
+                        &wallet.voucher_store.vouchers,
+                    );
+                    let own_fp_hash =
+                        crate::storage::seal_service::SealService::calculate_state_hash(
+                            &wallet.own_fingerprints,
+                        )?;
+                    let next_epoch = existing_record.seal.payload.epoch as u64;
+                    let next_nonce = existing_record
+                        .seal
+                        .payload
+                        .tx_nonce
+                        .checked_add(1)
+                        .ok_or_else(|| {
+                            Error::Storage(crate::StorageError::IntegrityViolation(
+                                "Seal tx_nonce overflow during password reset".to_string(),
+                            ))
+                        })?;
+                    let comp_hash =
+                        crate::storage::seal_service::SealService::calculate_comprehensive_state_hash(
+                            next_epoch,
+                            next_nonce,
+                            &merkle_root,
+                            &own_fp_hash,
+                        );
+                    let updated_seal =
+                        existing_record
+                            .seal
+                            .update(&identity, &comp_hash, &local_instance_id)?;
+                    let mut new_record = existing_record.clone();
+                    if new_record.recent_seals.is_empty() {
+                        new_record.push_seal(existing_record.seal.clone());
+                    }
+                    new_record.push_seal(updated_seal.clone());
+                    new_record.seal = updated_seal.clone();
+                    new_record.sync_status = SyncStatus::PendingUpload;
+                    storage.save_seal(&auth_for_seal, &new_record)?;
+                    updated_seal
+                } else {
+                    storage.save_seal(&auth_for_seal, &existing_record)?;
+                    existing_record.seal.clone()
+                }
             } else {
                 let merkle_root = crate::models::seal::calculate_voucher_merkle_root(
                     &wallet.voucher_store.vouchers,
@@ -701,9 +785,7 @@ impl AppService {
                 let own_fp_hash = crate::storage::seal_service::SealService::calculate_state_hash(
                     &wallet.own_fingerprints,
                 )?;
-                let next_epoch = existing_seal
-                    .as_ref()
-                    .map_or(1, |r| (r.seal.payload.epoch as u64) + 1);
+                let next_epoch = (existing_record.seal.payload.epoch as u64) + 1;
                 let comp_hash =
                     crate::storage::seal_service::SealService::calculate_comprehensive_state_hash(
                         next_epoch,
@@ -713,28 +795,21 @@ impl AppService {
                     );
 
                 let recovered_seal = WalletSeal::recover_epoch(
-                    existing_seal.as_ref().map(|r| &r.seal),
+                    Some(&existing_record.seal),
                     &identity.user_id,
                     &identity,
                     &comp_hash,
                     &local_instance_id,
                 )?;
-                let mut recent_seals = existing_seal
-                    .as_ref()
-                    .map(|r| r.recent_seals.clone())
-                    .unwrap_or_default();
-
                 let mut new_record = LocalSealRecord {
                     seal: recovered_seal.clone(),
                     sync_status: SyncStatus::PendingUpload,
-                    lock_reason: None, // Explicit recovery lifts ForkDetected (other locks fail closed above).
-                    recent_seals: Vec::new(),
+                    lock_reason: None, // Explicit fork recovery lifts ForkDetected.
+                    recent_seals: existing_record.recent_seals.clone(),
+                    pinned_backup_hashes: existing_record.pinned_backup_hashes.clone(),
                 };
-                new_record.recent_seals = std::mem::take(&mut recent_seals);
-                if new_record.recent_seals.is_empty()
-                    && let Some(prev) = existing_seal.as_ref()
-                {
-                    new_record.push_seal(prev.seal.clone());
+                if new_record.recent_seals.is_empty() {
+                    new_record.push_seal(existing_record.seal.clone());
                 }
                 new_record.push_seal(recovered_seal.clone());
                 storage.save_seal(&auth_for_seal, &new_record)?;
@@ -751,7 +826,7 @@ impl AppService {
                 let new_gen = storage.advance_generation(initial_gen)?;
                 wallet.loaded_generation = new_gen;
             }
-            storage.verify_scope_snapshot_budget(&scope, budget, pre_scope_bytes)?;
+            storage.verify_scope_snapshot_budget(&scope, budget, pre_budget)?;
             tx.commit(&storage)?;
             Ok(())
         })();
@@ -774,13 +849,7 @@ impl AppService {
         storage.adopt_session_lock();
         drop(recovery_guard);
 
-        self.state = AppState::Unlocked {
-            storage,
-            wallet,
-            identity,
-            session_cache: None,
-            base_access_mode: AccessMode::Full,
-        };
+        self.state = AppState::unlocked(storage, wallet, identity, None, AccessMode::Full);
 
         Ok(None)
     }
@@ -870,9 +939,6 @@ impl AppService {
                     &identity.user_id,
                 )?;
                 let granted_mode = AccessMode::from(scope);
-                if *base_access_mode != AccessMode::Full {
-                    identity.clear_mnemonic_cache();
-                }
                 if duration_seconds == 0 {
                     *session_cache = None;
                 } else {
@@ -1045,13 +1111,7 @@ impl AppService {
         storage.adopt_session_lock();
         drop(login_guard);
 
-        self.state = AppState::Unlocked {
-            storage,
-            wallet,
-            identity,
-            session_cache: None,
-            base_access_mode: granted_mode,
-        };
+        self.state = AppState::unlocked(storage, wallet, identity, None, granted_mode);
 
         Ok(granted_mode)
     }
@@ -1070,15 +1130,10 @@ impl AppService {
         match &mut self.state {
             AppState::Unlocked {
                 storage,
-                identity,
                 session_cache,
-                base_access_mode,
                 ..
             } => {
                 storage.verify_password(master_password)?;
-                if *base_access_mode != AccessMode::Full {
-                    identity.clear_mnemonic_cache();
-                }
 
                 if duration_seconds > 0 {
                     let session_key = storage.derive_key_for_session(master_password)?;
@@ -1103,17 +1158,8 @@ impl AppService {
     /// `AppService` remains `Unlocked` (read access works), demotes any temporary `Full` step-up back to
     /// `base_access_mode`, and clears any cached mnemonic entropy on secondary sessions.
     pub fn lock_session(&mut self) {
-        if let AppState::Unlocked {
-            session_cache,
-            identity,
-            base_access_mode,
-            ..
-        } = &mut self.state
-        {
+        if let AppState::Unlocked { session_cache, .. } = &mut self.state {
             *session_cache = None;
-            if *base_access_mode != AccessMode::Full {
-                identity.clear_mnemonic_cache();
-            }
         }
     }
 
@@ -1125,22 +1171,13 @@ impl AppService {
     /// * `Ok(())` - If the session was active and was successfully extended.
     /// * `Err(...)` - If the session was already expired (will be locked), no session is active, or wallet is locked.
     pub fn refresh_session_activity(&mut self) -> Result<(), Error> {
-        if let AppState::Unlocked {
-            session_cache,
-            identity,
-            base_access_mode,
-            ..
-        } = &mut self.state
-        {
+        if let AppState::Unlocked { session_cache, .. } = &mut self.state {
             // Check if a session exists at all
             if let Some(cache) = session_cache {
                 // BUGFIX: Validate if the session is physically expired
                 if cache.is_expired() {
-                    // Session expired: Clear cache, wipe any secondary mnemonic cache, and return error
+                    // Session expired: Clear cache and return error
                     *session_cache = None;
-                    if *base_access_mode != AccessMode::Full {
-                        identity.clear_mnemonic_cache();
-                    }
                     return Err(Error::SessionExpired("Session expired.".to_string()));
                 } else {
                     // Session valid: Renew timer.
@@ -1210,6 +1247,11 @@ impl AppService {
                 &storage, &auth, &wallet,
             )?;
         }
+        super::orchestrator::verify_storage_integrity_for_storage(
+            &storage,
+            Some(&old_record.seal),
+            &identity.user_id,
+        )?;
 
         // 2. Wrap conditional pending_events flush, handover seal, and integrity update in a scoped
         // undo-journaled WalletTransaction.
@@ -1234,7 +1276,7 @@ impl AppService {
         };
         let budget = crate::storage::wallet_transaction::BudgetMode::Recovery;
         let tx = storage.begin_wallet_transaction_scoped(&auth, &scope, budget)?;
-        let pre_scope_bytes = tx.pre_scope_bytes();
+        let pre_budget = tx.pre_budget_snapshot();
         let handover_res = (|| -> Result<(), Error> {
             if needs_wallet_save {
                 wallet.save(&mut storage, &identity, &auth)?;
@@ -1247,6 +1289,7 @@ impl AppService {
                 sync_status: SyncStatus::PendingUpload,
                 lock_reason: None,
                 recent_seals: old_record.recent_seals.clone(),
+                pinned_backup_hashes: old_record.pinned_backup_hashes.clone(),
             };
             if new_record.recent_seals.is_empty() {
                 new_record.push_seal(old_record.seal.clone());
@@ -1265,7 +1308,7 @@ impl AppService {
                 let new_gen = storage.advance_generation(initial_gen)?;
                 wallet.loaded_generation = new_gen;
             }
-            storage.verify_scope_snapshot_budget(&scope, budget, pre_scope_bytes)?;
+            storage.verify_scope_snapshot_budget(&scope, budget, pre_budget)?;
             tx.commit(&storage)?;
             Ok(())
         })();
@@ -1282,13 +1325,7 @@ impl AppService {
         storage.adopt_session_lock();
         drop(handover_guard);
 
-        self.state = AppState::Unlocked {
-            storage,
-            wallet,
-            identity,
-            session_cache: None,
-            base_access_mode: AccessMode::Full,
-        };
+        self.state = AppState::unlocked(storage, wallet, identity, None, AccessMode::Full);
 
         Ok(())
     }

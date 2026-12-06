@@ -196,6 +196,111 @@ impl Wallet {
         });
         archived_removed += before_proofs - self.proof_store.proofs.len();
 
+        // --- Phase 4: Prune expired/unreferenced L2 profile sidecars (#7) ---
+        const MAX_CACHED_ANCHOR_MANIFESTS: usize = 256;
+        let now_ms = u64::try_from(now.timestamp_millis().max(0)).unwrap_or(0);
+        let now_secs = now_ms / 1000;
+
+        let before_purchases = self.profile.l2_checkout_purchases.len();
+        self.profile.prune_expired_checkout_purchases(now_ms);
+        self.profile.l2_checkout_purchases.retain(|_, purchase| {
+            !purchase.completed
+                || purchase
+                    .imported_local_instance_id
+                    .as_ref()
+                    .is_some_and(|lid| self.voucher_store.vouchers.contains_key(lid))
+        });
+        archived_removed += before_purchases - self.profile.l2_checkout_purchases.len();
+
+        let mut live_anchors: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut live_init_t_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut live_t_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        for inst in self.voucher_store.vouchers.values() {
+            if let Some(a) = &inst.voucher.layer2_anchor {
+                live_anchors.insert(hex::encode(a));
+            }
+            if let Some(init) = inst.voucher.transactions.first() {
+                live_init_t_ids.insert(init.t_id.clone());
+            }
+            for tx in &inst.voucher.transactions {
+                live_t_ids.insert(tx.t_id.clone());
+            }
+        }
+        for intent in self.profile.l2_send_intents.values() {
+            live_anchors.insert(hex::encode(intent.anchor_id));
+            for entry in &intent.entries {
+                let tid = bs58::encode(entry.child_lock).into_string();
+                if entry.depth == 0 {
+                    live_init_t_ids.insert(tid.clone());
+                }
+                live_t_ids.insert(tid);
+            }
+        }
+        for purchase in self.profile.l2_checkout_purchases.values() {
+            live_anchors.insert(hex::encode(purchase.context.anchor_id));
+        }
+
+        let before_manifests = self.profile.l2_anchor_manifests.len();
+        self.profile
+            .l2_anchor_manifests
+            .retain(|anchor_hex, manifest| {
+                live_anchors.contains(anchor_hex)
+                    || !humoco_proto::bucket_purge_after_secs(manifest.retain_until_quarter)
+                        .is_ok_and(|purge_secs| now_secs >= purge_secs)
+            });
+        while self.profile.l2_anchor_manifests.len() > MAX_CACHED_ANCHOR_MANIFESTS {
+            let Some(evict_key) = self
+                .profile
+                .l2_anchor_manifests
+                .iter()
+                .filter(|(k, _)| !live_anchors.contains(*k))
+                .min_by(|(ka, ma), (kb, mb)| {
+                    ma.issued_at_ms
+                        .cmp(&mb.issued_at_ms)
+                        .then_with(|| ka.cmp(kb))
+                })
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.profile.l2_anchor_manifests.remove(&evict_key);
+        }
+        archived_removed += before_manifests - self.profile.l2_anchor_manifests.len();
+
+        let before_nonces = self.profile.l2_anchor_nonces.len();
+        self.profile.l2_anchor_nonces.retain(|anchor_hex, _| {
+            live_anchors.contains(anchor_hex)
+                || self.profile.l2_anchor_manifests.contains_key(anchor_hex)
+        });
+        archived_removed += before_nonces - self.profile.l2_anchor_nonces.len();
+
+        let before_tickets = self.profile.l2_genesis_tickets.len();
+        self.profile.l2_genesis_tickets.retain(|anchor_hex, _| {
+            live_anchors.contains(anchor_hex)
+                || self.profile.l2_anchor_manifests.contains_key(anchor_hex)
+        });
+        archived_removed += before_tickets - self.profile.l2_genesis_tickets.len();
+
+        let before_sigs = self.profile.l2_root_mig_sigs.len();
+        self.profile
+            .l2_root_mig_sigs
+            .retain(|init_tid, _| live_init_t_ids.contains(init_tid));
+        archived_removed += before_sigs - self.profile.l2_root_mig_sigs.len();
+
+        let before_qcs = self.profile.l2_quorum_certificates.len();
+        self.profile
+            .l2_quorum_certificates
+            .retain(|init_tid, _| live_init_t_ids.contains(init_tid));
+        archived_removed += before_qcs - self.profile.l2_quorum_certificates.len();
+
+        let before_causal = self.profile.l2_causal_outputs.len();
+        self.profile
+            .l2_causal_outputs
+            .retain(|tid, _| live_t_ids.contains(tid));
+        archived_removed += before_causal - self.profile.l2_causal_outputs.len();
+
         report.archived_items_removed = archived_removed;
 
         Ok(report)

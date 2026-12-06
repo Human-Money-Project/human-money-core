@@ -388,10 +388,12 @@ impl DynamicPolicyEngine {
                 continue;
             }
 
-            // Consume numeric literals so preceding digits (e.g. `1r'\'`) do not get glued onto
-            // a standalone `r`/`br` raw string prefix.
+            // Consume numeric literals matching CEL.g4 (`'0x' HEXDIGIT+` lowercase only).
             if bytes[i].is_ascii_digit() {
-                if bytes[i] == b'0' && matches!(bytes.get(i + 1), Some(b'x' | b'X')) {
+                if bytes[i] == b'0'
+                    && bytes.get(i + 1) == Some(&b'x')
+                    && bytes.get(i + 2).is_some_and(u8::is_ascii_hexdigit)
+                {
                     i += 2;
                     while bytes.get(i).is_some_and(|b| b.is_ascii_hexdigit()) {
                         i += 1;
@@ -454,12 +456,22 @@ impl DynamicPolicyEngine {
                     }
                     prev_token_was_ident = false;
                 } else if matches!(bytes.get(i), Some(b'\'' | b'"')) {
-                    let is_raw = matches!(
-                        &bytes[start..i],
-                        [b'r' | b'R'] | [b'b' | b'B', b'r' | b'R'] | [b'r' | b'R', b'b' | b'B']
-                    );
-                    Self::scan_cel_string(expression, bytes, &mut i, is_raw)?;
-                    prev_token_was_ident = false;
+                    match &bytes[start..i] {
+                        [b'r' | b'R'] => {
+                            Self::scan_cel_string(expression, bytes, &mut i, true)?;
+                            prev_token_was_ident = false;
+                        }
+                        [b'b' | b'B'] | [b'b' | b'B', b'r' | b'R'] | [b'r' | b'R', b'b' | b'B'] => {
+                            return Err(PolicyEngineError::EvaluationError(
+                                "Bytes literals are not supported by the policy engine".into(),
+                            ));
+                        }
+                        _ => {
+                            return Err(PolicyEngineError::CompilationError(
+                                "Invalid string literal prefix".into(),
+                            ));
+                        }
+                    }
                 } else {
                     prev_token_was_ident = true;
                 }
@@ -514,6 +526,13 @@ impl DynamicPolicyEngine {
                         return Err(PolicyEngineError::CompilationError(format!(
                             "Rule expression exceeds maximum nesting depth of \
                              {MAX_RULE_NESTING_DEPTH}"
+                        )));
+                    }
+                    op_count += 1;
+                    if op_count > MAX_RULE_OPERATOR_TOKENS {
+                        return Err(PolicyEngineError::CompilationError(format!(
+                            "Rule expression exceeds maximum operator count of \
+                             {MAX_RULE_OPERATOR_TOKENS}"
                         )));
                     }
                 }

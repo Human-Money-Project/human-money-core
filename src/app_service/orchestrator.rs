@@ -117,7 +117,7 @@ fn verify_loaded_or_raw_seal(
 }
 
 /// Verified `StorageIntegrityRecord` check matching disk hashes and signed seal.
-fn verify_storage_integrity_for_storage(
+pub(super) fn verify_storage_integrity_for_storage(
     storage: &crate::storage::FileStorage,
     seal: Option<&crate::models::seal::WalletSeal>,
     user_id: &str,
@@ -451,13 +451,13 @@ impl TransactionOrchestrator {
                     return Err(error.into());
                 }
             };
-        let pre_scope_bytes = transaction.pre_scope_bytes();
+        let pre_budget = transaction.pre_budget_snapshot();
 
         let persistence = (|| -> Result<(), crate::Error> {
             storage.precheck_companion_changes_scoped(
                 &scope,
                 effective_budget,
-                pre_scope_bytes,
+                pre_budget,
                 &companion_writes,
                 &companion_deletes,
             )?;
@@ -486,7 +486,7 @@ impl TransactionOrchestrator {
                 &auth,
                 seal_wallet,
             )?;
-            storage.verify_scope_snapshot_budget(&scope, effective_budget, pre_scope_bytes)?;
+            storage.verify_scope_snapshot_budget(&scope, effective_budget, pre_budget)?;
             transaction.commit(&storage)?;
             Ok(())
         })();
@@ -849,7 +849,7 @@ impl TransactionOrchestrator {
                 return Err(error.into());
             }
         };
-        let pre_scope_bytes = transaction.pre_scope_bytes();
+        let pre_budget = transaction.pre_budget_snapshot();
         let mut temp_wallet = current_wallet.clone();
         let result = f(&mut temp_wallet, &identity, &mut storage, &auth);
         match result {
@@ -874,7 +874,7 @@ impl TransactionOrchestrator {
                                 crate::storage::StorageError::IntegrityViolation(e.to_string())
                             })?;
                         storage.save_integrity(&record)?;
-                        storage.verify_scope_snapshot_budget(&scope, budget, pre_scope_bytes)
+                        storage.verify_scope_snapshot_budget(&scope, budget, pre_budget)
                     })
                     .and_then(|()| transaction.commit(&storage));
                 match commit_res {

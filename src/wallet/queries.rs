@@ -763,7 +763,7 @@ impl Wallet {
         use crate::models::voucher::VoucherSignature;
         use std::collections::{BTreeMap, BTreeSet};
 
-        let now_dt = chrono::DateTime::parse_from_rfc3339(now_rfc3339)
+        let _now_dt = chrono::DateTime::parse_from_rfc3339(now_rfc3339)
             .map_err(|e| {
                 VoucherCoreError::Validation(crate::error::ValidationError::InvalidTransaction(
                     format!("Invalid reference timestamp '{}': {}", now_rfc3339, e),
@@ -830,12 +830,12 @@ impl Wallet {
             let Some(rep) = pick_representative_instance(&instances) else {
                 continue;
             };
-            let is_quarantined = matches!(rep.status, VoucherStatus::Quarantined { .. });
+            let is_quarantined = instances
+                .iter()
+                .any(|inst| matches!(inst.status, VoucherStatus::Quarantined { .. }));
             let voucher = &rep.voucher;
             let nominal = Decimal::from_str(&voucher.nominal_value.amount).unwrap_or(Decimal::ZERO);
-            let is_expired = chrono::DateTime::parse_from_rfc3339(&voucher.valid_until)
-                .map(|dt| dt.with_timezone(&chrono::Utc) <= now_dt)
-                .unwrap_or(false);
+            let is_expired = voucher.is_expired(Some(now_rfc3339));
 
             // Deduplicate terminal outflow transactions across non-quarantined instances of the same voucher_id.
             let mut terminal_txs: BTreeMap<&str, Decimal> = BTreeMap::new();
@@ -877,6 +877,7 @@ impl Wallet {
                 });
                 if matches!(rep.status, VoucherStatus::Incomplete { .. })
                     && !has_circulated_or_active
+                    && !is_quarantined
                     && !is_expired
                 {
                     own_incomplete_drafts_count += 1;
@@ -884,7 +885,7 @@ impl Wallet {
 
                 let entry_status = if is_expired || is_fully_redeemed {
                     EndorsementStatus::ExpiredOrSettled
-                } else if !has_circulated_or_active && !is_quarantined {
+                } else if !has_circulated_or_active {
                     EndorsementStatus::Draft
                 } else {
                     EndorsementStatus::Active

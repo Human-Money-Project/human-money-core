@@ -76,14 +76,14 @@ fn p3_17c1_companion_and_l1_writes_succeed_with_18mib_unrelated_sealed_blobs() {
     app.handover_to_this_device(&prof.folder_name, PW, "device-20m-handover".into())
         .expect("handover_to_this_device must succeed with large unrelated Sealed blobs");
 
-    // (f) Password reset with mnemonic succeeds and integrity remains Valid.
+    // (f) Password reset with mnemonic succeeds on the same device and integrity remains Valid.
     app.reset_local_password_with_mnemonic(
         &prof.folder_name,
         &mnemonic,
         None,
         "NewPass20M!",
         MnemonicLanguage::English,
-        "device-20m-reset".into(),
+        "device-20m-handover".into(),
         None,
     )
     .expect("reset_local_password_with_mnemonic must succeed with large unrelated Sealed blobs");
@@ -91,7 +91,7 @@ fn p3_17c1_companion_and_l1_writes_succeed_with_18mib_unrelated_sealed_blobs() {
         &prof.folder_name,
         "NewPass20M!",
         false,
-        "device-20m-reset".into(),
+        "device-20m-handover".into(),
     )
     .unwrap();
     assert_eq!(
@@ -496,7 +496,7 @@ fn seed_oversized_l1_wallet_18mib(
 }
 
 #[test]
-fn p3_17c1_restore_backup_rejects_oversized_l1_scope_above_16mib() {
+fn p3_17c1_restore_backup_allows_recovery_18mib_and_rejects_above_32mib() {
     let dir = tempdir().unwrap();
     let (mut src_app, _) = setup_service_with_profile(dir.path(), &ACTORS.alice, "AliceBakL1", PW);
     let alice_id = src_app
@@ -511,16 +511,73 @@ fn p3_17c1_restore_backup_rejects_oversized_l1_scope_above_16mib() {
         )
         .unwrap();
 
+    // Part 1: (16..=32] MiB L1 backup restores cleanly under BudgetMode::Recovery (no 16-32 MiB dead zone).
     let restore_dir = tempdir().unwrap();
     let mut dst_app = AppService::new(restore_dir.path()).unwrap();
-    let before_profiles = dst_app.list_profiles().unwrap().len();
-    let err = dst_app
+    let outcome = dst_app
         .restore_backup(
             &diff.encrypted_manifest_bytes,
             &diff.put_blobs,
             BackupRestoreCredentials::BackupPassword("BakPw123!"),
             "NewLocalPw123!",
             "restored-dev-l1".into(),
+        )
+        .expect("(16..=32] MiB L1 backup must restore cleanly under BudgetMode::Recovery");
+    assert!(dst_app.is_wallet_unlocked());
+    assert!(!outcome.folder_name.is_empty());
+
+    // Part 2: >32 MiB L1 backup is still rejected fail-closed with `exceeds scoped undo snapshot limit`.
+    {
+        let (w, _) = dst_app.get_unlocked_mut_for_test();
+        let big_sig = "z".repeat(4_000);
+        for i in 0..2_700 {
+            w.own_fingerprints
+                .history
+                .entry(format!("ds-over32-{i}"))
+                .or_default()
+                .push(human_money_core::models::conflict::TransactionFingerprint {
+                    ds_tag: format!("ds-over32-{i}"),
+                    t_id: format!("t-over32-{i}"),
+                    layer2_signature: big_sig.clone(),
+                    deletable_at: "2099-01-01T00:00:00Z".into(),
+                    ..Default::default()
+                });
+        }
+        for i in 0..1_500 {
+            w.known_fingerprints
+                .local_history
+                .entry(format!("ds-loc32-{i}"))
+                .or_default()
+                .push(human_money_core::models::conflict::TransactionFingerprint {
+                    ds_tag: format!("ds-loc32-{i}"),
+                    t_id: format!("t-loc32-{i}"),
+                    layer2_signature: big_sig.clone(),
+                    deletable_at: "2099-01-01T00:00:00Z".into(),
+                    ..Default::default()
+                });
+        }
+    }
+    dst_app
+        .flush_wallet_and_seal_for_test(Some("NewLocalPw123!"))
+        .unwrap();
+    let diff_over32 = dst_app
+        .create_differential_backup(
+            None,
+            BackupProtection::CustomBackupPassword("BakPw123!"),
+            Some("NewLocalPw123!"),
+        )
+        .unwrap();
+
+    let restore_over32_dir = tempdir().unwrap();
+    let mut dst_over32 = AppService::new(restore_over32_dir.path()).unwrap();
+    let before_profiles = dst_over32.list_profiles().unwrap().len();
+    let err = dst_over32
+        .restore_backup(
+            &diff_over32.encrypted_manifest_bytes,
+            &diff_over32.put_blobs,
+            BackupRestoreCredentials::BackupPassword("BakPw123!"),
+            "NewLocalPw123!",
+            "restored-dev-l1-over32".into(),
         )
         .unwrap_err();
     assert!(
@@ -529,9 +586,9 @@ fn p3_17c1_restore_backup_rejects_oversized_l1_scope_above_16mib() {
             Error::Storage(StorageError::InvalidFormat(msg))
                 if msg.contains("exceeds scoped undo snapshot limit")
         ),
-        "restore_backup must reject >16 MiB L1 scope fail-closed, got {err:?}"
+        "restore_backup must reject >32 MiB L1 scope fail-closed, got {err:?}"
     );
-    assert_eq!(dst_app.list_profiles().unwrap().len(), before_profiles);
+    assert_eq!(dst_over32.list_profiles().unwrap().len(), before_profiles);
 }
 
 #[test]

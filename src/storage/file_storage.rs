@@ -794,16 +794,7 @@ impl FileStorage {
                 );
                 Self::decrypt_mnemonic_vault(&profile_container, &vault_key_bytes)?
             }
-            AuthMethod::SessionKey(session_key) => {
-                let vault_key_bytes = Zeroizing::new(
-                    crypto::decrypt_data(
-                        session_key,
-                        &profile_container.password_wrapped_vault_key_with_nonce,
-                    )
-                    .map_err(|_| StorageError::AuthenticationFailed)?,
-                );
-                Self::decrypt_mnemonic_vault(&profile_container, &vault_key_bytes)?
-            }
+            AuthMethod::SessionKey(_) => MnemonicVaultPayload::default(),
             AuthMethod::Mnemonic(phrase, _, lang) => {
                 if let Ok(entropy) = MnemonicProcessor::to_entropy(phrase, *lang) {
                     let entropy = Zeroizing::new(entropy);

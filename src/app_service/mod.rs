@@ -139,6 +139,27 @@ pub enum AppState {
     },
 }
 
+impl AppState {
+    /// Constructs `AppState::Unlocked` while unconditionally wiping plaintext mnemonic
+    /// entropy from RAM (`M3` zero-entropy-in-RAM invariant).
+    pub(super) fn unlocked(
+        storage: FileStorage,
+        wallet: Wallet,
+        mut identity: UserIdentity,
+        session_cache: Option<SessionCache>,
+        base_access_mode: AccessMode,
+    ) -> Self {
+        identity.clear_mnemonic_cache();
+        Self::Unlocked {
+            storage,
+            wallet,
+            identity,
+            session_cache,
+            base_access_mode,
+        }
+    }
+}
+
 /// The `AppService` facade.
 ///
 /// Serves as the primary interface for client applications. It simplifies
@@ -563,18 +584,10 @@ impl AppService {
         &mut self,
     ) -> Result<crate::storage::AuthMethod<'static>, crate::Error> {
         match &mut self.state {
-            AppState::Unlocked {
-                session_cache,
-                identity,
-                base_access_mode,
-                ..
-            } => {
+            AppState::Unlocked { session_cache, .. } => {
                 if let Some(cache) = session_cache {
                     if cache.is_expired() {
                         *session_cache = None;
-                        if *base_access_mode != AccessMode::Full {
-                            identity.clear_mnemonic_cache();
-                        }
                         Err(crate::Error::SessionExpired(
                             "Session timed out. Please provide password.".to_string(),
                         ))

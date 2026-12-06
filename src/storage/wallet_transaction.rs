@@ -95,12 +95,21 @@ pub(crate) struct WalletTransaction {
     key: Zeroizing<[u8; 32]>,
     undo: Undo,
     pre_scope_bytes: usize,
+    pre_data_bytes: usize,
 }
 
 impl WalletTransaction {
-    pub(crate) fn pre_scope_bytes(&self) -> usize {
-        self.pre_scope_bytes
+    pub(crate) fn pre_budget_snapshot(&self) -> (usize, usize) {
+        (self.pre_scope_bytes, self.pre_data_bytes)
     }
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn is_budget_metadata_file(name: &str) -> bool {
+    matches!(
+        name,
+        "seal.enc" | "storage_integrity.json" | ".wallet.generation"
+    )
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -122,12 +131,20 @@ fn budget_limit(mode: BudgetMode) -> usize {
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-fn budget_post_ok(mode: BudgetMode, post_total: usize, pre_scope_bytes: usize) -> bool {
+fn budget_post_ok(
+    mode: BudgetMode,
+    post_total: usize,
+    post_data_bytes: usize,
+    pre_budget: (usize, usize),
+) -> bool {
+    let (pre_scope_bytes, pre_data_bytes) = pre_budget;
     match mode {
         BudgetMode::Normal => post_total <= MAX_NORMAL_SCOPE_BYTES,
         BudgetMode::Shrinking => {
             post_total <= MAX_NORMAL_SCOPE_BYTES
-                || (post_total <= MAX_RECOVERY_SCOPE_BYTES && post_total < pre_scope_bytes)
+                || (post_total <= MAX_RECOVERY_SCOPE_BYTES
+                    && post_data_bytes < pre_data_bytes
+                    && post_total <= pre_scope_bytes.saturating_add(MAX_RECOVERY_OVERHEAD_BYTES))
         }
         BudgetMode::Recovery => {
             post_total <= MAX_NORMAL_SCOPE_BYTES
@@ -503,7 +520,7 @@ impl FileStorage {
         &self,
         _scope: &TransactionScope,
         _mode: BudgetMode,
-        _pre_scope_bytes: usize,
+        _pre_budget: (usize, usize),
         _writes: &[(String, Vec<u8>)],
         _deletes: &[String],
     ) -> Result<(), StorageError> {
@@ -570,12 +587,18 @@ impl FileStorage {
                 return Err(invalid("companion blobs exceed managed file count limit"));
             }
             let mut total = 0usize;
-            for len in scoped_sizes.into_values() {
+            let mut data_total = 0usize;
+            for (name, len) in &scoped_sizes {
                 total = total
-                    .checked_add(len)
+                    .checked_add(*len)
                     .ok_or_else(|| invalid("snapshot size overflow"))?;
+                if !is_budget_metadata_file(name) {
+                    data_total = data_total
+                        .checked_add(*len)
+                        .ok_or_else(|| invalid("snapshot data size overflow"))?;
+                }
             }
-            if !budget_post_ok(_mode, total, _pre_scope_bytes) {
+            if !budget_post_ok(_mode, total, data_total, _pre_budget) {
                 return Err(StorageError::InvalidFormat(format!(
                     "Companion batch would exceed scoped undo snapshot limit ({total} > {} bytes)",
                     budget_limit(_mode)
@@ -591,7 +614,7 @@ impl FileStorage {
         &self,
         _scope: &TransactionScope,
         _mode: BudgetMode,
-        _pre_scope_bytes: usize,
+        _pre_budget: (usize, usize),
     ) -> Result<(), StorageError> {
         #[cfg(target_arch = "wasm32")]
         return Ok(());
@@ -599,6 +622,7 @@ impl FileStorage {
         {
             let touched = resolve_scope_touched_files(self, _scope)?;
             let mut total = 0usize;
+            let mut data_total = 0usize;
             for name in list_managed(self)? {
                 if !touched.contains(&name) {
                     continue;
@@ -615,8 +639,13 @@ impl FileStorage {
                 total = total
                     .checked_add(len)
                     .ok_or_else(|| invalid("snapshot size overflow"))?;
+                if !is_budget_metadata_file(&name) {
+                    data_total = data_total
+                        .checked_add(len)
+                        .ok_or_else(|| invalid("snapshot data size overflow"))?;
+                }
             }
-            if !budget_post_ok(_mode, total, _pre_scope_bytes) {
+            if !budget_post_ok(_mode, total, data_total, _pre_budget) {
                 return Err(StorageError::InvalidFormat(format!(
                     "Wallet transaction exceeds scoped undo snapshot limit ({total} > {} bytes)",
                     budget_limit(_mode)
@@ -677,12 +706,18 @@ impl FileStorage {
             let mut files = BTreeMap::new();
             let mut untouched_files = BTreeSet::new();
             let mut total = 0usize;
+            let mut data_total = 0usize;
             for name in list_managed(self)? {
                 if touched.contains(&name) {
                     let bytes = read_bounded(&self.user_storage_path.join(&name), MAX_FILE_BYTES)?;
                     total = total
                         .checked_add(bytes.len())
                         .ok_or_else(|| invalid("snapshot size overflow"))?;
+                    if !is_budget_metadata_file(&name) {
+                        data_total = data_total
+                            .checked_add(bytes.len())
+                            .ok_or_else(|| invalid("snapshot data size overflow"))?;
+                    }
                     if total > scope_cap {
                         return Err(invalid("wallet exceeds undo snapshot limit"));
                     }
@@ -735,6 +770,7 @@ impl FileStorage {
                 key,
                 undo,
                 pre_scope_bytes: total,
+                pre_data_bytes: data_total,
             })
         }
     }
@@ -793,6 +829,7 @@ impl FileStorage {
             key,
             undo,
             pre_scope_bytes: 0,
+            pre_data_bytes: 0,
         };
         transaction.recover(self)?;
         Ok(true)
@@ -1555,6 +1592,7 @@ mod tests {
             key: key.clone(),
             undo: bad_undo,
             pre_scope_bytes: 0,
+            pre_data_bytes: 0,
         };
         let validate_err = tx
             .validate(&storage)

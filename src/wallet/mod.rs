@@ -75,6 +75,15 @@ impl Wallet {
     // - `conflicts`: double-spend proof storage, offline conflict resolution, 30/70 gossip
     // - `queries`: read-only balance, summary, and search helpers
 
+    /// Purges uncompleted local L2 intents/purchases during recovery or rollback
+    /// reconciliation so superseded outbound intents cannot replay.
+    pub(crate) fn clear_pending_l2_recovery_state(&mut self) {
+        self.profile.l2_send_intents.clear();
+        self.profile
+            .l2_checkout_purchases
+            .retain(|_, p| p.completed);
+    }
+
     /// Moves restorable vouchers to `PendingReconciliation` and purges uncompleted local L2
     /// intents/purchases during recovery/restore so superseded outbound intents cannot replay.
     pub(crate) fn prepare_for_recovery_restore(&mut self) -> Vec<String> {
@@ -103,10 +112,7 @@ impl Wallet {
                 voucher_ids_to_check.push(id.clone());
             }
         }
-        self.profile.l2_send_intents.clear();
-        self.profile
-            .l2_checkout_purchases
-            .retain(|_, p| p.completed);
+        self.clear_pending_l2_recovery_state();
         voucher_ids_to_check
     }
 
