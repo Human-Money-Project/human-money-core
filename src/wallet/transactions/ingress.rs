@@ -952,6 +952,22 @@ impl Wallet {
             force_accept,
         )?;
         let staged_sidecars = self.stage_validated_l2_sidecars(&bundle, extra_l2_qcs)?;
+        if let Some(extra) = extra_finalized
+            && staged_sidecars
+                .tainted_finalized_slots
+                .iter()
+                .any(|(init_t_id, slot_hex)| {
+                    extra
+                        .get(init_t_id)
+                        .is_some_and(|slots| slots.contains_key(slot_hex))
+                })
+        {
+            return Err(VoucherCoreError::Validation(
+                ValidationError::SecurityViolation(
+                    "equivocating L2 sidecar taints finalized hop".into(),
+                ),
+            ));
+        }
 
         // --- LAYER 2b: PROOF-STORE UPSTREAM CONFLICT CHECK (#14c / PLAN-05) ---
         // Evaluates unresolved conflicts against both stored and newly staged Pool-2 local

@@ -384,6 +384,13 @@ impl AppService {
                             .to_string(),
                     ));
                 }
+                if record
+                    .pinned_backup_hashes
+                    .last()
+                    .is_some_and(|h| h == &target)
+                {
+                    return Ok(());
+                }
                 record.pin_backup_hash(target);
                 storage.save_seal(auth, &record)?;
                 Ok(())

@@ -385,9 +385,9 @@ pub fn is_own_transaction(tx: &Transaction, user_id: &str) -> bool {
 /// preventing commitment re-splitting and cross-realm relabeling across local ingress paths.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct LocalInputBindings {
-    pub(crate) ephs_by_ds_tag: HashMap<String, std::collections::HashSet<(String, bool)>>,
-    pub(crate) by_ds_tag: HashMap<String, std::collections::HashSet<(String, String, bool)>>,
-    pub(crate) by_eph_hash: HashMap<String, std::collections::HashSet<(String, bool)>>,
+    pub(crate) ephs_by_ds_tag: HashMap<(String, bool), std::collections::HashSet<String>>,
+    pub(crate) by_ds_tag: HashMap<(String, bool), std::collections::HashSet<(String, String)>>,
+    pub(crate) by_eph_hash: HashMap<(String, bool), std::collections::HashSet<String>>,
 }
 
 impl LocalInputBindings {
@@ -402,15 +402,24 @@ impl LocalInputBindings {
         if commitment_c.is_empty() || commitment_c == none {
             return false;
         }
-        if let Some(allowed_ephs) = self.ephs_by_ds_tag.get(ds_tag)
-            && !allowed_ephs.contains(&(eph_pub.to_string(), is_test))
+        let realm_key = (ds_tag.to_string(), is_test);
+        // Reject Test evidence whenever ANY local Live voucher shares the same `ds_tag` or ephemeral key.
+        if is_test {
+            let live_key = (ds_tag.to_string(), false);
+            if self.ephs_by_ds_tag.contains_key(&live_key) || self.by_ds_tag.contains_key(&live_key)
+            {
+                return false;
+            }
+        }
+        if let Some(allowed_ephs) = self.ephs_by_ds_tag.get(&realm_key)
+            && !allowed_ephs.contains(eph_pub)
         {
             return false;
         }
-        if let Some(allowed_pairs) = self.by_ds_tag.get(ds_tag)
+        if let Some(allowed_pairs) = self.by_ds_tag.get(&realm_key)
             && !allowed_pairs
                 .iter()
-                .any(|(e, c, t)| e == eph_pub && c == commitment_c && *t == is_test)
+                .any(|(e, c)| e == eph_pub && c == commitment_c)
         {
             return false;
         }
@@ -418,15 +427,16 @@ impl LocalInputBindings {
             crate::services::crypto::decode_bs58_fixed::<32>(eph_pub, "sender_ephemeral_pub")
         {
             let eph_hash = crate::services::crypto::get_hash(eph_bytes);
-            if let Some(allowed_c_hashes) = self.by_eph_hash.get(&eph_hash) {
+            if is_test && self.by_eph_hash.contains_key(&(eph_hash.clone(), false)) {
+                return false;
+            }
+            if let Some(allowed_c_hashes) = self.by_eph_hash.get(&(eph_hash, is_test)) {
                 let Ok(c_bytes) =
                     crate::services::crypto::decode_bs58_fixed::<32>(commitment_c, "commitment_c")
                 else {
                     return false;
                 };
-                if !allowed_c_hashes
-                    .contains(&(crate::services::crypto::get_hash(c_bytes), is_test))
-                {
+                if !allowed_c_hashes.contains(&crate::services::crypto::get_hash(c_bytes)) {
                     return false;
                 }
             }
@@ -1956,10 +1966,8 @@ pub(crate) fn import_foreign_fingerprints_with_local_keys(
         })
         .collect();
     if let Some(bindings) = local_input_bindings {
-        for (tag, ephs) in &bindings.ephs_by_ds_tag {
-            for (_, is_test) in ephs {
-                local_keys.insert((tag.clone(), *is_test));
-            }
+        for (tag, is_test) in bindings.ephs_by_ds_tag.keys() {
+            local_keys.insert((tag.clone(), *is_test));
         }
     }
     for (_transport_key, fps) in incoming {

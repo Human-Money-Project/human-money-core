@@ -668,7 +668,7 @@ pub fn prepare_transfer_with_wot(
         None,
         target,
         standard_uuid_filter,
-        None,
+        Some(false),
         recipient_id,
         wot_bonuses,
     )

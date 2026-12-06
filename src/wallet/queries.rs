@@ -746,7 +746,7 @@ impl Wallet {
             None,
             target_amount,
             standard_uuid_filter,
-            None,
+            Some(false),
             recipient_id,
             wot_bonuses,
         )

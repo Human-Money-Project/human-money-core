@@ -228,7 +228,31 @@ impl CliRunner {
         standard: &str,
         amount: &str,
     ) {
-        self.run_ok(&[
+        self.send_and_receive_with_mode(bundle_path, sender, recipient, standard, amount, false);
+    }
+
+    fn send_and_receive_test(
+        &self,
+        bundle_path: &Path,
+        sender: &str,
+        recipient: &str,
+        standard: &str,
+        amount: &str,
+    ) {
+        self.send_and_receive_with_mode(bundle_path, sender, recipient, standard, amount, true);
+    }
+
+    fn send_and_receive_with_mode(
+        &self,
+        bundle_path: &Path,
+        sender: &str,
+        recipient: &str,
+        standard: &str,
+        amount: &str,
+        test_voucher: bool,
+    ) {
+        let out_str = bundle_path.to_str().unwrap();
+        let mut args = vec![
             "tx",
             "send",
             "--profile",
@@ -240,16 +264,13 @@ impl CliRunner {
             "--amount",
             amount,
             "--out",
-            bundle_path.to_str().unwrap(),
-        ]);
-        self.run_ok(&[
-            "tx",
-            "receive",
-            "--profile",
-            recipient,
-            "--in",
-            bundle_path.to_str().unwrap(),
-        ]);
+            out_str,
+        ];
+        if test_voucher {
+            args.push("--test-voucher");
+        }
+        self.run_ok(&args);
+        self.run_ok(&["tx", "receive", "--profile", recipient, "--in", out_str]);
     }
 }
 
@@ -765,7 +786,7 @@ fn test_cli_tx_send_uses_v8_selection_prioritizing_boomerang_over_larger_neutral
     ]);
     let c_id = c80["local_instance_id"].as_str().unwrap().to_string();
     let ca_bundle = tmp.path().join("ca.humoco");
-    cli.send_and_receive(&ca_bundle, "Charlie", "Alice", "freetaler", "80.00");
+    cli.send_and_receive_test(&ca_bundle, "Charlie", "Alice", "freetaler", "80.00");
 
     // 2. Bob creates 50.00 -> sends to Alice (boomerang source when Alice pays Bob)
     cli.run_ok(&[
@@ -782,7 +803,7 @@ fn test_cli_tx_send_uses_v8_selection_prioritizing_boomerang_over_larger_neutral
         "--test-voucher",
     ]);
     let ba_bundle = tmp.path().join("ba.humoco");
-    cli.send_and_receive(&ba_bundle, "Bob", "Alice", "freetaler", "50.00");
+    cli.send_and_receive_test(&ba_bundle, "Bob", "Alice", "freetaler", "50.00");
 
     let alice_before = cli.run_ok(&["voucher", "list", "--profile", "Alice"]);
     let bob_boomerang_lid = alice_before
@@ -808,7 +829,7 @@ fn test_cli_tx_send_uses_v8_selection_prioritizing_boomerang_over_larger_neutral
     // 3. Alice pays Bob 40.00: V8 prefers the 50.00 Bob-creator/boomerang voucher (closing loop to creator),
     // whereas naive descending amount sort (`select_source_transfers`) would grab 80.00 Charlie first!
     let ab_pay = tmp.path().join("ab_pay.humoco");
-    cli.send_and_receive(&ab_pay, "Alice", "Bob", "freetaler", "40.00");
+    cli.send_and_receive_test(&ab_pay, "Alice", "Bob", "freetaler", "40.00");
 
     let alice_after = cli.run_ok(&["voucher", "list", "--profile", "Alice"]);
     let active_after: Vec<String> = alice_after

@@ -1088,7 +1088,7 @@ pub fn handle_tx(ctx: &CliContext, cmd: TxCommand) -> Result<()> {
                     &std_def,
                     target,
                     &recipient_id,
-                    test_voucher.then_some(true),
+                    Some(test_voucher),
                 )?
             };
 
@@ -1359,5 +1359,149 @@ mod tests {
         )
         .expect_err("unknown status filter must be rejected");
         assert!(bad_err.to_string().contains("Invalid status filter"));
+    }
+
+    #[test]
+    fn r2_2_cli_tx_send_default_selects_live_despite_unsolicited_test_voucher() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("wallets");
+        let std_dir = dir.path().join("standards");
+        std::fs::create_dir_all(&std_dir).unwrap();
+        std::fs::write(
+            std_dir.join("freetaler.toml"),
+            human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML.as_str(),
+        )
+        .unwrap();
+
+        let pw = "pw-cli-r2-2";
+        let (mut alice, folder) = human_money_core::test_utils::setup_service_with_profile(
+            &data_dir,
+            &human_money_core::test_utils::ACTORS.alice,
+            "AliceR22",
+            pw,
+        );
+        let standards = std::collections::HashMap::from([(
+            human_money_core::test_utils::REGULAR_TEST_STANDARD
+                .0
+                .immutable
+                .identity
+                .uuid
+                .clone(),
+            human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML.clone(),
+        )]);
+        let gw = human_money_core::test_utils::setup_in_memory_wallet(
+            &human_money_core::test_utils::ACTORS.male_guarantor.identity,
+        );
+        let uid = alice.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+        for (amt, is_test) in [("20.00", false), ("50.00", true)] {
+            let v = alice
+                .create_new_voucher(
+                    &human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML,
+                    human_money_core::models::voucher::NewVoucherData {
+                        creator_profile: human_money_core::models::profile::PublicProfile {
+                            id: Some(uid.clone()),
+                            ..Default::default()
+                        },
+                        nominal_value: human_money_core::models::voucher::ValueDefinition {
+                            amount: amt.into(),
+                            ..Default::default()
+                        },
+                        validity_duration: Some("P2Y".into()),
+                        non_redeemable_test_voucher: is_test,
+                        ..Default::default()
+                    },
+                    Some(pw),
+                )
+                .unwrap();
+            let gsig = human_money_core::test_utils::create_guarantor_signature_with_time(
+                &v,
+                &human_money_core::test_utils::ACTORS.male_guarantor.identity,
+                "Martin",
+                "guarantor",
+                "1",
+                &v.creation_date,
+            );
+            let bytes = gw
+                .create_detached_signature_response(
+                    &human_money_core::test_utils::ACTORS.male_guarantor.identity,
+                    &v,
+                    human_money_core::models::signature::DetachedSignature::new(gsig),
+                    None,
+                    human_money_core::ContainerConfig::Cleartext,
+                )
+                .unwrap();
+            alice
+                .process_and_attach_signature(&bytes, &standards, None, Some(pw))
+                .unwrap();
+        }
+        alice.logout();
+
+        let ctx = crate::context::CliContext::from_args(
+            Some(data_dir),
+            Some(std_dir),
+            Some(pw.to_string()),
+            None,
+            true,
+            false,
+        );
+        let std_uuid = human_money_core::test_utils::REGULAR_TEST_STANDARD
+            .0
+            .immutable
+            .identity
+            .uuid
+            .clone();
+
+        // Sending 50.00 WITHOUT --test-voucher must FAIL (only 20.00 Live exists; 50.00 Test is isolated).
+        let out_live_50 = dir.path().join("live50.bundle");
+        let send_50_err = super::handle_tx(
+            &ctx,
+            super::TxCommand::Send {
+                profile: folder.folder_name.clone(),
+                to: human_money_core::test_utils::ACTORS.bob.user_id.clone(),
+                out: out_live_50.clone(),
+                standard: Some(std_uuid.clone()),
+                amount: Some("50.00".into()),
+                source: vec![],
+                notes: None,
+                recipient_password: None,
+                privacy_mode: None,
+                with_l2_intents: None,
+                offline_only: true,
+                standard_file: vec![],
+                test_voucher: false,
+            },
+        )
+        .expect_err("R2-2: CLI tx send without --test-voucher must not spend Test vouchers");
+        assert!(
+            !out_live_50.exists(),
+            "failed default send must not emit Test bundle (err={send_50_err})"
+        );
+        assert!(
+            send_50_err.to_string().contains("Insufficient funds"),
+            "R2-2: default tx send without --test-voucher must ignore Test 50.00 and fail strictly with Insufficient funds for Live 20.00, got: {send_50_err}"
+        );
+
+        // Sending 50.00 WITH --test-voucher = true must still succeed.
+        let out_test_50 = dir.path().join("test50.bundle");
+        super::handle_tx(
+            &ctx,
+            super::TxCommand::Send {
+                profile: folder.folder_name,
+                to: human_money_core::test_utils::ACTORS.bob.user_id.clone(),
+                out: out_test_50.clone(),
+                standard: Some(std_uuid),
+                amount: Some("50.00".into()),
+                source: vec![],
+                notes: None,
+                recipient_password: None,
+                privacy_mode: None,
+                with_l2_intents: None,
+                offline_only: true,
+                standard_file: vec![],
+                test_voucher: true,
+            },
+        )
+        .expect("explicit --test-voucher must still allow spending the 50.00 Test voucher");
+        assert!(out_test_50.exists());
     }
 }

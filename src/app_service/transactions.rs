@@ -1081,7 +1081,17 @@ impl AppService {
                                 &opened,
                                 Some(&temp_wallet.profile),
                             );
+                        if sidecars.equivocation_detected {
+                            return TransactionOutcome::Rollback(
+                                Error::Validation(
+                                    crate::error::ValidationError::SecurityViolation(
+                                        "L2 server equivocation or conflicting quorum certificates detected in voucher sidecars".into(),
+                                    ),
+                                ),
+                            );
+                        }
                         let mut eval_receipts = gc.receipts.to_vec();
+                        eval_receipts.extend(sidecars.all_slot_receipts);
                         for qc in sidecars.quorum_certificates {
                             eval_receipts.extend(qc.receipts);
                         }
@@ -1124,8 +1134,11 @@ impl AppService {
                                         .or_default()
                                         .extend(hop_map);
                                 }
-                                let _ = temp_wallet
-                                    .propagate_l2_anchor_manifest(anchor_id, gc.manifest.clone());
+                                if let Err(e) = temp_wallet
+                                    .propagate_l2_anchor_manifest(anchor_id, gc.manifest.clone())
+                                {
+                                    return TransactionOutcome::Rollback(e);
+                                }
                             }
                             crate::models::layer2_api::L2ProcessingOutcome::Quarantined {
                                 ..
@@ -1879,7 +1892,7 @@ impl AppService {
         self.prepare_transfer_with_context(
             target_amount,
             standard_uuid_filter,
-            None,
+            Some(false),
             recipient_id,
             None,
         )
@@ -1896,7 +1909,7 @@ impl AppService {
         self.prepare_transfer_with_context(
             target_amount,
             standard_uuid_filter,
-            None,
+            Some(false),
             recipient_id,
             wot_bonuses,
         )

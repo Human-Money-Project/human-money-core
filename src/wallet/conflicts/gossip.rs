@@ -114,57 +114,76 @@ impl Wallet {
         let mut selected_quarantine = Vec::new();
         let mut emitted_q_keys = std::collections::HashSet::new();
 
-        // 3a. Origin direct queue (3x guaranteed delivery to distinct peers)
-        for q_entry in self.active_gossip.quarantine_direct_queue.iter_mut() {
-            if selected_quarantine.len() >= m_quarantine {
-                break;
-            }
-            if !q_entry.sent_to.contains(&recipient_short_hash) {
-                if bundle_ds_tags.contains(&q_entry.pair[0].ds_tag)
-                    || bundle_ds_tags.contains(&q_entry.pair[1].ds_tag)
-                {
+        // 3a. Origin direct queue (3x guaranteed delivery to distinct peers; Live before Test)
+        for pass_is_test in [false, true] {
+            for q_entry in self.active_gossip.quarantine_direct_queue.iter_mut() {
+                if selected_quarantine.len() >= m_quarantine {
+                    break;
+                }
+                let entry_is_test = q_entry.pair[0].non_redeemable_test_voucher
+                    || q_entry.pair[1].non_redeemable_test_voucher;
+                if entry_is_test != pass_is_test {
                     continue;
                 }
-                let key = crate::wallet::transactions::quarantine_pair_key(
-                    &q_entry.pair[0],
-                    &q_entry.pair[1],
-                );
-                if emitted_q_keys.insert(key) {
-                    let mut p0 = q_entry.pair[0].clone();
-                    let mut p1 = q_entry.pair[1].clone();
-                    p0.deletable_at = conflict_manager::NEUTRAL_WIRE_DEADLINE.to_string();
-                    p1.deletable_at = conflict_manager::NEUTRAL_WIRE_DEADLINE.to_string();
-                    selected_quarantine.push([p0, p1]);
+                if !q_entry.sent_to.contains(&recipient_short_hash) {
+                    if bundle_ds_tags.contains(&q_entry.pair[0].ds_tag)
+                        || bundle_ds_tags.contains(&q_entry.pair[1].ds_tag)
+                    {
+                        continue;
+                    }
+                    let key = crate::wallet::transactions::quarantine_pair_key(
+                        &q_entry.pair[0],
+                        &q_entry.pair[1],
+                    );
+                    if emitted_q_keys.insert(key) {
+                        let mut p0 = q_entry.pair[0].clone();
+                        let mut p1 = q_entry.pair[1].clone();
+                        p0.deletable_at = conflict_manager::NEUTRAL_WIRE_DEADLINE.to_string();
+                        p1.deletable_at = conflict_manager::NEUTRAL_WIRE_DEADLINE.to_string();
+                        selected_quarantine.push([p0, p1]);
+                    }
+                    q_entry.sent_to.push(recipient_short_hash);
                 }
-                q_entry.sent_to.push(recipient_short_hash);
             }
         }
         self.active_gossip
             .quarantine_direct_queue
             .retain(|q| q.sent_to.len() < 3);
 
-        // 3b. Relay pool (70% one-shot lottery; deduplicated against 3a)
-        let mut remaining_relay = VecDeque::new();
+        // 3b. Relay pool (70% one-shot lottery; deduplicated against 3a; Live before Test)
+        let mut live_relay = VecDeque::new();
+        let mut test_relay = VecDeque::new();
         while let Some(pair) = self.active_gossip.quarantine_relay_pool.pop_front() {
-            if bundle_ds_tags.contains(&pair[0].ds_tag) || bundle_ds_tags.contains(&pair[1].ds_tag)
-            {
-                remaining_relay.push_back(pair);
-                continue;
+            if pair[0].non_redeemable_test_voucher || pair[1].non_redeemable_test_voucher {
+                test_relay.push_back(pair);
+            } else {
+                live_relay.push_back(pair);
             }
-            if selected_quarantine.len() >= m_quarantine {
-                remaining_relay.push_back(pair);
-                continue;
-            }
-            let key = crate::wallet::transactions::quarantine_pair_key(&pair[0], &pair[1]);
-            if !emitted_q_keys.insert(key) {
-                continue;
-            }
-            if rng.gen_bool(0.70) {
-                let mut p0 = pair[0].clone();
-                let mut p1 = pair[1].clone();
-                p0.deletable_at = conflict_manager::NEUTRAL_WIRE_DEADLINE.to_string();
-                p1.deletable_at = conflict_manager::NEUTRAL_WIRE_DEADLINE.to_string();
-                selected_quarantine.push([p0, p1]);
+        }
+        let mut remaining_relay = VecDeque::new();
+        for mut partition in [live_relay, test_relay] {
+            while let Some(pair) = partition.pop_front() {
+                if bundle_ds_tags.contains(&pair[0].ds_tag)
+                    || bundle_ds_tags.contains(&pair[1].ds_tag)
+                {
+                    remaining_relay.push_back(pair);
+                    continue;
+                }
+                if selected_quarantine.len() >= m_quarantine {
+                    remaining_relay.push_back(pair);
+                    continue;
+                }
+                let key = crate::wallet::transactions::quarantine_pair_key(&pair[0], &pair[1]);
+                if !emitted_q_keys.insert(key) {
+                    continue;
+                }
+                if rng.gen_bool(0.70) {
+                    let mut p0 = pair[0].clone();
+                    let mut p1 = pair[1].clone();
+                    p0.deletable_at = conflict_manager::NEUTRAL_WIRE_DEADLINE.to_string();
+                    p1.deletable_at = conflict_manager::NEUTRAL_WIRE_DEADLINE.to_string();
+                    selected_quarantine.push([p0, p1]);
+                }
             }
         }
         self.active_gossip.quarantine_relay_pool = remaining_relay;

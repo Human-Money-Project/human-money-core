@@ -304,10 +304,13 @@ impl AppService {
                  equiv_proof: Option<&humoco_proto::EquivocationProof>,
                  conflict_receipts: &[LockReceipt]|
                  -> bool {
+                    if equiv_proof.is_some() {
+                        return false;
+                    }
                     if wallet.is_hop_locally_final(verification_voucher, hop_pos) {
                         return true;
                     }
-                    if equiv_proof.is_some() || committee.threshold < 2 {
+                    if committee.threshold < 2 {
                         return false;
                     }
                     let Ok(expected_child) = crate::services::crypto::decode_bs58_fixed::<32>(
@@ -316,31 +319,44 @@ impl AppService {
                     ) else {
                         return false;
                     };
-                    let Some(init_t_id) = verification_voucher
-                        .transactions
-                        .first()
-                        .map(|t| t.t_id.as_str())
-                    else {
-                        return false;
-                    };
-                    let Some(qcs) = wallet.profile.l2_quorum_certificates.get(init_t_id) else {
-                        return false;
-                    };
-                    qcs.iter().any(|qc| {
-                        qc.slot == *slot
-                            && qc.child_lock == expected_child
-                            && qc
-                                .verify_with_anchor_and_revision(
-                                    committee,
-                                    &intent_snapshot.anchor_id,
-                                    intent_snapshot.manifest.retain_until_quarter,
-                                    intent_snapshot.manifest.revision,
-                                )
-                                .is_ok()
-                            && !conflict_receipts.iter().any(|cr| {
-                                cr.slot == *slot
-                                    && qc.receipts.iter().any(|qr| qr.lock_pub == cr.lock_pub)
+                    wallet.profile.l2_send_intents.values().any(|prior| {
+                        if prior.anchor_id != intent_snapshot.anchor_id
+                            || matches!(
+                                prior.terminal_resolution,
+                                Some(IntentTerminalResolution::Conflicted { .. })
+                            )
+                        {
+                            return false;
+                        }
+                        let Some(last) = prior.entries.last() else {
+                            return false;
+                        };
+                        let Ok(last_eh) = last.entry_hash() else {
+                            return false;
+                        };
+                        if last.slot != *slot || last.child_lock != expected_child {
+                            return false;
+                        }
+                        let valid_pubs: HashSet<LockPubKey> = prior
+                            .collected_receipts
+                            .iter()
+                            .filter(|r| {
+                                r.kind == LockReceiptKind::FirstWrite
+                                    && r.slot == *slot
+                                    && r.child_lock == expected_child
+                                    && r.entry_hash == last_eh
+                                    && r.manifest_revision == intent_snapshot.manifest.revision
+                                    && r.retain_until_quarter
+                                        == intent_snapshot.manifest.retain_until_quarter
+                                    && committee.contains(&r.lock_pub)
+                                    && !conflict_receipts
+                                        .iter()
+                                        .any(|cr| cr.slot == *slot && cr.lock_pub == r.lock_pub)
+                                    && r.verify_signature()
                             })
+                            .map(|r| r.lock_pub)
+                            .collect();
+                        valid_pubs.len() >= usize::from(committee.threshold)
                     })
                 };
 

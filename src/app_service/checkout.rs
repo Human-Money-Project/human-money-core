@@ -675,7 +675,13 @@ impl AppService {
                         &bundle,
                         Some(&wallet.profile),
                     );
+                    if sidecars.equivocation_detected {
+                        return TransactionOutcome::Rollback(invalid(
+                            "L2 server equivocation or conflicting quorum certificates detected in voucher sidecars",
+                        ));
+                    }
                     let mut combined = receipts.to_vec();
+                    combined.extend(sidecars.all_slot_receipts);
                     for qc in sidecars.quorum_certificates {
                         combined.extend(qc.receipts);
                     }

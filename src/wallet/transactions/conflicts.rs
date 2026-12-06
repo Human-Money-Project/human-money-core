@@ -222,8 +222,23 @@ impl Wallet {
             .any(|q| quarantine_pair_key(&q.pair[0], &q.pair[1]) == pair_key);
         if !already_in_relay && !already_in_direct {
             const MAX_QUARANTINE_RELAY_POOL: usize = 500;
+            let incoming_is_live =
+                !p0.non_redeemable_test_voucher && !p1.non_redeemable_test_voucher;
             while self.active_gossip.quarantine_relay_pool.len() >= MAX_QUARANTINE_RELAY_POOL {
-                self.active_gossip.quarantine_relay_pool.pop_front();
+                if let Some(test_idx) =
+                    self.active_gossip
+                        .quarantine_relay_pool
+                        .iter()
+                        .position(|e| {
+                            e[0].non_redeemable_test_voucher || e[1].non_redeemable_test_voucher
+                        })
+                {
+                    self.active_gossip.quarantine_relay_pool.remove(test_idx);
+                } else if incoming_is_live {
+                    self.active_gossip.quarantine_relay_pool.pop_front();
+                } else {
+                    return;
+                }
             }
             self.active_gossip.quarantine_relay_pool.push_back([p0, p1]);
         }
@@ -250,8 +265,24 @@ impl Wallet {
         if !already_dispatched && !already_enqueued {
             const MAX_QUARANTINE_DIRECT_QUEUE: usize = 500;
             const MAX_DISPATCHED_QUARANTINE_PAIRS: usize = 1000;
-            if self.active_gossip.quarantine_direct_queue.len() >= MAX_QUARANTINE_DIRECT_QUEUE {
-                self.active_gossip.quarantine_direct_queue.remove(0);
+            let incoming_is_live =
+                !p0.non_redeemable_test_voucher && !p1.non_redeemable_test_voucher;
+            while self.active_gossip.quarantine_direct_queue.len() >= MAX_QUARANTINE_DIRECT_QUEUE {
+                if let Some(test_idx) =
+                    self.active_gossip
+                        .quarantine_direct_queue
+                        .iter()
+                        .position(|q| {
+                            q.pair[0].non_redeemable_test_voucher
+                                || q.pair[1].non_redeemable_test_voucher
+                        })
+                {
+                    self.active_gossip.quarantine_direct_queue.remove(test_idx);
+                } else if incoming_is_live {
+                    self.active_gossip.quarantine_direct_queue.remove(0);
+                } else {
+                    return;
+                }
             }
             self.active_gossip.quarantine_direct_queue.push(
                 crate::models::conflict::QuarantineEntry {
@@ -884,5 +915,67 @@ impl Wallet {
                 ));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod review_pass_unit_tests {
+    use crate::models::conflict::TransactionFingerprint;
+    use crate::test_utils::{self, ACTORS, make_signed_fingerprint, sign_fingerprint_in_place};
+
+    fn mk_fp(ds: &str, tid: &str, is_test: bool) -> TransactionFingerprint {
+        let mut fp = make_signed_fingerprint(ds, tid, 0);
+        if is_test {
+            fp.non_redeemable_test_voucher = true;
+            sign_fingerprint_in_place(&mut fp);
+        }
+        fp
+    }
+
+    #[test]
+    fn r2_3_test_conflict_pairs_never_evict_live_pairs_in_quarantine_queues() {
+        let mut w = test_utils::setup_in_memory_wallet(&ACTORS.alice.identity);
+        let mk_ds = |i: u16| {
+            let mut raw = vec![(i >> 8) as u8; 16];
+            raw.extend([(i & 0xff) as u8; 16]);
+            bs58::encode(raw).into_string()
+        };
+
+        let d_live = mk_ds(1);
+        w.enqueue_quarantine_direct_pair(
+            mk_fp(&d_live, "dl1", false),
+            mk_fp(&d_live, "dl2", false),
+        );
+        for i in 2..=520u16 {
+            let ds = mk_ds(i);
+            w.enqueue_quarantine_direct_pair(
+                mk_fp(&ds, &format!("dt1-{i}"), true),
+                mk_fp(&ds, &format!("dt2-{i}"), true),
+            );
+        }
+        assert!(
+            w.active_gossip
+                .quarantine_direct_queue
+                .iter()
+                .any(|q| !q.pair[0].non_redeemable_test_voucher && q.pair[0].ds_tag == d_live),
+            "R2-3: Live quarantine_direct_queue pair must not be evicted by Test pairs"
+        );
+
+        let r_live = mk_ds(999);
+        w.enqueue_quarantine_relay_pair(mk_fp(&r_live, "rl1", false), mk_fp(&r_live, "rl2", false));
+        for i in 1000..=1520u16 {
+            let ds = mk_ds(i);
+            w.enqueue_quarantine_relay_pair(
+                mk_fp(&ds, &format!("rt1-{i}"), true),
+                mk_fp(&ds, &format!("rt2-{i}"), true),
+            );
+        }
+        assert!(
+            w.active_gossip
+                .quarantine_relay_pool
+                .iter()
+                .any(|p| !p[0].non_redeemable_test_voucher && p[0].ds_tag == r_live),
+            "R2-3: Live quarantine_relay_pool pair must not be evicted by Test pairs"
+        );
     }
 }

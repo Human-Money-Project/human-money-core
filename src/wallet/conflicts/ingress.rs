@@ -135,16 +135,16 @@ impl Wallet {
             if !eph_pub.is_empty() {
                 bindings
                     .ephs_by_ds_tag
-                    .entry(tag.to_string())
+                    .entry((tag.to_string(), is_test))
                     .or_default()
-                    .insert((eph_pub.to_string(), is_test));
+                    .insert(eph_pub.to_string());
             }
             if !commitment_c.is_empty() && commitment_c != none {
                 bindings
                     .by_ds_tag
-                    .entry(tag.to_string())
+                    .entry((tag.to_string(), is_test))
                     .or_default()
-                    .insert((eph_pub.to_string(), commitment_c.to_string(), is_test));
+                    .insert((eph_pub.to_string(), commitment_c.to_string()));
                 if let (Ok(eph_bytes), Ok(c_bytes)) = (
                     crate::services::crypto::decode_bs58_fixed::<32>(
                         eph_pub,
@@ -154,9 +154,9 @@ impl Wallet {
                 ) {
                     bindings
                         .by_eph_hash
-                        .entry(crate::services::crypto::get_hash(eph_bytes))
+                        .entry((crate::services::crypto::get_hash(eph_bytes), is_test))
                         .or_default()
-                        .insert((crate::services::crypto::get_hash(c_bytes), is_test));
+                        .insert(crate::services::crypto::get_hash(c_bytes));
                 }
             }
         }
@@ -172,9 +172,9 @@ impl Wallet {
             {
                 bindings
                     .by_eph_hash
-                    .entry(eh.clone())
+                    .entry((eh.clone(), is_test))
                     .or_default()
-                    .insert((ch.clone(), is_test));
+                    .insert(ch.clone());
             }
         }
         for instance in self.voucher_store.vouchers.values() {
@@ -248,10 +248,8 @@ impl Wallet {
                     .map(move |f| (tag.clone(), f.non_redeemable_test_voucher))
             })
             .collect();
-        for (tag, ephs) in &local_bindings.ephs_by_ds_tag {
-            for (_, is_test) in ephs {
-                local_keys.insert((tag.clone(), *is_test));
-            }
+        for (tag, is_test) in local_bindings.ephs_by_ds_tag.keys() {
+            local_keys.insert((tag.clone(), *is_test));
         }
         conflict_manager::insert_foreign_fingerprint_with_rolling_eviction(
             &mut self.known_fingerprints,
@@ -279,6 +277,21 @@ impl Wallet {
                 self.causal_floor_for_fork(ds, eph, c, entry.proof.non_redeemable_test_voucher)
             });
             if let Some(existing) = self.proof_store.proofs.get_mut(&entry.proof.proof_id) {
+                conflict_manager::merge_proof_of_double_spend(
+                    &mut existing.proof,
+                    entry.proof,
+                    &local_t_ids,
+                    local_identity,
+                    floor,
+                )
+                .map_err(|err| {
+                    log::warn!(
+                        "Failed to merge local double-spend proof '{}': {:?}",
+                        existing.proof.proof_id,
+                        err
+                    );
+                    err
+                })?;
                 if matches!(
                     entry.conflict_role,
                     crate::models::conflict::ConflictRole::Victim
@@ -293,21 +306,7 @@ impl Wallet {
                     existing.origin,
                     crate::models::conflict::ProofOrigin::GossipWitness { .. }
                 ) {
-                    existing.origin = entry.origin.clone();
-                }
-                if let Err(err) = conflict_manager::merge_proof_of_double_spend(
-                    &mut existing.proof,
-                    entry.proof,
-                    &local_t_ids,
-                    local_identity,
-                    floor,
-                ) {
-                    log::warn!(
-                        "Failed to merge local double-spend proof '{}': {:?}",
-                        existing.proof.proof_id,
-                        err
-                    );
-                    return Err(err);
+                    existing.origin = entry.origin;
                 }
             }
             return Ok(());
@@ -355,6 +354,13 @@ impl Wallet {
                 .unwrap_or((i64::MIN, 0))
         };
 
+        let is_gossip_witness = |e: &crate::models::conflict::ProofStoreEntry| {
+            matches!(
+                e.origin,
+                crate::models::conflict::ProofOrigin::GossipWitness { .. }
+            )
+        };
+
         if !self.proof_store.proofs.contains_key(&entry.proof.proof_id) {
             let new_base = base_tier(&entry);
             let new_live = live_rank(&entry);
@@ -362,8 +368,8 @@ impl Wallet {
             let new_ts = ts_key(&entry.proof.report_timestamp);
             let mut to_evict: Vec<String> = Vec::new();
 
-            if new_base == 2 {
-                type EvictionKey = (u8, (i64, u32));
+            if is_gossip_witness(&entry) {
+                type EvictionKey = (u8, u8, (i64, u32));
                 type EvictionCandidate = (String, EvictionKey);
                 let find_oldest =
                     |to_evict: &[String],
@@ -376,7 +382,11 @@ impl Wallet {
                                 continue;
                             }
                             count += 1;
-                            let k = (live_rank(e), ts_key(&e.proof.report_timestamp));
+                            let k = (
+                                live_rank(e),
+                                base_tier(e),
+                                ts_key(&e.proof.report_timestamp),
+                            );
                             if oldest
                                 .as_ref()
                                 .is_none_or(|(oid, ok)| (&k, id.as_str()) < (ok, oid.as_str()))
@@ -396,7 +406,7 @@ impl Wallet {
                         if count >= cap
                             && let Some((oid, ov_key)) = oldest
                         {
-                            if (new_live, new_ts) <= ov_key {
+                            if (new_live, new_base, new_ts) <= ov_key {
                                 return false;
                             }
                             to_evict.push(oid);
@@ -409,7 +419,7 @@ impl Wallet {
                     via_sender: Some(sender),
                 } = &entry.origin
                     && !check_cap(MAX_GOSSIP_WITNESS_PER_SENDER, &mut to_evict, &|e| {
-                        base_tier(e) == 2
+                        is_gossip_witness(e)
                             && matches!(
                                 &e.origin,
                                 crate::models::conflict::ProofOrigin::GossipWitness {
@@ -423,14 +433,14 @@ impl Wallet {
 
                 // 2. Per-offender witness cap (`MAX_GOSSIP_WITNESS_PER_OFFENDER = 2`)
                 if !check_cap(MAX_GOSSIP_WITNESS_PER_OFFENDER, &mut to_evict, &|e| {
-                    base_tier(e) == 2 && e.proof.offender_id == entry.proof.offender_id
+                    is_gossip_witness(e) && e.proof.offender_id == entry.proof.offender_id
                 }) {
                     return;
                 }
 
                 // 3. Dedicated witness pool ceiling (`MAX_GOSSIP_WITNESS_PROOFS = 500`)
                 if !check_cap(MAX_GOSSIP_WITNESS_PROOFS, &mut to_evict, &|e| {
-                    base_tier(e) == 2
+                    is_gossip_witness(e)
                 }) {
                     return;
                 }
@@ -1106,29 +1116,34 @@ impl Wallet {
 
         // --- SECURITY GATE 4: cryptographically verify conflicting transactions ---
         let mut layer2_voucher_id: Option<String> = None;
-        let mut local_is_test: Option<bool> = None;
         for instance in self.voucher_store.vouchers.values() {
             let v_test = instance.voucher.non_redeemable_test_voucher;
-            if instance
-                .voucher
-                .transactions
-                .iter()
-                .any(|tx| matches_local_tx_or_fork(tx, v_test))
-            {
-                local_is_test = Some(v_test);
-                if let Ok(vid) =
-                    crate::services::l2_gateway::extract_layer2_voucher_id(&instance.voucher)
-                {
-                    layer2_voucher_id = Some(vid);
-                }
-                break;
+            let matches_ds_or_fork = instance.voucher.transactions.iter().any(|tx| {
+                matches_local_tx_or_fork(tx, true)
+                    || matches_local_tx_or_fork(tx, false)
+                    || tx
+                        .trap_data
+                        .as_ref()
+                        .is_some_and(|td| td.ds_tag == proof.ds_tag)
+            });
+            if matches_ds_or_fork && v_test != proof.non_redeemable_test_voucher {
+                return Err(VoucherCoreError::ProofImport(
+                    "Cannot import proof: non_redeemable_test_voucher Test/Live realm mismatches local voucher."
+                        .to_string(),
+                ));
             }
-        }
-        if local_is_test.is_some_and(|v| v != proof.non_redeemable_test_voucher) {
-            return Err(VoucherCoreError::ProofImport(
-                "Cannot import proof: non_redeemable_test_voucher mismatches local voucher."
-                    .to_string(),
-            ));
+            if v_test == proof.non_redeemable_test_voucher
+                && instance
+                    .voucher
+                    .transactions
+                    .iter()
+                    .any(|tx| matches_local_tx_or_fork(tx, v_test))
+                && layer2_voucher_id.is_none()
+                && let Ok(vid) =
+                    crate::services::l2_gateway::extract_layer2_voucher_id(&instance.voucher)
+            {
+                layer2_voucher_id = Some(vid);
+            }
         }
 
         enum VerificationOutcome {
@@ -1520,9 +1535,6 @@ impl Wallet {
                 .proofs
                 .get_mut(&proof_id)
                 .expect("checked contains_key above");
-            if matches!(conflict_role, crate::models::conflict::ConflictRole::Victim) {
-                existing.conflict_role = crate::models::conflict::ConflictRole::Victim;
-            }
             let _ = conflict_manager::merge_proof_of_double_spend(
                 &mut existing.proof,
                 proof,
@@ -1530,6 +1542,15 @@ impl Wallet {
                 local_identity,
                 causal_floor,
             )?;
+            if matches!(conflict_role, crate::models::conflict::ConflictRole::Victim) {
+                existing.conflict_role = crate::models::conflict::ConflictRole::Victim;
+            }
+            if matches!(
+                existing.origin,
+                crate::models::conflict::ProofOrigin::GossipWitness { .. }
+            ) {
+                existing.origin = crate::models::conflict::ProofOrigin::Imported;
+            }
             let added_endorsements = merge_verified_endorsements(
                 &mut existing.proof.resolutions,
                 verified_incoming,
@@ -2252,10 +2273,8 @@ impl Wallet {
                     }),
             )
             .collect();
-        for (tag, ephs) in &local_input_bindings.ephs_by_ds_tag {
-            for (_, is_test) in ephs {
-                local_keys.insert((tag.clone(), *is_test));
-            }
+        for (tag, is_test) in local_input_bindings.ephs_by_ds_tag.keys() {
+            local_keys.insert((tag.clone(), *is_test));
         }
 
         for fp in forwarded_fingerprints {
@@ -2344,21 +2363,7 @@ impl Wallet {
             conflict_manager::assign_local_retention_to_wire_entry(&mut p0);
             conflict_manager::assign_local_retention_to_wire_entry(&mut p1);
 
-            let is_duplicate_pair = self.active_gossip.quarantine_relay_pool.iter().any(|e| {
-                (conflict_manager::same_spend_evidence(&e[0], f1)
-                    && conflict_manager::same_spend_evidence(&e[1], f2))
-                    || (conflict_manager::same_spend_evidence(&e[0], f2)
-                        && conflict_manager::same_spend_evidence(&e[1], f1))
-            });
-            if !is_duplicate_pair {
-                const MAX_QUARANTINE_RELAY_POOL: usize = 500;
-                while self.active_gossip.quarantine_relay_pool.len() >= MAX_QUARANTINE_RELAY_POOL {
-                    self.active_gossip.quarantine_relay_pool.pop_front();
-                }
-                self.active_gossip
-                    .quarantine_relay_pool
-                    .push_back([p0.clone(), p1.clone()]);
-            }
+            self.enqueue_quarantine_relay_pair(p0.clone(), p1.clone());
 
             // AUDIT-01-V051-05 / #15: Record in foreign fingerprints archive via rolling eviction
             for p in [p0, p1] {
@@ -3788,6 +3793,145 @@ mod block_3f_tests {
         assert!(
             matches!(err, VoucherCoreError::ProofImport(_)),
             "#17b: Merging proofs with differing non_redeemable_test_voucher MUST fail, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn r2_1_local_input_bindings_unsolicited_test_cannot_poison_live_and_blocks_test() {
+        let mut w = crate::test_utils::setup_in_memory_wallet(&ACTORS.alice.identity);
+        let shared_ds = bs58::encode([0x11; 32]).into_string();
+        let live_ds = bs58::encode([0x12; 32]).into_string();
+        let eph_sk = crate::test_utils::bound_test_key(&ACTORS.alice.identity.signing_key);
+        let eph_pub = bs58::encode(eph_sk.verifying_key().to_bytes()).into_string();
+
+        // Case A: Wallet holds an unsolicited Test decoy using `shared_ds` (no local Live entry on `shared_ds`).
+        let mut test_decoy = crate::test_utils::make_signed_fingerprint(&shared_ds, "test-t1", 0);
+        test_decoy.non_redeemable_test_voucher = true;
+        let test_c = test_decoy.commitment_c.clone();
+        w.known_fingerprints
+            .local_history
+            .insert(shared_ds.clone(), vec![test_decoy]);
+
+        // Case B: Wallet holds a genuine Live voucher on `live_ds`.
+        let live_fp = crate::test_utils::make_signed_fingerprint(&live_ds, "live-t1", 0);
+        w.own_fingerprints
+            .history
+            .insert(live_ds.clone(), vec![live_fp]);
+
+        let bindings = w.collect_local_input_bindings();
+        let live_actual = &w.own_fingerprints.history[&live_ds][0];
+        assert!(
+            bindings.allows(&shared_ds, &eph_pub, &test_c, false),
+            "R2-1: unsolicited Test decoy must never poison or block Live bindings on shared ds_tag"
+        );
+        assert!(
+            !bindings.allows(
+                &live_ds,
+                &live_actual.sender_ephemeral_pub,
+                &live_actual.commitment_c,
+                true
+            ),
+            "R2-1: Test evidence colliding with existing Live ds_tag must be rejected"
+        );
+    }
+
+    #[test]
+    fn r2_4_failed_proof_merge_does_not_mutate_role_or_origin() {
+        let mut w = crate::test_utils::setup_in_memory_wallet(&ACTORS.alice.identity);
+        let mut proof = crate::services::conflict_manager::create_proof_of_double_spend(
+            ACTORS.bob.user_id.clone(),
+            bs58::encode([1u8; 32]).into_string(),
+            bs58::encode([0xA4; 32]).into_string(),
+            vec![],
+            "2099-01-01T00:00:00Z".into(),
+            &ACTORS.charlie.identity,
+            false,
+        )
+        .unwrap();
+        proof.fingerprints = vec![crate::test_utils::make_signed_fingerprint(
+            &proof.ds_tag,
+            "fp1",
+            0,
+        )];
+        let pid = proof.proof_id.clone();
+        w.proof_store.proofs.insert(
+            pid.clone(),
+            crate::models::conflict::ProofStoreEntry {
+                proof: proof.clone(),
+                local_override: false,
+                local_note: None,
+                conflict_role: crate::models::conflict::ConflictRole::Witness,
+                origin: crate::models::conflict::ProofOrigin::GossipWitness {
+                    via_sender: Some("did:key:s1".into()),
+                },
+            },
+        );
+        // Flip test flag under same proof_id so merge_proof_of_double_spend returns Err
+        let mut mismatch = proof;
+        mismatch.non_redeemable_test_voucher = true;
+        let err = w
+            .insert_or_merge_local_proof(
+                crate::models::conflict::ProofStoreEntry {
+                    proof: mismatch,
+                    local_override: false,
+                    local_note: None,
+                    conflict_role: crate::models::conflict::ConflictRole::Victim,
+                    origin: crate::models::conflict::ProofOrigin::Local,
+                },
+                Some(&ACTORS.alice.identity),
+            )
+            .expect_err("realm mismatch merge must fail");
+        assert!(matches!(err, VoucherCoreError::ProofImport(_)));
+        let stored = &w.proof_store.proofs[&pid];
+        assert!(matches!(
+            stored.conflict_role,
+            crate::models::conflict::ConflictRole::Witness
+        ));
+        assert!(matches!(
+            stored.origin,
+            crate::models::conflict::ProofOrigin::GossipWitness { .. }
+        ));
+    }
+
+    #[test]
+    fn r2_5_ephemeral_gossip_witness_enforces_sandbox_caps() {
+        let mut w = crate::test_utils::setup_in_memory_wallet(&ACTORS.alice.identity);
+        for idx in 1..=20u8 {
+            let ds = bs58::encode([idx; 32]).into_string();
+            let off = format!(
+                "ephemeral:{}",
+                crate::services::crypto::get_hash_from_slices(&[&[idx]])
+            );
+            let mut proof = crate::services::conflict_manager::create_proof_of_double_spend(
+                off.clone(),
+                bs58::encode([0x10; 32]).into_string(),
+                ds.clone(),
+                vec![],
+                "2099-01-01T00:00:00Z".into(),
+                &ACTORS.charlie.identity,
+                false,
+            )
+            .unwrap();
+            proof.offender_id = off;
+            proof.proof_id = format!("eph-proof-{idx}");
+            w.insert_or_merge_local_proof(
+                crate::models::conflict::ProofStoreEntry {
+                    proof,
+                    local_override: false,
+                    local_note: None,
+                    conflict_role: crate::models::conflict::ConflictRole::Witness,
+                    origin: crate::models::conflict::ProofOrigin::GossipWitness {
+                        via_sender: Some("did:key:sybil-courier".into()),
+                    },
+                },
+                Some(&ACTORS.alice.identity),
+            )
+            .unwrap();
+        }
+        assert!(
+            w.proof_store.proofs.len() <= 16,
+            "R2-5: expected <= 16 ephemeral witness proofs per sender, got {}",
+            w.proof_store.proofs.len()
         );
     }
 }

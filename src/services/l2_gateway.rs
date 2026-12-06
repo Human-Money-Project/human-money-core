@@ -879,6 +879,46 @@ fn merge_quorum_certificates_inner(
         }
     }
 
+    // R1-F2: Reject competing quorum groups `(child_lock, entry_hash)` on the same slot ACROSS
+    // revisions before mutating `target`.
+    type SlotQuorumBranchesMap =
+        std::collections::HashMap<[u8; 32], std::collections::HashSet<([u8; 32], [u8; 32])>>;
+    let mut quorum_branches_by_slot: SlotQuorumBranchesMap = std::collections::HashMap::new();
+    for existing_qc in target.iter() {
+        if let Ok(rev) = existing_qc.manifest_revision()
+            && let Ok(committee) = manifest.committee_for_revision(rev)
+            && (rev == manifest.revision || committee.threshold >= 2)
+            && existing_qc.receipts.len() >= usize::from(committee.threshold)
+            && let Some(first) = existing_qc.receipts.first()
+        {
+            quorum_branches_by_slot
+                .entry(existing_qc.slot)
+                .or_default()
+                .insert((first.child_lock, first.entry_hash));
+        }
+    }
+    for ((slot, child_lock, rev, entry_hash), valid_rs) in &verified_groups {
+        if let Ok(committee) = manifest.committee_for_revision(*rev)
+            && (*rev == manifest.revision || committee.threshold >= 2)
+            && valid_rs.len() >= usize::from(committee.threshold)
+        {
+            quorum_branches_by_slot
+                .entry(*slot)
+                .or_default()
+                .insert((*child_lock, *entry_hash));
+        }
+    }
+    for (slot, branches) in quorum_branches_by_slot {
+        if branches.len() > 1 {
+            return Err(VoucherCoreError::Validation(
+                crate::error::ValidationError::SecurityViolation(format!(
+                    "Conflicting L2 quorum certificates across revisions on slot {}",
+                    hex::encode(slot)
+                )),
+            ));
+        }
+    }
+
     for ((slot, child_lock, rev, entry_hash), valid_rs) in verified_groups {
         let Ok(committee) = manifest.committee_for_revision(rev) else {
             continue;
@@ -1284,6 +1324,8 @@ pub struct VerifiedVoucherL2Sidecars {
     pub causal_outputs: BTreeMap<String, CausalOutputProof>,
     pub quorum_certificates: Vec<QuorumCertificate>,
     pub genesis_tickets: Vec<GenesisTicket>,
+    pub equivocation_detected: bool,
+    pub all_slot_receipts: Vec<LockReceipt>,
 }
 
 fn verified_root_mig_sig_for_voucher(
@@ -1359,26 +1401,51 @@ pub fn merge_verified_voucher_l2_sidecars(
         .collect();
     let max_certs = crate::services::bundle_processor::MAX_QUORUM_CERTIFICATES_PER_VOUCHER;
     let mut quorum_certificates = Vec::new();
-    if let Some(profile_qcs) =
-        profile.and_then(|p| init_tid.and_then(|id| p.l2_quorum_certificates.get(id)))
-    {
-        let _ = merge_existing_quorum_certificates(
+    let mut all_slot_receipts: Vec<LockReceipt> = Vec::new();
+    let mut equivocation_detected = false;
+    let profile_qcs_opt =
+        profile.and_then(|p| init_tid.and_then(|id| p.l2_quorum_certificates.get(id)));
+    if let Some(profile_qcs) = profile_qcs_opt {
+        for qc in profile_qcs {
+            if voucher_slots.contains(&qc.slot) {
+                all_slot_receipts.extend(qc.receipts.iter().cloned());
+            }
+        }
+        if merge_existing_quorum_certificates(
             &mut quorum_certificates,
             profile_qcs,
             manifest,
             anchor_id,
             Some(&voucher_slots),
             max_certs,
-        );
+        )
+        .is_err()
+        {
+            equivocation_detected = true;
+        }
     }
-    let _ = merge_existing_quorum_certificates(
+    for qc in &bundle.quorum_certificates {
+        if voucher_slots.contains(&qc.slot) {
+            all_slot_receipts.extend(qc.receipts.iter().cloned());
+        }
+    }
+    if merge_existing_quorum_certificates(
         &mut quorum_certificates,
         &bundle.quorum_certificates,
         manifest,
         anchor_id,
         Some(&voucher_slots),
         max_certs,
-    );
+    )
+    .is_err()
+    {
+        equivocation_detected = true;
+    }
+    if detect_equivocation(&all_slot_receipts).is_some()
+        || has_cross_revision_quorum_conflict(&all_slot_receipts, manifest)
+    {
+        equivocation_detected = true;
+    }
 
     let valid_tickets: Vec<GenesisTicket> = {
         let mut combined_candidates = Vec::new();
@@ -1395,6 +1462,8 @@ pub fn merge_verified_voucher_l2_sidecars(
         causal_outputs,
         quorum_certificates,
         genesis_tickets,
+        equivocation_detected,
+        all_slot_receipts,
     }
 }
 
@@ -2192,6 +2261,47 @@ pub fn filter_valid_genesis_tickets_for_voucher(
     select_outbound_tickets_for_manifest_and_slots(tickets, anchor_id, manifest, &[root_slot])
 }
 
+/// Scans verified receipts across all manifest revisions for any `slot` that achieved
+/// quorum for two distinct `(child_lock, entry_hash)` pairs across active or historical revisions.
+fn has_cross_revision_quorum_conflict(
+    all_revision_receipts: &[LockReceipt],
+    manifest: &AnchorManifest,
+) -> bool {
+    type RevBranchKey = (u64, [u8; 32], [u8; 32]);
+    type RevBranchPubsMap =
+        std::collections::HashMap<RevBranchKey, std::collections::HashSet<LockPubKey>>;
+    let mut by_slot_rev_branch: std::collections::HashMap<[u8; 32], RevBranchPubsMap> =
+        std::collections::HashMap::new();
+    for r in all_revision_receipts {
+        if r.kind != LockReceiptKind::FirstWrite
+            || r.write_seq == 0
+            || r.recipient_nonce == [0u8; 32]
+            || r.retain_until_quarter != manifest.retain_until_quarter
+        {
+            continue;
+        }
+        by_slot_rev_branch
+            .entry(r.slot)
+            .or_default()
+            .entry((r.manifest_revision, r.child_lock, r.entry_hash))
+            .or_default()
+            .insert(r.lock_pub);
+    }
+    by_slot_rev_branch.into_values().any(|rev_branches| {
+        let mut distinct_quorum_pairs: std::collections::HashSet<([u8; 32], [u8; 32])> =
+            std::collections::HashSet::new();
+        for ((rev, child_lock, entry_hash), pubs) in rev_branches {
+            if let Ok(committee) = manifest.committee_for_revision(rev)
+                && (rev == manifest.revision || committee.threshold >= 2)
+                && pubs.len() >= usize::from(committee.threshold)
+            {
+                distinct_quorum_pairs.insert((child_lock, entry_hash));
+            }
+        }
+        distinct_quorum_pairs.len() > 1
+    })
+}
+
 /// Scans `receipts` for two validly signed `FirstWrite` claims by the same `lock_pub` on the
 /// same `slot` and `manifest_revision` committing distinct `(child_lock, entry_hash)` values.
 pub fn detect_equivocation(receipts: &[LockReceipt]) -> Option<EquivocationProof> {
@@ -2327,6 +2437,34 @@ fn slot_is_green_healed(
                 .insert(r.lock_pub);
         }
     }
+    // R1-F2: Before declaring `slot` green-healed from either active or historical revisions,
+    // verify that NO revision carries a quorum for a conflicting `(child_lock, entry_hash)` pair.
+    let mut quorum_branches: std::collections::HashSet<([u8; 32], [u8; 32])> =
+        std::collections::HashSet::new();
+    for (pair, pubs) in &active_by_group {
+        if pubs.len() >= usize::from(active_committee.threshold) {
+            quorum_branches.insert(*pair);
+        }
+    }
+    for (rev, groups) in &hist_by_rev {
+        if let Ok(hist_committee) = manifest.committee_for_revision(*rev)
+            && hist_committee.threshold >= 2
+        {
+            for (pair, pubs) in groups {
+                if pubs.len() >= usize::from(hist_committee.threshold) {
+                    quorum_branches.insert(*pair);
+                }
+            }
+        }
+    }
+    if quorum_branches.len() > 1
+        || quorum_branches
+            .iter()
+            .any(|(child_lock, _)| child_lock != expected_child)
+    {
+        return false;
+    }
+
     if group_passes_green_rule(
         &active_by_group,
         expected_child,
@@ -2427,7 +2565,9 @@ pub fn evaluate_bundle_checkout(
 
     let all_revision_receipts =
         filter_verified_all_revision_receipts(receipts, manifest, &anchor_id, &hop_expected_child);
-    if detect_equivocation(&all_revision_receipts).is_some() {
+    if detect_equivocation(&all_revision_receipts).is_some()
+        || has_cross_revision_quorum_conflict(&all_revision_receipts, manifest)
+    {
         return L2ProcessingOutcome::Quarantined {
             reason: "server equivocation detected during checkout".to_string(),
         };
@@ -2626,7 +2766,9 @@ pub fn collect_green_finalized_hops(
     }
     let all_revision_receipts =
         filter_verified_all_revision_receipts(receipts, manifest, &anchor_id, &hop_expected_child);
-    if detect_equivocation(&all_revision_receipts).is_some() {
+    if detect_equivocation(&all_revision_receipts).is_some()
+        || has_cross_revision_quorum_conflict(&all_revision_receipts, manifest)
+    {
         return Vec::new();
     }
     let trusted_set: std::collections::HashSet<LockPubKey> =
