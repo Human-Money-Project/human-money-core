@@ -419,34 +419,47 @@ fn test_cli_snapshot_offline_double_spend_and_conflict_commands() {
     let tmp = TempDir::new().expect("create temp dir");
     let cli = CliRunner::new(tmp.path().to_path_buf());
 
-    // 1. Create Alice, Bob, Charlie, Dave
-    for name in &["Alice", "Bob", "Charlie", "Dave"] {
-        cli.create_simple_profile(name, "1");
+    // 1. Create Alice, Bob, Charlie, Dave + two gender-balanced Minuto guarantors
+    for (name, gender) in &[
+        ("Alice", "1"),
+        ("Bob", "1"),
+        ("Charlie", "1"),
+        ("Dave", "1"),
+        ("GuarantorM", "1"),
+        ("GuarantorF", "2"),
+    ] {
+        cli.create_simple_profile(name, gender);
     }
 
-    // 2. Alice creates a FreeTaler voucher (50.00, test-only enforced, immediately Active)
+    // 2. Alice creates a live Minuto voucher (50, endorsed to Active so KnownOffender applies)
     let created = cli.run_ok(&[
         "voucher",
         "create",
         "--profile",
         "Alice",
         "--standard",
-        "freetaler",
+        "minuto",
         "--amount",
-        "50.00",
+        "50",
         "--validity",
-        "P1Y",
-        "--test-voucher",
+        "P3Y",
     ]);
-    assert_eq!(created["status"], "Active");
+    let local_id = created["local_instance_id"]
+        .as_str()
+        .expect("local_instance_id")
+        .to_string();
+    cli.endorse_and_attach_guarantor(tmp.path(), "Alice", &local_id, "GuarantorM", "m");
+    let attached_f =
+        cli.endorse_and_attach_guarantor(tmp.path(), "Alice", &local_id, "GuarantorF", "f");
+    assert_eq!(attached_f["status"], "Active");
 
-    // Alice transfers 50.00 to Bob
+    // Alice transfers 50 Minuto to Bob
     let ab_bundle = tmp.path().join("ab.humoco");
-    cli.send_and_receive(&ab_bundle, "Alice", "Bob", "freetaler", "50.00");
+    cli.send_and_receive(&ab_bundle, "Alice", "Bob", "minuto", "50");
 
-    // Confirm Bob has 50.00 active balance
+    // Confirm Bob has 50 active balance
     let bob_bal1 = cli.run_ok(&["balance", "--profile", "Bob"]);
-    assert_eq!(bob_bal1[0]["total_amount"], "50.00");
+    assert_eq!(bob_bal1[0]["total_amount"], "50");
 
     // 3. Bob creates a snapshot before spending
     cli.run_ok(&[
@@ -458,12 +471,12 @@ fn test_cli_snapshot_offline_double_spend_and_conflict_commands() {
         "before_spend",
     ]);
 
-    // 4. Branch 1: Bob sends 50.00 to Charlie
+    // 4. Branch 1: Bob sends 50 to Charlie
     let tx1_path = tmp.path().join("tx1.humoco");
-    cli.send_and_receive(&tx1_path, "Bob", "Charlie", "freetaler", "50.00");
+    cli.send_and_receive(&tx1_path, "Bob", "Charlie", "minuto", "50");
 
     let charlie_bal1 = cli.run_ok(&["balance", "--profile", "Charlie"]);
-    assert_eq!(charlie_bal1[0]["total_amount"], "50.00");
+    assert_eq!(charlie_bal1[0]["total_amount"], "50");
 
     // 5. Restore Bob's state to before_spend snapshot
     cli.run_ok(&[
@@ -475,11 +488,11 @@ fn test_cli_snapshot_offline_double_spend_and_conflict_commands() {
         "before_spend",
     ]);
 
-    // Bob now has 50.00 active balance again
+    // Bob now has 50 active balance again
     let bob_bal2 = cli.run_ok(&["balance", "--profile", "Bob"]);
-    assert_eq!(bob_bal2[0]["total_amount"], "50.00");
+    assert_eq!(bob_bal2[0]["total_amount"], "50");
 
-    // 6. Branch 2 (Double Spend): Bob spends the same 50.00 voucher again to Charlie
+    // 6. Branch 2 (Double Spend): Bob spends the same 50 voucher again to Charlie
     let tx2_path = tmp.path().join("tx2.humoco");
     cli.run_ok(&[
         "tx",
@@ -489,9 +502,9 @@ fn test_cli_snapshot_offline_double_spend_and_conflict_commands() {
         "--to",
         "Charlie",
         "--standard",
-        "freetaler",
+        "minuto",
         "--amount",
-        "50.00",
+        "50",
         "--out",
         tx2_path.to_str().unwrap(),
     ]);

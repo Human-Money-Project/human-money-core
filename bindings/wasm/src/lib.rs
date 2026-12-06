@@ -3,6 +3,8 @@
 //! WebAssembly bindings for `human_money_core`.
 //! Exposes cryptographic functions, standard definition signing, TOML canonicalization,
 //! and browser-side CEL expression syntax validation.
+// DESIGN INTENT (not a vulnerability): Pure-Rust WASM bindings omit filesystem/SQLite/network
+// wallet state intentionally; host web clients inject storage & transport externally.
 
 use human_money_core::{
     MnemonicLanguage,
@@ -55,6 +57,7 @@ pub struct StandardSummary {
     pub allow_partial_transfers: bool,
     pub balances_are_summable: bool,
     pub amount_decimal_places: u8,
+    pub min_transfer_amount: Option<String>,
     pub privacy_mode: String,
     pub allowed_t_types: Vec<String>,
     pub test_only: bool,
@@ -330,6 +333,7 @@ pub fn parse_and_diagnose_standard(raw_input: &str) -> Result<String, JsError> {
             allow_partial_transfers: standard.immutable.features.allow_partial_transfers,
             balances_are_summable: standard.immutable.features.balances_are_summable,
             amount_decimal_places: standard.immutable.features.amount_decimal_places,
+            min_transfer_amount: standard.immutable.features.min_transfer_amount.clone(),
             privacy_mode: serde_json::to_value(standard.immutable.features.privacy_mode)
                 .ok()
                 .and_then(|v| v.as_str().map(|s| s.to_string()))
@@ -732,5 +736,26 @@ name = "Future Standard"
         let verified_json = verify_standard(&parsed.toml).unwrap();
         let verified: VerifyStandardResult = serde_json::from_str(&verified_json).unwrap();
         assert!(verified.valid);
+    }
+
+    #[test]
+    fn test_s3_7_standard_summary_exposes_min_transfer_amount() {
+        let mut toml_sample =
+            include_str!("../../../voucher_standards/minuto_v1/standard.toml").to_string();
+        if !toml_sample.contains("min_transfer_amount") {
+            toml_sample = toml_sample.replacen(
+                "allow_partial_transfers = true",
+                "allow_partial_transfers = true\nmin_transfer_amount = \"10\"",
+                1,
+            );
+        }
+        let diag_json = parse_and_diagnose_standard(&toml_sample).unwrap();
+        let diag: StandardDiagnosticResult = serde_json::from_str(&diag_json).unwrap();
+        let summary = diag.summary.expect("summary must be populated");
+        assert_eq!(
+            summary.min_transfer_amount.as_deref(),
+            Some("10"),
+            "StandardSummary must expose exact min_transfer_amount when set in standard"
+        );
     }
 }

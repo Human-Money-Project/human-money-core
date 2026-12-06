@@ -6,8 +6,8 @@ mod tests {
     use crate::VoucherStatus;
     use crate::error::{ValidationError, VoucherCoreError};
     use crate::models::conflict::{
-        ActiveGossipState, ConflictRole, DirectEntry, ProofOfDoubleSpend, ProofStoreEntry,
-        QuarantineEntry, TransactionFingerprint,
+        ActiveGossipState, ConflictRole, DirectEntry, ProofOfDoubleSpend, ProofOrigin,
+        ProofStoreEntry, QuarantineEntry, TransactionFingerprint,
     };
     use crate::models::profile::TransactionBundleHeader;
     use crate::models::voucher::{Transaction, Voucher};
@@ -59,6 +59,7 @@ mod tests {
             let eph = bs58::encode([i as u8 + 1; 32]).into_string();
             let prev = bs58::encode([i as u8; 32]).into_string();
             let tid = bs58::encode([i as u8 + 50; 32]).into_string();
+            let ds_tag = crate::services::crypto::get_ds_tag(&prev, &eph).unwrap();
             voucher.transactions.push(Transaction {
                 t_id: tid,
                 prev_hash: prev,
@@ -74,7 +75,7 @@ mod tests {
                     None
                 } else {
                     Some(crate::models::voucher::TrapData {
-                        ds_tag: format!("ds_tag_{}", i),
+                        ds_tag,
                         ..Default::default()
                     })
                 },
@@ -96,6 +97,7 @@ mod tests {
             local_override: true,
             local_note: Some("Clear manual resolution".to_string()),
             conflict_role: ConflictRole::Victim,
+            origin: ProofOrigin::Local,
         };
 
         let serialized = serde_json::to_string(&entry).unwrap();
@@ -128,6 +130,7 @@ mod tests {
                 local_override: true,
                 local_note: None,
                 conflict_role: ConflictRole::Victim,
+                origin: ProofOrigin::Local,
             },
         );
 
@@ -157,8 +160,22 @@ mod tests {
             let fork_point = bs58::encode(fork_bytes).into_string();
             let ds_tag = crate::services::crypto::get_ds_tag(&fork_point, &eph_pub).unwrap();
             let mk_tx = |idx: u8| {
-                let t_id_32 = [tid_seed.wrapping_add(idx); 32];
-                let t_id = bs58::encode(t_id_32).into_string();
+                let mut tx = Transaction {
+                    t_id: String::new(),
+                    t_type: "transfer".to_string(),
+                    prev_hash: fork_point.clone(),
+                    sender_ephemeral_pub: Some(eph_pub.clone()),
+                    t_time: "2026-08-24T12:00:00Z".to_string(),
+                    amount: format!("{}.00", 5 + idx),
+                    recipient_id: "did:key:zSomeRecipient".to_string(),
+                    ..Default::default()
+                };
+                let t_id = crate::services::crypto::get_hash(
+                    crate::services::utils::to_canonical_json(&tx).unwrap(),
+                );
+                let t_id_32 =
+                    crate::services::crypto::decode_bs58_fixed::<32>(&t_id, "t_id").unwrap();
+                tx.t_id = t_id.clone();
                 let trap = crate::services::trap_manager::generate_sst_v5_proof(
                     &owner_sk,
                     &stealth.blinding_scalar().unwrap(),
@@ -169,17 +186,7 @@ mod tests {
                     "",
                 )
                 .unwrap();
-                let mut tx = Transaction {
-                    t_id,
-                    t_type: "transfer".to_string(),
-                    prev_hash: fork_point.clone(),
-                    sender_ephemeral_pub: Some(eph_pub.clone()),
-                    t_time: "2026-08-24T12:00:00Z".to_string(),
-                    amount: "5.00".to_string(),
-                    recipient_id: "did:key:zSomeRecipient".to_string(),
-                    trap_data: Some(trap.clone()),
-                    ..Default::default()
-                };
+                tx.trap_data = Some(trap.clone());
                 let enc_ts =
                     crate::services::conflict_manager::encrypt_transaction_timestamp(&tx).unwrap();
                 let created_ms = crate::services::utils::parse_timestamp_ms(&tx.t_time).unwrap();
@@ -204,6 +211,7 @@ mod tests {
                 );
                 tx
             };
+            let _ = tid_seed;
             let txs = vec![mk_tx(0), mk_tx(1)];
             crate::services::conflict_manager::create_proof_of_double_spend(
                 offender.clone(),
@@ -1039,19 +1047,19 @@ mod tests {
             "Expiration sweep must be skipped when clock went backward relative to seal"
         );
 
-        // 3. Simulate clock drift forward by > 30 days: seal timestamp is 60 days in the past
-        let sixty_days_ago = chrono::Utc::now() - chrono::Duration::days(60);
-        let sixty_days_ago_str = sixty_days_ago.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        // 3. Simulate clock drift forward by > 5 years (1825 days): seal timestamp is 6 years in the past
+        let six_years_ago = chrono::Utc::now() - chrono::Duration::days(365 * 6);
+        let six_years_ago_str = six_years_ago.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let past_seal = crate::models::seal::WalletSeal {
             payload: crate::models::seal::SealPayload {
                 version: 1,
                 user_id: ACTORS.alice.identity.user_id.clone(),
                 epoch: 0,
-                epoch_start_time: sixty_days_ago_str.clone(),
+                epoch_start_time: six_years_ago_str.clone(),
                 tx_nonce: 0,
                 prev_seal_hash: "none".to_string(),
                 state_hash: "hash".to_string(),
-                timestamp: sixty_days_ago_str,
+                timestamp: six_years_ago_str,
                 instance_id: "test-id".to_string(),
             },
             signature: "sig".to_string(),
@@ -1064,13 +1072,14 @@ mod tests {
         };
         storage.save_seal(&auth, &seal_record_past).unwrap();
 
-        // Loading the wallet now detects clock drift forward > 30 days -> skips expiration sweep!
+        // Loading the wallet now detects clock drift forward > 5 years -> skips expiration sweep!
         let (loaded_drift_fwd, _) =
             crate::wallet::Wallet::load(&storage, &auth, "test-id".to_string()).unwrap();
+        assert!(loaded_drift_fwd.clock_drift_detected);
         assert_eq!(
             loaded_drift_fwd.voucher_store.vouchers["inst_drift"].status,
             VoucherStatus::Active,
-            "Expiration sweep must be skipped when system clock jumped forward by > 30 days"
+            "Expiration sweep must be skipped when system clock jumped forward by > 5 years"
         );
     }
 
@@ -1229,6 +1238,7 @@ mod tests {
                 local_override: false,
                 local_note: None,
                 conflict_role: ConflictRole::Witness,
+                origin: ProofOrigin::Local,
             },
         );
 
@@ -1270,6 +1280,7 @@ mod tests {
                 local_override: false,
                 local_note: None,
                 conflict_role: ConflictRole::Witness,
+                origin: ProofOrigin::Local,
             },
         );
 
@@ -1288,18 +1299,36 @@ mod tests {
             other => panic!("Expected KnownOffenderTransactionBlocked, got: {:?}", other),
         }
 
-        // 2. With force_accept: true, KnownOffender check is bypassed
-        let res = bob_wallet.process_bundle_with_registry_inner(
+        // 2. With force_accept: true, KnownOffender sender is STILL blocked (#20b-(i));
+        // only local_override = true overrides a verified offender proof.
+        let err_force = bob_wallet
+            .process_bundle_with_registry_inner(bob, &bundle_bytes, None, &registry, None, 0, true)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err_force,
+                VoucherCoreError::KnownOffenderTransactionBlocked { .. }
+            ),
+            "force_accept = true MUST NOT bypass KnownOffender check, got: {err_force:?}"
+        );
+
+        bob_wallet
+            .proof_store
+            .proofs
+            .get_mut(&proof_id)
+            .unwrap()
+            .local_override = true;
+        let res_override = bob_wallet.process_bundle_with_registry_inner(
             bob,
             &bundle_bytes,
             None,
             &registry,
             None,
             0,
-            true,
+            false,
         );
-        if let Err(VoucherCoreError::KnownOffenderTransactionBlocked { .. }) = res {
-            panic!("force_accept = true should bypass KnownOffenderTransactionBlocked check");
+        if let Err(VoucherCoreError::KnownOffenderTransactionBlocked { .. }) = res_override {
+            panic!("local_override = true must lift KnownOffenderTransactionBlocked");
         }
     }
 
@@ -1337,6 +1366,7 @@ mod tests {
                 local_override: false,
                 local_note: None,
                 conflict_role: ConflictRole::Witness,
+                origin: ProofOrigin::Local,
             },
         );
 
@@ -1355,20 +1385,36 @@ mod tests {
             other => panic!("Expected KnownOffenderTransactionBlocked, got: {:?}", other),
         }
 
-        // 2. With force_accept: true, KnownOffender check is bypassed
-        let res = bob_wallet.process_bundle_with_registry_inner(
+        // 2. With force_accept: true, KnownOffender creator is STILL blocked (#20b-(i));
+        // only local_override = true lifts it.
+        let err_force = bob_wallet
+            .process_bundle_with_registry_inner(bob, &bundle_bytes, None, &registry, None, 0, true)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err_force,
+                VoucherCoreError::KnownOffenderTransactionBlocked { .. }
+            ),
+            "force_accept = true MUST NOT bypass KnownOffender check for creator, got: {err_force:?}"
+        );
+
+        bob_wallet
+            .proof_store
+            .proofs
+            .get_mut(&proof_id)
+            .unwrap()
+            .local_override = true;
+        let res_override = bob_wallet.process_bundle_with_registry_inner(
             bob,
             &bundle_bytes,
             None,
             &registry,
             None,
             0,
-            true,
+            false,
         );
-        if let Err(VoucherCoreError::KnownOffenderTransactionBlocked { .. }) = res {
-            panic!(
-                "force_accept = true should bypass KnownOffenderTransactionBlocked check for creator"
-            );
+        if let Err(VoucherCoreError::KnownOffenderTransactionBlocked { .. }) = res_override {
+            panic!("local_override = true must lift KnownOffenderTransactionBlocked for creator");
         }
     }
 

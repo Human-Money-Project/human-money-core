@@ -424,14 +424,39 @@ impl ValidationPipeline {
                         ValidationError::TrapWithoutPrivacyGuard,
                     ));
                 }
+                if let Some(ref tx_sender) = last_tx.sender_id
+                    && tx_sender != &bundle.sender_id
+                {
+                    return Err(VoucherCoreError::Validation(
+                        ValidationError::InvalidTransaction(
+                            "Public transaction sender_id does not match bundle.sender_id".into(),
+                        ),
+                    ));
+                }
                 None
             };
 
-            if last_tx.t_type == "claim" && !voucher.is_guarantor_user_id(own_user_id) {
-                return Err(ValidationError::InvalidClaimRecipient {
-                    recipient: own_user_id.clone(),
+            if last_tx.t_type == "claim" {
+                if voucher.is_to_creator(&bundle.sender_id)
+                    || voucher
+                        .transactions
+                        .first()
+                        .is_some_and(|init| last_tx.prev_hash == init.t_id)
+                {
+                    return Err(ValidationError::CreatorClaimForbidden.into());
                 }
-                .into());
+                if bundle.sender_id == *own_user_id {
+                    return Err(ValidationError::InvalidClaimRecipient {
+                        recipient: own_user_id.clone(),
+                    }
+                    .into());
+                }
+                if !voucher.is_guarantor_user_id(own_user_id) {
+                    return Err(ValidationError::InvalidClaimRecipient {
+                        recipient: own_user_id.clone(),
+                    }
+                    .into());
+                }
             }
 
             if last_tx.t_type == "redeem" && !voucher.is_to_creator(own_user_id) {
@@ -456,7 +481,7 @@ impl ValidationPipeline {
             if matches!(last_tx.t_type.as_str(), "transfer" | "split")
                 && voucher.is_to_creator(own_user_id)
             {
-                if last_tx_idx >= crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD {
+                if last_tx_idx + 1 >= crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD {
                     return Err(ValidationError::RedeemRequiredInConsolidationZone {
                         depth: last_tx_idx,
                         threshold: crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD,

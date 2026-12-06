@@ -96,6 +96,9 @@ pub fn derive_ephemeral_key_pair(
 ///
 /// This is the canonical central implementation consolidating previously duplicated
 /// HKDF logic in `wallet/transactions.rs` and `models/voucher.rs`.
+// DESIGN INTENT (not a vulnerability): Deriving the change key deterministically via HKDF from
+// `(signing_key, prev_hash)` ensures recovery from seed without storing per-split private keys
+// separately, while domain-separated `"change_seed"` prevents cross-purpose key reuse.
 pub fn derive_deterministic_change_key(
     signing_key: &SigningKey,
     prev_hash: &str,

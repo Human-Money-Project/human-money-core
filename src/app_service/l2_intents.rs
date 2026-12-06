@@ -95,6 +95,14 @@ impl AppService {
             only_missing_servers,
             0,
         )?;
+        if waves.len() > 1 {
+            return Err(Error::Validation(
+                crate::error::ValidationError::InvalidTransaction(
+                    "multi-wave LockEntry batch exceeds single-request limit; use build_intent_committee_request_chunks"
+                        .into(),
+                ),
+            ));
+        }
         Ok(waves.into_iter().next().unwrap_or_default())
     }
 
@@ -109,7 +117,7 @@ impl AppService {
         min_pow_base_bits: u32,
     ) -> Result<Vec<Vec<(ServerEntry, SyncLockBatchRequest)>>, Error> {
         let wallet = self.get_wallet()?;
-        let intent = wallet
+        let mut intent = wallet
             .profile
             .l2_send_intents
             .get(local_id)
@@ -117,6 +125,37 @@ impl AppService {
             .ok_or_else(|| invalid("pending intent missing"))?;
         if intent.entries.is_empty() {
             return Err(invalid("intent has no LockEntry"));
+        }
+
+        // S3-9: Refresh intent tickets from latest profile ticket store before building requests.
+        let anchor_hex = hex::encode(intent.anchor_id);
+        if let Some(cached_tickets) = wallet.profile.l2_genesis_tickets.get(&anchor_hex) {
+            let root_slots: Vec<[u8; 32]> = intent
+                .entries
+                .first()
+                .map(|e| vec![e.slot])
+                .unwrap_or_default();
+            for t in cached_tickets {
+                if !l2_gateway::is_valid_genesis_ticket_for_manifest_and_slots(
+                    t,
+                    &intent.anchor_id,
+                    &intent.manifest,
+                    &root_slots,
+                ) {
+                    continue;
+                }
+                if let Some(ex) = intent.genesis_tickets.iter_mut().find(|e| {
+                    e.anchor_id == t.anchor_id
+                        && e.lock_pub == t.lock_pub
+                        && e.bound_root_slot == t.bound_root_slot
+                }) {
+                    if t.issued_at > ex.issued_at {
+                        *ex = t.clone();
+                    }
+                } else {
+                    intent.genesis_tickets.push(t.clone());
+                }
+            }
         }
 
         let heal_qcs = l2_gateway::collect_verified_intent_heal_qcs(
@@ -1031,10 +1070,7 @@ mod tests {
                 Some("pw"),
             )
             .unwrap();
-        let root_mig_bytes = humoco_proto::types::decode_hex_fixed::<64>(&root_mig_sig).unwrap();
-        app_bob
-            .register_l2_root_mig_sig(&init_t_id, root_mig_bytes, Some("pw"))
-            .unwrap();
+        let _ = root_mig_sig;
 
         // Build valid QuorumCertificates for hop 0 (init) and hop 1 (transfer)
         let qc_nonce = [0x61; 32];
@@ -2449,5 +2485,299 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_test_migration_step(
+        aid: [u8; 32],
+        from: &AnchorManifest,
+        from_rev: u64,
+        to_rev: u64,
+        creator_sk: &SigningKey,
+        cosigner_sk: Option<&SigningKey>,
+        new_servers: Vec<humoco_proto::ServerEntry>,
+        ack_keys: &[&SigningKey],
+        commit_keys: &[&SigningKey],
+        retain_q: u16,
+        ts: u64,
+        include_genesis: bool,
+    ) -> AnchorManifest {
+        let mut prop = humoco_proto::MigrationProposal {
+            anchor_id: aid,
+            from_rev,
+            to_rev,
+            new_threshold: 2,
+            new_servers,
+            new_successors: vec![],
+            retain_until_quarter: retain_q,
+            proposed_at: ts,
+            initiator: humoco_proto::ProposalInitiator::Creator,
+            proposer_sig: None,
+            cosigner_cosigs: vec![],
+        };
+        let pd = prop.core_digest().unwrap();
+        prop.proposer_sig = Some(creator_sk.sign(&pd).to_bytes());
+        if let Some(g_sk) = cosigner_sk {
+            prop.cosigner_cosigs = vec![humoco_proto::CosignerCosig {
+                cosigner_index: 0,
+                sig: g_sk.sign(&pd).to_bytes(),
+            }];
+        }
+        let sh =
+            humoco_proto::compute_import_union_state_hash(&aid, to_rev, None, &Default::default())
+                .unwrap();
+        let acks = ack_keys
+            .iter()
+            .map(|sk| {
+                let mut a = humoco_proto::ImportAck {
+                    anchor_id: aid,
+                    proposal_hash: pd,
+                    to_rev,
+                    imported_state_hash: sh,
+                    retain_until_quarter: retain_q,
+                    acked_at: ts + 10,
+                    lock_pub: sk.verifying_key().to_bytes(),
+                    sig: [0; 64],
+                };
+                a.sig = sk.sign(&a.digest()).to_bytes();
+                a
+            })
+            .collect();
+        let cd = humoco_proto::MigrationCert::commit_digest(&aid, &pd, to_rev, &sh);
+        let cert = humoco_proto::MigrationCert {
+            anchor_id: aid,
+            proposal: prop,
+            genesis_manifest: include_genesis.then(|| Box::new(from.clone())),
+            imported_state_hash: sh,
+            import_acks: acks,
+            commit_sigs: commit_keys
+                .iter()
+                .map(|sk| humoco_proto::CommitteeSignature {
+                    lock_pub: sk.verifying_key().to_bytes(),
+                    committed_at: ts + 20,
+                    sig: sk.sign(&cd).to_bytes(),
+                })
+                .collect(),
+        };
+        cert.verify_step(&aid, from).unwrap().0
+    }
+
+    #[test]
+    fn test_5b_propagate_manifest_rejects_forked_migration_chain() {
+        let mut wallet = crate::test_utils::setup_in_memory_wallet(&ACTORS.alice.identity);
+        let creator_sk = SigningKey::from_bytes(&[0x71; 32]);
+        let g_sk = SigningKey::from_bytes(&[0x72; 32]);
+        let s1_sk = SigningKey::from_bytes(&[0x73; 32]);
+        let s2_sk = SigningKey::from_bytes(&[0x74; 32]);
+        let s3_sk = SigningKey::from_bytes(&[0x75; 32]);
+        let s4_sk = SigningKey::from_bytes(&[0x76; 32]);
+        let q = encode_quarter(2035, 1).unwrap();
+        let mk_s = |sk: &SigningKey, url: &str, nom| {
+            crate::test_utils::signed_server_entry(url, url, sk, sk.verifying_key().to_bytes(), nom)
+        };
+        let rev1 = AnchorManifest {
+            revision: 1,
+            threshold: 2,
+            servers: vec![
+                mk_s(&s1_sk, "https://s1.example/a", NominatedBy::Creator),
+                mk_s(&s2_sk, "https://s2.example/b", NominatedBy::Cosigner(0)),
+            ],
+            successors: vec![],
+            authority: AnchorAuthority {
+                creator_mig_pub: creator_sk.verifying_key().to_bytes(),
+                cosigner_mig_pubs: vec![g_sk.verifying_key().to_bytes()],
+            },
+            migration_chain: vec![],
+            issued_at_ms: 1_760_000_000_000,
+            retain_until_quarter: q,
+        };
+        let aid = rev1.rev1_anchor_id().unwrap();
+        wallet
+            .propagate_l2_anchor_manifest(aid, rev1.clone())
+            .unwrap();
+
+        let rev2_a = build_test_migration_step(
+            aid,
+            &rev1,
+            1,
+            2,
+            &creator_sk,
+            Some(&g_sk),
+            vec![
+                rev1.servers[0].clone(),
+                rev1.servers[1].clone(),
+                mk_s(&s3_sk, "https://s3a.example/c", NominatedBy::Creator),
+            ],
+            &[&s1_sk, &s2_sk, &s3_sk],
+            &[&s1_sk, &s2_sk],
+            q,
+            1_760_050_000,
+            true,
+        );
+        let rev2_b = build_test_migration_step(
+            aid,
+            &rev1,
+            1,
+            2,
+            &creator_sk,
+            Some(&g_sk),
+            vec![
+                rev1.servers[0].clone(),
+                rev1.servers[1].clone(),
+                mk_s(&s4_sk, "https://s3b.example/d", NominatedBy::Creator),
+            ],
+            &[&s1_sk, &s2_sk, &s4_sk],
+            &[&s1_sk, &s2_sk],
+            q,
+            1_760_060_000,
+            true,
+        );
+        let rev3_b = build_test_migration_step(
+            aid,
+            &rev2_b,
+            2,
+            3,
+            &creator_sk,
+            None,
+            rev2_b.servers.clone(),
+            &[&s1_sk, &s2_sk, &s4_sk],
+            &[&s1_sk, &s2_sk],
+            q,
+            1_760_070_000,
+            false,
+        );
+
+        wallet.propagate_l2_anchor_manifest(aid, rev2_a).unwrap();
+        let err = wallet
+            .propagate_l2_anchor_manifest(aid, rev3_b)
+            .unwrap_err();
+        assert!(
+            matches!(err, crate::Error::Validation(crate::error::ValidationError::SecurityViolation(ref msg)) if msg.contains("fork")),
+            "#5b: Higher-revision forked manifest MUST be rejected, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_20c_fail_closed_multiwave_requests_and_unverified_root_mig_sig() {
+        let dir = tempdir().unwrap();
+        let (mut app, _keys, manifest, _standards) = intent_fixture(dir.path());
+        // Unverified root_mig_sig without matching voucher/manifest MUST fail closed.
+        let err_sig = app
+            .register_l2_root_mig_sig("missing-init-tid", [0x11; 64], Some("pw"))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err_sig,
+                crate::Error::Validation(crate::error::ValidationError::SecurityViolation(_))
+            ),
+            "#20c: register_l2_root_mig_sig must fail closed without voucher/manifest, got: {err_sig:?}"
+        );
+
+        let aid = manifest.rev1_anchor_id().unwrap();
+        app.with_transactional_mut(Some("pw"), |w, _, _, _| {
+            let mut fake_entries = Vec::new();
+            for i in 0..65usize {
+                fake_entries.push(humoco_proto::LockEntry {
+                    slot: [(i + 1) as u8; 32],
+                    parent_slot: if i == 0 { [0; 32] } else { [i as u8; 32] },
+                    output_branch: 0,
+                    depth: i as u32,
+                    child_lock: [1; 32],
+                    sender_pubkey: [2; 32],
+                    receiver_pubkey_hash: [3; 32],
+                    change_pubkey_hash: Some([0; 32]),
+                    causal_sig: [4; 64],
+                    root_mig_sig: (i == 0).then_some([7; 64]),
+                    encrypted_payload: [0; 361],
+                    pow_nonce: 0,
+                });
+            }
+            w.profile.l2_send_intents.insert(
+                "big-intent".into(),
+                crate::models::l2_intent::L2SendIntent {
+                    local_instance_id: "big-intent".into(),
+                    anchor_id: aid,
+                    manifest: manifest.clone(),
+                    genesis_tickets: vec![],
+                    entries: fake_entries,
+                    transaction_bytes: vec![],
+                    created_at_ms: 100,
+                    root_valid_until_ms: 9_999_999_999_000,
+                    collected_receipts: vec![],
+                    created_change_local_id: None,
+                    terminal_resolution: None,
+                },
+            );
+            crate::app_service::TransactionOutcome::Commit(())
+        })
+        .unwrap();
+
+        let err_wave = app
+            .build_intent_committee_requests("big-intent", &[0x55; 32], &HashMap::new(), true)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err_wave,
+                crate::Error::Validation(crate::error::ValidationError::InvalidTransaction(_))
+            ),
+            "#20c: build_intent_committee_requests must fail closed when >1 wave is needed, got: {err_wave:?}"
+        );
+    }
+
+    #[test]
+    fn test_s3_9_register_l2_genesis_tickets_refreshes_pending_intent() {
+        let dir = tempdir().unwrap();
+        let (mut app, keys, manifest, standards) = intent_fixture(dir.path());
+        let aid = manifest.rev1_anchor_id().unwrap();
+        let bob = &ACTORS.bob.identity;
+
+        let local_id = app
+            .with_wallet(|w| w.voucher_store.vouchers.keys().next().unwrap().clone())
+            .unwrap();
+        app.create_transfer_bundle_with_l2_intents(
+            crate::wallet::MultiTransferRequest {
+                recipient_id: bob.user_id.clone(),
+                sources: vec![crate::wallet::SourceTransfer {
+                    local_instance_id: local_id.clone(),
+                    amount_to_send: "50.00".into(),
+                }],
+                use_privacy_mode: Some(false),
+                ..Default::default()
+            },
+            &standards,
+            None,
+            Some("pw"),
+            0,
+        )
+        .unwrap();
+
+        let root_slot = app
+            .with_wallet(|w| w.profile.l2_send_intents[&local_id].entries[0].slot)
+            .unwrap();
+        let mut refreshed_ticket = GenesisTicket {
+            anchor_id: aid,
+            retain_until_quarter: manifest.retain_until_quarter,
+            issued_at: 1_760_099_999,
+            lock_pub: keys[0].verifying_key().to_bytes(),
+            bound_root_slot: Some(root_slot),
+            sig: [0; 64],
+        };
+        refreshed_ticket.sig = keys[0].sign(&refreshed_ticket.digest()).to_bytes();
+        let registered = app
+            .register_l2_genesis_tickets(aid, vec![refreshed_ticket], Some("pw"))
+            .unwrap();
+        assert_eq!(registered, 1);
+
+        let reqs = app
+            .build_intent_committee_requests(&local_id, &[0x44; 32], &HashMap::new(), false)
+            .unwrap();
+        assert!(
+            reqs.iter().any(|(_, req)| {
+                req.genesis_ticket
+                    .iter()
+                    .any(|t| t.issued_at == 1_760_099_999)
+            }),
+            "S3-9: register_l2_genesis_tickets must refresh genesis_tickets on pending intents"
+        );
     }
 }

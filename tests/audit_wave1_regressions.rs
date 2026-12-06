@@ -752,6 +752,8 @@ fn build_backdated_anchored_spent_bundle(
         Some(&genesis_sk),
     );
     let init_tx_hash = get_hash(to_canonical_json(&voucher.transactions[0]).unwrap());
+    let t_sig = (chrono::Utc::now() - chrono::Duration::minutes(170))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let mut creator_sig = VoucherSignature {
         voucher_id: voucher.voucher_id.to_owned(),
         signature_id: String::new(),
@@ -768,7 +770,15 @@ fn build_backdated_anchored_spent_bundle(
         creator_sig.signature_id.as_bytes(),
     );
     creator_sig.signature = bs58::encode(csig_bytes.to_bytes()).into_string();
-    voucher.signatures = vec![creator_sig];
+    let guarantor_sig = test_utils::create_guarantor_signature_with_time(
+        &voucher,
+        &test_utils::ACTORS.male_guarantor.identity,
+        "Martin",
+        "guarantor",
+        "1",
+        &t_sig,
+    );
+    voucher.signatures = vec![creator_sig, guarantor_sig];
 
     let init_proof = create_output_proof(&voucher, &genesis_sk).unwrap();
     let holder_key =

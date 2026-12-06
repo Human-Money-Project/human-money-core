@@ -467,6 +467,9 @@ pub fn verify_sst_v5_proof_with_tau(
         .into()
     };
 
+    crate::services::crypto::decode_bs58_fixed::<32>(ds_tag, "ds_tag")
+        .map_err(|e| fail(e.to_string()))?;
+
     if trap.ds_tag != ds_tag {
         return Err(fail(format!(
             "ds_tag mismatch: expected '{}', got '{}'",
@@ -1346,5 +1349,26 @@ mod tests {
                 .expect("conflicting spends must recover exact X");
             prop_assert_eq!(extracted.compress().to_bytes(), x_pub_32);
         }
+    }
+
+    #[test]
+    fn test_3b_verify_sst_v5_proof_and_fingerprint_reject_malformed_ds_tag() {
+        let (sender_sk, h, e_point, c_point, _, _, _) = test_fixture(88, "tx_3b", "g_3b");
+        let eph_pub = e_point.compress().to_bytes();
+        let bad_ds_tag = "not_a_32_byte_base58_tag";
+        let trap_bad = generate_sst_v5_proof_with_rng(
+            &sender_sk, &h, &e_point, &c_point, bad_ds_tag, "tx_3b", "g_3b", &[3u8; 32],
+        )
+        .unwrap();
+
+        let err =
+            verify_sst_v5_proof(&trap_bad, &eph_pub, bad_ds_tag, "tx_3b", "g_3b").unwrap_err();
+        assert!(
+            matches!(
+                err,
+                VoucherCoreError::Validation(ValidationError::InvalidSstProof { .. })
+            ),
+            "verify_sst_v5_proof must fail closed on non-32B ds_tag, got: {err:?}"
+        );
     }
 }

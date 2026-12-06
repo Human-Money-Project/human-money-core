@@ -2,7 +2,7 @@
 use super::Wallet;
 use crate::{
     Error,
-    models::{l2_intent::L2SendIntent, voucher::Voucher},
+    models::{l2_intent::L2SendIntent, layer2_api::AnchorManifest, voucher::Voucher},
     services::l2_gateway,
 };
 
@@ -335,7 +335,10 @@ impl Wallet {
             self.collect_protected_l2_qc_slots(init_t_id, anchor_id);
         let incoming_keys: std::collections::HashSet<([u8; 32], [u8; 32])> = incoming_qcs
             .iter()
-            .filter(|qc| qc.verify_for_manifest(manifest, anchor_id).is_ok())
+            .filter(|qc| {
+                qc.verify_for_historical_revision(manifest, anchor_id)
+                    .is_ok()
+            })
             .map(|qc| (qc.slot, qc.child_lock))
             .collect();
         let entry = self
@@ -425,91 +428,108 @@ impl Wallet {
         let anchor_hex = hex::encode(anchor_id);
         let mut changed = false;
 
-        let effective_manifest =
-            if let Some(existing) = self.profile.l2_anchor_manifests.get(&anchor_hex) {
-                if manifest.revision > existing.revision {
+        let effective_manifest = match AnchorManifest::merge_verified_pair(
+            &anchor_id,
+            self.profile.l2_anchor_manifests.get(&anchor_hex),
+            Some(&manifest),
+        ) {
+            Ok(Some(merged)) => {
+                if self.profile.l2_anchor_manifests.get(&anchor_hex) != Some(&merged) {
                     self.profile
                         .l2_anchor_manifests
-                        .insert(anchor_hex, manifest.clone());
+                        .insert(anchor_hex.clone(), merged.clone());
                     changed = true;
-                    manifest
-                } else if manifest.revision == existing.revision {
-                    let mut merged = existing.clone();
-                    match merged.merge_same_revision_locators(&manifest) {
-                        Ok(true) => {
-                            self.profile
-                                .l2_anchor_manifests
-                                .insert(anchor_hex, merged.clone());
-                            changed = true;
-                            merged
-                        }
-                        Ok(false) => existing.clone(),
-                        Err(reason) => {
-                            return Err(invalid(&format!(
-                                "Conflicting AnchorManifest at identical revision {}: {reason}",
-                                manifest.revision
-                            )));
-                        }
-                    }
-                } else {
-                    existing.clone()
                 }
-            } else {
-                self.profile
-                    .l2_anchor_manifests
-                    .insert(anchor_hex, manifest.clone());
-                changed = true;
-                manifest
-            };
+                merged
+            }
+            Ok(None) => unreachable!("manifest argument is Some"),
+            Err(reason) => {
+                return Err(invalid(&format!(
+                    "Conflicting AnchorManifest for anchor {}: {reason}",
+                    anchor_hex
+                )));
+            }
+        };
 
         let eff_committee = effective_manifest.committee().map_err(invalid)?;
 
         for purchase in self.profile.l2_checkout_purchases.values_mut() {
             if !purchase.completed && purchase.context.anchor_id == anchor_id {
-                if effective_manifest.revision > purchase.context.manifest.revision {
-                    purchase.context.manifest = effective_manifest.clone();
-                    changed = true;
-                } else if effective_manifest.revision == purchase.context.manifest.revision {
-                    let mut merged = purchase.context.manifest.clone();
-                    match merged.merge_same_revision_locators(&effective_manifest) {
-                        Ok(true) => {
+                match AnchorManifest::merge_verified_pair(
+                    &anchor_id,
+                    Some(&purchase.context.manifest),
+                    Some(&effective_manifest),
+                ) {
+                    Ok(Some(merged)) => {
+                        if merged != purchase.context.manifest {
                             purchase.context.manifest = merged;
                             changed = true;
                         }
-                        Ok(false) => {}
-                        Err(reason) => {
-                            return Err(invalid(&format!(
-                                "Conflicting AnchorManifest at identical revision {} on checkout purchase: {reason}",
-                                effective_manifest.revision
-                            )));
-                        }
+                    }
+                    Ok(None) => {}
+                    Err(reason) => {
+                        return Err(invalid(&format!(
+                            "Conflicting AnchorManifest on checkout purchase: {reason}"
+                        )));
                     }
                 }
             }
         }
 
+        let cached_tickets = self.profile.l2_genesis_tickets.get(&anchor_hex).cloned();
         for intent in self.profile.l2_send_intents.values_mut() {
             if intent.terminal_resolution.is_none() && intent.anchor_id == anchor_id {
-                if effective_manifest.revision > intent.manifest.revision {
-                    intent.manifest = effective_manifest.clone();
-                    intent.collected_receipts.retain(|r| {
-                        eff_committee.contains(&r.lock_pub)
-                            && r.manifest_revision == effective_manifest.revision
-                    });
-                    changed = true;
-                } else if effective_manifest.revision == intent.manifest.revision {
-                    let mut merged = intent.manifest.clone();
-                    match merged.merge_same_revision_locators(&effective_manifest) {
-                        Ok(true) => {
+                match AnchorManifest::merge_verified_pair(
+                    &anchor_id,
+                    Some(&intent.manifest),
+                    Some(&effective_manifest),
+                ) {
+                    Ok(Some(merged)) => {
+                        if merged != intent.manifest {
+                            if merged.revision != intent.manifest.revision {
+                                intent.collected_receipts.retain(|r| {
+                                    eff_committee.contains(&r.lock_pub)
+                                        && r.manifest_revision == merged.revision
+                                });
+                            }
                             intent.manifest = merged;
                             changed = true;
                         }
-                        Ok(false) => {}
-                        Err(reason) => {
-                            return Err(invalid(&format!(
-                                "Conflicting AnchorManifest at identical revision {} on send intent: {reason}",
-                                effective_manifest.revision
-                            )));
+                    }
+                    Ok(None) => {}
+                    Err(reason) => {
+                        return Err(invalid(&format!(
+                            "Conflicting AnchorManifest on send intent: {reason}"
+                        )));
+                    }
+                }
+                if let Some(ref tickets) = cached_tickets {
+                    for t in tickets {
+                        let valid = crate::services::l2_gateway::is_valid_genesis_ticket_for_manifest_and_slots(
+                            t,
+                            &anchor_id,
+                            &intent.manifest,
+                            &intent
+                                .entries
+                                .first()
+                                .map(|e| vec![e.slot])
+                                .unwrap_or_default(),
+                        );
+                        if !valid {
+                            continue;
+                        }
+                        if let Some(ex) = intent.genesis_tickets.iter_mut().find(|e| {
+                            e.anchor_id == t.anchor_id
+                                && e.lock_pub == t.lock_pub
+                                && e.bound_root_slot == t.bound_root_slot
+                        }) {
+                            if t.issued_at > ex.issued_at {
+                                *ex = t.clone();
+                                changed = true;
+                            }
+                        } else {
+                            intent.genesis_tickets.push(t.clone());
+                            changed = true;
                         }
                     }
                 }

@@ -219,13 +219,35 @@ fn create_anchored_voucher_for_alice(
             Some(pw),
         )
         .unwrap();
-    let local_id = service
+    let gsig = test_utils::create_guarantor_signature_with_time(
+        &voucher,
+        &ACTORS.male_guarantor.identity,
+        "Martin",
+        "guarantor",
+        "1",
+        &voucher.creation_date,
+    );
+    let detached = human_money_core::models::signature::DetachedSignature::new(gsig);
+    let gwallet = test_utils::setup_in_memory_wallet(&ACTORS.male_guarantor.identity);
+    let gsig_bytes = gwallet
+        .create_detached_signature_response(
+            &ACTORS.male_guarantor.identity,
+            &voucher,
+            detached,
+            None,
+            human_money_core::ContainerConfig::Cleartext,
+        )
+        .unwrap();
+    service
+        .process_and_attach_signature(&gsig_bytes, &standards, None, Some(pw))
+        .unwrap();
+    let (local_id, voucher) = service
         .with_wallet(|w| {
             w.voucher_store
                 .vouchers
                 .iter()
                 .find(|(_, v)| v.voucher.voucher_id == voucher.voucher_id)
-                .map(|(k, _)| k.clone())
+                .map(|(k, v)| (k.clone(), v.voucher.clone()))
                 .unwrap()
         })
         .unwrap();
@@ -624,7 +646,8 @@ fn test_retention_covers_blocks_short_manifest_or_short_receipt() {
     let now_ms = current_unix_timestamp_ms();
     match bob.begin_checkout_purchase("short-manifest", &bundle_short, now_ms, Some(pw_b)) {
         Err(VoucherCoreError::Validation(ValidationError::SecurityViolation(ref msg)))
-            if msg.contains("manifest retain_until_quarter does not cover init.deletable_at") => {}
+            if msg.contains("manifest retain_until_quarter does not cover voucher.valid_until") => {
+        }
         other => panic!(
             "Expected SecurityViolation for manifest with short retain_until_quarter, got: {:?}",
             other
@@ -742,8 +765,11 @@ fn test_lucke03_creator_nominated_server_isolation_and_self_redemption() {
     let alice_did = alice.with_wallet(|w| w.get_user_id().to_string()).unwrap();
 
     let retain_q = encode_quarter(2035, 4).unwrap();
-    let (voucher, _, manifest, anchor_id, server_keys) =
+    let (mut voucher, _, manifest, anchor_id, server_keys) =
         create_anchored_voucher_for_alice(&mut alice, pw_a, retain_q, "20.00");
+    voucher
+        .signatures
+        .push(test_utils::create_male_guarantor_signature(&voucher));
 
     let ds_tag = decode_bs58_fixed::<32>(&voucher.transactions[0].t_id, "t_id").unwrap();
     let slot = derive_slot(&anchor_id, &ds_tag);
@@ -1108,7 +1134,7 @@ fn plan03_detached_signature_carries_bound_tickets_and_resends_idempotently() {
         )
         .unwrap_err(),
         VoucherCoreError::Validation(ValidationError::SecurityViolation(ref msg))
-            if msg == "DetachedSignature carries invalid GenesisTicket"
+            if msg == "Invalid GenesisTicket carried in DetachedSignature"
     ));
     assert!(matches!(
         bob.create_detached_signature_response_bundle_with_tickets(
@@ -1145,7 +1171,7 @@ fn plan03_detached_signature_carries_bound_tickets_and_resends_idempotently() {
             )
             .unwrap_err(),
         VoucherCoreError::Validation(ValidationError::SecurityViolation(ref msg))
-            if msg == "DetachedSignature carries invalid GenesisTicket"
+            if msg == "Invalid GenesisTicket carried in DetachedSignature"
     ));
     assert!(matches!(
         bob_w

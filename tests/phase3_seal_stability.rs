@@ -259,6 +259,31 @@ fn p3_9c_delete_incomplete_voucher_leaves_no_orphan_init_fp() {
     let (mut svc, _) = setup_service_with_profile(dir.path(), &ACTORS.alice, "Alice", pw);
     let alice_id = svc.with_wallet(|w| w.get_user_id().to_string()).unwrap();
 
+    let s1 = ed25519_dalek::SigningKey::from_bytes(&[0x41; 32]);
+    let cmig = ed25519_dalek::SigningKey::from_bytes(&[0x42; 32]);
+    let manifest = humoco_proto::AnchorManifest {
+        revision: 1,
+        threshold: 1,
+        servers: vec![human_money_core::test_utils::signed_server_entry(
+            "https://s1.example/sync.php",
+            "https://s1.example/locks",
+            &s1,
+            s1.verifying_key().to_bytes(),
+            humoco_proto::NominatedBy::Creator,
+        )],
+        successors: vec![],
+        authority: humoco_proto::AnchorAuthority {
+            creator_mig_pub: cmig.verifying_key().to_bytes(),
+            cosigner_mig_pubs: vec![],
+        },
+        migration_chain: vec![],
+        issued_at_ms: 1_760_000_000_000,
+        retain_until_quarter: humoco_proto::encode_quarter(2035, 4).unwrap(),
+    };
+    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    svc.register_l2_anchor_template(manifest, vec![], Some(pw))
+        .unwrap();
+
     // Mint an incomplete voucher (needs guarantor signatures under Minuto)
     let ft_toml = std::fs::read_to_string(format!(
         "{}/voucher_standards/minuto_v1/standard.toml",
@@ -279,6 +304,7 @@ fn p3_9c_delete_incomplete_voucher_leaves_no_orphan_init_fp() {
                 },
                 validity_duration: Some("P3Y".into()),
                 non_redeemable_test_voucher: true,
+                layer2_anchor: Some(anchor_id),
                 ..Default::default()
             },
             Some(pw),
@@ -302,7 +328,18 @@ fn p3_9c_delete_incomplete_voucher_leaves_no_orphan_init_fp() {
         init_tx.sender_ephemeral_pub.as_deref().unwrap(),
     )
     .unwrap();
-    svc.register_l2_root_mig_sig(&init_t_id, [0x42; 64], Some(pw))
+    let init_ds =
+        human_money_core::services::crypto::decode_bs58_fixed::<32>(&init_t_id, "id").unwrap();
+    let root_slot = humoco_proto::derive_slot(&anchor_id, &init_ds);
+    let gen_pub = human_money_core::services::crypto::decode_bs58_fixed::<32>(
+        init_tx.sender_ephemeral_pub.as_deref().unwrap(),
+        "gp",
+    )
+    .unwrap();
+    let rms = human_money_core::services::l2_gateway::sign_root_mig_auth(
+        &cmig, &anchor_id, &root_slot, &gen_pub,
+    );
+    svc.register_l2_root_mig_sig(&init_t_id, rms, Some(pw))
         .unwrap();
     svc.with_wallet(|w| {
         assert!(
@@ -373,6 +410,7 @@ fn p3_proof_retention_overflow_retains_valid_proof_and_purges_corrupt() {
             local_override: false,
             local_note: None,
             conflict_role: ConflictRole::Witness,
+            origin: Default::default(),
         },
     );
     wallet.proof_store.proofs.insert(
@@ -382,6 +420,7 @@ fn p3_proof_retention_overflow_retains_valid_proof_and_purges_corrupt() {
             local_override: false,
             local_note: None,
             conflict_role: ConflictRole::Witness,
+            origin: Default::default(),
         },
     );
 

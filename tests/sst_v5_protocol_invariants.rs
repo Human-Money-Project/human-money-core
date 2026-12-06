@@ -1188,14 +1188,7 @@ fn test_v5_import_proof_rejects_cross_fork_replay() {
 
     // Positive baseline: valid proof on (tx_a1, tx_a2) imports cleanly.
     let valid_proof_id = derive_proof_id(&bob.user_id, &fp_a1.ds_tag).unwrap();
-    let reporter_sig = bs58::encode(
-        charlie
-            .signing_key
-            .sign(valid_proof_id.as_bytes())
-            .to_bytes(),
-    )
-    .into_string();
-    let valid_proof = ProofOfDoubleSpend {
+    let mut valid_proof = ProofOfDoubleSpend {
         proof_id: valid_proof_id.clone(),
         offender_id: bob.user_id.clone(),
         fork_point_prev_hash: tx_a1.prev_hash.clone(),
@@ -1206,19 +1199,24 @@ fn test_v5_import_proof_rejects_cross_fork_replay() {
         deletable_at: v_a1.valid_until.clone(),
         reporter_id: charlie.user_id.clone(),
         report_timestamp: tx_a1.t_time.clone(),
-        reporter_signature: reporter_sig.clone(),
+        reporter_signature: String::new(),
         affected_voucher_name: Some("A".to_string()),
         voucher_standard_uuid: None,
         resolutions: None,
         non_redeemable_test_voucher: false,
     };
+    let valid_digest =
+        human_money_core::services::conflict_manager::compute_proof_reporter_digest(&valid_proof)
+            .unwrap();
+    valid_proof.reporter_signature =
+        bs58::encode(charlie.signing_key.sign(valid_digest.as_bytes()).to_bytes()).into_string();
     let mut wallet_ok = setup_in_memory_wallet(david);
     wallet_ok
         .import_proof_with_priority(valid_proof, |_| true)
         .expect("positive baseline proof import");
 
     // Cross-fork replay: splice tx_a1 (voucher A) with tx_b1 (voucher B) under voucher A's fork_point_prev_hash
-    let replay_proof = ProofOfDoubleSpend {
+    let mut replay_proof = ProofOfDoubleSpend {
         proof_id: valid_proof_id,
         offender_id: bob.user_id.clone(),
         fork_point_prev_hash: tx_a1.prev_hash.clone(),
@@ -1229,12 +1227,22 @@ fn test_v5_import_proof_rejects_cross_fork_replay() {
         deletable_at: v_a1.valid_until.clone(),
         reporter_id: charlie.user_id.clone(),
         report_timestamp: v_b1.transactions.last().unwrap().t_time.clone(),
-        reporter_signature: reporter_sig,
+        reporter_signature: String::new(),
         affected_voucher_name: Some("CrossFork".to_string()),
         voucher_standard_uuid: None,
         resolutions: None,
         non_redeemable_test_voucher: false,
     };
+    let replay_digest =
+        human_money_core::services::conflict_manager::compute_proof_reporter_digest(&replay_proof)
+            .unwrap();
+    replay_proof.reporter_signature = bs58::encode(
+        charlie
+            .signing_key
+            .sign(replay_digest.as_bytes())
+            .to_bytes(),
+    )
+    .into_string();
     let mut wallet_bad = setup_in_memory_wallet(david);
     let err = wallet_bad
         .import_proof_with_priority(replay_proof, |_| true)

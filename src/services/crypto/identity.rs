@@ -63,6 +63,9 @@ pub fn create_user_id(public_key: &EdPublicKey) -> Result<String, ValidationErro
 }
 
 /// Validates a user ID string in canonical `did:key:z...` format.
+// DESIGN INTENT (not a vulnerability): `validate_user_id` intentionally uses `sanitize_user_id`
+// to accept UX copy/paste prefixes/whitespace while canonical `did:key:z...` decoding enforces
+// exact Base58btc multicodec Ed25519 key validity.
 pub fn validate_user_id(user_id: &str) -> bool {
     if user_id.len() > MAX_USER_ID_INPUT_BYTES {
         return false;

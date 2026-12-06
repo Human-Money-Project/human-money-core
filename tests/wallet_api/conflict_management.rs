@@ -26,6 +26,7 @@ fn insert_witness_proof(wallet: &mut Wallet, proof: ProofOfDoubleSpend) {
             local_override: false,
             local_note: None,
             conflict_role: ConflictRole::Witness,
+            origin: Default::default(),
         },
     );
 }
@@ -77,6 +78,7 @@ fn test_wallet_list_and_get_conflicts() {
             local_override: false,
             local_note: None,
             conflict_role: ConflictRole::Witness,
+            origin: Default::default(),
         },
     );
     wallet.proof_store.proofs.insert(
@@ -86,6 +88,7 @@ fn test_wallet_list_and_get_conflicts() {
             local_override: false,
             local_note: None,
             conflict_role: ConflictRole::Witness,
+            origin: Default::default(),
         },
     );
 
@@ -110,6 +113,7 @@ fn test_wallet_add_resolution_endorsement() {
             local_override: false,
             local_note: None,
             conflict_role: ConflictRole::Witness,
+            origin: Default::default(),
         },
     );
 
@@ -154,6 +158,7 @@ fn test_endorsement_replay_onto_foreign_proof_is_rejected() {
             local_override: false,
             local_note: None,
             conflict_role: ConflictRole::Witness,
+            origin: Default::default(),
         },
     );
     wallet.proof_store.proofs.insert(
@@ -163,6 +168,7 @@ fn test_endorsement_replay_onto_foreign_proof_is_rejected() {
             local_override: false,
             local_note: None,
             conflict_role: ConflictRole::Witness,
+            origin: Default::default(),
         },
     );
 
@@ -186,6 +192,7 @@ fn test_endorsement_replay_onto_foreign_proof_is_rejected() {
                 local_override: false,
                 local_note: None,
                 conflict_role: ConflictRole::Witness,
+                origin: Default::default(),
             },
         );
         wallet_control
@@ -244,6 +251,7 @@ fn test_cleanup_proofs_removes_expired_only() {
             local_override: false,
             local_note: None,
             conflict_role: ConflictRole::Witness,
+            origin: Default::default(),
         },
     );
     wallet.proof_store.proofs.insert(
@@ -253,6 +261,7 @@ fn test_cleanup_proofs_removes_expired_only() {
             local_override: false,
             local_note: None,
             conflict_role: ConflictRole::Witness,
+            origin: Default::default(),
         },
     );
 
@@ -277,8 +286,19 @@ fn test_conflict_override_persistence() {
     let ephemeral_pub = bs58::encode(eph_pub_32).into_string();
     let ds_tag = crypto::get_ds_tag(&fork_point_prev_hash, &ephemeral_pub).unwrap();
     let mk_tx = |seed: u8| {
-        let t_id_32 = [seed; 32];
-        let t_id = bs58::encode(t_id_32).into_string();
+        let mut tx = Transaction {
+            t_id: String::new(),
+            t_type: "transfer".to_string(),
+            prev_hash: fork_point_prev_hash.clone(),
+            sender_ephemeral_pub: Some(ephemeral_pub.clone()),
+            t_time: "2026-08-24T12:00:00Z".to_string(),
+            amount: format!("{seed}.00"),
+            recipient_id: "did:key:zSomeRecipient".to_string(),
+            ..Default::default()
+        };
+        let t_id =
+            crypto::get_hash(human_money_core::services::utils::to_canonical_json(&tx).unwrap());
+        let t_id_32: [u8; 32] = bs58::decode(&t_id).into_vec().unwrap().try_into().unwrap();
         let trap = human_money_core::services::trap_manager::generate_sst_v5_proof(
             &owner_sk,
             &stealth.blinding_scalar().unwrap(),
@@ -289,17 +309,8 @@ fn test_conflict_override_persistence() {
             "",
         )
         .unwrap();
-        let mut tx = Transaction {
-            t_id,
-            t_type: "transfer".to_string(),
-            prev_hash: fork_point_prev_hash.clone(),
-            sender_ephemeral_pub: Some(ephemeral_pub.clone()),
-            t_time: "2026-08-24T12:00:00Z".to_string(),
-            amount: "5.00".to_string(),
-            recipient_id: "did:key:zSomeRecipient".to_string(),
-            trap_data: Some(trap.clone()),
-            ..Default::default()
-        };
+        tx.t_id = t_id;
+        tx.trap_data = Some(trap.clone());
         let enc_ts =
             human_money_core::services::conflict_manager::encrypt_transaction_timestamp(&tx)
                 .unwrap();

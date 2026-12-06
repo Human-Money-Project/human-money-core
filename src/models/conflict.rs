@@ -232,6 +232,21 @@ pub enum TrustStatus {
     },
 }
 
+/// Provenance of a stored conflict proof for DoS/Sybil eviction prioritization (#3a).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum ProofOrigin {
+    /// Discovered locally against wallet vouchers/history or cross-bundle correlation.
+    #[default]
+    Local,
+    /// Explicitly imported by the user (e.g. from external evidence file).
+    Imported,
+    /// Received pre-colliding via untrusted peer gossip (`via_sender` throttles 1-sender Sybil floods).
+    GossipWitness {
+        #[serde(default)]
+        via_sender: Option<String>,
+    },
+}
+
 /// Local wrapper for a double-spend proof that stores private user decisions.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProofStoreEntry {
@@ -244,6 +259,9 @@ pub struct ProofStoreEntry {
     pub local_note: Option<String>,
     /// Was the user a victim or only a witness?
     pub conflict_role: ConflictRole,
+    /// Provenance for Sybil/flood-safe eviction (#3a).
+    #[serde(default)]
+    pub origin: ProofOrigin,
 }
 
 /// Signed advisory endorsement by a participant (victim, guarantor, or witness)

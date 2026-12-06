@@ -1389,6 +1389,14 @@ fn w42_build_signed_proof(
     .expect("proof creation must succeed");
     proof.fingerprints = vec![fp_a, fp_b];
     proof.report_timestamp = (base_ts + chrono::Duration::seconds(index as i64)).to_rfc3339();
+    let digest =
+        human_money_core::services::conflict_manager::compute_proof_reporter_digest(&proof)
+            .unwrap();
+    proof.reporter_signature = bs58::encode(
+        human_money_core::services::crypto::sign_ed25519(&identity.signing_key, digest.as_bytes())
+            .to_bytes(),
+    )
+    .into_string();
     proof
 }
 
@@ -1512,8 +1520,6 @@ fn audit_00_wildcard_43_l2_ephemeral_must_be_random() {
     .unwrap();
     app.register_l2_anchor_template(manifest, vec![], Some("password123"))
         .unwrap();
-    app.register_l2_root_mig_sig(&init.t_id, rms, Some("password123"))
-        .unwrap();
     {
         let (wallet, _) = app.get_unlocked_mut_for_test();
         let proof = human_money_core::services::l2_causality::create_output_proof(
@@ -1550,6 +1556,10 @@ fn audit_00_wildcard_43_l2_ephemeral_must_be_random() {
             human_money_core::wallet::instance::VoucherStatus::Active,
         );
     }
+    app.flush_wallet_and_seal_for_test(Some("password123"))
+        .unwrap();
+    app.register_l2_root_mig_sig(&init.t_id, rms, Some("password123"))
+        .unwrap();
     let req1 = app
         .generate_l2_batch_requests("l2-ephem-1", &[0x11; 32], 0, &Default::default())
         .unwrap();

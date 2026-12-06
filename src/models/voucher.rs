@@ -288,6 +288,11 @@ pub struct Transaction {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub genesis_blinding_scalar: Option<String>,
 
+    /// Public blinding scalar $h$ for non-`init` transactions with public `sender_id` (canonical scalar, Base58).
+    /// Present iff `t_type != "init" && sender_id.is_some()`, and bound into `t_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_blinding_scalar: Option<String>,
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub privacy_guard: Option<String>,
 
@@ -567,11 +572,8 @@ impl Voucher {
         }
         let mut final_nominal_value = data.nominal_value;
         final_nominal_value.unit = verified_standard.immutable.blueprint.unit.clone();
-
-        if final_nominal_value.abbreviation.is_none() {
-            final_nominal_value.abbreviation =
-                Some(verified_standard.display_abbreviation().to_string());
-        }
+        final_nominal_value.abbreviation =
+            Some(verified_standard.display_abbreviation().to_string());
 
         let final_collateral = data.collateral.map(|user_collateral| Collateral {
             value: user_collateral.value,
@@ -657,6 +659,7 @@ impl Voucher {
             change_ephemeral_pub_hash: None,
             change_commitment_hash: None,
             genesis_blinding_scalar: None,
+            sender_blinding_scalar: None,
             sender_identity_signature: None,
         };
 
@@ -997,10 +1000,13 @@ impl Voucher {
             });
         }
 
+        // DESIGN INTENT (not a vulnerability): Comparing raw immutable L1 DIDs (`creator_profile.id`)
+        // is intentional; identity key rotation uses ADR-09 (`humoco-wot`) off-voucher attestations
+        // so sovereign Layer-1 `voucher_id` and historical `ProofChain` signatures remain invariant.
         let is_to_creator = self.is_to_creator(recipient_id);
 
-        let in_consolidation_zone =
-            self.transactions.len() >= crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD;
+        let enters_consolidation_zone =
+            self.transactions.len() + 1 >= crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD;
 
         let mut t_time = crate::services::utils::get_current_timestamp();
         let mut t_time_dt = chrono::DateTime::parse_from_rfc3339(&t_time)
@@ -1010,6 +1016,9 @@ impl Voucher {
                 })
             })?
             .with_timezone(&chrono::Utc);
+        // DESIGN INTENT (not a vulnerability): Advancing local `t_time` by +1 ms when a device
+        // clock trails `prev_tx.t_time` preserves intra-chain monotonicity locally without affecting
+        // physical consensus or wall-clock fraud resolution (where Earliest-Wins compares timestamps).
         if monotonic_after_prev
             && let Some(prev_last) = self.transactions.last()
             && let Ok(prev_dt) = crate::services::voucher_validation::parse_rfc3339_instant(
@@ -1047,11 +1056,14 @@ impl Voucher {
             false
         };
 
+        // DESIGN INTENT (not a vulnerability): Post-expiry `redeem` back to the voucher creator
+        // remains intentionally valid after `valid_until` so holders can return expired local cash
+        // for final courtesy redemption (unlike transfers/splits/guarantor claims which freeze at expiry).
         let is_post_expiry = chrono::DateTime::parse_from_rfc3339(&self.valid_until)
             .ok()
             .is_some_and(|vu| vu.with_timezone(&chrono::Utc) <= t_time_dt);
 
-        let auto_redeem = is_to_creator && (in_consolidation_zone || is_expired_issuance);
+        let auto_redeem = is_to_creator && (enters_consolidation_zone || is_expired_issuance);
 
         let (t_type, sender_remaining_amount) = match explicit_t_type {
             Some("redeem") => {
@@ -1074,6 +1086,15 @@ impl Voucher {
                 ("redeem".to_string(), None)
             }
             Some("claim") => {
+                if self.is_to_creator(sender_id) {
+                    return Err(crate::error::ValidationError::CreatorClaimForbidden.into());
+                }
+                if sender_id == recipient_id {
+                    return Err(crate::error::ValidationError::InvalidClaimRecipient {
+                        recipient: recipient_id.to_string(),
+                    }
+                    .into());
+                }
                 if !self.is_guarantor_user_id(recipient_id) {
                     return Err(crate::error::ValidationError::InvalidClaimRecipient {
                         recipient: recipient_id.to_string(),
@@ -1136,9 +1157,16 @@ impl Voucher {
         };
 
         if matches!(t_type.as_str(), "transfer" | "split") {
+            if self.transactions.len() >= crate::models::voucher::MAX_PATH_DEPTH {
+                return Err(crate::error::ValidationError::HopLimitExceeded {
+                    depth: self.transactions.len(),
+                    max: crate::models::voucher::MAX_PATH_DEPTH,
+                }
+                .into());
+            }
             self.validate_issuance_firewall(standard, sender_id, recipient_id)?;
             if is_to_creator {
-                if in_consolidation_zone {
+                if enters_consolidation_zone {
                     return Err(
                         crate::error::ValidationError::RedeemRequiredInConsolidationZone {
                             depth: self.transactions.len(),
@@ -1193,7 +1221,7 @@ impl Voucher {
                 (None, ANONYMOUS_ID.to_string())
             }
             crate::models::voucher_standard_definition::PrivacyMode::Flexible => {
-                let actually_private = use_privacy_mode.unwrap_or(false);
+                let actually_private = use_privacy_mode.unwrap_or(true);
                 let s_id = if actually_private {
                     None
                 } else {
@@ -1268,6 +1296,13 @@ impl Voucher {
 
         let ds_tag = crate::services::crypto::get_ds_tag(&prev_hash, &sender_ephemeral_pub)?;
         let amount_str = format!("{:.1$}", amount_to_send, decimal_places as usize);
+        let sender_input_seed = zeroize::Zeroizing::new(sender_ephemeral_key.input_seed()?);
+        let sender_blinding_h = sender_ephemeral_key.blinding_scalar()?;
+        let sender_e_point = sender_ephemeral_key.public_point()?;
+        let sender_c_point = sender_ephemeral_key.commitment_point()?;
+        let sender_blinding_scalar = final_sender_id
+            .as_ref()
+            .map(|_| bs58::encode(sender_blinding_h.to_bytes()).into_string());
 
         let mut new_transaction = Transaction {
             t_id: "".to_string(),
@@ -1288,18 +1323,14 @@ impl Voucher {
             change_ephemeral_pub_hash,
             change_commitment_hash,
             genesis_blinding_scalar: None,
+            sender_blinding_scalar,
             sender_identity_signature: None,
         };
 
-        // Step 2: Compute canonical transaction ID t_id (binds all output E/C anchors; excludes trap_data & privacy_guard).
+        // Step 2: Compute canonical transaction ID t_id (binds all output E/C anchors & public blinding scalar; excludes trap_data & privacy_guard).
         let tx_json_for_id = crate::services::utils::to_canonical_json(&new_transaction)?;
         new_transaction.t_id = crate::services::crypto::get_hash(tx_json_for_id);
 
-        // Extract spender's secret opening & Pedersen commitment of the spent input before creating payload & Sigma proof.
-        let sender_input_seed = zeroize::Zeroizing::new(sender_ephemeral_key.input_seed()?);
-        let sender_blinding_h = sender_ephemeral_key.blinding_scalar()?;
-        let sender_e_point = sender_ephemeral_key.public_point()?;
-        let sender_c_point = sender_ephemeral_key.commitment_point()?;
         let encoded_input_seed =
             zeroize::Zeroizing::new(bs58::encode(&*sender_input_seed).into_string());
 
@@ -1424,7 +1455,9 @@ impl Voucher {
             _ => return Ok(()),
         };
 
-        if self.creator_profile.id.is_none() || !self.is_to_creator(sender_id) {
+        if self.creator_profile.id.is_none()
+            || (self.transactions.len() > 1 && !self.is_to_creator(sender_id))
+        {
             return Ok(());
         }
 
@@ -1688,6 +1721,23 @@ impl Voucher {
         })
     }
 
+    /// Returns `true` when this voucher is a genuine incoming guarantor `claim`
+    /// addressed to `recipient_id` from a non-creator `bundle_sender_id` (#11a).
+    pub fn is_incoming_guarantor_claim_for(
+        &self,
+        recipient_id: &str,
+        bundle_sender_id: &str,
+    ) -> bool {
+        self.transactions.len() >= 3
+            && self
+                .transactions
+                .last()
+                .is_some_and(|tx| tx.t_type == "claim")
+            && !self.is_to_creator(bundle_sender_id)
+            && bundle_sender_id != recipient_id
+            && self.is_guarantor_user_id(recipient_id)
+    }
+
     /// Serializes this voucher to pretty JSON.
     pub fn to_json_string(&self) -> Result<String, VoucherCoreError> {
         Ok(serde_json::to_string_pretty(self)?)
@@ -1937,5 +1987,63 @@ mod tests {
             &silver_std,
         )
         .expect("silver voucher must satisfy CEL rule");
+    }
+
+    #[test]
+    fn test_18a_flexible_privacy_mode_defaults_to_private_on_none() {
+        use crate::models::profile::PublicProfile;
+        use crate::models::voucher_standard_definition::PrivacyMode;
+        use crate::test_utils::{
+            ACTORS, REGULAR_TEST_STANDARD, create_custom_standard, derive_holder_key,
+        };
+
+        let alice = &ACTORS.alice.identity;
+        let bob = &ACTORS.bob.identity;
+        let (flex_std, flex_hash) = create_custom_standard(&REGULAR_TEST_STANDARD.0, |s| {
+            s.immutable.features.privacy_mode = PrivacyMode::Flexible;
+        });
+
+        let voucher = Voucher::create_with_key(
+            NewVoucherData {
+                creator_profile: PublicProfile {
+                    id: Some(alice.user_id.clone()),
+                    ..Default::default()
+                },
+                nominal_value: ValueDefinition {
+                    unit: flex_std.immutable.blueprint.unit.clone(),
+                    amount: "50.00".into(),
+                    ..Default::default()
+                },
+                validity_duration: Some("P2Y".into()),
+                non_redeemable_test_voucher: true,
+                ..Default::default()
+            },
+            &flex_std,
+            &flex_hash,
+            &alice.signing_key,
+        )
+        .unwrap();
+        let hk = derive_holder_key(&voucher, &alice.signing_key);
+
+        let (tx_voucher, _) = Voucher::create_transaction(
+            &voucher,
+            &flex_std,
+            &alice.user_id,
+            &alice.signing_key,
+            &hk,
+            &bob.user_id,
+            "50.00",
+            None, // use_privacy_mode == None MUST default to private on PrivacyMode::Flexible
+        )
+        .unwrap();
+        let last_tx = tx_voucher.transactions.last().unwrap();
+        assert!(
+            last_tx.sender_id.is_none(),
+            "PrivacyMode::Flexible with use_privacy_mode=None must default to private (sender_id=None)"
+        );
+        assert!(
+            last_tx.privacy_guard.is_some(),
+            "PrivacyMode::Flexible with use_privacy_mode=None must encrypt privacy_guard"
+        );
     }
 }

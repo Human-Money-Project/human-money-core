@@ -78,7 +78,7 @@ fn verify_and_insert_qcs(
     for qc in qcs {
         let Some(target) = valid_targets
             .iter()
-            .find(|(aid, m)| qc.verify_for_manifest(m, aid).is_ok())
+            .find(|(aid, m)| qc.verify_for_historical_revision(m, aid).is_ok())
         else {
             return Err(Error::Validation(ValidationError::InvalidL2Proof));
         };
@@ -435,6 +435,78 @@ impl AppService {
         })
     }
 
+    /// Validates and registers new `GenesisTicket`s against a stored `AnchorManifest` (`S3-9`),
+    /// refreshing any pending `L2SendIntent`s bound to `anchor_id`.
+    pub fn register_l2_genesis_tickets(
+        &mut self,
+        anchor_id: [u8; 32],
+        tickets: Vec<humoco_proto::GenesisTicket>,
+        password: Option<&str>,
+    ) -> Result<usize, Error> {
+        self.require_access_mode(AccessMode::ReceiveOnly, password)?;
+        let anchor_hex = hex::encode(anchor_id);
+        self.with_transactional_mut(password, move |wallet, _, _, _| {
+            let Some(manifest) = wallet.profile.l2_anchor_manifests.get(&anchor_hex).cloned()
+            else {
+                return TransactionOutcome::Rollback(Error::Validation(
+                    ValidationError::SecurityViolation(
+                        "missing AnchorManifest for register_l2_genesis_tickets".into(),
+                    ),
+                ));
+            };
+            if manifest.verify_anchor_id(&anchor_id).is_err() {
+                return TransactionOutcome::Rollback(Error::Validation(
+                    ValidationError::SecurityViolation(
+                        "invalid AnchorManifest for register_l2_genesis_tickets".into(),
+                    ),
+                ));
+            }
+            let Ok(committee) = manifest.committee() else {
+                return TransactionOutcome::Rollback(Error::Validation(
+                    ValidationError::InvalidL2Proof,
+                ));
+            };
+            for t in &tickets {
+                if t.anchor_id != anchor_id
+                    || t.retain_until_quarter != manifest.retain_until_quarter
+                    || !committee.contains(&t.lock_pub)
+                    || !t.verify()
+                {
+                    return TransactionOutcome::Rollback(Error::Validation(
+                        ValidationError::SecurityViolation(
+                            "invalid GenesisTicket for AnchorManifest".into(),
+                        ),
+                    ));
+                }
+            }
+            let entry = wallet
+                .profile
+                .l2_genesis_tickets
+                .entry(anchor_hex.clone())
+                .or_default();
+            let mut added_or_refreshed = 0usize;
+            for ticket in &tickets {
+                if let Some(ex) = entry.iter_mut().find(|e| {
+                    e.anchor_id == ticket.anchor_id
+                        && e.lock_pub == ticket.lock_pub
+                        && e.bound_root_slot == ticket.bound_root_slot
+                }) {
+                    if ticket.issued_at > ex.issued_at {
+                        *ex = ticket.clone();
+                        added_or_refreshed += 1;
+                    }
+                } else {
+                    entry.push(ticket.clone());
+                    added_or_refreshed += 1;
+                }
+            }
+            if let Err(e) = wallet.propagate_l2_anchor_manifest(anchor_id, manifest) {
+                return TransactionOutcome::Rollback(e);
+            }
+            TransactionOutcome::Commit(added_or_refreshed)
+        })
+    }
+
     /// Stores an offline creator `root_mig_sig` for a voucher `init` transaction.
     pub fn register_l2_root_mig_sig(
         &mut self,
@@ -451,56 +523,74 @@ impl AppService {
         let key = init_t_id.to_string();
         let hex_sig = hex::encode(root_mig_sig);
         self.with_transactional_mut(password, move |wallet, _, _, _| {
-            if let Some(inst) = wallet.voucher_store.vouchers.values().find(|inst| {
+            let Some(inst) = wallet.voucher_store.vouchers.values().find(|inst| {
                 inst.voucher
                     .transactions
                     .first()
                     .is_some_and(|init| init.t_id == key)
-            }) && let Some(anchor_id) = inst.voucher.layer2_anchor
-                && let Some(manifest) = wallet
-                    .profile
-                    .l2_anchor_manifests
-                    .get(&hex::encode(anchor_id))
-            {
-                let Some(init) = inst.voucher.transactions.first() else {
-                    return TransactionOutcome::Rollback(Error::Validation(
-                        ValidationError::SecurityViolation("missing init transaction".into()),
-                    ));
-                };
-                let (Ok(ds_tag), Ok(sender_pub)) = (
-                    crate::services::crypto::decode_bs58_fixed::<32>(&init.t_id, "init.t_id"),
-                    init.sender_ephemeral_pub
-                        .as_deref()
-                        .ok_or(Error::Wallet(
-                            crate::error::WalletError::MissingSenderEphemeralPub,
-                        ))
-                        .and_then(|s| {
-                            crate::services::crypto::decode_bs58_fixed::<32>(
-                                s,
-                                "init.sender_ephemeral_pub",
-                            )
-                        }),
-                ) else {
-                    return TransactionOutcome::Rollback(Error::Validation(
-                        ValidationError::SecurityViolation(
-                            "malformed init transaction key material for root_mig_sig".into(),
-                        ),
-                    ));
-                };
-                let root_slot = humoco_proto::derive_slot(&anchor_id, &ds_tag);
-                if !humoco_proto::verify_root_mig_auth(
-                    &anchor_id,
-                    &root_slot,
-                    &sender_pub,
-                    &manifest.authority.creator_mig_pub,
-                    &root_mig_sig,
-                ) {
-                    return TransactionOutcome::Rollback(Error::Validation(
-                        ValidationError::SecurityViolation(
-                            "invalid root_mig_sig for registered AnchorManifest".into(),
-                        ),
-                    ));
-                }
+            }) else {
+                return TransactionOutcome::Rollback(Error::Validation(
+                    ValidationError::SecurityViolation(
+                        "matching voucher missing for register_l2_root_mig_sig".into(),
+                    ),
+                ));
+            };
+            let Some(anchor_id) = inst.voucher.layer2_anchor else {
+                return TransactionOutcome::Rollback(Error::Validation(
+                    ValidationError::SecurityViolation(
+                        "offline voucher cannot register root_mig_sig".into(),
+                    ),
+                ));
+            };
+            let Some(manifest) = wallet
+                .profile
+                .l2_anchor_manifests
+                .get(&hex::encode(anchor_id))
+            else {
+                return TransactionOutcome::Rollback(Error::Validation(
+                    ValidationError::SecurityViolation(
+                        "missing AnchorManifest for register_l2_root_mig_sig".into(),
+                    ),
+                ));
+            };
+            let Some(init) = inst.voucher.transactions.first() else {
+                return TransactionOutcome::Rollback(Error::Validation(
+                    ValidationError::SecurityViolation("missing init transaction".into()),
+                ));
+            };
+            let (Ok(ds_tag), Ok(sender_pub)) = (
+                crate::services::crypto::decode_bs58_fixed::<32>(&init.t_id, "init.t_id"),
+                init.sender_ephemeral_pub
+                    .as_deref()
+                    .ok_or(Error::Wallet(
+                        crate::error::WalletError::MissingSenderEphemeralPub,
+                    ))
+                    .and_then(|s| {
+                        crate::services::crypto::decode_bs58_fixed::<32>(
+                            s,
+                            "init.sender_ephemeral_pub",
+                        )
+                    }),
+            ) else {
+                return TransactionOutcome::Rollback(Error::Validation(
+                    ValidationError::SecurityViolation(
+                        "malformed init transaction key material for root_mig_sig".into(),
+                    ),
+                ));
+            };
+            let root_slot = humoco_proto::derive_slot(&anchor_id, &ds_tag);
+            if !humoco_proto::verify_root_mig_auth(
+                &anchor_id,
+                &root_slot,
+                &sender_pub,
+                &manifest.authority.creator_mig_pub,
+                &root_mig_sig,
+            ) {
+                return TransactionOutcome::Rollback(Error::Validation(
+                    ValidationError::SecurityViolation(
+                        "invalid root_mig_sig for registered AnchorManifest".into(),
+                    ),
+                ));
             }
             wallet
                 .profile

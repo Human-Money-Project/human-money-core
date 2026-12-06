@@ -374,8 +374,20 @@ fn build_signed_ephemeral_proof(
     let c_pt = eph_key.commitment_point().unwrap();
 
     let mk_tx = |idx: u8| {
-        let t_id_32 = [fork_seed.wrapping_mul(2).wrapping_add(idx); 32];
-        let t_id = bs58::encode(t_id_32).into_string();
+        let mut tx = Transaction {
+            t_id: String::new(),
+            t_type: "transfer".to_string(),
+            prev_hash: fork_point.clone(),
+            sender_ephemeral_pub: Some(shared_eph.clone()),
+            t_time: "2026-08-24T12:00:00Z".to_string(),
+            amount: format!("{}.00", 5 + idx),
+            recipient_id: "did:key:zSomeRecipient".to_string(),
+            ..Default::default()
+        };
+        let t_id = human_money_core::services::crypto::get_hash(
+            human_money_core::services::utils::to_canonical_json(&tx).unwrap(),
+        );
+        let t_id_32: [u8; 32] = bs58::decode(&t_id).into_vec().unwrap().try_into().unwrap();
         let trap = human_money_core::services::trap_manager::generate_sst_v5_proof(
             &owner_sk,
             &blinding_h,
@@ -386,17 +398,8 @@ fn build_signed_ephemeral_proof(
             "",
         )
         .unwrap();
-        let mut tx = Transaction {
-            t_id,
-            t_type: "transfer".to_string(),
-            prev_hash: fork_point.clone(),
-            sender_ephemeral_pub: Some(shared_eph.clone()),
-            t_time: "2026-08-24T12:00:00Z".to_string(),
-            amount: "5.00".to_string(),
-            recipient_id: "did:key:zSomeRecipient".to_string(),
-            trap_data: Some(trap.clone()),
-            ..Default::default()
-        };
+        tx.t_id = t_id;
+        tx.trap_data = Some(trap.clone());
         let enc_ts = encrypt_transaction_timestamp(&tx).unwrap();
         let created_ms = parse_timestamp_ms(&tx.t_time).unwrap();
         let payload_hash = calculate_l2_payload_hash_raw(
@@ -431,6 +434,10 @@ fn build_signed_ephemeral_proof(
     )
     .unwrap();
     proof.report_timestamp = report_timestamp.to_string();
+    human_money_core::services::conflict_manager::resign_proof_of_double_spend(
+        &mut proof, reporter,
+    )
+    .unwrap();
     proof
 }
 
@@ -603,10 +610,10 @@ fn a1_3_import_proof_fail_closed_and_tier_eviction() {
             build_signed_ephemeral_proof(&ACTORS.alice.identity, 1, "2026-01-01T00:00:00Z");
         proof.offender_id = bad_id.clone();
         proof.proof_id = derive_proof_id(&bad_id, &proof.ds_tag).unwrap_or_else(|_| "bad".into());
-        let sig = sign_ed25519(
-            &ACTORS.alice.identity.signing_key,
-            proof.proof_id.as_bytes(),
-        );
+        let digest =
+            human_money_core::services::conflict_manager::compute_proof_reporter_digest(&proof)
+                .unwrap();
+        let sig = sign_ed25519(&ACTORS.alice.identity.signing_key, digest.as_bytes());
         proof.reporter_signature = bs58::encode(sig.to_bytes()).into_string();
         let res = wallet.import_proof_with_priority(proof, |_| false);
         match res {
@@ -640,14 +647,15 @@ fn a1_3_import_proof_fail_closed_and_tier_eviction() {
                 local_override: false,
                 local_note: None,
                 conflict_role: ConflictRole::Victim,
+                origin: Default::default(),
             },
         );
     }
     assert_eq!(wallet.proof_store.proofs.len(), 1000);
 
-    // Incoming ephemeral proof (tier 0) with far-future timestamp must NOT evict higher-tier proofs.
+    // Incoming ephemeral proof (tier 0) with newer timestamp must NOT evict higher-tier proofs.
     let low_proof =
-        build_signed_ephemeral_proof(&ACTORS.alice.identity, 250, "2099-01-01T00:00:00Z");
+        build_signed_ephemeral_proof(&ACTORS.alice.identity, 250, "2026-01-02T00:00:00Z");
     let low_id = low_proof.proof_id.clone();
     wallet
         .import_proof_with_priority(low_proof, |_| false)
@@ -1468,9 +1476,9 @@ fn audit_p5_placeholder_proof_upgrades_to_full_proof_preserving_local_override()
     let e_pt = eph_key.public_point().unwrap();
     let c_pt = eph_key.commitment_point().unwrap();
 
-    let mk_placeholder_tx = |idx: u8| {
-        let t_id_32 = [fork_seed.wrapping_mul(2).wrapping_add(idx); 32];
-        let t_id = bs58::encode(t_id_32).into_string();
+    let mk_placeholder_tx = |idx: usize| {
+        let t_id = full_proof.conflicting_transactions[idx].t_id.clone();
+        let t_id_32: [u8; 32] = bs58::decode(&t_id).into_vec().unwrap().try_into().unwrap();
         let trap = human_money_core::services::trap_manager::generate_sst_v5_proof(
             &owner_sk,
             &blinding_h,
@@ -1514,7 +1522,7 @@ fn audit_p5_placeholder_proof_upgrades_to_full_proof_preserving_local_override()
         tx
     };
 
-    let placeholder_txs = vec![mk_placeholder_tx(1), mk_placeholder_tx(2)];
+    let placeholder_txs = vec![mk_placeholder_tx(0), mk_placeholder_tx(1)];
     let placeholder_proof = create_proof_of_double_spend(
         format!("ephemeral:{shared_eph}"),
         fork_point,
@@ -1803,6 +1811,7 @@ fn audit_p10_reputation_provider_surfaces_new_offense_despite_local_resolved_ove
             local_override: true,
             local_note: Some("settled P1".to_string()),
             conflict_role: ConflictRole::Witness,
+            origin: Default::default(),
         },
     );
 
@@ -1909,7 +1918,10 @@ fn audit_p1_l2_chunking_handles_over_64_offline_hops_within_256_depth() {
 
     // Execute Wave 1 (entries 0..64): receipt collection must keep intent non-terminal.
     let wave1 = app
-        .build_intent_committee_requests("deep-intent", &nonce, &HashMap::new(), true)
+        .build_intent_committee_request_chunks("deep-intent", &nonce, &HashMap::new(), true, 0)
+        .unwrap()
+        .into_iter()
+        .next()
         .unwrap();
     assert_eq!(wave1[0].1.entries.len(), 64);
     let wave1_receipts = sign_first_write_receipts_for_entries(
@@ -1937,7 +1949,10 @@ fn audit_p1_l2_chunking_handles_over_64_offline_hops_within_256_depth() {
 
     // Execute Wave 2 (remaining entries 64..70): confirms target slot 69.
     let wave2 = app
-        .build_intent_committee_requests("deep-intent", &nonce, &HashMap::new(), true)
+        .build_intent_committee_request_chunks("deep-intent", &nonce, &HashMap::new(), true, 0)
+        .unwrap()
+        .into_iter()
+        .next()
         .unwrap();
     assert_eq!(wave2[0].1.entries.len(), 6);
     assert_eq!(
@@ -2146,10 +2161,10 @@ fn setup_guarantor_claim_bundle(
 
     bob.register_l2_anchor_template(manifest.clone(), tickets, Some(PW))
         .unwrap();
-    bob.register_l2_root_mig_sig(&init.t_id, rms, Some(PW))
-        .unwrap();
     let recv = bob
         .receive_bundle(&transfer.bundle_bytes, &standards, None, Some(PW), false)
+        .unwrap();
+    bob.register_l2_root_mig_sig(&init.t_id, rms, Some(PW))
         .unwrap();
     let bob_lid = recv.involved_vouchers[0].clone();
 

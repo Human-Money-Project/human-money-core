@@ -29,7 +29,7 @@ use human_money_core::services::conflict_manager::{
 };
 use human_money_core::services::crypto::{
     EphemeralKey, decode_bs58_fixed, derive_owned_ephemeral_key, ed25519_pk_to_curve_point,
-    get_hash, get_secret_scalar, sign_ed25519,
+    get_hash, get_secret_scalar,
 };
 use human_money_core::services::l2_causality::{VoucherCausalIndex, create_output_proof};
 use human_money_core::services::l2_gateway::{
@@ -151,8 +151,7 @@ fn build_signed_proof(
     let reporter = &ACTORS.charlie;
     let ds_tag = fps[0].ds_tag.clone();
     let proof_id = derive_proof_id(offender_id, &ds_tag).unwrap();
-    let sig = sign_ed25519(&reporter.signing_key, proof_id.as_bytes());
-    ProofOfDoubleSpend {
+    let mut proof = ProofOfDoubleSpend {
         fingerprints: fps,
         relay_evidence: None,
         proof_id,
@@ -163,12 +162,18 @@ fn build_signed_proof(
         deletable_at: (Utc::now() + Duration::days(90)).to_rfc3339(),
         reporter_id: reporter.user_id.clone(),
         report_timestamp: Utc::now().to_rfc3339(),
-        reporter_signature: bs58::encode(sig.to_bytes()).into_string(),
+        reporter_signature: String::new(),
         affected_voucher_name: None,
         voucher_standard_uuid: None,
         resolutions: None,
         non_redeemable_test_voucher: false,
-    }
+    };
+    human_money_core::services::conflict_manager::resign_proof_of_double_spend(
+        &mut proof,
+        &reporter.identity,
+    )
+    .unwrap();
+    proof
 }
 
 #[test]
@@ -661,6 +666,7 @@ fn merge_proof_of_double_spend_rejects_mismatched_commitment_c() {
         &mut existing,
         incoming,
         &std::collections::HashSet::new(),
+        None,
     )
     .unwrap_err();
     assert!(

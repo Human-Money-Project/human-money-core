@@ -436,7 +436,7 @@ fn audit_4_non_canonical_scalar_is_rejected_instead_of_misattributing() {
 
     let sk = &ACTORS.alice.identity.signing_key;
     let id_point = ed25519_pk_to_curve_point(&sk.verifying_key()).unwrap();
-    let ds_tag = "audit4_collision_tag".to_string();
+    let ds_tag = human_money_core::services::crypto::get_hash(b"audit4_collision_tag");
     let eph_key = derive_owned_ephemeral_key(sk, &[0x41u8; 32]).unwrap();
     let e_pt = eph_key.public_point().unwrap();
     let c_pt = eph_key.commitment_point().unwrap();
@@ -692,6 +692,11 @@ fn audit_6_genuine_signed_proof_still_quarantines_the_loser() {
         create_fingerprint_for_transaction(last_tx(&branch_first), &branch_first).unwrap(),
         create_fingerprint_for_transaction(last_tx(&branch_second), &branch_second).unwrap(),
     ];
+    human_money_core::services::conflict_manager::resign_proof_of_double_spend(
+        &mut genuine_proof,
+        &ACTORS.bob.identity,
+    )
+    .unwrap();
     wallet
         .import_proof(genuine_proof)
         .expect("genuine proof must be accepted");

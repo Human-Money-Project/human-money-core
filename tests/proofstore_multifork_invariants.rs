@@ -310,6 +310,10 @@ fn build_signed_proof_from_txs(
     )
     .unwrap();
     proof.fingerprints = vec![fp1, fp2];
+    human_money_core::services::conflict_manager::resign_proof_of_double_spend(
+        &mut proof, reporter,
+    )
+    .unwrap();
     proof
 }
 
@@ -469,7 +473,7 @@ fn three_way_and_n_way_fork_merges_branches_without_losing_victim_or_exceeding_c
             extra_fp.t_id = extra_tid;
             inc.conflicting_transactions = vec![fx.tx_a.clone(), extra_tx];
             inc.fingerprints = vec![proof_ab.fingerprints[0].clone(), extra_fp];
-            merge_proof_of_double_spend(&mut nway_merged, inc, &local_t_ids).unwrap();
+            merge_proof_of_double_spend(&mut nway_merged, inc, &local_t_ids, None).unwrap();
         }
         assert_eq!(
             nway_merged.conflicting_transactions.len(),
@@ -513,6 +517,11 @@ fn placeholder_to_full_tx_upgrade_keeps_valid_proof_structure() {
             &full_ab.fingerprints[0],
             &full_ab.fork_point_prev_hash,
         );
+        human_money_core::services::conflict_manager::resign_proof_of_double_spend(
+            &mut mixed_partial,
+            reporter,
+        )
+        .unwrap();
         let (mut w1, _) = setup_actor(&dir.path().join("w1"), &ACTORS.bob, "Bob", pw);
         w1.import_proof(ph_ab.clone(), Some(pw)).unwrap();
         w1.import_proof(mixed_partial, Some(pw)).unwrap();
@@ -600,8 +609,20 @@ fn merged_ephemeral_proof_without_fingerprints_reimports_and_synthesizes_rfc3339
         let reporter = &ACTORS.alice.identity;
 
         let mk_ephem_tx = |idx: u8| {
-            let t_id_32 = [0x80u8 + idx; 32];
-            let t_id = bs58::encode(t_id_32).into_string();
+            let mut tx = Transaction {
+                t_id: String::new(),
+                t_type: "transfer".to_string(),
+                prev_hash: fork_point.clone(),
+                sender_ephemeral_pub: Some(eph_pub.clone()),
+                t_time: "2026-08-24T12:00:00Z".to_string(),
+                amount: format!("{}.00", 5 + idx),
+                recipient_id: "did:key:zSomeRecipient".to_string(),
+                ..Default::default()
+            };
+            let t_id = crypto::get_hash(
+                human_money_core::services::utils::to_canonical_json(&tx).unwrap(),
+            );
+            let t_id_32: [u8; 32] = bs58::decode(&t_id).into_vec().unwrap().try_into().unwrap();
             let trap = human_money_core::services::trap_manager::generate_sst_v5_proof(
                 &owner_sk,
                 &stealth.blinding_scalar().unwrap(),
@@ -612,17 +633,8 @@ fn merged_ephemeral_proof_without_fingerprints_reimports_and_synthesizes_rfc3339
                 "",
             )
             .unwrap();
-            let mut tx = Transaction {
-                t_id,
-                t_type: "transfer".to_string(),
-                prev_hash: fork_point.clone(),
-                sender_ephemeral_pub: Some(eph_pub.clone()),
-                t_time: "2026-08-24T12:00:00Z".to_string(),
-                amount: "5.00".to_string(),
-                recipient_id: "did:key:zSomeRecipient".to_string(),
-                trap_data: Some(trap.clone()),
-                ..Default::default()
-            };
+            tx.t_id = t_id;
+            tx.trap_data = Some(trap.clone());
             let enc_ts =
                 human_money_core::services::conflict_manager::encrypt_transaction_timestamp(&tx)
                     .unwrap();
@@ -683,6 +695,11 @@ fn merged_ephemeral_proof_without_fingerprints_reimports_and_synthesizes_rfc3339
         )
         .unwrap();
         eph_01.fingerprints = vec![fp_0, fp_1];
+        human_money_core::services::conflict_manager::resign_proof_of_double_spend(
+            &mut eph_01,
+            reporter,
+        )
+        .unwrap();
 
         let eph_02_no_fps = create_proof_of_double_spend(
             eph_id,
@@ -722,6 +739,7 @@ fn merged_ephemeral_proof_without_fingerprints_reimports_and_synthesizes_rfc3339
                 local_override: false,
                 local_note: None,
                 conflict_role: ConflictRole::Witness,
+                origin: Default::default(),
             },
         );
         let ds_res = human_money_core::services::conflict_manager::check_for_double_spend(

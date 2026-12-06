@@ -8,7 +8,7 @@ use crate::{
     },
     services::{bundle_processor, l2_gateway, voucher_validation::StandardRegistry},
 };
-use humoco_proto::{derive_slot, retention_covers};
+use humoco_proto::derive_slot;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -128,23 +128,7 @@ impl AppService {
                 storage.load_seal(&crate::storage::AuthMethod::RecoveryIdentity(identity))?
                 && let Some(reason) = &record.lock_reason
             {
-                match reason {
-                    crate::models::seal::SealLockReason::SupersededByHandover {
-                        target_epoch,
-                        ..
-                    } => {
-                        return Err(crate::Error::WalletSupersededByHandover {
-                            target_epoch: *target_epoch,
-                            is_seed_recovery: false,
-                        });
-                    }
-                    crate::models::seal::SealLockReason::ConcurrentCloneDetected { .. } => {
-                        return Err(crate::Error::WalletConcurrentCloneDetected);
-                    }
-                    crate::models::seal::SealLockReason::ForkDetected => {
-                        return Err(crate::Error::WalletLockedDueToFork);
-                    }
-                }
+                return Err(reason.to_error());
             }
             if let Some(purchase) = wallet.profile.l2_checkout_purchases.get(purchase_id) {
                 if purchase.bundle_hash != bundle_hash {
@@ -208,23 +192,13 @@ impl AppService {
                         .filter(|m| m.verify_anchor_id(&purchase.context.anchor_id).is_ok())
                         .cloned();
                     let upgraded_manifest = if let Some(cached) = cached_manifest {
-                        if cached.revision > purchase.context.manifest.revision {
-                            Some(cached)
-                        } else if cached.revision == purchase.context.manifest.revision {
-                            let mut merged = purchase.context.manifest.clone();
-                            match merged.merge_same_revision_locators(&cached) {
-                                Ok(true) => Some(merged),
-                                Ok(false) => None,
-                                Err(e) => {
-                                    return Err(invalid(&format!(
-                                        "conflicting AnchorManifest at revision {}: {e}",
-                                        cached.revision
-                                    )));
-                                }
-                            }
-                        } else {
-                            None
-                        }
+                        let merged = AnchorManifest::merge_verified_pair(
+                            &purchase.context.anchor_id,
+                            Some(&purchase.context.manifest),
+                            Some(&cached),
+                        )
+                        .map_err(|e| invalid(&format!("conflicting AnchorManifest: {e}")))?;
+                        merged.filter(|m| m != &purchase.context.manifest)
                     } else {
                         None
                     };
@@ -285,7 +259,11 @@ impl AppService {
                         proof_id,
                     });
                 }
-                if let Some(creator_id) = &voucher.creator_profile.id
+                // DESIGN INTENT (not a vulnerability): Like ingress, checkout hard-blocks KnownOffender
+                // sender/creator while leaving secondary guarantor reputation as a social WoT warning.
+                if !voucher
+                    .is_incoming_guarantor_claim_for(&wallet.profile.user_id, &bundle.sender_id)
+                    && let Some(creator_id) = &voucher.creator_profile.id
                     && let crate::models::conflict::TrustStatus::KnownOffender(proof_id) =
                         wallet.check_reputation(creator_id)
                 {
@@ -311,27 +289,17 @@ impl AppService {
                 }
                 let sidecar_manifest = bundle.anchor_manifest_for(&anchor_id).cloned();
                 let (manifest, manifest_to_cache) = match (sidecar_manifest, cached_manifest) {
-                    (Some(sidecar), Some(mut cached)) => {
-                        if sidecar.revision > cached.revision {
-                            let staged = Some((anchor_hex.clone(), sidecar.clone()));
-                            (sidecar, staged)
-                        } else if sidecar.revision == cached.revision {
-                            let changed =
-                                cached.merge_same_revision_locators(&sidecar).map_err(|e| {
-                                    invalid(&format!(
-                                        "conflicting AnchorManifest at revision {}: {e}",
-                                        sidecar.revision
-                                    ))
-                                })?;
-                            let staged = if changed {
-                                Some((anchor_hex.clone(), cached.clone()))
-                            } else {
-                                None
-                            };
-                            (cached, staged)
-                        } else {
-                            (cached, None)
-                        }
+                    (Some(sidecar), Some(cached)) => {
+                        let merged = AnchorManifest::merge_verified_pair(
+                            &anchor_id,
+                            Some(&cached),
+                            Some(&sidecar),
+                        )
+                        .map_err(|e| invalid(&format!("conflicting AnchorManifest: {e}")))?
+                        .expect("non-empty manifest inputs");
+                        let staged =
+                            (merged != cached).then(|| (anchor_hex.clone(), merged.clone()));
+                        (merged, staged)
                     }
                     (Some(sidecar), None) => {
                         let staged = Some((anchor_hex.clone(), sidecar.clone()));
@@ -343,29 +311,27 @@ impl AppService {
                     }
                 };
 
+                l2_gateway::verify_voucher_l2_retention_coverage(voucher, &manifest)?;
                 let init = voucher
                     .transactions
                     .first()
                     .ok_or_else(|| invalid("purchase root missing"))?;
+                let init_deletable_at_ms = crate::services::utils::parse_timestamp_ms(
+                    init.deletable_at
+                        .as_deref()
+                        .ok_or_else(|| invalid("init transaction missing deletable_at"))?,
+                )?;
                 let last = voucher
                     .transactions
                     .last()
                     .ok_or_else(|| invalid("purchase transaction missing"))?;
-                let init_del_str = init
-                    .deletable_at
-                    .as_deref()
-                    .ok_or_else(|| invalid("init transaction missing deletable_at"))?;
-                let init_deletable_at_ms =
-                    crate::services::utils::parse_timestamp_ms(init_del_str)?;
-                if !retention_covers(init_deletable_at_ms, manifest.retain_until_quarter) {
-                    return Err(invalid(
-                        "manifest retain_until_quarter does not cover init.deletable_at",
-                    ));
-                }
 
                 // Validate any carried QuorumCertificates (0..m) against their exact declared committee revision.
                 for qc in &bundle.quorum_certificates {
-                    if qc.verify_for_manifest(&manifest, &anchor_id).is_err() {
+                    if qc
+                        .verify_for_historical_revision(&manifest, &anchor_id)
+                        .is_err()
+                    {
                         return Err(invalid(
                             "QuorumCertificate invalid for declared committee revision",
                         ));
@@ -752,7 +718,7 @@ impl AppService {
                     }
                 };
 
-                let outcome = match wallet.process_bundle_with_registry_inner(
+                let outcome = match wallet.process_bundle_with_registry_inner_with_qcs(
                     identity,
                     bundle_data,
                     None,
@@ -760,6 +726,7 @@ impl AppService {
                     epoch_start_time.as_deref(),
                     epoch,
                     force_accept_tolerance_bundle,
+                    &new_qcs,
                 ) {
                     Ok(o) => o,
                     Err(e) => return TransactionOutcome::Rollback(e),
@@ -769,23 +736,25 @@ impl AppService {
                         "purchase did not import exactly one voucher",
                     ));
                 }
-                let mut purchased_ds_tags =
+                let mut unconfirmed_ds_tags =
                     std::collections::HashSet::with_capacity(voucher_for_eval.transactions.len());
-                for tx in &voucher_for_eval.transactions {
+                for (hop_pos, tx) in voucher_for_eval.transactions.iter().enumerate() {
                     match l2_gateway::derive_challenge_tag(tx) {
                         Ok(tag) => {
-                            purchased_ds_tags.insert(tag);
+                            if !wallet.is_hop_l2_qc_confirmed(&voucher_for_eval, hop_pos) {
+                                unconfirmed_ds_tags.insert(tag);
+                            }
                         }
                         Err(e) => return TransactionOutcome::Rollback(e),
                     }
                 }
-                let has_voucher_conflict = outcome
+                let has_unconfirmed_conflict = outcome
                     .check_result
                     .verifiable_conflicts
                     .keys()
                     .chain(outcome.check_result.unverifiable_warnings.keys())
-                    .any(|tag| purchased_ds_tags.contains(tag));
-                if has_voucher_conflict {
+                    .any(|tag| unconfirmed_ds_tags.contains(tag));
+                if has_unconfirmed_conflict {
                     return TransactionOutcome::Rollback(invalid(
                         "imported purchase bundle has conflicts or warnings",
                     ));
@@ -914,10 +883,12 @@ mod tests {
         _dir: tempfile::TempDir,
         sender: AppService,
         receiver: AppService,
+        guarantor: AppService,
         sender_id: String,
         receiver_id: String,
         sender_pw: &'static str,
         receiver_pw: &'static str,
+        guarantor_pw: &'static str,
         standards: HashMap<String, String>,
         standard: crate::models::voucher_standard_definition::VoucherStandardDefinition,
         standard_hash: String,
@@ -938,6 +909,7 @@ mod tests {
 
         let sender_pw = "sender-pass";
         let receiver_pw = "receiver-pass";
+        let guarantor_pw = "guarantor-pass";
         let (mut sender, _) = setup_service_with_profile(
             &dir.path().join("sender"),
             &ACTORS.alice,
@@ -949,6 +921,12 @@ mod tests {
             &ACTORS.bob,
             "Bob",
             receiver_pw,
+        );
+        let (guarantor, _) = setup_service_with_profile(
+            &dir.path().join("guarantor"),
+            &ACTORS.guarantor1,
+            "Guarantor",
+            guarantor_pw,
         );
         let sender_id = sender.with_wallet(|w| w.get_user_id().to_string()).unwrap();
         let receiver_id = receiver
@@ -1023,10 +1001,12 @@ mod tests {
             _dir: dir,
             sender,
             receiver,
+            guarantor,
             sender_id,
             receiver_id,
             sender_pw,
             receiver_pw,
+            guarantor_pw,
             standards,
             standard,
             standard_hash,
@@ -1036,6 +1016,39 @@ mod tests {
             server_keys,
             tickets,
         }
+    }
+
+    fn sign_and_attach_guarantor(
+        fix: &mut CheckoutFixture,
+        voucher: &crate::Voucher,
+    ) -> (String, crate::Voucher) {
+        let g_details = fix
+            .guarantor
+            .with_wallet(|w| w.profile.to_public_profile_with_id(false))
+            .unwrap();
+        let sig_bytes = fix
+            .guarantor
+            .create_detached_signature_response_bundle(
+                voucher,
+                "guarantor",
+                None,
+                Some(g_details),
+                crate::models::secure_container::ContainerConfig::TargetDid(
+                    fix.sender_id.clone(),
+                    crate::models::secure_container::PrivacyMode::TrialDecryption,
+                ),
+                Some(fix.guarantor_pw),
+            )
+            .unwrap();
+        let local_id = fix
+            .sender
+            .process_and_attach_signature(&sig_bytes, &fix.standards, None, Some(fix.sender_pw))
+            .unwrap();
+        let updated = fix
+            .sender
+            .with_wallet(|w| w.voucher_store.vouchers[&local_id].voucher.clone())
+            .unwrap();
+        (local_id, updated)
     }
 
     fn create_anchored_bundle(fix: &mut CheckoutFixture) -> Vec<u8> {
@@ -1080,17 +1093,7 @@ mod tests {
             .register_l2_root_mig_sig(&init.t_id, root_mig_sig, Some(fix.sender_pw))
             .unwrap();
 
-        let local_id = fix
-            .sender
-            .with_wallet(|w| {
-                w.voucher_store
-                    .vouchers
-                    .iter()
-                    .find(|(_, v)| v.voucher.voucher_id == voucher.voucher_id)
-                    .map(|(id, _)| id.clone())
-            })
-            .unwrap()
-            .unwrap();
+        let (local_id, _) = sign_and_attach_guarantor(fix, &voucher);
 
         let req = crate::wallet::types::MultiTransferRequest {
             recipient_id: fix.receiver_id.clone(),
@@ -1307,17 +1310,7 @@ mod tests {
             .register_l2_root_mig_sig(&init.t_id, root_mig_sig, Some(fix.sender_pw))
             .unwrap();
 
-        let local_id = fix
-            .sender
-            .with_wallet(|w| {
-                w.voucher_store
-                    .vouchers
-                    .iter()
-                    .find(|(_, v)| v.voucher.voucher_id == voucher.voucher_id)
-                    .map(|(id, _)| id.clone())
-            })
-            .unwrap()
-            .unwrap();
+        let (local_id, voucher) = sign_and_attach_guarantor(fix, &voucher);
 
         let (_, sender_sk) = crate::services::crypto::derive_ed25519_keypair(
             &ACTORS.alice.mnemonic,
@@ -1829,5 +1822,153 @@ mod tests {
             )
             .expect("healed ancestor ConflictSeen backed by bundle QC must succeed");
         assert!(comp.newly_committed);
+    }
+
+    #[test]
+    fn test_s3_13_5_replay_checkout_purchase_preserves_seed_recovery_flag() {
+        let mut fix = checkout_fixture();
+        fix.sender
+            .persist_seal_lock_reason(
+                crate::models::seal::SealLockReason::SupersededByHandover {
+                    target_epoch: 5,
+                    is_seed_recovery: true,
+                    detected_at: crate::services::utils::get_current_timestamp(),
+                },
+                Some(fix.sender_pw),
+            )
+            .unwrap();
+        let err = fix
+            .sender
+            .replay_checkout_purchase("p-any", b"bundle-bytes")
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::WalletSupersededByHandover {
+                    target_epoch: 5,
+                    is_seed_recovery: true
+                }
+            ),
+            "replay_checkout_purchase must delegate to reason.to_error() and preserve is_seed_recovery: true, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_14c_checkout_and_downstream_merchant_succeed_with_active_qc_despite_loser_gossip() {
+        let mut fix = checkout_fixture();
+        // Record an unresolved loser Witness conflict proof AND competing foreign_fingerprint
+        // for the exact hop 1 ds_tag on Bob's merchant wallet BEFORE checkout completes.
+        let (bundle_bob, competing_entry) = create_forked_bundle_and_competing_entry(&mut fix);
+        let bundle_opened = fix
+            .receiver
+            .with_wallet_and_identity(|_, id| {
+                crate::services::bundle_processor::open_and_verify_bundle(id, &bundle_bob)
+            })
+            .unwrap()
+            .unwrap();
+        let v_win = &bundle_opened.vouchers[0];
+        let ds1 = crate::services::l2_gateway::derive_challenge_tag_bytes(&v_win.transactions[1])
+            .unwrap();
+        let competing_fp =
+            crate::services::l2_gateway::verify_competing_entry_and_build_fingerprint(
+                &fix.anchor_id,
+                &ds1,
+                &competing_entry,
+                v_win,
+                Some(&fix.manifest.authority.creator_mig_pub),
+                0,
+            )
+            .unwrap();
+        let win_fp = crate::services::conflict_manager::create_fingerprint_for_transaction(
+            &v_win.transactions[1],
+            v_win,
+        )
+        .unwrap();
+
+        let proof = crate::models::conflict::ProofOfDoubleSpend {
+            proof_id: "loser-proof-14c".into(),
+            offender_id: format!("ephemeral:{}", win_fp.sender_ephemeral_pub),
+            fork_point_prev_hash: v_win.transactions[1].prev_hash.clone(),
+            ds_tag: win_fp.ds_tag.clone(),
+            conflicting_transactions: vec![v_win.transactions[1].clone()],
+            fingerprints: vec![win_fp.clone(), competing_fp.clone()],
+            relay_evidence: None,
+            deletable_at: v_win.valid_until.clone(),
+            reporter_id: ACTORS.charlie.user_id.clone(),
+            report_timestamp: "2026-01-01T00:00:00Z".into(),
+            reporter_signature: "sig".into(),
+            affected_voucher_name: None,
+            voucher_standard_uuid: None,
+            resolutions: None,
+            non_redeemable_test_voucher: v_win.non_redeemable_test_voucher,
+        };
+
+        // Inject Witness conflict proof + competing foreign fingerprint directly into Bob's merchant wallet.
+        fix.receiver
+            .with_transactional_mut(Some(fix.receiver_pw), |w, _, _, _| {
+                w.known_fingerprints
+                    .foreign_fingerprints
+                    .insert(competing_fp.ds_tag.clone(), vec![competing_fp.clone()]);
+                w.proof_store.proofs.insert(
+                    "loser-proof-14c".into(),
+                    crate::models::conflict::ProofStoreEntry {
+                        proof: proof.clone(),
+                        local_override: false,
+                        local_note: None,
+                        conflict_role: crate::models::conflict::ConflictRole::Witness,
+                        origin: crate::models::conflict::ProofOrigin::Local,
+                    },
+                );
+                TransactionOutcome::Commit(())
+            })
+            .unwrap();
+
+        let now_ms = crate::services::utils::current_unix_timestamp_ms();
+        let (ctx, _) = fix
+            .receiver
+            .prepare_checkout_requests(
+                "p-14c",
+                &bundle_bob,
+                0,
+                now_ms,
+                &HashMap::new(),
+                Some(fix.receiver_pw),
+            )
+            .unwrap();
+        let green_receipts = sign_receipts(&fix, &ctx);
+        let all_trusted: Vec<LockPubKey> = fix
+            .server_keys
+            .iter()
+            .map(|k| k.verifying_key().to_bytes())
+            .collect();
+
+        // Bob's checkout MUST succeed cleanly because live Green receipts produce an active QC for hop 1!
+        let completed = fix
+            .receiver
+            .complete_checkout_purchase(
+                "p-14c",
+                &bundle_bob,
+                &green_receipts,
+                &all_trusted,
+                &[],
+                &fix.standards,
+                now_ms + 50,
+                Some(fix.receiver_pw),
+            )
+            .expect("#14c: L2 checkout with active QC must succeed despite loser Witness proof and gossip");
+        assert!(completed.newly_committed);
+        fix.receiver
+            .with_wallet(|w| {
+                let bob_lid = w.profile.l2_checkout_purchases["p-14c"]
+                    .imported_local_instance_id
+                    .as_ref()
+                    .expect("imported local instance id");
+                assert_eq!(
+                    w.voucher_store.vouchers[bob_lid].status,
+                    crate::wallet::instance::VoucherStatus::Active,
+                    "#14c: Purchased winner voucher must stay Active"
+                );
+            })
+            .unwrap();
     }
 }

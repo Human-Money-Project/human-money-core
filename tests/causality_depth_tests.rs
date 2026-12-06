@@ -208,6 +208,7 @@ fn build_voucher(
         change_ephemeral_pub_hash: None,
         change_commitment_hash: None,
         genesis_blinding_scalar: Some(holder_h0),
+        sender_blinding_scalar: None,
         sender_identity_signature: Some("dummy_id_sig".to_string()),
     };
     recompute_tid(&mut init_tx);
@@ -265,6 +266,7 @@ fn build_voucher(
             change_ephemeral_pub_hash: None,
             change_commitment_hash: None,
             genesis_blinding_scalar: None,
+            sender_blinding_scalar: None,
             sender_identity_signature: Some("dummy_id_sig".to_string()),
         };
         recompute_tid(&mut tx);
@@ -327,11 +329,32 @@ fn test_hop_limit_boundary() {
     #[allow(unused_variables)]
     let bypass_guard = enable_bypass();
     let (std, hash) = get_standard_with_min(None);
-    let voucher_ok = build_voucher(256, std.clone(), hash.clone());
-    let res_ok = verify(&voucher_ok, &std);
-    assert!(res_ok.is_ok(), "depth 256 should pass, got {:?}", res_ok);
+    let voucher_255_ok = build_voucher(255, std.clone(), hash.clone());
+    let res_ok = verify(&voucher_255_ok, &std);
+    assert!(
+        res_ok.is_ok(),
+        "depth 255 transfer should pass, got {:?}",
+        res_ok
+    );
 
-    let voucher_fail = build_voucher(257, std.clone(), hash.clone());
+    // #6: Hop 256 forbids non-terminal `transfer` so holders never receive dead money.
+    let voucher_256_transfer = build_voucher(256, std.clone(), hash.clone());
+    let res_256_transfer = verify(&voucher_256_transfer, &std);
+    assert!(
+        matches!(
+            res_256_transfer,
+            Err(human_money_core::VoucherCoreError::Validation(
+                ValidationError::HopLimitExceeded {
+                    depth: 256,
+                    max: MAX_PATH_DEPTH
+                }
+            ))
+        ),
+        "depth 256 transfer must fail with HopLimitExceeded, got {:?}",
+        res_256_transfer
+    );
+
+    let voucher_fail = build_voucher(257, std.clone(), hash);
     let res_fail = verify(&voucher_fail, &std);
     match res_fail {
         Err(human_money_core::VoucherCoreError::Validation(

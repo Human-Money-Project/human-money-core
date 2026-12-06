@@ -934,31 +934,31 @@ mod internal_logic {
 
     #[test]
     fn test_storage_cleanup_precise_fingerprint_count() {
-        use crate::models::conflict::TransactionFingerprint;
         let mut wallet = setup_in_memory_wallet(&ACTORS.alice);
 
         // Populate a single bucket with 12 distinct fingerprints (deletable_at in future)
         let mut fps = Vec::new();
         for i in 0..12 {
-            fps.push(TransactionFingerprint {
-                t_id: crate::services::crypto::get_hash(format!("tid_{:02}", i)),
-                ds_tag: "single_bucket".to_string(),
-                deletable_at: format!("2099-01-01T{:02}:00:00Z", i),
-                ..Default::default()
-            });
+            let mut fp = crate::test_utils::make_signed_fingerprint(
+                "single_bucket",
+                &format!("tid_{:02}", i),
+                (i as u128) + 1,
+            );
+            fp.deletable_at = format!("2099-01-01T{:02}:00:00Z", i);
+            fps.push(fp);
         }
         let expected_kept_first_tid = fps[2].t_id.clone();
         wallet
             .known_fingerprints
-            .local_history
+            .foreign_fingerprints
             .insert("single_bucket".to_string(), fps);
 
         // Limit = 10 fingerprints. Total count is 12 (in 1 bucket).
-        // Trimming 10% ceil = 2 oldest fingerprints.
+        // Trimming 10% ceil = 2 oldest fingerprints (#15: foreign pool is trimmed, local_history preserved).
         let report = wallet.run_storage_cleanup(Some(10), 10).unwrap();
         assert_eq!(report.limit_based_fingerprints_removed, 2);
 
-        let remaining = &wallet.known_fingerprints.local_history["single_bucket"];
+        let remaining = &wallet.known_fingerprints.foreign_fingerprints["single_bucket"];
         assert_eq!(remaining.len(), 10);
         // Oldest two (tid_00, tid_01) must have been removed
         assert_eq!(remaining[0].t_id, expected_kept_first_tid);

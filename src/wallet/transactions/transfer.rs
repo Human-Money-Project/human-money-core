@@ -107,25 +107,20 @@ impl Wallet {
             .ok_or_else(|| crate::Error::Wallet(crate::error::WalletError::MissingTransactions))?;
         let prev_hash = last_tx.t_id.clone();
 
-        // Privacy Key Logic: RE-DERIVATION (Stateless)
-        // We derive the seed directly from Voucher + Identity instead of storing it.
-        // IMPORTANT: We must do this BEFORE the double-spend check to know the ephemeral key.
-        let sender_ephemeral_key = self.rederive_secret_seed(&voucher_to_spend, identity)?;
-        let ephem_pub_str =
-            bs58::encode(sender_ephemeral_key.verifying_key().to_bytes()).into_string();
-
         // CHECK AGAINST ALL KNOWN FINGERPRINTS:
-        // We use the 'ds_tag', which is calculated identically in voucher_math.
-        // This makes proactive checking 100% consistent with the mathematical trap.
-        let ds_tag = crate::services::crypto::get_ds_tag(&prev_hash, &ephem_pub_str)?;
-
-        if self.own_fingerprints.history.contains_key(&ds_tag) {
+        // Reuses `find_verified_own_spend_evidence` covering own_fingerprints, local_history,
+        // and verified foreign_fingerprints signed under our derived ephemeral key.
+        if self
+            .find_verified_own_spend_evidence(&voucher_to_spend, identity)?
+            .is_some()
+        {
             // SELF-HEALING: Return the ID of the voucher that caused the inconsistency.
             // The calling AppService can then move this voucher to quarantine.
             return Err(VoucherCoreError::DoubleSpendAttemptBlocked {
                 local_instance_id: local_instance_id.to_string(),
             });
         }
+        let sender_ephemeral_key = self.rederive_secret_seed(&voucher_to_spend, identity)?;
 
         let revealed_pub_hash =
             crate::services::crypto::get_hash(sender_ephemeral_key.verifying_key().to_bytes());
@@ -165,13 +160,15 @@ impl Wallet {
                 min_duration_str,
             )?
             .is_some();
+        let enters_consolidation_on_next_tx = voucher_to_spend.transactions.len() + 1
+            >= crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD;
         let needs_two_hop_self_split_redeem = !is_expired
             && voucher_to_spend.is_to_creator(validated_recipient.as_str())
             && voucher_to_spend.transactions.len()
                 < crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD
             && amount_dec > rust_decimal::Decimal::ZERO
             && amount_dec < spendable_balance
-            && in_time_firewall;
+            && (in_time_firewall || enters_consolidation_on_next_tx);
 
         let bff_data = |voucher: &Voucher| crate::models::wallet_event::EventBffData {
             display_currency: crate::wallet::format_bff_name(
@@ -561,6 +558,7 @@ impl Wallet {
             involved_sources_details.push(super::types::InvolvedVoucherInfo {
                 local_instance_id: source.local_instance_id.clone(),
                 voucher_id: instance.voucher.voucher_id.clone(),
+                standard_uuid: standard_uuid.clone(),
                 standard_name: standard_definition.immutable.identity.name.clone(),
                 unit: instance.voucher.nominal_value.unit.clone(),
                 amount: source.amount_to_send.clone(),

@@ -420,7 +420,7 @@ async fn setup_committee_and_voucher(
     let standards = freetaler_map();
     let toml = standards.values().next().unwrap();
     let alice_id = alice.with_wallet(|w| w.get_user_id().to_string()).unwrap();
-    let voucher = alice
+    let mut voucher = alice
         .create_new_voucher(
             toml,
             NewVoucherData {
@@ -439,6 +439,46 @@ async fn setup_committee_and_voucher(
             Some(pw_a),
         )
         .unwrap();
+    if nodes.len() > 1 {
+        let gsig = test_utils::create_guarantor_signature_with_time(
+            &voucher,
+            &ACTORS.male_guarantor.identity,
+            "Martin",
+            "guarantor",
+            "1",
+            &voucher.creation_date,
+        );
+        let detached = human_money_core::models::signature::DetachedSignature::new(gsig);
+        let gwallet = test_utils::setup_in_memory_wallet(&ACTORS.male_guarantor.identity);
+        let sig_bytes = gwallet
+            .create_detached_signature_response(
+                &ACTORS.male_guarantor.identity,
+                &voucher,
+                detached,
+                None,
+                human_money_core::ContainerConfig::Cleartext,
+            )
+            .unwrap();
+        alice
+            .process_and_attach_signature(&sig_bytes, &standards, None, Some(pw_a))
+            .unwrap();
+        voucher.signatures.push(
+            alice
+                .with_wallet(|w| {
+                    w.voucher_store
+                        .vouchers
+                        .values()
+                        .find(|v| v.voucher.voucher_id == voucher.voucher_id)
+                        .unwrap()
+                        .voucher
+                        .signatures
+                        .last()
+                        .unwrap()
+                        .clone()
+                })
+                .unwrap(),
+        );
+    }
     let init_ds = bs58::decode(&voucher.transactions[0].t_id)
         .into_vec()
         .unwrap();
@@ -1800,7 +1840,7 @@ async fn a9_scenario_8_retention_short_manifest_gc_and_account_immunity() {
         matches!(
             short_err,
             VoucherCoreError::Validation(ValidationError::SecurityViolation(ref msg))
-                if msg == "manifest retain_until_quarter does not cover init.deletable_at"
+                if msg == "manifest retain_until_quarter does not cover voucher.valid_until"
         ),
         "Expected exact short-retention SecurityViolation, got: {short_err:?}"
     );

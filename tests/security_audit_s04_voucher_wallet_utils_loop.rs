@@ -107,6 +107,9 @@ fn append_flexible_transfer_hop(
         change_ephemeral_pub_hash: None,
         change_commitment_hash: None,
         genesis_blinding_scalar: None,
+        sender_blinding_scalar: Some(
+            bs58::encode(sender_eph.blinding_scalar().unwrap().to_bytes()).into_string(),
+        ),
         sender_identity_signature: None,
     };
     new_tx.t_id = get_hash(to_canonical_json(&new_tx).unwrap());
@@ -407,7 +410,7 @@ fn s04_f2_issuance_firewall_rejects_malformed_option_eq_and_deletable_at_fails_c
     .expect("valid freetaler voucher creation");
 
     // 1. Both IDs carry colons and fail DID parsing (None == None previously returned true).
-    voucher.valid_until = "2020-01-01T00:00:00.000000Z".to_string();
+    voucher.valid_until = "2099-01-01T00:00:00.000000Z".to_string();
     voucher.creator_profile.id = Some("bad:1".to_string());
     let fw_res = voucher.validate_issuance_firewall(standard, "bad:2", &bob.user_id);
     assert!(
@@ -1530,6 +1533,7 @@ fn s04_f6_coin_selection_overflow_guard_and_unspendable_exclusion() {
             local_override: false,
             local_note: None,
             conflict_role: ConflictRole::Victim,
+            origin: Default::default(),
         },
     );
 

@@ -915,7 +915,16 @@ fn sync_l2(ctx: &CliContext, profile: &str, local_id: &str) -> Result<()> {
     let intent = app
         .prepare_l2_send_intent(local_id, l2_gateway::DEFAULT_LOCK_POW_BASE_BITS, Some(&pwd))
         .with_context(|| format!("Failed to prepare Sync Lock intent for '{local_id}'"))?;
-    let reqs = app.build_intent_committee_requests(local_id, &nonce, &HashMap::new(), true)?;
+    let waves = app.build_intent_committee_request_chunks(
+        local_id,
+        &nonce,
+        &HashMap::new(),
+        true,
+        l2_gateway::DEFAULT_LOCK_POW_BASE_BITS,
+    )?;
+    if waves.is_empty() {
+        return Ok(());
+    }
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -924,67 +933,69 @@ fn sync_l2(ctx: &CliContext, profile: &str, local_id: &str) -> Result<()> {
     let mut collected = Vec::new();
     let mut competing = None;
     let mut server_errors = Vec::new();
-    for (srv, batch_req) in reqs {
-        let (clean_base, pinned) = match validate_and_pin_cli_sync_url(&srv.write_url) {
-            Ok(v) => v,
-            Err(e) => {
-                server_errors.push(format!("{}: {e:#}", srv.write_url));
-                continue;
-            }
-        };
-        let mut client_builder = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(std::time::Duration::from_secs(30));
-        #[cfg(target_os = "android")]
-        {
-            let roots: Vec<reqwest::Certificate> = webpki_root_certs::TLS_SERVER_ROOT_CERTS
-                .iter()
-                .filter_map(|c| reqwest::Certificate::from_der(c.as_ref()).ok())
-                .collect();
-            client_builder = client_builder.tls_certs_only(roots);
-        }
-        if let Some((host, addr)) = pinned {
-            client_builder = client_builder.resolve(&host, addr);
-        }
-        let client = match client_builder.build() {
-            Ok(c) => c,
-            Err(e) => {
-                server_errors.push(format!("{}: {e:#}", srv.write_url));
-                continue;
-            }
-        };
-        let url = format!("{clean_base}?lock");
-        let resp_res: anyhow::Result<SyncLockBatchResponse> = rt.block_on(async {
-            let mut r = client.post(&url).json(&batch_req).send().await?;
-            let status = r.status();
-            if let Some(len) = r.content_length()
-                && len > MAX_L2_RESPONSE_BYTES as u64
-            {
-                bail!("Server {} response exceeds max size ({} bytes)", url, len);
-            }
-            let mut body = Vec::new();
-            while let Some(chunk) = r.chunk().await? {
-                if body.len().saturating_add(chunk.len()) > MAX_L2_RESPONSE_BYTES {
-                    bail!(
-                        "Server {} response body exceeds {} bytes",
-                        url,
-                        MAX_L2_RESPONSE_BYTES
-                    );
+    for wave_reqs in waves {
+        for (srv, batch_req) in wave_reqs {
+            let (clean_base, pinned) = match validate_and_pin_cli_sync_url(&srv.write_url) {
+                Ok(v) => v,
+                Err(e) => {
+                    server_errors.push(format!("{}: {e:#}", srv.write_url));
+                    continue;
                 }
-                body.extend_from_slice(&chunk);
+            };
+            let mut client_builder = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(30));
+            #[cfg(target_os = "android")]
+            {
+                let roots: Vec<reqwest::Certificate> = webpki_root_certs::TLS_SERVER_ROOT_CERTS
+                    .iter()
+                    .filter_map(|c| reqwest::Certificate::from_der(c.as_ref()).ok())
+                    .collect();
+                client_builder = client_builder.tls_certs_only(roots);
             }
-            if !status.is_success() {
-                let text = String::from_utf8_lossy(&body);
-                bail!("Server {} returned HTTP {}: {}", url, status, text);
+            if let Some((host, addr)) = pinned {
+                client_builder = client_builder.resolve(&host, addr);
             }
-            Ok(serde_json::from_slice(&body)?)
-        });
-        match resp_res {
-            Ok(resp) => {
-                collect_batch_response_receipts(resp, &mut collected, &mut competing);
-            }
-            Err(e) => {
-                server_errors.push(format!("{url}: {e:#}"));
+            let client = match client_builder.build() {
+                Ok(c) => c,
+                Err(e) => {
+                    server_errors.push(format!("{}: {e:#}", srv.write_url));
+                    continue;
+                }
+            };
+            let url = format!("{clean_base}?lock");
+            let resp_res: anyhow::Result<SyncLockBatchResponse> = rt.block_on(async {
+                let mut r = client.post(&url).json(&batch_req).send().await?;
+                let status = r.status();
+                if let Some(len) = r.content_length()
+                    && len > MAX_L2_RESPONSE_BYTES as u64
+                {
+                    bail!("Server {} response exceeds max size ({} bytes)", url, len);
+                }
+                let mut body = Vec::new();
+                while let Some(chunk) = r.chunk().await? {
+                    if body.len().saturating_add(chunk.len()) > MAX_L2_RESPONSE_BYTES {
+                        bail!(
+                            "Server {} response body exceeds {} bytes",
+                            url,
+                            MAX_L2_RESPONSE_BYTES
+                        );
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+                if !status.is_success() {
+                    let text = String::from_utf8_lossy(&body);
+                    bail!("Server {} returned HTTP {}: {}", url, status, text);
+                }
+                Ok(serde_json::from_slice(&body)?)
+            });
+            match resp_res {
+                Ok(resp) => {
+                    collect_batch_response_receipts(resp, &mut collected, &mut competing);
+                }
+                Err(e) => {
+                    server_errors.push(format!("{url}: {e:#}"));
+                }
             }
         }
     }

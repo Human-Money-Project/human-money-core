@@ -325,7 +325,7 @@ pub(crate) fn acquire_lock(storage: &FileStorage) -> Result<bool, StorageError> 
             Ok(()) => return Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 let lock_text = match read_lock_file(lock_path) {
-                    Ok(s) => s,
+                    Ok(s) => Some(s),
                     Err(StorageError::Io(_)) if attempt == 0 => {
                         // Lock file vanished between AlreadyExists and read: retry once.
                         if !lock_path.exists() {
@@ -335,24 +335,31 @@ pub(crate) fn acquire_lock(storage: &FileStorage) -> Result<bool, StorageError> 
                             reason: "Failed to read existing lock file".to_string(),
                         });
                     }
+                    Err(StorageError::InvalidFormat(_)) => {
+                        // Corrupt/oversized regular lock file -> treat as stale & replace
+                        // (symlinks/directories still fail closed via IntegrityViolation).
+                        None
+                    }
                     Err(err) => return Err(err),
                 };
 
-                match lock_text.trim().parse::<u32>() {
-                    Ok(pid_val) if pid_val > 0 => {
-                        if pid_val == current_pid {
-                            return Ok(false);
+                if let Some(lock_text) = lock_text {
+                    match lock_text.trim().parse::<u32>() {
+                        Ok(pid_val) if pid_val > 0 => {
+                            if pid_val == current_pid {
+                                return Ok(false);
+                            }
+                            if is_pid_alive(pid_val) {
+                                return Err(StorageError::LockFailed(format!(
+                                    "Wallet is already in use by another process (PID: {}).",
+                                    pid_val
+                                )));
+                            }
+                            eprintln!("Stale lock from dead PID {} found and removed.", pid_val);
                         }
-                        if is_pid_alive(pid_val) {
-                            return Err(StorageError::LockFailed(format!(
-                                "Wallet is already in use by another process (PID: {}).",
-                                pid_val
-                            )));
+                        _ => {
+                            // Zero PID or corrupt/unparseable lock file content -> treat as stale.
                         }
-                        eprintln!("Stale lock from dead PID {} found and removed.", pid_val);
-                    }
-                    _ => {
-                        // Zero PID or corrupt/unparseable lock file content -> treat as stale.
                     }
                 }
 
@@ -399,6 +406,10 @@ fn release_lock_at(lock_file_path: &Path) -> Result<(), StorageError> {
             if msg.contains("No such file") || !lock_file_path.exists() =>
         {
             return Ok(());
+        }
+        Err(StorageError::InvalidFormat(_)) => {
+            // Corrupt/oversized regular lock file is stale and safe to remove;
+            // symlinks/directories still fail closed via IntegrityViolation.
         }
         Err(e) => return Err(e),
     }
@@ -454,5 +465,44 @@ mod tests {
             ),
             Err(StorageError::LockFailed(ref msg)) if msg.contains("I/O error")
         ));
+    }
+
+    #[test]
+    fn test_acquire_lock_removes_corrupt_regular_lock_and_rejects_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = FileStorage::new(dir.path().to_path_buf());
+        let lock_path = storage.get_lock_file_path().to_path_buf();
+
+        // 1. Corrupt regular lock >64 bytes must be treated as stale and replaced with our PID.
+        fs::write(&lock_path, vec![b'9'; MAX_LOCK_FILE_BYTES + 1]).unwrap();
+        assert!(
+            acquire_lock(&storage).unwrap(),
+            "corrupt oversized regular lock file must be evicted and reacquired"
+        );
+        let pid_on_disk = fs::read_to_string(&lock_path).unwrap();
+        assert_eq!(pid_on_disk, std::process::id().to_string());
+        release_lock(&storage).unwrap();
+        assert!(!lock_path.exists());
+
+        // 2. Non-UTF8 regular lock must also be removed on acquire & release.
+        fs::write(&lock_path, [0xffu8, 0xfe, 0x00]).unwrap();
+        release_lock(&storage).unwrap();
+        assert!(!lock_path.exists());
+        fs::write(&lock_path, [0xffu8, 0xfe, 0x00]).unwrap();
+        assert!(acquire_lock(&storage).unwrap());
+        release_lock(&storage).unwrap();
+
+        // 3. Positive security baseline: symlink .wallet.lock must remain fail-closed IntegrityViolation.
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("outside.txt");
+            fs::write(&target, "1234").unwrap();
+            std::os::unix::fs::symlink(&target, &lock_path).unwrap();
+            let err = acquire_lock(&storage).unwrap_err();
+            assert!(
+                matches!(err, StorageError::IntegrityViolation(_)),
+                "symlink lock file must fail closed with IntegrityViolation, got {err:?}"
+            );
+        }
     }
 }

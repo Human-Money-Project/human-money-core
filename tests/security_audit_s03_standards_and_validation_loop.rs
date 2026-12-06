@@ -694,6 +694,7 @@ fn build_signed_crafted_tx(
             .as_ref()
             .map(|_| get_hash(b"crafted-chg-c")),
         genesis_blinding_scalar: None,
+        sender_blinding_scalar: None,
         sender_identity_signature: None,
     };
 

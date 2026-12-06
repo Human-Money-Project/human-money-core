@@ -281,6 +281,15 @@ fn create_hacked_tx(
     // preimage matches production; both are restored afterwards.
     let stored_trap_data = hacked_tx.trap_data.take();
     let stored_privacy_guard = hacked_tx.privacy_guard.take();
+    if hacked_tx.t_type != "init"
+        && hacked_tx.sender_id.is_some()
+        && hacked_tx.sender_blinding_scalar.is_none()
+    {
+        hacked_tx.sender_blinding_scalar = signer_key
+            .blinding_scalar()
+            .ok()
+            .map(|s| bs58::encode(s.to_bytes()).into_string());
+    }
     let tx_json_for_id = to_canonical_json(&hacked_tx).unwrap();
     hacked_tx.t_id = get_hash(tx_json_for_id);
     hacked_tx.trap_data = stored_trap_data;

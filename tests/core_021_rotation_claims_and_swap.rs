@@ -507,7 +507,7 @@ fn test_core021_3rev_chain_drawer_voucher_and_monotonic_manifest() {
     };
     assert_eq!(
         first_unconfirmed_hop_index(&voucher, &rev4, &[qc_rev1]).unwrap(),
-        1
+        0
     );
 
     // Current checkout on Rev-4 committee [sk1, sk4, sk6]

@@ -13,6 +13,7 @@ fn test_balance_aggregation_strictly_separates_test_and_live_money() {
     v1.voucher_standard.name = "Minuto".to_string();
     v1.nominal_value.unit = "Minuto".to_string();
     v1.nominal_value.abbreviation = Some("Min".to_string());
+    v1.valid_until = "2099-01-01T00:00:00Z".to_string();
     v1.non_redeemable_test_voucher = false;
     v1.transactions.push(Transaction {
         amount: "10".to_string(),
@@ -150,6 +151,7 @@ fn test_asset_class_listing() {
     v1.voucher_standard.uuid = "std-1".to_string();
     v1.voucher_standard.name = "Minuto".to_string();
     v1.nominal_value.unit = "Minuto".to_string();
+    v1.valid_until = "2099-01-01T00:00:00Z".to_string();
     v1.non_redeemable_test_voucher = false;
 
     let mut v2 = v1.clone();

@@ -159,6 +159,7 @@ impl Wallet {
     fn stage_validated_l2_sidecars(
         &self,
         bundle: &TransactionBundle,
+        extra_l2_qcs: &[humoco_proto::QuorumCertificate],
     ) -> Result<StagedBundleL2Sidecars, VoucherCoreError> {
         // Sidecars are optional for legacy offline deeds. Supplied sidecars
         // must match the actual immutable L1 transaction, not just an owner claim.
@@ -261,36 +262,29 @@ impl Wallet {
                     ),
                 ));
             }
-            let effective_manifest =
-                if let Some(existing) = self.profile.l2_anchor_manifests.get(&anchor_hex) {
-                    if manifest.revision > existing.revision {
-                        manifests.insert(anchor_hex.clone(), manifest.clone());
-                        std::borrow::Cow::Borrowed(manifest)
-                    } else if manifest.revision == existing.revision {
-                        let mut merged = existing.clone();
-                        match merged.merge_same_revision_locators(manifest) {
-                            Ok(changed) => {
-                                if changed {
-                                    manifests.insert(anchor_hex.clone(), merged.clone());
-                                }
-                                std::borrow::Cow::Owned(merged)
-                            }
-                            Err(reason) => {
-                                return Err(VoucherCoreError::Validation(
-                                    crate::error::ValidationError::SecurityViolation(format!(
-                                        "conflicting AnchorManifest at revision {}: {reason}",
-                                        manifest.revision
-                                    )),
-                                ));
-                            }
-                        }
+            let effective_manifest = match humoco_proto::AnchorManifest::merge_verified_pair(
+                &expected_anchor,
+                self.profile.l2_anchor_manifests.get(&anchor_hex),
+                Some(manifest),
+            ) {
+                Ok(Some(merged)) => {
+                    if self.profile.l2_anchor_manifests.get(&anchor_hex) == Some(&merged) {
+                        std::borrow::Cow::Owned(merged)
                     } else {
-                        std::borrow::Cow::Borrowed(existing)
+                        manifests.insert(anchor_hex.clone(), merged.clone());
+                        std::borrow::Cow::Owned(merged)
                     }
-                } else {
-                    manifests.insert(anchor_hex.clone(), manifest.clone());
-                    std::borrow::Cow::Borrowed(manifest)
-                };
+                }
+                Ok(None) => unreachable!("manifest argument is Some"),
+                Err(reason) => {
+                    return Err(VoucherCoreError::Validation(
+                        crate::error::ValidationError::SecurityViolation(format!(
+                            "conflicting AnchorManifest for anchor {}: {reason}",
+                            anchor_hex
+                        )),
+                    ));
+                }
+            };
             effective_manifests.insert(expected_anchor, effective_manifest);
         }
 
@@ -391,7 +385,7 @@ impl Wallet {
                 }
             }
 
-            if !bundle.quorum_certificates.is_empty() {
+            if !bundle.quorum_certificates.is_empty() || !extra_l2_qcs.is_empty() {
                 let mut per_voucher_slots: Vec<(&str, std::collections::HashSet<[u8; 32]>)> =
                     Vec::new();
                 let mut anchor_slots: std::collections::HashSet<[u8; 32]> =
@@ -417,10 +411,14 @@ impl Wallet {
                     let verified_qcs: Vec<humoco_proto::QuorumCertificate> = bundle
                         .quorum_certificates
                         .iter()
+                        .chain(extra_l2_qcs.iter())
                         .filter(|qc| {
                             anchor_slots.contains(&qc.slot)
                                 && qc
-                                    .verify_for_manifest(effective_manifest, expected_anchor)
+                                    .verify_for_historical_revision(
+                                        effective_manifest,
+                                        expected_anchor,
+                                    )
                                     .is_ok()
                         })
                         .cloned()
@@ -487,10 +485,11 @@ impl Wallet {
             });
         }
 
-        // --- WEB OF TRUST: KNOWN OFFENDER BLOCKING (Paket 6) ---
-        // If force_accept is false, reject bundles where the sender or any voucher creator
-        // is classified as a KnownOffender in the local proof store.
-        if !force_accept {
+        // --- WEB OF TRUST: KNOWN OFFENDER BLOCKING (Paket 6 / #20b-(i)) ---
+        // Reject bundles where the sender or any voucher creator is classified as a
+        // KnownOffender in the local proof store. Only an explicit `local_override` on
+        // the stored proof lifts this block (`force_accept` handles epoch recovery only).
+        {
             use crate::models::conflict::TrustStatus;
             if let TrustStatus::KnownOffender(proof_id) = self.check_reputation(&bundle.sender_id) {
                 return Err(VoucherCoreError::KnownOffenderTransactionBlocked {
@@ -499,15 +498,19 @@ impl Wallet {
                 });
             }
 
+            // DESIGN INTENT (not a vulnerability): Secondary guarantors' WoT status is evaluated in
+            // the UI/trust layer rather than hard-blocking here: offline acceptance uses "Trust people,
+            // verify math" — hard blocks apply only to crypto failures, upstream equivocations, or
+            // KnownOffender direct sender/creator.
             for voucher in &bundle.vouchers {
-                if let Some(creator_id) = &voucher.creator_profile.id {
-                    if let TrustStatus::KnownOffender(proof_id) = self.check_reputation(creator_id)
-                    {
-                        return Err(VoucherCoreError::KnownOffenderTransactionBlocked {
-                            id: creator_id.clone(),
-                            proof_id,
-                        });
-                    }
+                if !voucher.is_incoming_guarantor_claim_for(&identity.user_id, &bundle.sender_id)
+                    && let Some(creator_id) = &voucher.creator_profile.id
+                    && let TrustStatus::KnownOffender(proof_id) = self.check_reputation(creator_id)
+                {
+                    return Err(VoucherCoreError::KnownOffenderTransactionBlocked {
+                        id: creator_id.clone(),
+                        proof_id,
+                    });
                 }
             }
         }
@@ -530,12 +533,6 @@ impl Wallet {
         // (fingerprint) is already known. Prevents modified replay attacks.
         self.check_bundle_fingerprints_against_history(&bundle.vouchers)?;
 
-        // --- LAYER 2b: PROOF-STORE UPSTREAM CONFLICT CHECK (PLAN-05) ---
-        // Blocks incoming losing, earliest, or 3rd branches matching any persisted
-        // ProofStore conflict (Witness or Victim, regardless of 180d fingerprint expiry).
-        for voucher in &bundle.vouchers {
-            self.assert_no_upstream_conflict(voucher)?;
-        }
         Ok(())
     }
 
@@ -602,7 +599,7 @@ impl Wallet {
         ),
         VoucherCoreError,
     > {
-        let mut transfer_summary = super::types::TransferSummary::default();
+        let mut summary_builder = super::types::TransferSummaryBuilder::default();
         let mut involved_vouchers = Vec::new();
         let mut involved_vouchers_details = Vec::new();
 
@@ -645,7 +642,9 @@ impl Wallet {
             );
 
             // Fungible currency units are summed; non-fungible items are counted as distinct certificates.
-            transfer_summary.add_voucher_entry(
+            summary_builder.add_voucher_entry(
+                standard_uuid,
+                voucher.non_redeemable_test_voucher,
                 display_currency,
                 &last_tx.amount,
                 standard.immutable.features.balances_are_summable,
@@ -654,6 +653,7 @@ impl Wallet {
             involved_vouchers_details.push(super::types::InvolvedVoucherInfo {
                 local_instance_id: local_id.clone(),
                 voucher_id: voucher.voucher_id.clone(),
+                standard_uuid: standard_uuid.clone(),
                 standard_name: standard.immutable.identity.name.clone(),
                 unit: voucher.nominal_value.unit.clone(),
                 amount: last_tx.amount.clone(),
@@ -706,7 +706,7 @@ impl Wallet {
         }
 
         Ok((
-            transfer_summary,
+            summary_builder.build(),
             involved_vouchers,
             involved_vouchers_details,
         ))
@@ -717,7 +717,7 @@ impl Wallet {
         identity: &UserIdentity,
         archive: Option<&FileVoucherArchive>,
         involved_vouchers: &[String],
-        newly_added_ds_tags: &std::collections::HashSet<String>,
+        delta: &crate::wallet::conflicts::ReceivedFingerprintDelta,
     ) -> Result<crate::wallet::DoubleSpendCheckResult, VoucherCoreError> {
         let check_result = conflict_manager::check_for_double_spend(
             &self.own_fingerprints,
@@ -739,9 +739,15 @@ impl Wallet {
         )> = Vec::new();
 
         for (ds_tag, fingerprints) in all_conflicts {
-            // #14a: Skip already-stored historical conflicts unless this bundle added a genuinely
-            // new fingerprint on this `ds_tag`.
-            if !newly_added_ds_tags.contains(&ds_tag)
+            // #14a + #3a: Only evaluate conflicts whose `ds_tag` was newly introduced or carried
+            // by a voucher in THIS bundle. Evicted historical Sybil proofs sitting in
+            // `foreign_fingerprints` must never be resurrected on unrelated later bundles.
+            if !delta.newly_added_ds_tags.contains(&ds_tag)
+                && !delta.voucher_ds_tags.contains(&ds_tag)
+            {
+                continue;
+            }
+            if !delta.newly_added_ds_tags.contains(&ds_tag)
                 && self
                     .proof_store
                     .proofs
@@ -750,6 +756,10 @@ impl Wallet {
             {
                 continue;
             }
+            let relayed_via_sender = delta
+                .relayed_only_ds_tags
+                .contains(&ds_tag)
+                .then_some(delta.sender_id.as_str());
             let mut subgroups: std::collections::BTreeMap<
                 (String, String),
                 Vec<crate::models::conflict::TransactionFingerprint>,
@@ -768,11 +778,24 @@ impl Wallet {
                 }) {
                     continue;
                 }
-                let verified_proof = self.verify_and_create_proof(identity, &sub_fps, archive)?;
+                let verified_proof = match self.verify_and_create_proof(identity, &sub_fps, archive)
+                {
+                    Ok(proof) => proof,
+                    Err(e) => {
+                        log::warn!(
+                            "Conflict proof verification failed during transaction ingress for ds_tag={}: {:?}",
+                            sub_fps.first().map(|f| f.ds_tag.as_str()).unwrap_or(""),
+                            e
+                        );
+                        None
+                    }
+                };
 
-                self.handle_conflicts_and_quarantine(
+                self.handle_conflicts_and_quarantine_with_origin(
                     &sub_fps,
                     verified_proof,
+                    relayed_via_sender,
+                    Some(identity),
                     &mut quarantined_events,
                 );
             }
@@ -824,6 +847,30 @@ impl Wallet {
         epoch: u32,
         force_accept: bool,
     ) -> Result<ProcessBundleResult, VoucherCoreError> {
+        self.process_bundle_with_registry_inner_with_qcs(
+            identity,
+            container_bytes,
+            archive,
+            registry,
+            epoch_start_time,
+            epoch,
+            force_accept,
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn process_bundle_with_registry_inner_with_qcs(
+        &mut self,
+        identity: &UserIdentity,
+        container_bytes: &[u8],
+        archive: Option<&FileVoucherArchive>,
+        registry: &StandardRegistry,
+        epoch_start_time: Option<&str>,
+        epoch: u32,
+        force_accept: bool,
+        extra_l2_qcs: &[humoco_proto::QuorumCertificate],
+    ) -> Result<ProcessBundleResult, VoucherCoreError> {
         if container_bytes.len() > bundle_processor::MAX_CONTAINER_BYTES {
             return Err(VoucherCoreError::Validation(
                 ValidationError::InvalidTransaction(format!(
@@ -858,7 +905,18 @@ impl Wallet {
             epoch,
             force_accept,
         )?;
-        let staged_sidecars = self.stage_validated_l2_sidecars(&bundle)?;
+        let staged_sidecars = self.stage_validated_l2_sidecars(&bundle, extra_l2_qcs)?;
+
+        // --- LAYER 2b: PROOF-STORE UPSTREAM CONFLICT CHECK (#14c / PLAN-05) ---
+        // Evaluates unresolved conflicts against both stored and newly staged active L2 QCs so
+        // L2 QC-confirmed winners are accepted while offline N=0 and unconfirmed hops stay blocked.
+        for voucher in &bundle.vouchers {
+            self.assert_no_upstream_conflict_with(
+                voucher,
+                Some(&staged_sidecars.manifests),
+                Some(&staged_sidecars.qcs),
+            )?;
+        }
 
         // Take ownership of gossip data and capture metadata before consuming `bundle.vouchers`.
         let forwarded_fingerprints = std::mem::take(&mut bundle.forwarded_fingerprints);
@@ -884,7 +942,7 @@ impl Wallet {
         self.bundle_meta_store.insert(header.clone());
 
         // NEW: Process all received fingerprints (active and implicit)
-        let newly_added_ds_tags = self.process_received_fingerprints_with_delta(
+        let delta = self.process_received_fingerprints_with_delta(
             &header,
             &received_vouchers,
             &forwarded_fingerprints,
@@ -899,7 +957,7 @@ impl Wallet {
             identity,
             archive,
             &involved_vouchers,
-            &newly_added_ds_tags,
+            &delta,
         )?;
 
         Ok(ProcessBundleResult {
@@ -911,5 +969,208 @@ impl Wallet {
             wot_sync_json: bundle.wot_sync_json,
             contact_card_json: bundle.contact_card_json,
         })
+    }
+}
+
+#[cfg(test)]
+mod block_3c2_tests {
+    use crate::models::profile::TransactionBundleHeader;
+    use crate::models::voucher::Voucher;
+    use crate::test_utils::{ACTORS, make_conflicting_fingerprint_pair, setup_in_memory_wallet};
+    use ed25519_dalek::SigningKey;
+
+    fn make_minimal_unrelated_voucher(seed: u64) -> Voucher {
+        let mut v = Voucher::default();
+        v.voucher_id = format!("unrelated-{seed}");
+        v
+    }
+
+    #[test]
+    fn test_3a_foreign_relayed_pairs_route_to_relay_pool_not_direct_queue_and_3a_3b_dedup() {
+        let alice = &ACTORS.alice.identity;
+        let bob = &ACTORS.bob.identity;
+        let charlie = &ACTORS.charlie.identity;
+        let mut wallet = setup_in_memory_wallet(alice);
+
+        let unrelated = make_minimal_unrelated_voucher(1);
+        let pair_via_q = make_conflicting_fingerprint_pair(&bob.signing_key, 101, 1, 2);
+        let h_bob = TransactionBundleHeader {
+            sender_id: bob.user_id.clone(),
+            ..Default::default()
+        };
+        let delta_a = wallet
+            .process_received_fingerprints_with_delta(
+                &h_bob,
+                std::slice::from_ref(&unrelated),
+                &[],
+                std::slice::from_ref(&pair_via_q),
+            )
+            .unwrap();
+        wallet
+            .run_ingress_conflict_detection_and_quarantine(alice, None, &[], &delta_a)
+            .unwrap();
+        assert!(
+            wallet.active_gossip.quarantine_direct_queue.is_empty(),
+            "Relayed foreign quarantine_pairs must stay in 0.7x quarantine_relay_pool and NOT enter 3x quarantine_direct_queue"
+        );
+        assert_eq!(wallet.active_gossip.quarantine_relay_pool.len(), 1);
+
+        // Case B: attacker slips two conflicting foreign fps via forwarded_fingerprints instead of quarantine_pairs.
+        let pair_via_fwd = make_conflicting_fingerprint_pair(&charlie.signing_key, 102, 1, 2);
+        let h_carol = TransactionBundleHeader {
+            sender_id: charlie.user_id.clone(),
+            ..Default::default()
+        };
+        let delta_b = wallet
+            .process_received_fingerprints_with_delta(
+                &h_carol,
+                std::slice::from_ref(&unrelated),
+                &pair_via_fwd,
+                &[],
+            )
+            .unwrap();
+        wallet
+            .run_ingress_conflict_detection_and_quarantine(alice, None, &[], &delta_b)
+            .unwrap();
+        assert!(
+            wallet.active_gossip.quarantine_direct_queue.is_empty(),
+            "Same-bundle conflicting forwarded_fingerprints for foreign voucher must route to 0.7x relay pool, NOT 3x direct queue"
+        );
+
+        // Case C: Step 3a vs 3b dedup in gossip.rs.
+        wallet.enqueue_quarantine_direct_pair(pair_via_q[0].clone(), pair_via_q[1].clone());
+        let mut emitted = 0usize;
+        for _ in 0..10 {
+            wallet.active_gossip.quarantine_relay_pool.clear();
+            wallet
+                .active_gossip
+                .quarantine_relay_pool
+                .push_back(pair_via_q.clone());
+            // Keep direct entry eligible for peer_x
+            let mut w_clone = wallet.clone();
+            let (_fps, selected_q) = w_clone
+                .select_fingerprints_for_bundle("did:key:peer_x", std::slice::from_ref(&unrelated))
+                .unwrap();
+            let matching_in_bundle = selected_q
+                .iter()
+                .filter(|p| {
+                    p[0].ds_tag == pair_via_q[0].ds_tag && p[1].ds_tag == pair_via_q[1].ds_tag
+                })
+                .count();
+            emitted = emitted.max(matching_in_bundle);
+        }
+        assert_eq!(
+            emitted, 1,
+            "Step 3a and Step 3b must never emit duplicate quarantine pairs in the same bundle"
+        );
+    }
+
+    #[test]
+    fn test_3a_1000_sybil_dids_per_sender_and_witness_pool_caps() {
+        let alice = &ACTORS.alice.identity;
+        let bob = &ACTORS.bob.identity;
+        let mut wallet = setup_in_memory_wallet(alice);
+
+        // 1. Seed 5 Local Witness proofs (Tier 3) & 5 Victim proofs (Tier 4).
+        let mut preserved_ids = Vec::new();
+        for i in 0..10u64 {
+            let pair = make_conflicting_fingerprint_pair(&bob.signing_key, 1000 + i, 1, 2);
+            let mut proof = wallet
+                .verify_and_create_proof(alice, &pair, None)
+                .unwrap()
+                .unwrap();
+            proof.report_timestamp = "2025-01-01T00:00:00Z".into();
+            preserved_ids.push(proof.proof_id.clone());
+            let role = if i < 5 {
+                crate::models::conflict::ConflictRole::Victim
+            } else {
+                crate::models::conflict::ConflictRole::Witness
+            };
+            wallet.insert_or_merge_local_proof(
+                crate::models::conflict::ProofStoreEntry {
+                    proof,
+                    local_override: false,
+                    local_note: None,
+                    conflict_role: role,
+                    origin: crate::models::conflict::ProofOrigin::Local,
+                },
+                Some(alice),
+            );
+        }
+
+        // 2. Single sender floods 40 distinct Sybil offender DIDs.
+        let mut sybil_offender_ids = std::collections::HashSet::new();
+        let sybil_header = TransactionBundleHeader {
+            sender_id: "did:key:sybil_flood_sender".into(),
+            ..Default::default()
+        };
+        let unrelated = make_minimal_unrelated_voucher(1);
+        for s in 1..=40u64 {
+            let mut sk_bytes = [0u8; 32];
+            sk_bytes[..8].copy_from_slice(&s.to_le_bytes());
+            sk_bytes[31] = 0x11;
+            let sybil_sk = SigningKey::from_bytes(&sk_bytes);
+            let sybil_did =
+                crate::services::crypto::create_user_id(&sybil_sk.verifying_key()).unwrap();
+            sybil_offender_ids.insert(sybil_did);
+            let pair = make_conflicting_fingerprint_pair(&sybil_sk, 5000 + s, 1, 2);
+            let delta = wallet
+                .process_received_fingerprints_with_delta(
+                    &sybil_header,
+                    std::slice::from_ref(&unrelated),
+                    &[],
+                    std::slice::from_ref(&pair),
+                )
+                .unwrap();
+            wallet
+                .run_ingress_conflict_detection_and_quarantine(alice, None, &[], &delta)
+                .unwrap();
+        }
+        let from_single_sender = wallet
+            .proof_store
+            .proofs
+            .values()
+            .filter(|e| sybil_offender_ids.contains(&e.proof.offender_id))
+            .count();
+        assert!(
+            from_single_sender <= 16,
+            "Single sender must be capped at MAX_GOSSIP_WITNESS_PER_SENDER (16), got {from_single_sender}"
+        );
+
+        // 3. 600 distinct senders flood 1 Sybil DID each -> GossipWitness capped at 500, Tier 3/4 100% intact.
+        for s in 1..=600u64 {
+            let mut sk_bytes = [0u8; 32];
+            sk_bytes[..8].copy_from_slice(&s.to_le_bytes());
+            sk_bytes[31] = 0x22;
+            let sybil_sk = SigningKey::from_bytes(&sk_bytes);
+            let header = TransactionBundleHeader {
+                sender_id: format!("did:key:peer_{s}"),
+                ..Default::default()
+            };
+            let pair = make_conflicting_fingerprint_pair(&sybil_sk, 20_000 + s, 1, 2);
+            let delta = wallet
+                .process_received_fingerprints_with_delta(
+                    &header,
+                    std::slice::from_ref(&unrelated),
+                    &[],
+                    std::slice::from_ref(&pair),
+                )
+                .unwrap();
+            wallet
+                .run_ingress_conflict_detection_and_quarantine(alice, None, &[], &delta)
+                .unwrap();
+        }
+
+        for id in &preserved_ids {
+            assert!(
+                wallet.proof_store.proofs.contains_key(id),
+                "Tier 3/4 Local/Victim proof {id} must NEVER be evicted by GossipWitness flood"
+            );
+        }
+        let total_witnesses = wallet.proof_store.proofs.len() - preserved_ids.len();
+        assert!(
+            total_witnesses <= 500,
+            "GossipWitness pool must be capped at 500, got {total_witnesses}"
+        );
     }
 }

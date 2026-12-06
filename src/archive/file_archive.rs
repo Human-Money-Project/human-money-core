@@ -1073,10 +1073,7 @@ impl FileVoucherArchive {
         states.pop().ok_or(StorageError::NotFound)
     }
 
-    pub fn find_transaction_by_id(
-        &self,
-        t_id: &str,
-    ) -> Result<Option<(Voucher, Transaction)>, StorageError> {
+    fn list_archive_voucher_dirs(&self) -> Result<Option<Vec<PathBuf>>, StorageError> {
         // Non-existent archive directory simply holds no archived transactions.
         match fs::symlink_metadata(&self.archive_directory) {
             Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
@@ -1109,6 +1106,16 @@ impl FileVoucherArchive {
             }
         }
         voucher_dir_paths.sort();
+        Ok(Some(voucher_dir_paths))
+    }
+
+    pub fn find_transaction_by_id(
+        &self,
+        t_id: &str,
+    ) -> Result<Option<(Voucher, Transaction)>, StorageError> {
+        let Some(voucher_dir_paths) = self.list_archive_voucher_dirs()? else {
+            return Ok(None);
+        };
 
         // Verify every voucher directory through the same manifest + SHA-3 +
         // envelope + location + stem checks as `get_archived_voucher`.
@@ -1121,6 +1128,38 @@ impl FileVoucherArchive {
             }
         }
         Ok(None)
+    }
+
+    /// Single-pass batch lookup across archived voucher records for a set of transaction IDs.
+    pub fn find_transactions_by_ids(
+        &self,
+        t_ids: &[&str],
+    ) -> Result<std::collections::HashMap<String, (Voucher, Transaction)>, StorageError> {
+        let mut found = std::collections::HashMap::new();
+        let targets: std::collections::HashSet<&str> = t_ids.iter().copied().collect();
+        if targets.is_empty() {
+            return Ok(found);
+        }
+        let Some(voucher_dir_paths) = self.list_archive_voucher_dirs()? else {
+            return Ok(found);
+        };
+
+        for voucher_dir_path in voucher_dir_paths {
+            let states = self.load_verified_voucher_states(&voucher_dir_path)?;
+            for voucher in states.into_iter().rev() {
+                for tx in &voucher.transactions {
+                    if targets.contains(tx.t_id.as_str()) {
+                        found
+                            .entry(tx.t_id.clone())
+                            .or_insert_with(|| (voucher.clone(), tx.clone()));
+                    }
+                }
+                if found.len() == targets.len() {
+                    return Ok(found);
+                }
+            }
+        }
+        Ok(found)
     }
 
     pub fn find_voucher_by_tx_id(&self, t_id: &str) -> Result<Option<Voucher>, StorageError> {
@@ -1222,5 +1261,14 @@ mod tests {
             .expect("archived voucher transaction must still be found");
         assert_eq!(found_v.voucher_id, voucher.voucher_id);
         assert_eq!(found_tx.t_id, voucher.transactions.last().unwrap().t_id);
+
+        // Single-pass batch lookup finds present t_ids and ignores missing ones.
+        let last_tid = voucher.transactions.last().unwrap().t_id.as_str();
+        let batch = archive
+            .find_transactions_by_ids(&[last_tid, "nonexistent-tx-id"])
+            .expect("find_transactions_by_ids must succeed");
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[last_tid].0.voucher_id, voucher.voucher_id);
+        assert_eq!(batch[last_tid].1.t_id, last_tid);
     }
 }

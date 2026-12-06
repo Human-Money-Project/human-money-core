@@ -306,11 +306,20 @@ impl CliContext {
                     }
                     seen_uuids.insert(uuid.clone(), path.clone());
                     let default_validity = def
-                        .immutable
-                        .issuance
-                        .validity_duration_range
-                        .first()
-                        .cloned()
+                        .mutable
+                        .app_config
+                        .default_validity_duration
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| {
+                            def.immutable
+                                .issuance
+                                .validity_duration_range
+                                .first()
+                                .cloned()
+                        })
                         .or_else(|| {
                             let min_v = &def.immutable.issuance.issuance_minimum_validity_duration;
                             (!min_v.is_empty()).then(|| min_v.clone())
@@ -719,6 +728,33 @@ mod tests {
             err.to_string()
                 .contains("No active vouchers available for selection"),
             "non-splittable 100.00 voucher with target 50.00 must be filtered out when allow_partial_transfers=false, got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_s3_8b_load_standards_prefers_default_validity_duration() {
+        let dir = tempfile::tempdir().unwrap();
+        let (std_def, _) = create_custom_standard(&REGULAR_TEST_STANDARD.0, |s| {
+            s.immutable.issuance.validity_duration_range = vec!["P1Y".into(), "P5Y".into()];
+            s.mutable.app_config.default_validity_duration = Some("P3Y".into());
+        });
+        let std_path = dir.path().join("custom.toml");
+        std::fs::write(&std_path, toml::to_string(&std_def).unwrap()).unwrap();
+
+        let ctx = super::CliContext::from_args(
+            Some(dir.path().to_path_buf()),
+            Some(dir.path().to_path_buf()),
+            None,
+            None,
+            false,
+            false,
+        );
+        let loaded = ctx.load_standards(&[std_path]).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(
+            loaded[0].default_validity.as_deref(),
+            Some("P3Y"),
+            "load_standards must prefer mutable.app_config.default_validity_duration over range.first()"
         );
     }
 }

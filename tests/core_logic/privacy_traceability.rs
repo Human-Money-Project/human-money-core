@@ -232,7 +232,7 @@ mod tests {
             }],
             notes: None,
             sender_profile_name: Some("Alice".to_string()),
-            use_privacy_mode: None,
+            use_privacy_mode: Some(false),
             wot_sync_json: None,
             contact_card_json: None,
         };
@@ -259,7 +259,7 @@ mod tests {
             }],
             notes: None,
             sender_profile_name: Some("Bob".to_string()),
-            use_privacy_mode: None,
+            use_privacy_mode: Some(false),
             wot_sync_json: None,
             contact_card_json: None,
         };

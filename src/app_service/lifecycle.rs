@@ -112,7 +112,7 @@ impl AppService {
         }
 
         let mut cleanup_removed = false;
-        if cleanup_on_login {
+        if cleanup_on_login && !wallet.clock_drift_detected {
             let report =
                 wallet.run_storage_cleanup(None, super::DEFAULT_ARCHIVE_GRACE_PERIOD_YEARS)?;
             cleanup_removed = report.expired_fingerprints_removed > 0
@@ -290,7 +290,9 @@ impl AppService {
         // --- SECURITY GUARD: Detect bad instance_id storage ---
         self.check_instance_id_trap(&profile_path)?;
 
-        if profile_path.exists() {
+        let has_creating_sentinel = fs::symlink_metadata(profile_path.join(".creating"))
+            .is_ok_and(|m| m.file_type().is_file());
+        if profile_path.exists() && !has_creating_sentinel {
             return Err(Error::ProfileAlreadyExists(
                 "A profile with these secrets already exists (folder collision).".to_string(),
             ));
@@ -304,10 +306,16 @@ impl AppService {
             retain_mnemonic,
         )?;
 
-        let mut storage = FileStorage::new(profile_path.clone());
-        let mut create_guard = crate::storage::WalletLockGuard::new(&storage)?;
+        let staging_path = self.base_storage_path.join(format!(
+            ".{}.create_tmp.{}",
+            folder_name,
+            uuid::Uuid::new_v4().simple()
+        ));
+        crate::storage::file_storage::create_dir_all_restricted(&staging_path)?;
+        let mut storage = FileStorage::new(staging_path.clone());
 
-        let persist_res = (|| -> Result<(), Error> {
+        let persist_res = (|| -> Result<FileStorage, Error> {
+            storage.write_atomic(".creating", b"creating")?;
             wallet.save(&mut storage, &identity, &AuthMethod::Password(password))?;
 
             // --- WALLET SEAL: Create initial seal (Epoch 0 for Fresh, Epoch 1 for SeedOnlyRecovery) ---
@@ -358,9 +366,10 @@ impl AppService {
                 initial_hashes,
             )?;
             storage.save_integrity(&initial_integrity)?;
+            storage.sync_directory(&staging_path)?;
             // --- WALLET SEAL END ---
 
-            // Add the new profile to the index file under the profiles index lock.
+            // Atomically promote staging folder & commit profiles.json under index lock.
             self.with_profiles_index_lock(|| {
                 let mut current_profiles = self.list_profiles()?;
                 if current_profiles
@@ -372,6 +381,27 @@ impl AppService {
                         profile_name
                     )));
                 }
+                if profile_path.exists() {
+                    let can_cleanup_orphan = !current_profiles
+                        .iter()
+                        .any(|p| p.folder_name == folder_name)
+                        && fs::symlink_metadata(profile_path.join(".creating"))
+                            .is_ok_and(|m| m.file_type().is_file());
+                    if can_cleanup_orphan {
+                        fs::remove_dir_all(&profile_path)?;
+                    } else {
+                        return Err(Error::ProfileAlreadyExists(
+                            "A profile with these secrets already exists (folder collision)."
+                                .to_string(),
+                        ));
+                    }
+                }
+
+                fs::rename(&staging_path, &profile_path)?;
+                let committed_storage = FileStorage::new(profile_path.clone());
+                committed_storage.sync_directory(&self.base_storage_path)?;
+                committed_storage.lock()?;
+
                 current_profiles.push(ProfileInfo {
                     profile_name: profile_name.to_string(),
                     folder_name,
@@ -379,27 +409,28 @@ impl AppService {
                 let updated_index = serde_json::to_string_pretty(&current_profiles)?;
                 FileStorage::new(self.base_storage_path.clone())
                     .write_atomic(PROFILES_INDEX_FILE, updated_index.as_bytes())?;
-                Ok(())
-            })?;
 
-            Ok(())
+                committed_storage.remove_durable(".creating")?;
+                Ok(committed_storage)
+            })
         })();
 
-        if let Err(err) = persist_res {
-            drop(create_guard);
-            drop(storage);
-            let _ = fs::remove_dir_all(&profile_path);
-            return Err(err);
-        }
-
-        // Acquire lock
-        storage.lock()?;
-        create_guard.keep_session_lock();
-        storage.adopt_session_lock();
-        drop(create_guard);
+        let committed_storage = match persist_res {
+            Ok(s) => s,
+            Err(err) => {
+                drop(storage);
+                let _ = fs::remove_dir_all(&staging_path);
+                if fs::symlink_metadata(profile_path.join(".creating"))
+                    .is_ok_and(|m| m.file_type().is_file())
+                {
+                    let _ = fs::remove_dir_all(&profile_path);
+                }
+                return Err(err);
+            }
+        };
 
         self.state = AppState::Unlocked {
-            storage,
+            storage: committed_storage,
             wallet,
             identity,
             session_cache: None,
@@ -1944,5 +1975,72 @@ mod tests {
                 .iter()
                 .any(|p| p.folder_name == folder_b && p.profile_name == "Beta-9")
         );
+    }
+
+    #[test]
+    fn test_derive_folder_name_canonicalizes_mnemonic_whitespace() {
+        let dir = tempdir().unwrap();
+        let mut app = AppService::new(dir.path()).unwrap();
+        let canonical = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        let spaced = "  abandon   abandon\tabandon\nabandon abandon abandon abandon abandon abandon abandon abandon about  ";
+
+        app.create_profile(
+            "NormOne",
+            canonical,
+            None,
+            "pw123",
+            MnemonicLanguage::English,
+            "dev-1".to_string(),
+            false,
+            crate::ProfileCreationOrigin::Fresh,
+        )
+        .unwrap();
+        app.logout();
+
+        let err = app
+            .create_profile(
+                "NormTwo",
+                spaced,
+                None,
+                "pw123",
+                MnemonicLanguage::English,
+                "dev-1".to_string(),
+                false,
+                crate::ProfileCreationOrigin::Fresh,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::ProfileAlreadyExists(ref m) if m.contains("folder collision")),
+            "whitespace-equivalent mnemonic must map to same folder and fail with folder collision, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_create_profile_recovers_from_abandoned_creating_sentinel() {
+        let dir = tempdir().unwrap();
+        let mut app = AppService::new(dir.path()).unwrap();
+        let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        let folder = AppService::derive_folder_name(mnemonic, None);
+        let orphan_dir = dir.path().join(&folder);
+        fs::create_dir_all(&orphan_dir).unwrap();
+        fs::write(orphan_dir.join("profile.enc"), b"partial").unwrap();
+        fs::write(orphan_dir.join(".creating"), b"").unwrap();
+
+        app.create_profile(
+            "RecoveredCreate",
+            mnemonic,
+            None,
+            "pw123",
+            MnemonicLanguage::English,
+            "dev-1".to_string(),
+            false,
+            crate::ProfileCreationOrigin::Fresh,
+        )
+        .expect("create_profile must clean up abandoned .creating staging remnant");
+        assert!(
+            !orphan_dir.join(".creating").exists(),
+            ".creating sentinel must be removed once profile is committed"
+        );
+        assert_eq!(app.list_profiles().unwrap().len(), 1);
     }
 }

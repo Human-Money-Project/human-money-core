@@ -116,6 +116,31 @@ fn verify_loaded_or_raw_seal(
     }
 }
 
+/// Verified `StorageIntegrityRecord` check matching disk hashes and signed seal.
+fn verify_storage_integrity_for_storage(
+    storage: &crate::storage::FileStorage,
+    seal: Option<&crate::models::seal::WalletSeal>,
+    user_id: &str,
+) -> Result<(), crate::Error> {
+    let seal = seal.ok_or(crate::Error::App(crate::error::AppError::MissingLocalSeal))?;
+    let integrity_record = storage.load_integrity()?.ok_or_else(|| {
+        crate::Error::Storage(crate::StorageError::IntegrityViolation(
+            "Missing storage_integrity.json record".to_string(),
+        ))
+    })?;
+    let actual_hashes = storage.get_all_item_hashes()?;
+    let report = integrity_record.verify(seal, actual_hashes, user_id)?;
+    if report != crate::models::storage_integrity::IntegrityReport::Valid {
+        return Err(crate::Error::Storage(
+            crate::StorageError::IntegrityViolation(format!(
+                "Storage integrity check failed before write: {:?}",
+                report
+            )),
+        ));
+    }
+    Ok(())
+}
+
 pub struct TransactionOrchestrator;
 
 impl TransactionOrchestrator {
@@ -123,6 +148,7 @@ impl TransactionOrchestrator {
         service: &mut AppService,
         password: Option<&'a str>,
         policy: ReloadPolicy,
+        enforce_integrity: bool,
     ) -> Result<TxPreamble<'a>, crate::Error> {
         // 2. State Isolation (Unpacking)
         let old_state = std::mem::replace(&mut service.state, AppState::Locked);
@@ -133,15 +159,15 @@ impl TransactionOrchestrator {
                     slot: &mut service.state,
                     saved: Some(old_state),
                 };
-                let (storage, wallet, session_cache, base_access_mode) =
+                let (storage, wallet, identity, session_cache, base_access_mode) =
                     match restore.saved.as_ref() {
                         Some(AppState::Unlocked {
                             storage,
                             wallet,
+                            identity,
                             session_cache,
                             base_access_mode,
-                            ..
-                        }) => (storage, wallet, session_cache, *base_access_mode),
+                        }) => (storage, wallet, identity, session_cache, *base_access_mode),
                         _ => unreachable!(),
                     };
 
@@ -158,8 +184,9 @@ impl TransactionOrchestrator {
 
                 // Recovery precedes every disk gate while the OS lock is held.
                 let recovered = storage.recover_wallet_transaction(&auth)?;
-                if let Some(record) = storage.load_seal(&auth)?
-                    && let Some(reason) = record.lock_reason
+                let seal_record = storage.load_seal(&auth)?;
+                if let Some(ref record) = seal_record
+                    && let Some(ref reason) = record.lock_reason
                 {
                     let allow_fork = matches!(
                         policy,
@@ -215,6 +242,14 @@ impl TransactionOrchestrator {
                     }
                     None
                 };
+
+                if enforce_integrity {
+                    verify_storage_integrity_for_storage(
+                        storage,
+                        seal_record.as_ref().map(|r| &r.seal),
+                        &identity.user_id,
+                    )?;
+                }
 
                 let Some(AppState::Unlocked {
                     storage,
@@ -324,7 +359,12 @@ impl TransactionOrchestrator {
             _guard,
             session_cache,
             base_access_mode,
-        } = Self::prepare(service, password, policy)?;
+        } = Self::prepare(
+            service,
+            password,
+            policy,
+            policy != ReloadPolicy::RollbackRecovery,
+        )?;
 
         let mut temp_wallet = current_wallet.clone();
         let outcome = f(&mut temp_wallet, &identity, &storage, &auth);
@@ -552,7 +592,12 @@ impl TransactionOrchestrator {
             _guard,
             session_cache,
             base_access_mode,
-        } = Self::prepare(service, password, policy)?;
+        } = Self::prepare(
+            service,
+            password,
+            policy,
+            policy != ReloadPolicy::RollbackRecovery,
+        )?;
 
         let transaction = match storage.begin_wallet_transaction_scoped(
             &auth,
@@ -679,7 +724,7 @@ impl TransactionOrchestrator {
             _guard,
             session_cache,
             base_access_mode,
-        } = Self::prepare(service, password, ReloadPolicy::IfGenerationMismatch)?;
+        } = Self::prepare(service, password, ReloadPolicy::IfGenerationMismatch, false)?;
 
         let initial_gen = match storage.read_generation() {
             Ok(g) => g,
@@ -767,7 +812,7 @@ impl TransactionOrchestrator {
             _guard,
             session_cache,
             base_access_mode,
-        } = Self::prepare(service, password, ReloadPolicy::RollbackRecovery)?;
+        } = Self::prepare(service, password, ReloadPolicy::RollbackRecovery, false)?;
 
         let mut event_months: std::collections::BTreeSet<String> = current_wallet
             .pending_events
@@ -1043,5 +1088,53 @@ mod tests {
             2,
             "StateMergeHook::apply must deduplicate identical event_id and per-instance VoucherExpired"
         );
+    }
+
+    #[test]
+    fn test_7b_orchestrator_blocks_tampered_integrity_before_write_while_latch_and_repair_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let pw = "orch-7b-pw";
+        let (mut service, profile) = crate::test_utils::setup_service_with_profile(
+            dir.path(),
+            &crate::test_utils::ACTORS.alice,
+            "Orch7b",
+            pw,
+        );
+        let profile_dir = dir.path().join(&profile.folder_name);
+
+        // Tamper known_fingerprints.enc directly on disk (breaking storage_integrity.json).
+        let kf_path = profile_dir.join("known_fingerprints.enc");
+        assert!(kf_path.exists());
+        std::fs::write(&kf_path, b"corrupted-kf-bytes").unwrap();
+
+        // Any mutating transaction must be blocked with IntegrityViolation instead of whitewashing proofs.enc!
+        let mut closure_ran = false;
+        let tx_err =
+            super::TransactionOrchestrator::execute(&mut service, Some(pw), |_w, _, _, _| {
+                closure_ran = true;
+                crate::app_service::TransactionOutcome::Commit(())
+            })
+            .unwrap_err();
+        assert!(
+            !closure_ran,
+            "closure must never execute when disk integrity fails"
+        );
+        assert!(
+            matches!(
+                tx_err,
+                crate::Error::Storage(crate::StorageError::IntegrityViolation(_))
+            ),
+            "orchestrator must fail closed with IntegrityViolation, got: {tx_err:?}"
+        );
+
+        // Positive baseline 1: execute_seal_lock_latch (persist_seal_lock_reason) must still work!
+        service
+            .persist_seal_lock_reason(crate::models::seal::SealLockReason::ForkDetected, Some(pw))
+            .expect("persist_seal_lock_reason must remain functional even when another storage file is dirty");
+
+        // Positive baseline 2: explicit user repair_integrity still works!
+        service
+            .repair_integrity(Some(pw))
+            .expect("explicit repair_integrity must remain unblocked");
     }
 }

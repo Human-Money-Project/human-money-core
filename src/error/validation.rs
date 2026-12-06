@@ -375,6 +375,9 @@ pub enum ValidationError {
     #[error("Invalid claim recipient: '{recipient}' is not a voucher guarantor.")]
     InvalidClaimRecipient { recipient: String },
 
+    #[error("Creator cannot invoke a guarantor claim against their own voucher.")]
+    CreatorClaimForbidden,
+
     #[error(
         "Consolidation zone: Transaction at depth {depth} (threshold: {threshold}) to creator must be of type 'redeem'."
     )]

@@ -48,52 +48,37 @@ fn build_verified_sst_proof(
     let eph_b58 = bs58::encode(eph).into_string();
     let fork = crypto::get_hash(format!("s01-fork-{seed_byte}"));
     let ds_tag = crypto::get_ds_tag(&fork, &eph_b58).unwrap();
-    let id1 = crypto::get_hash(format!("s01-tx1-{seed_byte}"));
-    let id2 = crypto::get_hash(format!("s01-tx2-{seed_byte}"));
-
-    let trap1 = generate_sst_v5_proof(
-        &offender.signing_key,
-        &blinding_h,
-        &e_pt,
-        &c_pt,
-        &ds_tag,
-        &id1,
-        "",
-    )
-    .unwrap();
-    let trap2 = generate_sst_v5_proof(
-        &offender.signing_key,
-        &blinding_h,
-        &e_pt,
-        &c_pt,
-        &ds_tag,
-        &id2,
-        "",
-    )
-    .unwrap();
-
-    let mut txs = vec![
-        Transaction {
-            t_id: id1,
+    let mut txs = [
+        ("2026-06-01T10:00:00Z", victim.user_id.clone()),
+        ("2026-06-01T11:00:00Z", ACTORS.bob.user_id.clone()),
+    ]
+    .into_iter()
+    .map(|(t_time, recipient_id)| {
+        let mut tx = Transaction {
+            t_id: String::new(),
             prev_hash: fork.clone(),
             t_type: "transfer".into(),
-            t_time: "2026-06-01T10:00:00Z".into(),
-            recipient_id: victim.user_id.clone(),
+            t_time: t_time.into(),
+            recipient_id,
             sender_ephemeral_pub: Some(eph_b58.clone()),
-            trap_data: Some(trap1),
             ..Default::default()
-        },
-        Transaction {
-            t_id: id2,
-            prev_hash: fork.clone(),
-            t_type: "transfer".into(),
-            t_time: "2026-06-01T11:00:00Z".into(),
-            recipient_id: ACTORS.bob.user_id.clone(),
-            sender_ephemeral_pub: Some(eph_b58),
-            trap_data: Some(trap2),
-            ..Default::default()
-        },
-    ];
+        };
+        tx.t_id = crypto::get_hash(to_canonical_json(&tx).unwrap());
+        tx.trap_data = Some(
+            generate_sst_v5_proof(
+                &offender.signing_key,
+                &blinding_h,
+                &e_pt,
+                &c_pt,
+                &ds_tag,
+                &tx.t_id,
+                "",
+            )
+            .unwrap(),
+        );
+        tx
+    })
+    .collect::<Vec<_>>();
 
     let fps = sign_proof_fingerprints(&mut txs, &input_key);
     let mut proof = create_proof_of_double_spend(
@@ -107,6 +92,8 @@ fn build_verified_sst_proof(
     )
     .unwrap();
     proof.fingerprints = fps;
+    human_money_core::services::conflict_manager::resign_proof_of_double_spend(&mut proof, victim)
+        .unwrap();
     proof
 }
 
@@ -341,6 +328,11 @@ fn s01_f2_init_fingerprint_cannot_forge_double_spend_proof_or_alias_voucher_id()
     )
     .unwrap();
     forged_proof.fingerprints = vec![fp_a, fp_b];
+    human_money_core::services::conflict_manager::resign_proof_of_double_spend(
+        &mut forged_proof,
+        &ACTORS.bob.identity,
+    )
+    .unwrap();
 
     let mut wallet = setup_in_memory_wallet(&ACTORS.bob.identity);
     let err = wallet.import_proof(forged_proof).unwrap_err();
@@ -439,6 +431,7 @@ fn build_canonical_spend_tx(
         t_type: "transfer".to_string(),
         t_time: t_time.to_string(),
         sender_id: Some(signer.user_id.clone()),
+        sender_blinding_scalar: Some(bs58::encode(blinding_h.to_bytes()).into_string()),
         recipient_id: recipient_id.to_string(),
         amount: "50.00".to_string(),
         sender_ephemeral_pub: Some(eph_b58),
@@ -554,6 +547,11 @@ fn s01_f4_import_proof_equal_timestamp_tie_breaker_is_order_independent() {
         )
         .unwrap();
         p.fingerprints = fps;
+        human_money_core::services::conflict_manager::resign_proof_of_double_spend(
+            &mut p,
+            &ACTORS.victim.identity,
+        )
+        .unwrap();
         p
     };
 
@@ -655,6 +653,11 @@ fn s01_f4_import_proof_does_not_quarantine_when_all_candidates_disqualified() {
     )
     .unwrap();
     proof.fingerprints = vec![fp_1, fp_2];
+    human_money_core::services::conflict_manager::resign_proof_of_double_spend(
+        &mut proof,
+        &ACTORS.victim.identity,
+    )
+    .unwrap();
     wallet.import_proof(proof).unwrap();
 
     assert_eq!(
@@ -720,6 +723,7 @@ fn s01_f9_get_proof_id_for_voucher_does_not_false_match_anonymous_stealth_vouche
             local_override: false,
             local_note: None,
             conflict_role: ConflictRole::Witness,
+            origin: Default::default(),
         },
     );
 
@@ -1597,6 +1601,7 @@ fn s01_q1_invariant_2_eviction_priority_independent_of_foreign_endorsements() {
                 local_override: idx == 1,
                 local_note: None,
                 conflict_role: ConflictRole::Witness,
+                origin: Default::default(),
             },
         );
     }
@@ -1630,8 +1635,38 @@ fn s01_q1_invariant_4_open_auth_stealth_gossip_non_self_and_field_bounds() {
     {
         let mut wallet = setup_in_memory_wallet(&ACTORS.alice.identity);
         let mut stealth_proof = build_verified_sst_proof(104, offender, victim_b3);
-        stealth_proof.conflicting_transactions[0].recipient_id = ANONYMOUS_ID.to_string();
-        stealth_proof.conflicting_transactions[1].recipient_id = ANONYMOUS_ID.to_string();
+        let input_key =
+            crypto::derive_owned_ephemeral_key(&offender.signing_key, &[104u8; 32]).unwrap();
+        let blinding_h = input_key.blinding_scalar().unwrap();
+        let e_pt = input_key.public_point().unwrap();
+        let c_pt = input_key.commitment_point().unwrap();
+        let ds_tag = stealth_proof.ds_tag.clone();
+        for tx in &mut stealth_proof.conflicting_transactions {
+            tx.recipient_id = ANONYMOUS_ID.to_string();
+            tx.t_id.clear();
+            tx.layer2_signature = None;
+            tx.trap_data = None;
+            tx.t_id = crypto::get_hash(to_canonical_json(tx).unwrap());
+            tx.trap_data = Some(
+                generate_sst_v5_proof(
+                    &offender.signing_key,
+                    &blinding_h,
+                    &e_pt,
+                    &c_pt,
+                    &ds_tag,
+                    &tx.t_id,
+                    "",
+                )
+                .unwrap(),
+            );
+        }
+        stealth_proof.fingerprints =
+            sign_proof_fingerprints(&mut stealth_proof.conflicting_transactions, &input_key);
+        human_money_core::services::conflict_manager::resign_proof_of_double_spend(
+            &mut stealth_proof,
+            victim_b3,
+        )
+        .unwrap();
         wallet.import_proof(stealth_proof.clone()).unwrap();
 
         let e_b3 = create_and_sign_resolution_endorsement(
@@ -1701,6 +1736,7 @@ fn s01_q1_invariant_4_open_auth_stealth_gossip_non_self_and_field_bounds() {
                 local_override: false,
                 local_note: None,
                 conflict_role: ConflictRole::Witness,
+                origin: Default::default(),
             },
         );
         let witness_endorse = create_and_sign_resolution_endorsement(

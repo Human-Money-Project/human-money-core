@@ -5,9 +5,7 @@
 
 use super::types::format_bff_name;
 use super::{AggregatedBalance, AssetClass, VoucherDetails, VoucherSummary, Wallet};
-use crate::archive::FileVoucherArchive;
 use crate::error::VoucherCoreError;
-use crate::models::voucher::{Transaction, Voucher};
 use crate::services::jws_profile_service::export_profile_as_jws;
 use crate::wallet::instance::VoucherStatus;
 use rust_decimal::Decimal;
@@ -43,9 +41,11 @@ impl Wallet {
                     _ => true,
                 };
 
+                let effective_status = instance.effective_status(None);
+
                 let status_match = match status_filter {
                     // Same logic for the status filter.
-                    Some(statuses) if !statuses.is_empty() => statuses.contains(&instance.status),
+                    Some(statuses) if !statuses.is_empty() => statuses.contains(&effective_status),
                     _ => true,
                 };
 
@@ -58,11 +58,13 @@ impl Wallet {
             })
             .map(|(local_id, instance)| {
                 let voucher = &instance.voucher;
+                let effective_status = instance.effective_status(None);
 
                 // --- Balance calculation ---
-                let current_amount = if matches!(instance.status, VoucherStatus::Archived)
-                    || matches!(instance.status, VoucherStatus::Endorsed { .. })
-                    || matches!(instance.status, VoucherStatus::Expired)
+                // S3-6a: Unredeemed expired vouchers preserve their real remaining spendable balance
+                // in list_vouchers; only Archived/Endorsed or already redeemed/claimed vouchers show "0".
+                let current_amount = if matches!(effective_status, VoucherStatus::Archived)
+                    || matches!(effective_status, VoucherStatus::Endorsed { .. })
                     || voucher
                         .transactions
                         .iter()
@@ -76,7 +78,7 @@ impl Wallet {
 
                 VoucherSummary {
                     local_instance_id: local_id.clone(),
-                    status: instance.status.clone(),
+                    status: effective_status,
                     creator_id: voucher.creator_profile.id.clone().unwrap_or_default(),
                     valid_until: voucher.valid_until.clone(),
                     current_amount,
@@ -169,7 +171,7 @@ impl Wallet {
 
         Ok(VoucherDetails {
             local_instance_id: instance.local_instance_id.clone(),
-            status: instance.status.clone(),
+            status: instance.effective_status(None),
             voucher: instance.voucher.clone(),
             display_currency: format_bff_name(
                 instance
@@ -337,7 +339,7 @@ impl Wallet {
         let mut balances: HashMap<AssetClass, (Decimal, String)> = HashMap::new();
 
         for instance in self.voucher_store.vouchers.values() {
-            if matches!(instance.status, VoucherStatus::Active) {
+            if matches!(instance.effective_status(None), VoucherStatus::Active) {
                 let voucher = &instance.voucher;
                 if voucher
                     .transactions
@@ -400,7 +402,7 @@ impl Wallet {
         let mut classes = std::collections::HashSet::new();
 
         for instance in self.voucher_store.vouchers.values() {
-            if matches!(instance.status, VoucherStatus::Active) {
+            if matches!(instance.effective_status(None), VoucherStatus::Active) {
                 let voucher = &instance.voucher;
                 if voucher
                     .transactions
@@ -473,6 +475,9 @@ impl Wallet {
 
         let target_offender = offender_id.trim();
         for entry in self.proof_store.proofs.values() {
+            if entry.proof.non_redeemable_test_voucher {
+                continue;
+            }
             if entry.proof.offender_id.trim() == target_offender {
                 if entry.local_override {
                     resolved_overrides.push((&entry.proof.proof_id, entry.local_note.clone()));
@@ -584,56 +589,6 @@ impl Wallet {
         }
 
         Ok(result)
-    }
-
-    /// Searches for a transaction by its ID (`t_id`), first in the active
-    /// `voucher_store` and then in the `FileVoucherArchive` (if provided).
-    pub(super) fn find_transaction_in_stores(
-        &self,
-        t_id: &str,
-        archive: Option<&FileVoucherArchive>,
-    ) -> Result<Option<Transaction>, VoucherCoreError> {
-        // Search active store first
-        for instance in self.voucher_store.vouchers.values() {
-            if let Some(tx) = instance
-                .voucher
-                .transactions
-                .iter()
-                .find(|t| t.t_id == t_id)
-            {
-                return Ok(Some(tx.clone()));
-            }
-        }
-
-        // Then search archive if provided
-        if let Some(archive) = archive {
-            let result = archive.find_transaction_by_id(t_id)?;
-            return Ok(result.map(|(_, tx)| tx));
-        }
-
-        Ok(None)
-    }
-
-    /// Searches for a voucher by a contained transaction ID (`t_id`).
-    /// Searches first the active `voucher_store` and then the `FileVoucherArchive` (if provided).
-    pub(super) fn find_voucher_for_transaction(
-        &self,
-        t_id: &str,
-        archive: Option<&FileVoucherArchive>,
-    ) -> Result<Option<Voucher>, VoucherCoreError> {
-        // Search active store first
-        for instance in self.voucher_store.vouchers.values() {
-            if instance.voucher.transactions.iter().any(|t| t.t_id == t_id) {
-                return Ok(Some(instance.voucher.clone()));
-            }
-        }
-
-        // Then search archive if provided
-        if let Some(archive) = archive {
-            return Ok(archive.find_voucher_by_tx_id(t_id)?);
-        }
-
-        Ok(None)
     }
 
     /// Ranks all active vouchers for a transfer target using gravitational scoring.
@@ -1418,4 +1373,359 @@ fn sort_endorsement_entries(entries: &mut [super::types::EndorsementVoucherEntry
             })
             .then_with(|| a.voucher_id.cmp(&b.voucher_id))
     });
+}
+
+#[cfg(test)]
+mod block_3d2_tests {
+    use crate::models::conflict::{
+        ConflictRole, ProofOfDoubleSpend, ProofOrigin, ProofStoreEntry, TrustStatus,
+    };
+    use crate::models::voucher::{Transaction, ValueDefinition, Voucher};
+    use crate::test_utils::{
+        ACTORS, REGULAR_TEST_STANDARD, create_custom_standard, setup_in_memory_wallet,
+    };
+    use crate::wallet::instance::VoucherStatus;
+
+    #[test]
+    fn test_17a_test_voucher_proof_ignored_by_check_reputation() {
+        let alice = &ACTORS.alice.identity;
+        let bob = &ACTORS.bob.identity;
+        let mut wallet = setup_in_memory_wallet(alice);
+
+        let proof_id = "proof-test-voucher-17a".to_string();
+        let proof = ProofOfDoubleSpend {
+            proof_id: proof_id.clone(),
+            offender_id: bob.user_id.clone(),
+            fork_point_prev_hash: "prev".into(),
+            ds_tag: "ds-17a".into(),
+            conflicting_transactions: vec![],
+            fingerprints: vec![],
+            relay_evidence: None,
+            deletable_at: "2099-01-01T00:00:00Z".into(),
+            reporter_id: alice.user_id.clone(),
+            report_timestamp: "2026-01-01T00:00:00Z".into(),
+            reporter_signature: "sig".into(),
+            affected_voucher_name: None,
+            voucher_standard_uuid: None,
+            resolutions: None,
+            non_redeemable_test_voucher: true,
+        };
+        wallet.proof_store.proofs.insert(
+            proof_id,
+            ProofStoreEntry {
+                proof,
+                local_override: false,
+                local_note: None,
+                conflict_role: ConflictRole::Witness,
+                origin: ProofOrigin::Local,
+            },
+        );
+
+        assert_eq!(
+            wallet.check_reputation(&bob.user_id),
+            TrustStatus::Clean,
+            "Double-spend proof from a test voucher MUST NOT mark an identity as KnownOffender"
+        );
+    }
+
+    #[test]
+    fn test_10_asset_classes_and_balances_separate_colliding_units_by_standard_uuid_and_test_flag()
+    {
+        let alice = &ACTORS.alice.identity;
+        let mut wallet = setup_in_memory_wallet(alice);
+
+        for (id, uuid, name, unit) in [
+            (
+                "v-std-a",
+                "11111111-1111-1111-1111-111111111111",
+                "Minuto",
+                "Min",
+            ),
+            (
+                "v-std-b",
+                "22222222-2222-2222-2222-222222222222",
+                "Minuto",
+                "Min",
+            ),
+        ] {
+            let mut v = Voucher::default();
+            v.voucher_id = id.into();
+            v.voucher_standard.uuid = uuid.into();
+            v.voucher_standard.name = name.into();
+            v.nominal_value = ValueDefinition {
+                unit: unit.into(),
+                abbreviation: Some(unit.into()),
+                amount: "25.00".into(),
+                description: None,
+            };
+            v.valid_until = "2099-01-01T00:00:00Z".into();
+            v.transactions.push(Transaction {
+                t_type: "init".into(),
+                amount: "25.00".into(),
+                recipient_id: alice.user_id.clone(),
+                ..Default::default()
+            });
+            wallet.add_voucher_instance(id.into(), v, VoucherStatus::Active);
+        }
+
+        // Same standard UUID & same test flag with mismatched stored unit label must aggregate into ONE AssetClass.
+        let mut v_same_std = Voucher::default();
+        v_same_std.voucher_id = "v-std-a-2".into();
+        v_same_std.voucher_standard.uuid = "11111111-1111-1111-1111-111111111111".into();
+        v_same_std.voucher_standard.name = "Minuto".into();
+        v_same_std.nominal_value = ValueDefinition {
+            unit: "OtherUnitLabel".into(),
+            abbreviation: Some("OtherUnitLabel".into()),
+            amount: "10.00".into(),
+            description: None,
+        };
+        v_same_std.valid_until = "2099-01-01T00:00:00Z".into();
+        v_same_std.transactions.push(Transaction {
+            t_type: "init".into(),
+            amount: "10.00".into(),
+            recipient_id: alice.user_id.clone(),
+            ..Default::default()
+        });
+        wallet.add_voucher_instance("v-std-a-2".into(), v_same_std, VoucherStatus::Active);
+
+        let balances = wallet.get_total_balance_by_currency(Some(alice));
+        assert_eq!(
+            balances.len(),
+            2,
+            "AssetClass key must group strictly by (standard_uuid, is_test_voucher), yielding 2 balances, got: {balances:?}"
+        );
+        let std_a_bal = balances
+            .iter()
+            .find(|b| b.standard_uuid == "11111111-1111-1111-1111-111111111111")
+            .expect("std A balance");
+        assert_eq!(std_a_bal.total_amount, "35.00");
+    }
+
+    #[test]
+    fn test_19_and_s3_6a_effective_status_and_unredeemed_expired_balance() {
+        let alice = &ACTORS.alice.identity;
+        let mut wallet = setup_in_memory_wallet(alice);
+
+        let (std_def, _) = create_custom_standard(&REGULAR_TEST_STANDARD.0, |_| {});
+        let mut stale_expired = Voucher::default();
+        stale_expired.voucher_id = "stale-exp-1".into();
+        stale_expired.voucher_standard.uuid = std_def.immutable.identity.uuid.clone();
+        stale_expired.voucher_standard.name = std_def.immutable.identity.name.clone();
+        stale_expired.nominal_value = ValueDefinition {
+            unit: "Min".into(),
+            abbreviation: Some("Min".into()),
+            amount: "50.00".into(),
+            description: None,
+        };
+        stale_expired.creation_date = "2020-01-01T00:00:00Z".into();
+        stale_expired.valid_until = "2022-01-01T00:00:00Z".into();
+        stale_expired.transactions.push(Transaction {
+            t_type: "init".into(),
+            amount: "50.00".into(),
+            recipient_id: alice.user_id.clone(),
+            ..Default::default()
+        });
+
+        // Stored status is still Active (e.g. sweep skipped during clock drift or long-running session).
+        wallet.add_voucher_instance("stale-exp-1".into(), stale_expired, VoucherStatus::Active);
+
+        let details = wallet.get_voucher_details("stale-exp-1").unwrap();
+        assert_eq!(
+            details.status,
+            VoucherStatus::Expired,
+            "get_voucher_details must report effective status Expired"
+        );
+
+        let list = wallet.list_vouchers(Some(alice), None, None, None);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].status, VoucherStatus::Expired);
+        assert_eq!(
+            list[0].current_amount, "50.00",
+            "S3-6a: unredeemed Expired voucher must preserve its real remaining amount in list_vouchers"
+        );
+
+        let expired_filtered =
+            wallet.list_vouchers(Some(alice), None, Some(&[VoucherStatus::Expired]), None);
+        assert_eq!(expired_filtered.len(), 1);
+
+        assert!(
+            wallet.get_total_balance_by_currency(Some(alice)).is_empty(),
+            "Spendable balance must exclude effectively expired vouchers"
+        );
+        assert!(
+            wallet.get_active_asset_classes().is_empty(),
+            "Active asset classes must exclude effectively expired vouchers"
+        );
+    }
+
+    #[test]
+    fn test_19_forward_clock_drift_40d_runs_sweep_while_6y_skips_cleanup_on_login() {
+        use crate::app_service::AppService;
+        use crate::models::profile::PublicProfile;
+        use crate::models::seal::{ProfileCreationOrigin, WalletSeal};
+        use crate::models::storage_integrity::StorageIntegrityRecord;
+        use crate::models::voucher::NewVoucherData;
+        use crate::storage::{AuthMethod, FileStorage, seal_service::SealService};
+        use crate::test_utils::create_voucher_for_manipulation;
+        use crate::wallet::Wallet;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        let pw = "test-pass";
+
+        let setup_sealed_profile = |subdir: &str, seal_ts: chrono::DateTime<chrono::Utc>| {
+            let root = dir.path().join(subdir);
+            std::fs::create_dir_all(&root).unwrap();
+            let mut svc = AppService::new(&root).unwrap();
+            svc.create_profile(
+                "Alice",
+                mnemonic,
+                None,
+                pw,
+                crate::MnemonicLanguage::English,
+                format!("dev-{subdir}"),
+                false,
+                ProfileCreationOrigin::Fresh,
+            )
+            .unwrap();
+            let prof = svc.list_profiles().unwrap().into_iter().next().unwrap();
+            svc.login(&prof.folder_name, pw, false, format!("dev-{subdir}"))
+                .unwrap();
+            let dev_id = svc.with_wallet(|w| w.local_instance_id.clone()).unwrap();
+            svc.logout();
+
+            let profile_dir = root.join(&prof.folder_name);
+            let mut storage = FileStorage::new(&profile_dir);
+            let auth = AuthMethod::Password(pw);
+            let (mut wallet, identity) = Wallet::load(&storage, &auth, dev_id.clone()).unwrap();
+
+            let mut v_exp = create_voucher_for_manipulation(
+                NewVoucherData {
+                    creator_profile: PublicProfile {
+                        id: Some(identity.user_id.clone()),
+                        ..Default::default()
+                    },
+                    nominal_value: ValueDefinition {
+                        amount: "10.00".into(),
+                        ..Default::default()
+                    },
+                    validity_duration: Some("P1Y".into()),
+                    ..Default::default()
+                },
+                &REGULAR_TEST_STANDARD.0,
+                &REGULAR_TEST_STANDARD.1,
+                &identity.signing_key,
+            );
+            v_exp.creation_date = "2020-01-01T00:00:00Z".into();
+            v_exp.valid_until = "2021-01-01T00:00:00Z".into();
+            wallet.add_voucher_instance("v-exp".into(), v_exp, VoucherStatus::Active);
+
+            let mut v_old_arch = create_voucher_for_manipulation(
+                NewVoucherData {
+                    creator_profile: PublicProfile {
+                        id: Some(identity.user_id.clone()),
+                        ..Default::default()
+                    },
+                    nominal_value: ValueDefinition {
+                        amount: "10.00".into(),
+                        ..Default::default()
+                    },
+                    validity_duration: Some("P1Y".into()),
+                    ..Default::default()
+                },
+                &REGULAR_TEST_STANDARD.0,
+                &REGULAR_TEST_STANDARD.1,
+                &identity.signing_key,
+            );
+            v_old_arch.creation_date = "2018-01-01T00:00:00Z".into();
+            v_old_arch.valid_until = "2020-01-01T00:00:00Z".into();
+            wallet.add_voucher_instance("v-old-arch".into(), v_old_arch, VoucherStatus::Archived);
+
+            wallet.save(&mut storage, &identity, &auth).unwrap();
+            SealService::persist_seal_for_wallet_state(&mut storage, &identity, &auth, &wallet)
+                .unwrap();
+
+            // Backdate seal payload timestamp and re-sign seal + integrity record cleanly.
+            let mut record = storage.load_seal(&auth).unwrap().unwrap();
+            let mut payload = record.seal.payload.clone();
+            payload.timestamp = seal_ts.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let canonical = crate::services::utils::to_canonical_json(&payload).unwrap();
+            let digest = crate::services::crypto::get_hash(canonical.as_bytes());
+            let sig =
+                crate::services::crypto::sign_ed25519(&identity.signing_key, digest.as_bytes());
+            let resigned_seal = WalletSeal {
+                payload,
+                signature: bs58::encode(sig.to_bytes()).into_string(),
+            };
+            record.seal = resigned_seal.clone();
+            record.recent_seals.clear();
+            record.push_seal(resigned_seal.clone());
+            storage.save_seal(&auth, &record).unwrap();
+            let item_hashes = storage.get_all_item_hashes().unwrap();
+            let integrity =
+                StorageIntegrityRecord::create_record(&identity, &resigned_seal, item_hashes)
+                    .unwrap();
+            storage.save_integrity(&integrity).unwrap();
+
+            (root, prof.folder_name, dev_id)
+        };
+
+        // Case A: 40 days forward (> old 30d limit, <= new 5Y limit) -> sweep AND cleanup MUST run!
+        let (root_40d, folder_40d, dev_40d) =
+            setup_sealed_profile("p40d", chrono::Utc::now() - chrono::Duration::days(40));
+        let mut svc_40d = AppService::new(&root_40d).unwrap();
+        svc_40d.login(&folder_40d, pw, true, dev_40d).unwrap();
+        let (exp_status, has_arch) = svc_40d
+            .with_wallet(|w| {
+                (
+                    w.voucher_store
+                        .vouchers
+                        .get("v-exp")
+                        .unwrap()
+                        .status
+                        .clone(),
+                    w.voucher_store.vouchers.contains_key("v-old-arch"),
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            exp_status,
+            VoucherStatus::Expired,
+            "40-day offline gap must NOT skip the expiration sweep"
+        );
+        assert!(
+            !has_arch,
+            "40-day offline gap must still run normal cleanup_on_login"
+        );
+        svc_40d.logout();
+
+        // Case B: 6 years forward (> 5Y limit) -> clock drift detected, sweep AND cleanup_on_login skipped!
+        let (root_6y, folder_6y, dev_6y) =
+            setup_sealed_profile("p6y", chrono::Utc::now() - chrono::Duration::days(365 * 6));
+        let mut svc_6y = AppService::new(&root_6y).unwrap();
+        svc_6y.login(&folder_6y, pw, true, dev_6y).unwrap();
+        let (exp_status_6y, has_arch_6y) = svc_6y
+            .with_wallet(|w| {
+                (
+                    w.voucher_store
+                        .vouchers
+                        .get("v-exp")
+                        .unwrap()
+                        .status
+                        .clone(),
+                    w.voucher_store.vouchers.contains_key("v-old-arch"),
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            exp_status_6y,
+            VoucherStatus::Active,
+            "6-year forward clock drift (> 5Y) MUST skip stored status expiration sweep"
+        );
+        assert!(
+            has_arch_6y,
+            "6-year forward clock drift (> 5Y) MUST skip cleanup_on_login to protect valid data"
+        );
+        svc_6y.logout();
+    }
 }

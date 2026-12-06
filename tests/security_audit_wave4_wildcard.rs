@@ -451,6 +451,7 @@ fn w4_wc_002_endorsed_voucher_must_not_pollute_own_fingerprints_at_load_rebuild(
         change_commitment_hash: None,
         receiver_commitment_hash: Some(get_hash(b"wildcard-recv-c")),
         genesis_blinding_scalar: None,
+        sender_blinding_scalar: None,
         privacy_guard: None,
         trap_data: Some(TrapData {
             ds_tag: ATTACKER_DS_TAG_002.to_string(),

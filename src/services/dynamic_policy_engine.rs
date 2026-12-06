@@ -445,7 +445,15 @@ impl DynamicPolicyEngine {
                 {
                     i += 1;
                 }
-                if matches!(bytes.get(i), Some(b'\'' | b'"')) {
+                if &bytes[start..i] == b"in" {
+                    op_count += 1;
+                    if op_count > MAX_RULE_OPERATOR_TOKENS {
+                        return Err(PolicyEngineError::CompilationError(format!(
+                            "Rule expression exceeds maximum operator count of {MAX_RULE_OPERATOR_TOKENS}"
+                        )));
+                    }
+                    prev_token_was_ident = false;
+                } else if matches!(bytes.get(i), Some(b'\'' | b'"')) {
                     let is_raw = matches!(
                         &bytes[start..i],
                         [b'r' | b'R'] | [b'b' | b'B', b'r' | b'R'] | [b'r' | b'R', b'b' | b'B']
@@ -1646,5 +1654,28 @@ mod tests {
             ),
             Err(PolicyEngineError::EvaluationError(_))
         ));
+    }
+
+    #[test]
+    fn test_21c_cel_in_operator_enforces_operator_budget() {
+        let voucher_json = json!({ "ok": true });
+        // 65 `in` operators (> MAX_RULE_OPERATOR_TOKENS = 64)
+        let chained_in = format!("{}true", "1 in ".repeat(65));
+        assert!(
+            matches!(
+                DynamicPolicyEngine::evaluate_rule(&chained_in, &voucher_json),
+                Err(PolicyEngineError::CompilationError(ref m)) if m.contains("maximum operator count")
+            ),
+            "Chained `in` operators above budget must fail pre-scan CompilationError"
+        );
+        // Tight `in\"...\"` without whitespace before string literal must also count toward budget
+        let compact_in = format!("{}\"a\" in [\"a\"]", "\"a\" in".repeat(65));
+        assert!(
+            matches!(
+                DynamicPolicyEngine::evaluate_rule(&compact_in, &voucher_json),
+                Err(PolicyEngineError::CompilationError(ref m)) if m.contains("maximum operator count")
+            ),
+            "Adjacent `in\"...\"` without separating space must still count `in` operator tokens"
+        );
     }
 }

@@ -23,6 +23,7 @@ pub(super) use crate::wallet::{format_bff_name, types};
 mod bundle_outbound;
 mod claims;
 mod conflicts;
+pub(in crate::wallet) use conflicts::quarantine_pair_key;
 mod ingress;
 mod signatures;
 mod transfer;

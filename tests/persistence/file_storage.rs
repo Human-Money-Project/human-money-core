@@ -914,6 +914,7 @@ fn test_active_gossip_persists_and_loads() {
 
     let mut gossip = ActiveGossipState::default();
     let fp = human_money_core::test_utils::make_signed_fingerprint("ds_tag_sentinel", "", 0);
+    let expected_ds_tag = fp.ds_tag.clone();
     gossip.direct_queue.push_back(DirectEntry {
         fingerprint: fp,
         sent_to: Vec::new(),
@@ -930,7 +931,7 @@ fn test_active_gossip_persists_and_loads() {
         .expect("load_active_gossip should succeed");
 
     assert_eq!(loaded.direct_queue.len(), 1);
-    assert_eq!(loaded.direct_queue[0].fingerprint.ds_tag, "ds_tag_sentinel");
+    assert_eq!(loaded.direct_queue[0].fingerprint.ds_tag, expected_ds_tag);
 }
 
 #[test]

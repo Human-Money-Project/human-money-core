@@ -374,7 +374,12 @@ impl WalletSeal {
             return SealSyncState::ForkDetected;
         }
 
-        // Same epoch: Nonce-based comparison with hash chain check
+        // Same epoch: distinct instance IDs in the same epoch are an instant fork signal.
+        if local.payload.instance_id != remote.payload.instance_id {
+            return SealSyncState::ForkDetected;
+        }
+
+        // Same epoch & instance: Nonce-based comparison with hash chain check
         // SECURITY (AUDIT-00-WILDCARD-19 / Appendix 02-H2): gap>1 heuristic
         // removed — nonce gaps >1 without a verifiable hash chain must be
         // ForkDetected (fail-closed). The heuristic `gap>1 => Newer` bypassed
@@ -1242,5 +1247,27 @@ mod tests {
                 crate::error::WalletError::InvariantViolation { .. }
             ))
         ));
+    }
+
+    #[test]
+    fn test_s3_13_4_same_epoch_instance_id_mismatch_is_fork_detected() {
+        let identity = test_identity();
+        let remote =
+            WalletSeal::create_initial(&identity.user_id, &identity, &get_hash("init"), "device-a")
+                .unwrap();
+        let local = remote
+            .update(&identity, &get_hash("step1"), "device-b")
+            .unwrap();
+        assert_eq!(local.payload.epoch, remote.payload.epoch);
+        assert_eq!(local.payload.tx_nonce, remote.payload.tx_nonce + 1);
+        assert_eq!(
+            WalletSeal::compare_seals(&local, &remote),
+            SealSyncState::ForkDetected,
+            "two distinct instance_ids advancing in the same epoch must be classified ForkDetected"
+        );
+        assert_eq!(
+            WalletSeal::compare_seals(&remote, &local),
+            SealSyncState::ForkDetected
+        );
     }
 }

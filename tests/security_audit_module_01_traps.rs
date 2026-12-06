@@ -711,6 +711,7 @@ mod security_audit_module_01 {
         let make_tx = |t_id: String| {
             let mut tx = human_money_core::models::voucher::Transaction::default();
             tx.t_id = t_id;
+            tx.t_type = "transfer".to_string();
             tx.prev_hash = fork_point.clone();
             tx.sender_ephemeral_pub = Some(shared_eph.clone());
             tx.t_time = "2026-08-24T12:00:00Z".to_string();
@@ -727,9 +728,7 @@ mod security_audit_module_01 {
         let conflicting_transactions = vec![make_tx(random_b58_32()), make_tx(random_b58_32())];
 
         let proof_id = derive_proof_id(&offender_id, &ds_tag).unwrap();
-        let signature = sign_ed25519(&reporter.signing_key, proof_id.as_bytes());
-
-        ProofOfDoubleSpend {
+        let mut proof = ProofOfDoubleSpend {
             fingerprints: Vec::new(),
             relay_evidence: None,
             proof_id,
@@ -739,13 +738,18 @@ mod security_audit_module_01 {
             conflicting_transactions,
             deletable_at: "2099-01-01T00:00:00Z".to_string(),
             reporter_id: reporter.user_id.clone(),
-            report_timestamp: chrono::Utc::now().to_rfc3339(),
-            reporter_signature: bs58::encode(signature.to_bytes()).into_string(),
+            report_timestamp: String::new(),
+            reporter_signature: String::new(),
             affected_voucher_name: None,
             voucher_standard_uuid: None,
             resolutions: None,
             non_redeemable_test_voucher: false,
-        }
+        };
+        human_money_core::services::conflict_manager::resign_proof_of_double_spend(
+            &mut proof, reporter,
+        )
+        .unwrap();
+        proof
     }
 
     fn build_signed_ephemeral_proof(
@@ -768,16 +772,18 @@ mod security_audit_module_01 {
         let offender_id = format!("ephemeral:{shared_eph}");
 
         let make_tx = |idx: u8| {
-            let t_id_32 = [idx.wrapping_add(0x41); 32];
-            let t_id = bs58::encode(t_id_32).into_string();
             let mut tx = human_money_core::models::voucher::Transaction::default();
-            tx.t_id = t_id.clone();
             tx.t_type = "transfer".to_string();
             tx.prev_hash = fork_point.clone();
             tx.sender_ephemeral_pub = Some(shared_eph.clone());
             tx.t_time = "2026-08-24T12:00:00Z".to_string();
-            tx.amount = "5.00".to_string();
+            tx.amount = format!("{}.00", 5 + idx);
             tx.recipient_id = "did:key:zSomeRecipient".to_string();
+            let t_id = human_money_core::services::crypto::get_hash(
+                human_money_core::services::utils::to_canonical_json(&tx).unwrap(),
+            );
+            let t_id_32: [u8; 32] = bs58::decode(&t_id).into_vec().unwrap().try_into().unwrap();
+            tx.t_id = t_id.clone();
             let trap = trap_manager::generate_sst_v5_proof(
                 &owner_sk, &h_blind, &e_pt, &c_pt, &ds_tag, &t_id, "",
             )
@@ -811,9 +817,7 @@ mod security_audit_module_01 {
 
         let conflicting_transactions = vec![make_tx(1), make_tx(2)];
         let proof_id = derive_proof_id(&offender_id, &ds_tag).unwrap();
-        let signature = sign_ed25519(&reporter.signing_key, proof_id.as_bytes());
-
-        ProofOfDoubleSpend {
+        let mut proof = ProofOfDoubleSpend {
             fingerprints: Vec::new(),
             relay_evidence: None,
             proof_id,
@@ -823,13 +827,18 @@ mod security_audit_module_01 {
             conflicting_transactions,
             deletable_at: "2099-01-01T00:00:00Z".to_string(),
             reporter_id: reporter.user_id.clone(),
-            report_timestamp: chrono::Utc::now().to_rfc3339(),
-            reporter_signature: bs58::encode(signature.to_bytes()).into_string(),
+            report_timestamp: String::new(),
+            reporter_signature: String::new(),
             affected_voucher_name: None,
             voucher_standard_uuid: None,
             resolutions: None,
             non_redeemable_test_voucher: false,
-        }
+        };
+        human_money_core::services::conflict_manager::resign_proof_of_double_spend(
+            &mut proof, reporter,
+        )
+        .unwrap();
+        proof
     }
 
     #[test]
@@ -896,28 +905,46 @@ mod security_audit_module_01 {
         let (trap_a, t_id_a, trap_b, t_id_b, ds_tag, eph_b58, eph_key) =
             build_honest_sst_forks(&offender_sk, &prev_hash_b58, &[0x22u8; 32]);
 
-        let make_tx = |t_type: &str, t_id: String, trap: Option<TrapData>| {
+        let (eph_pt, commit_pt, h_blind) = (
+            eph_key.public_point().unwrap(),
+            eph_key.commitment_point().unwrap(),
+            eph_key.blinding_scalar().unwrap(),
+        );
+        let make_tx = |t_type: &str, amount: &str| {
             let mut tx = human_money_core::models::voucher::Transaction::default();
             tx.t_type = t_type.to_string();
-            tx.t_id = t_id;
             tx.prev_hash = prev_hash_b58.clone();
             tx.sender_ephemeral_pub = Some(eph_b58.clone());
             tx.t_time = "2026-08-24T12:00:00Z".to_string();
-            tx.amount = "10.00".to_string();
+            tx.amount = amount.to_string();
             tx.recipient_id = "did:key:zSomeRecipient".to_string();
-            tx.trap_data = trap;
+            tx.t_id = human_money_core::services::crypto::get_hash(
+                human_money_core::services::utils::to_canonical_json(&tx).unwrap(),
+            );
+            tx.trap_data = Some(
+                trap_manager::generate_sst_v5_proof(
+                    &offender_sk,
+                    &h_blind,
+                    &eph_pt,
+                    &commit_pt,
+                    &ds_tag,
+                    &tx.t_id,
+                    "",
+                )
+                .unwrap(),
+            );
             tx
         };
+        let _ = (trap_a, t_id_a, trap_b, t_id_b);
 
         // Fork 1 carries attacker-chosen placeholder t_type WITH genuine trap_data.
         // Fork 2 is a normal transfer carrying genuine trap_data.
         let mut conflicting = vec![
-            make_tx("gossip_soft_placeholder", t_id_a, Some(trap_a)),
-            make_tx("transfer", t_id_b, Some(trap_b)),
+            make_tx("gossip_soft_placeholder", "10.00"),
+            make_tx("transfer", "11.00"),
         ];
         let proof_id = derive_proof_id(&offender_did, &ds_tag).unwrap();
-        let sig = sign_ed25519(&reporter.signing_key, proof_id.as_bytes());
-        let proof = ProofOfDoubleSpend {
+        let mut proof = ProofOfDoubleSpend {
             fingerprints: human_money_core::test_utils::sign_proof_fingerprints(
                 &mut conflicting,
                 &eph_key,
@@ -930,13 +957,17 @@ mod security_audit_module_01 {
             conflicting_transactions: conflicting,
             deletable_at: "2099-01-01T00:00:00Z".to_string(),
             reporter_id: reporter.user_id.clone(),
-            report_timestamp: chrono::Utc::now().to_rfc3339(),
-            reporter_signature: bs58::encode(sig.to_bytes()).into_string(),
+            report_timestamp: String::new(),
+            reporter_signature: String::new(),
             affected_voucher_name: None,
             voucher_standard_uuid: None,
             resolutions: None,
             non_redeemable_test_voucher: false,
         };
+        human_money_core::services::conflict_manager::resign_proof_of_double_spend(
+            &mut proof, &reporter,
+        )
+        .unwrap();
 
         // SECURE INVARIANT: production proof import accepts the placeholder-typed
         // transaction carrying real trap_data and persists the did:key offender attribution.
@@ -985,19 +1016,38 @@ mod security_audit_module_01 {
             ctrl_eph_key,
         ) = build_honest_sst_forks(&attacker_sk, &ctrl_prev, &[0x33u8; 32]);
 
-        let make_ctrl_tx = |t_id: String, trap: TrapData| {
+        let (ctrl_e, ctrl_c, ctrl_h) = (
+            ctrl_eph_key.public_point().unwrap(),
+            ctrl_eph_key.commitment_point().unwrap(),
+            ctrl_eph_key.blinding_scalar().unwrap(),
+        );
+        let _ = (ctrl_t_id_a, ctrl_trap_a, ctrl_t_id_b, ctrl_trap_b);
+        let make_ctrl_tx = |amount: &str| {
             let mut tx = human_money_core::models::voucher::Transaction::default();
-            tx.t_id = t_id;
+            tx.t_type = "transfer".to_string();
             tx.prev_hash = ctrl_prev.clone();
             tx.sender_ephemeral_pub = Some(ctrl_eph.clone());
+            tx.t_time = "2026-08-24T12:00:00Z".to_string();
+            tx.amount = amount.to_string();
             tx.recipient_id = "did:key:zSomeRecipient".to_string();
-            tx.trap_data = Some(trap);
+            tx.t_id = human_money_core::services::crypto::get_hash(
+                human_money_core::services::utils::to_canonical_json(&tx).unwrap(),
+            );
+            tx.trap_data = Some(
+                trap_manager::generate_sst_v5_proof(
+                    &attacker_sk,
+                    &ctrl_h,
+                    &ctrl_e,
+                    &ctrl_c,
+                    &ctrl_ds_tag,
+                    &tx.t_id,
+                    "",
+                )
+                .unwrap(),
+            );
             tx
         };
-        let mut ctrl_txs = vec![
-            make_ctrl_tx(ctrl_t_id_a, ctrl_trap_a),
-            make_ctrl_tx(ctrl_t_id_b, ctrl_trap_b),
-        ];
+        let mut ctrl_txs = vec![make_ctrl_tx("5.00"), make_ctrl_tx("6.00")];
         let mut fp_ctrl_a = shard_fp(
             &ctrl_txs[0].trap_data.as_ref().unwrap().ds_tag,
             &ctrl_txs[0].t_id,
@@ -1020,8 +1070,7 @@ mod security_audit_module_01 {
 
         let ctrl_offender = reporter.user_id.clone();
         let ctrl_proof_id = derive_proof_id(&ctrl_offender, &ctrl_ds_tag).unwrap();
-        let ctrl_signature = sign_ed25519(&reporter.signing_key, ctrl_proof_id.as_bytes());
-        ProofOfDoubleSpend {
+        let mut ctrl_proof = ProofOfDoubleSpend {
             relay_evidence: None,
             fingerprints: human_money_core::test_utils::sign_proof_fingerprints(
                 &mut ctrl_txs,
@@ -1034,13 +1083,19 @@ mod security_audit_module_01 {
             conflicting_transactions: ctrl_txs,
             deletable_at: "2099-01-01T00:00:00Z".to_string(),
             reporter_id: reporter.user_id.clone(),
-            report_timestamp: chrono::Utc::now().to_rfc3339(),
-            reporter_signature: bs58::encode(ctrl_signature.to_bytes()).into_string(),
+            report_timestamp: String::new(),
+            reporter_signature: String::new(),
             affected_voucher_name: None,
             voucher_standard_uuid: None,
             resolutions: None,
             non_redeemable_test_voucher: false,
-        }
+        };
+        human_money_core::services::conflict_manager::resign_proof_of_double_spend(
+            &mut ctrl_proof,
+            reporter,
+        )
+        .unwrap();
+        ctrl_proof
     }
 
     #[test]
@@ -1078,23 +1133,29 @@ mod security_audit_module_01 {
 
         let mut attack_txs = vec![
             (
-                random_b58_32(),
+                1u8,
                 bs58::encode(r1).into_string(),
                 bs58::encode(s1).into_string(),
             ),
             (
-                random_b58_32(),
+                2u8,
                 bs58::encode(r2).into_string(),
                 bs58::encode(s2).into_string(),
             ),
         ]
         .into_iter()
-        .map(|(t_id, p_b58, z_b58)| {
+        .map(|(idx, p_b58, z_b58)| {
             let mut tx = human_money_core::models::voucher::Transaction::default();
-            tx.t_id = t_id;
+            tx.t_type = "transfer".to_string();
+            tx.t_time = "2026-08-24T12:00:00Z".to_string();
+            tx.amount = format!("{idx}.00");
             tx.prev_hash = atk_prev.clone();
             tx.sender_ephemeral_pub = Some(atk_eph.clone());
             tx.recipient_id = "did:key:zSomeRecipient".to_string();
+            tx.t_id = human_money_core::services::crypto::get_hash(
+                human_money_core::services::utils::to_canonical_json(&tx).unwrap(),
+            );
+            let _ = random_b58_32;
             tx.trap_data = Some(TrapData {
                 ds_tag: atk_ds_tag.clone(),
                 commitment_c: bs58::encode(ED25519_BASEPOINT_POINT.compress().to_bytes())
@@ -1132,8 +1193,7 @@ mod security_audit_module_01 {
         );
 
         let forged_proof_id = derive_proof_id(&framed_did, &atk_ds_tag).unwrap();
-        let forged_signature = sign_ed25519(&reporter.signing_key, forged_proof_id.as_bytes());
-        let forged_framing = ProofOfDoubleSpend {
+        let mut forged_framing = ProofOfDoubleSpend {
             fingerprints: human_money_core::test_utils::sign_proof_fingerprints(
                 &mut attack_txs,
                 &atk_eph_sk,
@@ -1146,13 +1206,18 @@ mod security_audit_module_01 {
             conflicting_transactions: attack_txs,
             deletable_at: "2099-01-01T00:00:00Z".to_string(),
             reporter_id: reporter.user_id.clone(),
-            report_timestamp: chrono::Utc::now().to_rfc3339(),
-            reporter_signature: bs58::encode(forged_signature.to_bytes()).into_string(),
+            report_timestamp: String::new(),
+            reporter_signature: String::new(),
             affected_voucher_name: None,
             voucher_standard_uuid: None,
             resolutions: None,
             non_redeemable_test_voucher: false,
         };
+        human_money_core::services::conflict_manager::resign_proof_of_double_spend(
+            &mut forged_framing,
+            &reporter,
+        )
+        .unwrap();
 
         let (wallet, _) = victim.get_unlocked_mut_for_test();
         let result = wallet.import_proof(forged_framing);
@@ -1396,8 +1461,11 @@ mod security_audit_module_01 {
             // Whitespace-obfuscated ephemeral and non-canonical "anonymous" claims fail closed.
             let mut ws_proof = build_structural_proof(format!(" {eph_offender}"), &reporter);
             ws_proof.proof_id = derive_proof_id(&ws_proof.offender_id, &ws_proof.ds_tag).unwrap();
-            let sig = sign_ed25519(&reporter.signing_key, ws_proof.proof_id.as_bytes());
-            ws_proof.reporter_signature = bs58::encode(sig.to_bytes()).into_string();
+            human_money_core::services::conflict_manager::resign_proof_of_double_spend(
+                &mut ws_proof,
+                &reporter,
+            )
+            .unwrap();
             let ws_res = wallet.import_proof(ws_proof);
             assert!(
                 matches!(
@@ -1888,26 +1956,42 @@ mod security_audit_module_01 {
             sigma_z_h: bs58::encode(Scalar::ONE.to_bytes()).into_string(),
         };
 
-        let make_tx = |t_id: String, trap: TrapData| {
+        let make_canonical_tx = |amount: &str, custom_trap: Option<TrapData>| {
             let mut tx = human_money_core::models::voucher::Transaction::default();
-            tx.t_id = t_id;
+            tx.t_type = "transfer".to_string();
             tx.prev_hash = prev_hash_b58.clone();
             tx.sender_ephemeral_pub = Some(eph_b58.clone());
+            tx.t_time = "2026-08-24T12:00:00Z".to_string();
+            tx.amount = amount.to_string();
             tx.recipient_id = "did:key:zSomeRecipient".to_string();
-            tx.trap_data = Some(trap);
+            tx.t_id = human_money_core::services::crypto::get_hash(
+                human_money_core::services::utils::to_canonical_json(&tx).unwrap(),
+            );
+            tx.trap_data = Some(custom_trap.unwrap_or_else(|| {
+                trap_manager::generate_sst_v5_proof(
+                    &offender_sk,
+                    &eph_key.blinding_scalar().unwrap(),
+                    &eph_key.public_point().unwrap(),
+                    &eph_key.commitment_point().unwrap(),
+                    &ds_tag,
+                    &tx.t_id,
+                    "",
+                )
+                .unwrap()
+            }));
             tx
         };
+        let _ = (t_id_a, trap_a, t_id_b, trap_b);
         let mut conflicting_with_junk = vec![
-            make_tx(t_id_a.clone(), trap_a.clone()),
-            make_tx(t_id_b.clone(), trap_b.clone()),
-            make_tx(random_b58_32(), junk_trap),
+            make_canonical_tx("5.00", None),
+            make_canonical_tx("6.00", None),
+            make_canonical_tx("7.00", Some(junk_trap)),
         ];
 
         // SST V5: an invalid-Sigma junk fingerprint in the proof's own fingerprint list
         // fails the self-authenticating V5 ingress/fingerprint gate fail-closed.
         let junk_proof_id = derive_proof_id(&offender_did, &ds_tag).unwrap();
-        let junk_sig = sign_ed25519(&reporter.signing_key, junk_proof_id.as_bytes());
-        let junk_proof = ProofOfDoubleSpend {
+        let mut junk_proof = ProofOfDoubleSpend {
             fingerprints: human_money_core::test_utils::sign_proof_fingerprints(
                 &mut conflicting_with_junk,
                 &eph_key,
@@ -1920,13 +2004,18 @@ mod security_audit_module_01 {
             conflicting_transactions: conflicting_with_junk,
             deletable_at: "2099-01-01T00:00:00Z".to_string(),
             reporter_id: reporter.user_id.clone(),
-            report_timestamp: chrono::Utc::now().to_rfc3339(),
-            reporter_signature: bs58::encode(junk_sig.to_bytes()).into_string(),
+            report_timestamp: String::new(),
+            reporter_signature: String::new(),
             affected_voucher_name: None,
             voucher_standard_uuid: None,
             resolutions: None,
             non_redeemable_test_voucher: false,
         };
+        human_money_core::services::conflict_manager::resign_proof_of_double_spend(
+            &mut junk_proof,
+            &reporter,
+        )
+        .unwrap();
         assert!(
             !human_money_core::services::conflict_manager::verify_fingerprint_signature(
                 &junk_proof.fingerprints[2]
@@ -1946,25 +2035,13 @@ mod security_audit_module_01 {
 
         // Positive control: a 3-way double spend with an extra valid SST V5 spend succeeds
         // cleanly and attributes the offender.
-        let t_id_c = random_b58_32();
-        let trap_c = trap_manager::generate_sst_v5_proof(
-            &offender_sk,
-            &eph_key.blinding_scalar().unwrap(),
-            &eph_key.public_point().unwrap(),
-            &eph_key.commitment_point().unwrap(),
-            &ds_tag,
-            &t_id_c,
-            "",
-        )
-        .unwrap();
         let mut conflicting_3way = vec![
-            make_tx(t_id_a, trap_a),
-            make_tx(t_id_b, trap_b),
-            make_tx(t_id_c, trap_c),
+            make_canonical_tx("15.00", None),
+            make_canonical_tx("16.00", None),
+            make_canonical_tx("17.00", None),
         ];
         let proof_id = derive_proof_id(&offender_did, &ds_tag).unwrap();
-        let signature = sign_ed25519(&reporter.signing_key, proof_id.as_bytes());
-        let proof = ProofOfDoubleSpend {
+        let mut proof = ProofOfDoubleSpend {
             fingerprints: human_money_core::test_utils::sign_proof_fingerprints(
                 &mut conflicting_3way,
                 &eph_key,
@@ -1977,13 +2054,17 @@ mod security_audit_module_01 {
             conflicting_transactions: conflicting_3way,
             deletable_at: "2099-01-01T00:00:00Z".to_string(),
             reporter_id: reporter.user_id.clone(),
-            report_timestamp: chrono::Utc::now().to_rfc3339(),
-            reporter_signature: bs58::encode(signature.to_bytes()).into_string(),
+            report_timestamp: String::new(),
+            reporter_signature: String::new(),
             affected_voucher_name: None,
             voucher_standard_uuid: None,
             resolutions: None,
             non_redeemable_test_voucher: false,
         };
+        human_money_core::services::conflict_manager::resign_proof_of_double_spend(
+            &mut proof, &reporter,
+        )
+        .unwrap();
         wallet.import_proof(proof).expect(
             "AUDIT-01-F13: a 3rd valid colliding spend must not block the \
                      import of an honestly attributed double-spend proof",
@@ -2880,11 +2961,11 @@ mod security_audit_module_01 {
         proof.offender_id = ACTORS.alice.identity.user_id.clone();
         proof.reporter_id = ACTORS.hacker.identity.user_id.clone();
         proof.proof_id = derive_proof_id(&proof.offender_id, &proof.fork_point_prev_hash).unwrap();
-        let reporter_sig = sign_ed25519(
-            &ACTORS.hacker.identity.signing_key,
-            proof.proof_id.as_bytes(),
-        );
-        proof.reporter_signature = bs58::encode(reporter_sig.to_bytes()).into_string();
+        human_money_core::services::conflict_manager::resign_proof_of_double_spend(
+            &mut proof,
+            &ACTORS.hacker.identity,
+        )
+        .unwrap();
 
         let res = importer.import_proof(proof, Some(PASSWORD));
         assert!(

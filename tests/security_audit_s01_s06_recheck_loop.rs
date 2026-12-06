@@ -474,6 +474,7 @@ fn make_endorsed_victim_proof_entry(
         local_override: false,
         local_note: None,
         conflict_role: ConflictRole::Victim,
+        origin: Default::default(),
     }
 }
 
@@ -1343,6 +1344,7 @@ fn s01_r5_get_proof_id_for_voucher_prioritizes_tx_id_over_recipient_id() {
                 local_override: false,
                 local_note: None,
                 conflict_role: ConflictRole::Witness,
+                origin: Default::default(),
             },
         );
         wallet.proof_store.proofs.insert(
@@ -1377,6 +1379,7 @@ fn s01_r5_get_proof_id_for_voucher_prioritizes_tx_id_over_recipient_id() {
                 local_override: false,
                 local_note: None,
                 conflict_role: ConflictRole::Victim,
+                origin: Default::default(),
             },
         );
         assert_eq!(
@@ -1400,39 +1403,28 @@ fn s01_r5_phase2_cleanup_sorts_rfc3339_instants_without_collateral_equivocation_
     .unwrap();
 
     // RFC3339 instant sorting: 2099-01-01T01:00:00+05:00 == 2098-12-31T20:00:00Z (older than Z instant).
-    let fp_oldest_plus5 = TransactionFingerprint {
-        ds_tag: "tag-tz".into(),
-        t_id: "tid-tz".into(),
-        encrypted_timestamp: 1,
-        layer2_signature: String::new(),
-        sender_ephemeral_pub: String::new(),
-        deletable_at: "2099-01-01T01:00:00+05:00".into(),
-        commitment_c: "c".into(),
-        trap_p: "p".into(),
-        sigma_c: "sc".into(),
-        sigma_z_x: "zx".into(),
-        sigma_z_h: "zh".into(),
-        layer2_voucher_id: "vid".into(),
-        privacy_guard_hash: String::new(),
-        created_at_ms: 1,
-    };
-    let mut fp_equiv_1 = fp_oldest_plus5.clone();
-    fp_equiv_1.ds_tag = "tag-eq".into();
-    fp_equiv_1.t_id = "tid-fork-a".into();
-    fp_equiv_1.deletable_at = "2099-01-01T00:00:00Z".into();
+    let mut fp_oldest_plus5 =
+        human_money_core::test_utils::make_signed_fingerprint("tag-tz", "tid-tz", 1);
+    fp_oldest_plus5.deletable_at = "2099-01-01T01:00:00+05:00".into();
+    let tz_tag = fp_oldest_plus5.ds_tag.clone();
 
-    let mut fp_equiv_2 = fp_equiv_1.clone();
-    fp_equiv_2.t_id = "tid-fork-b".into();
+    let mut fp_equiv_1 =
+        human_money_core::test_utils::make_signed_fingerprint("tag-eq", "tid-fork-a", 1);
+    fp_equiv_1.deletable_at = "2099-01-01T00:00:00Z".into();
+    let eq_tag = fp_equiv_1.ds_tag.clone();
+
+    let mut fp_equiv_2 =
+        human_money_core::test_utils::make_signed_fingerprint(&eq_tag, "tid-fork-b", 1);
     fp_equiv_2.deletable_at = "2099-02-01T00:00:00Z".into();
 
     wallet
         .known_fingerprints
         .foreign_fingerprints
-        .insert("tag-tz".into(), vec![fp_oldest_plus5]);
+        .insert(tz_tag.clone(), vec![fp_oldest_plus5]);
     wallet
         .known_fingerprints
         .foreign_fingerprints
-        .insert("tag-eq".into(), vec![fp_equiv_1, fp_equiv_2]);
+        .insert(eq_tag.clone(), vec![fp_equiv_1, fp_equiv_2]);
 
     let report = wallet.run_storage_cleanup(Some(2), 5).unwrap();
     assert_eq!(report.limit_based_fingerprints_removed, 1);
@@ -1440,44 +1432,43 @@ fn s01_r5_phase2_cleanup_sorts_rfc3339_instants_without_collateral_equivocation_
         !wallet
             .known_fingerprints
             .foreign_fingerprints
-            .contains_key("tag-tz"),
+            .contains_key(&tz_tag),
         "Chronologically oldest +05:00 instant must be evicted before later Z instant"
+    );
+    assert_eq!(
+        wallet
+            .known_fingerprints
+            .foreign_fingerprints
+            .get(&eq_tag)
+            .map(|v| v.len()),
+        Some(2)
     );
 
     // Distinct-t_id conflict cleanup: evicting oldest must NOT wipe its sibling.
     wallet.known_fingerprints.local_history.clear();
     wallet.known_fingerprints.foreign_fingerprints.clear();
-    let eq_old = TransactionFingerprint {
-        ds_tag: "tag-eq2".into(),
-        t_id: "tid-fork-old".into(),
-        encrypted_timestamp: 1,
-        layer2_signature: String::new(),
-        sender_ephemeral_pub: String::new(),
-        deletable_at: "2098-01-01T00:00:00Z".into(),
-        commitment_c: "c".into(),
-        trap_p: "p".into(),
-        sigma_c: "sc".into(),
-        sigma_z_x: "zx".into(),
-        sigma_z_h: "zh".into(),
-        layer2_voucher_id: "vid".into(),
-        privacy_guard_hash: "guard-1".into(),
-        created_at_ms: 1,
-    };
-    let mut eq_new = eq_old.clone();
-    eq_new.t_id = "tid-fork-new".into();
+    let mut eq_old =
+        human_money_core::test_utils::make_signed_fingerprint("tag-eq2", "tid-fork-old", 1);
+    eq_old.deletable_at = "2098-01-01T00:00:00Z".into();
+    let eq2_tag = eq_old.ds_tag.clone();
+
+    let mut eq_new =
+        human_money_core::test_utils::make_signed_fingerprint(&eq2_tag, "tid-fork-new", 1);
     eq_new.deletable_at = "2099-06-01T00:00:00Z".into();
-    let mut other = eq_old.clone();
-    other.ds_tag = "tag-other".into();
-    other.t_id = "tid-other".into();
+
+    let mut other =
+        human_money_core::test_utils::make_signed_fingerprint("tag-other", "tid-other", 1);
     other.deletable_at = "2099-06-02T00:00:00Z".into();
+    let other_tag = other.ds_tag.clone();
+
     wallet
         .known_fingerprints
-        .local_history
-        .insert("tag-eq2".into(), vec![eq_old, eq_new]);
+        .foreign_fingerprints
+        .insert(eq2_tag.clone(), vec![eq_old, eq_new]);
     wallet
         .known_fingerprints
-        .local_history
-        .insert("tag-other".into(), vec![other]);
+        .foreign_fingerprints
+        .insert(other_tag, vec![other]);
     let report2 = wallet.run_storage_cleanup(Some(2), 5).unwrap();
     assert_eq!(
         report2.limit_based_fingerprints_removed, 1,
@@ -1486,8 +1477,8 @@ fn s01_r5_phase2_cleanup_sorts_rfc3339_instants_without_collateral_equivocation_
     assert_eq!(
         wallet
             .known_fingerprints
-            .local_history
-            .get("tag-eq2")
+            .foreign_fingerprints
+            .get(&eq2_tag)
             .map(|v| v.len()),
         Some(1)
     );

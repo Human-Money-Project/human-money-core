@@ -62,6 +62,25 @@ impl LocalIntegrityRecord {
         actual_item_hashes: HashMap<String, String>,
         expected_pubkey_user_id: &str,
     ) -> Result<IntegrityReport, VoucherCoreError> {
+        // 0. Schema version gate before signature check (matches WalletSeal convention).
+        if self.payload.version > CURRENT_STORAGE_INTEGRITY_VERSION {
+            return Err(VoucherCoreError::UnsupportedFutureFormat {
+                component: "storage_integrity".to_string(),
+                found: self.payload.version,
+                max_supported: CURRENT_STORAGE_INTEGRITY_VERSION,
+            });
+        }
+        if self.payload.version != CURRENT_STORAGE_INTEGRITY_VERSION {
+            return Err(VoucherCoreError::Wallet(
+                crate::error::WalletError::InvariantViolation {
+                    message: format!(
+                        "Unsupported storage integrity schema version: {}",
+                        self.payload.version
+                    ),
+                },
+            ));
+        }
+
         // 1. Verify signature of Integrity Record
         let pubkey = get_pubkey_from_user_id(expected_pubkey_user_id)?;
         let payload_canonical = to_canonical_json(&self.payload)?;
@@ -268,8 +287,22 @@ mod tests {
         let mut malformed_sig = record.clone();
         malformed_sig.signature = "0OIl".to_string();
         assert!(matches!(
-            malformed_sig.verify(&seal, item_hashes, &identity.user_id),
+            malformed_sig.verify(&seal, item_hashes.clone(), &identity.user_id),
             Err(VoucherCoreError::Bs58Decode(_))
+        ));
+
+        // 8. Future schema version (> CURRENT_STORAGE_INTEGRITY_VERSION) must return UnsupportedFutureFormat
+        //    BEFORE verifying the signature.
+        let mut future_record = record;
+        future_record.payload.version = CURRENT_STORAGE_INTEGRITY_VERSION + 1;
+        future_record.signature = "0OIl".to_string();
+        assert!(matches!(
+            future_record.verify(&seal, item_hashes, &identity.user_id),
+            Err(VoucherCoreError::UnsupportedFutureFormat {
+                ref component,
+                found: 2,
+                max_supported: 1,
+            }) if component == "storage_integrity"
         ));
     }
 }

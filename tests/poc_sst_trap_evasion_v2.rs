@@ -293,6 +293,7 @@ fn same_transaction_id_with_distinct_guards_is_valid_conflict_evidence() {
     let ds_tag = crypto::get_ds_tag(&prev_hash, &eph_s).unwrap();
     let tx = Transaction {
         t_id: crypto::get_hash(b"same id"),
+        t_type: "transfer".into(),
         prev_hash: prev_hash.clone(),
         sender_ephemeral_pub: Some(eph_s),
         privacy_guard: Some("guard A".into()),
@@ -364,6 +365,7 @@ fn same_id_signed_metadata_equivocation_survives_proof_import() {
     )
     .unwrap();
     proof.fingerprints = fps;
+    conflict_manager::resign_proof_of_double_spend(&mut proof, &ACTORS.alice.identity).unwrap();
     let mut receiver = setup_in_memory_wallet(&ACTORS.charlie.identity);
     receiver
         .import_proof(proof)
@@ -729,6 +731,7 @@ fn private_handover_witness_does_not_authorize_fabricated_double_spend_reports()
             let trap = gen_proof(&owner.signing_key, &input, &tag, &id).unwrap();
             Transaction {
                 t_id: id,
+                t_type: "transfer".into(),
                 prev_hash: previous.clone(),
                 sender_ephemeral_pub: Some(bs58::encode(eph).into_string()),
                 trap_data: Some(trap),
@@ -911,6 +914,7 @@ fn synthetic_signed_evidence_cannot_quarantine_an_unrelated_transaction_id() {
     )
     .unwrap();
     proof.fingerprints = fps;
+    conflict_manager::resign_proof_of_double_spend(&mut proof, &ACTORS.alice.identity).unwrap();
     let mut wallet = setup_in_memory_wallet(recipient);
     wallet.add_voucher_instance(
         "unrelated".into(),

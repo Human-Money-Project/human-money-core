@@ -738,13 +738,40 @@ fn w23_run_sibling_scenario(
         assert!(dec < 5_000_000_000);
     }
 
-    bob_wallet
-        .known_fingerprints
-        .foreign_fingerprints
-        .entry(ds_tag)
-        .or_default()
-        .push(fp);
-    let b_trig = send(v_trig, "50", &mut alice_wallet);
+    let _ = send;
+    let b_trig = {
+        let v_trig_voucher = alice_wallet.voucher_store.vouchers[&v_trig].voucher.clone();
+        let v_trig_eph = derive_holder_key(&v_trig_voucher, &alice_id.signing_key);
+        let (spent_trig, _) = v_trig_voucher
+            .create_transfer_transaction(
+                standard,
+                &alice_id.user_id,
+                &alice_id.signing_key,
+                v_trig_eph,
+                &bob_id.user_id,
+                "50",
+                None,
+            )
+            .expect("spend trigger voucher to bob");
+        human_money_core::services::bundle_processor::create_and_encrypt_bundle_with_sync_locks(
+            &alice_id,
+            vec![spent_trig],
+            &bob_id.user_id,
+            None,
+            vec![fp],
+            Vec::new(),
+            None,
+            std::collections::BTreeMap::new(),
+            std::collections::BTreeMap::new(),
+            Vec::new(),
+            std::collections::BTreeMap::new(),
+            Vec::new(),
+            None,
+            None,
+        )
+        .expect("trigger bundle")
+        .0
+    };
     bob_wallet
         .process_encrypted_transaction_bundle(&bob_id, &b_trig, None, &defs)
         .expect("trigger bundle processed");

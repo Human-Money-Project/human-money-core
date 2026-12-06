@@ -83,7 +83,7 @@ fn test_gateway_retry_preserves_identical_payload_and_handles_200_and_201() {
 
     let (mut wallet, identity) =
         test_utils::create_test_wallet("retry-seed", "device-retry".into()).unwrap();
-    let v0 = Voucher::create_with_key(
+    let mut v0 = Voucher::create_with_key(
         NewVoucherData {
             creator_profile: PublicProfile {
                 id: Some(identity.user_id.clone()),
@@ -102,6 +102,15 @@ fn test_gateway_retry_preserves_identical_payload_and_handles_200_and_201() {
         &identity.signing_key,
     )
     .unwrap();
+    let gsig = test_utils::create_guarantor_signature_with_time(
+        &v0,
+        &ACTORS.male_guarantor.identity,
+        "Martin",
+        "guarantor",
+        "1",
+        &v0.creation_date,
+    );
+    v0.signatures.push(gsig);
     let local_id =
         human_money_core::wallet::Wallet::calculate_local_instance_id(&v0, &identity.user_id)
             .unwrap();
@@ -207,7 +216,7 @@ fn test_wallet_backup_restore_reconciles_already_spent_voucher_via_status_query(
         .l2_anchor_manifests
         .insert(hex::encode(anchor_id), manifest.clone());
 
-    let v0 = Voucher::create_with_key(
+    let mut v0 = Voucher::create_with_key(
         NewVoucherData {
             creator_profile: PublicProfile {
                 id: Some(identity.user_id.clone()),
@@ -226,6 +235,15 @@ fn test_wallet_backup_restore_reconciles_already_spent_voucher_via_status_query(
         &identity.signing_key,
     )
     .unwrap();
+    let gsig = test_utils::create_guarantor_signature_with_time(
+        &v0,
+        &ACTORS.male_guarantor.identity,
+        "Martin",
+        "guarantor",
+        "1",
+        &v0.creation_date,
+    );
+    v0.signatures.push(gsig);
     let local_id =
         human_money_core::wallet::Wallet::calculate_local_instance_id(&v0, &identity.user_id)
             .unwrap();
@@ -311,7 +329,7 @@ fn test_wallet_prevents_accidental_double_spend_after_status_detects_successor()
 
     let (mut wallet, identity) =
         test_utils::create_test_wallet("safety-seed", "device-local".to_string()).unwrap();
-    let v0 = Voucher::create_with_key(
+    let mut v0 = Voucher::create_with_key(
         NewVoucherData {
             creator_profile: PublicProfile {
                 id: Some(identity.user_id.clone()),
@@ -330,6 +348,15 @@ fn test_wallet_prevents_accidental_double_spend_after_status_detects_successor()
         &identity.signing_key,
     )
     .unwrap();
+    let gsig = test_utils::create_guarantor_signature_with_time(
+        &v0,
+        &ACTORS.male_guarantor.identity,
+        "Martin",
+        "guarantor",
+        "1",
+        &v0.creation_date,
+    );
+    v0.signatures.push(gsig);
     let local_id =
         human_money_core::wallet::Wallet::calculate_local_instance_id(&v0, &identity.user_id)
             .unwrap();

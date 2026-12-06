@@ -382,6 +382,7 @@ fn fix_12c_remove_voucher_signature_revalidates_status() {
         alice_reloaded
             .login(&folder, pw, false, "test-id".into())
             .unwrap();
+        alice_reloaded.repair_integrity(Some(pw)).unwrap();
         alice_reloaded
             .remove_voucher_signature(&lid, &sig_id, &standards, Some(pw))
             .unwrap();
@@ -894,14 +895,15 @@ fn fix_16a_duplicate_local_id_ingress_never_double_credits() {
         let pending_before = w_a.pending_events.len();
 
         let std_defs = HashMap::from([(public_std.immutable.identity.uuid.clone(), public_std)]);
-        let dup_recv = w_a
+        let dup_err = w_a
             .process_encrypted_transaction_bundle(&id_a, &replay2_bytes, None, &std_defs)
-            .unwrap();
+            .unwrap_err();
         assert!(
-            dup_recv.transfer_summary.summable_amounts.is_empty()
-                && dup_recv.transfer_summary.countable_items.is_empty()
-                && dup_recv.involved_vouchers_details.is_empty(),
-            "duplicate local_id ingress must not credit transfer_summary, got {dup_recv:?}"
+            matches!(
+                dup_err,
+                human_money_core::Error::TransactionFingerprintAlreadyKnown { .. }
+            ),
+            "duplicate spend must still fail closed via voucher_store fallback (#15), got {dup_err:?}"
         );
         assert_eq!(w_a.pending_events.len(), pending_before);
     });

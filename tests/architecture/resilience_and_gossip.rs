@@ -10,7 +10,7 @@ mod tests {
     use chrono::{Duration, Utc};
     use human_money_core::NewVoucherData;
     use human_money_core::app_service::{AppService, ProfileInfo};
-    use human_money_core::models::conflict::{DirectEntry, TransactionFingerprint};
+    use human_money_core::models::conflict::DirectEntry;
     use human_money_core::services::bundle_processor;
     use human_money_core::test_utils::{self, ACTORS, REGULAR_TEST_STANDARD};
     use std::collections::HashMap;
@@ -136,26 +136,17 @@ mod tests {
         let wallet = service.get_unlocked_mut_for_test().0;
         for i in 0..12 {
             let key = format!("key_{:02}", i);
-            let fp = TransactionFingerprint {
-                ds_tag: key.clone(),
-                commitment_c: "synthetic_c".to_string(),
-                trap_p: "synthetic_p".to_string(),
-                sigma_c: "synthetic_sc".to_string(),
-                sigma_z_x: "synthetic_zx".to_string(),
-                sigma_z_h: "synthetic_zh".to_string(),
-                t_id: format!("tx_{:02}", i),
-                encrypted_timestamp: 0,
-                created_at_ms: 0,
-                layer2_signature: String::new(),
-                deletable_at: String::new(),
-                sender_ephemeral_pub: String::new(),
-                layer2_voucher_id: String::new(),
-                privacy_guard_hash: String::new(),
-            };
+            let mut fp = human_money_core::test_utils::make_signed_fingerprint(
+                &key,
+                &format!("tx_{:02}", i),
+                0,
+            );
+            fp.deletable_at = format!("2099-01-{:02}T00:00:00Z", i + 1);
+            let ds_tag = fp.ds_tag.clone();
             wallet
                 .known_fingerprints
-                .local_history
-                .insert(key, vec![fp]);
+                .foreign_fingerprints
+                .insert(ds_tag, vec![fp]);
         }
 
         // WHEN: Storage cleanup is triggered directly on the wallet with max 10 items.
@@ -167,7 +158,10 @@ mod tests {
         assert_eq!(report.limit_based_fingerprints_removed, 2);
 
         let final_wallet = service.get_unlocked_mut_for_test().0;
-        assert_eq!(final_wallet.known_fingerprints.local_history.len(), 10);
+        assert_eq!(
+            final_wallet.known_fingerprints.foreign_fingerprints.len(),
+            10
+        );
 
         service.logout();
     }
@@ -388,7 +382,7 @@ mod tests {
             bob_wallet
                 .known_fingerprints
                 .foreign_fingerprints
-                .contains_key(&fp_key)
+                .contains_key(&fingerprint.ds_tag)
         );
     }
 
@@ -836,13 +830,17 @@ mod tests {
 
         assert_eq!(wallet.active_gossip.quarantine_relay_pool.len(), MAX_CAP);
         // The first 5 entries should have been popped (q_tag_0 .. q_tag_4)
+        let expected_5 =
+            human_money_core::test_utils::make_signed_fingerprint("q_tag_5", "tx1", 0).ds_tag;
+        let expected_504 =
+            human_money_core::test_utils::make_signed_fingerprint("q_tag_504", "tx1", 0).ds_tag;
         assert_eq!(
             wallet.active_gossip.quarantine_relay_pool[0][0].ds_tag,
-            "q_tag_5"
+            expected_5
         );
         assert_eq!(
             wallet.active_gossip.quarantine_relay_pool[MAX_CAP - 1][0].ds_tag,
-            "q_tag_504"
+            expected_504
         );
     }
 }

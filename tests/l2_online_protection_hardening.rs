@@ -231,6 +231,35 @@ fn mint_anchored_voucher(
     (voucher, local_id)
 }
 
+fn attach_test_guarantor_sig(
+    creator: &mut AppService,
+    pw: &str,
+    voucher: &human_money_core::Voucher,
+) {
+    let gsig = test_utils::create_guarantor_signature_with_time(
+        voucher,
+        &ACTORS.male_guarantor.identity,
+        "Martin",
+        "guarantor",
+        "1",
+        &voucher.creation_date,
+    );
+    let detached = human_money_core::models::signature::DetachedSignature::new(gsig);
+    let gwallet = test_utils::setup_in_memory_wallet(&ACTORS.male_guarantor.identity);
+    let gsig_bytes = gwallet
+        .create_detached_signature_response(
+            &ACTORS.male_guarantor.identity,
+            voucher,
+            detached,
+            None,
+            human_money_core::ContainerConfig::Cleartext,
+        )
+        .unwrap();
+    creator
+        .process_and_attach_signature(&gsig_bytes, &freetaler_map(), None, Some(pw))
+        .unwrap();
+}
+
 #[test]
 fn merge_quorum_certificates_combines_late_server_receipts_and_multi_hop_eval() {
     let _guard = SigBypassGuard::strict();
@@ -271,6 +300,7 @@ fn merge_quorum_certificates_combines_late_server_receipts_and_multi_hop_eval() 
         anchor_id,
         "50",
     );
+    attach_test_guarantor_sig(&mut creator, pw, &voucher);
     let init_t_id = voucher.transactions[0].t_id.clone();
 
     let bob_id = bob.with_wallet(|w| w.get_user_id().to_string()).unwrap();
@@ -515,6 +545,7 @@ fn phase_a_creator_redeem_checkout_succeeds_public_and_stealth_while_non_creator
             aid_local,
             "60",
         );
+        attach_test_guarantor_sig(&mut creator, pw, &v);
         let valid_until_ms = parse_timestamp_ms(&v.valid_until).unwrap();
         let ret_ms = l2_retention_deadline_ms(&v, Some(&m_local)).unwrap();
         assert!(ret_ms > valid_until_ms);
@@ -814,6 +845,7 @@ fn batch_start_clamp_when_all_hops_confirmed_keeps_target_slot_in_stage_and_conf
         anchor_id,
         "40",
     );
+    attach_test_guarantor_sig(&mut creator, pw, &voucher);
     let init_t_id = voucher.transactions[0].t_id.clone();
 
     let stds = freetaler_map();

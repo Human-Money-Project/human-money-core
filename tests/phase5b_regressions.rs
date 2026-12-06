@@ -323,6 +323,7 @@ fn phase5b_14b_gossip_witness_proof_purges_after_expiry_and_grace() {
             local_override: false,
             local_note: None,
             conflict_role: ConflictRole::Witness,
+            origin: Default::default(),
         },
     );
     let report = wallet.run_storage_cleanup(None, 0).unwrap();
@@ -384,7 +385,7 @@ fn phase5b_14c_phase2_evicts_newer_foreign_before_older_local_history() {
 }
 
 #[test]
-fn phase5b_14c_phase2_spills_to_local_only_after_exhausting_foreign() {
+fn phase5b_14c_phase2_never_evicts_local_history_even_above_cap() {
     let mut wallet = setup_in_memory_wallet(&ACTORS.bob);
     for i in 0..10u32 {
         let tid = format!("loc-{i}");
@@ -406,21 +407,17 @@ fn phase5b_14c_phase2_spills_to_local_only_after_exhausting_foreign() {
         )],
     );
 
-    // total 11 > 8 -> target removal = ceil(11 * 0.1) = 2 -> evict 1 foreign + 1 oldest local ("loc-0")
+    // #15: local_history has 10 >= max_fingerprints (8), so foreign_budget = 0 -> evict the 1 foreign
+    // entry while keeping all 10 local_history entries untouched.
     let report = wallet.run_storage_cleanup(Some(8), 2).unwrap();
-    assert_eq!(report.limit_based_fingerprints_removed, 2);
+    assert_eq!(report.limit_based_fingerprints_removed, 1);
     assert!(
         !wallet
             .known_fingerprints
             .foreign_fingerprints
             .contains_key("tag-for")
     );
-    assert_eq!(wallet.known_fingerprints.local_history["tag-loc"].len(), 9);
-    assert!(
-        wallet.known_fingerprints.local_history["tag-loc"]
-            .iter()
-            .all(|f| f.t_id != "loc-0")
-    );
+    assert_eq!(wallet.known_fingerprints.local_history["tag-loc"].len(), 10);
 }
 
 // =========================================================================
@@ -543,6 +540,7 @@ fn phase5b_18d_ingress_rejects_offender_before_sidecars() {
             local_override: false,
             local_note: None,
             conflict_role: ConflictRole::Witness,
+            origin: Default::default(),
         },
     );
     let bundle_hacker = create_and_encrypt_bundle_with_causal_outputs(
@@ -620,6 +618,7 @@ fn phase5b_18d_checkout_blocks_known_offender_before_sidecars_and_reservations()
             local_override: false,
             local_note: None,
             conflict_role: ConflictRole::Witness,
+            origin: Default::default(),
         },
     );
     // Bundle missing AnchorManifest (would error "bundle missing AnchorManifest sidecar" if KnownOffender check doesn't run first)
@@ -880,6 +879,8 @@ fn phase5b_14b_default_archive_grace_period_is_one_year_and_import_clamps_deleta
         )
         .unwrap();
         p.fingerprints = vec![fp1, fp2];
+        human_money_core::services::conflict_manager::resign_proof_of_double_spend(&mut p, bob)
+            .unwrap();
         // Tamper unsigned deletable_at directly after creation
         p.deletable_at = bad_deletable_at.to_string();
         p
@@ -1007,6 +1008,8 @@ fn p5b_14b_foreign_proof_replay_does_not_extend_deletable_at_and_hits_fast_path(
     )
     .unwrap();
     proof.fingerprints = vec![fp1, fp2];
+    human_money_core::services::conflict_manager::resign_proof_of_double_spend(&mut proof, bob)
+        .unwrap();
     proof.deletable_at = "1970-01-01T00:00:00Z".to_string();
     let proof_id = proof.proof_id.clone();
 

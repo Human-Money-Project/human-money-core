@@ -178,7 +178,11 @@ impl AppService {
                                 .to_string(),
                         )));
                     }
-                    (None, None) => Ok(crate::models::storage_integrity::IntegrityReport::Valid), // Migration
+                    (None, None) => {
+                        return Err(Error::Storage(crate::StorageError::IntegrityViolation(
+                            "Both storage_integrity.json and seal.enc are missing".to_string(),
+                        )));
+                    }
                 }
             }
             AppState::Locked => Err(Error::WalletLocked),
@@ -198,7 +202,7 @@ impl AppService {
         match &mut self.state {
             AppState::Unlocked {
                 storage,
-                wallet: _,
+                wallet,
                 identity,
                 session_cache,
                 base_access_mode,
@@ -211,6 +215,15 @@ impl AppService {
                     storage,
                 )?;
                 let _guard = crate::storage::WalletLockGuard::new(storage)?;
+
+                // 0. Settle any interrupted journal or orphaned .tmp.* files before signing hashes,
+                //    and refresh in-memory wallet if recovery modified disk state.
+                if storage.recover_wallet_transaction(&auth)? {
+                    let local_instance_id = wallet.local_instance_id.clone();
+                    let (fresh_wallet, _) =
+                        crate::wallet::Wallet::load(storage, &auth, local_instance_id)?;
+                    *wallet = fresh_wallet;
+                }
 
                 // 1. Load current seal (base point for the integrity record)
                 let record = storage.load_seal(&auth)?.ok_or_else(|| {
@@ -498,7 +511,7 @@ impl AppService {
     ) -> Result<crate::wallet::instance::VoucherStatus, Error> {
         self.require_access_mode(AccessMode::Full, password)?;
         let local_id = local_instance_id.to_string();
-        self.with_transactional_mut(password, |temp_wallet, _, _, _| {
+        self.with_transactional_mut(password, |temp_wallet, identity, _, _| {
             let Some(inst) = temp_wallet.voucher_store.vouchers.get(&local_id).cloned() else {
                 return TransactionOutcome::Rollback(Error::VoucherNotFound(local_id));
             };
@@ -509,6 +522,25 @@ impl AppService {
             else {
                 return TransactionOutcome::Rollback(Error::VoucherNotActive(inst.status));
             };
+            match temp_wallet.find_verified_own_spend_evidence(&inst.voucher, identity) {
+                Ok(Some(_)) => {
+                    temp_wallet.update_voucher_status(
+                        &local_id,
+                        crate::wallet::instance::VoucherStatus::Quarantined {
+                            reason:
+                                "Verified own prior spend evidence detected on restored voucher."
+                                    .to_string(),
+                        },
+                    );
+                    return TransactionOutcome::CommitAndReturnError(
+                        Error::DoubleSpendAttemptBlocked {
+                            local_instance_id: local_id,
+                        },
+                    );
+                }
+                Ok(None) => {}
+                Err(e) => return TransactionOutcome::Rollback(e),
+            }
             let next_status = restore_status.resolve_for_voucher(&inst.voucher);
             temp_wallet.update_voucher_status(&local_id, next_status.clone());
             TransactionOutcome::Commit(next_status)
@@ -2583,6 +2615,374 @@ signature = "placeholder"
                 Error::Validation(crate::error::ValidationError::InvalidTransaction(_))
             ),
             "oversized decrypted trust payload must fail InvalidTransaction, got: {size_err:?}"
+        );
+    }
+
+    #[test]
+    fn test_repair_integrity_runs_recovery_cleans_temps_and_reloads_wallet() {
+        let (mut app, temp_dir) = setup_test_app();
+        let folder = app.active_profile_folder_name().unwrap();
+        let profile_dir = temp_dir.path().join(&folder);
+        let auth = crate::storage::AuthMethod::Password("password123");
+
+        // Record baseline folder-free wallet state via an uncommitted journal + leftover temp file.
+        let storage = FileStorage::new(profile_dir.clone());
+        let tx = storage.begin_wallet_transaction(&auth).unwrap();
+        assert!(profile_dir.join(".wallet.undo.enc").exists());
+        drop(tx);
+        let orphan_tmp = profile_dir.join("vouchers.enc.tmp.0123456789abcdef0123456789abcdef");
+        std::fs::write(&orphan_tmp, b"partial-write").unwrap();
+        std::fs::write(profile_dir.join("vouchers.enc"), b"corrupt-partial").unwrap();
+
+        // repair_integrity must run recover_wallet_transaction BEFORE hashing disk items:
+        // that cleans vouchers.enc.tmp.* AND restores valid vouchers.enc instead of signing corrupt bytes.
+        app.repair_integrity(Some("password123")).unwrap();
+        assert!(
+            !orphan_tmp.exists(),
+            "repair_integrity must clean up orphaned .tmp.* files via recover_wallet_transaction"
+        );
+        assert!(
+            !profile_dir.join(".wallet.undo.enc").exists(),
+            "repair_integrity must settle pending undo journal"
+        );
+        assert_eq!(
+            app.check_integrity(Some("password123")).unwrap(),
+            crate::models::storage_integrity::IntegrityReport::Valid
+        );
+        app.logout();
+        app.login(&folder, "password123", false, "device-id".to_string())
+            .expect("recovered & repaired wallet must still unlock cleanly");
+    }
+
+    fn setup_active_l2_voucher_and_spend_fp(
+        owner: &crate::models::profile::UserIdentity,
+        recipient: &crate::models::profile::UserIdentity,
+    ) -> (
+        crate::models::voucher_standard_definition::VoucherStandardDefinition,
+        std::collections::HashMap<String, String>,
+        crate::models::voucher::Voucher,
+        String,
+        crate::models::conflict::TransactionFingerprint,
+    ) {
+        let (custom_std, std_hash) = (*crate::test_utils::REGULAR_TEST_STANDARD).clone();
+        let std_toml = toml::to_string(&custom_std).unwrap();
+        let mut standards = std::collections::HashMap::new();
+        standards.insert(custom_std.immutable.identity.uuid.clone(), std_toml);
+
+        let voucher = crate::test_utils::create_voucher_for_manipulation(
+            crate::NewVoucherData {
+                validity_duration: Some("P2Y".to_string()),
+                layer2_anchor: Some([0x77u8; 32]),
+                creator_profile: crate::models::profile::PublicProfile {
+                    id: Some(owner.user_id.clone()),
+                    ..Default::default()
+                },
+                nominal_value: crate::models::voucher::ValueDefinition {
+                    amount: "50".to_string(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            &custom_std,
+            &std_hash,
+            &owner.signing_key,
+        );
+        let local_id =
+            crate::wallet::Wallet::calculate_local_instance_id(&voucher, &owner.user_id).unwrap();
+
+        let mut shadow = crate::test_utils::setup_in_memory_wallet(owner);
+        shadow.voucher_store.vouchers.insert(
+            local_id.clone(),
+            crate::wallet::instance::VoucherInstance {
+                voucher: voucher.clone(),
+                status: crate::wallet::instance::VoucherStatus::Active,
+                local_instance_id: local_id.clone(),
+            },
+        );
+        let _spent = shadow
+            ._execute_single_transfer(
+                owner,
+                &custom_std,
+                &local_id,
+                &recipient.user_id,
+                "50",
+                Some(false),
+                None,
+                None,
+            )
+            .unwrap();
+        let real_fp = shadow
+            .own_fingerprints
+            .history
+            .values()
+            .flatten()
+            .next()
+            .expect("shadow transfer must emit own spend fingerprint")
+            .clone();
+        assert!(crate::services::conflict_manager::verify_fingerprint_signature(&real_fp));
+        (custom_std, standards, voucher, local_id, real_fp)
+    }
+
+    #[test]
+    fn test_13c_foreign_spend_evidence_blocks_spend_confirm_and_reconcile_while_fake_key_does_not()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let alice = &crate::test_utils::ACTORS.alice.identity;
+        let bob = &crate::test_utils::ACTORS.bob.identity;
+        let pw = "pw-13c";
+        let (custom_std, standards, voucher, local_id, real_fp) =
+            setup_active_l2_voucher_and_spend_fp(alice, bob);
+
+        let (mut restored, _) = crate::test_utils::setup_service_with_profile(
+            dir.path(),
+            &crate::test_utils::ACTORS.alice,
+            "Restored13c",
+            pw,
+        );
+        restored
+            .with_transactional_mut(Some(pw), |w, _, _, _| {
+                w.voucher_store.vouchers.insert(
+                    local_id.clone(),
+                    crate::wallet::instance::VoucherInstance {
+                        voucher: voucher.clone(),
+                        status: crate::wallet::instance::VoucherStatus::Active,
+                        local_instance_id: local_id.clone(),
+                    },
+                );
+                w.known_fingerprints
+                    .foreign_fingerprints
+                    .entry(real_fp.ds_tag.clone())
+                    .or_default()
+                    .push(real_fp.clone());
+                TransactionOutcome::Commit(())
+            })
+            .unwrap();
+
+        // 1. Offline transfer must fail closed with DoubleSpendAttemptBlocked.
+        let tx_err = restored
+            .create_transfer_bundle(
+                crate::wallet::MultiTransferRequest {
+                    recipient_id: bob.user_id.clone(),
+                    sources: vec![crate::wallet::SourceTransfer {
+                        local_instance_id: local_id.clone(),
+                        amount_to_send: "50".to_string(),
+                    }],
+                    notes: None,
+                    sender_profile_name: None,
+                    use_privacy_mode: Some(false),
+                    wot_sync_json: None,
+                    contact_card_json: None,
+                },
+                &standards,
+                None,
+                Some(pw),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(tx_err, Error::DoubleSpendAttemptBlocked { .. }),
+            "verified own spend in foreign_fingerprints must block transfer, got: {tx_err:?}"
+        );
+
+        // 2. ConfirmedEmpty reconciliation must detect verified own spend -> AlreadySpent.
+        restored
+            .with_transactional_mut(Some(pw), |w, id, _, _| {
+                w.voucher_store.vouchers.insert(
+                    local_id.clone(),
+                    crate::wallet::instance::VoucherInstance {
+                        voucher: voucher.clone(),
+                        status: crate::wallet::instance::VoucherStatus::PendingReconciliation {
+                            has_l2_anchor: true,
+                            restore_status: crate::wallet::instance::PendingRestoreStatus::Active,
+                        },
+                        local_instance_id: local_id.clone(),
+                    },
+                );
+                let rec = w
+                    .reconcile_voucher_state(
+                        id,
+                        &local_id,
+                        crate::ObservedSlotState::ConfirmedEmpty {
+                            responded_404: 3,
+                            total_servers: 3,
+                            threshold: 2,
+                        },
+                        None,
+                        0,
+                    )
+                    .unwrap();
+                assert!(
+                    matches!(rec, crate::VoucherReconciliationResult::AlreadySpent { ref successor_t_id } if successor_t_id == &real_fp.t_id),
+                    "ConfirmedEmpty must resolve to AlreadySpent on verified own spend evidence, got: {rec:?}"
+                );
+                TransactionOutcome::Commit(())
+            })
+            .unwrap();
+
+        // 3. confirm_restored_voucher_unspent must block with DoubleSpendAttemptBlocked.
+        restored
+            .with_transactional_mut(Some(pw), |w, _, _, _| {
+                w.voucher_store.vouchers.insert(
+                    local_id.clone(),
+                    crate::wallet::instance::VoucherInstance {
+                        voucher: voucher.clone(),
+                        status: crate::wallet::instance::VoucherStatus::PendingReconciliation {
+                            has_l2_anchor: false,
+                            restore_status: crate::wallet::instance::PendingRestoreStatus::Active,
+                        },
+                        local_instance_id: local_id.clone(),
+                    },
+                );
+                TransactionOutcome::Commit(())
+            })
+            .unwrap();
+        let confirm_err = restored
+            .confirm_restored_voucher_unspent(&local_id, Some(pw))
+            .unwrap_err();
+        assert!(
+            matches!(confirm_err, Error::DoubleSpendAttemptBlocked { .. }),
+            "confirm_restored_voucher_unspent must fail closed on verified own spend evidence, got: {confirm_err:?}"
+        );
+
+        // 4. Negative control: forged fingerprint with wrong signature/key MUST NOT falsely block spend!
+        let mut forged = crate::test_utils::setup_in_memory_wallet(alice);
+        forged.voucher_store.vouchers.insert(
+            local_id.clone(),
+            crate::wallet::instance::VoucherInstance {
+                voucher: voucher.clone(),
+                status: crate::wallet::instance::VoucherStatus::Active,
+                local_instance_id: local_id.clone(),
+            },
+        );
+        let mut fake_fp = real_fp;
+        fake_fp.layer2_signature = bs58::encode([0xAAu8; 64]).into_string();
+        forged
+            .known_fingerprints
+            .foreign_fingerprints
+            .insert(fake_fp.ds_tag.clone(), vec![fake_fp]);
+        forged
+            ._execute_single_transfer(
+                alice,
+                &custom_std,
+                &local_id,
+                &bob.user_id,
+                "50",
+                Some(false),
+                None,
+                None,
+            )
+            .expect("forged foreign fingerprint must not block honest owner");
+    }
+
+    #[test]
+    fn test_p1_op_01_self_offender_proof_quarantines_without_self_incriminating_proof_entry() {
+        let alice = &crate::test_utils::ACTORS.alice.identity;
+        let bob = &crate::test_utils::ACTORS.bob.identity;
+        let charlie = &crate::test_utils::ACTORS.charlie.identity;
+        let (custom_std, _standards, voucher, local_id, _) =
+            setup_active_l2_voucher_and_spend_fp(alice, bob);
+
+        let mut w1 = crate::test_utils::setup_in_memory_wallet(alice);
+        w1.voucher_store.vouchers.insert(
+            local_id.clone(),
+            crate::wallet::instance::VoucherInstance {
+                voucher: voucher.clone(),
+                status: crate::wallet::instance::VoucherStatus::Active,
+                local_instance_id: local_id.clone(),
+            },
+        );
+        let v_bob = w1
+            ._execute_single_transfer(
+                alice,
+                &custom_std,
+                &local_id,
+                &bob.user_id,
+                "50",
+                Some(false),
+                None,
+                None,
+            )
+            .unwrap();
+        let fp_bob = w1
+            .own_fingerprints
+            .history
+            .values()
+            .flatten()
+            .next()
+            .unwrap()
+            .clone();
+        let tx_bob = v_bob.transactions.last().unwrap().clone();
+
+        let mut w2 = crate::test_utils::setup_in_memory_wallet(alice);
+        w2.voucher_store.vouchers.insert(
+            local_id.clone(),
+            crate::wallet::instance::VoucherInstance {
+                voucher: voucher.clone(),
+                status: crate::wallet::instance::VoucherStatus::Active,
+                local_instance_id: local_id.clone(),
+            },
+        );
+        let v_charlie = w2
+            ._execute_single_transfer(
+                alice,
+                &custom_std,
+                &local_id,
+                &charlie.user_id,
+                "50",
+                Some(false),
+                None,
+                None,
+            )
+            .unwrap();
+        let fp_charlie = w2
+            .own_fingerprints
+            .history
+            .values()
+            .flatten()
+            .next()
+            .unwrap()
+            .clone();
+        let tx_charlie = v_charlie.transactions.last().unwrap().clone();
+
+        let proof = crate::services::conflict_manager::create_proof_of_double_spend(
+            alice.user_id.clone(),
+            tx_bob.prev_hash.clone(),
+            tx_bob.trap_data.as_ref().unwrap().ds_tag.clone(),
+            vec![tx_bob.clone(), tx_charlie],
+            "2030-01-01T00:00:00Z".to_string(),
+            charlie,
+            false,
+        )
+        .unwrap();
+        let mut proof_with_fps = proof;
+        proof_with_fps.fingerprints = vec![fp_bob.clone(), fp_charlie];
+        crate::services::conflict_manager::resign_proof_of_double_spend(
+            &mut proof_with_fps,
+            charlie,
+        )
+        .unwrap();
+
+        let mut alice_wallet = crate::test_utils::setup_in_memory_wallet(alice);
+        alice_wallet.voucher_store.vouchers.insert(
+            local_id.clone(),
+            crate::wallet::instance::VoucherInstance {
+                voucher: v_bob,
+                status: crate::wallet::instance::VoucherStatus::Active,
+                local_instance_id: local_id,
+            },
+        );
+        alice_wallet
+            .import_proof_with_priority(proof_with_fps, |_| false)
+            .unwrap();
+        assert!(
+            alice_wallet.proof_store.proofs.is_empty(),
+            "P1-OP-01: self-offender proof must NOT create a self-incriminating ProofStoreEntry"
+        );
+        assert!(
+            alice_wallet
+                .known_fingerprints
+                .foreign_fingerprints
+                .contains_key(&fp_bob.ds_tag),
+            "P1-OP-01: verified fingerprints from self-offender proof must still be retained"
         );
     }
 }

@@ -662,7 +662,7 @@ fn test_export_import_fingerprints_roundtrip() {
 
     assert_eq!(count, 1, "One fingerprint must be imported");
     assert!(
-        known.foreign_fingerprints.contains_key(tag),
+        known.foreign_fingerprints.contains_key(&fp.ds_tag),
         "Imported fingerprint must be findable by ds_tag"
     );
 }
@@ -673,9 +673,10 @@ fn test_export_import_fingerprints_roundtrip() {
 fn test_import_foreign_fingerprints_deduplication() {
     let tag = "dedup-tag";
     let fp = make_signed_foreign_fp(tag, "2030-12-31T23:59:59.999999Z");
+    let ds_tag = fp.ds_tag.clone();
 
     let mut own = OwnFingerprints::default();
-    own.history.insert(tag.to_string(), vec![fp]);
+    own.history.insert(ds_tag.clone(), vec![fp]);
     let exported = export_own_fingerprints(&own).unwrap();
 
     let mut known = KnownFingerprints::default();
@@ -687,7 +688,7 @@ fn test_import_foreign_fingerprints_deduplication() {
         count2, 0,
         "Re-importing known fingerprints must not increase count"
     );
-    let fps = known.foreign_fingerprints.get(tag).unwrap();
+    let fps = known.foreign_fingerprints.get(&ds_tag).unwrap();
     assert_eq!(fps.len(), 1, "No duplicates after double import");
 }
 

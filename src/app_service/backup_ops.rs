@@ -65,6 +65,23 @@ fn decrypt(key: &[u8; 32], bytes: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>, 
 fn encrypt(key: &[u8; 32], bytes: &[u8]) -> Result<Vec<u8>, Error> {
     crypto::encrypt_data(key, bytes).map_err(|e| Error::Crypto(e.to_string()))
 }
+fn validate_manifest_envelope_format(format: &str) -> Result<(), Error> {
+    if format == "hmc-backup-manifest-v1" {
+        return Ok(());
+    }
+    if let Some(ver_str) = format.strip_prefix("hmc-backup-manifest-v")
+        && let Ok(ver) = ver_str.parse::<u32>()
+        && ver > crate::models::backup::CURRENT_BACKUP_FORMAT_VERSION
+    {
+        return Err(Error::UnsupportedFutureFormat {
+            component: "backup".to_string(),
+            found: ver,
+            max_supported: crate::models::backup::CURRENT_BACKUP_FORMAT_VERSION,
+        });
+    }
+    Err(invalid("Unsupported backup format"))
+}
+
 fn validate(payload: &BackupManifestPayload, key: &[u8; 32]) -> Result<(), Error> {
     if payload.blob_map.len() > 4096 {
         return Err(invalid("Backup inventory exceeds file limit"));
@@ -85,8 +102,19 @@ fn validate(payload: &BackupManifestPayload, key: &[u8; 32]) -> Result<(), Error
             max_supported: crate::models::storage_integrity::CURRENT_STORAGE_INTEGRITY_VERSION,
         });
     }
+    if payload.source_integrity.payload.version
+        > crate::models::storage_integrity::CURRENT_STORAGE_INTEGRITY_VERSION
+    {
+        return Err(Error::UnsupportedFutureFormat {
+            component: "storage_integrity".to_string(),
+            found: payload.source_integrity.payload.version,
+            max_supported: crate::models::storage_integrity::CURRENT_STORAGE_INTEGRITY_VERSION,
+        });
+    }
     if payload.format_version != crate::models::backup::CURRENT_BACKUP_FORMAT_VERSION
         || payload.integrity.payload.version
+            != crate::models::storage_integrity::CURRENT_STORAGE_INTEGRITY_VERSION
+        || payload.source_integrity.payload.version
             != crate::models::storage_integrity::CURRENT_STORAGE_INTEGRITY_VERSION
     {
         return Err(invalid("Unsupported backup version"));
@@ -194,12 +222,39 @@ fn open_with_key(bytes: &[u8], key: &[u8; 32]) -> Result<BackupManifestPayload, 
         return Err(invalid("Backup manifest exceeds size limit"));
     }
     let header: EncryptedBackupManifest = serde_json::from_slice(bytes)?;
-    if header.format != "hmc-backup-manifest-v1" {
-        return Err(invalid("Unsupported backup format"));
-    }
+    validate_manifest_envelope_format(&header.format)?;
     let payload = serde_json::from_slice(&decrypt(key, &decode(&header.ciphertext)?)?)?;
     validate(&payload, key)?;
     Ok(payload)
+}
+fn unwrap_key_with_identity(
+    header: &EncryptedBackupManifest,
+    recovery: &[u8; 32],
+) -> Result<zeroize::Zeroizing<[u8; 32]>, Error> {
+    match header.protection_mode.as_str() {
+        "mnemonic"
+            if header.kdf_salt.is_none() && header.mnemonic_wrapped_envelope_key.is_none() =>
+        {
+            Ok(zeroize::Zeroizing::new(*recovery))
+        }
+        "backup_password" => {
+            let unwrapped = decrypt(
+                recovery,
+                &decode(
+                    header
+                        .mnemonic_wrapped_envelope_key
+                        .as_deref()
+                        .ok_or_else(|| invalid("Missing recovery slot"))?,
+                )?,
+            )?;
+            let arr: [u8; 32] = unwrapped
+                .as_slice()
+                .try_into()
+                .map_err(|_| invalid("Invalid envelope key"))?;
+            Ok(zeroize::Zeroizing::new(arr))
+        }
+        _ => Err(invalid("Invalid protection mode")),
+    }
 }
 fn credentials_key(
     bytes: &[u8],
@@ -209,9 +264,7 @@ fn credentials_key(
         return Err(invalid("Backup manifest exceeds size limit"));
     }
     let header: EncryptedBackupManifest = serde_json::from_slice(bytes)?;
-    if header.format != "hmc-backup-manifest-v1" {
-        return Err(invalid("Unsupported backup format"));
-    }
+    validate_manifest_envelope_format(&header.format)?;
     match credentials {
         BackupRestoreCredentials::BackupPassword(password)
             if header.protection_mode == "backup_password" =>
@@ -237,31 +290,7 @@ fn credentials_key(
                 Wallet::new_from_mnemonic(phrase, *passphrase, *language, String::new(), false)?;
             let recovery =
                 zeroize::Zeroizing::new(derive_backup_envelope_key_from_identity(&identity));
-            match header.protection_mode.as_str() {
-                "mnemonic"
-                    if header.kdf_salt.is_none()
-                        && header.mnemonic_wrapped_envelope_key.is_none() =>
-                {
-                    Ok(recovery)
-                }
-                "backup_password" => {
-                    let unwrapped = decrypt(
-                        &recovery,
-                        &decode(
-                            header
-                                .mnemonic_wrapped_envelope_key
-                                .as_deref()
-                                .ok_or_else(|| invalid("Missing recovery slot"))?,
-                        )?,
-                    )?;
-                    let arr: [u8; 32] = unwrapped
-                        .as_slice()
-                        .try_into()
-                        .map_err(|_| invalid("Invalid envelope key"))?;
-                    Ok(zeroize::Zeroizing::new(arr))
-                }
-                _ => Err(invalid("Invalid protection mode")),
-            }
+            unwrap_key_with_identity(&header, &recovery)
         }
         _ => Err(StorageError::AuthenticationFailed.into()),
     }
@@ -277,13 +306,14 @@ impl AppService {
         if matches!(protection, BackupProtection::CustomBackupPassword(_)) {
             self.require_access_mode(AccessMode::Full, password)?;
         }
+        let profiles = self.list_profiles()?;
         let AppState::Unlocked {
             storage,
+            wallet,
             identity,
             session_cache,
             base_access_mode,
-            ..
-        } = &self.state
+        } = &mut self.state
         else {
             return Err(Error::WalletLocked);
         };
@@ -294,6 +324,11 @@ impl AppService {
             *base_access_mode,
             storage,
         )?;
+        if storage.recover_wallet_transaction(&auth)? {
+            let local_instance_id = wallet.local_instance_id.clone();
+            let (fresh_wallet, _) = Wallet::load(storage, &auth, local_instance_id)?;
+            *wallet = fresh_wallet;
+        }
         let secondary_slot = if matches!(
             auth,
             AuthMethod::Secondary(_) | AuthMethod::SecondarySessionKey(_)
@@ -328,6 +363,7 @@ impl AppService {
                 return Err(invalid("Manifest too large"));
             }
             let old: EncryptedBackupManifest = serde_json::from_slice(bytes)?;
+            validate_manifest_envelope_format(&old.format)?;
             if old.protection_mode != mode {
                 return Err(invalid("Protection mode changed; start a full backup"));
             }
@@ -353,11 +389,25 @@ impl AppService {
         let previous = previous_manifest_bytes
             .map(|b| open_with_key(b, &key))
             .transpose()?;
-        if previous
-            .as_ref()
-            .is_some_and(|p| p.seal.payload.user_id != identity.user_id)
-        {
-            return Err(invalid("Backup account mismatch"));
+        if let Some(ref prev) = previous {
+            if prev.seal.payload.user_id != identity.user_id {
+                return Err(invalid("Backup account mismatch"));
+            }
+            match WalletSeal::compare_seals_with_chain(
+                &seal,
+                &seal_chain,
+                &prev.seal,
+                &prev.seal_chain,
+            ) {
+                crate::models::seal::SealSyncState::Synchronized
+                | crate::models::seal::SealSyncState::LocalIsNewer => {}
+                crate::models::seal::SealSyncState::RemoteIsNewer
+                | crate::models::seal::SealSyncState::ForkDetected => {
+                    return Err(invalid(
+                        "Backup monotonicity check failed against previous manifest",
+                    ));
+                }
+            }
         }
         let folder_name = storage
             .user_storage_path
@@ -365,8 +415,7 @@ impl AppService {
             .and_then(|s| s.to_str())
             .ok_or_else(|| invalid("Invalid local folder"))?
             .to_string();
-        let profile_name = self
-            .list_profiles()?
+        let profile_name = profiles
             .into_iter()
             .find(|p| p.folder_name == folder_name)
             .ok_or_else(|| invalid("Profile not indexed"))?
@@ -493,8 +542,9 @@ impl AppService {
         })
     }
 
-    /// Decrypts a `MnemonicOnly` backup manifest using the currently unlocked wallet identity
-    /// and compares its seal & linear seal chain against the local seal.
+    /// Decrypts a backup manifest (`MnemonicOnly` or mnemonic-wrapped `CustomBackupPassword`)
+    /// using the currently unlocked wallet identity and compares its seal & linear seal chain
+    /// against the local seal.
     pub fn inspect_mnemonic_backup_with_unlocked_identity(
         &self,
         bytes: &[u8],
@@ -502,7 +552,13 @@ impl AppService {
         let AppState::Unlocked { identity, .. } = &self.state else {
             return Err(Error::WalletLocked);
         };
-        let key = zeroize::Zeroizing::new(derive_backup_envelope_key_from_identity(identity));
+        if bytes.len() > 4 * 1024 * 1024 {
+            return Err(invalid("Backup manifest exceeds size limit"));
+        }
+        let header: EncryptedBackupManifest = serde_json::from_slice(bytes)?;
+        validate_manifest_envelope_format(&header.format)?;
+        let recovery = zeroize::Zeroizing::new(derive_backup_envelope_key_from_identity(identity));
+        let key = unwrap_key_with_identity(&header, &recovery)?;
         let manifest = open_with_key(bytes, &key)?;
         if manifest.seal.payload.user_id != identity.user_id {
             return Err(invalid("Backup account mismatch"));
@@ -583,36 +639,7 @@ impl AppService {
             if stored.seal != payload.seal {
                 return Err(invalid("Restored seal mismatch"));
             }
-            let mut voucher_ids_to_check = Vec::new();
-            for (id, instance) in &mut wallet.voucher_store.vouchers {
-                if let Some(restore_status) =
-                    crate::wallet::instance::PendingRestoreStatus::from_restorable_status(
-                        &instance.status,
-                    )
-                {
-                    let has_l2_anchor = instance.voucher.layer2_anchor.is_some();
-                    instance.status =
-                        crate::wallet::instance::VoucherStatus::PendingReconciliation {
-                            has_l2_anchor,
-                            restore_status,
-                        };
-                    if has_l2_anchor {
-                        voucher_ids_to_check.push(id.clone());
-                    }
-                } else if matches!(
-                    instance.status,
-                    crate::wallet::instance::VoucherStatus::PendingReconciliation {
-                        has_l2_anchor: true,
-                        ..
-                    }
-                ) {
-                    voucher_ids_to_check.push(id.clone());
-                }
-            }
-            wallet
-                .profile
-                .l2_checkout_purchases
-                .retain(|_, p| p.completed);
+            let voucher_ids_to_check = wallet.prepare_for_recovery_restore();
             // Loading may expire vouchers or migrate protocol state. Persist that state
             // in staging before signing the recovery seal over it.
             wallet.save(&mut storage, &identity, &auth)?;
@@ -744,6 +771,42 @@ impl AppService {
                 })?;
                 self.logout();
                 self.state = std::mem::replace(&mut candidate.state, AppState::Locked);
+                // Lock any existing sibling same-identity profiles on this device AFTER
+                // profiles.json commit and logout of the old profile.
+                for profile in self.list_profiles()? {
+                    if profile.folder_name == folder_name
+                        || profile.folder_name.is_empty()
+                        || !profile
+                            .folder_name
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                    {
+                        continue;
+                    }
+                    let mut sib_storage =
+                        FileStorage::new(self.base_storage_path.join(&profile.folder_name));
+                    if !sib_storage.user_storage_path.exists() {
+                        continue;
+                    }
+                    if let Ok(_sib_guard) = WalletLockGuard::new(&sib_storage) {
+                        let rec_auth = AuthMethod::RecoveryIdentity(&identity);
+                        let _ = sib_storage.recover_wallet_transaction(&rec_auth);
+                        if let Ok(Some(mut sib_record)) = sib_storage.load_seal(&rec_auth)
+                            && sib_record.seal.payload.user_id == identity.user_id
+                        {
+                            sib_record.lock_reason =
+                                Some(crate::models::seal::SealLockReason::SupersededByHandover {
+                                    target_epoch: epoch,
+                                    is_seed_recovery: false,
+                                    detected_at: crate::services::utils::get_current_timestamp(),
+                                });
+                            sib_storage.save_seal(&rec_auth, &sib_record)?;
+                            if let Ok(sib_gen) = sib_storage.read_generation() {
+                                let _ = sib_storage.advance_generation(sib_gen);
+                            }
+                        }
+                    }
+                }
                 Ok::<_, Error>(RestoreOutcome {
                     folder_name: folder_name.clone(),
                     voucher_ids_to_check,
@@ -765,6 +828,7 @@ impl AppService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::seal::SealSyncState;
     const PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
     fn setup() -> (tempfile::TempDir, AppService) {
         let dir = tempfile::tempdir().unwrap();
@@ -1395,5 +1459,190 @@ mod tests {
                 Err(Error::Storage(StorageError::AuthenticationFailed))
             ));
         }
+    }
+
+    #[test]
+    fn test_s3_13_1_backup_future_versions_return_unsupported_future_format() {
+        let (_dir, mut app) = setup();
+        let diff = app
+            .create_differential_backup(None, BackupProtection::MnemonicOnly, Some("1234"))
+            .unwrap();
+        let mut header: EncryptedBackupManifest =
+            serde_json::from_slice(&diff.encrypted_manifest_bytes).unwrap();
+        header.format = "hmc-backup-manifest-v2".to_string();
+        let v2_bytes = serde_json::to_vec(&header).unwrap();
+        let err = app.inspect_backup(&v2_bytes, &mnemonic()).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::UnsupportedFutureFormat {
+                    ref component,
+                    found: 2,
+                    max_supported: 1
+                } if component == "backup"
+            ),
+            "v2 manifest envelope must return UnsupportedFutureFormat, got: {err:?}"
+        );
+
+        let key = credentials_key(&diff.encrypted_manifest_bytes, &mnemonic()).unwrap();
+        let mut payload = open_with_key(&diff.encrypted_manifest_bytes, &key).unwrap();
+        payload.source_integrity.payload.version =
+            crate::models::storage_integrity::CURRENT_STORAGE_INTEGRITY_VERSION + 1;
+        let src_err = validate(&payload, &key).unwrap_err();
+        assert!(
+            matches!(
+                src_err,
+                Error::UnsupportedFutureFormat {
+                    ref component,
+                    found: 2,
+                    max_supported: 1
+                } if component == "storage_integrity"
+            ),
+            "v2 source_integrity must return UnsupportedFutureFormat before signature check, got: {src_err:?}"
+        );
+    }
+
+    #[test]
+    fn test_13d_inspect_mnemonic_backup_opens_password_protected_and_blocks_monotonicity_regression()
+     {
+        let (_dir, mut app) = setup();
+        // 1. Export backup protected by custom backup password (wraps envelope key with mnemonic).
+        let pw_backup = app
+            .create_differential_backup(
+                None,
+                BackupProtection::CustomBackupPassword("backup-pw-1"),
+                Some("1234"),
+            )
+            .unwrap();
+        let report_pw = app
+            .inspect_mnemonic_backup_with_unlocked_identity(&pw_backup.encrypted_manifest_bytes)
+            .expect("inspect_mnemonic_backup_with_unlocked_identity must also open backup_password manifests via mnemonic wrap");
+        assert_eq!(report_pw.sync_state, Some(SealSyncState::Synchronized));
+
+        // 2. Monotonicity check: advance local seal so a newer backup manifest exists, then ensure
+        //    comparing an older state against a newer prev_manifest fails closed on RemoteIsNewer!
+        app.save_blob(crate::StorageTier::Sealed, "bump", b"val", Some("1234"))
+            .unwrap();
+        let folder = app.active_profile_folder_name().unwrap();
+        let storage_dir = app.base_storage_path.join(&folder);
+
+        // Capture older sealed disk snapshot BEFORE advancing, then try to export against newer manifest.
+        let snapshot: Vec<(String, Vec<u8>)> = fs::read_dir(&storage_dir)
+            .unwrap()
+            .filter_map(|e| {
+                let e = e.ok()?;
+                if e.file_type().ok()?.is_file() {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    Some((name, fs::read(e.path()).ok()?))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        app.save_blob(crate::StorageTier::Sealed, "bump2", b"val2", Some("1234"))
+            .unwrap();
+        let newer_backup = app
+            .create_differential_backup(None, BackupProtection::MnemonicOnly, Some("1234"))
+            .unwrap();
+        // Simulate rollback of disk state to older nonce before passing `newer_backup` as previous.
+        app.logout();
+        fs::remove_file(storage_dir.join("generic_bump2.enc")).unwrap();
+        for (name, bytes) in snapshot {
+            fs::write(storage_dir.join(name), bytes).unwrap();
+        }
+        app.login(&folder, "1234", false, "device-a".into())
+            .unwrap();
+        let reg_err = app
+            .create_differential_backup(
+                Some(&newer_backup.encrypted_manifest_bytes),
+                BackupProtection::MnemonicOnly,
+                Some("1234"),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(reg_err, Error::Storage(StorageError::IntegrityViolation(_))),
+            "create_differential_backup must reject RemoteIsNewer/ForkDetected against previous manifest, got: {reg_err:?}"
+        );
+    }
+
+    #[test]
+    fn test_13b_restore_backup_clears_stale_l2_send_intents_and_locks_sibling_profiles() {
+        let (dir, mut app) = setup();
+        let old_folder = app.active_profile_folder_name().unwrap();
+
+        // Seed a stale l2_send_intent in Profile A before taking backup.
+        let dummy_sk = ed25519_dalek::SigningKey::from_bytes(&[0x44; 32]);
+        app.with_transactional_mut(Some("1234"), |wallet, _, _, _| {
+            wallet.profile.l2_send_intents.insert(
+                "intent-old".to_string(),
+                crate::models::l2_intent::L2SendIntent {
+                    local_instance_id: "lid-old".to_string(),
+                    anchor_id: [0x11; 32],
+                    manifest: humoco_proto::AnchorManifest {
+                        revision: 1,
+                        threshold: 1,
+                        servers: vec![],
+                        successors: vec![],
+                        authority: humoco_proto::AnchorAuthority {
+                            creator_mig_pub: dummy_sk.verifying_key().to_bytes(),
+                            cosigner_mig_pubs: vec![],
+                        },
+                        migration_chain: vec![],
+                        issued_at_ms: 1_760_000_000_000,
+                        retain_until_quarter: humoco_proto::encode_quarter(2030, 1).unwrap(),
+                    },
+                    entries: vec![],
+                    genesis_tickets: vec![],
+                    transaction_bytes: vec![],
+                    created_at_ms: 1000,
+                    root_valid_until_ms: 2000,
+                    collected_receipts: vec![],
+                    created_change_local_id: None,
+                    terminal_resolution: None,
+                },
+            );
+            crate::app_service::TransactionOutcome::Commit(())
+        })
+        .unwrap();
+
+        let backup = app
+            .create_differential_backup(None, BackupProtection::MnemonicOnly, Some("1234"))
+            .unwrap();
+        let outcome = app
+            .restore_backup(
+                &backup.encrypted_manifest_bytes,
+                &backup.put_blobs,
+                mnemonic(),
+                "restored-pw",
+                "device-b".into(),
+            )
+            .unwrap();
+        assert_ne!(outcome.folder_name, old_folder);
+
+        // 1. Restored wallet must not preserve stale pre-restore l2_send_intents.
+        let intents_len = app
+            .with_wallet(|w| w.profile.l2_send_intents.len())
+            .unwrap();
+        assert_eq!(
+            intents_len, 0,
+            "restore_backup must clear stale l2_send_intents to avoid unintended replay"
+        );
+
+        // 2. Sibling profile on same device must now be locked with SupersededByHandover.
+        app.logout();
+        let sibling_err = app
+            .login(&old_folder, "1234", false, "device-a".into())
+            .unwrap_err();
+        assert!(
+            matches!(
+                sibling_err,
+                Error::WalletSupersededByHandover {
+                    target_epoch: 1,
+                    is_seed_recovery: false
+                }
+            ),
+            "existing sibling profile of same identity must be locked SupersededByHandover after restore_backup, got: {sibling_err:?}"
+        );
+        let _ = dir;
     }
 }

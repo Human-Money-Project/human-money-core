@@ -324,3 +324,36 @@ fn voucher_signature_optional_statement_wire_roundtrip_and_omission() {
         .validate(&base.transactions[0].t_id)
         .expect("round-tripped detached signature with statement must validate");
 }
+
+#[test]
+fn public_spend_carries_and_verifies_sender_blinding_scalar() {
+    let base = Voucher::from_json_str(FROZEN_VOUCHER_V1_JSON).unwrap();
+    let issuer = &ACTORS.issuer.identity;
+    let holder_key = human_money_core::test_utils::derive_holder_key(&base, &issuer.signing_key);
+    let issuer_voucher = Voucher::create_transaction(
+        &base,
+        &REGULAR_TEST_STANDARD.0,
+        &issuer.user_id,
+        &issuer.signing_key,
+        &holder_key,
+        &ACTORS.bob.identity.user_id,
+        "25.00",
+        Some(false),
+    )
+    .expect("public spend must mint sender_blinding_scalar")
+    .0;
+
+    let spend = &issuer_voucher.transactions[1];
+    assert_eq!(spend.sender_id.as_deref(), Some(issuer.user_id.as_str()));
+    let scalar_b58 = spend
+        .sender_blinding_scalar
+        .as_deref()
+        .expect("public spend must populate sender_blinding_scalar (#1a)");
+    let decoded_scalar = bs58::decode(scalar_b58).into_vec().unwrap();
+    assert_eq!(decoded_scalar.len(), 32);
+    assert!(decoded_scalar.iter().any(|&b| b != 0));
+    let json = issuer_voucher.to_json_string().unwrap();
+    let decoded = Voucher::from_json_str(&json).unwrap();
+    validate_voucher_against_standard(&decoded, &REGULAR_TEST_STANDARD.0)
+        .expect("round-tripped public spend with sender_blinding_scalar must validate");
+}

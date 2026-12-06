@@ -195,8 +195,15 @@ impl AppService {
     /// This method encapsulates the logic for generating a cryptographically secure,
     /// anonymous, and unique folder name for a new profile.
     fn derive_folder_name(mnemonic: &str, passphrase: Option<&str>) -> String {
-        // 1. Create the unique, secret string for this account with domain separation.
-        let secret_string = format!("{}\0{}", mnemonic, passphrase.unwrap_or(""));
+        // 1. Canonicalize whitespace so extra spaces/tabs/newlines map identically,
+        //    and wrap sensitive string buffers in Zeroizing.
+        let canonical_mnemonic =
+            zeroize::Zeroizing::new(mnemonic.split_whitespace().collect::<Vec<_>>().join(" "));
+        let secret_string = zeroize::Zeroizing::new(format!(
+            "{}\0{}",
+            &*canonical_mnemonic,
+            passphrase.unwrap_or("")
+        ));
 
         // 2. Use Argon2id key stretching for the anonymous folder name (Mobile/WASM tuned).
         // This provides significantly higher protection against brute-force attacks on the folder name.

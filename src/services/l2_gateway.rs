@@ -686,9 +686,7 @@ pub fn first_unconfirmed_hop_index(
 
     for (idx, &(slot, child)) in slots_and_children.iter().enumerate().rev() {
         if quorum_certificates.iter().any(|q| {
-            q.slot == slot
-                && q.child_lock == child
-                && q.verify_for_manifest(manifest, &anchor_id).is_ok()
+            q.slot == slot && q.child_lock == child && q.verify_active(manifest, &anchor_id).is_ok()
         }) {
             return Ok(idx + 1);
         }
@@ -835,6 +833,12 @@ fn merge_quorum_certificates_inner(
                             changed = true;
                         }
                     }
+                } else {
+                    log::warn!(
+                        "merge_quorum_certificates: ignoring certificate with mismatched entry_hash on slot {:?} rev {}",
+                        hex::encode(slot),
+                        rev
+                    );
                 }
             } else if rev > existing_rev && valid_rs.len() >= usize::from(committee.threshold) {
                 target[existing_idx] = QuorumCertificate {
@@ -874,7 +878,10 @@ pub fn merge_existing_quorum_certificates(
         {
             continue;
         }
-        if qc.verify_for_manifest(manifest, anchor_id).is_err() {
+        if qc
+            .verify_for_historical_revision(manifest, anchor_id)
+            .is_err()
+        {
             continue;
         }
         receipts_to_merge.extend(qc.receipts.iter().cloned());
@@ -940,6 +947,40 @@ pub fn compute_l2_deadline_ms(
         return Ok(valid_until_ms.max(retention_ms));
     }
     Ok(valid_until_ms)
+}
+
+/// Verifies that an L2-anchored voucher's `valid_until` and `init.deletable_at` are covered
+/// by `manifest.retain_until_quarter` (`#2b`).
+pub fn verify_voucher_l2_retention_coverage(
+    voucher: &Voucher,
+    manifest: &AnchorManifest,
+) -> Result<(), VoucherCoreError> {
+    if voucher.layer2_anchor.is_none() {
+        return Ok(());
+    }
+    let valid_until_ms = crate::services::utils::parse_timestamp_ms(&voucher.valid_until)?;
+    if !retention_covers(valid_until_ms, manifest.retain_until_quarter) {
+        return Err(invalid_l2(
+            "manifest retain_until_quarter does not cover voucher.valid_until",
+        ));
+    }
+    let init_del_str = voucher
+        .transactions
+        .first()
+        .and_then(|t| t.deletable_at.as_deref())
+        .ok_or_else(|| invalid_l2("init transaction missing deletable_at"))?;
+    let init_del_ms = crate::services::utils::parse_timestamp_ms(init_del_str)?;
+    if init_del_ms < valid_until_ms {
+        return Err(invalid_l2(
+            "init.deletable_at must be >= voucher.valid_until",
+        ));
+    }
+    if !retention_covers(init_del_ms, manifest.retain_until_quarter) {
+        return Err(invalid_l2(
+            "manifest retain_until_quarter does not cover init.deletable_at",
+        ));
+    }
+    Ok(())
 }
 
 /// Returns `true` when `now_ms` has reached or passed the authoritative L2 retention cutoff.
@@ -1287,7 +1328,7 @@ pub fn collect_verified_intent_heal_qcs(
                 return;
             }
             if qc
-                .verify_for_manifest(&intent.manifest, &intent.anchor_id)
+                .verify_for_historical_revision(&intent.manifest, &intent.anchor_id)
                 .is_ok()
             {
                 seen_qcs.insert((qc.slot, qc.child_lock));
@@ -1346,7 +1387,10 @@ pub fn build_per_server_chunked_batch_requests(
 
     let valid_heal_qcs: Vec<QuorumCertificate> = heal_qcs
         .iter()
-        .filter(|qc| qc.verify_for_manifest(manifest, anchor_id).is_ok())
+        .filter(|qc| {
+            qc.verify_for_historical_revision(manifest, anchor_id)
+                .is_ok()
+        })
         .cloned()
         .collect();
 
@@ -1384,14 +1428,15 @@ pub fn build_per_server_chunked_batch_requests(
                     let qc_proven = valid_heal_qcs.iter().any(|qc| {
                         qc.slot == entry.slot
                             && qc.child_lock == entry.child_lock
+                            && qc.verify_active(manifest, anchor_id).is_ok()
                             && qc.receipts.iter().any(|r| {
-                                r.lock_pub == srv.lock_pub
-                                    && (1..=active_revision).contains(&r.manifest_revision)
+                                r.lock_pub == srv.lock_pub && r.manifest_revision == active_revision
                             })
                     });
                     let receipt_proven = collected_receipts.iter().any(|r| {
                         r.slot == entry.slot
                             && r.child_lock == entry.child_lock
+                            && r.manifest_revision == active_revision
                             && is_valid_first_write(r, &srv.lock_pub, &srv_bucket)
                     });
                     (qc_proven || receipt_proven).then_some(idx)
@@ -1473,11 +1518,25 @@ pub fn build_per_server_chunked_batch_requests(
             .chunks(MAX_SYNC_LOCK_ENTRIES_PER_REQUEST)
             .enumerate()
         {
+            let chunk_parent_slot = chunk.first().map(|e| e.parent_slot);
             let chunk_qcs: Vec<QuorumCertificate> = valid_heal_qcs
                 .iter()
                 .filter(|qc| {
-                    qc.manifest_revision() == Ok(active_revision)
-                        && chunk.iter().any(|e| e.slot == qc.slot)
+                    let Ok(rev) = qc.manifest_revision() else {
+                        return false;
+                    };
+                    let rev_ok = if rev == active_revision {
+                        true
+                    } else if rev >= 1 && rev < active_revision {
+                        manifest
+                            .committee_for_revision(rev)
+                            .is_ok_and(|c| c.threshold >= 2)
+                    } else {
+                        false
+                    };
+                    let slot_matches = chunk.iter().any(|e| e.slot == qc.slot)
+                        || chunk_parent_slot == Some(qc.slot);
+                    rev_ok && slot_matches
                 })
                 .cloned()
                 .collect();
@@ -1904,12 +1963,17 @@ pub fn effective_trusted_servers_for_voucher(
     independently_pinned_creator_keys: &[LockPubKey],
 ) -> Vec<LockPubKey> {
     let creator_id = voucher.creator_profile.id.as_deref();
+    let has_guarantor = voucher.signatures.iter().any(|s| s.role == "guarantor");
     manifest
         .servers
         .iter()
         .filter(|s| {
+            let mut adjusted = (*s).clone();
+            if !has_guarantor && matches!(adjusted.nominated_by, NominatedBy::Cosigner(_)) {
+                adjusted.nominated_by = NominatedBy::Creator;
+            }
             is_server_trusted_for_checkout(
-                s,
+                &adjusted,
                 creator_id,
                 merchant_id,
                 base_trusted_keys,
@@ -2067,6 +2131,11 @@ pub fn evaluate_bundle_checkout(
             reason: "invalid AnchorManifest committee".to_string(),
         };
     };
+    if let Err(err) = verify_voucher_l2_retention_coverage(voucher, manifest) {
+        return L2ProcessingOutcome::Quarantined {
+            reason: err.to_string(),
+        };
+    }
     let Some(init_del_str) = voucher
         .transactions
         .first()
@@ -2081,11 +2150,6 @@ pub fn evaluate_bundle_checkout(
             reason: "invalid init.deletable_at timestamp".to_string(),
         };
     };
-    if !retention_covers(init_del_ms, manifest.retain_until_quarter) {
-        return L2ProcessingOutcome::Quarantined {
-            reason: "manifest retain_until_quarter does not cover init.deletable_at".to_string(),
-        };
-    }
 
     if *expected_recipient_nonce == [0u8; 32] {
         return L2ProcessingOutcome::Yellow {
@@ -2183,10 +2247,46 @@ pub fn evaluate_bundle_checkout(
                     .insert(r.lock_pub);
             }
         }
-        by_entry_hash.values().any(|pubs| {
+        if by_entry_hash.values().any(|pubs| {
             let trusted_count = pubs.iter().filter(|k| trusted_set.contains(*k)).count();
             pubs.len() >= usize::from(committee.threshold)
                 && trusted_count >= committee.needed_trusted()
+        }) {
+            return true;
+        }
+
+        // #14b: Also honor a verified historical quorum certificate (1 <= rev < manifest.revision,
+        // historical threshold >= 2) attesting this ancestor slot when the active target hop is Green.
+        let mut hist_groups: std::collections::HashMap<
+            (u64, [u8; 32]),
+            std::collections::HashSet<LockPubKey>,
+        > = std::collections::HashMap::new();
+        for r in receipts {
+            if r.kind == LockReceiptKind::FirstWrite
+                && r.slot == *slot
+                && r.child_lock == *expected_child
+                && r.recipient_nonce != [0u8; 32]
+                && r.manifest_revision >= 1
+                && r.manifest_revision < manifest.revision
+                && r.bucket == derive_bucket(&anchor_id, &r.lock_pub)
+                && r.write_seq > 0
+                && r.retain_until_quarter == manifest.retain_until_quarter
+                && retention_covers(init_del_ms, r.retain_until_quarter)
+                && let Ok(hist_committee) = manifest.committee_for_revision(r.manifest_revision)
+                && hist_committee.threshold >= 2
+                && hist_committee.contains(&r.lock_pub)
+                && r.verify_signature()
+            {
+                hist_groups
+                    .entry((r.manifest_revision, r.entry_hash))
+                    .or_default()
+                    .insert(r.lock_pub);
+            }
+        }
+        hist_groups.into_iter().any(|((rev, _), pubs)| {
+            manifest
+                .committee_for_revision(rev)
+                .is_ok_and(|c| pubs.len() >= usize::from(c.threshold))
         })
     };
 
@@ -2311,6 +2411,21 @@ mod tests {
     use crate::models::voucher::{NewVoucherData, ValueDefinition};
     use crate::test_utils::ACTORS;
     use humoco_proto::{AnchorAuthority, encode_quarter, quarter_of_timestamp_ms};
+
+    fn attach_guarantor_sig(voucher: &mut Voucher) {
+        voucher
+            .signatures
+            .push(crate::models::voucher::VoucherSignature {
+                voucher_id: voucher.voucher_id.clone(),
+                signature_id: "test-guarantor-sig-1".to_string(),
+                signer_id: ACTORS.guarantor1.identity.user_id.clone(),
+                signature: "test-guarantor-sig".to_string(),
+                signature_time: voucher.creation_date.clone(),
+                role: "guarantor".to_string(),
+                details: None,
+                statement: None,
+            });
+    }
 
     fn sample_manifest_with_keys(
         creator_sk: &SigningKey,
@@ -2460,7 +2575,7 @@ mod tests {
         let anchor_id = manifest.rev1_anchor_id().unwrap();
 
         let (std_def, std_hash) = (*crate::test_utils::REGULAR_TEST_STANDARD).clone();
-        let voucher = Voucher::create_with_key(
+        let mut voucher = Voucher::create_with_key(
             NewVoucherData {
                 creator_profile: PublicProfile {
                     id: Some(ACTORS.alice.identity.user_id.clone()),
@@ -2479,6 +2594,7 @@ mod tests {
             &ACTORS.alice.identity.signing_key,
         )
         .unwrap();
+        attach_guarantor_sig(&mut voucher);
 
         let init = &voucher.transactions[0];
         let del_ms =
@@ -3507,7 +3623,7 @@ mod tests {
         );
         let anchor_id = manifest.rev1_anchor_id().unwrap();
         let (std_def, std_hash) = (*crate::test_utils::REGULAR_TEST_STANDARD).clone();
-        let voucher = Voucher::create_with_key(
+        let mut voucher = Voucher::create_with_key(
             NewVoucherData {
                 creator_profile: PublicProfile {
                     id: Some(ACTORS.alice.identity.user_id.clone()),
@@ -3526,6 +3642,7 @@ mod tests {
             &ACTORS.alice.identity.signing_key,
         )
         .unwrap();
+        attach_guarantor_sig(&mut voucher);
         let init = &voucher.transactions[0];
         let child_lock = crypto::decode_bs58_fixed::<32>(&init.t_id, "id").unwrap();
         let slot = derive_slot(&anchor_id, &child_lock);
@@ -3615,7 +3732,7 @@ mod tests {
         );
         let anchor_id = manifest.rev1_anchor_id().unwrap();
         let (std_def, std_hash) = (*crate::test_utils::REGULAR_TEST_STANDARD).clone();
-        let voucher = Voucher::create_with_key(
+        let mut voucher = Voucher::create_with_key(
             NewVoucherData {
                 creator_profile: PublicProfile {
                     id: Some(ACTORS.alice.identity.user_id.clone()),
@@ -3634,6 +3751,7 @@ mod tests {
             &ACTORS.alice.identity.signing_key,
         )
         .unwrap();
+        attach_guarantor_sig(&mut voucher);
         let child_lock =
             crypto::decode_bs58_fixed::<32>(&voucher.transactions[0].t_id, "id").unwrap();
         let slot = derive_slot(&anchor_id, &child_lock);
@@ -3754,6 +3872,7 @@ mod tests {
         )
         .unwrap()
         .0;
+        attach_guarantor_sig(&mut voucher);
         let hop0_child =
             crypto::decode_bs58_fixed::<32>(&voucher.transactions[0].t_id, "id0").unwrap();
         let slot0 = derive_slot(&anchor_id, &hop0_child);
@@ -4114,14 +4233,496 @@ mod tests {
             0,
         )
         .unwrap();
-        // Skip only e0 (since highest_confirmed_ancestor stops or skips confirmed entries) and wire req ONLY attaches rev=2 QC!
+        // #14b: Active rev=2 QC skips e1 (so wave starts at e2) while historical rev=1 threshold>=2
+        // QC for e0 does NOT skip e0 (and rev=1 parent QC is attached when covering slot or parent).
         let req0 = &waves[0][0].1;
         assert!(
             req0.quorum_certificates
                 .iter()
-                .all(|qc| qc.manifest_revision() == Ok(2)),
-            "wire request must only attach active rev=2 QCs: {:?}",
+                .all(|qc| qc.manifest_revision().is_ok_and(|r| (1..=2).contains(&r))),
+            "wire request must attach active rev=2 and valid historical threshold>=2 QCs: {:?}",
             req0.quorum_certificates
+        );
+    }
+
+    #[test]
+    fn test_5a_first_unconfirmed_hop_index_requires_active_revision_qc() {
+        let creator_sk = SigningKey::from_bytes(&[0x41; 32]);
+        let g_sk = SigningKey::from_bytes(&[0x42; 32]);
+        let s1_sk = SigningKey::from_bytes(&[0x43; 32]);
+        let s2_sk = SigningKey::from_bytes(&[0x44; 32]);
+        let s3_sk = SigningKey::from_bytes(&[0x45; 32]);
+        let retain_q = encode_quarter(2035, 4).unwrap();
+        let mut rev1 = sample_manifest_with_keys(
+            &creator_sk,
+            &g_sk,
+            &[
+                (s1_sk.clone(), NominatedBy::Cosigner(0)),
+                (s2_sk.clone(), NominatedBy::Cosigner(0)),
+            ],
+            2,
+            retain_q,
+        );
+        let anchor_id = rev1.rev1_anchor_id().unwrap();
+        let s1 = rev1.servers[0].clone();
+        let s2 = rev1.servers[1].clone();
+        let s3 = crate::test_utils::signed_server_entry(
+            "https://s3.example/sync.php",
+            "https://s3.example/locks",
+            &s3_sk,
+            s3_sk.verifying_key().to_bytes(),
+            NominatedBy::Creator,
+        );
+        let mut prop = humoco_proto::MigrationProposal {
+            anchor_id,
+            from_rev: 1,
+            to_rev: 2,
+            new_threshold: 2,
+            new_servers: vec![s1, s2, s3],
+            new_successors: vec![],
+            retain_until_quarter: retain_q,
+            proposed_at: 1_760_050_000,
+            initiator: humoco_proto::ProposalInitiator::Creator,
+            proposer_sig: None,
+            cosigner_cosigs: vec![],
+        };
+        let pd = prop.core_digest().unwrap();
+        prop.proposer_sig = Some(creator_sk.sign(&pd).to_bytes());
+        prop.cosigner_cosigs = vec![humoco_proto::CosignerCosig {
+            cosigner_index: 0,
+            sig: g_sk.sign(&pd).to_bytes(),
+        }];
+        let state_h =
+            humoco_proto::compute_import_union_state_hash(&anchor_id, 2, None, &Default::default())
+                .unwrap();
+        let acks: Vec<_> = [&s1_sk, &s2_sk, &s3_sk]
+            .iter()
+            .map(|sk| {
+                let mut ack = humoco_proto::ImportAck {
+                    anchor_id,
+                    proposal_hash: pd,
+                    to_rev: 2,
+                    imported_state_hash: state_h,
+                    retain_until_quarter: retain_q,
+                    acked_at: 1_760_050_050,
+                    lock_pub: sk.verifying_key().to_bytes(),
+                    sig: [0; 64],
+                };
+                ack.sig = sk.sign(&ack.digest()).to_bytes();
+                ack
+            })
+            .collect();
+        let commit_d = humoco_proto::MigrationCert::commit_digest(&anchor_id, &pd, 2, &state_h);
+        let cert = humoco_proto::MigrationCert {
+            anchor_id,
+            proposal: prop,
+            genesis_manifest: Some(Box::new(rev1.clone())),
+            imported_state_hash: state_h,
+            import_acks: acks,
+            commit_sigs: [&s1_sk, &s2_sk]
+                .iter()
+                .map(|sk| humoco_proto::CommitteeSignature {
+                    lock_pub: sk.verifying_key().to_bytes(),
+                    committed_at: 1_760_050_100,
+                    sig: sk.sign(&commit_d).to_bytes(),
+                })
+                .collect(),
+        };
+        rev1.issued_at_ms = 1_760_000_000_000;
+        let (rev2, _) = cert.verify_step(&anchor_id, &rev1).unwrap();
+
+        let (std_def, std_hash) = (
+            &crate::test_utils::REGULAR_TEST_STANDARD.0,
+            &crate::test_utils::REGULAR_TEST_STANDARD.1,
+        );
+        let mk_anchored = |aid: [u8; 32]| {
+            let alice = &ACTORS.alice.identity;
+            let bob = &ACTORS.bob.identity;
+            let mut v = Voucher::create_with_key(
+                NewVoucherData {
+                    creator_profile: PublicProfile {
+                        id: Some(alice.user_id.clone()),
+                        ..Default::default()
+                    },
+                    nominal_value: ValueDefinition {
+                        unit: std_def.immutable.blueprint.unit.clone(),
+                        amount: "50.00".into(),
+                        ..Default::default()
+                    },
+                    validity_duration: Some("P2Y".into()),
+                    non_redeemable_test_voucher: true,
+                    layer2_anchor: Some(aid),
+                    ..Default::default()
+                },
+                std_def,
+                std_hash,
+                &alice.signing_key,
+            )
+            .unwrap();
+            let hk = crate::test_utils::derive_holder_key(&v, &alice.signing_key);
+            let (v1, _) = Voucher::create_transaction(
+                &v,
+                std_def,
+                &alice.user_id,
+                &alice.signing_key,
+                &hk,
+                &bob.user_id,
+                "50.00",
+                Some(false),
+            )
+            .unwrap();
+            v = v1;
+            v
+        };
+        let voucher = mk_anchored(anchor_id);
+        let init_tx = &voucher.transactions[0];
+        let ds0 = derive_challenge_tag_bytes(init_tx).unwrap();
+        let slot0 = derive_slot(&anchor_id, &ds0);
+        let child0 = crypto::decode_bs58_fixed::<32>(&init_tx.t_id, "t_id").unwrap();
+        let qc_rev1 = QuorumCertificate {
+            slot: slot0,
+            child_lock: child0,
+            receipts: [&s1_sk, &s2_sk]
+                .iter()
+                .map(|sk| {
+                    sign_custom_receipt(
+                        sk,
+                        LockReceiptKind::FirstWrite,
+                        sk.verifying_key().to_bytes(),
+                        derive_bucket(&anchor_id, sk.verifying_key().as_bytes()),
+                        (slot0, child0, [0x11; 32]),
+                        retain_q,
+                        1,
+                        1,
+                        [0x22; 32],
+                    )
+                })
+                .collect(),
+        };
+
+        // Historical rev=1 QC MUST NOT mark hop 0 confirmed on active rev=2 manifest.
+        let unconfirmed_hist = first_unconfirmed_hop_index(&voucher, &rev2, &[qc_rev1]).unwrap();
+        assert_eq!(
+            unconfirmed_hist, 0,
+            "Historical rev=1 QC must NOT advance first_unconfirmed_hop_index on rev=2 manifest"
+        );
+    }
+
+    #[test]
+    fn test_s3_10_zero_guarantor_cosigner_servers_isolated_like_creator_under_lucke_03() {
+        let creator_sk = SigningKey::from_bytes(&[0x51; 32]);
+        let g_sk = SigningKey::from_bytes(&[0x52; 32]);
+        let s_cos_sk = SigningKey::from_bytes(&[0x53; 32]);
+        let retain_q = encode_quarter(2035, 4).unwrap();
+        let manifest = sample_manifest_with_keys(
+            &creator_sk,
+            &g_sk,
+            &[(s_cos_sk.clone(), NominatedBy::Cosigner(0))],
+            1,
+            retain_q,
+        );
+        let aid = manifest.rev1_anchor_id().unwrap();
+        let alice = &ACTORS.alice.identity;
+        let (std_def, std_hash) = (
+            &crate::test_utils::REGULAR_TEST_STANDARD.0,
+            &crate::test_utils::REGULAR_TEST_STANDARD.1,
+        );
+        let mut voucher = Voucher::create_with_key(
+            NewVoucherData {
+                creator_profile: PublicProfile {
+                    id: Some(alice.user_id.clone()),
+                    ..Default::default()
+                },
+                nominal_value: ValueDefinition {
+                    unit: std_def.immutable.blueprint.unit.clone(),
+                    amount: "50.00".into(),
+                    ..Default::default()
+                },
+                validity_duration: Some("P2Y".into()),
+                non_redeemable_test_voucher: true,
+                layer2_anchor: Some(aid),
+                ..Default::default()
+            },
+            std_def,
+            std_hash,
+            &alice.signing_key,
+        )
+        .unwrap();
+        // Zero guarantor signatures on the voucher: creator-only endorsement!
+        voucher.signatures.retain(|s| s.role != "guarantor");
+
+        let cos_pub = s_cos_sk.verifying_key().to_bytes();
+        let trusted = effective_trusted_servers_for_voucher(
+            &voucher,
+            &manifest,
+            &ACTORS.bob.identity.user_id,
+            &[cos_pub],
+            &[],
+        );
+        assert!(
+            trusted.is_empty(),
+            "S3-10: Cosigner-nominated servers on a 0-guarantor voucher MUST be isolated like Creator servers under LÜCKE-03, got: {trusted:?}"
+        );
+    }
+
+    #[test]
+    fn test_2b_l2_anchored_init_deletable_at_before_valid_until_rejected() {
+        let (std_def, std_hash) = (
+            &crate::test_utils::REGULAR_TEST_STANDARD.0,
+            &crate::test_utils::REGULAR_TEST_STANDARD.1,
+        );
+        let alice = &ACTORS.alice.identity;
+        let anchor_id = [0x61; 32];
+        let mut voucher = Voucher::create_with_key(
+            crate::models::voucher::NewVoucherData {
+                creator_profile: crate::models::profile::PublicProfile {
+                    id: Some(alice.user_id.clone()),
+                    ..Default::default()
+                },
+                nominal_value: crate::models::voucher::ValueDefinition {
+                    unit: std_def.immutable.blueprint.unit.clone(),
+                    amount: "50.00".into(),
+                    ..Default::default()
+                },
+                validity_duration: Some("P2Y".into()),
+                non_redeemable_test_voucher: true,
+                layer2_anchor: Some(anchor_id),
+                ..Default::default()
+            },
+            std_def,
+            std_hash,
+            &alice.signing_key,
+        )
+        .unwrap();
+
+        // Shorten init.deletable_at before voucher.valid_until
+        voucher.transactions[0].deletable_at = Some("2020-01-01T00:00:00Z".into());
+        let err = crate::services::voucher_validation::verify_transaction_basics(
+            &voucher.transactions[0],
+            &voucher,
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                VoucherCoreError::Validation(
+                    crate::error::ValidationError::InvalidDateLogic { .. }
+                )
+            ),
+            "#2b: L2-anchored voucher init.deletable_at < valid_until must fail with InvalidDateLogic, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_14b_chunked_batch_requests_and_checkout_preserve_historical_qcs() {
+        let creator_sk = SigningKey::from_bytes(&[0x61; 32]);
+        let g_sk = SigningKey::from_bytes(&[0x62; 32]);
+        let s1_sk = SigningKey::from_bytes(&[0x63; 32]);
+        let s2_sk = SigningKey::from_bytes(&[0x64; 32]);
+        let s3_sk = SigningKey::from_bytes(&[0x65; 32]);
+        let retain_q = encode_quarter(2035, 4).unwrap();
+        let mut rev1 = sample_manifest_with_keys(
+            &creator_sk,
+            &g_sk,
+            &[
+                (s1_sk.clone(), NominatedBy::Cosigner(0)),
+                (s2_sk.clone(), NominatedBy::Cosigner(0)),
+            ],
+            2,
+            retain_q,
+        );
+        let anchor_id = rev1.rev1_anchor_id().unwrap();
+        let s1 = rev1.servers[0].clone();
+        let s2 = rev1.servers[1].clone();
+        let s3 = crate::test_utils::signed_server_entry(
+            "https://s3b.example/sync.php",
+            "https://s3b.example/locks",
+            &s3_sk,
+            s3_sk.verifying_key().to_bytes(),
+            NominatedBy::Creator,
+        );
+        let mut prop = humoco_proto::MigrationProposal {
+            anchor_id,
+            from_rev: 1,
+            to_rev: 2,
+            new_threshold: 2,
+            new_servers: vec![s1, s2, s3],
+            new_successors: vec![],
+            retain_until_quarter: retain_q,
+            proposed_at: 1_760_050_000,
+            initiator: humoco_proto::ProposalInitiator::Creator,
+            proposer_sig: None,
+            cosigner_cosigs: vec![],
+        };
+        let pd = prop.core_digest().unwrap();
+        prop.proposer_sig = Some(creator_sk.sign(&pd).to_bytes());
+        prop.cosigner_cosigs = vec![humoco_proto::CosignerCosig {
+            cosigner_index: 0,
+            sig: g_sk.sign(&pd).to_bytes(),
+        }];
+        let state_h =
+            humoco_proto::compute_import_union_state_hash(&anchor_id, 2, None, &Default::default())
+                .unwrap();
+        let acks: Vec<_> = [&s1_sk, &s2_sk, &s3_sk]
+            .iter()
+            .map(|sk| {
+                let mut ack = humoco_proto::ImportAck {
+                    anchor_id,
+                    proposal_hash: pd,
+                    to_rev: 2,
+                    imported_state_hash: state_h,
+                    retain_until_quarter: retain_q,
+                    acked_at: 1_760_050_050,
+                    lock_pub: sk.verifying_key().to_bytes(),
+                    sig: [0; 64],
+                };
+                ack.sig = sk.sign(&ack.digest()).to_bytes();
+                ack
+            })
+            .collect();
+        let commit_d = humoco_proto::MigrationCert::commit_digest(&anchor_id, &pd, 2, &state_h);
+        let cert = humoco_proto::MigrationCert {
+            anchor_id,
+            proposal: prop,
+            genesis_manifest: Some(Box::new(rev1.clone())),
+            imported_state_hash: state_h,
+            import_acks: acks,
+            commit_sigs: [&s1_sk, &s2_sk]
+                .iter()
+                .map(|sk| humoco_proto::CommitteeSignature {
+                    lock_pub: sk.verifying_key().to_bytes(),
+                    committed_at: 1_760_050_100,
+                    sig: sk.sign(&commit_d).to_bytes(),
+                })
+                .collect(),
+        };
+        rev1.issued_at_ms = 1_760_000_000_000;
+        let (rev2, _) = cert.verify_step(&anchor_id, &rev1).unwrap();
+
+        // Build 66 linked entries across wave 1 (0..64) and wave 2 (64..66), with rev=1 QC on e63!
+        let mut entries: Vec<LockEntry> = Vec::with_capacity(66);
+        for i in 0..66usize {
+            let mut e = dummy_lock_entry(&anchor_id, (i + 1) as u8);
+            e.depth = i as u32;
+            e.parent_slot = if i == 0 { [0; 32] } else { entries[i - 1].slot };
+            if i > 0 {
+                e.root_mig_sig = None;
+            }
+            entries.push(e);
+        }
+        let nonce = [0x88; 32];
+        let qc_rev1_e63 = QuorumCertificate {
+            slot: entries[63].slot,
+            child_lock: entries[63].child_lock,
+            receipts: [&s1_sk, &s2_sk]
+                .iter()
+                .map(|sk| {
+                    sign_custom_receipt(
+                        sk,
+                        LockReceiptKind::FirstWrite,
+                        sk.verifying_key().to_bytes(),
+                        derive_bucket(&anchor_id, sk.verifying_key().as_bytes()),
+                        (
+                            entries[63].slot,
+                            entries[63].child_lock,
+                            entries[63].entry_hash().unwrap(),
+                        ),
+                        retain_q,
+                        1,
+                        1,
+                        nonce,
+                    )
+                })
+                .collect(),
+        };
+        let waves = build_per_server_chunked_batch_requests(
+            &anchor_id,
+            &rev2,
+            &[],
+            &entries,
+            &nonce,
+            &HashMap::new(),
+            std::slice::from_ref(&qc_rev1_e63),
+            &[],
+            false,
+            0,
+        )
+        .unwrap();
+        assert_eq!(waves.len(), 2, "66 entries must split into 2 waves");
+        assert_eq!(
+            waves[0][0].1.entries.len(),
+            64,
+            "#14b: rev=1 QC must NOT skip ancestor entries on active rev=2 committee"
+        );
+        assert!(
+            waves[1][0]
+                .1
+                .quorum_certificates
+                .iter()
+                .any(|qc| qc.slot == entries[63].slot),
+            "#14b: wave 2 (starting at e64) MUST include historical threshold>=2 QC for parent_slot e63"
+        );
+    }
+
+    #[test]
+    fn verify_voucher_l2_retention_coverage_rejects_init_deletable_at_before_valid_until() {
+        let (std_def, std_hash) = (
+            &crate::test_utils::REGULAR_TEST_STANDARD.0,
+            &crate::test_utils::REGULAR_TEST_STANDARD.1,
+        );
+        let alice = &ACTORS.alice.identity;
+        let creator_sk = SigningKey::from_bytes(&[0x71; 32]);
+        let g_sk = SigningKey::from_bytes(&[0x72; 32]);
+        let s1_sk = SigningKey::from_bytes(&[0x73; 32]);
+        let future_q = encode_quarter(2099, 4).unwrap();
+        let manifest = sample_manifest_with_keys(
+            &creator_sk,
+            &g_sk,
+            &[(s1_sk, NominatedBy::Creator)],
+            1,
+            future_q,
+        );
+        let anchor_id = manifest.rev1_anchor_id().unwrap();
+        let mut voucher = Voucher::create_with_key(
+            crate::models::voucher::NewVoucherData {
+                creator_profile: crate::models::profile::PublicProfile {
+                    id: Some(alice.user_id.clone()),
+                    ..Default::default()
+                },
+                nominal_value: crate::models::voucher::ValueDefinition {
+                    unit: std_def.immutable.blueprint.unit.clone(),
+                    amount: "50.00".into(),
+                    ..Default::default()
+                },
+                validity_duration: Some("P2Y".into()),
+                non_redeemable_test_voucher: true,
+                layer2_anchor: Some(anchor_id),
+                ..Default::default()
+            },
+            std_def,
+            std_hash,
+            &alice.signing_key,
+        )
+        .unwrap();
+
+        voucher.valid_until = "2035-06-01T00:00:00Z".into();
+        voucher.transactions[0].deletable_at = Some("2035-06-01T00:00:00Z".into());
+        assert!(
+            verify_voucher_l2_retention_coverage(&voucher, &manifest).is_ok(),
+            "positive baseline: init.deletable_at == valid_until covered by 2099-Q4 must succeed"
+        );
+
+        voucher.transactions[0].deletable_at = Some("2030-01-01T00:00:00Z".into());
+        let err = verify_voucher_l2_retention_coverage(&voucher, &manifest).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                VoucherCoreError::Validation(crate::error::ValidationError::SecurityViolation(
+                    ref msg
+                )) if msg.contains("init.deletable_at must be >= voucher.valid_until")
+            ),
+            "#2b: init.deletable_at < valid_until must fail even when retain_until_quarter covers both, got: {err:?}"
         );
     }
 }

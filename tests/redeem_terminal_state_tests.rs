@@ -90,6 +90,9 @@ fn attach_v5_spend_trap(
 ) {
     let eph_b58 = bs58::encode(e_pt.compress().to_bytes()).into_string();
     tx.sender_ephemeral_pub = Some(eph_b58.clone());
+    if tx.sender_id.is_some() && tx.t_type != "init" {
+        tx.sender_blinding_scalar = Some(bs58::encode(h.to_bytes()).into_string());
+    }
     recompute_tid(tx);
     let ds_tag = get_ds_tag(&tx.prev_hash, &eph_b58).unwrap();
     tx.trap_data =
@@ -185,6 +188,7 @@ fn build_base_voucher(
         receiver_ephemeral_pub_hash: Some(holder_hash),
         receiver_commitment_hash: Some(holder_c_hash),
         genesis_blinding_scalar: Some(h0_b58),
+        sender_blinding_scalar: None,
         sender_ephemeral_pub: Some(genesis_pub_str),
         privacy_guard: None,
         trap_data: None,
@@ -317,6 +321,7 @@ fn test_terminal_state_transaction_after_redeem_forbidden() {
         change_ephemeral_pub_hash: None,
         change_commitment_hash: None,
         genesis_blinding_scalar: None,
+        sender_blinding_scalar: None,
         sender_identity_signature: Some("dummy_id_sig".to_string()),
     };
     attach_v5_spend_trap(&mut tx1, &h_sk, &h_blind, &h_e, &h_c);
@@ -347,6 +352,7 @@ fn test_terminal_state_transaction_after_redeem_forbidden() {
         change_ephemeral_pub_hash: None,
         change_commitment_hash: None,
         genesis_blinding_scalar: None,
+        sender_blinding_scalar: None,
         sender_identity_signature: Some("dummy_id_sig".to_string()),
     };
     attach_v5_spend_trap(&mut tx2, &bob_sk, &bob_blind, &bob_e, &bob_c);
@@ -381,6 +387,7 @@ fn test_terminal_state_transaction_after_redeem_forbidden() {
         change_ephemeral_pub_hash: None,
         change_commitment_hash: None,
         genesis_blinding_scalar: None,
+        sender_blinding_scalar: None,
         sender_identity_signature: Some("dummy_id_sig".to_string()),
     };
     attach_v5_spend_trap(&mut tx3, &a_sk, &a_blind, &a_e, &a_c);
@@ -440,6 +447,7 @@ fn test_redeem_to_non_creator_fails() {
         change_ephemeral_pub_hash: None,
         change_commitment_hash: None,
         genesis_blinding_scalar: None,
+        sender_blinding_scalar: None,
         sender_identity_signature: Some("dummy_id_sig".to_string()),
     };
     attach_v5_spend_trap(&mut tx1, &h_sk, &h_blind, &h_e, &h_c);
@@ -470,6 +478,7 @@ fn test_redeem_to_non_creator_fails() {
         change_ephemeral_pub_hash: None,
         change_commitment_hash: None,
         genesis_blinding_scalar: None,
+        sender_blinding_scalar: None,
         sender_identity_signature: Some("dummy_id_sig".to_string()),
     };
     attach_v5_spend_trap(&mut tx2, &bob_sk, &bob_blind, &bob_e, &bob_c);
@@ -546,6 +555,7 @@ fn test_consolidation_zone_to_creator_requires_redeem() {
             change_ephemeral_pub_hash: None,
             change_commitment_hash: None,
             genesis_blinding_scalar: None,
+            sender_blinding_scalar: None,
             sender_identity_signature: Some("dummy_id_sig".to_string()),
         };
         attach_v5_spend_trap(&mut tx, &s_sk, &s_blind, &s_e, &s_c);
@@ -581,6 +591,7 @@ fn test_consolidation_zone_to_creator_requires_redeem() {
         change_ephemeral_pub_hash: None,
         change_commitment_hash: None,
         genesis_blinding_scalar: None,
+        sender_blinding_scalar: None,
         sender_identity_signature: Some("dummy_id_sig".to_string()),
     };
     attach_v5_spend_trap(&mut transfer_tx, &s_sk, &s_blind, &s_e, &s_c);
@@ -625,6 +636,7 @@ fn test_consolidation_zone_to_creator_requires_redeem() {
         change_ephemeral_pub_hash: None,
         change_commitment_hash: None,
         genesis_blinding_scalar: None,
+        sender_blinding_scalar: None,
         sender_identity_signature: Some("dummy_id_sig".to_string()),
     };
     attach_v5_spend_trap(&mut redeem_tx, &s_sk, &s_blind, &s_e, &s_c);
@@ -680,6 +692,7 @@ fn test_expired_issuance_to_creator_requires_redeem() {
         change_ephemeral_pub_hash: None,
         change_commitment_hash: None,
         genesis_blinding_scalar: None,
+        sender_blinding_scalar: None,
         sender_identity_signature: Some("dummy_id_sig".to_string()),
     };
     attach_v5_spend_trap(&mut tx1, &h_sk, &h_blind, &h_e, &h_c);
@@ -711,6 +724,7 @@ fn test_expired_issuance_to_creator_requires_redeem() {
         change_ephemeral_pub_hash: None,
         change_commitment_hash: None,
         genesis_blinding_scalar: None,
+        sender_blinding_scalar: None,
         sender_identity_signature: Some("dummy_id_sig".to_string()),
     };
     attach_v5_spend_trap(&mut tx2_transfer, &bob_sk, &bob_blind, &bob_e, &bob_c);
@@ -754,6 +768,7 @@ fn test_expired_issuance_to_creator_requires_redeem() {
         change_ephemeral_pub_hash: None,
         change_commitment_hash: None,
         genesis_blinding_scalar: None,
+        sender_blinding_scalar: None,
         sender_identity_signature: Some("dummy_id_sig".to_string()),
     };
     attach_v5_spend_trap(&mut tx2_redeem, &bob_sk, &bob_blind, &bob_e, &bob_c);
@@ -806,6 +821,7 @@ fn test_spendable_balance_and_split_before_redeem() {
         change_ephemeral_pub_hash: None,
         change_commitment_hash: None,
         genesis_blinding_scalar: None,
+        sender_blinding_scalar: None,
         sender_identity_signature: Some("dummy_id_sig".to_string()),
     };
     attach_v5_spend_trap(&mut tx1, &h_sk, &h_blind, &h_e, &h_c);
@@ -838,6 +854,7 @@ fn test_spendable_balance_and_split_before_redeem() {
         change_ephemeral_pub_hash: Some(change_hash.clone()),
         change_commitment_hash: Some(change_c_hash),
         genesis_blinding_scalar: None,
+        sender_blinding_scalar: None,
         sender_identity_signature: Some("dummy_id_sig".to_string()),
     };
     attach_v5_spend_trap(&mut tx2_split, &bob_sk, &bob_blind, &bob_e, &bob_c);
@@ -879,6 +896,7 @@ fn test_spendable_balance_and_split_before_redeem() {
         change_ephemeral_pub_hash: None,
         change_commitment_hash: None,
         genesis_blinding_scalar: None,
+        sender_blinding_scalar: None,
         sender_identity_signature: Some("dummy_id_sig".to_string()),
     };
     attach_v5_spend_trap(&mut tx3_redeem, &r_sk, &r_blind, &r_e, &r_c);
@@ -951,6 +969,7 @@ fn test_tx1_issuance_firewall_enforced_in_chain_public_and_stealth() {
             change_ephemeral_pub_hash: None,
             change_commitment_hash: None,
             genesis_blinding_scalar: None,
+            sender_blinding_scalar: None,
             sender_identity_signature: Some("dummy_id_sig".to_string()),
         };
         attach_v5_spend_trap(&mut tx1, &h_sk, &h_blind, &h_e, &h_c);
@@ -1107,6 +1126,7 @@ fn test_issuance_firewall_exempts_redeem_claim_and_non_creator_secondary_circula
         change_ephemeral_pub_hash: None,
         change_commitment_hash: None,
         genesis_blinding_scalar: None,
+        sender_blinding_scalar: None,
         sender_identity_signature: Some("dummy_id_sig".into()),
     };
     attach_v5_spend_trap(&mut tx1, &h_sk, &h_blind, &h_e, &h_c);
@@ -1134,6 +1154,7 @@ fn test_issuance_firewall_exempts_redeem_claim_and_non_creator_secondary_circula
         change_ephemeral_pub_hash: None,
         change_commitment_hash: None,
         genesis_blinding_scalar: None,
+        sender_blinding_scalar: None,
         sender_identity_signature: Some("dummy_id_sig".into()),
     };
     attach_v5_spend_trap(&mut tx2, &bob_sk, &bob_blind, &bob_e, &bob_c);
@@ -1187,6 +1208,7 @@ fn test_creator_recirculation_hop2_blocked_in_chain_public_mode() {
         change_ephemeral_pub_hash: None,
         change_commitment_hash: None,
         genesis_blinding_scalar: None,
+        sender_blinding_scalar: None,
         sender_identity_signature: Some("dummy_id_sig".into()),
     };
     attach_v5_spend_trap(&mut tx1, &h_sk, &h_blind, &h_e, &h_c);
@@ -1215,6 +1237,7 @@ fn test_creator_recirculation_hop2_blocked_in_chain_public_mode() {
         change_ephemeral_pub_hash: None,
         change_commitment_hash: None,
         genesis_blinding_scalar: None,
+        sender_blinding_scalar: None,
         sender_identity_signature: Some("dummy_id_sig".into()),
     };
     attach_v5_spend_trap(&mut tx_ret, &b_sk, &b_blind, &b_e, &b_c);
@@ -1242,6 +1265,7 @@ fn test_creator_recirculation_hop2_blocked_in_chain_public_mode() {
         change_ephemeral_pub_hash: None,
         change_commitment_hash: None,
         genesis_blinding_scalar: None,
+        sender_blinding_scalar: None,
         sender_identity_signature: Some("dummy_id_sig".into()),
     };
     attach_v5_spend_trap(&mut tx2, &c2_sk, &c2_blind, &c2_e, &c2_c);

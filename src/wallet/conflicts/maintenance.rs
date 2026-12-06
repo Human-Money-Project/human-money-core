@@ -86,26 +86,29 @@ impl Wallet {
         });
 
         // --- Phase 2: Selective deletion by recency ---
-        // ARCHITECTURE (KISS-Immune): Only volatile foreign and local history caches participate
-        // in opportunistic capacity trimming. `own_fingerprints.history` is the user's authoritative
-        // ledger to prevent accidental double-spends and must never be trimmed opportunistically.
-        let current_total_count: usize = self
+        // ARCHITECTURE (#15 / KISS-Immune): Both `own_fingerprints.history` and
+        // `known_fingerprints.local_history` protect authentic local voucher inputs against
+        // replays and are NEVER opportunistically deleted. Only `foreign_fingerprints`
+        // trims to the dynamic remaining budget (`max_fingerprints.saturating_sub(local_count)`).
+        let local_count: usize = self
             .known_fingerprints
             .local_history
             .values()
             .map(|v| v.len())
-            .sum::<usize>()
-            + self
-                .known_fingerprints
-                .foreign_fingerprints
-                .values()
-                .map(|v| v.len())
-                .sum::<usize>();
+            .sum();
+        let foreign_count: usize = self
+            .known_fingerprints
+            .foreign_fingerprints
+            .values()
+            .map(|v| v.len())
+            .sum();
 
         let max_fingerprints = max_fingerprints_override.unwrap_or(MAX_FINGERPRINTS_CONST);
-        if current_total_count > max_fingerprints {
-            let target_removal_count =
-                (current_total_count as f32 * CLEANUP_PERCENTAGE).ceil() as usize;
+        let foreign_budget = max_fingerprints.saturating_sub(local_count);
+        if foreign_count > foreign_budget {
+            let excess = foreign_count - foreign_budget;
+            let pct_target = (foreign_count as f32 * CLEANUP_PERCENTAGE).ceil() as usize;
+            let target_removal_count = excess.max(pct_target).min(foreign_count);
 
             let parse_ts = |s: &str| -> (i64, u32) {
                 DateTime::parse_from_rfc3339(s)
@@ -113,11 +116,8 @@ impl Wallet {
                     .unwrap_or((i64::MIN, 0))
             };
 
-            // Track exact `(is_foreign, ds_tag, vec_idx)` targets rather than deleting by `t_id`
-            // globally so same-`t_id` equivocation siblings are never collaterally wiped.
             struct Phase2EvictCandidate {
                 ts: (i64, u32),
-                is_foreign: bool,
                 ds_tag: String,
                 vec_idx: usize,
                 t_id: String,
@@ -127,18 +127,6 @@ impl Wallet {
                 for (idx, fp) in fps.iter().enumerate() {
                     candidates.push(Phase2EvictCandidate {
                         ts: parse_ts(&fp.deletable_at),
-                        is_foreign: true,
-                        ds_tag: tag.clone(),
-                        vec_idx: idx,
-                        t_id: fp.t_id.clone(),
-                    });
-                }
-            }
-            for (tag, fps) in &self.known_fingerprints.local_history {
-                for (idx, fp) in fps.iter().enumerate() {
-                    candidates.push(Phase2EvictCandidate {
-                        ts: parse_ts(&fp.deletable_at),
-                        is_foreign: false,
                         ds_tag: tag.clone(),
                         vec_idx: idx,
                         t_id: fp.t_id.clone(),
@@ -146,9 +134,7 @@ impl Wallet {
                 }
             }
             candidates.sort_by(|a, b| {
-                b.is_foreign
-                    .cmp(&a.is_foreign)
-                    .then_with(|| a.ts.cmp(&b.ts))
+                a.ts.cmp(&b.ts)
                     .then_with(|| a.t_id.cmp(&b.t_id))
                     .then_with(|| a.ds_tag.cmp(&b.ds_tag))
                     .then_with(|| a.vec_idx.cmp(&b.vec_idx))
@@ -158,31 +144,11 @@ impl Wallet {
                 String,
                 std::collections::HashSet<usize>,
             > = std::collections::HashMap::new();
-            let mut local_drop: std::collections::HashMap<
-                String,
-                std::collections::HashSet<usize>,
-            > = std::collections::HashMap::new();
             for c in candidates.into_iter().take(target_removal_count) {
-                if c.is_foreign {
-                    foreign_drop.entry(c.ds_tag).or_default().insert(c.vec_idx);
-                } else {
-                    local_drop.entry(c.ds_tag).or_default().insert(c.vec_idx);
-                }
+                foreign_drop.entry(c.ds_tag).or_default().insert(c.vec_idx);
             }
 
             let mut removed_count = 0;
-            for (tag, fps) in self.known_fingerprints.local_history.iter_mut() {
-                if let Some(drop_set) = local_drop.get(tag) {
-                    let before = fps.len();
-                    let mut idx = 0usize;
-                    fps.retain(|_| {
-                        let keep = !drop_set.contains(&idx);
-                        idx += 1;
-                        keep
-                    });
-                    removed_count += before - fps.len();
-                }
-            }
             for (tag, fps) in self.known_fingerprints.foreign_fingerprints.iter_mut() {
                 if let Some(drop_set) = foreign_drop.get(tag) {
                     let before = fps.len();
@@ -197,9 +163,6 @@ impl Wallet {
             }
 
             // Clean up now-empty buckets
-            self.known_fingerprints
-                .local_history
-                .retain(|_, fps| !fps.is_empty());
             self.known_fingerprints
                 .foreign_fingerprints
                 .retain(|_, fps| !fps.is_empty());

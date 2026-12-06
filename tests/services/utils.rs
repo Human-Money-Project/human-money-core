@@ -500,6 +500,7 @@ fn create_base_voucher(creator_id: &str, amount: &str) -> Voucher {
         receiver_commitment_hash: None,
         change_commitment_hash: None,
         genesis_blinding_scalar: None,
+        sender_blinding_scalar: None,
     };
     voucher.transactions.push(init_transaction);
     voucher
@@ -551,6 +552,7 @@ fn test_local_id_after_full_transfer() {
         receiver_commitment_hash: None,
         change_commitment_hash: None,
         genesis_blinding_scalar: None,
+        sender_blinding_scalar: None,
     };
     voucher.transactions.push(transfer_tx);
 
@@ -611,6 +613,7 @@ fn test_local_id_after_split() {
         receiver_commitment_hash: None,
         change_commitment_hash: None,
         genesis_blinding_scalar: None,
+        sender_blinding_scalar: None,
     };
     voucher.transactions.push(split_tx);
 
@@ -690,6 +693,7 @@ fn test_local_id_changes_on_round_trip() {
         receiver_commitment_hash: None,
         change_commitment_hash: None,
         genesis_blinding_scalar: None,
+        sender_blinding_scalar: None,
     };
     voucher.transactions.push(tx_to_bob);
 
@@ -745,6 +749,7 @@ fn test_local_id_changes_on_round_trip() {
         receiver_commitment_hash: None,
         change_commitment_hash: None,
         genesis_blinding_scalar: None,
+        sender_blinding_scalar: None,
     };
     voucher.transactions.push(tx_to_alice);
 

@@ -85,6 +85,7 @@ fn api_app_service_full_conflict_resolution_workflow() {
             local_override: false,
             local_note: None,
             conflict_role: ConflictRole::Witness,
+            origin: Default::default(),
         },
     );
 
@@ -104,6 +105,7 @@ fn api_app_service_full_conflict_resolution_workflow() {
             local_override: false,
             local_note: None,
             conflict_role: ConflictRole::Witness,
+            origin: Default::default(),
         },
     );
 
@@ -247,6 +249,10 @@ fn build_test_v4_spend_tx(
         t_type: t_type.to_string(),
         t_time: t_time.to_string(),
         sender_id: Some(sender_id.to_string()),
+        sender_blinding_scalar: sender_holder_key
+            .blinding_scalar()
+            .ok()
+            .map(|s| bs58::encode(s.to_bytes()).into_string()),
         recipient_id: human_money_core::models::voucher::ANONYMOUS_ID.to_string(),
         amount: amount.to_string(),
         sender_remaining_amount,

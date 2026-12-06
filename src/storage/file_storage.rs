@@ -92,16 +92,18 @@ pub struct StorageUsageSummary {
 }
 
 #[cfg(any(test, feature = "test-utils"))]
-static WRITE_FAULT_ONCE: std::sync::Mutex<Option<(std::thread::ThreadId, String)>> =
-    std::sync::Mutex::new(None);
+thread_local! {
+    static WRITE_FAULT_ONCE: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 /// Test-only fault injection hook: causes the next `FileStorage::write_atomic` call on the
 /// current thread matching `relative_path` to fail once with `StorageError::Io`.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn inject_write_fault_once(relative_path: &str) {
-    if let Ok(mut guard) = WRITE_FAULT_ONCE.lock() {
-        *guard = Some((std::thread::current().id(), relative_path.to_string()));
-    }
+    WRITE_FAULT_ONCE.with(|cell| {
+        *cell.borrow_mut() = Some(relative_path.to_string());
+    });
 }
 
 pub(crate) fn create_dir_all_restricted(path: &Path) -> Result<(), StorageError> {
@@ -392,6 +394,14 @@ impl FileStorage {
         relative_path: impl AsRef<Path>,
         data: &[u8],
     ) -> Result<(), StorageError> {
+        if data.len() > MAX_STORAGE_FILE_BYTES {
+            return Err(StorageError::InvalidFormat(format!(
+                "Payload for {} exceeds maximum storage file size ({} > {} bytes)",
+                relative_path.as_ref().display(),
+                data.len(),
+                MAX_STORAGE_FILE_BYTES
+            )));
+        }
         let dest = self.user_storage_path.join(relative_path.as_ref());
         if let Some(parent) = dest.parent() {
             create_dir_all_restricted(parent)?;
@@ -399,13 +409,16 @@ impl FileStorage {
         #[cfg(any(test, feature = "test-utils"))]
         {
             let rel_str = relative_path.as_ref().to_string_lossy();
-            let tid = std::thread::current().id();
-            if let Ok(mut guard) = WRITE_FAULT_ONCE.lock()
-                && guard.as_ref().is_some_and(|(target_tid, target_rel)| {
-                    *target_tid == tid && *target_rel == rel_str
-                })
-            {
-                *guard = None;
+            let hit = WRITE_FAULT_ONCE.with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                if borrow.as_deref() == Some(rel_str.as_ref()) {
+                    *borrow = None;
+                    true
+                } else {
+                    false
+                }
+            });
+            if hit {
                 return Err(StorageError::Io(format!(
                     "Injected write fault for {} (test-utils)",
                     rel_str

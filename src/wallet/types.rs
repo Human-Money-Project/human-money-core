@@ -142,6 +142,113 @@ impl TransferSummary {
     }
 }
 
+/// Collision-safe accumulator for [`TransferSummary`] keyed by `(standard_uuid, is_test_voucher, summable)`.
+///
+/// Prevents vouchers from unrelated standards with identical `display_currency` labels from being
+/// summed or counted together, while keeping single-standard display keys clean (`"Min"` stays `"Min"`).
+#[derive(Debug, Default)]
+pub struct TransferSummaryBuilder {
+    buckets: HashMap<(String, bool, bool), TransferSummaryBucket>,
+}
+
+#[derive(Debug)]
+struct TransferSummaryBucket {
+    display_currency: String,
+    summable_total: rust_decimal::Decimal,
+    countable_total: u32,
+}
+
+impl TransferSummaryBuilder {
+    pub fn add_voucher_entry(
+        &mut self,
+        standard_uuid: &str,
+        is_test_voucher: bool,
+        display_currency: String,
+        amount: &str,
+        balances_are_summable: bool,
+    ) -> Result<(), crate::Error> {
+        use rust_decimal::Decimal;
+        use std::str::FromStr;
+
+        let key = (
+            standard_uuid.to_string(),
+            is_test_voucher,
+            balances_are_summable,
+        );
+        let bucket = self
+            .buckets
+            .entry(key)
+            .or_insert_with(|| TransferSummaryBucket {
+                display_currency,
+                summable_total: Decimal::ZERO,
+                countable_total: 0,
+            });
+
+        if balances_are_summable {
+            let val = Decimal::from_str(amount).map_err(|e| {
+                crate::Error::Wallet(crate::error::WalletError::InvalidAmount {
+                    reason: format!("Invalid decimal amount in transaction: {}", e),
+                })
+            })?;
+            bucket.summable_total = bucket.summable_total.checked_add(val).ok_or_else(|| {
+                crate::Error::Wallet(crate::error::WalletError::AmountOverflow {
+                    details: "Amount overflow while aggregating received voucher amounts."
+                        .to_string(),
+                })
+            })?;
+        } else {
+            bucket.countable_total = bucket.countable_total.checked_add(1).ok_or_else(|| {
+                crate::Error::Wallet(crate::error::WalletError::AmountOverflow {
+                    details: "Count overflow while aggregating countable items.".to_string(),
+                })
+            })?;
+        }
+        Ok(())
+    }
+
+    pub fn build(self) -> TransferSummary {
+        let mut summable_label_counts: HashMap<String, usize> = HashMap::new();
+        let mut countable_label_counts: HashMap<String, usize> = HashMap::new();
+
+        for ((_, _, summable), bucket) in &self.buckets {
+            if *summable {
+                *summable_label_counts
+                    .entry(bucket.display_currency.clone())
+                    .or_default() += 1;
+            } else {
+                *countable_label_counts
+                    .entry(bucket.display_currency.clone())
+                    .or_default() += 1;
+            }
+        }
+
+        let mut summary = TransferSummary::default();
+        for ((standard_uuid, is_test, summable), bucket) in self.buckets {
+            let counts = if summable {
+                &summable_label_counts
+            } else {
+                &countable_label_counts
+            };
+            let key = if counts.get(&bucket.display_currency).copied().unwrap_or(0) > 1 {
+                let short_id: String = standard_uuid.chars().take(8).collect();
+                let test_tag = if is_test { "-test" } else { "" };
+                format!("{} ({}{})", bucket.display_currency, short_id, test_tag)
+            } else {
+                bucket.display_currency
+            };
+
+            if summable {
+                summary
+                    .summable_amounts
+                    .insert(key, bucket.summable_total.to_string());
+            } else {
+                summary.countable_items.insert(key, bucket.countable_total);
+            }
+        }
+        summary
+    }
+}
+
 /// The result of processing an incoming transaction bundle.
 #[derive(Serialize, Deserialize, Debug, Default)]
 pub struct ProcessBundleResult {
@@ -181,6 +288,9 @@ pub struct InvolvedVoucherInfo {
     pub local_instance_id: String,
     /// The global, immutable ID of the voucher.
     pub voucher_id: String,
+    /// Unique identifier (UUID) of the voucher's standard.
+    #[serde(default)]
+    pub standard_uuid: String,
     /// Human-readable name of the standard (e.g., "Minuto Voucher").
     pub standard_name: String,
     /// Currency unit (e.g., "Minuto", "Gram").
@@ -236,12 +346,27 @@ pub struct CleanupReport {
 }
 
 /// Serves as a type-safe key for aggregating balances.
-/// Distinguishes assets by standard, unit, and test status.
-#[derive(Debug, Clone, Hash, Eq, PartialEq)]
+/// Distinguishes assets strictly by standard UUID and test status.
+#[derive(Debug, Clone)]
 pub struct AssetClass {
     pub standard_uuid: String,
     pub unit: String,
     pub is_test_voucher: bool,
+}
+
+impl PartialEq for AssetClass {
+    fn eq(&self, other: &Self) -> bool {
+        self.standard_uuid == other.standard_uuid && self.is_test_voucher == other.is_test_voucher
+    }
+}
+
+impl Eq for AssetClass {}
+
+impl std::hash::Hash for AssetClass {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.standard_uuid.hash(state);
+        self.is_test_voucher.hash(state);
+    }
 }
 
 /// Represents an aggregated balance for a specific voucher standard and currency unit.
@@ -482,5 +607,41 @@ mod tests {
             Some("30.75")
         );
         assert_eq!(summary.countable_items.get("Bread").copied(), Some(2));
+    }
+
+    #[test]
+    fn test_10_transfer_summary_builder_separates_colliding_display_names_by_standard_uuid() {
+        let mut builder = super::TransferSummaryBuilder::default();
+        builder
+            .add_voucher_entry("11111111-aaaa", false, "Min".into(), "10.00", true)
+            .unwrap();
+        builder
+            .add_voucher_entry("11111111-aaaa", false, "Min".into(), "5.00", true)
+            .unwrap();
+        builder
+            .add_voucher_entry("22222222-bbbb", false, "Min".into(), "7.00", true)
+            .unwrap();
+        builder
+            .add_voucher_entry("33333333-cccc", false, "Bread".into(), "1", false)
+            .unwrap();
+
+        let summary = builder.build();
+        assert_eq!(summary.summable_amounts.len(), 2);
+        assert_eq!(
+            summary
+                .summable_amounts
+                .get("Min (11111111)")
+                .map(String::as_str),
+            Some("15.00")
+        );
+        assert_eq!(
+            summary
+                .summable_amounts
+                .get("Min (22222222)")
+                .map(String::as_str),
+            Some("7.00")
+        );
+        // Non-colliding display label keeps exact key cleanly.
+        assert_eq!(summary.countable_items.get("Bread").copied(), Some(1));
     }
 }

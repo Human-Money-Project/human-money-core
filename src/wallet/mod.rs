@@ -63,6 +63,8 @@ pub struct Wallet {
     /// True when an expiration or protocol-epoch sweep during `Wallet::load`
     /// mutated in-memory voucher statuses that still need persisting to disk.
     pub(crate) needs_lifecycle_persist: bool,
+    /// True when `Wallet::load` detected plausible system clock drift against `WalletSeal`.
+    pub(crate) clock_drift_detected: bool,
 }
 
 impl Wallet {
@@ -72,6 +74,85 @@ impl Wallet {
     // - `reconciliation`: Tier-2 Sync Lock state and historical hop reconciliation
     // - `conflicts`: double-spend proof storage, offline conflict resolution, 30/70 gossip
     // - `queries`: read-only balance, summary, and search helpers
+
+    /// Moves restorable vouchers to `PendingReconciliation` and purges uncompleted local L2
+    /// intents/purchases during recovery/restore so superseded outbound intents cannot replay.
+    pub(crate) fn prepare_for_recovery_restore(&mut self) -> Vec<String> {
+        let mut voucher_ids_to_check = Vec::new();
+        for (id, instance) in &mut self.voucher_store.vouchers {
+            if let Some(restore_status) =
+                crate::wallet::instance::PendingRestoreStatus::from_restorable_status(
+                    &instance.status,
+                )
+            {
+                let has_l2_anchor = instance.voucher.layer2_anchor.is_some();
+                instance.status = crate::wallet::instance::VoucherStatus::PendingReconciliation {
+                    has_l2_anchor,
+                    restore_status,
+                };
+                if has_l2_anchor {
+                    voucher_ids_to_check.push(id.clone());
+                }
+            } else if matches!(
+                instance.status,
+                crate::wallet::instance::VoucherStatus::PendingReconciliation {
+                    has_l2_anchor: true,
+                    ..
+                }
+            ) {
+                voucher_ids_to_check.push(id.clone());
+            }
+        }
+        self.profile.l2_send_intents.clear();
+        self.profile
+            .l2_checkout_purchases
+            .retain(|_, p| p.completed);
+        voucher_ids_to_check
+    }
+
+    /// Checks whether `own_fingerprints`, `local_history`, or `foreign_fingerprints` contain
+    /// cryptographically verified own-ephemeral spend evidence (`t_type != "init"`) for
+    /// `voucher`'s current outgoing tip. Returns `Some((ds_tag, successor_t_id))` if found.
+    pub(crate) fn find_verified_own_spend_evidence(
+        &self,
+        voucher: &crate::models::voucher::Voucher,
+        identity: &crate::models::profile::UserIdentity,
+    ) -> Result<Option<(String, String)>, crate::error::VoucherCoreError> {
+        let last_tx = voucher.transactions.last().ok_or(crate::Error::Wallet(
+            crate::error::WalletError::MissingTransactions,
+        ))?;
+        let ephem_key = self.rederive_secret_seed(voucher, identity)?;
+        let ephem_pub_str = bs58::encode(ephem_key.verifying_key().to_bytes()).into_string();
+        let ds_tag = crate::services::crypto::get_ds_tag(&last_tx.t_id, &ephem_pub_str)?;
+        if let Some(own_fp) = self
+            .own_fingerprints
+            .history
+            .get(&ds_tag)
+            .and_then(|v| v.first())
+        {
+            return Ok(Some((ds_tag, own_fp.t_id.clone())));
+        }
+        let matching = self
+            .known_fingerprints
+            .local_history
+            .get(&ds_tag)
+            .into_iter()
+            .flatten()
+            .chain(
+                self.known_fingerprints
+                    .foreign_fingerprints
+                    .get(&ds_tag)
+                    .into_iter()
+                    .flatten(),
+            )
+            .find(|fp| {
+                !crate::services::conflict_manager::is_init_fingerprint(fp)
+                    && fp.ds_tag == ds_tag
+                    && fp.sender_ephemeral_pub == ephem_pub_str
+                    && crate::services::conflict_manager::verify_fingerprint_signature(fp)
+            });
+        Ok(matching.map(|fp| (ds_tag, fp.t_id.clone())))
+    }
 }
 
 mod l2_intents;

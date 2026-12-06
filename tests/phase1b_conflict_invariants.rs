@@ -19,7 +19,9 @@ use ed25519_dalek::{Signer, SigningKey};
 use human_money_core::app_service::AppService;
 use human_money_core::app_service::checkout::CheckoutChallengeContext;
 use human_money_core::error::VoucherCoreError;
-use human_money_core::models::conflict::{ConflictRole, ProofOfDoubleSpend, TrustStatus};
+use human_money_core::models::conflict::{
+    ConflictRole, ProofOfDoubleSpend, TransactionFingerprint, TrustStatus,
+};
 use human_money_core::models::layer2_api::{
     AnchorManifest, GenesisTicket, LockPubKey, LockReceipt, LockReceiptKind,
 };
@@ -31,7 +33,7 @@ use human_money_core::services::conflict_manager::{
     encrypt_transaction_timestamp,
 };
 use human_money_core::services::crypto::{
-    self, EphemeralKey, decode_bs58_fixed, derive_owned_ephemeral_key, sign_ed25519,
+    self, EphemeralKey, decode_bs58_fixed, derive_owned_ephemeral_key,
 };
 use human_money_core::services::l2_causality::create_output_proof;
 use human_money_core::services::l2_gateway::{self, sign_root_mig_auth};
@@ -132,14 +134,17 @@ fn spend_and_decrypt(
     (next_v, recv_key)
 }
 
-fn build_signed_proof(offender: &UserIdentity, txs: Vec<Transaction>) -> ProofOfDoubleSpend {
+fn build_signed_proof(
+    offender: &UserIdentity,
+    txs: Vec<Transaction>,
+    fingerprints: Vec<TransactionFingerprint>,
+) -> ProofOfDoubleSpend {
     let reporter = &ACTORS.charlie;
     let ds_tag = txs[0].trap_data.as_ref().unwrap().ds_tag.clone();
     let fork_prev = txs[0].prev_hash.clone();
     let proof_id = derive_proof_id(&offender.user_id, &ds_tag).unwrap();
-    let sig = sign_ed25519(&reporter.signing_key, proof_id.as_bytes());
-    ProofOfDoubleSpend {
-        fingerprints: Vec::new(),
+    let mut proof = ProofOfDoubleSpend {
+        fingerprints,
         relay_evidence: None,
         proof_id,
         offender_id: offender.user_id.clone(),
@@ -149,12 +154,18 @@ fn build_signed_proof(offender: &UserIdentity, txs: Vec<Transaction>) -> ProofOf
         deletable_at: (Utc::now() + Duration::days(90)).to_rfc3339(),
         reporter_id: reporter.user_id.clone(),
         report_timestamp: Utc::now().to_rfc3339(),
-        reporter_signature: bs58::encode(sig.to_bytes()).into_string(),
+        reporter_signature: String::new(),
         affected_voucher_name: None,
         voucher_standard_uuid: None,
         resolutions: None,
         non_redeemable_test_voucher: false,
-    }
+    };
+    human_money_core::services::conflict_manager::resign_proof_of_double_spend(
+        &mut proof,
+        &reporter.identity,
+    )
+    .unwrap();
+    proof
 }
 
 #[allow(clippy::type_complexity)]
@@ -297,7 +308,7 @@ fn mint_and_transfer_l2_pair(
     if let Some(c) = clock {
         c.advance("2026-01-01T10:00:00Z");
     }
-    let v0 = hacker
+    let mut v0 = hacker
         .create_new_voucher(
             standards.values().next().unwrap(),
             NewVoucherData {
@@ -315,6 +326,39 @@ fn mint_and_transfer_l2_pair(
             },
             Some(pw),
         )
+        .unwrap();
+    let gsig = human_money_core::test_utils::create_guarantor_signature_with_time(
+        &v0,
+        &ACTORS.male_guarantor.identity,
+        "Martin",
+        "guarantor",
+        "1",
+        &v0.creation_date,
+    );
+    let detached = human_money_core::models::signature::DetachedSignature::new(gsig);
+    let gwallet = setup_in_memory_wallet(&ACTORS.male_guarantor.identity);
+    let gsig_bytes = gwallet
+        .create_detached_signature_response(
+            &ACTORS.male_guarantor.identity,
+            &v0,
+            detached,
+            None,
+            human_money_core::ContainerConfig::Cleartext,
+        )
+        .unwrap();
+    hacker
+        .process_and_attach_signature(&gsig_bytes, standards, None, Some(pw))
+        .unwrap();
+    v0 = hacker
+        .with_wallet(|w| {
+            w.voucher_store
+                .vouchers
+                .values()
+                .find(|inst| inst.voucher.voucher_id == v0.voucher_id)
+                .unwrap()
+                .voucher
+                .clone()
+        })
         .unwrap();
     let init = &v0.transactions[0];
     let root_slot = derive_slot(
@@ -347,9 +391,6 @@ fn mint_and_transfer_l2_pair(
             Some(pw),
         )
         .unwrap();
-    hacker_clone
-        .register_l2_root_mig_sig(&init.t_id, rms, Some(pw))
-        .unwrap();
     let init_causal = hacker
         .with_wallet(|w| w.profile.l2_causal_outputs.get(&init.t_id).cloned())
         .unwrap();
@@ -363,6 +404,9 @@ fn mint_and_transfer_l2_pair(
     clone_wallet.add_voucher_instance("v0-clone".into(), v0.clone(), VoucherStatus::Active);
     hacker_clone
         .flush_wallet_and_seal_for_test(Some(pw))
+        .unwrap();
+    hacker_clone
+        .register_l2_root_mig_sig(&init.t_id, rms, Some(pw))
         .unwrap();
 
     let lid = hacker
@@ -667,17 +711,17 @@ fn test_3b_honest_l2_qc_winner_survives_competing_conflict_and_stays_spendable()
 
         let (mut bob, _) =
             setup_service_with_profile(&dir.path().join("bob"), &ACTORS.bob, "Bob", pw);
-        let mut proof = build_signed_proof(
+        let proof = build_signed_proof(
             &ACTORS.hacker.identity,
             vec![
                 v_a.transactions[1].clone(),
                 v_fork_b.transactions[1].clone(),
             ],
+            vec![
+                create_fingerprint_for_transaction(&v_a.transactions[1], &v_a).unwrap(),
+                create_fingerprint_for_transaction(&v_fork_b.transactions[1], &v_fork_b).unwrap(),
+            ],
         );
-        proof.fingerprints = vec![
-            create_fingerprint_for_transaction(&v_a.transactions[1], &v_a).unwrap(),
-            create_fingerprint_for_transaction(&v_fork_b.transactions[1], &v_fork_b).unwrap(),
-        ];
 
         // 1. Offline proof with forged earlier tx_B must NOT quarantine L2-QC-confirmed v_a
         alice.import_proof(proof, Some(pw)).unwrap();
@@ -791,17 +835,17 @@ fn test_11_two_victim_offline_winner_stays_spendable_while_loser_and_relay_stay_
     );
     drop(clock);
 
-    let mut proof = build_signed_proof(
+    let proof = build_signed_proof(
         hacker,
         vec![
             v_alice.transactions[2].clone(),
             v_bob.transactions[2].clone(),
         ],
+        vec![
+            create_fingerprint_for_transaction(&v_alice.transactions[2], &v_alice).unwrap(),
+            create_fingerprint_for_transaction(&v_bob.transactions[2], &v_bob).unwrap(),
+        ],
     );
-    proof.fingerprints = vec![
-        create_fingerprint_for_transaction(&v_alice.transactions[2], &v_alice).unwrap(),
-        create_fingerprint_for_transaction(&v_bob.transactions[2], &v_bob).unwrap(),
-    ];
 
     // Alice holds ONLY v_alice (Earliest-Wins winner) and imports {tx_alice, tx_bob}
     let mut w_alice = setup_in_memory_wallet(&ACTORS.alice);
@@ -960,8 +1004,11 @@ fn test_4a_proof_admission_cap_enforces_max_conflict_branches() {
     let fp1 = create_fingerprint_for_transaction(&hack_tx1, &m1).unwrap();
     let fp2 = create_fingerprint_for_transaction(&hack_tx2, &m2).unwrap();
 
-    let mut cap16 = build_signed_proof(hacker, vec![hack_tx1.clone(), hack_tx2]);
-    cap16.fingerprints = vec![fp1.clone(), fp2];
+    let mut cap16 = build_signed_proof(
+        hacker,
+        vec![hack_tx1.clone(), hack_tx2],
+        vec![fp1.clone(), fp2],
+    );
     for i in 2..MAX_CONFLICT_BRANCHES {
         let tid = crypto::get_hash(format!("branch-{i}"));
         let fp_i = make_framed_fp(hacker, &hack_k, &hack_tx1, &fp1, &tid);
@@ -970,6 +1017,11 @@ fn test_4a_proof_admission_cap_enforces_max_conflict_branches() {
             .push(make_gossip_placeholder(&hack_tx1.prev_hash, &fp_i));
         cap16.fingerprints.push(fp_i);
     }
+    human_money_core::services::conflict_manager::resign_proof_of_double_spend(
+        &mut cap16,
+        &ACTORS.charlie.identity,
+    )
+    .unwrap();
     let mut w_cap = setup_in_memory_wallet(&ACTORS.bob);
     w_cap
         .import_proof(cap16.clone())
@@ -982,6 +1034,11 @@ fn test_4a_proof_admission_cap_enforces_max_conflict_branches() {
         .conflicting_transactions
         .push(make_gossip_placeholder(&hack_tx1.prev_hash, &extra_fp));
     cap17.fingerprints.push(extra_fp);
+    human_money_core::services::conflict_manager::resign_proof_of_double_spend(
+        &mut cap17,
+        &ACTORS.charlie.identity,
+    )
+    .unwrap();
     let err = w_cap
         .import_proof(cap17)
         .expect_err("17th branch must exceed admission cap");
@@ -1079,8 +1136,7 @@ fn test_4b_cross_voucher_tid_framing_leaves_unrelated_vouchers_clean() {
         make_gossip_placeholder(&hack_tx1.prev_hash, &framed_fps[3]),
         make_gossip_placeholder(&hack_tx1.prev_hash, &framed_fps[4]),
     ];
-    let mut exploit_proof = build_signed_proof(hacker, framed_txs);
-    exploit_proof.fingerprints = framed_fps;
+    let exploit_proof = build_signed_proof(hacker, framed_txs, framed_fps);
 
     let mut w_bob = setup_in_memory_wallet(&ACTORS.bob);
     w_bob.add_voucher_instance("v1".into(), v1.clone(), VoucherStatus::Active);
@@ -1172,6 +1228,7 @@ fn single_sided_offline_witness_proof_blocks_until_local_override() {
             local_override: false,
             local_note: None,
             conflict_role: ConflictRole::Witness,
+            origin: Default::default(),
         },
     );
 

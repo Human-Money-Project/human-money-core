@@ -35,6 +35,12 @@ fn resign_role_transaction(
     tx.receiver_commitment_hash = Some(crypto::get_hash(commit_pt.compress().as_bytes()));
     tx.trap_data = None;
     tx.privacy_guard = None;
+    if tx.t_type != "init" && tx.sender_id.is_some() && tx.sender_blinding_scalar.is_none() {
+        tx.sender_blinding_scalar = input
+            .blinding_scalar()
+            .ok()
+            .map(|s| bs58::encode(s.to_bytes()).into_string());
+    }
     tx.t_id.clear();
     tx.layer2_signature = None;
     tx.sender_identity_signature = None;
@@ -178,62 +184,23 @@ fn attach_proof_evidence(
 #[test]
 fn test_integration_detects_victim_role() {
     // --- 1. Setup ---
-    let dir_alice = tempdir().unwrap();
-    let alice = &ACTORS.alice;
-    let (mut service_alice, _) =
-        test_utils::setup_service_with_profile(dir_alice.path(), alice, "Alice", "pwd");
-    service_alice.unlock_session("pwd", 60).unwrap();
-    let id_alice = service_alice
-        .with_wallet(|w| w.get_user_id().to_string())
-        .unwrap();
+    let (
+        _dir_alice,
+        _dir_bob,
+        mut service_alice,
+        mut service_bob,
+        id_alice,
+        id_bob,
+        standards_map,
+        voucher_base,
+    ) = setup_alice_and_bob_with_bob_voucher();
 
-    let freetaler_toml = human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML.clone();
-    let (standard, _) = (&REGULAR_TEST_STANDARD.0, &REGULAR_TEST_STANDARD.1);
-    let mut standards_map = HashMap::new();
-    standards_map.insert(
-        standard.immutable.identity.uuid.clone(),
-        freetaler_toml.clone(),
-    );
-
-    // --- 2. Alice receives a voucher (V1) ---
-    service_alice
-        .create_new_voucher(
-            &freetaler_toml,
-            NewVoucherData {
-                nominal_value: ValueDefinition {
-                    amount: "100".to_string(),
-                    ..Default::default()
-                },
-                creator_profile: PublicProfile {
-                    id: Some(id_alice.clone()),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            Some("pwd"),
-        )
-        .unwrap();
-
-    let alice_v_id = service_alice
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
-        .unwrap()[0]
-        .local_instance_id
-        .clone();
-
-    // Retrieve data for the proof
-    let (wallet_alice, identity_alice) = service_alice.get_unlocked_mut_for_test();
-    let voucher_base = wallet_alice
-        .voucher_store
-        .vouchers
-        .get(&alice_v_id)
-        .unwrap()
-        .voucher
-        .clone();
+    // Retrieve data for the proof (Bob is the creator/double-spender; Alice is the victim)
+    let identity_bob = service_bob.get_unlocked_mut_for_test().1;
     let prev_tx = voucher_base.transactions.last().unwrap();
     let prev_tx_hash = prev_tx.t_id.clone();
-    let alice_holder_key =
-        test_utils::derive_holder_key(&voucher_base, &identity_alice.signing_key);
-    let alice_holder_pub = bs58::encode(alice_holder_key.verifying_key().to_bytes()).into_string();
+    let bob_holder_key = test_utils::derive_holder_key(&voucher_base, &identity_bob.signing_key);
+    let bob_holder_pub = bs58::encode(bob_holder_key.verifying_key().to_bytes()).into_string();
 
     // --- 3. Simulate proof of an EARLIER transfer to Charlie ---
     let time_early = (Utc::now() - Duration::hours(1)).to_rfc3339();
@@ -241,10 +208,10 @@ fn test_integration_detects_victim_role() {
         prev_hash: prev_tx_hash.clone(),
         t_type: "transfer".to_string(),
         t_time: time_early,
-        sender_id: Some(id_alice.clone()),
+        sender_id: Some(id_bob.clone()),
         recipient_id: human_money_core::models::voucher::ANONYMOUS_ID.to_string(),
         amount: "100".to_string(),
-        sender_ephemeral_pub: Some(alice_holder_pub.clone()),
+        sender_ephemeral_pub: Some(bob_holder_pub.clone()),
         ..Default::default()
     };
     let v_id = human_money_core::services::l2_gateway::calculate_layer2_voucher_id(
@@ -252,41 +219,55 @@ fn test_integration_detects_victim_role() {
     )
     .unwrap();
     // Fixture hardening (AUDIT-01-F05): attach valid SST shards bound to the
-    // claimed offender (Alice) BEFORE signing, so the proof passes both the
+    // claimed offender (Bob) BEFORE signing, so the proof passes both the
     // layer2 digest check and the attribution verification.
     let tx_early = resign_role_transaction(
         tx_early_raw,
-        &identity_alice.signing_key,
+        &identity_bob.signing_key,
         &v_id,
-        Some(&alice_holder_key),
+        Some(&bob_holder_key),
         &ACTORS.charlie.user_id.clone(), // Use a real actor for valid DID format
     );
 
-    // Build the LOSING fork transaction (late spend by Alice).
+    // Build the LOSING fork transaction (late spend by Bob to Alice).
     let tx_late_raw = Transaction {
         prev_hash: prev_tx_hash.clone(),
         t_type: "transfer".to_string(),
         t_time: Utc::now().to_rfc3339(),
-        sender_id: Some(id_alice.clone()),
+        sender_id: Some(id_bob.clone()),
         recipient_id: human_money_core::models::voucher::ANONYMOUS_ID.to_string(),
         amount: "100".to_string(),
-        sender_ephemeral_pub: Some(alice_holder_pub.clone()),
+        sender_ephemeral_pub: Some(bob_holder_pub.clone()),
         ..Default::default()
     };
     let tx_late = resign_role_transaction(
         tx_late_raw,
-        &identity_alice.signing_key,
+        &identity_bob.signing_key,
         &v_id,
-        Some(&alice_holder_key),
-        &ACTORS.charlie.user_id.clone(),
+        Some(&bob_holder_key),
+        &id_alice,
     );
+
+    // Deliver losing spend to Alice first.
+    let mut v_late = voucher_base.clone();
+    v_late.transactions.push(tx_late.clone());
+    let bundle_late =
+        test_utils::create_test_bundle(identity_bob, vec![v_late], &id_alice, None).unwrap();
+    service_alice
+        .receive_bundle(&bundle_late, &standards_map, None, Some("pwd"), false)
+        .unwrap();
+    let alice_v_id = service_alice
+        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .unwrap()[0]
+        .local_instance_id
+        .clone();
 
     // SECURITY: proofs must be properly signed and internally consistent
     // (import_proof enforces structure, reporter signature and proof-id).
     let ds_tag = tx_early.trap_data.as_ref().unwrap().ds_tag.clone();
     let mut genuine_proof =
         human_money_core::services::conflict_manager::create_proof_of_double_spend(
-            id_alice.clone(),
+            id_bob.clone(),
             prev_tx_hash.clone(),
             ds_tag,
             vec![tx_early.clone(), tx_late.clone()],
@@ -300,16 +281,20 @@ fn test_integration_detects_victim_role() {
         &voucher_base,
         &tx_early,
         &tx_late,
-        service_alice.get_unlocked_mut_for_test().1,
-        &alice_holder_key,
+        service_bob.get_unlocked_mut_for_test().1,
+        &bob_holder_key,
     );
+    human_money_core::services::conflict_manager::resign_proof_of_double_spend(
+        &mut genuine_proof,
+        &ACTORS.charlie.identity,
+    )
+    .unwrap();
     let test_proof_id = genuine_proof.proof_id.clone();
 
-    // --- 4. Alice must first have the losing transaction locally (quarantined), so import_proof identifies Victim ---
+    // --- 4. Mark Alice's losing branch locally Quarantined before import_proof ---
     {
         let (wallet, _) = service_alice.get_unlocked_mut_for_test();
         let instance = wallet.voucher_store.vouchers.get_mut(&alice_v_id).unwrap();
-        instance.voucher.transactions.push(tx_late);
         instance.status = VoucherStatus::Quarantined {
             reason: "test".to_string(),
         };
@@ -586,6 +571,11 @@ fn test_integration_detects_victim_role_on_loser_only() {
         service_bob.get_unlocked_mut_for_test().1,
         &bob_holder_key,
     );
+    human_money_core::services::conflict_manager::resign_proof_of_double_spend(
+        &mut genuine_proof,
+        &ACTORS.charlie.identity,
+    )
+    .unwrap();
     let test_proof_id = genuine_proof.proof_id.clone();
 
     // --- 6. Import proof into Alice ---

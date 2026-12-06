@@ -33,6 +33,9 @@ use crate::models::conflict::TrustStatus;
 /// let provider = NoopTrustProvider;
 /// assert!(matches!(provider.check_reputation("did:key:z..."), TrustStatus::Clean));
 /// ```
+// DESIGN INTENT (not a vulnerability): `TrustProvider` is an app-injected read-only trait;
+// Core remains decoupled from network/WoT graph traversal and fails open (`Clean` in `NoopTrustProvider`)
+// when no social trust provider is wired.
 pub trait TrustProvider: Send + Sync {
     /// Returns the trust status for `subject_id`.
     ///

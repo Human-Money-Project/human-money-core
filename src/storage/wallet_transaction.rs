@@ -886,9 +886,24 @@ impl WalletTransaction {
         for (name, bytes) in &self.undo.files {
             let path = storage.user_storage_path.join(name);
             // An unchanged old seal need not be rewritten when the failing
-            // storage operation itself was a seal replacement. This also makes
-            // repeat recovery cheap while preserving fail-closed read errors.
-            if !path.try_exists()? || read_bounded(&path, MAX_FILE_BYTES)? != bytes.0 {
+            // storage operation itself was a seal replacement. Using symlink_metadata
+            // first keeps symlinks fail-closed while letting oversized broken files
+            // (>16 MiB) be overwritten instead of bricking recovery.
+            let needs_write = match fs::symlink_metadata(&path) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+                Err(err) => return Err(StorageError::from(err)),
+                Ok(meta) => {
+                    if !meta.file_type().is_file() {
+                        return Err(invalid("expected a regular file"));
+                    }
+                    if meta.len() != bytes.0.len() as u64 {
+                        true
+                    } else {
+                        read_bounded(&path, MAX_FILE_BYTES)? != bytes.0
+                    }
+                }
+            };
+            if needs_write {
                 storage.write_atomic(name, &bytes.0)?;
             }
             checkpoint(&format!("recover:{name}"));
@@ -1019,6 +1034,9 @@ mod tests {
                     .expect("proofs"),
             )
             .expect("seed proofs");
+        service
+            .repair_integrity(Some(PASSWORD))
+            .expect("sync integrity");
         service.logout();
         fs::write(base.join(FOLDER), &profile.folder_name).expect("folder");
         profile.folder_name
@@ -1713,6 +1731,75 @@ mod tests {
             matches!(missing_err, StorageError::AuthenticationFailed),
             "missing disk profile.enc during fallback must yield AuthenticationFailed, got: {missing_err:?}"
         );
+        drop(guard);
+    }
+
+    #[test]
+    fn test_write_atomic_rejects_oversized_payload_before_clobber() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = FileStorage::new(dir.path().to_path_buf());
+        storage
+            .write_atomic("vouchers.enc", b"original-ok")
+            .unwrap();
+
+        let oversized = vec![0x41u8; crate::storage::file_storage::MAX_STORAGE_FILE_BYTES + 1];
+        let err = storage
+            .write_atomic("vouchers.enc", &oversized)
+            .unwrap_err();
+        assert!(
+            matches!(err, StorageError::InvalidFormat(_)),
+            "oversized write_atomic must fail closed with InvalidFormat, got {err:?}"
+        );
+        assert_eq!(
+            fs::read(dir.path().join("vouchers.enc")).unwrap(),
+            b"original-ok",
+            "existing file must stay untouched when write_atomic rejects oversized payload"
+        );
+    }
+
+    #[test]
+    fn test_recover_overwrites_oversized_disk_file_without_16mib_brick_and_rejects_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = fixture(dir.path());
+        let profile_dir = dir.path().join(&folder);
+        let storage = FileStorage::new(profile_dir.clone());
+        let auth = AuthMethod::Password(PASSWORD);
+        let guard = crate::storage::WalletLockGuard::new(&storage).unwrap();
+
+        let original_vouchers = fs::read(profile_dir.join("vouchers.enc")).unwrap();
+        let tx = storage.begin_wallet_transaction(&auth).unwrap();
+        assert!(!tx.undo.id.is_empty());
+        drop(tx);
+
+        // Simulate an oversized >16 MiB disk file left before rollback.
+        let mut big = Vec::with_capacity(MAX_FILE_BYTES + 32);
+        big.resize(MAX_FILE_BYTES + 32, b'X');
+        fs::write(profile_dir.join("vouchers.enc"), &big).unwrap();
+
+        let recovered = storage.recover_wallet_transaction(&auth).unwrap();
+        assert!(recovered, "uncommitted journal should roll back");
+        assert_eq!(
+            fs::read(profile_dir.join("vouchers.enc")).unwrap(),
+            original_vouchers,
+            "recover must restore original vouchers.enc even when on-disk file exceeded 16 MiB"
+        );
+
+        // Positive security baseline: symlink in wallet dir must still fail closed.
+        #[cfg(unix)]
+        {
+            let tx2 = storage.begin_wallet_transaction(&auth).unwrap();
+            assert!(!tx2.undo.id.is_empty());
+            drop(tx2);
+            let decoy = dir.path().join("outside.enc");
+            fs::write(&decoy, b"short").unwrap();
+            fs::remove_file(profile_dir.join("vouchers.enc")).unwrap();
+            std::os::unix::fs::symlink(&decoy, profile_dir.join("vouchers.enc")).unwrap();
+            let err = storage.recover_wallet_transaction(&auth).unwrap_err();
+            assert!(
+                matches!(err, StorageError::StateConflict(_)),
+                "recover must reject symlink target with StateConflict, got {err:?}"
+            );
+        }
         drop(guard);
     }
 }

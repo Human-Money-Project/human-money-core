@@ -342,6 +342,10 @@ pub enum TxCommand {
         #[arg(long)]
         with_l2_intents: Option<u32>,
 
+        /// Send strictly offline without staging Sync Lock intents even for L2-anchored vouchers.
+        #[arg(long)]
+        offline_only: bool,
+
         /// Extra standard files to load and verify alongside discovered standards.
         #[arg(long)]
         standard_file: Vec<PathBuf>,
@@ -1020,6 +1024,7 @@ pub fn handle_tx(ctx: &CliContext, cmd: TxCommand) -> Result<()> {
             recipient_password,
             privacy_mode,
             with_l2_intents,
+            offline_only,
             standard_file,
             ..
         } => {
@@ -1081,7 +1086,25 @@ pub fn handle_tx(ctx: &CliContext, cmd: TxCommand) -> Result<()> {
                 contact_card_json: None,
             };
 
-            let create_res = match with_l2_intents {
+            let has_anchored_source = app
+                .with_wallet(|w| {
+                    request.sources.iter().any(|s| {
+                        w.voucher_store
+                            .vouchers
+                            .get(&s.local_instance_id)
+                            .is_some_and(|v| v.voucher.layer2_anchor.is_some())
+                    })
+                })
+                .unwrap_or(false);
+            let effective_pow = match (with_l2_intents, offline_only, has_anchored_source) {
+                (Some(bits), _, _) => Some(bits),
+                (None, false, true) => {
+                    Some(human_money_core::services::l2_gateway::DEFAULT_LOCK_POW_BASE_BITS)
+                }
+                _ => None,
+            };
+
+            let create_res = match effective_pow {
                 Some(pow_base_bits) => app
                     .create_transfer_bundle_with_l2_intents(
                         request,

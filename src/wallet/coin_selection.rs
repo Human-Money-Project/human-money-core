@@ -419,7 +419,11 @@ fn rank_vouchers_internal(
         {
             continue;
         }
-        if inst.voucher.hop_depth() >= crate::models::voucher::MAX_PATH_DEPTH {
+        let hop_depth = inst.voucher.hop_depth();
+        if hop_depth >= crate::models::voucher::MAX_PATH_DEPTH
+            || (hop_depth + 1 == crate::models::voucher::MAX_PATH_DEPTH
+                && (recipient_id.is_empty() || !inst.voucher.is_to_creator(recipient_id)))
+        {
             continue;
         }
         if inst
@@ -836,14 +840,51 @@ pub fn prepare_transfer_with_rules(
             });
         }
 
-        // Fallback C: Largest-first Greedy-Split
+        // Fallback C1: Non-splittable vouchers first (by ranked order) to avoid wasting splits early.
+        let ranked_non_split_first =
+            partition_non_splittable_first(&ranked, &can_split, standard_rules);
         selected_opt = run_greedy_split(
-            &by_amount_desc,
+            &ranked_non_split_first,
             target,
             max_per_bundle,
             &can_split,
             standard_rules,
-        );
+        )
+        // Fallback C2: Largest-first Greedy-Split (both raw and non-splittable-first)
+        .or_else(|| {
+            run_greedy_split(
+                &by_amount_desc,
+                target,
+                max_per_bundle,
+                &can_split,
+                standard_rules,
+            )
+        })
+        .or_else(|| {
+            let desc_non_split_first =
+                partition_non_splittable_first(&by_amount_desc, &can_split, standard_rules);
+            run_greedy_split(
+                &desc_non_split_first,
+                target,
+                max_per_bundle,
+                &can_split,
+                standard_rules,
+            )
+        })
+        // Fallback C3: Smallest-first non-splittable-first Greedy-Split
+        .or_else(|| {
+            let mut by_amount_asc = by_amount_desc;
+            by_amount_asc.reverse();
+            let asc_non_split_first =
+                partition_non_splittable_first(&by_amount_asc, &can_split, standard_rules);
+            run_greedy_split(
+                &asc_non_split_first,
+                target,
+                max_per_bundle,
+                &can_split,
+                standard_rules,
+            )
+        });
     }
 
     let Some(selected) = selected_opt else {
@@ -930,6 +971,26 @@ fn run_greedy_split(
         }
     }
     (acc >= target).then_some(selected)
+}
+
+fn partition_non_splittable_first(
+    items: &[RankedVoucher],
+    can_split: &dyn Fn(&str) -> bool,
+    standard_rules: Option<&HashMap<String, StandardSelectionRules>>,
+) -> Vec<RankedVoucher> {
+    let is_splittable = |r: &RankedVoucher| {
+        can_split(&r.local_instance_id)
+            && standard_rules
+                .and_then(|m| m.get(&r.standard_uuid))
+                .is_none_or(|sr| sr.allow_partial_transfers)
+    };
+    let mut non_splittable: Vec<RankedVoucher> = items
+        .iter()
+        .filter(|r| !is_splittable(r))
+        .cloned()
+        .collect();
+    non_splittable.extend(items.iter().filter(|r| is_splittable(r)).cloned());
+    non_splittable
 }
 
 /// Runs Stage 1 (ExactMatch) and Stage 2 (SubsetExact) on a sorted `ranked` list for `target`.
@@ -2529,5 +2590,95 @@ mod tests {
             crate::error::VoucherCoreError::InsufficientFunds { available, needed }
                 if available == dec!(66) && needed == dec!(25)
         ));
+    }
+
+    #[test]
+    fn test_6_coin_selection_excludes_hop_255_for_non_creator_allows_for_creator() {
+        use crate::test_utils::{ACTORS, setup_in_memory_wallet};
+
+        let alice = &ACTORS.alice.identity;
+        let bob = &ACTORS.bob.identity;
+        let charlie = &ACTORS.charlie.identity;
+        let mut wallet = setup_in_memory_wallet(bob);
+
+        let mut v = make_test_voucher("hop255", "std-hop255", "50.00", Some(&alice.user_id));
+        v.transactions.clear();
+        for i in 0..crate::models::voucher::MAX_PATH_DEPTH {
+            let mut tx = crate::Transaction::default();
+            tx.t_type = if i == 0 { "init" } else { "transfer" }.to_string();
+            tx.amount = "50.00".to_string();
+            tx.t_time = "2025-01-01T00:00:00Z".to_string();
+            v.transactions.push(tx);
+        }
+        assert_eq!(v.hop_depth(), 255);
+        wallet.add_voucher_instance(
+            "hop255".into(),
+            v,
+            crate::wallet::instance::VoucherStatus::Active,
+        );
+
+        // Non-creator target (charlie) cannot receive a normal transfer at hop 256 -> excluded.
+        let non_creator_err =
+            prepare_transfer(&wallet, dec!(50), Some("std-hop255"), &charlie.user_id).unwrap_err();
+        assert!(
+            matches!(
+                non_creator_err,
+                crate::error::VoucherCoreError::Wallet(crate::error::WalletError::InvalidAmount { ref reason })
+                    if reason.contains("No active vouchers available")
+            ),
+            "hop_depth == 255 voucher MUST be excluded for non-creator targets, got: {non_creator_err:?}"
+        );
+
+        // Creator target (alice) CAN redeem at hop 256 -> selected.
+        let creator_plan = prepare_transfer(&wallet, dec!(50), Some("std-hop255"), &alice.user_id)
+            .expect("hop_depth == 255 voucher MUST remain selectable for creator redeem");
+        assert_eq!(creator_plan.selected.len(), 1);
+        assert_eq!(creator_plan.selected[0].local_instance_id, "hop255");
+    }
+
+    #[test]
+    fn test_s3_5_coin_selection_non_splittable_first_fallback_succeeds() {
+        use crate::test_utils::{ACTORS, setup_in_memory_wallet};
+
+        let alice = &ACTORS.alice.identity;
+        let bob = &ACTORS.bob.identity;
+        let mut wallet = setup_in_memory_wallet(alice);
+
+        // Higher-score splittable voucher (0 hops, soonest expiry? No: give splittable sooner expiry so it ranks first!)
+        let mut splittable_80 = make_test_voucher("split-80", "std-s35", "80.00", None);
+        splittable_80.valid_until = "2027-01-01T00:00:00Z".to_string();
+        wallet.add_voucher_instance(
+            "split-80".into(),
+            splittable_80,
+            crate::wallet::instance::VoucherStatus::Active,
+        );
+
+        // Lower-score non-splittable voucher (128 transactions -> >= CONSOLIDATION_ZONE_THRESHOLD, later expiry)
+        let mut non_split_80 = make_test_voucher("nonsplit-80", "std-s35", "80.00", None);
+        non_split_80.valid_until = "2029-01-01T00:00:00Z".to_string();
+        for _ in 0..crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD {
+            let mut tx = crate::Transaction::default();
+            tx.t_type = "transfer".to_string();
+            tx.amount = "80.00".to_string();
+            tx.t_time = "2025-01-01T00:00:00Z".to_string();
+            non_split_80.transactions.push(tx);
+        }
+        wallet.add_voucher_instance(
+            "nonsplit-80".into(),
+            non_split_80,
+            crate::wallet::instance::VoucherStatus::Active,
+        );
+
+        // Target 100.00: only solvable by picking nonsplit-80 first (full 80) + splitting split-80 for 20.
+        let plan = prepare_transfer(&wallet, dec!(100), Some("std-s35"), &bob.user_id).expect(
+            "partition_non_splittable_first fallback MUST solve 80(non-split) + 80(split) for 100",
+        );
+        assert_plan_covers_target(&plan, dec!(100), None);
+        let picked_ids: Vec<&str> = plan
+            .selected
+            .iter()
+            .map(|r| r.local_instance_id.as_str())
+            .collect();
+        assert_eq!(picked_ids, vec!["nonsplit-80", "split-80"]);
     }
 }

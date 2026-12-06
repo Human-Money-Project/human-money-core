@@ -150,8 +150,9 @@ impl AppService {
         F: Fn(&str) -> bool,
     {
         self.require_access_mode(AccessMode::ReceiveOnly, password)?;
-        self.with_transactional_mut(password, |temp_wallet, _, _, _| {
-            match temp_wallet.import_proof_with_priority(proof, &is_trusted) {
+        self.with_transactional_mut(password, |temp_wallet, identity, _, _| {
+            match temp_wallet.import_proof_with_priority_and_identity(proof, &is_trusted, identity)
+            {
                 Ok(outcome) => TransactionOutcome::Commit(outcome),
                 Err(e) => TransactionOutcome::Rollback(e),
             }

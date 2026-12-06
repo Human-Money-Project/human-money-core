@@ -228,24 +228,72 @@ fn test_wallet_integrity_invalid_signature() {
     let folder_name = &profiles[0].folder_name;
     let wallet_path = base_path.join(folder_name);
 
-    // 2. Manipulate Integrity Record (break signature)
+    // 2. Manipulate Integrity Record v1 payload so that the signature breaks (keeping version == 1).
     let integrity_file = wallet_path.join("storage_integrity.json");
     let content = fs::read_to_string(&integrity_file).unwrap();
 
-    // We manipulate the payload so that the signature breaks.
-    let manipulated = content
-        .replace("\"version\": 1", "\"version\": 2")
-        .replace("\"version\":1", "\"version\":2");
+    let mut parsed: serde_json::Value = serde_json::from_str(&content).unwrap();
+    parsed["payload"]["seal_hash"] = serde_json::json!("tampered-seal-hash-v1");
+    let manipulated = serde_json::to_string_pretty(&parsed).unwrap();
 
-    assert_ne!(
-        content, manipulated,
-        "Integrity Record manipulation failed - string matching issue?"
-    );
-    fs::write(integrity_file, manipulated).unwrap();
+    assert_ne!(content, manipulated, "Integrity Record manipulation failed");
+    fs::write(&integrity_file, manipulated).unwrap();
 
     // 3. Check - should report InvalidSignature
     let report = app.check_integrity(Some(password)).unwrap();
     assert_eq!(report, IntegrityReport::InvalidSignature);
+
+    // 4. Future format version (> 1) must surface UnsupportedFutureFormat instead of InvalidSignature.
+    parsed["payload"]["version"] = serde_json::json!(2);
+    fs::write(
+        &integrity_file,
+        serde_json::to_string_pretty(&parsed).unwrap(),
+    )
+    .unwrap();
+    let future_err = app.check_integrity(Some(password)).unwrap_err();
+    assert!(matches!(
+        future_err,
+        human_money_core::Error::UnsupportedFutureFormat {
+            ref component,
+            found: 2,
+            max_supported: 1,
+        } if component == "storage_integrity"
+    ));
+}
+
+#[test]
+fn test_check_integrity_missing_both_integrity_and_seal_fails_closed() {
+    let dir = tempdir().unwrap();
+    let base_path = dir.path();
+    let mut app = AppService::new(base_path).unwrap();
+    let mnemonic = AppService::generate_mnemonic(12, MnemonicLanguage::English).unwrap();
+    let password = "test-password";
+
+    app.create_profile(
+        "MissingBoth",
+        &mnemonic,
+        None,
+        password,
+        MnemonicLanguage::English,
+        "test-device".to_string(),
+        true,
+        human_money_core::ProfileCreationOrigin::Fresh,
+    )
+    .unwrap();
+
+    let folder = app.active_profile_folder_name().unwrap();
+    let wallet_path = base_path.join(&folder);
+    fs::remove_file(wallet_path.join("storage_integrity.json")).unwrap();
+    fs::remove_file(wallet_path.join("seal.enc")).unwrap();
+
+    let err = app.check_integrity(Some(password)).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            human_money_core::Error::Storage(human_money_core::StorageError::IntegrityViolation(_))
+        ),
+        "missing both storage_integrity.json and seal.enc must fail closed with IntegrityViolation, got: {err:?}"
+    );
 }
 
 #[test]

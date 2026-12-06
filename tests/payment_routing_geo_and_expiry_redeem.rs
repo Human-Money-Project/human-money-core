@@ -1018,6 +1018,7 @@ fn create_backdated_signed_voucher(
         change_ephemeral_pub_hash: None,
         change_commitment_hash: None,
         genesis_blinding_scalar: None,
+        sender_blinding_scalar: None,
         sender_identity_signature: None,
     };
 

@@ -181,6 +181,28 @@ fn setup_pos_fixture(dir: &Path) -> TestPoSFixture {
             Some(sender_pw),
         )
         .unwrap();
+    let gsig = test_utils::create_guarantor_signature_with_time(
+        &voucher,
+        &ACTORS.male_guarantor.identity,
+        "Martin",
+        "guarantor",
+        "1",
+        &voucher.creation_date,
+    );
+    let detached = human_money_core::models::signature::DetachedSignature::new(gsig);
+    let gwallet = test_utils::setup_in_memory_wallet(&ACTORS.male_guarantor.identity);
+    let gsig_bytes = gwallet
+        .create_detached_signature_response(
+            &ACTORS.male_guarantor.identity,
+            &voucher,
+            detached,
+            None,
+            human_money_core::ContainerConfig::Cleartext,
+        )
+        .unwrap();
+    sender
+        .process_and_attach_signature(&gsig_bytes, &standards, None, Some(sender_pw))
+        .unwrap();
     let init = &voucher.transactions[0];
     let root_slot = derive_slot(
         &anchor_id,

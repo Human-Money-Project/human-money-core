@@ -123,6 +123,24 @@ pub struct VoucherInstance {
     // pub current_secret_seed: Option<String>,
 }
 
+impl VoucherInstance {
+    /// Returns the effective lifecycle status at `now` (`Utc::now()` when `None`).
+    ///
+    /// Dynamically treats overdue `Active` or `Incomplete` instances as `VoucherStatus::Expired`
+    /// even when no login sweep ran (e.g., long-running sessions or skipped sweeps under drift).
+    pub fn effective_status(&self, now: Option<&str>) -> VoucherStatus {
+        if matches!(
+            self.status,
+            VoucherStatus::Active | VoucherStatus::Incomplete { .. }
+        ) && self.voucher.is_expired(now)
+        {
+            VoucherStatus::Expired
+        } else {
+            self.status.clone()
+        }
+    }
+}
+
 impl Wallet {
     pub fn add_voucher_instance(
         &mut self,

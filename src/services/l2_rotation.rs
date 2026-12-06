@@ -243,8 +243,12 @@ pub fn evaluate_cosigner_veto_reason(
         return None;
     }
 
-    if proposal.new_threshold < prev_manifest.threshold {
-        return Some("proposal lowers committee threshold without cosigner co-signature");
+    if proposal.new_threshold != prev_manifest.threshold {
+        return Some("proposal alters committee threshold without cosigner co-signature");
+    }
+
+    if verify_nomination_binding(prev_manifest, proposal).is_err() {
+        return Some("nomination binding violation or unconsented seat expansion");
     }
 
     let role = NominatedBy::Cosigner(cosigner_index);
@@ -264,19 +268,28 @@ pub fn evaluate_cosigner_veto_reason(
             .all(|ns| prev_seats.iter().any(|ps| ps.same_identity(ns)));
     if !seats_unchanged {
         // Check whether a purely standby promotion from the co-signer's own standby list explains the delta
-        if verify_nomination_binding(prev_manifest, proposal).is_ok() {
-            let valid_standby_only = next_seats.iter().all(|s| {
-                prev_seats.iter().any(|ps| ps.same_identity(s))
-                    || prev_manifest
-                        .successors
-                        .iter()
-                        .any(|succ| succ.same_identity(s) && succ.nominated_by == role)
-            }) && next_seats.len() == prev_seats.len();
-            if !valid_standby_only {
-                return Some("unauthorized modification of cosigner-nominated server seat");
-            }
-        } else {
-            return Some("nomination binding violation on cosigner seat");
+        let valid_standby_only = next_seats.iter().all(|s| {
+            prev_seats.iter().any(|ps| ps.same_identity(s))
+                || prev_manifest
+                    .successors
+                    .iter()
+                    .any(|succ| succ.same_identity(s) && succ.nominated_by == role)
+        }) && next_seats.len() == prev_seats.len();
+        if !valid_standby_only {
+            return Some("unauthorized modification of cosigner-nominated server seat");
+        }
+    }
+
+    // #12: Auto-veto any unconsented foreign seat additions (e.g., Creator expanding own seats).
+    for srv in &proposal.new_servers {
+        if srv.nominated_by != role
+            && !prev_manifest.servers.iter().any(|ps| ps.same_identity(srv))
+            && !prev_manifest
+                .successors
+                .iter()
+                .any(|succ| succ.same_identity(srv) && succ.nominated_by == srv.nominated_by)
+        {
+            return Some("unconsented expansion or addition of foreign server seat");
         }
     }
     None
@@ -463,6 +476,91 @@ mod tests {
         assert_eq!(
             evaluate_cosigner_veto_reason(&prev, &prop_hijack, 0),
             Some("replacement server is not in declared standby successors")
+        );
+    }
+
+    #[test]
+    fn test_12_evaluate_cosigner_veto_reason_vetoes_threshold_increase_and_foreign_seat_expansion()
+    {
+        let creator_sk = SigningKey::from_bytes(&[11; 32]);
+        let g_sk = SigningKey::from_bytes(&[12; 32]);
+        let s1 = mk_srv(20, "https://s1.example/sync.php", NominatedBy::Creator);
+        let s2 = mk_srv(21, "https://s2.example/sync.php", NominatedBy::Cosigner(0));
+        let s3_creator = mk_srv(22, "https://s3.example/sync.php", NominatedBy::Creator);
+        let quarter = humoco_proto::encode_quarter(2035, 1).unwrap();
+        let prev = AnchorManifest {
+            revision: 1,
+            threshold: 2,
+            servers: vec![s1.clone(), s2.clone()],
+            successors: Vec::new(),
+            authority: AnchorAuthority {
+                creator_mig_pub: creator_sk.verifying_key().to_bytes(),
+                cosigner_mig_pubs: vec![g_sk.verifying_key().to_bytes()],
+            },
+            migration_chain: Vec::new(),
+            issued_at_ms: 1_795_000_000_000,
+            retain_until_quarter: quarter,
+        };
+        let aid = prev.rev1_anchor_id().unwrap();
+
+        // Creator adds a foreign Creator seat without cosigner consent -> MUST auto-veto!
+        let mut prop_expand_creator = MigrationProposal {
+            anchor_id: aid,
+            from_rev: 1,
+            to_rev: 2,
+            new_threshold: 2,
+            new_servers: vec![s1.clone(), s2.clone(), s3_creator.clone()],
+            new_successors: Vec::new(),
+            retain_until_quarter: quarter,
+            proposed_at: 1_795_000_100,
+            initiator: ProposalInitiator::Creator,
+            proposer_sig: None,
+            cosigner_cosigs: Vec::new(),
+        };
+        prop_expand_creator.proposer_sig = Some(
+            creator_sk
+                .sign(&prop_expand_creator.core_digest().unwrap())
+                .to_bytes(),
+        );
+        assert_eq!(
+            evaluate_cosigner_veto_reason(&prev, &prop_expand_creator, 0),
+            Some("cannot expand creator-nominated seats without all cosigners co-signing"),
+            "#12: Unconsented foreign Creator seat expansion MUST trigger cosigner auto-veto"
+        );
+
+        // Threshold increase (2 -> 3) on an existing 3-server committee without cosigner consent MUST also auto-veto!
+        let prev_3 = AnchorManifest {
+            revision: 1,
+            threshold: 2,
+            servers: vec![s1, s2, s3_creator],
+            successors: Vec::new(),
+            authority: prev.authority.clone(),
+            migration_chain: Vec::new(),
+            issued_at_ms: 1_795_000_000_000,
+            retain_until_quarter: quarter,
+        };
+        let mut prop_raise_thresh = MigrationProposal {
+            anchor_id: prev_3.rev1_anchor_id().unwrap(),
+            from_rev: 1,
+            to_rev: 2,
+            new_threshold: 3,
+            new_servers: prev_3.servers.clone(),
+            new_successors: vec![],
+            retain_until_quarter: quarter,
+            proposed_at: 1_795_000_200,
+            initiator: ProposalInitiator::Creator,
+            proposer_sig: None,
+            cosigner_cosigs: vec![],
+        };
+        prop_raise_thresh.proposer_sig = Some(
+            creator_sk
+                .sign(&prop_raise_thresh.core_digest().unwrap())
+                .to_bytes(),
+        );
+        assert_eq!(
+            evaluate_cosigner_veto_reason(&prev_3, &prop_raise_thresh, 0),
+            Some("cannot alter committee threshold without creator and all cosigners signing"),
+            "#12: Unconsented threshold change (!=) MUST trigger cosigner auto-veto"
         );
     }
 }

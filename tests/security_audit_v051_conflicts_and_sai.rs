@@ -104,9 +104,7 @@ fn build_test_proof(
         })
         .unwrap_or_else(|| fork_point_prev_hash.to_string());
     let proof_id = derive_proof_id(offender_id, &ds_tag).unwrap();
-    let signature = sign_ed25519(&reporter.signing_key, proof_id.as_bytes());
-
-    ProofOfDoubleSpend {
+    let mut proof = ProofOfDoubleSpend {
         fingerprints: Vec::new(),
         relay_evidence: None,
         proof_id,
@@ -116,13 +114,15 @@ fn build_test_proof(
         conflicting_transactions: txs,
         deletable_at: (Utc::now() + Duration::days(90)).to_rfc3339(),
         reporter_id: reporter.user_id.clone(),
-        report_timestamp: Utc::now().to_rfc3339(),
-        reporter_signature: bs58::encode(signature.to_bytes()).into_string(),
+        report_timestamp: String::new(),
+        reporter_signature: String::new(),
         affected_voucher_name: None,
         voucher_standard_uuid: None,
         resolutions: None,
         non_redeemable_test_voucher: false,
-    }
+    };
+    conflict_manager::resign_proof_of_double_spend(&mut proof, &reporter.identity).unwrap();
+    proof
 }
 
 fn create_test_voucher(identity: &UserIdentity) -> Voucher {
@@ -220,6 +220,7 @@ fn test_v051_02_offender_cannot_self_forgive_via_resolution_endorsement() {
             local_override: false,
             local_note: None,
             conflict_role: ConflictRole::Witness,
+            origin: Default::default(),
         },
     );
 
@@ -281,6 +282,7 @@ fn test_v051_02_third_party_endorsement_never_auto_resolves_reputation() {
             local_override: false,
             local_note: None,
             conflict_role: ConflictRole::Witness,
+            origin: Default::default(),
         },
     );
 
@@ -331,6 +333,7 @@ fn test_v051_02_legitimate_victim_endorsement_requires_local_override_for_resolv
             local_override: false,
             local_note: None,
             conflict_role: ConflictRole::Witness,
+            origin: Default::default(),
         },
     );
 
@@ -541,6 +544,7 @@ fn test_v051_03_import_proof_never_resurrects_quarantined_or_archived_voucher() 
         vec![tx_early, tx_late],
     );
     proof.fingerprints = vec![fp_early, fp_late];
+    conflict_manager::resign_proof_of_double_spend(&mut proof, &ACTORS.charlie.identity).unwrap();
 
     wallet
         .import_proof(proof)
@@ -674,6 +678,8 @@ fn test_v051_03_import_proof_disqualifies_epoch_backdated_transaction() {
     let mut backdated_proof =
         build_test_proof(&offender, &fork_prev, vec![tx_honest.clone(), tx_backdated]);
     backdated_proof.fingerprints = vec![fp_honest.clone(), fp_backdated];
+    conflict_manager::resign_proof_of_double_spend(&mut backdated_proof, &ACTORS.charlie.identity)
+        .unwrap();
 
     wallet
         .import_proof(backdated_proof)
@@ -696,6 +702,8 @@ fn test_v051_03_import_proof_disqualifies_epoch_backdated_transaction() {
     let mut earlier_proof =
         build_test_proof(&offender, &fork_prev, vec![tx_honest, tx_valid_earlier]);
     earlier_proof.fingerprints = vec![fp_honest, fp_valid_earlier];
+    conflict_manager::resign_proof_of_double_spend(&mut earlier_proof, &ACTORS.charlie.identity)
+        .unwrap();
     control_wallet
         .import_proof(earlier_proof)
         .expect("control proof import must succeed");
@@ -747,6 +755,7 @@ fn test_v051_04_proof_store_eviction_protects_known_offender_against_ephemeral_s
             local_override: false,
             local_note: None,
             conflict_role: ConflictRole::Witness,
+            origin: Default::default(),
         },
     );
 
@@ -801,13 +810,20 @@ fn test_v051_04_proof_store_eviction_protects_known_offender_against_ephemeral_s
         let mut soft_proof = build_test_proof(&fake_eph_offender, &fork_i, txs);
         soft_proof.fingerprints = fps;
         soft_proof.report_timestamp = report_timestamp;
+        let digest = conflict_manager::compute_proof_reporter_digest(&soft_proof).unwrap();
+        let sig = sign_ed25519(&ACTORS.charlie.signing_key, digest.as_bytes());
+        soft_proof.reporter_signature = bs58::encode(sig.to_bytes()).into_string();
         soft_proof
     };
 
     // Fill the proof store past MAX_PROOFS (1000) using signed ephemeral soft proofs
-    // carrying future timestamps ("9999-12-31T23:59:59Z")
+    // carrying valid distinct non-future timestamps within clock-skew allowance.
+    let ts_base = Utc::now();
     for i in 0..1005u32 {
-        let soft_proof = make_signed_soft_proof(&i.to_string(), "9999-12-31T23:59:59Z".to_string());
+        let soft_proof = make_signed_soft_proof(
+            &i.to_string(),
+            (ts_base - Duration::seconds(2000 - i64::from(i))).to_rfc3339(),
+        );
         wallet
             .import_proof(soft_proof)
             .expect("signed ephemeral soft proof must be imported");
@@ -853,66 +869,74 @@ fn test_v051_04_import_proof_clamps_future_report_timestamp() {
     let eph_str = bs58::encode(eph_key.verifying_key().to_bytes()).into_string();
     let ds_tag = crypto::get_ds_tag(&fork, &eph_str).unwrap();
 
-    let t1 = bs58::encode([107u8; 32]).into_string();
-    let t2 = bs58::encode([108u8; 32]).into_string();
-    let trap1 = generate_sst_v5_proof(
-        &ACTORS.bob.signing_key,
-        &eph_key.blinding_scalar().unwrap(),
-        &eph_key.public_point().unwrap(),
-        &eph_key.commitment_point().unwrap(),
-        &ds_tag,
-        &t1,
-        "",
-    )
-    .unwrap();
-    let trap2 = generate_sst_v5_proof(
-        &ACTORS.bob.signing_key,
-        &eph_key.blinding_scalar().unwrap(),
-        &eph_key.public_point().unwrap(),
-        &eph_key.commitment_point().unwrap(),
-        &ds_tag,
-        &t2,
-        "",
-    )
-    .unwrap();
-
-    let mut txs = vec![
-        Transaction {
-            t_id: t1,
-            prev_hash: fork.clone(),
-            sender_ephemeral_pub: Some(eph_str.clone()),
-            trap_data: Some(trap1),
-            ..Default::default()
-        },
-        Transaction {
-            t_id: t2,
-            prev_hash: fork.clone(),
-            sender_ephemeral_pub: Some(eph_str.clone()),
-            trap_data: Some(trap2),
-            ..Default::default()
-        },
-    ];
+    let mut txs = ["10.00", "11.00"]
+        .into_iter()
+        .map(|amt| {
+            let mut tx = Transaction {
+                t_id: String::new(),
+                t_type: "transfer".to_string(),
+                prev_hash: fork.clone(),
+                sender_ephemeral_pub: Some(eph_str.clone()),
+                t_time: "2026-08-24T12:00:00Z".to_string(),
+                amount: amt.to_string(),
+                recipient_id: "did:key:zSomeRecipient".to_string(),
+                ..Default::default()
+            };
+            tx.t_id = crypto::get_hash(
+                human_money_core::services::utils::to_canonical_json(&tx).unwrap(),
+            );
+            tx.trap_data = Some(
+                generate_sst_v5_proof(
+                    &ACTORS.bob.signing_key,
+                    &eph_key.blinding_scalar().unwrap(),
+                    &eph_key.public_point().unwrap(),
+                    &eph_key.commitment_point().unwrap(),
+                    &ds_tag,
+                    &tx.t_id,
+                    "",
+                )
+                .unwrap(),
+            );
+            tx
+        })
+        .collect::<Vec<_>>();
     let fps = sign_proof_fingerprints(&mut txs, &eph_key);
 
     let mut proof = build_test_proof(&format!("ephemeral:{eph_str}"), &fork, txs);
     proof.fingerprints = fps;
     proof.report_timestamp = "9999-12-31T23:59:59Z".to_string();
-    let proof_id = proof.proof_id.clone();
+    let digest_future = conflict_manager::compute_proof_reporter_digest(&proof).unwrap();
+    proof.reporter_signature = bs58::encode(
+        sign_ed25519(&ACTORS.charlie.signing_key, digest_future.as_bytes()).to_bytes(),
+    )
+    .into_string();
 
-    wallet.import_proof(proof).unwrap();
-
-    let stored = wallet.get_proof_of_double_spend(&proof_id).unwrap();
-    assert_ne!(
-        stored.report_timestamp, "9999-12-31T23:59:59Z",
-        "Future report_timestamp must be clamped on import"
+    // #17b: report_timestamp > now + 5m is rejected fail-closed instead of being silently overwritten.
+    let err = wallet.import_proof(proof.clone()).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            VoucherCoreError::ProofImport(ref msg)
+                if msg.contains("report_timestamp is too far in the future")
+        ),
+        "#17b: expected future report_timestamp rejection, got {err:?}"
     );
 
-    let parsed = chrono::DateTime::parse_from_rfc3339(&stored.report_timestamp)
-        .expect("Clamped timestamp must be valid RFC3339");
-    let now = Utc::now();
-    assert!(
-        parsed <= now + Duration::minutes(5),
-        "Clamped timestamp must not exceed current wall clock"
+    // Positive control: timestamp within now + 5m allowance imports cleanly.
+    let valid_ts = (Utc::now() + Duration::minutes(2)).to_rfc3339();
+    proof.report_timestamp = valid_ts.clone();
+    let digest_ok = conflict_manager::compute_proof_reporter_digest(&proof).unwrap();
+    proof.reporter_signature =
+        bs58::encode(sign_ed25519(&ACTORS.charlie.signing_key, digest_ok.as_bytes()).to_bytes())
+            .into_string();
+    let proof_id = proof.proof_id.clone();
+    wallet.import_proof(proof).unwrap();
+    assert_eq!(
+        wallet
+            .get_proof_of_double_spend(&proof_id)
+            .unwrap()
+            .report_timestamp,
+        valid_ts
     );
 }
 

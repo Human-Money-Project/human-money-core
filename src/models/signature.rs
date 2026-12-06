@@ -19,6 +19,39 @@ pub const MAX_SIGNATURE_STATEMENT_CHARS: usize = 200;
 /// Maximum permitted UTF-8 byte length for an optional `VoucherSignature.statement`.
 pub const MAX_SIGNATURE_STATEMENT_BYTES: usize = 256;
 
+/// Checks bounded committee cardinality, unique server `lock_pub` keys, and individual ticket signatures.
+pub(crate) fn validate_ticket_committee_bounds(
+    tickets: &[humoco_proto::GenesisTicket],
+) -> Result<(), VoucherCoreError> {
+    if tickets.len() > humoco_proto::MAX_COMMITTEE_SIZE {
+        return Err(VoucherCoreError::Validation(
+            ValidationError::SecurityViolation(format!(
+                "DetachedSignature carries too many GenesisTickets ({} > {})",
+                tickets.len(),
+                humoco_proto::MAX_COMMITTEE_SIZE
+            )),
+        ));
+    }
+    let mut seen_lock_pubs = std::collections::HashSet::with_capacity(tickets.len());
+    for ticket in tickets {
+        if !seen_lock_pubs.insert(ticket.lock_pub) {
+            return Err(VoucherCoreError::Validation(
+                ValidationError::SecurityViolation(
+                    "DetachedSignature carries duplicate GenesisTicket lock_pub".to_string(),
+                ),
+            ));
+        }
+        if !ticket.verify() {
+            return Err(VoucherCoreError::Validation(
+                ValidationError::SecurityViolation(
+                    "Invalid GenesisTicket carried in DetachedSignature".to_string(),
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// High-level semantic category of a signature role.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
@@ -392,15 +425,7 @@ impl DetachedSignature {
             d.validate_geo()?;
         }
 
-        for ticket in &self.genesis_tickets {
-            if !ticket.verify() {
-                return Err(VoucherCoreError::Validation(
-                    ValidationError::SecurityViolation(
-                        "Invalid GenesisTicket carried in DetachedSignature".to_string(),
-                    ),
-                ));
-            }
-        }
+        validate_ticket_committee_bounds(&self.genesis_tickets)?;
 
         {
             let sig = &mut self.signature;
@@ -531,15 +556,7 @@ impl DetachedSignature {
         }
         validate_attached_signature_statement(self.signature.statement.as_deref())?;
 
-        for ticket in &self.genesis_tickets {
-            if !ticket.verify() {
-                return Err(VoucherCoreError::Validation(
-                    ValidationError::SecurityViolation(
-                        "Invalid GenesisTicket carried in DetachedSignature".to_string(),
-                    ),
-                ));
-            }
-        }
+        validate_ticket_committee_bounds(&self.genesis_tickets)?;
 
         // --- BYPASS CHECK START ---
         #[cfg(feature = "test-utils")]

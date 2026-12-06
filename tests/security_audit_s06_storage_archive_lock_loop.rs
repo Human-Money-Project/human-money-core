@@ -239,19 +239,11 @@ fn s06_f4_wallet_lock_guard_creates_dir_and_rejects_symlink_or_oversized_lock() 
     // 3. Releasing an already-missing lock succeeds
     assert!(storage_a.unlock().is_ok());
 
-    // 4. Oversized lock file (> 64 B) rejected fail-closed
+    // 4. Oversized regular lock file (> 64 B) auto-recovers cleanly (#21b) instead of permanently bricking
     fs::write(storage_a.get_lock_file_path(), vec![b'1'; 65]).unwrap();
-    let err_oversized = WalletLockGuard::new(&storage_a);
-    assert!(
-        matches!(
-            err_oversized,
-            Err(StorageError::InvalidFormat(ref msg)) if msg.contains("exceeds maximum size")
-        ),
-        "oversized lock file must be rejected with InvalidFormat, got: {:?}",
-        err_oversized.err()
-    );
-    fs::remove_file(storage_a.get_lock_file_path())
-        .expect("cleanup must remove oversized lock fixture");
+    let recovered_oversized = WalletLockGuard::new(&storage_a)
+        .expect("corrupt oversized regular lock file must auto-recover cleanly (#21b)");
+    drop(recovered_oversized);
 
     // 5. Symlinked .wallet.lock rejected fail-closed on Unix
     #[cfg(unix)]

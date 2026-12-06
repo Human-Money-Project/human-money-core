@@ -132,6 +132,7 @@ impl Wallet {
             pending_events: Vec::new(),
             loaded_generation: 0,
             needs_lifecycle_persist: false,
+            clock_drift_detected: false,
         };
 
         Ok((wallet, identity))
@@ -180,6 +181,7 @@ impl Wallet {
             pending_events: Vec::new(),
             loaded_generation,
             needs_lifecycle_persist: false,
+            clock_drift_detected: false,
         };
 
         // --- EXPIRATION SWEEP ---
@@ -193,21 +195,23 @@ impl Wallet {
         let now_str = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
 
         // Sanity-check system time against existing seal to prevent clock drift from
-        // irreversibly invalidating active vouchers.
+        // irreversibly invalidating active vouchers or triggering premature cleanup.
+        const MAX_FORWARD_CLOCK_DRIFT_DAYS: i64 = 365 * 5;
         let mut skip_expiration_sweep = false;
         if let Some(record) = &seal_record {
             if let Ok(seal_dt) =
                 chrono::DateTime::parse_from_rfc3339(&record.seal.payload.timestamp)
             {
                 let seal_utc = seal_dt.with_timezone(&chrono::Utc);
-                let thirty_days = chrono::Duration::days(30);
-                if now < seal_utc || now > seal_utc + thirty_days {
+                let max_forward_drift = chrono::Duration::days(MAX_FORWARD_CLOCK_DRIFT_DAYS);
+                if now < seal_utc || now > seal_utc + max_forward_drift {
                     log::warn!(
-                        "System clock drift detected; skipping voucher expiration sweep to prevent irreversible voucher invalidation (seal ts: {}, current ts: {})",
+                        "System clock drift detected; skipping voucher expiration sweep and cleanup to prevent irreversible invalidation (seal ts: {}, current ts: {})",
                         record.seal.payload.timestamp,
                         now_str
                     );
                     skip_expiration_sweep = true;
+                    wallet.clock_drift_detected = true;
                 }
             }
         }

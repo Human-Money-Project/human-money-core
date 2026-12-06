@@ -33,6 +33,7 @@ pub fn setup_in_memory_wallet(identity: &UserIdentity) -> Wallet {
         pending_events: Vec::new(),
         loaded_generation: 0,
         needs_lifecycle_persist: false,
+        clock_drift_detected: false,
     }
 }
 
@@ -71,6 +72,7 @@ pub fn create_test_wallet(
         pending_events: Vec::new(),
         loaded_generation: 0,
         needs_lifecycle_persist: false,
+        clock_drift_detected: false,
     };
 
     Ok((wallet, identity))

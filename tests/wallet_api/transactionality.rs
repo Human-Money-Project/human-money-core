@@ -518,6 +518,7 @@ fn test_import_endorsement_is_transactional_on_save_failure() {
                 local_override: false,
                 local_note: None,
                 conflict_role: ConflictRole::Witness,
+                origin: Default::default(),
             },
         );
     }
@@ -543,6 +544,7 @@ fn test_import_endorsement_is_transactional_on_save_failure() {
             local_override: false,
             local_note: None,
             conflict_role: ConflictRole::Witness,
+            origin: Default::default(),
         },
     );
     let endorsement = service_victim

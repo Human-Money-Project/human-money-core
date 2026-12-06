@@ -34,7 +34,7 @@ Before triaging findings, the auditor MUST inspect:
 Auditors must evaluate findings against these non-negotiable architectural invariants:
 
 ### 1. Layer-1 Sovereignty & Opaque `layer2_anchor` (`CORE-019`, Non-Negotiable)
-- **Invariant:** The Layer-1 Voucher Deed (`ProofChain`) is the sovereign cryptographic bedrock. Layer 2 (`humoco-sync` Sync-Lock committees) is strictly an auxiliary, blind collision lock registry. `Voucher.layer2_anchor: Option<[u8; 32]>` commits immutably into `voucher_id` and guarantor signatures without any Core L1 interpretation of L2 contents.
+- **Invariant:** The Layer-1 Voucher Deed (`ProofChain`) is the sovereign cryptographic bedrock (using immutable raw L1 `did:key` creator/endorser IDs; key rotation lives off-chain in `humoco-wot` ADR-09 `KeySuccessorAttestation`). Layer 2 (`humoco-sync` Sync-Lock committees) is strictly an auxiliary, blind collision lock registry. `Voucher.layer2_anchor: Option<[u8; 32]>` commits immutably into `voucher_id` and guarantor signatures without any Core L1 interpretation of L2 contents.
 - **Rule:** NEVER alter L1 transaction schemas, cryptographic hashes, or fraud-trap commitments to accommodate Layer 2 or external specifications. Layer 2 must always adapt to Core via DTO adapters, never vice versa. Findings demanding L1 schema changes for L2 convenience or L1 parsing of `layer2_anchor` are `[FALSE POSITIVE / MISINTERPRETATION]`.
 
 ### 2. L2 Idempotent Conflict Retries (`existing_lock.t_id == local_t_id`)
@@ -49,9 +49,9 @@ Auditors must evaluate findings against these non-negotiable architectural invar
 - **Invariant:** A verified Sync-Lock L2 observation (quorum-signed `LockReceipt` / `AnchorManifest` Green-Rule verification) is purely a mathematical observation of lock state.
 - **Rule:** Automatic goods release strictly requires the unforgeable crate-internal `DurablePurchaseBinding` capability token (Z08 durable purchase state). Caller-supplied context or proof verification alone can never authorize goods release. Flagging the denial of automatic release without `DurablePurchaseBinding` as a bug is a `[FALSE POSITIVE / MISINTERPRETATION]`.
 
-### 5. SST V4 Computational Single-Shard Anonymity & Victim Disclosure
-- **Invariant:** Public shards remain exactly 64 bytes (32-byte point $R_i$ + 32-byte scalar $s_i$). Self-verifying masks provide computational hiding. General ZK proofs and historical validity certificates are deliberately excluded from Layer 1.
-- **Rule:** Prior senders in multi-hop stealth history remain private; only direct victims holding matching encrypted handover receipts can disclose spent input openings upon detecting signed collisions. Flagging the absence of on-chain ZK validity proofs on historical shards as a defect is an `[INTENTIONAL DESIGN REQUIREMENT]`.
+### 5. SST V5 Autonomous Trap Extraction & Two-Hop Stealth Boundary (`#1b`)
+- **Invariant:** Public shards bind $(E = X + hG, C = X + hB)$ with zero-knowledge `HMC_TX_AUTH_V5` Sigma proofs; conflicting spends allow autonomous public-key extraction of $X$ without requiring victim disclosure. In Stealth Mode (`sender_id: None`), hops `i > 1` omit historical sender DIDs while direct 1-hop sender identity is verified over the encrypted transport envelope/channel.
+- **Rule:** Flagging missing historical sender DIDs on hops `i > 1` in Stealth Mode or the absence of global ledger/ZK history certificates is an `[INTENTIONAL DESIGN REQUIREMENT]`.
 
 ### 6. Zero-Network Decoupled Core & Backup Transport Independence
 - **Invariant:** Core functions perform zero network I/O. Differential backup operations (`create_differential_backup`, `inspect_backup`, `restore_backup`) are transport-independent.
@@ -76,6 +76,14 @@ Auditors must evaluate findings against these non-negotiable architectural invar
 ### 11. Cold-Empty Cosigner Rotations & Non-Blocking `cosigner_protection_reduced` Checkout Warnings
 - **Invariant:** Cold-empty cosigner bucket rotations (zero root entries across `Q_old` snapshots) legitimately yield `bound_root_slot: None` in `humoco_proto::rotation::resolve_import_union`; `humoco-sync` keeps `ticket_admitted = false` so first-write admission still enforces `bound_root_slot.is_some()`, while any QC-confirmed root survives via quorum intersection. Furthermore, `cosigner_protection_reduced` triggers automatic co-signer veto during timelock and transparent UI warnings (`manifest.has_reduced_cosigner_protection()`), while intentionally not hard-blocking or downgrading Green-Rule checkout (`#trusted >= N - Q + 1` + `LÜCKE-03`).
 - **Rule:** Flagging cold-empty `bound_root_slot: None` in `resolve_import_union` or the non-blocking treatment of `cosigner_protection_reduced` in Core checkout verification as a defect is an `[INTENTIONAL DESIGN REQUIREMENT]`.
+
+### 12. Post-Expiry Courtesy Redemption vs. Strict Guarantor Claims (`#2a` / `#9`)
+- **Invariant:** Creator redemptions (`redeem`) are intentionally permitted past `voucher.valid_until` (bounded by courtesy/archive policy) so holders are not stranded with expired local vouchers, whereas transfers, splits, and fallback guarantor `claim` transactions cease strictly at `valid_until`.
+- **Rule:** Flagging post-expiry `redeem` permissibility (within its bounded window) or expiry-bounded guarantor liability as a defect is an `[INTENTIONAL DESIGN REQUIREMENT]`.
+
+### 13. Non-Blocking Guarantor Reputation, WASM Decoupling & Dust/Key Derivation
+- **Invariant:** Ingress and L2 checkout hard-block `KnownOffender` direct `sender_id` and voucher `creator`, while leaving secondary guarantor reputation, missing WoT paths, deterministic HKDF change-key derivation (`"change_seed"`), `sanitize_user_id` input normalization, and pure-WASM storage/network omission as deliberate design boundaries (*"Trust people, verify math"*).
+- **Rule:** Flagging any of those boundaries is a `[FALSE POSITIVE / MISINTERPRETATION]` or `[INTENTIONAL DESIGN REQUIREMENT]`.
 
 ---
 

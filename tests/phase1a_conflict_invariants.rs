@@ -90,14 +90,17 @@ fn create_public_base(
     (base, holder)
 }
 
-fn build_signed_proof(offender: &UserIdentity, txs: Vec<Transaction>) -> ProofOfDoubleSpend {
+fn build_signed_proof(
+    offender: &UserIdentity,
+    txs: Vec<Transaction>,
+    fingerprints: Vec<TransactionFingerprint>,
+) -> ProofOfDoubleSpend {
     let reporter = &ACTORS.charlie;
     let ds_tag = txs[0].trap_data.as_ref().unwrap().ds_tag.clone();
     let fork_prev = txs[0].prev_hash.clone();
     let proof_id = derive_proof_id(&offender.user_id, &ds_tag).unwrap();
-    let sig = sign_ed25519(&reporter.signing_key, proof_id.as_bytes());
-    ProofOfDoubleSpend {
-        fingerprints: Vec::new(),
+    let mut proof = ProofOfDoubleSpend {
+        fingerprints,
         relay_evidence: None,
         proof_id,
         offender_id: offender.user_id.clone(),
@@ -107,12 +110,18 @@ fn build_signed_proof(offender: &UserIdentity, txs: Vec<Transaction>) -> ProofOf
         deletable_at: (Utc::now() + Duration::days(90)).to_rfc3339(),
         reporter_id: reporter.user_id.clone(),
         report_timestamp: Utc::now().to_rfc3339(),
-        reporter_signature: bs58::encode(sig.to_bytes()).into_string(),
+        reporter_signature: String::new(),
         affected_voucher_name: None,
         voucher_standard_uuid: None,
         resolutions: None,
         non_redeemable_test_voucher: false,
-    }
+    };
+    human_money_core::services::conflict_manager::resign_proof_of_double_spend(
+        &mut proof,
+        &reporter.identity,
+    )
+    .unwrap();
+    proof
 }
 
 fn make_gossip_placeholder(source: &Transaction, fp: &TransactionFingerprint) -> Transaction {
@@ -203,8 +212,11 @@ fn expired_losing_voucher_is_quarantined_by_import_proof_fully_verified() {
     let fp_early = create_fingerprint_for_transaction(&tx_early, &v_early).unwrap();
     let fp_late = create_fingerprint_for_transaction(&tx_late, &v_late).unwrap();
 
-    let mut full_proof = build_signed_proof(&alice.identity, vec![tx_early, tx_late]);
-    full_proof.fingerprints = vec![fp_early, fp_late];
+    let full_proof = build_signed_proof(
+        &alice.identity,
+        vec![tx_early, tx_late],
+        vec![fp_early, fp_late],
+    );
 
     let mut w_full = setup_in_memory_wallet(&ACTORS.bob);
     w_full.add_voucher_instance("exp_win".to_string(), v_early, VoucherStatus::Expired);
@@ -273,14 +285,14 @@ fn expired_losing_voucher_is_quarantined_by_offline_fingerprint_resolution() {
     let fp_early = create_fingerprint_for_transaction(&tx_early, &v_early).unwrap();
     let fp_late = create_fingerprint_for_transaction(&tx_late, &v_late).unwrap();
 
-    let mut fp_proof = build_signed_proof(
+    let fp_proof = build_signed_proof(
         &alice.identity,
         vec![
             make_gossip_placeholder(&tx_early, &fp_early),
             make_gossip_placeholder(&tx_late, &fp_late),
         ],
+        vec![fp_early, fp_late],
     );
-    fp_proof.fingerprints = vec![fp_early, fp_late];
 
     let mut w_off = setup_in_memory_wallet(&ACTORS.david);
     w_off.add_voucher_instance("exp_win".to_string(), v_early, VoucherStatus::Expired);
@@ -402,34 +414,34 @@ fn setup_archived_terminal_fixture() -> ArchivedTerminalFixture {
     let fp1_lose_r = create_fingerprint_for_transaction(&tx1_lose_r, &v_redeem_lose).unwrap();
     let fp1_lose_t = create_fingerprint_for_transaction(&tx1_lose_t, &v_transfer_lose).unwrap();
 
-    let mut proof1_full = build_signed_proof(
+    let proof1_full = build_signed_proof(
         &bob.identity,
         vec![tx1_win.clone(), tx1_lose_r.clone(), tx1_lose_t.clone()],
+        vec![fp1_win.clone(), fp1_lose_r.clone(), fp1_lose_t.clone()],
     );
-    proof1_full.fingerprints = vec![fp1_win.clone(), fp1_lose_r.clone(), fp1_lose_t.clone()];
 
-    let mut proof1_fp = build_signed_proof(
+    let proof1_fp = build_signed_proof(
         &bob.identity,
         vec![
             make_gossip_placeholder(&tx1_win, &fp1_win),
             make_gossip_placeholder(&tx1_lose_r, &fp1_lose_r),
             make_gossip_placeholder(&tx1_lose_t, &fp1_lose_t),
         ],
+        vec![fp1_win, fp1_lose_r, fp1_lose_t],
     );
-    proof1_fp.fingerprints = vec![fp1_win, fp1_lose_r, fp1_lose_t];
 
     let tx2_win = v_claim_win.transactions.last().unwrap().clone();
     let tx2_lose = v_claim_lose.transactions.last().unwrap().clone();
     let fp2_win = create_fingerprint_for_transaction(&tx2_win, &v_claim_win).unwrap();
     let fp2_lose = create_fingerprint_for_transaction(&tx2_lose, &v_claim_lose).unwrap();
-    let mut proof2_fp = build_signed_proof(
+    let proof2_fp = build_signed_proof(
         &bob.identity,
         vec![
             make_gossip_placeholder(&tx2_win, &fp2_win),
             make_gossip_placeholder(&tx2_lose, &fp2_lose),
         ],
+        vec![fp2_win, fp2_lose],
     );
-    proof2_fp.fingerprints = vec![fp2_win, fp2_lose];
 
     ArchivedTerminalFixture {
         v_redeem_win,
@@ -716,14 +728,14 @@ fn fingerprint_only_rejects_backdated_tx_before_predecessor_floor() {
     let f = setup_predecessor_floor_fixture();
     let bob = &ACTORS.bob;
 
-    let mut p_before = build_signed_proof(
+    let p_before = build_signed_proof(
         &bob.identity,
         vec![
             make_gossip_placeholder(&f.tx_before, &f.fp_before),
             make_gossip_placeholder(&f.tx_honest, &f.fp_honest),
         ],
+        vec![f.fp_before, f.fp_honest.clone()],
     );
-    p_before.fingerprints = vec![f.fp_before, f.fp_honest.clone()];
     let mut w1 = setup_in_memory_wallet(&ACTORS.charlie);
     w1.add_voucher_instance(
         "honest".to_string(),
@@ -737,14 +749,14 @@ fn fingerprint_only_rejects_backdated_tx_before_predecessor_floor() {
     );
 
     // Positive control: strictly-after (10:30:01Z > 10:30:00Z) DOES quarantine honest (11:00:00Z)
-    let mut p_valid = build_signed_proof(
+    let p_valid = build_signed_proof(
         &bob.identity,
         vec![
             make_gossip_placeholder(&f.tx_valid_earlier, &f.fp_valid_earlier),
             make_gossip_placeholder(&f.tx_honest, &f.fp_honest),
         ],
+        vec![f.fp_valid_earlier, f.fp_honest],
     );
-    p_valid.fingerprints = vec![f.fp_valid_earlier, f.fp_honest];
     let mut w2 = setup_in_memory_wallet(&ACTORS.charlie);
     w2.add_voucher_instance("honest".to_string(), f.v_honest, VoucherStatus::Active);
     w2.import_proof(p_valid).unwrap();
@@ -759,14 +771,14 @@ fn fingerprint_only_and_fully_verified_enforce_strict_greater_predecessor_floor(
     let f = setup_predecessor_floor_fixture();
     let bob = &ACTORS.bob;
 
-    let mut p_equal_fp = build_signed_proof(
+    let p_equal_fp = build_signed_proof(
         &bob.identity,
         vec![
             make_gossip_placeholder(&f.tx_equal, &f.fp_equal),
             make_gossip_placeholder(&f.tx_honest, &f.fp_honest),
         ],
+        vec![f.fp_equal.clone(), f.fp_honest.clone()],
     );
-    p_equal_fp.fingerprints = vec![f.fp_equal.clone(), f.fp_honest.clone()];
     let mut w_fp = setup_in_memory_wallet(&ACTORS.charlie);
     w_fp.add_voucher_instance(
         "honest".to_string(),
@@ -780,8 +792,11 @@ fn fingerprint_only_and_fully_verified_enforce_strict_greater_predecessor_floor(
         "FingerprintOnly must enforce strict > predecessor floor (tx[pos-1] equality rejected)"
     );
 
-    let mut p_equal_full = build_signed_proof(&bob.identity, vec![f.tx_equal, f.tx_honest]);
-    p_equal_full.fingerprints = vec![f.fp_equal, f.fp_honest];
+    let p_equal_full = build_signed_proof(
+        &bob.identity,
+        vec![f.tx_equal, f.tx_honest],
+        vec![f.fp_equal, f.fp_honest],
+    );
     let mut w_full = setup_in_memory_wallet(&ACTORS.charlie);
     w_full.add_voucher_instance("honest".to_string(), f.v_honest, VoucherStatus::Active);
     w_full.import_proof(p_equal_full).unwrap();
@@ -876,14 +891,14 @@ fn malleated_winner_fingerprint_after_dedup_never_quarantines_real_winner() {
     fp_win_malleated.layer2_signature =
         bs58::encode(holder.sign(&sig_digest).to_bytes()).into_string();
 
-    let mut proof = build_signed_proof(
+    let proof = build_signed_proof(
         &alice.identity,
         vec![
             make_gossip_placeholder(&tx_win, &fp_win_malleated),
             make_gossip_placeholder(&tx_lose, &fp_lose),
         ],
+        vec![fp_win_malleated, fp_lose],
     );
-    proof.fingerprints = vec![fp_win_malleated, fp_lose];
 
     let mut w = setup_in_memory_wallet(bob);
     w.add_voucher_instance("win_local".to_string(), v_early, VoucherStatus::Active);

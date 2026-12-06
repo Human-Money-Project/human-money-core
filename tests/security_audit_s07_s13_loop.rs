@@ -1162,6 +1162,7 @@ mod s07_s13_open_points_regressions {
                 local_override: true,
                 local_note: None,
                 conflict_role: ConflictRole::Witness,
+                origin: Default::default(),
             };
             wallet
                 .proof_store

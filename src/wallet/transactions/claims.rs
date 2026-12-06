@@ -42,6 +42,8 @@ impl Wallet {
             return Err(VoucherCoreError::VoucherNotActive(instance.status.clone()));
         }
         temp_wallet.assert_no_upstream_conflict(&instance.voucher)?;
+        // DESIGN INTENT (not a vulnerability): Guarantor liability expires at `voucher.valid_until`;
+        // invoking a fallback guarantor claim past expiry is intentionally blocked.
         if instance.voucher.is_expired(None) {
             return Err(VoucherCoreError::VoucherNotActive(VoucherStatus::Expired));
         }
@@ -49,6 +51,15 @@ impl Wallet {
 
         let validated_guarantor = crate::services::crypto::ValidatedUserId::parse(guarantor_id)?;
         let guarantor_id = validated_guarantor.as_str();
+        if instance.voucher.is_to_creator(&identity.user_id) {
+            return Err(ValidationError::CreatorClaimForbidden.into());
+        }
+        if identity.user_id == guarantor_id {
+            return Err(ValidationError::InvalidClaimRecipient {
+                recipient: guarantor_id.to_string(),
+            }
+            .into());
+        }
         temp_wallet.assert_not_known_offender(guarantor_id)?;
 
         let voucher_to_spend = instance.voucher.clone();
@@ -82,15 +93,14 @@ impl Wallet {
             });
         }
 
-        let last_tx = voucher_to_spend
+        let _last_tx = voucher_to_spend
             .transactions
             .last()
             .ok_or_else(|| crate::Error::Wallet(crate::error::WalletError::MissingTransactions))?;
-        let prev_hash = last_tx.t_id.clone();
-        let ephem_pub_str =
-            bs58::encode(sender_ephemeral_key.verifying_key().to_bytes()).into_string();
-        let ds_tag = crate::services::crypto::get_ds_tag(&prev_hash, &ephem_pub_str)?;
-        if temp_wallet.own_fingerprints.history.contains_key(&ds_tag) {
+        if temp_wallet
+            .find_verified_own_spend_evidence(&voucher_to_spend, identity)?
+            .is_some()
+        {
             return Err(VoucherCoreError::DoubleSpendAttemptBlocked {
                 local_instance_id: local_instance_id.to_string(),
             });
@@ -248,6 +258,7 @@ impl Wallet {
         let involved = vec![super::types::InvolvedVoucherInfo {
             local_instance_id: local_instance_id.to_string(),
             voucher_id: claim_voucher.voucher_id.clone(),
+            standard_uuid: claim_voucher.voucher_standard.uuid.clone(),
             standard_name: claim_voucher.voucher_standard.name.clone(),
             unit,
             amount: amount_to_claim.to_string(),
@@ -289,5 +300,656 @@ impl Wallet {
             },
             staged_intent,
         ))
+    }
+}
+
+#[cfg(test)]
+mod block_3d1_tests {
+    use crate::VoucherCoreError;
+    use crate::error::ValidationError;
+    use crate::models::profile::PublicProfile;
+    use crate::models::voucher::{ValueDefinition, Voucher, VoucherSignature};
+    use crate::models::voucher_standard_definition::{PrivacyMode, VoucherStandardDefinition};
+    use crate::services::bundle_processor::create_and_encrypt_bundle;
+    use crate::services::crypto::{self, derive_owned_ephemeral_key};
+    use crate::services::voucher_validation::{
+        StandardRegistry, validate_voucher_against_standard, validate_voucher_structure,
+    };
+    use crate::test_utils::{
+        ACTORS, REGULAR_TEST_STANDARD, create_custom_standard, create_voucher_for_manipulation,
+        make_conflicting_fingerprint_pair, setup_in_memory_wallet,
+    };
+    use crate::wallet::transactions::L2TransferMode;
+    use crate::wallet::{MultiTransferRequest, SourceTransfer};
+    use crate::{NewVoucherData, VoucherInstance, VoucherStatus};
+    use std::collections::HashMap;
+
+    fn initial_holder_key(
+        creator: &crate::models::profile::UserIdentity,
+        voucher: &Voucher,
+    ) -> crypto::EphemeralKey {
+        let nonce_bytes = bs58::decode(&voucher.voucher_nonce).into_vec().unwrap();
+        crypto::derive_holder_ephemeral_key(&creator.signing_key, &nonce_bytes).unwrap()
+    }
+
+    fn build_chain_to_depth(
+        creator: &crate::models::profile::UserIdentity,
+        holder: &crate::models::profile::UserIdentity,
+        other: &crate::models::profile::UserIdentity,
+        std_def: &VoucherStandardDefinition,
+        std_hash: &str,
+        target_depth: usize,
+    ) -> (Voucher, crypto::EphemeralKey) {
+        let mut v = create_voucher_for_manipulation(
+            NewVoucherData {
+                validity_duration: Some("P5Y".into()),
+                creator_profile: PublicProfile {
+                    id: Some(creator.user_id.clone()),
+                    ..Default::default()
+                },
+                nominal_value: ValueDefinition {
+                    amount: "100.00".into(),
+                    unit: std_def.immutable.blueprint.unit.clone(),
+                    abbreviation: std_def.immutable.blueprint.abbreviation.clone(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            std_def,
+            std_hash,
+            &creator.signing_key,
+        );
+        let mut cur_eph = initial_holder_key(creator, &v);
+        let mut cur_id = creator;
+
+        for hop in 1..=target_depth {
+            let next_id = if hop == target_depth || hop % 2 == 1 {
+                holder
+            } else {
+                other
+            };
+            let (next_v, secrets) = v
+                .create_transaction_monotonic(
+                    std_def,
+                    &cur_id.user_id,
+                    &cur_id.signing_key,
+                    &cur_eph,
+                    &next_id.user_id,
+                    "100.00",
+                    None,
+                )
+                .unwrap();
+            v = next_v;
+            let rec_seed =
+                crypto::decode_bs58_fixed::<32>(secrets.recipient_seed.as_str(), "seed").unwrap();
+            cur_eph = derive_owned_ephemeral_key(&next_id.signing_key, &rec_seed).unwrap();
+            cur_id = next_id;
+        }
+        (v, cur_eph)
+    }
+
+    #[test]
+    fn test_6_hop_256_allows_redeem_and_claim_blocks_transfer() {
+        let alice = &ACTORS.alice.identity;
+        let bob = &ACTORS.bob.identity;
+        let charlie = &ACTORS.charlie.identity;
+        let (std_def, std_hash) = (&REGULAR_TEST_STANDARD.0, &REGULAR_TEST_STANDARD.1);
+
+        let (v_255, eph_bob) = build_chain_to_depth(alice, bob, charlie, std_def, std_hash, 255);
+        assert_eq!(v_255.hop_depth(), 255);
+
+        // Transferring at hop 256 to a non-creator would create dead money and MUST be rejected.
+        let err = v_255
+            .create_transaction_monotonic(
+                std_def,
+                &bob.user_id,
+                &bob.signing_key,
+                &eph_bob,
+                &charlie.user_id,
+                "100.00",
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                VoucherCoreError::Validation(ValidationError::HopLimitExceeded { .. })
+            ),
+            "Transfer at hop 256 must fail with HopLimitExceeded, got: {err:?}"
+        );
+
+        // Redeeming at hop 256 back to creator MUST succeed.
+        let (redeemed_256, _) = v_255
+            .create_transaction_monotonic(
+                std_def,
+                &bob.user_id,
+                &bob.signing_key,
+                &eph_bob,
+                &alice.user_id,
+                "100.00",
+                None,
+            )
+            .expect("Redeem at hop 256 must be permitted");
+        assert_eq!(redeemed_256.hop_depth(), 256);
+        assert_eq!(redeemed_256.transactions.last().unwrap().t_type, "redeem");
+        validate_voucher_against_standard(&redeemed_256, std_def)
+            .expect("validate_voucher_against_standard must accept redeem at hop 256");
+
+        // Even if manually altered to t_type="transfer" with a pseudonymous recipient_id,
+        // validate_voucher_against_standard MUST reject hop 256 transfer with HopLimitExceeded.
+        let mut forged_256 = redeemed_256.clone();
+        let last_tx = forged_256.transactions.last_mut().unwrap();
+        last_tx.t_type = "transfer".into();
+        last_tx.recipient_id = v_255.transactions.last().unwrap().recipient_id.clone();
+        let forged_res = validate_voucher_against_standard(&forged_256, std_def);
+        assert!(
+            matches!(
+                forged_res,
+                Err(VoucherCoreError::Validation(
+                    ValidationError::HopLimitExceeded {
+                        depth: 256,
+                        max: 256
+                    }
+                ))
+            ),
+            "Forged hop 256 transfer must fail with HopLimitExceeded, got: {forged_res:?}"
+        );
+    }
+
+    #[test]
+    fn test_s3_6b_depth_127_creator_return_forces_redeem_and_partial_two_hop() {
+        let alice = &ACTORS.alice.identity;
+        let bob = &ACTORS.bob.identity;
+        let charlie = &ACTORS.charlie.identity;
+        let (std_def, std_hash) = (&REGULAR_TEST_STANDARD.0, &REGULAR_TEST_STANDARD.1);
+
+        // Build chain with transactions.len() == 127 (hop_depth == 126).
+        let (v_127, eph_bob) = build_chain_to_depth(alice, bob, charlie, std_def, std_hash, 126);
+        assert_eq!(v_127.transactions.len(), 127);
+
+        // Explicit transfer to creator entering depth 128 MUST fail with RedeemRequiredInConsolidationZone.
+        let err = v_127
+            .create_transfer_transaction(
+                std_def,
+                &bob.user_id,
+                &bob.signing_key,
+                &eph_bob,
+                &alice.user_id,
+                "100.00",
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                VoucherCoreError::Validation(
+                    ValidationError::RedeemRequiredInConsolidationZone { .. }
+                )
+            ),
+            "Return to creator at transactions.len()==127 must require redeem, got: {err:?}"
+        );
+
+        // Default full send to creator at len==127 must produce "redeem".
+        let (auto_redeem, _) = v_127
+            .create_transaction_monotonic(
+                std_def,
+                &bob.user_id,
+                &bob.signing_key,
+                &eph_bob,
+                &alice.user_id,
+                "100.00",
+                None,
+            )
+            .unwrap();
+        assert_eq!(auto_redeem.transactions.last().unwrap().t_type, "redeem");
+
+        // Partial return (40 of 100) from Bob to creator Alice via wallet transfer must execute 2-hop
+        // (self-split at len 127 -> creator redeem at len 128) and validate cleanly.
+        let mut bob_wallet = setup_in_memory_wallet(bob);
+        let lid = crate::Wallet::calculate_local_instance_id(&v_127, &bob.user_id).unwrap();
+        bob_wallet.voucher_store.vouchers.insert(
+            lid.clone(),
+            VoucherInstance {
+                voucher: v_127,
+                status: VoucherStatus::Active,
+                local_instance_id: lid.clone(),
+            },
+        );
+        let mut standards = HashMap::new();
+        standards.insert(std_def.immutable.identity.uuid.clone(), std_def.clone());
+        let req = MultiTransferRequest::new(
+            alice.user_id.clone(),
+            vec![SourceTransfer {
+                local_instance_id: lid,
+                amount_to_send: "40.00".into(),
+            }],
+        );
+        let (bundle_res, _, _) = bob_wallet
+            .execute_multi_transfer_and_bundle_deferring_archive(
+                bob,
+                &standards,
+                req,
+                L2TransferMode::Offline,
+            )
+            .expect("Partial creator return at depth 127 must succeed via 2-hop self-split+redeem");
+        let opened = crate::services::bundle_processor::open_and_verify_bundle(
+            alice,
+            &bundle_res.bundle_bytes,
+        )
+        .unwrap();
+        let sent_last = opened.vouchers[0].transactions.last().unwrap();
+        assert_eq!(sent_last.t_type, "redeem");
+        validate_voucher_against_standard(&opened.vouchers[0], std_def).unwrap();
+    }
+
+    #[test]
+    fn test_9_stealth_first_issuance_i_eq_1_enforces_issuance_firewall() {
+        let alice = &ACTORS.alice.identity;
+        let bob = &ACTORS.bob.identity;
+        let (std_def, _std_hash) = create_custom_standard(&REGULAR_TEST_STANDARD.0, |s| {
+            s.immutable.issuance.validity_duration_range = vec!["P1Y".into(), "P10Y".into()];
+            s.immutable.issuance.issuance_minimum_validity_duration = "P3Y".into();
+        });
+        let (unrestricted_std, unrestricted_hash) =
+            create_custom_standard(&REGULAR_TEST_STANDARD.0, |s| {
+                s.immutable.issuance.validity_duration_range = vec!["P1Y".into(), "P10Y".into()];
+                s.immutable.issuance.issuance_minimum_validity_duration = "".into();
+                s.immutable.features.privacy_mode = PrivacyMode::Stealth;
+            });
+
+        let (t1_v, _) = {
+            let created_dt = chrono::Utc::now() - chrono::Duration::days(365 * 4);
+            let valid_until_dt = created_dt + chrono::Duration::days(365 * 5);
+            let created_str = created_dt.to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+            let valid_until_str =
+                valid_until_dt.to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+            let mut v = create_voucher_for_manipulation(
+                NewVoucherData {
+                    validity_duration: Some("P5Y".into()),
+                    creator_profile: PublicProfile {
+                        id: Some(alice.user_id.clone()),
+                        ..Default::default()
+                    },
+                    nominal_value: ValueDefinition {
+                        amount: "100.00".into(),
+                        unit: std_def.immutable.blueprint.unit.clone(),
+                        abbreviation: std_def.immutable.blueprint.abbreviation.clone(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                &unrestricted_std,
+                &unrestricted_hash,
+                &alice.signing_key,
+            );
+            v.creation_date = created_str.clone();
+            v.valid_until = valid_until_str.clone();
+            v.voucher_id.clear();
+            let mut init_tx = v.transactions.remove(0);
+            let mut sig0 = v.signatures.remove(0);
+            v.voucher_id = crypto::get_hash(crate::services::utils::to_canonical_json(&v).unwrap());
+            let v_id_bytes = bs58::decode(&v.voucher_id).into_vec().unwrap();
+            let nonce_bytes = bs58::decode(&v.voucher_nonce).into_vec().unwrap();
+            let (gen_sk, gen_pk) =
+                crypto::derive_ephemeral_key_pair(&alice.signing_key, &nonce_bytes, "genesis")
+                    .unwrap();
+            init_tx.t_id.clear();
+            init_tx.prev_hash = crypto::get_hash_from_slices(&[&v_id_bytes, &nonce_bytes]);
+            init_tx.t_time = created_str.clone();
+            init_tx.deletable_at = Some(valid_until_str);
+            init_tx.sender_ephemeral_pub = Some(bs58::encode(gen_pk.to_bytes()).into_string());
+            init_tx.layer2_signature = None;
+            init_tx.t_id =
+                crypto::get_hash(crate::services::utils::to_canonical_json(&init_tx).unwrap());
+            let l2_vid =
+                crate::services::l2_gateway::calculate_layer2_voucher_id(&init_tx).unwrap();
+            let signed_init = crate::test_utils::resign_transaction_ext(
+                init_tx,
+                &alice.signing_key,
+                &l2_vid,
+                Some(&gen_sk),
+            );
+            let init_tx_hash =
+                crypto::get_hash(crate::services::utils::to_canonical_json(&signed_init).unwrap());
+            sig0.voucher_id = v.voucher_id.clone();
+            sig0.signature_time = created_str;
+            sig0.signature_id = sig0.calculate_signature_id(&init_tx_hash).unwrap();
+            sig0.signature = bs58::encode(
+                crypto::sign_ed25519(&alice.signing_key, sig0.signature_id.as_bytes()).to_bytes(),
+            )
+            .into_string();
+            v.transactions.push(signed_init);
+            v.signatures.push(sig0);
+
+            let eph_alice = initial_holder_key(alice, &v);
+            v.create_transaction_monotonic(
+                &unrestricted_std,
+                &alice.user_id,
+                &alice.signing_key,
+                &eph_alice,
+                &bob.user_id,
+                "100.00",
+                None,
+            )
+            .unwrap()
+        };
+        assert!(t1_v.transactions[1].sender_id.is_none());
+        let err = validate_voucher_structure(&t1_v, &std_def).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                VoucherCoreError::Validation(
+                    ValidationError::IssuanceMinimumValidityViolated { .. }
+                )
+            ),
+            "Stealth hop i==1 (sender_id=None) must still enforce issuance_minimum_validity_duration, got: {err:?}"
+        );
+    }
+
+    fn make_guarantor_backed_voucher(
+        creator: &crate::models::profile::UserIdentity,
+        guarantor: &crate::models::profile::UserIdentity,
+        std_def: &VoucherStandardDefinition,
+        std_hash: &str,
+    ) -> (Voucher, crypto::EphemeralKey) {
+        let mut v_base = create_voucher_for_manipulation(
+            NewVoucherData {
+                validity_duration: Some("P5Y".into()),
+                creator_profile: PublicProfile {
+                    id: Some(creator.user_id.clone()),
+                    ..Default::default()
+                },
+                nominal_value: ValueDefinition {
+                    amount: "50.00".into(),
+                    unit: std_def.immutable.blueprint.unit.clone(),
+                    abbreviation: std_def.immutable.blueprint.abbreviation.clone(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            std_def,
+            std_hash,
+            &creator.signing_key,
+        );
+        let mut creator_wallet = setup_in_memory_wallet(creator);
+        let init_lid =
+            crate::Wallet::calculate_local_instance_id(&v_base, &creator.user_id).unwrap();
+        creator_wallet.voucher_store.vouchers.insert(
+            init_lid.clone(),
+            VoucherInstance {
+                voucher: v_base.clone(),
+                status: VoucherStatus::Incomplete { reasons: vec![] },
+                local_instance_id: init_lid.clone(),
+            },
+        );
+        let guarantor_wallet = setup_in_memory_wallet(guarantor);
+        let mut sig = VoucherSignature {
+            voucher_id: v_base.voucher_id.clone(),
+            signature_id: String::new(),
+            signer_id: guarantor.user_id.clone(),
+            signature: String::new(),
+            signature_time: crate::services::utils::get_current_timestamp(),
+            role: "guarantor".into(),
+            details: None,
+            statement: None,
+        };
+        let fields = (
+            &v_base.transactions[0].t_id,
+            &sig.signer_id,
+            &sig.role,
+            &sig.signature_time,
+            &sig.details,
+        );
+        sig.signature_id =
+            crypto::get_hash(crate::services::utils::to_canonical_json(&fields).unwrap());
+        let cfg = crate::models::secure_container::ContainerConfig::TargetDid(
+            creator.user_id.clone(),
+            crate::models::secure_container::PrivacyMode::TrialDecryption,
+        );
+        let container_bytes = guarantor_wallet
+            .create_detached_signature_response(
+                guarantor,
+                &v_base,
+                crate::models::signature::DetachedSignature::new(sig),
+                None,
+                cfg,
+            )
+            .unwrap();
+        creator_wallet
+            .process_and_attach_signature(creator, &container_bytes, None)
+            .unwrap();
+        v_base = creator_wallet
+            .voucher_store
+            .vouchers
+            .get(&init_lid)
+            .unwrap()
+            .voucher
+            .clone();
+
+        let eph_creator = initial_holder_key(creator, &v_base);
+        (v_base, eph_creator)
+    }
+
+    #[test]
+    fn test_11a_claim_exempts_creator_offender_and_blocks_mixed_bundle() {
+        let alice = &ACTORS.alice.identity;
+        let bob = &ACTORS.bob.identity; // guarantor
+        let charlie = &ACTORS.charlie.identity; // holder claiming against Bob
+        let (std_def, std_hash) = (&REGULAR_TEST_STANDARD.0, &REGULAR_TEST_STANDARD.1);
+        let (v_base, eph_alice) = make_guarantor_backed_voucher(alice, bob, std_def, std_hash);
+
+        let (v_at_charlie, _) = v_base
+            .create_transaction_monotonic(
+                std_def,
+                &alice.user_id,
+                &alice.signing_key,
+                &eph_alice,
+                &charlie.user_id,
+                "50.00",
+                None,
+            )
+            .unwrap();
+
+        let mut bob_wallet = setup_in_memory_wallet(bob);
+        let alice_ds_pair = make_conflicting_fingerprint_pair(&alice.signing_key, 801, 1, 2);
+        let alice_proof = bob_wallet
+            .verify_and_create_proof(bob, &alice_ds_pair, None)
+            .unwrap()
+            .unwrap();
+        bob_wallet.insert_or_merge_local_proof(
+            crate::models::conflict::ProofStoreEntry {
+                proof: alice_proof,
+                local_override: false,
+                local_note: None,
+                conflict_role: crate::models::conflict::ConflictRole::Witness,
+                origin: crate::models::conflict::ProofOrigin::Local,
+            },
+            Some(bob),
+        );
+
+        let mut charlie_wallet = setup_in_memory_wallet(charlie);
+        let c_lid =
+            crate::Wallet::calculate_local_instance_id(&v_at_charlie, &charlie.user_id).unwrap();
+        charlie_wallet.voucher_store.vouchers.insert(
+            c_lid.clone(),
+            VoucherInstance {
+                voucher: v_at_charlie,
+                status: VoucherStatus::Active,
+                local_instance_id: c_lid.clone(),
+            },
+        );
+        let (claim_res, _) = charlie_wallet
+            .execute_guarantor_claim(
+                charlie,
+                std_def,
+                &c_lid,
+                &bob.user_id,
+                "50.00",
+                None,
+                None,
+                L2TransferMode::Offline,
+            )
+            .unwrap();
+        let mut reg = StandardRegistry::new();
+        reg.insert(std_def.immutable.identity.uuid.clone(), std_def.clone())
+            .unwrap();
+        bob_wallet
+            .clone()
+            .process_bundle_with_registry_inner(
+                bob,
+                &claim_res.bundle_bytes,
+                None,
+                &reg,
+                None,
+                0,
+                false,
+            )
+            .expect("#11a: Valid guarantor claim from Charlie must succeed even when creator Alice is KnownOffender");
+
+        // Mixed bundle: valid claim + regular voucher created by KnownOffender Alice -> MUST fail!
+        let v_other_init = create_voucher_for_manipulation(
+            NewVoucherData {
+                validity_duration: Some("P5Y".into()),
+                creator_profile: PublicProfile {
+                    id: Some(alice.user_id.clone()),
+                    ..Default::default()
+                },
+                nominal_value: ValueDefinition {
+                    amount: "10.00".into(),
+                    unit: std_def.immutable.blueprint.unit.clone(),
+                    abbreviation: std_def.immutable.blueprint.abbreviation.clone(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            std_def,
+            std_hash,
+            &alice.signing_key,
+        );
+        let eph_other = initial_holder_key(alice, &v_other_init);
+        let (v_other, _) = v_other_init
+            .create_transaction_monotonic(
+                std_def,
+                &alice.user_id,
+                &alice.signing_key,
+                &eph_other,
+                &charlie.user_id,
+                "10.00",
+                None,
+            )
+            .unwrap();
+        let claim_v =
+            crate::services::bundle_processor::open_and_verify_bundle(bob, &claim_res.bundle_bytes)
+                .unwrap()
+                .vouchers
+                .pop()
+                .unwrap();
+        let (mixed_bytes, _) = create_and_encrypt_bundle(
+            charlie,
+            vec![claim_v, v_other],
+            &bob.user_id,
+            None,
+            vec![],
+            vec![],
+            None,
+        )
+        .unwrap();
+        let mixed_err = bob_wallet
+            .process_bundle_with_registry_inner(bob, &mixed_bytes, None, &reg, None, 0, false)
+            .unwrap_err();
+        assert!(
+            matches!(
+                mixed_err,
+                VoucherCoreError::KnownOffenderTransactionBlocked { .. }
+            ),
+            "Mixed bundle containing non-claim voucher from KnownOffender creator must fail, got: {mixed_err:?}"
+        );
+    }
+
+    #[test]
+    fn test_11c_creator_claim_forbidden() {
+        let alice = &ACTORS.alice.identity;
+        let bob = &ACTORS.bob.identity;
+        let (std_def, std_hash) = (&REGULAR_TEST_STANDARD.0, &REGULAR_TEST_STANDARD.1);
+        let (v_base, _) = make_guarantor_backed_voucher(alice, bob, std_def, std_hash);
+
+        let mut alice_wallet = setup_in_memory_wallet(alice);
+        let a_lid = crate::Wallet::calculate_local_instance_id(&v_base, &alice.user_id).unwrap();
+        alice_wallet.voucher_store.vouchers.insert(
+            a_lid.clone(),
+            VoucherInstance {
+                voucher: v_base,
+                status: VoucherStatus::Active,
+                local_instance_id: a_lid.clone(),
+            },
+        );
+        let creator_err = alice_wallet
+            .execute_guarantor_claim(
+                alice,
+                std_def,
+                &a_lid,
+                &bob.user_id,
+                "50.00",
+                None,
+                None,
+                L2TransferMode::Offline,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                creator_err,
+                VoucherCoreError::Validation(ValidationError::CreatorClaimForbidden)
+            ),
+            "Creator claiming guarantor liability on own voucher must fail CreatorClaimForbidden, got: {creator_err:?}"
+        );
+    }
+
+    #[test]
+    fn test_11c_guarantor_self_claim_forbidden() {
+        let alice = &ACTORS.alice.identity;
+        let bob = &ACTORS.bob.identity;
+        let (std_def, std_hash) = (&REGULAR_TEST_STANDARD.0, &REGULAR_TEST_STANDARD.1);
+        let (v_base, eph_alice) = make_guarantor_backed_voucher(alice, bob, std_def, std_hash);
+
+        let (v_at_bob, _) = v_base
+            .create_transaction_monotonic(
+                std_def,
+                &alice.user_id,
+                &alice.signing_key,
+                &eph_alice,
+                &bob.user_id,
+                "50.00",
+                None,
+            )
+            .unwrap();
+        let mut bob_wallet = setup_in_memory_wallet(bob);
+        let b_lid = crate::Wallet::calculate_local_instance_id(&v_at_bob, &bob.user_id).unwrap();
+        bob_wallet.voucher_store.vouchers.insert(
+            b_lid.clone(),
+            VoucherInstance {
+                voucher: v_at_bob,
+                status: VoucherStatus::Active,
+                local_instance_id: b_lid.clone(),
+            },
+        );
+        let self_err = bob_wallet
+            .execute_guarantor_claim(
+                bob,
+                std_def,
+                &b_lid,
+                &bob.user_id,
+                "50.00",
+                None,
+                None,
+                L2TransferMode::Offline,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                self_err,
+                VoucherCoreError::Validation(ValidationError::InvalidClaimRecipient { .. })
+            ),
+            "Guarantor self-claim must fail InvalidClaimRecipient, got: {self_err:?}"
+        );
     }
 }

@@ -120,7 +120,6 @@ use human_money_core::services::conflict_manager::{
 use human_money_core::services::crypto::keys::{
     derive_ephemeral_key_pair, derive_stealth_secret_and_commitment,
 };
-use human_money_core::services::crypto::sign_ed25519;
 use human_money_core::services::l2_gateway::calculate_l2_payload_hash_raw;
 use human_money_core::services::trap_manager::generate_sst_v5_proof;
 use human_money_core::services::voucher_validation::validate_voucher_against_standard;
@@ -199,9 +198,7 @@ fn wh4_01_201_import_rejects_unverified_ephemeral_offender_claims() {
     // Reporter authentication is genuinely signed BY THE ATTACKER — every
     // structural/reporter gate passes; only evidence-authenticity is missing.
     let proof_id = derive_proof_id(&offender_claim, &ds_tag).expect("proof_id");
-    let reporter_sig = sign_ed25519(&attacker.signing_key, proof_id.as_bytes());
-
-    let forged = ProofOfDoubleSpend {
+    let mut forged = ProofOfDoubleSpend {
         fingerprints: Vec::new(),
         relay_evidence: None,
         proof_id,
@@ -211,13 +208,18 @@ fn wh4_01_201_import_rejects_unverified_ephemeral_offender_claims() {
         conflicting_transactions,
         deletable_at: "2099-01-01T00:00:00Z".to_string(),
         reporter_id: attacker.user_id.clone(),
-        report_timestamp: chrono::Utc::now().to_rfc3339(),
-        reporter_signature: bs58::encode(reporter_sig.to_bytes()).into_string(),
+        report_timestamp: String::new(),
+        reporter_signature: String::new(),
         affected_voucher_name: None,
         voucher_standard_uuid: None,
         resolutions: None,
         non_redeemable_test_voucher: false,
     };
+    human_money_core::services::conflict_manager::resign_proof_of_double_spend(
+        &mut forged,
+        attacker,
+    )
+    .unwrap();
 
     let import_result = wallet.import_proof(forged);
     let reputation = wallet.check_reputation(&offender_claim);

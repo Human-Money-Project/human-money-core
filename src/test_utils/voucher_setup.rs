@@ -303,6 +303,7 @@ pub fn create_voucher_for_manipulation(
         change_ephemeral_pub_hash: None,
         change_commitment_hash: None,
         genesis_blinding_scalar: Some(holder_h0),
+        sender_blinding_scalar: None,
         privacy_guard: None,
         trap_data: None,
         layer2_signature: None,
@@ -585,6 +586,13 @@ pub fn make_signed_fingerprint(
     use crate::services::l2_gateway::calculate_l2_payload_hash_raw;
     use rand::RngCore;
 
+    let ds_tag = if crypto::decode_bs58_fixed::<32>(ds_tag, "ds_tag").is_ok() {
+        ds_tag.to_string()
+    } else {
+        bs58::encode(crypto::get_raw_hash_from_slices(&[ds_tag.as_bytes()])).into_string()
+    };
+    let ds_tag = ds_tag.as_str();
+
     let t_id_bytes: [u8; 32] = match bs58::decode(t_id).into_vec() {
         Ok(v) if v.len() == 32 => v.try_into().unwrap(),
         _ => {
@@ -771,6 +779,15 @@ pub fn sign_proof_fingerprints(
             let pubkey = key.verifying_key().to_bytes();
             let guard =
                 crate::services::l2_gateway::privacy_guard_commitment(tx.privacy_guard.as_deref());
+            let (encrypted_timestamp, created_at_ms) = if tx.t_time.is_empty() {
+                (0u128, 0u64)
+            } else {
+                (
+                    crate::services::conflict_manager::encrypt_transaction_timestamp(tx)
+                        .unwrap_or(0),
+                    crate::services::utils::parse_timestamp_ms(&tx.t_time).unwrap_or(0),
+                )
+            };
             let digest = crate::services::l2_gateway::calculate_l2_payload_hash_raw(
                 "none",
                 &trap.ds_tag,
@@ -781,8 +798,8 @@ pub fn sign_proof_fingerprints(
                 &trap.sigma_c,
                 &trap.sigma_z_x,
                 &trap.sigma_z_h,
-                0,
-                0,
+                encrypted_timestamp,
+                created_at_ms,
                 None,
                 &guard,
             );
@@ -800,6 +817,8 @@ pub fn sign_proof_fingerprints(
                 layer2_signature: signature,
                 privacy_guard_hash: guard,
                 layer2_voucher_id: "none".into(),
+                encrypted_timestamp,
+                created_at_ms,
                 ..Default::default()
             }
         })
@@ -840,4 +859,61 @@ pub fn sign_fingerprint_with_key(fp: &mut TransactionFingerprint, key: &crypto::
         &fp.privacy_guard_hash,
     );
     fp.layer2_signature = bs58::encode(key.sign(&digest).to_bytes()).into_string();
+}
+
+/// Builds a cryptographically valid colliding SST V5 fingerprint pair whose
+/// autonomous extraction recovers `owner_sk`'s `did:key`.
+pub fn make_conflicting_fingerprint_pair(
+    owner_sk: &SigningKey,
+    tag_seed: u64,
+    branch_a: u64,
+    branch_b: u64,
+) -> [TransactionFingerprint; 2] {
+    let mut prev_bytes = [0u8; 32];
+    prev_bytes[..8].copy_from_slice(&tag_seed.to_le_bytes());
+    let prev_hash = bs58::encode(prev_bytes).into_string();
+
+    let mut blind_seed = [0u8; 32];
+    blind_seed[..8].copy_from_slice(&tag_seed.to_le_bytes());
+    blind_seed[8] = 0xAA;
+    let eph = crypto::derive_owned_ephemeral_key(owner_sk, &blind_seed).unwrap();
+    let eph_pub_b58 = bs58::encode(eph.verifying_key().to_bytes()).into_string();
+    let ds_tag = crypto::get_ds_tag(&prev_hash, &eph_pub_b58).unwrap();
+
+    let build_branch = |branch: u64| -> TransactionFingerprint {
+        let mut tid_bytes = [0u8; 32];
+        tid_bytes[..8].copy_from_slice(&branch.to_le_bytes());
+        tid_bytes[8..16].copy_from_slice(&tag_seed.to_le_bytes());
+        let t_id = bs58::encode(tid_bytes).into_string();
+        let trap = crate::services::trap_manager::generate_sst_v5_proof(
+            owner_sk,
+            &eph.blinding_scalar().unwrap(),
+            &eph.public_point().unwrap(),
+            &eph.commitment_point().unwrap(),
+            &ds_tag,
+            &t_id,
+            "",
+        )
+        .unwrap();
+        let mut fp = TransactionFingerprint {
+            ds_tag: ds_tag.clone(),
+            t_id,
+            encrypted_timestamp: 1_700_000_000_000_000_000 + u128::from(branch),
+            layer2_signature: String::new(),
+            sender_ephemeral_pub: eph_pub_b58.clone(),
+            deletable_at: get_timestamp(30, true),
+            commitment_c: trap.commitment_c,
+            trap_p: trap.trap_p,
+            sigma_c: trap.sigma_c,
+            sigma_z_x: trap.sigma_z_x,
+            sigma_z_h: trap.sigma_z_h,
+            layer2_voucher_id: crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER.to_string(),
+            privacy_guard_hash: String::new(),
+            created_at_ms: 1_700_000_000_000 + branch,
+        };
+        sign_fingerprint_with_key(&mut fp, &eph);
+        fp
+    };
+
+    [build_branch(branch_a), build_branch(branch_b)]
 }
