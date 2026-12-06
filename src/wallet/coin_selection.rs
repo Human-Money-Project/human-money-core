@@ -750,6 +750,25 @@ pub fn prepare_transfer_with_rules(
         ));
     }
 
+    if is_test_filter.is_none() {
+        let mut saw_live = false;
+        let mut saw_test = false;
+        for r in &ranked {
+            if let Some(inst) = wallet.voucher_store.vouchers.get(&r.local_instance_id) {
+                if inst.voucher.non_redeemable_test_voucher {
+                    saw_test = true;
+                } else {
+                    saw_live = true;
+                }
+            }
+        }
+        if saw_live && saw_test {
+            return Err(crate::error::VoucherCoreError::Validation(
+                crate::error::ValidationError::MixedTestAndLiveVouchersInBundleForbidden,
+            ));
+        }
+    }
+
     // Quick insufficient funds check (safe saturating summation)
     let total_available: Decimal = ranked
         .iter()

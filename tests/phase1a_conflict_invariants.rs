@@ -98,7 +98,7 @@ fn build_signed_proof(
     let reporter = &ACTORS.charlie;
     let ds_tag = txs[0].trap_data.as_ref().unwrap().ds_tag.clone();
     let fork_prev = txs[0].prev_hash.clone();
-    let proof_id = derive_proof_id(&offender.user_id, &ds_tag).unwrap();
+    let proof_id = derive_proof_id(&offender.user_id, &ds_tag, false).unwrap();
     let mut proof = ProofOfDoubleSpend {
         fingerprints,
         relay_evidence: None,

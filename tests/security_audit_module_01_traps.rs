@@ -729,7 +729,7 @@ mod security_audit_module_01 {
 
         let conflicting_transactions = vec![make_tx(random_b58_32()), make_tx(random_b58_32())];
 
-        let proof_id = derive_proof_id(&offender_id, &ds_tag).unwrap();
+        let proof_id = derive_proof_id(&offender_id, &ds_tag, false).unwrap();
         let mut proof = ProofOfDoubleSpend {
             fingerprints: Vec::new(),
             relay_evidence: None,
@@ -771,7 +771,8 @@ mod security_audit_module_01 {
         let shared_eph = bs58::encode(eph_pub_32).into_string();
         let ds_tag = human_money_core::services::crypto::get_ds_tag(&fork_point, &shared_eph)
             .expect("ds_tag");
-        let offender_id = format!("ephemeral:{shared_eph}");
+        let offender_id =
+            human_money_core::services::crypto::create_user_id(&owner_sk.verifying_key()).unwrap();
 
         let make_tx = |idx: u8| {
             let mut tx = human_money_core::models::voucher::Transaction::default();
@@ -818,10 +819,14 @@ mod security_audit_module_01 {
             tx
         };
 
-        let conflicting_transactions = vec![make_tx(1), make_tx(2)];
-        let proof_id = derive_proof_id(&offender_id, &ds_tag).unwrap();
+        let mut conflicting_transactions = vec![make_tx(1), make_tx(2)];
+        let fps = human_money_core::test_utils::sign_proof_fingerprints(
+            &mut conflicting_transactions,
+            &eph_key,
+        );
+        let proof_id = derive_proof_id(&offender_id, &ds_tag, false).unwrap();
         let mut proof = ProofOfDoubleSpend {
-            fingerprints: Vec::new(),
+            fingerprints: fps,
             relay_evidence: None,
             proof_id,
             offender_id,
@@ -946,7 +951,7 @@ mod security_audit_module_01 {
             make_tx("gossip_soft_placeholder", "10.00"),
             make_tx("transfer", "11.00"),
         ];
-        let proof_id = derive_proof_id(&offender_did, &ds_tag).unwrap();
+        let proof_id = derive_proof_id(&offender_did, &ds_tag, false).unwrap();
         let mut proof = ProofOfDoubleSpend {
             fingerprints: human_money_core::test_utils::sign_proof_fingerprints(
                 &mut conflicting,
@@ -1072,7 +1077,7 @@ mod security_audit_module_01 {
         );
 
         let ctrl_offender = reporter.user_id.clone();
-        let ctrl_proof_id = derive_proof_id(&ctrl_offender, &ctrl_ds_tag).unwrap();
+        let ctrl_proof_id = derive_proof_id(&ctrl_offender, &ctrl_ds_tag, false).unwrap();
         let mut ctrl_proof = ProofOfDoubleSpend {
             relay_evidence: None,
             fingerprints: human_money_core::test_utils::sign_proof_fingerprints(
@@ -1195,7 +1200,7 @@ mod security_audit_module_01 {
             "fabricated shards must fail SST V5 Sigma verification deterministically, got {extract_res:?}"
         );
 
-        let forged_proof_id = derive_proof_id(&framed_did, &atk_ds_tag).unwrap();
+        let forged_proof_id = derive_proof_id(&framed_did, &atk_ds_tag, false).unwrap();
         let mut forged_framing = ProofOfDoubleSpend {
             fingerprints: human_money_core::test_utils::sign_proof_fingerprints(
                 &mut attack_txs,
@@ -1415,10 +1420,10 @@ mod security_audit_module_01 {
         let reporter = ACTORS.hacker.identity.clone();
 
         // --- Unit level: render variants must collapse to ONE proof id. -----
-        let canonical = derive_proof_id("anonymous", &fork).unwrap();
+        let canonical = derive_proof_id("anonymous", &fork, false).unwrap();
         for variant in ["anonymous ", " anonymous", "\tanonymous\n"] {
             assert_eq!(
-                derive_proof_id(variant, &fork).unwrap(),
+                derive_proof_id(variant, &fork, false).unwrap(),
                 canonical,
                 "AUDIT-01-F10: offender render variant '{variant}' must derive \
                  the same proof_id as the canonical form"
@@ -1428,9 +1433,9 @@ mod security_audit_module_01 {
         // did:key render variants (whitespace inside the identifier) must
         // also collapse; the pubkey extraction already tolerates them.
         let did = ACTORS.charlie.identity.user_id.clone();
-        let did_canonical = derive_proof_id(&did, &fork).unwrap();
+        let did_canonical = derive_proof_id(&did, &fork, false).unwrap();
         assert_eq!(
-            derive_proof_id(&format!(" {}", did), &fork).unwrap(),
+            derive_proof_id(&format!(" {}", did), &fork, false).unwrap(),
             did_canonical,
             "AUDIT-01-F10: whitespace-prefixed did:key must derive the same \
              proof_id as the canonical form"
@@ -1441,9 +1446,15 @@ mod security_audit_module_01 {
         let (mut victim, _) =
             setup_service_with_profile(dir.path(), &ACTORS.charlie, "V11", PASSWORD);
 
-        // First import: canonical signed ephemeral proof.
+        // First import: canonical signed proof; also grab its ephemeral key for whitespace rejection check.
         let proof_a = build_signed_ephemeral_proof(&reporter, b"audit-f10-eph-dedup");
-        let eph_offender = proof_a.offender_id.clone();
+        let eph_offender = format!(
+            "ephemeral:{}",
+            proof_a.conflicting_transactions[0]
+                .sender_ephemeral_pub
+                .as_ref()
+                .unwrap()
+        );
         let proof_b = proof_a.clone();
         {
             let (wallet, _) = victim.get_unlocked_mut_for_test();
@@ -1464,7 +1475,8 @@ mod security_audit_module_01 {
 
             // Whitespace-obfuscated ephemeral and non-canonical "anonymous" claims fail closed.
             let mut ws_proof = build_structural_proof(format!(" {eph_offender}"), &reporter);
-            ws_proof.proof_id = derive_proof_id(&ws_proof.offender_id, &ws_proof.ds_tag).unwrap();
+            ws_proof.proof_id =
+                derive_proof_id(&ws_proof.offender_id, &ws_proof.ds_tag, false).unwrap();
             human_money_core::services::conflict_manager::resign_proof_of_double_spend(
                 &mut ws_proof,
                 &reporter,
@@ -1999,7 +2011,7 @@ mod security_audit_module_01 {
 
         // SST V5: an invalid-Sigma junk fingerprint in the proof's own fingerprint list
         // fails the self-authenticating V5 ingress/fingerprint gate fail-closed.
-        let junk_proof_id = derive_proof_id(&offender_did, &ds_tag).unwrap();
+        let junk_proof_id = derive_proof_id(&offender_did, &ds_tag, false).unwrap();
         let mut junk_proof = ProofOfDoubleSpend {
             fingerprints: human_money_core::test_utils::sign_proof_fingerprints(
                 &mut conflicting_with_junk,
@@ -2049,7 +2061,7 @@ mod security_audit_module_01 {
             make_canonical_tx("16.00", None),
             make_canonical_tx("17.00", None),
         ];
-        let proof_id = derive_proof_id(&offender_did, &ds_tag).unwrap();
+        let proof_id = derive_proof_id(&offender_did, &ds_tag, false).unwrap();
         let mut proof = ProofOfDoubleSpend {
             fingerprints: human_money_core::test_utils::sign_proof_fingerprints(
                 &mut conflicting_3way,
@@ -2971,7 +2983,8 @@ mod security_audit_module_01 {
         // Gate 3b (SST shard-consistency attribution) must reject it.
         proof.offender_id = ACTORS.alice.identity.user_id.clone();
         proof.reporter_id = ACTORS.hacker.identity.user_id.clone();
-        proof.proof_id = derive_proof_id(&proof.offender_id, &proof.fork_point_prev_hash).unwrap();
+        proof.proof_id =
+            derive_proof_id(&proof.offender_id, &proof.fork_point_prev_hash, false).unwrap();
         human_money_core::services::conflict_manager::resign_proof_of_double_spend(
             &mut proof,
             &ACTORS.hacker.identity,
@@ -3459,25 +3472,25 @@ mod security_audit_module_01 {
         let fork = get_hash_from_slices(&[b"audit-f15-fork"]);
 
         let did = "did:key:zQmjnmQWCU3eJQFjPu3eVvqf4RqazjSmC6xdW";
-        let did_canonical = derive_proof_id(did, &fork).unwrap();
+        let did_canonical = derive_proof_id(did, &fork, false).unwrap();
 
         // Leading whitespace.
         assert_eq!(
-            derive_proof_id(&format!(" {}", did), &fork).unwrap(),
+            derive_proof_id(&format!(" {}", did), &fork, false).unwrap(),
             did_canonical,
             "AUDIT-01-F15: leading whitespace must be stripped before 
          @did:key:z marker detection"
         );
         // Trailing whitespace.
         assert_eq!(
-            derive_proof_id(&format!("{} ", did), &fork).unwrap(),
+            derive_proof_id(&format!("{} ", did), &fork, false).unwrap(),
             did_canonical,
             "AUDIT-01-F15: trailing whitespace must be stripped before 
          @did:key:z marker detection"
         );
         // Internal whitespace (between characters) must be stripped.
         assert_eq!(
-            derive_proof_id(&format!(" {} ", did), &fork).unwrap(),
+            derive_proof_id(&format!(" {} ", did), &fork, false).unwrap(),
             did_canonical,
             "AUDIT-01-F15: internal whitespace must be stripped before 
          @did:key:z marker detection"
@@ -3490,7 +3503,8 @@ mod security_audit_module_01 {
 ",
                     did
                 ),
-                &fork
+                &fork,
+                false
             )
             .unwrap(),
             did_canonical,
@@ -3499,15 +3513,15 @@ mod security_audit_module_01 {
         );
 
         // Anonymous fallback: offender_id with no @did:key:z marker uses hash.
-        let anon = derive_proof_id("anonymous", &fork).unwrap();
-        let anon_again = derive_proof_id("anonymous", &fork).unwrap();
+        let anon = derive_proof_id("anonymous", &fork, false).unwrap();
+        let anon_again = derive_proof_id("anonymous", &fork, false).unwrap();
         assert_eq!(
             anon, anon_again,
             "AUDIT-01-F15: anonymous proof_id must be deterministic"
         );
 
         // Whitespace around anonymous must also be deterministic.
-        let anon_ws = derive_proof_id(" anonymous ", &fork).unwrap();
+        let anon_ws = derive_proof_id(" anonymous ", &fork, false).unwrap();
         assert_eq!(
             anon, anon_ws,
             "AUDIT-01-F15: anonymous with whitespace must hash identically"

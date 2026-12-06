@@ -684,6 +684,7 @@ fn historical_junk_shard_must_not_evade_attribution_through_a_sockpuppet() {
     mixed.proof_id = human_money_core::services::conflict_manager::derive_proof_id(
         &mixed.offender_id,
         &mixed.fork_point_prev_hash,
+        mixed.non_redeemable_test_voucher,
     )
     .unwrap();
     mixed.reporter_signature = bs58::encode(

@@ -788,16 +788,18 @@ mod tests {
             .unwrap()
             .unwrap();
         let proof_id = proof.proof_id.clone();
-        alice_wallet.insert_or_merge_local_proof(
-            crate::models::conflict::ProofStoreEntry {
-                proof,
-                local_override: false,
-                local_note: None,
-                conflict_role: crate::models::conflict::ConflictRole::Witness,
-                origin: crate::models::conflict::ProofOrigin::Local,
-            },
-            Some(alice),
-        );
+        alice_wallet
+            .insert_or_merge_local_proof(
+                crate::models::conflict::ProofStoreEntry {
+                    proof,
+                    local_override: false,
+                    local_note: None,
+                    conflict_role: crate::models::conflict::ConflictRole::Witness,
+                    origin: crate::models::conflict::ProofOrigin::Local,
+                },
+                Some(alice),
+            )
+            .unwrap();
 
         let err = alice_wallet
             .process_and_attach_signature(alice, &container_bytes, None)

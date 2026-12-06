@@ -931,7 +931,7 @@ fn sync_l2(ctx: &CliContext, profile: &str, local_id: &str) -> Result<()> {
         .build()?;
     const MAX_L2_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
     let mut collected = Vec::new();
-    let mut competing = None;
+    let mut competing = Vec::new();
     let mut server_errors = Vec::new();
     for wave_reqs in waves {
         for (srv, batch_req) in wave_reqs {
@@ -999,7 +999,7 @@ fn sync_l2(ctx: &CliContext, profile: &str, local_id: &str) -> Result<()> {
             }
         }
     }
-    if collected.is_empty() && competing.is_none() && !server_errors.is_empty() {
+    if collected.is_empty() && competing.is_empty() && !server_errors.is_empty() {
         bail!(
             "All L2 servers failed during sync: {}",
             server_errors.join("; ")
@@ -1011,7 +1011,7 @@ fn sync_l2(ctx: &CliContext, profile: &str, local_id: &str) -> Result<()> {
         local_id,
         &nonce,
         &collected,
-        competing.as_ref(),
+        &competing,
         l2_gateway::DEFAULT_LOCK_POW_BASE_BITS,
         now_ms,
         Some(&pwd),
@@ -1083,7 +1083,7 @@ fn sync_l2(ctx: &CliContext, profile: &str, local_id: &str) -> Result<()> {
 fn collect_batch_response_receipts(
     resp: SyncLockBatchResponse,
     collected: &mut Vec<human_money_core::models::layer2_api::LockReceipt>,
-    competing: &mut Option<human_money_core::humoco_proto::LockEntry>,
+    competing: &mut Vec<human_money_core::humoco_proto::LockEntry>,
 ) {
     collected.extend(
         resp.receipts
@@ -1099,7 +1099,7 @@ fn collect_batch_response_receipts(
         && entry.entry_hash().ok() == Some(c.receipt.entry_hash)
     {
         collected.push(c.receipt);
-        *competing = Some(entry);
+        competing.push(entry);
     }
 }
 
@@ -1150,7 +1150,7 @@ mod tests {
             }),
         };
         let mut collected = Vec::new();
-        let mut competing: Option<LockEntry> = None;
+        let mut competing: Vec<LockEntry> = Vec::new();
         collect_batch_response_receipts(bad_resp, &mut collected, &mut competing);
         assert_eq!(
             collected.len(),
@@ -1158,6 +1158,6 @@ mod tests {
             "must keep only FirstWrite from receipts and drop unparseable conflict: {collected:?}"
         );
         assert_eq!(collected[0].kind, LockReceiptKind::FirstWrite);
-        assert!(competing.is_none());
+        assert!(competing.is_empty());
     }
 }

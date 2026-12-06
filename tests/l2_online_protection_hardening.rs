@@ -377,7 +377,7 @@ fn merge_quorum_certificates_combines_late_server_receipts_and_multi_hop_eval() 
         ),
     ];
     let (term1, _) = creator
-        .record_intent_server_receipts(&local_id, &nonce1, &batch1, None, 0, now_ms, Some(pw))
+        .record_intent_server_receipts(&local_id, &nonce1, &batch1, &[], 0, now_ms, Some(pw))
         .unwrap();
     assert!(term1.is_none());
 
@@ -414,7 +414,7 @@ fn merge_quorum_certificates_combines_late_server_receipts_and_multi_hop_eval() 
         ),
     ];
     let (term2, _) = creator
-        .record_intent_server_receipts(&local_id, &nonce2, &batch2, None, 0, now_ms + 100, Some(pw))
+        .record_intent_server_receipts(&local_id, &nonce2, &batch2, &[], 0, now_ms + 100, Some(pw))
         .unwrap();
     assert!(
         matches!(
@@ -1506,7 +1506,7 @@ fn update_manifest_purges_stale_revision_receipts_and_qc_merger_isolates_bad_ent
             &local_id,
             &r_nonce,
             &[r_rev1],
-            None,
+            &[],
             0,
             current_unix_timestamp_ms(),
             Some(pw),

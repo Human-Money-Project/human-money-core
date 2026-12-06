@@ -195,6 +195,7 @@ pub fn create_and_encrypt_bundle_with_sync_locks(
         ));
     }
     validate_bundle_privacy_homogeneity(&vouchers)?;
+    validate_bundle_realm_homogeneity(&vouchers)?;
     let validated_recipient = ValidatedUserId::parse(recipient_id)?;
     let canonical_recipient = validated_recipient.as_str();
 
@@ -297,6 +298,17 @@ fn validate_bundle_privacy_homogeneity(vouchers: &[Voucher]) -> Result<(), Valid
     });
     if has_anonymous && has_public {
         return Err(ValidationError::MixedPrivacyModesInBundleForbidden);
+    }
+    Ok(())
+}
+
+/// Validates that all vouchers in a bundle share the same Live vs Test realm.
+/// A bundle cannot mix non-redeemable test vouchers with live vouchers (fail-closed).
+fn validate_bundle_realm_homogeneity(vouchers: &[Voucher]) -> Result<(), ValidationError> {
+    let has_test = vouchers.iter().any(|v| v.non_redeemable_test_voucher);
+    let has_live = vouchers.iter().any(|v| !v.non_redeemable_test_voucher);
+    if has_test && has_live {
+        return Err(ValidationError::MixedTestAndLiveVouchersInBundleForbidden);
     }
     Ok(())
 }
@@ -442,6 +454,7 @@ pub fn open_and_verify_bundle(
     }
 
     validate_bundle_privacy_homogeneity(&bundle.vouchers)?;
+    validate_bundle_realm_homogeneity(&bundle.vouchers)?;
 
     // HMC-SEC-06-01 (bundle level): Recompute `bundle_id` from the received
     // content and require an exact match. `bundle_id` and `sender_signature`

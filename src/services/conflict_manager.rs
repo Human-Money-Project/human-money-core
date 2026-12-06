@@ -381,30 +381,36 @@ pub fn is_own_transaction(tx: &Transaction, user_id: &str) -> bool {
         || (tx.sender_id.is_none() && tx.recipient_id == crate::models::voucher::ANONYMOUS_ID)
 }
 
-/// Local `(ds_tag -> {(eph, commitment_c)})` and output anchor `(H(E) -> {H(C)})` bindings
-/// preventing commitment re-splitting across local ingress paths.
+/// Local `(ds_tag -> {(eph, is_test)})` and output anchor `(H(E) -> {(H(C), is_test)})` bindings
+/// preventing commitment re-splitting and cross-realm relabeling across local ingress paths.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct LocalInputBindings {
-    pub(crate) ephs_by_ds_tag: HashMap<String, std::collections::HashSet<String>>,
-    pub(crate) by_ds_tag: HashMap<String, std::collections::HashSet<(String, String)>>,
-    pub(crate) by_eph_hash: HashMap<String, std::collections::HashSet<String>>,
+    pub(crate) ephs_by_ds_tag: HashMap<String, std::collections::HashSet<(String, bool)>>,
+    pub(crate) by_ds_tag: HashMap<String, std::collections::HashSet<(String, String, bool)>>,
+    pub(crate) by_eph_hash: HashMap<String, std::collections::HashSet<(String, bool)>>,
 }
 
 impl LocalInputBindings {
-    pub(crate) fn allows(&self, ds_tag: &str, eph_pub: &str, commitment_c: &str) -> bool {
+    pub(crate) fn allows(
+        &self,
+        ds_tag: &str,
+        eph_pub: &str,
+        commitment_c: &str,
+        is_test: bool,
+    ) -> bool {
         let none = crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER;
         if commitment_c.is_empty() || commitment_c == none {
             return false;
         }
         if let Some(allowed_ephs) = self.ephs_by_ds_tag.get(ds_tag)
-            && !allowed_ephs.contains(eph_pub)
+            && !allowed_ephs.contains(&(eph_pub.to_string(), is_test))
         {
             return false;
         }
         if let Some(allowed_pairs) = self.by_ds_tag.get(ds_tag)
             && !allowed_pairs
                 .iter()
-                .any(|(e, c)| e == eph_pub && c == commitment_c)
+                .any(|(e, c, t)| e == eph_pub && c == commitment_c && *t == is_test)
         {
             return false;
         }
@@ -418,7 +424,9 @@ impl LocalInputBindings {
                 else {
                     return false;
                 };
-                if !allowed_c_hashes.contains(&crate::services::crypto::get_hash(c_bytes)) {
+                if !allowed_c_hashes
+                    .contains(&(crate::services::crypto::get_hash(c_bytes), is_test))
+                {
                     return false;
                 }
             }
@@ -451,9 +459,16 @@ pub(crate) fn proof_fork_key(proof: &ProofOfDoubleSpend) -> Option<(&str, &str, 
     Some((proof.ds_tag.as_str(), eph, c))
 }
 
-/// Returns `true` iff `tx` binds cryptographically to the same `(ds_tag, sender_ephemeral_pub, commitment_c)`
+/// Returns `true` iff `tx` binds cryptographically to the same `(non_redeemable_test_voucher, ds_tag, E, C)`
 /// spend fork as `proof` (via stored `trap_data` or recomputed `get_ds_tag(prev_hash, eph)`).
-pub(crate) fn tx_matches_proof_fork(tx: &Transaction, proof: &ProofOfDoubleSpend) -> bool {
+pub(crate) fn tx_matches_proof_fork(
+    tx: &Transaction,
+    voucher_is_test: bool,
+    proof: &ProofOfDoubleSpend,
+) -> bool {
+    if voucher_is_test != proof.non_redeemable_test_voucher {
+        return false;
+    }
     let Some((proof_ds_tag, proof_eph, proof_c)) = proof_fork_key(proof) else {
         return false;
     };
@@ -789,7 +804,11 @@ pub fn check_for_double_spend(
 /// The offender_id is normalized by stripping whitespace before decoding
 /// canonical `did:key:z...` identifiers.
 /// For anonymous/unresolvable offender identifiers the raw bytes are used.
-pub fn derive_proof_id(offender_id: &str, ds_tag: &str) -> Result<String, VoucherCoreError> {
+pub fn derive_proof_id(
+    offender_id: &str,
+    ds_tag: &str,
+    is_test_voucher: bool,
+) -> Result<String, VoucherCoreError> {
     if offender_id.len() > 256 {
         return Err(VoucherCoreError::ProofImport(
             "Invalid offender_id length".to_string(),
@@ -817,7 +836,51 @@ pub fn derive_proof_id(offender_id: &str, ds_tag: &str) -> Result<String, Vouche
     let ds_tag_bytes = crate::services::crypto::decode_bs58_fixed::<32>(ds_tag, "ds_tag")
         .map_err(|_| VoucherCoreError::ProofImport("Invalid ds_tag format".to_string()))?;
 
-    Ok(get_hash_from_slices(&[&offender_pk_bytes, &ds_tag_bytes]))
+    Ok(get_hash_from_slices(&[
+        b"HMC_PROOF_ID_V1",
+        &[u8::from(is_test_voucher)],
+        &offender_pk_bytes,
+        &ds_tag_bytes,
+    ]))
+}
+
+/// Attempts deterministic SST V5 permanent `did:key` extraction from colliding trap evidence in `proof`.
+pub(crate) fn extract_sst_v5_did_from_proof_traps(
+    proof: &ProofOfDoubleSpend,
+) -> Option<(String, ed25519_dalek::VerifyingKey)> {
+    let mut candidates: Vec<TransactionFingerprint> = proof.fingerprints.clone();
+    for tx in &proof.conflicting_transactions {
+        if !candidates.iter().any(|fp| fp.t_id == tx.t_id) {
+            for vid in ["none", ""] {
+                if let Some(fp) = synthesize_fingerprint_from_tx(
+                    tx,
+                    vid.to_string(),
+                    proof.deletable_at.clone(),
+                    proof.non_redeemable_test_voucher,
+                ) && verify_fingerprint_l2_signature(&fp)
+                {
+                    candidates.push(fp);
+                    break;
+                }
+            }
+        }
+    }
+    for i in 0..candidates.len() {
+        for j in (i + 1)..candidates.len() {
+            if let Ok(point) = crate::services::trap_manager::extract_sst_v5_identity(
+                &candidates[i],
+                &candidates[j],
+            ) {
+                let pk_bytes = point.compress().to_bytes();
+                if let Ok(pk) = ed25519_dalek::VerifyingKey::from_bytes(&pk_bytes)
+                    && let Ok(did) = crate::services::crypto::create_user_id(&pk)
+                {
+                    return Some((did, pk));
+                }
+            }
+        }
+    }
+    None
 }
 
 /// SECURITY GATE: Verifies the reporter signature of an imported proof.
@@ -1175,7 +1238,11 @@ pub fn verify_proof_structure(proof: &ProofOfDoubleSpend) -> Result<(), VoucherC
             ));
         }
     }
-    let expected_proof_id = derive_proof_id(&proof.offender_id, &proof.ds_tag)?;
+    let expected_proof_id = derive_proof_id(
+        &proof.offender_id,
+        &proof.ds_tag,
+        proof.non_redeemable_test_voucher,
+    )?;
     if proof.proof_id != expected_proof_id {
         return Err(crate::Error::Wallet(
             crate::error::WalletError::InvariantViolation {
@@ -1207,7 +1274,7 @@ pub fn create_proof_of_double_spend(
             "Cannot create proof: invalid RFC3339 deletable_at timestamp.".to_string(),
         ));
     }
-    let proof_id = derive_proof_id(&offender_id, &ds_tag)?;
+    let proof_id = derive_proof_id(&offender_id, &ds_tag, non_redeemable_test_voucher)?;
     let mut proof = ProofOfDoubleSpend {
         fingerprints: Vec::new(),
         relay_evidence: None,
@@ -1248,6 +1315,7 @@ pub fn merge_proof_of_double_spend(
     mut incoming: ProofOfDoubleSpend,
     local_t_ids: &std::collections::HashSet<String>,
     local_identity: Option<&UserIdentity>,
+    predecessor_floor: Option<(u128, bool)>,
 ) -> Result<bool, VoucherCoreError> {
     if existing.proof_id != incoming.proof_id || existing.ds_tag != incoming.ds_tag {
         return Err(VoucherCoreError::ProofImport(
@@ -1396,10 +1464,20 @@ pub fn merge_proof_of_double_spend(
             let ts_a = branch_ts(a);
             let ts_b = branch_ts(b);
             let plausible_a = ts_a.is_some_and(|ns| {
-                is_plausible_conflict_timestamp(ns, None, dynamic_baseline_nanos, now_nanos)
+                is_plausible_conflict_timestamp(
+                    ns,
+                    predecessor_floor,
+                    dynamic_baseline_nanos,
+                    now_nanos,
+                )
             });
             let plausible_b = ts_b.is_some_and(|ns| {
-                is_plausible_conflict_timestamp(ns, None, dynamic_baseline_nanos, now_nanos)
+                is_plausible_conflict_timestamp(
+                    ns,
+                    predecessor_floor,
+                    dynamic_baseline_nanos,
+                    now_nanos,
+                )
             });
             let key_a = (
                 u8::from(!local_t_ids.contains(&a.t_id)),
@@ -1659,10 +1737,18 @@ pub(crate) fn verify_resolution_endorsement_authorization(
         ));
     }
 
-    let is_offender_pk = crate::services::crypto::get_pubkey_from_user_id(&proof.offender_id)
-        .ok()
-        .as_ref()
-        == Some(endorser_pk);
+    let ephem_offender_pk = proof
+        .offender_id
+        .strip_prefix("ephemeral:")
+        .and_then(|s| {
+            crate::services::crypto::decode_bs58_fixed::<32>(s, "ephemeral_offender").ok()
+        })
+        .and_then(|bytes| ed25519_dalek::VerifyingKey::from_bytes(&bytes).ok());
+    let extracted_offender_pk = extract_sst_v5_did_from_proof_traps(proof).map(|(_, pk)| pk);
+    let did_offender_pk = crate::services::crypto::get_pubkey_from_user_id(&proof.offender_id).ok();
+    let is_offender_pk = did_offender_pk.as_ref() == Some(endorser_pk)
+        || ephem_offender_pk.as_ref() == Some(endorser_pk)
+        || extracted_offender_pk.as_ref() == Some(endorser_pk);
 
     if is_offender_pk {
         return Err(VoucherCoreError::Validation(
@@ -1861,10 +1947,20 @@ pub(crate) fn import_foreign_fingerprints_with_local_keys(
     let incoming: HashMap<String, Vec<TransactionFingerprint>> = serde_json::from_slice(data)?;
     let mut new_count = 0;
     let mut rejected_count = 0usize;
-    let mut local_ds_tags: std::collections::HashSet<String> =
-        known_fingerprints.local_history.keys().cloned().collect();
+    let mut local_keys: std::collections::HashSet<(String, bool)> = known_fingerprints
+        .local_history
+        .iter()
+        .flat_map(|(tag, fps)| {
+            fps.iter()
+                .map(move |fp| (tag.clone(), fp.non_redeemable_test_voucher))
+        })
+        .collect();
     if let Some(bindings) = local_input_bindings {
-        local_ds_tags.extend(bindings.ephs_by_ds_tag.keys().cloned());
+        for (tag, ephs) in &bindings.ephs_by_ds_tag {
+            for (_, is_test) in ephs {
+                local_keys.insert((tag.clone(), *is_test));
+            }
+        }
     }
     for (_transport_key, fps) in incoming {
         for mut fp in fps {
@@ -1883,22 +1979,25 @@ pub(crate) fn import_foreign_fingerprints_with_local_keys(
                 && !local_fps.iter().any(|local| {
                     local.sender_ephemeral_pub == fp.sender_ephemeral_pub
                         && local.commitment_c == fp.commitment_c
+                        && local.non_redeemable_test_voucher == fp.non_redeemable_test_voucher
                 })
             {
                 rejected_count += 1;
                 continue;
             }
             if let Some(bindings) = local_input_bindings
-                && !bindings.allows(&fp.ds_tag, &fp.sender_ephemeral_pub, &fp.commitment_c)
+                && !bindings.allows(
+                    &fp.ds_tag,
+                    &fp.sender_ephemeral_pub,
+                    &fp.commitment_c,
+                    fp.non_redeemable_test_voucher,
+                )
             {
                 rejected_count += 1;
                 continue;
             }
-            if insert_foreign_fingerprint_with_rolling_eviction(
-                known_fingerprints,
-                &local_ds_tags,
-                fp,
-            ) {
+            if insert_foreign_fingerprint_with_rolling_eviction(known_fingerprints, &local_keys, fp)
+            {
                 new_count += 1;
             } else {
                 rejected_count += 1;
@@ -1916,11 +2015,107 @@ pub(crate) fn import_foreign_fingerprints_with_local_keys(
     Ok(new_count)
 }
 
+/// Evicts foreign fingerprints when total foreign count exceeds `max_foreign`, always
+/// evicting non-local entries BEFORE `(ds_tag, is_test)` entries matching `local_keys`
+/// (preserving up to `MAX_LOCAL_CONFLICT_FOREIGN_RESERVE` local-conflict foreign slots).
+pub(crate) fn trim_foreign_fingerprints(
+    known_fingerprints: &mut KnownFingerprints,
+    local_keys: &std::collections::HashSet<(String, bool)>,
+    max_foreign: usize,
+    target_removals: Option<usize>,
+) -> usize {
+    let parse_ts = |s: &str| -> (i64, u32) {
+        DateTime::parse_from_rfc3339(s)
+            .map(|dt| (dt.timestamp(), dt.timestamp_subsec_nanos()))
+            .unwrap_or((i64::MIN, 0))
+    };
+
+    let foreign_count: usize = known_fingerprints
+        .foreign_fingerprints
+        .values()
+        .map(|v| v.len())
+        .sum();
+    let local_matching_count: usize = known_fingerprints
+        .foreign_fingerprints
+        .iter()
+        .flat_map(|(tag, fps)| {
+            fps.iter().filter(move |fp| {
+                local_keys.contains(&(tag.clone(), fp.non_redeemable_test_voucher))
+            })
+        })
+        .count();
+    let protected_local_cap = local_matching_count.min(MAX_LOCAL_CONFLICT_FOREIGN_RESERVE);
+    let non_local_budget = max_foreign.saturating_sub(protected_local_cap);
+    let non_local_count = foreign_count.saturating_sub(local_matching_count);
+
+    let excess = foreign_count
+        .saturating_sub(max_foreign)
+        .max(non_local_count.saturating_sub(non_local_budget));
+    let removal_count = match target_removals {
+        Some(pct_target) => excess.max(pct_target).min(foreign_count),
+        None => excess.min(foreign_count),
+    };
+    if removal_count == 0 {
+        return 0;
+    }
+
+    struct EvictCandidate {
+        is_local: bool,
+        ts: (i64, u32),
+        t_id: String,
+        ds_tag: String,
+        vec_idx: usize,
+    }
+    let mut candidates = Vec::with_capacity(foreign_count);
+    for (tag, fps) in &known_fingerprints.foreign_fingerprints {
+        for (idx, fp) in fps.iter().enumerate() {
+            candidates.push(EvictCandidate {
+                is_local: local_keys.contains(&(tag.clone(), fp.non_redeemable_test_voucher)),
+                ts: parse_ts(&fp.deletable_at),
+                t_id: fp.t_id.clone(),
+                ds_tag: tag.clone(),
+                vec_idx: idx,
+            });
+        }
+    }
+    candidates.sort_by(|a, b| {
+        a.is_local
+            .cmp(&b.is_local)
+            .then_with(|| a.ts.cmp(&b.ts))
+            .then_with(|| a.t_id.cmp(&b.t_id))
+            .then_with(|| a.ds_tag.cmp(&b.ds_tag))
+            .then_with(|| a.vec_idx.cmp(&b.vec_idx))
+    });
+
+    let mut drop_indices: HashMap<String, std::collections::HashSet<usize>> = HashMap::new();
+    for c in candidates.into_iter().take(removal_count) {
+        drop_indices.entry(c.ds_tag).or_default().insert(c.vec_idx);
+    }
+
+    let mut removed = 0usize;
+    for (tag, fps) in known_fingerprints.foreign_fingerprints.iter_mut() {
+        if let Some(drop_set) = drop_indices.get(tag) {
+            let before = fps.len();
+            let mut idx = 0usize;
+            fps.retain(|_| {
+                let keep = !drop_set.contains(&idx);
+                idx += 1;
+                keep
+            });
+            removed += before - fps.len();
+        }
+    }
+    known_fingerprints
+        .foreign_fingerprints
+        .retain(|_, fps| !fps.is_empty());
+    removed
+}
+
 /// Inserts a foreign fingerprint under per-bucket caps and rolling global eviction,
-/// reserving `MAX_LOCAL_CONFLICT_FOREIGN_RESERVE` slots for locally-matching `ds_tag`s (#15).
+/// reserving `MAX_LOCAL_CONFLICT_FOREIGN_RESERVE` slots for locally-matching `(ds_tag, is_test)` (#15).
 pub(crate) fn insert_foreign_fingerprint_with_rolling_eviction(
     known_fingerprints: &mut KnownFingerprints,
-    local_ds_tags: &std::collections::HashSet<String>,
+    local_keys: &std::collections::HashSet<(String, bool)>,
     fp: TransactionFingerprint,
 ) -> bool {
     if let Some(bucket) = known_fingerprints.foreign_fingerprints.get(&fp.ds_tag) {
@@ -1935,68 +2130,60 @@ pub(crate) fn insert_foreign_fingerprint_with_rolling_eviction(
         }
     }
 
-    let parse_ts = |s: &str| -> (i64, u32) {
-        DateTime::parse_from_rfc3339(s)
-            .map(|dt| (dt.timestamp(), dt.timestamp_subsec_nanos()))
-            .unwrap_or((i64::MIN, 0))
-    };
-
-    let non_local_cap =
-        MAX_TOTAL_FOREIGN_FINGERPRINTS.saturating_sub(MAX_LOCAL_CONFLICT_FOREIGN_RESERVE);
-    let is_incoming_local = local_ds_tags.contains(&fp.ds_tag);
-
-    let mut total_foreign = 0usize;
-    let mut non_local_count = 0usize;
-    let mut oldest_non_local: Option<((i64, u32), String, String, usize)> = None;
-    let mut oldest_any: Option<((i64, u32), String, String, usize)> = None;
-
-    for (tag, bucket) in &known_fingerprints.foreign_fingerprints {
-        let is_local_tag = local_ds_tags.contains(tag);
-        total_foreign += bucket.len();
-        if !is_local_tag {
-            non_local_count += bucket.len();
-        }
-        for (idx, item) in bucket.iter().enumerate() {
-            let ts = parse_ts(&item.deletable_at);
-            if !is_local_tag {
-                let replace = oldest_non_local.as_ref().is_none_or(|cur| {
-                    (&ts, &item.t_id, tag, idx) < (&cur.0, &cur.2, &cur.1, cur.3)
-                });
-                if replace {
-                    oldest_non_local = Some((ts, tag.clone(), item.t_id.clone(), idx));
-                }
-            }
-            let replace_any = oldest_any
-                .as_ref()
-                .is_none_or(|cur| (&ts, &item.t_id, tag, idx) < (&cur.0, &cur.2, &cur.1, cur.3));
-            if replace_any {
-                oldest_any = Some((ts, tag.clone(), item.t_id.clone(), idx));
+    let is_incoming_local =
+        local_keys.contains(&(fp.ds_tag.clone(), fp.non_redeemable_test_voucher));
+    let total_foreign: usize = known_fingerprints
+        .foreign_fingerprints
+        .values()
+        .map(|v| v.len())
+        .sum();
+    if !is_incoming_local
+        && total_foreign
+            >= MAX_TOTAL_FOREIGN_FINGERPRINTS.saturating_sub(MAX_LOCAL_CONFLICT_FOREIGN_RESERVE)
+    {
+        let non_local_cap =
+            MAX_TOTAL_FOREIGN_FINGERPRINTS.saturating_sub(MAX_LOCAL_CONFLICT_FOREIGN_RESERVE);
+        let non_local_count: usize = known_fingerprints
+            .foreign_fingerprints
+            .iter()
+            .flat_map(|(tag, bucket)| {
+                bucket.iter().filter(move |item| {
+                    !local_keys.contains(&(tag.clone(), item.non_redeemable_test_voucher))
+                })
+            })
+            .count();
+        if non_local_count >= non_local_cap {
+            let removed = trim_foreign_fingerprints(
+                known_fingerprints,
+                local_keys,
+                MAX_TOTAL_FOREIGN_FINGERPRINTS.saturating_sub(1),
+                None,
+            );
+            if removed == 0 {
+                return false;
             }
         }
-    }
-
-    let evict_target = if !is_incoming_local && non_local_count >= non_local_cap {
-        oldest_non_local.map(|(_, tag, _, idx)| (tag, idx))
     } else if total_foreign >= MAX_TOTAL_FOREIGN_FINGERPRINTS {
-        if let Some((_, tag, _, idx)) = oldest_non_local {
-            Some((tag, idx))
-        } else if is_incoming_local {
-            oldest_any.map(|(_, tag, _, idx)| (tag, idx))
-        } else {
+        let non_local_count: usize = known_fingerprints
+            .foreign_fingerprints
+            .iter()
+            .flat_map(|(tag, bucket)| {
+                bucket.iter().filter(move |item| {
+                    !local_keys.contains(&(tag.clone(), item.non_redeemable_test_voucher))
+                })
+            })
+            .count();
+        if non_local_count == 0 && !is_incoming_local {
             return false;
         }
-    } else {
-        None
-    };
-
-    if let Some((evict_tag, evict_idx)) = evict_target
-        && let Some(bucket) = known_fingerprints.foreign_fingerprints.get_mut(&evict_tag)
-    {
-        if evict_idx < bucket.len() {
-            bucket.swap_remove(evict_idx);
-        }
-        if bucket.is_empty() {
-            known_fingerprints.foreign_fingerprints.remove(&evict_tag);
+        if trim_foreign_fingerprints(
+            known_fingerprints,
+            local_keys,
+            MAX_TOTAL_FOREIGN_FINGERPRINTS.saturating_sub(1),
+            None,
+        ) == 0
+        {
+            return false;
         }
     }
 

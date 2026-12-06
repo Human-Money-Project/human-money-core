@@ -349,6 +349,10 @@ pub enum TxCommand {
         /// Extra standard files to load and verify alongside discovered standards.
         #[arg(long)]
         standard_file: Vec<PathBuf>,
+
+        /// Restrict coin selection strictly to non-redeemable test vouchers.
+        #[arg(long)]
+        test_voucher: bool,
     },
 
     /// Receive and process an incoming transfer bundle.
@@ -1026,6 +1030,7 @@ pub fn handle_tx(ctx: &CliContext, cmd: TxCommand) -> Result<()> {
             with_l2_intents,
             offline_only,
             standard_file,
+            test_voucher,
             ..
         } => {
             let (mut app, profile_info, pwd) = ctx.unlock_profile(&profile)?;
@@ -1072,7 +1077,13 @@ pub fn handle_tx(ctx: &CliContext, cmd: TxCommand) -> Result<()> {
                 }
 
                 let std_def = ctx.resolve_standard(std_spec, &standard_file)?;
-                crate::context::select_sources_via_v8(&app, &std_def, target, &recipient_id)?
+                crate::context::select_sources_via_v8(
+                    &app,
+                    &std_def,
+                    target,
+                    &recipient_id,
+                    test_voucher.then_some(true),
+                )?
             };
 
             let standards_map = ctx.load_standards_toml_map(&standard_file)?;

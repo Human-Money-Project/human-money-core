@@ -466,7 +466,7 @@ fn audit_07_03_zero_child_lock_rejected_split_change_quarantined_and_confirmed_s
             &pos.local_id,
             &nonce,
             &[zero_r],
-            None,
+            &[],
             0,
             pos.now + 30_000,
             Some(pos.sender_pw),

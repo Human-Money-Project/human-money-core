@@ -103,7 +103,7 @@ fn build_test_proof(
             })
         })
         .unwrap_or_else(|| fork_point_prev_hash.to_string());
-    let proof_id = derive_proof_id(offender_id, &ds_tag).unwrap();
+    let proof_id = derive_proof_id(offender_id, &ds_tag, false).unwrap();
     let mut proof = ProofOfDoubleSpend {
         fingerprints: Vec::new(),
         relay_evidence: None,
@@ -546,13 +546,14 @@ fn test_v051_03_import_proof_never_resurrects_quarantined_or_archived_voucher() 
     let active_loser_id = "inst_active_loser".to_string();
     wallet.add_voucher_instance(active_loser_id.clone(), branch_late, VoucherStatus::Active);
 
-    let eph_pub = tx_early.sender_ephemeral_pub.clone().unwrap();
+    let offender_pt =
+        human_money_core::services::trap_manager::extract_sst_v5_identity(&fp_early, &fp_late)
+            .unwrap();
+    let offender_pk =
+        ed25519_dalek::VerifyingKey::from_bytes(&offender_pt.compress().to_bytes()).unwrap();
+    let offender_did = crypto::create_user_id(&offender_pk).unwrap();
     let fork_prev = tx_early.prev_hash.clone();
-    let mut proof = build_test_proof(
-        &format!("ephemeral:{eph_pub}"),
-        &fork_prev,
-        vec![tx_early, tx_late],
-    );
+    let mut proof = build_test_proof(&offender_did, &fork_prev, vec![tx_early, tx_late]);
     proof.fingerprints = vec![fp_early, fp_late];
     conflict_manager::resign_proof_of_double_spend(&mut proof, &ACTORS.charlie.identity).unwrap();
 
@@ -682,8 +683,14 @@ fn test_v051_03_import_proof_disqualifies_epoch_backdated_transaction() {
         VoucherStatus::Active,
     );
 
-    let eph_str = tx_honest.sender_ephemeral_pub.clone().unwrap();
-    let offender = format!("ephemeral:{eph_str}");
+    let offender_pt = human_money_core::services::trap_manager::extract_sst_v5_identity(
+        &fp_honest,
+        &fp_backdated,
+    )
+    .unwrap();
+    let offender_pk =
+        ed25519_dalek::VerifyingKey::from_bytes(&offender_pt.compress().to_bytes()).unwrap();
+    let offender = crypto::create_user_id(&offender_pk).unwrap();
     let fork_prev = tx_honest.prev_hash.clone();
     let mut backdated_proof =
         build_test_proof(&offender, &fork_prev, vec![tx_honest.clone(), tx_backdated]);
@@ -764,22 +771,22 @@ fn test_v051_04_proof_store_eviction_protects_known_offender_against_ephemeral_s
             proof: legit_proof,
             local_override: false,
             local_note: None,
-            conflict_role: ConflictRole::Witness,
+            conflict_role: ConflictRole::Victim,
             origin: Default::default(),
         },
     );
 
-    let eph_key = crypto::derive_owned_ephemeral_key(&ACTORS.hacker.signing_key, &[90u8; 32])
+    let flood_offender = &ACTORS.bob;
+    let eph_key = crypto::derive_owned_ephemeral_key(&flood_offender.signing_key, &[90u8; 32])
         .expect("ephemeral key derivation failed");
     let eph_str = bs58::encode(eph_key.verifying_key().to_bytes()).into_string();
-    let fake_eph_offender = format!("ephemeral:{eph_str}");
 
-    let make_signed_soft_proof = |tag: &str, report_timestamp: String| {
+    let make_signed_witness_proof = |tag: &str, report_timestamp: String| {
         let fork_i = crypto::get_hash(format!("flood_fork_{tag}").as_bytes());
         let tid1 = crypto::get_hash(format!("flood_tx1_{tag}").as_bytes());
         let tid2 = crypto::get_hash(format!("flood_tx2_{tag}").as_bytes());
         let trap1 = generate_sst_v5_proof(
-            &ACTORS.hacker.signing_key,
+            &flood_offender.signing_key,
             &eph_key.blinding_scalar().unwrap(),
             &eph_key.public_point().unwrap(),
             &eph_key.commitment_point().unwrap(),
@@ -789,7 +796,7 @@ fn test_v051_04_proof_store_eviction_protects_known_offender_against_ephemeral_s
         )
         .unwrap();
         let trap2 = generate_sst_v5_proof(
-            &ACTORS.hacker.signing_key,
+            &flood_offender.signing_key,
             &eph_key.blinding_scalar().unwrap(),
             &eph_key.public_point().unwrap(),
             &eph_key.commitment_point().unwrap(),
@@ -817,7 +824,7 @@ fn test_v051_04_proof_store_eviction_protects_known_offender_against_ephemeral_s
             },
         ];
         let fps = sign_proof_fingerprints(&mut txs, &eph_key);
-        let mut soft_proof = build_test_proof(&fake_eph_offender, &fork_i, txs);
+        let mut soft_proof = build_test_proof(&flood_offender.user_id, &fork_i, txs);
         soft_proof.fingerprints = fps;
         soft_proof.report_timestamp = report_timestamp;
         let digest = conflict_manager::compute_proof_reporter_digest(&soft_proof).unwrap();
@@ -830,17 +837,16 @@ fn test_v051_04_proof_store_eviction_protects_known_offender_against_ephemeral_s
         soft_proof
     };
 
-    // Fill the proof store past MAX_PROOFS (1000) using signed ephemeral soft proofs
-    // carrying valid distinct non-future timestamps within clock-skew allowance.
+    // Fill the proof store past MAX_PROOFS (1000) using lower-tier witness proofs.
     let ts_base = Utc::now();
     for i in 0..1005u32 {
-        let soft_proof = make_signed_soft_proof(
+        let witness_proof = make_signed_witness_proof(
             &i.to_string(),
             (ts_base - Duration::seconds(2000 - i64::from(i))).to_rfc3339(),
         );
         wallet
-            .import_proof(soft_proof)
-            .expect("signed ephemeral soft proof must be imported");
+            .import_proof(witness_proof)
+            .expect("signed witness proof must be imported");
     }
 
     assert_eq!(
@@ -849,16 +855,16 @@ fn test_v051_04_proof_store_eviction_protects_known_offender_against_ephemeral_s
         "ProofStore must reach and remain capped at MAX_PROOFS (1000)"
     );
 
-    // Boundary check: a valid older tier-0 soft proof must not evict a newer tier-0 proof.
-    let ancient_soft_proof =
-        make_signed_soft_proof("ancient", (Utc::now() - Duration::hours(2)).to_rfc3339());
-    let ancient_id = ancient_soft_proof.proof_id.clone();
+    // Boundary check: a valid older tier-3 witness proof must not evict a newer tier-3 entry.
+    let ancient_witness_proof =
+        make_signed_witness_proof("ancient", (Utc::now() - Duration::hours(2)).to_rfc3339());
+    let ancient_id = ancient_witness_proof.proof_id.clone();
     wallet
-        .import_proof(ancient_soft_proof)
-        .expect("valid ancient soft proof import must return Ok(())");
+        .import_proof(ancient_witness_proof)
+        .expect("valid ancient witness proof import must return Ok(())");
     assert!(
         !wallet.proof_store.proofs.contains_key(&ancient_id),
-        "Older same-tier soft proof must not displace newer tier-0 entries"
+        "Older same-tier proof must not displace newer tier-3 entries"
     );
 
     // Assert the legitimate permanent-DID KnownOffender proof was NOT evicted!
@@ -916,7 +922,7 @@ fn test_v051_04_import_proof_clamps_future_report_timestamp() {
         .collect::<Vec<_>>();
     let fps = sign_proof_fingerprints(&mut txs, &eph_key);
 
-    let mut proof = build_test_proof(&format!("ephemeral:{eph_str}"), &fork, txs);
+    let mut proof = build_test_proof(&ACTORS.bob.user_id, &fork, txs);
     proof.fingerprints = fps;
     proof.report_timestamp = "9999-12-31T23:59:59Z".to_string();
     let digest_future = conflict_manager::compute_proof_reporter_digest(&proof).unwrap();

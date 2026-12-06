@@ -761,16 +761,18 @@ mod block_3d1_tests {
             .verify_and_create_proof(bob, &alice_ds_pair, None)
             .unwrap()
             .unwrap();
-        bob_wallet.insert_or_merge_local_proof(
-            crate::models::conflict::ProofStoreEntry {
-                proof: alice_proof,
-                local_override: false,
-                local_note: None,
-                conflict_role: crate::models::conflict::ConflictRole::Witness,
-                origin: crate::models::conflict::ProofOrigin::Local,
-            },
-            Some(bob),
-        );
+        bob_wallet
+            .insert_or_merge_local_proof(
+                crate::models::conflict::ProofStoreEntry {
+                    proof: alice_proof,
+                    local_override: false,
+                    local_note: None,
+                    conflict_role: crate::models::conflict::ConflictRole::Witness,
+                    origin: crate::models::conflict::ProofOrigin::Local,
+                },
+                Some(bob),
+            )
+            .unwrap();
 
         let mut charlie_wallet = setup_in_memory_wallet(charlie);
         let c_lid =

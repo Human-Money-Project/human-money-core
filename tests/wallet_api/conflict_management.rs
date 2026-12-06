@@ -344,14 +344,24 @@ fn test_conflict_override_persistence() {
     let ds_tag =
         human_money_core::services::crypto::get_ds_tag(&fork_point_prev_hash, &ephemeral_pub)
             .unwrap();
-    let genuine_proof = human_money_core::services::conflict_manager::create_proof_of_double_spend(
-        format!("ephemeral:{ephemeral_pub}"),
-        fork_point_prev_hash.clone(),
-        ds_tag,
-        vec![mk_tx(0x41), mk_tx(0x42)],
-        "2050-01-01T00:00:00Z".to_string(),
+    let owner_did = crypto::create_user_id(&owner_sk.verifying_key()).unwrap();
+    let mut txs = vec![mk_tx(0x41), mk_tx(0x42)];
+    let fps = human_money_core::test_utils::sign_proof_fingerprints(&mut txs, &stealth);
+    let mut genuine_proof =
+        human_money_core::services::conflict_manager::create_proof_of_double_spend(
+            owner_did,
+            fork_point_prev_hash.clone(),
+            ds_tag,
+            txs,
+            "2050-01-01T00:00:00Z".to_string(),
+            &ACTORS.bob.identity,
+            false,
+        )
+        .unwrap();
+    genuine_proof.fingerprints = fps;
+    human_money_core::services::conflict_manager::resign_proof_of_double_spend(
+        &mut genuine_proof,
         &ACTORS.bob.identity,
-        false,
     )
     .unwrap();
     let persist_proof_id = genuine_proof.proof_id.clone();

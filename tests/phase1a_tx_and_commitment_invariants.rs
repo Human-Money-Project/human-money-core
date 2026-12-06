@@ -152,7 +152,7 @@ fn build_signed_proof(
 ) -> ProofOfDoubleSpend {
     let reporter = &ACTORS.charlie;
     let ds_tag = fps[0].ds_tag.clone();
-    let proof_id = derive_proof_id(offender_id, &ds_tag).unwrap();
+    let proof_id = derive_proof_id(offender_id, &ds_tag, false).unwrap();
     let mut proof = ProofOfDoubleSpend {
         fingerprints: fps,
         relay_evidence: None,
@@ -668,6 +668,7 @@ fn merge_proof_of_double_spend_rejects_mismatched_commitment_c() {
         &mut existing,
         incoming,
         &std::collections::HashSet::new(),
+        None,
         None,
     )
     .unwrap_err();

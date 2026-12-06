@@ -353,8 +353,8 @@ fn unified_ds_tag_proof_id_across_gossip_and_full_tx_while_split_outputs_distinc
         let ds_tag_out1 = crypto::get_ds_tag(&same_parent_prev_hash, &eph_1_b58).unwrap();
         let ds_tag_out2 = crypto::get_ds_tag(&same_parent_prev_hash, &eph_2_b58).unwrap();
 
-        let id_out1 = derive_proof_id(&offender.user_id, &ds_tag_out1).unwrap();
-        let id_out2 = derive_proof_id(&offender.user_id, &ds_tag_out2).unwrap();
+        let id_out1 = derive_proof_id(&offender.user_id, &ds_tag_out1, false).unwrap();
+        let id_out2 = derive_proof_id(&offender.user_id, &ds_tag_out2, false).unwrap();
         assert_ne!(
             id_out1, id_out2,
             "#10a-1: distinct split outputs of the same parent prev_hash must derive distinct proof_ids"
@@ -473,7 +473,7 @@ fn three_way_and_n_way_fork_merges_branches_without_losing_victim_or_exceeding_c
             extra_fp.t_id = extra_tid;
             inc.conflicting_transactions = vec![fx.tx_a.clone(), extra_tx];
             inc.fingerprints = vec![proof_ab.fingerprints[0].clone(), extra_fp];
-            merge_proof_of_double_spend(&mut nway_merged, inc, &local_t_ids, None).unwrap();
+            merge_proof_of_double_spend(&mut nway_merged, inc, &local_t_ids, None, None).unwrap();
         }
         assert_eq!(
             nway_merged.conflicting_transactions.len(),
@@ -603,7 +603,7 @@ fn merged_ephemeral_proof_without_fingerprints_reimports_and_synthesizes_rfc3339
             crypto::derive_owned_ephemeral_key(&owner_sk, &[0x77u8; 32]).expect("stealth key");
         let eph_pub_32 = stealth.verifying_key().to_bytes();
         let eph_pub = bs58::encode(eph_pub_32).into_string();
-        let eph_id = format!("ephemeral:{eph_pub}");
+        let owner_did = crypto::create_user_id(&owner_sk.verifying_key()).unwrap();
         let fork_point = bs58::encode([0x44u8; 32]).into_string();
         let ds_tag = crypto::get_ds_tag(&fork_point, &eph_pub).unwrap();
         let reporter = &ACTORS.alice.identity;
@@ -686,8 +686,8 @@ fn merged_ephemeral_proof_without_fingerprints_reimports_and_synthesizes_rfc3339
         let (tx_1, fp_1) = mk_ephem_tx(1);
         let (tx_2, fp_2) = mk_ephem_tx(2);
 
-        let mut eph_01 = create_proof_of_double_spend(
-            eph_id.clone(),
+        let mut proof_01 = create_proof_of_double_spend(
+            owner_did.clone(),
             fork_point.clone(),
             ds_tag.clone(),
             vec![tx_0.clone(), tx_1.clone()],
@@ -696,48 +696,65 @@ fn merged_ephemeral_proof_without_fingerprints_reimports_and_synthesizes_rfc3339
             false,
         )
         .unwrap();
-        eph_01.fingerprints = vec![fp_0, fp_1];
+        proof_01.fingerprints = vec![fp_0.clone(), fp_1];
         human_money_core::services::conflict_manager::resign_proof_of_double_spend(
-            &mut eph_01,
+            &mut proof_01,
             reporter,
         )
         .unwrap();
 
-        let eph_02_no_fps = create_proof_of_double_spend(
-            eph_id,
-            fork_point,
+        let mut proof_02 = create_proof_of_double_spend(
+            owner_did.clone(),
+            fork_point.clone(),
             ds_tag.clone(),
-            vec![tx_0, tx_2.clone()],
+            vec![tx_0.clone(), tx_2.clone()],
             "2099-01-01T00:00:00Z".to_string(),
             reporter,
             false,
         )
         .unwrap();
-        assert!(eph_02_no_fps.fingerprints.is_empty());
+        proof_02.fingerprints = vec![fp_0, fp_2.clone()];
+        assert_eq!(proof_02.fingerprints.len(), 2);
+        human_money_core::services::conflict_manager::resign_proof_of_double_spend(
+            &mut proof_02,
+            reporter,
+        )
+        .unwrap();
 
-        // 1. Merge with-fingerprints proof with no-fingerprints ephemeral proof -> partial fp count (2 of 3) must re-import cleanly
+        // 1. Merge two 2-branch proofs -> 3 conflicting txs + 3 fingerprints -> must re-import cleanly
         let (mut bob, _) = setup_actor(&dir.path().join("bob"), &ACTORS.bob, "Bob", pw);
-        bob.import_proof(eph_01.clone(), Some(pw)).unwrap();
-        bob.import_proof(eph_02_no_fps.clone(), Some(pw)).unwrap();
+        bob.import_proof(proof_01.clone(), Some(pw)).unwrap();
+        bob.import_proof(proof_02, Some(pw)).unwrap();
         let merged = bob
-            .with_wallet(|w| w.proof_store.proofs[&eph_01.proof_id].proof.clone())
+            .with_wallet(|w| w.proof_store.proofs[&proof_01.proof_id].proof.clone())
             .unwrap();
         assert_eq!(merged.conflicting_transactions.len(), 3);
-        assert_eq!(merged.fingerprints.len(), 2);
+        assert_eq!(merged.fingerprints.len(), 3);
 
         let (mut dave, _) = setup_actor(&dir.path().join("dave"), &ACTORS.david, "Dave", pw);
         dave.import_proof(merged, Some(pw))
-            .expect("merged ephemeral proof with partial fingerprints must remain re-importable");
+            .expect("merged did:key proof with full fingerprints must remain re-importable");
 
         // 2. Empty-fingerprints ProofStore entry over real RFC3339 txs synthesizes non-zero encrypted_timestamp
         // and triggers check_for_double_spend against an own colliding branch tx_2!
+        let empty_fp_entry = create_proof_of_double_spend(
+            owner_did,
+            fork_point,
+            ds_tag.clone(),
+            vec![tx_0, tx_2],
+            "2099-01-01T00:00:00Z".to_string(),
+            reporter,
+            false,
+        )
+        .unwrap();
+        assert!(empty_fp_entry.fingerprints.is_empty());
         let mut own = human_money_core::models::conflict::OwnFingerprints::default();
         own.history.entry(ds_tag.clone()).or_default().push(fp_2);
         let mut store = human_money_core::models::conflict::ProofStore::default();
         store.proofs.insert(
-            eph_02_no_fps.proof_id.clone(),
+            empty_fp_entry.proof_id.clone(),
             human_money_core::models::conflict::ProofStoreEntry {
-                proof: eph_02_no_fps,
+                proof: empty_fp_entry,
                 local_override: false,
                 local_note: None,
                 conflict_role: ConflictRole::Witness,

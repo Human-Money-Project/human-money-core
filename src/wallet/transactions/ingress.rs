@@ -782,27 +782,6 @@ impl Wallet {
         )> = Vec::new();
 
         for (ds_tag, fingerprints) in all_conflicts {
-            // #14a + #3a: Only evaluate conflicts whose `ds_tag` was newly introduced or carried
-            // by a voucher in THIS bundle. Evicted historical Sybil proofs sitting in
-            // `foreign_fingerprints` must never be resurrected on unrelated later bundles.
-            if !delta.newly_added_ds_tags.contains(&ds_tag)
-                && !delta.voucher_ds_tags.contains(&ds_tag)
-            {
-                continue;
-            }
-            if !delta.newly_added_ds_tags.contains(&ds_tag)
-                && self
-                    .proof_store
-                    .proofs
-                    .values()
-                    .any(|e| e.proof.ds_tag == ds_tag)
-            {
-                continue;
-            }
-            let relayed_via_sender = delta
-                .relayed_only_ds_tags
-                .contains(&ds_tag)
-                .then_some(delta.sender_id.as_str());
             let mut subgroups: std::collections::BTreeMap<
                 (String, String, bool),
                 Vec<crate::models::conflict::TransactionFingerprint>,
@@ -817,7 +796,23 @@ impl Wallet {
                     .or_default()
                     .push(fp);
             }
-            for sub_fps in subgroups.into_values() {
+            for ((_, _, is_test), sub_fps) in subgroups {
+                let realm_key = (ds_tag.clone(), is_test);
+                // #14a + #3a: Only evaluate conflicts whose `(ds_tag, is_test)` was newly introduced
+                // or carried by a voucher in THIS bundle. Evicted historical Sybil proofs sitting
+                // in `foreign_fingerprints` must never be resurrected on unrelated later bundles.
+                if !delta.newly_added_keys.contains(&realm_key)
+                    && !delta.voucher_keys.contains(&realm_key)
+                {
+                    continue;
+                }
+                if !delta.newly_added_keys.contains(&realm_key)
+                    && self.proof_store.proofs.values().any(|e| {
+                        e.proof.ds_tag == ds_tag && e.proof.non_redeemable_test_voucher == is_test
+                    })
+                {
+                    continue;
+                }
                 if !sub_fps.iter().any(|a| {
                     sub_fps
                         .iter()
@@ -825,6 +820,8 @@ impl Wallet {
                 }) {
                     continue;
                 }
+                let relayed_via_sender = (!self.has_local_conflict_touch(&ds_tag, is_test))
+                    .then_some(delta.sender_id.as_str());
                 let verified_proof = match self.verify_and_create_proof(identity, &sub_fps, archive)
                 {
                     Ok(proof) => proof,
@@ -1143,16 +1140,18 @@ mod block_3c2_tests {
             } else {
                 crate::models::conflict::ConflictRole::Witness
             };
-            wallet.insert_or_merge_local_proof(
-                crate::models::conflict::ProofStoreEntry {
-                    proof,
-                    local_override: false,
-                    local_note: None,
-                    conflict_role: role,
-                    origin: crate::models::conflict::ProofOrigin::Local,
-                },
-                Some(alice),
-            );
+            wallet
+                .insert_or_merge_local_proof(
+                    crate::models::conflict::ProofStoreEntry {
+                        proof,
+                        local_override: false,
+                        local_note: None,
+                        conflict_role: role,
+                        origin: crate::models::conflict::ProofOrigin::Local,
+                    },
+                    Some(alice),
+                )
+                .unwrap();
         }
 
         // 2. Single sender floods 40 distinct Sybil offender DIDs.

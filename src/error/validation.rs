@@ -166,6 +166,12 @@ pub enum ValidationError {
     )]
     MixedPrivacyModesInBundleForbidden,
 
+    /// Mixed test and live vouchers in transaction bundle or selection plan are forbidden.
+    #[error(
+        "Mixed test and live vouchers in transaction bundle are forbidden: a bundle cannot mix non-redeemable test vouchers with live vouchers."
+    )]
+    MixedTestAndLiveVouchersInBundleForbidden,
+
     /// Error during signature decoding (e.g. Base58).
     #[error("Failed to decode signature: {0}")]
     SignatureDecodeError(String),

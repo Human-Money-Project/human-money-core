@@ -123,7 +123,11 @@ impl Wallet {
                         && proof.conflicting_transactions.iter().any(|tx| {
                             instance.voucher.transactions.iter().any(|l| {
                                 l.t_id == tx.t_id
-                                    && conflict_manager::tx_matches_proof_fork(l, &proof)
+                                    && conflict_manager::tx_matches_proof_fork(
+                                        l,
+                                        instance.voucher.non_redeemable_test_voucher,
+                                        &proof,
+                                    )
                             })
                         })
                 });
@@ -158,7 +162,11 @@ impl Wallet {
                     origin,
                 };
 
-                self.insert_or_merge_local_proof(entry, local_identity);
+                if let Err(err) = self.insert_or_merge_local_proof(entry, local_identity) {
+                    log::warn!(
+                        "Failed to store or merge local double-spend proof during conflict handling: {err}"
+                    );
+                }
             }
             pair
         } else {
@@ -382,8 +390,8 @@ impl Wallet {
                 proof.fingerprints = fps;
                 proof.affected_voucher_name = Some(voucher.voucher_standard.name.clone());
                 proof.voucher_standard_uuid = Some(voucher.voucher_standard.uuid.clone());
-                if conflict_manager::resign_proof_of_double_spend(&mut proof, identity).is_ok() {
-                    self.insert_or_merge_local_proof(
+                if conflict_manager::resign_proof_of_double_spend(&mut proof, identity).is_ok()
+                    && let Err(err) = self.insert_or_merge_local_proof(
                         crate::models::conflict::ProofStoreEntry {
                             proof,
                             conflict_role: crate::models::conflict::ConflictRole::Victim,
@@ -392,6 +400,10 @@ impl Wallet {
                             origin: crate::models::conflict::ProofOrigin::Local,
                         },
                         Some(identity),
+                    )
+                {
+                    log::warn!(
+                        "Failed to store local resolution proof during conflict handling: {err}"
                     );
                 }
             }
@@ -646,7 +658,13 @@ impl Wallet {
             .transactions
             .iter()
             .enumerate()
-            .filter(|(_, tx)| conflict_manager::tx_matches_proof_fork(tx, proof))
+            .filter(|(_, tx)| {
+                conflict_manager::tx_matches_proof_fork(
+                    tx,
+                    voucher.non_redeemable_test_voucher,
+                    proof,
+                )
+            })
             .collect();
         if matching_hops.is_empty() {
             return false;
@@ -661,7 +679,12 @@ impl Wallet {
             let mut has_local_non_quarantined_owner = false;
             for inst in self.voucher_store.vouchers.values() {
                 let carries_branch = inst.voucher.transactions.iter().any(|tx| {
-                    tx.t_id == hop_tx.t_id && conflict_manager::tx_matches_proof_fork(tx, proof)
+                    tx.t_id == hop_tx.t_id
+                        && conflict_manager::tx_matches_proof_fork(
+                            tx,
+                            inst.voucher.non_redeemable_test_voucher,
+                            proof,
+                        )
                 });
                 if !carries_branch {
                     continue;
@@ -788,10 +811,13 @@ impl Wallet {
     ) -> Result<(), VoucherCoreError> {
         let has_blocking_proof = self.proof_store.proofs.values().any(|entry| {
             let matches_voucher = !entry.local_override
-                && voucher
-                    .transactions
-                    .iter()
-                    .any(|tx| conflict_manager::tx_matches_proof_fork(tx, &entry.proof));
+                && voucher.transactions.iter().any(|tx| {
+                    conflict_manager::tx_matches_proof_fork(
+                        tx,
+                        voucher.non_redeemable_test_voucher,
+                        &entry.proof,
+                    )
+                });
             matches_voucher
                 && !self.is_local_surviving_winner_with(voucher, &entry.proof, extra_finalized)
         });

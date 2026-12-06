@@ -52,6 +52,7 @@ use human_money_core::test_utils::{
 };
 use human_money_core::wallet::instance::VoucherStatus;
 use human_money_core::wallet::types::{MultiTransferRequest, SourceTransfer};
+use humoco_proto::causal::CausalOutputProof;
 use humoco_proto::{
     AnchorAuthority, CommitteeSignature, ImportAck, MigrationCert, MigrationProposal, NominatedBy,
     ProposalInitiator, derive_bucket, derive_slot, encode_quarter,
@@ -275,24 +276,30 @@ fn compute_root_mig_sig(v: &Voucher, cmig: &SigningKey) -> [u8; 64] {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_tx_and_bundle(
+fn build_tx_and_bundle_with_causal(
     sender_identity: &UserIdentity,
     base: &Voucher,
+    prior_causal: &BTreeMap<String, CausalOutputProof>,
     recipient_id: &str,
     amount: &str,
     cmig: &SigningKey,
     manifest: &AnchorManifest,
     tickets: &[GenesisTicket],
     attached_qcs: Vec<QuorumCertificate>,
-) -> (Voucher, Vec<u8>) {
-    assert_eq!(base.transactions.len(), 1, "expected depth-0 base voucher");
+) -> (Voucher, Vec<u8>, BTreeMap<String, CausalOutputProof>) {
+    assert!(
+        !base.transactions.is_empty(),
+        "expected non-empty voucher chain"
+    );
     let nonce_bytes = bs58::decode(&base.voucher_nonce).into_vec().unwrap();
-    let eph_for_tx =
-        derive_holder_ephemeral_key(&sender_identity.signing_key, &nonce_bytes).unwrap();
-    let eph_for_proof =
-        derive_holder_ephemeral_key(&sender_identity.signing_key, &nonce_bytes).unwrap();
-    let (genesis_eph, _) =
-        derive_ephemeral_key_pair(&sender_identity.signing_key, &nonce_bytes, "genesis").unwrap();
+    let eph_for_tx = if base.transactions.len() == 1 {
+        derive_holder_ephemeral_key(&sender_identity.signing_key, &nonce_bytes).unwrap()
+    } else {
+        test_utils::setup_in_memory_wallet(sender_identity)
+            .rederive_secret_seed(base, sender_identity)
+            .unwrap()
+    };
+    let eph_for_proof = eph_for_tx.clone();
     let (spent, _secrets) = base
         .create_transfer_transaction(
             &REGULAR_TEST_STANDARD.0,
@@ -304,13 +311,19 @@ fn build_tx_and_bundle(
             None,
         )
         .unwrap();
-    let mut causal = BTreeMap::new();
+    let mut causal = prior_causal.clone();
+    if base.transactions.len() == 1 {
+        let (genesis_eph, _) =
+            derive_ephemeral_key_pair(&sender_identity.signing_key, &nonce_bytes, "genesis")
+                .unwrap();
+        causal.insert(
+            base.transactions[0].t_id.clone(),
+            create_output_proof(base, &genesis_eph).unwrap(),
+        );
+    }
+    let last_tid = spent.transactions.last().unwrap().t_id.clone();
     causal.insert(
-        base.transactions[0].t_id.clone(),
-        create_output_proof(base, &genesis_eph).unwrap(),
-    );
-    causal.insert(
-        spent.transactions[1].t_id.clone(),
+        last_tid,
         create_output_proof(&spent, &eph_for_proof).unwrap(),
     );
     let anchor_id = base.layer2_anchor.unwrap();
@@ -324,7 +337,7 @@ fn build_tx_and_bundle(
         vec![],
         vec![],
         None,
-        causal,
+        causal.clone(),
         BTreeMap::from([(hex::encode(anchor_id), manifest.clone())]),
         tickets.to_vec(),
         root_mig_sigs,
@@ -334,6 +347,32 @@ fn build_tx_and_bundle(
     )
     .unwrap()
     .0;
+    (spent, bundle, causal)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_tx_and_bundle(
+    sender_identity: &UserIdentity,
+    base: &Voucher,
+    recipient_id: &str,
+    amount: &str,
+    cmig: &SigningKey,
+    manifest: &AnchorManifest,
+    tickets: &[GenesisTicket],
+    attached_qcs: Vec<QuorumCertificate>,
+) -> (Voucher, Vec<u8>) {
+    assert_eq!(base.transactions.len(), 1, "expected depth-0 base voucher");
+    let (spent, bundle, _) = build_tx_and_bundle_with_causal(
+        sender_identity,
+        base,
+        &BTreeMap::new(),
+        recipient_id,
+        amount,
+        cmig,
+        manifest,
+        tickets,
+        attached_qcs,
+    );
     (spent, bundle)
 }
 
@@ -342,8 +381,14 @@ fn build_ds_proof_for_hop(v_a: &Voucher, v_b: &Voucher, hop_idx: usize) -> Proof
     let tx_b = v_b.transactions[hop_idx].clone();
     let fp_a = create_fingerprint_for_transaction(&tx_a, v_a).unwrap();
     let fp_b = create_fingerprint_for_transaction(&tx_b, v_b).unwrap();
+    let offender_pt =
+        human_money_core::services::trap_manager::extract_sst_v5_identity(&fp_a, &fp_b)
+            .expect("SST V5 extraction");
+    let offender_pk =
+        ed25519_dalek::VerifyingKey::from_bytes(&offender_pt.compress().to_bytes()).unwrap();
+    let offender_did = human_money_core::services::crypto::create_user_id(&offender_pk).unwrap();
     let mut proof = create_proof_of_double_spend(
-        format!("ephemeral:{}", fp_a.sender_ephemeral_pub),
+        offender_did,
         tx_a.prev_hash.clone(),
         fp_a.ds_tag.clone(),
         vec![tx_a, tx_b],
@@ -417,7 +462,7 @@ fn k1_01_descendant_hop2_finality_does_not_suppress_ancestor_hop1_proof() {
             2,
             retain_q,
         );
-        let (v0, lid_a) = mint_anchored_voucher_with_guarantor(
+        let (v0, _) = mint_anchored_voucher_with_guarantor(
             &mut alice,
             pw,
             &ACTORS.male_guarantor,
@@ -429,28 +474,36 @@ fn k1_01_descendant_hop2_finality_does_not_suppress_ancestor_hop1_proof() {
 
         let mid_id = mid.with_wallet(|w| w.get_user_id().to_string()).unwrap();
         let bob_id = bob.with_wallet(|w| w.get_user_id().to_string()).unwrap();
-        let b_am = alice
-            .create_transfer_bundle_with_l2_intents(
-                MultiTransferRequest::new(
-                    mid_id,
-                    vec![SourceTransfer {
-                        local_instance_id: lid_a,
-                        amount_to_send: "100.00".into(),
-                    }],
-                ),
-                &freetaler_map(),
-                None,
-                Some(pw),
-                0,
-            )
-            .unwrap()
-            .bundle_bytes;
         let alice_id = real_identity(&ACTORS.alice);
+        let issuer_id = real_identity(&ACTORS.issuer);
         let charlie_id = real_identity(&ACTORS.charlie);
-        let v_branch_a = open_and_verify_bundle(&charlie_id, &b_am).unwrap().vouchers[0].clone();
-        let (v_branch_b, _) = build_tx_and_bundle(
+        // Hop 1: Alice cleanly transfers to Issuer; Issuer (non-creator/non-sender) double-spends Hop 2.
+        let (v1, _, c1) = build_tx_and_bundle_with_causal(
             &alice_id,
             &v0,
+            &BTreeMap::new(),
+            &issuer_id.user_id,
+            "100.00",
+            &cmig,
+            &manifest,
+            &tickets,
+            vec![],
+        );
+        let (v_branch_a, b_am, _) = build_tx_and_bundle_with_causal(
+            &issuer_id,
+            &v1,
+            &c1,
+            &mid_id,
+            "100.00",
+            &cmig,
+            &manifest,
+            &tickets,
+            vec![],
+        );
+        let (v_branch_b, _, _) = build_tx_and_bundle_with_causal(
+            &issuer_id,
+            &v1,
+            &c1,
             &ACTORS.david.identity.user_id,
             "100.00",
             &cmig,
@@ -458,8 +511,9 @@ fn k1_01_descendant_hop2_finality_does_not_suppress_ancestor_hop1_proof() {
             &tickets,
             vec![],
         );
+        let _ = charlie_id;
         bob.import_proof(
-            build_ds_proof_for_hop(&v_branch_a, &v_branch_b, 1),
+            build_ds_proof_for_hop(&v_branch_a, &v_branch_b, 2),
             Some(pw),
         )
         .unwrap();
@@ -1641,10 +1695,25 @@ fn k1_09_receive_bundle_with_green_checkout_sets_pool2_before_conflict_check() {
         let bob_id = bob.with_wallet(|w| w.get_user_id().to_string()).unwrap();
 
         let alice_id = real_identity(&ACTORS.alice);
+        let issuer_id = real_identity(&ACTORS.issuer);
+        let charlie_id = real_identity(&ACTORS.charlie);
         let bob_real = real_identity(&ACTORS.bob);
-        let (v_loser, _) = build_tx_and_bundle(
+        // Hop 1: Alice cleanly sends to Issuer; Hop 2: Issuer double-spends (David vs Charlie); Hop 3: Charlie -> Bob.
+        let (v1, _, c1) = build_tx_and_bundle_with_causal(
             &alice_id,
             &v0,
+            &BTreeMap::new(),
+            &issuer_id.user_id,
+            "100.00",
+            &cmig,
+            &manifest,
+            &tickets,
+            vec![],
+        );
+        let (v_loser, _, _) = build_tx_and_bundle_with_causal(
+            &issuer_id,
+            &v1,
+            &c1,
             &ACTORS.david.identity.user_id,
             "100.00",
             &cmig,
@@ -1652,9 +1721,21 @@ fn k1_09_receive_bundle_with_green_checkout_sets_pool2_before_conflict_check() {
             &tickets,
             vec![],
         );
-        let (v_win, b_win) = build_tx_and_bundle(
-            &alice_id,
-            &v0,
+        let (v_win_2, _, c2) = build_tx_and_bundle_with_causal(
+            &issuer_id,
+            &v1,
+            &c1,
+            &charlie_id.user_id,
+            "100.00",
+            &cmig,
+            &manifest,
+            &tickets,
+            vec![],
+        );
+        let (v_win, b_win, _) = build_tx_and_bundle_with_causal(
+            &charlie_id,
+            &v_win_2,
+            &c2,
             &bob_id,
             "100.00",
             &cmig,
@@ -1662,7 +1743,7 @@ fn k1_09_receive_bundle_with_green_checkout_sets_pool2_before_conflict_check() {
             &tickets,
             vec![],
         );
-        bob.import_proof(build_ds_proof_for_hop(&v_loser, &v_win, 1), Some(pw))
+        bob.import_proof(build_ds_proof_for_hop(&v_loser, &v_win_2, 2), Some(pw))
             .unwrap();
 
         let causal = open_and_verify_bundle(&bob_real, &b_win)
@@ -1671,8 +1752,10 @@ fn k1_09_receive_bundle_with_green_checkout_sets_pool2_before_conflict_check() {
         let rms = compute_root_mig_sig(&v0, &cmig);
         let e0 = build_hop_lock_entry(&v_win, 0, &causal, Some(rms), 0).unwrap();
         let e1 = build_hop_lock_entry(&v_win, 1, &causal, None, 0).unwrap();
+        let e2 = build_hop_lock_entry(&v_win, 2, &causal, None, 0).unwrap();
+        let e3 = build_hop_lock_entry(&v_win, 3, &causal, None, 0).unwrap();
         let nonce = [0x88; 32];
-        let rcpts: Vec<LockReceipt> = [&e0, &e1]
+        let rcpts: Vec<LockReceipt> = [&e0, &e1, &e2, &e3]
             .iter()
             .flat_map(|e| {
                 let eh = e.entry_hash().unwrap();
@@ -1686,9 +1769,9 @@ fn k1_09_receive_bundle_with_green_checkout_sets_pool2_before_conflict_check() {
         let gc = ReceiveGreenCheckout {
             voucher_init_t_id: &v_win.transactions[0].t_id,
             manifest: &manifest,
-            target_slot: &e1.slot,
-            target_child_lock: &e1.child_lock,
-            target_entry_hash: &e1.entry_hash().unwrap(),
+            target_slot: &e3.slot,
+            target_child_lock: &e3.child_lock,
+            target_entry_hash: &e3.entry_hash().unwrap(),
             expected_recipient_nonce: &nonce,
             receipts: &rcpts,
             base_trusted_servers: &trusted,

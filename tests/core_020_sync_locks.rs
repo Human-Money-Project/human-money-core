@@ -908,7 +908,7 @@ fn test_mandatory_1_to_n_completion_requires_all_committee_servers() {
         nonce1,
     );
     let (res_partial, eq_partial) = alice
-        .record_intent_server_receipts(&local_a, &nonce1, &[r0, r1], None, 0, now_ms, Some(pw_a))
+        .record_intent_server_receipts(&local_a, &nonce1, &[r0, r1], &[], 0, now_ms, Some(pw_a))
         .unwrap();
     assert!(
         res_partial.is_none(),
@@ -936,7 +936,7 @@ fn test_mandatory_1_to_n_completion_requires_all_committee_servers() {
         nonce2,
     );
     let (res_full, eq_full) = alice
-        .record_intent_server_receipts(&local_a, &nonce2, &[r2], None, 0, now_ms + 50, Some(pw_a))
+        .record_intent_server_receipts(&local_a, &nonce2, &[r2], &[], 0, now_ms + 50, Some(pw_a))
         .unwrap();
     assert!(matches!(
         res_full,
@@ -997,7 +997,7 @@ fn test_conflicting_server_receipts_emit_verifiable_equivocation_proof() {
             &local_eq,
             &nonce_eq,
             &[r_a, r_b],
-            None,
+            &[],
             0,
             now_ms + 100,
             Some(pw_a),

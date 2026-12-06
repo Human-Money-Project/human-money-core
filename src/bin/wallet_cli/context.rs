@@ -515,13 +515,14 @@ fn collect_toml_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
 /// Selects active voucher instances covering `target` using Core's official
 /// `V8_Firewall_Redeem` gravitational coin selection (`prepare_transfer_with_rules`).
 ///
-/// Passes `is_test_filter: None` so both live vouchers and explicit `--test-voucher`
-/// workflows are selectable under the same standard rules.
+/// When `is_test_filter` is `None`, Core enforces realm homogeneity if both live and test
+/// vouchers exist in the wallet.
 pub fn select_sources_via_v8(
     app: &AppService,
     std_def: &LoadedStandard,
     target: rust_decimal::Decimal,
     recipient_id: &str,
+    is_test_filter: Option<bool>,
 ) -> Result<Vec<human_money_core::wallet::types::SourceTransfer>> {
     use human_money_core::wallet::coin_selection::StandardSelectionRules;
 
@@ -534,7 +535,7 @@ pub fn select_sources_via_v8(
     let plan = app.prepare_transfer_with_rules(
         &target.to_string(),
         Some(&std_def.uuid),
-        None,
+        is_test_filter,
         recipient_id,
         None,
         Some(&rules_map),
@@ -677,6 +678,7 @@ mod tests {
             &loaded,
             Decimal::from_str("100.00").unwrap(),
             &ACTORS.charlie.user_id,
+            None,
         )
         .unwrap();
         assert_eq!(sources.len(), 2);
@@ -693,6 +695,7 @@ mod tests {
             &loaded,
             Decimal::from_str("40.00").unwrap(),
             &ACTORS.charlie.user_id,
+            None,
         )
         .unwrap();
         assert_eq!(split_sources.len(), 1);
@@ -722,6 +725,7 @@ mod tests {
             &no_split_loaded,
             Decimal::from_str("50.00").unwrap(),
             &ACTORS.charlie.user_id,
+            None,
         )
         .unwrap_err();
         assert!(

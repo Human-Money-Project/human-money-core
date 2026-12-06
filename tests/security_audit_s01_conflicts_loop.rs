@@ -510,7 +510,6 @@ fn s01_f4_import_proof_equal_timestamp_tie_breaker_is_order_independent() {
     let fork = crypto::get_hash(to_canonical_json(&base_voucher.transactions[0]).unwrap());
     let seed = [0x51u8; 32];
     let eph_key = crypto::derive_owned_ephemeral_key(&alice.signing_key, &seed).unwrap();
-    let eph_b58 = bs58::encode(eph_key.verifying_key().to_bytes()).into_string();
 
     let t_time = "2030-06-01T12:00:00Z";
     let tx_a = build_canonical_spend_tx(
@@ -545,8 +544,13 @@ fn s01_f4_import_proof_equal_timestamp_tie_breaker_is_order_independent() {
             .iter()
             .map(|tx| create_fingerprint_for_transaction(tx, &base_voucher).unwrap())
             .collect();
+        let pt =
+            human_money_core::services::trap_manager::extract_sst_v5_identity(&fps[0], &fps[1])
+                .unwrap();
+        let pk = ed25519_dalek::VerifyingKey::from_bytes(&pt.compress().to_bytes()).unwrap();
+        let offender_did = crypto::create_user_id(&pk).unwrap();
         let mut p = create_proof_of_double_spend(
-            format!("ephemeral:{eph_b58}"),
+            offender_did,
             fork.clone(),
             fps[0].ds_tag.clone(),
             txs,
@@ -622,7 +626,6 @@ fn s01_f4_import_proof_does_not_quarantine_when_all_candidates_disqualified() {
     let fork = crypto::get_hash(to_canonical_json(&voucher.transactions[0]).unwrap());
     let seed = [0x52u8; 32];
     let eph_key = crypto::derive_owned_ephemeral_key(&alice.signing_key, &seed).unwrap();
-    let eph_b58 = bs58::encode(eph_key.verifying_key().to_bytes()).into_string();
 
     // Both candidates precede the predecessor floor (2030-01-01), leaving winner_tx_id == None
     let tx_1 = build_canonical_spend_tx(
@@ -651,8 +654,12 @@ fn s01_f4_import_proof_does_not_quarantine_when_all_candidates_disqualified() {
     let mut wallet = setup_in_memory_wallet(&ACTORS.bob.identity);
     wallet.add_voucher_instance(local_id.clone(), voucher, VoucherStatus::Active);
 
+    let pt =
+        human_money_core::services::trap_manager::extract_sst_v5_identity(&fp_1, &fp_2).unwrap();
+    let pk = ed25519_dalek::VerifyingKey::from_bytes(&pt.compress().to_bytes()).unwrap();
+    let offender_did = crypto::create_user_id(&pk).unwrap();
     let mut proof = create_proof_of_double_spend(
-        format!("ephemeral:{eph_b58}"),
+        offender_did,
         fork,
         fp_1.ds_tag.clone(),
         vec![tx_1, tx_2],

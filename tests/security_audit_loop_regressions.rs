@@ -368,7 +368,8 @@ fn build_signed_ephemeral_proof(
     let eph_pub_32 = eph_key.verifying_key().to_bytes();
     let shared_eph = bs58::encode(eph_pub_32).into_string();
     let ds_tag = get_ds_tag(&fork_point, &shared_eph).unwrap();
-    let offender_id = format!("ephemeral:{shared_eph}");
+    let offender_id =
+        human_money_core::services::crypto::create_user_id(&owner_sk.verifying_key()).unwrap();
     let blinding_h = eph_key.blinding_scalar().unwrap();
     let e_pt = eph_key.public_point().unwrap();
     let c_pt = eph_key.commitment_point().unwrap();
@@ -423,7 +424,8 @@ fn build_signed_ephemeral_proof(
         tx
     };
 
-    let txs = vec![mk_tx(1), mk_tx(2)];
+    let mut txs = vec![mk_tx(1), mk_tx(2)];
+    let fps = human_money_core::test_utils::sign_proof_fingerprints(&mut txs, &eph_key);
     let mut proof = create_proof_of_double_spend(
         offender_id,
         fork_point,
@@ -434,6 +436,7 @@ fn build_signed_ephemeral_proof(
         false,
     )
     .unwrap();
+    proof.fingerprints = fps;
     proof.report_timestamp = report_timestamp.to_string();
     human_money_core::services::conflict_manager::resign_proof_of_double_spend(
         &mut proof, reporter,
@@ -611,7 +614,8 @@ fn a1_3_import_proof_fail_closed_and_tier_eviction() {
         let mut proof =
             build_signed_ephemeral_proof(&ACTORS.alice.identity, 1, "2026-01-01T00:00:00Z");
         proof.offender_id = bad_id.clone();
-        proof.proof_id = derive_proof_id(&bad_id, &proof.ds_tag).unwrap_or_else(|_| "bad".into());
+        proof.proof_id =
+            derive_proof_id(&bad_id, &proof.ds_tag, false).unwrap_or_else(|_| "bad".into());
         let digest =
             human_money_core::services::conflict_manager::compute_proof_reporter_digest(&proof)
                 .unwrap();
@@ -1542,15 +1546,23 @@ fn audit_p5_placeholder_proof_upgrades_to_full_proof_preserving_local_override()
         tx
     };
 
-    let placeholder_txs = vec![mk_placeholder_tx(0), mk_placeholder_tx(1)];
-    let placeholder_proof = create_proof_of_double_spend(
-        format!("ephemeral:{shared_eph}"),
+    let mut placeholder_txs = vec![mk_placeholder_tx(0), mk_placeholder_tx(1)];
+    let placeholder_fps =
+        human_money_core::test_utils::sign_proof_fingerprints(&mut placeholder_txs, &eph_key);
+    let mut placeholder_proof = create_proof_of_double_spend(
+        full_proof.offender_id.clone(),
         fork_point,
         ds_tag,
         placeholder_txs,
         "2099-01-01T00:00:00Z".to_string(),
         reporter,
         false,
+    )
+    .unwrap();
+    placeholder_proof.fingerprints = placeholder_fps;
+    human_money_core::services::conflict_manager::resign_proof_of_double_spend(
+        &mut placeholder_proof,
+        reporter,
     )
     .unwrap();
     assert_eq!(placeholder_proof.proof_id, full_proof.proof_id);
@@ -1958,7 +1970,7 @@ fn audit_p1_l2_chunking_handles_over_64_offline_hops_within_256_depth() {
             "deep-intent",
             &nonce,
             &wave1_receipts,
-            None,
+            &[],
             0,
             1_760_000_000_100,
             Some(PW),
@@ -1993,7 +2005,7 @@ fn audit_p1_l2_chunking_handles_over_64_offline_hops_within_256_depth() {
             "deep-intent",
             &nonce,
             &wave2_receipts,
-            None,
+            &[],
             0,
             1_760_000_000_200,
             Some(PW),

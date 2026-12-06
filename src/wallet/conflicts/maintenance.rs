@@ -85,17 +85,7 @@ impl Wallet {
             !(is_expired(&pair[0].deletable_at) && is_expired(&pair[1].deletable_at))
         });
 
-        // --- Phase 2: Selective deletion by recency ---
-        // ARCHITECTURE (#15 / KISS-Immune): Both `own_fingerprints.history` and
-        // `known_fingerprints.local_history` protect authentic local voucher inputs against
-        // replays and are NEVER opportunistically deleted. Only `foreign_fingerprints`
-        // trims to the dynamic remaining budget (`max_fingerprints.saturating_sub(local_count)`).
-        let local_count: usize = self
-            .known_fingerprints
-            .local_history
-            .values()
-            .map(|v| v.len())
-            .sum();
+        // --- Phase 2: Selective deletion by recency (decoupled foreign cap + 256 local reserve) ---
         let foreign_count: usize = self
             .known_fingerprints
             .foreign_fingerprints
@@ -103,71 +93,33 @@ impl Wallet {
             .map(|v| v.len())
             .sum();
 
-        let max_fingerprints = max_fingerprints_override.unwrap_or(MAX_FINGERPRINTS_CONST);
-        let foreign_budget = max_fingerprints.saturating_sub(local_count);
-        if foreign_count > foreign_budget {
-            let excess = foreign_count - foreign_budget;
+        let max_foreign = max_fingerprints_override.unwrap_or(MAX_FINGERPRINTS_CONST);
+        if foreign_count > max_foreign {
+            let mut local_keys: std::collections::HashSet<(String, bool)> = self
+                .own_fingerprints
+                .history
+                .iter()
+                .chain(self.known_fingerprints.local_history.iter())
+                .flat_map(|(tag, fps)| {
+                    fps.iter()
+                        .map(move |fp| (tag.clone(), fp.non_redeemable_test_voucher))
+                })
+                .collect();
+            for inst in self.voucher_store.vouchers.values() {
+                for tx in &inst.voucher.transactions {
+                    if let Some(td) = &tx.trap_data {
+                        local_keys
+                            .insert((td.ds_tag.clone(), inst.voucher.non_redeemable_test_voucher));
+                    }
+                }
+            }
             let pct_target = (foreign_count as f32 * CLEANUP_PERCENTAGE).ceil() as usize;
-            let target_removal_count = excess.max(pct_target).min(foreign_count);
-
-            let parse_ts = |s: &str| -> (i64, u32) {
-                DateTime::parse_from_rfc3339(s)
-                    .map(|dt| (dt.timestamp(), dt.timestamp_subsec_nanos()))
-                    .unwrap_or((i64::MIN, 0))
-            };
-
-            struct Phase2EvictCandidate {
-                ts: (i64, u32),
-                ds_tag: String,
-                vec_idx: usize,
-                t_id: String,
-            }
-            let mut candidates: Vec<Phase2EvictCandidate> = Vec::new();
-            for (tag, fps) in &self.known_fingerprints.foreign_fingerprints {
-                for (idx, fp) in fps.iter().enumerate() {
-                    candidates.push(Phase2EvictCandidate {
-                        ts: parse_ts(&fp.deletable_at),
-                        ds_tag: tag.clone(),
-                        vec_idx: idx,
-                        t_id: fp.t_id.clone(),
-                    });
-                }
-            }
-            candidates.sort_by(|a, b| {
-                a.ts.cmp(&b.ts)
-                    .then_with(|| a.t_id.cmp(&b.t_id))
-                    .then_with(|| a.ds_tag.cmp(&b.ds_tag))
-                    .then_with(|| a.vec_idx.cmp(&b.vec_idx))
-            });
-
-            let mut foreign_drop: std::collections::HashMap<
-                String,
-                std::collections::HashSet<usize>,
-            > = std::collections::HashMap::new();
-            for c in candidates.into_iter().take(target_removal_count) {
-                foreign_drop.entry(c.ds_tag).or_default().insert(c.vec_idx);
-            }
-
-            let mut removed_count = 0;
-            for (tag, fps) in self.known_fingerprints.foreign_fingerprints.iter_mut() {
-                if let Some(drop_set) = foreign_drop.get(tag) {
-                    let before = fps.len();
-                    let mut idx = 0usize;
-                    fps.retain(|_| {
-                        let keep = !drop_set.contains(&idx);
-                        idx += 1;
-                        keep
-                    });
-                    removed_count += before - fps.len();
-                }
-            }
-
-            // Clean up now-empty buckets
-            self.known_fingerprints
-                .foreign_fingerprints
-                .retain(|_, fps| !fps.is_empty());
-
-            report.limit_based_fingerprints_removed = removed_count;
+            report.limit_based_fingerprints_removed = conflict_manager::trim_foreign_fingerprints(
+                &mut self.known_fingerprints,
+                &local_keys,
+                max_foreign,
+                Some(pct_target),
+            );
         }
 
         // --- Phase 3: Archive cleanup ---
@@ -206,6 +158,15 @@ impl Wallet {
             true
         });
         archived_removed += before_vouchers - self.voucher_store.vouchers.len();
+        let active_init_ids: std::collections::HashSet<&str> = self
+            .voucher_store
+            .vouchers
+            .values()
+            .filter_map(|inst| inst.voucher.transactions.first().map(|t| t.t_id.as_str()))
+            .collect();
+        self.profile
+            .l2_finalized_hops
+            .retain(|init_tid, _| active_init_ids.contains(init_tid.as_str()));
 
         // 3. Clean up old double-spend proofs
         let before_proofs = self.proof_store.proofs.len();

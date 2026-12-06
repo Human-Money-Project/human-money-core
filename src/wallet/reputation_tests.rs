@@ -154,7 +154,7 @@ mod tests {
             .expect("stealth key");
         let eph_pub_32 = stealth.verifying_key().to_bytes();
         let eph_pub = bs58::encode(eph_pub_32).into_string();
-        let offender = format!("ephemeral:{eph_pub}");
+        let offender = crate::services::crypto::create_user_id(&owner_sk.verifying_key()).unwrap();
 
         let mk_proof = |fork_bytes: [u8; 32], tid_seed: u8| {
             let fork_point = bs58::encode(fork_bytes).into_string();
@@ -214,7 +214,19 @@ mod tests {
             };
             let _ = tid_seed;
             let txs = vec![mk_tx(0), mk_tx(1)];
-            crate::services::conflict_manager::create_proof_of_double_spend(
+            let fps = txs
+                .iter()
+                .map(|tx| {
+                    crate::services::conflict_manager::synthesize_fingerprint_from_tx(
+                        tx,
+                        String::new(),
+                        "2099-01-01T00:00:00Z".to_string(),
+                        false,
+                    )
+                    .unwrap()
+                })
+                .collect();
+            let mut proof = crate::services::conflict_manager::create_proof_of_double_spend(
                 offender.clone(),
                 fork_point,
                 ds_tag.clone(),
@@ -223,7 +235,14 @@ mod tests {
                 &ACTORS.alice.identity,
                 false,
             )
-            .unwrap()
+            .unwrap();
+            proof.fingerprints = fps;
+            crate::services::conflict_manager::resign_proof_of_double_spend(
+                &mut proof,
+                &ACTORS.alice.identity,
+            )
+            .unwrap();
+            proof
         };
 
         let proof_a = mk_proof([1u8; 32], 0x10);
@@ -1764,7 +1783,6 @@ mod tests {
     fn e6_witness_did_key_proof_retains_5y_floor_on_create_and_import() {
         use crate::test_utils::{
             ACTORS, REGULAR_TEST_STANDARD, derive_holder_key, setup_in_memory_wallet,
-            sign_proof_fingerprints,
         };
         crate::set_signature_bypass(false);
 
@@ -1865,37 +1883,27 @@ mod tests {
             "E6: imported did:key witness proof must clamp 1970 deletable_at into [5y, 10y], got {stored_did_del}"
         );
 
-        // 3. Control: unextracted ephemeral: witness proof keeps ~180d floor (not inflated to 5y).
-        let mut eph_txs = vec![tx1, tx2];
-        let eph_fps = sign_proof_fingerprints(&mut eph_txs, &holder);
-        let mut eph_proof = crate::services::conflict_manager::create_proof_of_double_spend(
-            format!("ephemeral:{}", eph_fps[0].sender_ephemeral_pub),
+        // 3. Control (Gate 3c / #10): disguising an extractable SST V5 double-spend as `ephemeral:` fails closed.
+        let eph_txs = vec![tx1, tx2];
+        let eph_proof = crate::services::conflict_manager::create_proof_of_double_spend(
+            format!("ephemeral:{}", fp1.sender_ephemeral_pub),
             base.transactions[0].t_id.clone(),
-            eph_fps[0].ds_tag.clone(),
+            fp1.ds_tag.clone(),
             eph_txs,
             "1970-01-01T00:00:00Z".into(),
             bob,
             false,
         )
         .unwrap();
-        eph_proof.fingerprints = vec![];
-        crate::services::conflict_manager::resign_proof_of_double_spend(&mut eph_proof, bob)
-            .unwrap();
-        let eph_id = eph_proof.proof_id.clone();
-        wallet
+        let err = wallet
             .import_proof_with_priority(eph_proof, |_| false)
-            .unwrap();
-        let stored_eph_del = wallet.proof_store.proofs[&eph_id]
-            .proof
-            .deletable_at
-            .clone();
-        let stored_eph_dt = chrono::DateTime::parse_from_rfc3339(&stored_eph_del)
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+            .unwrap_err();
         assert!(
-            stored_eph_dt >= now + chrono::Duration::days(179)
-                && stored_eph_dt < now + chrono::Duration::days(200),
-            "E6: ephemeral witness proof must keep ~180d floor, got {stored_eph_del}"
+            matches!(
+                err,
+                crate::Error::Wallet(crate::error::WalletError::InvariantViolation { .. })
+            ),
+            "Gate 3c: extractable SST V5 proof disguised as ephemeral: must fail closed, got {err:?}"
         );
     }
 

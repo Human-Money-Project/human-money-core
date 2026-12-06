@@ -998,16 +998,20 @@ fn build_relabelling_variant_d(relay_a: &AppService) -> (Wallet, ProofOfDoubleSp
         },
     );
 
-    let var_d = conflict_manager::create_proof_of_double_spend(
-        format!("ephemeral:{eph_pub}"),
+    let mut fork_txs = vec![fork_tx, fork_tx_2];
+    let fps = human_money_core::test_utils::sign_proof_fingerprints(&mut fork_txs, &eph_key);
+    let mut var_d = conflict_manager::create_proof_of_double_spend(
+        ACTORS.bob.user_id.clone(),
         prev_hash,
         ds_tag,
-        vec![fork_tx, fork_tx_2],
+        fork_txs,
         "2035-01-01T00:00:00Z".to_string(),
         &ACTORS.hacker.identity,
         false,
     )
     .unwrap();
+    var_d.fingerprints = fps;
+    conflict_manager::resign_proof_of_double_spend(&mut var_d, &ACTORS.hacker.identity).unwrap();
     (wallet_d, var_d)
 }
 
@@ -1092,7 +1096,7 @@ fn e5a_import_proof_rejects_test_to_live_relabelling_all_variants() {
             "Variant (c) MUST fail Gate 3c with InvariantViolation"
         );
 
-        // Variant (d): local test voucher present in wallet + ephemeral:<pk> false proof with valid live sig -> Gate 4 ProofImport.
+        // Variant (d): local test voucher present in wallet + did:key false proof with valid live sig -> Gate 4 ProofImport.
         let (mut wallet_d, var_d) = build_relabelling_variant_d(&relay_a);
         let res_d = wallet_d.import_proof(var_d);
         assert!(

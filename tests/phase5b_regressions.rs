@@ -362,7 +362,7 @@ fn phase5b_14c_phase2_evicts_newer_foreign_before_older_local_history() {
             .push(fp_with_ts("tag-for", &tid, "eph-f", &ts));
     }
 
-    let report = wallet.run_storage_cleanup(Some(10), 2).unwrap();
+    let report = wallet.run_storage_cleanup(Some(4), 2).unwrap();
     assert_eq!(report.limit_based_fingerprints_removed, 2);
     assert_eq!(
         wallet.known_fingerprints.local_history["tag-loc"].len(),
@@ -386,38 +386,49 @@ fn phase5b_14c_phase2_evicts_newer_foreign_before_older_local_history() {
 
 #[test]
 fn phase5b_14c_phase2_never_evicts_local_history_even_above_cap() {
-    let mut wallet = setup_in_memory_wallet(&ACTORS.bob);
-    for i in 0..10u32 {
-        let tid = format!("loc-{i}");
-        let ts = format!("203{i}-01-01T00:00:00Z");
+    let seed = || {
+        let mut wallet = setup_in_memory_wallet(&ACTORS.bob);
+        for i in 0..10u32 {
+            let tid = format!("loc-{i}");
+            let ts = format!("203{i}-01-01T00:00:00Z");
+            wallet
+                .known_fingerprints
+                .local_history
+                .entry("tag-loc".into())
+                .or_default()
+                .push(fp_with_ts("tag-loc", &tid, "eph-l", &ts));
+        }
+        for i in 0..3u32 {
+            let tid = format!("for-{i}");
+            let ts = format!("209{i}-01-01T00:00:00Z");
+            wallet
+                .known_fingerprints
+                .foreign_fingerprints
+                .entry("tag-for".into())
+                .or_default()
+                .push(fp_with_ts("tag-for", &tid, "eph-f", &ts));
+        }
         wallet
-            .known_fingerprints
-            .local_history
-            .entry("tag-loc".into())
-            .or_default()
-            .push(fp_with_ts("tag-loc", &tid, "eph-l", &ts));
-    }
-    wallet.known_fingerprints.foreign_fingerprints.insert(
-        "tag-for".into(),
-        vec![fp_with_ts(
-            "tag-for",
-            "for-0",
-            "eph-f",
-            "2099-01-01T00:00:00Z",
-        )],
+    };
+
+    // M5: local_history=10 does not starve foreign cap=8 (only 3 foreign exist -> 0 removed).
+    let mut w_under = seed();
+    let report_under = w_under.run_storage_cleanup(Some(8), 2).unwrap();
+    assert_eq!(report_under.limit_based_fingerprints_removed, 0);
+    assert_eq!(
+        w_under.known_fingerprints.local_history["tag-loc"].len(),
+        10
     );
 
-    // #15: local_history has 10 >= max_fingerprints (8), so foreign_budget = 0 -> evict the 1 foreign
-    // entry while keeping all 10 local_history entries untouched.
-    let report = wallet.run_storage_cleanup(Some(8), 2).unwrap();
+    // When foreign count (3) exceeds decoupled foreign cap (2), 1 oldest foreign is evicted while all 10 local_history survive.
+    let mut w_over = seed();
+    let report = w_over.run_storage_cleanup(Some(2), 2).unwrap();
     assert_eq!(report.limit_based_fingerprints_removed, 1);
-    assert!(
-        !wallet
-            .known_fingerprints
-            .foreign_fingerprints
-            .contains_key("tag-for")
+    assert_eq!(
+        w_over.known_fingerprints.foreign_fingerprints["tag-for"].len(),
+        2
     );
-    assert_eq!(wallet.known_fingerprints.local_history["tag-loc"].len(), 10);
+    assert_eq!(w_over.known_fingerprints.local_history["tag-loc"].len(), 10);
 }
 
 // =========================================================================

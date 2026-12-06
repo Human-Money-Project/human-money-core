@@ -165,7 +165,12 @@ impl Wallet {
                 .filter(|tx| !tx.t_id.is_empty())
                 .any(|tx| {
                     voucher_txs.iter().any(|vtx| {
-                        vtx.t_id == tx.t_id && conflict_manager::tx_matches_proof_fork(vtx, proof)
+                        vtx.t_id == tx.t_id
+                            && conflict_manager::tx_matches_proof_fork(
+                                vtx,
+                                instance.voucher.non_redeemable_test_voucher,
+                                proof,
+                            )
                     })
                 })
             {
@@ -177,10 +182,13 @@ impl Wallet {
         // `trap_data.ds_tag` and recomputed `get_ds_tag(prev_hash, eph)`).
         for entry in &entries {
             let proof = &entry.proof;
-            if voucher_txs
-                .iter()
-                .any(|vtx| conflict_manager::tx_matches_proof_fork(vtx, proof))
-            {
+            if voucher_txs.iter().any(|vtx| {
+                conflict_manager::tx_matches_proof_fork(
+                    vtx,
+                    instance.voucher.non_redeemable_test_voucher,
+                    proof,
+                )
+            }) {
                 return Some(proof.proof_id.to_string());
             }
         }
@@ -213,9 +221,14 @@ impl Wallet {
                 proof_id: proof_id.to_string(),
             })
         })?;
-        let is_offender =
-            crate::services::crypto::get_pubkey_from_user_id(&entry.proof.offender_id).ok()
-                == Some(identity.public_key);
+        let offender_pk =
+            crate::services::crypto::get_pubkey_from_user_id(&entry.proof.offender_id)
+                .ok()
+                .or_else(|| {
+                    conflict_manager::extract_sst_v5_did_from_proof_traps(&entry.proof)
+                        .map(|(_, pk)| pk)
+                });
+        let is_offender = offender_pk == Some(identity.public_key);
         if is_offender {
             return Err(VoucherCoreError::Validation(
                 crate::error::ValidationError::SecurityViolation(
