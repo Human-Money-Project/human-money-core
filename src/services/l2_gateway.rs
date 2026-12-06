@@ -804,6 +804,12 @@ fn merge_quorum_certificates_inner(
             .push(r.clone());
     }
 
+    // Reject any server equivocation (or distinct conflicting child_locks) on the same
+    // `(slot, manifest_revision)` BEFORE mutating `target`.
+    type QcGroupKey = ([u8; 32], [u8; 32], u64, [u8; 32]);
+    let mut receipts_by_slot_rev: BTreeMap<([u8; 32], u64), Vec<LockReceipt>> = BTreeMap::new();
+    let mut verified_groups: Vec<(QcGroupKey, Vec<LockReceipt>)> =
+        Vec::with_capacity(grouped.len());
     for ((slot, child_lock, rev, entry_hash), rs) in grouped {
         let Ok(committee) = manifest.committee_for_revision(rev) else {
             continue;
@@ -825,7 +831,58 @@ fn merge_quorum_certificates_inner(
         if valid_rs.is_empty() {
             continue;
         }
+        receipts_by_slot_rev
+            .entry((slot, rev))
+            .or_default()
+            .extend(valid_rs.iter().cloned());
+        verified_groups.push(((slot, child_lock, rev, entry_hash), valid_rs));
+    }
+    for ((slot, rev), mut combined) in receipts_by_slot_rev {
+        for existing_qc in target.iter() {
+            if existing_qc.slot == slot && existing_qc.manifest_revision() == Ok(rev) {
+                combined.extend(existing_qc.receipts.iter().cloned());
+            }
+        }
+        if detect_equivocation(&combined).is_some() {
+            return Err(VoucherCoreError::Validation(
+                crate::error::ValidationError::SecurityViolation(format!(
+                    "L2 server equivocation detected on slot {} rev {}",
+                    hex::encode(slot),
+                    rev
+                )),
+            ));
+        }
+        if let Ok(committee) = manifest.committee_for_revision(rev) {
+            let mut by_branch: std::collections::HashMap<
+                ([u8; 32], [u8; 32]),
+                std::collections::HashSet<LockPubKey>,
+            > = std::collections::HashMap::new();
+            for r in &combined {
+                by_branch
+                    .entry((r.child_lock, r.entry_hash))
+                    .or_default()
+                    .insert(r.lock_pub);
+            }
+            let quorum_groups = by_branch
+                .values()
+                .filter(|pubs| pubs.len() >= usize::from(committee.threshold))
+                .count();
+            if quorum_groups > 1 {
+                return Err(VoucherCoreError::Validation(
+                    crate::error::ValidationError::SecurityViolation(format!(
+                        "Conflicting L2 quorum certificates on slot {} rev {}",
+                        hex::encode(slot),
+                        rev
+                    )),
+                ));
+            }
+        }
+    }
 
+    for ((slot, child_lock, rev, entry_hash), valid_rs) in verified_groups {
+        let Ok(committee) = manifest.committee_for_revision(rev) else {
+            continue;
+        };
         if let Some(existing_idx) = target
             .iter()
             .position(|qc| qc.slot == slot && qc.child_lock == child_lock)
@@ -849,9 +906,17 @@ fn merge_quorum_certificates_inner(
                             changed = true;
                         }
                     }
+                } else if valid_rs.len() >= usize::from(committee.threshold) {
+                    return Err(VoucherCoreError::Validation(
+                        crate::error::ValidationError::SecurityViolation(format!(
+                            "Conflicting L2 entry_hash quorum on slot {} rev {}",
+                            hex::encode(slot),
+                            rev
+                        )),
+                    ));
                 } else {
                     log::warn!(
-                        "merge_quorum_certificates: ignoring certificate with mismatched entry_hash on slot {:?} rev {}",
+                        "merge_quorum_certificates: ignoring sub-quorum receipt with mismatched entry_hash on slot {:?} rev {}",
                         hex::encode(slot),
                         rev
                     );
@@ -1966,6 +2031,18 @@ pub fn verify_competing_entry_and_build_fingerprint(
     })
 }
 
+/// Caller-supplied trust policy governing L2 Green-Rule & `LÜCKE-03` server verification.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CheckoutTrustPolicy<'a> {
+    pub merchant_id: &'a str,
+    pub base_trusted_keys: &'a [LockPubKey],
+    pub independently_pinned_creator_keys: &'a [LockPubKey],
+    /// Local identity IDs of voucher guarantors trusted by this wallet/merchant (`M1`).
+    /// Only when the voucher carries a guarantor signature from one of these IDs do
+    /// `NominatedBy::Cosigner(_)` committee seats count without `independently_pinned_creator_keys`.
+    pub trusted_guarantor_ids: &'a [String],
+}
+
 /// Enforces Concept §5.3 / §7.4 (`LÜCKE-03`):
 /// `NominatedBy::Creator` servers are NEVER automatically trusted at foreign merchants
 /// (`merchant_id != creator_id`) via creator contact-cards alone; they count as trusted ONLY
@@ -1985,35 +2062,46 @@ pub fn is_server_trusted_for_checkout(
     }
 }
 
-/// Filters caller-supplied trusted server keys according to the manifest's `nominated_by` roles
-/// and `LÜCKE-03` stranger-merchant isolation.
-pub fn effective_trusted_servers_for_voucher(
+fn effective_trusted_servers_for_entries(
     voucher: &Voucher,
-    manifest: &AnchorManifest,
-    merchant_id: &str,
-    base_trusted_keys: &[LockPubKey],
-    independently_pinned_creator_keys: &[LockPubKey],
+    servers: &[ServerEntry],
+    policy: CheckoutTrustPolicy<'_>,
 ) -> Vec<LockPubKey> {
     let creator_id = voucher.creator_profile.id.as_deref();
-    let has_guarantor = voucher.signatures.iter().any(|s| s.role == "guarantor");
-    manifest
-        .servers
+    let has_trusted_guarantor = voucher.signatures.iter().any(|s| {
+        s.role == "guarantor"
+            && policy
+                .trusted_guarantor_ids
+                .iter()
+                .any(|id| id == &s.signer_id)
+    });
+    servers
         .iter()
         .filter(|s| {
             let mut adjusted = (*s).clone();
-            if !has_guarantor && matches!(adjusted.nominated_by, NominatedBy::Cosigner(_)) {
+            if !has_trusted_guarantor && matches!(adjusted.nominated_by, NominatedBy::Cosigner(_)) {
                 adjusted.nominated_by = NominatedBy::Creator;
             }
             is_server_trusted_for_checkout(
                 &adjusted,
                 creator_id,
-                merchant_id,
-                base_trusted_keys,
-                independently_pinned_creator_keys,
+                policy.merchant_id,
+                policy.base_trusted_keys,
+                policy.independently_pinned_creator_keys,
             )
         })
         .map(|s| s.lock_pub)
         .collect()
+}
+
+/// Filters caller-supplied trusted server keys according to the manifest's `nominated_by` roles,
+/// `LÜCKE-03` stranger-merchant isolation, and `M1` guarantor trust.
+pub fn effective_trusted_servers_for_voucher(
+    voucher: &Voucher,
+    manifest: &AnchorManifest,
+    policy: CheckoutTrustPolicy<'_>,
+) -> Vec<LockPubKey> {
+    effective_trusted_servers_for_entries(voucher, &manifest.servers, policy)
 }
 
 /// Derives the root-slot identifier `[u8; 32]` from a voucher's `init` transaction and `anchor_id`.
@@ -2133,6 +2221,144 @@ pub fn detect_equivocation(receipts: &[LockReceipt]) -> Option<EquivocationProof
     None
 }
 
+type SlotChildPair = ([u8; 32], [u8; 32]);
+type HopChildIndex = (
+    Vec<SlotChildPair>,
+    std::collections::HashMap<[u8; 32], [u8; 32]>,
+);
+type ChildHashReceiptsMap =
+    std::collections::HashMap<SlotChildPair, std::collections::HashSet<LockPubKey>>;
+
+fn build_hop_expected_child_map(
+    voucher: &Voucher,
+    anchor_id: &[u8; 32],
+) -> Result<HopChildIndex, String> {
+    let mut ordered = Vec::with_capacity(voucher.transactions.len());
+    let mut map = std::collections::HashMap::with_capacity(voucher.transactions.len());
+    for tx in &voucher.transactions {
+        let ds_tag = derive_challenge_tag_bytes(tx)
+            .map_err(|_| "failed to derive challenge ds_tag for voucher hop".to_string())?;
+        let child_lock = crypto::decode_bs58_fixed::<32>(&tx.t_id, "tx.t_id")
+            .map_err(|_| "invalid tx.t_id in voucher chain".to_string())?;
+        let slot = derive_slot(anchor_id, &ds_tag);
+        ordered.push((slot, child_lock));
+        map.insert(slot, child_lock);
+    }
+    Ok((ordered, map))
+}
+
+fn filter_verified_all_revision_receipts(
+    receipts: &[LockReceipt],
+    manifest: &AnchorManifest,
+    anchor_id: &[u8; 32],
+    hop_expected_child: &std::collections::HashMap<[u8; 32], [u8; 32]>,
+) -> Vec<LockReceipt> {
+    receipts
+        .iter()
+        .filter(|r| {
+            r.manifest_revision >= 1
+                && r.manifest_revision <= manifest.revision
+                && hop_expected_child.contains_key(&r.slot)
+                && r.bucket == derive_bucket(anchor_id, &r.lock_pub)
+                && (r.kind != LockReceiptKind::FirstWrite || r.write_seq > 0)
+                && manifest
+                    .committee_for_revision(r.manifest_revision)
+                    .is_ok_and(|c| c.contains(&r.lock_pub))
+                && r.verify_signature()
+        })
+        .cloned()
+        .collect()
+}
+
+fn group_passes_green_rule(
+    groups: &ChildHashReceiptsMap,
+    expected_child: &[u8; 32],
+    committee: &humoco_proto::LockCommittee,
+    trusted_set: &std::collections::HashSet<LockPubKey>,
+) -> bool {
+    let quorum_groups: Vec<(SlotChildPair, &std::collections::HashSet<LockPubKey>)> = groups
+        .iter()
+        .filter(|(_, pubs)| pubs.len() >= usize::from(committee.threshold))
+        .map(|(k, v)| (*k, v))
+        .collect();
+    if quorum_groups.len() != 1 {
+        return false;
+    }
+    let ((cl, _), pubs) = quorum_groups[0];
+    let trusted_count = pubs.iter().filter(|k| trusted_set.contains(*k)).count();
+    cl == *expected_child && trusted_count >= committee.needed_trusted()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn slot_is_green_healed(
+    slot: &[u8; 32],
+    expected_child: &[u8; 32],
+    all_revision_receipts: &[LockReceipt],
+    voucher: &Voucher,
+    manifest: &AnchorManifest,
+    active_committee: &humoco_proto::LockCommittee,
+    active_trusted_set: &std::collections::HashSet<LockPubKey>,
+    init_del_ms: u64,
+    policy: CheckoutTrustPolicy<'_>,
+) -> bool {
+    let mut active_by_group: ChildHashReceiptsMap = std::collections::HashMap::new();
+    let mut hist_by_rev: std::collections::HashMap<u64, ChildHashReceiptsMap> =
+        std::collections::HashMap::new();
+    for r in all_revision_receipts {
+        if r.kind != LockReceiptKind::FirstWrite
+            || r.slot != *slot
+            || r.recipient_nonce == [0u8; 32]
+            || r.retain_until_quarter != manifest.retain_until_quarter
+            || !retention_covers(init_del_ms, r.retain_until_quarter)
+        {
+            continue;
+        }
+        if r.manifest_revision == manifest.revision {
+            active_by_group
+                .entry((r.child_lock, r.entry_hash))
+                .or_default()
+                .insert(r.lock_pub);
+        } else if r.manifest_revision >= 1 && r.manifest_revision < manifest.revision {
+            hist_by_rev
+                .entry(r.manifest_revision)
+                .or_default()
+                .entry((r.child_lock, r.entry_hash))
+                .or_default()
+                .insert(r.lock_pub);
+        }
+    }
+    if group_passes_green_rule(
+        &active_by_group,
+        expected_child,
+        active_committee,
+        active_trusted_set,
+    ) {
+        return true;
+    }
+
+    // #14b + #8: Historical revisions (1 <= rev < manifest.revision, threshold >= 2) must
+    // enforce the EXACT historical committee's Green-Rule, LÜCKE-03, and M1 guarantor trust.
+    for (rev, groups) in hist_by_rev {
+        let Ok(hist_committee) = manifest.committee_for_revision(rev) else {
+            continue;
+        };
+        if hist_committee.threshold < 2 {
+            continue;
+        }
+        let Ok(hist_servers) = manifest.servers_for_revision(rev) else {
+            continue;
+        };
+        let hist_trusted: std::collections::HashSet<LockPubKey> =
+            effective_trusted_servers_for_entries(voucher, hist_servers, policy)
+                .into_iter()
+                .collect();
+        if group_passes_green_rule(&groups, expected_child, &hist_committee, &hist_trusted) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Evaluates Sync Lock checkout verdict strictly using Concept §5.3 Green-Rule + §6.6 `retention_covers`.
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_bundle_checkout(
@@ -2143,9 +2369,7 @@ pub fn evaluate_bundle_checkout(
     target_entry_hash: &[u8; 32],
     expected_recipient_nonce: &[u8; 32],
     receipts: &[LockReceipt],
-    merchant_id: &str,
-    base_trusted_keys: &[LockPubKey],
-    independently_pinned_creator_keys: &[LockPubKey],
+    policy: CheckoutTrustPolicy<'_>,
 ) -> L2ProcessingOutcome {
     let Some(anchor_id) = voucher.layer2_anchor else {
         return L2ProcessingOutcome::OfflineOnly;
@@ -2189,21 +2413,10 @@ pub fn evaluate_bundle_checkout(
         };
     }
 
-    let mut hop_expected_child: std::collections::HashMap<[u8; 32], [u8; 32]> =
-        std::collections::HashMap::with_capacity(voucher.transactions.len());
-    for tx in &voucher.transactions {
-        let Ok(ds_tag) = derive_challenge_tag_bytes(tx) else {
-            return L2ProcessingOutcome::Quarantined {
-                reason: "failed to derive challenge ds_tag for voucher hop".to_string(),
-            };
-        };
-        let Ok(child_lock) = crypto::decode_bs58_fixed::<32>(&tx.t_id, "tx.t_id") else {
-            return L2ProcessingOutcome::Quarantined {
-                reason: "invalid tx.t_id in voucher chain".to_string(),
-            };
-        };
-        hop_expected_child.insert(derive_slot(&anchor_id, &ds_tag), child_lock);
-    }
+    let (_, mut hop_expected_child) = match build_hop_expected_child_map(voucher, &anchor_id) {
+        Ok(res) => res,
+        Err(reason) => return L2ProcessingOutcome::Quarantined { reason },
+    };
     if let Some(existing_child) = hop_expected_child.insert(*target_slot, *target_child_lock)
         && existing_child != *target_child_lock
     {
@@ -2212,35 +2425,21 @@ pub fn evaluate_bundle_checkout(
         };
     }
 
-    let voucher_committee_receipts: Vec<LockReceipt> = receipts
-        .iter()
-        .filter(|r| {
-            committee.contains(&r.lock_pub)
-                && hop_expected_child.contains_key(&r.slot)
-                && r.bucket == derive_bucket(&anchor_id, &r.lock_pub)
-                && (r.kind != LockReceiptKind::FirstWrite || r.write_seq > 0)
-                // DESIGN INTENT (not a vulnerability): Checkout filters receipts to the active manifest.revision so stale
-                // pre-rotation ConflictSeen or honest losing-branch minority FirstWrite receipts cannot poison a settled post-rotation voucher
-                // (whose authoritative slots were resolved via resolve_import_union during migration).
-                && r.manifest_revision == manifest.revision
-                && r.verify_signature()
-        })
-        .cloned()
-        .collect();
-
-    if detect_equivocation(&voucher_committee_receipts).is_some() {
+    let all_revision_receipts =
+        filter_verified_all_revision_receipts(receipts, manifest, &anchor_id, &hop_expected_child);
+    if detect_equivocation(&all_revision_receipts).is_some() {
         return L2ProcessingOutcome::Quarantined {
             reason: "server equivocation detected during checkout".to_string(),
         };
     }
 
-    let trusted = effective_trusted_servers_for_voucher(
-        voucher,
-        manifest,
-        merchant_id,
-        base_trusted_keys,
-        independently_pinned_creator_keys,
-    );
+    let voucher_committee_receipts: Vec<LockReceipt> = all_revision_receipts
+        .iter()
+        .filter(|r| r.manifest_revision == manifest.revision)
+        .cloned()
+        .collect();
+
+    let trusted = effective_trusted_servers_for_voucher(voucher, manifest, policy);
     let trusted_set: std::collections::HashSet<LockPubKey> = trusted.iter().copied().collect();
 
     let target_confirmed_pubs: std::collections::HashSet<LockPubKey> = voucher_committee_receipts
@@ -2257,71 +2456,6 @@ pub fn evaluate_bundle_checkout(
         .map(|r| r.lock_pub)
         .collect();
 
-    let ancestor_slot_is_green_healed = |slot: &[u8; 32]| -> bool {
-        let Some(expected_child) = hop_expected_child.get(slot) else {
-            return false;
-        };
-        let mut by_entry_hash: std::collections::HashMap<
-            [u8; 32],
-            std::collections::HashSet<LockPubKey>,
-        > = std::collections::HashMap::new();
-        for r in &voucher_committee_receipts {
-            if r.kind == LockReceiptKind::FirstWrite
-                && r.slot == *slot
-                && r.child_lock == *expected_child
-                && r.recipient_nonce != [0u8; 32]
-                && r.retain_until_quarter == manifest.retain_until_quarter
-                && retention_covers(init_del_ms, r.retain_until_quarter)
-            {
-                by_entry_hash
-                    .entry(r.entry_hash)
-                    .or_default()
-                    .insert(r.lock_pub);
-            }
-        }
-        if by_entry_hash.values().any(|pubs| {
-            let trusted_count = pubs.iter().filter(|k| trusted_set.contains(*k)).count();
-            pubs.len() >= usize::from(committee.threshold)
-                && trusted_count >= committee.needed_trusted()
-        }) {
-            return true;
-        }
-
-        // #14b: Also honor a verified historical quorum certificate (1 <= rev < manifest.revision,
-        // historical threshold >= 2) attesting this ancestor slot when the active target hop is Green.
-        let mut hist_groups: std::collections::HashMap<
-            (u64, [u8; 32]),
-            std::collections::HashSet<LockPubKey>,
-        > = std::collections::HashMap::new();
-        for r in receipts {
-            if r.kind == LockReceiptKind::FirstWrite
-                && r.slot == *slot
-                && r.child_lock == *expected_child
-                && r.recipient_nonce != [0u8; 32]
-                && r.manifest_revision >= 1
-                && r.manifest_revision < manifest.revision
-                && r.bucket == derive_bucket(&anchor_id, &r.lock_pub)
-                && r.write_seq > 0
-                && r.retain_until_quarter == manifest.retain_until_quarter
-                && retention_covers(init_del_ms, r.retain_until_quarter)
-                && let Ok(hist_committee) = manifest.committee_for_revision(r.manifest_revision)
-                && hist_committee.threshold >= 2
-                && hist_committee.contains(&r.lock_pub)
-                && r.verify_signature()
-            {
-                hist_groups
-                    .entry((r.manifest_revision, r.entry_hash))
-                    .or_default()
-                    .insert(r.lock_pub);
-            }
-        }
-        hist_groups.into_iter().any(|((rev, _), pubs)| {
-            manifest
-                .committee_for_revision(rev)
-                .is_ok_and(|c| pubs.len() >= usize::from(c.threshold))
-        })
-    };
-
     for r in &voucher_committee_receipts {
         if r.retain_until_quarter != manifest.retain_until_quarter
             || !retention_covers(init_del_ms, r.retain_until_quarter)
@@ -2332,10 +2466,22 @@ pub fn evaluate_bundle_checkout(
             };
         }
         if r.kind == LockReceiptKind::ConflictSeen {
-            if r.slot != *target_slot
+            let ancestor_healed = r.slot != *target_slot
                 && target_confirmed_pubs.contains(&r.lock_pub)
-                && ancestor_slot_is_green_healed(&r.slot)
-            {
+                && hop_expected_child.get(&r.slot).is_some_and(|exp_ch| {
+                    slot_is_green_healed(
+                        &r.slot,
+                        exp_ch,
+                        &all_revision_receipts,
+                        voucher,
+                        manifest,
+                        &committee,
+                        &trusted_set,
+                        init_del_ms,
+                        policy,
+                    )
+                });
+            if ancestor_healed {
                 continue;
             }
             return L2ProcessingOutcome::Quarantined {
@@ -2420,19 +2566,94 @@ pub fn evaluate_bundle_checkout(
                 .into_iter()
                 .filter(|r| r.slot != *target_slot)
                 .collect();
-            let _ = merge_quorum_certificates(
+            if let Err(err) = merge_quorum_certificates(
                 &mut qcs,
                 &ancestor_receipts,
                 manifest,
                 &anchor_id,
                 None,
                 crate::services::bundle_processor::MAX_QUORUM_CERTIFICATES_PER_VOUCHER,
-            );
+            ) {
+                return L2ProcessingOutcome::Quarantined {
+                    reason: format!("server equivocation detected during QC merge: {err}"),
+                };
+            }
             L2ProcessingOutcome::Confirmed {
                 quorum_certificates: qcs,
             }
         }
     }
+}
+
+/// Returns all `(slot, child_lock)` pairs settled with Green finality during checkout:
+/// always includes `(*target_slot, *target_child_lock)`, plus every voucher ancestor hop
+/// whose slot independently passes Green-Rule + `LÜCKE-03` + `M1` across active or historical
+/// revisions (never marking unhealed ancestor hops as locally final).
+pub fn collect_green_finalized_hops(
+    voucher: &Voucher,
+    manifest: &AnchorManifest,
+    target_slot: &[u8; 32],
+    target_child_lock: &[u8; 32],
+    receipts: &[LockReceipt],
+    policy: CheckoutTrustPolicy<'_>,
+) -> Vec<([u8; 32], [u8; 32])> {
+    let Some(anchor_id) = voucher.layer2_anchor else {
+        return Vec::new();
+    };
+    if manifest.verify_anchor_id(&anchor_id).is_err() {
+        return Vec::new();
+    }
+    let Ok(committee) = manifest.committee() else {
+        return Vec::new();
+    };
+    let Some(init_del_ms) = voucher
+        .transactions
+        .first()
+        .and_then(|t| t.deletable_at.as_deref())
+        .and_then(|s| crate::services::utils::parse_timestamp_ms(s).ok())
+    else {
+        return Vec::new();
+    };
+    let Ok((ordered_hops, mut hop_expected_child)) =
+        build_hop_expected_child_map(voucher, &anchor_id)
+    else {
+        return Vec::new();
+    };
+    if let Some(existing) = hop_expected_child.insert(*target_slot, *target_child_lock)
+        && existing != *target_child_lock
+    {
+        return Vec::new();
+    }
+    let all_revision_receipts =
+        filter_verified_all_revision_receipts(receipts, manifest, &anchor_id, &hop_expected_child);
+    if detect_equivocation(&all_revision_receipts).is_some() {
+        return Vec::new();
+    }
+    let trusted_set: std::collections::HashSet<LockPubKey> =
+        effective_trusted_servers_for_voucher(voucher, manifest, policy)
+            .into_iter()
+            .collect();
+
+    let mut finalized = vec![(*target_slot, *target_child_lock)];
+    for (slot, expected_child) in ordered_hops {
+        if slot == *target_slot {
+            continue;
+        }
+        if slot_is_green_healed(
+            &slot,
+            &expected_child,
+            &all_revision_receipts,
+            voucher,
+            manifest,
+            &committee,
+            &trusted_set,
+            init_del_ms,
+            policy,
+        ) {
+            finalized.push((slot, expected_child));
+        }
+    }
+    finalized
 }
 
 #[cfg(test)]
@@ -2676,6 +2897,7 @@ mod tests {
             s2.verifying_key().to_bytes(),
             s3.verifying_key().to_bytes(),
         ];
+        let trusted_g = vec![ACTORS.guarantor1.identity.user_id.clone()];
         let out_yellow = evaluate_bundle_checkout(
             &voucher,
             &manifest,
@@ -2684,9 +2906,12 @@ mod tests {
             &eh,
             &nonce,
             &[r1.clone(), r2.clone()],
-            &ACTORS.bob.identity.user_id,
-            &base_trusted,
-            &[],
+            CheckoutTrustPolicy {
+                merchant_id: &ACTORS.bob.identity.user_id,
+                base_trusted_keys: &base_trusted,
+                independently_pinned_creator_keys: &[],
+                trusted_guarantor_ids: &trusted_g,
+            },
         );
         assert!(matches!(out_yellow, L2ProcessingOutcome::Yellow { .. }));
 
@@ -2699,9 +2924,12 @@ mod tests {
             &eh,
             &nonce,
             &[r2, r3],
-            &ACTORS.bob.identity.user_id,
-            &base_trusted,
-            &[],
+            CheckoutTrustPolicy {
+                merchant_id: &ACTORS.bob.identity.user_id,
+                base_trusted_keys: &base_trusted,
+                independently_pinned_creator_keys: &[],
+                trusted_guarantor_ids: &trusted_g,
+            },
         );
         assert!(matches!(out_green, L2ProcessingOutcome::Confirmed { .. }));
     }
@@ -3703,6 +3931,7 @@ mod tests {
             retain_q,
             nonce,
         );
+        let trusted_g = vec![ACTORS.guarantor1.identity.user_id.clone()];
         assert!(matches!(
             evaluate_bundle_checkout(
                 &voucher,
@@ -3712,9 +3941,12 @@ mod tests {
                 &eh,
                 &nonce,
                 &[r1.clone(), r2],
-                &ACTORS.bob.identity.user_id,
-                &trusted,
-                &[],
+                CheckoutTrustPolicy {
+                    merchant_id: &ACTORS.bob.identity.user_id,
+                    base_trusted_keys: &trusted,
+                    independently_pinned_creator_keys: &[],
+                    trusted_guarantor_ids: &trusted_g,
+                },
             ),
             L2ProcessingOutcome::Confirmed { .. }
         ));
@@ -3738,9 +3970,12 @@ mod tests {
             &eh,
             &nonce,
             &[r1, c_seq0],
-            &ACTORS.bob.identity.user_id,
-            &trusted,
-            &[],
+            CheckoutTrustPolicy {
+                merchant_id: &ACTORS.bob.identity.user_id,
+                base_trusted_keys: &trusted,
+                independently_pinned_creator_keys: &[],
+                trusted_guarantor_ids: &trusted_g,
+            },
         );
         assert!(
             matches!(out, L2ProcessingOutcome::Quarantined { .. }),
@@ -3812,6 +4047,7 @@ mod tests {
             retain_q,
             nonce,
         );
+        let trusted_g = vec![ACTORS.guarantor1.identity.user_id.clone()];
         assert!(matches!(
             evaluate_bundle_checkout(
                 &voucher,
@@ -3821,9 +4057,12 @@ mod tests {
                 &eh,
                 &nonce,
                 &[r1.clone(), r2.clone()],
-                &ACTORS.bob.identity.user_id,
-                &trusted,
-                &[],
+                CheckoutTrustPolicy {
+                    merchant_id: &ACTORS.bob.identity.user_id,
+                    base_trusted_keys: &trusted,
+                    independently_pinned_creator_keys: &[],
+                    trusted_guarantor_ids: &trusted_g,
+                },
             ),
             L2ProcessingOutcome::Confirmed { .. }
         ));
@@ -3844,9 +4083,12 @@ mod tests {
             &eh,
             &nonce,
             &[r1, r2, r3_wrong_eh],
-            &ACTORS.bob.identity.user_id,
-            &trusted,
-            &[],
+            CheckoutTrustPolicy {
+                merchant_id: &ACTORS.bob.identity.user_id,
+                base_trusted_keys: &trusted,
+                independently_pinned_creator_keys: &[],
+                trusted_guarantor_ids: &trusted_g,
+            },
         );
         assert!(
             matches!(out, L2ProcessingOutcome::Quarantined { .. }),
@@ -3969,6 +4211,13 @@ mod tests {
         );
 
         // Case A: Green healed ancestor QC (s1+s2 guarantor) + target FirstWrite on s1 -> Confirmed
+        let trusted_g = vec![ACTORS.guarantor1.identity.user_id.clone()];
+        let pol_all = CheckoutTrustPolicy {
+            merchant_id: &ACTORS.bob.identity.user_id,
+            base_trusted_keys: &trusted_all,
+            independently_pinned_creator_keys: &[],
+            trusted_guarantor_ids: &trusted_g,
+        };
         let out_a = evaluate_bundle_checkout(
             &voucher,
             &manifest,
@@ -3983,9 +4232,7 @@ mod tests {
                 qc_a1.clone(),
                 qc_a2.clone(),
             ],
-            &ACTORS.bob.identity.user_id,
-            &trusted_all,
-            &[],
+            pol_all,
         );
         assert!(
             matches!(out_a, L2ProcessingOutcome::Confirmed { .. }),
@@ -4001,9 +4248,7 @@ mod tests {
             &eh1,
             &nonce_tgt,
             &[r2_t.clone(), c1_anc.clone(), qc_a1.clone(), qc_a2.clone()],
-            &ACTORS.bob.identity.user_id,
-            &trusted_all,
-            &[],
+            pol_all,
         );
         assert!(
             matches!(out_b, L2ProcessingOutcome::Quarantined { .. }),
@@ -4019,9 +4264,7 @@ mod tests {
             &eh1,
             &nonce_tgt,
             &[r1_t.clone(), r2_t.clone(), c1_anc.clone()],
-            &ACTORS.bob.identity.user_id,
-            &trusted_all,
-            &[],
+            pol_all,
         );
         assert!(
             matches!(out_c, L2ProcessingOutcome::Quarantined { .. }),
@@ -4051,9 +4294,7 @@ mod tests {
                 qc_a1.clone(),
                 qc_a3,
             ],
-            &ACTORS.bob.identity.user_id,
-            &trusted_all,
-            &[],
+            pol_all,
         );
         assert!(
             matches!(out_d, L2ProcessingOutcome::Quarantined { .. }),
@@ -4083,9 +4324,7 @@ mod tests {
                 qc_a1.clone(),
                 qc_a2.clone(),
             ],
-            &ACTORS.bob.identity.user_id,
-            &trusted_all,
-            &[],
+            pol_all,
         );
         assert!(
             matches!(out_e, L2ProcessingOutcome::Quarantined { .. }),
@@ -4117,9 +4356,7 @@ mod tests {
             &eh1,
             &nonce_tgt,
             &[r1_t, r2_t, c1_anc, qc_a1_zero, qc_a2_zero],
-            &ACTORS.bob.identity.user_id,
-            &trusted_all,
-            &[],
+            pol_all,
         );
         assert!(
             matches!(out_f, L2ProcessingOutcome::Quarantined { .. }),
@@ -4492,9 +4729,12 @@ mod tests {
         let trusted = effective_trusted_servers_for_voucher(
             &voucher,
             &manifest,
-            &ACTORS.bob.identity.user_id,
-            &[cos_pub],
-            &[],
+            CheckoutTrustPolicy {
+                merchant_id: &ACTORS.bob.identity.user_id,
+                base_trusted_keys: &[cos_pub],
+                independently_pinned_creator_keys: &[],
+                trusted_guarantor_ids: &[],
+            },
         );
         assert!(
             trusted.is_empty(),

@@ -17,6 +17,7 @@ struct StagedBundleL2Sidecars {
     tickets: std::collections::BTreeMap<String, Vec<humoco_proto::GenesisTicket>>,
     rms: std::collections::BTreeMap<String, String>,
     qcs: std::collections::BTreeMap<String, ([u8; 32], Vec<humoco_proto::QuorumCertificate>)>,
+    tainted_finalized_slots: Vec<(String, String)>,
 }
 
 impl Wallet {
@@ -225,6 +226,7 @@ impl Wallet {
             String,
             ([u8; 32], Vec<humoco_proto::QuorumCertificate>),
         > = std::collections::BTreeMap::new();
+        let mut tainted_finalized_slots: Vec<(String, String)> = Vec::new();
 
         let mut effective_manifests: std::collections::BTreeMap<
             [u8; 32],
@@ -425,10 +427,16 @@ impl Wallet {
                         .collect();
                     if !verified_qcs.is_empty() {
                         for (init_t_id, voucher_slots) in per_voucher_slots {
+                            let existing_stored = self
+                                .profile
+                                .l2_quorum_certificates
+                                .get(init_t_id)
+                                .cloned()
+                                .unwrap_or_default();
                             let entry = qcs
                                 .entry(init_t_id.to_string())
-                                .or_insert_with(|| (*expected_anchor, Vec::new()));
-                            let _ =
+                                .or_insert_with(|| (*expected_anchor, existing_stored));
+                            if let Err(err) =
                                 crate::services::l2_gateway::merge_preverified_quorum_certificates(
                                     &mut entry.1,
                                     &verified_qcs,
@@ -436,7 +444,21 @@ impl Wallet {
                                     expected_anchor,
                                     Some(&voucher_slots),
                                     usize::MAX,
+                                )
+                            {
+                                log::warn!(
+                                    "stage_validated_l2_sidecars: rejecting equivocating QC for init_t_id={}: {:?}",
+                                    init_t_id,
+                                    err
                                 );
+                                qcs.remove(init_t_id);
+                                for qc in &verified_qcs {
+                                    if voucher_slots.contains(&qc.slot) {
+                                        tainted_finalized_slots
+                                            .push((init_t_id.to_string(), hex::encode(qc.slot)));
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -449,6 +471,7 @@ impl Wallet {
             tickets,
             rms,
             qcs,
+            tainted_finalized_slots,
         })
     }
 
@@ -539,7 +562,8 @@ impl Wallet {
     fn commit_staged_l2_sidecars(
         &mut self,
         staged: StagedBundleL2Sidecars,
-    ) -> Result<(), VoucherCoreError> {
+    ) -> Result<std::collections::HashSet<(String, String)>, VoucherCoreError> {
+        let mut tainted_slots = std::collections::HashSet::new();
         self.profile.l2_causal_outputs.extend(staged.causal_outputs);
         for (anchor_hex, manifest) in staged.manifests {
             if let Ok(anchor_bytes) = hex::decode(&anchor_hex)
@@ -575,13 +599,32 @@ impl Wallet {
         for (init_t_id, sig_hex) in staged.rms {
             self.profile.l2_root_mig_sigs.insert(init_t_id, sig_hex);
         }
+        for (init_t_id, slot_hex) in staged.tainted_finalized_slots {
+            if let Some(map) = self.profile.l2_finalized_hops.get_mut(&init_t_id) {
+                map.remove(&slot_hex);
+            }
+            tainted_slots.insert((init_t_id, slot_hex));
+        }
         for (init_t_id, (aid, qcs)) in staged.qcs {
             let anchor_hex = hex::encode(aid);
-            if let Some(manifest) = self.profile.l2_anchor_manifests.get(&anchor_hex).cloned() {
-                let _ = self.merge_and_prune_l2_qcs(&init_t_id, &qcs, &manifest, &aid);
+            if let Some(manifest) = self.profile.l2_anchor_manifests.get(&anchor_hex).cloned()
+                && let Err(err) = self.merge_and_prune_l2_qcs(&init_t_id, &qcs, &manifest, &aid)
+            {
+                log::warn!(
+                    "commit_staged_l2_sidecars: equivocation or error merging QCs for init_t_id={}: {:?}",
+                    init_t_id,
+                    err
+                );
+                for qc in &qcs {
+                    let slot_hex = hex::encode(qc.slot);
+                    if let Some(map) = self.profile.l2_finalized_hops.get_mut(&init_t_id) {
+                        map.remove(&slot_hex);
+                    }
+                    tainted_slots.insert((init_t_id.clone(), slot_hex));
+                }
             }
         }
-        Ok(())
+        Ok(tainted_slots)
     }
 
     fn ingest_bundle_vouchers_and_emit_received(
@@ -851,7 +894,7 @@ impl Wallet {
         epoch: u32,
         force_accept: bool,
     ) -> Result<ProcessBundleResult, VoucherCoreError> {
-        self.process_bundle_with_registry_inner_with_qcs(
+        self.process_bundle_with_registry_inner_with_l2(
             identity,
             container_bytes,
             archive,
@@ -860,11 +903,12 @@ impl Wallet {
             epoch,
             force_accept,
             &[],
+            None,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn process_bundle_with_registry_inner_with_qcs(
+    pub(crate) fn process_bundle_with_registry_inner_with_l2(
         &mut self,
         identity: &UserIdentity,
         container_bytes: &[u8],
@@ -874,6 +918,7 @@ impl Wallet {
         epoch: u32,
         force_accept: bool,
         extra_l2_qcs: &[humoco_proto::QuorumCertificate],
+        extra_finalized: Option<&super::conflicts::ExtraL2FinalizedMap>,
     ) -> Result<ProcessBundleResult, VoucherCoreError> {
         if container_bytes.len() > bundle_processor::MAX_CONTAINER_BYTES {
             return Err(VoucherCoreError::Validation(
@@ -912,14 +957,10 @@ impl Wallet {
         let staged_sidecars = self.stage_validated_l2_sidecars(&bundle, extra_l2_qcs)?;
 
         // --- LAYER 2b: PROOF-STORE UPSTREAM CONFLICT CHECK (#14c / PLAN-05) ---
-        // Evaluates unresolved conflicts against both stored and newly staged active L2 QCs so
-        // L2 QC-confirmed winners are accepted while offline N=0 and unconfirmed hops stay blocked.
+        // Evaluates unresolved conflicts against both stored and newly staged Pool-2 local
+        // finality so Green-verified winners are accepted while untrusted/unconfirmed hops fail.
         for voucher in &bundle.vouchers {
-            self.assert_no_upstream_conflict_with(
-                voucher,
-                Some(&staged_sidecars.manifests),
-                Some(&staged_sidecars.qcs),
-            )?;
+            self.assert_no_upstream_conflict_with(voucher, extra_finalized)?;
         }
 
         // Take ownership of gossip data and capture metadata before consuming `bundle.vouchers`.
@@ -939,9 +980,21 @@ impl Wallet {
                 registry,
             )?;
 
-        // Commit validated L2 sidecars after voucher ingestion so incoming vouchers' frontier slots
-        // are present in `voucher_store` and protected during QC capacity pruning.
-        self.commit_staged_l2_sidecars(staged_sidecars)?;
+        // Commit validated L2 sidecars and Pool-2 finality after voucher ingestion so incoming
+        // vouchers' frontier slots are protected and Pool-2 finality precedes conflict resolution.
+        let tainted_slots = self.commit_staged_l2_sidecars(staged_sidecars)?;
+        if let Some(fin_map) = extra_finalized {
+            for (init_t_id, slot_map) in fin_map {
+                let filtered: std::collections::BTreeMap<String, String> = slot_map
+                    .iter()
+                    .filter(|(slot_hex, _)| {
+                        !tainted_slots.contains(&(init_t_id.clone(), (*slot_hex).clone()))
+                    })
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                self.record_l2_finalized_hop_hexes(init_t_id, &filtered)?;
+            }
+        }
 
         self.bundle_meta_store.insert(header.clone());
 

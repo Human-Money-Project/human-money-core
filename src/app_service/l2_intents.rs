@@ -293,6 +293,57 @@ impl AppService {
             // change or mark the intent Conflicted unless a real L1 competing entry verifies.
             let equiv_proof = l2_gateway::detect_equivocation(&combined);
 
+            let ancestor_hop_is_confirmed_for_intent =
+                |wallet: &crate::wallet::Wallet,
+                 verification_voucher: &crate::models::voucher::Voucher,
+                 hop_pos: usize,
+                 slot: &[u8; 32],
+                 expected_child_tid: &str,
+                 intent_snapshot: &L2SendIntent,
+                 committee: &humoco_proto::LockCommittee,
+                 equiv_proof: Option<&humoco_proto::EquivocationProof>,
+                 conflict_receipts: &[LockReceipt]|
+                 -> bool {
+                    if wallet.is_hop_locally_final(verification_voucher, hop_pos) {
+                        return true;
+                    }
+                    if equiv_proof.is_some() || committee.threshold < 2 {
+                        return false;
+                    }
+                    let Ok(expected_child) = crate::services::crypto::decode_bs58_fixed::<32>(
+                        expected_child_tid,
+                        "hop_tx.t_id",
+                    ) else {
+                        return false;
+                    };
+                    let Some(init_t_id) = verification_voucher
+                        .transactions
+                        .first()
+                        .map(|t| t.t_id.as_str())
+                    else {
+                        return false;
+                    };
+                    let Some(qcs) = wallet.profile.l2_quorum_certificates.get(init_t_id) else {
+                        return false;
+                    };
+                    qcs.iter().any(|qc| {
+                        qc.slot == *slot
+                            && qc.child_lock == expected_child
+                            && qc
+                                .verify_with_anchor_and_revision(
+                                    committee,
+                                    &intent_snapshot.anchor_id,
+                                    intent_snapshot.manifest.retain_until_quarter,
+                                    intent_snapshot.manifest.revision,
+                                )
+                                .is_ok()
+                            && !conflict_receipts.iter().any(|cr| {
+                                cr.slot == *slot
+                                    && qc.receipts.iter().any(|qr| qr.lock_pub == cr.lock_pub)
+                            })
+                    })
+                };
+
             let mut verified_conflict: Option<(
                 LockReceipt,
                 crate::models::voucher::Transaction,
@@ -313,7 +364,17 @@ impl AppService {
                     })
                 && bs58::encode(comp.child_lock).into_string() != hop_tx.t_id
                 && (hop_tx.t_id == target_child_b58
-                    || !wallet.is_hop_l2_qc_confirmed(verification_voucher, hop_pos))
+                    || !ancestor_hop_is_confirmed_for_intent(
+                        wallet,
+                        verification_voucher,
+                        hop_pos,
+                        &comp.slot,
+                        &hop_tx.t_id,
+                        &intent_snapshot,
+                        &committee,
+                        equiv_proof.as_ref(),
+                        &conflict_receipts,
+                    ))
             {
                 for conf_r in &conflict_receipts {
                     if comp.slot == conf_r.slot

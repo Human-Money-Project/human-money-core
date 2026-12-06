@@ -20,9 +20,10 @@ use human_money_core::services::crypto::{
 };
 use human_money_core::services::l2_causality;
 use human_money_core::services::l2_gateway::{
-    build_hop_lock_entry, derive_challenge_tag_bytes, evaluate_bundle_checkout,
-    first_unconfirmed_hop_index, is_creator_redeem_for_recipient, is_past_l2_retention_ms,
-    l2_retention_deadline_ms, merge_quorum_certificates, sign_root_mig_auth,
+    CheckoutTrustPolicy, build_hop_lock_entry, derive_challenge_tag_bytes,
+    evaluate_bundle_checkout, first_unconfirmed_hop_index, is_creator_redeem_for_recipient,
+    is_past_l2_retention_ms, l2_retention_deadline_ms, merge_quorum_certificates,
+    sign_root_mig_auth,
 };
 use human_money_core::services::utils::{current_unix_timestamp_ms, parse_timestamp_ms};
 use human_money_core::test_utils::{self, ACTORS, REGULAR_TEST_STANDARD};
@@ -454,6 +455,7 @@ fn merge_quorum_certificates_combines_late_server_receipts_and_multi_hop_eval() 
         .next()
         .unwrap();
     let bob_id_str = bob.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+    let guarantor_ids = [ACTORS.male_guarantor.identity.user_id.clone()];
     let eval = evaluate_bundle_checkout(
         &v_spent,
         &manifest,
@@ -462,9 +464,12 @@ fn merge_quorum_certificates_combines_late_server_receipts_and_multi_hop_eval() 
         &e1.entry_hash().unwrap(),
         &nonce1,
         &batch1,
-        &bob_id_str,
-        &trusted,
-        &[],
+        CheckoutTrustPolicy {
+            merchant_id: &bob_id_str,
+            base_trusted_keys: &trusted,
+            independently_pinned_creator_keys: &[],
+            trusted_guarantor_ids: &guarantor_ids,
+        },
     );
     match eval {
         L2ProcessingOutcome::Confirmed {
@@ -601,6 +606,7 @@ fn phase_a_creator_redeem_checkout_succeeds_public_and_stealth_while_non_creator
             &bob_receipts,
             &trusted,
             &[],
+            std::slice::from_ref(&ACTORS.male_guarantor.identity.user_id),
             &stds,
             now + 10,
             Some(pw),
@@ -776,6 +782,7 @@ fn phase_a_creator_redeem_checkout_succeeds_public_and_stealth_while_non_creator
                 &receipts,
                 &trusted,
                 &[],
+                std::slice::from_ref(&ACTORS.male_guarantor.identity.user_id),
                 &stds,
                 t_after_exp + 100,
                 Some(pw),
@@ -907,6 +914,7 @@ fn batch_start_clamp_when_all_hops_confirmed_keeps_target_slot_in_stage_and_conf
         &receipts,
         &trusted,
         &[],
+        std::slice::from_ref(&ACTORS.male_guarantor.identity.user_id),
         &stds,
         now_ms + 50,
         Some(pw),
@@ -1353,9 +1361,12 @@ fn pure_growth_manifest_revision_downgrade_rejected_in_record_qc_and_evaluate_ch
         &target_eh,
         &nonce,
         &[old_rev1_s1, old_rev1_s2],
-        &bob_id,
-        &trusted_all,
-        &trusted_all,
+        CheckoutTrustPolicy {
+            merchant_id: &bob_id,
+            base_trusted_keys: &trusted_all,
+            independently_pinned_creator_keys: &trusted_all,
+            trusted_guarantor_ids: &[],
+        },
     );
     assert!(
         matches!(downgraded_eval, L2ProcessingOutcome::Yellow { .. }),
@@ -1414,9 +1425,12 @@ fn pure_growth_manifest_revision_downgrade_rejected_in_record_qc_and_evaluate_ch
         &target_eh,
         &nonce,
         &rev2_receipts,
-        &bob_id,
-        &trusted_all,
-        &trusted_all,
+        CheckoutTrustPolicy {
+            merchant_id: &bob_id,
+            base_trusted_keys: &trusted_all,
+            independently_pinned_creator_keys: &trusted_all,
+            trusted_guarantor_ids: &[],
+        },
     );
     assert!(matches!(ok_eval, L2ProcessingOutcome::Confirmed { .. }));
 }
@@ -1812,7 +1826,7 @@ fn split_qc_cap_prunes_archived_splits_preserves_active_frontiers_and_never_roll
         .bundle_bytes;
 
     // Seed Alice's QC map to the exact 257 cap: 256 archived split slots + 1 active change frontier slot.
-    let active_change_slot = alice
+    let (active_change_slot, active_change_child) = alice
         .with_wallet(|w| {
             let change = w
                 .voucher_store
@@ -1820,9 +1834,10 @@ fn split_qc_cap_prunes_archived_splits_preserves_active_frontiers_and_never_roll
                 .values()
                 .find(|v| matches!(v.status, human_money_core::VoucherStatus::Active))
                 .unwrap();
-            derive_slot(
-                &anchor_id,
-                &derive_challenge_tag_bytes(change.voucher.transactions.last().unwrap()).unwrap(),
+            let last_tx = change.voucher.transactions.last().unwrap();
+            (
+                derive_slot(&anchor_id, &derive_challenge_tag_bytes(last_tx).unwrap()),
+                decode_bs58_fixed::<32>(&last_tx.t_id, "active_change_child").unwrap(),
             )
         })
         .unwrap();
@@ -1834,7 +1849,7 @@ fn split_qc_cap_prunes_archived_splits_preserves_active_frontiers_and_never_roll
         )],
     };
     let mut seed_qcs = Vec::with_capacity(MAX_QUORUM_CERTIFICATES_PER_VOUCHER);
-    seed_qcs.push(mk_qc(active_change_slot, [0xAA; 32]));
+    seed_qcs.push(mk_qc(active_change_slot, active_change_child));
     for i in 0u16..(MAX_QUORUM_CERTIFICATES_PER_VOUCHER as u16 - 1) {
         let mut s = [0u8; 32];
         s[0..2].copy_from_slice(&i.to_le_bytes());
@@ -1867,6 +1882,7 @@ fn split_qc_cap_prunes_archived_splits_preserves_active_frontiers_and_never_roll
             &b_ba,
             &[r_checkout],
             &[sk1.verifying_key().to_bytes()],
+            &[],
             &[],
             &standards,
             now_ms + 50,
@@ -2615,9 +2631,12 @@ fn evaluate_checkout_ignores_stale_rev1_minority_first_write_but_quarantines_sam
         &target.entry_hash().unwrap(),
         &nonce,
         &rev2_green,
-        &bob_id,
-        &trusted_all,
-        &trusted_all,
+        CheckoutTrustPolicy {
+            merchant_id: &bob_id,
+            base_trusted_keys: &trusted_all,
+            independently_pinned_creator_keys: &trusted_all,
+            trusted_guarantor_ids: &[],
+        },
     );
     assert!(
         matches!(eval_ok, L2ProcessingOutcome::Confirmed { .. }),
@@ -2686,9 +2705,12 @@ fn evaluate_checkout_ignores_stale_rev1_minority_first_write_but_quarantines_sam
         &target.entry_hash().unwrap(),
         &nonce,
         &rev2_poisoned,
-        &bob_id,
-        &trusted_all,
-        &trusted_all,
+        CheckoutTrustPolicy {
+            merchant_id: &bob_id,
+            base_trusted_keys: &trusted_all,
+            independently_pinned_creator_keys: &trusted_all,
+            trusted_guarantor_ids: &[],
+        },
     );
     assert!(
         matches!(eval_bad, L2ProcessingOutcome::Quarantined { .. }),

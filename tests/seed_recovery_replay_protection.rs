@@ -737,6 +737,7 @@ fn force_accept_tolerance_bundle_requires_full_access_mode() {
                 &receipts,
                 &trusted,
                 &trusted,
+                &[],
                 &standards,
                 1_760_000_000_050,
                 true,
@@ -786,6 +787,7 @@ fn force_accept_tolerance_bundle_requires_full_access_mode() {
                 &receipts,
                 &trusted,
                 &trusted,
+                &[],
                 &standards,
                 1_760_000_000_050,
                 true,
@@ -917,6 +919,7 @@ fn outgoing_slot_spent_entry_hard_rejects_public_and_stealth_replay() {
                 quorum_certificates: &[],
                 competing_entries: &[],
                 outgoing_slot_states: &outgoing,
+                ..Default::default()
             };
             let err = bob_new.receive_bundle_with_companions(
                 bundle_bytes,
@@ -1461,6 +1464,7 @@ fn checkout_force_accept_enforces_outgoing_slot_and_missing_manifest_graceful_fa
             &receipts,
             &trusted,
             &trusted,
+            &[],
             &standards,
             1_760_000_000_050,
             true,
@@ -1481,6 +1485,7 @@ fn checkout_force_accept_enforces_outgoing_slot_and_missing_manifest_graceful_fa
             &receipts,
             &trusted,
             &trusted,
+            &[],
             &standards,
             1_760_000_000_050,
             true,
@@ -1629,6 +1634,7 @@ fn outgoing_slot_entry_rejected_when_epoch_is_zero() {
             quorum_certificates: &[],
             competing_entries: &[],
             outgoing_slot_states: &obs,
+            ..Default::default()
         };
         let err = bob_fresh
             .receive_bundle_with_companions(
@@ -1733,6 +1739,7 @@ fn outgoing_slot_entry_rejected_when_preceded_by_confirmed_empty_for_same_local_
             quorum_certificates: &[],
             competing_entries: &[],
             outgoing_slot_states: &obs,
+            ..Default::default()
         };
         let err = bob
             .receive_bundle_with_companions(
@@ -1836,6 +1843,7 @@ fn outgoing_slot_entry_rejected_for_post_epoch_transaction_and_partial_404_stays
             quorum_certificates: &[],
             competing_entries: &[],
             outgoing_slot_states: &partial_obs,
+            ..Default::default()
         };
         let proc_ok = MockTimeGuard::at(t_epoch + Duration::minutes(4), || {
             bob.receive_bundle_with_companions(
@@ -1872,6 +1880,7 @@ fn outgoing_slot_entry_rejected_for_post_epoch_transaction_and_partial_404_stays
             quorum_certificates: &[],
             competing_entries: &[],
             outgoing_slot_states: &entry_obs,
+            ..Default::default()
         };
         let err = MockTimeGuard::at(t_epoch + Duration::minutes(4), || {
             bob2.receive_bundle_with_companions(
@@ -1935,6 +1944,7 @@ fn unanchored_voucher_rejects_outgoing_slot_state_when_epoch_is_zero() {
             quorum_certificates: &[],
             competing_entries: &[],
             outgoing_slot_states: &obs,
+            ..Default::default()
         };
         let err = bob
             .receive_bundle_with_companions(

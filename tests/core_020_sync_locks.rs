@@ -18,7 +18,7 @@ use human_money_core::models::profile::PublicProfile;
 use human_money_core::models::voucher::{NewVoucherData, ValueDefinition, Voucher};
 use human_money_core::services::crypto::decode_bs58_fixed;
 use human_money_core::services::l2_gateway::{
-    evaluate_bundle_checkout, first_unconfirmed_hop_index,
+    CheckoutTrustPolicy, evaluate_bundle_checkout, first_unconfirmed_hop_index,
 };
 use human_money_core::services::utils::current_unix_timestamp_ms;
 use human_money_core::test_utils::{self, ACTORS, REGULAR_TEST_STANDARD};
@@ -706,12 +706,14 @@ fn test_retention_covers_blocks_short_manifest_or_short_receipt() {
         .iter()
         .map(|k| k.verifying_key().to_bytes())
         .collect();
+    let guarantor_ids = [ACTORS.male_guarantor.identity.user_id.clone()];
     match bob.complete_checkout_purchase(
         "short-receipt",
         &bundle_valid,
         &bad_receipts,
         &trusted,
         &[],
+        &guarantor_ids,
         &standards,
         now_ms + 50,
         Some(pw_b),
@@ -747,6 +749,7 @@ fn test_retention_covers_blocks_short_manifest_or_short_receipt() {
             &good_receipts,
             &trusted,
             &[],
+            &guarantor_ids,
             &standards,
             now_ms + 60,
             Some(pw_b),
@@ -797,6 +800,7 @@ fn test_lucke03_creator_nominated_server_isolation_and_self_redemption() {
         .map(|k| k.verifying_key().to_bytes())
         .collect();
 
+    let guarantor_ids = [ACTORS.male_guarantor.identity.user_id.clone()];
     // Foreign merchant (`Bob != alice_did`) with `[s0 (Creator), s1 (Guarantor)]`: Yellow unless s0 is pinned.
     let bob_eval = evaluate_bundle_checkout(
         &voucher,
@@ -806,9 +810,12 @@ fn test_lucke03_creator_nominated_server_isolation_and_self_redemption() {
         &[0x77; 32],
         &nonce,
         &[r0.clone(), r1.clone()],
-        &ACTORS.bob.identity.user_id,
-        &base_trusted,
-        &[],
+        CheckoutTrustPolicy {
+            merchant_id: &ACTORS.bob.identity.user_id,
+            base_trusted_keys: &base_trusted,
+            independently_pinned_creator_keys: &[],
+            trusted_guarantor_ids: &guarantor_ids,
+        },
     );
     assert!(matches!(bob_eval, L2ProcessingOutcome::Yellow { .. }));
 
@@ -820,9 +827,12 @@ fn test_lucke03_creator_nominated_server_isolation_and_self_redemption() {
         &[0x77; 32],
         &nonce,
         &[r0.clone(), r1.clone()],
-        &ACTORS.bob.identity.user_id,
-        &base_trusted,
-        &[server_keys[0].verifying_key().to_bytes()],
+        CheckoutTrustPolicy {
+            merchant_id: &ACTORS.bob.identity.user_id,
+            base_trusted_keys: &base_trusted,
+            independently_pinned_creator_keys: &[server_keys[0].verifying_key().to_bytes()],
+            trusted_guarantor_ids: &guarantor_ids,
+        },
     );
     assert!(matches!(bob_pinned, L2ProcessingOutcome::Confirmed { .. }));
 
@@ -835,9 +845,12 @@ fn test_lucke03_creator_nominated_server_isolation_and_self_redemption() {
         &[0x77; 32],
         &nonce,
         &[r0, r1],
-        &alice_did,
-        &base_trusted,
-        &[],
+        CheckoutTrustPolicy {
+            merchant_id: &alice_did,
+            base_trusted_keys: &base_trusted,
+            independently_pinned_creator_keys: &[],
+            trusted_guarantor_ids: &guarantor_ids,
+        },
     );
     assert!(matches!(
         creator_self,

@@ -168,6 +168,7 @@ pub fn cosign_proposal_as_cosigner(
     cosigner_index: u8,
     cosigner_mig_sk: &SigningKey,
 ) -> Result<(), VoucherCoreError> {
+    let expected_anchor_id = prev_manifest.effective_anchor_id().map_err(rot_err)?;
     let expected_pub = prev_manifest
         .authority
         .cosigner_mig_pubs
@@ -178,20 +179,22 @@ pub fn cosign_proposal_as_cosigner(
             "cosigner_mig_sk does not match manifest.authority.cosigner_mig_pubs[cosigner_index]",
         ));
     }
-    if !proposal
+    let mut candidate = proposal.clone();
+    if !candidate
         .cosigner_cosigs
         .iter()
         .any(|c| c.cosigner_index == cosigner_index)
     {
-        let digest = proposal.core_digest().map_err(rot_err)?;
-        proposal.cosigner_cosigs.push(CosignerCosig {
+        let digest = candidate.core_digest().map_err(rot_err)?;
+        candidate.cosigner_cosigs.push(CosignerCosig {
             cosigner_index,
             sig: cosigner_mig_sk.sign(&digest).to_bytes(),
         });
     }
-    proposal
-        .verify_against_manifest(&proposal.anchor_id, prev_manifest)
+    candidate
+        .verify_against_manifest(&expected_anchor_id, prev_manifest)
         .map_err(rot_err)?;
+    *proposal = candidate;
     Ok(())
 }
 
@@ -223,7 +226,11 @@ pub fn evaluate_cosigner_veto_reason(
     proposal: &MigrationProposal,
     cosigner_index: u8,
 ) -> Option<&'static str> {
-    let outcome = match proposal.verify_against_manifest(&proposal.anchor_id, prev_manifest) {
+    let expected_anchor_id = match prev_manifest.effective_anchor_id() {
+        Ok(aid) => aid,
+        Err(reason) => return Some(reason),
+    };
+    let outcome = match proposal.verify_against_manifest(&expected_anchor_id, prev_manifest) {
         Ok(o) => o,
         Err(reason) => return Some(reason),
     };
@@ -447,7 +454,7 @@ mod tests {
         let mut prev_with_standby = prev.clone();
         prev_with_standby.successors = vec![s2_standby];
         let prop_standby = MigrationProposal {
-            anchor_id: aid,
+            anchor_id: prev_with_standby.rev1_anchor_id().unwrap(),
             from_rev: 1,
             to_rev: 2,
             new_threshold: 2,

@@ -15,8 +15,9 @@ use human_money_core::services::crypto::{
     self, decode_bs58_fixed, derive_stealth_secret_and_commitment,
 };
 use human_money_core::services::l2_gateway::{
-    build_voucher_lock_batch, derive_anchor_mig_signing_key, derive_challenge_tag_bytes,
-    evaluate_bundle_checkout, first_unconfirmed_hop_index, sign_root_mig_auth,
+    CheckoutTrustPolicy, build_voucher_lock_batch, derive_anchor_mig_signing_key,
+    derive_challenge_tag_bytes, evaluate_bundle_checkout, first_unconfirmed_hop_index,
+    sign_root_mig_auth,
 };
 use human_money_core::services::l2_rotation::{
     assemble_migrated_manifest, build_cosigner_takeover_proposal, build_creator_heartbeat,
@@ -556,9 +557,12 @@ fn test_core021_3rev_chain_drawer_voucher_and_monotonic_manifest() {
         &eh0,
         &nonce_now,
         &rcpts_rev4,
-        creator_id.user_id.as_str(),
-        &trusted,
-        &[],
+        CheckoutTrustPolicy {
+            merchant_id: creator_id.user_id.as_str(),
+            base_trusted_keys: &trusted,
+            independently_pinned_creator_keys: &[],
+            trusted_guarantor_ids: &[],
+        },
     );
     assert!(matches!(outcome, L2ProcessingOutcome::Confirmed { .. }));
 
@@ -1077,6 +1081,7 @@ fn checkout_upgrades_incomplete_purchase_manifest_and_completes_on_rev2() {
             &receipts,
             &[s3.lock_pub, s2.lock_pub],
             &[s3.lock_pub, s2.lock_pub],
+            &[],
             &standards,
             now_ms + 2,
             Some("pw"),

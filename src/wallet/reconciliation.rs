@@ -563,7 +563,7 @@ impl Wallet {
                 &instance.voucher,
                 identity,
             );
-            if !self.is_hop_l2_qc_confirmed(&instance.voucher, hop_index)
+            if !self.is_hop_locally_final(&instance.voucher, hop_index)
                 && !matches!(
                     self.voucher_store
                         .vouchers
@@ -843,13 +843,16 @@ mod block_3e_tests {
             r
         };
         wallet.profile.l2_quorum_certificates.insert(
-            init_tid,
+            init_tid.clone(),
             vec![QuorumCertificate {
                 slot: slot1,
                 child_lock: child1,
                 receipts: vec![mk_r(&s1_sk, bucket_1), mk_r(&s2_sk, bucket_2)],
             }],
         );
+        wallet
+            .record_l2_finalized_hops(&init_tid, &[(slot1, child1)])
+            .unwrap();
 
         // Reconcile hop 1 against the competing loser LockEntry (created with valid causal output proof).
         let loser_proof =

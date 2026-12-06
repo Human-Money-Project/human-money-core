@@ -28,7 +28,9 @@ use human_money_core::models::layer2_api::{
 use human_money_core::models::profile::PublicProfile;
 use human_money_core::models::voucher::{NewVoucherData, ValueDefinition, Voucher};
 use human_money_core::services::crypto::derive_ed25519_keypair;
-use human_money_core::services::l2_gateway::{detect_equivocation, evaluate_bundle_checkout};
+use human_money_core::services::l2_gateway::{
+    CheckoutTrustPolicy, detect_equivocation, evaluate_bundle_checkout,
+};
 use human_money_core::services::utils::current_unix_timestamp_ms;
 use human_money_core::test_utils::{self, ACTORS, REGULAR_TEST_STANDARD};
 use human_money_core::wallet::types::{MultiTransferRequest, SourceTransfer};
@@ -905,6 +907,7 @@ async fn a9_scenario_1_normal_purchase_2of3_and_3of4_with_leap_lock() {
     assert_eq!(target_receipts3.len(), 3);
 
     let trusted3 = vec![s1.lock_pub, s2.lock_pub, s3.lock_pub];
+    let guarantor_ids = [ACTORS.male_guarantor.identity.user_id.clone()];
     let completion3 = charlie
         .complete_checkout_purchase(
             "pos-1a",
@@ -912,6 +915,7 @@ async fn a9_scenario_1_normal_purchase_2of3_and_3of4_with_leap_lock() {
             &target_receipts3,
             &trusted3,
             &[],
+            &guarantor_ids,
             &standards,
             now_ms + 50,
             Some(pw),
@@ -984,6 +988,7 @@ async fn a9_scenario_1_normal_purchase_2of3_and_3of4_with_leap_lock() {
             &target_receipts4,
             &trusted4,
             &[],
+            &guarantor_ids,
             &standards,
             now_ms + 150,
             Some(pw),
@@ -1082,6 +1087,7 @@ async fn a9_scenario_2_parallel_double_spend_2to1_split_and_sst_v4_exposure() {
         .filter(|r| r.slot == ctx_b.target_slot)
         .collect();
     let trusted = vec![s1.lock_pub, s2.lock_pub, s3.lock_pub];
+    let guarantor_ids = [ACTORS.male_guarantor.identity.user_id.clone()];
     let win = bob
         .complete_checkout_purchase(
             "pos-bob",
@@ -1089,6 +1095,7 @@ async fn a9_scenario_2_parallel_double_spend_2to1_split_and_sst_v4_exposure() {
             &target_b,
             &trusted,
             &[s1.lock_pub],
+            &guarantor_ids,
             &standards,
             now_ms + 20,
             Some(pw),
@@ -1113,6 +1120,7 @@ async fn a9_scenario_2_parallel_double_spend_2to1_split_and_sst_v4_exposure() {
             &all_c,
             &trusted,
             &[s1.lock_pub],
+            &guarantor_ids,
             &standards,
             now_ms + 40,
             Some(pw),
@@ -1245,9 +1253,14 @@ async fn a9_scenario_3_three_way_tie_1_1_1_hard_freeze() {
             &ctx.target_entry_hash,
             &ctx.recipient_nonce,
             &slot_r,
-            merchant_did,
-            &trusted,
-            &[],
+            CheckoutTrustPolicy {
+                merchant_id: merchant_did,
+                base_trusted_keys: &trusted,
+                independently_pinned_creator_keys: &[],
+                trusted_guarantor_ids: std::slice::from_ref(
+                    &ACTORS.male_guarantor.identity.user_id,
+                ),
+            },
         );
         assert!(
             matches!(outcome, L2ProcessingOutcome::Quarantined { .. }),
@@ -1356,9 +1369,12 @@ async fn a9_scenario_4_lying_server_equivocation_proof() {
         &ctx.target_entry_hash,
         &ctx.recipient_nonce,
         &target_r,
-        &bob_did,
-        &trusted,
-        &[],
+        CheckoutTrustPolicy {
+            merchant_id: &bob_did,
+            base_trusted_keys: &trusted,
+            independently_pinned_creator_keys: &[],
+            trusted_guarantor_ids: std::slice::from_ref(&ACTORS.male_guarantor.identity.user_id),
+        },
     );
     assert!(matches!(eval, L2ProcessingOutcome::Quarantined { .. }));
 
@@ -1398,6 +1414,7 @@ async fn verify_a9_s5_outage_green_phase(
             &target_r1,
             trusted,
             &[s1.lock_pub],
+            std::slice::from_ref(&ACTORS.male_guarantor.identity.user_id),
             standards,
             now_ms + 10,
             Some(pw),
@@ -1487,9 +1504,12 @@ async fn a9_scenario_5_outage_green_yellow_and_recovery_catchup() {
         &target_eh,
         &nonce_y,
         &target_r_outage,
-        &bob_did,
-        &trusted,
-        &[],
+        CheckoutTrustPolicy {
+            merchant_id: &bob_did,
+            base_trusted_keys: &trusted,
+            independently_pinned_creator_keys: &[],
+            trusted_guarantor_ids: std::slice::from_ref(&ACTORS.male_guarantor.identity.user_id),
+        },
     );
     assert!(matches!(eval_y, L2ProcessingOutcome::Yellow { .. }));
     let write_seq_s1 = target_r_outage[0].write_seq;
@@ -1647,6 +1667,7 @@ async fn a9_scenario_6_mid_batch_abort_and_byte_identical_retry() {
     }
 
     let trusted = vec![s1.lock_pub, s2.lock_pub, s3.lock_pub];
+    let guarantor_ids = [ACTORS.male_guarantor.identity.user_id.clone()];
     let comp = charlie
         .complete_checkout_purchase(
             "pos-abort",
@@ -1654,6 +1675,7 @@ async fn a9_scenario_6_mid_batch_abort_and_byte_identical_retry() {
             &all_target_receipts,
             &trusted,
             &[],
+            &guarantor_ids,
             &standards,
             now_ms + 30,
             Some(pw),

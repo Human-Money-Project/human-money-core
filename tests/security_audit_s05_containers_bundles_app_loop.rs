@@ -426,6 +426,7 @@ fn s05_f5_receive_bundle_access_mode_detached_sig_gating_and_fail_closed_seal() 
         quorum_certificates: &qcs_slice,
         competing_entries: &[],
         outgoing_slot_states: &[],
+        ..Default::default()
     };
     let err = alice
         .receive_bundle_with_companions(

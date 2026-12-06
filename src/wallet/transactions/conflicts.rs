@@ -49,8 +49,8 @@ pub(in crate::wallet) fn quarantine_pair_key(
     ])
 }
 
-pub(crate) type ExtraL2QcsMap =
-    std::collections::BTreeMap<String, ([u8; 32], Vec<humoco_proto::QuorumCertificate>)>;
+pub(crate) type ExtraL2FinalizedMap =
+    std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>;
 
 impl Wallet {
     /// Unified conflict and quarantine handler.
@@ -292,7 +292,7 @@ impl Wallet {
                         .enumerate()
                         .any(|(pos, tx)| {
                             if tx.t_id == competing_fp.t_id
-                                || self.is_hop_l2_qc_confirmed(&inst.voucher, pos)
+                                || self.is_hop_locally_final(&inst.voucher, pos)
                             {
                                 return false;
                             }
@@ -468,45 +468,137 @@ impl Wallet {
         Ok(false)
     }
 
-    /// Returns `true` when `hop_pos` is already covered by a stored Sync-Lock QuorumCertificate
-    /// frontier for this L2-anchored voucher.
-    pub(crate) fn is_hop_l2_qc_confirmed(&self, voucher: &Voucher, hop_pos: usize) -> bool {
-        self.is_hop_l2_qc_confirmed_with(voucher, hop_pos, None, None)
+    /// Records Pool-2 locally Green-checkout-finalized `(slot, child_lock)` pairs under
+    /// `self.profile.l2_finalized_hops[init_t_id]`.
+    ///
+    /// Fails closed (and revokes the tainted slot entry) if two conflicting `child_lock` values
+    /// are observed for the same slot (server equivocation).
+    #[cfg(test)]
+    pub(crate) fn record_l2_finalized_hops(
+        &mut self,
+        init_t_id: &str,
+        hops: &[([u8; 32], [u8; 32])],
+    ) -> Result<bool, VoucherCoreError> {
+        let mut as_hex = std::collections::BTreeMap::new();
+        for (slot, child_lock) in hops {
+            let slot_hex = hex::encode(slot);
+            let child_hex = hex::encode(child_lock);
+            if let Some(existing) = as_hex.insert(slot_hex, child_hex.clone())
+                && existing != child_hex
+            {
+                return Err(VoucherCoreError::Validation(
+                    crate::error::ValidationError::SecurityViolation(
+                        "conflicting locally finalized L2 child_lock on slot (server equivocation)"
+                            .into(),
+                    ),
+                ));
+            }
+        }
+        self.record_l2_finalized_hop_hexes(init_t_id, &as_hex)
     }
 
-    pub(crate) fn is_hop_l2_qc_confirmed_with(
+    pub(crate) fn record_l2_finalized_hop_hexes(
+        &mut self,
+        init_t_id: &str,
+        hops: &std::collections::BTreeMap<String, String>,
+    ) -> Result<bool, VoucherCoreError> {
+        if hops.is_empty() {
+            return Ok(false);
+        }
+        let mut changed = false;
+        let entry = self
+            .profile
+            .l2_finalized_hops
+            .entry(init_t_id.to_string())
+            .or_default();
+        for (slot_hex, child_hex) in hops {
+            match entry.get(slot_hex) {
+                Some(existing) if existing != child_hex => {
+                    entry.remove(slot_hex);
+                    return Err(VoucherCoreError::Validation(
+                        crate::error::ValidationError::SecurityViolation(
+                            "conflicting locally finalized L2 child_lock on slot (server equivocation)"
+                                .into(),
+                        ),
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    entry.insert(slot_hex.clone(), child_hex.clone());
+                    changed = true;
+                }
+            }
+        }
+        Ok(changed)
+    }
+
+    fn hop_slot_and_child_hex(
+        voucher: &Voucher,
+        hop_pos: usize,
+    ) -> Option<(String, String, String)> {
+        let anchor_id = voucher.layer2_anchor?;
+        let init = voucher.transactions.first()?;
+        let tx = voucher.transactions.get(hop_pos)?;
+        let ds_tag = crate::services::l2_gateway::derive_challenge_tag_bytes(tx).ok()?;
+        let child_bytes =
+            crate::services::crypto::decode_bs58_fixed::<32>(&tx.t_id, "tx.t_id").ok()?;
+        let slot_hex = hex::encode(humoco_proto::derive_slot(&anchor_id, &ds_tag));
+        let child_hex = hex::encode(child_bytes);
+        Some((init.t_id.clone(), slot_hex, child_hex))
+    }
+
+    /// Returns `true` when `hop_pos` itself holds Pool-2 local Green-checkout finality in
+    /// `profile.l2_finalized_hops` (never from transported Pool-1 `l2_quorum_certificates`
+    /// and never inferred from a younger descendant hop `k > hop_pos`).
+    pub(crate) fn is_hop_locally_final(&self, voucher: &Voucher, hop_pos: usize) -> bool {
+        self.is_hop_locally_final_with(voucher, hop_pos, None)
+    }
+
+    pub(crate) fn is_hop_locally_final_with(
         &self,
         voucher: &Voucher,
         hop_pos: usize,
-        extra_manifests: Option<
-            &std::collections::BTreeMap<String, crate::models::layer2_api::AnchorManifest>,
-        >,
-        extra_qcs: Option<&ExtraL2QcsMap>,
+        extra_finalized: Option<&ExtraL2FinalizedMap>,
     ) -> bool {
-        let Some(anchor_id) = voucher.layer2_anchor else {
+        let Some((init_t_id, slot_hex, child_hex)) = Self::hop_slot_and_child_hex(voucher, hop_pos)
+        else {
             return false;
         };
-        let anchor_hex = hex::encode(anchor_id);
-        let manifest_opt = extra_manifests
-            .and_then(|m| m.get(&anchor_hex))
-            .or_else(|| self.profile.l2_anchor_manifests.get(&anchor_hex));
-        let Some(manifest) = manifest_opt else {
-            return false;
-        };
-        let Some(root) = voucher.transactions.first() else {
-            return false;
-        };
-        let mut combined_qcs: Vec<humoco_proto::QuorumCertificate> = self
+        let stored = self
             .profile
-            .l2_quorum_certificates
-            .get(&root.t_id)
-            .cloned()
-            .unwrap_or_default();
-        if let Some((_, staged)) = extra_qcs.and_then(|m| m.get(&root.t_id)) {
-            combined_qcs.extend(staged.iter().cloned());
+            .l2_finalized_hops
+            .get(&init_t_id)
+            .and_then(|m| m.get(&slot_hex));
+        let staged = extra_finalized
+            .and_then(|m| m.get(&init_t_id))
+            .and_then(|m| m.get(&slot_hex));
+        if stored.is_some_and(|c| c != &child_hex) || staged.is_some_and(|c| c != &child_hex) {
+            return false;
         }
-        crate::services::l2_gateway::first_unconfirmed_hop_index(voucher, manifest, &combined_qcs)
-            .is_ok_and(|first_unconfirmed| hop_pos < first_unconfirmed)
+        stored.is_some_and(|c| c == &child_hex) || staged.is_some_and(|c| c == &child_hex)
+    }
+
+    /// Returns `true` when Pool-2 already holds local Green finality for a DIFFERENT
+    /// competing `child_lock` on `hop_pos`'s slot.
+    pub(crate) fn has_competing_locally_final_hop_with(
+        &self,
+        voucher: &Voucher,
+        hop_pos: usize,
+        extra_finalized: Option<&ExtraL2FinalizedMap>,
+    ) -> bool {
+        let Some((init_t_id, slot_hex, child_hex)) = Self::hop_slot_and_child_hex(voucher, hop_pos)
+        else {
+            return false;
+        };
+        let stored = self
+            .profile
+            .l2_finalized_hops
+            .get(&init_t_id)
+            .and_then(|m| m.get(&slot_hex));
+        let staged = extra_finalized
+            .and_then(|m| m.get(&init_t_id))
+            .and_then(|m| m.get(&slot_hex));
+        stored.is_some_and(|c| c != &child_hex) || staged.is_some_and(|c| c != &child_hex)
     }
 
     pub(in crate::wallet) fn qc_protected_lids_for_fps(
@@ -532,7 +624,7 @@ impl Wallet {
                                             &fp.commitment_c,
                                         )
                                 })
-                                && self.is_hop_l2_qc_confirmed(&inst.voucher, pos)
+                                && self.is_hop_locally_final(&inst.voucher, pos)
                         })
                 });
                 protected.then(|| lid.clone())
@@ -541,16 +633,14 @@ impl Wallet {
     }
 
     /// Returns `true` when `voucher` represents the wallet's own non-quarantined (`Active` or
-    /// `Expired`) winning branch of `proof` — either confirmed by a local L2 QC (`layer2_anchor`
-    /// set) or verified as the deterministic offline Earliest-Wins winner (`layer2_anchor == None`).
+    /// `Expired`) winning branch of `proof` — either confirmed by local Pool-2 Green finality
+    /// or verified as the deterministic offline Earliest-Wins winner (for both offline `N=0` and
+    /// offline-received L2-anchored vouchers lacking Pool-2 finality).
     fn is_local_surviving_winner_with(
         &self,
         voucher: &Voucher,
         proof: &crate::models::conflict::ProofOfDoubleSpend,
-        extra_manifests: Option<
-            &std::collections::BTreeMap<String, crate::models::layer2_api::AnchorManifest>,
-        >,
-        extra_qcs: Option<&ExtraL2QcsMap>,
+        extra_finalized: Option<&ExtraL2FinalizedMap>,
     ) -> bool {
         let matching_hops: Vec<(usize, &crate::models::voucher::Transaction)> = voucher
             .transactions
@@ -568,16 +658,6 @@ impl Wallet {
             .unwrap_or_default();
 
         for (hop_pos, hop_tx) in matching_hops {
-            let known_branch = (!hop_tx.t_id.is_empty())
-                && (proof
-                    .conflicting_transactions
-                    .iter()
-                    .any(|tx| tx.t_id == hop_tx.t_id)
-                    || proof.fingerprints.iter().any(|fp| fp.t_id == hop_tx.t_id));
-            if !known_branch {
-                return false;
-            }
-
             let mut has_local_non_quarantined_owner = false;
             for inst in self.voucher_store.vouchers.values() {
                 let carries_branch = inst.voucher.transactions.iter().any(|tx| {
@@ -596,20 +676,24 @@ impl Wallet {
                 }
             }
 
-            if voucher.layer2_anchor.is_some() {
-                // #14c: For L2-anchored vouchers, an active QuorumCertificate on `hop_pos`
-                // settles finality even on first-time incoming bundles (and when unrelated loser
-                // gossip/proofs exist), unless that exact branch was quarantined locally.
-                if !self.is_hop_l2_qc_confirmed_with(voucher, hop_pos, extra_manifests, extra_qcs) {
-                    return false;
-                }
+            if self.has_competing_locally_final_hop_with(voucher, hop_pos, extra_finalized) {
+                return false;
+            }
+            if self.is_hop_locally_final_with(voucher, hop_pos, extra_finalized) {
                 continue;
             }
-            if !has_local_non_quarantined_owner {
+
+            let known_branch = (!hop_tx.t_id.is_empty())
+                && (proof
+                    .conflicting_transactions
+                    .iter()
+                    .any(|tx| tx.t_id == hop_tx.t_id)
+                    || proof.fingerprints.iter().any(|fp| fp.t_id == hop_tx.t_id));
+            if !known_branch || !has_local_non_quarantined_owner {
                 return false;
             }
 
-            // Offline N=0 voucher: deterministically verify hop_tx is Earliest-Wins against
+            // Offline / unfinalized hop: deterministically verify hop_tx is Earliest-Wins against
             // every plausible competing branch recorded in `proof`.
             let Some(hop_nanos) = parse_rfc3339_nanos(&hop_tx.t_time) else {
                 return false;
@@ -694,16 +778,13 @@ impl Wallet {
     /// Per `S01-F12`, `local_override == true` is the sole truth overriding a block;
     /// third-party `ResolutionEndorsement`s are advisory only and never disable this gate.
     pub fn assert_no_upstream_conflict(&self, voucher: &Voucher) -> Result<(), VoucherCoreError> {
-        self.assert_no_upstream_conflict_with(voucher, None, None)
+        self.assert_no_upstream_conflict_with(voucher, None)
     }
 
     pub(crate) fn assert_no_upstream_conflict_with(
         &self,
         voucher: &Voucher,
-        extra_manifests: Option<
-            &std::collections::BTreeMap<String, crate::models::layer2_api::AnchorManifest>,
-        >,
-        extra_qcs: Option<&ExtraL2QcsMap>,
+        extra_finalized: Option<&ExtraL2FinalizedMap>,
     ) -> Result<(), VoucherCoreError> {
         let has_blocking_proof = self.proof_store.proofs.values().any(|entry| {
             let matches_voucher = !entry.local_override
@@ -712,12 +793,7 @@ impl Wallet {
                     .iter()
                     .any(|tx| conflict_manager::tx_matches_proof_fork(tx, &entry.proof));
             matches_voucher
-                && !self.is_local_surviving_winner_with(
-                    voucher,
-                    &entry.proof,
-                    extra_manifests,
-                    extra_qcs,
-                )
+                && !self.is_local_surviving_winner_with(voucher, &entry.proof, extra_finalized)
         });
         if has_blocking_proof {
             return Err(VoucherCoreError::VoucherInQuarantine);
@@ -726,8 +802,8 @@ impl Wallet {
     }
 
     /// Offline resolution helper that captures pre-statuses, runs the
-    /// `Earliest Wins` heuristic (respecting L2 QC-protected instances), and collects
-    /// newly quarantined events.
+    /// `Earliest Wins` heuristic (respecting Pool-2 finalized instances and equivocation),
+    /// and collects newly quarantined events.
     pub(in crate::wallet) fn apply_offline_resolution_and_collect(
         voucher_store: &mut crate::models::profile::VoucherStore,
         fingerprints: &[crate::models::conflict::TransactionFingerprint],
@@ -737,21 +813,19 @@ impl Wallet {
         let pre_statuses: HashMap<String, VoucherStatus> = voucher_store
             .vouchers
             .iter()
-            .filter(|(lid, inst)| {
-                !qc_protected_lids.contains(*lid)
-                    && fingerprints.iter().any(|fp| {
-                        inst.voucher.transactions.iter().any(|tx| {
-                            tx.sender_ephemeral_pub.as_deref()
-                                == Some(fp.sender_ephemeral_pub.as_str())
-                                && tx.trap_data.as_ref().is_some_and(|td| {
-                                    td.ds_tag == fp.ds_tag
-                                        && conflict_manager::spend_commitment_matches(
-                                            &td.commitment_c,
-                                            &fp.commitment_c,
-                                        )
-                                })
-                        })
+            .filter(|(_, inst)| {
+                fingerprints.iter().any(|fp| {
+                    inst.voucher.transactions.iter().any(|tx| {
+                        tx.sender_ephemeral_pub.as_deref() == Some(fp.sender_ephemeral_pub.as_str())
+                            && tx.trap_data.as_ref().is_some_and(|td| {
+                                td.ds_tag == fp.ds_tag
+                                    && conflict_manager::spend_commitment_matches(
+                                        &td.commitment_c,
+                                        &fp.commitment_c,
+                                    )
+                            })
                     })
+                })
             })
             .map(|(lid, inst)| (lid.clone(), inst.status.clone()))
             .collect();

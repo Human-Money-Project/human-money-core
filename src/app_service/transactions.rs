@@ -1020,6 +1020,7 @@ impl AppService {
                 !ev.quorum_certificates.is_empty()
                     || !ev.competing_entries.is_empty()
                     || !ev.outgoing_slot_states.is_empty()
+                    || !ev.green_checkouts.is_empty()
             }) {
                 return Err(Error::Validation(ValidationError::InvalidL2Proof));
             }
@@ -1035,7 +1036,112 @@ impl AppService {
                 Ok(None) => (None, 0),
                 Err(e) => return TransactionOutcome::Rollback(e.into()),
             };
-            let proc_result = match temp_wallet.process_bundle_with_registry_inner(
+            let mut extra_qcs: Vec<humoco_proto::QuorumCertificate> = Vec::new();
+            let mut extra_finalized: std::collections::BTreeMap<
+                String,
+                std::collections::BTreeMap<String, String>,
+            > = std::collections::BTreeMap::new();
+            let mut opened_opt: Option<crate::models::profile::TransactionBundle> = None;
+            if let Some(ev) = l2_evidence
+                && (!ev.green_checkouts.is_empty()
+                    || !ev.competing_entries.is_empty()
+                    || !ev.quorum_certificates.is_empty())
+            {
+                for (_, qcs) in ev.quorum_certificates {
+                    extra_qcs.extend(qcs.iter().cloned());
+                }
+                if !ev.green_checkouts.is_empty() || !ev.competing_entries.is_empty() {
+                    let opened = match crate::services::bundle_processor::open_and_verify_bundle(
+                        identity,
+                        bundle_data,
+                    ) {
+                        Ok(b) => b,
+                        Err(e) => return TransactionOutcome::Rollback(e),
+                    };
+                    for gc in ev.green_checkouts {
+                        let Some(voucher) = opened.vouchers.iter().find(|v| {
+                            v.transactions
+                                .first()
+                                .is_some_and(|t| t.t_id == gc.voucher_init_t_id)
+                        }) else {
+                            return TransactionOutcome::Rollback(Error::Validation(
+                                crate::error::ValidationError::InvalidL2Proof,
+                            ));
+                        };
+                        let Some(anchor_id) = voucher.layer2_anchor else {
+                            return TransactionOutcome::Rollback(Error::Validation(
+                                crate::error::ValidationError::InvalidL2Proof,
+                            ));
+                        };
+                        let sidecars =
+                            crate::services::l2_gateway::merge_verified_voucher_l2_sidecars(
+                                voucher,
+                                &anchor_id,
+                                gc.manifest,
+                                &opened,
+                                Some(&temp_wallet.profile),
+                            );
+                        let mut eval_receipts = gc.receipts.to_vec();
+                        for qc in sidecars.quorum_certificates {
+                            eval_receipts.extend(qc.receipts);
+                        }
+                        let policy = crate::services::l2_gateway::CheckoutTrustPolicy {
+                            merchant_id: &identity.user_id,
+                            base_trusted_keys: gc.base_trusted_servers,
+                            independently_pinned_creator_keys: gc.independently_pinned_creator_keys,
+                            trusted_guarantor_ids: gc.trusted_guarantor_ids,
+                        };
+                        match crate::services::l2_gateway::evaluate_bundle_checkout(
+                            voucher,
+                            gc.manifest,
+                            gc.target_slot,
+                            gc.target_child_lock,
+                            gc.target_entry_hash,
+                            gc.expected_recipient_nonce,
+                            &eval_receipts,
+                            policy,
+                        ) {
+                            crate::models::layer2_api::L2ProcessingOutcome::Confirmed {
+                                quorum_certificates,
+                            } => {
+                                extra_qcs.extend(quorum_certificates);
+                                let fin_hops =
+                                    crate::services::l2_gateway::collect_green_finalized_hops(
+                                        voucher,
+                                        gc.manifest,
+                                        gc.target_slot,
+                                        gc.target_child_lock,
+                                        &eval_receipts,
+                                        policy,
+                                    );
+                                let hop_map: std::collections::BTreeMap<String, String> = fin_hops
+                                    .into_iter()
+                                    .map(|(s, c)| (hex::encode(s), hex::encode(c)))
+                                    .collect();
+                                if !hop_map.is_empty() {
+                                    extra_finalized
+                                        .entry(gc.voucher_init_t_id.to_string())
+                                        .or_default()
+                                        .extend(hop_map);
+                                }
+                                let _ = temp_wallet
+                                    .propagate_l2_anchor_manifest(anchor_id, gc.manifest.clone());
+                            }
+                            crate::models::layer2_api::L2ProcessingOutcome::Quarantined {
+                                ..
+                            } => {
+                                return TransactionOutcome::Rollback(Error::Validation(
+                                    crate::error::ValidationError::InvalidL2Proof,
+                                ));
+                            }
+                            crate::models::layer2_api::L2ProcessingOutcome::Yellow { .. }
+                            | crate::models::layer2_api::L2ProcessingOutcome::OfflineOnly => {}
+                        }
+                    }
+                    opened_opt = Some(opened);
+                }
+            }
+            let proc_result = match temp_wallet.process_bundle_with_registry_inner_with_l2(
                 identity,
                 bundle_data,
                 archive,
@@ -1043,6 +1149,8 @@ impl AppService {
                 epoch_start_time.as_deref(),
                 epoch,
                 force_accept_tolerance_bundle,
+                &extra_qcs,
+                (!extra_finalized.is_empty()).then_some(&extra_finalized),
             ) {
                 Ok(res) => res,
                 Err(e) => return TransactionOutcome::Rollback(e),
@@ -1055,12 +1163,15 @@ impl AppService {
                     }
                 }
                 if !ev.competing_entries.is_empty() {
-                    let opened = match crate::services::bundle_processor::open_and_verify_bundle(
-                        identity,
-                        bundle_data,
-                    ) {
-                        Ok(b) => b,
-                        Err(e) => return TransactionOutcome::Rollback(e),
+                    let opened = match opened_opt {
+                        Some(b) => b,
+                        None => match crate::services::bundle_processor::open_and_verify_bundle(
+                            identity,
+                            bundle_data,
+                        ) {
+                            Ok(b) => b,
+                            Err(e) => return TransactionOutcome::Rollback(e),
+                        },
                     };
                     for (competing_entry, entry_pow_bits) in ev.competing_entries {
                         match temp_wallet.verify_and_apply_competing_l2_entry_on_bundle(

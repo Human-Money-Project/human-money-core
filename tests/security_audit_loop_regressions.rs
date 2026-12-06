@@ -33,8 +33,8 @@ use human_money_core::services::crypto::{
 use human_money_core::services::dynamic_policy_engine::{DynamicPolicyEngine, PolicyEngineError};
 use human_money_core::services::l2_causality::create_output_proof;
 use human_money_core::services::l2_gateway::{
-    build_hop_lock_entry, calculate_l2_payload_hash_raw, evaluate_bundle_checkout,
-    sign_root_mig_auth,
+    CheckoutTrustPolicy, build_hop_lock_entry, calculate_l2_payload_hash_raw,
+    evaluate_bundle_checkout, sign_root_mig_auth,
 };
 use human_money_core::services::l2_rotation::evaluate_cosigner_veto_reason;
 use human_money_core::services::latency_router::{PeerLatencyInfo, select_best_peer};
@@ -821,6 +821,7 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
         wrong_nonce,
         1,
     );
+    let guarantor_ids = [ACTORS.male_guarantor.identity.user_id.clone()];
     let out1 = evaluate_bundle_checkout(
         received_v,
         &pos.manifest,
@@ -829,9 +830,12 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
         &ctx.target_entry_hash,
         &ctx.recipient_nonce,
         &[r0.clone(), r1.clone(), conflict_r2],
-        &rec_id,
-        &pos.trusted_all(),
-        &[],
+        CheckoutTrustPolicy {
+            merchant_id: &rec_id,
+            base_trusted_keys: &pos.trusted_all(),
+            independently_pinned_creator_keys: &[],
+            trusted_guarantor_ids: &guarantor_ids,
+        },
     );
     assert!(matches!(out1, L2ProcessingOutcome::Quarantined { .. }));
 
@@ -853,9 +857,12 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
         &ctx.target_entry_hash,
         &ctx.recipient_nonce,
         &[r0.clone(), r1.clone(), wrong_child_r2],
-        &rec_id,
-        &pos.trusted_all(),
-        &[],
+        CheckoutTrustPolicy {
+            merchant_id: &rec_id,
+            base_trusted_keys: &pos.trusted_all(),
+            independently_pinned_creator_keys: &[],
+            trusted_guarantor_ids: &guarantor_ids,
+        },
     );
     assert!(matches!(out2, L2ProcessingOutcome::Quarantined { .. }));
 
@@ -877,9 +884,12 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
         &ctx.target_entry_hash,
         &ctx.recipient_nonce,
         &[r0.clone(), r1.clone(), bad_ret_r2],
-        &rec_id,
-        &pos.trusted_all(),
-        &[],
+        CheckoutTrustPolicy {
+            merchant_id: &rec_id,
+            base_trusted_keys: &pos.trusted_all(),
+            independently_pinned_creator_keys: &[],
+            trusted_guarantor_ids: &guarantor_ids,
+        },
     );
     assert!(matches!(out3, L2ProcessingOutcome::Quarantined { .. }));
 
@@ -903,9 +913,12 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
         &ctx.target_entry_hash,
         &ctx.recipient_nonce,
         &[r0, r1, eq_r1],
-        &rec_id,
-        &pos.trusted_all(),
-        &[],
+        CheckoutTrustPolicy {
+            merchant_id: &rec_id,
+            base_trusted_keys: &pos.trusted_all(),
+            independently_pinned_creator_keys: &[],
+            trusted_guarantor_ids: &guarantor_ids,
+        },
     );
     assert!(matches!(out4, L2ProcessingOutcome::Quarantined { .. }));
 }
@@ -2247,6 +2260,9 @@ fn audit_p9_checkout_accepts_archived_guarantor_claim() {
         receipts.push(r);
     }
 
+    let charlie_id = charlie
+        .with_wallet(|w| w.get_user_id().to_string())
+        .unwrap();
     let completion = charlie
         .complete_checkout_purchase(
             "claim-pos-1",
@@ -2254,6 +2270,7 @@ fn audit_p9_checkout_accepts_archived_guarantor_claim() {
             &receipts,
             &trusted_all,
             &[],
+            std::slice::from_ref(&charlie_id),
             &standards,
             now_ms,
             Some(PW),

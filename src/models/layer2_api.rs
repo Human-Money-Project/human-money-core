@@ -285,6 +285,23 @@ pub enum VoucherReconciliationResult {
     Inconclusive { reason: String },
 }
 
+/// Per-voucher Green checkout receipts + local trust policy evaluated atomically inside
+/// `AppService::receive_bundle_with_companions` to establish Pool-2 finality BEFORE conflict
+/// detection runs.
+#[derive(Debug)]
+pub struct ReceiveGreenCheckout<'a> {
+    pub voucher_init_t_id: &'a str,
+    pub manifest: &'a AnchorManifest,
+    pub target_slot: &'a [u8; 32],
+    pub target_child_lock: &'a [u8; 32],
+    pub target_entry_hash: &'a [u8; 32],
+    pub expected_recipient_nonce: &'a [u8; 32],
+    pub receipts: &'a [LockReceipt],
+    pub base_trusted_servers: &'a [LockPubKey],
+    pub independently_pinned_creator_keys: &'a [LockPubKey],
+    pub trusted_guarantor_ids: &'a [String],
+}
+
 /// Verified Layer-2 Sync Lock evidence supplied to an atomic bundle receive commit.
 #[derive(Debug, Default)]
 pub struct ReceiveL2Evidence<'a> {
@@ -293,6 +310,8 @@ pub struct ReceiveL2Evidence<'a> {
     pub competing_entries: &'a [(LockEntry, u32)],
     /// Outgoing slot `k+1` observations for pre-epoch incoming vouchers, keyed by `local_instance_id`.
     pub outgoing_slot_states: &'a [(String, ObservedSlotState<'a>)],
+    /// Online Green-checkout evidence evaluated under local trust policy prior to ingress conflict detection.
+    pub green_checkouts: &'a [ReceiveGreenCheckout<'a>],
 }
 
 #[cfg(test)]

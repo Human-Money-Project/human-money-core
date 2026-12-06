@@ -397,6 +397,7 @@ fn audit_07_02_complete_checkout_fails_closed_when_l1_import_quarantines_double_
             &receipts,
             &trusted,
             &[],
+            std::slice::from_ref(&ACTORS.male_guarantor.identity.user_id),
             &pos.standards,
             pos.now + 50,
             Some(pos.receiver_pw),
@@ -420,6 +421,7 @@ fn audit_07_02_complete_checkout_fails_closed_when_l1_import_quarantines_double_
         &receipts2,
         &trusted,
         &[],
+        std::slice::from_ref(&ACTORS.male_guarantor.identity.user_id),
         &pos.standards,
         pos.now + 70,
         Some(pos.receiver_pw),
@@ -546,6 +548,7 @@ fn audit_07_05_restored_backup_invalidates_inflight_checkout_challenges() {
         &receipts,
         &trusted,
         &[],
+        std::slice::from_ref(&ACTORS.male_guarantor.identity.user_id),
         &pos.standards,
         pos.now + 100,
         Some(pos.receiver_pw),
@@ -577,6 +580,7 @@ fn audit_07_06_sealed_verdict_and_gated_replay_checkout() {
             &receipts,
             &trusted,
             &[],
+            std::slice::from_ref(&ACTORS.male_guarantor.identity.user_id),
             &pos.standards,
             pos.now + 100,
             Some(pos.receiver_pw),
@@ -623,9 +627,12 @@ fn audit_07_08_authority_verdict_rejects_missing_quorum_certificate_and_bare_ok(
         &[0x55; 32],
         &[0x33; 32],
         &[],
-        &ACTORS.bob.identity.user_id,
-        &trusted,
-        &[],
+        human_money_core::CheckoutTrustPolicy {
+            merchant_id: &ACTORS.bob.identity.user_id,
+            base_trusted_keys: &trusted,
+            independently_pinned_creator_keys: &[],
+            trusted_guarantor_ids: &[],
+        },
     );
     assert!(matches!(out, L2ProcessingOutcome::Yellow { .. }));
 }

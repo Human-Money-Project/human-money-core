@@ -965,12 +965,14 @@ fn test_h12_complete_checkout_with_companions_honors_force_accept_tolerance_bund
         .collect();
 
     // 1. Without force_accept_tolerance_bundle -> MUST fail with BundleInRecoveryToleranceZone.
+    let guarantor_ids = [test_utils::ACTORS.male_guarantor.identity.user_id.clone()];
     let err = restored.complete_checkout_purchase_with_companions(
         "p-tol-1",
         &bundle_bytes,
         &receipts,
         &trusted,
         &[],
+        &guarantor_ids,
         &standards,
         now_ms + 50,
         false,
@@ -999,6 +1001,7 @@ fn test_h12_complete_checkout_with_companions_honors_force_accept_tolerance_bund
             &receipts,
             &trusted,
             &[],
+            &guarantor_ids,
             &standards,
             now_ms + 60,
             true,

@@ -565,6 +565,7 @@ impl AppService {
         receipts: &[LockReceipt],
         base_trusted_servers: &[LockPubKey],
         independently_pinned_creator_keys: &[LockPubKey],
+        trusted_guarantor_ids: &[String],
         standards: &HashMap<String, String>,
         now_ms: u64,
         password: Option<&str>,
@@ -575,6 +576,7 @@ impl AppService {
             receipts,
             base_trusted_servers,
             independently_pinned_creator_keys,
+            trusted_guarantor_ids,
             standards,
             now_ms,
             false,
@@ -595,6 +597,7 @@ impl AppService {
         receipts: &[LockReceipt],
         base_trusted_servers: &[LockPubKey],
         independently_pinned_creator_keys: &[LockPubKey],
+        trusted_guarantor_ids: &[String],
         standards: &HashMap<String, String>,
         now_ms: u64,
         force_accept_tolerance_bundle: bool,
@@ -668,29 +671,27 @@ impl AppService {
                     return TransactionOutcome::Rollback(invalid("purchase challenge expired"));
                 }
 
-                let eval_receipts: std::borrow::Cow<'_, [LockReceipt]> =
-                    if receipts.iter().any(|r| {
-                        r.kind == humoco_proto::LockReceiptKind::ConflictSeen
-                            && r.slot != purchase.context.target_slot
-                    }) {
-                        let sidecars = l2_gateway::merge_verified_voucher_l2_sidecars(
-                            &voucher_for_eval,
-                            &purchase.context.anchor_id,
-                            &purchase.context.manifest,
-                            &bundle,
-                            Some(&wallet.profile),
-                        );
-                        let mut combined = receipts.to_vec();
-                        for qc in sidecars.quorum_certificates {
-                            if qc.slot != purchase.context.target_slot {
-                                combined.extend(qc.receipts);
-                            }
-                        }
-                        std::borrow::Cow::Owned(combined)
-                    } else {
-                        std::borrow::Cow::Borrowed(receipts)
-                    };
+                let eval_receipts: Vec<LockReceipt> = {
+                    let sidecars = l2_gateway::merge_verified_voucher_l2_sidecars(
+                        &voucher_for_eval,
+                        &purchase.context.anchor_id,
+                        &purchase.context.manifest,
+                        &bundle,
+                        Some(&wallet.profile),
+                    );
+                    let mut combined = receipts.to_vec();
+                    for qc in sidecars.quorum_certificates {
+                        combined.extend(qc.receipts);
+                    }
+                    combined
+                };
 
+                let policy = l2_gateway::CheckoutTrustPolicy {
+                    merchant_id: &identity.user_id,
+                    base_trusted_keys: base_trusted_servers,
+                    independently_pinned_creator_keys,
+                    trusted_guarantor_ids,
+                };
                 let eval_outcome = l2_gateway::evaluate_bundle_checkout(
                     &voucher_for_eval,
                     &purchase.context.manifest,
@@ -698,10 +699,8 @@ impl AppService {
                     &purchase.context.target_child_lock,
                     &purchase.context.target_entry_hash,
                     &purchase.context.recipient_nonce,
-                    eval_receipts.as_ref(),
-                    &identity.user_id,
-                    base_trusted_servers,
-                    independently_pinned_creator_keys,
+                    &eval_receipts,
+                    policy,
                 );
                 let new_qcs = match &eval_outcome {
                     L2ProcessingOutcome::Confirmed {
@@ -717,8 +716,30 @@ impl AppService {
                         ));
                     }
                 };
+                let mut extra_finalized = std::collections::BTreeMap::new();
+                if let Some(init_t_id) = voucher_for_eval
+                    .transactions
+                    .first()
+                    .map(|t| t.t_id.clone())
+                {
+                    let fin_hops = l2_gateway::collect_green_finalized_hops(
+                        &voucher_for_eval,
+                        &purchase.context.manifest,
+                        &purchase.context.target_slot,
+                        &purchase.context.target_child_lock,
+                        &eval_receipts,
+                        policy,
+                    );
+                    let hop_map: std::collections::BTreeMap<String, String> = fin_hops
+                        .into_iter()
+                        .map(|(s, c)| (hex::encode(s), hex::encode(c)))
+                        .collect();
+                    if !hop_map.is_empty() {
+                        extra_finalized.insert(init_t_id, hop_map);
+                    }
+                }
 
-                let outcome = match wallet.process_bundle_with_registry_inner_with_qcs(
+                let outcome = match wallet.process_bundle_with_registry_inner_with_l2(
                     identity,
                     bundle_data,
                     None,
@@ -727,6 +748,7 @@ impl AppService {
                     epoch,
                     force_accept_tolerance_bundle,
                     &new_qcs,
+                    (!extra_finalized.is_empty()).then_some(&extra_finalized),
                 ) {
                     Ok(o) => o,
                     Err(e) => return TransactionOutcome::Rollback(e),
@@ -741,7 +763,7 @@ impl AppService {
                 for (hop_pos, tx) in voucher_for_eval.transactions.iter().enumerate() {
                     match l2_gateway::derive_challenge_tag(tx) {
                         Ok(tag) => {
-                            if !wallet.is_hop_l2_qc_confirmed(&voucher_for_eval, hop_pos) {
+                            if !wallet.is_hop_locally_final(&voucher_for_eval, hop_pos) {
                                 unconfirmed_ds_tags.insert(tag);
                             }
                         }
@@ -886,6 +908,7 @@ mod tests {
         guarantor: AppService,
         sender_id: String,
         receiver_id: String,
+        guarantor_id: String,
         sender_pw: &'static str,
         receiver_pw: &'static str,
         guarantor_pw: &'static str,
@@ -930,6 +953,9 @@ mod tests {
         );
         let sender_id = sender.with_wallet(|w| w.get_user_id().to_string()).unwrap();
         let receiver_id = receiver
+            .with_wallet(|w| w.get_user_id().to_string())
+            .unwrap();
+        let guarantor_id = guarantor
             .with_wallet(|w| w.get_user_id().to_string())
             .unwrap();
 
@@ -1004,6 +1030,7 @@ mod tests {
             guarantor,
             sender_id,
             receiver_id,
+            guarantor_id,
             sender_pw,
             receiver_pw,
             guarantor_pw,
@@ -1196,6 +1223,7 @@ mod tests {
             &s0_and_s1,
             &all_trusted,
             &[],
+            std::slice::from_ref(&fix.guarantor_id),
             &fix.standards,
             now_ms + 100,
             Some(fix.receiver_pw),
@@ -1218,6 +1246,7 @@ mod tests {
                 &valid_receipts,
                 &all_trusted,
                 &[],
+                std::slice::from_ref(&fix.guarantor_id),
                 &fix.standards,
                 now_ms + 200,
                 Some(fix.receiver_pw),
@@ -1573,6 +1602,7 @@ mod tests {
             quorum_certificates: &[],
             competing_entries: &bogus_competing,
             outgoing_slot_states: &[],
+            ..Default::default()
         };
         let bogus_err = fix
             .receiver
@@ -1615,6 +1645,7 @@ mod tests {
             quorum_certificates: &[],
             competing_entries: &competing,
             outgoing_slot_states: &[],
+            ..Default::default()
         };
         let proc = fix
             .receiver
@@ -1779,6 +1810,7 @@ mod tests {
                 &wrong_eh,
                 &all_trusted,
                 &[],
+                std::slice::from_ref(&fix.guarantor_id),
                 &fix.standards,
                 now_ms + 50,
                 Some(fix.sender_pw)
@@ -1816,6 +1848,7 @@ mod tests {
                 &with_healed_conflict,
                 &all_trusted,
                 &[],
+                std::slice::from_ref(&fix.guarantor_id),
                 &fix.standards,
                 now_ms + 60,
                 Some(fix.sender_pw),
@@ -1951,6 +1984,7 @@ mod tests {
                 &green_receipts,
                 &all_trusted,
                 &[],
+                std::slice::from_ref(&fix.guarantor_id),
                 &fix.standards,
                 now_ms + 50,
                 Some(fix.receiver_pw),

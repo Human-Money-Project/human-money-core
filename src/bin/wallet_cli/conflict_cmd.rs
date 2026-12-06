@@ -1051,9 +1051,12 @@ fn sync_l2(ctx: &CliContext, profile: &str, local_id: &str) -> Result<()> {
                     &target_eh,
                     &nonce,
                     &collected,
-                    "",
-                    &trusted,
-                    &[],
+                    l2_gateway::CheckoutTrustPolicy {
+                        merchant_id: "",
+                        base_trusted_keys: &trusted,
+                        independently_pinned_creator_keys: &[],
+                        trusted_guarantor_ids: &[],
+                    },
                 )
             } else {
                 L2ProcessingOutcome::Yellow {

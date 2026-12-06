@@ -901,6 +901,7 @@ mod s07_s13_open_points_regressions {
                 &receipts,
                 &trusted,
                 &[],
+                &[],
                 &fx.standards,
                 now + 50,
                 Some(PW),

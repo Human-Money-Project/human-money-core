@@ -1074,7 +1074,7 @@ impl Wallet {
                 .iter()
                 .position(matches_local_tx_or_fork)
             {
-                if self.is_hop_l2_qc_confirmed(&instance.voucher, pos) {
+                if self.is_hop_locally_final(&instance.voucher, pos) {
                     qc_protected_lids.insert(lid.clone());
                 }
                 let mut consider_floor = |dt: chrono::DateTime<chrono::FixedOffset>,
@@ -1150,7 +1150,73 @@ impl Wallet {
                     }
                 }
 
-                if let Some(winner_id) = winner_tx_id.as_ref() {
+                let finalized_tx_ids: std::collections::HashSet<String> = self
+                    .voucher_store
+                    .vouchers
+                    .values()
+                    .filter(|instance| {
+                        qc_protected_lids.contains(&instance.local_instance_id)
+                            && instance
+                                .voucher
+                                .transactions
+                                .iter()
+                                .any(matches_local_tx_or_fork)
+                    })
+                    .filter_map(|instance| {
+                        instance
+                            .voucher
+                            .transactions
+                            .iter()
+                            .find(|tx| matches_local_tx_or_fork(tx))
+                            .map(|tx| tx.t_id.clone())
+                    })
+                    .collect();
+                let equivocated_finality = finalized_tx_ids.len() >= 2;
+                if finalized_tx_ids.len() == 1 {
+                    winner_tx_id = finalized_tx_ids.into_iter().next();
+                }
+                let lose_reason = if equivocated_finality {
+                    "Conflicting L2-finalized branches (server equivocation)"
+                } else if winner_tx_id.as_ref().is_some_and(|_| {
+                    self.voucher_store.vouchers.values().any(|inst| {
+                        qc_protected_lids.contains(&inst.local_instance_id)
+                            && inst
+                                .voucher
+                                .transactions
+                                .iter()
+                                .any(|tx| Some(&tx.t_id) == winner_tx_id.as_ref())
+                    })
+                }) {
+                    "Lost race to L2-finalized branch"
+                } else {
+                    "Lost race in imported proof"
+                };
+
+                if equivocated_finality {
+                    for instance in self.voucher_store.vouchers.values() {
+                        if qc_protected_lids.contains(&instance.local_instance_id)
+                            && let Some(pos) = instance
+                                .voucher
+                                .transactions
+                                .iter()
+                                .position(matches_local_tx_or_fork)
+                            && let Some(anchor_id) = instance.voucher.layer2_anchor
+                            && let Some(init) = instance.voucher.transactions.first()
+                            && let Ok(ds_tag) =
+                                crate::services::l2_gateway::derive_challenge_tag_bytes(
+                                    &instance.voucher.transactions[pos],
+                                )
+                        {
+                            let slot_hex =
+                                hex::encode(humoco_proto::derive_slot(&anchor_id, &ds_tag));
+                            if let Some(map) = self.profile.l2_finalized_hops.get_mut(&init.t_id) {
+                                map.remove(&slot_hex);
+                            }
+                        }
+                    }
+                }
+
+                if equivocated_finality || winner_tx_id.is_some() {
                     for instance in self.voucher_store.vouchers.values_mut() {
                         if let Some(tx) = instance
                             .voucher
@@ -1159,10 +1225,13 @@ impl Wallet {
                             .find(|tx| matches_local_tx_or_fork(tx))
                         {
                             let prev_status = instance.status.clone();
-                            let is_winner = tx.t_id == *winner_id;
+                            let is_winner = !equivocated_finality
+                                && winner_tx_id.as_deref().is_some_and(|w| tx.t_id == w);
+                            let protected = !equivocated_finality
+                                && qc_protected_lids.contains(&instance.local_instance_id);
 
                             if !is_winner
-                                && !qc_protected_lids.contains(&instance.local_instance_id)
+                                && !protected
                                 && (matches!(
                                     prev_status,
                                     VoucherStatus::Active
@@ -1173,7 +1242,7 @@ impl Wallet {
                                     && is_terminal_settlement(&instance.voucher)))
                             {
                                 instance.status = VoucherStatus::Quarantined {
-                                    reason: "Lost race in imported proof".to_string(),
+                                    reason: lose_reason.to_string(),
                                 };
                             }
                             if !matches!(prev_status, VoucherStatus::Quarantined { .. })
@@ -2421,11 +2490,51 @@ pub(crate) fn resolve_conflict_offline_with_protected(
             }
         }
 
-        // --- 2. Write phase: Update status based on winning transaction ID ---
+        // --- 2. Write phase: Enforce Pool-2 single-winner exclusion or quarantine equivocation ---
+        let finalized_tx_ids: std::collections::HashSet<String> = voucher_store
+            .vouchers
+            .values()
+            .filter(|inst| {
+                inst.voucher.non_redeemable_test_voucher == group_is_test
+                    && qc_protected_lids.contains(&inst.local_instance_id)
+            })
+            .filter_map(|inst| {
+                inst.voucher.transactions.iter().find_map(|tx| {
+                    (tx.trap_data
+                        .as_ref()
+                        .is_some_and(|td| td.ds_tag == group_ds_tag && td.commitment_c == group_c)
+                        && tx.sender_ephemeral_pub.as_deref() == Some(group_eph))
+                    .then(|| tx.t_id.clone())
+                })
+            })
+            .collect();
+        let equivocated_finality = finalized_tx_ids.len() >= 2;
+        let single_finalized_winner = if finalized_tx_ids.len() == 1 {
+            finalized_tx_ids.into_iter().next()
+        } else {
+            None
+        };
+        if let Some(ref fin_id) = single_finalized_winner {
+            winner_id = Some(fin_id.clone());
+            winner_is_local = true;
+            winner_has_cryptographic_proof = true;
+        }
+        let lose_reason = if equivocated_finality {
+            "Conflicting L2-finalized branches (server equivocation)"
+        } else if single_finalized_winner.is_some() {
+            "Lost race to L2-finalized branch"
+        } else {
+            "Lost offline race"
+        };
+
         drop(conflicting_txs);
-        if let Some(winner_id) = winner_id.as_ref() {
+        if equivocated_finality || winner_id.is_some() {
             for instance in voucher_store.vouchers.values_mut() {
-                if qc_protected_lids.contains(&instance.local_instance_id) {
+                if !equivocated_finality && qc_protected_lids.contains(&instance.local_instance_id)
+                {
+                    continue;
+                }
+                if instance.voucher.non_redeemable_test_voucher != group_is_test {
                     continue;
                 }
                 if let Some(tx) = instance.voucher.transactions.iter().find(|tx| {
@@ -2434,12 +2543,14 @@ pub(crate) fn resolve_conflict_offline_with_protected(
                         .is_some_and(|td| td.ds_tag == group_ds_tag && td.commitment_c == group_c)
                         && tx.sender_ephemeral_pub.as_deref() == Some(group_eph)
                 }) {
-                    let is_winner = tx.t_id == *winner_id;
+                    let is_winner =
+                        !equivocated_finality && winner_id.as_deref().is_some_and(|w| tx.t_id == w);
                     let prev_status = instance.status.clone();
                     let terminal_archived = matches!(prev_status, VoucherStatus::Archived)
                         && is_terminal_settlement(&instance.voucher);
 
-                    if !winner_is_local
+                    if !equivocated_finality
+                        && !winner_is_local
                         && !winner_has_cryptographic_proof
                         && matches!(
                             prev_status,
@@ -2449,7 +2560,7 @@ pub(crate) fn resolve_conflict_offline_with_protected(
                         )
                     {
                         log::warn!(
-                            "Possession priority: local active/pending/expired voucher '{}' retained; unconfirmed foreign gossip fingerprint '{}' cannot quarantine without verified double-spend proof.",
+                            "Possession priority: local active/pending/expired voucher '{}' retained; unconfirmed foreign gossip fingerprint '{:?}' cannot quarantine without verified double-spend proof.",
                             instance.voucher.voucher_id,
                             winner_id
                         );
@@ -2461,17 +2572,17 @@ pub(crate) fn resolve_conflict_offline_with_protected(
                             VoucherStatus::Active
                         } else {
                             VoucherStatus::Quarantined {
-                                reason: "Lost offline race".to_string(),
+                                reason: lose_reason.to_string(),
                             }
                         }),
                         VoucherStatus::Expired => {
                             (!is_winner).then(|| VoucherStatus::Quarantined {
-                                reason: "Lost offline race".to_string(),
+                                reason: lose_reason.to_string(),
                             })
                         }
                         VoucherStatus::Archived if terminal_archived && !is_winner => {
                             Some(VoucherStatus::Quarantined {
-                                reason: "Lost offline race".to_string(),
+                                reason: lose_reason.to_string(),
                             })
                         }
                         VoucherStatus::PendingReconciliation { .. }
@@ -2480,7 +2591,7 @@ pub(crate) fn resolve_conflict_offline_with_protected(
                             if !is_winner =>
                         {
                             Some(VoucherStatus::Quarantined {
-                                reason: "Lost offline race".to_string(),
+                                reason: lose_reason.to_string(),
                             })
                         }
                         _ => None,

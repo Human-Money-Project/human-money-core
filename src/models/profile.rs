@@ -494,6 +494,12 @@ pub struct UserProfile {
     /// Verified Sync Lock `QuorumCertificate`s collected per voucher keyed by `init.t_id`.
     pub l2_quorum_certificates:
         std::collections::BTreeMap<String, Vec<humoco_proto::QuorumCertificate>>,
+    /// Locally Green-checkout-verified L2 finalized hops keyed by `init.t_id` -> (`slot_hex` -> `child_lock_hex`).
+    /// Strict Pool-2 finality store: populated ONLY after `evaluate_bundle_checkout` returns `Confirmed`
+    /// under the local wallet's trust policy (NEVER from transported bundle sidecars or `l2_quorum_certificates`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub l2_finalized_hops:
+        std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
 }
 
 // Implement `Default` for UserProfile to create an empty instance that is then populated.

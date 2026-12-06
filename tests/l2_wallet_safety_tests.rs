@@ -14,7 +14,8 @@ use human_money_core::models::profile::PublicProfile;
 use human_money_core::models::seal::calculate_voucher_merkle_root;
 use human_money_core::models::voucher::{NewVoucherData, ValueDefinition, Voucher};
 use human_money_core::services::l2_gateway::{
-    build_hop_lock_entry, evaluate_bundle_checkout, is_l2_success_http_status, sign_root_mig_auth,
+    CheckoutTrustPolicy, build_hop_lock_entry, evaluate_bundle_checkout, is_l2_success_http_status,
+    sign_root_mig_auth,
 };
 use human_money_core::test_utils::{self, ACTORS, REGULAR_TEST_STANDARD};
 use human_money_core::wallet::instance::VoucherStatus;
@@ -176,6 +177,7 @@ fn test_gateway_retry_preserves_identical_payload_and_handles_200_and_201() {
         s2.verifying_key().to_bytes(),
         s3.verifying_key().to_bytes(),
     ];
+    let guarantor_ids = [ACTORS.male_guarantor.identity.user_id.clone()];
     let verdict = evaluate_bundle_checkout(
         &spent,
         &manifest,
@@ -184,9 +186,12 @@ fn test_gateway_retry_preserves_identical_payload_and_handles_200_and_201() {
         &eh,
         &nonce,
         &receipts,
-        &ACTORS.bob.identity.user_id,
-        &trusted,
-        &[],
+        CheckoutTrustPolicy {
+            merchant_id: &ACTORS.bob.identity.user_id,
+            base_trusted_keys: &trusted,
+            independently_pinned_creator_keys: &[],
+            trusted_guarantor_ids: &guarantor_ids,
+        },
     );
     match verdict {
         L2ProcessingOutcome::Confirmed {
