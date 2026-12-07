@@ -144,12 +144,7 @@ impl DynamicPolicyEngine {
         // Evaluate the validated AST under strict recursion, memory, regex, and
         // comprehension-iteration budgets with deterministic fail-closed semantics.
         let mut iteration_budget = MAX_COMPREHENSION_ITERATIONS;
-        let val = Self::eval_and_check_ast(
-            program.expression(),
-            &env,
-            0,
-            &mut iteration_budget,
-        )?;
+        let val = Self::eval_and_check_ast(program.expression(), &env, 0, &mut iteration_budget)?;
         match val {
             JsonValue::Bool(b) => Ok(b),
             _ => Err(PolicyEngineError::TypeMismatch(

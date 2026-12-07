@@ -1184,7 +1184,10 @@ fn fuzz_cel_empty_or_comment_only_rejected_without_panic() {
         );
     }
 
-    assert_eq!(DynamicPolicyEngine::evaluate_rule("true", &dummy_state), Ok(true));
+    assert_eq!(
+        DynamicPolicyEngine::evaluate_rule("true", &dummy_state),
+        Ok(true)
+    );
 }
 
 #[test]
