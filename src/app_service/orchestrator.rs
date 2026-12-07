@@ -78,9 +78,9 @@ impl StateMergeHook {
 }
 
 /// RAII guard restoring `AppState::Unlocked` if a pre-mutation preamble exits via `?` or early error.
-struct StateRestoreGuard<'a> {
-    slot: &'a mut AppState,
-    saved: Option<AppState>,
+pub(super) struct StateRestoreGuard<'a> {
+    pub(super) slot: &'a mut AppState,
+    pub(super) saved: Option<AppState>,
 }
 
 impl Drop for StateRestoreGuard<'_> {
@@ -101,7 +101,7 @@ impl Drop for StateRestoreGuard<'_> {
 /// 3. Generation-CAS Reload-Before-Write with `SealService::verify_state_matches_seal`
 /// 4. 3-Wege `TransactionOutcome`: Commit, CommitAndReturnError (Proof-Persistenz), Rollback
 /// 5. Authenticated undo recovery covering closure writes, wallet files and seal/integrity.
-fn verify_loaded_or_raw_seal(
+pub(super) fn verify_loaded_or_raw_seal(
     storage: &crate::storage::FileStorage,
     auth: &crate::storage::AuthMethod,
     wallet: &Wallet,

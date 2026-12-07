@@ -1236,6 +1236,82 @@ impl FileStorage {
         Ok(())
     }
 
+    /// Re-wraps `file_key` and `vault_key` in `profile.enc` from `old_password` to
+    /// `new_password` and writes `profile.enc` atomically without touching `.secondary_auth.json`.
+    ///
+    /// Keeping `.secondary_auth.json` untouched until transaction commit allows
+    /// `WalletTransaction::abort` to roll back cleanly on intermediate failures.
+    pub(crate) fn rekey_profile_password_container(
+        &mut self,
+        old_password: &str,
+        new_password: &str,
+    ) -> Result<Zeroizing<[u8; KEY_SIZE]>, StorageError> {
+        if old_password.is_empty() || new_password.is_empty() {
+            return Err(StorageError::EmptyPassword);
+        }
+        let profile_path = self.user_storage_path.join(PROFILE_FILE_NAME);
+        let container_bytes = read_file_if_exists(&profile_path)?.ok_or(StorageError::NotFound)?;
+        let mut container: ProfileStorageContainer = serde_json::from_slice(&container_bytes)
+            .map_err(|e| StorageError::InvalidFormat(e.to_string()))?;
+
+        let old_password_key = Zeroizing::new(derive_key_from_password(
+            old_password,
+            &container.password_kdf_salt,
+        )?);
+        let file_key = Zeroizing::new(
+            crypto::decrypt_data(&old_password_key, &container.password_wrapped_key_with_nonce)
+                .map_err(|_| StorageError::AuthenticationFailed)?,
+        );
+        let vault_key = Zeroizing::new(
+            crypto::decrypt_data(
+                &old_password_key,
+                &container.password_wrapped_vault_key_with_nonce,
+            )
+            .map_err(|_| StorageError::AuthenticationFailed)?,
+        );
+
+        let mut new_pw_salt = [0u8; SALT_SIZE];
+        OsRng.fill_bytes(&mut new_pw_salt);
+        let new_password_key =
+            Zeroizing::new(derive_key_from_password(new_password, &new_pw_salt)?);
+        let new_pw_wrapped_key =
+            crypto::encrypt_data(&new_password_key, &file_key).map_err(|e| {
+                StorageError::EncryptionFailed {
+                    reason: e.to_string(),
+                }
+            })?;
+        let new_pw_wrapped_vault_key =
+            crypto::encrypt_data(&new_password_key, &vault_key).map_err(|e| {
+                StorageError::EncryptionFailed {
+                    reason: e.to_string(),
+                }
+            })?;
+
+        container.password_kdf_salt = new_pw_salt;
+        container.password_wrapped_key_with_nonce = new_pw_wrapped_key;
+        container.password_wrapped_vault_key_with_nonce = new_pw_wrapped_vault_key;
+
+        self.write_atomic(
+            PROFILE_FILE_NAME,
+            &serde_json::to_vec(&container)
+                .map_err(|e| StorageError::InvalidFormat(e.to_string()))?,
+        )?;
+
+        Ok(new_password_key)
+    }
+
+    /// Changes the local profile password after verifying `old_password`, preserving
+    /// `encrypted_mnemonic_vault` and removing any prior secondary auth slot.
+    pub fn change_password(
+        &mut self,
+        old_password: &str,
+        new_password: &str,
+    ) -> Result<(), StorageError> {
+        let _ = self.rekey_profile_password_container(old_password, new_password)?;
+        self.remove_durable(SECONDARY_AUTH_FILE_NAME)?;
+        Ok(())
+    }
+
     pub fn load_known_fingerprints(
         &self,
         auth: &AuthMethod,

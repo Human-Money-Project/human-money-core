@@ -1153,6 +1153,225 @@ impl AppService {
         }
     }
 
+    /// Changes the local profile password after freshly verifying `old_password` against
+    /// `profile.enc`, re-wrapping both file and mnemonic-vault keys inside a crash-atomic
+    /// `WalletTransaction`, updating `storage_integrity.json` and `.wallet.generation`,
+    /// wiping any secondary auth slot, and rotating any active in-memory session cache.
+    pub fn change_password(&mut self, old_password: &str, new_password: &str) -> Result<(), Error> {
+        if old_password.is_empty() || new_password.is_empty() {
+            return Err(crate::storage::StorageError::EmptyPassword.into());
+        }
+
+        let old_state = std::mem::replace(&mut self.state, AppState::Locked);
+        let AppState::Unlocked { .. } = old_state else {
+            return Err(Error::WalletLocked);
+        };
+        let mut restore = super::orchestrator::StateRestoreGuard {
+            slot: &mut self.state,
+            saved: Some(old_state),
+        };
+
+        let old_auth = AuthMethod::Password(old_password);
+        let (
+            _lock_guard,
+            existing_record,
+            reloaded_wallet,
+            tx,
+            pre_budget,
+            scope,
+            initial_gen,
+        ) = {
+            let (storage, wallet, identity) = match restore.saved.as_ref() {
+                Some(AppState::Unlocked {
+                    storage,
+                    wallet,
+                    identity,
+                    ..
+                }) => (storage, wallet, identity),
+                _ => unreachable!(),
+            };
+
+            let lock_guard = WalletLockGuard::new(storage)?;
+            let recovered = storage.recover_wallet_transaction(&old_auth)?;
+            storage.verify_password(old_password)?;
+
+            if old_password == new_password {
+                return Err(Error::ValidationFailed(
+                    "New password must differ from current password.".to_string(),
+                ));
+            }
+
+            let existing_record = storage
+                .load_seal(&old_auth)?
+                .ok_or(Error::App(crate::error::AppError::MissingLocalSeal))?;
+            if let Some(ref reason) = existing_record.lock_reason {
+                return Err(reason.to_error());
+            }
+
+            match existing_record.seal.verify_integrity(
+                &identity.user_id,
+                &identity.user_id,
+                &wallet.local_instance_id,
+            )? {
+                crate::models::seal::SealValidationResult::Valid => {}
+                crate::models::seal::SealValidationResult::DeviceMismatch { expected, actual } => {
+                    return Err(Error::App(crate::error::AppError::DeviceMismatch {
+                        message: format!(
+                            "Device Mismatch: wallet is bound to '{}', cannot change password from '{}'.",
+                            expected, actual
+                        ),
+                    }));
+                }
+                other => {
+                    return Err(Error::App(crate::error::AppError::SealIntegrityFailed {
+                        details: format!("{:?}", other),
+                    }));
+                }
+            }
+
+            let initial_gen = storage.read_generation()?;
+            let should_reload = recovered || initial_gen != wallet.loaded_generation;
+            let reloaded_wallet = if should_reload {
+                let local_instance_id = wallet.local_instance_id.clone();
+                let (mut fresh_wallet, _) =
+                    Wallet::load(storage, &old_auth, local_instance_id).map_err(|e| {
+                        Error::App(crate::error::AppError::ReloadFailed {
+                            reason: e.to_string(),
+                        })
+                    })?;
+                super::orchestrator::verify_loaded_or_raw_seal(storage, &old_auth, &fresh_wallet)?;
+                super::orchestrator::StateMergeHook::apply(wallet, &mut fresh_wallet);
+                Some(fresh_wallet)
+            } else {
+                super::orchestrator::verify_loaded_or_raw_seal(storage, &old_auth, wallet)?;
+                None
+            };
+
+            super::orchestrator::verify_storage_integrity_for_storage(
+                storage,
+                Some(&existing_record.seal),
+                &identity.user_id,
+            )?;
+
+            let scope = crate::storage::wallet_transaction::TransactionScope::CompanionOnly {
+                writes: Vec::new(),
+                deletes: Vec::new(),
+            };
+            let tx = storage.begin_wallet_transaction_scoped(
+                &old_auth,
+                &scope,
+                crate::storage::wallet_transaction::BudgetMode::Recovery,
+            )?;
+            let pre_budget = tx.pre_budget_snapshot();
+
+            (
+                lock_guard,
+                existing_record,
+                reloaded_wallet,
+                tx,
+                pre_budget,
+                scope,
+                initial_gen,
+            )
+        };
+
+        let Some(AppState::Unlocked {
+            mut storage,
+            mut wallet,
+            identity,
+            mut session_cache,
+            mut base_access_mode,
+        }) = restore.saved.take()
+        else {
+            unreachable!()
+        };
+        if let Some(fresh_wallet) = reloaded_wallet {
+            wallet = fresh_wallet;
+        }
+
+        let budget = crate::storage::wallet_transaction::BudgetMode::Recovery;
+        let persistence = (|| -> Result<(zeroize::Zeroizing<[u8; 32]>, u64), Error> {
+            let new_pw_key =
+                storage.rekey_profile_password_container(old_password, new_password)?;
+            let item_hashes = storage.get_all_item_hashes()?;
+            let integrity_record = StorageIntegrityRecord::create_record(
+                &identity,
+                &existing_record.seal,
+                item_hashes,
+            )?;
+            storage.save_integrity(&integrity_record)?;
+            let new_gen = storage.advance_generation(initial_gen)?;
+            storage.verify_scope_snapshot_budget(&scope, budget, pre_budget)?;
+            tx.commit(&storage)?;
+            Ok((new_pw_key, new_gen))
+        })();
+
+        match persistence {
+            Ok((new_pw_key, new_gen)) => {
+                wallet.loaded_generation = new_gen;
+                if let Err(err) = storage.wipe_secondary_auth_slot() {
+                    log::warn!(
+                        "Failed to remove secondary auth slot after password change: {}",
+                        err
+                    );
+                }
+                base_access_mode = AccessMode::Full;
+                session_cache = match session_cache {
+                    Some(prev) if !prev.is_expired() => Some(super::SessionCache {
+                        session_key: *new_pw_key,
+                        granted_mode: AccessMode::Full,
+                        session_duration: prev.session_duration,
+                        last_activity: Instant::now(),
+                    }),
+                    _ => None,
+                };
+                restore.saved = Some(AppState::Unlocked {
+                    storage,
+                    wallet,
+                    identity,
+                    session_cache,
+                    base_access_mode,
+                });
+                Ok(())
+            }
+            Err(Error::Storage(crate::StorageError::UncertainCommit {
+                reason,
+                transaction_id,
+                generation,
+            })) => {
+                let _ = tx.abort(&storage);
+                let _ = storage.wipe_secondary_auth_slot();
+                wallet.loaded_generation = generation;
+                session_cache = None;
+                base_access_mode = AccessMode::Full;
+                restore.saved = Some(AppState::Unlocked {
+                    storage,
+                    wallet,
+                    identity,
+                    session_cache,
+                    base_access_mode,
+                });
+                Err(Error::UncertainOutcome {
+                    reason,
+                    transaction_id,
+                    recovered_generation: generation,
+                })
+            }
+            Err(err) => {
+                let abort_res = tx.abort(&storage);
+                restore.saved = Some(AppState::Unlocked {
+                    storage,
+                    wallet,
+                    identity,
+                    session_cache,
+                    base_access_mode,
+                });
+                abort_res?;
+                Err(err)
+            }
+        }
+    }
+
     /// Deactivates the "remember password" feature immediately and clears the cached storage key from RAM.
     ///
     /// `AppService` remains `Unlocked` (read access works), demotes any temporary `Full` step-up back to
@@ -2087,5 +2306,70 @@ mod tests {
             ".creating sentinel must be removed once profile is committed"
         );
         assert_eq!(app.list_profiles().unwrap().len(), 1);
+    }
+
+    #[cfg(feature = "test-utils")]
+    #[test]
+    fn test_change_password_uncertain_commit_clears_session_and_wipes_secondary() {
+        struct EnvVarGuard(&'static str);
+        impl Drop for EnvVarGuard {
+            fn drop(&mut self) {
+                unsafe { std::env::remove_var(self.0) };
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let old_pw = "Uncertain-Pw-1!";
+        let new_pw = "Uncertain-Pw-2!";
+        let pin = "uncertain-pin-01";
+        let (mut app, profile) =
+            setup_service_with_profile(dir.path(), &ACTORS.alice, "UncertainPw", old_pw);
+        let exported_before = app
+            .export_mnemonic(old_pw)
+            .expect("export_mnemonic before must succeed")
+            .expect("retained mnemonic tuple must be present");
+
+        app.enable_secondary_auth(old_pw, pin, crate::SecondaryScope::DailyPay)
+            .unwrap();
+        app.unlock_session(old_pw, 300).unwrap();
+        assert!(app.is_session_active());
+
+        let res = {
+            let dir_str = dir.path().to_string_lossy().to_string();
+            unsafe { std::env::set_var("HMC_INJECT_COMMIT_DIR_FSYNC_FAIL", &dir_str) };
+            let guard = EnvVarGuard("HMC_INJECT_COMMIT_DIR_FSYNC_FAIL");
+            let outcome = app.change_password(old_pw, new_pw);
+            drop(guard);
+            outcome
+        };
+
+        match res {
+            Err(Error::UncertainOutcome {
+                reason,
+                recovered_generation,
+                ..
+            }) => {
+                assert!(reason.contains("directory fsync"));
+                assert!(recovered_generation > 0);
+            }
+            other => panic!("Expected Error::UncertainOutcome, got {other:?}"),
+        }
+        assert!(
+            !app.is_session_active(),
+            "UncertainOutcome must clear cached session"
+        );
+        assert_eq!(app.get_base_access_mode().unwrap(), AccessMode::Full);
+        assert!(
+            !app.has_secondary_auth(&profile.folder_name).unwrap(),
+            "UncertainOutcome must wipe secondary auth slot after commit rename succeeded"
+        );
+        assert_eq!(
+            app.export_mnemonic(new_pw).unwrap(),
+            Some(exported_before)
+        );
+        assert_eq!(
+            app.check_integrity(Some(new_pw)).unwrap(),
+            crate::models::storage_integrity::IntegrityReport::Valid
+        );
     }
 }
