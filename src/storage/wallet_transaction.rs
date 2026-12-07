@@ -985,12 +985,10 @@ impl WalletTransaction {
         let sync_res = (|| -> Result<(), StorageError> {
             #[cfg(all(test, feature = "test-utils"))]
             {
-                if let Ok(inject_target) = std::env::var("HMC_INJECT_COMMIT_DIR_FSYNC_FAIL") {
-                    if inject_target == "1" || dest.to_string_lossy().contains(&inject_target) {
-                        return Err(StorageError::Io(
-                            "injected directory fsync failure".to_string(),
-                        ));
-                    }
+                if should_inject_commit_dir_fsync_fail(&dest) {
+                    return Err(StorageError::Io(
+                        "injected directory fsync failure".to_string(),
+                    ));
                 }
             }
             if let Some(parent) = dest.parent() {
@@ -1019,6 +1017,50 @@ impl WalletTransaction {
     fn remove_journal(&self, storage: &FileStorage) -> Result<(), StorageError> {
         storage.remove_durable(JOURNAL)
     }
+}
+
+/// Scoped, thread-safe directory fsync fault injection for unit tests (`#[cfg(all(test, feature = "test-utils"))]`).
+#[cfg(all(test, feature = "test-utils"))]
+static COMMIT_DIR_FSYNC_FAULTS: std::sync::Mutex<Vec<(u64, String)>> =
+    std::sync::Mutex::new(Vec::new());
+#[cfg(all(test, feature = "test-utils"))]
+static NEXT_COMMIT_FSYNC_FAULT_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(all(test, feature = "test-utils"))]
+pub(crate) struct CommitDirFsyncFaultGuard {
+    id: u64,
+}
+
+#[cfg(all(test, feature = "test-utils"))]
+impl Drop for CommitDirFsyncFaultGuard {
+    fn drop(&mut self) {
+        if let Ok(mut list) = COMMIT_DIR_FSYNC_FAULTS.lock() {
+            list.retain(|(id, _)| *id != self.id);
+        }
+    }
+}
+
+#[cfg(all(test, feature = "test-utils"))]
+pub(crate) fn inject_commit_dir_fsync_fault(
+    path_substr: impl Into<String>,
+) -> CommitDirFsyncFaultGuard {
+    let id = NEXT_COMMIT_FSYNC_FAULT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut list = COMMIT_DIR_FSYNC_FAULTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    list.push((id, path_substr.into()));
+    CommitDirFsyncFaultGuard { id }
+}
+
+#[cfg(all(test, feature = "test-utils"))]
+fn should_inject_commit_dir_fsync_fail(dest: &Path) -> bool {
+    let dest_str = dest.to_string_lossy();
+    let list = COMMIT_DIR_FSYNC_FAULTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    list.iter()
+        .any(|(_, target)| target == "1" || dest_str.contains(target.as_str()))
 }
 
 /// Deterministic child-process barriers; physically absent from release builds.
@@ -1376,9 +1418,12 @@ mod tests {
 
         // Inject directory fsync failure on commit marker for this test directory only
         let test_dir_str = dir.path().to_string_lossy().to_string();
-        unsafe { std::env::set_var("HMC_INJECT_COMMIT_DIR_FSYNC_FAIL", &test_dir_str) };
-        let create_res = service.create_new_voucher(&standard, data, Some(PASSWORD));
-        unsafe { std::env::remove_var("HMC_INJECT_COMMIT_DIR_FSYNC_FAIL") };
+        let create_res = {
+            let fault_guard = inject_commit_dir_fsync_fault(&test_dir_str);
+            let res = service.create_new_voucher(&standard, data, Some(PASSWORD));
+            drop(fault_guard);
+            res
+        };
 
         // 1. Must return an explicit UncertainOutcome error, not an ordinary rollback error
         match create_res {

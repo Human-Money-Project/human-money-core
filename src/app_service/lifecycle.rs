@@ -1172,15 +1172,7 @@ impl AppService {
         };
 
         let old_auth = AuthMethod::Password(old_password);
-        let (
-            _lock_guard,
-            existing_record,
-            reloaded_wallet,
-            tx,
-            pre_budget,
-            scope,
-            initial_gen,
-        ) = {
+        let (_lock_guard, existing_record, reloaded_wallet, tx, pre_budget, scope, initial_gen) = {
             let (storage, wallet, identity) = match restore.saved.as_ref() {
                 Some(AppState::Unlocked {
                     storage,
@@ -1233,8 +1225,8 @@ impl AppService {
             let should_reload = recovered || initial_gen != wallet.loaded_generation;
             let reloaded_wallet = if should_reload {
                 let local_instance_id = wallet.local_instance_id.clone();
-                let (mut fresh_wallet, _) =
-                    Wallet::load(storage, &old_auth, local_instance_id).map_err(|e| {
+                let (mut fresh_wallet, _) = Wallet::load(storage, &old_auth, local_instance_id)
+                    .map_err(|e| {
                         Error::App(crate::error::AppError::ReloadFailed {
                             reason: e.to_string(),
                         })
@@ -2311,13 +2303,6 @@ mod tests {
     #[cfg(feature = "test-utils")]
     #[test]
     fn test_change_password_uncertain_commit_clears_session_and_wipes_secondary() {
-        struct EnvVarGuard(&'static str);
-        impl Drop for EnvVarGuard {
-            fn drop(&mut self) {
-                unsafe { std::env::remove_var(self.0) };
-            }
-        }
-
         let dir = tempdir().unwrap();
         let old_pw = "Uncertain-Pw-1!";
         let new_pw = "Uncertain-Pw-2!";
@@ -2336,8 +2321,7 @@ mod tests {
 
         let res = {
             let dir_str = dir.path().to_string_lossy().to_string();
-            unsafe { std::env::set_var("HMC_INJECT_COMMIT_DIR_FSYNC_FAIL", &dir_str) };
-            let guard = EnvVarGuard("HMC_INJECT_COMMIT_DIR_FSYNC_FAIL");
+            let guard = crate::storage::wallet_transaction::inject_commit_dir_fsync_fault(&dir_str);
             let outcome = app.change_password(old_pw, new_pw);
             drop(guard);
             outcome
@@ -2363,10 +2347,7 @@ mod tests {
             !app.has_secondary_auth(&profile.folder_name).unwrap(),
             "UncertainOutcome must wipe secondary auth slot after commit rename succeeded"
         );
-        assert_eq!(
-            app.export_mnemonic(new_pw).unwrap(),
-            Some(exported_before)
-        );
+        assert_eq!(app.export_mnemonic(new_pw).unwrap(), Some(exported_before));
         assert_eq!(
             app.check_integrity(Some(new_pw)).unwrap(),
             crate::models::storage_integrity::IntegrityReport::Valid

@@ -1259,8 +1259,11 @@ impl FileStorage {
             &container.password_kdf_salt,
         )?);
         let file_key = Zeroizing::new(
-            crypto::decrypt_data(&old_password_key, &container.password_wrapped_key_with_nonce)
-                .map_err(|_| StorageError::AuthenticationFailed)?,
+            crypto::decrypt_data(
+                &old_password_key,
+                &container.password_wrapped_key_with_nonce,
+            )
+            .map_err(|_| StorageError::AuthenticationFailed)?,
         );
         let vault_key = Zeroizing::new(
             crypto::decrypt_data(
@@ -1280,11 +1283,9 @@ impl FileStorage {
                     reason: e.to_string(),
                 }
             })?;
-        let new_pw_wrapped_vault_key =
-            crypto::encrypt_data(&new_password_key, &vault_key).map_err(|e| {
-                StorageError::EncryptionFailed {
-                    reason: e.to_string(),
-                }
+        let new_pw_wrapped_vault_key = crypto::encrypt_data(&new_password_key, &vault_key)
+            .map_err(|e| StorageError::EncryptionFailed {
+                reason: e.to_string(),
             })?;
 
         container.password_kdf_salt = new_pw_salt;

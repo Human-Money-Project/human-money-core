@@ -49,8 +49,13 @@ fn test_change_password_happy_path_unicode_rekeys_both_keys_and_wipes_secondary(
     let pin = "123456-pepper-secret";
 
     let (mut app, mnemonic, folder) = setup_profile(dir.path(), old_pw, "dev-alice", true);
-    app.save_blob(StorageTier::Sealed, "secret_note", b"hello-world", Some(old_pw))
-        .expect("seed sealed blob");
+    app.save_blob(
+        StorageTier::Sealed,
+        "secret_note",
+        b"hello-world",
+        Some(old_pw),
+    )
+    .expect("seed sealed blob");
     app.enable_secondary_auth(old_pw, pin, SecondaryScope::DailyPay)
         .expect("enable secondary auth");
     assert!(app.has_secondary_auth(&folder).unwrap());
@@ -70,8 +75,13 @@ fn test_change_password_happy_path_unicode_rekeys_both_keys_and_wipes_secondary(
     // 2. Storage generation advanced cleanly (and in-memory wallet generation stays synced for subsequent writes)
     let gen_after = fs_view.read_generation().expect("generation after");
     assert!(gen_after > gen_before);
-    app.save_blob(StorageTier::Sealed, "post_pw_change", b"synced", Some(new_pw))
-        .expect("subsequent save_blob after password change must use synchronized generation");
+    app.save_blob(
+        StorageTier::Sealed,
+        "post_pw_change",
+        b"synced",
+        Some(new_pw),
+    )
+    .expect("subsequent save_blob after password change must use synchronized generation");
 
     // 3. Passwords are NEVER trimmed: exact new_pw works, trimmed fails, old_pw fails
     let exported = app
@@ -293,24 +303,27 @@ fn test_change_password_fails_closed_on_fork_detected_and_integrity_violation() 
         "old password must still decrypt profile under ForkDetected lock, got: {old_pw_fork_err:?}"
     );
 
-    // Subcase B: Tampered storage_integrity.json fails closed with IntegrityViolation
+    // Subcase B: Tampered sealed blob fails closed with exact IntegrityViolation
     let dir_b = tempdir().unwrap();
     let (mut app_b, _, _) = setup_profile(dir_b.path(), pw, "dev-tamper", true);
     app_b
         .save_blob(StorageTier::Sealed, "item1", b"clean", Some(pw))
         .unwrap();
-    let profile_dir = dir_b.path().join(app_b.list_profiles().unwrap()[0].folder_name.clone());
-    fs::write(profile_dir.join("storage_integrity.json"), b"{bad json").unwrap();
+    let profile_dir = dir_b
+        .path()
+        .join(app_b.list_profiles().unwrap()[0].folder_name.clone());
+    let sealed_blob_path = profile_dir.join("generic_item1.enc");
+    let mut blob_bytes = fs::read(&sealed_blob_path).expect("sealed blob must exist");
+    blob_bytes.push(0xAA);
+    fs::write(&sealed_blob_path, &blob_bytes).unwrap();
 
     let integrity_err = app_b.change_password(pw, new_pw);
     assert!(
         matches!(
             integrity_err,
             Err(Error::Storage(StorageError::IntegrityViolation(_)))
-                | Err(Error::Storage(StorageError::InvalidFormat(_)))
-                | Err(Error::Storage(StorageError::Serialization(_)))
         ),
-        "Expected integrity/format rejection on tampered storage_integrity.json, got {integrity_err:?}"
+        "Expected exact IntegrityViolation on tampered sealed blob, got {integrity_err:?}"
     );
     // Old password still decrypts mnemonic vault untouched
     assert!(app_b.export_mnemonic(pw).is_ok());
