@@ -912,6 +912,8 @@ impl AppService {
                     trusted_guarantor_ids,
                 };
                 let mut all_new_qcs = Vec::new();
+                let mut new_qcs_by_tip: HashMap<String, Vec<humoco_proto::QuorumCertificate>> =
+                    HashMap::with_capacity(purchase.contexts.len());
                 let mut extra_finalized: std::collections::BTreeMap<
                     String,
                     std::collections::BTreeMap<String, String>,
@@ -924,7 +926,7 @@ impl AppService {
                     bundle.vouchers.iter().zip(purchase.contexts.iter())
                 {
                     let tip_tid = bs58::encode(ctx.target_child_lock).into_string();
-                    context_by_tip.insert(tip_tid, ctx);
+                    context_by_tip.insert(tip_tid.clone(), ctx);
                     let mut voucher_slots =
                         std::collections::HashSet::with_capacity(voucher_for_eval.transactions.len());
                     for tx in &voucher_for_eval.transactions {
@@ -979,7 +981,8 @@ impl AppService {
                             ));
                         }
                     };
-                    all_new_qcs.extend(new_qcs);
+                    all_new_qcs.extend(new_qcs.clone());
+                    new_qcs_by_tip.insert(tip_tid, new_qcs);
                     if let Some(init_t_id) = voucher_for_eval
                         .transactions
                         .first()
@@ -1067,7 +1070,13 @@ impl AppService {
                     return TransactionOutcome::Rollback(e);
                 }
 
-                let mut qc_merges: Vec<(String, AnchorManifest, [u8; 32])> = Vec::new();
+                type QcMergeItem = (
+                    String,
+                    AnchorManifest,
+                    [u8; 32],
+                    Vec<humoco_proto::QuorumCertificate>,
+                );
+                let mut qc_merges: Vec<QcMergeItem> = Vec::new();
                 for imported_id in &outcome.involved_vouchers {
                     let Some(voucher_instance) = wallet.voucher_store.vouchers.get(imported_id)
                     else {
@@ -1095,19 +1104,26 @@ impl AppService {
                         .last()
                         .map(|t| t.t_id.as_str());
                     if let Some(init_tx) = voucher_instance.voucher.transactions.first()
-                        && let Some(ctx) = tip_tid_opt.and_then(|t| context_by_tip.get(t))
+                        && let Some(tip_tid) = tip_tid_opt
+                        && let Some(ctx) = context_by_tip.get(tip_tid)
                     {
+                        let voucher_qcs =
+                            new_qcs_by_tip.get(tip_tid).cloned().unwrap_or_default();
                         qc_merges.push((
                             init_tx.t_id.clone(),
                             ctx.manifest.clone(),
                             ctx.anchor_id,
+                            voucher_qcs,
                         ));
                     }
                 }
-                for (init_t_id, manifest, anchor_id) in qc_merges {
-                    if let Err(err) =
-                        wallet.merge_and_prune_l2_qcs(&init_t_id, &all_new_qcs, &manifest, &anchor_id)
-                    {
+                for (init_t_id, manifest, anchor_id, voucher_qcs) in qc_merges {
+                    if let Err(err) = wallet.merge_and_prune_l2_qcs(
+                        &init_t_id,
+                        &voucher_qcs,
+                        &manifest,
+                        &anchor_id,
+                    ) {
                         return TransactionOutcome::Rollback(err);
                     }
                 }
@@ -2483,6 +2499,76 @@ mod tests {
                     "K2 atomicity: voucher #0 must NOT be imported when voucher #1 fails checkout"
                 );
                 assert!(!w.profile.l2_checkout_purchases["k2-multi-rb"].completed);
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn k2_multi_voucher_checkout_does_not_cross_pollinate_qcs() {
+        let mut fix = checkout_fixture();
+        let bundle = create_two_voucher_anchored_bundle(&mut fix);
+        let now_ms = crate::services::utils::current_unix_timestamp_ms();
+        let prepared = fix
+            .receiver
+            .prepare_multi_checkout_request_chunks(
+                "k2-multi-iso",
+                &bundle,
+                0,
+                now_ms,
+                &HashMap::new(),
+                Some(fix.receiver_pw),
+            )
+            .unwrap();
+        assert_eq!(prepared.len(), 2);
+        let mut receipts = sign_receipts(&fix, &prepared[0].0);
+        receipts.extend(sign_receipts(&fix, &prepared[1].0));
+        let trusted: Vec<LockPubKey> = fix
+            .server_keys
+            .iter()
+            .map(|k| k.verifying_key().to_bytes())
+            .collect();
+        let comp = fix
+            .receiver
+            .complete_multi_checkout_purchase_with_companions(
+                "k2-multi-iso",
+                &bundle,
+                &receipts,
+                &trusted,
+                &[],
+                std::slice::from_ref(&fix.guarantor_id),
+                &fix.standards,
+                now_ms + 50,
+                false,
+                &[],
+                Some(fix.receiver_pw),
+                |_, _| Ok(Vec::new()),
+            )
+            .unwrap();
+        assert!(comp.newly_committed);
+
+        fix.receiver
+            .with_wallet(|w| {
+                assert_eq!(w.voucher_store.vouchers.len(), 2);
+                for inst in w.voucher_store.vouchers.values() {
+                    let anchor_id = inst.voucher.layer2_anchor.expect("anchored voucher");
+                    let init_t_id = &inst.voucher.transactions[0].t_id;
+                    let tip_tx = inst.voucher.transactions.last().expect("tip tx");
+                    let tip_ds = l2_gateway::derive_challenge_tag_bytes(tip_tx).unwrap();
+                    let expected_slots =
+                        std::collections::BTreeSet::from([derive_slot(&anchor_id, &tip_ds)]);
+                    let stored_qcs = w
+                        .profile
+                        .l2_quorum_certificates
+                        .get(init_t_id)
+                        .expect("stored QCs for voucher");
+                    let stored_slots: std::collections::BTreeSet<[u8; 32]> =
+                        stored_qcs.iter().map(|qc| qc.slot).collect();
+                    assert_eq!(
+                        stored_slots, expected_slots,
+                        "voucher {init_t_id} must store only its own slot QCs without sibling cross-pollination"
+                    );
+                    assert_eq!(stored_qcs.len(), 1);
+                }
             })
             .unwrap();
     }
