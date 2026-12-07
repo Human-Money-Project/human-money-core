@@ -360,6 +360,7 @@ impl Wallet {
                         "Upstream double-spend detected via Sync Lock entry at transaction {}",
                         hop_tx.t_id
                     ),
+                    conflict_tx_id: Some(hop_tx.t_id.clone()),
                 },
             );
         }
@@ -709,19 +710,29 @@ impl Wallet {
         for (hop_pos, hop_tx) in matching_hops {
             let mut has_local_non_quarantined_owner = false;
             for inst in self.voucher_store.vouchers.values() {
-                let carries_branch = inst.voucher.transactions.iter().any(|tx| {
+                let Some(inst_hop_pos) = inst.voucher.transactions.iter().position(|tx| {
                     tx.t_id == hop_tx.t_id
                         && conflict_manager::tx_matches_proof_fork(
                             tx,
                             inst.voucher.non_redeemable_test_voucher,
                             proof,
                         )
-                });
-                if !carries_branch {
+                }) else {
                     continue;
-                }
-                if matches!(inst.status, VoucherStatus::Quarantined { .. }) {
-                    return false;
+                };
+                if let VoucherStatus::Quarantined { conflict_tx_id, .. } = &inst.status {
+                    let strictly_descendant_quarantine =
+                        conflict_tx_id.as_deref().is_some_and(|q_tid| {
+                            inst.voucher
+                                .transactions
+                                .iter()
+                                .position(|t| t.t_id == q_tid)
+                                .is_some_and(|q_pos| q_pos > inst_hop_pos)
+                        });
+                    if !strictly_descendant_quarantine {
+                        return false;
+                    }
+                    continue;
                 }
                 if inst.voucher.voucher_id == voucher.voucher_id
                     && matches!(inst.status, VoucherStatus::Active | VoucherStatus::Expired)

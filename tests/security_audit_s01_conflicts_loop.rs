@@ -703,6 +703,7 @@ fn s01_f9_get_proof_id_for_voucher_does_not_false_match_anonymous_stealth_vouche
             voucher: unrelated_voucher,
             status: VoucherStatus::Quarantined {
                 reason: "unrelated".into(),
+                conflict_tx_id: None,
             },
             local_instance_id: "stealth_lid".into(),
         },
@@ -2166,6 +2167,7 @@ fn s01_r2_double_victim_keeps_active_survivor_spendable_and_blocks_quarantined_b
             voucher: quarantined_voucher.clone(),
             status: VoucherStatus::Quarantined {
                 reason: "Double-spend fork duplicate".into(),
+                conflict_tx_id: None,
             },
             local_instance_id: "lid-quarantined".into(),
         },

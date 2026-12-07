@@ -421,6 +421,7 @@ fn test_get_proof_id_for_voucher_all_heuristics() {
                 voucher: v,
                 status: VoucherStatus::Quarantined {
                     reason: "test".to_string(),
+                    conflict_tx_id: None,
                 },
                 local_instance_id: local_id.to_string(),
             },

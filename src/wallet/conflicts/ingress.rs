@@ -1395,6 +1395,7 @@ impl Wallet {
                             {
                                 instance.status = VoucherStatus::Quarantined {
                                     reason: lose_reason.to_string(),
+                                    conflict_tx_id: Some(tx.t_id.clone()),
                                 };
                             }
                             if !matches!(prev_status, VoucherStatus::Quarantined { .. })
@@ -2717,16 +2718,19 @@ pub(crate) fn resolve_conflict_offline_with_protected(
                         } else {
                             VoucherStatus::Quarantined {
                                 reason: lose_reason.to_string(),
+                                conflict_tx_id: Some(tx.t_id.clone()),
                             }
                         }),
                         VoucherStatus::Expired => {
                             (!is_winner).then(|| VoucherStatus::Quarantined {
                                 reason: lose_reason.to_string(),
+                                conflict_tx_id: Some(tx.t_id.clone()),
                             })
                         }
                         VoucherStatus::Archived if terminal_archived && !is_winner => {
                             Some(VoucherStatus::Quarantined {
                                 reason: lose_reason.to_string(),
+                                conflict_tx_id: Some(tx.t_id.clone()),
                             })
                         }
                         VoucherStatus::PendingReconciliation { .. }
@@ -2736,6 +2740,7 @@ pub(crate) fn resolve_conflict_offline_with_protected(
                         {
                             Some(VoucherStatus::Quarantined {
                                 reason: lose_reason.to_string(),
+                                conflict_tx_id: Some(tx.t_id.clone()),
                             })
                         }
                         _ => None,

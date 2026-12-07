@@ -885,6 +885,7 @@ fn endorsement_overview_ignores_quarantined_redeem_and_deduplicates_multi_guaran
         quarantined.local_instance_id = "quarantined-losing-branch".to_string();
         quarantined.status = VoucherStatus::Quarantined {
             reason: "L2 double-spend losing branch".to_string(),
+            conflict_tx_id: None,
         };
         quarantined.voucher.transactions.push(Transaction {
             t_id: "tx-quarantined-redeem".to_string(),

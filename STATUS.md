@@ -3,10 +3,16 @@ project: human-money-core
 version: "0.6.0"
 phase: "active-development"
 health: "green"
-last_updated: "2026-12-05"
+last_updated: "2026-12-07"
 blocks: []
 blocked_by: []
 priority_tasks:
+  - id: "CORE-030"
+    title: "Phase 2 Hardening: Rolling Eviction Fix, Hop-Scoped Quarantine, Intent Rotation & Multi-Voucher Checkout"
+    status: "completed"
+    priority: "high"
+    depends_on: ["CORE-029"]
+    description: "Completed Phase 2 hardening across `human-money-core`: 1) Fixed non-local rolling eviction at `non_local_cap` with 0 local entries (`H9`) in `src/services/conflict_manager.rs` (`insert_foreign_fingerprint_with_rolling_eviction`) + 2 unit tests; 2) Added hop-scoped `conflict_tx_id: Option<String>` to `VoucherStatus::Quarantined` (`src/wallet/instance.rs` and all conflict/reconciliation/ingress constructors) and updated `Wallet::is_local_surviving_winner_with` (`H1`) so descendant Hop-3 split quarantine never blocks an independent Hop-1 winner sibling while preserving same-hop (`<=`) blocks + positive & negative counter-tests in `tests/phase1b_conflict_invariants.rs`; 3) Upgraded lagging intent manifests from `profile.l2_anchor_manifests` in `record_intent_server_receipts` (`H2+M3`) while pruning stale revision/quarter receipts in `propagate_l2_anchor_manifest` + rotation test in `src/app_service/l2_intents.rs`; 4) Added `ReceiveGreenCheckout.voucher_tip_t_id` matching init+tip `t_id` and generalized `CheckoutPurchase` + `AppService` (`begin_multi_checkout_purchase`, `prepare_multi_checkout_request_chunks`, atomic `complete_multi_checkout_purchase_with_companions`) to support 1..=N anchored vouchers (`K2`) + atomic multi-voucher & rollback tests in `src/app_service/checkout.rs`. Verified `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --offline -- -D warnings`, `cargo check --target wasm32-unknown-unknown --offline`, full `cargo nextest run --offline`, `scan_test_slop.py --diff HEAD`, and targeted `cargo mutants` (`H1` 5/5 caught, `H9` 6/6 non-macro mutants caught)."
   - id: "CORE-029"
     title: "Complete KISS Removal of Subaccount Prefix System (`1 Account = 1 Canonical did:key`)"
     status: "completed"

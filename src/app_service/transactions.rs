@@ -792,6 +792,7 @@ impl AppService {
                         &local_instance_id,
                         crate::wallet::instance::VoucherStatus::Quarantined {
                             reason: "Self-healing: Detected state inconsistency during guarantor claim attempt.".to_string(),
+                            conflict_tx_id: None,
                         },
                     );
                     TransactionOutcome::CommitAndReturnError(Error::DoubleSpendAttemptBlocked { local_instance_id })
@@ -855,6 +856,7 @@ impl AppService {
                             &local_instance_id,
                             crate::wallet::instance::VoucherStatus::Quarantined {
                                 reason: "Self-healing: Detected state inconsistency during transfer attempt.".to_string(),
+                                conflict_tx_id: None,
                             },
                         );
                         TransactionOutcome::CommitAndReturnError(
@@ -1063,6 +1065,9 @@ impl AppService {
                             v.transactions
                                 .first()
                                 .is_some_and(|t| t.t_id == gc.voucher_init_t_id)
+                                && v.transactions
+                                    .last()
+                                    .is_some_and(|t| t.t_id == gc.voucher_tip_t_id)
                         }) else {
                             return TransactionOutcome::Rollback(Error::Validation(
                                 crate::error::ValidationError::InvalidL2Proof,

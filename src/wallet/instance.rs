@@ -85,7 +85,10 @@ pub enum VoucherStatus {
     Archived,
     /// The voucher was locked due to a fatal validation error or a
     /// verified double-spend conflict. It can no longer be used.
-    Quarantined { reason: String },
+    Quarantined {
+        reason: String,
+        conflict_tx_id: Option<String>,
+    },
     /// The voucher was signed by the user as a third party (e.g. as guarantor or notary).
     /// The voucher does not belong to the user, but is archived as an audit log for
     /// social commitments entered into.

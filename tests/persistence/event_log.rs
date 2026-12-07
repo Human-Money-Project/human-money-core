@@ -128,6 +128,7 @@ fn test_status_transition_emits_event() {
             &local_id,
             human_money_core::wallet::instance::VoucherStatus::Quarantined {
                 reason: "Test Quarantine".to_string(),
+                conflict_tx_id: None,
             },
         );
     }

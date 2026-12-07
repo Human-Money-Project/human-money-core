@@ -529,6 +529,7 @@ fn test_v051_03_import_proof_never_resurrects_quarantined_or_archived_voucher() 
         branch_early.clone(),
         VoucherStatus::Quarantined {
             reason: "Prior Layer 2 Conflict Verdict".to_string(),
+            conflict_tx_id: None,
         },
     );
     let archived_winner_id = "inst_archived_winner".to_string();
@@ -553,7 +554,7 @@ fn test_v051_03_import_proof_never_resurrects_quarantined_or_archived_voucher() 
         ed25519_dalek::VerifyingKey::from_bytes(&offender_pt.compress().to_bytes()).unwrap();
     let offender_did = crypto::create_user_id(&offender_pk).unwrap();
     let fork_prev = tx_early.prev_hash.clone();
-    let mut proof = build_test_proof(&offender_did, &fork_prev, vec![tx_early, tx_late]);
+    let mut proof = build_test_proof(&offender_did, &fork_prev, vec![tx_early, tx_late.clone()]);
     proof.fingerprints = vec![fp_early, fp_late];
     conflict_manager::resign_proof_of_double_spend(&mut proof, &ACTORS.charlie.identity).unwrap();
 
@@ -570,6 +571,7 @@ fn test_v051_03_import_proof_never_resurrects_quarantined_or_archived_voucher() 
             .status,
         VoucherStatus::Quarantined {
             reason: "Prior Layer 2 Conflict Verdict".to_string(),
+            conflict_tx_id: None,
         },
         "Importing proof MUST NEVER resurrect a Quarantined voucher back to Active!"
     );
@@ -602,6 +604,7 @@ fn test_v051_03_import_proof_never_resurrects_quarantined_or_archived_voucher() 
             .status,
         VoucherStatus::Quarantined {
             reason: "Lost race in imported proof".to_string(),
+            conflict_tx_id: Some(tx_late.t_id.clone()),
         },
         "Positive baseline: Active losing branch must be quarantined when FullyVerified runs"
     );
@@ -716,6 +719,7 @@ fn test_v051_03_import_proof_disqualifies_epoch_backdated_transaction() {
     // Positive baseline: a valid earlier sibling >= predecessor floor DOES quarantine the honest branch.
     let mut control_wallet = setup_in_memory_wallet(alice);
     control_wallet.add_voucher_instance(instance_id.clone(), branch_honest, VoucherStatus::Active);
+    let tx_honest_tid = tx_honest.t_id.clone();
     let mut earlier_proof =
         build_test_proof(&offender, &fork_prev, vec![tx_honest, tx_valid_earlier]);
     earlier_proof.fingerprints = vec![fp_honest, fp_valid_earlier];
@@ -733,6 +737,7 @@ fn test_v051_03_import_proof_disqualifies_epoch_backdated_transaction() {
             .status,
         VoucherStatus::Quarantined {
             reason: "Lost race in imported proof".to_string(),
+            conflict_tx_id: Some(tx_honest_tid),
         },
         "Positive baseline: non-backdated earlier sibling >= predecessor floor must quarantine honest branch"
     );

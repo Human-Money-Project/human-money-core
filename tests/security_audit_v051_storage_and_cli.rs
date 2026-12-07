@@ -82,6 +82,7 @@ fn test_audit_07_05b_reconcile_rollback_preserves_quarantined_vouchers() {
         let instance = wallet_mut.voucher_store.vouchers.get_mut(&v_id1).unwrap();
         instance.status = VoucherStatus::Quarantined {
             reason: "Double spend conflict on L2".to_string(),
+            conflict_tx_id: None,
         };
     }
 

@@ -297,6 +297,7 @@ fn test_integration_detects_victim_role() {
         let instance = wallet.voucher_store.vouchers.get_mut(&alice_v_id).unwrap();
         instance.status = VoucherStatus::Quarantined {
             reason: "test".to_string(),
+            conflict_tx_id: None,
         };
     }
     service_alice

@@ -1312,6 +1312,7 @@ fn s01_r5_get_proof_id_for_voucher_prioritizes_tx_id_over_recipient_id() {
         v,
         VoucherStatus::Quarantined {
             reason: "test".into(),
+            conflict_tx_id: None,
         },
     );
 

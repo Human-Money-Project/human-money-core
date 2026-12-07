@@ -510,9 +510,9 @@ impl UserProfile {
         let previous_len = self.l2_checkout_purchases.len();
         self.l2_checkout_purchases.retain(|_, purchase| {
             if purchase.completed {
-                purchase.context.l2_deadline_ms > now_ms
+                purchase.max_l2_deadline_ms() > now_ms
             } else {
-                purchase.expires_at_ms > now_ms && purchase.context.l2_deadline_ms > now_ms
+                purchase.expires_at_ms > now_ms && purchase.min_l2_deadline_ms() > now_ms
             }
         });
         previous_len != self.l2_checkout_purchases.len()
@@ -524,7 +524,7 @@ impl UserProfile {
             .filter(|purchase| {
                 !purchase.completed
                     && purchase.expires_at_ms > now_ms
-                    && purchase.context.l2_deadline_ms > now_ms
+                    && purchase.min_l2_deadline_ms() > now_ms
             })
             .count()
     }
@@ -612,30 +612,30 @@ mod tests {
             "completed-expired".into(),
             CheckoutPurchase {
                 bundle_hash: [1u8; 32],
-                context: dummy_ctx(1_000),
+                contexts: vec![dummy_ctx(1_000)],
                 expires_at_ms: 500,
                 completed: true,
-                imported_local_instance_id: Some("loc-1".into()),
+                imported_local_instance_ids: vec!["loc-1".into()],
             },
         );
         profile.l2_checkout_purchases.insert(
             "completed-valid".into(),
             CheckoutPurchase {
                 bundle_hash: [2u8; 32],
-                context: dummy_ctx(5_000),
+                contexts: vec![dummy_ctx(5_000)],
                 expires_at_ms: 500,
                 completed: true,
-                imported_local_instance_id: Some("loc-2".into()),
+                imported_local_instance_ids: vec!["loc-2".into()],
             },
         );
         profile.l2_checkout_purchases.insert(
             "pending-expired".into(),
             CheckoutPurchase {
                 bundle_hash: [3u8; 32],
-                context: dummy_ctx(5_000),
+                contexts: vec![dummy_ctx(5_000)],
                 expires_at_ms: 900,
                 completed: false,
-                imported_local_instance_id: None,
+                imported_local_instance_ids: Vec::new(),
             },
         );
 

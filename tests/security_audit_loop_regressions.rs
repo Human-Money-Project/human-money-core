@@ -2296,7 +2296,7 @@ fn audit_p9_checkout_accepts_archived_guarantor_claim() {
                 .profile
                 .l2_checkout_purchases
                 .get("claim-pos-1")
-                .and_then(|p| p.imported_local_instance_id.as_ref())
+                .and_then(|p| p.imported_local_instance_ids.first())
                 .unwrap();
             let inst = w.voucher_store.vouchers.get(imported_id).unwrap();
             (

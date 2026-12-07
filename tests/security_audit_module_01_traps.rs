@@ -2567,14 +2567,17 @@ mod security_audit_module_01 {
             .unwrap()[0]
             .status
             .clone();
-        assert_eq!(
-            status_after,
-            human_money_core::VoucherStatus::Quarantined {
-                reason: "Lost offline race".to_string()
-            },
+        assert!(
+            matches!(
+                &status_after,
+                human_money_core::VoucherStatus::Quarantined {
+                    reason,
+                    conflict_tx_id: Some(_),
+                } if reason == "Lost offline race"
+            ),
             "ARCHITECTURAL INVARIANT: Signed gossip collisions MUST immediately \
              quarantine the losing branch to block double-spends in real-time \
-             without waiting for heavy transaction chains."
+             without waiting for heavy transaction chains. Got: {status_after:?}"
         );
     }
 

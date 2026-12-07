@@ -900,6 +900,7 @@ fn k3_13c_m4_archive_voucher_rollback_endorsed_and_endorsement_overview_invarian
                 draft_v,
                 VoucherStatus::Quarantined {
                     reason: "draft-ds".into(),
+                    conflict_tx_id: None,
                 },
             );
             w.add_voucher_instance(
@@ -921,6 +922,7 @@ fn k3_13c_m4_archive_voucher_rollback_endorsed_and_endorsement_overview_invarian
                 v_act.clone(),
                 VoucherStatus::Quarantined {
                     reason: "sibling-ds".into(),
+                    conflict_tx_id: None,
                 },
             );
         }

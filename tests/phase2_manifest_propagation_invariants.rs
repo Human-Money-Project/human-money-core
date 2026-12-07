@@ -547,8 +547,7 @@ fn test_receive_bundle_with_rev2_manifest_updates_pending_send_intents_and_drops
                     "#13b: obsolete Rev 1 receipt from removed server must be dropped"
                 );
                 assert_eq!(
-                    w.profile.l2_checkout_purchases["chk-1"]
-                        .context
+                    w.profile.l2_checkout_purchases["chk-1"].contexts[0]
                         .manifest
                         .revision,
                     2

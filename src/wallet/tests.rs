@@ -296,6 +296,7 @@ mod internal_logic {
                     // take precedence over any later heuristic race.
                     status: VoucherStatus::Quarantined {
                         reason: "L2 verdict".to_string(),
+                        conflict_tx_id: None,
                     },
                     local_instance_id: "local_verdict".to_string(),
                 },
@@ -321,7 +322,7 @@ mod internal_logic {
             assert!(
                 matches!(
                     &store.vouchers["local_verdict"].status,
-                    VoucherStatus::Quarantined { reason } if reason == "L2 verdict"
+                    VoucherStatus::Quarantined { reason, .. } if reason == "L2 verdict"
                 ),
                 "AUDIT-01-F15: an L2-adjudicated quarantine must not be \
                  reactivated to Active by a heuristic offline race"

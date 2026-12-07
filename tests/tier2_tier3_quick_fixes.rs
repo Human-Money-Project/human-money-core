@@ -1126,6 +1126,7 @@ fn fix_19b3_endorsement_overview_retains_quarantined_guarantees() {
             .unwrap()
             .status = VoucherStatus::Quarantined {
             reason: "creator double spend".into(),
+            conflict_tx_id: None,
         };
         bob_w.save(&mut storage, &bob_ident, &auth).unwrap();
         drop(bob_w);

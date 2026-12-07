@@ -2145,12 +2145,9 @@ pub(crate) fn insert_foreign_fingerprint_with_rolling_eviction(
         .values()
         .map(|v| v.len())
         .sum();
-    if !is_incoming_local
-        && total_foreign
-            >= MAX_TOTAL_FOREIGN_FINGERPRINTS.saturating_sub(MAX_LOCAL_CONFLICT_FOREIGN_RESERVE)
-    {
-        let non_local_cap =
-            MAX_TOTAL_FOREIGN_FINGERPRINTS.saturating_sub(MAX_LOCAL_CONFLICT_FOREIGN_RESERVE);
+    let non_local_cap =
+        MAX_TOTAL_FOREIGN_FINGERPRINTS.saturating_sub(MAX_LOCAL_CONFLICT_FOREIGN_RESERVE);
+    if !is_incoming_local {
         let non_local_count: usize = known_fingerprints
             .foreign_fingerprints
             .iter()
@@ -2161,38 +2158,43 @@ pub(crate) fn insert_foreign_fingerprint_with_rolling_eviction(
             })
             .count();
         if non_local_count >= non_local_cap {
-            let removed = trim_foreign_fingerprints(
+            if non_local_cap == 0 {
+                return false;
+            }
+            let needed = non_local_count
+                .saturating_sub(non_local_cap)
+                .saturating_add(1)
+                .min(non_local_count);
+            if trim_foreign_fingerprints(
                 known_fingerprints,
                 local_keys,
                 MAX_TOTAL_FOREIGN_FINGERPRINTS.saturating_sub(1),
-                None,
-            );
-            if removed == 0 {
+                Some(needed),
+            ) == 0
+            {
+                return false;
+            }
+        } else if total_foreign >= MAX_TOTAL_FOREIGN_FINGERPRINTS {
+            if non_local_count == 0
+                || trim_foreign_fingerprints(
+                    known_fingerprints,
+                    local_keys,
+                    MAX_TOTAL_FOREIGN_FINGERPRINTS.saturating_sub(1),
+                    None,
+                ) == 0
+            {
                 return false;
             }
         }
-    } else if total_foreign >= MAX_TOTAL_FOREIGN_FINGERPRINTS {
-        let non_local_count: usize = known_fingerprints
-            .foreign_fingerprints
-            .iter()
-            .flat_map(|(tag, bucket)| {
-                bucket.iter().filter(move |item| {
-                    !local_keys.contains(&(tag.clone(), item.non_redeemable_test_voucher))
-                })
-            })
-            .count();
-        if non_local_count == 0 && !is_incoming_local {
-            return false;
-        }
-        if trim_foreign_fingerprints(
+    } else if total_foreign >= MAX_TOTAL_FOREIGN_FINGERPRINTS
+        && trim_foreign_fingerprints(
             known_fingerprints,
             local_keys,
             MAX_TOTAL_FOREIGN_FINGERPRINTS.saturating_sub(1),
             None,
         ) == 0
-        {
-            return false;
-        }
+    {
+        return false;
     }
 
     known_fingerprints
@@ -2263,4 +2265,100 @@ pub fn decrypt_transaction_timestamp(
     let key = derive_timestamp_xor_key(transaction)?;
 
     Ok(encrypted_nanos ^ key)
+}
+
+#[cfg(test)]
+mod h9_rolling_eviction_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn make_fp(idx: usize, year: u32, is_test: bool) -> TransactionFingerprint {
+        TransactionFingerprint {
+            ds_tag: format!("ds_h9_{idx}"),
+            t_id: format!("t_h9_{idx}"),
+            commitment_c: format!("c_h9_{idx}"),
+            trap_p: "p_h9".to_string(),
+            sigma_c: "sc_h9".to_string(),
+            sigma_z_x: "zx_h9".to_string(),
+            sigma_z_h: "zh_h9".to_string(),
+            encrypted_timestamp: u128::try_from(idx).unwrap_or(0),
+            created_at_ms: 0,
+            sender_ephemeral_pub: "eph_h9".to_string(),
+            layer2_signature: "sig_h9".to_string(),
+            layer2_voucher_id: "vid_h9".to_string(),
+            privacy_guard_hash: String::new(),
+            deletable_at: format!("{year:04}-01-01T00:00:00Z"),
+            non_redeemable_test_voucher: is_test,
+        }
+    }
+
+    #[test]
+    fn h9_rolling_eviction_accepts_non_local_at_cap_with_zero_local_entries() {
+        let cap = MAX_TOTAL_FOREIGN_FINGERPRINTS - MAX_LOCAL_CONFLICT_FOREIGN_RESERVE;
+        let mut known = KnownFingerprints::default();
+        let local_keys: HashSet<(String, bool)> = HashSet::new();
+
+        for idx in 0..cap {
+            assert!(insert_foreign_fingerprint_with_rolling_eviction(
+                &mut known,
+                &local_keys,
+                make_fp(idx, 2030 + u32::try_from(idx % 50).unwrap_or(0), false),
+            ));
+        }
+
+        let oldest = make_fp(999_990, 2020, false);
+        assert!(insert_foreign_fingerprint_with_rolling_eviction(
+            &mut known,
+            &local_keys,
+            oldest.clone(),
+        ));
+        assert!(known.foreign_fingerprints.contains_key(&oldest.ds_tag));
+
+        // Incoming newest non-local MUST evict the single oldest non-local entry even with 0 local entries.
+        let newest = make_fp(999_991, 2099, false);
+        assert!(insert_foreign_fingerprint_with_rolling_eviction(
+            &mut known,
+            &local_keys,
+            newest.clone(),
+        ));
+        assert!(!known.foreign_fingerprints.contains_key(&oldest.ds_tag));
+        assert!(known.foreign_fingerprints.contains_key(&newest.ds_tag));
+        let total: usize = known.foreign_fingerprints.values().map(|v| v.len()).sum();
+        assert_eq!(total, cap);
+    }
+
+    #[test]
+    fn h9_rolling_eviction_preserves_local_reserve_when_non_local_floods() {
+        let cap = MAX_TOTAL_FOREIGN_FINGERPRINTS - MAX_LOCAL_CONFLICT_FOREIGN_RESERVE;
+        let mut known = KnownFingerprints::default();
+        let local_fp = make_fp(888_888, 2020, false);
+        let mut local_keys: HashSet<(String, bool)> = HashSet::new();
+        local_keys.insert((local_fp.ds_tag.clone(), false));
+
+        assert!(insert_foreign_fingerprint_with_rolling_eviction(
+            &mut known,
+            &local_keys,
+            local_fp.clone(),
+        ));
+        for idx in 0..cap {
+            assert!(insert_foreign_fingerprint_with_rolling_eviction(
+                &mut known,
+                &local_keys,
+                make_fp(idx, 2030 + u32::try_from(idx % 50).unwrap_or(0), false),
+            ));
+        }
+
+        let incoming_non_local = make_fp(999_992, 2099, false);
+        assert!(insert_foreign_fingerprint_with_rolling_eviction(
+            &mut known,
+            &local_keys,
+            incoming_non_local.clone(),
+        ));
+        assert!(known.foreign_fingerprints.contains_key(&local_fp.ds_tag));
+        assert!(
+            known
+                .foreign_fingerprints
+                .contains_key(&incoming_non_local.ds_tag)
+        );
+    }
 }

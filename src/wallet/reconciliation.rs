@@ -578,6 +578,7 @@ impl Wallet {
                         reason: format!(
                             "Upstream double-spend detected via Sync Lock entry at hop {hop_index}"
                         ),
+                        conflict_tx_id: Some(hop_tx.t_id.clone()),
                     },
                 );
             }

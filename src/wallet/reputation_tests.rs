@@ -298,6 +298,7 @@ mod tests {
             local_instance_id: "inst_1".to_string(),
             status: VoucherStatus::Quarantined {
                 reason: "Double Spend".to_string(),
+                conflict_tx_id: None,
             },
             ..Default::default()
         };

@@ -1768,6 +1768,7 @@ fn k1_09_receive_bundle_with_green_checkout_sets_pool2_before_conflict_check() {
         let gids = [ACTORS.male_guarantor.identity.user_id.clone()];
         let gc = ReceiveGreenCheckout {
             voucher_init_t_id: &v_win.transactions[0].t_id,
+            voucher_tip_t_id: &v_win.transactions.last().unwrap().t_id,
             manifest: &manifest,
             target_slot: &e3.slot,
             target_child_lock: &e3.child_lock,

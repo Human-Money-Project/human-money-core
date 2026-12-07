@@ -454,23 +454,27 @@ impl Wallet {
         let eff_committee = effective_manifest.committee().map_err(invalid)?;
 
         for purchase in self.profile.l2_checkout_purchases.values_mut() {
-            if !purchase.completed && purchase.context.anchor_id == anchor_id {
-                match AnchorManifest::merge_verified_pair(
-                    &anchor_id,
-                    Some(&purchase.context.manifest),
-                    Some(&effective_manifest),
-                ) {
-                    Ok(Some(merged)) => {
-                        if merged != purchase.context.manifest {
-                            purchase.context.manifest = merged;
-                            changed = true;
+            if !purchase.completed {
+                for ctx in &mut purchase.contexts {
+                    if ctx.anchor_id == anchor_id {
+                        match AnchorManifest::merge_verified_pair(
+                            &anchor_id,
+                            Some(&ctx.manifest),
+                            Some(&effective_manifest),
+                        ) {
+                            Ok(Some(merged)) => {
+                                if merged != ctx.manifest {
+                                    ctx.manifest = merged;
+                                    changed = true;
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(reason) => {
+                                return Err(invalid(&format!(
+                                    "Conflicting AnchorManifest on checkout purchase: {reason}"
+                                )));
+                            }
                         }
-                    }
-                    Ok(None) => {}
-                    Err(reason) => {
-                        return Err(invalid(&format!(
-                            "Conflicting AnchorManifest on checkout purchase: {reason}"
-                        )));
                     }
                 }
             }
@@ -490,6 +494,7 @@ impl Wallet {
                                 intent.collected_receipts.retain(|r| {
                                     eff_committee.contains(&r.lock_pub)
                                         && r.manifest_revision == merged.revision
+                                        && r.retain_until_quarter == merged.retain_until_quarter
                                 });
                             }
                             intent.manifest = merged;

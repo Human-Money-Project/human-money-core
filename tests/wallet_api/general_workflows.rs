@@ -736,6 +736,7 @@ fn api_wallet_transfer_inactive_voucher() {
         .unwrap();
     instance.status = VoucherStatus::Quarantined {
         reason: "test".to_string(),
+        conflict_tx_id: None,
     };
 
     let request = human_money_core::wallet::MultiTransferRequest {
@@ -934,6 +935,7 @@ fn api_wallet_query_total_balance() {
         "200",
         VoucherStatus::Quarantined {
             reason: "test".to_string(),
+            conflict_tx_id: None,
         },
         minuto_standard,
     ); // Ignored

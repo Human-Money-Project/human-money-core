@@ -1339,6 +1339,7 @@ fn f6_receive_bundle_with_companions_propagates_manifest_conflict_error() {
         let gids = [ACTORS.male_guarantor.identity.user_id.clone()];
         let gc = ReceiveGreenCheckout {
             voucher_init_t_id: &v0.transactions[0].t_id,
+            voucher_tip_t_id: &v1.transactions.last().unwrap().t_id,
             manifest: &rev2_b,
             target_slot: &e1.slot,
             target_child_lock: &e1.child_lock,
@@ -1448,6 +1449,7 @@ fn r2_1_gate4_rejects_cross_realm_test_proof_colliding_with_live_ds_tag_despite_
                 voucher: decoy_v,
                 status: VoucherStatus::Quarantined {
                     reason: "unsolicited".into(),
+                    conflict_tx_id: None,
                 },
             },
         );

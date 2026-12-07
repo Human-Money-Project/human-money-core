@@ -291,6 +291,7 @@ pub enum VoucherReconciliationResult {
 #[derive(Debug)]
 pub struct ReceiveGreenCheckout<'a> {
     pub voucher_init_t_id: &'a str,
+    pub voucher_tip_t_id: &'a str,
     pub manifest: &'a AnchorManifest,
     pub target_slot: &'a [u8; 32],
     pub target_child_lock: &'a [u8; 32],

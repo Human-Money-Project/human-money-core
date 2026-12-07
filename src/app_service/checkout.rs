@@ -49,10 +49,28 @@ pub struct CheckoutChallengeContext {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CheckoutPurchase {
     pub bundle_hash: [u8; 32],
-    pub context: CheckoutChallengeContext,
+    pub contexts: Vec<CheckoutChallengeContext>,
     pub expires_at_ms: u64,
     pub completed: bool,
-    pub imported_local_instance_id: Option<String>,
+    pub imported_local_instance_ids: Vec<String>,
+}
+
+impl CheckoutPurchase {
+    pub fn min_l2_deadline_ms(&self) -> u64 {
+        self.contexts
+            .iter()
+            .map(|c| c.l2_deadline_ms)
+            .min()
+            .unwrap_or(0)
+    }
+
+    pub fn max_l2_deadline_ms(&self) -> u64 {
+        self.contexts
+            .iter()
+            .map(|c| c.l2_deadline_ms)
+            .max()
+            .unwrap_or(0)
+    }
 }
 
 /// Stable purchase identity lets a PoS distinguish idempotent completion from a
@@ -135,13 +153,18 @@ impl AppService {
                     return Err(invalid("purchase ID already binds another bundle"));
                 }
                 if purchase.completed {
-                    if let Some(ref local_id) = purchase.imported_local_instance_id
-                        && let Some(instance) = wallet.voucher_store.vouchers.get(local_id)
-                        && matches!(
-                            instance.status,
-                            crate::wallet::instance::VoucherStatus::Quarantined { .. }
-                        )
-                    {
+                    if purchase.imported_local_instance_ids.iter().any(|local_id| {
+                        wallet
+                            .voucher_store
+                            .vouchers
+                            .get(local_id)
+                            .is_some_and(|instance| {
+                                matches!(
+                                    instance.status,
+                                    crate::wallet::instance::VoucherStatus::Quarantined { .. }
+                                )
+                            })
+                    }) {
                         return Err(invalid("imported purchase voucher was quarantined"));
                     }
                     return Ok(Some(completed_checkout_completion(purchase_id)));
@@ -152,7 +175,7 @@ impl AppService {
     }
 
     /// Creates and durably installs one unpredictable recipient challenge bound to
-    /// the exact encrypted L1 bundle, its `AnchorManifest`, and purchase ID.
+    /// the single-voucher encrypted L1 bundle, its `AnchorManifest`, and purchase ID.
     pub fn begin_checkout_purchase(
         &mut self,
         purchase_id: &str,
@@ -160,6 +183,25 @@ impl AppService {
         now_ms: u64,
         password: Option<&str>,
     ) -> Result<CheckoutChallengeContext, Error> {
+        let mut contexts =
+            self.begin_multi_checkout_purchase(purchase_id, bundle_data, now_ms, password)?;
+        if contexts.len() != 1 {
+            return Err(invalid(
+                "automatic checkout requires one voucher addressed to this recipient",
+            ));
+        }
+        Ok(contexts.remove(0))
+    }
+
+    /// Creates and durably installs unpredictable recipient challenges bound to all
+    /// vouchers (`1..=N`) in an encrypted L1 bundle, their manifests, and purchase ID.
+    pub fn begin_multi_checkout_purchase(
+        &mut self,
+        purchase_id: &str,
+        bundle_data: &[u8],
+        now_ms: u64,
+        password: Option<&str>,
+    ) -> Result<Vec<CheckoutChallengeContext>, Error> {
         self.require_access_mode(crate::storage::AccessMode::ReceiveOnly, password)?;
         if purchase_id.is_empty()
             || purchase_id.len() > 128
@@ -182,61 +224,67 @@ impl AppService {
                         return Err(invalid("purchase ID already binds another bundle"));
                     }
                     if purchase.completed {
-                        return Ok(purchase.context.clone());
+                        return Ok(purchase.contexts);
                     }
-                    let anchor_hex = hex::encode(purchase.context.anchor_id);
-                    let cached_manifest = wallet
-                        .profile
-                        .l2_anchor_manifests
-                        .get(&anchor_hex)
-                        .filter(|m| m.verify_anchor_id(&purchase.context.anchor_id).is_ok())
-                        .cloned();
-                    let upgraded_manifest = if let Some(cached) = cached_manifest {
-                        let merged = AnchorManifest::merge_verified_pair(
-                            &purchase.context.anchor_id,
-                            Some(&purchase.context.manifest),
-                            Some(&cached),
-                        )
-                        .map_err(|e| invalid(&format!("conflicting AnchorManifest: {e}")))?;
-                        merged.filter(|m| m != &purchase.context.manifest)
-                    } else {
-                        None
-                    };
+                    let mut contexts = purchase.contexts;
+                    let mut upgraded_any = false;
+                    for ctx in &mut contexts {
+                        let anchor_hex = hex::encode(ctx.anchor_id);
+                        let cached_manifest = wallet
+                            .profile
+                            .l2_anchor_manifests
+                            .get(&anchor_hex)
+                            .filter(|m| m.verify_anchor_id(&ctx.anchor_id).is_ok())
+                            .cloned();
+                        if let Some(cached) = cached_manifest {
+                            let merged = AnchorManifest::merge_verified_pair(
+                                &ctx.anchor_id,
+                                Some(&ctx.manifest),
+                                Some(&cached),
+                            )
+                            .map_err(|e| invalid(&format!("conflicting AnchorManifest: {e}")))?;
+                            if let Some(newer) = merged.filter(|m| m != &ctx.manifest) {
+                                ctx.manifest = newer;
+                                upgraded_any = true;
+                            }
+                        }
+                    }
 
-                    if now_ms < purchase.expires_at_ms && now_ms < purchase.context.l2_deadline_ms {
-                        if let Some(newer) = upgraded_manifest {
+                    let min_deadline = contexts
+                        .iter()
+                        .map(|c| c.l2_deadline_ms)
+                        .min()
+                        .unwrap_or(0);
+                    if now_ms < purchase.expires_at_ms && now_ms < min_deadline {
+                        if upgraded_any {
                             let stored = wallet
                                 .profile
                                 .l2_checkout_purchases
                                 .get_mut(purchase_id)
                                 .ok_or_else(|| invalid("purchase disappeared"))?;
-                            stored.context.manifest = newer;
+                            stored.contexts = contexts.clone();
                             mutated = true;
-                            return Ok(stored.context.clone());
                         }
-                        return Ok(purchase.context.clone());
+                        return Ok(contexts);
                     }
-                    if now_ms >= purchase.context.l2_deadline_ms {
+                    if now_ms >= min_deadline {
                         return Err(invalid("purchase root expired"));
                     }
-                    let nonce = generate_recipient_nonce(Some(purchase.context.recipient_nonce))?;
+                    for ctx in &mut contexts {
+                        ctx.recipient_nonce = generate_recipient_nonce(Some(ctx.recipient_nonce))?;
+                    }
                     let expires_at_ms = now_ms
                         .saturating_add(CHECKOUT_CHALLENGE_TTL_MS)
-                        .min(purchase.context.l2_deadline_ms);
-                    let mut context = purchase.context;
-                    context.recipient_nonce = nonce;
-                    if let Some(newer) = upgraded_manifest {
-                        context.manifest = newer;
-                    }
+                        .min(min_deadline);
                     let stored = wallet
                         .profile
                         .l2_checkout_purchases
                         .get_mut(purchase_id)
                         .ok_or_else(|| invalid("purchase disappeared"))?;
-                    stored.context = context.clone();
+                    stored.contexts = contexts.clone();
                     stored.expires_at_ms = expires_at_ms;
                     mutated = true;
-                    return Ok(context);
+                    return Ok(contexts);
                 }
                 pruned = wallet.profile.prune_expired_checkout_purchases(now_ms);
                 if wallet.profile.active_checkout_purchase_count(now_ms)
@@ -245,12 +293,11 @@ impl AppService {
                     return Err(invalid("purchase capacity exhausted"));
                 }
                 let bundle = bundle_processor::open_and_verify_bundle(identity, bundle_data)?;
-                if bundle.recipient_id != identity.user_id || bundle.vouchers.len() != 1 {
+                if bundle.recipient_id != identity.user_id || bundle.vouchers.is_empty() {
                     return Err(invalid(
-                        "automatic checkout requires one voucher addressed to this recipient",
+                        "automatic checkout requires one or more vouchers addressed to this recipient",
                     ));
                 }
-                let voucher = &bundle.vouchers[0];
                 if let crate::models::conflict::TrustStatus::KnownOffender(proof_id) =
                     wallet.check_reputation(&bundle.sender_id)
                 {
@@ -259,230 +306,282 @@ impl AppService {
                         proof_id,
                     });
                 }
-                // DESIGN INTENT (not a vulnerability): Like ingress, checkout hard-blocks KnownOffender
-                // sender/creator while leaving secondary guarantor reputation as a social WoT warning.
-                if !voucher
-                    .is_incoming_guarantor_claim_for(&wallet.profile.user_id, &bundle.sender_id)
-                    && let Some(creator_id) = &voucher.creator_profile.id
-                    && let crate::models::conflict::TrustStatus::KnownOffender(proof_id) =
-                        wallet.check_reputation(creator_id)
-                {
-                    return Err(Error::KnownOffenderTransactionBlocked {
-                        id: creator_id.clone(),
-                        proof_id,
-                    });
-                }
-                let anchor_id = voucher.layer2_anchor.ok_or_else(|| {
-                    invalid("offline voucher (N=0) cannot use automatic online checkout")
-                })?;
-                let anchor_hex = hex::encode(anchor_id);
-                let cached_manifest = wallet
-                    .profile
-                    .l2_anchor_manifests
-                    .get(&anchor_hex)
-                    .filter(|m| m.verify_anchor_id(&anchor_id).is_ok())
-                    .cloned();
-                if bundle.anchor_manifests.contains_key(&anchor_hex)
-                    && bundle.anchor_manifest_for(&anchor_id).is_none()
-                {
-                    return Err(invalid("bundle contains invalid AnchorManifest sidecar"));
-                }
-                let sidecar_manifest = bundle.anchor_manifest_for(&anchor_id).cloned();
-                let manifest = AnchorManifest::merge_verified_pair(
-                    &anchor_id,
-                    cached_manifest.as_ref(),
-                    sidecar_manifest.as_ref(),
-                )
-                .map_err(|e| invalid(&format!("conflicting AnchorManifest: {e}")))?
-                .ok_or_else(|| invalid("bundle missing AnchorManifest sidecar"))?;
 
-                l2_gateway::verify_voucher_l2_retention_coverage(voucher, &manifest)?;
-                let init = voucher
-                    .transactions
-                    .first()
-                    .ok_or_else(|| invalid("purchase root missing"))?;
-                let init_deletable_at_ms = crate::services::utils::parse_timestamp_ms(
-                    init.deletable_at
-                        .as_deref()
-                        .ok_or_else(|| invalid("init transaction missing deletable_at"))?,
-                )?;
-                let last = voucher
-                    .transactions
-                    .last()
-                    .ok_or_else(|| invalid("purchase transaction missing"))?;
-
-                // Validate any carried QuorumCertificates (0..m) against their exact declared committee revision.
-                for qc in &bundle.quorum_certificates {
-                    if qc
-                        .verify_for_historical_revision(&manifest, &anchor_id)
-                        .is_err()
+                let mut causal_indices = Vec::with_capacity(bundle.vouchers.len());
+                let mut manifests_by_anchor: HashMap<[u8; 32], AnchorManifest> = HashMap::new();
+                for voucher in &bundle.vouchers {
+                    // DESIGN INTENT (not a vulnerability): Like ingress, checkout hard-blocks KnownOffender
+                    // sender/creator while leaving secondary guarantor reputation as a social WoT warning.
+                    if !voucher
+                        .is_incoming_guarantor_claim_for(&wallet.profile.user_id, &bundle.sender_id)
+                        && let Some(creator_id) = &voucher.creator_profile.id
+                        && let crate::models::conflict::TrustStatus::KnownOffender(proof_id) =
+                            wallet.check_reputation(creator_id)
                     {
+                        return Err(Error::KnownOffenderTransactionBlocked {
+                            id: creator_id.clone(),
+                            proof_id,
+                        });
+                    }
+                    let anchor_id = voucher.layer2_anchor.ok_or_else(|| {
+                        invalid("offline voucher (N=0) cannot use automatic online checkout")
+                    })?;
+                    let anchor_hex = hex::encode(anchor_id);
+                    let cached_manifest = wallet
+                        .profile
+                        .l2_anchor_manifests
+                        .get(&anchor_hex)
+                        .filter(|m| m.verify_anchor_id(&anchor_id).is_ok())
+                        .cloned();
+                    if bundle.anchor_manifests.contains_key(&anchor_hex)
+                        && bundle.anchor_manifest_for(&anchor_id).is_none()
+                    {
+                        return Err(invalid("bundle contains invalid AnchorManifest sidecar"));
+                    }
+                    let sidecar_manifest = bundle.anchor_manifest_for(&anchor_id).cloned();
+                    let merged = AnchorManifest::merge_verified_pair(
+                        &anchor_id,
+                        cached_manifest.as_ref(),
+                        sidecar_manifest.as_ref(),
+                    )
+                    .map_err(|e| invalid(&format!("conflicting AnchorManifest: {e}")))?
+                    .ok_or_else(|| invalid("bundle missing AnchorManifest sidecar"))?;
+                    if let Some(prev) = manifests_by_anchor.get(&anchor_id) {
+                        let combined = AnchorManifest::merge_verified_pair(
+                            &anchor_id,
+                            Some(prev),
+                            Some(&merged),
+                        )
+                        .map_err(|e| invalid(&format!("conflicting AnchorManifest: {e}")))?
+                        .unwrap_or(merged);
+                        manifests_by_anchor.insert(anchor_id, combined);
+                    } else {
+                        manifests_by_anchor.insert(anchor_id, merged);
+                    }
+                    causal_indices.push(crate::services::l2_causality::VoucherCausalIndex::new(
+                        voucher,
+                    )?);
+                }
+
+                // Validate every QuorumCertificate in the bundle against at least one voucher's anchor manifest.
+                for qc in &bundle.quorum_certificates {
+                    if !manifests_by_anchor.iter().any(|(aid, manifest)| {
+                        qc.verify_for_historical_revision(manifest, aid).is_ok()
+                    }) {
                         return Err(invalid(
                             "QuorumCertificate invalid for declared committee revision",
                         ));
                     }
                 }
-
-                // Validate every CausalOutputProof present in the bundle once using VoucherCausalIndex
-                // (even if its hop is QC-confirmed), then only verify additional cached wallet proofs
-                // for required frontier hops.
-                let causal_index = crate::services::l2_causality::VoucherCausalIndex::new(voucher)?;
+                // Validate every CausalOutputProof in the bundle against at least one voucher.
                 for (t_id, proof) in &bundle.causal_outputs {
-                    if !causal_index.validate_output_proof_by_id(t_id, proof)? {
+                    let mut validated = false;
+                    for causal_index in &causal_indices {
+                        if causal_index.validate_output_proof_by_id(t_id, proof)? {
+                            validated = true;
+                            break;
+                        }
+                    }
+                    if !validated {
                         return Err(invalid("bundle contains unknown CausalOutputProof"));
                     }
                 }
 
-                // Merge bundle + cached wallet sidecars once, then require valid proofs for every hop
-                // from the earliest unconfirmed frontier (clamped to terminal hop) onward.
-                let sidecars = l2_gateway::merge_verified_voucher_l2_sidecars(
-                    voucher,
-                    &anchor_id,
-                    &manifest,
-                    &bundle,
-                    Some(&wallet.profile),
-                );
-                let first_unconfirmed = l2_gateway::first_unconfirmed_hop_index(
-                    voucher,
-                    &manifest,
-                    &sidecars.quorum_certificates,
-                )?;
-                let required_from =
-                    first_unconfirmed.min(voucher.transactions.len().saturating_sub(1));
-                for tx in &voucher.transactions[required_from..] {
-                    let proof = sidecars
-                        .causal_outputs
-                        .get(&tx.t_id)
-                        .ok_or_else(|| invalid("bundle missing CausalOutputProof for hop"))?;
-                    if bundle.causal_outputs.get(&tx.t_id) == Some(proof) {
-                        continue;
+                let mut contexts = Vec::with_capacity(bundle.vouchers.len());
+                let mut tracked_propagations: HashMap<[u8; 32], AnchorManifest> = HashMap::new();
+                for (voucher, causal_index) in bundle.vouchers.iter().zip(causal_indices.iter()) {
+                    let anchor_id = voucher.layer2_anchor.expect("checked above");
+                    let manifest = manifests_by_anchor[&anchor_id].clone();
+                    l2_gateway::verify_voucher_l2_retention_coverage(voucher, &manifest)?;
+                    let init = voucher
+                        .transactions
+                        .first()
+                        .ok_or_else(|| invalid("purchase root missing"))?;
+                    let init_deletable_at_ms = crate::services::utils::parse_timestamp_ms(
+                        init.deletable_at
+                            .as_deref()
+                            .ok_or_else(|| invalid("init transaction missing deletable_at"))?,
+                    )?;
+                    let last = voucher
+                        .transactions
+                        .last()
+                        .ok_or_else(|| invalid("purchase transaction missing"))?;
+
+                    let sidecars = l2_gateway::merge_verified_voucher_l2_sidecars(
+                        voucher,
+                        &anchor_id,
+                        &manifest,
+                        &bundle,
+                        Some(&wallet.profile),
+                    );
+                    let first_unconfirmed = l2_gateway::first_unconfirmed_hop_index(
+                        voucher,
+                        &manifest,
+                        &sidecars.quorum_certificates,
+                    )?;
+                    let required_from =
+                        first_unconfirmed.min(voucher.transactions.len().saturating_sub(1));
+                    for tx in &voucher.transactions[required_from..] {
+                        let proof = sidecars
+                            .causal_outputs
+                            .get(&tx.t_id)
+                            .ok_or_else(|| invalid("bundle missing CausalOutputProof for hop"))?;
+                        if bundle.causal_outputs.get(&tx.t_id) == Some(proof) {
+                            continue;
+                        }
+                        causal_index.validate_output_proof(tx, proof)?;
                     }
-                    causal_index.validate_output_proof(tx, proof)?;
+
+                    let target_ds_tag = l2_gateway::derive_challenge_tag_bytes(last)?;
+                    let target_slot = derive_slot(&anchor_id, &target_ds_tag);
+                    let target_child_lock =
+                        crate::services::crypto::decode_bs58_fixed::<32>(&last.t_id, "last.t_id")?;
+                    let last_idx = voucher.transactions.len() - 1;
+                    let root_mig_sig = if last_idx == 0 {
+                        sidecars.init_mig_sig
+                    } else {
+                        None
+                    };
+                    let target_entry_hash = l2_gateway::build_hop_lock_entry(
+                        voucher,
+                        last_idx,
+                        &sidecars.causal_outputs,
+                        root_mig_sig,
+                        0,
+                    )?
+                    .entry_hash()
+                    .map_err(invalid)?;
+                    let l2_deadline_ms = l2_gateway::compute_l2_deadline_ms(
+                        voucher,
+                        &identity.user_id,
+                        Some(&manifest),
+                    )?;
+                    if l2_deadline_ms <= now_ms {
+                        return Err(invalid("purchase root expired"));
+                    }
+
+                    let nonce = generate_recipient_nonce(None)?;
+                    let context = CheckoutChallengeContext {
+                        anchor_id,
+                        target_slot,
+                        target_child_lock,
+                        target_entry_hash,
+                        recipient_nonce: nonce,
+                        init_deletable_at_ms,
+                        manifest,
+                        l2_deadline_ms,
+                    };
+                    let anchor_hex = hex::encode(anchor_id);
+                    let cached_manifest = wallet.profile.l2_anchor_manifests.get(&anchor_hex);
+                    let anchor_already_tracked = cached_manifest.is_some()
+                        || wallet
+                            .profile
+                            .l2_send_intents
+                            .values()
+                            .any(|i| i.anchor_id == anchor_id)
+                        || wallet
+                            .voucher_store
+                            .vouchers
+                            .values()
+                            .any(|v| v.voucher.layer2_anchor == Some(anchor_id));
+                    if anchor_already_tracked && Some(&context.manifest) != cached_manifest {
+                        tracked_propagations.insert(anchor_id, context.manifest.clone());
+                    }
+                    contexts.push(context);
                 }
 
-                let target_ds_tag = l2_gateway::derive_challenge_tag_bytes(last)?;
-                let target_slot = derive_slot(&anchor_id, &target_ds_tag);
-                let target_child_lock =
-                    crate::services::crypto::decode_bs58_fixed::<32>(&last.t_id, "last.t_id")?;
-                let last_idx = voucher.transactions.len() - 1;
-                let root_mig_sig = if last_idx == 0 {
-                    sidecars.init_mig_sig
-                } else {
-                    None
-                };
-                let target_entry_hash = l2_gateway::build_hop_lock_entry(
-                    voucher,
-                    last_idx,
-                    &sidecars.causal_outputs,
-                    root_mig_sig,
-                    0,
-                )?
-                .entry_hash()
-                .map_err(invalid)?;
-                let l2_deadline_ms = l2_gateway::compute_l2_deadline_ms(
-                    voucher,
-                    &identity.user_id,
-                    Some(&manifest),
-                )?;
-                if l2_deadline_ms <= now_ms {
-                    return Err(invalid("purchase root expired"));
+                for (anchor_id, prop_manifest) in tracked_propagations {
+                    wallet.propagate_l2_anchor_manifest(anchor_id, prop_manifest)?;
                 }
-
-                let nonce = generate_recipient_nonce(None)?;
-                let context = CheckoutChallengeContext {
-                    anchor_id,
-                    target_slot,
-                    target_child_lock,
-                    target_entry_hash,
-                    recipient_nonce: nonce,
-                    init_deletable_at_ms,
-                    manifest,
-                    l2_deadline_ms,
-                };
-                let anchor_already_tracked = cached_manifest.is_some()
-                    || wallet
-                        .profile
-                        .l2_send_intents
-                        .values()
-                        .any(|i| i.anchor_id == anchor_id)
-                    || wallet
-                        .voucher_store
-                        .vouchers
-                        .values()
-                        .any(|v| v.voucher.layer2_anchor == Some(anchor_id));
-                if anchor_already_tracked && Some(&context.manifest) != cached_manifest.as_ref() {
-                    wallet.propagate_l2_anchor_manifest(anchor_id, context.manifest.clone())?;
-                }
+                let min_deadline = contexts
+                    .iter()
+                    .map(|c| c.l2_deadline_ms)
+                    .min()
+                    .unwrap_or(0);
                 wallet.profile.l2_checkout_purchases.insert(
                     purchase_id.into(),
                     CheckoutPurchase {
                         bundle_hash,
-                        context: context.clone(),
+                        contexts: contexts.clone(),
                         expires_at_ms: now_ms
                             .saturating_add(CHECKOUT_CHALLENGE_TTL_MS)
-                            .min(l2_deadline_ms),
+                            .min(min_deadline),
                         completed: false,
-                        imported_local_instance_id: None,
+                        imported_local_instance_ids: Vec::new(),
                     },
                 );
                 mutated = true;
-                Ok(context)
+                Ok(contexts)
             })();
             match result {
-                Ok(context) if mutated || pruned => TransactionOutcome::Commit(context),
-                Ok(context) => TransactionOutcome::Abort(context),
+                Ok(contexts) if mutated || pruned => TransactionOutcome::Commit(contexts),
+                Ok(contexts) => TransactionOutcome::Abort(contexts),
                 Err(error) if pruned => TransactionOutcome::CommitAndReturnError(error),
                 Err(error) => TransactionOutcome::Rollback(error),
             }
         })
     }
 
-    fn prepare_checkout_entries(
+    fn prepare_multi_checkout_entries(
         &mut self,
         purchase_id: &str,
         bundle_data: &[u8],
         pow_base_bits: u32,
         now_ms: u64,
         password: Option<&str>,
-    ) -> Result<PreparedCheckoutEntries, Error> {
+    ) -> Result<Vec<PreparedCheckoutEntries>, Error> {
         self.require_access_mode(crate::storage::AccessMode::ReceiveOnly, password)?;
-        let context = self.begin_checkout_purchase(purchase_id, bundle_data, now_ms, password)?;
-        let (bundle, sidecars) = self.with_unlocked_ref(|wallet, identity, _storage| {
+        let contexts =
+            self.begin_multi_checkout_purchase(purchase_id, bundle_data, now_ms, password)?;
+        let prepared_sidecars = self.with_unlocked_ref(|wallet, identity, _storage| {
             let bundle = bundle_processor::open_and_verify_bundle(identity, bundle_data)?;
-            if bundle.vouchers.len() != 1 {
-                return Err(invalid(
-                    "automatic checkout requires one voucher addressed to this recipient",
-                ));
+            if bundle.vouchers.len() != contexts.len() {
+                return Err(invalid("purchase context count mismatch"));
             }
-            let voucher = &bundle.vouchers[0];
-            let sidecars = l2_gateway::merge_verified_voucher_l2_sidecars(
-                voucher,
-                &context.anchor_id,
-                &context.manifest,
-                &bundle,
-                Some(&wallet.profile),
-            );
+            let sidecars: Vec<_> = bundle
+                .vouchers
+                .iter()
+                .zip(contexts.iter())
+                .map(|(voucher, context)| {
+                    l2_gateway::merge_verified_voucher_l2_sidecars(
+                        voucher,
+                        &context.anchor_id,
+                        &context.manifest,
+                        &bundle,
+                        Some(&wallet.profile),
+                    )
+                })
+                .collect();
             Ok((bundle, sidecars))
         })?;
-        let voucher = &bundle.vouchers[0];
-        let first_unconfirmed = l2_gateway::first_unconfirmed_hop_index(
-            voucher,
-            &context.manifest,
-            &sidecars.quorum_certificates,
-        )?;
-        let entries = l2_gateway::build_voucher_lock_batch_prefer_hop0(
-            voucher,
-            first_unconfirmed,
-            &sidecars.causal_outputs,
-            sidecars.init_mig_sig,
-            pow_base_bits,
-        )?;
-        Ok(PreparedCheckoutEntries {
-            context,
-            genesis_tickets: sidecars.genesis_tickets,
-            entries,
-            merged_qcs: sidecars.quorum_certificates,
-        })
+        let (bundle, sidecars_list) = prepared_sidecars;
+        let mut out = Vec::with_capacity(bundle.vouchers.len());
+        for ((voucher, context), sidecars) in bundle
+            .vouchers
+            .iter()
+            .zip(contexts.into_iter())
+            .zip(sidecars_list.into_iter())
+        {
+            let first_unconfirmed = l2_gateway::first_unconfirmed_hop_index(
+                voucher,
+                &context.manifest,
+                &sidecars.quorum_certificates,
+            )?;
+            let entries = l2_gateway::build_voucher_lock_batch_prefer_hop0(
+                voucher,
+                first_unconfirmed,
+                &sidecars.causal_outputs,
+                sidecars.init_mig_sig,
+                pow_base_bits,
+            )?;
+            out.push(PreparedCheckoutEntries {
+                context,
+                genesis_tickets: sidecars.genesis_tickets,
+                entries,
+                merged_qcs: sidecars.quorum_certificates,
+            });
+        }
+        Ok(out)
     }
 
     /// Prepares per-server `SyncLockBatchRequest` payloads (starting at hop 0 for lagging servers
@@ -529,13 +628,19 @@ impl AppService {
         known_head_receipts: &HashMap<LockPubKey, LockReceipt>,
         password: Option<&str>,
     ) -> Result<(CheckoutChallengeContext, Vec<CheckoutRequestWave>), Error> {
-        let prepared = self.prepare_checkout_entries(
+        let prepared_list = self.prepare_multi_checkout_entries(
             purchase_id,
             bundle_data,
             pow_base_bits,
             now_ms,
             password,
         )?;
+        if prepared_list.len() != 1 {
+            return Err(invalid(
+                "automatic checkout requires one voucher addressed to this recipient",
+            ));
+        }
+        let prepared = prepared_list.into_iter().next().expect("len checked == 1");
         let waves = l2_gateway::build_per_server_chunked_batch_requests(
             &prepared.context.anchor_id,
             &prepared.context.manifest,
@@ -549,6 +654,47 @@ impl AppService {
             0,
         )?;
         Ok((prepared.context, waves))
+    }
+
+    /// Prepares sequential `<= 64`-entry `SyncLockBatchRequest` waves for every voucher (`1..=N`)
+    /// in an encrypted bundle, preserving per-voucher order and `CheckoutChallengeContext`.
+    pub fn prepare_multi_checkout_request_chunks(
+        &mut self,
+        purchase_id: &str,
+        bundle_data: &[u8],
+        pow_base_bits: u32,
+        now_ms: u64,
+        known_head_receipts_by_anchor: &HashMap<[u8; 32], HashMap<LockPubKey, LockReceipt>>,
+        password: Option<&str>,
+    ) -> Result<Vec<(CheckoutChallengeContext, Vec<CheckoutRequestWave>)>, Error> {
+        let prepared_list = self.prepare_multi_checkout_entries(
+            purchase_id,
+            bundle_data,
+            pow_base_bits,
+            now_ms,
+            password,
+        )?;
+        let empty_heads = HashMap::new();
+        let mut out = Vec::with_capacity(prepared_list.len());
+        for prepared in prepared_list {
+            let known_heads = known_head_receipts_by_anchor
+                .get(&prepared.context.anchor_id)
+                .unwrap_or(&empty_heads);
+            let waves = l2_gateway::build_per_server_chunked_batch_requests(
+                &prepared.context.anchor_id,
+                &prepared.context.manifest,
+                &prepared.genesis_tickets,
+                &prepared.entries,
+                &prepared.context.recipient_nonce,
+                known_heads,
+                &prepared.merged_qcs,
+                &[],
+                false,
+                0,
+            )?;
+            out.push((prepared.context, waves));
+        }
+        Ok(out)
     }
 
     /// Evaluates committee receipts under the Green-Rule and retention policy (`evaluate_checkout_with_policy`),
@@ -607,6 +753,88 @@ impl AppService {
             &crate::wallet::Wallet,
         ) -> Result<Vec<(String, Vec<u8>)>, Error>,
     {
+        self.complete_multi_checkout_purchase_with_companions_inner(
+            purchase_id,
+            bundle_data,
+            receipts,
+            base_trusted_servers,
+            independently_pinned_creator_keys,
+            trusted_guarantor_ids,
+            standards,
+            now_ms,
+            force_accept_tolerance_bundle,
+            outgoing_slot_states,
+            true,
+            password,
+            build_companions,
+        )
+    }
+
+    /// Evaluates committee receipts across ALL vouchers (`1..=N`) in an encrypted bundle under the
+    /// Green-Rule and retention policy, then atomically imports ALL vouchers, purchase completion,
+    /// quorum certificates, and companion blobs in ONE transaction (rolling back everything on any failure).
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_multi_checkout_purchase_with_companions<F>(
+        &mut self,
+        purchase_id: &str,
+        bundle_data: &[u8],
+        receipts: &[LockReceipt],
+        base_trusted_servers: &[LockPubKey],
+        independently_pinned_creator_keys: &[LockPubKey],
+        trusted_guarantor_ids: &[String],
+        standards: &HashMap<String, String>,
+        now_ms: u64,
+        force_accept_tolerance_bundle: bool,
+        outgoing_slot_states: &[(String, crate::models::layer2_api::ObservedSlotState<'_>)],
+        password: Option<&str>,
+        build_companions: F,
+    ) -> Result<CheckoutCompletion, Error>
+    where
+        F: FnOnce(
+            &crate::wallet::ProcessBundleResult,
+            &crate::wallet::Wallet,
+        ) -> Result<Vec<(String, Vec<u8>)>, Error>,
+    {
+        self.complete_multi_checkout_purchase_with_companions_inner(
+            purchase_id,
+            bundle_data,
+            receipts,
+            base_trusted_servers,
+            independently_pinned_creator_keys,
+            trusted_guarantor_ids,
+            standards,
+            now_ms,
+            force_accept_tolerance_bundle,
+            outgoing_slot_states,
+            false,
+            password,
+            build_companions,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn complete_multi_checkout_purchase_with_companions_inner<F>(
+        &mut self,
+        purchase_id: &str,
+        bundle_data: &[u8],
+        receipts: &[LockReceipt],
+        base_trusted_servers: &[LockPubKey],
+        independently_pinned_creator_keys: &[LockPubKey],
+        trusted_guarantor_ids: &[String],
+        standards: &HashMap<String, String>,
+        now_ms: u64,
+        force_accept_tolerance_bundle: bool,
+        outgoing_slot_states: &[(String, crate::models::layer2_api::ObservedSlotState<'_>)],
+        require_single_voucher: bool,
+        password: Option<&str>,
+        build_companions: F,
+    ) -> Result<CheckoutCompletion, Error>
+    where
+        F: FnOnce(
+            &crate::wallet::ProcessBundleResult,
+            &crate::wallet::Wallet,
+        ) -> Result<Vec<(String, Vec<u8>)>, Error>,
+    {
         self.require_access_mode(
             if force_accept_tolerance_bundle {
                 crate::storage::AccessMode::Full
@@ -623,10 +851,12 @@ impl AppService {
         let bundle = self.with_unlocked_ref(|_wallet, identity, _storage| {
             bundle_processor::open_and_verify_bundle(identity, bundle_data)
         })?;
-        if bundle.vouchers.len() != 1 {
+        if require_single_voucher && bundle.vouchers.len() != 1 {
             return Err(invalid("automatic checkout requires one voucher"));
         }
-        let voucher_for_eval = bundle.vouchers[0].clone();
+        if bundle.vouchers.is_empty() {
+            return Err(invalid("automatic checkout requires at least one voucher"));
+        }
 
         let (newly_committed, confirmed_outcome) =
             self.with_transactional_mut(password, |wallet, identity, storage, auth| {
@@ -644,14 +874,22 @@ impl AppService {
                 if purchase.bundle_hash != hash {
                     return TransactionOutcome::Rollback(invalid("purchase bundle mismatch"));
                 }
+                if purchase.contexts.len() != bundle.vouchers.len() {
+                    return TransactionOutcome::Rollback(invalid("purchase context count mismatch"));
+                }
                 if purchase.completed {
-                    if let Some(ref local_id) = purchase.imported_local_instance_id
-                        && let Some(instance) = wallet.voucher_store.vouchers.get(local_id)
-                        && matches!(
-                            instance.status,
-                            crate::wallet::instance::VoucherStatus::Quarantined { .. }
-                        )
-                    {
+                    if purchase.imported_local_instance_ids.iter().any(|local_id| {
+                        wallet
+                            .voucher_store
+                            .vouchers
+                            .get(local_id)
+                            .is_some_and(|instance| {
+                                matches!(
+                                    instance.status,
+                                    crate::wallet::instance::VoucherStatus::Quarantined { .. }
+                                )
+                            })
+                    }) {
                         return TransactionOutcome::Rollback(invalid(
                             "imported purchase voucher was quarantined",
                         ));
@@ -663,15 +901,42 @@ impl AppService {
                         },
                     ));
                 }
-                if now_ms >= purchase.expires_at_ms || now_ms >= purchase.context.l2_deadline_ms {
+                if now_ms >= purchase.expires_at_ms || now_ms >= purchase.min_l2_deadline_ms() {
                     return TransactionOutcome::Rollback(invalid("purchase challenge expired"));
                 }
 
-                let eval_receipts: Vec<LockReceipt> = {
+                let policy = l2_gateway::CheckoutTrustPolicy {
+                    merchant_id: &identity.user_id,
+                    base_trusted_keys: base_trusted_servers,
+                    independently_pinned_creator_keys,
+                    trusted_guarantor_ids,
+                };
+                let mut all_new_qcs = Vec::new();
+                let mut extra_finalized: std::collections::BTreeMap<
+                    String,
+                    std::collections::BTreeMap<String, String>,
+                > = std::collections::BTreeMap::new();
+                let mut manifests_to_propagate: HashMap<[u8; 32], AnchorManifest> = HashMap::new();
+                let mut context_by_tip: HashMap<String, &CheckoutChallengeContext> =
+                    HashMap::with_capacity(purchase.contexts.len());
+
+                for (voucher_for_eval, ctx) in
+                    bundle.vouchers.iter().zip(purchase.contexts.iter())
+                {
+                    let tip_tid = bs58::encode(ctx.target_child_lock).into_string();
+                    context_by_tip.insert(tip_tid, ctx);
+                    let mut voucher_slots =
+                        std::collections::HashSet::with_capacity(voucher_for_eval.transactions.len());
+                    for tx in &voucher_for_eval.transactions {
+                        if let Ok(ds) = l2_gateway::derive_challenge_tag_bytes(tx) {
+                            voucher_slots.insert(derive_slot(&ctx.anchor_id, &ds));
+                        }
+                    }
+
                     let sidecars = l2_gateway::merge_verified_voucher_l2_sidecars(
-                        &voucher_for_eval,
-                        &purchase.context.anchor_id,
-                        &purchase.context.manifest,
+                        voucher_for_eval,
+                        &ctx.anchor_id,
+                        &ctx.manifest,
                         &bundle,
                         Some(&wallet.profile),
                     );
@@ -680,72 +945,72 @@ impl AppService {
                             "L2 server equivocation or conflicting quorum certificates detected in voucher sidecars",
                         ));
                     }
-                    let mut combined = receipts.to_vec();
-                    combined.extend(sidecars.all_slot_receipts);
+                    let mut eval_receipts: Vec<LockReceipt> = receipts
+                        .iter()
+                        .filter(|r| voucher_slots.contains(&r.slot))
+                        .cloned()
+                        .collect();
+                    eval_receipts.extend(sidecars.all_slot_receipts);
                     for qc in sidecars.quorum_certificates {
-                        combined.extend(qc.receipts);
+                        eval_receipts.extend(qc.receipts);
                     }
-                    combined
-                };
 
-                let policy = l2_gateway::CheckoutTrustPolicy {
-                    merchant_id: &identity.user_id,
-                    base_trusted_keys: base_trusted_servers,
-                    independently_pinned_creator_keys,
-                    trusted_guarantor_ids,
-                };
-                let eval_outcome = l2_gateway::evaluate_bundle_checkout(
-                    &voucher_for_eval,
-                    &purchase.context.manifest,
-                    &purchase.context.target_slot,
-                    &purchase.context.target_child_lock,
-                    &purchase.context.target_entry_hash,
-                    &purchase.context.recipient_nonce,
-                    &eval_receipts,
-                    policy,
-                );
-                let new_qcs = match &eval_outcome {
-                    L2ProcessingOutcome::Confirmed {
-                        quorum_certificates,
-                    } => quorum_certificates.clone(),
-                    L2ProcessingOutcome::Yellow { reason }
-                    | L2ProcessingOutcome::Quarantined { reason } => {
-                        return TransactionOutcome::Rollback(invalid(reason));
-                    }
-                    L2ProcessingOutcome::OfflineOnly => {
-                        return TransactionOutcome::Rollback(invalid(
-                            "offline voucher cannot complete online checkout",
-                        ));
-                    }
-                };
-                let mut extra_finalized = std::collections::BTreeMap::new();
-                if let Some(init_t_id) = voucher_for_eval
-                    .transactions
-                    .first()
-                    .map(|t| t.t_id.clone())
-                {
-                    let fin_hops = l2_gateway::collect_green_finalized_hops(
-                        &voucher_for_eval,
-                        &purchase.context.manifest,
-                        &purchase.context.target_slot,
-                        &purchase.context.target_child_lock,
+                    let eval_outcome = l2_gateway::evaluate_bundle_checkout(
+                        voucher_for_eval,
+                        &ctx.manifest,
+                        &ctx.target_slot,
+                        &ctx.target_child_lock,
+                        &ctx.target_entry_hash,
+                        &ctx.recipient_nonce,
                         &eval_receipts,
                         policy,
                     );
-                    let hop_map: std::collections::BTreeMap<String, String> = fin_hops
-                        .into_iter()
-                        .map(|(s, c)| (hex::encode(s), hex::encode(c)))
-                        .collect();
-                    if !hop_map.is_empty() {
-                        extra_finalized.insert(init_t_id, hop_map);
+                    let new_qcs = match eval_outcome {
+                        L2ProcessingOutcome::Confirmed {
+                            quorum_certificates,
+                        } => quorum_certificates,
+                        L2ProcessingOutcome::Yellow { reason }
+                        | L2ProcessingOutcome::Quarantined { reason } => {
+                            return TransactionOutcome::Rollback(invalid(&reason));
+                        }
+                        L2ProcessingOutcome::OfflineOnly => {
+                            return TransactionOutcome::Rollback(invalid(
+                                "offline voucher cannot complete online checkout",
+                            ));
+                        }
+                    };
+                    all_new_qcs.extend(new_qcs);
+                    if let Some(init_t_id) = voucher_for_eval
+                        .transactions
+                        .first()
+                        .map(|t| t.t_id.clone())
+                    {
+                        let fin_hops = l2_gateway::collect_green_finalized_hops(
+                            voucher_for_eval,
+                            &ctx.manifest,
+                            &ctx.target_slot,
+                            &ctx.target_child_lock,
+                            &eval_receipts,
+                            policy,
+                        );
+                        let hop_map: std::collections::BTreeMap<String, String> = fin_hops
+                            .into_iter()
+                            .map(|(s, c)| (hex::encode(s), hex::encode(c)))
+                            .collect();
+                        if !hop_map.is_empty() {
+                            extra_finalized
+                                .entry(init_t_id)
+                                .or_default()
+                                .extend(hop_map);
+                        }
                     }
+                    manifests_to_propagate.insert(ctx.anchor_id, ctx.manifest.clone());
                 }
 
-                if let Err(e) = wallet.propagate_l2_anchor_manifest(
-                    purchase.context.anchor_id,
-                    purchase.context.manifest.clone(),
-                ) {
-                    return TransactionOutcome::Rollback(e);
+                for (anchor_id, manifest) in manifests_to_propagate {
+                    if let Err(e) = wallet.propagate_l2_anchor_manifest(anchor_id, manifest) {
+                        return TransactionOutcome::Rollback(e);
+                    }
                 }
 
                 let outcome = match wallet.process_bundle_with_registry_inner_with_l2(
@@ -756,27 +1021,28 @@ impl AppService {
                     epoch_start_time.as_deref(),
                     epoch,
                     force_accept_tolerance_bundle,
-                    &new_qcs,
+                    &all_new_qcs,
                     (!extra_finalized.is_empty()).then_some(&extra_finalized),
                 ) {
                     Ok(o) => o,
                     Err(e) => return TransactionOutcome::Rollback(e),
                 };
-                if outcome.involved_vouchers.len() != 1 {
+                if outcome.involved_vouchers.len() != bundle.vouchers.len() {
                     return TransactionOutcome::Rollback(invalid(
-                        "purchase did not import exactly one voucher",
+                        "purchase did not import all vouchers in bundle",
                     ));
                 }
-                let mut unconfirmed_ds_tags =
-                    std::collections::HashSet::with_capacity(voucher_for_eval.transactions.len());
-                for (hop_pos, tx) in voucher_for_eval.transactions.iter().enumerate() {
-                    match l2_gateway::derive_challenge_tag(tx) {
-                        Ok(tag) => {
-                            if !wallet.is_hop_locally_final(&voucher_for_eval, hop_pos) {
-                                unconfirmed_ds_tags.insert(tag);
+                let mut unconfirmed_ds_tags = std::collections::HashSet::new();
+                for voucher_for_eval in &bundle.vouchers {
+                    for (hop_pos, tx) in voucher_for_eval.transactions.iter().enumerate() {
+                        match l2_gateway::derive_challenge_tag(tx) {
+                            Ok(tag) => {
+                                if !wallet.is_hop_locally_final(voucher_for_eval, hop_pos) {
+                                    unconfirmed_ds_tags.insert(tag);
+                                }
                             }
+                            Err(e) => return TransactionOutcome::Rollback(e),
                         }
-                        Err(e) => return TransactionOutcome::Rollback(e),
                     }
                 }
                 let has_unconfirmed_conflict = outcome
@@ -800,40 +1066,50 @@ impl AppService {
                 ) {
                     return TransactionOutcome::Rollback(e);
                 }
-                let imported_id = &outcome.involved_vouchers[0];
-                let Some(voucher_instance) = wallet.voucher_store.vouchers.get(imported_id) else {
-                    return TransactionOutcome::Rollback(invalid(
-                        "imported purchase voucher missing from store",
-                    ));
-                };
-                let is_valid_terminal_archive = voucher_instance.status
-                    == crate::wallet::instance::VoucherStatus::Archived
-                    && voucher_instance
+
+                let mut qc_merges: Vec<(String, AnchorManifest, [u8; 32])> = Vec::new();
+                for imported_id in &outcome.involved_vouchers {
+                    let Some(voucher_instance) = wallet.voucher_store.vouchers.get(imported_id)
+                    else {
+                        return TransactionOutcome::Rollback(invalid(
+                            "imported purchase voucher missing from store",
+                        ));
+                    };
+                    let is_valid_terminal_archive = voucher_instance.status
+                        == crate::wallet::instance::VoucherStatus::Archived
+                        && voucher_instance
+                            .voucher
+                            .transactions
+                            .last()
+                            .is_some_and(|tx| tx.t_type == "redeem" || tx.t_type == "claim");
+                    if voucher_instance.status != crate::wallet::instance::VoucherStatus::Active
+                        && !is_valid_terminal_archive
+                    {
+                        return TransactionOutcome::Rollback(invalid(
+                            "imported purchase voucher is not active",
+                        ));
+                    }
+                    let tip_tid_opt = voucher_instance
                         .voucher
                         .transactions
                         .last()
-                        .is_some_and(|tx| tx.t_type == "redeem" || tx.t_type == "claim");
-                if voucher_instance.status != crate::wallet::instance::VoucherStatus::Active
-                    && !is_valid_terminal_archive
-                {
-                    return TransactionOutcome::Rollback(invalid(
-                        "imported purchase voucher is not active",
-                    ));
+                        .map(|t| t.t_id.as_str());
+                    if let Some(init_tx) = voucher_instance.voucher.transactions.first()
+                        && let Some(ctx) = tip_tid_opt.and_then(|t| context_by_tip.get(t))
+                    {
+                        qc_merges.push((
+                            init_tx.t_id.clone(),
+                            ctx.manifest.clone(),
+                            ctx.anchor_id,
+                        ));
+                    }
                 }
-                let init_t_id_opt = voucher_instance
-                    .voucher
-                    .transactions
-                    .first()
-                    .map(|init| init.t_id.clone());
-                if let Some(ref init_t_id) = init_t_id_opt
-                    && let Err(err) = wallet.merge_and_prune_l2_qcs(
-                        init_t_id,
-                        &new_qcs,
-                        &purchase.context.manifest,
-                        &purchase.context.anchor_id,
-                    )
-                {
-                    return TransactionOutcome::Rollback(err);
+                for (init_t_id, manifest, anchor_id) in qc_merges {
+                    if let Err(err) =
+                        wallet.merge_and_prune_l2_qcs(&init_t_id, &all_new_qcs, &manifest, &anchor_id)
+                    {
+                        return TransactionOutcome::Rollback(err);
+                    }
                 }
 
                 if !wallet.profile.mark_checkout_purchase_completed(purchase_id) {
@@ -842,15 +1118,18 @@ impl AppService {
                 if let Some(purchase_mut) =
                     wallet.profile.l2_checkout_purchases.get_mut(purchase_id)
                 {
-                    purchase_mut.imported_local_instance_id = Some(imported_id.clone());
+                    purchase_mut.imported_local_instance_ids = outcome.involved_vouchers.clone();
                 }
 
+                let final_outcome = L2ProcessingOutcome::Confirmed {
+                    quorum_certificates: all_new_qcs,
+                };
                 match build_companions(&outcome, wallet) {
                     Ok(companions) if companions.is_empty() => {
-                        TransactionOutcome::Commit((true, eval_outcome))
+                        TransactionOutcome::Commit((true, final_outcome))
                     }
                     Ok(companions) => TransactionOutcome::CommitWithCompanionChanges {
-                        value: (true, eval_outcome),
+                        value: (true, final_outcome),
                         writes: companions,
                         deletes: Vec::new(),
                     },
@@ -2003,14 +2282,207 @@ mod tests {
         fix.receiver
             .with_wallet(|w| {
                 let bob_lid = w.profile.l2_checkout_purchases["p-14c"]
-                    .imported_local_instance_id
-                    .as_ref()
+                    .imported_local_instance_ids
+                    .first()
                     .expect("imported local instance id");
                 assert_eq!(
                     w.voucher_store.vouchers[bob_lid].status,
                     crate::wallet::instance::VoucherStatus::Active,
                     "#14c: Purchased winner voucher must stay Active"
                 );
+            })
+            .unwrap();
+    }
+
+    fn mint_guaranteed_anchored_local_id(fix: &mut CheckoutFixture, amount: &str) -> String {
+        let toml = fix.standards.values().next().unwrap().clone();
+        let voucher = fix
+            .sender
+            .create_new_voucher(
+                &toml,
+                NewVoucherData {
+                    creator_profile: PublicProfile {
+                        id: Some(fix.sender_id.clone()),
+                        ..Default::default()
+                    },
+                    nominal_value: ValueDefinition {
+                        amount: amount.into(),
+                        ..Default::default()
+                    },
+                    validity_duration: Some("P2Y".into()),
+                    layer2_anchor: Some(fix.anchor_id),
+                    ..Default::default()
+                },
+                Some(fix.sender_pw),
+            )
+            .unwrap();
+        let init = &voucher.transactions[0];
+        let ds_tag =
+            crate::services::crypto::decode_bs58_fixed::<32>(&init.t_id, "init.t_id").unwrap();
+        let root_slot = derive_slot(&fix.anchor_id, &ds_tag);
+        let gen_pub = crate::services::crypto::decode_bs58_fixed::<32>(
+            init.sender_ephemeral_pub.as_deref().unwrap(),
+            "gen_pub",
+        )
+        .unwrap();
+        let rms = l2_gateway::sign_root_mig_auth(
+            &fix.creator_mig_sk,
+            &fix.anchor_id,
+            &root_slot,
+            &gen_pub,
+        );
+        fix.sender
+            .register_l2_root_mig_sig(&init.t_id, rms, Some(fix.sender_pw))
+            .unwrap();
+        sign_and_attach_guarantor(fix, &voucher).0
+    }
+
+    fn create_two_voucher_anchored_bundle(fix: &mut CheckoutFixture) -> Vec<u8> {
+        let lid1 = mint_guaranteed_anchored_local_id(fix, "50.00");
+        let lid2 = mint_guaranteed_anchored_local_id(fix, "30.00");
+        let req = crate::wallet::types::MultiTransferRequest {
+            recipient_id: fix.receiver_id.clone(),
+            sources: vec![
+                crate::wallet::types::SourceTransfer {
+                    local_instance_id: lid1,
+                    amount_to_send: "50.00".into(),
+                },
+                crate::wallet::types::SourceTransfer {
+                    local_instance_id: lid2,
+                    amount_to_send: "30.00".into(),
+                },
+            ],
+            notes: None,
+            sender_profile_name: None,
+            use_privacy_mode: Some(false),
+            wot_sync_json: None,
+            contact_card_json: None,
+        };
+        fix.sender
+            .create_transfer_bundle_with_l2_intents(
+                req,
+                &fix.standards,
+                None,
+                Some(fix.sender_pw),
+                0,
+            )
+            .unwrap()
+            .bundle_bytes
+    }
+
+    #[test]
+    fn k2_multi_voucher_checkout_imports_two_vouchers_atomically() {
+        let mut fix = checkout_fixture();
+        let bundle = create_two_voucher_anchored_bundle(&mut fix);
+        let now_ms = crate::services::utils::current_unix_timestamp_ms();
+        let prepared = fix
+            .receiver
+            .prepare_multi_checkout_request_chunks(
+                "k2-multi-ok",
+                &bundle,
+                0,
+                now_ms,
+                &HashMap::new(),
+                Some(fix.receiver_pw),
+            )
+            .unwrap();
+        assert_eq!(prepared.len(), 2);
+        assert_ne!(prepared[0].0.recipient_nonce, prepared[1].0.recipient_nonce);
+        let mut receipts = sign_receipts(&fix, &prepared[0].0);
+        receipts.extend(sign_receipts(&fix, &prepared[1].0));
+        let trusted: Vec<LockPubKey> = fix
+            .server_keys
+            .iter()
+            .map(|k| k.verifying_key().to_bytes())
+            .collect();
+        let comp = fix
+            .receiver
+            .complete_multi_checkout_purchase_with_companions(
+                "k2-multi-ok",
+                &bundle,
+                &receipts,
+                &trusted,
+                &[],
+                std::slice::from_ref(&fix.guarantor_id),
+                &fix.standards,
+                now_ms + 50,
+                false,
+                &[],
+                Some(fix.receiver_pw),
+                |_, _| Ok(Vec::new()),
+            )
+            .unwrap();
+        assert!(comp.newly_committed);
+        fix.receiver
+            .with_wallet(|w| {
+                assert_eq!(w.voucher_store.vouchers.len(), 2);
+                assert!(
+                    w.voucher_store
+                        .vouchers
+                        .values()
+                        .all(|v| { v.status == crate::wallet::instance::VoucherStatus::Active })
+                );
+                assert_eq!(
+                    w.profile.l2_checkout_purchases["k2-multi-ok"]
+                        .imported_local_instance_ids
+                        .len(),
+                    2
+                );
+            })
+            .unwrap();
+        assert!(
+            fix.receiver
+                .replay_checkout_purchase("k2-multi-ok", &bundle)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn k2_multi_voucher_checkout_rolls_back_all_if_second_voucher_not_confirmed() {
+        let mut fix = checkout_fixture();
+        let bundle = create_two_voucher_anchored_bundle(&mut fix);
+        let now_ms = crate::services::utils::current_unix_timestamp_ms();
+        let contexts = fix
+            .receiver
+            .begin_multi_checkout_purchase("k2-multi-rb", &bundle, now_ms, Some(fix.receiver_pw))
+            .unwrap();
+        assert_eq!(contexts.len(), 2);
+        // Only voucher #0 has quorum receipts; voucher #1 stays unconfirmed -> ALL must roll back.
+        let receipts = sign_receipts(&fix, &contexts[0]);
+        let trusted: Vec<LockPubKey> = fix
+            .server_keys
+            .iter()
+            .map(|k| k.verifying_key().to_bytes())
+            .collect();
+        let err = fix
+            .receiver
+            .complete_multi_checkout_purchase_with_companions(
+                "k2-multi-rb",
+                &bundle,
+                &receipts,
+                &trusted,
+                &[],
+                std::slice::from_ref(&fix.guarantor_id),
+                &fix.standards,
+                now_ms + 50,
+                false,
+                &[],
+                Some(fix.receiver_pw),
+                |_, _| Ok(Vec::new()),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Validation(crate::error::ValidationError::SecurityViolation(_))
+        ));
+        fix.receiver
+            .with_wallet(|w| {
+                assert!(
+                    w.voucher_store.vouchers.is_empty(),
+                    "K2 atomicity: voucher #0 must NOT be imported when voucher #1 fails checkout"
+                );
+                assert!(!w.profile.l2_checkout_purchases["k2-multi-rb"].completed);
             })
             .unwrap();
     }

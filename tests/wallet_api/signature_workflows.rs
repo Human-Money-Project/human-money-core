@@ -1526,6 +1526,7 @@ fn test_remove_signature_fails_invalid_state() {
         &voucher_id,
         VoucherStatus::Quarantined {
             reason: "Test quarantine".to_string(),
+            conflict_tx_id: None,
         },
     );
 

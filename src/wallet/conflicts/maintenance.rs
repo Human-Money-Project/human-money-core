@@ -206,9 +206,9 @@ impl Wallet {
         self.profile.l2_checkout_purchases.retain(|_, purchase| {
             !purchase.completed
                 || purchase
-                    .imported_local_instance_id
-                    .as_ref()
-                    .is_some_and(|lid| self.voucher_store.vouchers.contains_key(lid))
+                    .imported_local_instance_ids
+                    .iter()
+                    .any(|lid| self.voucher_store.vouchers.contains_key(lid))
         });
         archived_removed += before_purchases - self.profile.l2_checkout_purchases.len();
 
@@ -239,7 +239,9 @@ impl Wallet {
             }
         }
         for purchase in self.profile.l2_checkout_purchases.values() {
-            live_anchors.insert(hex::encode(purchase.context.anchor_id));
+            for ctx in &purchase.contexts {
+                live_anchors.insert(hex::encode(ctx.anchor_id));
+            }
         }
 
         let before_manifests = self.profile.l2_anchor_manifests.len();

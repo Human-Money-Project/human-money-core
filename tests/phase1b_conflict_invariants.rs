@@ -1251,3 +1251,138 @@ fn single_sided_offline_witness_proof_blocks_until_local_override() {
         .assert_no_upstream_conflict(&v_alice)
         .expect("local_override = true must lift the block");
 }
+
+fn setup_h1_split_hop_quarantine_wallet(
+    conflict_tx_at_hop3: bool,
+) -> (human_money_core::wallet::Wallet, Voucher) {
+    let clock = MockTimeGuard::set("2026-01-01T10:00:00Z");
+    let creator = &ACTORS.guarantor1.identity;
+    let alice = &ACTORS.alice.identity;
+    let bob = &ACTORS.bob.identity;
+    let charlie = &ACTORS.charlie.identity;
+    let (std_def, std_hash) = setup_public_standard();
+    let v_mint = Voucher::create_with_key(
+        NewVoucherData {
+            creator_profile: PublicProfile {
+                id: Some(creator.user_id.clone()),
+                ..Default::default()
+            },
+            nominal_value: ValueDefinition {
+                amount: "100".into(),
+                ..Default::default()
+            },
+            validity_duration: Some("P1Y".into()),
+            ..Default::default()
+        },
+        &std_def,
+        &std_hash,
+        &creator.signing_key,
+    )
+    .unwrap();
+    let creator_k = derive_holder_key(&v_mint, &creator.signing_key);
+    clock.advance("2026-06-01T09:00:00Z");
+    let (v_hop1_win, alice_k) =
+        spend_and_decrypt(&v_mint, creator, &creator_k, alice, "100", Some(false));
+    clock.advance("2026-06-01T09:05:00Z");
+    let (v_hop1_lose, _) = spend_and_decrypt(&v_mint, creator, &creator_k, bob, "100", Some(false));
+    let hop1_win_tx = v_hop1_win.transactions.last().unwrap().clone();
+    let hop1_lose_tx = v_hop1_lose.transactions.last().unwrap().clone();
+    let mut v_90 = v_hop1_win.clone();
+    let mut v_10_t2 = v_hop1_win.clone();
+    clock.advance("2026-06-01T09:10:00Z");
+    let (v_split_out, _) = Transaction::create(
+        &v_hop1_win,
+        &std_def,
+        &alice.user_id,
+        &alice.signing_key,
+        &alice_k,
+        &bob.user_id,
+        "10",
+        Some(false),
+    )
+    .unwrap();
+    let split_tx = v_split_out.transactions.last().unwrap().clone();
+    v_90.transactions.push(split_tx.clone());
+    v_10_t2.transactions.push(split_tx);
+    let mut t3_desc = hop1_lose_tx.clone();
+    t3_desc.t_id = format!("{}_t3_desc", hop1_win_tx.t_id);
+    t3_desc.t_type = "transfer".into();
+    t3_desc.trap_data = None;
+    let mut v_10_t3 = v_10_t2.clone();
+    v_10_t3.transactions.push(t3_desc.clone());
+    drop(clock);
+
+    let fp_w = human_money_core::services::conflict_manager::create_fingerprint_for_transaction(
+        &hop1_win_tx,
+        &v_hop1_win,
+    )
+    .unwrap();
+    let fp_l = human_money_core::services::conflict_manager::create_fingerprint_for_transaction(
+        &hop1_lose_tx,
+        &v_hop1_lose,
+    )
+    .unwrap();
+    let conflict_tid = if conflict_tx_at_hop3 {
+        t3_desc.t_id.clone()
+    } else {
+        hop1_win_tx.t_id.clone()
+    };
+
+    let mut wallet = setup_in_memory_wallet(&ACTORS.alice);
+    wallet.add_voucher_instance("v_90".into(), v_90.clone(), VoucherStatus::Active);
+    wallet.add_voucher_instance(
+        "v_10_t3".into(),
+        v_10_t3,
+        VoucherStatus::Quarantined {
+            reason: "L2 conflict test".into(),
+            conflict_tx_id: Some(conflict_tid),
+        },
+    );
+    wallet.proof_store.proofs.insert(
+        "proof-hop1".into(),
+        human_money_core::models::conflict::ProofStoreEntry {
+            proof: ProofOfDoubleSpend {
+                proof_id: "proof-hop1".into(),
+                offender_id: creator.user_id.clone(),
+                fork_point_prev_hash: hop1_win_tx.prev_hash.clone(),
+                ds_tag: hop1_win_tx.trap_data.as_ref().unwrap().ds_tag.clone(),
+                conflicting_transactions: vec![hop1_win_tx, hop1_lose_tx],
+                fingerprints: vec![fp_w, fp_l],
+                relay_evidence: None,
+                deletable_at: "2099-01-01T00:00:00Z".into(),
+                reporter_id: charlie.user_id.clone(),
+                report_timestamp: "2026-06-01T09:15:00Z".into(),
+                reporter_signature: "sig".into(),
+                affected_voucher_name: None,
+                voucher_standard_uuid: None,
+                resolutions: None,
+                non_redeemable_test_voucher: false,
+            },
+            local_override: false,
+            local_note: None,
+            conflict_role: ConflictRole::Victim,
+            origin: Default::default(),
+        },
+    );
+    (wallet, v_90)
+}
+
+#[test]
+fn h1_hop3_quarantined_split_sibling_preserves_hop1_winner_spendability() {
+    let (wallet, v_90) = setup_h1_split_hop_quarantine_wallet(true);
+    let res = wallet.assert_no_upstream_conflict(&v_90);
+    assert!(
+        res.is_ok(),
+        "V_90 sharing Hop 1 MUST stay spendable when V_10 is quarantined only at Hop 3, got: {res:?}"
+    );
+}
+
+#[test]
+fn h1_hop1_quarantined_split_sibling_keeps_v90_blocked() {
+    let (wallet, v_90) = setup_h1_split_hop_quarantine_wallet(false);
+    assert_eq!(
+        wallet.assert_no_upstream_conflict(&v_90),
+        Err(VoucherCoreError::VoucherInQuarantine),
+        "V_90 MUST stay blocked when V_10 (tip T3) is quarantined for the SAME Hop-1 conflict"
+    );
+}

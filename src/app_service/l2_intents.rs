@@ -196,12 +196,39 @@ impl AppService {
             return Err(invalid("expected_nonce must be non-zero"));
         }
         self.with_transactional_mut(password, |wallet, identity, _, _| {
-            let Some(intent_snapshot) = wallet.profile.l2_send_intents.get(local_id).cloned()
-            else {
-                return TransactionOutcome::Rollback(invalid("intent disappeared"));
+            let mut intent_snapshot = match wallet.profile.l2_send_intents.get(local_id).cloned() {
+                Some(i) => i,
+                None => return TransactionOutcome::Rollback(invalid("intent disappeared")),
             };
             if intent_snapshot.terminal_resolution.is_some() {
                 return TransactionOutcome::Abort((intent_snapshot.terminal_resolution, None));
+            }
+            let anchor_hex = hex::encode(intent_snapshot.anchor_id);
+            if let Some(cached) = wallet.profile.l2_anchor_manifests.get(&anchor_hex) {
+                match humoco_proto::AnchorManifest::merge_verified_pair(
+                    &intent_snapshot.anchor_id,
+                    Some(&intent_snapshot.manifest),
+                    Some(cached),
+                ) {
+                    Ok(Some(merged)) if merged != intent_snapshot.manifest => {
+                        if merged.revision != intent_snapshot.manifest.revision
+                            && let Ok(eff_committee) = merged.committee()
+                        {
+                            intent_snapshot.collected_receipts.retain(|r| {
+                                eff_committee.contains(&r.lock_pub)
+                                    && r.manifest_revision == merged.revision
+                                    && r.retain_until_quarter == merged.retain_until_quarter
+                            });
+                        }
+                        intent_snapshot.manifest = merged;
+                    }
+                    Ok(_) => {}
+                    Err(reason) => {
+                        return TransactionOutcome::Rollback(invalid(&format!(
+                            "Conflicting AnchorManifest on send intent: {reason}"
+                        )));
+                    }
+                }
             }
             let committee = match intent_snapshot.manifest.committee() {
                 Ok(c) => c,
@@ -450,6 +477,7 @@ impl AppService {
                     observed_child: observed_child.clone(),
                 };
                 if let Some(intent_mut) = wallet.profile.l2_send_intents.get_mut(local_id) {
+                    intent_mut.manifest = intent_snapshot.manifest.clone();
                     intent_mut.collected_receipts = combined;
                     intent_mut.terminal_resolution = Some(res.clone());
                 }
@@ -466,6 +494,7 @@ impl AppService {
                             local_id,
                             crate::wallet::instance::VoucherStatus::Quarantined {
                                 reason: q_reason.clone(),
+                                conflict_tx_id: Some(hop_tx.t_id.clone()),
                             },
                         );
                     }
@@ -480,6 +509,7 @@ impl AppService {
                             &inst.local_instance_id,
                             crate::wallet::instance::VoucherStatus::Quarantined {
                                 reason: q_reason.clone(),
+                                conflict_tx_id: Some(hop_tx.t_id.clone()),
                             },
                         );
                     }
@@ -504,6 +534,7 @@ impl AppService {
                                 &desc_lid,
                                 crate::wallet::instance::VoucherStatus::Quarantined {
                                     reason: q_reason.clone(),
+                                    conflict_tx_id: Some(hop_tx.t_id.clone()),
                                 },
                             );
                         }
@@ -516,6 +547,7 @@ impl AppService {
                             crate::wallet::instance::VoucherStatus::Quarantined {
                                 reason: "Parent split branch conflicted via Sync Lock ConflictSeen"
                                     .to_string(),
+                                conflict_tx_id: Some(hop_tx.t_id.clone()),
                             },
                         );
                     }
@@ -585,6 +617,7 @@ impl AppService {
             }
 
             if let Some(intent_mut) = wallet.profile.l2_send_intents.get_mut(local_id) {
+                intent_mut.manifest = intent_snapshot.manifest;
                 intent_mut.collected_receipts = deduped;
                 intent_mut.terminal_resolution = terminal.clone();
             }
@@ -2902,5 +2935,124 @@ mod tests {
             }),
             "S3-9: register_l2_genesis_tickets must refresh genesis_tickets on pending intents"
         );
+    }
+
+    #[test]
+    fn h2_record_intent_server_receipts_upgrades_lagging_intent_manifest_from_profile() {
+        let dir = tempdir().unwrap();
+        let (mut app, keys, rev1, standards) = intent_fixture(dir.path());
+        let aid = rev1.rev1_anchor_id().unwrap();
+        let bob_id = ACTORS.bob.identity.user_id.clone();
+        let local_id = app
+            .with_wallet(|w| w.voucher_store.vouchers.keys().next().unwrap().clone())
+            .unwrap();
+        app.create_transfer_bundle_with_l2_intents(
+            crate::wallet::MultiTransferRequest {
+                recipient_id: bob_id,
+                sources: vec![crate::wallet::SourceTransfer {
+                    local_instance_id: local_id.clone(),
+                    amount_to_send: "50.00".into(),
+                }],
+                use_privacy_mode: Some(false),
+                ..Default::default()
+            },
+            &standards,
+            None,
+            Some("pw"),
+            0,
+        )
+        .unwrap();
+
+        let rev2 = build_test_migration_step(
+            aid,
+            &rev1,
+            1,
+            2,
+            &SigningKey::from_bytes(&[9; 32]),
+            Some(&SigningKey::from_bytes(&[10; 32])),
+            rev1.servers.clone(),
+            &[&keys[0], &keys[1], &keys[2]],
+            &[&keys[0], &keys[1]],
+            rev1.retain_until_quarter,
+            1_760_050_000,
+            true,
+        );
+        // Simulate profile cache advancing to Rev 2 while intent.manifest lagged at Rev 1.
+        app.with_transactional_mut(Some("pw"), |wallet, _, _, _| {
+            wallet
+                .profile
+                .l2_anchor_manifests
+                .insert(hex::encode(aid), rev2.clone());
+            TransactionOutcome::Commit(())
+        })
+        .unwrap();
+
+        let intent_rev1 = app.pending_l2_send_intent(&local_id).unwrap();
+        assert_eq!(intent_rev1.manifest.revision, 1);
+        let entry = intent_rev1.entries.last().unwrap();
+        let nonce = [0x77; 32];
+        let mut stale_rev1_receipt = make_receipt(
+            &keys[0],
+            &intent_rev1,
+            LockReceiptKind::FirstWrite,
+            entry.child_lock,
+            entry.entry_hash().unwrap(),
+            nonce,
+        );
+        stale_rev1_receipt.manifest_revision = 1;
+        stale_rev1_receipt.sig = keys[0].sign(&stale_rev1_receipt.digest()).to_bytes();
+
+        let rev2_receipts: Vec<LockReceipt> = keys
+            .iter()
+            .map(|sk| {
+                let mut r = make_receipt(
+                    sk,
+                    &intent_rev1,
+                    LockReceiptKind::FirstWrite,
+                    entry.child_lock,
+                    entry.entry_hash().unwrap(),
+                    nonce,
+                );
+                r.manifest_revision = 2;
+                r.sig = sk.sign(&r.digest()).to_bytes();
+                r
+            })
+            .collect();
+
+        // Negative control: stale Rev-1 receipt must be rejected once profile holds Rev 2.
+        let stale_err = app
+            .record_intent_server_receipts(
+                &local_id,
+                &nonce,
+                &[stale_rev1_receipt],
+                &[],
+                0,
+                100,
+                Some("pw"),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            stale_err,
+            Error::Validation(crate::error::ValidationError::SecurityViolation(_))
+        ));
+
+        let (term, eq) = app
+            .record_intent_server_receipts(
+                &local_id,
+                &nonce,
+                &rev2_receipts,
+                &[],
+                0,
+                200,
+                Some("pw"),
+            )
+            .unwrap();
+        assert!(eq.is_none());
+        assert!(matches!(
+            term,
+            Some(IntentTerminalResolution::Confirmed { .. })
+        ));
+        let updated = app.pending_l2_send_intent(&local_id).unwrap();
+        assert_eq!(updated.manifest.revision, 2);
     }
 }

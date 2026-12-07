@@ -593,6 +593,7 @@ impl AppService {
                             reason:
                                 "Verified own prior spend evidence detected on restored voucher."
                                     .to_string(),
+                            conflict_tx_id: None,
                         },
                     );
                     return TransactionOutcome::CommitAndReturnError(
