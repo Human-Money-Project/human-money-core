@@ -387,6 +387,8 @@ creator_inactivity_secs = {creator_inactivity_secs}
         &self,
         anchor_id: &[u8; 32],
         new_manifest: &AnchorManifest,
+        import_snapshots: &[SnapshotExport],
+        import_quorum_certificates: &[QuorumCertificate],
     ) -> (u16, serde_json::Value) {
         let resp = reqwest::Client::new()
             .post(format!("{}/sync.php?lock_commit", self.base_url))
@@ -394,6 +396,8 @@ creator_inactivity_secs = {creator_inactivity_secs}
                 "action": "finalize",
                 "anchor_id": hex::encode(anchor_id),
                 "new_manifest": new_manifest,
+                "import_snapshots": import_snapshots,
+                "import_quorum_certificates": import_quorum_certificates,
             }))
             .send()
             .await
@@ -699,13 +703,17 @@ async fn execute_live_rotation(
     let mut finalized_pubs = std::collections::HashSet::new();
     for target in &proposal.new_servers {
         let srv = all_nodes[&target.lock_pub];
-        let (code, val) = srv.post_finalize(&anchor_id, &next_manifest).await;
+        let (code, val) = srv
+            .post_finalize(&anchor_id, &next_manifest, &exports, qcs)
+            .await;
         assert_eq!(code, 200, "finalize new {} failed: {}", srv.base_url, val);
         finalized_pubs.insert(srv.lock_pub);
     }
     for srv in old_live {
         if finalized_pubs.insert(srv.lock_pub) {
-            let (code, val) = srv.post_finalize(&anchor_id, &next_manifest).await;
+            let (code, val) = srv
+                .post_finalize(&anchor_id, &next_manifest, &exports, qcs)
+                .await;
             assert_eq!(code, 200, "finalize old {} failed: {}", srv.base_url, val);
         }
     }
@@ -1166,7 +1174,7 @@ async fn assert_retired_server_fenced(
     rev2: &AnchorManifest,
     rev1_reqs: &[(ServerEntry, SyncLockBatchRequest)],
 ) {
-    let (fin_code, _) = retired.post_finalize(&anchor_id, rev2).await;
+    let (fin_code, _) = retired.post_finalize(&anchor_id, rev2, &[], &[]).await;
     assert_eq!(fin_code, 200);
     let req = rev1_reqs
         .iter()
@@ -1399,7 +1407,10 @@ async fn assert_crash_resilient_rotation(
 
     // Phase 3b: Crash mid-Finalize (s1 first, then s2 and s4)
     for srv in [s1, s2, s4] {
-        assert_eq!(srv.post_finalize(&anchor_id, &rev2).await.0, 200);
+        assert_eq!(
+            srv.post_finalize(&anchor_id, &rev2, &exports, &[]).await.0,
+            200
+        );
     }
     let (bin_code, bin_bytes) = s4.get_manifest_bin(&anchor_id).await;
     assert_eq!(bin_code, 200);
