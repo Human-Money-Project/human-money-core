@@ -1641,16 +1641,43 @@ impl AppService {
     where
         F: FnOnce(&str, &crate::wallet::Wallet) -> Result<Vec<(String, Vec<u8>)>, Error>,
     {
+        self.process_and_attach_signature_with_policy_and_companions(
+            container_bytes,
+            standard_definitions_toml,
+            container_password,
+            wallet_password,
+            crate::wallet::transactions::SignatureAttachPolicy::ManualImport,
+            build_companions,
+        )
+    }
+
+    /// Atomically processes and attaches a detached signature under an explicit
+    /// [`crate::wallet::transactions::SignatureAttachPolicy`] (manual import vs background inbox
+    /// auto-attach protecting `Active`/`Endorsed` vouchers while permitting late `GenesisTicket`
+    /// delivery, `#8` / Law 4).
+    pub fn process_and_attach_signature_with_policy_and_companions<F>(
+        &mut self,
+        container_bytes: &[u8],
+        standard_definitions_toml: &HashMap<String, String>,
+        container_password: Option<&str>,
+        wallet_password: Option<&str>,
+        policy: crate::wallet::transactions::SignatureAttachPolicy,
+        build_companions: F,
+    ) -> Result<String, Error>
+    where
+        F: FnOnce(&str, &crate::wallet::Wallet) -> Result<Vec<(String, Vec<u8>)>, Error>,
+    {
         // DESIGN INTENT (not a vulnerability): DailyPay manages existing drafts and auto-attaches incoming
         // guarantor signatures during inbox polling without creating new liability (minting & co-signing require Full).
         self.require_access_mode(AccessMode::DailyPay, wallet_password)?;
 
         self.with_transactional_mut(wallet_password, |temp_wallet, identity, _, _| {
             // 1. Attach signature to temporary wallet instance.
-            let updated_instance_id = match temp_wallet.process_and_attach_signature(
+            let updated_instance_id = match temp_wallet.process_and_attach_signature_with_policy(
                 identity,
                 container_bytes,
                 container_password,
+                policy,
             ) {
                 Ok(id) => id,
                 Err(e) => return TransactionOutcome::Rollback(e),
@@ -1905,7 +1932,7 @@ impl AppService {
     ) -> Result<Vec<crate::wallet::coin_selection::RankedVoucher>, Error> {
         self.with_wallet_and_identity(|wallet, identity| {
             wallet.rank_vouchers_with_rules(
-                Some(identity),
+                identity,
                 target_amount,
                 standard_uuid_filter,
                 is_test_filter,
@@ -1986,7 +2013,7 @@ impl AppService {
     ) -> Result<crate::wallet::coin_selection::TransferPlan, Error> {
         self.with_wallet_and_identity(|wallet, identity| {
             wallet.prepare_transfer_with_rules(
-                Some(identity),
+                identity,
                 target_amount,
                 standard_uuid_filter,
                 is_test_filter,

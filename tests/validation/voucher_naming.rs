@@ -22,7 +22,7 @@ fn test_voucher_summary_uses_human_readable_standard_name() {
         .voucher
         .non_redeemable_test_voucher = true;
 
-    let summaries = wallet.list_vouchers(Some(&alice.identity), None, None, None);
+    let summaries = wallet.list_vouchers(&alice.identity, None, None, None);
     assert_eq!(summaries.len(), 2, "Expected both live and test vouchers");
 
     let live_summary = summaries
@@ -64,7 +64,7 @@ fn test_voucher_summary_uses_human_readable_currency_name() {
         .voucher
         .non_redeemable_test_voucher = true;
 
-    let summaries = wallet.list_vouchers(Some(&alice.identity), None, None, None);
+    let summaries = wallet.list_vouchers(&alice.identity, None, None, None);
     assert_eq!(summaries.len(), 2, "Expected both live and test vouchers");
 
     let live_summary = summaries

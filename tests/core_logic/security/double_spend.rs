@@ -191,7 +191,7 @@ fn init_sender_app_with_freetaler(
         .create_new_voucher(&freetaler_toml_str, voucher_data, Some(password))
         .unwrap();
     let initial_local_id = app_service
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap()[0]
         .local_instance_id
         .clone();
@@ -456,7 +456,7 @@ fn test_proactive_double_spend_prevention_and_self_healing_in_appservice() {
     );
 
     let summary_after_send = app_service
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap();
     assert_eq!(summary_after_send.len(), 1);
     assert!(
@@ -502,7 +502,7 @@ fn test_proactive_double_spend_prevention_and_self_healing_in_appservice() {
     assert_eq!(
         app_service
             .with_wallet_and_identity(|w, id| {
-                w.list_vouchers(Some(id), None, Some(&[VoucherStatus::Active]), None)
+                w.list_vouchers(id, None, Some(&[VoucherStatus::Active]), None)
             })
             .unwrap()
             .len(),
@@ -527,7 +527,7 @@ fn test_proactive_double_spend_prevention_and_self_healing_in_appservice() {
 
     // Act 4: Verify self-healing moved the inconsistent voucher into Quarantine.
     let summary_after_fail = app_service
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap();
     let quarantined = summary_after_fail
         .iter()

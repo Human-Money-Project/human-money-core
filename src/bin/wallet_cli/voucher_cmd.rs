@@ -410,7 +410,7 @@ pub fn handle_standards(ctx: &CliContext, args: StandardsArgs) -> Result<()> {
 pub fn handle_balance(ctx: &CliContext, args: BalanceArgs) -> Result<()> {
     let (app, profile_info, _pwd) = ctx.unlock_profile(&args.profile)?;
     let balances =
-        app.with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(Some(id)))?;
+        app.with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(id))?;
 
     ctx.output(&balances, |list| {
         println!("Balances for profile '{}':", profile_info.profile_name);
@@ -453,7 +453,7 @@ pub fn handle_voucher(ctx: &CliContext, cmd: VoucherCommand) -> Result<()> {
             };
 
             let summaries = app.with_wallet_and_identity(|w, id| {
-                w.list_vouchers(Some(id), standard_filter.as_deref(), None, None)
+                w.list_vouchers(id, standard_filter.as_deref(), None, None)
             })?;
 
             if let Some(ref status_req) = status {

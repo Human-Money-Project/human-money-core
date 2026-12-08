@@ -1818,7 +1818,7 @@ fn setup_sa04_10_victim_with_active_freetaler(
         )
         .expect("voucher creation failed");
     let local_id = alice
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap()[0]
         .local_instance_id
         .clone();
@@ -1951,7 +1951,7 @@ fn sa04_10_fingerprint_ingress_must_bind_to_local_input_context() {
     let target_uuids: Vec<String> = standards_map.keys().cloned().collect();
     let status_after = victim
         .with_wallet_and_identity(|w, id| {
-            w.list_vouchers(Some(id), Some(&target_uuids), None, None)
+            w.list_vouchers(id, Some(&target_uuids), None, None)
         })
         .unwrap()[0]
         .status

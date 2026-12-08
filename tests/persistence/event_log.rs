@@ -116,7 +116,7 @@ fn test_status_transition_emits_event() {
         .expect("Failed to create voucher");
 
     let local_id = app
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .expect("Failed to get summaries")[0]
         .local_instance_id
         .clone();

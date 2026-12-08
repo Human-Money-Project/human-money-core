@@ -88,8 +88,8 @@ fn send_transfer(
         )
         .expect("create_transfer_bundle");
     let change_lid = svc
-        .with_wallet(|w| {
-            w.list_vouchers(None, None, None, None)
+        .with_wallet_and_identity(|w, id| {
+            w.list_vouchers(id, None, None, None)
                 .into_iter()
                 .find(|s| s.status == VoucherStatus::Active)
                 .map(|s| s.local_instance_id)
@@ -101,7 +101,7 @@ fn send_transfer(
 
 fn first_active_lid(svc: &AppService) -> String {
     svc.with_wallet_and_identity(|w, id| {
-        w.list_vouchers(Some(id), None, None, None)
+        w.list_vouchers(id, None, None, None)
             .into_iter()
             .find(|s| s.status == VoucherStatus::Active)
             .map(|s| s.local_instance_id)
@@ -112,7 +112,7 @@ fn first_active_lid(svc: &AppService) -> String {
 
 fn active_balance(svc: &AppService) -> f64 {
     svc.with_wallet_and_identity(|w, id| {
-        w.list_vouchers(Some(id), None, None, None)
+        w.list_vouchers(id, None, None, None)
             .into_iter()
             .filter(|s| s.status == VoucherStatus::Active)
             .filter_map(|s| s.current_amount.parse::<f64>().ok())
@@ -186,7 +186,7 @@ fn split_convergence_public_change_before_receiver_accepts_and_spends_both() {
     // Positive control: Alice can spend B1 onward to Charlie cleanly.
     let b1_lid_at_alice = alice
         .with_wallet_and_identity(|w, id| {
-            w.list_vouchers(Some(id), None, None, None)
+            w.list_vouchers(id, None, None, None)
                 .into_iter()
                 .filter(|s| s.status == VoucherStatus::Active)
                 .find(|s| {
@@ -284,7 +284,7 @@ fn split_convergence_stealth_change_before_receiver_accepts_despite_own_history_
 
     let b1_lid = alice
         .with_wallet_and_identity(|w, id| {
-            w.list_vouchers(Some(id), None, None, None)
+            w.list_vouchers(id, None, None, None)
                 .into_iter()
                 .find(|s| {
                     s.status == VoucherStatus::Active
@@ -500,7 +500,7 @@ fn split_replay_rejected_after_receiver_branch_spent_and_archived_even_with_chan
     let b1_resealed = reseal_bundle(&alice, &bob, &alice_did, &b1_bytes, "archived-replay");
     let b1_lid = alice
         .with_wallet_and_identity(|w, id| {
-            w.list_vouchers(Some(id), None, None, None)
+            w.list_vouchers(id, None, None, None)
                 .into_iter()
                 .find(|s| {
                     s.status == VoucherStatus::Active

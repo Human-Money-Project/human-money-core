@@ -149,6 +149,18 @@ pub fn verify_nominal_value(
         }
         .into());
     }
+    if let Some(min_str) = &standard.immutable.features.min_transfer_amount {
+        let min_amt = <rust_decimal::Decimal as std::str::FromStr>::from_str(min_str)?;
+        let nom_amt =
+            <rust_decimal::Decimal as std::str::FromStr>::from_str(&voucher.nominal_value.amount)?;
+        if nom_amt < min_amt {
+            return Err(ValidationError::MinTransferAmountViolated {
+                amount: voucher.nominal_value.amount.clone(),
+                min_allowed: min_str.clone(),
+            }
+            .into());
+        }
+    }
     if let Some(ref collateral) = voucher.collateral
         && collateral.collateral_type.as_deref()
             != standard.immutable.blueprint.collateral_type.as_deref()

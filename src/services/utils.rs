@@ -93,7 +93,7 @@ fn try_add_years_clamped(
 }
 
 /// Parses an RFC 3339 string into `DateTime<Utc>`.
-fn parse_rfc3339_utc(s: &str) -> Result<DateTime<Utc>, crate::error::VoucherCoreError> {
+pub(crate) fn parse_rfc3339_utc(s: &str) -> Result<DateTime<Utc>, crate::error::VoucherCoreError> {
     DateTime::parse_from_rfc3339(s)
         .map(|dt| dt.with_timezone(&Utc))
         .map_err(|e| {
@@ -192,6 +192,30 @@ pub fn get_current_timestamp() -> String {
         } else {
             get_timestamp(0, false)
         }
+    })
+}
+
+/// Returns the current UTC instant from the single central clock source (`#11`).
+///
+/// Production builds return `Utc::now()`. Under `test` or `test-utils`, honors the
+/// thread-local [`set_mock_time`] override so all time-sensitive logic (expiration sweeps,
+/// conservative cleanup, receive-side firewall, coin selection) observes one consistent clock.
+#[cfg(not(any(test, feature = "test-utils")))]
+pub fn now_utc() -> DateTime<Utc> {
+    Utc::now()
+}
+
+/// Returns the current UTC instant from the single central clock source (`#11`),
+/// honoring any thread-local [`set_mock_time`] override in tests.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn now_utc() -> DateTime<Utc> {
+    MOCK_TIME.with(|time| {
+        if let Some(t) = time.borrow().as_ref()
+            && let Ok(dt) = parse_rfc3339_utc(t)
+        {
+            return dt;
+        }
+        Utc::now()
     })
 }
 

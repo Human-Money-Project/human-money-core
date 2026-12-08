@@ -152,6 +152,9 @@ impl AppService {
             )?;
             storage.verify_scope_snapshot_budget(&scope, budget, pre_budget)?;
             tx.commit(storage)?;
+            if !wallet.clock_drift_detected {
+                wallet.last_seal_timestamp = Some(crate::services::utils::now_utc());
+            }
             Ok(())
         })();
         if let Err(ref err) = res
@@ -176,6 +179,15 @@ impl AppService {
             base_storage_path: base_storage_path.to_path_buf(),
             state: AppState::Locked,
         })
+    }
+
+    /// Returns `true` when the currently unlocked wallet detected system clock drift
+    /// against its last verified `WalletSeal` (causing conservative cleanup / expiration skips).
+    pub fn is_clock_drift_detected(&self) -> bool {
+        match &self.state {
+            AppState::Unlocked { wallet, .. } => wallet.is_clock_drift_detected(),
+            AppState::Locked => false,
+        }
     }
 
     /// Returns true if the service is in the `Unlocked` state.
@@ -382,6 +394,15 @@ impl AppService {
                         profile_name
                     )));
                 }
+                // #9 (Law 4): Scan ALL indexed profiles (including `restore_<uuid>`) for the same
+                // cryptographic identity and clean up any unindexed orphaned `restore_*` folders.
+                let same_id_profiles =
+                    self.find_same_identity_profiles_and_cleanup_orphans(&identity, None)?;
+                if !same_id_profiles.is_empty() {
+                    return Err(Error::ProfileAlreadyExists(
+                        "A profile for this identity already exists on this device.".to_string(),
+                    ));
+                }
                 if profile_path.exists() {
                     let can_cleanup_orphan = !current_profiles
                         .iter()
@@ -496,7 +517,9 @@ impl AppService {
             .map_err(|e| Error::Crypto(format!("Login failed (check password): {}", e)))?;
 
         // --- WALLET SEAL: Load seal and verify RAW state hash & loaded wallet state ---
-        Self::verify_seal_on_login_with_auth(&storage, &auth, &local_instance_id, &wallet)?;
+        let own_seal =
+            Self::verify_seal_on_login_with_auth(&storage, &auth, &local_instance_id, &wallet)?;
+        self.assert_no_newer_same_identity_sibling(folder_name, &identity, &own_seal)?;
         // --- WALLET SEAL: Pre-Check END ---
 
         Self::flush_pending_events_and_cleanup_if_intact(
@@ -1093,7 +1116,9 @@ impl AppService {
         let (mut wallet, identity) = Wallet::load(&storage, &auth, local_instance_id.clone())
             .map_err(|e| Error::Crypto(format!("Secondary login failed: {}", e)))?;
 
-        Self::verify_seal_on_login_with_auth(&storage, &auth, &local_instance_id, &wallet)?;
+        let own_seal =
+            Self::verify_seal_on_login_with_auth(&storage, &auth, &local_instance_id, &wallet)?;
+        self.assert_no_newer_same_identity_sibling(folder_name, &identity, &own_seal)?;
 
         let scope = storage.load_secondary_scope(&auth, &identity.user_id)?;
         let granted_mode = AccessMode::from(scope);

@@ -756,24 +756,24 @@ fn phase5b_18c1_resolve_last_tx_spendable_amount_public_stealth_split() {
     );
 
     assert_eq!(
-        w_alice.list_vouchers(None, None, None, None)[0].current_amount,
-        "0"
+        w_alice.list_vouchers(alice, None, None, None)[0].current_amount,
+        "60.00"
     );
     assert_eq!(
-        w_bob.list_vouchers(None, None, None, None)[0].current_amount,
-        "0"
+        w_bob.list_vouchers(bob, None, None, None)[0].current_amount,
+        "40.00"
     );
 
     assert_eq!(
         w_alice
-            .resolve_last_tx_spendable_amount(Some(alice), &split_v)
+            .resolve_last_tx_spendable_amount(alice, &split_v)
             .as_deref(),
         Some("60.00"),
         "#18c-1: public resolve_last_tx_spendable_amount must resolve stealth change 60.00"
     );
     assert_eq!(
         w_bob
-            .resolve_last_tx_spendable_amount(Some(bob), &split_v)
+            .resolve_last_tx_spendable_amount(bob, &split_v)
             .as_deref(),
         Some("40.00"),
         "#18c-1: public resolve_last_tx_spendable_amount must resolve stealth receiver 40.00"

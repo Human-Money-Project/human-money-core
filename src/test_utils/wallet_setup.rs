@@ -37,6 +37,7 @@ pub fn setup_in_memory_wallet(identity: &UserIdentity) -> Wallet {
         loaded_generation: 0,
         needs_lifecycle_persist: false,
         clock_drift_detected: false,
+        last_seal_timestamp: None,
     }
 }
 
@@ -77,6 +78,7 @@ pub fn create_test_wallet(
         loaded_generation: 0,
         needs_lifecycle_persist: false,
         clock_drift_detected: false,
+        last_seal_timestamp: None,
     };
 
     Ok((wallet, identity))

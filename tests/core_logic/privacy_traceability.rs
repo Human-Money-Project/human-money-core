@@ -268,7 +268,7 @@ mod tests {
             .unwrap();
 
         // Bob's new voucher (60)
-        let bob_vouchers = bob_wallet.list_vouchers(Some(&bob.identity), None, None, None);
+        let bob_vouchers = bob_wallet.list_vouchers(&bob.identity, None, None, None);
         let bob_new_local_id = bob_vouchers
             .iter()
             .find(|v| v.current_amount == "60")
@@ -510,7 +510,7 @@ mod tests {
         );
         assert_eq!(
             alice_wallet
-                .list_vouchers(Some(&alice.identity), None, None, None)
+                .list_vouchers(&alice.identity, None, None, None)
                 .len(),
             1,
             "Rejected transfer must leave Alice's voucher untouched"

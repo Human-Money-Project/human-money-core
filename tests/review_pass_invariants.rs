@@ -1498,10 +1498,10 @@ fn r2_2_unsolicited_test_voucher_does_not_brick_live_prepare_transfer() {
         assert_eq!(ok_live.selected[0].local_instance_id, live_lid);
 
         let mixed = alice
-            .with_wallet(|w| {
+            .with_wallet_and_identity(|w, id| {
                 human_money_core::wallet::coin_selection::prepare_transfer_with_rules(
                     w,
-                    None,
+                    id,
                     Decimal::from(60),
                     None,
                     None,

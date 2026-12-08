@@ -338,7 +338,7 @@ fn test_wallet_backup_restore_reconciles_already_spent_voucher_via_status_query(
         wallet.get_voucher_instance(&local_id).unwrap().status,
         VoucherStatus::Archived
     );
-    assert!(wallet.get_aggregated_balances().is_empty());
+    assert!(wallet.get_total_balance_by_currency(&identity).is_empty());
     assert_ne!(
         initial_root,
         calculate_voucher_merkle_root(&wallet.voucher_store.vouchers)

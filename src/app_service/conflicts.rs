@@ -246,27 +246,39 @@ impl AppService {
     /// or an error if the process fails.
     pub fn run_storage_cleanup(&mut self, password: Option<&str>) -> Result<CleanupReport, Error> {
         self.require_access_mode(AccessMode::ReceiveOnly, password)?;
-        crate::app_service::orchestrator::TransactionOrchestrator::execute_with_policy_and_budget(
+        let mut drift_observed = false;
+        let result = crate::app_service::orchestrator::TransactionOrchestrator::execute_with_policy_and_budget(
             self,
             password,
             ReloadPolicy::IfGenerationMismatch,
             crate::storage::wallet_transaction::BudgetMode::Shrinking,
-            |wallet, _, _, _| match wallet
-                .run_storage_cleanup(None, super::DEFAULT_ARCHIVE_GRACE_PERIOD_YEARS)
-            {
-                Ok(report) => {
-                    if report.expired_fingerprints_removed > 0
-                        || report.limit_based_fingerprints_removed > 0
-                        || report.archived_items_removed > 0
-                    {
-                        TransactionOutcome::Commit(report)
-                    } else {
-                        TransactionOutcome::Abort(report)
-                    }
+            |wallet, _, _, _| {
+                let res =
+                    wallet.run_storage_cleanup(None, super::DEFAULT_ARCHIVE_GRACE_PERIOD_YEARS);
+                if wallet.clock_drift_detected {
+                    drift_observed = true;
                 }
-                Err(e) => TransactionOutcome::Rollback(e),
+                match res {
+                    Ok(report) => {
+                        if report.expired_fingerprints_removed > 0
+                            || report.limit_based_fingerprints_removed > 0
+                            || report.archived_items_removed > 0
+                        {
+                            TransactionOutcome::Commit(report)
+                        } else {
+                            TransactionOutcome::Abort(report)
+                        }
+                    }
+                    Err(e) => TransactionOutcome::Rollback(e),
+                }
             },
-        )
+        );
+        if drift_observed
+            && let super::AppState::Unlocked { wallet, .. } = &mut self.state
+        {
+            wallet.clock_drift_detected = true;
+        }
+        result
     }
 
     /// Finds the associated double-spend conflict proof ID for a voucher using cascading match strategies.

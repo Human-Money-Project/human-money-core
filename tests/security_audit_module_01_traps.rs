@@ -510,7 +510,7 @@ mod security_audit_module_01 {
             )
             .expect("voucher creation failed");
         let summaries = alice
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
             .unwrap();
         assert!(!summaries.is_empty(), "alice must hold a voucher");
         let local_id = summaries[0].local_instance_id.clone();
@@ -549,7 +549,7 @@ mod security_audit_module_01 {
             .expect("victim must accept the honest transfer");
 
         let victim_summaries = victim
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
             .unwrap();
         assert_eq!(
             victim_summaries.len(),
@@ -632,7 +632,7 @@ mod security_audit_module_01 {
         let target_uuids: Vec<String> = standards_map.keys().cloned().collect();
         let status_after = victim
             .with_wallet_and_identity(|w, id| {
-                w.list_vouchers(Some(id), Some(&target_uuids), None, None)
+                w.list_vouchers(id, Some(&target_uuids), None, None)
             })
             .unwrap()[0]
             .status
@@ -1547,7 +1547,7 @@ mod security_audit_module_01 {
                 .unwrap_or_else(|e| panic!("voucher creation {i} failed: {e}"));
         }
         let sources = alice
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
             .unwrap()
             .into_iter()
             .map(|s| SourceTransfer {
@@ -1657,7 +1657,7 @@ mod security_audit_module_01 {
         assert_eq!(imported, 2, "attack precondition: both entries admitted");
 
         let statuses_before: Vec<bool> = victim
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
             .unwrap()
             .iter()
             .map(|s| s.status == human_money_core::VoucherStatus::Active)
@@ -1670,7 +1670,7 @@ mod security_audit_module_01 {
         send_gossip(&mut victim, &mut hacker, &id_victim, vec![], &standards_map);
 
         let summaries_after = victim
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
             .unwrap();
         for s in &summaries_after {
             assert_eq!(
@@ -1875,7 +1875,7 @@ mod security_audit_module_01 {
         };
         let input_key = derive_holder_key(&init_voucher, &ACTORS.alice.identity.signing_key);
         let local_id = alice
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
             .unwrap()[0]
             .local_instance_id
             .clone();
@@ -1906,7 +1906,7 @@ mod security_audit_module_01 {
             .expect("CONTROL: honest transfer with witness-carrying guard accepted");
         assert_eq!(
             victim
-                .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+                .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
                 .unwrap()[0]
                 .status,
             human_money_core::VoucherStatus::Active,
@@ -2107,7 +2107,7 @@ mod security_audit_module_01 {
 
         assert_eq!(
             victim
-                .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+                .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
                 .unwrap()[0]
                 .status,
             human_money_core::VoucherStatus::Active,
@@ -2144,7 +2144,7 @@ mod security_audit_module_01 {
         let target_uuids: Vec<String> = standards_map.keys().cloned().collect();
         let status_after = victim
             .with_wallet_and_identity(|w, id| {
-                w.list_vouchers(Some(id), Some(&target_uuids), None, None)
+                w.list_vouchers(id, Some(&target_uuids), None, None)
             })
             .unwrap()[0]
             .status
@@ -2389,7 +2389,7 @@ mod security_audit_module_01 {
         );
 
         let local_id = alice
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
             .unwrap()[0]
             .local_instance_id
             .clone();
@@ -2526,7 +2526,7 @@ mod security_audit_module_01 {
 
         assert_eq!(
             victim
-                .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+                .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
                 .unwrap()[0]
                 .status,
             human_money_core::VoucherStatus::Active,
@@ -2562,7 +2562,7 @@ mod security_audit_module_01 {
         let target_uuids: Vec<String> = standards_map.keys().cloned().collect();
         let status_after = victim
             .with_wallet_and_identity(|w, id| {
-                w.list_vouchers(Some(id), Some(&target_uuids), None, None)
+                w.list_vouchers(id, Some(&target_uuids), None, None)
             })
             .unwrap()[0]
             .status
@@ -2614,7 +2614,7 @@ mod security_audit_module_01 {
         let target_uuids: Vec<String> = standards_map.keys().cloned().collect();
         let status_after = victim
             .with_wallet_and_identity(|w, id| {
-                w.list_vouchers(Some(id), Some(&target_uuids), None, None)
+                w.list_vouchers(id, Some(&target_uuids), None, None)
             })
             .unwrap()[0]
             .status
@@ -2728,7 +2728,7 @@ mod security_audit_module_01 {
         let target_uuids: Vec<String> = standards_map.keys().cloned().collect();
         let status_after = victim
             .with_wallet_and_identity(|w, id| {
-                w.list_vouchers(Some(id), Some(&target_uuids), None, None)
+                w.list_vouchers(id, Some(&target_uuids), None, None)
             })
             .unwrap()[0]
             .status

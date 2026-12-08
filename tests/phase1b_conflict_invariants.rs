@@ -863,11 +863,14 @@ fn test_11_two_victim_offline_winner_stays_spendable_while_loser_and_relay_stay_
     w_alice
         .assert_no_upstream_conflict(&v_alice)
         .expect("#11: Honest offline 2-victim winner must pass assert_no_upstream_conflict");
-    let plan = coin_selection::prepare_transfer(
+    let plan = coin_selection::prepare_transfer_with_context(
         &w_alice,
+        alice,
         Decimal::from(100),
         None,
+        Some(false),
         &ACTORS.charlie.user_id,
+        None,
     )
     .expect("#11: Coin selection must plan transfer with Alice's winning voucher");
     assert_eq!(plan.selected.len(), 1);

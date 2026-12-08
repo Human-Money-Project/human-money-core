@@ -1310,13 +1310,13 @@ fn a2_8_app_service_coin_selection_and_balance_on_stealth_split() {
     assert!(!plan.needs_split);
     assert_eq!(plan.plan_reason, SelectionReason::ExactMatch);
 
-    // Without identity, Wallet::get_aggregated_balances() must fail closed on the anonymous split
-    // rather than misreporting `tx.amount` (30.00) as own balance.
-    let identityless_balances = alice.with_wallet(|w| w.get_aggregated_balances()).unwrap();
-    assert!(
-        identityless_balances.is_empty(),
-        "get_aggregated_balances without identity must fail closed on anonymous split, got: {identityless_balances:?}"
-    );
+    // #20 (Law 4): Identity-less balance/selection wrappers are deleted; querying with Alice's
+    // identity must report the exact 70.00 anonymous split change (never 30.00 tx.amount).
+    let alice_balances = alice
+        .with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(id))
+        .unwrap();
+    assert_eq!(alice_balances.len(), 1);
+    assert_eq!(alice_balances[0].total_amount, "70.00");
 }
 
 #[test]
@@ -1703,6 +1703,8 @@ fn audit_p8_coin_selection_enforces_allow_partial_transfers_and_min_transfer_amo
         StandardSelectionRules, prepare_transfer_with_rules,
     };
 
+    let alice = &ACTORS.alice.identity;
+    let charlie_id = &ACTORS.charlie.identity.user_id;
     let recipient_id = ACTORS.bob.identity.user_id.clone();
     let mk_voucher = |id: &str, amount: &str| -> human_money_core::Voucher {
         let mut v = human_money_core::Voucher::default();
@@ -1711,11 +1713,41 @@ fn audit_p8_coin_selection_enforces_allow_partial_transfers_and_min_transfer_amo
         v.nominal_value.amount = amount.to_string();
         v.creation_date = "2024-01-01T00:00:00Z".to_string();
         v.valid_until = "2099-01-01T00:00:00Z".to_string();
+        let mut tx = human_money_core::Transaction::default();
+        tx.t_type = "transfer".to_string();
+        tx.t_time = "2024-01-01T00:00:00Z".to_string();
+        tx.amount = amount.to_string();
+        let seed_arr = [0x42u8; 32];
+        let recv_key = human_money_core::services::crypto::derive_owned_ephemeral_key(
+            &alice.signing_key,
+            &seed_arr,
+        )
+        .unwrap();
+        let payload = human_money_core::models::voucher::RecipientPayload {
+            next_key_seed: bs58::encode(seed_arr).into_string(),
+            sender_permanent_did: charlie_id.clone(),
+            timestamp: 1_704_067_200,
+            input_key_seed: None,
+        };
+        tx.privacy_guard = Some(
+            human_money_core::services::crypto::encrypt_recipient_payload(
+                &serde_json::to_vec(&payload).unwrap(),
+                &alice.signing_key.verifying_key(),
+            )
+            .unwrap(),
+        );
+        tx.receiver_ephemeral_pub_hash = Some(human_money_core::services::crypto::get_hash(
+            recv_key.verifying_key().to_bytes(),
+        ));
+        tx.receiver_commitment_hash = Some(human_money_core::services::crypto::get_hash(
+            recv_key.commitment_bytes().unwrap(),
+        ));
+        v.transactions.push(tx);
         v
     };
 
     // 1. allow_partial_transfers = false
-    let mut w_no_split = setup_in_memory_wallet(&ACTORS.alice.identity);
+    let mut w_no_split = setup_in_memory_wallet(alice);
     w_no_split.add_voucher_instance(
         "inst-100".into(),
         mk_voucher("v100", "100"),
@@ -1733,7 +1765,7 @@ fn audit_p8_coin_selection_enforces_allow_partial_transfers_and_min_transfer_amo
     );
     let err_no_split = prepare_transfer_with_rules(
         &w_no_split,
-        None,
+        alice,
         dec!(50),
         Some("std-rules"),
         None,
@@ -1765,7 +1797,7 @@ fn audit_p8_coin_selection_enforces_allow_partial_transfers_and_min_transfer_amo
     );
     let plan = prepare_transfer_with_rules(
         &w_no_split,
-        None,
+        alice,
         dec!(50),
         Some("std-rules"),
         None,
@@ -1780,7 +1812,7 @@ fn audit_p8_coin_selection_enforces_allow_partial_transfers_and_min_transfer_amo
     assert_eq!(plan.total_selected, dec!(50));
 
     // 2. min_transfer_amount = Some(5)
-    let mut w_min = setup_in_memory_wallet(&ACTORS.alice.identity);
+    let mut w_min = setup_in_memory_wallet(alice);
     w_min.add_voucher_instance(
         "inst-a-10".into(),
         mk_voucher("v10", "10"),
@@ -1808,7 +1840,7 @@ fn audit_p8_coin_selection_enforces_allow_partial_transfers_and_min_transfer_amo
     );
     let min_plan = prepare_transfer_with_rules(
         &w_min,
-        None,
+        alice,
         dec!(14),
         Some("std-rules"),
         None,
@@ -1826,7 +1858,7 @@ fn audit_p8_coin_selection_enforces_allow_partial_transfers_and_min_transfer_amo
     assert_eq!(chosen_ids, vec!["inst-b-08", "inst-c-12"]);
 
     // Single voucher below min_transfer_amount is excluded.
-    let mut w_dust = setup_in_memory_wallet(&ACTORS.alice.identity);
+    let mut w_dust = setup_in_memory_wallet(alice);
     w_dust.add_voucher_instance(
         "inst-3".into(),
         mk_voucher("v3", "3"),
@@ -1834,7 +1866,7 @@ fn audit_p8_coin_selection_enforces_allow_partial_transfers_and_min_transfer_amo
     );
     let err_dust = prepare_transfer_with_rules(
         &w_dust,
-        None,
+        alice,
         dec!(3),
         Some("std-rules"),
         None,

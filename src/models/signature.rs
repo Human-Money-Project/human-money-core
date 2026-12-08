@@ -566,6 +566,13 @@ impl DetachedSignature {
 
         validate_ticket_committee_bounds(&self.genesis_tickets)?;
 
+        // #8 (Law 4): Reject future-dated detached signatures beyond the central clock grace window.
+        crate::services::utils::verify_not_far_in_future(
+            &self.signature.signature_time,
+            "DetachedSignature",
+            &self.signature.signature_id,
+        )?;
+
         // --- BYPASS CHECK START ---
         #[cfg(feature = "test-utils")]
         {

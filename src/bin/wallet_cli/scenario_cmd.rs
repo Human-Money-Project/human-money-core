@@ -252,7 +252,7 @@ fn run_scenario(ctx: &CliContext, scenario_path: &Path) -> Result<()> {
     for name in actor_keys {
         let actor = get_or_unlock_actor(&mut actors, &known_actors, ctx, &name)?;
         let balances = actor.app.with_wallet_and_identity(|wallet, identity| {
-            wallet.get_total_balance_by_currency(Some(identity))
+            wallet.get_total_balance_by_currency(identity)
         })?;
 
         actor_summaries.push(ActorSummary {

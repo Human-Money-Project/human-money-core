@@ -11,9 +11,37 @@ use crate::wallet::instance::VoucherStatus;
 use chrono::{DateTime, Duration, Utc};
 
 impl Wallet {
+    /// Returns the conservative UTC timestamp for storage/cache purging (`#11`).
+    ///
+    /// Returns `None` (fail-closed, zero deletions) whenever clock drift was already detected
+    /// or the system clock moved backward behind `last_seal_timestamp`. Otherwise returns
+    /// `min(now, last_seal_timestamp)` so an arbitrary forward clock jump before a regular
+    /// wallet commit can never prematurely purge histories, proofs, or manifests.
+    fn conservative_cleanup_now(&mut self) -> Option<DateTime<Utc>> {
+        let now = crate::services::utils::now_utc();
+        if self.clock_drift_detected {
+            return None;
+        }
+        if let Some(seal_ts) = self.last_seal_timestamp {
+            if now < seal_ts {
+                self.clock_drift_detected = true;
+                log::warn!(
+                    "Backward system clock jump detected during cleanup (seal ts: {}, current ts: {}); skipping purge",
+                    seal_ts.to_rfc3339(),
+                    now.to_rfc3339()
+                );
+                return None;
+            }
+            return Some(seal_ts);
+        }
+        Some(now)
+    }
+
     /// Removes expired/invalid traces from the discardable offline gossip cache.
     pub fn cleanup_expired_fingerprints(&mut self) -> usize {
-        let now = Utc::now();
+        let Some(now) = self.conservative_cleanup_now() else {
+            return 0;
+        };
         conflict_manager::cleanup_gossip_cache(&mut self.gossip_cache, &now)
     }
 
@@ -24,7 +52,9 @@ impl Wallet {
         archive_grace_period_years: i64,
     ) -> Result<CleanupReport, VoucherCoreError> {
         let mut report = CleanupReport::default();
-        let now = Utc::now();
+        let Some(now) = self.conservative_cleanup_now() else {
+            return Ok(report);
+        };
 
         let is_expired = |deletable_at: &str| {
             DateTime::parse_from_rfc3339(deletable_at)
@@ -241,7 +271,9 @@ impl Wallet {
         )?;
         self.own_fingerprints = own;
         self.known_fingerprints = known;
-        conflict_manager::cleanup_gossip_cache(&mut self.gossip_cache, &Utc::now());
+        if let Some(now) = self.conservative_cleanup_now() {
+            conflict_manager::cleanup_gossip_cache(&mut self.gossip_cache, &now);
+        }
         Ok(())
     }
 }

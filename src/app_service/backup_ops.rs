@@ -655,6 +655,122 @@ impl AppService {
         }
     }
 
+    /// Scans all indexed profiles (including `restore_<uuid>`) for the same cryptographic
+    /// identity AND cleans up unindexed, unlocked orphaned `restore_*` directories left behind
+    /// by interrupted restores (`#9` / Law 4).
+    ///
+    /// Callers MUST invoke this under `.profiles.lock` (or re-verify under `.profiles.lock`
+    /// before committing `profiles.json`) so orphan cleanup never races with an active restore.
+    pub(super) fn find_same_identity_profiles_and_cleanup_orphans(
+        &self,
+        identity: &UserIdentity,
+        exclude_folder: Option<&str>,
+    ) -> Result<Vec<String>, Error> {
+        let profiles = self.list_profiles()?;
+        let indexed_folders: std::collections::HashSet<&str> =
+            profiles.iter().map(|p| p.folder_name.as_str()).collect();
+
+        // Clean up unindexed, unlocked orphaned `restore_*` directories (crashed post-rename
+        // restores never committed to `profiles.json`), leaving active `*.restore_tmp` staging
+        // directories and locked folders untouched.
+        if let Ok(entries) = fs::read_dir(&self.base_storage_path) {
+            for entry in entries.flatten() {
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                if !file_type.is_dir() {
+                    continue;
+                }
+                let name = entry.file_name();
+                let Some(name_str) = name.to_str() else {
+                    continue;
+                };
+                if exclude_folder == Some(name_str)
+                    || indexed_folders.contains(name_str)
+                    || !name_str.starts_with("restore_")
+                    || name_str.ends_with(".restore_tmp")
+                {
+                    continue;
+                }
+                let orphan_path = entry.path();
+                let orphan_storage = FileStorage::new(orphan_path.clone());
+                if let Ok(guard) = WalletLockGuard::new(&orphan_storage) {
+                    drop(guard);
+                    let _ = fs::remove_dir_all(&orphan_path);
+                }
+            }
+        }
+
+        let mut matches = Vec::new();
+        for p in &profiles {
+            if p.folder_name.is_empty()
+                || exclude_folder == Some(p.folder_name.as_str())
+                || !p
+                    .folder_name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                continue;
+            }
+            let sib_storage = FileStorage::new(self.base_storage_path.join(&p.folder_name));
+            if Self::is_same_identity_sibling_candidate(&sib_storage, identity)? {
+                matches.push(p.folder_name.clone());
+            }
+        }
+        matches.sort();
+        matches.dedup();
+        Ok(matches)
+    }
+
+    /// Fail-closed login guard (`#10` / Law 4): rejects unlocking an older profile if another
+    /// indexed profile for the same cryptographic identity already holds a valid, unlocked seal
+    /// with strictly newer `(epoch, tx_nonce)` (closes any crash window between committing
+    /// `profiles.json` and writing `SupersededByHandover` to sibling profiles).
+    pub(super) fn assert_no_newer_same_identity_sibling(
+        &self,
+        current_folder: &str,
+        identity: &UserIdentity,
+        own_seal: &WalletSeal,
+    ) -> Result<(), Error> {
+        let profiles = self.list_profiles()?;
+        let rec_auth = AuthMethod::RecoveryIdentity(identity);
+        for p in profiles {
+            if p.folder_name.is_empty()
+                || p.folder_name == current_folder
+                || !p
+                    .folder_name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                continue;
+            }
+            let sib_storage = FileStorage::new(self.base_storage_path.join(&p.folder_name));
+            if !sib_storage.user_storage_path.exists() {
+                continue;
+            }
+            if let Ok(Some(sib_record)) = sib_storage.load_seal(&rec_auth)
+                && sib_record.seal.payload.user_id == identity.user_id
+                && !sib_record.is_locked()
+                && (sib_record.seal.payload.epoch, sib_record.seal.payload.tx_nonce)
+                    > (own_seal.payload.epoch, own_seal.payload.tx_nonce)
+                && matches!(
+                    sib_record.seal.verify_integrity(
+                        &identity.user_id,
+                        &identity.user_id,
+                        &sib_record.seal.payload.instance_id,
+                    ),
+                    Ok(SealValidationResult::Valid)
+                )
+            {
+                return Err(Error::WalletSupersededByHandover {
+                    target_epoch: sib_record.seal.payload.epoch,
+                    is_seed_recovery: false,
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Resets the local profile password using verified backup credentials (e.g. backup password
     /// when mnemonic retention is disabled), routing strictly through Core's `SameDeviceIntact`
     /// disk-state & seal-lock-preserving transaction (`M3`, `#5`, `#11`).
@@ -746,26 +862,11 @@ impl AppService {
 
         // Acquire sorted WalletLockGuards on all same-identity sibling profiles BEFORE scanning
         // max epochs/nonces or staging final seals so no sibling can commit in parallel.
-        let mut sibling_folders: Vec<String> = self
-            .list_profiles()?
-            .into_iter()
-            .filter(|p| {
-                !p.folder_name.is_empty()
-                    && p.folder_name != folder_name
-                    && p.folder_name
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-            })
-            .filter_map(|p| {
-                let sib_storage = FileStorage::new(self.base_storage_path.join(&p.folder_name));
-                match Self::is_same_identity_sibling_candidate(&sib_storage, &identity) {
-                    Ok(true) => Some(Ok(p.folder_name)),
-                    Ok(false) => None,
-                    Err(e) => Some(Err(e)),
-                }
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        sibling_folders.sort();
+        let sibling_folders = self.with_profiles_index_lock(|| {
+            self.find_same_identity_profiles_and_cleanup_orphans(&identity, Some(&folder_name))
+        })?;
+        let locked_sibling_names: std::collections::HashSet<String> =
+            sibling_folders.iter().cloned().collect();
 
         let rec_auth = AuthMethod::RecoveryIdentity(&identity);
         let mut locked_siblings = Vec::with_capacity(sibling_folders.len());
@@ -874,27 +975,25 @@ impl AppService {
         fs::rename(&staging_path, &target)?;
         stage_storage.sync_directory(&self.base_storage_path)?;
         let mut candidate = AppService::new(&self.base_storage_path)?;
+        // #10 (Law 4): Single Commit Point — validate candidate and atomically commit `profiles.json`
+        // FIRST under `.profiles.lock` BEFORE locking any same-identity siblings. If committing
+        // `profiles.json` fails, original siblings remain completely untouched & unlocked.
         let pre_commit_activation = (|| -> Result<(), Error> {
             candidate.login(&folder_name, new_local_password, false, local_instance_id)?;
-            // Lock every held same-identity sibling BEFORE committing profiles.json so an interrupted
-            // lock write cleanly aborts without leaving profiles.json pointing at an unhandovered clone.
-            let detected_at = crate::services::utils::get_current_timestamp();
-            for (sib_storage, _) in &mut locked_siblings {
-                if let Some(mut sib_record) = sib_storage.load_seal(&rec_auth)?
-                    && sib_record.seal.payload.user_id == identity.user_id
-                {
-                    sib_record.lock_reason =
-                        Some(crate::models::seal::SealLockReason::SupersededByHandover {
-                            target_epoch: epoch,
-                            is_seed_recovery: false,
-                            detected_at: detected_at.clone(),
-                        });
-                    sib_storage.save_seal(&rec_auth, &sib_record)?;
-                    let sib_gen = sib_storage.read_generation()?;
-                    let _ = sib_storage.advance_generation(sib_gen)?;
-                }
-            }
             self.with_profiles_index_lock(|| {
+                let current_same_id = self.find_same_identity_profiles_and_cleanup_orphans(
+                    &identity,
+                    Some(&folder_name),
+                )?;
+                if current_same_id
+                    .iter()
+                    .any(|f| !locked_sibling_names.contains(f))
+                {
+                    return Err(Error::Storage(StorageError::StateConflict(
+                        "Concurrent same-identity profile appeared during restore commit"
+                            .to_string(),
+                    )));
+                }
                 let mut profiles = self.list_profiles()?;
                 let mut target_name = payload.profile_name.clone();
                 if profiles.iter().any(|p| p.profile_name == target_name) {
@@ -921,6 +1020,28 @@ impl AppService {
             candidate.logout();
             let _ = fs::remove_dir_all(&target);
             return Err(err);
+        }
+
+        // Post-commit sibling handover lockdown: `profiles.json` has already durably committed
+        // the higher-epoch restored profile (and `AppService::login` independently enforces
+        // fail-closed `assert_no_newer_same_identity_sibling` even if a crash interrupts here).
+        let detected_at = crate::services::utils::get_current_timestamp();
+        for (sib_storage, _) in &mut locked_siblings {
+            if let Ok(Some(mut sib_record)) = sib_storage.load_seal(&rec_auth)
+                && sib_record.seal.payload.user_id == identity.user_id
+            {
+                sib_record.lock_reason =
+                    Some(crate::models::seal::SealLockReason::SupersededByHandover {
+                        target_epoch: epoch,
+                        is_seed_recovery: false,
+                        detected_at: detected_at.clone(),
+                    });
+                if sib_storage.save_seal(&rec_auth, &sib_record).is_ok()
+                    && let Ok(sib_gen) = sib_storage.read_generation()
+                {
+                    let _ = sib_storage.advance_generation(sib_gen);
+                }
+            }
         }
 
         // Post-commit activation is infallible (never delete `target` after `profiles.json` commits).
@@ -1188,7 +1309,7 @@ mod tests {
         )
         .unwrap();
         let id = app
-            .with_wallet_and_identity(|w, ident| w.list_vouchers(Some(ident), None, None, None))
+            .with_wallet_and_identity(|w, ident| w.list_vouchers(ident, None, None, None))
             .unwrap()[0]
             .local_instance_id
             .clone();

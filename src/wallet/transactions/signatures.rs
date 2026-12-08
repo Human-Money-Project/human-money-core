@@ -7,6 +7,20 @@ use crate::services::utils::to_canonical_json;
 use crate::wallet::Wallet;
 use crate::wallet::instance::VoucherStatus;
 
+/// Controls whether detached signatures may attach new signatures to already `Active` or
+/// `Endorsed` vouchers (`#8` / Law 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignatureAttachPolicy {
+    /// Explicit user-initiated manual import: allows optional additional signatures on
+    /// uncirculated (`transactions.len() == 1`) `Active` creator vouchers (plus `Incomplete`
+    /// and `Endorsed`), subject to future-time, `valid_until`, and standard signature bounds.
+    ManualImport,
+    /// Unattended background inbox polling: strictly allows NEW signatures ONLY on
+    /// `VoucherStatus::Incomplete`. Late `GenesisTicket` delivery for an already-attached
+    /// signature remains allowed regardless of status.
+    BackgroundInboxOnlyIncomplete,
+}
+
 impl Wallet {
     /// Creates a `SecureContainer` to send a voucher for signing.
     ///
@@ -274,6 +288,23 @@ impl Wallet {
         container_bytes: &[u8],
         password: Option<&str>,
     ) -> Result<String, VoucherCoreError> {
+        self.process_and_attach_signature_with_policy(
+            identity,
+            container_bytes,
+            password,
+            SignatureAttachPolicy::ManualImport,
+        )
+    }
+
+    /// Processes a `SecureContainer` containing a `DetachedSignature` and attaches it
+    /// to the corresponding local voucher under the specified [`SignatureAttachPolicy`] (`#8`).
+    pub fn process_and_attach_signature_with_policy(
+        &mut self,
+        identity: &UserIdentity,
+        container_bytes: &[u8],
+        password: Option<&str>,
+        policy: SignatureAttachPolicy,
+    ) -> Result<String, VoucherCoreError> {
         // SECURITY (AUDIT-00-WILDCARD-R2-08): Enforce container size cap before
         // unauthenticated deserialization to prevent OOM DoS via DetachedSignature
         // preview path (mirrors MAX_CONTAINER_BYTES in bundle_processor).
@@ -384,6 +415,35 @@ impl Wallet {
                 .t_id
                 .clone();
             signature.validate(&init_t_id)?;
+
+            // #8 (Law 4): Detached signatures must also satisfy `signature_time <= voucher.valid_until`
+            // (parsed strictly as RFC 3339 instants, fail-closed on parse errors).
+            let sig_dt = crate::services::utils::parse_rfc3339_utc(
+                &signature_obj_inner.signature_time,
+            )
+            .map_err(|_| {
+                VoucherCoreError::Validation(ValidationError::InvalidDateLogic {
+                    creation: signature_obj_inner.signature_time.clone(),
+                    valid_until: best.voucher.valid_until.clone(),
+                })
+            })?;
+            let valid_until_dt =
+                crate::services::utils::parse_rfc3339_utc(&best.voucher.valid_until).map_err(
+                    |_| {
+                        VoucherCoreError::Validation(ValidationError::InvalidDateLogic {
+                            creation: signature_obj_inner.signature_time.clone(),
+                            valid_until: best.voucher.valid_until.clone(),
+                        })
+                    },
+                )?;
+            if sig_dt > valid_until_dt {
+                return Err(VoucherCoreError::Validation(
+                    ValidationError::InvalidDateLogic {
+                        creation: signature_obj_inner.signature_time.clone(),
+                        valid_until: best.voucher.valid_until.clone(),
+                    },
+                ));
+            }
             (
                 best.local_instance_id.clone(),
                 best.voucher.layer2_anchor,
@@ -465,6 +525,16 @@ impl Wallet {
                 )));
             }
         } else {
+            // #8 (Law 4): Unattended background inbox polling must never attach a NEW signature
+            // to an already `Active` or `Endorsed` voucher (late GenesisTicket delivery for an
+            // already-attached signature is handled by the branch above).
+            if policy == SignatureAttachPolicy::BackgroundInboxOnlyIncomplete
+                && !matches!(target_instance.status, VoucherStatus::Incomplete { .. })
+            {
+                return Err(VoucherCoreError::VoucherNotActive(
+                    target_instance.status.clone(),
+                ));
+            }
             target_instance.voucher.signatures.push(signature_obj);
         }
 

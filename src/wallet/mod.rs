@@ -27,7 +27,8 @@ pub use lifecycle::MAX_PENDING_EVENTS;
 pub use types::*;
 
 pub(crate) use crate::wallet::types::format_bff_name;
-pub use transactions::L2TransferMode;
+pub use queries::SpendabilityEvaluation;
+pub use transactions::{L2TransferMode, SignatureAttachPolicy};
 
 use crate::models::conflict::{
     KnownFingerprints, OfflineGossipCache, OwnFingerprints, ProofStore, WitnessProofStore,
@@ -69,9 +70,21 @@ pub struct Wallet {
     pub(crate) needs_lifecycle_persist: bool,
     /// True when `Wallet::load` detected plausible system clock drift against `WalletSeal`.
     pub(crate) clock_drift_detected: bool,
+    /// UTC timestamp of the last verified `WalletSeal` loaded or persisted for this wallet.
+    /// Used as conservative upper bound (`min(now, last_seal_timestamp)`) during storage cleanup
+    /// so arbitrary forward clock jumps can never prematurely purge histories or proofs (`#11`).
+    pub(crate) last_seal_timestamp: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl Wallet {
+    /// Returns `true` when plausible system clock drift against the local `WalletSeal` was detected
+    /// (including a live mid-session backward jump behind `last_seal_timestamp`).
+    pub fn is_clock_drift_detected(&self) -> bool {
+        self.clock_drift_detected
+            || self
+                .last_seal_timestamp
+                .is_some_and(|seal_ts| crate::services::utils::now_utc() < seal_ts)
+    }
     // Wallet methods are organized across focused submodules:
     // - `lifecycle`: wallet creation, loading, persistence, password changes, voucher creation
     // - `transactions`: transfer execution, bundle processing, guarantor claims, detached signatures

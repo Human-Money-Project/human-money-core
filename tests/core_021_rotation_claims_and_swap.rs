@@ -797,7 +797,7 @@ fn test_core021_tx_claim_partial_split_and_validator_guards() {
         )
         .expect("partial claim to guarantor 1 must succeed");
     let bal1 = app_bob
-        .with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(Some(id)))
+        .with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(id))
         .unwrap();
     assert_eq!(bal1.len(), 1);
     assert_eq!(bal1[0].total_amount, "40.00");
@@ -826,7 +826,7 @@ fn test_core021_tx_claim_partial_split_and_validator_guards() {
         .expect("partial claim to guarantor 2 must succeed");
     assert!(
         app_bob
-            .with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(Some(id)))
+            .with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(id))
             .unwrap()
             .is_empty()
     );

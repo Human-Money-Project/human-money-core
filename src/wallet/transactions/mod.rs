@@ -27,6 +27,8 @@ mod ingress;
 mod signatures;
 mod transfer;
 
+pub use signatures::SignatureAttachPolicy;
+
 const MAX_COUNTERPARTY_NAME_CHARS: usize = 64;
 
 /// HMSEC-SA06-10: True for Unicode format/invisible characters that are
@@ -96,31 +98,26 @@ impl Wallet {
         voucher: &Voucher,
     ) -> Result<(), VoucherCoreError> {
         if let Some(last_tx) = voucher.transactions.last() {
-            let now_str = crate::services::utils::get_current_timestamp();
-            if let (Ok(last_dt), Ok(now_dt)) = (
-                crate::services::voucher_validation::parse_rfc3339_instant(
-                    &last_tx.t_time,
-                    "Transaction",
-                    &last_tx.t_id,
-                ),
-                chrono::DateTime::parse_from_rfc3339(&now_str),
-            ) {
-                let last_utc = last_dt.with_timezone(&chrono::Utc);
-                let now_utc = now_dt.with_timezone(&chrono::Utc);
-                if last_utc > now_utc {
-                    let diff = last_utc.signed_duration_since(now_utc);
-                    let wait_duration = format!(
-                        "{}h {}m {}s",
-                        diff.num_hours(),
-                        diff.num_minutes() % 60,
-                        diff.num_seconds() % 60
-                    );
-                    return Err(VoucherCoreError::VoucherLockedUntil {
-                        until: last_tx.t_time.clone(),
-                        now: now_str,
-                        wait_duration,
-                    });
-                }
+            let last_dt = crate::services::voucher_validation::parse_rfc3339_instant(
+                &last_tx.t_time,
+                "Transaction",
+                &last_tx.t_id,
+            )?
+            .with_timezone(&chrono::Utc);
+            let now_utc = crate::services::utils::now_utc();
+            if last_dt > now_utc {
+                let diff = last_dt.signed_duration_since(now_utc);
+                let wait_duration = format!(
+                    "{}h {}m {}s",
+                    diff.num_hours(),
+                    diff.num_minutes() % 60,
+                    diff.num_seconds() % 60
+                );
+                return Err(VoucherCoreError::VoucherLockedUntil {
+                    until: last_tx.t_time.clone(),
+                    now: now_utc.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+                    wait_duration,
+                });
             }
         }
         Ok(())

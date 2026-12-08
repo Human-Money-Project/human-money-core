@@ -584,6 +584,18 @@ impl Voucher {
         final_nominal_value.unit = verified_standard.immutable.blueprint.unit.clone();
         final_nominal_value.abbreviation =
             Some(verified_standard.display_abbreviation().to_string());
+        if let Some(min_str) = &verified_standard.immutable.features.min_transfer_amount {
+            let min_amt = <rust_decimal::Decimal as std::str::FromStr>::from_str(min_str)?;
+            let nom_amt =
+                <rust_decimal::Decimal as std::str::FromStr>::from_str(&final_nominal_value.amount)?;
+            if nom_amt < min_amt {
+                return Err(crate::error::ValidationError::MinTransferAmountViolated {
+                    amount: final_nominal_value.amount.clone(),
+                    min_allowed: min_str.clone(),
+                }
+                .into());
+            }
+        }
 
         let final_collateral = data.collateral.map(|user_collateral| Collateral {
             value: user_collateral.value,

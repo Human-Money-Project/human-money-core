@@ -246,7 +246,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let created_voucher = service_creator.create_new_voucher(&standard_toml, voucher_data, None)?;
 
     let summary = service_creator
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))?
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))?
         .pop()
         .unwrap();
     let local_id = summary.local_instance_id;
@@ -378,9 +378,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
 
     let balance_creator = service_creator
-        .with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(Some(id)))?;
+        .with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(id))?;
     let balance_recipient = service_recipient
-        .with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(Some(id)))?;
+        .with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(id))?;
 
     println!("   -> Kontostand Ersteller: {:?}", balance_creator);
     println!("   -> Kontostand Empfänger: {:?}", balance_recipient);
@@ -404,7 +404,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Find local_id of voucher in wallet of first recipient
     let recipient_summary = service_recipient
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))?
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))?
         .pop()
         .unwrap();
     let recipient_local_id = recipient_summary.local_instance_id;
@@ -443,9 +443,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Verify final balances
     let balance_recipient_after_send = service_recipient
-        .with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(Some(id)))?;
+        .with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(id))?;
     let balance_charlie = service_charlie
-        .with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(Some(id)))?;
+        .with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(id))?;
     println!(
         "   -> Kontostand Empfänger (jetzt Sender): {:?}",
         balance_recipient_after_send
@@ -471,7 +471,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // --- 8. Final raw data output ---
     println!("\n--- SCHRITT 8: Finale Rohdaten-Ausgabe des Gutscheins bei Charlie ---");
     let charlie_summary = service_charlie
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))?
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))?
         .pop()
         .unwrap();
     let charlie_voucher_details = service_charlie

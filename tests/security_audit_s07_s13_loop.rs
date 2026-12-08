@@ -243,15 +243,14 @@ fn s10_f1_terminal_redeem_and_claim_excluded_from_active_balance() {
         ..Default::default()
     });
 
-    let mut wallet = Wallet::new_from_mnemonic(
+    let (mut wallet, identity) = Wallet::new_from_mnemonic(
         "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
         None,
         human_money_core::MnemonicLanguage::English,
         "inst-1".to_string(),
         false,
     )
-    .unwrap()
-    .0;
+    .unwrap();
 
     wallet.voucher_store.vouchers.insert(
         "redeemed-1".to_string(),
@@ -262,11 +261,11 @@ fn s10_f1_terminal_redeem_and_claim_excluded_from_active_balance() {
         },
     );
 
-    let list = wallet.list_vouchers(None, None, None, None);
+    let list = wallet.list_vouchers(&identity, None, None, None);
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].current_amount, "0");
 
-    let totals = wallet.get_total_balance_by_currency(None);
+    let totals = wallet.get_total_balance_by_currency(&identity);
     assert!(
         totals.is_empty(),
         "terminal redeem must not count toward active balance"
@@ -912,8 +911,8 @@ mod s07_s13_open_points_regressions {
 
         // Verify stored as Archived and excluded from active balance
         fx.alice
-            .with_wallet(|w| {
-                assert!(w.get_total_balance_by_currency(None).is_empty());
+            .with_wallet_and_identity(|w, id| {
+                assert!(w.get_total_balance_by_currency(id).is_empty());
                 assert!(w.voucher_store.vouchers.values().any(|i| {
                     i.voucher.voucher_id == fx.voucher_id
                         && matches!(i.status, VoucherStatus::Archived)

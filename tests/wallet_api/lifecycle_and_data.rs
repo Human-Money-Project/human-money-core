@@ -29,7 +29,7 @@ mod tests {
     /// Requires a service that already has a voucher.
     fn create_dummy_transfer_request(service: &mut AppService) -> MultiTransferRequest {
         let summary = service
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
             .unwrap()
             .pop()
             .expect("Service has no vouchers to transfer");
@@ -87,7 +87,7 @@ mod tests {
             .create_new_voucher(&signed_standard, voucher_data, Some(password))
             .expect("Voucher creation in setup_service_with_voucher failed");
         let local_id = service
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
             .unwrap()
             .pop()
             .unwrap()
@@ -359,7 +359,7 @@ mod tests {
 
         // 3. Check if the voucher is present
         let summaries_before = service
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
             .unwrap();
         assert_eq!(summaries_before.len(), 1);
         let local_id = summaries_before[0].local_instance_id.clone();

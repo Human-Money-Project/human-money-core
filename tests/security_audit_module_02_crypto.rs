@@ -1046,7 +1046,7 @@ mod security_audit_module_02 {
             .expect("voucher creation failed");
 
         let summaries = alice
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
             .expect("summaries");
         let local_id = summaries[0].local_instance_id.clone();
 

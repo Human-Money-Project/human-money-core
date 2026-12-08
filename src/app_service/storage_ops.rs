@@ -801,7 +801,7 @@ impl AppService {
         auth: &AuthMethod<'_>,
         local_instance_id: &str,
         wallet: &crate::wallet::Wallet,
-    ) -> Result<(), Error> {
+    ) -> Result<crate::models::seal::WalletSeal, Error> {
         let record = storage
             .load_seal(auth)?
             .ok_or(Error::App(crate::error::AppError::MissingLocalSeal))?;
@@ -850,7 +850,7 @@ impl AppService {
                 storage, auth, wallet,
             )?;
         }
-        Ok(())
+        Ok(record.seal)
     }
 
     /// Test-only helper persisting direct in-memory `wallet` mutations alongside seal,
@@ -884,6 +884,9 @@ impl AppService {
                 &auth,
                 &wallet,
             )?;
+            if !wallet.clock_drift_detected {
+                wallet.last_seal_timestamp = Some(crate::services::utils::now_utc());
+            }
             Ok(())
         })();
         self.state = AppState::unlocked(storage, wallet, identity, session_cache, base_access_mode);
@@ -1185,7 +1188,7 @@ impl AppService {
 
         // 4. Query wallet vouchers matching resolved UUIDs
         let matching_vouchers =
-            wallet.list_vouchers(Some(identity), Some(&uuid_to_check), None, None);
+            wallet.list_vouchers(identity, Some(&uuid_to_check), None, None);
 
         if !matching_vouchers.is_empty() {
             return Err(Error::App(crate::error::AppError::StandardInUse {

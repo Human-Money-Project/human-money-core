@@ -345,7 +345,7 @@ fn wave5_bundle_receive_atomicity_on_unknown_standard() {
             .unwrap();
     }
     let summaries = alice
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap();
     assert_eq!(summaries.len(), 2);
     let sources: Vec<SourceTransfer> = summaries
@@ -396,7 +396,7 @@ fn wave5_bundle_receive_atomicity_on_unknown_standard() {
     )
     .unwrap();
     let before_count = bob
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap()
         .len();
     let before_pending = bob.with_wallet(|w| w.pending_events.len());
@@ -422,7 +422,7 @@ fn wave5_bundle_receive_atomicity_on_unknown_standard() {
 
     // Assert atomic rollback: no new vouchers, no leaked pending events
     let after_count = bob
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap()
         .len();
     assert_eq!(
@@ -448,7 +448,7 @@ fn wave5_bundle_receive_atomicity_on_unknown_standard() {
     )
     .expect("receive with valid standard map must succeed");
     let control_count = bob
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap()
         .len();
     assert_eq!(

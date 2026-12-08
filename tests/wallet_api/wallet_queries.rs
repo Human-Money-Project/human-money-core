@@ -27,6 +27,7 @@ fn test_balance_aggregation_strictly_separates_test_and_live_money() {
     v1.non_redeemable_test_voucher = false;
     v1.transactions.push(Transaction {
         t_type: "init".to_string(),
+        t_time: "2024-01-01T00:00:00Z".to_string(),
         sender_id: Some(identity.user_id.clone()),
         recipient_id: identity.user_id.clone(),
         receiver_ephemeral_pub_hash: Some(holder_pub_hash),
@@ -68,7 +69,7 @@ fn test_balance_aggregation_strictly_separates_test_and_live_money() {
         },
     );
 
-    let balances = wallet.get_total_balance_by_currency(Some(identity));
+    let balances = wallet.get_total_balance_by_currency(identity);
 
     assert_eq!(balances.len(), 2);
 
@@ -137,20 +138,20 @@ fn test_list_vouchers_respects_test_filter() {
 
     // None -> 5
     assert_eq!(
-        wallet.list_vouchers(Some(identity), None, None, None).len(),
+        wallet.list_vouchers(identity, None, None, None).len(),
         5
     );
     // Some(true) -> 3
     assert_eq!(
         wallet
-            .list_vouchers(Some(identity), None, None, Some(true))
+            .list_vouchers(identity, None, None, Some(true))
             .len(),
         3
     );
     // Some(false) -> 2
     assert_eq!(
         wallet
-            .list_vouchers(Some(identity), None, None, Some(false))
+            .list_vouchers(identity, None, None, Some(false))
             .len(),
         2
     );

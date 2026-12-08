@@ -492,12 +492,16 @@ impl TransactionOrchestrator {
         })();
         match persistence {
             Ok(()) => {
+                let mut committed_wallet = match commit_mode {
+                    CommitMode::FullWallet => temp_wallet,
+                    CommitMode::CompanionOnly => current_wallet,
+                };
+                if !committed_wallet.clock_drift_detected {
+                    committed_wallet.last_seal_timestamp = Some(crate::services::utils::now_utc());
+                }
                 service.state = AppState::Unlocked {
                     storage,
-                    wallet: match commit_mode {
-                        CommitMode::FullWallet => temp_wallet,
-                        CommitMode::CompanionOnly => current_wallet,
-                    },
+                    wallet: committed_wallet,
                     identity,
                     session_cache,
                     base_access_mode,

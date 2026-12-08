@@ -478,6 +478,27 @@ impl ValidationPipeline {
                 .into());
             }
 
+            // #7 (Law 4): Receive-side time firewall MUST evaluate against
+            // `max(last_tx.t_time, receiver_now - fixed_offline_tolerance)` so a malicious
+            // sender cannot bypass `issuance_minimum_validity_duration` by backdating `last_tx.t_time`.
+            let effective_firewall_time = {
+                let last_tx_dt = crate::services::voucher_validation::parse_rfc3339_instant(
+                    &last_tx.t_time,
+                    "Transaction",
+                    &last_tx.t_id,
+                )?
+                .with_timezone(&chrono::Utc);
+                let receiver_floor_dt = crate::services::utils::now_utc()
+                    - chrono::Duration::seconds(
+                        crate::services::utils::MAX_FUTURE_GRACE_PERIOD_SECONDS,
+                    );
+                if receiver_floor_dt > last_tx_dt {
+                    receiver_floor_dt.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+                } else {
+                    last_tx.t_time.clone()
+                }
+            };
+
             let last_tx_idx = voucher.transactions.len() - 1;
             if matches!(last_tx.t_type.as_str(), "transfer" | "split")
                 && voucher.is_to_creator(own_user_id)
@@ -491,7 +512,7 @@ impl ValidationPipeline {
                 }
                 if let Some(min_required) =
                     crate::services::voucher_validation::chain::check_min_issuance_validity(
-                        &last_tx.t_time,
+                        &effective_firewall_time,
                         &last_tx.t_id,
                         &voucher.valid_until,
                         &voucher.creation_date,
@@ -520,7 +541,7 @@ impl ValidationPipeline {
                 && voucher.is_to_creator(&bundle.sender_id)
                 && let Some(min_required) =
                     crate::services::voucher_validation::chain::check_min_issuance_validity(
-                        &last_tx.t_time,
+                        &effective_firewall_time,
                         &last_tx.t_id,
                         &voucher.valid_until,
                         &voucher.creation_date,

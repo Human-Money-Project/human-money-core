@@ -1272,7 +1272,7 @@ fn audit_00_wildcard_41_saturating_add_must_not_hide_overflow() {
         .voucher_store
         .vouchers
         .insert("w41-1".to_string(), make_big_voucher(1));
-    let single = wallet.get_total_balance_by_currency(Some(alice));
+    let single = wallet.get_total_balance_by_currency(alice);
     assert_eq!(single.len(), 1);
     assert_eq!(single[0].total_amount, half_plus.to_string());
 
@@ -1281,7 +1281,7 @@ fn audit_00_wildcard_41_saturating_add_must_not_hide_overflow() {
         .voucher_store
         .vouchers
         .insert("w41-2".to_string(), make_big_voucher(2));
-    let summed = wallet.get_total_balance_by_currency(Some(alice));
+    let summed = wallet.get_total_balance_by_currency(alice);
     assert_eq!(summed.len(), 1);
     assert_eq!(
         summed[0].total_amount,

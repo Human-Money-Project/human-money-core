@@ -37,7 +37,7 @@ fn list_active(
     wallet: &Wallet,
     identity: &UserIdentity,
 ) -> Vec<human_money_core::wallet::VoucherSummary> {
-    wallet.list_vouchers(Some(identity), None, Some(&[VoucherStatus::Active]), None)
+    wallet.list_vouchers(identity, None, Some(&[VoucherStatus::Active]), None)
 }
 
 /// Helper to get the total spendable balance for an identity

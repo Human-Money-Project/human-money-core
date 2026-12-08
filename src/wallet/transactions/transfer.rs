@@ -65,6 +65,7 @@ impl Wallet {
         ) {
             return Err(VoucherCoreError::VoucherNotActive(instance.status.clone()));
         }
+        self.assert_no_blocking_l2_intent(local_instance_id)?;
         self.assert_no_upstream_conflict(&instance.voucher)?;
 
         // --- Expiration Gate (with Post-Expiry Courtesy `redeem` exception) ---

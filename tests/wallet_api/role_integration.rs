@@ -127,7 +127,7 @@ fn setup_alice_and_bob_with_bob_voucher() -> (
         .unwrap();
 
     let bob_v_id = service_bob
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap()[0]
         .local_instance_id
         .clone();
@@ -257,7 +257,7 @@ fn test_integration_detects_victim_role() {
         .receive_bundle(&bundle_late, &standards_map, None, Some("pwd"), false)
         .unwrap();
     let alice_v_id = service_alice
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap()[0]
         .local_instance_id
         .clone();
@@ -539,7 +539,7 @@ fn test_integration_detects_victim_role_on_loser_only() {
         .receive_bundle(&bundle_late, &standards_map, None, Some("pwd"), false)
         .unwrap();
     let alice_v_id = service_alice
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap()[0]
         .local_instance_id
         .clone();

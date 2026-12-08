@@ -138,6 +138,7 @@ impl Wallet {
             loaded_generation: 0,
             needs_lifecycle_persist: false,
             clock_drift_detected: false,
+            last_seal_timestamp: None,
         };
 
         Ok((wallet, identity))
@@ -189,6 +190,7 @@ impl Wallet {
             loaded_generation,
             needs_lifecycle_persist: false,
             clock_drift_detected: false,
+            last_seal_timestamp: None,
         };
 
         // --- EXPIRATION SWEEP ---
@@ -198,7 +200,7 @@ impl Wallet {
         // so unparseable or expired vouchers are consistently marked/handled
         // (fail-closed). Previously `is_expired` treated unparseable as expired
         // while the load sweep left it Active, yielding never-expiring vouchers.
-        let now = chrono::Utc::now();
+        let now = crate::services::utils::now_utc();
         let now_str = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
 
         // Sanity-check system time against existing seal to prevent clock drift from
@@ -206,16 +208,25 @@ impl Wallet {
         const MAX_FORWARD_CLOCK_DRIFT_DAYS: i64 = 365 * 5;
         let mut skip_expiration_sweep = false;
         if let Some(record) = &seal_record {
-            if let Ok(seal_dt) =
-                chrono::DateTime::parse_from_rfc3339(&record.seal.payload.timestamp)
-            {
-                let seal_utc = seal_dt.with_timezone(&chrono::Utc);
-                let max_forward_drift = chrono::Duration::days(MAX_FORWARD_CLOCK_DRIFT_DAYS);
-                if now < seal_utc || now > seal_utc + max_forward_drift {
+            match chrono::DateTime::parse_from_rfc3339(&record.seal.payload.timestamp) {
+                Ok(seal_dt) => {
+                    let seal_utc = seal_dt.with_timezone(&chrono::Utc);
+                    wallet.last_seal_timestamp = Some(seal_utc);
+                    let max_forward_drift = chrono::Duration::days(MAX_FORWARD_CLOCK_DRIFT_DAYS);
+                    if now < seal_utc || now > seal_utc + max_forward_drift {
+                        log::warn!(
+                            "System clock drift detected; skipping voucher expiration sweep and cleanup to prevent irreversible invalidation (seal ts: {}, current ts: {})",
+                            record.seal.payload.timestamp,
+                            now_str
+                        );
+                        skip_expiration_sweep = true;
+                        wallet.clock_drift_detected = true;
+                    }
+                }
+                Err(_) => {
                     log::warn!(
-                        "System clock drift detected; skipping voucher expiration sweep and cleanup to prevent irreversible invalidation (seal ts: {}, current ts: {})",
-                        record.seal.payload.timestamp,
-                        now_str
+                        "Unparseable WalletSeal timestamp '{}'; treating as clock drift fail-closed",
+                        record.seal.payload.timestamp
                     );
                     skip_expiration_sweep = true;
                     wallet.clock_drift_detected = true;
@@ -245,10 +256,7 @@ impl Wallet {
                                 instance.voucher.non_redeemable_test_voucher,
                             ),
                             amount: wallet
-                                .resolve_last_tx_spendable_amount(
-                                    Some(&identity),
-                                    &instance.voucher,
-                                )
+                                .resolve_last_tx_spendable_amount(&identity, &instance.voucher)
                                 .unwrap_or_else(|| "0".to_string()),
                             is_test_voucher: instance.voucher.non_redeemable_test_voucher,
                             counterparty_id: None,

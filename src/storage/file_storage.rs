@@ -588,6 +588,7 @@ impl FileStorage {
         if master_password.is_empty() || secondary_secret.is_empty() {
             return Err(StorageError::EmptyPassword);
         }
+        let profile_container = self.load_profile_container()?;
         let file_key = self.get_master_key_from_auth(&AuthMethod::Password(master_password))?;
         let mut sec_salt = [0u8; SALT_SIZE];
         OsRng.fill_bytes(&mut sec_salt);
@@ -598,7 +599,11 @@ impl FileStorage {
             SECONDARY_KDF_T_COST_DEFAULT,
             SECONDARY_KDF_P_COST_DEFAULT,
         )?);
-        let wrapped_file_key_with_nonce = crypto::encrypt_data(&sec_key, file_key.as_slice())
+        let wrap_key = Zeroizing::new(super::key_manager::derive_secondary_wrap_key(
+            &sec_key,
+            &profile_container.password_kdf_salt,
+        )?);
+        let wrapped_file_key_with_nonce = crypto::encrypt_data(&wrap_key, file_key.as_slice())
             .map_err(|e| StorageError::EncryptionFailed {
                 reason: e.to_string(),
             })?;
@@ -695,11 +700,16 @@ impl FileStorage {
         &self,
         session_key: &[u8; KEY_SIZE],
     ) -> Result<(), StorageError> {
+        let profile_container = self.load_profile_container()?;
         let slot = self
             .load_secondary_slot()?
             .ok_or(StorageError::AuthenticationFailed)?;
+        let wrap_key = Zeroizing::new(super::key_manager::derive_secondary_wrap_key(
+            session_key,
+            &profile_container.password_kdf_salt,
+        )?);
         let _decrypted = Zeroizing::new(
-            crypto::decrypt_data(session_key, &slot.wrapped_file_key_with_nonce)
+            crypto::decrypt_data(&wrap_key, &slot.wrapped_file_key_with_nonce)
                 .map_err(|_| StorageError::AuthenticationFailed)?,
         );
         Ok(())
@@ -2076,5 +2086,44 @@ mod tests {
         assert_zeroize_on_drop::<MnemonicVaultPayload>();
         assert!(std::mem::needs_drop::<ProfilePayload>());
         assert!(std::mem::needs_drop::<MnemonicVaultPayload>());
+    }
+
+    #[test]
+    fn law4_17_cached_raw_secondary_session_key_invalidated_on_password_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let pw1 = "master-pw-1";
+        let pw2 = "master-pw-2";
+        let pin = "246810";
+        let (mut app, folder) = crate::test_utils::setup_service_with_profile(
+            dir.path(),
+            &crate::test_utils::ACTORS.alice,
+            "Alice",
+            pw1,
+        );
+        app.enable_secondary_auth(pw1, pin, SecondaryScope::DailyPay)
+            .unwrap();
+        let profile_dir = dir.path().join(&folder.folder_name);
+        let stolen_sec_file = std::fs::read(profile_dir.join(".secondary_auth.json")).unwrap();
+        let cached_raw_sec_key = FileStorage::new(&profile_dir)
+            .derive_secondary_key_for_session(pin)
+            .unwrap();
+
+        // Positive baseline: cached raw secondary session key decrypts before password change.
+        FileStorage::new(&profile_dir)
+            .test_secondary_session_key(&cached_raw_sec_key)
+            .expect("positive control: cached raw SecondarySessionKey works before password change");
+
+        app.change_password(pw1, pw2).unwrap();
+        app.logout();
+
+        // Attacker restores `.secondary_auth.json` AND replays cached raw `sec_key`.
+        std::fs::write(profile_dir.join(".secondary_auth.json"), &stolen_sec_file).unwrap();
+        let err = FileStorage::new(&profile_dir)
+            .test_secondary_session_key(&cached_raw_sec_key)
+            .expect_err("cached raw SecondarySessionKey must fail after change_password");
+        assert!(
+            matches!(err, StorageError::AuthenticationFailed),
+            "expected StorageError::AuthenticationFailed, got: {err:?}"
+        );
     }
 }

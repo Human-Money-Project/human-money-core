@@ -66,7 +66,7 @@ fn create_simple_voucher(
         )
         .unwrap();
     service
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap()[0]
         .local_instance_id
         .clone()
@@ -215,13 +215,13 @@ fn test_transfer_bundle_is_transactional_on_save_failure() {
 
     // Rejecting a wrong step-up password pre-flight leaves both the live wallet and disk untouched.
     let live_summaries = service
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap();
     assert_eq!(live_summaries.len(), 1);
     assert_eq!(live_summaries[0].current_amount, "100.00");
     relogin_clean(&mut service, correct_password);
     let summaries_after = service
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap();
     assert_eq!(
         summaries_after.len(),
@@ -255,7 +255,7 @@ fn test_transfer_bundle_is_transactional_on_save_failure() {
         .unwrap_err();
     assert!(matches!(comp_err, Error::Storage(_)));
     let summaries_comp_after = service
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap();
     assert_eq!(summaries_comp_after.len(), 1);
     assert_eq!(summaries_comp_after[0].current_amount, "100.00");
@@ -323,7 +323,7 @@ fn test_receive_bundle_is_transactional_on_save_failure() {
 
     // H9: Pre-mutation auth failure preserves live unlocked wallet and leaves both RAM & disk untouched.
     let live_summaries = service_recipient
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap();
     assert!(
         live_summaries.is_empty(),
@@ -331,7 +331,7 @@ fn test_receive_bundle_is_transactional_on_save_failure() {
     );
     relogin_clean(&mut service_recipient, correct_password);
     let summaries_after = service_recipient
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap();
     assert!(
         summaries_after.is_empty(),
@@ -398,7 +398,7 @@ fn test_attach_signature_is_transactional_on_save_failure() {
         .unwrap();
 
     let local_id = service_creator
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap()[0]
         .local_instance_id
         .clone();
@@ -674,7 +674,7 @@ fn test_receive_bundle_is_transactional_on_conflict_and_save_failure() {
         .unwrap();
     assert_eq!(
         service_david
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
             .unwrap()
             .len(),
         1
@@ -700,14 +700,14 @@ fn test_receive_bundle_is_transactional_on_conflict_and_save_failure() {
 
     // H9: Pre-mutation auth failure preserves live unlocked wallet and leaves both RAM & disk untouched.
     let live_summaries = service_david
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap();
     assert_eq!(live_summaries.len(), 1);
     assert_eq!(live_summaries[0].status, VoucherStatus::Active);
     assert!(service_david.list_conflicts().unwrap().is_empty());
     relogin_clean(&mut service_david, correct_password);
     let summaries_after = service_david
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap();
     assert_eq!(
         summaries_after.len(),
@@ -824,7 +824,7 @@ fn test_balances_are_summable_behavior() {
 
     // 4. Sender transfers all vouchers to Recipient
     let source_vouchers = service_sender
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap();
     let sources = source_vouchers
         .into_iter()

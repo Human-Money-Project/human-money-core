@@ -136,7 +136,7 @@ mod tests {
             )
             .unwrap();
         let local_id = alice_service
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
             .unwrap()[0]
             .local_instance_id
             .clone();

@@ -34,7 +34,7 @@
 //!
 //! // 3. Perform an action (e.g., check balance).
 //! let balance = app.with_wallet_and_identity(|wallet, identity| {
-//!     wallet.get_total_balance_by_currency(Some(identity))
+//!     wallet.get_total_balance_by_currency(identity)
 //! }).unwrap();
 //! assert!(balance.is_empty());
 //!

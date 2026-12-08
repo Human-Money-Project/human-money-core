@@ -58,7 +58,7 @@ mod tests {
             .expect("Erster Split sollte erfolgreich sein");
 
         // Check if Alice has the change (60) correctly in her wallet
-        let alice_vouchers = alice_wallet.list_vouchers(Some(&alice.identity), None, None, None);
+        let alice_vouchers = alice_wallet.list_vouchers(&alice.identity, None, None, None);
         let remainder_local_id = alice_vouchers
             .iter()
             .find(|v| v.current_amount == "60")
@@ -94,7 +94,7 @@ mod tests {
             result2.err()
         );
 
-        let final_vouchers = alice_wallet.list_vouchers(Some(&alice.identity), None, None, None);
+        let final_vouchers = alice_wallet.list_vouchers(&alice.identity, None, None, None);
         let final_remainder = final_vouchers
             .iter()
             .find(|v| v.current_amount == "40")

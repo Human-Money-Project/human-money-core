@@ -132,7 +132,7 @@ mod tests {
             .unwrap();
         create_voucher_for_user(&mut u0, &u0_id, PASSWORD);
         let v_a0 = u0
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
             .unwrap()[0]
             .local_instance_id
             .to_owned();
@@ -153,7 +153,7 @@ mod tests {
         u1.login(&p1.folder_name, PASSWORD, false, "test-id".to_string())
             .unwrap();
         let v_a_fork = u1
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
             .unwrap()[0]
             .local_instance_id
             .to_owned();
@@ -264,7 +264,7 @@ mod tests {
         create_voucher_for_user(sender, sender_id, PASSWORD);
         let own_id = sender
             .with_wallet_and_identity(|w, id| {
-                w.list_vouchers(Some(id), None, None, None)
+                w.list_vouchers(id, None, None, None)
                     .into_iter()
                     .find(|s| {
                         let d = w.get_voucher_details(&s.local_instance_id).unwrap();
