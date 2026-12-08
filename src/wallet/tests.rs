@@ -452,10 +452,11 @@ mod internal_logic {
 
         let mut known = KnownFingerprints::default();
         known
-            .foreign_fingerprints
+            .local_history
             .entry(ds_tag.clone())
             .or_default()
             .extend(fps.iter().cloned());
+        let expected_fk = conflict_manager::fork_key_for_fingerprint(&fps[0]).unwrap();
 
         // The deterministic true attribution for comparison.
         let expected_point = trap_manager::extract_sst_v5_identity(&fps[0], &fps[1]).unwrap();
@@ -473,10 +474,11 @@ mod internal_logic {
                 &wallet.own_fingerprints,
                 &known,
                 &wallet.proof_store,
+                &wallet.gossip_cache,
             );
             let bucket = result
                 .verifiable_conflicts
-                .get(&ds_tag)
+                .get(&expected_fk)
                 .expect("bucket must classify as verifiable conflict");
             let proof = wallet
                 .verify_and_create_proof(&identity.identity, bucket, None)
@@ -944,35 +946,52 @@ mod internal_logic {
     }
 
     #[test]
-    fn test_storage_cleanup_precise_fingerprint_count() {
+    fn test_storage_cleanup_prunes_expired_gossip_and_preserves_local_history() {
         let mut wallet = setup_in_memory_wallet(&ACTORS.alice);
 
-        // Populate a single bucket with 12 distinct fingerprints (deletable_at in future)
-        let mut fps = Vec::new();
-        for i in 0..12 {
-            let mut fp = crate::test_utils::make_signed_fingerprint(
-                "single_bucket",
-                &format!("tid_{:02}", i),
+        // Seed 6 future local_history entries + 6 expired and 6 future gossip cache traces.
+        for i in 0..6 {
+            let mut lfp = crate::test_utils::make_signed_fingerprint(
+                &format!("local_ds_{i}"),
+                &format!("ltid_{i:02}"),
                 (i as u128) + 1,
             );
-            fp.deletable_at = format!("2099-01-01T{:02}:00:00Z", i);
-            fps.push(fp);
+            lfp.deletable_at = "2099-01-01T00:00:00Z".into();
+            wallet
+                .known_fingerprints
+                .local_history
+                .insert(lfp.ds_tag.clone(), vec![lfp]);
+
+            let mut exp_fp = crate::test_utils::make_signed_fingerprint(
+                &format!("exp_ds_{i}"),
+                &format!("etid_{i:02}"),
+                (i as u128) + 100,
+            );
+            exp_fp.deletable_at = "2020-01-01T00:00:00Z".into();
+            wallet.gossip_cache.foreign_traces.push(exp_fp);
+
+            let mut fut_fp = crate::test_utils::make_signed_fingerprint(
+                &format!("fut_ds_{i}"),
+                &format!("ftid_{i:02}"),
+                (i as u128) + 200,
+            );
+            fut_fp.deletable_at = "2099-01-01T00:00:00Z".into();
+            wallet.gossip_cache.foreign_traces.push(fut_fp);
         }
-        let expected_kept_first_tid = fps[2].t_id.clone();
-        wallet
-            .known_fingerprints
-            .foreign_fingerprints
-            .insert("single_bucket".to_string(), fps);
 
-        // Limit = 10 fingerprints. Total count is 12 (in 1 bucket).
-        // Trimming 10% ceil = 2 oldest fingerprints (#15: foreign pool is trimmed, local_history preserved).
-        let report = wallet.run_storage_cleanup(Some(10), 10).unwrap();
-        assert_eq!(report.limit_based_fingerprints_removed, 2);
-
-        let remaining = &wallet.known_fingerprints.foreign_fingerprints["single_bucket"];
-        assert_eq!(remaining.len(), 10);
-        // Oldest two (tid_00, tid_01) must have been removed
-        assert_eq!(remaining[0].t_id, expected_kept_first_tid);
+        let report = wallet.run_storage_cleanup(Some(4), 10).unwrap();
+        assert_eq!(report.limit_based_fingerprints_removed, 0);
+        assert_eq!(
+            wallet.known_fingerprints.local_history.len(),
+            6,
+            "Sealed local_history must never be pruned by limit-based cleanup"
+        );
+        assert_eq!(
+            wallet.gossip_cache.foreign_traces.len(),
+            6,
+            "Expired foreign traces must be pruned while future traces remain"
+        );
+        assert_eq!(report.expired_fingerprints_removed, 6);
     }
 
     fn make_valid_replay_tx_and_voucher(
@@ -1101,18 +1120,15 @@ mod internal_logic {
     }
 
     #[test]
-    fn replay_check_ignores_foreign_fingerprints_only() {
+    fn replay_check_ignores_gossip_cache_foreign_traces_only() {
         let mut wallet = setup_in_memory_wallet(&ACTORS.alice);
         let (_tx, v, fp) = make_valid_replay_tx_and_voucher("transfer", 0x53);
-        wallet
-            .known_fingerprints
-            .foreign_fingerprints
-            .insert(fp.ds_tag.clone(), vec![fp]);
+        wallet.gossip_cache.foreign_traces.push(fp);
 
         let res = wallet.check_bundle_fingerprints_against_history(&[v]);
         assert!(
             res.is_ok(),
-            "foreign_fingerprints gossip alone must NOT trigger TransactionFingerprintAlreadyKnown, got {res:?}"
+            "gossip_cache foreign traces alone must NOT trigger TransactionFingerprintAlreadyKnown, got {res:?}"
         );
     }
 }

@@ -273,11 +273,10 @@ pub struct ProcessBundleResult {
     pub contact_card_json: Option<String>,
 }
 
-/// The result of a double-spend check.
+/// The result of a double-spend check (keyed strictly by indivisible `ForkKey` — Law 1).
 #[derive(Serialize, Deserialize, Debug, Default, Clone)]
 pub struct DoubleSpendCheckResult {
-    pub verifiable_conflicts: HashMap<String, Vec<TransactionFingerprint>>,
-    pub unverifiable_warnings: HashMap<String, Vec<TransactionFingerprint>>,
+    pub verifiable_conflicts: HashMap<crate::models::conflict::ForkKey, Vec<TransactionFingerprint>>,
 }
 
 /// Contains detailed information about a single voucher involved in a

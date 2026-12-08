@@ -436,6 +436,14 @@ impl PublicProfile {
     }
 }
 
+/// Locally Green-checkout-verified L2 finalized hop binding (Pool-2).
+/// Binds both `child_lock` (`tx.t_id`) and the exact deterministic `entry_hash` (Law 1 & Law 2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FinalizedHopEntry {
+    pub child_lock: String,
+    pub entry_hash: String,
+}
+
 /// The main structure representing the entire state of a user wallet.
 /// It contains identity, voucher inventory, and transaction history.
 /// This structure is serialized and stored encrypted on disk.
@@ -494,12 +502,12 @@ pub struct UserProfile {
     /// Verified Sync Lock `QuorumCertificate`s collected per voucher keyed by `init.t_id`.
     pub l2_quorum_certificates:
         std::collections::BTreeMap<String, Vec<humoco_proto::QuorumCertificate>>,
-    /// Locally Green-checkout-verified L2 finalized hops keyed by `init.t_id` -> (`slot_hex` -> `child_lock_hex`).
+    /// Locally Green-checkout-verified L2 finalized hops keyed by `init.t_id` -> (`slot_hex` -> `FinalizedHopEntry`).
     /// Strict Pool-2 finality store: populated ONLY after `evaluate_bundle_checkout` returns `Confirmed`
     /// under the local wallet's trust policy (NEVER from transported bundle sidecars or `l2_quorum_certificates`).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub l2_finalized_hops:
-        std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+        std::collections::BTreeMap<String, std::collections::BTreeMap<String, FinalizedHopEntry>>,
 }
 
 // Implement `Default` for UserProfile to create an empty instance that is then populated.

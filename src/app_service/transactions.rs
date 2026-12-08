@@ -1041,7 +1041,7 @@ impl AppService {
             let mut extra_qcs: Vec<humoco_proto::QuorumCertificate> = Vec::new();
             let mut extra_finalized: std::collections::BTreeMap<
                 String,
-                std::collections::BTreeMap<String, String>,
+                std::collections::BTreeMap<String, crate::models::profile::FinalizedHopEntry>,
             > = std::collections::BTreeMap::new();
             let mut opened_opt: Option<crate::models::profile::TransactionBundle> = None;
             if let Some(ev) = l2_evidence
@@ -1126,12 +1126,24 @@ impl AppService {
                                         gc.manifest,
                                         gc.target_slot,
                                         gc.target_child_lock,
+                                        gc.target_entry_hash,
                                         &eval_receipts,
                                         policy,
                                     );
-                                let hop_map: std::collections::BTreeMap<String, String> = fin_hops
+                                let hop_map: std::collections::BTreeMap<
+                                    String,
+                                    crate::models::profile::FinalizedHopEntry,
+                                > = fin_hops
                                     .into_iter()
-                                    .map(|(s, c)| (hex::encode(s), hex::encode(c)))
+                                    .map(|(s, c, eh)| {
+                                        (
+                                            hex::encode(s),
+                                            crate::models::profile::FinalizedHopEntry {
+                                                child_lock: hex::encode(c),
+                                                entry_hash: hex::encode(eh),
+                                            },
+                                        )
+                                    })
                                     .collect();
                                 if !hop_map.is_empty() {
                                     extra_finalized

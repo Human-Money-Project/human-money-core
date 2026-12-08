@@ -92,7 +92,7 @@ mod tests {
                 id: Some(user_id.to_string()),
                 ..Default::default()
             },
-            non_redeemable_test_voucher: true,
+            non_redeemable_test_voucher: false,
             ..Default::default()
         };
         let voucher = service
@@ -292,18 +292,8 @@ mod tests {
     }
 
     fn has_gossip_collision(wallet: &human_money_core::wallet::Wallet) -> bool {
-        let all = wallet
-            .known_fingerprints
-            .local_history
-            .iter()
-            .chain(wallet.known_fingerprints.foreign_fingerprints.iter());
-        let mut by_tag: HashMap<&str, std::collections::HashSet<&str>> = HashMap::new();
-        for (tag, list) in all {
-            by_tag
-                .entry(tag.as_str())
-                .or_default()
-                .extend(list.iter().map(|i| i.t_id.as_str()));
-        }
-        by_tag.values().any(|ids| ids.len() >= 2)
+        !wallet.gossip_cache.proven_live_pairs.is_empty()
+            && !wallet.witness_proof_store.entries.is_empty()
+            && wallet.proof_store.proofs.is_empty()
     }
 }

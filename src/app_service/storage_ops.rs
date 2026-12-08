@@ -1417,9 +1417,13 @@ impl AppService {
     pub fn clear_cache(&mut self, password: Option<&str>) -> Result<usize, Error> {
         self.require_access_mode(AccessMode::DailyPay, password)?;
         let removed = match &mut self.state {
-            AppState::Unlocked { storage, .. } => {
+            AppState::Unlocked {
+                storage, wallet, ..
+            } => {
                 let _lock_guard = WalletLockGuard::new(storage)?;
-                storage.clear_cache_dir()?
+                let n = storage.clear_cache_dir()?;
+                wallet.gossip_cache = crate::models::conflict::OfflineGossipCache::default();
+                n
             }
             AppState::Locked => return Err(Error::WalletLocked),
         };
@@ -2818,11 +2822,7 @@ signature = "placeholder"
                         local_instance_id: local_id.clone(),
                     },
                 );
-                w.known_fingerprints
-                    .foreign_fingerprints
-                    .entry(real_fp.ds_tag.clone())
-                    .or_default()
-                    .push(real_fp.clone());
+                w.gossip_cache.foreign_traces.push(real_fp.clone());
                 TransactionOutcome::Commit(())
             })
             .unwrap();
@@ -2924,10 +2924,7 @@ signature = "placeholder"
         );
         let mut fake_fp = real_fp;
         fake_fp.layer2_signature = bs58::encode([0xAAu8; 64]).into_string();
-        forged
-            .known_fingerprints
-            .foreign_fingerprints
-            .insert(fake_fp.ds_tag.clone(), vec![fake_fp]);
+        forged.gossip_cache.foreign_traces.push(fake_fp);
         forged
             ._execute_single_transfer(
                 alice,
@@ -3048,10 +3045,11 @@ signature = "placeholder"
         );
         assert!(
             alice_wallet
-                .known_fingerprints
-                .foreign_fingerprints
-                .contains_key(&fp_bob.ds_tag),
-            "P1-OP-01: verified fingerprints from self-offender proof must still be retained"
+                .gossip_cache
+                .foreign_traces
+                .iter()
+                .any(|f| f.ds_tag == fp_bob.ds_tag),
+            "P1-OP-01: verified fingerprints from self-offender proof must still be retained in gossip_cache"
         );
     }
 }

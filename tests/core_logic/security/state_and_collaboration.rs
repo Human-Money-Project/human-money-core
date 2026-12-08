@@ -304,45 +304,28 @@ fn test_collaborative_fraud_detection_with_fingerprints() {
         alice_wallet.known_fingerprints.local_history
     );
 
-    // CORRECTION: For collaborative fraud detection, Alice must share her entire local
-    // history, not just fingerprints of transactions she sent.
-    let alice_fingerprints =
-        serde_json::to_vec(&alice_wallet.known_fingerprints.local_history).unwrap();
-    println!(
-        "[DEBUG TEST] Alice's exportierte Fingerprints (JSON): {}",
-        String::from_utf8_lossy(&alice_fingerprints)
-    );
-
-    let import_count = bob_wallet
-        .import_foreign_fingerprints(&alice_fingerprints)
-        .unwrap();
-    println!(
-        "[DEBUG TEST] Bob hat {} neue Fingerprints importiert.",
-        import_count
-    );
-    println!(
-        "[DEBUG TEST] Bob's foreign_fingerprints nach Import: {:#?}",
-        bob_wallet.known_fingerprints.foreign_fingerprints
-    );
+    // Collaborative gossip trace delivery: Alice's non-genesis traces enter Bob's gossip_cache.
+    let mut admitted = 0usize;
+    for fps in alice_wallet.known_fingerprints.local_history.values() {
+        for fp in fps {
+            if matches!(
+                human_money_core::services::conflict_manager::insert_foreign_gossip_trace(
+                    &mut bob_wallet.gossip_cache,
+                    fp.clone(),
+                ),
+                human_money_core::services::conflict_manager::ForeignGossipOutcome::Inserted
+            ) {
+                admitted += 1;
+            }
+        }
+    }
+    assert!(admitted >= 1, "At least one spend trace must be admitted");
 
     // 4. Act 3 (Detection)
-    println!("\n[DEBUG TEST] --- Phase 3: Aufdeckung ---");
     bob_wallet.scan_and_rebuild_fingerprints().unwrap();
-    println!(
-        "[DEBUG TEST] Bob's local_history nach Scan: {:#?}",
-        bob_wallet.known_fingerprints.local_history
-    );
     let check_result = bob_wallet.check_for_double_spend();
-    println!(
-        "[DEBUG TEST] Ergebnis von Bob's check_for_double_spend: {:#?}",
-        check_result
-    );
 
     // 5. Verification
-    assert!(
-        check_result.unverifiable_warnings.is_empty(),
-        "There should be no unverifiable warnings."
-    );
     assert_eq!(
         check_result.verifiable_conflicts.len(),
         1,

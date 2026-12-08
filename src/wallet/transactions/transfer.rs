@@ -267,8 +267,9 @@ impl Wallet {
                 redeemed.clone(),
                 VoucherStatus::Archived,
             );
+            let is_pure_offline = redeemed.layer2_anchor.is_none();
             for fp in [split_fp, redeem_fp] {
-                self.record_own_spend_fingerprint(fp);
+                self.record_own_spend_fingerprint(fp, is_pure_offline);
             }
             self.emit_event(
                 crate::models::wallet_event::WalletEventType::TransferSent,
@@ -339,7 +340,7 @@ impl Wallet {
         // a temporary wallet clone inside a simulated transaction; archiving is
         // a side effect that cannot be rolled back and therefore happens in
         // `execute_multi_transfer_and_bundle` only AFTER the commit succeeded.
-        self.record_own_spend_fingerprint(fingerprint);
+        self.record_own_spend_fingerprint(fingerprint, new_voucher_state.layer2_anchor.is_none());
 
         // Generate TransferSent event for UI history.
         // ARCHITECTURAL DESIGN REQUIREMENT (Offline Forensics & Hop-by-Hop Traceability):
@@ -363,7 +364,15 @@ impl Wallet {
     fn record_own_spend_fingerprint(
         &mut self,
         fingerprint: crate::models::conflict::TransactionFingerprint,
+        is_pure_offline: bool,
     ) {
+        if is_pure_offline
+            && !fingerprint.non_redeemable_test_voucher
+            && !conflict_manager::is_init_fingerprint(&fingerprint)
+        {
+            self.gossip_cache.push_local_tip(fingerprint.clone());
+        }
+
         let known_entry = self
             .known_fingerprints
             .local_history

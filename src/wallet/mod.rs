@@ -12,7 +12,7 @@ pub mod instance;
 mod lifecycle;
 mod queries;
 pub mod reconciliation;
-mod transactions;
+pub(crate) mod transactions;
 pub mod types;
 
 // in src/wallet/mod.rs
@@ -29,7 +29,9 @@ pub use types::*;
 pub(crate) use crate::wallet::types::format_bff_name;
 pub use transactions::L2TransferMode;
 
-use crate::models::conflict::{ActiveGossipState, KnownFingerprints, OwnFingerprints, ProofStore};
+use crate::models::conflict::{
+    KnownFingerprints, OfflineGossipCache, OwnFingerprints, ProofStore, WitnessProofStore,
+};
 use crate::models::profile::{BundleMetadataStore, UserProfile, VoucherStore};
 
 // ALL STRUCT DEFINITIONS WERE MOVED TO src/wallet/types.rs.
@@ -44,14 +46,16 @@ pub struct Wallet {
     pub voucher_store: VoucherStore,
     /// History of transaction metadata.
     pub bundle_meta_store: BundleMetadataStore,
-    /// Storage for all known (own and foreign) transaction fingerprints.
+    /// Storage for locally witnessed voucher transaction fingerprints (Sealed).
     pub known_fingerprints: KnownFingerprints,
-    /// The critical, persistent history of own **sent** transactions.
+    /// The critical, persistent history of own **sent** transactions (Sealed).
     pub own_fingerprints: OwnFingerprints,
-    /// Storage for cryptographically proven double-spend conflicts.
+    /// Sealed storage for own Victim proofs, user-imported proofs, and manual `local_override` decisions.
     pub proof_store: ProofStore,
-    /// Active gossip state for 30/70 KISS-Gossip protocol.
-    pub active_gossip: ActiveGossipState,
+    /// Single-pot offline gossip cache (`StorageTier::Cache` — never Sealed or backed up).
+    pub gossip_cache: OfflineGossipCache,
+    /// Strictly separated foreign SST-V5 witness proof store (`StorageTier::DeviceState`, max 100, 1/offender).
+    pub witness_proof_store: WitnessProofStore,
     /// Unique ID of the local device for clone protection.
     pub local_instance_id: String,
     /// In-RAM events that have not yet been persistently flushed to disk.
@@ -116,9 +120,9 @@ impl Wallet {
         voucher_ids_to_check
     }
 
-    /// Checks whether `own_fingerprints`, `local_history`, or `foreign_fingerprints` contain
-    /// cryptographically verified own-ephemeral spend evidence (`t_type != "init"`) for
-    /// `voucher`'s current outgoing tip. Returns `Some((ds_tag, successor_t_id))` if found.
+    /// Checks whether `own_fingerprints`, `local_history`, or `gossip_cache.foreign_traces` contain
+    /// cryptographically verified own-ephemeral spend evidence (`t_type != "init"`, matching `is_test`)
+    /// for `voucher`'s current outgoing tip. Returns `Some((ds_tag, successor_t_id))` if found.
     pub(crate) fn find_verified_own_spend_evidence(
         &self,
         voucher: &crate::models::voucher::Voucher,
@@ -130,11 +134,17 @@ impl Wallet {
         let ephem_key = self.rederive_secret_seed(voucher, identity)?;
         let ephem_pub_str = bs58::encode(ephem_key.verifying_key().to_bytes()).into_string();
         let ds_tag = crate::services::crypto::get_ds_tag(&last_tx.t_id, &ephem_pub_str)?;
+        let is_test = voucher.non_redeemable_test_voucher;
         if let Some(own_fp) = self
             .own_fingerprints
             .history
             .get(&ds_tag)
-            .and_then(|v| v.first())
+            .and_then(|v| {
+                v.iter().find(|fp| {
+                    fp.non_redeemable_test_voucher == is_test
+                        && fp.sender_ephemeral_pub == ephem_pub_str
+                })
+            })
         {
             return Ok(Some((ds_tag, own_fp.t_id.clone())));
         }
@@ -144,15 +154,10 @@ impl Wallet {
             .get(&ds_tag)
             .into_iter()
             .flatten()
-            .chain(
-                self.known_fingerprints
-                    .foreign_fingerprints
-                    .get(&ds_tag)
-                    .into_iter()
-                    .flatten(),
-            )
+            .chain(self.gossip_cache.foreign_traces.iter())
             .find(|fp| {
                 !crate::services::conflict_manager::is_init_fingerprint(fp)
+                    && fp.non_redeemable_test_voucher == is_test
                     && fp.ds_tag == ds_tag
                     && fp.sender_ephemeral_pub == ephem_pub_str
                     && crate::services::conflict_manager::verify_fingerprint_signature(fp)

@@ -387,7 +387,7 @@ fn proof_store_blocks_losing_and_third_branch_after_foreign_fingerprints_expired
             recv.import_proof(proof_ab.clone(), Some(pw)).unwrap();
             {
                 let (w, _) = recv.get_unlocked_mut_for_test();
-                w.known_fingerprints.foreign_fingerprints.clear();
+                w.gossip_cache.foreign_traces.clear();
                 assert_eq!(
                     w.proof_store.proofs[&proof_ab.proof_id].conflict_role,
                     ConflictRole::Witness
@@ -748,6 +748,8 @@ fn merged_ephemeral_proof_without_fingerprints_reimports_and_synthesizes_rfc3339
         )
         .unwrap();
         assert!(empty_fp_entry.fingerprints.is_empty());
+        let expected_fk =
+            human_money_core::services::conflict_manager::fork_key_for_fingerprint(&fp_2).unwrap();
         let mut own = human_money_core::models::conflict::OwnFingerprints::default();
         own.history.entry(ds_tag.clone()).or_default().push(fp_2);
         let mut store = human_money_core::models::conflict::ProofStore::default();
@@ -765,10 +767,11 @@ fn merged_ephemeral_proof_without_fingerprints_reimports_and_synthesizes_rfc3339
             &own,
             &human_money_core::models::conflict::KnownFingerprints::default(),
             &store,
+            &human_money_core::models::conflict::OfflineGossipCache::default(),
         );
         let colliding = ds_res
             .verifiable_conflicts
-            .get(&ds_tag)
+            .get(&expected_fk)
             .expect("empty-fp RFC3339 ProofStore entry must synthesize valid timestamps and expose conflict");
         assert!(colliding.iter().all(|f| f.encrypted_timestamp != 0));
     });

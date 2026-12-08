@@ -19,8 +19,12 @@ use crate::services::utils::{get_current_timestamp, to_canonical_json};
 use zeroize::Zeroizing;
 
 pub const MAX_VOUCHERS_PER_BUNDLE: usize = 32;
-pub const MAX_FINGERPRINTS_PER_VOUCHER: usize = 10;
-pub const MAX_QUARANTINE_PAIRS_PER_VOUCHER: usize = 3;
+/// Hard per-bundle cap for single-pot offline gossip traces (Law 1).
+pub const MAX_FORWARDED_FINGERPRINTS_PER_BUNDLE: usize =
+    crate::models::conflict::MAX_OUTBOUND_GOSSIP_TOTAL;
+/// Hard per-bundle cap for proven Live conflict pairs (Law 1).
+pub const MAX_QUARANTINE_PAIRS_PER_BUNDLE: usize =
+    crate::models::conflict::MAX_PROVEN_PAIRS_PER_BUNDLE;
 pub const MAX_GENESIS_TICKETS_PER_BUNDLE: usize = humoco_proto::MAX_COMMITTEE_SIZE;
 pub const MAX_QUORUM_CERTIFICATES_PER_VOUCHER: usize = crate::models::voucher::MAX_PATH_DEPTH + 1;
 pub const MAX_QUORUM_CERTIFICATES_PER_BUNDLE: usize =
@@ -142,22 +146,29 @@ pub fn create_and_encrypt_bundle_with_sync_locks(
             )),
         ));
     }
-    let max_forwarded_fps = vouchers.len() * MAX_FINGERPRINTS_PER_VOUCHER;
+    let max_forwarded_fps = if vouchers.is_empty() {
+        0
+    } else {
+        MAX_FORWARDED_FINGERPRINTS_PER_BUNDLE
+    };
     if forwarded_fingerprints.len() > max_forwarded_fps {
         return Err(VoucherCoreError::Validation(
             ValidationError::InvalidTransaction(format!(
-                "Too many forwarded fingerprints in bundle: {} exceeds maximum allowed ({} per voucher: {})",
+                "Too many forwarded fingerprints in bundle: {} exceeds maximum allowed ({})",
                 forwarded_fingerprints.len(),
-                MAX_FINGERPRINTS_PER_VOUCHER,
                 max_forwarded_fps
             )),
         ));
     }
-    let max_quarantine = vouchers.len() * MAX_QUARANTINE_PAIRS_PER_VOUCHER;
+    let max_quarantine = if vouchers.is_empty() {
+        0
+    } else {
+        MAX_QUARANTINE_PAIRS_PER_BUNDLE
+    };
     if quarantine_pairs.len() > max_quarantine {
         return Err(VoucherCoreError::Validation(
             ValidationError::SecurityViolation(format!(
-                "Too many quarantine pairs in bundle: {} exceeds maximum allowed (3 per voucher: {})",
+                "Too many quarantine pairs in bundle: {} exceeds maximum allowed ({})",
                 quarantine_pairs.len(),
                 max_quarantine
             )),
@@ -431,22 +442,29 @@ pub fn open_and_verify_bundle(
             ValidationError::InvalidL2Proof,
         ));
     }
-    let max_forwarded_fps = bundle.vouchers.len() * MAX_FINGERPRINTS_PER_VOUCHER;
+    let max_forwarded_fps = if bundle.vouchers.is_empty() {
+        0
+    } else {
+        MAX_FORWARDED_FINGERPRINTS_PER_BUNDLE
+    };
     if bundle.forwarded_fingerprints.len() > max_forwarded_fps {
         return Err(VoucherCoreError::Validation(
             ValidationError::InvalidTransaction(format!(
-                "Too many forwarded fingerprints in bundle: {} exceeds maximum allowed ({} per voucher: {})",
+                "Too many forwarded fingerprints in bundle: {} exceeds maximum allowed ({})",
                 bundle.forwarded_fingerprints.len(),
-                MAX_FINGERPRINTS_PER_VOUCHER,
                 max_forwarded_fps
             )),
         ));
     }
-    let max_quarantine = bundle.vouchers.len() * MAX_QUARANTINE_PAIRS_PER_VOUCHER;
+    let max_quarantine = if bundle.vouchers.is_empty() {
+        0
+    } else {
+        MAX_QUARANTINE_PAIRS_PER_BUNDLE
+    };
     if bundle.quarantine_pairs.len() > max_quarantine {
         return Err(VoucherCoreError::Validation(
             ValidationError::SecurityViolation(format!(
-                "Too many quarantine pairs in bundle: {} exceeds maximum allowed (3 per voucher: {})",
+                "Too many quarantine pairs in bundle: {} exceeds maximum allowed ({})",
                 bundle.quarantine_pairs.len(),
                 max_quarantine
             )),

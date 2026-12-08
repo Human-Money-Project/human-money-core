@@ -1364,26 +1364,25 @@ fn sa04_08_guard_equivocation_must_produce_attributable_evidence() {
     let t_fork = va_fork.transactions.last().unwrap().clone();
     let fp_fork = create_fingerprint_for_transaction(&t_fork, &va_fork).expect("fingerprint A'");
     let own = OwnFingerprints::default();
+    let fk_a = human_money_core::models::conflict::ForkKey::from_fingerprint(&fp_a);
     let mut known_same_id = KnownFingerprints::default();
     known_same_id
         .local_history
         .insert(fp_a.ds_tag.clone(), vec![fp_a.clone()]);
-    known_same_id
-        .foreign_fingerprints
-        .insert(fp_ab.ds_tag.clone(), vec![fp_ab]);
+    let mut gossip_same_id = human_money_core::models::conflict::OfflineGossipCache::default();
+    gossip_same_id.foreign_traces.push(fp_ab);
     let empty_store = human_money_core::models::conflict::ProofStore::default();
-    let same_id_res = check_for_double_spend(&own, &known_same_id, &empty_store);
-    assert!(!same_id_res.verifiable_conflicts.contains_key(&fp_a.ds_tag));
+    let same_id_res = check_for_double_spend(&own, &known_same_id, &empty_store, &gossip_same_id);
+    assert!(!same_id_res.verifiable_conflicts.contains_key(&fk_a));
 
     let mut known_fork = KnownFingerprints::default();
     known_fork
         .local_history
         .insert(fp_a.ds_tag.clone(), vec![fp_a.clone()]);
-    known_fork
-        .foreign_fingerprints
-        .insert(fp_fork.ds_tag.clone(), vec![fp_fork]);
-    let fork_res = check_for_double_spend(&own, &known_fork, &empty_store);
-    assert!(fork_res.verifiable_conflicts.contains_key(&fp_a.ds_tag));
+    let mut gossip_fork = human_money_core::models::conflict::OfflineGossipCache::default();
+    gossip_fork.foreign_traces.push(fp_fork);
+    let fork_res = check_for_double_spend(&own, &known_fork, &empty_store, &gossip_fork);
+    assert!(fork_res.verifiable_conflicts.contains_key(&fk_a));
 }
 
 // =============================================================================
@@ -1960,12 +1959,13 @@ fn sa04_10_fingerprint_ingress_must_bind_to_local_input_context() {
     assert_eq!(status_after, human_money_core::VoucherStatus::Active);
 
     let (vw, _) = victim.get_unlocked_mut_for_test();
-    let stored = vw
-        .known_fingerprints
-        .foreign_fingerprints
-        .get(&ds_tag_victim)
+    let stored: Vec<_> = vw
+        .gossip_cache
+        .foreign_traces
+        .iter()
+        .filter(|fp| fp.ds_tag == ds_tag_victim)
         .cloned()
-        .unwrap_or_default();
+        .collect();
     assert!(stored.iter().all(|fp| fp.sender_ephemeral_pub == e_h));
     assert_eq!(vw.proof_store.proofs.len(), 0);
     assert!(vw.list_conflicts().is_empty());

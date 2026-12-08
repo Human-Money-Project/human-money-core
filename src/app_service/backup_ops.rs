@@ -1317,7 +1317,6 @@ mod tests {
             "known_fingerprints.enc",
             "own_fingerprints.enc",
             "proofs.enc",
-            "active_gossip.enc",
         ];
         let hash_l1 = |folder_path: &std::path::Path| -> Vec<Option<String>> {
             l1_files

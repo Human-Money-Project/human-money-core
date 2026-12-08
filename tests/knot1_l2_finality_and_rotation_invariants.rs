@@ -1470,11 +1470,18 @@ fn k1_08_evaluate_checkout_heals_historical_rev1_and_quarantines_rev1_equivocati
             ),
             L2ProcessingOutcome::Confirmed { .. }
         ));
-        let healed =
-            collect_green_finalized_hops(&v_spent, &rev2, &e1.slot, &e1.child_lock, &good, policy);
+        let healed = collect_green_finalized_hops(
+            &v_spent,
+            &rev2,
+            &e1.slot,
+            &e1.child_lock,
+            &e1.entry_hash().unwrap(),
+            &good,
+            policy,
+        );
         assert!(
-            healed.contains(&(e1.slot, e1.child_lock))
-                && healed.contains(&(e0.slot, e0.child_lock)),
+            healed.contains(&(e1.slot, e1.child_lock, e1.entry_hash().unwrap()))
+                && healed.contains(&(e0.slot, e0.child_lock, e0.entry_hash().unwrap())),
             "historical rev-1 Green receipts must heal ancestor e0.slot"
         );
 

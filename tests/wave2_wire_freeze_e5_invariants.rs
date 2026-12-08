@@ -289,13 +289,61 @@ fn mint_test_voucher_proof_pair(
         .receive_bundle(&gossip_b.bundle_bytes, &standards, None, Some(pw), false)
         .unwrap();
 
-    // Also build a local proof at Relay A if Relay A sees both branches (or take witness proof).
-    let witness_proof = witness
+    // Law 1 (Ein-Topf-Offline-Gossip): Test vouchers NEVER enter offline gossip, so witness
+    // must receive ZERO Test traces and mint ZERO Test/Live proofs via gossip carriers.
+    witness
+        .with_wallet(|w| {
+            assert!(
+                w.proof_store.proofs.is_empty() && w.witness_proof_store.entries.is_empty(),
+                "Law 1: Test vouchers must never enter gossip or mint proofs at an unrelated witness"
+            );
+            assert!(
+                w.gossip_cache
+                    .foreign_traces
+                    .iter()
+                    .all(|fp| !fp.non_redeemable_test_voucher),
+                "Law 1: OfflineGossipCache must never hold Test voucher traces"
+            );
+        })
+        .unwrap();
+
+    // Forward Relay B's conflicting Test voucher branch to Relay A so Relay A detects the local
+    // Test double-spend directly via `receive_bundle` and creates an authentic cryptographic Test
+    // `ProofOfDoubleSpend` (`non_redeemable_test_voucher == true`) for downstream E5a/E5b tests.
+    let test_b_lid = relay_b
+        .with_wallet(|w| {
+            w.voucher_store
+                .vouchers
+                .iter()
+                .find(|(_, inst)| inst.voucher.non_redeemable_test_voucher)
+                .map(|(lid, _)| lid.clone())
+                .expect("relay_b holds branch_b test voucher")
+        })
+        .unwrap();
+    let relay_b_to_a = relay_b
+        .create_transfer_bundle(
+            MultiTransferRequest {
+                recipient_id: relay_a_id.clone(),
+                sources: vec![SourceTransfer {
+                    local_instance_id: test_b_lid,
+                    amount_to_send: "50.00".into(),
+                }],
+                ..Default::default()
+            },
+            &standards,
+            None,
+            Some(pw),
+        )
+        .unwrap();
+    relay_a
+        .receive_bundle(&relay_b_to_a.bundle_bytes, &standards, None, Some(pw), false)
+        .unwrap();
+    let witness_proof = relay_a
         .with_wallet(|w| {
             assert_eq!(
                 w.proof_store.proofs.len(),
                 1,
-                "Witness must detect the SST V5 double-spend delivered via gossip"
+                "Relay A seeing both conflicting Test branches must mint a Test ProofOfDoubleSpend"
             );
             w.proof_store.proofs.values().next().unwrap().proof.clone()
         })

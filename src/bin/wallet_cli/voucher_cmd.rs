@@ -1245,12 +1245,6 @@ pub fn handle_tx(ctx: &CliContext, cmd: TxCommand) -> Result<()> {
                         r.check_result.verifiable_conflicts.len()
                     );
                 }
-                if !r.check_result.unverifiable_warnings.is_empty() {
-                    println!(
-                        "  WARNING: Unverifiable warnings detected: {}",
-                        r.check_result.unverifiable_warnings.len()
-                    );
-                }
             })?;
         }
     }

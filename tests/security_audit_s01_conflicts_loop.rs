@@ -15,9 +15,9 @@ use human_money_core::models::voucher::{
 };
 use human_money_core::services::bundle_processor::MAX_CONTAINER_BYTES;
 use human_money_core::services::conflict_manager::{
-    MAX_RESOLUTION_ENDORSEMENTS, create_and_sign_resolution_endorsement,
+    ForeignGossipOutcome, MAX_RESOLUTION_ENDORSEMENTS, create_and_sign_resolution_endorsement,
     create_fingerprint_for_transaction, create_proof_of_double_spend,
-    encrypt_transaction_timestamp, import_foreign_fingerprints, verify_fingerprint_signature,
+    encrypt_transaction_timestamp, insert_foreign_gossip_trace, verify_fingerprint_signature,
 };
 use human_money_core::services::crypto;
 use human_money_core::services::l2_gateway::{
@@ -31,7 +31,6 @@ use human_money_core::test_utils::{
     setup_in_memory_wallet, setup_service_with_profile, sign_proof_fingerprints,
 };
 use human_money_core::{AccessMode, Error, SecondaryScope, VoucherInstance, VoucherStatus};
-use std::collections::HashMap;
 use tempfile::tempdir;
 
 fn build_verified_sst_proof(
@@ -895,14 +894,8 @@ fn s01_f5_quarantine_pairs_propagate_junk_shard_and_fresh_nonce_conflicts() {
             &[[fp_honest.clone(), fp_mismatched_commit]],
         )
         .unwrap();
-    assert_eq!(
-        wallet
-            .known_fingerprints
-            .foreign_fingerprints
-            .get(&ds_tag)
-            .map(|v| v.len())
-            .unwrap_or(0),
-        0,
+    assert!(
+        wallet.gossip_cache.proven_live_pairs.is_empty(),
         "#2 Option 2A: distinct commitment_c quarantine pair must not be admitted"
     );
 
@@ -930,19 +923,9 @@ fn s01_f5_quarantine_pairs_propagate_junk_shard_and_fresh_nonce_conflicts() {
         .unwrap();
 
     assert_eq!(
-        wallet
-            .known_fingerprints
-            .foreign_fingerprints
-            .get(&ds_tag)
-            .map(|v| v.len())
-            .unwrap_or(0),
-        2,
-        "S01-F5: valid conflict pair sharing commitment_c must be stored in foreign_fingerprints"
-    );
-    assert_eq!(
-        wallet.active_gossip.quarantine_relay_pool.len(),
+        wallet.gossip_cache.proven_live_pairs.len(),
         1,
-        "S01-F5: valid conflict pair sharing commitment_c must propagate via quarantine_relay_pool"
+        "S01-F5: valid SST-V5 conflict pair sharing commitment_c must propagate via proven_live_pairs"
     );
 }
 
@@ -1033,16 +1016,16 @@ fn s01_f5_quarantine_pairs_reject_foreign_ephemeral_key_poisoning_local_ds_tag()
         .unwrap();
 
     assert!(
-        wallet
-            .known_fingerprints
-            .foreign_fingerprints
-            .get(&ds_tag)
-            .is_none(),
+        !wallet
+            .gossip_cache
+            .foreign_traces
+            .iter()
+            .any(|fp| fp.ds_tag == ds_tag),
         "S01-F5: foreign ephemeral key must not poison local ds_tag bucket via quarantine_pairs"
     );
     assert!(
-        wallet.active_gossip.quarantine_relay_pool.is_empty(),
-        "S01-F5: poisoned quarantine pair must not enter quarantine_relay_pool"
+        wallet.gossip_cache.proven_live_pairs.is_empty(),
+        "S01-F5: poisoned quarantine pair must not enter proven_live_pairs"
     );
 }
 
@@ -1151,26 +1134,25 @@ fn s01_f5_same_id_trap_equivocation_preserved_across_rebuild_and_dedup() {
         )
         .unwrap();
     assert_eq!(
-        gossip_wallet
-            .known_fingerprints
-            .foreign_fingerprints
-            .get(&ds_tag)
-            .map(|v| v.len())
-            .unwrap_or(0),
-        2,
-        "S01-F5: Phase 3 foreign_fingerprints must retain colliding double-spend pair"
+        gossip_wallet.gossip_cache.proven_live_pairs.len(),
+        1,
+        "S01-F5: Phase 3 proven_live_pairs must retain colliding double-spend pair"
     );
 
     let mut fp_1_rerand = fp_1.clone();
     sign_fp_with_eph_key(&mut fp_1_rerand, &eph_key, Some(Scalar::from(777u64)));
     assert_ne!(fp_1.layer2_signature, fp_1_rerand.layer2_signature);
-    let blob = serde_json::to_vec(&HashMap::from([(ds_tag, vec![fp_1, fp_1_rerand])])).unwrap();
-    let mut known = human_money_core::models::conflict::KnownFingerprints::default();
-    let admitted = import_foreign_fingerprints(&mut known, &blob).unwrap();
+    let mut cache = human_money_core::models::conflict::OfflineGossipCache::default();
     assert_eq!(
-        admitted, 1,
+        insert_foreign_gossip_trace(&mut cache, fp_1),
+        ForeignGossipOutcome::Inserted
+    );
+    assert_eq!(
+        insert_foreign_gossip_trace(&mut cache, fp_1_rerand),
+        ForeignGossipOutcome::Duplicate,
         "S01-F5: re-randomized signature replay of identical spend content must deduplicate to 1"
     );
+    assert_eq!(cache.foreign_traces.len(), 1);
 }
 
 #[test]
@@ -1205,20 +1187,13 @@ fn s01_f6_expired_foreign_fingerprint_must_not_wipe_non_expired_own_or_local_his
         .known_fingerprints
         .local_history
         .insert(shared_tag.clone(), vec![non_expired_local]);
-    wallet
-        .known_fingerprints
-        .foreign_fingerprints
-        .insert(shared_tag.clone(), vec![expired_foreign]);
+    wallet.gossip_cache.foreign_traces.push(expired_foreign);
 
     let report = wallet.run_storage_cleanup(None, 2).unwrap();
 
     assert_eq!(report.expired_fingerprints_removed, 1);
     assert!(
-        wallet
-            .known_fingerprints
-            .foreign_fingerprints
-            .get(&shared_tag)
-            .is_none(),
+        wallet.gossip_cache.foreign_traces.is_empty(),
         "Expired foreign entry must be removed"
     );
     assert_eq!(
@@ -1249,26 +1224,24 @@ fn s01_f7_rebuild_derived_stores_populates_own_history_local_history_and_purges_
     let mut wallet = setup_in_memory_wallet(alice);
     add_voucher_to_wallet(&mut wallet, alice, "100", &REGULAR_TEST_STANDARD.0, true).unwrap();
 
-    wallet.known_fingerprints.foreign_fingerprints.insert(
-        "forged_foreign_tag".into(),
-        vec![TransactionFingerprint {
+    wallet
+        .gossip_cache
+        .foreign_traces
+        .push(TransactionFingerprint {
             ds_tag: "forged_foreign_tag".into(),
             t_id: "forged_tid".into(),
             layer2_signature: "not_a_valid_sig".into(),
             deletable_at: "2099-01-01T00:00:00Z".into(),
             ..Default::default()
-        }],
-    );
+        });
 
     let valid_foreign = human_money_core::test_utils::make_signed_fingerprint(
         "valid_foreign_tag",
         "valid_tid",
         1000,
     );
-    wallet
-        .known_fingerprints
-        .foreign_fingerprints
-        .insert("valid_foreign_tag".into(), vec![valid_foreign]);
+    let valid_ds_tag = valid_foreign.ds_tag.clone();
+    wallet.gossip_cache.foreign_traces.push(valid_foreign);
 
     wallet.rebuild_derived_stores().unwrap();
 
@@ -1282,18 +1255,19 @@ fn s01_f7_rebuild_derived_stores_populates_own_history_local_history_and_purges_
     );
     assert!(
         !wallet
-            .known_fingerprints
-            .foreign_fingerprints
-            .contains_key("forged_foreign_tag"),
+            .gossip_cache
+            .foreign_traces
+            .iter()
+            .any(|fp| fp.ds_tag == "forged_foreign_tag"),
         "S01-F7: rebuild_derived_stores must purge forged/unsigned foreign fingerprints"
     );
     assert_eq!(
         wallet
-            .known_fingerprints
-            .foreign_fingerprints
-            .get("valid_foreign_tag")
-            .map(|v| v.len())
-            .unwrap_or(0),
+            .gossip_cache
+            .foreign_traces
+            .iter()
+            .filter(|fp| fp.ds_tag == valid_ds_tag)
+            .count(),
         1,
         "S01-F7: rebuild_derived_stores must preserve validly signed non-init foreign fingerprints"
     );
@@ -1602,8 +1576,8 @@ fn s01_q1_invariant_2_eviction_priority_independent_of_foreign_endorsements() {
         .unwrap();
         proof.report_timestamp = format!("2026-01-01T{:02}:{:02}:00Z", idx / 60, idx % 60);
 
-        if idx == 0 {
-            // Oldest unresolved proof carries a foreign endorsement -> MUST stay Tier 2!
+        if idx == 1 {
+            // Foreign-endorsed unresolved proof -> MUST keep same tier as un-endorsed (NOT downgraded)!
             let e = create_and_sign_resolution_endorsement(
                 &proof.proof_id,
                 &ACTORS.bob.identity,
@@ -1612,7 +1586,7 @@ fn s01_q1_invariant_2_eviction_priority_independent_of_foreign_endorsements() {
             .unwrap();
             proof.resolutions = Some(vec![e]);
             endorsed_id = proof.proof_id.clone();
-        } else if idx == 1 {
+        } else if idx == 2 {
             overridden_id = proof.proof_id.clone();
         }
 
@@ -1620,7 +1594,7 @@ fn s01_q1_invariant_2_eviction_priority_independent_of_foreign_endorsements() {
             proof.proof_id.clone(),
             ProofStoreEntry {
                 proof,
-                local_override: idx == 1,
+                local_override: idx == 2,
                 local_note: None,
                 conflict_role: ConflictRole::Witness,
                 origin: Default::default(),
@@ -1629,20 +1603,21 @@ fn s01_q1_invariant_2_eviction_priority_independent_of_foreign_endorsements() {
     }
     assert_eq!(wallet.proof_store.proofs.len(), 1000);
 
-    // Import one new proof to trigger eviction.
+    // Import one new proof to trigger eviction: oldest un-endorsed entry (idx == 0) must be evicted,
+    // while BOTH the newer foreign-endorsed entry (idx == 1) and manual local_override (idx == 2, Law 1 top tier) survive!
     let new_proof = build_verified_sst_proof(202, &ACTORS.hacker.identity, victim);
     wallet
         .import_proof(new_proof.clone())
-        .expect("Import at capacity must evict lowest-tier entry");
+        .expect("Import at capacity must evict lowest-tier oldest entry");
 
     assert_eq!(wallet.proof_store.proofs.len(), 1000);
     assert!(
         wallet.proof_store.proofs.contains_key(&endorsed_id),
-        "Invariant 2: foreign-endorsed unresolved proof must keep Tier 2 priority and NOT be evicted first"
+        "Invariant 2: foreign-endorsed unresolved proof must NOT be downgraded and evicted before older un-endorsed proof"
     );
     assert!(
-        !wallet.proof_store.proofs.contains_key(&overridden_id),
-        "Invariant 2: locally overridden proof (Tier 1) must be evicted before unresolved foreign-endorsed proof"
+        wallet.proof_store.proofs.contains_key(&overridden_id),
+        "Law 1 Invariant (#5): manual local_override decision must NEVER be evicted by incoming proofs"
     );
     assert!(wallet.proof_store.proofs.contains_key(&new_proof.proof_id));
 }

@@ -1,35 +1,33 @@
 //! # src/wallet/conflicts/gossip.rs
 //!
-//! Gossip-related Wallet methods for fingerprint exchange.
-//! Contains export and selection logic for forwarding fingerprints in bundles.
+//! Single-pot offline gossip selection ("Ein-Topf-Offline-Gossip", Law 1).
+//!
+//! - When `gossip_cache` is empty (normal online life), attaches **0 bytes**.
+//! - Otherwise attaches up to `MAX_OUTBOUND_GOSSIP_TOTAL` (8) Live non-genesis traces
+//!   using the novelty mix (`3` fresh local offline tips + `3` random from newest `~50` foreign
+//!   + `2` random from the full foreign cache, excluding tags of the current bundle)
+//!   plus at most `1` already SST-V5-proven Live conflict pair.
 
 use super::super::Wallet;
 use crate::error::VoucherCoreError;
-use crate::models::conflict::TransactionFingerprint;
+use crate::models::conflict::{
+    ForkKey, MAX_OUTBOUND_GOSSIP_TOTAL, MAX_OUTBOUND_LOCAL_TIPS, MAX_OUTBOUND_RECENT_FOREIGN,
+    MAX_PROVEN_PAIRS_PER_BUNDLE, RECENT_FOREIGN_WINDOW, TransactionFingerprint,
+};
 use crate::models::voucher::Voucher;
 use crate::services::conflict_manager;
-use crate::services::crypto::get_short_hash_from_user_id;
-use rand::Rng;
-use std::collections::{HashSet, VecDeque};
+use rand::seq::SliceRandom;
+use std::collections::HashSet;
 
 impl Wallet {
-    /// Serializes own fingerprints for export.
-    pub fn export_own_fingerprints(&self) -> Result<Vec<u8>, VoucherCoreError> {
-        conflict_manager::export_own_fingerprints(&self.own_fingerprints)
-    }
-
-    /// Selects fingerprints and quarantine pairs for forwarding in a bundle,
-    /// according to the proportional 30/70 KISS-Gossip protocol.
+    /// Selects up to 8 Live offline-gossip traces (novelty mix 3+3+2) and up to 1 proven Live
+    /// conflict pair for piggybacking on an outgoing payment bundle (Law 1).
     ///
-    /// # Proportional Budget
-    /// - Standard fingerprints budget $M = V \times 10$ (30% direct tips + 70% fresh gossip pool).
-    /// - Emergency quarantine pairs budget = Max $V \times 3$ pairs on-top.
-    ///
-    /// # Returns
-    /// A tuple of (`Vec<TransactionFingerprint>`, `Vec<[TransactionFingerprint; 2]>`) for the bundle.
+    /// Returns empty vectors (0 bytes overhead) whenever `vouchers_in_bundle` or `gossip_cache`
+    /// is empty.
     pub fn select_fingerprints_for_bundle(
         &mut self,
-        recipient_id: &str,
+        _recipient_id: &str,
         vouchers_in_bundle: &[Voucher],
     ) -> Result<
         (
@@ -38,157 +36,113 @@ impl Wallet {
         ),
         VoucherCoreError,
     > {
-        let v_count = vouchers_in_bundle.len();
-        if v_count == 0 {
+        if vouchers_in_bundle.is_empty() || self.gossip_cache.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
 
-        let m_standard = v_count * 10;
-        let m_direct = v_count * 3;
-        let m_quarantine = v_count * 3;
-
-        let recipient_short_hash = get_short_hash_from_user_id(recipient_id);
-
-        // Collect all ds_tags of vouchers in the current bundle
+        // Exclude all ds_tags & ForkKeys belonging to vouchers in the current bundle.
         let mut bundle_ds_tags = HashSet::new();
+        let mut bundle_fork_keys = HashSet::new();
         for voucher in vouchers_in_bundle {
             for tx in &voucher.transactions {
-                let fingerprint =
-                    conflict_manager::create_fingerprint_for_transaction(tx, voucher)?;
-                bundle_ds_tags.insert(fingerprint.ds_tag);
+                let fp = conflict_manager::create_fingerprint_for_transaction(tx, voucher)?;
+                bundle_ds_tags.insert(fp.ds_tag.clone());
+                bundle_fork_keys.insert(ForkKey::from_fingerprint(&fp));
             }
         }
 
-        // --- Step 1: DirectQueue (Direct tips, up to 30% / m_direct) ---
-        let mut selected_direct = Vec::new();
-        for entry in self.active_gossip.direct_queue.iter_mut() {
-            if selected_direct.len() >= m_direct {
+        let mut selected: Vec<TransactionFingerprint> =
+            Vec::with_capacity(MAX_OUTBOUND_GOSSIP_TOTAL);
+        let mut picked_keys: HashSet<ForkKey> = HashSet::new();
+
+        let is_eligible = |fp: &TransactionFingerprint, picked: &HashSet<ForkKey>| -> bool {
+            if fp.non_redeemable_test_voucher || conflict_manager::is_init_fingerprint(fp) {
+                return false;
+            }
+            let key = ForkKey::from_fingerprint(fp);
+            key.is_valid_spend_key()
+                && !bundle_ds_tags.contains(&fp.ds_tag)
+                && !bundle_fork_keys.contains(&key)
+                && !picked.contains(&key)
+        };
+
+        let neutralize = |fp: &TransactionFingerprint| -> TransactionFingerprint {
+            let mut out = fp.clone();
+            out.deletable_at = conflict_manager::NEUTRAL_WIRE_DEADLINE.to_string();
+            out
+        };
+
+        // 1. Up to 3 freshest own local offline tips (newest at back).
+        for fp in self.gossip_cache.local_tips.iter().rev() {
+            if selected.len() >= MAX_OUTBOUND_LOCAL_TIPS {
                 break;
             }
-            if bundle_ds_tags.contains(&entry.fingerprint.ds_tag) {
-                continue;
+            if is_eligible(fp, &picked_keys) {
+                picked_keys.insert(ForkKey::from_fingerprint(fp));
+                selected.push(neutralize(fp));
             }
-            if entry.sent_to.contains(&recipient_short_hash) {
-                continue;
-            }
-            let mut fp = entry.fingerprint.clone();
-            fp.deletable_at = conflict_manager::NEUTRAL_WIRE_DEADLINE.to_string();
-            selected_direct.push(fp);
-            entry.sent_to.push(recipient_short_hash);
         }
-        self.active_gossip
-            .direct_queue
-            .retain(|entry| entry.sent_to.len() < 3);
 
-        // --- Step 2: Fresh Gossip Pool (FIFO drain lottery with preservation) ---
-        let target_gossip_slots = m_standard.saturating_sub(selected_direct.len());
-        let mut selected_gossip = Vec::new();
-        let mut remaining_pool = VecDeque::new();
         let mut rng = rand::thread_rng();
 
-        while let Some(fp) = self.active_gossip.fresh_gossip_pool.pop_front() {
-            if bundle_ds_tags.contains(&fp.ds_tag) {
-                // Preservation: do not roll coin, preserve chance for later transfers!
-                remaining_pool.push_back(fp);
-                continue;
+        // 2. Up to 3 random traces from the newest ~50 foreign traces.
+        let f_len = self.gossip_cache.foreign_traces.len();
+        let recent_start = f_len.saturating_sub(RECENT_FOREIGN_WINDOW);
+        let mut recent_candidates: Vec<&TransactionFingerprint> = self.gossip_cache.foreign_traces
+            [recent_start..]
+            .iter()
+            .filter(|fp| is_eligible(fp, &picked_keys))
+            .collect();
+        recent_candidates.shuffle(&mut rng);
+        for fp in recent_candidates
+            .into_iter()
+            .take(MAX_OUTBOUND_RECENT_FOREIGN)
+        {
+            if selected.len() >= MAX_OUTBOUND_GOSSIP_TOTAL {
+                break;
             }
+            picked_keys.insert(ForkKey::from_fingerprint(fp));
+            selected.push(neutralize(fp));
+        }
 
-            if selected_gossip.len() >= target_gossip_slots {
-                // Budget full: stays untouched in pool
-                remaining_pool.push_back(fp);
-                continue;
-            }
-
-            if rng.gen_bool(0.70) {
-                let mut fp_out = fp;
-                fp_out.deletable_at = conflict_manager::NEUTRAL_WIRE_DEADLINE.to_string();
-                selected_gossip.push(fp_out);
+        // 3. Fill remaining slots up to MAX_OUTBOUND_GOSSIP_TOTAL (at least 2 when 3+3 were picked)
+        //    randomly from the entire foreign cache.
+        if selected.len() < MAX_OUTBOUND_GOSSIP_TOTAL {
+            let mut full_candidates: Vec<&TransactionFingerprint> = self
+                .gossip_cache
+                .foreign_traces
+                .iter()
+                .filter(|fp| is_eligible(fp, &picked_keys))
+                .collect();
+            full_candidates.shuffle(&mut rng);
+            let remaining = MAX_OUTBOUND_GOSSIP_TOTAL.saturating_sub(selected.len());
+            for fp in full_candidates.into_iter().take(remaining) {
+                picked_keys.insert(ForkKey::from_fingerprint(fp));
+                selected.push(neutralize(fp));
             }
         }
-        self.active_gossip.fresh_gossip_pool = remaining_pool;
 
-        let mut all_standard_fingerprints = selected_direct;
-        all_standard_fingerprints.extend(selected_gossip);
-
-        // --- Step 3: Quarantine Pairs on-top (Max m_quarantine) ---
-        let mut selected_quarantine = Vec::new();
-        let mut emitted_q_keys = std::collections::HashSet::new();
-
-        // 3a. Origin direct queue (3x guaranteed delivery to distinct peers; Live before Test)
-        for pass_is_test in [false, true] {
-            for q_entry in self.active_gossip.quarantine_direct_queue.iter_mut() {
-                if selected_quarantine.len() >= m_quarantine {
-                    break;
-                }
-                let entry_is_test = q_entry.pair[0].non_redeemable_test_voucher
-                    || q_entry.pair[1].non_redeemable_test_voucher;
-                if entry_is_test != pass_is_test {
-                    continue;
-                }
-                if !q_entry.sent_to.contains(&recipient_short_hash) {
-                    if bundle_ds_tags.contains(&q_entry.pair[0].ds_tag)
-                        || bundle_ds_tags.contains(&q_entry.pair[1].ds_tag)
-                    {
-                        continue;
-                    }
-                    let key = crate::wallet::transactions::quarantine_pair_key(
-                        &q_entry.pair[0],
-                        &q_entry.pair[1],
-                    );
-                    if emitted_q_keys.insert(key) {
-                        let mut p0 = q_entry.pair[0].clone();
-                        let mut p1 = q_entry.pair[1].clone();
-                        p0.deletable_at = conflict_manager::NEUTRAL_WIRE_DEADLINE.to_string();
-                        p1.deletable_at = conflict_manager::NEUTRAL_WIRE_DEADLINE.to_string();
-                        selected_quarantine.push([p0, p1]);
-                    }
-                    q_entry.sent_to.push(recipient_short_hash);
-                }
-            }
+        // 4. Up to 1 already SST-V5-proven Live conflict pair (never matching current bundle tags).
+        let mut selected_pairs: Vec<[TransactionFingerprint; 2]> =
+            Vec::with_capacity(MAX_PROVEN_PAIRS_PER_BUNDLE);
+        let eligible_pairs: Vec<&[TransactionFingerprint; 2]> = self
+            .gossip_cache
+            .proven_live_pairs
+            .iter()
+            .filter(|pair| {
+                !pair[0].non_redeemable_test_voucher
+                    && !pair[1].non_redeemable_test_voucher
+                    && !bundle_ds_tags.contains(&pair[0].ds_tag)
+                    && !bundle_ds_tags.contains(&pair[1].ds_tag)
+                    && !bundle_fork_keys.contains(&ForkKey::from_fingerprint(&pair[0]))
+                    && !bundle_fork_keys.contains(&ForkKey::from_fingerprint(&pair[1]))
+            })
+            .collect();
+        if let Some(pair) = eligible_pairs.choose(&mut rng) {
+            selected_pairs.push([neutralize(&pair[0]), neutralize(&pair[1])]);
         }
-        self.active_gossip
-            .quarantine_direct_queue
-            .retain(|q| q.sent_to.len() < 3);
 
-        // 3b. Relay pool (70% one-shot lottery; deduplicated against 3a; Live before Test)
-        let mut live_relay = VecDeque::new();
-        let mut test_relay = VecDeque::new();
-        while let Some(pair) = self.active_gossip.quarantine_relay_pool.pop_front() {
-            if pair[0].non_redeemable_test_voucher || pair[1].non_redeemable_test_voucher {
-                test_relay.push_back(pair);
-            } else {
-                live_relay.push_back(pair);
-            }
-        }
-        let mut remaining_relay = VecDeque::new();
-        for mut partition in [live_relay, test_relay] {
-            while let Some(pair) = partition.pop_front() {
-                if bundle_ds_tags.contains(&pair[0].ds_tag)
-                    || bundle_ds_tags.contains(&pair[1].ds_tag)
-                {
-                    remaining_relay.push_back(pair);
-                    continue;
-                }
-                if selected_quarantine.len() >= m_quarantine {
-                    remaining_relay.push_back(pair);
-                    continue;
-                }
-                let key = crate::wallet::transactions::quarantine_pair_key(&pair[0], &pair[1]);
-                if !emitted_q_keys.insert(key) {
-                    continue;
-                }
-                if rng.gen_bool(0.70) {
-                    let mut p0 = pair[0].clone();
-                    let mut p1 = pair[1].clone();
-                    p0.deletable_at = conflict_manager::NEUTRAL_WIRE_DEADLINE.to_string();
-                    p1.deletable_at = conflict_manager::NEUTRAL_WIRE_DEADLINE.to_string();
-                    selected_quarantine.push([p0, p1]);
-                }
-            }
-        }
-        self.active_gossip.quarantine_relay_pool = remaining_relay;
-
-        Ok((all_standard_fingerprints, selected_quarantine))
+        Ok((selected, selected_pairs))
     }
 }
 
@@ -201,7 +155,36 @@ mod tests {
     };
 
     #[test]
-    fn test_14c_gossip_select_filters_bundle_ds_tags_in_quarantine_queues() {
+    fn empty_gossip_cache_attaches_zero_bytes() {
+        let alice = &ACTORS.alice.identity;
+        let bob = &ACTORS.bob.identity;
+        let mut wallet = setup_in_memory_wallet(alice);
+        let v = create_voucher_for_manipulation(
+            crate::models::voucher::NewVoucherData {
+                creator_profile: crate::models::profile::PublicProfile {
+                    id: Some(alice.user_id.clone()),
+                    ..Default::default()
+                },
+                nominal_value: crate::models::voucher::ValueDefinition {
+                    amount: "50.00".into(),
+                    ..Default::default()
+                },
+                validity_duration: Some("P2Y".into()),
+                ..Default::default()
+            },
+            &REGULAR_TEST_STANDARD.0,
+            &REGULAR_TEST_STANDARD.1,
+            &alice.signing_key,
+        );
+        let (fps, pairs) = wallet
+            .select_fingerprints_for_bundle(&bob.user_id, std::slice::from_ref(&v))
+            .unwrap();
+        assert!(fps.is_empty());
+        assert!(pairs.is_empty());
+    }
+
+    #[test]
+    fn gossip_select_filters_bundle_ds_tags_in_proven_pairs() {
         let alice = &ACTORS.alice.identity;
         let bob = &ACTORS.bob.identity;
         let mut wallet = setup_in_memory_wallet(alice);
@@ -226,29 +209,18 @@ mod tests {
         let init_fp =
             conflict_manager::create_fingerprint_for_transaction(&v.transactions[0], &v).unwrap();
 
-        let mut pair_direct = make_conflicting_fingerprint_pair(&alice.signing_key, 201, 1, 2);
-        pair_direct[0].ds_tag = init_fp.ds_tag.clone();
-        pair_direct[1].ds_tag = init_fp.ds_tag.clone();
-
-        let mut pair_relay = make_conflicting_fingerprint_pair(&alice.signing_key, 202, 1, 2);
-        pair_relay[0].ds_tag = init_fp.ds_tag.clone();
-        pair_relay[1].ds_tag = init_fp.ds_tag.clone();
-
-        wallet.enqueue_quarantine_direct_pair(pair_direct[0].clone(), pair_direct[1].clone());
-        wallet
-            .active_gossip
-            .quarantine_relay_pool
-            .push_back(pair_relay);
+        let mut pair = make_conflicting_fingerprint_pair(&alice.signing_key, 201, 1, 2);
+        pair[0].ds_tag = init_fp.ds_tag.clone();
+        pair[1].ds_tag = init_fp.ds_tag.clone();
+        wallet.gossip_cache.push_proven_live_pair(pair);
 
         let (_, selected_q) = wallet
             .select_fingerprints_for_bundle(&bob.user_id, std::slice::from_ref(&v))
             .unwrap();
         assert!(
             selected_q.is_empty(),
-            "#14c: select_fingerprints_for_bundle MUST NOT attach quarantine pairs for bundle_ds_tags, got: {selected_q:?}"
+            "select_fingerprints_for_bundle MUST NOT attach proven pairs for bundle_ds_tags"
         );
-        // Must preserve them in queues for subsequent unrelated bundles!
-        assert_eq!(wallet.active_gossip.quarantine_direct_queue.len(), 1);
-        assert_eq!(wallet.active_gossip.quarantine_relay_pool.len(), 1);
+        assert_eq!(wallet.gossip_cache.proven_live_pairs.len(), 1);
     }
 }

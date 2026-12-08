@@ -122,6 +122,12 @@ impl Wallet {
                 .l2_causal_outputs
                 .insert(tx.t_id.clone(), output_proof);
             let fp = conflict_manager::create_fingerprint_for_transaction(tx, v)?;
+            if v.layer2_anchor.is_none()
+                && !fp.non_redeemable_test_voucher
+                && !conflict_manager::is_init_fingerprint(&fp)
+            {
+                w.gossip_cache.push_local_tip(fp.clone());
+            }
             let known_entry = w
                 .known_fingerprints
                 .local_history

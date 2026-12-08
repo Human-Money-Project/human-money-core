@@ -916,7 +916,7 @@ impl AppService {
                     HashMap::with_capacity(purchase.contexts.len());
                 let mut extra_finalized: std::collections::BTreeMap<
                     String,
-                    std::collections::BTreeMap<String, String>,
+                    std::collections::BTreeMap<String, crate::models::profile::FinalizedHopEntry>,
                 > = std::collections::BTreeMap::new();
                 let mut manifests_to_propagate: HashMap<[u8; 32], AnchorManifest> = HashMap::new();
                 let mut context_by_tip: HashMap<String, &CheckoutChallengeContext> =
@@ -993,12 +993,24 @@ impl AppService {
                             &ctx.manifest,
                             &ctx.target_slot,
                             &ctx.target_child_lock,
+                            &ctx.target_entry_hash,
                             &eval_receipts,
                             policy,
                         );
-                        let hop_map: std::collections::BTreeMap<String, String> = fin_hops
+                        let hop_map: std::collections::BTreeMap<
+                            String,
+                            crate::models::profile::FinalizedHopEntry,
+                        > = fin_hops
                             .into_iter()
-                            .map(|(s, c)| (hex::encode(s), hex::encode(c)))
+                            .map(|(s, c, eh)| {
+                                (
+                                    hex::encode(s),
+                                    crate::models::profile::FinalizedHopEntry {
+                                        child_lock: hex::encode(c),
+                                        entry_hash: hex::encode(eh),
+                                    },
+                                )
+                            })
                             .collect();
                         if !hop_map.is_empty() {
                             extra_finalized
@@ -1035,16 +1047,19 @@ impl AppService {
                         "purchase did not import all vouchers in bundle",
                     ));
                 }
-                let mut unconfirmed_ds_tags = std::collections::HashSet::new();
+                // #6 / Law 1: Match unconfirmed hops by exact ForkKey (ds_tag, sender_ephemeral_pub,
+                // commitment_c, is_test). Unverified gossip warnings never exist and never block Online-Green.
+                let mut unconfirmed_fork_keys = std::collections::HashSet::new();
                 for voucher_for_eval in &bundle.vouchers {
                     for (hop_pos, tx) in voucher_for_eval.transactions.iter().enumerate() {
-                        match l2_gateway::derive_challenge_tag(tx) {
-                            Ok(tag) => {
-                                if !wallet.is_hop_locally_final(voucher_for_eval, hop_pos) {
-                                    unconfirmed_ds_tags.insert(tag);
-                                }
-                            }
-                            Err(e) => return TransactionOutcome::Rollback(e),
+                        if let Some(fk) =
+                            crate::services::conflict_manager::fork_key_for_transaction(
+                                tx,
+                                voucher_for_eval.non_redeemable_test_voucher,
+                            )
+                            && !wallet.is_hop_locally_final(voucher_for_eval, hop_pos)
+                        {
+                            unconfirmed_fork_keys.insert(fk);
                         }
                     }
                 }
@@ -1052,11 +1067,10 @@ impl AppService {
                     .check_result
                     .verifiable_conflicts
                     .keys()
-                    .chain(outcome.check_result.unverifiable_warnings.keys())
-                    .any(|tag| unconfirmed_ds_tags.contains(tag));
+                    .any(|fk| unconfirmed_fork_keys.contains(fk));
                 if has_unconfirmed_conflict {
                     return TransactionOutcome::Rollback(invalid(
-                        "imported purchase bundle has conflicts or warnings",
+                        "imported purchase bundle has verifiable conflicts on unconfirmed hops",
                     ));
                 }
                 if let Err(e) = super::transactions::apply_pre_epoch_outgoing_slot_guard(
@@ -2240,12 +2254,10 @@ mod tests {
             non_redeemable_test_voucher: v_win.non_redeemable_test_voucher,
         };
 
-        // Inject Witness conflict proof + competing foreign fingerprint directly into Bob's merchant wallet.
+        // Inject Witness conflict proof + competing foreign trace directly into Bob's merchant wallet.
         fix.receiver
             .with_transactional_mut(Some(fix.receiver_pw), |w, _, _, _| {
-                w.known_fingerprints
-                    .foreign_fingerprints
-                    .insert(competing_fp.ds_tag.clone(), vec![competing_fp.clone()]);
+                w.gossip_cache.foreign_traces.push(competing_fp.clone());
                 w.proof_store.proofs.insert(
                     "loser-proof-14c".into(),
                     crate::models::conflict::ProofStoreEntry {

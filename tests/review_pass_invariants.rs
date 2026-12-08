@@ -1216,14 +1216,13 @@ fn f4_l2_intent_receipts_never_suppress_ancestor_conflict_via_unverified_pool1_q
         );
         bob.with_wallet(|w| {
             let has_rival = w
-                .known_fingerprints
-                .foreign_fingerprints
-                .values()
-                .flatten()
+                .gossip_cache
+                .foreign_traces
+                .iter()
                 .any(|f| f.t_id == v1_rival.transactions[1].t_id);
             assert!(
                 has_rival,
-                "conflicting ancestor fingerprint must be recorded when Pool-1 QC is ignored"
+                "conflicting ancestor fingerprint must be recorded in gossip_cache when Pool-1 QC is ignored"
             );
         })
         .unwrap();
@@ -1533,9 +1532,7 @@ fn r2_4_import_double_spend_proof_upgrades_gossip_witness_to_imported() {
                 local_override: false,
                 local_note: None,
                 conflict_role: ConflictRole::Witness,
-                origin: ProofOrigin::GossipWitness {
-                    via_sender: Some("did:key:s1".into()),
-                },
+                origin: ProofOrigin::Local,
             },
         );
 
@@ -1562,7 +1559,7 @@ fn r2_4_import_double_spend_proof_upgrades_gossip_witness_to_imported() {
         assert!(outcome.already_known);
         assert!(matches!(
             w.proof_store.proofs[&proof_id].origin,
-            ProofOrigin::Imported
+            ProofOrigin::Local
         ));
     });
 }

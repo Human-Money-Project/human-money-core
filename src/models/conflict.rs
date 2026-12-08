@@ -1,15 +1,122 @@
 //! # src/models/conflict.rs
 //!
-//! Defines the data structures for detecting, proving, and
-//! resolving double-spending conflicts.
+//! Defines the data structures for detecting, proving, and resolving double-spending conflicts
+//! under Law 1 (indivisible `ForkKey`, single-pot `OfflineGossipCache` in `StorageTier::Cache`,
+//! and strictly separated `WitnessProofStore` in `StorageTier::DeviceState`).
 
 use crate::models::voucher::Transaction;
-use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections::HashMap;
+use std::fmt;
 
 //==============================================================================
-// PART 1: CONFLICT DETECTION STRUCTURES (from fingerprint.rs)
+// PART 1: INDIVISIBLE FORK IDENTITY & FINGERPRINTS
 //==============================================================================
+
+/// Compiler-enforced, indivisible conflict/fork identity (Law 1).
+///
+/// Every conflict lookup, history correlation, quarantine check, and checkout guard
+/// MUST key on `ForkKey` rather than bare `ds_tag` strings so Test/Live realms and
+/// distinct `(sender_ephemeral_pub, commitment_c)` inputs can never cross-talk.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ForkKey {
+    pub ds_tag: String,
+    pub sender_ephemeral_pub: String,
+    pub commitment_c: String,
+    pub is_test: bool,
+}
+
+impl ForkKey {
+    pub fn new(
+        ds_tag: impl Into<String>,
+        sender_ephemeral_pub: impl Into<String>,
+        commitment_c: impl Into<String>,
+        is_test: bool,
+    ) -> Self {
+        Self {
+            ds_tag: ds_tag.into(),
+            sender_ephemeral_pub: sender_ephemeral_pub.into(),
+            commitment_c: commitment_c.into(),
+            is_test,
+        }
+    }
+
+    pub fn from_fingerprint(fp: &TransactionFingerprint) -> Self {
+        Self {
+            ds_tag: fp.ds_tag.clone(),
+            sender_ephemeral_pub: fp.sender_ephemeral_pub.clone(),
+            commitment_c: fp.commitment_c.clone(),
+            is_test: fp.non_redeemable_test_voucher,
+        }
+    }
+
+    /// Returns `true` when this key represents a spend-hop SST V5 fork (not a genesis `"none"` entry).
+    pub fn is_valid_spend_key(&self) -> bool {
+        !self.ds_tag.is_empty()
+            && !self.sender_ephemeral_pub.is_empty()
+            && !self.commitment_c.is_empty()
+            && self.commitment_c != "none"
+            && !self.ds_tag.contains('|')
+            && !self.sender_ephemeral_pub.contains('|')
+            && !self.commitment_c.contains('|')
+    }
+}
+
+impl fmt::Display for ForkKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}|{}|{}|{}",
+            self.ds_tag,
+            self.sender_ephemeral_pub,
+            self.commitment_c,
+            if self.is_test { "test" } else { "live" }
+        )
+    }
+}
+
+impl Serialize for ForkKey {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for ForkKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        let mut parts = s.split('|');
+        let ds_tag = parts
+            .next()
+            .ok_or_else(|| serde::de::Error::custom("missing ds_tag in ForkKey"))?;
+        let sender_ephemeral_pub = parts
+            .next()
+            .ok_or_else(|| serde::de::Error::custom("missing sender_ephemeral_pub in ForkKey"))?;
+        let commitment_c = parts
+            .next()
+            .ok_or_else(|| serde::de::Error::custom("missing commitment_c in ForkKey"))?;
+        let realm = parts
+            .next()
+            .ok_or_else(|| serde::de::Error::custom("missing realm in ForkKey"))?;
+        if parts.next().is_some() {
+            return Err(serde::de::Error::custom("unexpected extra '|' in ForkKey"));
+        }
+        let is_test = match realm {
+            "live" => false,
+            "test" => true,
+            _ => {
+                return Err(serde::de::Error::custom(
+                    "invalid realm in ForkKey (expected 'live' or 'test')",
+                ));
+            }
+        };
+        Ok(Self {
+            ds_tag: ds_tag.to_string(),
+            sender_ephemeral_pub: sender_ephemeral_pub.to_string(),
+            commitment_c: commitment_c.to_string(),
+            is_test,
+        })
+    }
+}
 
 /// Represents an individual, self-authenticating fingerprint of a transaction.
 /// Contains all cryptographic evidence required to verify transaction authorization,
@@ -18,12 +125,10 @@ use std::collections::{HashMap, VecDeque};
 #[serde(deny_unknown_fields)]
 pub struct TransactionFingerprint {
     /// The double-spend tag (DS tag).
-    /// This is the primary key used to group potential conflicts.
-    /// It MUST be deterministic and constant for the same input.
     pub ds_tag: String,
 
     /// The unique ID of the transaction (`t_id`). A diverging value here with an
-    /// identical `ds_tag` signals a double spend.
+    /// identical `ForkKey` signals a double spend.
     pub t_id: String,
 
     /// The encrypted timestamp of the transaction in nanoseconds (u128).
@@ -73,78 +178,127 @@ pub struct TransactionFingerprint {
     pub non_redeemable_test_voucher: bool,
 }
 
-/// Serves as a storage container for all known transaction fingerprints (local voucher history and foreign gossip).
+/// Sealed storage container for locally witnessed voucher transaction history ONLY.
+/// Foreign gossip traces live strictly in `OfflineGossipCache` (`StorageTier::Cache`) and
+/// NEVER enter `Sealed` storage or cloud backups.
 #[derive(Serialize, Deserialize, Debug, Default, Clone)]
 pub struct KnownFingerprints {
-    /// **History (persistent):** A complete history of all fingerprints of
+    /// **History (persistent, Sealed):** Complete history of all fingerprints of
     /// transactions that ever took place on vouchers held by the user.
-    /// This is the comprehensive database for detecting fraud attempts in the network.
     #[serde(default)]
     pub local_history: HashMap<String, Vec<TransactionFingerprint>>,
-
-    /// **Foreign data (ephemeral):** A collection of fingerprints received from other
-    /// participants in the network. Serves as a "blocklist" and
-    /// for detecting double spends in which one was not directly involved.
-    #[serde(default)]
-    pub foreign_fingerprints: HashMap<String, Vec<TransactionFingerprint>>,
 }
 
-/// Serves as critical, persistent storage for all fingerprints of transactions
-/// where the wallet owner was the **sender**. This small, separate file is
-/// essential for reliably preventing accidental double-spending.
+/// Persistent storage for all fingerprints of transactions where the wallet owner was the **sender**.
 #[derive(Serialize, Deserialize, Debug, Default, Clone)]
 pub struct OwnFingerprints {
-    /// **History (persistent):** A complete and immutable history
+    /// **History (persistent, Sealed):** Complete and immutable history
     /// of all fingerprints of transactions where the user was the sender.
-    /// This is the critical component for spend guards, backups, and conflict verification.
     #[serde(default)]
     pub history: HashMap<String, Vec<TransactionFingerprint>>,
 }
 
 //==============================================================================
-// PART 2: ACTIVE GOSSIP STATE LAYER (30/70 KISS-Gossip)
+// PART 2: SINGLE-POT OFFLINE GOSSIP CACHE (StorageTier::Cache, NEVER Sealed)
 //==============================================================================
 
-/// Represents an entry in the DirectQueue.
-/// Directly forwarded transaction tips from incoming vouchers.
+/// Maximum fresh local offline tips kept in `OfflineGossipCache`.
+pub const MAX_LOCAL_OFFLINE_TIPS: usize = 20;
+/// Maximum foreign Live traces kept in `OfflineGossipCache` (1 entry per `ForkKey`, random eviction).
+pub const MAX_FOREIGN_GOSSIP_CACHE: usize = 2_000;
+/// Maximum foreign gossip traces accepted per valid incoming payment bundle.
+pub const MAX_INCOMING_GOSSIP_PER_BUNDLE: usize = 8;
+/// Maximum total gossip traces attached to an outgoing payment bundle.
+pub const MAX_OUTBOUND_GOSSIP_TOTAL: usize = 8;
+/// Maximum fresh local offline tips included per outgoing bundle (novelty mix 3+3+2).
+pub const MAX_OUTBOUND_LOCAL_TIPS: usize = 3;
+/// Maximum random traces drawn from the newest `RECENT_FOREIGN_WINDOW` foreign traces.
+pub const MAX_OUTBOUND_RECENT_FOREIGN: usize = 3;
+/// Window of newest foreign traces used by the novelty mix.
+pub const RECENT_FOREIGN_WINDOW: usize = 50;
+/// Maximum already-proven Live conflict pairs accepted/attached per bundle.
+pub const MAX_PROVEN_PAIRS_PER_BUNDLE: usize = 1;
+/// Maximum cached proven Live conflict pairs kept for outbound 1-pair piggyback.
+pub const MAX_PROVEN_PAIR_CACHE: usize = 32;
+
+/// Single-pot offline gossip cache stored strictly in `StorageTier::Cache` (never Sealed/Backup).
+///
+/// **"Online mutes gossip":** Only Live (non-test), non-genesis steps without Online-Green enter:
+/// - All non-genesis steps of pure offline vouchers (`N = 0`, on send & receive)
+/// - Yellow/offline-accepted steps of anchored vouchers (`N >= 1`, on receive — removed on Online-Green)
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
-pub struct DirectEntry {
-    /// The fingerprint of the latest transaction tip.
-    pub fingerprint: TransactionFingerprint,
-    /// Hashes of recipients that have already received this tip.
+pub struct OfflineGossipCache {
+    /// Fresh local offline tips (max `MAX_LOCAL_OFFLINE_TIPS`, newest at back).
     #[serde(default)]
-    pub sent_to: Vec<[u8; 4]>,
+    pub local_tips: Vec<TransactionFingerprint>,
+    /// Verified foreign Live traces (max `MAX_FOREIGN_GOSSIP_CACHE`, newest at back,
+    /// strictly 1 entry per `ForkKey`, random eviction when full).
+    #[serde(default)]
+    pub foreign_traces: Vec<TransactionFingerprint>,
+    /// Small bounded ring of SST-V5-proven Live conflict pairs ready for attaching max 1 pair/payment.
+    #[serde(default)]
+    pub proven_live_pairs: Vec<[TransactionFingerprint; 2]>,
 }
 
-/// Represents an entry in the QuarantineDirectQueue.
-/// Locally discovered double-spend pairs that need priority propagation.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
-pub struct QuarantineEntry {
-    /// The colliding fingerprint pair.
-    pub pair: [TransactionFingerprint; 2],
-    /// Hashes of recipients that have already received this quarantine pair.
-    #[serde(default)]
-    pub sent_to: Vec<[u8; 4]>,
-}
+impl OfflineGossipCache {
+    pub fn is_empty(&self) -> bool {
+        self.local_tips.is_empty()
+            && self.foreign_traces.is_empty()
+            && self.proven_live_pairs.is_empty()
+    }
 
-/// Compact active gossip state persisted atomically in the wallet storage container.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
-pub struct ActiveGossipState {
-    /// Direct queue for 30% direct tips (max 3 distinct recipients each).
-    #[serde(default)]
-    pub direct_queue: VecDeque<DirectEntry>,
-    /// Fresh gossip pool for 70% lottery foreign fingerprints.
-    #[serde(default)]
-    pub fresh_gossip_pool: VecDeque<TransactionFingerprint>,
-    /// Locally discovered fraud pairs (guaranteed 3x delivery).
-    #[serde(default)]
-    pub quarantine_direct_queue: Vec<QuarantineEntry>,
-    /// Relayed fraud pairs from foreign peers (70% one-shot lottery).
-    #[serde(default)]
-    pub quarantine_relay_pool: VecDeque<[TransactionFingerprint; 2]>,
-    /// Bounded FIFO ring of already-queued quarantine pair digests (prevents endless 3x re-queuing).
-    #[serde(default)]
-    pub dispatched_quarantine_pairs: VecDeque<String>,
+    /// Removes any local offline tip matching `fork_key` (called when a hop attains Online-Green).
+    pub fn remove_local_tip(&mut self, fork_key: &ForkKey) -> bool {
+        let before = self.local_tips.len();
+        self.local_tips
+            .retain(|fp| &ForkKey::from_fingerprint(fp) != fork_key);
+        self.local_tips.len() != before
+    }
+
+    /// Pushes a verified Live non-genesis local offline tip (deduped by `ForkKey`, capped at `MAX_LOCAL_OFFLINE_TIPS`).
+    pub fn push_local_tip(&mut self, fp: TransactionFingerprint) {
+        if fp.non_redeemable_test_voucher {
+            return;
+        }
+        let key = ForkKey::from_fingerprint(&fp);
+        if !key.is_valid_spend_key() {
+            return;
+        }
+        self.local_tips
+            .retain(|existing| ForkKey::from_fingerprint(existing) != key);
+        if self.local_tips.len() >= MAX_LOCAL_OFFLINE_TIPS {
+            self.local_tips.remove(0);
+        }
+        self.local_tips.push(fp);
+    }
+
+    /// Records an SST-V5-proven Live conflict pair for outbound 1-pair piggybacking.
+    pub fn push_proven_live_pair(&mut self, pair: [TransactionFingerprint; 2]) {
+        if pair[0].non_redeemable_test_voucher || pair[1].non_redeemable_test_voucher {
+            return;
+        }
+        let k0 = ForkKey::from_fingerprint(&pair[0]);
+        if !k0.is_valid_spend_key() || k0 != ForkKey::from_fingerprint(&pair[1]) {
+            return;
+        }
+        if !crate::services::trap_manager::fingerprints_conflict(&pair[0], &pair[1]) {
+            return;
+        }
+        let already = self.proven_live_pairs.iter().any(|p| {
+            ForkKey::from_fingerprint(&p[0]) == k0
+                && ((crate::services::conflict_manager::same_spend_evidence(&p[0], &pair[0])
+                    && crate::services::conflict_manager::same_spend_evidence(&p[1], &pair[1]))
+                    || (crate::services::conflict_manager::same_spend_evidence(&p[0], &pair[1])
+                        && crate::services::conflict_manager::same_spend_evidence(&p[1], &pair[0])))
+        });
+        if already {
+            return;
+        }
+        if self.proven_live_pairs.len() >= MAX_PROVEN_PAIR_CACHE {
+            self.proven_live_pairs.remove(0);
+        }
+        self.proven_live_pairs.push(pair);
+    }
 }
 
 //==============================================================================
@@ -165,8 +319,7 @@ pub struct ProofOfDoubleSpend {
     /// `proof_id = hash(offender_id + ds_tag)`.
     pub proof_id: String,
 
-    /// Permanent `did:key` offender extracted autonomously via SST V5 Lagrange interpolation
-    /// (zero-knowledge third-party verifiable from any two colliding spend proofs).
+    /// Permanent `did:key` offender extracted autonomously via SST V5 Lagrange interpolation.
     pub offender_id: String,
 
     /// The `prev_hash` from which the fraudulent transactions fork.
@@ -189,12 +342,10 @@ pub struct ProofOfDoubleSpend {
     /// The date after which this proof can be deleted.
     pub deletable_at: String,
 
-    // Metadata for the specific report of this proof
     pub reporter_id: String,
     pub report_timestamp: String,
 
-    /// The signature of the creator (reporter) over the `proof_id` to confirm
-    /// the authenticity of this report.
+    /// The signature of the creator (reporter) over the `proof_id`.
     pub reporter_signature: String,
 
     /// The name of the affected voucher (optional, for better UI display).
@@ -205,8 +356,7 @@ pub struct ProofOfDoubleSpend {
     #[serde(default)]
     pub voucher_standard_uuid: Option<String>,
 
-    /// A list of endorsements confirming that the conflict
-    /// was settled with the victims. Can be `None` if unresolved.
+    /// Advisory resolution endorsements. Can be `None` if unresolved.
     pub resolutions: Option<Vec<ResolutionEndorsement>>,
     /// Indicates whether this is a conflict involving test vouchers.
     pub non_redeemable_test_voucher: bool,
@@ -215,9 +365,9 @@ pub struct ProofOfDoubleSpend {
 /// The role of the local wallet with respect to a conflict.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub enum ConflictRole {
-    /// One of the colliding paths affects a voucher that was active locally.
+    /// One of the colliding paths affects a voucher that was held locally.
     Victim,
-    /// The collision was detected passively (e.g. via gossip).
+    /// The collision was detected passively (e.g. via offline gossip).
     #[default]
     Witness,
 }
@@ -236,22 +386,18 @@ pub enum TrustStatus {
     },
 }
 
-/// Provenance of a stored conflict proof for DoS/Sybil eviction prioritization (#3a).
+/// Provenance of a sealed conflict proof (`ProofStore`).
+/// Foreign gossip witness proofs NEVER enter `ProofStore` — they live in `WitnessProofStore` (`DeviceState`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub enum ProofOrigin {
-    /// Discovered locally against wallet vouchers/history or cross-bundle correlation.
+    /// Discovered locally against wallet vouchers/history or direct L2 conflict.
     #[default]
     Local,
-    /// Explicitly imported by the user (e.g. from external evidence file).
+    /// Explicitly imported by the user (e.g. from external `.hmcproof` file) or promoted via user action.
     Imported,
-    /// Received pre-colliding via untrusted peer gossip (`via_sender` throttles 1-sender Sybil floods).
-    GossipWitness {
-        #[serde(default)]
-        via_sender: Option<String>,
-    },
 }
 
-/// Local wrapper for a double-spend proof that stores private user decisions.
+/// Local wrapper for a sealed double-spend proof that stores private user decisions.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProofStoreEntry {
     /// The cryptographic core proof.
@@ -261,52 +407,90 @@ pub struct ProofStoreEntry {
     /// Optional user note for manual resolution.
     #[serde(default)]
     pub local_note: Option<String>,
-    /// Was the user a victim or only a witness?
+    /// Was the user a victim or witness?
     pub conflict_role: ConflictRole,
-    /// Provenance for Sybil/flood-safe eviction (#3a).
+    /// Provenance inside `ProofStore`.
     #[serde(default)]
     pub origin: ProofOrigin,
 }
 
-/// Signed advisory endorsement by a participant (victim, guarantor, or witness)
-/// stating that a conflict identified by `proof_id` is resolved from their perspective.
-///
-/// Serves as subjective Web-of-Trust evidence only; it never automatically overrides
-/// `TrustStatus::KnownOffender` on third-party wallets without explicit `local_override`.
+/// Signed advisory endorsement by a participant stating that a conflict is resolved from their perspective.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResolutionEndorsement {
-    /// The unique ID of this endorsement.
-    /// Generated by hashing its canonical fields (`proof_id`, `endorser_id`,
-    /// `resolution_timestamp`, `notes`).
     pub endorsement_id: String,
-
-    /// The ID of the proof to which this resolution relates. Establishes the
-    /// cryptographic link to the conflict.
     pub proof_id: String,
-
-    /// The DID of the participant confirming the resolution (must not be the offender).
     pub endorser_id: String,
-
-    /// RFC3339 timestamp of the endorsement.
     pub resolution_timestamp: String,
-
-    /// Optional note (max 512 UTF-8 bytes), e.g. "Damage was fully reimbursed".
     pub notes: Option<String>,
-
-    /// Ed25519 signature of `endorser_id` over `endorsement_id`.
     pub endorser_signature: String,
 }
 
 //==============================================================================
-// PART 4: STORAGE CONTAINER FOR CONFLICT PROOFS
+// PART 4: SEPARATED CONFLICT PROOF STORES (Sealed vs. DeviceState Witness Pot)
 //==============================================================================
 
-/// Serves as a storage container for all cryptographically proven double-spend conflicts.
+/// Sealed storage container for own Victim proofs, user-imported proofs, and manual `local_override` decisions.
 #[derive(Serialize, Deserialize, Debug, Default, Clone)]
 pub struct ProofStore {
-    /// A collection of all `ProofStoreEntry` objects.
-    /// The key is the deterministic `proof_id` of the respective conflict.
     #[serde(default)]
     pub proofs: HashMap<String, ProofStoreEntry>,
+}
+
+/// Maximum foreign witness proofs retained in `WitnessProofStore` (`StorageTier::DeviceState`).
+pub const MAX_WITNESS_PROOFS: usize = 100;
+
+/// Strictly separated store for foreign SST-V5-verified Live witness fraud proofs.
+///
+/// - Persisted in `StorageTier::DeviceState` (`device/witness_proofs.enc`): survives "Clear Cache",
+///   NEVER enters `Sealed` backups or `WalletSeal`, and can NEVER evict own Victim proofs or
+///   manual `local_override` decisions in `ProofStore`.
+/// - Max `MAX_WITNESS_PROOFS` (100) entries total, **max 1 entry per `offender_id`** (a single
+///   spammer can occupy at most 1 slot), FIFO eviction when full.
+#[derive(Serialize, Deserialize, Debug, Default, Clone)]
+pub struct WitnessProofStore {
+    /// Ordered oldest-to-newest Live witness proofs (unique by `offender_id`).
+    #[serde(default)]
+    pub entries: Vec<ProofOfDoubleSpend>,
+}
+
+impl WitnessProofStore {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Inserts a verified Live foreign `did:key` witness proof if `offender_id` is not already recorded.
+    /// Rejects Test proofs and non-DID (`ephemeral:...`) proofs. Returns `true` if inserted.
+    pub fn insert_live_witness(&mut self, proof: ProofOfDoubleSpend) -> bool {
+        if proof.non_redeemable_test_voucher
+            || crate::services::crypto::get_pubkey_from_user_id(&proof.offender_id).is_err()
+        {
+            return false;
+        }
+        if self
+            .entries
+            .iter()
+            .any(|p| p.offender_id == proof.offender_id)
+        {
+            return false;
+        }
+        if self.entries.len() >= MAX_WITNESS_PROOFS {
+            self.entries.remove(0);
+        }
+        self.entries.push(proof);
+        true
+    }
+
+    pub fn find_by_offender(&self, offender_id: &str) -> Option<&ProofOfDoubleSpend> {
+        self.entries.iter().find(|p| p.offender_id == offender_id)
+    }
+
+    pub fn find_by_proof_id(&self, proof_id: &str) -> Option<&ProofOfDoubleSpend> {
+        self.entries.iter().find(|p| p.proof_id == proof_id)
+    }
+
+    pub fn remove_by_proof_id(&mut self, proof_id: &str) -> Option<ProofOfDoubleSpend> {
+        let pos = self.entries.iter().position(|p| p.proof_id == proof_id)?;
+        Some(self.entries.remove(pos))
+    }
 }

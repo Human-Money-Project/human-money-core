@@ -113,13 +113,12 @@ fn is_budget_metadata_file(name: &str) -> bool {
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) const L1_CORE_FILES: [&str; 6] = [
+pub(crate) const L1_CORE_FILES: [&str; 5] = [
     "vouchers.enc",
     "bundles.meta.enc",
     "known_fingerprints.enc",
     "own_fingerprints.enc",
     "proofs.enc",
-    "active_gossip.enc",
 ];
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -270,7 +269,6 @@ fn managed_base(name: &str) -> bool {
             | "known_fingerprints.enc"
             | "own_fingerprints.enc"
             | "proofs.enc"
-            | "active_gossip.enc"
             | "seal.enc"
             | "storage_integrity.json"
             | ".wallet.generation"
@@ -1241,7 +1239,6 @@ mod tests {
             "write:known_fingerprints.enc",
             "write:own_fingerprints.enc",
             "delete:proofs.enc",
-            "write:active_gossip.enc",
             &event,
             "write:.wallet.generation",
             "write:seal.enc",

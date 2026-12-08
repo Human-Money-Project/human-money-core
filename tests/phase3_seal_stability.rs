@@ -1,12 +1,12 @@
 //! Fail-First Regression Tests for Phase 3 Safe Cleanup, Sort Parity & Cap Alignment
 //! (`#9a`, `#9c`, safe `#9b` subset, `#17c-1` cap=`10_000`).
 
-use human_money_core::models::conflict::TransactionFingerprint;
+use human_money_core::models::conflict::MAX_FOREIGN_GOSSIP_CACHE;
 use human_money_core::models::profile::{PublicProfile, VoucherStore};
 use human_money_core::models::voucher::{NewVoucherData, Transaction, ValueDefinition, Voucher};
 use human_money_core::models::voucher_standard_definition::PrivacyMode;
 use human_money_core::services::conflict_manager::{
-    MAX_TOTAL_FOREIGN_FINGERPRINTS, scan_and_rebuild_fingerprints,
+    ForeignGossipOutcome, insert_foreign_gossip_trace, scan_and_rebuild_fingerprints,
 };
 use human_money_core::storage::seal_service::SealService;
 use human_money_core::storage::{AuthMethod, FileStorage};
@@ -437,36 +437,24 @@ fn p3_proof_retention_overflow_retains_valid_proof_and_purges_corrupt() {
 }
 
 #[test]
-fn p3_17c1_max_foreign_fingerprints_aligned_to_10_000() {
-    assert_eq!(
-        MAX_TOTAL_FOREIGN_FINGERPRINTS, 10_000,
-        "#17c-1: MAX_TOTAL_FOREIGN_FINGERPRINTS must match 10_000"
-    );
+fn p3_17c1_max_foreign_gossip_cache_enforced_at_2_000() {
+    assert_eq!(MAX_FOREIGN_GOSSIP_CACHE, 2_000);
     let mut wallet = setup_in_memory_wallet(&ACTORS.alice);
-    // Insert 10_050 foreign fingerprints across buckets and run default cleanup (max_override = None)
-    for i in 0..10_050usize {
-        let ds_tag = format!("ds-bucket-{}", i % 100);
-        wallet
-            .known_fingerprints
-            .foreign_fingerprints
-            .entry(ds_tag.clone())
-            .or_default()
-            .push(TransactionFingerprint {
-                t_id: format!("tx-{i}"),
-                ds_tag,
-                deletable_at: (chrono::Utc::now() + chrono::Duration::days(60)).to_rfc3339(),
-                ..Default::default()
-            });
+    // Insert 2,050 valid Live foreign traces via insert_foreign_gossip_trace -> hard-capped at 2,000
+    for i in 0..2_050usize {
+        let fp = test_utils::make_signed_fingerprint(
+            &format!("ds-bucket-{i}"),
+            &format!("tx-{i}"),
+            i as u128,
+        );
+        assert_eq!(
+            insert_foreign_gossip_trace(&mut wallet.gossip_cache, fp),
+            ForeignGossipOutcome::Inserted
+        );
     }
-    let report = wallet.run_storage_cleanup(None, 5).unwrap();
-    let remaining: usize = wallet
-        .known_fingerprints
-        .foreign_fingerprints
-        .values()
-        .map(|v| v.len())
-        .sum();
-    assert!(
-        report.limit_based_fingerprints_removed > 0 && remaining <= 10_000,
-        "#17c-1: Default cleanup limit must prune 10_050 foreign fps below 10_000 (remaining={remaining})"
+    assert_eq!(
+        wallet.gossip_cache.foreign_traces.len(),
+        MAX_FOREIGN_GOSSIP_CACHE,
+        "Disposable gossip_cache.foreign_traces must stay hard-capped at 2,000"
     );
 }

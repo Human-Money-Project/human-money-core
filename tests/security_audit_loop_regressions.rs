@@ -37,7 +37,6 @@ use human_money_core::services::l2_gateway::{
     evaluate_bundle_checkout, sign_root_mig_auth,
 };
 use human_money_core::services::l2_rotation::evaluate_cosigner_veto_reason;
-use human_money_core::services::latency_router::{PeerLatencyInfo, select_best_peer};
 use human_money_core::services::utils::parse_timestamp_ms;
 use human_money_core::services::voucher_validation::verify_transactions;
 use human_money_core::test_utils::{
@@ -1382,35 +1381,6 @@ fn a3_f4_delete_voucher_standard_rejects_dot_and_traversal() {
 }
 
 #[test]
-fn a2_15_latency_router_select_best_peer_unsorted() {
-    let peers = vec![
-        PeerLatencyInfo {
-            url: "https://offline-fast.example".into(),
-            median_latency_ms: 5,
-            is_offline: true,
-        },
-        PeerLatencyInfo {
-            url: "https://slow.example".into(),
-            median_latency_ms: 250,
-            is_offline: false,
-        },
-        PeerLatencyInfo {
-            url: "https://fastest-online.example".into(),
-            median_latency_ms: 40,
-            is_offline: false,
-        },
-        PeerLatencyInfo {
-            url: "https://medium.example".into(),
-            median_latency_ms: 120,
-            is_offline: false,
-        },
-    ];
-    let best = select_best_peer(&peers).expect("must find online peer");
-    assert_eq!(best.url, "https://fastest-online.example");
-    assert_eq!(best.median_latency_ms, 40);
-}
-
-#[test]
 fn audit_p2_fork_lock_latch_leaves_no_wedged_journal() {
     use human_money_core::models::seal::{SealSyncState, WalletSeal};
 
@@ -1634,18 +1604,16 @@ fn audit_p6_storage_cleanup_preserves_own_fingerprints_during_grace_period() {
         .own_fingerprints
         .history
         .insert("own-expired-tag".to_string(), vec![own_expired_fp]);
-    wallet
-        .known_fingerprints
-        .foreign_fingerprints
-        .insert("foreign-expired-tag".to_string(), vec![foreign_expired_fp]);
+    wallet.gossip_cache.foreign_traces.push(foreign_expired_fp);
 
     let report_1y = wallet.run_storage_cleanup(None, 1).unwrap();
     assert_eq!(report_1y.expired_fingerprints_removed, 1);
     assert!(
-        !wallet
-            .known_fingerprints
-            .foreign_fingerprints
-            .contains_key("foreign-expired-tag")
+        wallet
+            .gossip_cache
+            .foreign_traces
+            .iter()
+            .all(|f| f.ds_tag != "foreign-expired-tag")
     );
     assert!(
         wallet

@@ -1981,20 +1981,17 @@ fn sa06_15_gossip_wireformat_must_not_link_family_spends_via_deletable_at() {
         .process_encrypted_transaction_bundle(charlie, &bundle_2, None, &standards_map)
         .expect("hop-2 bundle must process");
 
-    // Rebuild + export the GOSSIP WIRE blobs of both family members.
-    alice_wallet.scan_and_rebuild_fingerprints().unwrap();
-    bob_wallet.scan_and_rebuild_fingerprints().unwrap();
-    let blob_a = alice_wallet.export_own_fingerprints().expect("export A");
-    let blob_b = bob_wallet.export_own_fingerprints().expect("export B");
-
-    let history_a: HashMap<
-        String,
-        Vec<human_money_core::models::conflict::TransactionFingerprint>,
-    > = serde_json::from_slice(&blob_a).expect("blob A deserializes");
-    let history_b: HashMap<
-        String,
-        Vec<human_money_core::models::conflict::TransactionFingerprint>,
-    > = serde_json::from_slice(&blob_b).expect("blob B deserializes");
+    // Inspect the actual outbound wire gossip traces emitted by select_fingerprints_for_bundle.
+    let carrier = human_money_core::models::voucher::Voucher {
+        voucher_id: "unrelated_carrier".into(),
+        ..Default::default()
+    };
+    let (wire_a, _) = alice_wallet
+        .select_fingerprints_for_bundle("peer", std::slice::from_ref(&carrier))
+        .expect("alice outbound gossip selection");
+    let (wire_b, _) = bob_wallet
+        .select_fingerprints_for_bundle("peer", std::slice::from_ref(&carrier))
+        .expect("bob outbound gossip selection");
 
     // Spend fingerprints carry real SST V5 proofs (genesis entries use "none").
     let is_spend = |fp: &human_money_core::models::conflict::TransactionFingerprint| {
@@ -2003,16 +2000,18 @@ fn sa06_15_gossip_wireformat_must_not_link_family_spends_via_deletable_at() {
             && !fp.trap_p.is_empty()
             && fp.trap_p != "none"
     };
-    let spend_a = history_a
-        .values()
-        .flatten()
+    let spend_a = wire_a
+        .iter()
         .find(|fp| is_spend(fp))
-        .expect("alice's export must contain her spend fingerprint");
-    let spend_b = history_b
-        .values()
-        .flatten()
+        .expect("alice's outbound wire gossip must contain her offline spend fingerprint");
+    let spend_b = wire_b
+        .iter()
         .find(|fp| is_spend(fp))
-        .expect("bob's export must contain his spend fingerprint");
+        .expect("bob's outbound wire gossip must contain his offline spend fingerprint");
+
+    // Outbound wire gossip neutralizes deletable_at to "" so voucher-family valid_until never leaks.
+    assert_eq!(spend_a.deletable_at, "");
+    assert_eq!(spend_b.deletable_at, "");
 
     // The published values look like coarse RFC3339 timestamps (month-end
     // rounding of the shared voucher.valid_until).

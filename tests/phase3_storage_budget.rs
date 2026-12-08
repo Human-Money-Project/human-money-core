@@ -106,9 +106,8 @@ fn p3_17c1_shrinking_and_cleanup_escape_hatch_recovers_from_oversized_l1() {
     let (mut app, prof) = setup_service_with_profile(dir.path(), &ACTORS.alice, "AliceL1Rec", PW);
     let alice_id = app.with_wallet(|w| w.get_user_id().to_string()).unwrap();
 
-    // Seed ~10 MiB expired foreign_fingerprints + ~8 MiB expired Archived vouchers
+    // Seed ~10 MiB expired local_history + ~8 MiB expired Archived vouchers
     // (each individual file <= 16 MiB, combined L1 scope ~18 MiB > 16 MiB normal cap).
-    let expired_at = (Utc::now() - Duration::days(30)).to_rfc3339_opts(SecondsFormat::Micros, true);
     let old_vu = (Utc::now()
         - Duration::days(
             365 * human_money_core::app_service::DEFAULT_ARCHIVE_GRACE_PERIOD_YEARS + 60,
@@ -119,7 +118,7 @@ fn p3_17c1_shrinking_and_cleanup_escape_hatch_recovers_from_oversized_l1() {
         let (w, _) = app.get_unlocked_mut_for_test();
         let entries = w
             .known_fingerprints
-            .foreign_fingerprints
+            .local_history
             .entry("oversized_expired_bucket".into())
             .or_default();
         for i in 0..4_500 {
@@ -133,7 +132,7 @@ fn p3_17c1_shrinking_and_cleanup_escape_hatch_recovers_from_oversized_l1() {
                 sigma_z_h: "zh".into(),
                 layer2_signature: "sig".into(),
                 sender_ephemeral_pub: "eph".into(),
-                deletable_at: expired_at.clone(),
+                deletable_at: old_vu.clone(),
                 encrypted_timestamp: 1,
                 created_at_ms: 1,
                 layer2_voucher_id: "vid".into(),
@@ -222,8 +221,8 @@ fn p3_17c1_shrinking_and_cleanup_escape_hatch_recovers_from_oversized_l1() {
     let report = app
         .run_storage_cleanup(Some(PW))
         .expect("run_storage_cleanup escape hatch must recover oversized L1");
-    assert_eq!(report.expired_fingerprints_removed, 4_500);
-    assert_eq!(report.archived_items_removed, 2_500);
+    assert_eq!(report.expired_fingerprints_removed, 0);
+    assert_eq!(report.archived_items_removed, 7_000);
     let kf_after = fs::metadata(
         dir.path()
             .join(&prof.folder_name)

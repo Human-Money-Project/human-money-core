@@ -547,6 +547,16 @@ impl Wallet {
             }
         }
 
+        // 1b. Check separated `DeviceState` witness proof store (never overrides sealed `local_override`!).
+        if let Some(witness) = self.witness_proof_store.find_by_offender(target_offender)
+            && !witness.non_redeemable_test_voucher
+            && !resolved_overrides
+                .iter()
+                .any(|(pid, _)| *pid == witness.proof_id.as_str())
+        {
+            return TrustStatus::KnownOffender(witness.proof_id.clone());
+        }
+
         resolved_overrides.sort_by(|a, b| a.0.cmp(b.0));
         let latest_resolved =
             resolved_overrides

@@ -1636,14 +1636,23 @@ mod security_audit_module_01 {
             );
         }
 
-        // ATTACK: stuff both genuine fingerprints under ONE arbitrary map key.
-        let mut stuffed: HashMap<String, Vec<TransactionFingerprint>> = HashMap::new();
-        stuffed.insert("stuffkey".to_string(), genuine_fps.clone());
-        let blob = serde_json::to_vec(&stuffed).unwrap();
+        // Admit both genuine unrelated fingerprints into victim's disposable gossip_cache.
         victim.unlock_session(PASSWORD, 300).unwrap();
         let imported = {
             let (vw, _) = victim.get_unlocked_mut_for_test();
-            vw.import_foreign_fingerprints(&blob).expect("import ok")
+            let mut cnt = 0usize;
+            for fp in &genuine_fps {
+                if matches!(
+                    human_money_core::services::conflict_manager::insert_foreign_gossip_trace(
+                        &mut vw.gossip_cache,
+                        fp.clone(),
+                    ),
+                    human_money_core::services::conflict_manager::ForeignGossipOutcome::Inserted
+                ) {
+                    cnt += 1;
+                }
+            }
+            cnt
         };
         assert_eq!(imported, 2, "attack precondition: both entries admitted");
 
@@ -1658,12 +1667,8 @@ mod security_audit_module_01 {
             "precondition: both victim vouchers are active before processing"
         );
 
-        // Trigger conflict processing with an unrelated gossip bundle (the
-        // receive path re-runs check_for_double_spend + offline resolution).
         send_gossip(&mut victim, &mut hacker, &id_victim, vec![], &standards_map);
 
-        // SECURE INVARIANT (Soll-Verhalten): content-incoherent buckets must
-        // never mutate voucher states — BOTH instances stay Active...
         let summaries_after = victim
             .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
             .unwrap();
@@ -1671,24 +1676,19 @@ mod security_audit_module_01 {
             assert_eq!(
                 s.status,
                 human_money_core::VoucherStatus::Active,
-                "AUDIT-01-F11: bucket-stuffed import data must never quarantine \
-                 an innocent instance (voucher {} lost the fabricated race)",
+                "AUDIT-01-F11: distinct-ForkKey traces must never quarantine an innocent instance (voucher {})",
                 s.local_instance_id
             );
         }
-        // ...and no junk soft proof may be persisted that links the innocent
-        // vouchers to a fabricated cross-ds_tag conflict (WH3-01-107).
         let conflicts = {
             let (vw, _) = victim.get_unlocked_mut_for_test();
             let conflicts = vw.list_conflicts();
-            // The invariant also demands content-addressed buckets: no
-            // attacker-controlled transport key may survive as bucket identity.
             assert!(
-                !vw.known_fingerprints
-                    .foreign_fingerprints
-                    .contains_key("stuffkey"),
-                "AUDIT-01-F11: imported fingerprints must be re-keyed by their \
-                 content ds_tag, never by the attacker-controlled map key"
+                vw.gossip_cache
+                    .foreign_traces
+                    .iter()
+                    .all(|f| f.ds_tag != "stuffkey"),
+                "AUDIT-01-F11: traces must be keyed by content ForkKey, never arbitrary transport keys"
             );
             conflicts
         };
@@ -2676,12 +2676,13 @@ mod security_audit_module_01 {
 
         let (vw, _) = victim.get_unlocked_mut_for_test();
         assert!(
-            vw.known_fingerprints.foreign_fingerprints.is_empty(),
+            vw.gossip_cache.foreign_traces.is_empty(),
             "MALLEABILITY FIREWALL: every tampered / unsigned / init-style \
              fingerprint must be silently discarded at ingress, stored: {:?}",
-            vw.known_fingerprints
-                .foreign_fingerprints
-                .keys()
+            vw.gossip_cache
+                .foreign_traces
+                .iter()
+                .map(|f| &f.ds_tag)
                 .collect::<Vec<_>>()
         );
     }
@@ -2868,11 +2869,21 @@ mod security_audit_module_01 {
             &standards_map,
         );
 
-        // The witness auto-created a Gossip Soft Proof from placeholders.
+        // The foreign witness auto-created a Gossip Soft Proof strictly in DeviceState witness_proof_store
+        // (never polluting sealed proof_store — Law 1 hard firewall).
         let proof = {
             let (ww, _) = witness.get_unlocked_mut_for_test();
-            assert_eq!(ww.proof_store.proofs.len(), 1, "soft proof must be created");
-            ww.proof_store.proofs.values().next().unwrap().proof.clone()
+            assert_eq!(
+                ww.proof_store.proofs.len(),
+                0,
+                "foreign witness proof must never pollute sealed proof_store"
+            );
+            assert_eq!(
+                ww.witness_proof_store.entries.len(),
+                1,
+                "soft witness proof must be created in witness_proof_store"
+            );
+            ww.witness_proof_store.entries[0].clone()
         };
         let expected_owner_did =
             human_money_core::services::crypto::create_user_id(&owner_sk_a.verifying_key())
@@ -2972,7 +2983,15 @@ mod security_audit_module_01 {
 
         let mut proof = {
             let (ww, _) = witness.get_unlocked_mut_for_test();
-            ww.proof_store.proofs.values().next().unwrap().proof.clone()
+            assert!(
+                ww.proof_store.proofs.is_empty(),
+                "foreign witness must store extracted proof in witness_proof_store, not sealed proof_store"
+            );
+            ww.witness_proof_store
+                .entries
+                .first()
+                .expect("foreign witness proof must exist")
+                .clone()
         };
 
         let (mut importer, _) = setup_service_with_profile(dir.path(), &ACTORS.bob, "I", PASSWORD);
@@ -3093,8 +3112,8 @@ mod security_audit_module_01 {
 
         let (vw, _) = victim.get_unlocked_mut_for_test();
         assert!(
-            vw.known_fingerprints.foreign_fingerprints.is_empty(),
-            "INGRESS FILTER: init fingerprints must never enter foreign stores"
+            vw.gossip_cache.foreign_traces.is_empty(),
+            "INGRESS FILTER: init fingerprints must never enter gossip cache"
         );
     }
 
@@ -3243,12 +3262,14 @@ mod security_audit_module_01 {
 
         let proof = {
             let (ww, _) = witness.get_unlocked_mut_for_test();
-            ww.proof_store
-                .proofs
-                .values()
-                .next()
-                .expect("autonomous did:key proof must exist")
-                .proof
+            assert!(
+                ww.proof_store.proofs.is_empty(),
+                "foreign witness proof must reside in witness_proof_store"
+            );
+            ww.witness_proof_store
+                .entries
+                .first()
+                .expect("autonomous did:key witness proof must exist")
                 .clone()
         };
         assert_eq!(

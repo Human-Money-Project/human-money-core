@@ -1405,85 +1405,39 @@ fn s01_r5_phase2_cleanup_sorts_rfc3339_instants_without_collateral_equivocation_
     )
     .unwrap();
 
-    // RFC3339 instant sorting: 2099-01-01T01:00:00+05:00 == 2098-12-31T20:00:00Z (older than Z instant).
-    let mut fp_oldest_plus5 =
+    // RFC3339 instant expiry: 2020-01-01T01:00:00+05:00 == 2019-12-31T20:00:00Z (expired),
+    // while 2099-01-01T01:00:00+05:00 and 2099-02-01T00:00:00Z remain valid.
+    let mut fp_expired_plus5 =
         human_money_core::test_utils::make_signed_fingerprint("tag-tz", "tid-tz", 1);
-    fp_oldest_plus5.deletable_at = "2099-01-01T01:00:00+05:00".into();
-    let tz_tag = fp_oldest_plus5.ds_tag.clone();
+    fp_expired_plus5.deletable_at = "2020-01-01T01:00:00+05:00".into();
+    let tz_tid = fp_expired_plus5.t_id.clone();
 
-    let mut fp_equiv_1 =
+    let mut fp_valid_1 =
         human_money_core::test_utils::make_signed_fingerprint("tag-eq", "tid-fork-a", 1);
-    fp_equiv_1.deletable_at = "2099-01-01T00:00:00Z".into();
-    let eq_tag = fp_equiv_1.ds_tag.clone();
+    fp_valid_1.deletable_at = "2099-01-01T01:00:00+05:00".into();
 
-    let mut fp_equiv_2 =
-        human_money_core::test_utils::make_signed_fingerprint(&eq_tag, "tid-fork-b", 1);
-    fp_equiv_2.deletable_at = "2099-02-01T00:00:00Z".into();
+    let mut fp_valid_2 =
+        human_money_core::test_utils::make_signed_fingerprint("tag-eq2", "tid-fork-b", 1);
+    fp_valid_2.deletable_at = "2099-02-01T00:00:00Z".into();
 
-    wallet
-        .known_fingerprints
-        .foreign_fingerprints
-        .insert(tz_tag.clone(), vec![fp_oldest_plus5]);
-    wallet
-        .known_fingerprints
-        .foreign_fingerprints
-        .insert(eq_tag.clone(), vec![fp_equiv_1, fp_equiv_2]);
+    wallet.gossip_cache.foreign_traces.push(fp_expired_plus5);
+    wallet.gossip_cache.foreign_traces.push(fp_valid_1.clone());
+    wallet.gossip_cache.foreign_traces.push(fp_valid_2.clone());
 
-    let report = wallet.run_storage_cleanup(Some(2), 5).unwrap();
-    assert_eq!(report.limit_based_fingerprints_removed, 1);
+    let report = wallet.run_storage_cleanup(None, 5).unwrap();
+    assert_eq!(report.expired_fingerprints_removed, 1);
     assert!(
         !wallet
-            .known_fingerprints
-            .foreign_fingerprints
-            .contains_key(&tz_tag),
-        "Chronologically oldest +05:00 instant must be evicted before later Z instant"
+            .gossip_cache
+            .foreign_traces
+            .iter()
+            .any(|fp| fp.t_id == tz_tid),
+        "Expired +05:00 RFC3339 instant must be purged during cleanup"
     );
     assert_eq!(
-        wallet
-            .known_fingerprints
-            .foreign_fingerprints
-            .get(&eq_tag)
-            .map(|v| v.len()),
-        Some(2)
-    );
-
-    // Distinct-t_id conflict cleanup: evicting oldest must NOT wipe its sibling.
-    wallet.known_fingerprints.local_history.clear();
-    wallet.known_fingerprints.foreign_fingerprints.clear();
-    let mut eq_old =
-        human_money_core::test_utils::make_signed_fingerprint("tag-eq2", "tid-fork-old", 1);
-    eq_old.deletable_at = "2098-01-01T00:00:00Z".into();
-    let eq2_tag = eq_old.ds_tag.clone();
-
-    let mut eq_new =
-        human_money_core::test_utils::make_signed_fingerprint(&eq2_tag, "tid-fork-new", 1);
-    eq_new.deletable_at = "2099-06-01T00:00:00Z".into();
-
-    let mut other =
-        human_money_core::test_utils::make_signed_fingerprint("tag-other", "tid-other", 1);
-    other.deletable_at = "2099-06-02T00:00:00Z".into();
-    let other_tag = other.ds_tag.clone();
-
-    wallet
-        .known_fingerprints
-        .foreign_fingerprints
-        .insert(eq2_tag.clone(), vec![eq_old, eq_new]);
-    wallet
-        .known_fingerprints
-        .foreign_fingerprints
-        .insert(other_tag, vec![other]);
-    let report2 = wallet.run_storage_cleanup(Some(2), 5).unwrap();
-    assert_eq!(
-        report2.limit_based_fingerprints_removed, 1,
-        "Evicting one conflicting fork entry must not collaterally wipe its sibling"
-    );
-    assert_eq!(
-        wallet
-            .known_fingerprints
-            .foreign_fingerprints
-            .get(&eq2_tag)
-            .map(|v| v.len()),
-        Some(1)
+        wallet.gossip_cache.foreign_traces.len(),
+        2,
+        "Non-expired traces must be preserved without collateral wipe"
     );
 }
 
@@ -2799,12 +2753,7 @@ mod open_points_and_removals {
             Wallet::calculate_local_instance_id(&v_at_charlie, &ACTORS.charlie.user_id).unwrap();
         charlie_w.add_voucher_instance(claim_lid.clone(), v_at_charlie, VoucherStatus::Active);
         let gossip_fp = make_signed_fingerprint("gossip-tag-1", "gossip-tid-1", 1_760_000_000);
-        charlie_w.active_gossip.direct_queue.push_back(
-            human_money_core::models::conflict::DirectEntry {
-                fingerprint: gossip_fp,
-                sent_to: Vec::new(),
-            },
-        );
+        charlie_w.gossip_cache.push_local_tip(gossip_fp);
 
         let (claim_res, _) = charlie_w
             .execute_guarantor_claim(

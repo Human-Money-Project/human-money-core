@@ -40,14 +40,12 @@ mod tests {
             fp
         };
 
-        wallet.known_fingerprints.foreign_fingerprints.insert(
-            expired_key.clone(),
-            vec![make_foreign_fp(&expired_key, expired_date.clone())],
-        );
-        wallet.known_fingerprints.foreign_fingerprints.insert(
-            fresh_key.clone(),
-            vec![make_foreign_fp(&fresh_key, fresh_date)],
-        );
+        let expired_fp = make_foreign_fp(&expired_key, expired_date.clone());
+        let fresh_fp = make_foreign_fp(&fresh_key, fresh_date);
+        let expired_tag = expired_fp.ds_tag.clone();
+        let fresh_tag = fresh_fp.ds_tag.clone();
+        wallet.gossip_cache.foreign_traces.push(expired_fp);
+        wallet.gossip_cache.foreign_traces.push(fresh_fp);
         let mut expired_local_fp = test_utils::make_signed_fingerprint(&expired_local_key, "", 0);
         expired_local_fp.deletable_at = expired_date;
         wallet
@@ -57,35 +55,39 @@ mod tests {
 
         assert!(
             wallet
-                .known_fingerprints
-                .foreign_fingerprints
-                .contains_key(&expired_key)
+                .gossip_cache
+                .foreign_traces
+                .iter()
+                .any(|f| f.ds_tag == expired_tag)
                 && wallet
-                    .known_fingerprints
-                    .foreign_fingerprints
-                    .contains_key(&fresh_key),
-            "Pre-condition: both expired and fresh fingerprints must be in foreign_fingerprints"
+                    .gossip_cache
+                    .foreign_traces
+                    .iter()
+                    .any(|f| f.ds_tag == fresh_tag),
+            "Pre-condition: both expired and fresh traces must be in gossip_cache"
         );
 
         // WHEN: Storage cleanup is executed.
         let report = service.run_storage_cleanup(Some(PASSWORD)).unwrap();
 
-        // THEN: Only the expired foreign fingerprint is removed; fresh foreign and Phase-1 local_history remain.
+        // THEN: Only the expired foreign trace is removed; fresh foreign and Phase-1 local_history remain.
         assert_eq!(report.expired_fingerprints_removed, 1);
         let final_wallet = service.get_unlocked_mut_for_test().0;
         assert!(
-            !final_wallet
-                .known_fingerprints
-                .foreign_fingerprints
-                .contains_key(&expired_key),
-            "Expired foreign fingerprint should be removed by Phase 1 cleanup"
+            final_wallet
+                .gossip_cache
+                .foreign_traces
+                .iter()
+                .all(|f| f.ds_tag != expired_tag),
+            "Expired foreign trace should be removed by Phase 1 cleanup"
         );
         assert!(
             final_wallet
-                .known_fingerprints
-                .foreign_fingerprints
-                .contains_key(&fresh_key),
-            "Unexpired foreign fingerprint must be preserved by cleanup"
+                .gossip_cache
+                .foreign_traces
+                .iter()
+                .any(|f| f.ds_tag == fresh_tag),
+            "Unexpired foreign trace must be preserved by cleanup"
         );
         assert!(
             final_wallet
@@ -262,7 +264,7 @@ mod tests {
 
         // Check state afterwards
         let final_wallet = service.get_unlocked_mut_for_test().0;
-        assert!(final_wallet.active_gossip.direct_queue.is_empty());
+        assert!(final_wallet.gossip_cache.is_empty());
         assert!(final_wallet.own_fingerprints.history.is_empty());
 
         service.logout();

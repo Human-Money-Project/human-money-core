@@ -8,8 +8,8 @@ use std::collections::HashMap;
 
 use crate::error::VoucherCoreError;
 use crate::models::conflict::{
-    KnownFingerprints, OwnFingerprints, ProofOfDoubleSpend, ProofStore, ResolutionEndorsement,
-    TransactionFingerprint,
+    ForkKey, KnownFingerprints, MAX_FOREIGN_GOSSIP_CACHE, OfflineGossipCache, OwnFingerprints,
+    ProofOfDoubleSpend, ProofStore, ResolutionEndorsement, TransactionFingerprint,
 };
 use crate::models::profile::{UserIdentity, VoucherStore};
 use crate::models::voucher::{Transaction, Voucher};
@@ -17,24 +17,7 @@ use crate::services::crypto::{get_hash, get_hash_from_slices};
 use crate::services::utils::{get_current_timestamp, to_canonical_json};
 use crate::wallet::DoubleSpendCheckResult;
 use chrono::{DateTime, Datelike, NaiveDate, SecondsFormat};
-
-/// Canonical marker for fingerprints derived from MALFORMED spend
-/// transactions whose trap shards are missing or carry the genesis
-/// placeholder (HMSEC-SA06-11).
-///
-/// Maximum number of foreign fingerprints admitted per `ds_tag` bucket in local storage (DoS prevention).
-/// While network transmission budgets scale dynamically ($V \times 10$ standard / $V \times 3$ quarantine),
-/// this storage cap prevents unbounded heap accumulation for any single voucher input chain.
-pub const MAX_FOREIGN_BUCKET_CAP: usize = 150;
-
-/// Maximum TOTAL number of foreign fingerprints retained across ALL `ds_tag` buckets.
-/// SECURITY (AUDIT-00-WILDCARD-19 / #17c-1): Bounds memory usage against unbounded DoS flooding,
-/// aligned with Sealed-tier container ceiling (`MAX_CONTAINER_BYTES`) and archival budgets.
-pub const MAX_TOTAL_FOREIGN_FINGERPRINTS: usize = 10_000;
-
-/// Reserved slots inside `MAX_TOTAL_FOREIGN_FINGERPRINTS` exclusively for foreign
-/// fingerprints whose `ds_tag` matches a locally known voucher/history entry (#15).
-pub const MAX_LOCAL_CONFLICT_FOREIGN_RESERVE: usize = 256;
+use rand::Rng;
 
 /// Maximum number of `ResolutionEndorsement` entries stored per `ProofOfDoubleSpend`.
 pub const MAX_RESOLUTION_ENDORSEMENTS: usize = 32;
@@ -47,6 +30,91 @@ pub const MAX_CONFLICT_BRANCHES: usize = 16;
 
 /// Maximum UTF-8 byte length allowed for `ResolutionEndorsement::resolution_timestamp`.
 const MAX_ENDORSEMENT_TIMESTAMP_BYTES: usize = 64;
+
+/// Derives the canonical indivisible `ForkKey` for a spend transaction (returns `None` for genesis/invalid).
+pub fn fork_key_for_transaction(tx: &Transaction, is_test: bool) -> Option<ForkKey> {
+    if tx.t_type == "init" {
+        return None;
+    }
+    let trap = tx.trap_data.as_ref()?;
+    let eph = tx.sender_ephemeral_pub.as_deref()?;
+    let key = ForkKey::new(
+        trap.ds_tag.clone(),
+        eph.to_string(),
+        trap.commitment_c.clone(),
+        is_test,
+    );
+    key.is_valid_spend_key().then_some(key)
+}
+
+/// Derives the canonical indivisible `ForkKey` for a spend fingerprint (returns `None` for genesis/invalid).
+pub fn fork_key_for_fingerprint(fp: &TransactionFingerprint) -> Option<ForkKey> {
+    if is_init_fingerprint(fp) {
+        return None;
+    }
+    let key = ForkKey::from_fingerprint(fp);
+    key.is_valid_spend_key().then_some(key)
+}
+
+/// Outcome of admitting a verified foreign Live trace into the single-pot `OfflineGossipCache`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForeignGossipOutcome {
+    /// Rejected (Test voucher, genesis, invalid ForkKey, or failed V5 signature).
+    Rejected,
+    /// Identical trace (`ForkKey` + `t_id`) already cached.
+    Duplicate,
+    /// Admitted into the 2,000-entry random-eviction cache (1 entry per `ForkKey`).
+    Inserted,
+    /// Second valid distinct trace for an existing `ForkKey` — triggers immediate SST-V5 extraction.
+    Collision {
+        existing: TransactionFingerprint,
+        incoming: TransactionFingerprint,
+    },
+}
+
+/// Admits a single foreign Live trace into `OfflineGossipCache` under Law 1:
+/// - Rejects Test vouchers, genesis entries, invalid `ForkKey`s, and unverified V5 signatures.
+/// - Neutralizes untrusted wire retention with local retention.
+/// - Enforces strictly 1 entry per `ForkKey`: a second distinct valid trace returns `Collision`
+///   for immediate SST-V5 extraction instead of accumulating buckets.
+/// - Uses random eviction at `MAX_FOREIGN_GOSSIP_CACHE` (2,000) while preserving arrival order
+///   for the newest ~50 window.
+pub fn insert_foreign_gossip_trace(
+    gossip_cache: &mut OfflineGossipCache,
+    mut fp: TransactionFingerprint,
+) -> ForeignGossipOutcome {
+    if fp.non_redeemable_test_voucher || is_init_fingerprint(&fp) {
+        return ForeignGossipOutcome::Rejected;
+    }
+    let key = ForkKey::from_fingerprint(&fp);
+    if !key.is_valid_spend_key() || !verify_fingerprint_signature(&fp) {
+        return ForeignGossipOutcome::Rejected;
+    }
+    assign_local_retention_to_wire_entry(&mut fp);
+
+    if let Some(pos) = gossip_cache
+        .foreign_traces
+        .iter()
+        .position(|existing| ForkKey::from_fingerprint(existing) == key)
+    {
+        if gossip_cache.foreign_traces[pos].t_id == fp.t_id {
+            return ForeignGossipOutcome::Duplicate;
+        }
+        let existing = gossip_cache.foreign_traces[pos].clone();
+        return ForeignGossipOutcome::Collision {
+            existing,
+            incoming: fp,
+        };
+    }
+
+    if gossip_cache.foreign_traces.len() >= MAX_FOREIGN_GOSSIP_CACHE {
+        let mut rng = rand::thread_rng();
+        let evict_idx = rng.gen_range(0..gossip_cache.foreign_traces.len());
+        gossip_cache.foreign_traces.remove(evict_idx);
+    }
+    gossip_cache.foreign_traces.push(fp);
+    ForeignGossipOutcome::Inserted
+}
 
 /// Returns `true` when `c` is a non-empty, non-placeholder spend trap commitment.
 pub(crate) fn is_valid_spend_commitment(c: &str) -> bool {
@@ -471,7 +539,7 @@ pub(crate) fn proof_fork_key(proof: &ProofOfDoubleSpend) -> Option<(&str, &str, 
 
 /// Returns `true` iff `tx` binds cryptographically to the same `(non_redeemable_test_voucher, ds_tag, E, C)`
 /// spend fork as `proof` (via stored `trap_data` or recomputed `get_ds_tag(prev_hash, eph)`).
-pub(crate) fn tx_matches_proof_fork(
+pub fn tx_matches_proof_fork(
     tx: &Transaction,
     voucher_is_test: bool,
     proof: &ProofOfDoubleSpend,
@@ -554,18 +622,8 @@ pub fn scan_and_rebuild_fingerprints(
     Ok((own, known))
 }
 
-/// Drops genesis placeholders and unauthenticated entries from `foreign_fingerprints`.
-pub(crate) fn purge_unauthenticated_foreign_fingerprints(
-    foreign: &mut HashMap<String, Vec<TransactionFingerprint>>,
-) {
-    for fps in foreign.values_mut() {
-        fps.retain(|fp| !is_init_fingerprint(fp) && verify_fingerprint_signature(fp));
-    }
-    foreign.retain(|_, fps| !fps.is_empty());
-}
-
 /// True when two fingerprints represent the exact same spend transaction content
-/// on `(ds_tag, sender_ephemeral_pub, commitment_c, t_id)`.
+/// on `(ds_tag, sender_ephemeral_pub, commitment_c, is_test, t_id)`.
 pub(crate) fn same_spend_evidence(a: &TransactionFingerprint, b: &TransactionFingerprint) -> bool {
     a.ds_tag == b.ds_tag
         && a.sender_ephemeral_pub == b.sender_ephemeral_pub
@@ -667,59 +725,73 @@ pub(crate) fn synthesize_fingerprint_from_tx(
     })
 }
 
-/// Performs a complete double-spend check by combining own, foreign, and persisted `ProofStore`
-/// evidence and checking for collisions.
+/// Performs a complete double-spend check across own history, local voucher history,
+/// non-overridden sealed proofs, and verified foreign gossip traces — strictly grouped
+/// and keyed by indivisible `ForkKey` (Law 1).
+///
+/// Respects `entry.local_override == true` (forgiven proofs never re-emit conflicts) and
+/// emits ONLY genuine `>= 2`-branch colliding `ForkKey`s (zero `unverifiable_warnings`).
 pub fn check_for_double_spend(
     own_fingerprints: &OwnFingerprints,
     known_fingerprints: &KnownFingerprints,
     proof_store: &ProofStore,
+    gossip_cache: &OfflineGossipCache,
 ) -> DoubleSpendCheckResult {
     let mut result = DoubleSpendCheckResult::default();
+    let mut by_fork_key: HashMap<ForkKey, std::collections::HashSet<TransactionFingerprint>> =
+        HashMap::new();
 
-    // 1. Deduplicate and merge all known fingerprints from all sources.
-    // We use a HashSet to automatically eliminate duplicates
-    // (e.g., between history and current_own).
-    let mut all_fingerprints_map: HashMap<
-        String,
-        std::collections::HashSet<TransactionFingerprint>,
-    > = HashMap::new();
+    let mut add_fp = |fp: &TransactionFingerprint| {
+        let key = ForkKey::from_fingerprint(fp);
+        if key.is_valid_spend_key() {
+            by_fork_key.entry(key).or_default().insert(fp.clone());
+        }
+    };
 
-    let sources = [
-        &own_fingerprints.history,
-        &known_fingerprints.local_history,
-        &known_fingerprints.foreign_fingerprints,
-    ];
-
-    for source in sources.iter() {
-        for (hash, fps) in *source {
-            let entry = all_fingerprints_map.entry(hash.clone()).or_default();
-            for fp in fps {
-                entry.insert(fp.clone());
-            }
+    for fps in own_fingerprints.history.values() {
+        for fp in fps {
+            add_fp(fp);
         }
     }
+    for fps in known_fingerprints.local_history.values() {
+        for fp in fps {
+            add_fp(fp);
+        }
+    }
+    for fp in &gossip_cache.foreign_traces {
+        add_fp(fp);
+    }
 
-    // 1b. Include persisted fraud evidence from `proof_store` (regardless of ConflictRole) so
-    // clearing volatile `foreign_fingerprints` (> 180d) cannot resurrect known losing or 3rd branches.
-    let mut proof_store_tags: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    // Include non-overridden sealed proofs so clearing volatile cache cannot resurrect losing branches.
+    let mut overridden_keys: std::collections::HashSet<ForkKey> = std::collections::HashSet::new();
     for entry in proof_store.proofs.values() {
-        if !entry.local_override {
-            proof_store_tags.insert(entry.proof.ds_tag.as_str());
+        if entry.local_override {
+            for fp in &entry.proof.fingerprints {
+                let k = ForkKey::from_fingerprint(fp);
+                if k.is_valid_spend_key() {
+                    overridden_keys.insert(k);
+                }
+            }
+            for tx in &entry.proof.conflicting_transactions {
+                if let Some(k) = fork_key_for_transaction(tx, entry.proof.non_redeemable_test_voucher)
+                {
+                    overridden_keys.insert(k);
+                }
+            }
+            continue;
         }
         for fp in &entry.proof.fingerprints {
-            all_fingerprints_map
-                .entry(fp.ds_tag.clone())
-                .or_default()
-                .insert(fp.clone());
+            add_fp(fp);
         }
         if entry.proof.fingerprints.is_empty() {
             for tx in &entry.proof.conflicting_transactions {
                 let Some(trap) = &tx.trap_data else {
                     continue;
                 };
-                let inferred_vid = all_fingerprints_map
+                let inferred_vid = known_fingerprints
+                    .local_history
                     .get(&trap.ds_tag)
-                    .and_then(|s| s.iter().next())
+                    .and_then(|v| v.first())
                     .map(|f| f.layer2_voucher_id.clone())
                     .unwrap_or_else(|| {
                         crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER.to_string()
@@ -730,73 +802,22 @@ pub fn check_for_double_spend(
                     entry.proof.deletable_at.clone(),
                     entry.proof.non_redeemable_test_voucher,
                 ) {
-                    all_fingerprints_map
-                        .entry(fp.ds_tag.clone())
-                        .or_default()
-                        .insert(fp);
+                    add_fp(&fp);
                 }
             }
         }
     }
 
-    for (hash, fps_set) in all_fingerprints_map {
+    for (fork_key, fps_set) in by_fork_key {
+        if overridden_keys.contains(&fork_key) {
+            continue;
+        }
         let mut fps_vec: Vec<TransactionFingerprint> = fps_set.into_iter().collect();
-        // SECURITY (AUDIT-01-F16): canonical ordering. HashSet iteration
-        // order differs per process/call; downstream attribution consumed
-        // positional pairs ([0]/[1]), so identical evidence sets produced
-        // different offender identities across runs (dedup/immunity keyed on
-        // proof_id, UI and forensics all broke). Same-ID equivocations use
-        // the remaining authenticated fields as deterministic tie-breakers.
         sort_and_dedup_fingerprints(&mut fps_vec);
-
-        let none = crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER;
-        let mut groups: std::collections::BTreeMap<
-            (&str, &str, bool),
-            Vec<TransactionFingerprint>,
-        > = std::collections::BTreeMap::new();
-        for fp in &fps_vec {
-            if fp.commitment_c.is_empty() || fp.commitment_c == none {
-                continue;
-            }
-            groups
-                .entry((
-                    fp.sender_ephemeral_pub.as_str(),
-                    fp.commitment_c.as_str(),
-                    fp.non_redeemable_test_voucher,
-                ))
-                .or_default()
-                .push(fp.clone());
-        }
-
-        let mut colliding_fps: Vec<TransactionFingerprint> = Vec::new();
-        for group_fps in groups.into_values() {
-            let unique_t_ids = group_fps
-                .iter()
-                .map(|fp| &fp.t_id)
-                .collect::<std::collections::HashSet<_>>();
-
-            if unique_t_ids.len() > 1 {
-                colliding_fps.extend(group_fps);
-            }
-        }
-
-        if !colliding_fps.is_empty() {
-            sort_and_dedup_fingerprints(&mut colliding_fps);
-            // 3. Classify a conflict as "verifiable" if the wallet owner
-            // knows the involved fingerprints from local_history, foreign_fingerprints,
-            // or persisted proof_store evidence.
-            let is_verifiable = known_fingerprints.local_history.contains_key(&hash)
-                || known_fingerprints.foreign_fingerprints.contains_key(&hash)
-                || proof_store_tags.contains(hash.as_str());
-            if is_verifiable {
-                result
-                    .verifiable_conflicts
-                    .insert(hash.clone(), colliding_fps);
-            } else {
-                result
-                    .unverifiable_warnings
-                    .insert(hash.clone(), colliding_fps);
-            }
+        let unique_t_ids: std::collections::HashSet<&str> =
+            fps_vec.iter().map(|fp| fp.t_id.as_str()).collect();
+        if unique_t_ids.len() > 1 {
+            result.verifiable_conflicts.insert(fork_key, fps_vec);
         }
     }
     result
@@ -1783,28 +1804,24 @@ pub(crate) fn verify_resolution_endorsement_for_proof_key(
     Ok(endorser_pk)
 }
 
-/// Removes all expired fingerprints from non-critical stores.
-///
-/// # V5 Protocol (Alt-Fingerprint Purge)
-/// Foreign fingerprints that fail the V5 signature gate (unauthenticated or
-/// tampered entries) are purged as well: they cannot be authenticated and
-/// must never participate in instant-proof conflict resolution.
-/// Returns the number of removed entries.
-pub fn cleanup_known_fingerprints(known_fingerprints: &mut KnownFingerprints) -> usize {
-    let now = chrono::Utc::now();
-    let mut count: usize = 0;
-    known_fingerprints.foreign_fingerprints.retain(|_, fps| {
-        let before = fps.len();
-        fps.retain(|fp| {
-            DateTime::parse_from_rfc3339(&fp.deletable_at)
-                .is_ok_and(|dt| dt.with_timezone(&chrono::Utc) > now)
-                && !is_init_fingerprint(fp)
-                && verify_fingerprint_signature(fp)
-        });
-        count += before - fps.len();
-        !fps.is_empty()
+/// Prunes expired or invalid foreign traces from `OfflineGossipCache` (`StorageTier::Cache`).
+pub fn cleanup_gossip_cache(gossip_cache: &mut OfflineGossipCache, now: &DateTime<chrono::Utc>) -> usize {
+    let before = gossip_cache.foreign_traces.len() + gossip_cache.local_tips.len();
+    gossip_cache.foreign_traces.retain(|fp| {
+        !fp.non_redeemable_test_voucher
+            && !is_init_fingerprint(fp)
+            && DateTime::parse_from_rfc3339(&fp.deletable_at)
+                .is_ok_and(|dt| dt.with_timezone(&chrono::Utc) > *now)
+            && verify_fingerprint_signature(fp)
     });
-    count
+    gossip_cache.local_tips.retain(|fp| {
+        !fp.non_redeemable_test_voucher
+            && !is_init_fingerprint(fp)
+            && (fp.deletable_at.is_empty()
+                || DateTime::parse_from_rfc3339(&fp.deletable_at)
+                    .is_ok_and(|dt| dt.with_timezone(&chrono::Utc) > *now))
+    });
+    before.saturating_sub(gossip_cache.foreign_traces.len() + gossip_cache.local_tips.len())
 }
 
 /// Cleans up the persistent fingerprint history based on a longer retention period.
@@ -1882,327 +1899,9 @@ pub fn proof_retention_floor_days(offender_id: &str) -> i64 {
 
 /// Replaces a foreign fingerprint's wire retention claim with the uniform
 /// locally chosen deadline ([`FOREIGN_FINGERPRINT_RETENTION_DAYS`]).
-///
-/// Public because the bundle-gossip ingress path
-/// (`wallet::conflicts::ingress::process_received_fingerprints_with_delta`) applies the
-/// same rule as [`import_foreign_fingerprints`].
 pub fn assign_local_retention_to_wire_entry(fp: &mut TransactionFingerprint) {
     let deadline = chrono::Utc::now() + chrono::Duration::days(FOREIGN_FINGERPRINT_RETENTION_DAYS);
     fp.deletable_at = deadline.to_rfc3339_opts(SecondsFormat::Micros, true);
-}
-
-/// Serializes the history of own sent transactions for export.
-pub fn export_own_fingerprints(
-    own_fingerprints: &OwnFingerprints,
-) -> Result<Vec<u8>, VoucherCoreError> {
-    // NOTE: The entire non-init spend history is exported, as this is the most
-    // valuable information for matching with peers. Genesis (`init`) entries
-    // carry `"none"/"none"` placeholders and no gossip detection value, so they
-    // must never leave the wallet.
-    //
-    // SECURITY (HMSEC-SA06-15): The gossip wire format must not carry the
-    // voucher-derived retention timestamps: all spends of one voucher family
-    // share the identical coarse deadline, which would let passive observers
-    // link family members across hops. Egress neutralizes the field; receivers
-    // assign their own uniform local retention at ingress
-    // ([`import_foreign_fingerprints`]).
-    let mut sanitized = own_fingerprints.history.clone();
-    for fps in sanitized.values_mut() {
-        fps.retain(|fp| !is_init_fingerprint(fp));
-        for fp in fps.iter_mut() {
-            fp.deletable_at = NEUTRAL_WIRE_DEADLINE.to_string();
-        }
-    }
-    sanitized.retain(|_, fps| !fps.is_empty());
-    Ok(serde_json::to_vec(&sanitized)?)
-}
-
-/// Imports and merges foreign fingerprints into memory.
-///
-/// # V5 Protocol (Ingress Gate)
-/// Only self-authenticating fingerprints are accepted: entries must carry a
-/// valid SST V5 Sigma proof, a valid `layer2_signature` over `HMC_TX_AUTH_V5`, and
-/// must not be genesis ('init') fingerprints (no detection value). Invalid
-/// entries are silently dropped.
-///
-/// # Security (AUDIT-01-F11 / bucket-stuffing): content-addressed buckets
-/// The transport map key of an export blob is ATTACKER-controlled and must
-/// never become the bucket identity. Otherwise two genuine fingerprints from
-/// DIFFERENT inputs (different `ds_tag`s) can be stuffed under one foreign
-/// key, fabricating a "collision" that drives the offline Earliest-Wins race
-/// and quarantines innocent active vouchers (`Lost offline race`). Imported
-/// entries are therefore re-keyed by their CONTENT (`fp.ds_tag`) exactly like
-/// every other ingress path (`process_received_fingerprints_with_delta`,
-/// `scan_and_rebuild_fingerprints`). Legitimate exports already use
-/// `ds_tag` keys and are unaffected; coherent buckets collapse to their
-/// single genuine member and can no longer form cross-voucher conflicts.
-pub fn import_foreign_fingerprints(
-    known_fingerprints: &mut KnownFingerprints,
-    data: &[u8],
-) -> Result<usize, VoucherCoreError> {
-    import_foreign_fingerprints_with_local_keys(known_fingerprints, data, None)
-}
-
-pub(crate) fn import_foreign_fingerprints_with_local_keys(
-    known_fingerprints: &mut KnownFingerprints,
-    data: &[u8],
-    local_input_bindings: Option<&LocalInputBindings>,
-) -> Result<usize, VoucherCoreError> {
-    const MAX_RAW_IMPORT_BYTES: usize = 1024 * 1024;
-    if data.len() > MAX_RAW_IMPORT_BYTES {
-        return Err(VoucherCoreError::InvalidPayload(
-            "Import payload exceeds maximum size".into(),
-        ));
-    }
-    let incoming: HashMap<String, Vec<TransactionFingerprint>> = serde_json::from_slice(data)?;
-    let mut new_count = 0;
-    let mut rejected_count = 0usize;
-    let mut local_keys: std::collections::HashSet<(String, bool)> = known_fingerprints
-        .local_history
-        .iter()
-        .flat_map(|(tag, fps)| {
-            fps.iter()
-                .map(move |fp| (tag.clone(), fp.non_redeemable_test_voucher))
-        })
-        .collect();
-    if let Some(bindings) = local_input_bindings {
-        for (tag, is_test) in bindings.ephs_by_ds_tag.keys() {
-            local_keys.insert((tag.clone(), *is_test));
-        }
-    }
-    for (_transport_key, fps) in incoming {
-        for mut fp in fps {
-            if is_init_fingerprint(&fp) || !verify_fingerprint_signature(&fp) {
-                rejected_count += 1;
-                continue;
-            }
-            // SECURITY (HMSEC-SA06-15): the wire deadline is untrusted
-            // (neutralized by honest peers, attacker-chosen otherwise). It is
-            // replaced with the uniform local retention deadline BEFORE any
-            // comparison or storage.
-            assign_local_retention_to_wire_entry(&mut fp);
-            // SECURITY (AUDIT-01-F11): the bucket identity is ALWAYS the
-            // fingerprint's own ds_tag — never the transport map key.
-            if let Some(local_fps) = known_fingerprints.local_history.get(&fp.ds_tag)
-                && !local_fps.iter().any(|local| {
-                    local.sender_ephemeral_pub == fp.sender_ephemeral_pub
-                        && local.commitment_c == fp.commitment_c
-                        && local.non_redeemable_test_voucher == fp.non_redeemable_test_voucher
-                })
-            {
-                rejected_count += 1;
-                continue;
-            }
-            if let Some(bindings) = local_input_bindings
-                && !bindings.allows(
-                    &fp.ds_tag,
-                    &fp.sender_ephemeral_pub,
-                    &fp.commitment_c,
-                    fp.non_redeemable_test_voucher,
-                )
-            {
-                rejected_count += 1;
-                continue;
-            }
-            if insert_foreign_fingerprint_with_rolling_eviction(known_fingerprints, &local_keys, fp)
-            {
-                new_count += 1;
-            } else {
-                rejected_count += 1;
-            }
-        }
-    }
-    known_fingerprints
-        .foreign_fingerprints
-        .retain(|_, fps| !fps.is_empty());
-    log::debug!(
-        "import_foreign_fingerprints: {} accepted, {} rejected/duplicate",
-        new_count,
-        rejected_count
-    );
-    Ok(new_count)
-}
-
-/// Evicts foreign fingerprints when total foreign count exceeds `max_foreign`, always
-/// evicting non-local entries BEFORE `(ds_tag, is_test)` entries matching `local_keys`
-/// (preserving up to `MAX_LOCAL_CONFLICT_FOREIGN_RESERVE` local-conflict foreign slots).
-pub(crate) fn trim_foreign_fingerprints(
-    known_fingerprints: &mut KnownFingerprints,
-    local_keys: &std::collections::HashSet<(String, bool)>,
-    max_foreign: usize,
-    target_removals: Option<usize>,
-) -> usize {
-    let parse_ts = |s: &str| -> (i64, u32) {
-        DateTime::parse_from_rfc3339(s)
-            .map(|dt| (dt.timestamp(), dt.timestamp_subsec_nanos()))
-            .unwrap_or((i64::MIN, 0))
-    };
-
-    let foreign_count: usize = known_fingerprints
-        .foreign_fingerprints
-        .values()
-        .map(|v| v.len())
-        .sum();
-    let local_matching_count: usize = known_fingerprints
-        .foreign_fingerprints
-        .iter()
-        .flat_map(|(tag, fps)| {
-            fps.iter().filter(move |fp| {
-                local_keys.contains(&(tag.clone(), fp.non_redeemable_test_voucher))
-            })
-        })
-        .count();
-    let protected_local_cap = local_matching_count.min(MAX_LOCAL_CONFLICT_FOREIGN_RESERVE);
-    let non_local_budget = max_foreign.saturating_sub(protected_local_cap);
-    let non_local_count = foreign_count.saturating_sub(local_matching_count);
-
-    let excess = foreign_count
-        .saturating_sub(max_foreign)
-        .max(non_local_count.saturating_sub(non_local_budget));
-    let removal_count = match target_removals {
-        Some(pct_target) => excess.max(pct_target).min(foreign_count),
-        None => excess.min(foreign_count),
-    };
-    if removal_count == 0 {
-        return 0;
-    }
-
-    struct EvictCandidate {
-        is_local: bool,
-        ts: (i64, u32),
-        t_id: String,
-        ds_tag: String,
-        vec_idx: usize,
-    }
-    let mut candidates = Vec::with_capacity(foreign_count);
-    for (tag, fps) in &known_fingerprints.foreign_fingerprints {
-        for (idx, fp) in fps.iter().enumerate() {
-            candidates.push(EvictCandidate {
-                is_local: local_keys.contains(&(tag.clone(), fp.non_redeemable_test_voucher)),
-                ts: parse_ts(&fp.deletable_at),
-                t_id: fp.t_id.clone(),
-                ds_tag: tag.clone(),
-                vec_idx: idx,
-            });
-        }
-    }
-    candidates.sort_by(|a, b| {
-        a.is_local
-            .cmp(&b.is_local)
-            .then_with(|| a.ts.cmp(&b.ts))
-            .then_with(|| a.t_id.cmp(&b.t_id))
-            .then_with(|| a.ds_tag.cmp(&b.ds_tag))
-            .then_with(|| a.vec_idx.cmp(&b.vec_idx))
-    });
-
-    let mut drop_indices: HashMap<String, std::collections::HashSet<usize>> = HashMap::new();
-    for c in candidates.into_iter().take(removal_count) {
-        drop_indices.entry(c.ds_tag).or_default().insert(c.vec_idx);
-    }
-
-    let mut removed = 0usize;
-    for (tag, fps) in known_fingerprints.foreign_fingerprints.iter_mut() {
-        if let Some(drop_set) = drop_indices.get(tag) {
-            let before = fps.len();
-            let mut idx = 0usize;
-            fps.retain(|_| {
-                let keep = !drop_set.contains(&idx);
-                idx += 1;
-                keep
-            });
-            removed += before - fps.len();
-        }
-    }
-    known_fingerprints
-        .foreign_fingerprints
-        .retain(|_, fps| !fps.is_empty());
-    removed
-}
-
-/// Inserts a foreign fingerprint under per-bucket caps and rolling global eviction,
-/// reserving `MAX_LOCAL_CONFLICT_FOREIGN_RESERVE` slots for locally-matching `(ds_tag, is_test)` (#15).
-pub(crate) fn insert_foreign_fingerprint_with_rolling_eviction(
-    known_fingerprints: &mut KnownFingerprints,
-    local_keys: &std::collections::HashSet<(String, bool)>,
-    fp: TransactionFingerprint,
-) -> bool {
-    if let Some(bucket) = known_fingerprints.foreign_fingerprints.get(&fp.ds_tag) {
-        if bucket
-            .iter()
-            .any(|existing| same_spend_evidence(existing, &fp))
-        {
-            return false;
-        }
-        if bucket.len() >= MAX_FOREIGN_BUCKET_CAP {
-            return false;
-        }
-    }
-
-    let is_incoming_local =
-        local_keys.contains(&(fp.ds_tag.clone(), fp.non_redeemable_test_voucher));
-    let total_foreign: usize = known_fingerprints
-        .foreign_fingerprints
-        .values()
-        .map(|v| v.len())
-        .sum();
-    let non_local_cap =
-        MAX_TOTAL_FOREIGN_FINGERPRINTS.saturating_sub(MAX_LOCAL_CONFLICT_FOREIGN_RESERVE);
-    if !is_incoming_local {
-        let non_local_count: usize = known_fingerprints
-            .foreign_fingerprints
-            .iter()
-            .flat_map(|(tag, bucket)| {
-                bucket.iter().filter(move |item| {
-                    !local_keys.contains(&(tag.clone(), item.non_redeemable_test_voucher))
-                })
-            })
-            .count();
-        if non_local_count >= non_local_cap {
-            if non_local_cap == 0 {
-                return false;
-            }
-            let needed = non_local_count
-                .saturating_sub(non_local_cap)
-                .saturating_add(1)
-                .min(non_local_count);
-            if trim_foreign_fingerprints(
-                known_fingerprints,
-                local_keys,
-                MAX_TOTAL_FOREIGN_FINGERPRINTS.saturating_sub(1),
-                Some(needed),
-            ) == 0
-            {
-                return false;
-            }
-        } else if total_foreign >= MAX_TOTAL_FOREIGN_FINGERPRINTS {
-            if non_local_count == 0
-                || trim_foreign_fingerprints(
-                    known_fingerprints,
-                    local_keys,
-                    MAX_TOTAL_FOREIGN_FINGERPRINTS.saturating_sub(1),
-                    None,
-                ) == 0
-            {
-                return false;
-            }
-        }
-    } else if total_foreign >= MAX_TOTAL_FOREIGN_FINGERPRINTS
-        && trim_foreign_fingerprints(
-            known_fingerprints,
-            local_keys,
-            MAX_TOTAL_FOREIGN_FINGERPRINTS.saturating_sub(1),
-            None,
-        ) == 0
-    {
-        return false;
-    }
-
-    known_fingerprints
-        .foreign_fingerprints
-        .entry(fp.ds_tag.clone())
-        .or_default()
-        .push(fp);
-    true
 }
 
 /// Derives deterministic 128-bit XOR key for L2 timestamp obfuscation from (prev_hash, t_id).
@@ -2268,97 +1967,54 @@ pub fn decrypt_transaction_timestamp(
 }
 
 #[cfg(test)]
-mod h9_rolling_eviction_tests {
+mod law1_gossip_and_fork_key_tests {
     use super::*;
-    use std::collections::HashSet;
 
-    fn make_fp(idx: usize, year: u32, is_test: bool) -> TransactionFingerprint {
-        TransactionFingerprint {
-            ds_tag: format!("ds_h9_{idx}"),
-            t_id: format!("t_h9_{idx}"),
-            commitment_c: format!("c_h9_{idx}"),
-            trap_p: "p_h9".to_string(),
-            sigma_c: "sc_h9".to_string(),
-            sigma_z_x: "zx_h9".to_string(),
-            sigma_z_h: "zh_h9".to_string(),
-            encrypted_timestamp: u128::try_from(idx).unwrap_or(0),
-            created_at_ms: 0,
-            sender_ephemeral_pub: "eph_h9".to_string(),
-            layer2_signature: "sig_h9".to_string(),
-            layer2_voucher_id: "vid_h9".to_string(),
-            privacy_guard_hash: String::new(),
-            deletable_at: format!("{year:04}-01-01T00:00:00Z"),
-            non_redeemable_test_voucher: is_test,
-        }
+    #[test]
+    fn fork_key_serde_roundtrip_and_invalid_rejected() {
+        let live = ForkKey::new("ds1", "eph1", "comm1", false);
+        let test = ForkKey::new("ds1", "eph1", "comm1", true);
+        assert_ne!(live, test);
+        let j = serde_json::to_string(&live).unwrap();
+        assert_eq!(j, "\"ds1|eph1|comm1|live\"");
+        let back: ForkKey = serde_json::from_str(&j).unwrap();
+        assert_eq!(back, live);
+        let bad_realm = serde_json::from_str::<ForkKey>("\"ds1|eph1|comm1|bogus\"")
+            .expect_err("bogus realm must fail ForkKey deserialization");
+        assert!(bad_realm.to_string().contains("invalid realm"));
+        let missing_field = serde_json::from_str::<ForkKey>("\"ds1|eph1\"")
+            .expect_err("truncated ForkKey must fail deserialization");
+        assert!(missing_field.to_string().contains("missing commitment_c"));
     }
 
     #[test]
-    fn h9_rolling_eviction_accepts_non_local_at_cap_with_zero_local_entries() {
-        let cap = MAX_TOTAL_FOREIGN_FINGERPRINTS - MAX_LOCAL_CONFLICT_FOREIGN_RESERVE;
-        let mut known = KnownFingerprints::default();
-        let local_keys: HashSet<(String, bool)> = HashSet::new();
-
-        for idx in 0..cap {
-            assert!(insert_foreign_fingerprint_with_rolling_eviction(
-                &mut known,
-                &local_keys,
-                make_fp(idx, 2030 + u32::try_from(idx % 50).unwrap_or(0), false),
-            ));
-        }
-
-        let oldest = make_fp(999_990, 2020, false);
-        assert!(insert_foreign_fingerprint_with_rolling_eviction(
-            &mut known,
-            &local_keys,
-            oldest.clone(),
-        ));
-        assert!(known.foreign_fingerprints.contains_key(&oldest.ds_tag));
-
-        // Incoming newest non-local MUST evict the single oldest non-local entry even with 0 local entries.
-        let newest = make_fp(999_991, 2099, false);
-        assert!(insert_foreign_fingerprint_with_rolling_eviction(
-            &mut known,
-            &local_keys,
-            newest.clone(),
-        ));
-        assert!(!known.foreign_fingerprints.contains_key(&oldest.ds_tag));
-        assert!(known.foreign_fingerprints.contains_key(&newest.ds_tag));
-        let total: usize = known.foreign_fingerprints.values().map(|v| v.len()).sum();
-        assert_eq!(total, cap);
-    }
-
-    #[test]
-    fn h9_rolling_eviction_preserves_local_reserve_when_non_local_floods() {
-        let cap = MAX_TOTAL_FOREIGN_FINGERPRINTS - MAX_LOCAL_CONFLICT_FOREIGN_RESERVE;
-        let mut known = KnownFingerprints::default();
-        let local_fp = make_fp(888_888, 2020, false);
-        let mut local_keys: HashSet<(String, bool)> = HashSet::new();
-        local_keys.insert((local_fp.ds_tag.clone(), false));
-
-        assert!(insert_foreign_fingerprint_with_rolling_eviction(
-            &mut known,
-            &local_keys,
-            local_fp.clone(),
-        ));
-        for idx in 0..cap {
-            assert!(insert_foreign_fingerprint_with_rolling_eviction(
-                &mut known,
-                &local_keys,
-                make_fp(idx, 2030 + u32::try_from(idx % 50).unwrap_or(0), false),
-            ));
-        }
-
-        let incoming_non_local = make_fp(999_992, 2099, false);
-        assert!(insert_foreign_fingerprint_with_rolling_eviction(
-            &mut known,
-            &local_keys,
-            incoming_non_local.clone(),
-        ));
-        assert!(known.foreign_fingerprints.contains_key(&local_fp.ds_tag));
-        assert!(
-            known
-                .foreign_fingerprints
-                .contains_key(&incoming_non_local.ds_tag)
+    fn gossip_cache_rejects_test_and_unverified_traces() {
+        let mut cache = OfflineGossipCache::default();
+        let test_fp = TransactionFingerprint {
+            ds_tag: "ds_test".to_string(),
+            t_id: "tx_test".to_string(),
+            sender_ephemeral_pub: "eph_test".to_string(),
+            commitment_c: "comm_test".to_string(),
+            non_redeemable_test_voucher: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            insert_foreign_gossip_trace(&mut cache, test_fp),
+            ForeignGossipOutcome::Rejected
         );
+        let forged_live = TransactionFingerprint {
+            ds_tag: "ds_live".to_string(),
+            t_id: "tx_live".to_string(),
+            sender_ephemeral_pub: "eph_live".to_string(),
+            commitment_c: "comm_live".to_string(),
+            layer2_signature: "forged".to_string(),
+            non_redeemable_test_voucher: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            insert_foreign_gossip_trace(&mut cache, forged_live),
+            ForeignGossipOutcome::Rejected
+        );
+        assert!(cache.is_empty());
     }
 }

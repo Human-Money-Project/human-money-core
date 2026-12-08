@@ -1352,17 +1352,18 @@ fn test_v5_gossip_15_hop_voucher_enqueues_tip_and_8_non_init_predecessors() {
         .process_encrypted_transaction_bundle(david, &bundle, None, &standards)
         .expect("ingest 15-hop voucher");
 
-    // 1 tip + 8 randomly sampled non-init predecessors = 9 entries
-    assert_eq!(wallet.active_gossip.direct_queue.len(), 9);
+    // Ein-Topf-Offline-Gossip: all 15 non-init offline hops enter local_tips (capped at 20),
+    // init tx is NEVER queued, and the tip is always present.
+    assert_eq!(wallet.gossip_cache.local_tips.len(), 15);
     let queued_tids: Vec<&str> = wallet
-        .active_gossip
-        .direct_queue
+        .gossip_cache
+        .local_tips
         .iter()
-        .map(|d| d.fingerprint.t_id.as_str())
+        .map(|fp| fp.t_id.as_str())
         .collect();
     assert!(
         !queued_tids.contains(&chain.transactions[0].t_id.as_str()),
-        "init tx must NEVER be queued for active gossip"
+        "init tx must NEVER be queued for offline gossip"
     );
     assert!(
         queued_tids.contains(&chain.transactions.last().unwrap().t_id.as_str()),
@@ -1374,7 +1375,7 @@ fn test_v5_gossip_15_hop_voucher_enqueues_tip_and_8_non_init_predecessors() {
 fn test_v5_gossip_bundle_caps_total_predecessors_at_32() {
     let standards = standards_def_map();
     let receiver = &ACTORS.alice.identity;
-    // 5 independent 12-hop chains (each has 11 unseen non-init predecessors; 5 * 8 = 40 > 32).
+    // 5 independent 12-hop chains (60 non-init hops total > MAX_LOCAL_OFFLINE_TIPS = 20).
     let mut vouchers = Vec::with_capacity(5);
     let actors = [
         &ACTORS.alice.identity,
@@ -1414,8 +1415,11 @@ fn test_v5_gossip_bundle_caps_total_predecessors_at_32() {
         .process_encrypted_transaction_bundle(receiver, &bundle, None, &standards)
         .expect("ingest 5 long vouchers");
 
-    // 5 tips + at most 32 predecessors = 37 entries total
-    assert_eq!(wallet.active_gossip.direct_queue.len(), 37);
+    // Ein-Topf-Offline-Gossip caps local offline tips strictly at MAX_LOCAL_OFFLINE_TIPS (20)
+    assert_eq!(
+        wallet.gossip_cache.local_tips.len(),
+        human_money_core::models::conflict::MAX_LOCAL_OFFLINE_TIPS
+    );
 }
 
 #[test]
@@ -1456,33 +1460,23 @@ fn test_v5_gossip_skips_predecessors_already_in_local_history() {
         Some(true),
     );
 
-    // Seed David's local_history with hop 1 and hop 2 before bundle arrives, clearing direct_queue.
+    // Seed David's local_tips with hop 1 and hop 2 before bundle arrives.
     let mut wallet = setup_in_memory_wallet(david);
     let fp1 = create_fingerprint_for_transaction(&v3.transactions[1], &v3).unwrap();
     let fp2 = create_fingerprint_for_transaction(&v3.transactions[2], &v3).unwrap();
-    wallet
-        .known_fingerprints
-        .local_history
-        .entry(fp1.ds_tag.clone())
-        .or_default()
-        .push(fp1);
-    wallet
-        .known_fingerprints
-        .local_history
-        .entry(fp2.ds_tag.clone())
-        .or_default()
-        .push(fp2);
-    assert!(wallet.active_gossip.direct_queue.is_empty());
+    wallet.gossip_cache.push_local_tip(fp1);
+    wallet.gossip_cache.push_local_tip(fp2);
+    assert_eq!(wallet.gossip_cache.local_tips.len(), 2);
 
     let bundle = create_test_bundle(charlie, vec![v3.clone()], &david.user_id, None).unwrap();
     wallet
         .process_encrypted_transaction_bundle(david, &bundle, None, &standards)
         .expect("ingest v3");
 
-    // Only tip (hop 3) should be queued; already-seen predecessors (hop 1, 2) must be skipped.
-    assert_eq!(wallet.active_gossip.direct_queue.len(), 1);
+    // Ein-Topf deduplicates by ForkKey: hops 1, 2, 3 appear exactly once each, never init.
+    assert_eq!(wallet.gossip_cache.local_tips.len(), 3);
     assert_eq!(
-        wallet.active_gossip.direct_queue[0].fingerprint.t_id,
+        wallet.gossip_cache.local_tips.last().unwrap().t_id,
         v3.transactions[3].t_id
     );
     let _ = k3;

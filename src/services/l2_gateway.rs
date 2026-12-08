@@ -2725,18 +2725,19 @@ pub fn evaluate_bundle_checkout(
     }
 }
 
-/// Returns all `(slot, child_lock)` pairs settled with Green finality during checkout:
-/// always includes `(*target_slot, *target_child_lock)`, plus every voucher ancestor hop
-/// whose slot independently passes Green-Rule + `LÜCKE-03` + `M1` across active or historical
-/// revisions (never marking unhealed ancestor hops as locally final).
+/// Returns all `(slot, child_lock, entry_hash)` tuples settled with Green finality during checkout:
+/// always includes `(*target_slot, *target_child_lock, *target_entry_hash)`, plus every voucher
+/// ancestor hop whose slot independently passes Green-Rule + `LÜCKE-03` + `M1` with a single
+/// unambiguous `entry_hash` (never marking unhealed ancestor hops as locally final).
 pub fn collect_green_finalized_hops(
     voucher: &Voucher,
     manifest: &AnchorManifest,
     target_slot: &[u8; 32],
     target_child_lock: &[u8; 32],
+    target_entry_hash: &[u8; 32],
     receipts: &[LockReceipt],
     policy: CheckoutTrustPolicy<'_>,
-) -> Vec<([u8; 32], [u8; 32])> {
+) -> Vec<([u8; 32], [u8; 32], [u8; 32])> {
     let Some(anchor_id) = voucher.layer2_anchor else {
         return Vec::new();
     };
@@ -2776,7 +2777,7 @@ pub fn collect_green_finalized_hops(
             .into_iter()
             .collect();
 
-    let mut finalized = vec![(*target_slot, *target_child_lock)];
+    let mut finalized = vec![(*target_slot, *target_child_lock, *target_entry_hash)];
     for (slot, expected_child) in ordered_hops {
         if slot == *target_slot {
             continue;
@@ -2792,7 +2793,20 @@ pub fn collect_green_finalized_hops(
             init_del_ms,
             policy,
         ) {
-            finalized.push((slot, expected_child));
+            let matching_hashes: std::collections::HashSet<[u8; 32]> = all_revision_receipts
+                .iter()
+                .filter(|r| {
+                    r.kind == LockReceiptKind::FirstWrite
+                        && r.slot == slot
+                        && r.child_lock == expected_child
+                })
+                .map(|r| r.entry_hash)
+                .collect();
+            if matching_hashes.len() == 1
+                && let Some(&agreed_eh) = matching_hashes.iter().next()
+            {
+                finalized.push((slot, expected_child, agreed_eh));
+            }
         }
     }
     finalized

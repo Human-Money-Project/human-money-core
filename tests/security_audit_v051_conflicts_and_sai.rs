@@ -1050,26 +1050,9 @@ fn test_v051_05_quarantine_pairs_ingress_deduplicates_across_time_and_respects_b
     wallet
         .process_received_fingerprints(&header, &vouchers, &[], &[[fp1.clone(), fp2.clone()]])
         .expect("initial quarantine pair processing must succeed");
-    assert_eq!(
-        wallet
-            .known_fingerprints
-            .foreign_fingerprints
-            .get(&tag)
-            .expect("bucket should exist")
-            .len(),
-        2
-    );
-    assert_eq!(wallet.active_gossip.quarantine_relay_pool.len(), 1);
+    assert_eq!(wallet.gossip_cache.proven_live_pairs.len(), 1);
 
-    for fp in wallet
-        .known_fingerprints
-        .foreign_fingerprints
-        .get_mut(&tag)
-        .unwrap()
-    {
-        fp.deletable_at = "2026-01-01T00:00:00.000000Z".to_string();
-    }
-    for pair in &mut wallet.active_gossip.quarantine_relay_pool {
+    for pair in &mut wallet.gossip_cache.proven_live_pairs {
         pair[0].deletable_at = "2026-01-01T00:00:00.000000Z".to_string();
         pair[1].deletable_at = "2026-01-01T00:00:00.000000Z".to_string();
     }
@@ -1080,25 +1063,14 @@ fn test_v051_05_quarantine_pairs_ingress_deduplicates_across_time_and_respects_b
             .expect("repeat processing should succeed");
     }
 
-    let bucket = wallet
-        .known_fingerprints
-        .foreign_fingerprints
-        .get(&tag)
-        .expect("bucket should exist");
-
     assert_eq!(
-        bucket.len(),
-        2,
-        "Exact duplicate quarantine pair must be deduplicated across differing retention timestamps!"
-    );
-    assert_eq!(
-        wallet.active_gossip.quarantine_relay_pool.len(),
+        wallet.gossip_cache.proven_live_pairs.len(),
         1,
-        "quarantine_relay_pool must also deduplicate identical pairs across retention timestamps"
+        "proven_live_pairs must deduplicate identical pairs across differing retention timestamps"
     );
 
-    // Deliver 100 distinct validly signed pairs (200 entries) to hit MAX_FOREIGN_BUCKET_CAP (150)
-    for i in 0..100usize {
+    // Deliver 40 distinct validly signed pairs to hit MAX_PROVEN_PAIR_CACHE (32)
+    for i in 0..40usize {
         let bulk_id_a = crypto::get_hash(format!("bulk_spend_{i}_a").as_bytes());
         let bulk_id_b = crypto::get_hash(format!("bulk_spend_{i}_b").as_bytes());
         let bulk_trap_a = generate_sst_v5_proof(
@@ -1153,18 +1125,10 @@ fn test_v051_05_quarantine_pairs_ingress_deduplicates_across_time_and_respects_b
             .expect("bulk processing should succeed");
     }
 
-    let bucket_after = wallet
-        .known_fingerprints
-        .foreign_fingerprints
-        .get(&tag)
-        .unwrap();
-
     assert_eq!(
-        bucket_after.len(),
-        conflict_manager::MAX_FOREIGN_BUCKET_CAP,
-        "Bucket must fill to MAX_FOREIGN_BUCKET_CAP ({}) and stop there (got {})",
-        conflict_manager::MAX_FOREIGN_BUCKET_CAP,
-        bucket_after.len()
+        wallet.gossip_cache.proven_live_pairs.len(),
+        human_money_core::models::conflict::MAX_PROVEN_PAIR_CACHE,
+        "proven_live_pairs must stay strictly bounded at MAX_PROVEN_PAIR_CACHE"
     );
 }
 

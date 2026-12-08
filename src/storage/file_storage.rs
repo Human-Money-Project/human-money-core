@@ -12,8 +12,9 @@
 //! `vouchers.enc` bytes → `HMAC-SHA3` → embedded in `profile.enc` → atomic writes.
 
 use super::{AuthMethod, SecondaryScope, StorageError};
-use crate::models::conflict::ActiveGossipState;
-use crate::models::conflict::{KnownFingerprints, OwnFingerprints, ProofStore};
+use crate::models::conflict::{
+    KnownFingerprints, OfflineGossipCache, OwnFingerprints, ProofStore, WitnessProofStore,
+};
 use crate::models::profile::{BundleMetadataStore, UserIdentity, UserProfile, VoucherStore};
 use crate::services::crypto;
 use crate::services::mnemonic::{MnemonicLanguage, MnemonicProcessor};
@@ -48,7 +49,8 @@ pub(crate) const BUNDLE_META_FILE_NAME: &str = "bundles.meta.enc";
 pub(crate) const KNOWN_FINGERPRINTS_FILE_NAME: &str = "known_fingerprints.enc";
 pub(crate) const PROOF_STORE_FILE_NAME: &str = "proofs.enc";
 pub(crate) const OWN_FINGERPRINTS_FILE_NAME: &str = "own_fingerprints.enc";
-pub(crate) const ACTIVE_GOSSIP_FILE_NAME: &str = "active_gossip.enc";
+pub(crate) const GOSSIP_CACHE_BLOB_NAME: &str = "offline_gossip_cache";
+pub(crate) const WITNESS_PROOFS_BLOB_NAME: &str = "witness_proofs";
 pub(crate) const SEAL_FILE_NAME: &str = "seal.enc";
 pub(crate) const EVENTS_DIR_NAME: &str = "events";
 pub(crate) const DEVICE_DIR_NAME: &str = "device";
@@ -1386,18 +1388,70 @@ impl FileStorage {
         self.save_encrypted_payload(PROOF_STORE_FILE_NAME, auth, proof_store)
     }
 
-    pub fn load_active_gossip(&self, auth: &AuthMethod) -> Result<ActiveGossipState, StorageError> {
-        Ok(self
-            .load_encrypted_payload::<ActiveGossipState>(ACTIVE_GOSSIP_FILE_NAME, auth)?
-            .unwrap_or_default())
+    /// Loads the single-pot offline gossip cache from `StorageTier::Cache`.
+    /// Missing or corrupt cache blobs reset cleanly to an empty cache (never fail-closed).
+    pub fn load_gossip_cache(
+        &self,
+        auth: &AuthMethod,
+    ) -> Result<OfflineGossipCache, StorageError> {
+        match self.load_blob(StorageTier::Cache, auth, GOSSIP_CACHE_BLOB_NAME) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes).unwrap_or_default()),
+            Err(StorageError::NotFound) => Ok(OfflineGossipCache::default()),
+            Err(StorageError::AuthenticationFailed) => Err(StorageError::AuthenticationFailed),
+            Err(err) => {
+                log::warn!("[FileStorage] Resetting unreadable gossip cache: {err}");
+                Ok(OfflineGossipCache::default())
+            }
+        }
     }
 
-    pub fn save_active_gossip(
+    /// Saves the single-pot offline gossip cache to `StorageTier::Cache` (never touches `WalletSeal` or backups).
+    pub fn save_gossip_cache(
         &mut self,
         auth: &AuthMethod,
-        gossip: &ActiveGossipState,
+        gossip: &OfflineGossipCache,
     ) -> Result<(), StorageError> {
-        self.save_encrypted_payload(ACTIVE_GOSSIP_FILE_NAME, auth, gossip)
+        if gossip.is_empty() {
+            let _ = self.delete_blob(StorageTier::Cache, GOSSIP_CACHE_BLOB_NAME)?;
+            return Ok(());
+        }
+        let bytes = serde_json::to_vec(gossip)
+            .map_err(|e| StorageError::InvalidFormat(e.to_string()))?;
+        self.save_blob(StorageTier::Cache, auth, GOSSIP_CACHE_BLOB_NAME, &bytes)
+    }
+
+    /// Loads the separated foreign witness proof store from `StorageTier::DeviceState`.
+    pub fn load_witness_proofs(
+        &self,
+        auth: &AuthMethod,
+    ) -> Result<WitnessProofStore, StorageError> {
+        match self.load_blob(StorageTier::DeviceState, auth, WITNESS_PROOFS_BLOB_NAME) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|e| StorageError::InvalidFormat(e.to_string())),
+            Err(StorageError::NotFound) => Ok(WitnessProofStore::default()),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Saves the separated foreign witness proof store to `StorageTier::DeviceState`
+    /// (survives cache clear, never enters `WalletSeal` or `Sealed` backups).
+    pub fn save_witness_proofs(
+        &mut self,
+        auth: &AuthMethod,
+        witness_store: &WitnessProofStore,
+    ) -> Result<(), StorageError> {
+        if witness_store.is_empty() {
+            let _ = self.delete_blob(StorageTier::DeviceState, WITNESS_PROOFS_BLOB_NAME)?;
+            return Ok(());
+        }
+        let bytes = serde_json::to_vec(witness_store)
+            .map_err(|e| StorageError::InvalidFormat(e.to_string()))?;
+        self.save_blob(
+            StorageTier::DeviceState,
+            auth,
+            WITNESS_PROOFS_BLOB_NAME,
+            &bytes,
+        )
     }
 
     pub(crate) fn validate_data_block_name(name: &str) -> Result<(), StorageError> {
@@ -1909,20 +1963,12 @@ impl FileStorage {
                     .map_err(|e| StorageError::InvalidFormat(e.to_string()))?,
             )?;
         }
-        // Active gossip state
-        stage_store(
-            self,
-            ACTIVE_GOSSIP_FILE_NAME,
-            serde_json::to_vec(&wallet.active_gossip)
-                .map_err(|e| StorageError::InvalidFormat(e.to_string()))?,
-        )?;
-
         // Events: staging via append_events (uses same file_key now on disk)
         if !wallet.pending_events.is_empty() {
             self.append_events(auth, &wallet.pending_events)?;
         }
 
-        // --- 3. Commit-Punkt: generation bump as atomic commit ---
+        // --- 3. Commit-Punkt: generation bump as atomic commit (Sealed L1 only) ---
         self.write_generation(current_generation, new_generation)?;
         wallet.loaded_generation = new_generation;
 
@@ -1930,6 +1976,10 @@ impl FileStorage {
         if !wallet.pending_events.is_empty() {
             wallet.pending_events.clear();
         }
+
+        // --- 5. Persist non-sealed Law-1 tiers outside WalletSeal / Backup scope ---
+        self.save_gossip_cache(auth, &wallet.gossip_cache)?;
+        self.save_witness_proofs(auth, &wallet.witness_proof_store)?;
 
         Ok(())
     }

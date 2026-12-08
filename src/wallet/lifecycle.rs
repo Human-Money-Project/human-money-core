@@ -7,7 +7,9 @@ use crate::error::{ValidationError, VoucherCoreError};
 use crate::models::seal::WalletSeal;
 use crate::models::voucher_standard_definition::VoucherStandardDefinition;
 use crate::models::{
-    conflict::{ActiveGossipState, KnownFingerprints, OwnFingerprints, ProofStore},
+    conflict::{
+        KnownFingerprints, OfflineGossipCache, OwnFingerprints, ProofStore, WitnessProofStore,
+    },
     profile::{BundleMetadataStore, UserIdentity, UserProfile, VoucherStore},
     voucher::NewVoucherData,
 };
@@ -119,7 +121,8 @@ impl Wallet {
         let known_fingerprints = KnownFingerprints::default();
         let own_fingerprints = OwnFingerprints::default();
         let proof_store = ProofStore::default();
-        let active_gossip = ActiveGossipState::default();
+        let gossip_cache = OfflineGossipCache::default();
+        let witness_proof_store = WitnessProofStore::default();
 
         let wallet = Wallet {
             profile,
@@ -128,7 +131,8 @@ impl Wallet {
             known_fingerprints,
             own_fingerprints,
             proof_store,
-            active_gossip,
+            gossip_cache,
+            witness_proof_store,
             local_instance_id,
             pending_events: Vec::new(),
             loaded_generation: 0,
@@ -159,7 +163,8 @@ impl Wallet {
         let known_fingerprints = storage.load_known_fingerprints(auth)?;
         let own_fingerprints = storage.load_own_fingerprints(auth)?;
         let proof_store = storage.load_proofs(auth)?;
-        let active_gossip = storage.load_active_gossip(auth)?;
+        let gossip_cache = storage.load_gossip_cache(auth)?;
+        let witness_proof_store = storage.load_witness_proofs(auth)?;
         let seal_record = storage.load_seal(auth)?;
 
         // Security check to ensure that the decrypted identity
@@ -177,7 +182,8 @@ impl Wallet {
             known_fingerprints,
             own_fingerprints,
             proof_store,
-            active_gossip,
+            gossip_cache,
+            witness_proof_store,
             local_instance_id,
             pending_events: Vec::new(),
             loaded_generation,
@@ -327,9 +333,6 @@ impl Wallet {
         }
         // --- END PROTOCOL-EPOCH SWEEP ---
 
-        crate::services::conflict_manager::purge_unauthenticated_foreign_fingerprints(
-            &mut wallet.known_fingerprints.foreign_fingerprints,
-        );
         Ok((wallet, identity))
     }
 

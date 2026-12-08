@@ -90,12 +90,11 @@ pub(crate) fn insert_verified_endorsement(
 }
 
 impl Wallet {
-    /// Returns a list of summaries of all known double-spend conflicts.
-    ///
-    /// This method iterates through the `proof_store` and creates a simplified
-    /// `ProofOfDoubleSpendSummary` for each `ProofStoreEntry`.
+    /// Returns a list of summaries of all known double-spend conflicts across
+    /// the sealed `proof_store` and the separated `DeviceState` `witness_proof_store`.
     pub fn list_conflicts(&self) -> Vec<ProofOfDoubleSpendSummary> {
-        self.proof_store
+        let mut summaries: Vec<ProofOfDoubleSpendSummary> = self
+            .proof_store
             .proofs
             .values()
             .map(|entry| {
@@ -118,13 +117,34 @@ impl Wallet {
                     is_test_voucher: proof.non_redeemable_test_voucher,
                 }
             })
-            .collect()
+            .collect();
+        for proof in &self.witness_proof_store.entries {
+            if self.proof_store.proofs.contains_key(&proof.proof_id) {
+                continue;
+            }
+            summaries.push(ProofOfDoubleSpendSummary {
+                proof_id: proof.proof_id.to_string(),
+                offender_id: proof.offender_id.clone(),
+                fork_point_prev_hash: proof.fork_point_prev_hash.clone(),
+                report_timestamp: proof.report_timestamp.clone(),
+                local_override: false,
+                endorsement_count: proof.resolutions.as_ref().map_or(0, Vec::len),
+                local_note: None,
+                conflict_role: crate::models::conflict::ConflictRole::Witness,
+                affected_voucher_name: proof.affected_voucher_name.clone(),
+                display_affected_voucher_name: proof
+                    .affected_voucher_name
+                    .as_ref()
+                    .map(|n| format_bff_name(n, proof.non_redeemable_test_voucher)),
+                voucher_standard_uuid: proof.voucher_standard_uuid.clone(),
+                is_test_voucher: proof.non_redeemable_test_voucher,
+            });
+        }
+        summaries
     }
 
-    /// Retrieves a complete `ProofOfDoubleSpend` by its ID.
-    ///
-    /// # Arguments
-    /// * `proof_id` - The deterministic ID of the proof to search for.
+    /// Retrieves a complete `ProofOfDoubleSpend` by its ID (checks sealed `proof_store`,
+    /// then separated `witness_proof_store`).
     pub fn get_proof_of_double_spend(
         &self,
         proof_id: &str,
@@ -133,6 +153,7 @@ impl Wallet {
             .proofs
             .get(proof_id)
             .map(|entry| entry.proof.clone())
+            .or_else(|| self.witness_proof_store.find_by_proof_id(proof_id).cloned())
             .ok_or_else(|| {
                 crate::Error::Wallet(crate::error::WalletError::ProofNotFound {
                     proof_id: proof_id.to_string(),
@@ -216,18 +237,22 @@ impl Wallet {
         proof_id: &str,
         notes: Option<String>,
     ) -> Result<ResolutionEndorsement, VoucherCoreError> {
-        let entry = self.proof_store.proofs.get(proof_id).ok_or_else(|| {
-            crate::Error::Wallet(crate::error::WalletError::ProofNotFound {
-                proof_id: proof_id.to_string(),
-            })
-        })?;
-        let offender_pk =
-            crate::services::crypto::get_pubkey_from_user_id(&entry.proof.offender_id)
-                .ok()
-                .or_else(|| {
-                    conflict_manager::extract_sst_v5_did_from_proof_traps(&entry.proof)
-                        .map(|(_, pk)| pk)
-                });
+        let entry = self
+            .proof_store
+            .proofs
+            .get(proof_id)
+            .map(|e| &e.proof)
+            .or_else(|| self.witness_proof_store.find_by_proof_id(proof_id))
+            .ok_or_else(|| {
+                crate::Error::Wallet(crate::error::WalletError::ProofNotFound {
+                    proof_id: proof_id.to_string(),
+                })
+            })?;
+        let offender_pk = crate::services::crypto::get_pubkey_from_user_id(&entry.offender_id)
+            .ok()
+            .or_else(|| {
+                conflict_manager::extract_sst_v5_did_from_proof_traps(entry).map(|(_, pk)| pk)
+            });
         let is_offender = offender_pk == Some(identity.public_key);
         if is_offender {
             return Err(VoucherCoreError::Validation(
@@ -274,6 +299,24 @@ impl Wallet {
         let endorser_pk = conflict_manager::verify_resolution_endorsement_integrity(&endorsement)?;
 
         let own_pk = crate::services::crypto::get_pubkey_from_user_id(&self.profile.user_id).ok();
+        // If the target proof resides in the separated witness store, promote it to sealed `proof_store`
+        // so user-attached endorsements are persisted durably.
+        if !self.proof_store.proofs.contains_key(&endorsement.proof_id)
+            && let Some(witness_proof) = self
+                .witness_proof_store
+                .remove_by_proof_id(&endorsement.proof_id)
+        {
+            self.proof_store.proofs.insert(
+                witness_proof.proof_id.clone(),
+                crate::models::conflict::ProofStoreEntry {
+                    proof: witness_proof,
+                    local_override: false,
+                    local_note: None,
+                    conflict_role: crate::models::conflict::ConflictRole::Witness,
+                    origin: crate::models::conflict::ProofOrigin::Imported,
+                },
+            );
+        }
         let entry = self
             .proof_store
             .proofs
@@ -311,13 +354,29 @@ impl Wallet {
     }
 
     /// Sets the local override for a conflict.
-    /// This allows the user to locally re-trust an offender despite an existing proof.
+    /// If the proof currently lives in `witness_proof_store`, promotes it into the sealed
+    /// `proof_store` so the user's explicit trust decision is backed up and never evicted.
     pub fn set_conflict_local_override(
         &mut self,
         proof_id: &str,
         value: bool,
         note: Option<String>,
     ) -> Result<(), VoucherCoreError> {
+        if !self.proof_store.proofs.contains_key(proof_id)
+            && let Some(witness_proof) = self.witness_proof_store.remove_by_proof_id(proof_id)
+        {
+            self.proof_store.proofs.insert(
+                witness_proof.proof_id.clone(),
+                crate::models::conflict::ProofStoreEntry {
+                    proof: witness_proof,
+                    local_override: value,
+                    local_note: note,
+                    conflict_role: crate::models::conflict::ConflictRole::Witness,
+                    origin: crate::models::conflict::ProofOrigin::Imported,
+                },
+            );
+            return Ok(());
+        }
         let entry = self.proof_store.proofs.get_mut(proof_id).ok_or_else(|| {
             crate::Error::Wallet(crate::error::WalletError::ProofNotFound {
                 proof_id: proof_id.to_string(),

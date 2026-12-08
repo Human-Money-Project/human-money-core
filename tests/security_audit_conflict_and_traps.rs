@@ -387,7 +387,8 @@ fn audit_3_time_shifted_double_spends_are_now_fully_attributable() {
         ..Default::default()
     };
     let empty_store = human_money_core::models::conflict::ProofStore::default();
-    let result = check_for_double_spend(&own, &known, &empty_store);
+    let empty_gossip = human_money_core::models::conflict::OfflineGossipCache::default();
+    let result = check_for_double_spend(&own, &known, &empty_store, &empty_gossip);
     assert_eq!(result.verifiable_conflicts.len(), 1, "conflict detected");
 
     // ...and mathematical unmasking now SUCCEEDS, recovering the true sender.

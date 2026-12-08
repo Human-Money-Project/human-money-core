@@ -48,7 +48,7 @@ impl MockTimeGuard {
 /// Creates an empty fingerprint for unit tests that build conflict sets manually.
 fn new_dummy_fingerprint(t_id: &str) -> TransactionFingerprint {
     TransactionFingerprint {
-        ds_tag: "".to_string(),
+        ds_tag: "shared_hash".to_string(),
         commitment_c: "shared_c".to_string(),
         trap_p: "".to_string(),
         sigma_c: "".to_string(),
@@ -59,7 +59,7 @@ fn new_dummy_fingerprint(t_id: &str) -> TransactionFingerprint {
         created_at_ms: 0,
         layer2_signature: "".to_string(),
         deletable_at: "2099-12-31T23:59:59.999999Z".to_string(),
-        sender_ephemeral_pub: String::new(),
+        sender_ephemeral_pub: "shared_eph".to_string(),
         layer2_voucher_id: String::new(),
         privacy_guard_hash: String::new(),
         non_redeemable_test_voucher: false,
@@ -330,38 +330,28 @@ fn test_fingerprint_exchange() {
     sender_wallet
         .own_fingerprints
         .history
-        .insert("hash1".to_string(), vec![fp1]);
+        .insert("hash1".to_string(), vec![fp1.clone()]);
 
-    // Action
-    let exported_data = sender_wallet.export_own_fingerprints().unwrap();
-    let import_count1 = receiver_wallet
-        .import_foreign_fingerprints(&exported_data)
-        .unwrap();
-    let import_count2 = receiver_wallet
-        .import_foreign_fingerprints(&exported_data)
-        .unwrap();
+    // Action: admit foreign trace via Ein-Topf insert_foreign_gossip_trace
+    let outcome1 = human_money_core::services::conflict_manager::insert_foreign_gossip_trace(
+        &mut receiver_wallet.gossip_cache,
+        fp1.clone(),
+    );
+    let outcome2 = human_money_core::services::conflict_manager::insert_foreign_gossip_trace(
+        &mut receiver_wallet.gossip_cache,
+        fp1,
+    );
 
-    // Assertions
     assert_eq!(
-        import_count1, 1,
-        "Der erste Import sollte einen neuen Fingerprint hinzufügen."
-    );
-    assert_eq!(
-        import_count2, 0,
-        "Der zweite Import sollte keinen neuen Fingerprint hinzufügen."
-    );
-    assert!(
-        receiver_wallet.own_fingerprints.history.is_empty(),
-        "Die eigenen Fingerprints des Empfängers sollten leer sein."
+        outcome1,
+        human_money_core::services::conflict_manager::ForeignGossipOutcome::Inserted
     );
     assert_eq!(
-        receiver_wallet
-            .known_fingerprints
-            .foreign_fingerprints
-            .len(),
-        1,
-        "Die fremden Fingerprints des Empfängers sollten einen Eintrag enthalten."
+        outcome2,
+        human_money_core::services::conflict_manager::ForeignGossipOutcome::Duplicate
     );
+    assert!(receiver_wallet.own_fingerprints.history.is_empty());
+    assert_eq!(receiver_wallet.gossip_cache.foreign_traces.len(), 1);
 }
 
 #[test]
@@ -372,70 +362,26 @@ fn test_conflict_classification() {
     let fp1 = new_dummy_fingerprint("t_id_1");
     let fp2 = new_dummy_fingerprint("t_id_2");
 
-    // Case A: Verifiable conflict
-    // To classify a conflict as verifiable, the hash must be present in
-    // `local_history`. This simulates that the user owns or owned the voucher.
+    // Case A: Verifiable conflict across local_history + gossip_cache
     wallet
         .known_fingerprints
         .local_history
         .insert(conflict_hash.clone(), vec![fp1.clone()]);
-    wallet
-        .known_fingerprints
-        .foreign_fingerprints
-        .insert(conflict_hash.clone(), vec![fp2.clone()]);
+    wallet.gossip_cache.foreign_traces.push(fp2.clone());
 
     let result_a = wallet.check_for_double_spend();
-    assert_eq!(
-        result_a.verifiable_conflicts.len(),
-        1,
-        "Fall A: Ein verifizierbarer Konflikt muss erkannt werden."
-    );
-    assert!(
-        result_a.unverifiable_warnings.is_empty(),
-        "Fall A: Es sollte keine unverifizierbaren Warnungen geben."
-    );
+    assert_eq!(result_a.verifiable_conflicts.len(), 1);
 
-    // Case B: Verifiable conflict exclusively via gossip (foreign_fingerprints)
-    // Even if the user never directly owned the voucher, the fingerprints
-    // received via gossip carry cryptographic data (u, blinded_id)
-    // for DID key extraction. Therefore this case must also be considered verifiable.
+    // Case B: Conflict in own_fingerprints.history alone -> also verifiable under ForkKey
     wallet.known_fingerprints.local_history.clear();
-    wallet
-        .known_fingerprints
-        .foreign_fingerprints
-        .insert(conflict_hash.clone(), vec![fp1.clone(), fp2.clone()]);
-
-    let result_b = wallet.check_for_double_spend();
-    assert_eq!(
-        result_b.verifiable_conflicts.len(),
-        1,
-        "Fall B: Auch ein Gossip-only-Konflikt muss als verifizierbar erkannt werden."
-    );
-    assert!(
-        result_b.unverifiable_warnings.is_empty(),
-        "Fall B: Es sollte keine unverifizierbaren Warnungen geben."
-    );
-
-    // Case C: Unverifiable conflict
-    // A conflict that only appears in own_fingerprints.history (without counterpart
-    // in local_history or foreign_fingerprints) is not externally verifiable.
-    wallet.known_fingerprints.local_history.clear();
-    wallet.known_fingerprints.foreign_fingerprints.clear();
+    wallet.gossip_cache.foreign_traces.clear();
     wallet
         .own_fingerprints
         .history
-        .insert(conflict_hash.clone(), vec![fp1, fp2]);
+        .insert(conflict_hash, vec![fp1, fp2]);
 
-    let result_c = wallet.check_for_double_spend();
-    assert_eq!(
-        result_c.unverifiable_warnings.len(),
-        1,
-        "Fall C: Ein Konflikt nur in own_fingerprints.history ist eine unverifizierbare Warnung."
-    );
-    assert!(
-        result_c.verifiable_conflicts.is_empty(),
-        "Fall C: Es sollte keine verifizierbaren Konflikte geben."
-    );
+    let result_b = wallet.check_for_double_spend();
+    assert_eq!(result_b.verifiable_conflicts.len(), 1);
 }
 
 #[test]
@@ -447,15 +393,15 @@ fn test_cleanup_expired_fingerprints() {
     let valid_fp_hist = new_dummy_fingerprint("t_hist_valid");
 
     let mut expired_fp_foreign = new_dummy_fingerprint("t_foreign_expired");
+    expired_fp_foreign.ds_tag = "foreign_expired".to_string();
     expired_fp_foreign.deletable_at = "2020-01-01T00:00:00Z".to_string();
-    // V2: valid foreign fingerprints must be self-authenticating to survive cleanup.
     let valid_fp_foreign = human_money_core::test_utils::make_signed_fingerprint(
         "foreign_valid",
         "t_foreign_valid",
         0,
     );
+    let valid_foreign_tag = valid_fp_foreign.ds_tag.clone();
 
-    // Add fingerprints to both stores
     wallet
         .own_fingerprints
         .history
@@ -464,44 +410,28 @@ fn test_cleanup_expired_fingerprints() {
         .own_fingerprints
         .history
         .insert("hist_valid".to_string(), vec![valid_fp_hist]);
-    wallet
-        .known_fingerprints
-        .foreign_fingerprints
-        .insert("foreign_expired".to_string(), vec![expired_fp_foreign]);
-    wallet
-        .known_fingerprints
-        .foreign_fingerprints
-        .insert("foreign_valid".to_string(), vec![valid_fp_foreign]);
+    wallet.gossip_cache.foreign_traces.push(expired_fp_foreign);
+    wallet.gossip_cache.foreign_traces.push(valid_fp_foreign);
 
-    // Action: Call central cleanup function with a 0-year period,
-    // which should trigger immediate cleanup of all expired entries.
     wallet.run_storage_cleanup(None, 0).unwrap();
 
-    // Assertions for volatile store (should be cleaned up)
     assert!(
-        !wallet
-            .known_fingerprints
-            .foreign_fingerprints
-            .contains_key("foreign_expired"),
-        "Abgelaufener fremder Fingerprint sollte entfernt werden."
+        wallet
+            .gossip_cache
+            .foreign_traces
+            .iter()
+            .all(|f| f.ds_tag != "foreign_expired")
     );
     assert!(
         wallet
-            .known_fingerprints
-            .foreign_fingerprints
-            .contains_key("foreign_valid"),
-        "Gültiger fremder Fingerprint sollte erhalten bleiben."
+            .gossip_cache
+            .foreign_traces
+            .iter()
+            .any(|f| f.ds_tag == valid_foreign_tag)
     );
 
-    // Assertions for history store (should now also be cleaned up)
-    assert!(
-        !wallet.own_fingerprints.history.contains_key("hist_expired"),
-        "Abgelaufener History-Fingerprint sollte mit 0 Jahren Frist entfernt werden."
-    );
-    assert!(
-        wallet.own_fingerprints.history.contains_key("hist_valid"),
-        "Gültiger History-Fingerprint muss erhalten bleiben."
-    );
+    assert!(!wallet.own_fingerprints.history.contains_key("hist_expired"));
+    assert!(wallet.own_fingerprints.history.contains_key("hist_valid"));
 }
 
 // ===================================================================================

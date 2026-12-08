@@ -239,24 +239,27 @@ impl AppService {
                 None => return TransactionOutcome::Rollback(invalid("intent missing LockEntry")),
             };
             let target_child_b58 = bs58::encode(target_entry.child_lock).into_string();
-            let resolved_inst_opt = intent_snapshot
-                .created_change_local_id
-                .as_deref()
-                .and_then(|cid| wallet.voucher_store.vouchers.get(cid))
-                .or_else(|| wallet.voucher_store.vouchers.get(local_id))
-                .or_else(|| {
-                    wallet
-                        .voucher_store
-                        .vouchers
-                        .values()
-                        .filter(|v| {
-                            v.voucher
-                                .transactions
-                                .iter()
-                                .any(|t| t.t_id == target_child_b58)
-                        })
-                        .min_by(|a, b| a.local_instance_id.cmp(&b.local_instance_id))
+            // #19: Prefer a voucher instance that already carries `target_child_b58` (preserving
+            // intermediate hops on 2-hop split+redeem / split+claim intents) before falling back
+            // to `created_change_local_id` or `local_id`.
+            let resolved_inst_opt = wallet
+                .voucher_store
+                .vouchers
+                .values()
+                .filter(|v| {
+                    v.voucher
+                        .transactions
+                        .iter()
+                        .any(|t| t.t_id == target_child_b58)
                 })
+                .min_by(|a, b| a.local_instance_id.cmp(&b.local_instance_id))
+                .or_else(|| {
+                    intent_snapshot
+                        .created_change_local_id
+                        .as_deref()
+                        .and_then(|cid| wallet.voucher_store.vouchers.get(cid))
+                })
+                .or_else(|| wallet.voucher_store.vouchers.get(local_id))
                 .cloned();
 
             let verification_voucher_opt = resolved_inst_opt.as_ref().map(|inst| {
@@ -481,6 +484,77 @@ impl AppService {
                     intent_mut.collected_receipts = combined;
                     intent_mut.terminal_resolution = Some(res.clone());
                 }
+                let quarantine_for_conflict =
+                    |wallet: &mut crate::wallet::Wallet,
+                     lid: &str,
+                     hop_tid: &str,
+                     reason: String,
+                     allow_pre_spend_without_hop: bool| {
+                        let Some(inst) = wallet.voucher_store.vouchers.get(lid) else {
+                            return;
+                        };
+                        let hop_pos_opt =
+                            inst.voucher.transactions.iter().position(|t| t.t_id == hop_tid);
+                        if let Some(pos) = hop_pos_opt
+                            && wallet.is_hop_locally_final(&inst.voucher, pos)
+                        {
+                            // #19: Never overwrite locally Online-Green-finalized hop.
+                            return;
+                        }
+                        let effective_tid = if hop_pos_opt.is_some() {
+                            Some(hop_tid)
+                        } else if allow_pre_spend_without_hop
+                            && !matches!(
+                                inst.status,
+                                crate::wallet::instance::VoucherStatus::Archived
+                            )
+                        {
+                            None
+                        } else {
+                            // Never stamp a nonexistent child `conflict_tx_id` onto an Archived
+                            // pre-spend parent or unrelated sibling (#19).
+                            return;
+                        };
+                        let mut emitted_event = None;
+                        if let Some(inst_mut) = wallet.voucher_store.vouchers.get_mut(lid) {
+                            let transitioned = crate::wallet::transactions::conflicts::quarantine_instance_preserving_earliest_hop(
+                                inst_mut,
+                                reason,
+                                effective_tid,
+                            );
+                            if transitioned {
+                                let bff_data = crate::models::wallet_event::EventBffData {
+                                    display_currency: crate::wallet::format_bff_name(
+                                        inst_mut
+                                            .voucher
+                                            .nominal_value
+                                            .abbreviation
+                                            .as_deref()
+                                            .unwrap_or(&inst_mut.voucher.nominal_value.unit),
+                                        inst_mut.voucher.non_redeemable_test_voucher,
+                                    ),
+                                    amount: inst_mut.voucher.nominal_value.amount.clone(),
+                                    is_test_voucher: inst_mut.voucher.non_redeemable_test_voucher,
+                                    counterparty_id: None,
+                                    counterparty_name: None,
+                                };
+                                emitted_event = Some((
+                                    inst_mut.local_instance_id.clone(),
+                                    inst_mut.voucher.voucher_id.clone(),
+                                    bff_data,
+                                ));
+                            }
+                        }
+                        if let Some((elid, evid, bff)) = emitted_event {
+                            wallet.emit_event(
+                                crate::models::wallet_event::WalletEventType::VoucherQuarantined,
+                                &elid,
+                                &evid,
+                                bff,
+                            );
+                        }
+                    };
+
                 for ((conf_r, hop_tx, competing_fp), local_fp) in
                     verified_conflicts.into_iter().zip(local_fps)
                 {
@@ -489,28 +563,16 @@ impl AppService {
                         "Sync Lock ConflictSeen observed competing lock {}",
                         branch_child
                     );
-                    if wallet.voucher_store.vouchers.contains_key(local_id) {
-                        wallet.update_voucher_status(
-                            local_id,
-                            crate::wallet::instance::VoucherStatus::Quarantined {
-                                reason: q_reason.clone(),
-                                conflict_tx_id: Some(hop_tx.t_id.clone()),
-                            },
-                        );
-                    }
+                    quarantine_for_conflict(wallet, local_id, &hop_tx.t_id, q_reason.clone(), true);
                     if let Some(inst) = &resolved_inst_opt
-                        && wallet
-                            .voucher_store
-                            .vouchers
-                            .contains_key(&inst.local_instance_id)
                         && inst.local_instance_id != local_id
                     {
-                        wallet.update_voucher_status(
+                        quarantine_for_conflict(
+                            wallet,
                             &inst.local_instance_id,
-                            crate::wallet::instance::VoucherStatus::Quarantined {
-                                reason: q_reason.clone(),
-                                conflict_tx_id: Some(hop_tx.t_id.clone()),
-                            },
+                            &hop_tx.t_id,
+                            q_reason.clone(),
+                            false,
                         );
                     }
                     if hop_tx.t_id == target_child_b58 {
@@ -530,25 +592,22 @@ impl AppService {
                             .collect();
                         matching_descendants.sort();
                         for desc_lid in matching_descendants {
-                            wallet.update_voucher_status(
+                            quarantine_for_conflict(
+                                wallet,
                                 &desc_lid,
-                                crate::wallet::instance::VoucherStatus::Quarantined {
-                                    reason: q_reason.clone(),
-                                    conflict_tx_id: Some(hop_tx.t_id.clone()),
-                                },
+                                &hop_tx.t_id,
+                                q_reason.clone(),
+                                false,
                             );
                         }
                     }
-                    if let Some(change_id) = &intent_snapshot.created_change_local_id
-                        && wallet.voucher_store.vouchers.contains_key(change_id)
-                    {
-                        wallet.update_voucher_status(
+                    if let Some(change_id) = &intent_snapshot.created_change_local_id {
+                        quarantine_for_conflict(
+                            wallet,
                             change_id,
-                            crate::wallet::instance::VoucherStatus::Quarantined {
-                                reason: "Parent split branch conflicted via Sync Lock ConflictSeen"
-                                    .to_string(),
-                                conflict_tx_id: Some(hop_tx.t_id.clone()),
-                            },
+                            &hop_tx.t_id,
+                            "Parent split branch conflicted via Sync Lock ConflictSeen".to_string(),
+                            false,
                         );
                     }
                     wallet.apply_l2_upstream_conflict_and_quarantine(
@@ -1991,12 +2050,8 @@ mod tests {
                 "#18a: Descendant re-spent split change change_id_2 must be Quarantined"
             );
             assert!(
-                !w.known_fingerprints.foreign_fingerprints.is_empty(),
-                "#18a: Competing foreign fingerprint must be retained"
-            );
-            assert!(
-                !w.active_gossip.quarantine_direct_queue.is_empty(),
-                "#18a: Quarantine gossip pair must be enqueued"
+                w.gossip_cache.is_empty(),
+                "Law 1: Test voucher collision must never pollute Live OfflineGossipCache"
             );
             assert!(
                 w.proof_store.proofs.is_empty(),

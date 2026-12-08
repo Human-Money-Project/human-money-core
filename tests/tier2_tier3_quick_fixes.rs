@@ -896,7 +896,7 @@ fn fix_16a_duplicate_local_id_ingress_never_double_credits() {
         let auth = AuthMethod::Password(pw);
         let (mut w_a, id_a) = Wallet::load(&st, &auth, "test-id".into()).unwrap();
         w_a.known_fingerprints.local_history.clear();
-        w_a.known_fingerprints.foreign_fingerprints.clear();
+        w_a.gossip_cache.foreign_traces.clear();
         w_a.own_fingerprints.history.clear();
         let pending_before = w_a.pending_events.len();
 

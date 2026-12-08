@@ -441,18 +441,15 @@ proptest! {
             "SST V5 must recover the exact permanent did:key curve point of the double-spender"
         );
 
-        // Also check victim1 detects the double-spend via foreign fingerprint import
-        let mut import_map = HashMap::new();
-        import_map.insert(ds_tag1.clone(), vec![fp2]);
-        let fp2_bytes = serde_json::to_vec(&import_map).unwrap();
-        let imported = victim1_w
-            .import_foreign_fingerprints(&fp2_bytes)
-            .expect("foreign fingerprint import must succeed");
-        prop_assert_eq!(imported, 1);
+        // Also check victim1 detects the double-spend via gossip cache admission
+        let outcome =
+            conflict_manager::insert_foreign_gossip_trace(&mut victim1_w.gossip_cache, fp2.clone());
+        prop_assert_eq!(outcome, conflict_manager::ForeignGossipOutcome::Inserted);
         let ds_check = victim1_w.check_for_double_spend();
+        let expected_fk = conflict_manager::fork_key_for_fingerprint(&fp1).unwrap();
         prop_assert!(
-            ds_check.verifiable_conflicts.contains_key(ds_tag1),
-            "victim wallet must flag ds_tag in verifiable_conflicts"
+            ds_check.verifiable_conflicts.contains_key(&expected_fk),
+            "victim wallet must flag ForkKey in verifiable_conflicts"
         );
         prop_assert_eq!(bundle1.vouchers.len(), 1);
         prop_assert_eq!(bundle2.vouchers.len(), 1);

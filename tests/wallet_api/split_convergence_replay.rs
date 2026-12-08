@@ -350,30 +350,44 @@ fn foreign_gossip_prearrival_does_not_block_legitimate_transfer_or_split() {
     let dir = TempDir::new().unwrap();
     let standards = standards_toml();
 
-    // Part (a): plain full transfer B1 where Bob exports own_fingerprints to Alice ahead of B1.
+    // Part (a): plain full transfer B1 where Bob's trace arrives in Alice's gossip_cache ahead of B1.
     let mut bob_a = setup_actor(&dir.path().join("bob_a"), &ACTORS.bob, "BobA");
     let mut alice_a = setup_actor(&dir.path().join("alice_a"), &ACTORS.alice, "AliceA");
     let alice_a_did = did_of(&alice_a);
     let root_a = issue_50(&mut bob_a);
     let (plain_b1, _) = send_transfer(&mut bob_a, &standards, &root_a, "50", &alice_a_did, false);
-    let exported = bob_a
-        .with_wallet(|w| w.export_own_fingerprints().unwrap())
+    let plain_fps: Vec<_> = bob_a
+        .with_wallet(|w| {
+            w.own_fingerprints
+                .history
+                .values()
+                .flatten()
+                .cloned()
+                .collect()
+        })
         .unwrap();
-    let imported_cnt = alice_a
-        .get_wallet_mut()
-        .unwrap()
-        .import_foreign_fingerprints(&exported)
-        .unwrap();
+    let mut inserted_cnt = 0usize;
+    {
+        let w = alice_a.get_wallet_mut().unwrap();
+        for fp in plain_fps {
+            if matches!(
+                conflict_manager::insert_foreign_gossip_trace(&mut w.gossip_cache, fp),
+                conflict_manager::ForeignGossipOutcome::Inserted
+            ) {
+                inserted_cnt += 1;
+            }
+        }
+    }
     assert!(
-        imported_cnt >= 1,
-        "precondition: fingerprint in foreign_fingerprints"
+        inserted_cnt >= 1,
+        "precondition: fingerprint in gossip_cache.foreign_traces"
     );
     alice_a
         .receive_bundle(&plain_b1, &standards, None, Some(PW), true)
-        .expect("foreign_fingerprints pre-arrival must NOT reject legitimate plain transfer");
+        .expect("gossip_cache pre-arrival must NOT reject legitimate plain transfer");
     assert!((active_balance(&alice_a) - 50.0).abs() < 1e-6);
 
-    // Part (b): split B1 where Charlie receives change branch B2, inserts Tx_split into Alice's foreign_fingerprints before B1 arrives.
+    // Part (b): split B1 where Charlie receives change branch B2, inserts Tx_split into Alice's gossip_cache before B1 arrives.
     let mut bob_b = setup_actor(&dir.path().join("bob_b"), &ACTORS.bob, "BobB");
     let mut alice_b = setup_actor(&dir.path().join("alice_b"), &ACTORS.alice, "AliceB");
     let mut charlie_b = setup_actor(&dir.path().join("charlie_b"), &ACTORS.charlie, "CharlieB");
@@ -405,17 +419,13 @@ fn foreign_gossip_prearrival_does_not_block_legitimate_transfer_or_split() {
         .unwrap();
     {
         let w = alice_b.get_wallet_mut().unwrap();
-        w.known_fingerprints
-            .foreign_fingerprints
-            .entry(split_fp.ds_tag.clone())
-            .or_default()
-            .push(split_fp.clone());
+        w.gossip_cache.foreign_traces.push(split_fp.clone());
         assert!(w.known_fingerprints.local_history.is_empty());
     }
 
     alice_b
         .receive_bundle(&split_b1, &standards, None, Some(PW), true)
-        .expect("foreign_fingerprints pre-arrival must NOT reject legitimate split B1");
+        .expect("gossip_cache pre-arrival must NOT reject legitimate split B1");
     assert!((active_balance(&alice_b) - 25.0).abs() < 1e-6);
 }
 

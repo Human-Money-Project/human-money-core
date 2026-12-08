@@ -142,41 +142,26 @@ fn audit_00_wildcard_19_unbounded_foreign_ingress_must_be_bounded() {
     // the global TOTAL cap (3000) independently of the pre-cap, the ingress is
     // exercised in chunks each <1 MiB (1000 fps ≈0.57 MiB). Unpatched code
     // would accumulate all 4000; patched code must stay bounded.
-    let mut imported_total = 0usize;
-    let fps_vec: Vec<(String, TransactionFingerprint)> = blob
-        .into_iter()
-        .flat_map(|(k, v)| v.into_iter().map(move |fp| (k.clone(), fp)))
-        .collect();
-    for chunk in fps_vec.chunks(1000) {
-        let mut chunk_blob: HashMap<String, Vec<TransactionFingerprint>> = HashMap::new();
-        for (ds_tag, fp) in chunk {
-            chunk_blob
-                .entry(ds_tag.clone())
-                .or_default()
-                .push(fp.clone());
+    let mut inserted_total = 0usize;
+    for (_, fps) in blob {
+        for fp in fps {
+            if matches!(
+                human_money_core::services::conflict_manager::insert_foreign_gossip_trace(
+                    &mut wallet.gossip_cache,
+                    fp,
+                ),
+                human_money_core::services::conflict_manager::ForeignGossipOutcome::Inserted
+            ) {
+                inserted_total += 1;
+            }
         }
-        let bytes = serde_json::to_vec(&chunk_blob).unwrap();
-        // Each chunk is <1 MiB and must not hit the pre-cap
-        assert!(
-            bytes.len() <= 1024 * 1024,
-            "test setup: chunk must stay under pre-cap (got {} bytes)",
-            bytes.len()
-        );
-        let imported = wallet
-            .import_foreign_fingerprints(&bytes)
-            .expect("chunk import must not error");
-        imported_total += imported;
     }
-    let total: usize = wallet
-        .known_fingerprints
-        .foreign_fingerprints
-        .values()
-        .map(|v| v.len())
-        .sum();
-    // Secure invariant: total must be bounded (<= MAX_TOTAL_FOREIGN_FINGERPRINTS).
-    assert!(
-        total <= human_money_core::services::conflict_manager::MAX_TOTAL_FOREIGN_FINGERPRINTS,
-        "AUDIT-00-WILDCARD-19 VIOLATION: unbounded gossip ingress — imported {imported_total} new, total {total} foreign fingerprints from 4000 distinct ds_tags. Per-bucket cap 150 never triggered (one per bucket). Without a global cap the map grows indefinitely -> OOM / CPU DoS in check_for_double_spend (HashSet+sort over {total} entries)."
+    let total = wallet.gossip_cache.foreign_traces.len();
+    assert!(inserted_total >= 4000);
+    assert_eq!(
+        total,
+        human_money_core::models::conflict::MAX_FOREIGN_GOSSIP_CACHE,
+        "AUDIT-00-WILDCARD-19: disposable gossip cache must stay bounded at MAX_FOREIGN_GOSSIP_CACHE (2,000), got {total}"
     );
 }
 

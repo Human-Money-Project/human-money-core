@@ -900,10 +900,10 @@ fn test_own_fingerprints_persist_and_load() {
     );
 }
 
-/// Verifies that `ActiveGossipState` is saved and loaded correctly, including all queues.
+/// Verifies that `OfflineGossipCache` and `WitnessProofStore` persist and load cleanly.
 #[test]
-fn test_active_gossip_persists_and_loads() {
-    use human_money_core::models::conflict::{ActiveGossipState, DirectEntry};
+fn test_gossip_cache_and_witness_store_persist_and_load() {
+    use human_money_core::models::conflict::{OfflineGossipCache, WitnessProofStore};
 
     let temp_dir = tempdir().expect("tempdir");
     let identity = &ACTORS.alice;
@@ -913,26 +913,28 @@ fn test_active_gossip_persists_and_loads() {
     let mut storage = setup_file_storage_with_wallet(path, identity, password);
     let auth = AuthMethod::Password(password);
 
-    let mut gossip = ActiveGossipState::default();
-    let fp = human_money_core::test_utils::make_signed_fingerprint("ds_tag_sentinel", "", 0);
+    let mut gossip = OfflineGossipCache::default();
+    let fp = human_money_core::test_utils::make_signed_fingerprint("ds_tag_sentinel", "tx_s1", 0);
     let expected_ds_tag = fp.ds_tag.clone();
-    gossip.direct_queue.push_back(DirectEntry {
-        fingerprint: fp,
-        sent_to: Vec::new(),
-    });
+    gossip.push_local_tip(fp);
 
-    // Save.
     storage
-        .save_active_gossip(&auth, &gossip)
-        .expect("save_active_gossip should succeed");
-
-    // Load and verify.
+        .save_gossip_cache(&auth, &gossip)
+        .expect("save_gossip_cache should succeed");
     let loaded = storage
-        .load_active_gossip(&auth)
-        .expect("load_active_gossip should succeed");
+        .load_gossip_cache(&auth)
+        .expect("load_gossip_cache should succeed");
+    assert_eq!(loaded.local_tips.len(), 1);
+    assert_eq!(loaded.local_tips[0].ds_tag, expected_ds_tag);
 
-    assert_eq!(loaded.direct_queue.len(), 1);
-    assert_eq!(loaded.direct_queue[0].fingerprint.ds_tag, expected_ds_tag);
+    let witnesses = WitnessProofStore::default();
+    storage
+        .save_witness_proofs(&auth, &witnesses)
+        .expect("save_witness_proofs should succeed");
+    let loaded_w = storage
+        .load_witness_proofs(&auth)
+        .expect("load_witness_proofs should succeed");
+    assert!(loaded_w.entries.is_empty());
 }
 
 #[test]

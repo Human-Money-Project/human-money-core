@@ -1,7 +1,9 @@
 use super::ACTORS;
 use super::voucher_setup::{create_guarantor_signature_data, create_voucher_for_manipulation};
 use crate::app_service::{AppService, ProfileInfo};
-use crate::models::conflict::{ActiveGossipState, KnownFingerprints, OwnFingerprints, ProofStore};
+use crate::models::conflict::{
+    KnownFingerprints, OfflineGossipCache, OwnFingerprints, ProofStore, WitnessProofStore,
+};
 use crate::models::profile::{BundleMetadataStore, PublicProfile, UserProfile, VoucherStore};
 use crate::models::voucher::{Address, ValueDefinition};
 use crate::models::voucher_standard_definition::VoucherStandardDefinition;
@@ -28,7 +30,8 @@ pub fn setup_in_memory_wallet(identity: &UserIdentity) -> Wallet {
         known_fingerprints: KnownFingerprints::default(),
         own_fingerprints: OwnFingerprints::default(),
         proof_store: ProofStore::default(),
-        active_gossip: ActiveGossipState::default(),
+        gossip_cache: OfflineGossipCache::default(),
+        witness_proof_store: WitnessProofStore::default(),
         local_instance_id: "memory-instance".to_string(),
         pending_events: Vec::new(),
         loaded_generation: 0,
@@ -67,7 +70,8 @@ pub fn create_test_wallet(
         known_fingerprints: KnownFingerprints::default(),
         own_fingerprints: OwnFingerprints::default(),
         proof_store: ProofStore::default(),
-        active_gossip: ActiveGossipState::default(),
+        gossip_cache: OfflineGossipCache::default(),
+        witness_proof_store: WitnessProofStore::default(),
         local_instance_id,
         pending_events: Vec::new(),
         loaded_generation: 0,

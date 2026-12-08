@@ -415,7 +415,8 @@ fn s06_f7_auth_before_optional_read_empty_secret_rejection_and_reset_password_or
     for opt_file in [
         "known_fingerprints.enc",
         "own_fingerprints.enc",
-        "active_gossip.enc",
+        "offline_gossip_cache.enc",
+        "witness_proofs.enc",
         "seal.enc",
     ] {
         let opt_path = storage.user_storage_path.join(opt_file);
@@ -439,7 +440,11 @@ fn s06_f7_auth_before_optional_read_empty_secret_rejection_and_reset_password_or
         Err(StorageError::AuthenticationFailed)
     ));
     assert!(matches!(
-        storage.load_active_gossip(&wrong),
+        storage.load_gossip_cache(&wrong),
+        Err(StorageError::AuthenticationFailed)
+    ));
+    assert!(matches!(
+        storage.load_witness_proofs(&wrong),
         Err(StorageError::AuthenticationFailed)
     ));
     assert!(matches!(
