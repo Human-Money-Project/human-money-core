@@ -80,7 +80,7 @@ pub mod transactions;
 
 pub use crate::models::l2_intent::IntentTerminalResolution;
 pub use crate::storage::{StorageBlobEntry, StorageTier, StorageUsageSummary};
-pub use checkout::{CheckoutCompletion, CheckoutPurchase};
+pub use checkout::{CheckoutCompletion, CheckoutPurchase, VoucherCheckoutTrustPolicy};
 
 /// Represents the publicly visible information of a profile.
 /// Used to pass a list of available profiles to the frontend.

@@ -15,7 +15,8 @@ use human_money_core::models::layer2_api::{
 use human_money_core::models::profile::PublicProfile;
 use human_money_core::models::voucher::{NewVoucherData, ValueDefinition};
 use human_money_core::services::l2_gateway::{
-    build_hop_lock_entry, evaluate_bundle_checkout, sign_root_mig_auth,
+    ExpectedHopLock, build_hop_lock_entry, derive_challenge_tag_bytes,
+    evaluate_voucher_chain_checkout, sign_root_mig_auth,
 };
 use human_money_core::test_utils::{self, ACTORS, REGULAR_TEST_STANDARD};
 use human_money_core::wallet::instance::VoucherStatus;
@@ -42,6 +43,40 @@ impl TestPoSFixture {
             .iter()
             .map(|k| k.verifying_key().to_bytes())
             .collect()
+    }
+
+    fn sign_chain_receipts(
+        &self,
+        entries: &[String],
+        ctx: &CheckoutChallengeContext,
+        idxs: &[usize],
+    ) -> Vec<LockReceipt> {
+        let mut out = Vec::new();
+        for entry_hex in entries {
+            let entry = humoco_proto::LockEntry::from_wire_hex(entry_hex).unwrap();
+            let entry_eh = entry.entry_hash().unwrap();
+            for &i in idxs {
+                let sk = &self.keys[i];
+                let lp = sk.verifying_key().to_bytes();
+                let mut r = LockReceipt {
+                    kind: LockReceiptKind::FirstWrite,
+                    lock_pub: lp,
+                    bucket: derive_bucket(&ctx.anchor_id, &lp),
+                    slot: entry.slot,
+                    child_lock: entry.child_lock,
+                    entry_hash: entry_eh,
+                    retain_until_quarter: ctx.manifest.retain_until_quarter,
+                    manifest_revision: ctx.manifest.revision,
+                    write_seq: 1,
+                    bucket_head: [0x66; 32],
+                    recipient_nonce: ctx.recipient_nonce,
+                    sig: [0; 64],
+                };
+                r.sig = sk.sign(&r.digest()).to_bytes();
+                out.push(r);
+            }
+        }
+        out
     }
 
     fn sign_receipts(&self, ctx: &CheckoutChallengeContext, idxs: &[usize]) -> Vec<LockReceipt> {
@@ -126,7 +161,6 @@ fn setup_pos_fixture(dir: &Path) -> TestPoSFixture {
                 NominatedBy::Cosigner(0),
             ),
         ],
-        successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub: cmig.verifying_key().to_bytes(),
             cosigner_mig_pubs: vec![gmig.verifying_key().to_bytes()],
@@ -322,7 +356,7 @@ fn audit_07_01_backup_restore_queries_outgoing_ds_tag_not_incoming_or_genesis_ta
     outputs.insert(spent.transactions.last().unwrap().t_id.clone(), proof);
     let successor = build_hop_lock_entry(&spent, 1, &outputs, None, 0).unwrap();
 
-    // Forged signature MUST be rejected with SecurityViolation (AEAD auth failure)
+    // B1: 1-bit tamper in encrypted_payload MUST be rejected at outer causal_sig check before AEAD!
     let mut forged = successor.clone();
     forged.encrypted_payload[30] ^= 0x01;
     match wallet.reconcile_voucher_state(
@@ -332,10 +366,9 @@ fn audit_07_01_backup_restore_queries_outgoing_ds_tag_not_incoming_or_genesis_ta
         Some(&pos.manifest),
         0,
     ) {
-        Err(VoucherCoreError::Validation(ValidationError::SecurityViolation(ref msg)))
-            if msg.contains("hop AEAD decryption or authentication failed") => {}
+        Err(VoucherCoreError::Validation(ValidationError::InvalidL2Proof)) => {}
         other => panic!(
-            "Expected SecurityViolation for tampered LockEntry payload, got: {:?}",
+            "Expected InvalidL2Proof (B1 causal_sig covers encrypted_payload) for tampered payload, got: {:?}",
             other
         ),
     }
@@ -384,11 +417,18 @@ fn audit_07_01_backup_restore_queries_outgoing_ds_tag_not_incoming_or_genesis_ta
 fn audit_07_02_complete_checkout_fails_closed_when_l1_import_quarantines_double_spend() {
     let dir = tempfile::tempdir().unwrap();
     let mut pos = setup_pos_fixture(dir.path());
-    let ctx = pos
+    let (ctx, reqs) = pos
         .receiver
-        .begin_checkout_purchase("p-02", &pos.bundle_bytes, pos.now, Some(pos.receiver_pw))
+        .prepare_checkout_requests(
+            "p-02",
+            &pos.bundle_bytes,
+            0,
+            pos.now,
+            &HashMap::new(),
+            Some(pos.receiver_pw),
+        )
         .unwrap();
-    let receipts = pos.sign_receipts(&ctx, &[1, 2]);
+    let receipts = pos.sign_chain_receipts(&reqs[0].1.entries, &ctx, &[1, 2]);
     let trusted = pos.trusted_all();
     pos.receiver
         .complete_checkout_purchase(
@@ -405,16 +445,18 @@ fn audit_07_02_complete_checkout_fails_closed_when_l1_import_quarantines_double_
         .unwrap();
 
     // Replay of same bundle under a second purchase ID fails closed on L1 duplicate spend!
-    let ctx2 = pos
+    let (ctx2, reqs2) = pos
         .receiver
-        .begin_checkout_purchase(
+        .prepare_checkout_requests(
             "p-02-dup",
             &pos.bundle_bytes,
+            0,
             pos.now + 60,
+            &HashMap::new(),
             Some(pos.receiver_pw),
         )
         .unwrap();
-    let receipts2 = pos.sign_receipts(&ctx2, &[1, 2]);
+    let receipts2 = pos.sign_chain_receipts(&reqs2[0].1.entries, &ctx2, &[1, 2]);
     match pos.receiver.complete_checkout_purchase(
         "p-02-dup",
         &pos.bundle_bytes,
@@ -566,11 +608,18 @@ fn audit_07_05_restored_backup_invalidates_inflight_checkout_challenges() {
 fn audit_07_06_sealed_verdict_and_gated_replay_checkout() {
     let dir = tempfile::tempdir().unwrap();
     let mut pos = setup_pos_fixture(dir.path());
-    let ctx = pos
+    let (ctx, reqs) = pos
         .receiver
-        .begin_checkout_purchase("p-06", &pos.bundle_bytes, pos.now, Some(pos.receiver_pw))
+        .prepare_checkout_requests(
+            "p-06",
+            &pos.bundle_bytes,
+            0,
+            pos.now,
+            &HashMap::new(),
+            Some(pos.receiver_pw),
+        )
         .unwrap();
-    let receipts = pos.sign_receipts(&ctx, &[1, 2]);
+    let receipts = pos.sign_chain_receipts(&reqs[0].1.entries, &ctx, &[1, 2]);
     let trusted = pos.trusted_all();
     let c1 = pos
         .receiver
@@ -614,17 +663,30 @@ fn audit_07_08_authority_verdict_rejects_missing_quorum_certificate_and_bare_ok(
             w.voucher_store.vouchers.get(&cid).unwrap().voucher.clone()
         })
         .unwrap();
-    let slot = derive_slot(&pos.anchor_id, &[0x11; 32]);
-    let child = [0x22; 32];
+    let expected_hops: Vec<ExpectedHopLock> = v
+        .transactions
+        .iter()
+        .enumerate()
+        .map(|(idx, tx)| {
+            let ds = derive_challenge_tag_bytes(tx).unwrap();
+            let child_lock =
+                human_money_core::services::crypto::decode_bs58_fixed::<32>(&tx.t_id, "t_id")
+                    .unwrap();
+            ExpectedHopLock {
+                slot: derive_slot(&pos.anchor_id, &ds),
+                child_lock,
+                expected_entry_hash: [0x50 + idx as u8; 32],
+            }
+        })
+        .collect();
     let trusted = pos.trusted_all();
 
     // 0 receipts -> Yellow (never auto-releases goods!)
-    let out = evaluate_bundle_checkout(
+    let out = evaluate_voucher_chain_checkout(
         &v,
         &pos.manifest,
-        &slot,
-        &child,
-        &[0x55; 32],
+        &expected_hops,
+        None,
         &[0x33; 32],
         &[],
         human_money_core::CheckoutTrustPolicy {

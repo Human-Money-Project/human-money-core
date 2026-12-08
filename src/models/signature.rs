@@ -346,6 +346,10 @@ impl SigningRequestBundle {
                             e
                         )))
                     })?;
+                    crate::services::l2_gateway::verify_voucher_l2_retention_coverage(
+                        &self.voucher,
+                        manifest,
+                    )?;
                 }
             }
         }

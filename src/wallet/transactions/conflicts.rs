@@ -423,8 +423,9 @@ impl Wallet {
             .push_proven_live_pair([local_fp, competing_fp]);
     }
 
-    /// Verifies a Sync Lock `LockEntry` against every anchored voucher hop in `bundle` and
-    /// applies the canonical upstream conflict + deterministic quarantine path on match.
+    /// Verifies a Sync Lock `LockEntry` against every anchored voucher hop in `bundle` using
+    /// Tier-1 causal conflict verification first (`#2b` — never drops conflicts on poisoned AEAD),
+    /// then runs Tier-2 SST V5 extraction best-effort and quarantines affected local instances.
     pub(crate) fn verify_and_apply_competing_l2_entry_on_bundle(
         &mut self,
         identity: &UserIdentity,
@@ -447,7 +448,22 @@ impl Wallet {
                         .filter(|m| m.verify_anchor_id(&anchor_id).is_ok())
                         .map(|m| m.authority.creator_mig_pub)
                 });
-            for hop_tx in &voucher.transactions {
+            let init_mig_sig = voucher.transactions.first().and_then(|init| {
+                bundle.root_mig_sig_for(&init.t_id).or_else(|| {
+                    self.profile
+                        .l2_root_mig_sigs
+                        .get(&init.t_id)
+                        .and_then(|h| humoco_proto::types::decode_hex_fixed::<64>(h).ok())
+                })
+            });
+            let mut merged_causal = self.profile.l2_causal_outputs.clone();
+            merged_causal.extend(
+                bundle
+                    .causal_outputs
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone())),
+            );
+            for (hop_idx, hop_tx) in voucher.transactions.iter().enumerate() {
                 let Ok(ds_tag) = crate::services::l2_gateway::derive_challenge_tag_bytes(hop_tx)
                 else {
                     continue;
@@ -455,15 +471,30 @@ impl Wallet {
                 if humoco_proto::derive_slot(&anchor_id, &ds_tag) != conflicting_entry.slot {
                     continue;
                 }
-                let Ok(local_t_id) =
-                    crate::services::crypto::decode_bs58_fixed::<32>(&hop_tx.t_id, "hop.t_id")
-                else {
-                    continue;
-                };
-                if conflicting_entry.child_lock == local_t_id {
+                let expected_local_eh = crate::services::l2_gateway::compute_expected_hop_lock(
+                    voucher,
+                    hop_idx,
+                    &merged_causal,
+                    if hop_idx == 0 { init_mig_sig } else { None },
+                )
+                .ok()
+                .map(|h| h.expected_entry_hash);
+                if crate::services::l2_gateway::verify_competing_causal_conflict(
+                    &anchor_id,
+                    &ds_tag,
+                    conflicting_entry,
+                    voucher,
+                    expected_local_eh.as_ref(),
+                    creator_mig_pub.as_ref(),
+                    pow_base_bits,
+                )
+                .is_err()
+                {
                     continue;
                 }
-                let Ok(competing_fp) =
+
+                // Tier 1 passed: run Tier 2 best-effort for SST V5 offender extraction.
+                if let Ok(competing_fp) =
                     crate::services::l2_gateway::verify_competing_entry_and_build_fingerprint(
                         &anchor_id,
                         &ds_tag,
@@ -472,19 +503,84 @@ impl Wallet {
                         creator_mig_pub.as_ref(),
                         pow_base_bits,
                     )
-                else {
-                    continue;
-                };
-
-                let local_fp =
-                    conflict_manager::create_fingerprint_for_transaction(hop_tx, voucher)?;
-                self.apply_l2_upstream_conflict_and_quarantine(
-                    local_fp,
-                    competing_fp,
-                    hop_tx,
-                    voucher,
-                    identity,
-                );
+                {
+                    let local_fp =
+                        conflict_manager::create_fingerprint_for_transaction(hop_tx, voucher)?;
+                    self.apply_l2_upstream_conflict_and_quarantine(
+                        local_fp,
+                        competing_fp,
+                        hop_tx,
+                        voucher,
+                        identity,
+                    );
+                } else {
+                    // #2b: Tier-1 valid causal conflict with unreadable/poisoned AEAD must still
+                    // quarantine every non-finalized local instance carrying `hop_tx.t_id`.
+                    let reason = format!(
+                        "Upstream L2 causal conflict detected on hop {} (Tier-1 competing entry)",
+                        hop_tx.t_id
+                    );
+                    let mut target_lids: Vec<String> = self
+                        .voucher_store
+                        .vouchers
+                        .iter()
+                        .filter_map(|(lid, inst)| {
+                            if inst.voucher.voucher_id != voucher.voucher_id {
+                                return None;
+                            }
+                            let pos = inst
+                                .voucher
+                                .transactions
+                                .iter()
+                                .position(|t| t.t_id == hop_tx.t_id)?;
+                            if self.is_hop_locally_final(&inst.voucher, pos) {
+                                return None;
+                            }
+                            Some(lid.clone())
+                        })
+                        .collect();
+                    target_lids.sort();
+                    for lid in target_lids {
+                        let mut emitted = None;
+                        if let Some(inst_mut) = self.voucher_store.vouchers.get_mut(&lid) {
+                            let transitioned = quarantine_instance_preserving_earliest_hop(
+                                inst_mut,
+                                reason.clone(),
+                                Some(&hop_tx.t_id),
+                            );
+                            if transitioned {
+                                let bff_data = crate::models::wallet_event::EventBffData {
+                                    display_currency: crate::wallet::format_bff_name(
+                                        inst_mut
+                                            .voucher
+                                            .nominal_value
+                                            .abbreviation
+                                            .as_deref()
+                                            .unwrap_or(&inst_mut.voucher.nominal_value.unit),
+                                        inst_mut.voucher.non_redeemable_test_voucher,
+                                    ),
+                                    amount: inst_mut.voucher.nominal_value.amount.clone(),
+                                    is_test_voucher: inst_mut.voucher.non_redeemable_test_voucher,
+                                    counterparty_id: None,
+                                    counterparty_name: None,
+                                };
+                                emitted = Some((
+                                    inst_mut.local_instance_id.clone(),
+                                    inst_mut.voucher.voucher_id.clone(),
+                                    bff_data,
+                                ));
+                            }
+                        }
+                        if let Some((elid, evid, bff)) = emitted {
+                            self.emit_event(
+                                crate::models::wallet_event::WalletEventType::VoucherQuarantined,
+                                &elid,
+                                &evid,
+                                bff,
+                            );
+                        }
+                    }
+                }
                 return Ok(true);
             }
         }

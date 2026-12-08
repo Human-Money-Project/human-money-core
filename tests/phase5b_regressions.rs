@@ -51,7 +51,6 @@ fn make_signed_test_manifest(keys: &[SigningKey; 3]) -> (AnchorManifest, [u8; 32
         revision: 1,
         threshold: 2,
         servers,
-        successors: Vec::new(),
         authority: AnchorAuthority {
             creator_mig_pub: cmig.verifying_key().to_bytes(),
             cosigner_mig_pubs: vec![gmig.verifying_key().to_bytes()],
@@ -502,6 +501,7 @@ fn phase5b_18d_ingress_rejects_offender_before_sidecars() {
         sender_pubkey: [0; 32],
         receiver_pubkey_hash: [0; 32],
         change_pubkey_hash: None,
+        encrypted_payload_hash: [0; 32],
         causal_sig: [0; 64],
     };
     let poisoned_map = BTreeMap::from([("nonexistent-tx-id".to_string(), poisoned_causal)]);

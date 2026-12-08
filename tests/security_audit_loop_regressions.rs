@@ -33,8 +33,8 @@ use human_money_core::services::crypto::{
 use human_money_core::services::dynamic_policy_engine::{DynamicPolicyEngine, PolicyEngineError};
 use human_money_core::services::l2_causality::create_output_proof;
 use human_money_core::services::l2_gateway::{
-    CheckoutTrustPolicy, build_hop_lock_entry, calculate_l2_payload_hash_raw,
-    evaluate_bundle_checkout, sign_root_mig_auth,
+    CheckoutTrustPolicy, ExpectedHopLock, build_hop_lock_entry, calculate_l2_payload_hash_raw,
+    evaluate_voucher_chain_checkout, sign_root_mig_auth,
 };
 use human_money_core::services::l2_rotation::evaluate_cosigner_veto_reason;
 use human_money_core::services::utils::parse_timestamp_ms;
@@ -115,7 +115,6 @@ fn make_test_committee_manifest(
                 NominatedBy::Cosigner(0),
             ),
         ],
-        successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub: cmig.verifying_key().to_bytes(),
             cosigner_mig_pubs: vec![gmig.verifying_key().to_bytes()],
@@ -814,6 +813,77 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
     );
     let wrong_nonce = [0xEE; 32];
 
+    let hop0_child = human_money_core::services::crypto::decode_bs58_fixed::<32>(
+        &received_v.transactions[0].t_id,
+        "init.t_id",
+    )
+    .unwrap();
+    let hop0_slot = derive_slot(&ctx.anchor_id, &hop0_child);
+    let hop0_eh = [0x10; 32];
+    let expected_hops = vec![
+        ExpectedHopLock {
+            slot: hop0_slot,
+            child_lock: hop0_child,
+            expected_entry_hash: hop0_eh,
+        },
+        ExpectedHopLock {
+            slot: ctx.target_slot,
+            child_lock: ctx.target_child_lock,
+            expected_entry_hash: ctx.target_entry_hash,
+        },
+    ];
+    let mk_hop0_r = |key_idx: usize| {
+        let lp = pos.keys[key_idx].verifying_key().to_bytes();
+        let mut r = LockReceipt {
+            kind: LockReceiptKind::FirstWrite,
+            lock_pub: lp,
+            bucket: derive_bucket(&ctx.anchor_id, &lp),
+            slot: hop0_slot,
+            child_lock: hop0_child,
+            entry_hash: hop0_eh,
+            retain_until_quarter: pos.manifest.retain_until_quarter,
+            manifest_revision: pos.manifest.revision,
+            write_seq: 1,
+            bucket_head: [0x11; 32],
+            recipient_nonce: ctx.recipient_nonce,
+            sig: [0; 64],
+        };
+        r.sig = pos.keys[key_idx].sign(&r.digest()).to_bytes();
+        r
+    };
+    let h0_r1 = mk_hop0_r(1);
+    let h0_r2 = mk_hop0_r(2);
+    let guarantor_ids = [ACTORS.male_guarantor.identity.user_id.clone()];
+    // Positive baseline: valid receipts across hop 0 & hop 1 confirm.
+    let base_ok = evaluate_voucher_chain_checkout(
+        received_v,
+        &pos.manifest,
+        &expected_hops,
+        None,
+        &ctx.recipient_nonce,
+        &[
+            h0_r1.clone(),
+            h0_r2.clone(),
+            r1.clone(),
+            pos.sign_receipt(
+                2,
+                &ctx,
+                LockReceiptKind::FirstWrite,
+                ctx.target_child_lock,
+                pos.manifest.retain_until_quarter,
+                ctx.recipient_nonce,
+                1,
+            ),
+        ],
+        CheckoutTrustPolicy {
+            merchant_id: &rec_id,
+            base_trusted_keys: &pos.trusted_all(),
+            independently_pinned_creator_keys: &pos.trusted_all(),
+            trusted_guarantor_ids: &guarantor_ids,
+        },
+    );
+    assert!(matches!(base_ok, L2ProcessingOutcome::Confirmed { .. }));
+
     // Cross-nonce ConflictSeen on slot must Quarantine even alongside 2 valid matching receipts.
     let conflict_r2 = pos.sign_receipt(
         2,
@@ -824,15 +894,13 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
         wrong_nonce,
         1,
     );
-    let guarantor_ids = [ACTORS.male_guarantor.identity.user_id.clone()];
-    let out1 = evaluate_bundle_checkout(
+    let out1 = evaluate_voucher_chain_checkout(
         received_v,
         &pos.manifest,
-        &ctx.target_slot,
-        &ctx.target_child_lock,
-        &ctx.target_entry_hash,
+        &expected_hops,
+        None,
         &ctx.recipient_nonce,
-        &[r0.clone(), r1.clone(), conflict_r2],
+        &[h0_r1.clone(), h0_r2.clone(), r0.clone(), r1.clone(), conflict_r2],
         CheckoutTrustPolicy {
             merchant_id: &rec_id,
             base_trusted_keys: &pos.trusted_all(),
@@ -852,14 +920,13 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
         wrong_nonce,
         1,
     );
-    let out2 = evaluate_bundle_checkout(
+    let out2 = evaluate_voucher_chain_checkout(
         received_v,
         &pos.manifest,
-        &ctx.target_slot,
-        &ctx.target_child_lock,
-        &ctx.target_entry_hash,
+        &expected_hops,
+        None,
         &ctx.recipient_nonce,
-        &[r0.clone(), r1.clone(), wrong_child_r2],
+        &[h0_r1.clone(), h0_r2.clone(), r0.clone(), r1.clone(), wrong_child_r2],
         CheckoutTrustPolicy {
             merchant_id: &rec_id,
             base_trusted_keys: &pos.trusted_all(),
@@ -879,14 +946,13 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
         wrong_nonce,
         1,
     );
-    let out3 = evaluate_bundle_checkout(
+    let out3 = evaluate_voucher_chain_checkout(
         received_v,
         &pos.manifest,
-        &ctx.target_slot,
-        &ctx.target_child_lock,
-        &ctx.target_entry_hash,
+        &expected_hops,
+        None,
         &ctx.recipient_nonce,
-        &[r0.clone(), r1.clone(), bad_ret_r2],
+        &[h0_r1.clone(), h0_r2.clone(), r0.clone(), r1.clone(), bad_ret_r2],
         CheckoutTrustPolicy {
             merchant_id: &rec_id,
             base_trusted_keys: &pos.trusted_all(),
@@ -908,14 +974,13 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
     );
     eq_r1.entry_hash = [0xAA; 32];
     eq_r1.sig = pos.keys[1].sign(&eq_r1.digest()).to_bytes();
-    let out4 = evaluate_bundle_checkout(
+    let out4 = evaluate_voucher_chain_checkout(
         received_v,
         &pos.manifest,
-        &ctx.target_slot,
-        &ctx.target_child_lock,
-        &ctx.target_entry_hash,
+        &expected_hops,
+        None,
         &ctx.recipient_nonce,
-        &[r0, r1, eq_r1],
+        &[h0_r1, h0_r2, r0, r1, eq_r1],
         CheckoutTrustPolicy {
             merchant_id: &rec_id,
             base_trusted_keys: &pos.trusted_all(),
@@ -1146,7 +1211,6 @@ fn a2_4_guarantor_veto_rejects_threshold_reduction() {
             mk_srv(2, NominatedBy::Cosigner(0)),
             mk_srv(3, NominatedBy::Cosigner(0)),
         ],
-        successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub: cmig.verifying_key().to_bytes(),
             cosigner_mig_pubs: vec![gmig.verifying_key().to_bytes()],
@@ -1162,14 +1226,13 @@ fn a2_4_guarantor_veto_rejects_threshold_reduction() {
         to_rev: 2,
         new_threshold: 2, // Reduction below prev_manifest.threshold (3)
         new_servers: rev1.servers.clone(),
-        new_successors: vec![],
         retain_until_quarter: retain_q,
         proposed_at: 1_760_000_100,
         initiator: ProposalInitiator::Creator,
-        proposer_sig: None,
+        proposer_sig: [0u8; 64],
         cosigner_cosigs: Vec::new(),
     };
-    prop.proposer_sig = Some(cmig.sign(&prop.core_digest().unwrap()).to_bytes());
+    prop.proposer_sig = cmig.sign(&prop.core_digest().unwrap()).to_bytes();
 
     let veto = evaluate_cosigner_veto_reason(&rev1, &prop, 0);
     assert!(
@@ -2218,26 +2281,28 @@ fn audit_p9_checkout_accepts_archived_guarantor_claim() {
         .iter()
         .map(|h| LockEntry::from_wire_bytes(&hex::decode(h).unwrap()).unwrap())
         .collect();
-    let last_entry = decoded_entries.last().unwrap();
     let mut receipts = Vec::new();
-    for (idx, sk) in keys.iter().enumerate() {
-        let lock_pub = sk.verifying_key().to_bytes();
-        let mut r = LockReceipt {
-            kind: LockReceiptKind::FirstWrite,
-            lock_pub,
-            bucket: derive_bucket(&ctx.anchor_id, &lock_pub),
-            slot: last_entry.slot,
-            child_lock: last_entry.child_lock,
-            entry_hash: last_entry.entry_hash().unwrap(),
-            retain_until_quarter: manifest.retain_until_quarter,
-            manifest_revision: manifest.revision,
-            write_seq: (idx + 1) as u64,
-            bucket_head: [0x5A; 32],
-            recipient_nonce: ctx.recipient_nonce,
-            sig: [0; 64],
-        };
-        r.sig = sk.sign(&r.digest()).to_bytes();
-        receipts.push(r);
+    for entry in &decoded_entries {
+        let eh = entry.entry_hash().unwrap();
+        for (idx, sk) in keys.iter().enumerate() {
+            let lock_pub = sk.verifying_key().to_bytes();
+            let mut r = LockReceipt {
+                kind: LockReceiptKind::FirstWrite,
+                lock_pub,
+                bucket: derive_bucket(&ctx.anchor_id, &lock_pub),
+                slot: entry.slot,
+                child_lock: entry.child_lock,
+                entry_hash: eh,
+                retain_until_quarter: manifest.retain_until_quarter,
+                manifest_revision: manifest.revision,
+                write_seq: (idx + 1) as u64,
+                bucket_head: [0x5A; 32],
+                recipient_nonce: ctx.recipient_nonce,
+                sig: [0; 64],
+            };
+            r.sig = sk.sign(&r.digest()).to_bytes();
+            receipts.push(r);
+        }
     }
 
     let charlie_id = charlie

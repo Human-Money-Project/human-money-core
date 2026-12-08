@@ -62,7 +62,6 @@ fn make_l2_fixture() -> (AnchorManifest, [u8; 32], Vec<GenesisTicket>) {
                 NominatedBy::Cosigner(0),
             ),
         ],
-        successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub: creator_mig.verifying_key().to_bytes(),
             cosigner_mig_pubs: vec![g_mig.verifying_key().to_bytes()],
@@ -635,7 +634,6 @@ fn p4_10c_restore_backup_includes_preexisting_pending_anchored_voucher_ids() {
             sk_srv.verifying_key().to_bytes(),
             NominatedBy::Creator,
         )],
-        successors: Vec::new(),
         authority: AnchorAuthority {
             creator_mig_pub: sk_srv.verifying_key().to_bytes(),
             cosigner_mig_pubs: Vec::new(),

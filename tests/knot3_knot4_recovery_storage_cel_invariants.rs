@@ -169,7 +169,6 @@ fn mk_test_manifest(
             lock_sk.verifying_key().to_bytes(),
             NominatedBy::Creator,
         )],
-        successors: vec![],
         migration_chain: vec![],
         issued_at_ms: 1_760_000_000_000 + u64::from(seed),
         threshold: 1,
@@ -599,11 +598,13 @@ fn k3_07_checkout_manifest_unbloat_l2_gc_and_16_32_mib_recovery_shrink() {
 
         // 1. Aborted begin_checkout_purchase on unknown anchor never persists into l2_anchor_manifests.
         let anchor_hex = hex::encode(anchor_id);
-        let ctx = buyer
-            .begin_checkout_purchase(
+        let (ctx, reqs) = buyer
+            .prepare_checkout_requests(
                 "p-abort",
                 &sent.bundle_bytes,
+                0,
                 current_unix_timestamp_ms(),
+                &HashMap::new(),
                 Some(pw),
             )
             .unwrap();
@@ -612,26 +613,36 @@ fn k3_07_checkout_manifest_unbloat_l2_gc_and_16_32_mib_recovery_shrink() {
             .unwrap();
 
         // 2. Completing checkout commits the manifest cleanly.
-        let mut receipt = LockReceipt {
-            kind: LockReceiptKind::FirstWrite,
-            lock_pub: lp,
-            bucket: derive_bucket(&anchor_id, &lp),
-            slot: ctx.target_slot,
-            child_lock: ctx.target_child_lock,
-            entry_hash: ctx.target_entry_hash,
-            retain_until_quarter: retain_q,
-            manifest_revision: 1,
-            write_seq: 1,
-            bucket_head: [7; 32],
-            recipient_nonce: ctx.recipient_nonce,
-            sig: [0; 64],
-        };
-        receipt.sig = sk.sign(&receipt.digest()).to_bytes();
+        let receipts: Vec<LockReceipt> = reqs[0]
+            .1
+            .entries
+            .iter()
+            .map(|entry_hex| {
+                let entry =
+                    human_money_core::humoco_proto::LockEntry::from_wire_hex(entry_hex).unwrap();
+                let mut receipt = LockReceipt {
+                    kind: LockReceiptKind::FirstWrite,
+                    lock_pub: lp,
+                    bucket: derive_bucket(&anchor_id, &lp),
+                    slot: entry.slot,
+                    child_lock: entry.child_lock,
+                    entry_hash: entry.entry_hash().unwrap(),
+                    retain_until_quarter: retain_q,
+                    manifest_revision: 1,
+                    write_seq: 1,
+                    bucket_head: [7; 32],
+                    recipient_nonce: ctx.recipient_nonce,
+                    sig: [0; 64],
+                };
+                receipt.sig = sk.sign(&receipt.digest()).to_bytes();
+                receipt
+            })
+            .collect();
         let completion = buyer
             .complete_checkout_purchase(
                 "p-abort",
                 &sent.bundle_bytes,
-                &[receipt],
+                &receipts,
                 &[lp],
                 &[lp],
                 &[],

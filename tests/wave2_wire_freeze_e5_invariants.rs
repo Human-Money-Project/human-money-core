@@ -598,7 +598,6 @@ fn setup_l2_anchored_alice(
             lock_sk.verifying_key().to_bytes(),
             NominatedBy::Creator,
         )],
-        successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub,
             cosigner_mig_pubs: vec![g_mig_pub],

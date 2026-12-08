@@ -528,64 +528,125 @@ impl Wallet {
             commit_opt
         };
 
-        l2_gateway::verify_lock_entry_proof(
-            entry,
-            &anchor_id,
-            &ds_tag_bytes,
-            &expected_l2_voucher_id,
-            creator_mig_pub.as_ref(),
-            expected_sender.as_ref(),
-            pow_base_bits,
-            genesis_del,
-            expected_commitment_hash,
-            instance.voucher.non_redeemable_test_voucher,
-        )?;
-
         let local_hop_t_id =
             crate::services::crypto::decode_bs58_fixed::<32>(&hop_tx.t_id, "hop_tx.t_id")?;
-        if entry.child_lock != local_hop_t_id {
-            let competing_fp = l2_gateway::verify_competing_entry_and_build_fingerprint(
+        let init_mig_sig = if hop_index == 0 {
+            instance
+                .voucher
+                .transactions
+                .first()
+                .and_then(|init| self.profile.l2_root_mig_sigs.get(&init.t_id))
+                .and_then(|h| humoco_proto::types::decode_hex_fixed::<64>(h).ok())
+        } else {
+            None
+        };
+        let expected_local_eh = l2_gateway::compute_expected_hop_lock(
+            &instance.voucher,
+            hop_index,
+            &self.profile.l2_causal_outputs,
+            init_mig_sig,
+        )
+        .ok()
+        .map(|h| h.expected_entry_hash);
+        let entry_eh = entry.entry_hash().map_err(|e| {
+            VoucherCoreError::Validation(crate::error::ValidationError::SecurityViolation(
+                e.into(),
+            ))
+        })?;
+        let is_competing = entry.child_lock != local_hop_t_id
+            || expected_local_eh.is_some_and(|exp| exp != entry_eh);
+
+        if is_competing {
+            // #2b: Tier-1 causal verification MUST run before AEAD decryption so a competing
+            // LockEntry with a poisoned/unreadable AEAD payload still quarantines immediately.
+            l2_gateway::verify_competing_causal_conflict(
+                &anchor_id,
+                &ds_tag_bytes,
+                entry,
+                &instance.voucher,
+                expected_local_eh.as_ref(),
+                creator_mig_pub.as_ref(),
+                pow_base_bits,
+            )?;
+            if let Ok(competing_fp) = l2_gateway::verify_competing_entry_and_build_fingerprint(
                 &anchor_id,
                 &ds_tag_bytes,
                 entry,
                 &instance.voucher,
                 creator_mig_pub.as_ref(),
                 pow_base_bits,
-            )?;
-            let local_fp = crate::services::conflict_manager::create_fingerprint_for_transaction(
-                &hop_tx,
-                &instance.voucher,
-            )?;
-            self.apply_l2_upstream_conflict_and_quarantine(
-                local_fp,
-                competing_fp,
-                &hop_tx,
-                &instance.voucher,
-                identity,
-            );
-            if !self.is_hop_locally_final(&instance.voucher, hop_index)
-                && !matches!(
-                    self.voucher_store
-                        .vouchers
-                        .get(&local_id)
-                        .map(|v| &v.status),
-                    Some(VoucherStatus::Quarantined { .. })
-                )
-            {
-                self.update_voucher_status(
-                    &local_id,
-                    VoucherStatus::Quarantined {
-                        reason: format!(
-                            "Upstream double-spend detected via Sync Lock entry at hop {hop_index}"
-                        ),
-                        conflict_tx_id: Some(hop_tx.t_id.clone()),
-                    },
+            ) {
+                let local_fp = crate::services::conflict_manager::create_fingerprint_for_transaction(
+                    &hop_tx,
+                    &instance.voucher,
+                )?;
+                self.apply_l2_upstream_conflict_and_quarantine(
+                    local_fp,
+                    competing_fp,
+                    &hop_tx,
+                    &instance.voucher,
+                    identity,
                 );
+            }
+            if !self.is_hop_locally_final(&instance.voucher, hop_index) {
+                let mut emitted = None;
+                if let Some(inst_mut) = self.voucher_store.vouchers.get_mut(&local_id) {
+                    let transitioned =
+                        crate::wallet::transactions::conflicts::quarantine_instance_preserving_earliest_hop(
+                            inst_mut,
+                            format!(
+                                "Upstream double-spend detected via Sync Lock entry at hop {hop_index}"
+                            ),
+                            Some(&hop_tx.t_id),
+                        );
+                    if transitioned {
+                        let bff_data = crate::models::wallet_event::EventBffData {
+                            display_currency: crate::wallet::format_bff_name(
+                                inst_mut
+                                    .voucher
+                                    .nominal_value
+                                    .abbreviation
+                                    .as_deref()
+                                    .unwrap_or(&inst_mut.voucher.nominal_value.unit),
+                                inst_mut.voucher.non_redeemable_test_voucher,
+                            ),
+                            amount: inst_mut.voucher.nominal_value.amount.clone(),
+                            is_test_voucher: inst_mut.voucher.non_redeemable_test_voucher,
+                            counterparty_id: None,
+                            counterparty_name: None,
+                        };
+                        emitted = Some((
+                            inst_mut.local_instance_id.clone(),
+                            inst_mut.voucher.voucher_id.clone(),
+                            bff_data,
+                        ));
+                    }
+                }
+                if let Some((elid, evid, bff)) = emitted {
+                    self.emit_event(
+                        crate::models::wallet_event::WalletEventType::VoucherQuarantined,
+                        &elid,
+                        &evid,
+                        bff,
+                    );
+                }
             }
             Ok(VoucherReconciliationResult::ConflictDetected {
                 conflicting_entry: entry.clone(),
             })
         } else {
+            l2_gateway::verify_lock_entry_proof(
+                entry,
+                &anchor_id,
+                &ds_tag_bytes,
+                &expected_l2_voucher_id,
+                creator_mig_pub.as_ref(),
+                expected_sender.as_ref(),
+                pow_base_bits,
+                genesis_del,
+                expected_commitment_hash,
+                instance.voucher.non_redeemable_test_voucher,
+            )?;
             Ok(VoucherReconciliationResult::UnspentSafe)
         }
     }
@@ -645,7 +706,6 @@ mod block_3e_tests {
                     NominatedBy::Creator,
                 ),
             ],
-            successors: vec![],
             authority: AnchorAuthority {
                 creator_mig_pub: creator_sk.verifying_key().to_bytes(),
                 cosigner_mig_pubs: vec![],
@@ -753,7 +813,6 @@ mod block_3e_tests {
                     NominatedBy::Creator,
                 ),
             ],
-            successors: vec![],
             authority: AnchorAuthority {
                 creator_mig_pub: creator_sk.verifying_key().to_bytes(),
                 cosigner_mig_pubs: vec![],

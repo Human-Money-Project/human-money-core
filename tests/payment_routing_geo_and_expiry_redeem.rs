@@ -1683,7 +1683,6 @@ fn setup_time_firewall_l2_fixture() -> TimeFirewallL2Fixture {
             srv_sk.verifying_key().to_bytes(),
             NominatedBy::Creator,
         )],
-        successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub: creator_mig.verifying_key().to_bytes(),
             cosigner_mig_pubs: vec![g_mig.verifying_key().to_bytes()],

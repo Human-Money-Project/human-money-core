@@ -370,8 +370,6 @@ impl AppService {
             .get(&root.t_id)
             .map(|v| v.as_slice())
             .unwrap_or(&[]);
-        let first_unconfirmed =
-            l2_gateway::first_unconfirmed_hop_index(&instance.voucher, manifest, qcs)?;
         let root_mig_sig = wallet
             .profile
             .l2_root_mig_sigs
@@ -379,9 +377,9 @@ impl AppService {
             .map(|h| humoco_proto::types::decode_hex_fixed::<64>(h))
             .transpose()
             .map_err(|e| Error::Crypto(e.into()))?;
-        let entries = l2_gateway::build_voucher_lock_batch_prefer_hop0(
+        let entries = l2_gateway::build_voucher_lock_batch(
             &instance.voucher,
-            first_unconfirmed,
+            0,
             &wallet.profile.l2_causal_outputs,
             root_mig_sig,
             pow_base_bits,

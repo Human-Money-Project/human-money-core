@@ -287,15 +287,13 @@ pub enum VoucherReconciliationResult {
 
 /// Per-voucher Green checkout receipts + local trust policy evaluated atomically inside
 /// `AppService::receive_bundle_with_companions` to establish Pool-2 finality BEFORE conflict
-/// detection runs.
+/// detection runs. Target `(slot, child_lock, entry_hash)` for every hop `0..=k` is derived
+/// deterministically inside Core from the voucher deed and verified sidecars (#4b).
 #[derive(Debug)]
 pub struct ReceiveGreenCheckout<'a> {
     pub voucher_init_t_id: &'a str,
     pub voucher_tip_t_id: &'a str,
     pub manifest: &'a AnchorManifest,
-    pub target_slot: &'a [u8; 32],
-    pub target_child_lock: &'a [u8; 32],
-    pub target_entry_hash: &'a [u8; 32],
     pub expected_recipient_nonce: &'a [u8; 32],
     pub receipts: &'a [LockReceipt],
     pub base_trusted_servers: &'a [LockPubKey],

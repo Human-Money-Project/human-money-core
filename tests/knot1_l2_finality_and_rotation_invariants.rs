@@ -40,8 +40,8 @@ use human_money_core::services::crypto::{
 };
 use human_money_core::services::l2_causality::create_output_proof;
 use human_money_core::services::l2_gateway::{
-    CheckoutTrustPolicy, build_hop_lock_entry, collect_green_finalized_hops,
-    evaluate_bundle_checkout, merge_quorum_certificates, sign_root_mig_auth,
+    CheckoutTrustPolicy, ExpectedHopLock, build_hop_lock_entry, evaluate_voucher_chain_checkout,
+    expected_hops_to_finalized_map, merge_quorum_certificates, sign_root_mig_auth,
 };
 use human_money_core::services::l2_rotation::{
     assemble_migrated_manifest, cosign_proposal_as_cosigner, evaluate_cosigner_veto_reason,
@@ -145,7 +145,6 @@ fn build_anchored_committee(
         revision: 1,
         threshold,
         servers,
-        successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub,
             cosigner_mig_pubs: cosigner_mig_pub.into_iter().collect(),
@@ -582,8 +581,12 @@ fn k1_01_descendant_hop2_finality_does_not_suppress_ancestor_hop1_proof() {
             )
             .unwrap_err();
         assert!(
-            matches!(err, VoucherCoreError::VoucherInQuarantine),
-            "hop-2 finality must not hide hop-1 fraud proof, got {err:?}"
+            matches!(
+                err,
+                VoucherCoreError::Validation(ValidationError::SecurityViolation(ref msg))
+                    if msg.contains("Ancestor hop 0")
+            ),
+            "Law 2: hop-2-only receipts without confirmed ancestors must fail before L1 import, got {err:?}"
         );
 
         let all_hops = sign_all_slot_receipts(
@@ -1333,14 +1336,13 @@ fn k1_08_evaluate_checkout_heals_historical_rev1_and_quarantines_rev1_equivocati
                 rev1.servers[1].clone(),
                 mk_server(3, &s3, NominatedBy::Cosigner(0)),
             ],
-            new_successors: vec![],
             retain_until_quarter: retain_q,
             proposed_at: 1_760_000_100,
             initiator: ProposalInitiator::Creator,
-            proposer_sig: None,
+            proposer_sig: [0u8; 64],
             cosigner_cosigs: vec![],
         };
-        p.proposer_sig = Some(cmig.sign(&p.core_digest().unwrap()).to_bytes());
+        p.proposer_sig = cmig.sign(&p.core_digest().unwrap()).to_bytes();
         cosign_proposal_as_cosigner(&mut p, &rev1, 0, &gmig).unwrap();
         let ph = p.core_digest().unwrap();
         let empty =
@@ -1457,32 +1459,39 @@ fn k1_08_evaluate_checkout_heals_historical_rev1_and_quarantines_rev1_equivocati
                 nonce,
             ),
         ];
+        let expected_hops = vec![
+            ExpectedHopLock {
+                slot: e0.slot,
+                child_lock: e0.child_lock,
+                expected_entry_hash: e0.entry_hash().unwrap(),
+            },
+            ExpectedHopLock {
+                slot: e1.slot,
+                child_lock: e1.child_lock,
+                expected_entry_hash: e1.entry_hash().unwrap(),
+            },
+        ];
+        // B2 / Law 2: historical rev-1 receipts on e0.slot must NOT confirm under active rev-2.
         assert!(matches!(
-            evaluate_bundle_checkout(
-                &v_spent,
-                &rev2,
-                &e1.slot,
-                &e1.child_lock,
-                &e1.entry_hash().unwrap(),
-                &nonce,
-                &good,
-                policy
-            ),
+            evaluate_voucher_chain_checkout(&v_spent, &rev2, &expected_hops, None, &nonce, &good, policy),
+            L2ProcessingOutcome::Yellow { .. }
+        ));
+        // Active rev-2 receipts across e0 & e1 confirm Green and produce finalized entries for both hops.
+        let good_rev2 = vec![
+            sign_slot_receipt(&s2, &anchor_id, retain_q, 2, e0.slot, e0.child_lock, e0.entry_hash().unwrap(), nonce),
+            sign_slot_receipt(&s3, &anchor_id, retain_q, 2, e0.slot, e0.child_lock, e0.entry_hash().unwrap(), nonce),
+            sign_slot_receipt(&s2, &anchor_id, retain_q, 2, e1.slot, e1.child_lock, e1.entry_hash().unwrap(), nonce),
+            sign_slot_receipt(&s3, &anchor_id, retain_q, 2, e1.slot, e1.child_lock, e1.entry_hash().unwrap(), nonce),
+        ];
+        assert!(matches!(
+            evaluate_voucher_chain_checkout(&v_spent, &rev2, &expected_hops, None, &nonce, &good_rev2, policy),
             L2ProcessingOutcome::Confirmed { .. }
         ));
-        let healed = collect_green_finalized_hops(
-            &v_spent,
-            &rev2,
-            &e1.slot,
-            &e1.child_lock,
-            &e1.entry_hash().unwrap(),
-            &good,
-            policy,
-        );
+        let finalized_map = expected_hops_to_finalized_map(&expected_hops);
         assert!(
-            healed.contains(&(e1.slot, e1.child_lock, e1.entry_hash().unwrap()))
-                && healed.contains(&(e0.slot, e0.child_lock, e0.entry_hash().unwrap())),
-            "historical rev-1 Green receipts must heal ancestor e0.slot"
+            finalized_map.contains_key(&hex::encode(e1.slot))
+                && finalized_map.contains_key(&hex::encode(e0.slot)),
+            "expected_hops_to_finalized_map must record both hops"
         );
 
         let mut bad = good;
@@ -1490,16 +1499,7 @@ fn k1_08_evaluate_checkout_heals_historical_rev1_and_quarantines_rev1_equivocati
             &s1, &anchor_id, retain_q, 1, e0.slot, [0xFE; 32], [0xFD; 32], nonce,
         ));
         assert!(matches!(
-            evaluate_bundle_checkout(
-                &v_spent,
-                &rev2,
-                &e1.slot,
-                &e1.child_lock,
-                &e1.entry_hash().unwrap(),
-                &nonce,
-                &bad,
-                policy
-            ),
+            evaluate_voucher_chain_checkout(&v_spent, &rev2, &expected_hops, None, &nonce, &bad, policy),
             L2ProcessingOutcome::Quarantined { .. }
         ));
     });
@@ -1553,31 +1553,38 @@ fn k1_m1_sockpuppet_guarantor_stays_yellow_while_trusted_guarantor_confirms() {
         let causal = open_and_verify_bundle(&bob_real, &bundle)
             .unwrap()
             .causal_outputs;
+        let rms = compute_root_mig_sig(&v0, &cmig);
+        let e0 = build_hop_lock_entry(&v_spent, 0, &causal, Some(rms), 0).unwrap();
         let e1 = build_hop_lock_entry(&v_spent, 1, &causal, None, 0).unwrap();
+        let expected_hops = vec![
+            ExpectedHopLock {
+                slot: e0.slot,
+                child_lock: e0.child_lock,
+                expected_entry_hash: e0.entry_hash().unwrap(),
+            },
+            ExpectedHopLock {
+                slot: e1.slot,
+                child_lock: e1.child_lock,
+                expected_entry_hash: e1.entry_hash().unwrap(),
+            },
+        ];
         let nonce = [0x77; 32];
-        let rcpts: Vec<_> = sks
+        let rcpts: Vec<_> = [&e0, &e1]
             .iter()
-            .map(|sk| {
-                sign_slot_receipt(
-                    sk,
-                    &anchor_id,
-                    retain_q,
-                    1,
-                    e1.slot,
-                    e1.child_lock,
-                    e1.entry_hash().unwrap(),
-                    nonce,
-                )
+            .flat_map(|e| {
+                let eh = e.entry_hash().unwrap();
+                sks.iter().map(move |sk| {
+                    sign_slot_receipt(sk, &anchor_id, retain_q, 1, e.slot, e.child_lock, eh, nonce)
+                })
             })
             .collect();
         let trusted: Vec<LockPubKey> = sks.iter().map(|k| k.verifying_key().to_bytes()).collect();
 
-        let untrusted = evaluate_bundle_checkout(
+        let untrusted = evaluate_voucher_chain_checkout(
             &v_spent,
             &manifest,
-            &e1.slot,
-            &e1.child_lock,
-            &e1.entry_hash().unwrap(),
+            &expected_hops,
+            None,
             &nonce,
             &rcpts,
             CheckoutTrustPolicy {
@@ -1591,12 +1598,11 @@ fn k1_m1_sockpuppet_guarantor_stays_yellow_while_trusted_guarantor_confirms() {
         );
         assert!(matches!(untrusted, L2ProcessingOutcome::Yellow { .. }));
 
-        let confirmed = evaluate_bundle_checkout(
+        let confirmed = evaluate_voucher_chain_checkout(
             &v_spent,
             &manifest,
-            &e1.slot,
-            &e1.child_lock,
-            &e1.entry_hash().unwrap(),
+            &expected_hops,
+            None,
             &nonce,
             &rcpts,
             CheckoutTrustPolicy {
@@ -1638,11 +1644,10 @@ fn k1_m2_cosign_and_veto_reject_wrong_anchor_id_without_mutating_proposal() {
             to_rev: 2,
             new_threshold: 2,
             new_servers: prev.servers.clone(),
-            new_successors: vec![],
             retain_until_quarter: retain_q,
             proposed_at: 1_760_000_200,
             initiator: ProposalInitiator::Creator,
-            proposer_sig: None,
+            proposer_sig: [0u8; 64],
             cosigner_cosigs: vec![],
         };
         let veto = evaluate_cosigner_veto_reason(&prev, &prop, 0);
@@ -1777,9 +1782,6 @@ fn k1_09_receive_bundle_with_green_checkout_sets_pool2_before_conflict_check() {
             voucher_init_t_id: &v_win.transactions[0].t_id,
             voucher_tip_t_id: &v_win.transactions.last().unwrap().t_id,
             manifest: &manifest,
-            target_slot: &e3.slot,
-            target_child_lock: &e3.child_lock,
-            target_entry_hash: &e3.entry_hash().unwrap(),
             expected_recipient_nonce: &nonce,
             receipts: &rcpts,
             base_trusted_servers: &trusted,

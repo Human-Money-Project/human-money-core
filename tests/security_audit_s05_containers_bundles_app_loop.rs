@@ -583,7 +583,6 @@ fn make_test_manifest_and_tickets(
         revision: 1,
         threshold: 2,
         servers,
-        successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub,
             cosigner_mig_pubs: vec![guarantor_mig_pub],
@@ -632,7 +631,6 @@ fn build_signed_rev2_manifest(
         prev,
         prev.threshold,
         servers_b,
-        vec![],
         ts_secs,
         mig_sk,
     )
@@ -826,7 +824,6 @@ fn s05_q1_access_mode_gates_and_root_mig_sig_verification() {
         revision: 1,
         threshold: 2,
         servers,
-        successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub: mig_sk.verifying_key().to_bytes(),
             cosigner_mig_pubs: vec![SigningKey::from_bytes(&[85; 32]).verifying_key().to_bytes()],

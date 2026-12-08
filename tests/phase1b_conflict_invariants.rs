@@ -223,7 +223,6 @@ fn build_l2_committee_env(
                 NominatedBy::Cosigner(0),
             ),
         ],
-        successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub: cmig.verifying_key().to_bytes(),
             cosigner_mig_pubs: vec![gmig.verifying_key().to_bytes()],
@@ -266,18 +265,21 @@ fn build_l2_committee_env(
 fn sign_checkout_receipts(
     keys: &[SigningKey; 3],
     ctx: &CheckoutChallengeContext,
+    entries: &[String],
 ) -> Vec<LockReceipt> {
-    keys[1..3]
-        .iter()
-        .map(|sk| {
+    let mut out = Vec::new();
+    for entry_hex in entries {
+        let entry = human_money_core::humoco_proto::LockEntry::from_wire_hex(entry_hex).unwrap();
+        let entry_hash = entry.entry_hash().unwrap();
+        for sk in &keys[1..3] {
             let lp = sk.verifying_key().to_bytes();
             let mut r = LockReceipt {
                 kind: LockReceiptKind::FirstWrite,
                 lock_pub: lp,
                 bucket: derive_bucket(&ctx.anchor_id, &lp),
-                slot: ctx.target_slot,
-                child_lock: ctx.target_child_lock,
-                entry_hash: ctx.target_entry_hash,
+                slot: entry.slot,
+                child_lock: entry.child_lock,
+                entry_hash,
                 retain_until_quarter: ctx.manifest.retain_until_quarter,
                 manifest_revision: ctx.manifest.revision,
                 write_seq: 1,
@@ -286,9 +288,10 @@ fn sign_checkout_receipts(
                 sig: [0; 64],
             };
             r.sig = sk.sign(&r.digest()).to_bytes();
-            r
-        })
-        .collect()
+            out.push(r);
+        }
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -521,11 +524,11 @@ fn test_3a_stealth_foreign_l2_conflict_exposes_offender_while_self_clone_stays_c
 
         // Bob settles bundle_a on L2 (obtaining FirstWrite LockEntry for tx_A)
         let now_ms = 1_760_000_000_000u64;
-        let ctx_a = bob
-            .begin_checkout_purchase("p-a", &bundle_a, now_ms, Some(pw))
+        let (ctx_a, reqs_a) = bob
+            .prepare_checkout_requests("p-a", &bundle_a, 0, now_ms, &HashMap::new(), Some(pw))
             .unwrap();
         let trusted: Vec<LockPubKey> = keys.iter().map(|k| k.verifying_key().to_bytes()).collect();
-        let receipts_a = sign_checkout_receipts(&keys, &ctx_a);
+        let receipts_a = sign_checkout_receipts(&keys, &ctx_a, &reqs_a[0].1.entries);
         bob.complete_checkout_purchase(
             "p-a",
             &bundle_a,
@@ -666,11 +669,11 @@ fn test_3b_honest_l2_qc_winner_survives_competing_conflict_and_stays_spendable()
 
         // Alice settles bundle_a with Q=2/3 L2 QC
         let now_ms = 1_760_000_000_000u64;
-        let ctx_a = alice
-            .begin_checkout_purchase("p-alice", &bundle_a, now_ms, Some(pw))
+        let (ctx_a, reqs_a) = alice
+            .prepare_checkout_requests("p-alice", &bundle_a, 0, now_ms, &HashMap::new(), Some(pw))
             .unwrap();
         let trusted: Vec<LockPubKey> = keys.iter().map(|k| k.verifying_key().to_bytes()).collect();
-        let receipts_a = sign_checkout_receipts(&keys, &ctx_a);
+        let receipts_a = sign_checkout_receipts(&keys, &ctx_a, &reqs_a[0].1.entries);
         alice
             .complete_checkout_purchase(
                 "p-alice",

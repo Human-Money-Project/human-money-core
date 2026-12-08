@@ -600,7 +600,6 @@ mod tests {
                 revision: 1,
                 threshold: 1,
                 servers: vec![],
-                successors: vec![],
                 authority: AnchorAuthority {
                     creator_mig_pub: [0u8; 32],
                     cosigner_mig_pubs: vec![],

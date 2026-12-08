@@ -28,8 +28,8 @@ use human_money_core::services::crypto::{
 };
 use human_money_core::services::l2_causality::create_output_proof;
 use human_money_core::services::l2_gateway::{
-    CheckoutTrustPolicy, TRAP_NONE_PLACEHOLDER, build_hop_lock_entry,
-    calculate_l2_payload_hash_raw, evaluate_bundle_checkout, merge_quorum_certificates,
+    CheckoutTrustPolicy, ExpectedHopLock, TRAP_NONE_PLACEHOLDER, build_hop_lock_entry,
+    calculate_l2_payload_hash_raw, evaluate_voucher_chain_checkout, merge_quorum_certificates,
     privacy_guard_commitment, sign_root_mig_auth,
 };
 use human_money_core::services::l2_rotation::{
@@ -169,7 +169,6 @@ fn build_committee_with_sks(
         revision: 1,
         threshold,
         servers,
-        successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub: cmig.verifying_key().to_bytes(),
             cosigner_mig_pubs: vec![gmig.verifying_key().to_bytes()],
@@ -213,14 +212,13 @@ fn rotate_rev1_to_rev2(
         to_rev: 2,
         new_threshold: 2,
         new_servers,
-        new_successors: vec![],
         retain_until_quarter: retain_q,
         proposed_at: 1_760_000_100,
         initiator: ProposalInitiator::Creator,
-        proposer_sig: None,
+        proposer_sig: [0u8; 64],
         cosigner_cosigs: vec![],
     };
-    p.proposer_sig = Some(cmig.sign(&p.core_digest().unwrap()).to_bytes());
+    p.proposer_sig = cmig.sign(&p.core_digest().unwrap()).to_bytes();
     cosign_proposal_as_cosigner(&mut p, rev1, 0, gmig).unwrap();
     let ph = p.core_digest().unwrap();
     let empty = compute_import_union_state_hash(&anchor_id, 2, None, &Default::default()).unwrap();
@@ -941,12 +939,28 @@ fn f2_cross_revision_conflicting_qcs_rejected_in_merge_and_checkout() {
             independently_pinned_creator_keys: &[],
             trusted_guarantor_ids: &gids,
         };
-        let outcome = evaluate_bundle_checkout(
+        let expected_hops = vec![
+            ExpectedHopLock {
+                slot: e0.slot,
+                child_lock: e0.child_lock,
+                expected_entry_hash: e0.entry_hash().unwrap(),
+            },
+            ExpectedHopLock {
+                slot: e1.slot,
+                child_lock: e1.child_lock,
+                expected_entry_hash: e1.entry_hash().unwrap(),
+            },
+            ExpectedHopLock {
+                slot: e2.slot,
+                child_lock: e2.child_lock,
+                expected_entry_hash: e2.entry_hash().unwrap(),
+            },
+        ];
+        let outcome = evaluate_voucher_chain_checkout(
             &v2,
             &rev2,
-            &e2.slot,
-            &e2.child_lock,
-            &e2.entry_hash().unwrap(),
+            &expected_hops,
+            None,
             &nonce,
             &receipts,
             policy,
@@ -1006,12 +1020,11 @@ fn f2_cross_revision_conflicting_qcs_rejected_in_merge_and_checkout() {
                 nonce,
             ));
         }
-        let outcome_no_cs = evaluate_bundle_checkout(
+        let outcome_no_cs = evaluate_voucher_chain_checkout(
             &v2,
             &rev2,
-            &e2.slot,
-            &e2.child_lock,
-            &e2.entry_hash().unwrap(),
+            &expected_hops,
+            None,
             &nonce,
             &cross_no_cs,
             policy,
@@ -1047,12 +1060,11 @@ fn f2_cross_revision_conflicting_qcs_rejected_in_merge_and_checkout() {
             ),
         ];
         clean_cross.extend(cross_no_cs.into_iter().skip(2));
-        let ok_outcome = evaluate_bundle_checkout(
+        let ok_outcome = evaluate_voucher_chain_checkout(
             &v2,
             &rev2,
-            &e2.slot,
-            &e2.child_lock,
-            &e2.entry_hash().unwrap(),
+            &expected_hops,
+            None,
             &nonce,
             &clean_cross,
             policy,
@@ -1340,9 +1352,6 @@ fn f6_receive_bundle_with_companions_propagates_manifest_conflict_error() {
             voucher_init_t_id: &v0.transactions[0].t_id,
             voucher_tip_t_id: &v1.transactions.last().unwrap().t_id,
             manifest: &rev2_b,
-            target_slot: &e1.slot,
-            target_child_lock: &e1.child_lock,
-            target_entry_hash: &e1.entry_hash().unwrap(),
             expected_recipient_nonce: &nonce,
             receipts: &rcpts,
             base_trusted_servers: &trusted,

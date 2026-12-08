@@ -271,7 +271,6 @@ fn p3_9c_delete_incomplete_voucher_leaves_no_orphan_init_fp() {
             s1.verifying_key().to_bytes(),
             humoco_proto::NominatedBy::Creator,
         )],
-        successors: vec![],
         authority: humoco_proto::AnchorAuthority {
             creator_mig_pub: cmig.verifying_key().to_bytes(),
             cosigner_mig_pubs: vec![],

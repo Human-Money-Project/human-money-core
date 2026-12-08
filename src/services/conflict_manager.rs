@@ -67,8 +67,8 @@ pub enum ForeignGossipOutcome {
     Inserted,
     /// Second valid distinct trace for an existing `ForkKey` — triggers immediate SST-V5 extraction.
     Collision {
-        existing: TransactionFingerprint,
-        incoming: TransactionFingerprint,
+        existing: Box<TransactionFingerprint>,
+        incoming: Box<TransactionFingerprint>,
     },
 }
 
@@ -102,8 +102,8 @@ pub fn insert_foreign_gossip_trace(
         }
         let existing = gossip_cache.foreign_traces[pos].clone();
         return ForeignGossipOutcome::Collision {
-            existing,
-            incoming: fp,
+            existing: Box::new(existing),
+            incoming: Box::new(fp),
         };
     }
 

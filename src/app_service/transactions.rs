@@ -385,7 +385,7 @@ impl AppService {
         let anchor_id = manifest
             .rev1_anchor_id()
             .map_err(|e| Error::Validation(ValidationError::SecurityViolation(e.into())))?;
-        let mut seen_lock_pubs = std::collections::HashSet::with_capacity(genesis_tickets.len());
+        let mut seen_ticket_keys = std::collections::HashSet::with_capacity(genesis_tickets.len());
         for ticket in &genesis_tickets {
             if !ticket.verify()
                 || ticket.anchor_id != anchor_id
@@ -394,7 +394,11 @@ impl AppService {
                     .servers
                     .iter()
                     .any(|srv| srv.lock_pub == ticket.lock_pub)
-                || !seen_lock_pubs.insert(ticket.lock_pub)
+                || !seen_ticket_keys.insert((
+                    ticket.anchor_id,
+                    ticket.lock_pub,
+                    ticket.bound_root_slot,
+                ))
             {
                 return Err(Error::Validation(ValidationError::SecurityViolation(
                     "invalid GenesisTicket for AnchorManifest".into(),
@@ -432,10 +436,24 @@ impl AppService {
                     .l2_anchor_nonces
                     .insert(anchor_hex.clone(), nh.clone());
             }
-            wallet
+            let stored = wallet
                 .profile
                 .l2_genesis_tickets
-                .insert(anchor_hex.clone(), genesis_tickets.clone());
+                .entry(anchor_hex.clone())
+                .or_default();
+            for ticket in &genesis_tickets {
+                if let Some(existing) = stored.iter_mut().find(|e| {
+                    e.anchor_id == ticket.anchor_id
+                        && e.lock_pub == ticket.lock_pub
+                        && e.bound_root_slot == ticket.bound_root_slot
+                }) {
+                    if ticket.issued_at >= existing.issued_at {
+                        *existing = ticket.clone();
+                    }
+                } else {
+                    stored.push(ticket.clone());
+                }
+            }
             TransactionOutcome::Commit(anchor_id)
         })
     }
@@ -1078,11 +1096,22 @@ impl AppService {
                                 crate::error::ValidationError::InvalidL2Proof,
                             ));
                         };
+                        let resolved_manifest = match temp_wallet
+                            .resolve_and_verify_voucher_manifest(voucher, Some(gc.manifest), true)
+                        {
+                            Ok(Some(m)) => m,
+                            Ok(None) => {
+                                return TransactionOutcome::Rollback(Error::Validation(
+                                    crate::error::ValidationError::InvalidL2Proof,
+                                ));
+                            }
+                            Err(e) => return TransactionOutcome::Rollback(e),
+                        };
                         let sidecars =
                             crate::services::l2_gateway::merge_verified_voucher_l2_sidecars(
                                 voucher,
                                 &anchor_id,
-                                gc.manifest,
+                                &resolved_manifest,
                                 &opened,
                                 Some(&temp_wallet.profile),
                             );
@@ -1095,6 +1124,14 @@ impl AppService {
                                 ),
                             );
                         }
+                        let expected_hops = match crate::services::l2_gateway::compute_voucher_expected_hop_locks(
+                            voucher,
+                            &sidecars.causal_outputs,
+                            sidecars.init_mig_sig,
+                        ) {
+                            Ok(h) => h,
+                            Err(e) => return TransactionOutcome::Rollback(e),
+                        };
                         let mut eval_receipts = gc.receipts.to_vec();
                         eval_receipts.extend(sidecars.all_slot_receipts);
                         for qc in sidecars.quorum_certificates {
@@ -1106,12 +1143,14 @@ impl AppService {
                             independently_pinned_creator_keys: gc.independently_pinned_creator_keys,
                             trusted_guarantor_ids: gc.trusted_guarantor_ids,
                         };
-                        match crate::services::l2_gateway::evaluate_bundle_checkout(
+                        match crate::services::l2_gateway::evaluate_voucher_chain_checkout(
                             voucher,
-                            gc.manifest,
-                            gc.target_slot,
-                            gc.target_child_lock,
-                            gc.target_entry_hash,
+                            &resolved_manifest,
+                            &expected_hops,
+                            temp_wallet
+                                .profile
+                                .l2_finalized_hops
+                                .get(gc.voucher_init_t_id),
                             gc.expected_recipient_nonce,
                             &eval_receipts,
                             policy,
@@ -1120,31 +1159,10 @@ impl AppService {
                                 quorum_certificates,
                             } => {
                                 extra_qcs.extend(quorum_certificates);
-                                let fin_hops =
-                                    crate::services::l2_gateway::collect_green_finalized_hops(
-                                        voucher,
-                                        gc.manifest,
-                                        gc.target_slot,
-                                        gc.target_child_lock,
-                                        gc.target_entry_hash,
-                                        &eval_receipts,
-                                        policy,
+                                let hop_map =
+                                    crate::services::l2_gateway::expected_hops_to_finalized_map(
+                                        &expected_hops,
                                     );
-                                let hop_map: std::collections::BTreeMap<
-                                    String,
-                                    crate::models::profile::FinalizedHopEntry,
-                                > = fin_hops
-                                    .into_iter()
-                                    .map(|(s, c, eh)| {
-                                        (
-                                            hex::encode(s),
-                                            crate::models::profile::FinalizedHopEntry {
-                                                child_lock: hex::encode(c),
-                                                entry_hash: hex::encode(eh),
-                                            },
-                                        )
-                                    })
-                                    .collect();
                                 if !hop_map.is_empty() {
                                     extra_finalized
                                         .entry(gc.voucher_init_t_id.to_string())
@@ -1152,7 +1170,7 @@ impl AppService {
                                         .extend(hop_map);
                                 }
                                 if let Err(e) = temp_wallet
-                                    .propagate_l2_anchor_manifest(anchor_id, gc.manifest.clone())
+                                    .propagate_l2_anchor_manifest(anchor_id, resolved_manifest)
                                 {
                                     return TransactionOutcome::Rollback(e);
                                 }

@@ -2132,7 +2132,7 @@ impl Wallet {
                 }
                 conflict_manager::ForeignGossipOutcome::Collision { existing, incoming } => {
                     newly_added_keys.insert(fk);
-                    immediate_gossip_collisions.push([existing, incoming]);
+                    immediate_gossip_collisions.push([*existing, *incoming]);
                 }
                 conflict_manager::ForeignGossipOutcome::Duplicate
                 | conflict_manager::ForeignGossipOutcome::Rejected => {}

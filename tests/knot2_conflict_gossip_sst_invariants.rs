@@ -865,7 +865,6 @@ fn k2_13b_record_intent_server_receipts_processes_multiple_competing_entries() {
                     NominatedBy::Cosigner(0),
                 ),
             ],
-            successors: vec![],
             migration_chain: vec![],
             issued_at_ms: 1_760_000_000_000,
             threshold: 2,

@@ -40,6 +40,39 @@ struct TestPoSFixture {
 }
 
 impl TestPoSFixture {
+    fn receipts_for_entries(
+        &self,
+        ctx: &CheckoutChallengeContext,
+        entries: &[String],
+        keys: &[&SigningKey],
+    ) -> Vec<LockReceipt> {
+        let mut out = Vec::new();
+        for entry_hex in entries {
+            let entry = human_money_core::humoco_proto::LockEntry::from_wire_hex(entry_hex).unwrap();
+            let entry_hash = entry.entry_hash().unwrap();
+            for sk in keys {
+                let lp = sk.verifying_key().to_bytes();
+                let mut r = LockReceipt {
+                    kind: LockReceiptKind::FirstWrite,
+                    lock_pub: lp,
+                    bucket: derive_bucket(&ctx.anchor_id, &lp),
+                    slot: entry.slot,
+                    child_lock: entry.child_lock,
+                    entry_hash,
+                    retain_until_quarter: ctx.manifest.retain_until_quarter,
+                    manifest_revision: ctx.manifest.revision,
+                    write_seq: 1,
+                    bucket_head: [0x66; 32],
+                    recipient_nonce: ctx.recipient_nonce,
+                    sig: [0; 64],
+                };
+                r.sig = sk.sign(&r.digest()).to_bytes();
+                out.push(r);
+            }
+        }
+        out
+    }
+
     fn receipts_for_context(
         &self,
         ctx: &CheckoutChallengeContext,
@@ -126,7 +159,6 @@ fn setup_pos_fixture(dir: &Path) -> TestPoSFixture {
                 NominatedBy::Cosigner(0),
             ),
         ],
-        successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
             cosigner_mig_pubs: vec![g_mig_sk.verifying_key().to_bytes()],
@@ -466,12 +498,14 @@ fn test_complete_checkout_purchase_oversized_bundle_boundary() {
 fn test_complete_checkout_purchase_authority_mismatch_network_or_committee() {
     let dir = tempfile::TempDir::new().unwrap();
     let mut pos = setup_pos_fixture(dir.path());
-    let ctx = pos
+    let (ctx, reqs) = pos
         .receiver
-        .begin_checkout_purchase(
+        .prepare_checkout_requests(
             "purchase-mismatch",
             &pos.bundle_bytes,
+            0,
             pos.now,
+            &HashMap::new(),
             Some(pos.receiver_pw),
         )
         .unwrap();
@@ -480,7 +514,7 @@ fn test_complete_checkout_purchase_authority_mismatch_network_or_committee() {
         SigningKey::from_bytes(&[92; 32]),
         SigningKey::from_bytes(&[93; 32]),
     ];
-    let bad_receipts = pos.receipts_for_context(&ctx, &[&alt_keys[1], &alt_keys[2]]);
+    let bad_receipts = pos.receipts_for_entries(&ctx, &reqs[0].1.entries, &[&alt_keys[1], &alt_keys[2]]);
     let trusted: Vec<LockPubKey> = alt_keys
         .iter()
         .map(|k| k.verifying_key().to_bytes())
@@ -497,7 +531,7 @@ fn test_complete_checkout_purchase_authority_mismatch_network_or_committee() {
         Some(pos.receiver_pw),
     ) {
         Err(VoucherCoreError::Validation(ValidationError::SecurityViolation(ref msg)))
-            if msg.contains("Quorum") => {}
+            if msg.to_ascii_lowercase().contains("quorum") => {}
         other => panic!(
             "Expected SecurityViolation quorum mismatch, got: {:?}",
             other
@@ -519,10 +553,19 @@ fn test_complete_checkout_purchase_fails_closed_on_conflicts_or_warnings() {
         pos.receiver_pw,
     );
 
-    let ctx = other_receiver
-        .begin_checkout_purchase("p-ds", &pos.bundle_bytes, pos.now, Some(pos.receiver_pw))
+    let (ctx, reqs) = other_receiver
+        .prepare_checkout_requests(
+            "p-ds",
+            &pos.bundle_bytes,
+            0,
+            pos.now,
+            &HashMap::new(),
+            Some(pos.receiver_pw),
+        )
         .unwrap();
-    let mut conf_receipts = pos.receipts_for_context(&ctx, &[&pos.keys[1]]);
+    let entries = &reqs[0].1.entries;
+    let mut conf_receipts = pos.receipts_for_entries(&ctx, &entries[..1], &[&pos.keys[1], &pos.keys[2]]);
+    conf_receipts.extend(pos.receipts_for_context(&ctx, &[&pos.keys[1]]));
     let lp = pos.keys[2].verifying_key().to_bytes();
     let mut cr = LockReceipt {
         kind: LockReceiptKind::ConflictSeen,
@@ -570,7 +613,7 @@ fn test_complete_checkout_purchase_fails_closed_on_conflicts_or_warnings() {
     );
 
     // Positive control: identical purchase challenge completes once honest FirstWrite receipts arrive.
-    let honest_receipts = pos.receipts_for_context(&ctx, &[&pos.keys[1], &pos.keys[2]]);
+    let honest_receipts = pos.receipts_for_entries(&ctx, entries, &[&pos.keys[1], &pos.keys[2]]);
     let completion = other_receiver
         .complete_checkout_purchase(
             "p-ds",

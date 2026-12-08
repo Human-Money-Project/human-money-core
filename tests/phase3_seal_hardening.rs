@@ -58,7 +58,6 @@ fn make_l2_fixture() -> (AnchorManifest, [u8; 32], Vec<GenesisTicket>) {
                 NominatedBy::Cosigner(0),
             ),
         ],
-        successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub: creator_mig.verifying_key().to_bytes(),
             cosigner_mig_pubs: vec![g_mig.verifying_key().to_bytes()],

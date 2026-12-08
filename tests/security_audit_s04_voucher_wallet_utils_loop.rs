@@ -218,7 +218,6 @@ fn build_test_committee(
                 NominatedBy::Cosigner(0),
             ),
         ],
-        successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub,
             cosigner_mig_pubs: vec![SigningKey::from_bytes(&[99; 32]).verifying_key().to_bytes()],
@@ -1465,7 +1464,6 @@ fn s04_f6_coin_selection_overflow_guard_and_unspendable_exclusion() {
                 revision: 1,
                 threshold: 1,
                 servers: vec![],
-                successors: vec![],
                 authority: AnchorAuthority {
                     creator_mig_pub: [1; 32],
                     cosigner_mig_pubs: vec![],

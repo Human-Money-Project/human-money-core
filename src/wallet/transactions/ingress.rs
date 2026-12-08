@@ -311,6 +311,19 @@ impl Wallet {
             }
         }
 
+        // #18: Enforce L2 retention coverage for every anchored voucher whose manifest resolved
+        // (whether carried by the bundle or already cached in the local profile).
+        for v in &bundle.vouchers {
+            if let Some(expected_anchor) = v.layer2_anchor
+                && let Some(effective_manifest) = effective_manifests.get(&expected_anchor)
+            {
+                crate::services::l2_gateway::verify_voucher_l2_retention_coverage(
+                    v,
+                    effective_manifest,
+                )?;
+            }
+        }
+
         // Reject L2 sidecars carried by purely offline (N=0) bundles, while gracefully skipping
         // L2 sidecar staging (without persisting unverified records) when an anchored voucher's
         // manifest is absent from both bundle and wallet cache (preserves offline L1 receive).

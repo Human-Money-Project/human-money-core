@@ -320,7 +320,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         revision: 1,
         threshold: 2,
         servers: vec![s1.clone(), s2.clone(), s3],
-        successors: Vec::new(),
         authority: AnchorAuthority {
             creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
             cosigner_mig_pubs: Vec::new(),

@@ -349,6 +349,7 @@ impl AppService {
                     ) else {
                         return false;
                     };
+                    let expected_eh_opt = expected_by_slot.get(slot).map(|(_, eh)| *eh);
                     wallet.profile.l2_send_intents.values().any(|prior| {
                         if prior.anchor_id != intent_snapshot.anchor_id
                             || matches!(
@@ -364,7 +365,10 @@ impl AppService {
                         let Ok(last_eh) = last.entry_hash() else {
                             return false;
                         };
-                        if last.slot != *slot || last.child_lock != expected_child {
+                        if last.slot != *slot
+                            || last.child_lock != expected_child
+                            || expected_eh_opt.is_some_and(|exp| exp != last_eh)
+                        {
                             return false;
                         }
                         let valid_pubs: HashSet<LockPubKey> = prior
@@ -393,7 +397,7 @@ impl AppService {
             let mut verified_conflicts: Vec<(
                 LockReceipt,
                 crate::models::voucher::Transaction,
-                crate::models::conflict::TransactionFingerprint,
+                Option<crate::models::conflict::TransactionFingerprint>,
             )> = Vec::new();
             let mut seen_conflict_entries: HashSet<[u8; 32]> = HashSet::new();
             if let Some(ref verification_voucher) = verification_voucher_opt {
@@ -417,7 +421,8 @@ impl AppService {
                     else {
                         continue;
                     };
-                    if bs58::encode(comp.child_lock).into_string() == hop_tx.t_id {
+                    let expected_local_eh = expected_by_slot.get(&comp.slot).map(|(_, eh)| *eh);
+                    if expected_local_eh == Some(comp_eh) {
                         continue;
                     }
                     if hop_tx.t_id != target_child_b58
@@ -439,17 +444,29 @@ impl AppService {
                         if comp.slot == conf_r.slot
                             && comp.child_lock == conf_r.child_lock
                             && comp_eh == conf_r.entry_hash
-                            && let Ok(competing_fp) =
-                                l2_gateway::verify_competing_entry_and_build_fingerprint(
-                                    &intent_snapshot.anchor_id,
-                                    &hop_ds_tag,
-                                    comp,
-                                    verification_voucher,
-                                    Some(&intent_snapshot.manifest.authority.creator_mig_pub),
-                                    pow_base_bits,
-                                )
+                            && l2_gateway::verify_competing_causal_conflict(
+                                &intent_snapshot.anchor_id,
+                                &hop_ds_tag,
+                                comp,
+                                verification_voucher,
+                                expected_local_eh.as_ref(),
+                                Some(&intent_snapshot.manifest.authority.creator_mig_pub),
+                                pow_base_bits,
+                            )
+                            .is_ok()
                         {
-                            verified_conflicts.push((conf_r.clone(), hop_tx.clone(), competing_fp));
+                            // #2b: Tier-1 causal conflict suffices for immediate Conflicted +
+                            // quarantine; Tier-2 AEAD/SST-V5 extraction is best-effort.
+                            let tier2_fp = l2_gateway::verify_competing_entry_and_build_fingerprint(
+                                &intent_snapshot.anchor_id,
+                                &hop_ds_tag,
+                                comp,
+                                verification_voucher,
+                                Some(&intent_snapshot.manifest.authority.creator_mig_pub),
+                                pow_base_bits,
+                            )
+                            .ok();
+                            verified_conflicts.push((conf_r.clone(), hop_tx.clone(), tier2_fp));
                             break;
                         }
                     }
@@ -458,14 +475,19 @@ impl AppService {
 
             if !verified_conflicts.is_empty() {
                 let verification_voucher = verification_voucher_opt.as_ref().unwrap().clone();
-                let mut local_fps = Vec::with_capacity(verified_conflicts.len());
-                for (_, hop_tx, _) in &verified_conflicts {
-                    match crate::services::conflict_manager::create_fingerprint_for_transaction(
-                        hop_tx,
-                        &verification_voucher,
-                    ) {
-                        Ok(fp) => local_fps.push(fp),
-                        Err(e) => return TransactionOutcome::Rollback(e),
+                let mut local_fps: Vec<Option<crate::models::conflict::TransactionFingerprint>> =
+                    Vec::with_capacity(verified_conflicts.len());
+                for (_, hop_tx, tier2_fp) in &verified_conflicts {
+                    if tier2_fp.is_some() {
+                        match crate::services::conflict_manager::create_fingerprint_for_transaction(
+                            hop_tx,
+                            &verification_voucher,
+                        ) {
+                            Ok(fp) => local_fps.push(Some(fp)),
+                            Err(e) => return TransactionOutcome::Rollback(e),
+                        }
+                    } else {
+                        local_fps.push(None);
                     }
                 }
                 let primary_conf_r = verified_conflicts
@@ -555,7 +577,7 @@ impl AppService {
                         }
                     };
 
-                for ((conf_r, hop_tx, competing_fp), local_fp) in
+                for ((conf_r, hop_tx, competing_fp_opt), local_fp_opt) in
                     verified_conflicts.into_iter().zip(local_fps)
                 {
                     let branch_child = bs58::encode(conf_r.child_lock).into_string();
@@ -610,13 +632,15 @@ impl AppService {
                             false,
                         );
                     }
-                    wallet.apply_l2_upstream_conflict_and_quarantine(
-                        local_fp,
-                        competing_fp,
-                        &hop_tx,
-                        &verification_voucher,
-                        identity,
-                    );
+                    if let (Some(local_fp), Some(competing_fp)) = (local_fp_opt, competing_fp_opt) {
+                        wallet.apply_l2_upstream_conflict_and_quarantine(
+                            local_fp,
+                            competing_fp,
+                            &hop_tx,
+                            &verification_voucher,
+                            identity,
+                        );
+                    }
                 }
                 return TransactionOutcome::Commit((Some(res), equiv_proof));
             }
@@ -827,7 +851,6 @@ mod tests {
                     NominatedBy::Cosigner(0),
                 ),
             ],
-            successors: vec![],
             authority: AnchorAuthority {
                 creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
                 cosigner_mig_pubs: vec![g_mig_sk.verifying_key().to_bytes()],
@@ -2719,15 +2742,14 @@ mod tests {
             to_rev,
             new_threshold: 2,
             new_servers,
-            new_successors: vec![],
             retain_until_quarter: retain_q,
             proposed_at: ts,
             initiator: humoco_proto::ProposalInitiator::Creator,
-            proposer_sig: None,
+            proposer_sig: [0u8; 64],
             cosigner_cosigs: vec![],
         };
         let pd = prop.core_digest().unwrap();
-        prop.proposer_sig = Some(creator_sk.sign(&pd).to_bytes());
+        prop.proposer_sig = creator_sk.sign(&pd).to_bytes();
         if let Some(g_sk) = cosigner_sk {
             prop.cosigner_cosigs = vec![humoco_proto::CosignerCosig {
                 cosigner_index: 0,
@@ -2793,7 +2815,6 @@ mod tests {
                 mk_s(&s1_sk, "https://s1.example/a", NominatedBy::Creator),
                 mk_s(&s2_sk, "https://s2.example/b", NominatedBy::Cosigner(0)),
             ],
-            successors: vec![],
             authority: AnchorAuthority {
                 creator_mig_pub: creator_sk.verifying_key().to_bytes(),
                 cosigner_mig_pubs: vec![g_sk.verifying_key().to_bytes()],

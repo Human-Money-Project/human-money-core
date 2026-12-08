@@ -352,7 +352,6 @@ fn setup_anchored_alice(
                 NominatedBy::Cosigner(0),
             ),
         ],
-        successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub,
             cosigner_mig_pubs: vec![g_mig_sk.verifying_key().to_bytes()],
@@ -754,21 +753,6 @@ fn s01_r2_genesis_competing_entry_builds_valid_fingerprint() {
         human_money_core::services::utils::parse_timestamp_ms(&voucher.transactions[0].t_time)
             .unwrap();
     let del_ms = human_money_core::services::utils::parse_timestamp_ms(del_str).unwrap();
-    let mut causal_proof = humoco_proto::causal::CausalOutputProof {
-        anchor_id,
-        slot: root_slot,
-        parent_slot: [0u8; 32],
-        output_branch: 0,
-        depth: 0,
-        child_lock: forged_child,
-        sender_pubkey: gen_pub,
-        receiver_pubkey_hash: gen_entry.receiver_pubkey_hash,
-        change_pubkey_hash: None,
-        causal_sig: [0u8; 64],
-    };
-    causal_proof.causal_sig = genesis_secret
-        .sign(&causal_proof.digest().unwrap())
-        .to_bytes();
     let payload_hash = l2_gateway::calculate_l2_payload_hash_raw(
         "none",
         &bs58::encode(forged_child).into_string(),
@@ -810,6 +794,22 @@ fn s01_r2_genesis_competing_entry_builds_valid_fingerprint() {
         &pt,
     )
     .unwrap();
+    let mut causal_proof = humoco_proto::causal::CausalOutputProof {
+        anchor_id,
+        slot: root_slot,
+        parent_slot: [0u8; 32],
+        output_branch: 0,
+        depth: 0,
+        child_lock: forged_child,
+        sender_pubkey: gen_pub,
+        receiver_pubkey_hash: gen_entry.receiver_pubkey_hash,
+        change_pubkey_hash: None,
+        encrypted_payload_hash: humoco_proto::causal::hash_encrypted_payload(&encrypted_payload),
+        causal_sig: [0u8; 64],
+    };
+    causal_proof.causal_sig = genesis_secret
+        .sign(&causal_proof.digest().unwrap())
+        .to_bytes();
     let forged_gen_entry = humoco_proto::LockEntry {
         slot: root_slot,
         parent_slot: [0u8; 32],
@@ -1530,7 +1530,6 @@ fn build_committee_for_pass2(
                 NominatedBy::Cosigner(0),
             ),
         ],
-        successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub,
             cosigner_mig_pubs: vec![SigningKey::from_bytes(&[99; 32]).verifying_key().to_bytes()],

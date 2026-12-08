@@ -1425,7 +1425,6 @@ mod tests {
                     )
                 })
                 .collect(),
-            successors: vec![],
             authority: AnchorAuthority {
                 creator_mig_pub: SigningKey::from_bytes(&[74; 32]).verifying_key().to_bytes(),
                 cosigner_mig_pubs: vec![

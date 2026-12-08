@@ -1496,20 +1496,6 @@ mod security_audit_module_02 {
             &EdSig::from_bytes(&l2_signature)
         ));
 
-        let mut proof = CausalOutputProof {
-            anchor_id,
-            slot,
-            parent_slot,
-            output_branch: 0,
-            depth: 1,
-            child_lock: t_id_bytes,
-            sender_pubkey: spender_pk,
-            receiver_pubkey_hash: [0x33; 32],
-            change_pubkey_hash: None,
-            causal_sig: [0; 64],
-        };
-        proof.causal_sig = spender_stealth.sign(&proof.digest().unwrap()).to_bytes();
-
         let pt = HopPlaintextPayload {
             is_genesis: false,
             non_redeemable_test_voucher: false,
@@ -1534,6 +1520,21 @@ mod security_audit_module_02 {
             &pt,
         )
         .unwrap();
+
+        let mut proof = CausalOutputProof {
+            anchor_id,
+            slot,
+            parent_slot,
+            output_branch: 0,
+            depth: 1,
+            child_lock: t_id_bytes,
+            sender_pubkey: spender_pk,
+            receiver_pubkey_hash: [0x33; 32],
+            change_pubkey_hash: None,
+            encrypted_payload_hash: humoco_proto::causal::hash_encrypted_payload(&blob),
+            causal_sig: [0; 64],
+        };
+        proof.causal_sig = spender_stealth.sign(&proof.digest().unwrap()).to_bytes();
 
         let entry_a = LockEntry {
             slot,

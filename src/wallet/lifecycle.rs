@@ -439,10 +439,14 @@ impl Wallet {
             .insert(init_t_id.clone(), proof);
 
         if let Some(anchor_id) = new_voucher.layer2_anchor {
+            // #18: Whenever the voucher's AnchorManifest is registered locally, verify its
+            // migration chain and retention coverage immediately upon voucher creation.
+            let resolved_manifest =
+                self.resolve_and_verify_voucher_manifest(&new_voucher, None, false)?;
             let anchor_hex = hex::encode(anchor_id);
             if let (Some(nonce_hex), Some(manifest)) = (
                 self.profile.l2_anchor_nonces.get(&anchor_hex),
-                self.profile.l2_anchor_manifests.get(&anchor_hex),
+                resolved_manifest.as_ref(),
             ) {
                 if let Ok(nonce_bytes) = hex::decode(nonce_hex) {
                     let mig_sk = crate::services::l2_gateway::derive_anchor_mig_signing_key(

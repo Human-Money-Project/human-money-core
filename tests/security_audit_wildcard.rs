@@ -1475,7 +1475,6 @@ fn audit_00_wildcard_43_l2_ephemeral_must_be_random() {
             s1,
             NominatedBy::Creator,
         )],
-        successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
             cosigner_mig_pubs: vec![],

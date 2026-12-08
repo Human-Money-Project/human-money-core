@@ -176,7 +176,7 @@ pub fn create_and_encrypt_bundle_with_sync_locks(
     }
     if anchor_manifests.len() > MAX_VOUCHERS_PER_BUNDLE
         || root_mig_sigs.len() > MAX_VOUCHERS_PER_BUNDLE
-        || genesis_tickets.len() > anchor_manifests.len().max(1) * MAX_GENESIS_TICKETS_PER_BUNDLE
+        || genesis_tickets.len() > vouchers.len().max(1) * MAX_GENESIS_TICKETS_PER_BUNDLE
         || quorum_certificates.len() > vouchers.len().max(1) * MAX_QUORUM_CERTIFICATES_PER_VOUCHER
     {
         return Err(VoucherCoreError::Validation(
@@ -434,7 +434,7 @@ pub fn open_and_verify_bundle(
     if bundle.anchor_manifests.len() > MAX_VOUCHERS_PER_BUNDLE
         || bundle.root_mig_sigs.len() > MAX_VOUCHERS_PER_BUNDLE
         || bundle.genesis_tickets.len()
-            > bundle.anchor_manifests.len().max(1) * MAX_GENESIS_TICKETS_PER_BUNDLE
+            > bundle.vouchers.len().max(1) * MAX_GENESIS_TICKETS_PER_BUNDLE
         || bundle.quorum_certificates.len()
             > bundle.vouchers.len().max(1) * MAX_QUORUM_CERTIFICATES_PER_VOUCHER
     {

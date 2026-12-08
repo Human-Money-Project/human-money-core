@@ -405,7 +405,6 @@ fn register_single_server_anchor(
         revision: 1,
         threshold: 1,
         servers: vec![signed_server(&srv_sk, url, NominatedBy::Creator)],
-        successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub,
             cosigner_mig_pubs: vec![],

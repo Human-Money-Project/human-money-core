@@ -64,18 +64,9 @@ impl Wallet {
                 }
                 (None, None)
             }
-            Some(aid) => {
-                let manifest = match self.profile.l2_anchor_manifests.get(&hex::encode(aid)) {
-                    Some(m) => {
-                        m.verify_anchor_id(&aid).map_err(|e| {
-                            VoucherCoreError::Validation(ValidationError::InvalidTransaction(
-                                format!("Local anchor manifest failed verify_anchor_id: {}", e),
-                            ))
-                        })?;
-                        Some(m.clone())
-                    }
-                    None => None,
-                };
+            Some(_) => {
+                let manifest =
+                    self.resolve_and_verify_voucher_manifest(&instance.voucher, None, false)?;
                 (manifest, delegations)
             }
         };

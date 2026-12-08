@@ -695,7 +695,6 @@ mod s07_s13_open_points_regressions {
                         NominatedBy::Cosigner(0),
                     ),
                 ],
-                successors: vec![],
                 authority: AnchorAuthority {
                     creator_mig_pub: cmig.verifying_key().to_bytes(),
                     cosigner_mig_pubs: vec![gmig.verifying_key().to_bytes()],
@@ -862,27 +861,30 @@ mod s07_s13_open_points_regressions {
 
         // PoS checkout for terminal `redeem` must accept Archived creator-return cleanly!
         let now = 1_760_000_000_000u64;
-        let ctx = fx
+        let (ctx, reqs) = fx
             .alice
-            .begin_checkout_purchase("p-redeem", &redeem_bytes, now, Some(PW))
+            .prepare_checkout_requests("p-redeem", &redeem_bytes, 0, now, &HashMap::new(), Some(PW))
             .unwrap();
         let trusted: Vec<LockPubKey> = fx
             .keys
             .iter()
             .map(|k| k.verifying_key().to_bytes())
             .collect();
-        let receipts: Vec<LockReceipt> = [0usize, 1]
-            .iter()
-            .map(|&i| {
+        let mut receipts: Vec<LockReceipt> = Vec::new();
+        for entry_hex in &reqs[0].1.entries {
+            let entry =
+                human_money_core::humoco_proto::LockEntry::from_wire_hex(entry_hex).unwrap();
+            let entry_hash = entry.entry_hash().unwrap();
+            for &i in &[0usize, 1] {
                 let sk = &fx.keys[i];
                 let lp = sk.verifying_key().to_bytes();
                 let mut r = LockReceipt {
                     kind: LockReceiptKind::FirstWrite,
                     lock_pub: lp,
                     bucket: derive_bucket(&ctx.anchor_id, &lp),
-                    slot: ctx.target_slot,
-                    child_lock: ctx.target_child_lock,
-                    entry_hash: ctx.target_entry_hash,
+                    slot: entry.slot,
+                    child_lock: entry.child_lock,
+                    entry_hash,
                     retain_until_quarter: ctx.manifest.retain_until_quarter,
                     manifest_revision: ctx.manifest.revision,
                     write_seq: 1,
@@ -891,9 +893,9 @@ mod s07_s13_open_points_regressions {
                     sig: [0; 64],
                 };
                 r.sig = sk.sign(&r.digest()).to_bytes();
-                r
-            })
-            .collect();
+                receipts.push(r);
+            }
+        }
         fx.alice
             .complete_checkout_purchase(
                 "p-redeem",
@@ -1089,7 +1091,6 @@ mod s07_s13_open_points_regressions {
                         revision: 1,
                         threshold: 1,
                         servers: vec![],
-                        successors: vec![],
                         authority: AnchorAuthority {
                             creator_mig_pub: [0u8; 32],
                             cosigner_mig_pubs: vec![],

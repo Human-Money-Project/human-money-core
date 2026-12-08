@@ -235,7 +235,6 @@ fn setup_l2_committee_for_alice(
             lock_sk.verifying_key().to_bytes(),
             NominatedBy::Creator,
         )],
-        successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub,
             cosigner_mig_pubs: vec![g_mig_pub],
@@ -1558,6 +1557,7 @@ fn craft_depth0_spoof_entry_for_spend_slot(
         sender_pubkey,
         receiver_pubkey_hash: bogus_recv_hash,
         change_pubkey_hash: None,
+        encrypted_payload_hash: humoco_proto::causal::hash_encrypted_payload(&encrypted_payload),
         causal_sig: [0u8; 64],
     };
     causal.causal_sig = holder_key.sign(&causal.digest().unwrap()).to_bytes();

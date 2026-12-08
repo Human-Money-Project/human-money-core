@@ -1690,7 +1690,6 @@ mod tests {
                         revision: 1,
                         threshold: 1,
                         servers: vec![],
-                        successors: vec![],
                         authority: humoco_proto::AnchorAuthority {
                             creator_mig_pub: dummy_sk.verifying_key().to_bytes(),
                             cosigner_mig_pubs: vec![],
@@ -1887,7 +1886,6 @@ mod tests {
                 s1_sk.verifying_key().to_bytes(),
                 humoco_proto::NominatedBy::Creator,
             )],
-            successors: vec![],
             authority: AnchorAuthority {
                 creator_mig_pub: creator_sk.verifying_key().to_bytes(),
                 cosigner_mig_pubs: vec![],

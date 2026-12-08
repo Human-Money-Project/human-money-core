@@ -13,6 +13,53 @@ fn invalid(reason: &str) -> Error {
 }
 
 impl Wallet {
+    /// Single canonical manifest resolver and L2 retention verifier (`CORE_STABILITY_SPEC` §2.2 / #4, #18).
+    ///
+    /// - Rejects any `incoming` manifest attached to an unanchored (`N = 0`) voucher.
+    /// - Merges locally cached manifest and optional `incoming` manifest via
+    ///   `AnchorManifest::merge_verified_pair` (rejecting forks or mismatched `anchor_id`).
+    /// - When `reject_stale_incoming` is `true` (online checkout evaluation), rejects any
+    ///   `incoming` manifest whose `revision` is older than the wallet's cached revision (#4).
+    /// - Whenever an anchored manifest resolves, unconditionally enforces
+    ///   `l2_gateway::verify_voucher_l2_retention_coverage` (#18).
+    pub(crate) fn resolve_and_verify_voucher_manifest(
+        &self,
+        voucher: &Voucher,
+        incoming: Option<&AnchorManifest>,
+        reject_stale_incoming: bool,
+    ) -> Result<Option<AnchorManifest>, Error> {
+        let Some(anchor_id) = voucher.layer2_anchor else {
+            if incoming.is_some() {
+                return Err(invalid(
+                    "offline (N=0) voucher cannot carry an AnchorManifest",
+                ));
+            }
+            return Ok(None);
+        };
+        let anchor_hex = hex::encode(anchor_id);
+        let cached = self.profile.l2_anchor_manifests.get(&anchor_hex);
+        if let Some(c) = cached {
+            c.verify_anchor_id(&anchor_id).map_err(|e| {
+                invalid(&format!("invalid cached AnchorManifest migration chain in wallet: {e}"))
+            })?;
+        }
+        if reject_stale_incoming
+            && let (Some(c), Some(inc)) = (cached, incoming)
+            && inc.revision < c.revision
+        {
+            return Err(invalid(&format!(
+                "stale AnchorManifest revision {} rejected (wallet already knows revision {})",
+                inc.revision, c.revision
+            )));
+        }
+        let resolved = AnchorManifest::merge_verified_pair(&anchor_id, cached, incoming)
+            .map_err(|e| invalid(&format!("Conflicting AnchorManifest for {anchor_hex}: {e}")))?;
+        if let Some(ref manifest) = resolved {
+            l2_gateway::verify_voucher_l2_retention_coverage(voucher, manifest)?;
+        }
+        Ok(resolved)
+    }
+
     /// Rejects operations on vouchers blocked by an unresolved or conflicted durable Sync Lock intent,
     /// including split change branches created before their parent intent reached target-slot quorum.
     pub fn assert_no_blocking_l2_intent(&self, local_instance_id: &str) -> Result<(), Error> {
@@ -100,17 +147,10 @@ impl Wallet {
             .map(|h| humoco_proto::types::decode_hex_fixed::<64>(h))
             .transpose()
             .map_err(|e| invalid(&format!("invalid root_mig_sig hex: {e}")))?;
-        let qcs = self
-            .profile
-            .l2_quorum_certificates
-            .get(&root.t_id)
-            .map(|v| v.as_slice())
-            .unwrap_or(&[]);
 
-        let first_unconfirmed = l2_gateway::first_unconfirmed_hop_index(voucher, &manifest, qcs)?;
-        let entries = l2_gateway::build_voucher_lock_batch_prefer_hop0(
+        let entries = l2_gateway::build_voucher_lock_batch(
             voucher,
-            first_unconfirmed,
+            0,
             &self.profile.l2_causal_outputs,
             root_mig_sig,
             pow_base_bits,

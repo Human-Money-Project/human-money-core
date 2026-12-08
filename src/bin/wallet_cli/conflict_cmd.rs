@@ -1036,19 +1036,34 @@ fn sync_l2(ctx: &CliContext, profile: &str, local_id: &str) -> Result<()> {
         },
         _ => {
             let trusted: Vec<_> = intent.manifest.servers.iter().map(|s| s.lock_pub).collect();
-            let voucher =
-                app.with_wallet(|w| w.get_voucher_instance(local_id).map(|v| v.voucher.clone()))?;
-            if let Some(v) = voucher {
-                let target_entry = intent.entries.last().ok_or_else(|| {
-                    anyhow::anyhow!("L2SendIntent for '{}' has no entries", local_id)
-                })?;
-                let target_eh = target_entry.entry_hash().map_err(|e| anyhow::anyhow!(e))?;
-                l2_gateway::evaluate_bundle_checkout(
+            let voucher_and_finalized = app.with_wallet(|w| {
+                w.get_voucher_instance(local_id).map(|inst| {
+                    let fin = inst
+                        .voucher
+                        .transactions
+                        .first()
+                        .and_then(|init| w.profile.l2_finalized_hops.get(&init.t_id))
+                        .cloned();
+                    (inst.voucher.clone(), fin)
+                })
+            })?;
+            if let Some((v, already_finalized)) = voucher_and_finalized {
+                let expected_hops: Vec<l2_gateway::ExpectedHopLock> = intent
+                    .entries
+                    .iter()
+                    .map(|e| {
+                        Ok::<_, anyhow::Error>(l2_gateway::ExpectedHopLock {
+                            slot: e.slot,
+                            child_lock: e.child_lock,
+                            expected_entry_hash: e.entry_hash().map_err(|err| anyhow::anyhow!(err))?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                l2_gateway::evaluate_voucher_chain_checkout(
                     &v,
                     &intent.manifest,
-                    &target_entry.slot,
-                    &target_entry.child_lock,
-                    &target_eh,
+                    &expected_hops,
+                    already_finalized.as_ref(),
                     &nonce,
                     &collected,
                     l2_gateway::CheckoutTrustPolicy {
