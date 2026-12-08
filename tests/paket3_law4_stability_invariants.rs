@@ -1099,6 +1099,26 @@ fn law4_11_conservative_cleanup_protects_on_forward_and_backward_clock_jumps() {
     );
 }
 
+/// `#11b` (Law 4): Freshly created profiles (`create_profile`) immediately populate
+/// `last_seal_timestamp` so mid-session backward clock drift is detected before any re-login.
+#[test]
+fn law4_11_create_profile_populates_last_seal_timestamp_immediately() {
+    let _time_guard = MockTimeGuard;
+    let t0 = Utc::now();
+    set_mock_time(Some(t0.to_rfc3339()));
+
+    let dir = tempfile::tempdir().unwrap();
+    let (alice, _) =
+        setup_service_with_profile(dir.path(), &ACTORS.alice, "Alice", "pw-law4-11b");
+    assert!(!alice.is_clock_drift_detected());
+
+    set_mock_time(Some((t0 - Duration::minutes(10)).to_rfc3339()));
+    assert!(
+        alice.is_clock_drift_detected(),
+        "freshly created profile must detect backward clock jump without requiring a re-login"
+    );
+}
+
 /// `#17` (Law 4): `change_password` and `reset_local_password_with_mnemonic` rotate
 /// `password_kdf_salt`, cryptographically invalidating backed-up `.secondary_auth.json` files
 /// via HKDF wrap-key derivation.

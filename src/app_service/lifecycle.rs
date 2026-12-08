@@ -372,6 +372,8 @@ impl AppService {
                 pinned_backup_hashes: Vec::new(),
             };
             storage.save_seal(&AuthMethod::Password(password), &seal_record)?;
+            wallet.last_seal_timestamp =
+                crate::services::utils::parse_rfc3339_utc(&seal_record.seal.payload.timestamp).ok();
             let initial_hashes = storage.get_all_item_hashes()?;
             let initial_integrity = StorageIntegrityRecord::create_record(
                 &identity,
@@ -851,6 +853,11 @@ impl AppService {
             }
             storage.verify_scope_snapshot_budget(&scope, budget, pre_budget)?;
             tx.commit(&storage)?;
+            if !wallet.clock_drift_detected {
+                wallet.last_seal_timestamp =
+                    crate::services::utils::parse_rfc3339_utc(&sealed_record.payload.timestamp)
+                        .ok();
+            }
             Ok(())
         })();
         if let Err(err) = recovery_res {
@@ -1546,6 +1553,10 @@ impl AppService {
             }
             storage.verify_scope_snapshot_budget(&scope, budget, pre_budget)?;
             tx.commit(&storage)?;
+            if !wallet.clock_drift_detected {
+                wallet.last_seal_timestamp =
+                    crate::services::utils::parse_rfc3339_utc(&new_seal.payload.timestamp).ok();
+            }
             Ok(())
         })();
         if let Err(err) = handover_res {
