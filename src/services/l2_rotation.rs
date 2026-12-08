@@ -226,12 +226,23 @@ pub fn evaluate_cosigner_veto_reason(
         return Some("unauthorized modification of cosigner-nominated server seat");
     }
 
-    // #12: Auto-veto any unconsented foreign seat additions (e.g., Creator expanding own seats).
+    // #12 (Law 3): Auto-veto any unconsented seat-count expansion by another nominator role
+    // (1-for-1 self-replacement of a foreign role's own seat keeps count <= prev and is allowed).
     for srv in &proposal.new_servers {
-        if srv.nominated_by != role
-            && !prev_manifest.servers.iter().any(|ps| ps.same_identity(srv))
-        {
-            return Some("unconsented expansion or addition of foreign server seat");
+        if srv.nominated_by != role {
+            let prev_cnt = prev_manifest
+                .servers
+                .iter()
+                .filter(|ps| ps.nominated_by == srv.nominated_by)
+                .count();
+            let next_cnt = proposal
+                .new_servers
+                .iter()
+                .filter(|ns| ns.nominated_by == srv.nominated_by)
+                .count();
+            if next_cnt > prev_cnt {
+                return Some("unconsented expansion or addition of foreign server seat");
+            }
         }
     }
     None
@@ -457,6 +468,44 @@ mod tests {
             evaluate_cosigner_veto_reason(&prev_3, &prop_raise_thresh, 0),
             Some("cannot alter committee threshold without creator and all active cosigners signing"),
             "#12: Unconsented threshold change (!=) MUST trigger cosigner auto-veto"
+        );
+    }
+
+    #[test]
+    fn test_cosigner_auto_veto_allows_creator_one_for_one_own_seat_replacement() {
+        let quarter = humoco_proto::encode_quarter(2030, 4).unwrap();
+        let creator_sk = SigningKey::from_bytes(&[91u8; 32]);
+        let g_sk = SigningKey::from_bytes(&[92u8; 32]);
+        let s1 = mk_srv(93, "https://s1.example/sync.php", NominatedBy::Creator);
+        let s2 = mk_srv(94, "https://s2.example/sync.php", NominatedBy::Cosigner(0));
+        let s3_replacement = mk_srv(95, "https://s3.example/sync.php", NominatedBy::Creator);
+
+        let prev = AnchorManifest {
+            revision: 1,
+            threshold: 2,
+            servers: vec![s1, s2.clone()],
+            authority: AnchorAuthority {
+                creator_mig_pub: creator_sk.verifying_key().to_bytes(),
+                cosigner_mig_pubs: vec![g_sk.verifying_key().to_bytes()],
+            },
+            migration_chain: Vec::new(),
+            issued_at_ms: 1_795_000_000_000,
+            retain_until_quarter: quarter,
+        };
+        let aid = prev.rev1_anchor_id().unwrap();
+        let prop_swap = build_creator_rotation_proposal(
+            aid,
+            &prev,
+            2,
+            vec![s3_replacement, s2],
+            1_795_000_100,
+            &creator_sk,
+        )
+        .unwrap();
+        assert_eq!(
+            evaluate_cosigner_veto_reason(&prev, &prop_swap, 0),
+            None,
+            "Law 3: 1-for-1 self-replacement of Creator's own seat must NOT trigger cosigner auto-veto"
         );
     }
 }
