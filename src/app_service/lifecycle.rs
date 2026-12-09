@@ -652,6 +652,11 @@ impl AppService {
         let existing_record = storage
             .load_seal(auth_method)?
             .ok_or(Error::App(crate::error::AppError::MissingLocalSeal))?;
+        self.assert_no_newer_same_identity_sibling(
+            folder_name,
+            &identity,
+            &existing_record.seal,
+        )?;
 
         if preserve_lock_reason {
             match existing_record.seal.verify_integrity(
@@ -1466,6 +1471,11 @@ impl AppService {
             .load_seal(&auth)
             .map_err(|e| Error::Crypto(format!("Loading seal for handover failed: {}", e)))?
             .ok_or(Error::RequiresSealRecovery)?;
+        self.assert_no_newer_same_identity_sibling(
+            folder_name,
+            &identity,
+            &old_record.seal,
+        )?;
         if old_record.is_locked() {
             if let Some(reason) = &old_record.lock_reason {
                 return Err(reason.to_error());

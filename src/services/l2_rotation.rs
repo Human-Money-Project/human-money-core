@@ -33,16 +33,14 @@ pub fn derive_cosigner_mig_signing_key(
     Ok(SigningKey::from_bytes(&seed))
 }
 
-/// Builds and signs a `Creator`-initiated committee rotation proposal and validates it against
-/// `prev_manifest` (including nomination-binding checks).
-#[allow(clippy::too_many_arguments)]
-pub fn build_creator_rotation_proposal(
+fn make_unsigned_rotation_proposal(
     anchor_id: [u8; 32],
     prev_manifest: &AnchorManifest,
     new_threshold: u8,
     new_servers: Vec<ServerEntry>,
     proposed_at: u64,
-    creator_mig_sk: &SigningKey,
+    initiator: ProposalInitiator,
+    signer_sk: &SigningKey,
 ) -> Result<MigrationProposal, VoucherCoreError> {
     let mut proposal = MigrationProposal {
         anchor_id,
@@ -55,14 +53,63 @@ pub fn build_creator_rotation_proposal(
         new_servers,
         retain_until_quarter: prev_manifest.retain_until_quarter,
         proposed_at,
-        initiator: ProposalInitiator::Creator,
+        initiator,
         proposer_sig: [0u8; 64],
         cosigner_cosigs: Vec::new(),
     };
     let digest = proposal.core_digest().map_err(rot_err)?;
-    proposal.proposer_sig = creator_mig_sk.sign(&digest).to_bytes();
+    proposal.proposer_sig = signer_sk.sign(&digest).to_bytes();
+    Ok(proposal)
+}
+
+/// Builds and signs a `Creator`-initiated committee rotation proposal and validates it against
+/// `prev_manifest` (requiring unanimity — use [`build_creator_rotation_draft`] for multi-cosigner flows).
+#[allow(clippy::too_many_arguments)]
+pub fn build_creator_rotation_proposal(
+    anchor_id: [u8; 32],
+    prev_manifest: &AnchorManifest,
+    new_threshold: u8,
+    new_servers: Vec<ServerEntry>,
+    proposed_at: u64,
+    creator_mig_sk: &SigningKey,
+) -> Result<MigrationProposal, VoucherCoreError> {
+    let proposal = make_unsigned_rotation_proposal(
+        anchor_id,
+        prev_manifest,
+        new_threshold,
+        new_servers,
+        proposed_at,
+        ProposalInitiator::Creator,
+        creator_mig_sk,
+    )?;
     proposal
         .verify_against_manifest(&anchor_id, prev_manifest)
+        .map_err(rot_err)?;
+    Ok(proposal)
+}
+
+/// Builds and signs a `Creator`-initiated committee rotation draft for multi-cosigner
+/// co-signing (#10a), validating draft invariants without yet requiring co-signer unanimity.
+#[allow(clippy::too_many_arguments)]
+pub fn build_creator_rotation_draft(
+    anchor_id: [u8; 32],
+    prev_manifest: &AnchorManifest,
+    new_threshold: u8,
+    new_servers: Vec<ServerEntry>,
+    proposed_at: u64,
+    creator_mig_sk: &SigningKey,
+) -> Result<MigrationProposal, VoucherCoreError> {
+    let proposal = make_unsigned_rotation_proposal(
+        anchor_id,
+        prev_manifest,
+        new_threshold,
+        new_servers,
+        proposed_at,
+        ProposalInitiator::Creator,
+        creator_mig_sk,
+    )?;
+    proposal
+        .verify_draft_against_manifest(&anchor_id, prev_manifest)
         .map_err(rot_err)?;
     Ok(proposal)
 }
@@ -87,30 +134,57 @@ pub fn build_cosigner_takeover_proposal(
             "creator 30-day inactivity period has not elapsed ({now_secs} < {threshold})"
         )));
     }
-    let mut proposal = MigrationProposal {
+    let proposal = make_unsigned_rotation_proposal(
         anchor_id,
-        from_rev: prev_manifest.revision,
-        to_rev: prev_manifest
-            .revision
-            .checked_add(1)
-            .ok_or_else(|| rot_err("manifest revision overflow"))?,
+        prev_manifest,
         new_threshold,
         new_servers,
-        retain_until_quarter: prev_manifest.retain_until_quarter,
         proposed_at,
-        initiator: ProposalInitiator::Cosigner { cosigner_index },
-        proposer_sig: [0u8; 64],
-        cosigner_cosigs: Vec::new(),
-    };
-    let digest = proposal.core_digest().map_err(rot_err)?;
-    proposal.proposer_sig = cosigner_mig_sk.sign(&digest).to_bytes();
+        ProposalInitiator::Cosigner { cosigner_index },
+        cosigner_mig_sk,
+    )?;
     proposal
         .verify_against_manifest(&anchor_id, prev_manifest)
         .map_err(rot_err)?;
     Ok(proposal)
 }
 
-/// Appends a co-signer co-signature to an existing `MigrationProposal` and validates it against `prev_manifest`.
+/// Builds and signs a `Cosigner`-initiated committee takeover draft for multi-cosigner co-signing
+/// after confirming the 30-day (`2_592_000 s`) creator inactivity window has elapsed (#10a).
+#[allow(clippy::too_many_arguments)]
+pub fn build_cosigner_takeover_draft(
+    anchor_id: [u8; 32],
+    prev_manifest: &AnchorManifest,
+    new_threshold: u8,
+    new_servers: Vec<ServerEntry>,
+    proposed_at: u64,
+    cosigner_index: u8,
+    cosigner_mig_sk: &SigningKey,
+    last_creator_activity_secs: u64,
+    now_secs: u64,
+) -> Result<MigrationProposal, VoucherCoreError> {
+    let threshold = last_creator_activity_secs.saturating_add(CREATOR_INACTIVITY_TAKEOVER_SECS);
+    if now_secs < threshold {
+        return Err(rot_err(format!(
+            "creator 30-day inactivity period has not elapsed ({now_secs} < {threshold})"
+        )));
+    }
+    let proposal = make_unsigned_rotation_proposal(
+        anchor_id,
+        prev_manifest,
+        new_threshold,
+        new_servers,
+        proposed_at,
+        ProposalInitiator::Cosigner { cosigner_index },
+        cosigner_mig_sk,
+    )?;
+    proposal
+        .verify_draft_against_manifest(&anchor_id, prev_manifest)
+        .map_err(rot_err)?;
+    Ok(proposal)
+}
+
+/// Appends a co-signer co-signature to an existing `MigrationProposal` draft and validates draft invariants (#10a).
 pub fn cosign_proposal_as_cosigner(
     proposal: &mut MigrationProposal,
     prev_manifest: &AnchorManifest,
@@ -141,7 +215,7 @@ pub fn cosign_proposal_as_cosigner(
         });
     }
     candidate
-        .verify_against_manifest(&expected_anchor_id, prev_manifest)
+        .verify_draft_against_manifest(&expected_anchor_id, prev_manifest)
         .map_err(rot_err)?;
     *proposal = candidate;
     Ok(())

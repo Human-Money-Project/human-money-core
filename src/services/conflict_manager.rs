@@ -737,6 +737,24 @@ pub fn check_for_double_spend(
     proof_store: &ProofStore,
     gossip_cache: &OfflineGossipCache,
 ) -> DoubleSpendCheckResult {
+    check_for_double_spend_with_witnesses(
+        own_fingerprints,
+        known_fingerprints,
+        proof_store,
+        gossip_cache,
+        None,
+    )
+}
+
+/// Checks local fingerprint stores, sealed proofs, separated `WitnessProofStore` proofs (#2),
+/// and the volatile `OfflineGossipCache` keyed by indivisible `ForkKey` (Law 1).
+pub fn check_for_double_spend_with_witnesses(
+    own_fingerprints: &OwnFingerprints,
+    known_fingerprints: &KnownFingerprints,
+    proof_store: &ProofStore,
+    gossip_cache: &OfflineGossipCache,
+    witness_store: Option<&crate::models::conflict::WitnessProofStore>,
+) -> DoubleSpendCheckResult {
     let mut result = DoubleSpendCheckResult::default();
     let mut by_fork_key: HashMap<ForkKey, std::collections::HashSet<TransactionFingerprint>> =
         HashMap::new();
@@ -762,49 +780,62 @@ pub fn check_for_double_spend(
         add_fp(fp);
     }
 
-    // Include non-overridden sealed proofs so clearing volatile cache cannot resurrect losing branches.
+    let add_proof_evidence =
+        |proof: &ProofOfDoubleSpend, add_fp: &mut dyn FnMut(&TransactionFingerprint)| {
+            for fp in &proof.fingerprints {
+                add_fp(fp);
+            }
+            if proof.fingerprints.is_empty() {
+                for tx in &proof.conflicting_transactions {
+                    let Some(trap) = &tx.trap_data else {
+                        continue;
+                    };
+                    let inferred_vid = known_fingerprints
+                        .local_history
+                        .get(&trap.ds_tag)
+                        .and_then(|v| v.first())
+                        .map(|f| f.layer2_voucher_id.clone())
+                        .unwrap_or_else(|| {
+                            crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER.to_string()
+                        });
+                    if let Some(fp) = synthesize_fingerprint_from_tx(
+                        tx,
+                        inferred_vid,
+                        proof.deletable_at.clone(),
+                        proof.non_redeemable_test_voucher,
+                    ) {
+                        add_fp(&fp);
+                    }
+                }
+            }
+        };
+
+    // Include non-overridden sealed proofs and witness proofs so clearing volatile cache or
+    // intermediary-forwarded burned vouchers cannot hide proven fraud (#2).
+    let mut overridden_proof_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let mut overridden_keys: std::collections::HashSet<ForkKey> = std::collections::HashSet::new();
     for entry in proof_store.proofs.values() {
         if entry.local_override {
-            for fp in &entry.proof.fingerprints {
-                let k = ForkKey::from_fingerprint(fp);
-                if k.is_valid_spend_key() {
-                    overridden_keys.insert(k);
-                }
-            }
-            for tx in &entry.proof.conflicting_transactions {
-                if let Some(k) = fork_key_for_transaction(tx, entry.proof.non_redeemable_test_voucher)
-                {
-                    overridden_keys.insert(k);
-                }
+            overridden_proof_ids.insert(entry.proof.proof_id.as_str());
+            for fk in entry.proof.extract_fork_keys() {
+                overridden_keys.insert(fk);
             }
             continue;
         }
-        for fp in &entry.proof.fingerprints {
-            add_fp(fp);
-        }
-        if entry.proof.fingerprints.is_empty() {
-            for tx in &entry.proof.conflicting_transactions {
-                let Some(trap) = &tx.trap_data else {
-                    continue;
-                };
-                let inferred_vid = known_fingerprints
-                    .local_history
-                    .get(&trap.ds_tag)
-                    .and_then(|v| v.first())
-                    .map(|f| f.layer2_voucher_id.clone())
-                    .unwrap_or_else(|| {
-                        crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER.to_string()
-                    });
-                if let Some(fp) = synthesize_fingerprint_from_tx(
-                    tx,
-                    inferred_vid,
-                    entry.proof.deletable_at.clone(),
-                    entry.proof.non_redeemable_test_voucher,
-                ) {
-                    add_fp(&fp);
-                }
+        add_proof_evidence(&entry.proof, &mut add_fp);
+    }
+
+    if let Some(w_store) = witness_store {
+        for w_proof in &w_store.entries {
+            if overridden_proof_ids.contains(w_proof.proof_id.as_str())
+                || w_proof
+                    .extract_fork_keys()
+                    .iter()
+                    .any(|fk| overridden_keys.contains(fk))
+            {
+                continue;
             }
+            add_proof_evidence(w_proof, &mut add_fp);
         }
     }
 

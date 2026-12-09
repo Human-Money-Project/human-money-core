@@ -1009,20 +1009,12 @@ fn test_mandatory_1_to_n_completion_requires_all_committee_servers() {
         retain_q,
         nonce1,
     );
-    let r1 = sign_lock_receipt(
-        &server_keys[1],
-        LockReceiptKind::FirstWrite,
-        &anchor_id,
-        (target.slot, target.child_lock, eh),
-        retain_q,
-        nonce1,
-    );
     let (res_partial, eq_partial) = alice
-        .record_intent_server_receipts(&local_a, &nonce1, &[r0, r1], &[], 0, now_ms, Some(pw_a))
+        .record_intent_server_receipts(&local_a, &nonce1, &[r0], &[], 0, now_ms, Some(pw_a))
         .unwrap();
     assert!(
         res_partial.is_none(),
-        "2/3 receipts must NOT terminate mandatory 1..=N completion"
+        "1/3 receipts (< Q=2) must NOT resolve intent before threshold quorum"
     );
     assert!(eq_partial.is_none());
     assert_eq!(alice.unresolved_l2_send_intents().unwrap().len(), 1);
@@ -1031,29 +1023,34 @@ fn test_mandatory_1_to_n_completion_requires_all_committee_servers() {
     let reqs_missing = alice
         .build_intent_committee_requests(&local_a, &nonce2, &HashMap::new(), true)
         .unwrap();
-    assert_eq!(reqs_missing.len(), 1);
-    assert_eq!(
-        reqs_missing[0].0.lock_pub,
-        server_keys[2].verifying_key().to_bytes()
-    );
+    assert_eq!(reqs_missing.len(), 2);
 
-    let r2 = sign_lock_receipt(
-        &server_keys[2],
+    let r1 = sign_lock_receipt(
+        &server_keys[1],
         LockReceiptKind::FirstWrite,
         &anchor_id,
         (target.slot, target.child_lock, eh),
         retain_q,
         nonce2,
     );
-    let (res_full, eq_full) = alice
-        .record_intent_server_receipts(&local_a, &nonce2, &[r2], &[], 0, now_ms + 50, Some(pw_a))
+    let (res_quorum, eq_quorum) = alice
+        .record_intent_server_receipts(&local_a, &nonce2, &[r1], &[], 0, now_ms + 50, Some(pw_a))
         .unwrap();
     assert!(matches!(
-        res_full,
+        res_quorum,
         Some(IntentTerminalResolution::Confirmed { .. })
     ));
-    assert!(eq_full.is_none());
+    assert!(eq_quorum.is_none());
     assert!(alice.unresolved_l2_send_intents().unwrap().is_empty());
+
+    let reqs_after_quorum = alice
+        .build_intent_committee_requests(&local_a, &nonce2, &HashMap::new(), true)
+        .unwrap();
+    assert_eq!(reqs_after_quorum.len(), 1);
+    assert_eq!(
+        reqs_after_quorum[0].0.lock_pub,
+        server_keys[2].verifying_key().to_bytes()
+    );
 }
 
 #[test]

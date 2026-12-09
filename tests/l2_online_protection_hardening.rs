@@ -5,6 +5,7 @@ use human_money_core::MnemonicLanguage;
 use human_money_core::UserIdentity;
 use human_money_core::app_service::AppService;
 use human_money_core::error::{ValidationError, VoucherCoreError};
+use human_money_core::models::l2_intent::IntentTerminalResolution;
 use human_money_core::models::layer2_api::{
     AnchorManifest, GenesisTicket, L2ProcessingOutcome, LockPubKey, LockReceipt, LockReceiptKind,
     QuorumCertificate, ServerEntry, SyncLockBatchRequest,
@@ -377,7 +378,7 @@ fn merge_quorum_certificates_combines_late_server_receipts_and_multi_hop_eval() 
     let (term1, _) = creator
         .record_intent_server_receipts(&local_id, &nonce1, &batch1, &[], 0, now_ms, Some(pw))
         .unwrap();
-    assert!(term1.is_none());
+    assert!(matches!(term1, Some(IntentTerminalResolution::Confirmed { .. })));
 
     let qcs_after_2 = creator
         .with_wallet(|w| w.profile.l2_quorum_certificates.get(&init_t_id).cloned())

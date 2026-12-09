@@ -767,27 +767,29 @@ fn s04_f3_detached_signature_preserves_endorsed_status_and_rolls_back_duplicate_
     let (mut app_victim, phantom, victim_did, detached_bytes) =
         setup_endorsed_victim_for_s04_f3(dir.path(), pw);
 
-    // Test direct Wallet::process_encrypted_transaction_bundle on cloned wallet first.
+    // General bundle ingress (#12) MUST reject DetachedSignature with InvalidPayloadType.
     let mut direct_wallet = app_victim.get_wallet_for_test().unwrap().clone();
-    direct_wallet
+    let direct_err = direct_wallet
         .process_encrypted_transaction_bundle(victim, &detached_bytes, None, &standards_map)
-        .expect("honest third-party detached signature must process cleanly");
-    let direct_inst = direct_wallet
-        .voucher_store
-        .vouchers
-        .values()
-        .find(|i| i.voucher.voucher_id == phantom.voucher_id)
-        .unwrap();
+        .expect_err("general Wallet::process_encrypted_transaction_bundle must reject DetachedSignature");
     assert!(
-        matches!(direct_inst.status, VoucherStatus::Endorsed { .. }),
-        "S04-F3 FAIL: direct Wallet::process_encrypted_transaction_bundle flipped Endorsed to {:?}",
-        direct_inst.status
+        matches!(direct_err, VoucherCoreError::InvalidPayloadType),
+        "S04-F3: expected InvalidPayloadType on direct bundle ingress, got: {:?}",
+        direct_err
+    );
+    let recv_err = app_victim
+        .receive_bundle(&detached_bytes, &standards_toml, None, Some(pw), false)
+        .expect_err("general AppService::receive_bundle must reject DetachedSignature");
+    assert!(
+        matches!(recv_err, VoucherCoreError::InvalidPayloadType),
+        "S04-F3: expected InvalidPayloadType on app receive_bundle, got: {:?}",
+        recv_err
     );
 
-    // Test AppService::receive_bundle path as well.
+    // Explicit AppService::process_and_attach_signature preserves Endorsed status.
     app_victim
-        .receive_bundle(&detached_bytes, &standards_toml, None, Some(pw), false)
-        .unwrap();
+        .process_and_attach_signature(&detached_bytes, &standards_toml, None, Some(pw))
+        .expect("explicit third-party detached signature must attach cleanly");
     let app_inst = app_victim
         .with_wallet(|w| {
             w.voucher_store
@@ -800,7 +802,7 @@ fn s04_f3_detached_signature_preserves_endorsed_status_and_rolls_back_duplicate_
         .unwrap();
     assert!(
         matches!(app_inst.status, VoucherStatus::Endorsed { .. }),
-        "S04-F3 FAIL: AppService::receive_bundle flipped Endorsed to {:?}",
+        "S04-F3 FAIL: AppService::process_and_attach_signature flipped Endorsed to {:?}",
         app_inst.status
     );
 
@@ -831,12 +833,11 @@ fn s04_f3_detached_signature_preserves_endorsed_status_and_rolls_back_duplicate_
     )
     .unwrap();
     let bad_err = app_victim
-        .receive_bundle(
+        .process_and_attach_signature(
             &serde_json::to_vec(&bad_container).unwrap(),
             &standards_toml,
             None,
             Some(pw),
-            false,
         )
         .expect_err("fatal invalid role in DetachedSignature must fail closed");
     match bad_err {

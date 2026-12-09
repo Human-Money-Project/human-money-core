@@ -1,8 +1,6 @@
 use cel::Program;
 use regex::RegexBuilder;
-use rust_decimal::Decimal;
 use serde_json::Value as JsonValue;
-use std::str::FromStr;
 
 /// Result enum for policy evaluation
 #[derive(Debug, PartialEq)]
@@ -1278,7 +1276,8 @@ impl DynamicPolicyEngine {
                         && let Some(p) = n.as_i64()
                     {
                         if (0..=18).contains(&p)
-                            && let Ok(dec) = Decimal::from_str(&s)
+                            && let Ok(dec) =
+                                crate::services::voucher_validation::parse_canonical_decimal_amount(&s)
                         {
                             return Ok(JsonValue::Bool(dec.scale() <= p as u32));
                         }

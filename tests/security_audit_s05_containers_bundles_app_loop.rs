@@ -387,8 +387,8 @@ fn s05_f5_receive_bundle_access_mode_detached_sig_gating_and_fail_closed_seal() 
         .with_wallet(|w| w.voucher_store.vouchers.keys().next().unwrap().clone())
         .unwrap();
 
-    // Even simpler: have Alice also act in DailyPay/Full vs ReceiveOnly on Bob receiving a DetachedSignature
-    // Alice creates a detached signature response container addressed to Bob (whose wallet wouldn't even need the voucher to hit the access gate first!).
+    // #12 / Law 4: General bundle ingress must NEVER auto-attach DetachedSignature (returns InvalidPayloadType
+    // under both ReceiveOnly and Full access modes; explicit signature attachment remains on process_and_attach_signature).
     let detached_bytes = SecureContainer::seal(
         &ACTORS.alice.identity,
         &ContainerConfig::TargetDid(bob_did.clone(), PrivacyMode::TrialDecryption),
@@ -398,7 +398,6 @@ fn s05_f5_receive_bundle_access_mode_detached_sig_gating_and_fail_closed_seal() 
     .and_then(|c| Ok(serde_json::to_vec(&c)?))
     .unwrap();
 
-    // 1. Under ReceiveOnly, DetachedSignature MUST be rejected by AccessMode::DailyPay gate
     let err = bob
         .receive_bundle_with_companions(
             &detached_bytes,
@@ -409,13 +408,12 @@ fn s05_f5_receive_bundle_access_mode_detached_sig_gating_and_fail_closed_seal() 
             None,
             |_, _| Ok(Vec::new()),
         )
-        .expect_err("ReceiveOnly session must reject DetachedSignature bundle");
+        .expect_err("ReceiveOnly session must reject DetachedSignature bundle with InvalidPayloadType");
     assert!(
-        matches!(err, Error::App(AppError::InsufficientAccessMode { .. })),
-        "expected InsufficientAccessMode, got {err:?}"
+        matches!(err, Error::InvalidPayloadType),
+        "expected InvalidPayloadType, got {err:?}"
     );
 
-    // 2. Under Alice's Full session, passing non-empty l2_evidence with DetachedSignature must return InvalidL2Proof
     let dummy_qc = QuorumCertificate {
         slot: [1u8; 32],
         child_lock: [2u8; 32],
@@ -438,10 +436,10 @@ fn s05_f5_receive_bundle_access_mode_detached_sig_gating_and_fail_closed_seal() 
             Some(&bad_ev),
             |_, _| Ok(Vec::new()),
         )
-        .expect_err("DetachedSignature with non-empty l2_evidence must fail");
+        .expect_err("DetachedSignature with Full session must also reject with InvalidPayloadType");
     assert!(
-        matches!(err, Error::Validation(ValidationError::InvalidL2Proof)),
-        "expected InvalidL2Proof, got {err:?}"
+        matches!(err, Error::InvalidPayloadType),
+        "expected InvalidPayloadType, got {err:?}"
     );
 
     // 3. Oversized bundle_data rejected before deserializing

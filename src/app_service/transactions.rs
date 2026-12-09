@@ -95,6 +95,26 @@ fn verify_and_insert_qcs(
     Ok(())
 }
 
+pub(super) fn quarantine_self_healing_instance(
+    wallet: &mut crate::wallet::Wallet,
+    local_instance_id: &str,
+    reason: &str,
+) {
+    let conflict_tx_id = wallet
+        .voucher_store
+        .vouchers
+        .get(local_instance_id)
+        .and_then(|inst| inst.voucher.transactions.last())
+        .map(|tx| tx.t_id.clone());
+    wallet.update_voucher_status(
+        local_instance_id,
+        crate::wallet::instance::VoucherStatus::Quarantined {
+            reason: reason.to_string(),
+            conflict_tx_id,
+        },
+    );
+}
+
 fn select_best_verified_manifest_for_voucher(
     wallet: &crate::wallet::Wallet,
     bundle: &crate::models::profile::TransactionBundle,
@@ -806,12 +826,10 @@ impl AppService {
                     Err(e) => TransactionOutcome::Rollback(e),
                 },
                 Err(Error::DoubleSpendAttemptBlocked { local_instance_id }) => {
-                    temp_wallet.update_voucher_status(
+                    quarantine_self_healing_instance(
+                        temp_wallet,
                         &local_instance_id,
-                        crate::wallet::instance::VoucherStatus::Quarantined {
-                            reason: "Self-healing: Detected state inconsistency during guarantor claim attempt.".to_string(),
-                            conflict_tx_id: None,
-                        },
+                        "Self-healing: Detected state inconsistency during guarantor claim attempt.",
                     );
                     TransactionOutcome::CommitAndReturnError(Error::DoubleSpendAttemptBlocked { local_instance_id })
                 }
@@ -870,12 +888,10 @@ impl AppService {
                     },
                     // --- SELF-HEALING ---
                     Err(Error::DoubleSpendAttemptBlocked { local_instance_id }) => {
-                        temp_wallet.update_voucher_status(
+                        quarantine_self_healing_instance(
+                            temp_wallet,
                             &local_instance_id,
-                            crate::wallet::instance::VoucherStatus::Quarantined {
-                                reason: "Self-healing: Detected state inconsistency during transfer attempt.".to_string(),
-                                conflict_tx_id: None,
-                            },
+                            "Self-healing: Detected state inconsistency during transfer attempt.",
                         );
                         TransactionOutcome::CommitAndReturnError(
                             Error::DoubleSpendAttemptBlocked { local_instance_id },
@@ -926,14 +942,6 @@ impl AppService {
         &self,
         bundle_data: &[u8],
     ) -> Result<Vec<(String, crate::wallet::reconciliation::VoucherLockReadTarget)>, Error> {
-        let is_detached_sig =
-            crate::models::secure_container::SecureContainer::from_json_bytes(bundle_data)
-                .is_ok_and(|c| {
-                    c.c == crate::models::secure_container::PayloadType::DetachedSignature
-                });
-        if is_detached_sig {
-            return Ok(Vec::new());
-        }
         self.with_unlocked_ref(|wallet, identity, _storage| {
             let bundle =
                 crate::services::bundle_processor::open_and_verify_bundle(identity, bundle_data)?;
@@ -1026,27 +1034,10 @@ impl AppService {
                 ),
             )));
         }
-        let is_detached_sig =
-            crate::models::secure_container::SecureContainer::from_json_bytes(bundle_data)
-                .is_ok_and(|c| {
-                    c.c == crate::models::secure_container::PayloadType::DetachedSignature
-                });
         if force_accept_tolerance_bundle {
             self.require_access_mode(AccessMode::Full, password)?;
         }
-        if is_detached_sig {
-            self.require_access_mode(AccessMode::DailyPay, password)?;
-            if l2_evidence.is_some_and(|ev| {
-                !ev.quorum_certificates.is_empty()
-                    || !ev.competing_entries.is_empty()
-                    || !ev.outgoing_slot_states.is_empty()
-                    || !ev.green_checkouts.is_empty()
-            }) {
-                return Err(Error::Validation(ValidationError::InvalidL2Proof));
-            }
-        } else {
-            self.require_access_mode(AccessMode::ReceiveOnly, password)?;
-        }
+        self.require_access_mode(AccessMode::ReceiveOnly, password)?;
 
         let registry = StandardRegistry::from_toml_map(standard_definitions_toml)?;
 
@@ -1096,9 +1087,30 @@ impl AppService {
                                 crate::error::ValidationError::InvalidL2Proof,
                             ));
                         };
+                        let bundle_manifest = opened.anchor_manifest_for(&anchor_id);
+                        if bundle_manifest.is_some_and(|bm| gc.manifest.revision < bm.revision) {
+                            return TransactionOutcome::Rollback(Error::Validation(
+                                crate::error::ValidationError::InvalidL2Proof,
+                            ));
+                        }
+                        let combined_manifest = match humoco_proto::AnchorManifest::merge_verified_pair(
+                            &anchor_id,
+                            bundle_manifest,
+                            Some(gc.manifest),
+                        ) {
+                            Ok(m) => m,
+                            Err(_) => {
+                                return TransactionOutcome::Rollback(Error::Validation(
+                                    crate::error::ValidationError::InvalidL2Proof,
+                                ));
+                            }
+                        };
                         let resolved_manifest = match temp_wallet
-                            .resolve_and_verify_voucher_manifest(voucher, Some(gc.manifest), true)
-                        {
+                            .resolve_and_verify_voucher_manifest(
+                                voucher,
+                                combined_manifest.as_ref(),
+                                true,
+                            ) {
                             Ok(Some(m)) => m,
                             Ok(None) => {
                                 return TransactionOutcome::Rollback(Error::Validation(
@@ -1240,18 +1252,16 @@ impl AppService {
                 }
             }
 
-            if !is_detached_sig {
-                let outgoing_states = l2_evidence.map(|ev| ev.outgoing_slot_states).unwrap_or(&[]);
-                if let Err(e) = apply_pre_epoch_outgoing_slot_guard(
-                    temp_wallet,
-                    identity,
-                    &proc_result.involved_vouchers,
-                    epoch,
-                    epoch_start_time.as_deref(),
-                    outgoing_states,
-                ) {
-                    return TransactionOutcome::Rollback(e);
-                }
+            let outgoing_states = l2_evidence.map(|ev| ev.outgoing_slot_states).unwrap_or(&[]);
+            if let Err(e) = apply_pre_epoch_outgoing_slot_guard(
+                temp_wallet,
+                identity,
+                &proc_result.involved_vouchers,
+                epoch,
+                epoch_start_time.as_deref(),
+                outgoing_states,
+            ) {
+                return TransactionOutcome::Rollback(e);
             }
 
             match build_companions(&proc_result, temp_wallet) {

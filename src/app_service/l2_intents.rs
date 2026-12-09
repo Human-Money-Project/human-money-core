@@ -22,7 +22,8 @@ fn terminal_resolved_at(resolution: &IntentTerminalResolution) -> u64 {
     match resolution {
         IntentTerminalResolution::Confirmed { resolved_at_ms }
         | IntentTerminalResolution::Conflicted { resolved_at_ms, .. }
-        | IntentTerminalResolution::Expired { resolved_at_ms } => *resolved_at_ms,
+        | IntentTerminalResolution::Expired { resolved_at_ms }
+        | IntentTerminalResolution::AbandonedByUser { resolved_at_ms } => *resolved_at_ms,
     }
 }
 
@@ -200,7 +201,14 @@ impl AppService {
                 Some(i) => i,
                 None => return TransactionOutcome::Rollback(invalid("intent disappeared")),
             };
-            if intent_snapshot.terminal_resolution.is_some() {
+            if matches!(
+                intent_snapshot.terminal_resolution,
+                Some(
+                    IntentTerminalResolution::Conflicted { .. }
+                        | IntentTerminalResolution::Expired { .. }
+                        | IntentTerminalResolution::AbandonedByUser { .. }
+                )
+            ) {
                 return TransactionOutcome::Abort((intent_snapshot.terminal_resolution, None));
             }
             let anchor_hex = hex::encode(intent_snapshot.anchor_id);
@@ -290,9 +298,7 @@ impl AppService {
 
             for r in receipts {
                 let Some(&(expected_child, expected_hash)) = expected_by_slot.get(&r.slot) else {
-                    return TransactionOutcome::Rollback(invalid(
-                        "receipt failed strict Sync Lock verification",
-                    ));
+                    continue;
                 };
                 if !committee.contains(&r.lock_pub)
                     || r.bucket != derive_bucket(&intent_snapshot.anchor_id, &r.lock_pub)
@@ -302,9 +308,7 @@ impl AppService {
                     || r.manifest_revision != intent_snapshot.manifest.revision
                     || !r.verify_signature()
                 {
-                    return TransactionOutcome::Rollback(invalid(
-                        "receipt failed strict Sync Lock verification",
-                    ));
+                    continue;
                 }
                 if r.kind == LockReceiptKind::ConflictSeen
                     || r.child_lock != expected_child
@@ -313,6 +317,11 @@ impl AppService {
                     conflict_receipts.push(r.clone());
                 }
                 valid_incoming.push(r.clone());
+            }
+            if !receipts.is_empty() && valid_incoming.is_empty() {
+                return TransactionOutcome::Rollback(invalid(
+                    "receipt failed strict Sync Lock verification",
+                ));
             }
 
             let mut combined = intent_snapshot.collected_receipts.clone();
@@ -669,14 +678,22 @@ impl AppService {
                 }
             }
 
-            let terminal =
-                if target_seen_pubs.len() == committee.members.len() && equiv_proof.is_none() {
-                    Some(IntentTerminalResolution::Confirmed {
-                        resolved_at_ms: now_ms,
-                    })
-                } else {
-                    None
-                };
+            let terminal = if target_seen_pubs.len() >= usize::from(committee.threshold)
+                && equiv_proof.is_none()
+            {
+                Some(
+                    match intent_snapshot.terminal_resolution {
+                        Some(IntentTerminalResolution::Confirmed { resolved_at_ms }) => {
+                            IntentTerminalResolution::Confirmed { resolved_at_ms }
+                        }
+                        _ => IntentTerminalResolution::Confirmed {
+                            resolved_at_ms: now_ms,
+                        },
+                    },
+                )
+            } else {
+                None
+            };
 
             let init_t_id_for_qc = resolved_inst_opt
                 .as_ref()
@@ -708,6 +725,10 @@ impl AppService {
         })
     }
 
+    fn intent_clock_drift_blocked(wallet: &crate::wallet::Wallet, _now_ms: u64) -> bool {
+        wallet.is_clock_drift_detected()
+    }
+
     /// Checks and marks the intent Expired if physical root validity has passed.
     pub fn expire_intent_if_overdue(
         &mut self,
@@ -716,7 +737,13 @@ impl AppService {
         password: Option<&str>,
     ) -> Result<Option<IntentTerminalResolution>, Error> {
         self.require_access_mode(crate::storage::AccessMode::ReceiveOnly, password)?;
+        if Self::intent_clock_drift_blocked(self.get_wallet()?, now_ms) {
+            return Ok(None);
+        }
         self.with_transactional_mut(password, |wallet, _, _, _| {
+            if Self::intent_clock_drift_blocked(wallet, now_ms) {
+                return TransactionOutcome::Abort(None);
+            }
             let Some(intent) = wallet.profile.l2_send_intents.get_mut(local_id) else {
                 return TransactionOutcome::Abort(None);
             };
@@ -747,8 +774,11 @@ impl AppService {
         password: Option<&str>,
     ) -> Result<usize, Error> {
         self.require_access_mode(crate::storage::AccessMode::ReceiveOnly, password)?;
-        let needs_cleanup = self
-            .get_wallet()?
+        let wallet_snapshot = self.get_wallet()?;
+        if Self::intent_clock_drift_blocked(wallet_snapshot, now_ms) {
+            return Ok(0);
+        }
+        let needs_cleanup = wallet_snapshot
             .profile
             .l2_send_intents
             .values()
@@ -764,6 +794,9 @@ impl AppService {
             return Ok(0);
         }
         self.with_transactional_mut(password, |wallet, _, _, _| {
+            if Self::intent_clock_drift_blocked(wallet, now_ms) {
+                return TransactionOutcome::Abort(0);
+            }
             let initial_count = wallet.profile.l2_send_intents.len();
             wallet.profile.l2_send_intents.retain(|_, intent| {
                 if let Some(res) = &intent.terminal_resolution {
@@ -780,6 +813,35 @@ impl AppService {
                 TransactionOutcome::Commit(removed)
             }
         })
+    }
+
+    /// Explicitly marks an unconflicted pending L2 send intent as abandoned by the user
+    /// when the Sync-Lock committee quorum is permanently unreachable, unblocking split change.
+    pub fn abandon_dead_quorum_l2_intent(
+        &mut self,
+        local_id: &str,
+        now_ms: u64,
+        password: Option<&str>,
+    ) -> Result<IntentTerminalResolution, Error> {
+        self.require_access_mode(crate::storage::AccessMode::Full, password)?;
+        self.with_transactional_mut(password, |wallet, _, _, _| {
+            let Some(intent) = wallet.profile.l2_send_intents.get_mut(local_id) else {
+                return TransactionOutcome::Abort(Err(invalid("unknown L2 send intent")));
+            };
+            if let Some(existing) = &intent.terminal_resolution {
+                if matches!(existing, IntentTerminalResolution::Conflicted { .. }) {
+                    return TransactionOutcome::Abort(Err(invalid(
+                        "conflicted L2 send intent cannot be abandoned",
+                    )));
+                }
+                return TransactionOutcome::Abort(Ok(existing.clone()));
+            }
+            let res = IntentTerminalResolution::AbandonedByUser {
+                resolved_at_ms: now_ms,
+            };
+            intent.terminal_resolution = Some(res.clone());
+            TransactionOutcome::Commit(Ok(res))
+        })?
     }
 }
 
@@ -977,17 +1039,9 @@ mod tests {
         let now_ms = crate::services::utils::current_unix_timestamp_ms();
         let nonce1 = [0xAA; 32];
 
-        // 2/3 receipts only (Q=2 < N=3) -> must stay unresolved until 3rd server completes!
+        // 1/3 receipt only (< Q=2): stays unresolved until quorum Q completes!
         let r0 = make_receipt(
             &keys[0],
-            &intent,
-            LockReceiptKind::FirstWrite,
-            entry.child_lock,
-            eh,
-            nonce1,
-        );
-        let r1 = make_receipt(
-            &keys[1],
             &intent,
             LockReceiptKind::FirstWrite,
             entry.child_lock,
@@ -998,7 +1052,7 @@ mod tests {
             .record_intent_server_receipts(
                 &local_id,
                 &nonce1,
-                &[r0, r1],
+                &[r0],
                 &[],
                 0,
                 now_ms,
@@ -1009,17 +1063,15 @@ mod tests {
         assert!(eq1.is_none());
         assert_eq!(app.unresolved_l2_send_intents().unwrap().len(), 1);
 
-        // Missing server requests returns only server 2!
+        // Missing server requests returns S1 and S2; 2nd server reaches quorum Q=2 -> Confirmed!
         let nonce2 = [0xBB; 32];
         let remaining = app
             .build_intent_committee_requests(&local_id, &nonce2, &HashMap::new(), true)
             .unwrap();
-        assert_eq!(remaining.len(), 1);
-        assert_eq!(remaining[0].0.lock_pub, keys[2].verifying_key().to_bytes());
+        assert_eq!(remaining.len(), 2);
 
-        // 3rd server completes 1..=N -> Confirmed!
-        let r2 = make_receipt(
-            &keys[2],
+        let r1 = make_receipt(
+            &keys[1],
             &intent,
             LockReceiptKind::FirstWrite,
             entry.child_lock,
@@ -1030,7 +1082,7 @@ mod tests {
             .record_intent_server_receipts(
                 &local_id,
                 &nonce2,
-                &[r2],
+                &[r1],
                 &[],
                 0,
                 now_ms + 1,
@@ -1043,6 +1095,13 @@ mod tests {
         ));
         assert!(eq2.is_none());
         assert!(app.unresolved_l2_send_intents().unwrap().is_empty());
+
+        // Remaining server S2 is still selectable if best-effort delivery continues.
+        let rem_after = app
+            .build_intent_committee_requests(&local_id, &nonce2, &HashMap::new(), true)
+            .unwrap();
+        assert_eq!(rem_after.len(), 1);
+        assert_eq!(rem_after[0].0.lock_pub, keys[2].verifying_key().to_bytes());
     }
 
     #[test]
@@ -1608,7 +1667,7 @@ mod tests {
             "Expected blocked split-change error below quorum, got: {blocked_err:?}"
         );
 
-        // 2/3 receipts (== threshold=2) MUST unblock change spend while intent remains active for S3!
+        // 2/3 receipts (== threshold=2) confirm intent AND unblock change spend while S3 can still receive QC!
         let r1 = make_receipt(
             &keys[1],
             &intent,
@@ -1628,14 +1687,17 @@ mod tests {
                 Some("pw"),
             )
             .unwrap();
-        assert!(term2.is_none(), "2/3 must NOT terminate 1..=N intent");
+        assert!(
+            matches!(term2, Some(IntentTerminalResolution::Confirmed { .. })),
+            "2/3 quorum must confirm intent: {term2:?}"
+        );
         assert!(eq2.is_none());
         assert!(
             app.pending_l2_send_intent(&local_id)
                 .unwrap()
                 .has_target_slot_quorum()
         );
-        assert_eq!(app.unresolved_l2_send_intents().unwrap().len(), 1);
+        assert!(app.unresolved_l2_send_intents().unwrap().is_empty());
 
         // Remaining request for S3 MUST also carry the synthesized QuorumCertificate from S1+S2
         let rem_reqs = app
@@ -1668,7 +1730,7 @@ mod tests {
             )
             .unwrap();
         assert!(!spend_res.bundle_bytes.is_empty());
-        assert_eq!(app.unresolved_l2_send_intents().unwrap().len(), 2);
+        assert_eq!(app.unresolved_l2_send_intents().unwrap().len(), 1);
     }
 
     #[test]
@@ -2211,7 +2273,8 @@ mod tests {
             )
             .unwrap();
         assert!(
-            term_b.is_none() && equiv_b.is_none(),
+            !matches!(term_b, Some(IntentTerminalResolution::Conflicted { .. }))
+                && equiv_b.is_none(),
             "#12(b): Forged competing entry must not quarantine or mark Conflicted"
         );
         app.with_wallet(|w| {

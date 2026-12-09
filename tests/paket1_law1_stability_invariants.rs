@@ -397,9 +397,22 @@ fn law1_finding13_online_green_overrides_offline_quarantined_split_sibling() {
     let ds_tag = l2_gateway::derive_challenge_tag_bytes(spend_tx).unwrap();
     let slot = humoco_proto::derive_slot(&anchor, &ds_tag);
     let child_lock = decode_bs58_fixed::<32>(&spend_tx.t_id, "t_id").unwrap();
-    let entry_hash = [0xABu8; 32];
+    let hk = derive_holder_key(&v, &alice.signing_key);
+    let spend_causal = human_money_core::services::l2_causality::create_output_proof(&v, &hk).unwrap();
 
     let mut wallet = setup_in_memory_wallet(bob);
+    wallet
+        .profile
+        .l2_causal_outputs
+        .insert(spend_tx.t_id.clone(), spend_causal);
+    let entry_hash = l2_gateway::compute_expected_hop_lock(
+        &v,
+        1,
+        &wallet.profile.l2_causal_outputs,
+        None,
+    )
+    .unwrap()
+    .expected_entry_hash;
     wallet.add_voucher_instance(
         "stale_quarantined_sibling".into(),
         v.clone(),
@@ -499,6 +512,7 @@ fn law1_cache_seal_firewall_and_witness_survives_clear_cache() {
         .unwrap();
         assert!(wallet.witness_proof_store.insert_live_witness(w_proof));
         storage.commit_wallet_atomic(wallet, id, &auth).unwrap();
+        storage.persist_non_sealed_tiers(&auth, wallet).unwrap();
         human_money_core::storage::seal_service::SealService::verify_state_matches_seal(
             &storage, &auth, wallet,
         )

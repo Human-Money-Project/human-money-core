@@ -161,7 +161,8 @@ impl ValidationPipeline {
     ) -> Result<(), VoucherCoreError> {
         Self::step1_standard_and_nominal(bundle, registry)?;
         Self::step2_time_and_epoch(bundle, epoch_start_time, epoch, force_accept)?;
-        let decrypted_payloads = Self::step3_privacy_and_recipient(bundle, identity, registry)?;
+        let decrypted_payloads =
+            Self::step3_privacy_and_recipient(bundle, identity, registry, force_accept)?;
         Self::step4_sst_witness_and_shard(bundle, &decrypted_payloads)?;
         Ok(())
     }
@@ -299,6 +300,7 @@ impl ValidationPipeline {
         bundle: &TransactionBundle,
         identity: &UserIdentity,
         registry: &StandardRegistry,
+        force_accept: bool,
     ) -> Result<Vec<Option<crate::models::voucher::RecipientPayload>>, VoucherCoreError> {
         let mut payloads = Vec::with_capacity(bundle.vouchers.len());
         for voucher in &bundle.vouchers {
@@ -478,10 +480,13 @@ impl ValidationPipeline {
                 .into());
             }
 
-            // #7 (Law 4): Receive-side time firewall MUST evaluate against
-            // `max(last_tx.t_time, receiver_now - fixed_offline_tolerance)` so a malicious
-            // sender cannot bypass `issuance_minimum_validity_duration` by backdating `last_tx.t_time`.
-            let effective_firewall_time = {
+            // #16: Receive-side time firewall allows 72h offline/async transit tolerance
+            // against real wall clock unless the user explicitly overrides with `force_accept = true`
+            // (expired vouchers past `valid_until` remain hard-blocked above).
+            const RECEIVE_FIREWALL_TRANSIT_TOLERANCE_SECONDS: i64 = 72 * 3600;
+            let effective_firewall_time = if force_accept {
+                last_tx.t_time.clone()
+            } else {
                 let last_tx_dt = crate::services::voucher_validation::parse_rfc3339_instant(
                     &last_tx.t_time,
                     "Transaction",
@@ -489,9 +494,7 @@ impl ValidationPipeline {
                 )?
                 .with_timezone(&chrono::Utc);
                 let receiver_floor_dt = crate::services::utils::now_utc()
-                    - chrono::Duration::seconds(
-                        crate::services::utils::MAX_FUTURE_GRACE_PERIOD_SECONDS,
-                    );
+                    - chrono::Duration::seconds(RECEIVE_FIREWALL_TRANSIT_TOLERANCE_SECONDS);
                 if receiver_floor_dt > last_tx_dt {
                     receiver_floor_dt.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
                 } else {

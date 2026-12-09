@@ -226,6 +226,9 @@ impl Wallet {
                         }
                         | crate::models::l2_intent::IntentTerminalResolution::Expired {
                             resolved_at_ms,
+                        }
+                        | crate::models::l2_intent::IntentTerminalResolution::AbandonedByUser {
+                            resolved_at_ms,
                         } => *resolved_at_ms,
                     };
                     now_ms < resolved_at.saturating_add(60_000)

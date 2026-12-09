@@ -1050,9 +1050,16 @@ impl AppService {
                     Ok(o) => o,
                     Err(e) => return TransactionOutcome::Rollback(e),
                 };
-                if outcome.involved_vouchers.len() != bundle.vouchers.len() {
+                let unique_involved: std::collections::HashSet<&str> = outcome
+                    .involved_vouchers
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                if outcome.involved_vouchers.len() != bundle.vouchers.len()
+                    || unique_involved.len() != bundle.vouchers.len()
+                {
                     return TransactionOutcome::Rollback(invalid(
-                        "purchase did not import all vouchers in bundle",
+                        "purchase did not import distinct vouchers for all bundle entries",
                     ));
                 }
                 // #6 / Law 1: Match unconfirmed hops by exact ForkKey (ds_tag, sender_ephemeral_pub,

@@ -1196,6 +1196,9 @@ fn audit_00_wildcard_40_foreign_gossip_must_survive_wallet_load() {
     storage
         .commit_wallet_atomic(&mut wallet, &identity, &auth)
         .unwrap();
+    storage
+        .persist_non_sealed_tiers(&auth, &wallet)
+        .unwrap();
     let (reloaded_wallet, _) =
         human_money_core::wallet::Wallet::load(&storage, &auth, "device-40".to_string()).unwrap();
     let has_foreign = reloaded_wallet

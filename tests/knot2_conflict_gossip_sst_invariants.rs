@@ -552,7 +552,7 @@ fn k2_04a_two_wave_gossip_never_escalates_to_tier3_or_floods_cache() {
 
         bob.with_wallet(|w| {
             // Law 1 firewall: purely foreign 2-wave gossip collisions NEVER enter sealed `proof_store`;
-            // verified Live DID proofs enter separated `witness_proof_store` (max 1 per offender DID!).
+            // verified Live DID proofs enter separated `witness_proof_store` (capped at MAX_WITNESS_PROOFS_PER_OFFENDER = 5 per offender!).
             assert!(
                 w.proof_store
                     .proofs
@@ -562,8 +562,8 @@ fn k2_04a_two_wave_gossip_never_escalates_to_tier3_or_floods_cache() {
             );
             assert_eq!(
                 w.witness_proof_store.entries.len(),
-                1,
-                "WitnessProofStore must admit at most 1 proof per offender DID (hacker)"
+                human_money_core::models::conflict::MAX_WITNESS_PROOFS_PER_OFFENDER,
+                "WitnessProofStore must admit at most MAX_WITNESS_PROOFS_PER_OFFENDER (5) distinct proofs per offender DID (hacker)"
             );
             assert!(
                 seeded_ids

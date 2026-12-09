@@ -587,14 +587,10 @@ impl AppService {
             };
             match temp_wallet.find_verified_own_spend_evidence(&inst.voucher, identity) {
                 Ok(Some(_)) => {
-                    temp_wallet.update_voucher_status(
+                    super::transactions::quarantine_self_healing_instance(
+                        temp_wallet,
                         &local_id,
-                        crate::wallet::instance::VoucherStatus::Quarantined {
-                            reason:
-                                "Verified own prior spend evidence detected on restored voucher."
-                                    .to_string(),
-                            conflict_tx_id: None,
-                        },
+                        "Verified own prior spend evidence detected on restored voucher.",
                     );
                     return TransactionOutcome::CommitAndReturnError(
                         Error::DoubleSpendAttemptBlocked {
@@ -884,6 +880,7 @@ impl AppService {
                 &auth,
                 &wallet,
             )?;
+            storage.persist_non_sealed_tiers(&auth, &wallet)?;
             if !wallet.clock_drift_detected {
                 wallet.last_seal_timestamp = Some(crate::services::utils::now_utc());
             }

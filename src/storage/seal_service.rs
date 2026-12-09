@@ -130,9 +130,29 @@ impl SealService {
             &own_fp_hash,
         );
 
-        let updated_seal = record
-            .seal
-            .update(identity, &comp_hash, &wallet.local_instance_id)?;
+        let preserve_seal_timestamp = wallet.is_clock_drift_detected()
+            || match chrono::DateTime::parse_from_rfc3339(&record.seal.payload.timestamp) {
+                Ok(prev_dt) => {
+                    let prev_utc = prev_dt.with_timezone(&chrono::Utc);
+                    let now = crate::services::utils::now_utc();
+                    now < prev_utc
+                        || now
+                            > prev_utc
+                                + chrono::Duration::days(crate::wallet::MAX_FORWARD_CLOCK_DRIFT_DAYS)
+                }
+                Err(_) => true,
+            };
+        let timestamp_override = if preserve_seal_timestamp {
+            Some(record.seal.payload.timestamp.as_str())
+        } else {
+            None
+        };
+        let updated_seal = record.seal.update_with_timestamp(
+            identity,
+            &comp_hash,
+            &wallet.local_instance_id,
+            timestamp_override,
+        )?;
 
         if record.recent_seals.is_empty() {
             record.push_seal(record.seal.clone());

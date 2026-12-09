@@ -32,6 +32,29 @@ pub const MAX_QUORUM_CERTIFICATES_PER_BUNDLE: usize =
 pub const MAX_WOT_SYNC_BYTES: usize = 65_536; // 64 KiB
 pub const MAX_CONTACT_CARD_JSON_BYTES: usize = 8192; // 8 KiB
 
+/// Rejects identical voucher instances (`(voucher_id, last_tx.t_id)`) within one bundle so
+/// single vouchers cannot be multiplied across checkout or summary totals (#1), while
+/// preserving split siblings and conflicting forks that carry distinct `last_tx.t_id`s.
+fn reject_duplicate_bundle_vouchers(vouchers: &[Voucher]) -> Result<(), VoucherCoreError> {
+    let mut seen = std::collections::HashSet::with_capacity(vouchers.len());
+    for voucher in vouchers {
+        let last_tid = voucher
+            .transactions
+            .last()
+            .map(|tx| tx.t_id.as_str())
+            .unwrap_or("");
+        if !seen.insert((voucher.voucher_id.as_str(), last_tid)) {
+            return Err(VoucherCoreError::Validation(
+                ValidationError::InvalidTransaction(format!(
+                    "Duplicate voucher instance in bundle: voucher '{}' tip '{}'",
+                    voucher.voucher_id, last_tid
+                )),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Creates a `TransactionBundle`, wraps it in a `SecureContainer` and serializes it.
 /// This function is stateless and does not modify any wallet.
 ///
@@ -146,6 +169,7 @@ pub fn create_and_encrypt_bundle_with_sync_locks(
             )),
         ));
     }
+    reject_duplicate_bundle_vouchers(&vouchers)?;
     let max_forwarded_fps = if vouchers.is_empty() {
         0
     } else {
@@ -420,6 +444,7 @@ pub fn open_and_verify_bundle(
             )),
         ));
     }
+    reject_duplicate_bundle_vouchers(&bundle.vouchers)?;
     for voucher in &bundle.vouchers {
         let depth = voucher.hop_depth();
         if depth > crate::models::voucher::MAX_PATH_DEPTH {

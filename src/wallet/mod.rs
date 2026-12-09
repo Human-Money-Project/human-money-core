@@ -28,6 +28,10 @@ pub use types::*;
 
 pub(crate) use crate::wallet::types::format_bff_name;
 pub use queries::SpendabilityEvaluation;
+
+/// Maximum forward jump relative to `WalletSeal.payload.timestamp` treated as normal elapsed time
+/// rather than a system clock jump (5 years).
+pub(crate) const MAX_FORWARD_CLOCK_DRIFT_DAYS: i64 = 365 * 5;
 pub use transactions::{L2TransferMode, SignatureAttachPolicy};
 
 use crate::models::conflict::{
@@ -78,12 +82,16 @@ pub struct Wallet {
 
 impl Wallet {
     /// Returns `true` when plausible system clock drift against the local `WalletSeal` was detected
-    /// (including a live mid-session backward jump behind `last_seal_timestamp`).
+    /// (including a live mid-session backward jump behind `last_seal_timestamp` or a forward jump
+    /// exceeding `MAX_FORWARD_CLOCK_DRIFT_DAYS`).
     pub fn is_clock_drift_detected(&self) -> bool {
         self.clock_drift_detected
-            || self
-                .last_seal_timestamp
-                .is_some_and(|seal_ts| crate::services::utils::now_utc() < seal_ts)
+            || self.last_seal_timestamp.is_some_and(|seal_ts| {
+                let now = crate::services::utils::now_utc();
+                now < seal_ts
+                    || now
+                        > seal_ts + chrono::Duration::days(MAX_FORWARD_CLOCK_DRIFT_DAYS)
+            })
     }
     // Wallet methods are organized across focused submodules:
     // - `lifecycle`: wallet creation, loading, persistence, password changes, voucher creation

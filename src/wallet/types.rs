@@ -102,25 +102,28 @@ impl TransferSummary {
         amount: &str,
         balances_are_summable: bool,
     ) -> Result<(), crate::Error> {
-        use rust_decimal::Decimal;
-        use std::str::FromStr;
-
         if balances_are_summable {
             let current_sum = self
                 .summable_amounts
                 .entry(display_currency)
                 .or_insert_with(|| "0.0".to_string());
 
-            let val1 = Decimal::from_str(current_sum).map_err(|e| {
-                crate::Error::Wallet(crate::error::WalletError::InvalidAmount {
-                    reason: format!("Invalid decimal amount in summary: {}", e),
-                })
-            })?;
-            let val2 = Decimal::from_str(amount).map_err(|e| {
-                crate::Error::Wallet(crate::error::WalletError::InvalidAmount {
-                    reason: format!("Invalid decimal amount in transaction: {}", e),
-                })
-            })?;
+            let val1 =
+                crate::services::voucher_validation::parse_canonical_decimal_amount(
+                    current_sum,
+                )
+                .map_err(|e| {
+                    crate::Error::Wallet(crate::error::WalletError::InvalidAmount {
+                        reason: format!("Invalid decimal amount in summary: {}", e),
+                    })
+                })?;
+            let val2 =
+                crate::services::voucher_validation::parse_canonical_decimal_amount(amount)
+                    .map_err(|e| {
+                        crate::Error::Wallet(crate::error::WalletError::InvalidAmount {
+                            reason: format!("Invalid decimal amount in transaction: {}", e),
+                        })
+                    })?;
 
             // SECURITY (HMC-SEC-04-01): checked_add to avoid panic on overflow.
             let new_sum = val1.checked_add(val2).ok_or_else(|| {
@@ -168,7 +171,6 @@ impl TransferSummaryBuilder {
         balances_are_summable: bool,
     ) -> Result<(), crate::Error> {
         use rust_decimal::Decimal;
-        use std::str::FromStr;
 
         let key = (
             standard_uuid.to_string(),
@@ -185,11 +187,13 @@ impl TransferSummaryBuilder {
             });
 
         if balances_are_summable {
-            let val = Decimal::from_str(amount).map_err(|e| {
-                crate::Error::Wallet(crate::error::WalletError::InvalidAmount {
-                    reason: format!("Invalid decimal amount in transaction: {}", e),
-                })
-            })?;
+            let val =
+                crate::services::voucher_validation::parse_canonical_decimal_amount(amount)
+                    .map_err(|e| {
+                        crate::Error::Wallet(crate::error::WalletError::InvalidAmount {
+                            reason: format!("Invalid decimal amount in transaction: {}", e),
+                        })
+                    })?;
             bucket.summable_total = bucket.summable_total.checked_add(val).ok_or_else(|| {
                 crate::Error::Wallet(crate::error::WalletError::AmountOverflow {
                     details: "Amount overflow while aggregating received voucher amounts."

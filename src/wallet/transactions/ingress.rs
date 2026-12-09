@@ -2,7 +2,6 @@ use super::sanitize_display_name;
 use crate::archive::FileVoucherArchive;
 use crate::error::{ValidationError, VoucherCoreError};
 use crate::models::profile::{TransactionBundle, TransactionDirection, UserIdentity};
-use crate::models::secure_container::{PayloadType, SecureContainer};
 use crate::models::voucher_standard_definition::VoucherStandardDefinition;
 use crate::services::voucher_validation::{StandardRegistry, ValidationPipeline};
 use crate::services::{bundle_processor, conflict_manager};
@@ -118,43 +117,6 @@ impl Wallet {
                 previous_status.clone()
             },
         )
-    }
-
-    fn handle_detached_signature_ingress(
-        &mut self,
-        identity: &UserIdentity,
-        container_bytes: &[u8],
-        registry: &StandardRegistry,
-    ) -> Result<ProcessBundleResult, VoucherCoreError> {
-        let updated_instance_id =
-            self.process_and_attach_signature(identity, container_bytes, None)?;
-        let instance = self
-            .voucher_store
-            .vouchers
-            .get(&updated_instance_id)
-            .ok_or_else(|| VoucherCoreError::VoucherNotFound(updated_instance_id.clone()))?;
-        let previous_status = instance.status.clone();
-        let standard_uuid = instance.voucher.voucher_standard.uuid.clone();
-        let standard_def = registry.get(&standard_uuid).ok_or_else(|| {
-            crate::Error::Wallet(crate::error::WalletError::StandardNotFound {
-                uuid: standard_uuid,
-            })
-        })?;
-
-        let validation_result =
-            crate::services::voucher_validation::validate_voucher_against_standard(
-                &instance.voucher,
-                standard_def,
-            );
-        let final_status =
-            Self::classify_detached_signature_status(&previous_status, validation_result)?;
-
-        self.update_voucher_status(&updated_instance_id, final_status.clone());
-        if matches!(final_status, VoucherStatus::Active) {
-            self.scan_and_rebuild_fingerprints()?;
-        }
-
-        Ok(ProcessBundleResult::default())
     }
 
     fn stage_validated_l2_sidecars(
@@ -671,7 +633,9 @@ impl Wallet {
             // Guard against same-t_id equivocations overwriting an existing instance
             // and never double-credit transfer_summary / TransferReceived on duplicate `local_id`.
             if self.voucher_store.vouchers.contains_key(&local_id) {
-                involved_vouchers.push(local_id);
+                if !involved_vouchers.contains(&local_id) {
+                    involved_vouchers.push(local_id);
+                }
                 continue;
             }
             self.add_voucher_instance(local_id.clone(), voucher.clone(), VoucherStatus::Active);
@@ -775,11 +739,12 @@ impl Wallet {
         involved_vouchers: &[String],
         delta: &crate::wallet::conflicts::ReceivedFingerprintDelta,
     ) -> Result<crate::wallet::DoubleSpendCheckResult, VoucherCoreError> {
-        let mut check_result = conflict_manager::check_for_double_spend(
+        let mut check_result = conflict_manager::check_for_double_spend_with_witnesses(
             &self.own_fingerprints,
             &self.known_fingerprints,
             &self.proof_store,
             &self.gossip_cache,
+            Some(&self.witness_proof_store),
         );
 
         // Merge immediate collisions discovered during Phase 2/3 gossip admission so both
@@ -951,13 +916,6 @@ impl Wallet {
             ));
         }
 
-        // If a signature container is received, handle it as a detached signature
-        if let Ok(deserialized_container) = SecureContainer::from_json_bytes(container_bytes)
-            && matches!(deserialized_container.c, PayloadType::DetachedSignature)
-        {
-            return self.handle_detached_signature_ingress(identity, container_bytes, registry);
-        }
-
         let mut bundle = bundle_processor::open_and_verify_bundle(identity, container_bytes)?;
 
         // HMSEC-SA06-10 / HMSEC-AUDIT-W4-PRIV-701: Sanitize attacker-controlled
@@ -997,7 +955,11 @@ impl Wallet {
         // Evaluates unresolved conflicts against both stored and newly staged Pool-2 local
         // finality so Green-verified winners are accepted while untrusted/unconfirmed hops fail.
         for voucher in &bundle.vouchers {
-            self.assert_no_upstream_conflict_with(voucher, extra_finalized)?;
+            self.assert_no_upstream_conflict_with_context(
+                voucher,
+                extra_finalized,
+                Some((&staged_sidecars.causal_outputs, &staged_sidecars.rms)),
+            )?;
         }
 
         // Take ownership of gossip data and capture metadata before consuming `bundle.vouchers`.

@@ -356,8 +356,7 @@ fn test_core021_rotation_authority_veto_and_30d_takeover() {
         f.t0 + 200,
     )
     .unwrap();
-    veto.verify(&f.rev1.authority, &ProposalInitiator::Creator)
-        .unwrap();
+    veto.verify(&f.rev1, &ProposalInitiator::Creator).unwrap();
 
     // Co-signed Creator rotation keeping Guarantor(0) seats passes veto check.
     let mut cosigned_prop = build_creator_rotation_proposal(

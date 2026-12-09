@@ -439,17 +439,50 @@ pub struct ProofStore {
 
 /// Maximum foreign witness proofs retained in `WitnessProofStore` (`StorageTier::DeviceState`).
 pub const MAX_WITNESS_PROOFS: usize = 100;
+/// Maximum distinct `ForkKey` witness proofs retained per single `offender_id` (#9).
+pub const MAX_WITNESS_PROOFS_PER_OFFENDER: usize = 5;
+
+impl ProofOfDoubleSpend {
+    /// Extracts all distinct valid `ForkKey`s evidenced by this proof's fingerprints or
+    /// conflicting transactions.
+    pub fn extract_fork_keys(&self) -> Vec<ForkKey> {
+        let mut keys = Vec::new();
+        for fp in &self.fingerprints {
+            let fk = ForkKey::from_fingerprint(fp);
+            if fk.is_valid_spend_key() && !keys.contains(&fk) {
+                keys.push(fk);
+            }
+        }
+        for tx in &self.conflicting_transactions {
+            if let Some(ephem) = tx.sender_ephemeral_pub.as_deref()
+                && let Some(trap) = &tx.trap_data
+            {
+                let fk = ForkKey {
+                    ds_tag: trap.ds_tag.clone(),
+                    sender_ephemeral_pub: ephem.to_string(),
+                    commitment_c: trap.commitment_c.clone(),
+                    is_test: self.non_redeemable_test_voucher,
+                };
+                if fk.is_valid_spend_key() && !keys.contains(&fk) {
+                    keys.push(fk);
+                }
+            }
+        }
+        keys
+    }
+}
 
 /// Strictly separated store for foreign SST-V5-verified Live witness fraud proofs.
 ///
 /// - Persisted in `StorageTier::DeviceState` (`device/witness_proofs.enc`): survives "Clear Cache",
 ///   NEVER enters `Sealed` backups or `WalletSeal`, and can NEVER evict own Victim proofs or
 ///   manual `local_override` decisions in `ProofStore`.
-/// - Max `MAX_WITNESS_PROOFS` (100) entries total, **max 1 entry per `offender_id`** (a single
-///   spammer can occupy at most 1 slot), FIFO eviction when full.
+/// - Max `MAX_WITNESS_PROOFS` (100) entries total, max `MAX_WITNESS_PROOFS_PER_OFFENDER` (5)
+///   distinct `ForkKey` entries per `offender_id`, with 2-tier FIFO eviction (oldest multi-entry
+///   offender duplicate evicted before sole-offender proofs).
 #[derive(Serialize, Deserialize, Debug, Default, Clone)]
 pub struct WitnessProofStore {
-    /// Ordered oldest-to-newest Live witness proofs (unique by `offender_id`).
+    /// Ordered oldest-to-newest Live witness proofs (deduplicated by `proof_id` / `ForkKey`).
     #[serde(default)]
     pub entries: Vec<ProofOfDoubleSpend>,
 }
@@ -459,23 +492,46 @@ impl WitnessProofStore {
         self.entries.is_empty()
     }
 
-    /// Inserts a verified Live foreign `did:key` witness proof if `offender_id` is not already recorded.
-    /// Rejects Test proofs and non-DID (`ephemeral:...`) proofs. Returns `true` if inserted.
+    /// Inserts a verified Live foreign `did:key` witness proof (#9).
+    ///
+    /// Rejects Test proofs, non-DID (`ephemeral:...`) proofs, duplicate `proof_id`/`ForkKey`
+    /// entries, and more than `MAX_WITNESS_PROOFS_PER_OFFENDER` entries for one offender.
     pub fn insert_live_witness(&mut self, proof: ProofOfDoubleSpend) -> bool {
         if proof.non_redeemable_test_voucher
             || crate::services::crypto::get_pubkey_from_user_id(&proof.offender_id).is_err()
         {
             return false;
         }
-        if self
+        let incoming_fks = proof.extract_fork_keys();
+        if self.entries.iter().any(|existing| {
+            existing.proof_id == proof.proof_id
+                || (!incoming_fks.is_empty()
+                    && existing
+                        .extract_fork_keys()
+                        .iter()
+                        .any(|ek| incoming_fks.contains(ek)))
+        }) {
+            return false;
+        }
+        let offender_count = self
             .entries
             .iter()
-            .any(|p| p.offender_id == proof.offender_id)
-        {
+            .filter(|e| e.offender_id == proof.offender_id)
+            .count();
+        if offender_count >= MAX_WITNESS_PROOFS_PER_OFFENDER {
             return false;
         }
         if self.entries.len() >= MAX_WITNESS_PROOFS {
-            self.entries.remove(0);
+            let mut counts: HashMap<&str, usize> = HashMap::new();
+            for e in &self.entries {
+                *counts.entry(e.offender_id.as_str()).or_insert(0) += 1;
+            }
+            let evict_idx = self
+                .entries
+                .iter()
+                .position(|e| counts.get(e.offender_id.as_str()).copied().unwrap_or(0) > 1)
+                .unwrap_or(0);
+            self.entries.remove(evict_idx);
         }
         self.entries.push(proof);
         true
@@ -492,5 +548,19 @@ impl WitnessProofStore {
     pub fn remove_by_proof_id(&mut self, proof_id: &str) -> Option<ProofOfDoubleSpend> {
         let pos = self.entries.iter().position(|p| p.proof_id == proof_id)?;
         Some(self.entries.remove(pos))
+    }
+
+    /// Removes all witness entries matching `proof_id` or sharing any `ForkKey` (#9).
+    pub fn remove_matching(&mut self, proof_id: &str, fork_keys: &[ForkKey]) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|existing| {
+            existing.proof_id != proof_id
+                && (fork_keys.is_empty()
+                    || !existing
+                        .extract_fork_keys()
+                        .iter()
+                        .any(|fk| fork_keys.contains(fk)))
+        });
+        before - self.entries.len()
     }
 }

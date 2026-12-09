@@ -176,15 +176,25 @@ fn test_detached_signature_reception_in_process_bundle() {
     let mut standards_map = std::collections::HashMap::new();
     standards_map.insert(standard.immutable.identity.uuid.clone(), standard.clone());
 
-    // Process first signature via process_encrypted_transaction_bundle
+    // #12 / Law 4: process_encrypted_transaction_bundle must reject DetachedSignature with InvalidPayloadType.
     let res1 =
         wallet.process_encrypted_transaction_bundle(alice, &sig1_container, None, &standards_map);
     assert!(
-        res1.is_ok(),
-        "Processing first detached signature must succeed: {:?}",
-        res1.err()
+        matches!(res1, Err(human_money_core::VoucherCoreError::InvalidPayloadType)),
+        "General bundle ingress must reject DetachedSignature with InvalidPayloadType, got: {res1:?}"
     );
-    // Still needs second guarantor -> Incomplete
+
+    // Explicit detached signature attachment works via process_and_attach_signature.
+    wallet
+        .process_and_attach_signature(alice, &sig1_container, None)
+        .expect("Explicit process_and_attach_signature for G1 must succeed");
+    assert_eq!(
+        wallet.voucher_store.vouchers[&local_id]
+            .voucher
+            .signatures
+            .len(),
+        2
+    );
     assert!(matches!(
         wallet.voucher_store.vouchers[&local_id].status,
         VoucherStatus::Incomplete { .. }
@@ -212,17 +222,21 @@ fn test_detached_signature_reception_in_process_bundle() {
         )
         .unwrap();
 
-    // Process second signature via process_encrypted_transaction_bundle
+    // General bundle ingress must also reject G2 DetachedSignature; explicit attach succeeds.
     let res2 =
         wallet.process_encrypted_transaction_bundle(alice, &sig2_container, None, &standards_map);
     assert!(
-        res2.is_ok(),
-        "Processing second detached signature must succeed: {:?}",
-        res2.err()
+        matches!(res2, Err(human_money_core::VoucherCoreError::InvalidPayloadType)),
+        "General bundle ingress must reject DetachedSignature with InvalidPayloadType, got: {res2:?}"
     );
-    // All signatures present -> Active!
-    assert!(matches!(
-        wallet.voucher_store.vouchers[&local_id].status,
-        VoucherStatus::Active
-    ));
+    wallet
+        .process_and_attach_signature(alice, &sig2_container, None)
+        .expect("Explicit process_and_attach_signature for G2 must succeed");
+    assert_eq!(
+        wallet.voucher_store.vouchers[&local_id]
+            .voucher
+            .signatures
+            .len(),
+        3
+    );
 }

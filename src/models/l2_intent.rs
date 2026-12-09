@@ -11,7 +11,7 @@ use std::collections::HashSet;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum IntentTerminalResolution {
-    /// Committee completion confirmed across all reachable members without conflict.
+    /// Committee completion confirmed across at least quorum threshold (`>= Q`) members without conflict.
     Confirmed { resolved_at_ms: u64 },
     /// A server reported a conflicting `ConflictSeen` spend on the same slot.
     Conflicted {
@@ -20,6 +20,8 @@ pub enum IntentTerminalResolution {
     },
     /// Voucher lifetime expired before full committee completion.
     Expired { resolved_at_ms: u64 },
+    /// User explicitly abandoned an unreachable/dead-quorum intent so split change can proceed offline.
+    AbandonedByUser { resolved_at_ms: u64 },
 }
 
 /// Backend-owned pending Sync Lock completion state (`CORE-020`),

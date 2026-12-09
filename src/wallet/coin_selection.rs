@@ -372,10 +372,11 @@ fn rank_vouchers_internal(
         ) else {
             continue;
         };
-        if let Some(rule) = rule
-            && !rule.allow_partial_transfers
-            && target > Decimal::ZERO
+        if target > Decimal::ZERO
             && eval.amount > target
+            && (rule.is_some_and(|r| !r.allow_partial_transfers)
+                || inst.voucher.transactions.len()
+                    >= crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD)
         {
             continue;
         }

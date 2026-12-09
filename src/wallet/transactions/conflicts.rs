@@ -80,6 +80,11 @@ pub(crate) fn quarantine_instance_preserving_earliest_hop(
 pub(crate) type ExtraL2FinalizedMap =
     std::collections::BTreeMap<String, std::collections::BTreeMap<String, FinalizedHopEntry>>;
 
+pub(crate) type StagedL2CausalContext<'a> = (
+    &'a std::collections::BTreeMap<String, humoco_proto::causal::CausalOutputProof>,
+    &'a std::collections::BTreeMap<String, String>,
+);
+
 impl Wallet {
     /// Unified conflict and quarantine handler.
     ///
@@ -593,34 +598,6 @@ impl Wallet {
     ///
     /// Fails closed (and revokes the tainted slot entry) if two conflicting `(child_lock, entry_hash)`
     /// tuples are observed for the same slot (server equivocation).
-    #[cfg(test)]
-    pub(crate) fn record_l2_finalized_hops(
-        &mut self,
-        init_t_id: &str,
-        hops: &[([u8; 32], [u8; 32])],
-    ) -> Result<bool, VoucherCoreError> {
-        let mut as_entries = std::collections::BTreeMap::new();
-        for (slot, child_lock) in hops {
-            let slot_hex = hex::encode(slot);
-            let child_hex = hex::encode(child_lock);
-            let entry = FinalizedHopEntry {
-                child_lock: child_hex.clone(),
-                entry_hash: child_hex,
-            };
-            if let Some(existing) = as_entries.insert(slot_hex, entry.clone())
-                && existing != entry
-            {
-                return Err(VoucherCoreError::Validation(
-                    crate::error::ValidationError::SecurityViolation(
-                        "conflicting locally finalized L2 child_lock on slot (server equivocation)"
-                            .into(),
-                    ),
-                ));
-            }
-        }
-        self.record_l2_finalized_hop_entries(init_t_id, &as_entries)
-    }
-
     pub(crate) fn record_l2_finalized_hop_entries(
         &mut self,
         init_t_id: &str,
@@ -709,13 +686,67 @@ impl Wallet {
         self.is_hop_locally_final_with(voucher, hop_pos, None)
     }
 
+    /// Returns the expected `entry_hash` (hex-encoded) for `hop_pos` from staged ingress
+    /// sidecars or stored profile causal context (#8), or `None` when L2 context is absent.
+    fn expected_hop_entry_hash_hex(
+        &self,
+        voucher: &Voucher,
+        hop_pos: usize,
+        staged_sidecars: Option<StagedL2CausalContext<'_>>,
+    ) -> Option<String> {
+        let hop_tx = voucher.transactions.get(hop_pos)?;
+        let root_mig_sig = if hop_pos == 0 {
+            let init_t_id = &voucher.transactions.first()?.t_id;
+            staged_sidecars
+                .and_then(|(_, rms)| rms.get(init_t_id))
+                .or_else(|| self.profile.l2_root_mig_sigs.get(init_t_id))
+                .and_then(|h| humoco_proto::types::decode_hex_fixed::<64>(h).ok())
+        } else {
+            None
+        };
+        let lock = if let Some((staged_causal, _)) = staged_sidecars
+            && let Some(p) = staged_causal.get(&hop_tx.t_id)
+        {
+            let single = std::collections::BTreeMap::from([(hop_tx.t_id.clone(), p.clone())]);
+            crate::services::l2_gateway::compute_expected_hop_lock(
+                voucher,
+                hop_pos,
+                &single,
+                root_mig_sig,
+            )
+        } else {
+            crate::services::l2_gateway::compute_expected_hop_lock(
+                voucher,
+                hop_pos,
+                &self.profile.l2_causal_outputs,
+                root_mig_sig,
+            )
+        };
+        lock.ok().map(|l| hex::encode(l.expected_entry_hash))
+    }
+
     pub(crate) fn is_hop_locally_final_with(
         &self,
         voucher: &Voucher,
         hop_pos: usize,
         extra_finalized: Option<&ExtraL2FinalizedMap>,
     ) -> bool {
+        self.is_hop_locally_final_with_context(voucher, hop_pos, extra_finalized, None)
+    }
+
+    pub(crate) fn is_hop_locally_final_with_context(
+        &self,
+        voucher: &Voucher,
+        hop_pos: usize,
+        extra_finalized: Option<&ExtraL2FinalizedMap>,
+        staged_sidecars: Option<StagedL2CausalContext<'_>>,
+    ) -> bool {
         let Some((init_t_id, slot_hex, child_hex)) = Self::hop_slot_and_child_hex(voucher, hop_pos)
+        else {
+            return false;
+        };
+        let Some(expected_eh_hex) =
+            self.expected_hop_entry_hash_hex(voucher, hop_pos, staged_sidecars)
         else {
             return false;
         };
@@ -727,8 +758,8 @@ impl Wallet {
         let staged = extra_finalized
             .and_then(|m| m.get(&init_t_id))
             .and_then(|m| m.get(&slot_hex));
-        if stored.is_some_and(|e| e.child_lock != child_hex)
-            || staged.is_some_and(|e| e.child_lock != child_hex)
+        if stored.is_some_and(|e| e.child_lock != child_hex || e.entry_hash != expected_eh_hex)
+            || staged.is_some_and(|e| e.child_lock != child_hex || e.entry_hash != expected_eh_hex)
         {
             return false;
         }
@@ -737,22 +768,25 @@ impl Wallet {
         {
             return false;
         }
-        stored.is_some_and(|e| e.child_lock == child_hex)
-            || staged.is_some_and(|e| e.child_lock == child_hex)
+        stored.is_some_and(|e| e.child_lock == child_hex && e.entry_hash == expected_eh_hex)
+            || staged
+                .is_some_and(|e| e.child_lock == child_hex && e.entry_hash == expected_eh_hex)
     }
 
     /// Returns `true` when Pool-2 already holds local Green finality for a DIFFERENT
-    /// competing `child_lock` on `hop_pos`'s slot.
-    pub(crate) fn has_competing_locally_final_hop_with(
+    /// competing `child_lock` or `entry_hash` (#8) on `hop_pos`'s slot.
+    pub(crate) fn has_competing_locally_final_hop_with_context(
         &self,
         voucher: &Voucher,
         hop_pos: usize,
         extra_finalized: Option<&ExtraL2FinalizedMap>,
+        staged_sidecars: Option<StagedL2CausalContext<'_>>,
     ) -> bool {
         let Some((init_t_id, slot_hex, child_hex)) = Self::hop_slot_and_child_hex(voucher, hop_pos)
         else {
             return false;
         };
+        let expected_eh_hex = self.expected_hop_entry_hash_hex(voucher, hop_pos, staged_sidecars);
         let stored = self
             .profile
             .l2_finalized_hops
@@ -761,8 +795,13 @@ impl Wallet {
         let staged = extra_finalized
             .and_then(|m| m.get(&init_t_id))
             .and_then(|m| m.get(&slot_hex));
-        stored.is_some_and(|e| e.child_lock != child_hex)
-            || staged.is_some_and(|e| e.child_lock != child_hex)
+        let mismatches = |e: &FinalizedHopEntry| {
+            e.child_lock != child_hex
+                || expected_eh_hex
+                    .as_deref()
+                    .is_some_and(|exp| e.entry_hash != exp)
+        };
+        stored.is_some_and(mismatches) || staged.is_some_and(mismatches)
     }
 
     pub(in crate::wallet) fn qc_protected_lids_for_fps(
@@ -802,11 +841,12 @@ impl Wallet {
     /// `Expired`) winning branch of `proof` — either confirmed by local Pool-2 Green finality
     /// or verified as the deterministic offline Earliest-Wins winner (for both offline `N=0` and
     /// offline-received L2-anchored vouchers lacking Pool-2 finality).
-    fn is_local_surviving_winner_with(
+    fn is_local_surviving_winner_with_context(
         &self,
         voucher: &Voucher,
         proof: &crate::models::conflict::ProofOfDoubleSpend,
         extra_finalized: Option<&ExtraL2FinalizedMap>,
+        staged_sidecars: Option<StagedL2CausalContext<'_>>,
     ) -> bool {
         let matching_hops: Vec<(usize, &crate::models::voucher::Transaction)> = voucher
             .transactions
@@ -833,10 +873,20 @@ impl Wallet {
             // Authoritative Online-Green finality (#13) is checked BEFORE local offline
             // quarantine scans so stale offline quarantine on a split sibling never overrides
             // a verified Online-Green hop (while server equivocation still fails closed).
-            if self.has_competing_locally_final_hop_with(voucher, hop_pos, extra_finalized) {
+            if self.has_competing_locally_final_hop_with_context(
+                voucher,
+                hop_pos,
+                extra_finalized,
+                staged_sidecars,
+            ) {
                 return false;
             }
-            if self.is_hop_locally_final_with(voucher, hop_pos, extra_finalized) {
+            if self.is_hop_locally_final_with_context(
+                voucher,
+                hop_pos,
+                extra_finalized,
+                staged_sidecars,
+            ) {
                 continue;
             }
 
@@ -974,18 +1024,35 @@ impl Wallet {
         voucher: &Voucher,
         extra_finalized: Option<&ExtraL2FinalizedMap>,
     ) -> Result<(), VoucherCoreError> {
-        let has_blocking_proof = self.proof_store.proofs.values().any(|entry| {
-            let matches_voucher = !entry.local_override
-                && voucher.transactions.iter().any(|tx| {
-                    conflict_manager::tx_matches_proof_fork(
-                        tx,
-                        voucher.non_redeemable_test_voucher,
-                        &entry.proof,
+        self.assert_no_upstream_conflict_with_context(voucher, extra_finalized, None)
+    }
+
+    pub(crate) fn assert_no_upstream_conflict_with_context(
+        &self,
+        voucher: &Voucher,
+        extra_finalized: Option<&ExtraL2FinalizedMap>,
+        staged_sidecars: Option<StagedL2CausalContext<'_>>,
+    ) -> Result<(), VoucherCoreError> {
+        let has_blocking_proof = self
+            .all_conflict_proofs()
+            .into_iter()
+            .any(|(local_override, proof)| {
+                let matches_voucher = !local_override
+                    && voucher.transactions.iter().any(|tx| {
+                        conflict_manager::tx_matches_proof_fork(
+                            tx,
+                            voucher.non_redeemable_test_voucher,
+                            proof,
+                        )
+                    });
+                matches_voucher
+                    && !self.is_local_surviving_winner_with_context(
+                        voucher,
+                        proof,
+                        extra_finalized,
+                        staged_sidecars,
                     )
-                });
-            matches_voucher
-                && !self.is_local_surviving_winner_with(voucher, &entry.proof, extra_finalized)
-        });
+            });
         if has_blocking_proof {
             return Err(VoucherCoreError::VoucherInQuarantine);
         }

@@ -1415,6 +1415,35 @@ impl FileStorage {
         }
     }
 
+    /// Persists Law-1 non-sealed wallet state (`gossip_cache`, `witness_proof_store`)
+    /// strictly after sealed state and `WalletSeal` have durably committed.
+    pub fn persist_non_sealed_tiers(
+        &mut self,
+        auth: &AuthMethod,
+        wallet: &crate::wallet::Wallet,
+    ) -> Result<(), StorageError> {
+        self.save_gossip_cache(auth, &wallet.gossip_cache)?;
+        self.save_witness_proofs(auth, &wallet.witness_proof_store)?;
+        Ok(())
+    }
+
+    fn reject_reserved_internal_blob_name(tier: StorageTier, name: &str) -> Result<(), StorageError> {
+        let reserved = matches!(
+            (tier, name),
+            (StorageTier::DeviceState, n) if n.eq_ignore_ascii_case(WITNESS_PROOFS_BLOB_NAME)
+        ) || matches!(
+            (tier, name),
+            (StorageTier::Cache, n) if n.eq_ignore_ascii_case(GOSSIP_CACHE_BLOB_NAME)
+        );
+        if reserved {
+            return Err(StorageError::InvalidFormat(format!(
+                "Blob name '{}' in {:?} tier is reserved for internal core state",
+                name, tier
+            )));
+        }
+        Ok(())
+    }
+
     /// Saves the single-pot offline gossip cache to `StorageTier::Cache` (never touches `WalletSeal` or backups).
     pub fn save_gossip_cache(
         &mut self,
@@ -1422,12 +1451,12 @@ impl FileStorage {
         gossip: &OfflineGossipCache,
     ) -> Result<(), StorageError> {
         if gossip.is_empty() {
-            let _ = self.delete_blob(StorageTier::Cache, GOSSIP_CACHE_BLOB_NAME)?;
+            let _ = self.delete_blob_internal(StorageTier::Cache, GOSSIP_CACHE_BLOB_NAME)?;
             return Ok(());
         }
         let bytes = serde_json::to_vec(gossip)
             .map_err(|e| StorageError::InvalidFormat(e.to_string()))?;
-        self.save_blob(StorageTier::Cache, auth, GOSSIP_CACHE_BLOB_NAME, &bytes)
+        self.save_blob_internal(StorageTier::Cache, auth, GOSSIP_CACHE_BLOB_NAME, &bytes)
     }
 
     /// Loads the separated foreign witness proof store from `StorageTier::DeviceState`.
@@ -1451,12 +1480,12 @@ impl FileStorage {
         witness_store: &WitnessProofStore,
     ) -> Result<(), StorageError> {
         if witness_store.is_empty() {
-            let _ = self.delete_blob(StorageTier::DeviceState, WITNESS_PROOFS_BLOB_NAME)?;
+            let _ = self.delete_blob_internal(StorageTier::DeviceState, WITNESS_PROOFS_BLOB_NAME)?;
             return Ok(());
         }
         let bytes = serde_json::to_vec(witness_store)
             .map_err(|e| StorageError::InvalidFormat(e.to_string()))?;
-        self.save_blob(
+        self.save_blob_internal(
             StorageTier::DeviceState,
             auth,
             WITNESS_PROOFS_BLOB_NAME,
@@ -1572,6 +1601,17 @@ impl FileStorage {
         name: &str,
         data: &[u8],
     ) -> Result<(), StorageError> {
+        Self::reject_reserved_internal_blob_name(tier, name)?;
+        self.save_blob_internal(tier, auth, name, data)
+    }
+
+    fn save_blob_internal(
+        &mut self,
+        tier: StorageTier,
+        auth: &AuthMethod,
+        name: &str,
+        data: &[u8],
+    ) -> Result<(), StorageError> {
         let rel_path = Self::tier_relative_path(tier, name)?;
         self.ensure_safe_tier_dir(tier)?;
         let dest = self.user_storage_path.join(&rel_path);
@@ -1604,6 +1644,11 @@ impl FileStorage {
 
     /// Deletes a named blob from the specified [`StorageTier`], returning `true` if it existed.
     pub fn delete_blob(&mut self, tier: StorageTier, name: &str) -> Result<bool, StorageError> {
+        Self::reject_reserved_internal_blob_name(tier, name)?;
+        self.delete_blob_internal(tier, name)
+    }
+
+    fn delete_blob_internal(&mut self, tier: StorageTier, name: &str) -> Result<bool, StorageError> {
         let rel_path = Self::tier_relative_path(tier, name)?;
         self.ensure_safe_tier_dir(tier)?;
         let path = self.user_storage_path.join(&rel_path);
@@ -1986,10 +2031,6 @@ impl FileStorage {
         if !wallet.pending_events.is_empty() {
             wallet.pending_events.clear();
         }
-
-        // --- 5. Persist non-sealed Law-1 tiers outside WalletSeal / Backup scope ---
-        self.save_gossip_cache(auth, &wallet.gossip_cache)?;
-        self.save_witness_proofs(auth, &wallet.witness_proof_store)?;
 
         Ok(())
     }

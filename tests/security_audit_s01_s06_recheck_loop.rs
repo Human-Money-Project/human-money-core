@@ -3005,9 +3005,17 @@ mod open_points_and_removals {
             err_qc,
             VoucherCoreError::Validation(ValidationError::InvalidL2Proof)
         ));
+        let v_a = Voucher {
+            voucher_id: "v1".to_string(),
+            ..Default::default()
+        };
+        let v_b = Voucher {
+            voucher_id: "v2".to_string(),
+            ..Default::default()
+        };
         let ok_multi_qc = create_and_encrypt_bundle_with_sync_locks(
             &ACTORS.alice.identity,
-            vec![Voucher::default(), Voucher::default()],
+            vec![v_a, v_b],
             &ACTORS.bob.user_id,
             None,
             Vec::new(),

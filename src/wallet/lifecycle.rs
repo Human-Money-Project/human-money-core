@@ -205,14 +205,14 @@ impl Wallet {
 
         // Sanity-check system time against existing seal to prevent clock drift from
         // irreversibly invalidating active vouchers or triggering premature cleanup.
-        const MAX_FORWARD_CLOCK_DRIFT_DAYS: i64 = 365 * 5;
         let mut skip_expiration_sweep = false;
         if let Some(record) = &seal_record {
             match chrono::DateTime::parse_from_rfc3339(&record.seal.payload.timestamp) {
                 Ok(seal_dt) => {
                     let seal_utc = seal_dt.with_timezone(&chrono::Utc);
                     wallet.last_seal_timestamp = Some(seal_utc);
-                    let max_forward_drift = chrono::Duration::days(MAX_FORWARD_CLOCK_DRIFT_DAYS);
+                    let max_forward_drift =
+                        chrono::Duration::days(crate::wallet::MAX_FORWARD_CLOCK_DRIFT_DAYS);
                     if now < seal_utc || now > seal_utc + max_forward_drift {
                         log::warn!(
                             "System clock drift detected; skipping voucher expiration sweep and cleanup to prevent irreversible invalidation (seal ts: {}, current ts: {})",
@@ -357,6 +357,7 @@ impl Wallet {
         auth: &AuthMethod,
     ) -> Result<(), StorageError> {
         storage.commit_wallet_atomic(self, identity, auth)?;
+        storage.persist_non_sealed_tiers(auth, self)?;
         self.needs_lifecycle_persist = false;
         Ok(())
     }

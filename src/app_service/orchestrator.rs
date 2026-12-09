@@ -496,7 +496,17 @@ impl TransactionOrchestrator {
                     CommitMode::FullWallet => temp_wallet,
                     CommitMode::CompanionOnly => current_wallet,
                 };
-                if !committed_wallet.clock_drift_detected {
+                if matches!(commit_mode, CommitMode::FullWallet)
+                    && let Err(e) = storage.persist_non_sealed_tiers(&auth, &committed_wallet)
+                {
+                    log::warn!(
+                        "Non-sealed tier persistence failed after durable commit: {}",
+                        e
+                    );
+                }
+                if committed_wallet.is_clock_drift_detected() {
+                    committed_wallet.clock_drift_detected = true;
+                } else {
                     committed_wallet.last_seal_timestamp = Some(crate::services::utils::now_utc());
                 }
                 service.state = AppState::Unlocked {
@@ -883,6 +893,12 @@ impl TransactionOrchestrator {
                     .and_then(|()| transaction.commit(&storage));
                 match commit_res {
                     Ok(()) => {
+                        if let Err(e) = storage.persist_non_sealed_tiers(&auth, &temp_wallet) {
+                            log::warn!(
+                                "Non-sealed tier persistence failed after reconciliation commit: {}",
+                                e
+                            );
+                        }
                         service.state = AppState::Unlocked {
                             storage,
                             wallet: temp_wallet,

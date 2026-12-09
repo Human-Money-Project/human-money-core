@@ -196,12 +196,15 @@ impl Wallet {
             return Err("offline N=0 voucher cannot reconcile Sync Lock entry".to_string());
         };
         let anchor_hex = hex::encode(anchor_id);
-        let manifest = anchor_manifest
-            .or_else(|| self.profile.l2_anchor_manifests.get(&anchor_hex))
-            .ok_or_else(|| {
-                "missing AnchorManifest for anchored voucher ConfirmedEmpty verification"
-                    .to_string()
-            })?;
+        let merged_manifest = humoco_proto::AnchorManifest::merge_verified_pair(
+            &anchor_id,
+            self.profile.l2_anchor_manifests.get(&anchor_hex),
+            anchor_manifest,
+        )
+        .map_err(|err| format!("Conflicting AnchorManifest for {anchor_hex}: {err}"))?;
+        let manifest = merged_manifest.as_ref().ok_or_else(|| {
+            "missing AnchorManifest for anchored voucher ConfirmedEmpty verification".to_string()
+        })?;
 
         if let Err(err) = manifest.verify_anchor_id(&anchor_id) {
             return Err(format!("invalid AnchorManifest for voucher anchor: {err}"));
@@ -278,6 +281,28 @@ impl Wallet {
                     }
                     _ => None,
                 };
+                if pending_restore.is_some() && instance.voucher.layer2_anchor.is_some() {
+                    let len = instance.voucher.transactions.len();
+                    if len >= 2
+                        && let Some(last_tx) = instance.voucher.transactions.last()
+                        && last_tx.t_type == "split"
+                        && last_tx.sender_remaining_amount.is_some()
+                        && last_tx.change_ephemeral_pub_hash.as_deref().is_some_and(|ch| {
+                            self.rederive_secret_seed(&instance.voucher, identity)
+                                .ok()
+                                .is_some_and(|ephem| {
+                                    crate::services::crypto::get_hash(
+                                        ephem.verifying_key().to_bytes(),
+                                    ) == ch
+                                })
+                        })
+                        && !self.is_hop_locally_final(&instance.voucher, len - 1)
+                    {
+                        return Ok(VoucherReconciliationResult::Inconclusive {
+                            reason: "Unfinalized own split-change hop must be verified on L2 before unlocking restored change voucher".to_string(),
+                        });
+                    }
+                }
                 let require_full_committee = pending_restore.is_some();
                 match self.verify_confirmed_empty_slot(
                     &instance.voucher,
@@ -418,7 +443,7 @@ impl Wallet {
         anchor_manifest: Option<&AnchorManifest>,
         pow_base_bits: u32,
     ) -> Result<VoucherReconciliationResult, VoucherCoreError> {
-        let (local_id, instance) = {
+        let (_local_id, instance) = {
             let (k, v) = self.find_voucher_instance_deterministic(voucher_id_or_local_id)?;
             (k.to_string(), v.clone())
         };
@@ -433,7 +458,7 @@ impl Wallet {
                     &instance.voucher,
                     (responded_404, total_servers, threshold),
                     anchor_manifest,
-                    true,
+                    false,
                     false,
                 ) {
                     Ok(()) => Ok(VoucherReconciliationResult::UnspentSafe),
@@ -457,19 +482,19 @@ impl Wallet {
                 ))
             })?
             .clone();
-        let effective_manifest = anchor_manifest.or_else(|| {
+        let effective_manifest = humoco_proto::AnchorManifest::merge_verified_pair(
+            &anchor_id,
             self.profile
                 .l2_anchor_manifests
-                .get(&hex::encode(anchor_id))
-        });
-        if let Some(m) = effective_manifest {
-            m.verify_anchor_id(&anchor_id).map_err(|e| {
-                VoucherCoreError::Validation(crate::error::ValidationError::SecurityViolation(
-                    e.into(),
-                ))
-            })?;
-        }
-        let creator_mig_pub = effective_manifest.map(|m| m.authority.creator_mig_pub);
+                .get(&hex::encode(anchor_id)),
+            anchor_manifest,
+        )
+        .map_err(|e| {
+            VoucherCoreError::Validation(crate::error::ValidationError::SecurityViolation(e.into()))
+        })?;
+        let creator_mig_pub = effective_manifest
+            .as_ref()
+            .map(|m| m.authority.creator_mig_pub);
 
         let expected_l2_voucher_id = l2_gateway::extract_layer2_voucher_id(&instance.voucher)?;
         let ds_tag_bytes = l2_gateway::derive_challenge_tag_bytes(&hop_tx)?;
@@ -589,40 +614,72 @@ impl Wallet {
                 );
             }
             if !self.is_hop_locally_final(&instance.voucher, hop_index) {
-                let mut emitted = None;
-                if let Some(inst_mut) = self.voucher_store.vouchers.get_mut(&local_id) {
-                    let transitioned =
-                        crate::wallet::transactions::conflicts::quarantine_instance_preserving_earliest_hop(
-                            inst_mut,
-                            format!(
-                                "Upstream double-spend detected via Sync Lock entry at hop {hop_index}"
-                            ),
-                            Some(&hop_tx.t_id),
-                        );
-                    if transitioned {
-                        let bff_data = crate::models::wallet_event::EventBffData {
-                            display_currency: crate::wallet::format_bff_name(
-                                inst_mut
-                                    .voucher
-                                    .nominal_value
-                                    .abbreviation
-                                    .as_deref()
-                                    .unwrap_or(&inst_mut.voucher.nominal_value.unit),
-                                inst_mut.voucher.non_redeemable_test_voucher,
-                            ),
-                            amount: inst_mut.voucher.nominal_value.amount.clone(),
-                            is_test_voucher: inst_mut.voucher.non_redeemable_test_voucher,
-                            counterparty_id: None,
-                            counterparty_name: None,
-                        };
-                        emitted = Some((
-                            inst_mut.local_instance_id.clone(),
-                            inst_mut.voucher.voucher_id.clone(),
-                            bff_data,
-                        ));
+                let target_fk = crate::services::conflict_manager::fork_key_for_transaction(
+                    &hop_tx,
+                    instance.voucher.non_redeemable_test_voucher,
+                );
+                let matching_lids: Vec<(String, usize, String)> = self
+                    .voucher_store
+                    .vouchers
+                    .iter()
+                    .filter_map(|(lid, inst)| {
+                        if inst.voucher.non_redeemable_test_voucher
+                            != instance.voucher.non_redeemable_test_voucher
+                        {
+                            return None;
+                        }
+                        inst.voucher
+                            .transactions
+                            .iter()
+                            .enumerate()
+                            .find(|(_, tx)| {
+                                tx.t_id == hop_tx.t_id
+                                    || (target_fk.is_some()
+                                        && crate::services::conflict_manager::fork_key_for_transaction(
+                                            tx,
+                                            inst.voucher.non_redeemable_test_voucher,
+                                        ) == target_fk)
+                            })
+                            .filter(|(pos, _)| !self.is_hop_locally_final(&inst.voucher, *pos))
+                            .map(|(pos, tx)| (lid.clone(), pos, tx.t_id.clone()))
+                    })
+                    .collect();
+                let mut emitted_events = Vec::new();
+                for (target_lid, pos, conflict_tid) in matching_lids {
+                    if let Some(inst_mut) = self.voucher_store.vouchers.get_mut(&target_lid) {
+                        let transitioned =
+                            crate::wallet::transactions::conflicts::quarantine_instance_preserving_earliest_hop(
+                                inst_mut,
+                                format!(
+                                    "Upstream double-spend detected via Sync Lock entry at hop {pos}"
+                                ),
+                                Some(&conflict_tid),
+                            );
+                        if transitioned {
+                            let bff_data = crate::models::wallet_event::EventBffData {
+                                display_currency: crate::wallet::format_bff_name(
+                                    inst_mut
+                                        .voucher
+                                        .nominal_value
+                                        .abbreviation
+                                        .as_deref()
+                                        .unwrap_or(&inst_mut.voucher.nominal_value.unit),
+                                    inst_mut.voucher.non_redeemable_test_voucher,
+                                ),
+                                amount: inst_mut.voucher.nominal_value.amount.clone(),
+                                is_test_voucher: inst_mut.voucher.non_redeemable_test_voucher,
+                                counterparty_id: None,
+                                counterparty_name: None,
+                            };
+                            emitted_events.push((
+                                inst_mut.local_instance_id.clone(),
+                                inst_mut.voucher.voucher_id.clone(),
+                                bff_data,
+                            ));
+                        }
                     }
                 }
-                if let Some((elid, evid, bff)) = emitted {
+                for (elid, evid, bff) in emitted_events {
                     self.emit_event(
                         crate::models::wallet_event::WalletEventType::VoucherQuarantined,
                         &elid,
@@ -910,8 +967,30 @@ mod block_3e_tests {
                 receipts: vec![mk_r(&s1_sk, bucket_1), mk_r(&s2_sk, bucket_2)],
             }],
         );
+        let win_proof = crate::services::l2_causality::create_output_proof(&v_win, &hk).unwrap();
         wallet
-            .record_l2_finalized_hops(&init_tid, &[(slot1, child1)])
+            .profile
+            .l2_causal_outputs
+            .insert(v_win.transactions[1].t_id.clone(), win_proof);
+        let win_eh = crate::services::l2_gateway::compute_expected_hop_lock(
+            &v_win,
+            1,
+            &wallet.profile.l2_causal_outputs,
+            None,
+        )
+        .unwrap()
+        .expected_entry_hash;
+        wallet
+            .record_l2_finalized_hop_entries(
+                &init_tid,
+                &std::collections::BTreeMap::from([(
+                    hex::encode(slot1),
+                    crate::models::profile::FinalizedHopEntry {
+                        child_lock: hex::encode(child1),
+                        entry_hash: hex::encode(win_eh),
+                    },
+                )]),
+            )
             .unwrap();
 
         // Reconcile hop 1 against the competing loser LockEntry (created with valid causal output proof).

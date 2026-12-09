@@ -149,10 +149,10 @@ pub fn verify_nominal_value(
         }
         .into());
     }
+    let nom_amt =
+        super::chain::parse_canonical_decimal_amount(&voucher.nominal_value.amount)?;
     if let Some(min_str) = &standard.immutable.features.min_transfer_amount {
-        let min_amt = <rust_decimal::Decimal as std::str::FromStr>::from_str(min_str)?;
-        let nom_amt =
-            <rust_decimal::Decimal as std::str::FromStr>::from_str(&voucher.nominal_value.amount)?;
+        let min_amt = super::chain::parse_canonical_decimal_amount(min_str)?;
         if nom_amt < min_amt {
             return Err(ValidationError::MinTransferAmountViolated {
                 amount: voucher.nominal_value.amount.clone(),
@@ -290,6 +290,7 @@ mod tests {
         let mut voucher = Voucher::default();
         voucher.nominal_value.unit = "Minuten".to_string();
         voucher.nominal_value.abbreviation = Some("Minuten".to_string());
+        voucher.nominal_value.amount = "10.00".to_string();
 
         let mut standard = VoucherStandardDefinition::default();
         standard.immutable.blueprint.unit = "Minuten".to_string();
@@ -304,6 +305,7 @@ mod tests {
         let mut voucher = Voucher::default();
         voucher.nominal_value.unit = "Minuten".to_string();
         voucher.nominal_value.abbreviation = Some("Minuten".to_string());
+        voucher.nominal_value.amount = "10.00".to_string();
 
         let mut standard = VoucherStandardDefinition::default();
         standard.immutable.blueprint.unit = "Minuten".to_string();

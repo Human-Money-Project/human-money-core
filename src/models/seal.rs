@@ -126,6 +126,18 @@ impl WalletSeal {
         new_state_hash: &str,
         local_instance_id: &str,
     ) -> Result<Self, VoucherCoreError> {
+        self.update_with_timestamp(identity, new_state_hash, local_instance_id, None)
+    }
+
+    /// Creates a new sequential `WalletSeal`, optionally preserving a specific RFC3339 timestamp
+    /// (used to avoid stamping disk seals with a drifted system clock).
+    pub fn update_with_timestamp(
+        &self,
+        identity: &UserIdentity,
+        new_state_hash: &str,
+        local_instance_id: &str,
+        timestamp_override: Option<&str>,
+    ) -> Result<Self, VoucherCoreError> {
         if local_instance_id.trim().is_empty() {
             return Err(VoucherCoreError::Validation(
                 crate::error::ValidationError::InvalidTransaction(
@@ -158,7 +170,9 @@ impl WalletSeal {
             tx_nonce: next_nonce,
             prev_seal_hash: prev_hash,
             state_hash: new_state_hash.to_string(),
-            timestamp: get_current_timestamp(),
+            timestamp: timestamp_override
+                .map(str::to_string)
+                .unwrap_or_else(get_current_timestamp),
             instance_id: local_instance_id.to_string(),
         };
 

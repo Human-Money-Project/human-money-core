@@ -369,7 +369,9 @@ impl Wallet {
             }
         }
 
+        let fks = entry.proof.extract_fork_keys();
         let proof_id = entry.proof.proof_id.clone();
+        self.witness_proof_store.remove_matching(&proof_id, &fks);
         self.proof_store.proofs.insert(proof_id, entry);
     }
 
@@ -422,11 +424,12 @@ impl Wallet {
 
     /// Performs a full double-spend check across local histories and the disposable gossip cache.
     pub fn check_for_double_spend(&self) -> DoubleSpendCheckResult {
-        conflict_manager::check_for_double_spend(
+        conflict_manager::check_for_double_spend_with_witnesses(
             &self.own_fingerprints,
             &self.known_fingerprints,
             &self.proof_store,
             &self.gossip_cache,
+            Some(&self.witness_proof_store),
         )
     }
 
@@ -547,6 +550,7 @@ impl Wallet {
         }
 
         let existing_entry_opt = self.proof_store.proofs.get(&proof.proof_id);
+        let existing_local_override = existing_entry_opt.is_some_and(|e| e.local_override);
         let is_existing_entry = existing_entry_opt.is_some();
         let needs_proof_merge = if let Some(existing) = existing_entry_opt {
             let has_upgrade =
@@ -1255,6 +1259,7 @@ impl Wallet {
 
                             if !is_winner
                                 && !protected
+                                && (!existing_local_override || equivocated_finality)
                                 && (matches!(
                                     prev_status,
                                     VoucherStatus::Active
@@ -1333,15 +1338,17 @@ impl Wallet {
                         }
                     }
                 }
-                let equivocated_slots = Self::apply_offline_resolution_and_collect(
-                    &mut self.voucher_store,
-                    &fp_candidates,
-                    &qc_protected_lids,
-                    &mut quarantined_events,
-                );
-                for (init_t_id, slot_hex) in equivocated_slots {
-                    if let Some(map) = self.profile.l2_finalized_hops.get_mut(&init_t_id) {
-                        map.remove(&slot_hex);
+                if !existing_local_override {
+                    let equivocated_slots = Self::apply_offline_resolution_and_collect(
+                        &mut self.voucher_store,
+                        &fp_candidates,
+                        &qc_protected_lids,
+                        &mut quarantined_events,
+                    );
+                    for (init_t_id, slot_hex) in equivocated_slots {
+                        if let Some(map) = self.profile.l2_finalized_hops.get_mut(&init_t_id) {
+                            map.remove(&slot_hex);
+                        }
                     }
                 }
             }
@@ -3675,7 +3682,7 @@ mod block_3f_tests {
     }
 
     #[test]
-    fn r2_5_witness_proof_store_enforces_1_per_offender_and_100_cap_and_rejects_ephemeral_and_test()
+    fn r2_5_witness_proof_store_enforces_5_per_offender_and_100_cap_and_rejects_ephemeral_and_test()
     {
         let mut w = crate::test_utils::setup_in_memory_wallet(&ACTORS.alice.identity);
 
@@ -3714,8 +3721,36 @@ mod block_3f_tests {
             "WitnessProofStore must reject Test voucher proofs"
         );
 
-        // 120 distinct Live did:key offenders -> FIFO capped at MAX_WITNESS_PROOFS (100),
-        // and duplicate proofs for the same offender DID are ignored (max 1 per offender).
+        // Single offender can accumulate up to MAX_WITNESS_PROOFS_PER_OFFENDER (5) distinct
+        // proofs (6th is rejected), and duplicate proof_id / ForkKey is rejected immediately.
+        for extra in 0..7u8 {
+            let p_bob = crate::services::conflict_manager::create_proof_of_double_spend(
+                ACTORS.bob.user_id.clone(),
+                bs58::encode([0x30 + extra; 32]).into_string(),
+                bs58::encode([0x40 + extra; 32]).into_string(),
+                vec![],
+                "2099-01-01T00:00:00Z".into(),
+                &ACTORS.charlie.identity,
+                false,
+            )
+            .unwrap();
+            if extra == 0 {
+                assert!(w.witness_proof_store.insert_live_witness(p_bob.clone()));
+                assert!(
+                    !w.witness_proof_store.insert_live_witness(p_bob),
+                    "Duplicate proof_id must be rejected"
+                );
+            } else {
+                assert_eq!(
+                    w.witness_proof_store.insert_live_witness(p_bob),
+                    usize::from(extra) < crate::models::conflict::MAX_WITNESS_PROOFS_PER_OFFENDER,
+                    "Per-offender cap must allow 5 distinct proofs and reject #{}",
+                    extra + 1
+                );
+            }
+        }
+
+        // 120 distinct Live did:key offenders -> 2-tier FIFO capped at MAX_WITNESS_PROOFS (100).
         for idx in 1..=120u16 {
             let mut sk_bytes = [0u8; 32];
             sk_bytes[..2].copy_from_slice(&idx.to_le_bytes());
@@ -3724,7 +3759,7 @@ mod block_3f_tests {
             let did = crate::services::crypto::create_user_id(&sk.verifying_key()).unwrap();
             let ds = bs58::encode([idx as u8; 32]).into_string();
             let p1 = crate::services::conflict_manager::create_proof_of_double_spend(
-                did.clone(),
+                did,
                 bs58::encode([0x20; 32]).into_string(),
                 ds,
                 vec![],
@@ -3734,22 +3769,19 @@ mod block_3f_tests {
             )
             .unwrap();
             assert!(w.witness_proof_store.insert_live_witness(p1));
-            // Second proof for same offender DID is rejected (max 1/offender)
-            let p2 = crate::services::conflict_manager::create_proof_of_double_spend(
-                did,
-                bs58::encode([0x21; 32]).into_string(),
-                bs58::encode([(idx.wrapping_add(1)) as u8; 32]).into_string(),
-                vec![],
-                "2099-01-01T00:00:00Z".into(),
-                &ACTORS.charlie.identity,
-                false,
-            )
-            .unwrap();
-            assert!(!w.witness_proof_store.insert_live_witness(p2));
         }
         assert_eq!(
             w.witness_proof_store.entries.len(),
             crate::models::conflict::MAX_WITNESS_PROOFS
+        );
+        assert_eq!(
+            w.witness_proof_store
+                .entries
+                .iter()
+                .filter(|p| p.offender_id == ACTORS.bob.user_id)
+                .count(),
+            0,
+            "2-tier FIFO eviction must evict Bob's multi-entry duplicates before sole-offender entries"
         );
         assert!(
             w.proof_store.proofs.is_empty(),

@@ -1523,8 +1523,26 @@ pub fn merge_verified_voucher_l2_sidecars(
     {
         equivocation_detected = true;
     }
-    if detect_equivocation(&all_slot_receipts).is_some()
-        || has_cross_revision_quorum_conflict(&all_slot_receipts, manifest)
+    let verified_slot_receipts: Vec<LockReceipt> =
+        if let Ok((_, hop_expected_child)) = build_hop_expected_child_map(voucher, anchor_id) {
+            filter_verified_all_revision_receipts(
+                &all_slot_receipts,
+                manifest,
+                anchor_id,
+                &hop_expected_child,
+            )
+            .into_iter()
+            .filter(|r| {
+                r.retain_until_quarter == manifest.retain_until_quarter
+                    && r.recipient_nonce != [0u8; 32]
+            })
+            .collect()
+        } else {
+            equivocation_detected = true;
+            Vec::new()
+        };
+    if detect_equivocation(&verified_slot_receipts).is_some()
+        || has_cross_revision_quorum_conflict(&verified_slot_receipts, manifest)
     {
         equivocation_detected = true;
     }

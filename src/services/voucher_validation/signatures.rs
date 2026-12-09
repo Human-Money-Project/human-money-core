@@ -109,22 +109,39 @@ fn validate_attached_signature_entry(
         .into());
     }
 
-    // SECURITY (AUDIT-W4-INT-502): instant-based comparison, mirroring
-    // the chain-level time-ordering hardening (offset confusion).
-    if super::chain::parse_rfc3339_instant(
+    // SECURITY (AUDIT-W4-INT-502 & #18): instant-based bounds check `creation_date <= signature_time <= valid_until`.
+    let sig_dt = super::chain::parse_rfc3339_instant(
         &signature_obj.signature_time,
         "Signature",
         &signature_obj.signature_id,
-    )? < super::chain::parse_rfc3339_instant(
-        &voucher.creation_date,
-        "Signature",
-        &signature_obj.signature_id,
-    )? {
+    )?;
+    if sig_dt
+        < super::chain::parse_rfc3339_instant(
+            &voucher.creation_date,
+            "Signature",
+            &signature_obj.signature_id,
+        )?
+    {
         return Err(ValidationError::InvalidTimeOrder {
             entity: "Signature".to_string(),
             id: signature_obj.signature_id.clone(),
             time1: voucher.creation_date.clone(),
             time2: signature_obj.signature_time.clone(),
+        }
+        .into());
+    }
+    if sig_dt
+        > super::chain::parse_rfc3339_instant(
+            &voucher.valid_until,
+            "Signature",
+            &signature_obj.signature_id,
+        )?
+    {
+        return Err(ValidationError::InvalidTimeOrder {
+            entity: "Signature".to_string(),
+            id: signature_obj.signature_id.clone(),
+            time1: signature_obj.signature_time.clone(),
+            time2: voucher.valid_until.clone(),
         }
         .into());
     }
