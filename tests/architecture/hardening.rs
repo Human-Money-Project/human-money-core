@@ -15,8 +15,8 @@ mod tests {
 
     #[test]
     fn test_cleanup_synchronizes_stores() {
-        // Invariant: Phase 1 run_storage_cleanup must evict expired fingerprints from
-        // known_fingerprints.foreign_fingerprints while preserving unexpired entries and local_history.
+        // Invariant: Phase 1 run_storage_cleanup must evict expired traces from
+        // gossip_cache.foreign_traces while preserving unexpired entries and local_history.
         let dir = tempdir().unwrap();
         let (mut service, profile) = test_utils::setup_service_with_profile(
             dir.path(),

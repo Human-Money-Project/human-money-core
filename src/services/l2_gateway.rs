@@ -1594,9 +1594,10 @@ pub fn collect_verified_intent_heal_qcs(
     heal_qcs
 }
 
-/// Builds per-server chunked (`<= 64`-entry) `SyncLockBatchRequest` waves using verified
-/// `heal_qcs` (`1..=active_revision`) and `collected_receipts` to skip confirmed ancestor hops
-/// per server while automatically starting lagging or newly added `N - Q` servers at index `0`.
+/// Builds per-server chunked (`<= 64`-entry) `SyncLockBatchRequest` waves: advances `start`
+/// strictly over any contiguous prefix from hop `0` confirmed on the server under the **active**
+/// revision, while attaching verified `heal_qcs` (`1..=active_revision`) for server healing and
+/// starting lagging or newly added `N - Q` servers at index `0`.
 #[allow(clippy::too_many_arguments)]
 pub fn build_per_server_chunked_batch_requests(
     anchor_id: &[u8; 32],
@@ -4717,8 +4718,9 @@ mod tests {
             0,
         )
         .unwrap();
-        // #14b: Active rev=2 QC skips e1 (so wave starts at e2) while historical rev=1 threshold>=2
-        // QC for e0 does NOT skip e0 (and rev=1 parent QC is attached when covering slot or parent).
+        // #14b: Historical rev=1 threshold>=2 QC for e0 does NOT skip e0 (so wave starts at e0
+        // because start advances only over contiguous active-revision confirmations from hop 0),
+        // while valid rev=1/rev=2 QCs are attached for server healing.
         let req0 = &waves[0][0].1;
         assert!(
             req0.quorum_certificates

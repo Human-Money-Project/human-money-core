@@ -2265,8 +2265,8 @@ mod tests {
     #[test]
     fn test_14c_checkout_and_downstream_merchant_succeed_with_active_qc_despite_loser_gossip() {
         let mut fix = checkout_fixture();
-        // Record an unresolved loser Witness conflict proof AND competing foreign_fingerprint
-        // for the exact hop 1 ds_tag on Bob's merchant wallet BEFORE checkout completes.
+        // Record an unresolved loser Witness conflict proof AND competing gossip_cache.foreign_traces
+        // entry for the exact hop 1 ds_tag on Bob's merchant wallet BEFORE checkout completes.
         let (bundle_bob, competing_entry) = create_forked_bundle_and_competing_entry(&mut fix);
         let bundle_opened = fix
             .receiver

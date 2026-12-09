@@ -503,7 +503,7 @@ pub struct UserProfile {
     pub l2_quorum_certificates:
         std::collections::BTreeMap<String, Vec<humoco_proto::QuorumCertificate>>,
     /// Locally Green-checkout-verified L2 finalized hops keyed by `init.t_id` -> (`slot_hex` -> `FinalizedHopEntry`).
-    /// Strict Pool-2 finality store: populated ONLY after `evaluate_bundle_checkout` returns `Confirmed`
+    /// Strict Pool-2 finality store: populated ONLY after `evaluate_voucher_chain_checkout` returns `Confirmed`
     /// under the local wallet's trust policy (NEVER from transported bundle sidecars or `l2_quorum_certificates`).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub l2_finalized_hops:

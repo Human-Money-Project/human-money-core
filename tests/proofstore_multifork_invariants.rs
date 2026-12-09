@@ -3,7 +3,7 @@
 //! Covers `#10(a)`:
 //! 1. Unified `ds_tag`-bound `proof_id` across gossip placeholder & full-tx proofs, while distinct
 //!    split outputs sharing the same `prev_hash` derive distinct `proof_id`s.
-//! 2. `ProofStore` <-> `KnownFingerprints` split-brain closed (> 180d `foreign_fingerprints` expiry)
+//! 2. `ProofStore` <-> `OfflineGossipCache` split-brain closed (> 180d `gossip_cache.foreign_traces` expiry)
 //!    for losing branch (`TxB`), earliest branch (`TxA`), and 3rd branch (`TxC`) even via innocent relays.
 //! 3. 3-way & N-way (20-branch) fork merging preserves branches (capped at `MAX_CONFLICT_BRANCHES = 16`
 //!    with local branch survival), preserves `ConflictRole::Victim`, and keeps `reporter_signature` valid.
@@ -363,7 +363,7 @@ fn unified_ds_tag_proof_id_across_gossip_and_full_tx_while_split_outputs_distinc
 }
 
 #[test]
-fn proof_store_blocks_losing_and_third_branch_after_foreign_fingerprints_expired() {
+fn proof_store_blocks_losing_and_third_branch_after_gossip_cache_expired() {
     SignatureBypassGuard::run(|| {
         let dir = tempdir().unwrap();
         let pw = "pw-p05-2";
@@ -375,7 +375,7 @@ fn proof_store_blocks_losing_and_third_branch_after_foreign_fingerprints_expired
             build_signed_proof_from_txs(&fx.tx_a, &fx.tx_b, &fx.base_voucher, reporter, false);
 
         // Innocent relays (RelayA/B/C) forward TxA/TxB/TxC to Bob/Dave/Issuer AFTER
-        // foreign_fingerprints has been cleared (> 180d simulation).
+        // `gossip_cache.foreign_traces` has been cleared (> 180d simulation).
         // KnownOffender check on bundle.sender_id does NOT trigger because relays are innocent;
         // ProofStore check MUST still block all three branches!
         for (tag, fwd_bundle, actor, name) in [

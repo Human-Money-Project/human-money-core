@@ -136,7 +136,6 @@ This file tests the core functions of the architecture: Resilience (cleanup and 
 -   `test_gossip_zero_voucher_bundle_emits_no_fingerprints`: Ensures 0-voucher bundles emit 0 fingerprints.
 -   `test_gossip_lottery_preservation_for_bundle_vouchers`: Ensures fingerprints of vouchers in the current bundle are preserved in the pool and not forwarded.
 -   `test_gossip_sent_to_recipient_filter_and_cleanup`: Verifies that direct queue tips are distributed to max 3 distinct peers before eviction.
--   `test_gossip_quarantine_relay_pool_strict_fifo_cap`: Verifies FIFO cap bounds on quarantine relays.
 
 ### `tests/persistence/file_storage.rs`
 This file contains integration tests for the refactored profile and voucher store management, including password recovery logic and edge cases.

@@ -68,6 +68,7 @@ impl Wallet {
             !(is_expired(&pair[0].deletable_at) && is_expired(&pair[1].deletable_at))
         });
 
+        // (Legacy Phase 2 limit-based foreign_fingerprints eviction removed under Law 1.)
         // --- Phase 3: Archive cleanup ---
         let grace_days = archive_grace_period_years.max(0).saturating_mul(365);
         let grace_period = Duration::try_days(grace_days).unwrap_or(Duration::MAX);
@@ -281,7 +282,7 @@ impl Wallet {
 impl Wallet {
     /// Iterator over fingerprints for a single `ds_tag` across local wallet histories
     /// (`own_fingerprints.history` and `known_fingerprints.local_history`), excluding
-    /// passive gossip (`known_fingerprints.foreign_fingerprints`).
+    /// passive gossip (`OfflineGossipCache` / `gossip_cache.foreign_traces`).
     pub(crate) fn local_fingerprints_for_tag(
         &self,
         ds_tag: &str,

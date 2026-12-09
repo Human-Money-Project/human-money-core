@@ -169,7 +169,7 @@ pub fn build_creator_heartbeat(
 ///
 /// Returns `Some(reason)` if `proposal` fails nomination/authority checks, reduces co-signer
 /// protection without consent, or drops/alters `Cosigner(cosigner_index)` seats without that
-/// co-signer's consent or standby replacement.
+/// co-signer's consent.
 pub fn evaluate_cosigner_veto_reason(
     prev_manifest: &AnchorManifest,
     proposal: &MigrationProposal,
@@ -184,7 +184,7 @@ pub fn evaluate_cosigner_veto_reason(
         Err(reason) => return Some(reason),
     };
     if outcome.cosigner_protection_reduced {
-        return Some("proposal reduces cosigner protection without co-signature or successor");
+        return Some("proposal reduces cosigner protection without co-signature");
     }
     if matches!(
         proposal.initiator,

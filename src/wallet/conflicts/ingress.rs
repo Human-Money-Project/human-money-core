@@ -1856,9 +1856,9 @@ impl Wallet {
     ///
     /// Checks the fingerprints of the latest transactions of all incoming vouchers
     /// in a bundle against local wallet histories (`own_fingerprints.history` and
-    /// `known_fingerprints.local_history`). Passive gossip (`foreign_fingerprints`)
-    /// is intentionally excluded because receiving gossip about an honest spend
-    /// ahead of its bundle does not mean this wallet already received the bundle.
+    /// `known_fingerprints.local_history`). Passive gossip (`gossip_cache.foreign_traces`
+    /// in `OfflineGossipCache`) is intentionally excluded because receiving gossip about
+    /// an honest spend ahead of its bundle does not mean this wallet already received the bundle.
     ///
     /// For `split` transactions, a local history match is permitted only when
     /// `voucher_store` positively proves that every stored occurrence of that split
@@ -3027,7 +3027,7 @@ mod block_3c_tests {
         let report = wallet.run_storage_cleanup(Some(50), 50).unwrap();
         assert_eq!(
             report.limit_based_fingerprints_removed, 0,
-            "Phase 2 must NEVER drop sealed local_history entries"
+            "Storage cleanup must NEVER drop sealed local_history entries"
         );
         assert_eq!(
             wallet.known_fingerprints.local_history.len(),

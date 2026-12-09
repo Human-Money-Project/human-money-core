@@ -113,7 +113,7 @@ impl Wallet {
 
         // CHECK AGAINST ALL KNOWN FINGERPRINTS:
         // Reuses `find_verified_own_spend_evidence` covering own_fingerprints, local_history,
-        // and verified foreign_fingerprints signed under our derived ephemeral key.
+        // and verified `gossip_cache.foreign_traces` signed under our derived ephemeral key.
         if self
             .find_verified_own_spend_evidence(&voucher_to_spend, identity)?
             .is_some()

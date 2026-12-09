@@ -3,10 +3,16 @@ project: human-money-core
 version: "0.6.1"
 phase: "active-development"
 health: "green"
-last_updated: "2026-12-07"
+last_updated: "2026-12-08"
 blocks: []
 blocked_by: []
 priority_tasks:
+  - id: "CORE-031"
+    title: "v1.0 Core Stabilization Packages 1–3 (`CORE_STABILITY_SPEC.md` Laws 1–4)"
+    status: "completed"
+    priority: "critical"
+    depends_on: ["CORE-030", "PROTO-009"]
+    description: "Completed the 3-package v1.0 Core Stabilization (`e50dd12`, `f7ce7dc`, `60f0e2f`, `47af553`, `10b5dd3`): 1) Law 1 (`OfflineGossipCache` in `Cache`, `WitnessProofStore` in `DeviceState`, indivisible `ForkKey`, `l2_finalized_hops` with `entry_hash`, deletion of 5 legacy gossip queues/`unverifiable_warnings`/`latency_router.rs`); 2) Laws 2 & 3 / B1–B3 (B1 `SHA-256(encrypted_payload)` in `CausalOutputProof`, central `resolve_and_verify_voucher_manifest` merge+retention, full-chain `0..=k` active-revision `evaluate_voucher_chain_checkout` in `64`-entry chunks, Tier-1 causal conflict check before AEAD, per-voucher `CheckoutTrustPolicy`, `(anchor_id, lock_pub, bound_root_slot)` `GenesisTicket` keying, removal of voucher `successors`/`HolderStandby` & `slot_is_green_healed`/`first_unconfirmed_hop_index`, active-cosigner-only rotation); 3) Law 4 (`now_utc()` & `min(now, last_seal_timestamp)` cleanup bounds, real-clock receive time-firewall, unified `evaluate_voucher_spendability`, `SignatureAttachPolicy::BackgroundInboxOnlyIncomplete`, atomic single-commit `restore_backup` + orphan `restore_*` cleanup, HKDF-bound Quick-PIN invalidation, `last_seal_timestamp` init on create/recovery/handover) — verified with clippy, nextest, wasm32 check, 5 `cargo-fuzz` targets, and hard audit stop enacted for Core."
   - id: "CORE-030"
     title: "Phase 2 Hardening: Rolling Eviction Fix, Hop-Scoped Quarantine, Intent Rotation & Multi-Voucher Checkout"
     status: "completed"
@@ -192,6 +198,11 @@ priority_tasks:
 # Human Money Core — Status
 
 ## Current Focus
+
+**v0.6.1 / `CORE-031` Completed (2026-12-08) — `v1.0` Core Stabilization (Laws 1–4, Packages 1–3) & Hard Core Audit Stop:**
+- **Law 1 (`e50dd12`):** Replaced 5 legacy gossip queues and sealed `foreign_fingerprints` with Ein-Topf `OfflineGossipCache` (`Cache`), `WitnessProofStore` (`DeviceState`), compiler-enforced `ForkKey`, and `l2_finalized_hops` including `entry_hash` (with `unverifiable_warnings` and `latency_router.rs` removed).
+- **Laws 2 & 3 / B1–B3 (`f7ce7dc`, `60f0e2f`):** Enforced B1 `SHA-256(encrypted_payload)` binding in `CausalOutputProof`, B2 full-chain `0..=k` active-revision `evaluate_voucher_chain_checkout` in `64`-entry chunks, Tier-1 conflict check before AEAD, per-voucher `CheckoutTrustPolicy`, and B3 active-cosigner-only rotation without voucher `successors`/`HolderStandby`.
+- **Law 4 (`47af553`, `10b5dd3`):** Unified `now_utc()` + conservative `min(now, last_seal_timestamp)` cleanup, unified `evaluate_voucher_spendability`, `SignatureAttachPolicy::BackgroundInboxOnlyIncomplete`, atomic single-commit `restore_backup` + orphan `restore_*` cleanup, and HKDF-bound Quick-PIN invalidation.
 
 **v0.6.0 / `CORE-029` Completed (2026-12-05) — Prefix-Free Bare `did:key` Protocol, `V8_Firewall_Redeem`, `ManualGeo`, and `v1.0` Format Guards:**
 - **Subaccount Prefix Removal (`CORE-029`):** Removed the entire SAI subaccount prefix system (`zero-compat`), enforcing strictly bare canonical `did:key:z...` IDs across crypto/identity, `RecipientPayload`, storage paths, CLI/WASM (`bindings/wasm` `0.4.0`), and all re-signed voucher standards.
@@ -441,10 +452,9 @@ The core library is stable and feature-rich. Current focus areas:
 
 ## Next Milestones
 
-- [ ] WoT integration traits: `TrustProvider` trait, `TrustQuery` interface
-- [ ] DID:key identity mapping helpers (Ed25519 ↔ did:key)
-- [ ] Accept external WoT crate via dependency injection (trait objects)
-- [ ] Stranger discovery protocol primitives (offline trust proof)
+- [ ] **`v1.0` Real-World Field Testing:** Everyday Desktop ↔ Android and real shared-hoster field testing (no further open AI read-audits of Core; changes only on concrete fuzz/chaos/field repro per `CORE_STABILITY_SPEC.md`)
+- [ ] **`CORE-002` (Post-MVP, Low):** Optional interactive BLE/NFC handshake for stranger discovery (`blocks APP-003`)
+- [ ] **`CORE-003` (Post-MVP, Low):** Cuckoo filter exploration for high-scale fingerprint matching
 
 
 ### 2026-10-23 — Recipient regional authority boundary

@@ -126,10 +126,8 @@ use human_money_core::services::voucher_validation::validate_voucher_against_sta
 use human_money_core::test_utils::{ACTORS, create_test_wallet};
 use rand::RngCore;
 
-/// Proposed inbound admission bound, symmetric to the existing outbound cap
-/// `MAX_FINGERPRINTS_TO_SEND = 150`
-/// (src/wallet/conflict_handler.rs::select_fingerprints_for_bundle).
-/// The concrete value is a design decision; SOME hard bound must exist.
+/// Historical upper-bound label from the legacy `MAX_FINGERPRINTS_TO_SEND = 150`
+/// cap; under Law 1 (`OfflineGossipCache`), each `ForkKey` admits strictly 1 trace.
 const PROPOSED_INBOUND_BUCKET_CAP: usize = 150;
 
 fn fresh_key() -> SigningKey {

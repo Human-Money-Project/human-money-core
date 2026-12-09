@@ -2852,7 +2852,7 @@ signature = "placeholder"
             .unwrap_err();
         assert!(
             matches!(tx_err, Error::DoubleSpendAttemptBlocked { .. }),
-            "verified own spend in foreign_fingerprints must block transfer, got: {tx_err:?}"
+            "verified own spend in gossip_cache.foreign_traces must block transfer, got: {tx_err:?}"
         );
 
         // 2. ConfirmedEmpty reconciliation must detect verified own spend -> AlreadySpent.

@@ -21,12 +21,12 @@
 //!
 //! ## Tested Behavior
 //!
-//! 1. **Gossip Persistence:** Received fingerprints from gossip bundles are permanently
-//!    stored in `foreign_fingerprints`.
-//! 2. **Decentralized Verification:** The `conflict_manager` identifies collisions as
-//!    `verifiable_conflict` even when the data originates exclusively from gossip sources.
-//! 3. **Soft-Proof Creation:** A `ProofOfDoubleSpend` (Gossip Soft Proof) is created for
-//!    conflicts known only via gossip, even if full transaction data is not locally available.
+//! 1. **Gossip Persistence:** Received traces from gossip bundles are stored in
+//!    the discardable `OfflineGossipCache` (`StorageTier::Cache`, `gossip_cache.foreign_traces`).
+//! 2. **Decentralized Verification:** `conflict_manager` / `trap_manager` detects collisions
+//!    against `OfflineGossipCache` as soon as a second valid trace arrives for the same `ForkKey`.
+//! 3. **Witness Proof Creation:** An SST-V5-verified `ProofOfDoubleSpend` is created and stored
+//!    in `WitnessProofStore` (`DeviceState`) even if full transaction data is not locally available.
 
 #[cfg(test)]
 mod tests {

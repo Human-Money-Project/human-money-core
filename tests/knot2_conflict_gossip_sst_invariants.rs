@@ -2,12 +2,12 @@
 //!
 //! Each test isolates one invariant from Knot 2 (`#3`, `#4a`, `#4b`, `#10`, `#13a`, `#13b`, `M5`, `M6`):
 //! 1. `#3` (E5a): Test vs Live `proof_id`, spend check & reputation complete isolation.
-//! 2. `#4a`: 2-Wave foreign gossip never escalates to Tier 3 (`Local`), stays <=16/sender, never floods direct queue.
+//! 2. `#4a`: 2-Wave foreign gossip never escalates to Tier 3 (`Local`) and stays strictly capped in `OfflineGossipCache` / `WitnessProofStore`.
 //! 3. `#4b`: Fresh Test proofs never evict older Live proofs across `MAX_PROOFS`; Live evicts Test.
 //! 4. `#10`: Extractable SST-V5 `ephemeral:` proofs rejected at Gate 3c and self-endorsement blocked.
 //! 5. `#13a`: Mixed Live + Test bundles and mixed `is_test_filter: None` coin selection fail closed.
 //! 6. `#13b`: Multi-conflict `record_intent_server_receipts` records/quarantines all verified competing entries.
-//! 7. `M5`: Unified `trim_foreign_fingerprints` / cleanup reserve keyed by `(ds_tag, is_test)` without cross-realm theft.
+//! 7. `M5`: Unified `OfflineGossipCache` cleanup & `ForkKey` isolation without cross-realm theft.
 //! 8. `M6`: `merge_proof_of_double_spend` enforces causal predecessor floor against backdated decoy floods.
 
 use std::collections::{BTreeMap, HashMap};
@@ -433,7 +433,7 @@ fn k2_03_test_proof_isolated_from_live_proof_id_spend_and_reputation() {
 }
 
 #[test]
-fn k2_04a_two_wave_gossip_never_escalates_to_tier3_or_floods_direct_queue() {
+fn k2_04a_two_wave_gossip_never_escalates_to_tier3_or_floods_cache() {
     StrictEnvGuard::run(|| {
         let dir = TempDir::new().unwrap();
         let pw = "pw-k2-04a";

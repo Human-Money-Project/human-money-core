@@ -838,7 +838,7 @@ mod tests {
     }
 
     #[test]
-    fn test_storage_cleanup_phase_2_prunes_only_expired_gossip_cache_entries() {
+    fn test_storage_cleanup_prunes_only_expired_gossip_cache_entries() {
         let identity = &ACTORS.alice;
         let mut wallet = setup_in_memory_wallet(identity);
 

@@ -8,7 +8,7 @@
 //! 5. Honest committee: Green B + offline A arrival keeps only Green B active (`#2` Case B, ingress).
 //! 6. Server equivocation purges tainted Pool-2 slot finality on conflicting sidecar (`#2` Case A/B).
 //! 7. Offline-received L2-anchored Earliest-Wins winner stays spendable without Pool 2 (`#2`).
-//! 8. Historical `slot_is_green_healed` & rev-1 equivocation under rev-2 manifest (`#8`).
+//! 8. `evaluate_checkout` heals historical rev-1 QC & quarantines rev-1 equivocation under rev-2 manifest (`#8`).
 //! 9. Untrusted guarantor stays Yellow while trusted guarantor confirms (`M1`).
 //! 10. `cosign_proposal_as_cosigner` & veto reject mismatched `anchor_id` without mutation (`M2`).
 //! 11. `receive_bundle_with_companions` + `ReceiveGreenCheckout` sets Pool 2 before conflict check (`#9`).

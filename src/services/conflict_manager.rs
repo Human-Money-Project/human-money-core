@@ -379,23 +379,7 @@ pub fn is_init_fingerprint(fp: &TransactionFingerprint) -> bool {
         && fp.sigma_z_h == none
 }
 
-/// Canonical "did THIS user author this transaction?" predicate.
-///
-/// # SECURITY (WH3-00-903): single source of truth for sender attribution
-/// The transfer path (`transaction_handler::_execute_single_transfer`)
-/// counts anonymous stealth/flexible spends (sender_id = None,
-/// recipient = ANONYMOUS_ID) as own sends, and its direct fingerprint insert
-/// stores them without a sender check. Every scan/rebuild that recomputes
-/// own_fingerprints MUST apply the identical definition, otherwise each
-/// full-replace silently drops the directly inserted stealth entries: the
-/// proactive self-double-spend guard goes blind and
-/// export_own_fingerprints stops shipping stealth evidence to peers.
-///
-/// Note on received vouchers: anonymity means authorship is intentionally
-/// NOT derivable from chain data, so a received stealth voucher is counted
-/// as own as well. This errs toward MORE protective self-double-spend
-/// detection and richer evidence custody; distinct per-input ds_tags make
-/// spurious guard trips cryptographically impossible.
+/// Parses an RFC 3339 timestamp string into nanoseconds since the Unix epoch.
 pub(crate) fn parse_rfc3339_nanos(s: &str) -> Option<u128> {
     chrono::DateTime::parse_from_rfc3339(s)
         .ok()
@@ -444,6 +428,22 @@ pub(crate) fn strict_max_floor(
     })
 }
 
+/// Canonical "did THIS user author this transaction?" predicate.
+///
+/// # SECURITY (WH3-00-903): single source of truth for sender attribution
+/// The transfer path (`transaction_handler::_execute_single_transfer`)
+/// counts anonymous stealth/flexible spends (sender_id = None,
+/// recipient = ANONYMOUS_ID) as own sends, and its direct fingerprint insert
+/// stores them without a sender check. Every scan/rebuild that recomputes
+/// `own_fingerprints` MUST apply the identical definition, otherwise each
+/// full-replace silently drops the directly inserted stealth entries and the
+/// proactive self-double-spend guard goes blind.
+///
+/// Note on received vouchers: anonymity means authorship is intentionally
+/// NOT derivable from chain data, so a received stealth voucher is counted
+/// as own as well. This errs toward MORE protective self-double-spend
+/// detection and richer evidence custody; distinct per-input `ds_tag`s make
+/// spurious guard trips cryptographically impossible.
 pub fn is_own_transaction(tx: &Transaction, user_id: &str) -> bool {
     tx.sender_id.as_deref() == Some(user_id)
         || (tx.sender_id.is_none() && tx.recipient_id == crate::models::voucher::ANONYMOUS_ID)
@@ -1869,18 +1869,18 @@ pub fn cleanup_expired_histories(
 }
 
 /// SECURITY (HMSEC-SA06-15): Neutral wire marker that replaces the
-/// voucher-derived retention timestamp in the GOSSIP WIRE FORMAT (export
-/// blobs and forwarded bundle fingerprints). All transactions of one voucher
-/// family share the same coarse voucher-validity-derived deadline; publishing
-/// it verbatim lets passive observers cluster anonymous spends into origin
-/// families. The exact value remains strictly local for retention cleanup.
+/// voucher-derived retention timestamp in the GOSSIP WIRE FORMAT (forwarded
+/// bundle fingerprints). All transactions of one voucher family share the
+/// same coarse voucher-validity-derived deadline; publishing it verbatim lets
+/// passive observers cluster anonymous spends into origin families. The exact
+/// value remains strictly local for retention cleanup.
 pub const NEUTRAL_WIRE_DEADLINE: &str = "";
 
 /// SECURITY (HMSEC-SA06-15): Uniform local retention period assigned to
 /// FOREIGN fingerprints at ingress. Wire deadlines are untrusted (they may be
 /// attacker-chosen to poison retention or to leak voucher validity); every
-/// admitted foreign fingerprint receives this locally chosen deadline so the
-/// existing string-comparison cleanup keeps working without carrying any
+/// admitted foreign trace receives this locally chosen deadline so
+/// `cleanup_gossip_cache` RFC 3339 expiry checks work without carrying any
 /// sender-controlled time information.
 pub const FOREIGN_FINGERPRINT_RETENTION_DAYS: i64 = 180;
 

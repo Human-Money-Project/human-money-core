@@ -332,7 +332,7 @@ fn phase5b_14b_gossip_witness_proof_purges_after_expiry_and_grace() {
 }
 
 // =========================================================================
-// #14c: Phase 2 Evicts All foreign_fingerprints Before local_history
+// #14c: Storage Cleanup Prunes Expired gossip_cache.foreign_traces Without Dropping local_history
 // =========================================================================
 
 #[test]
