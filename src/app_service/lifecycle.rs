@@ -146,13 +146,20 @@ impl AppService {
         let tx = storage.begin_wallet_transaction_scoped(auth, &scope, budget)?;
         let pre_budget = tx.pre_budget_snapshot();
         let res = (|| -> Result<(), Error> {
-            wallet.save(storage, identity, auth)?;
+            storage.commit_wallet_atomic(wallet, identity, auth)?;
             crate::storage::seal_service::SealService::persist_seal_for_wallet_state(
                 storage, identity, auth, wallet,
             )?;
             storage.verify_scope_snapshot_budget(&scope, budget, pre_budget)?;
             tx.commit(storage)?;
-            if !wallet.clock_drift_detected {
+            wallet.needs_lifecycle_persist = false;
+            if let Err(e) = storage.persist_non_sealed_tiers(auth, wallet) {
+                log::warn!(
+                    "Non-sealed tier persistence failed after lifecycle commit: {}",
+                    e
+                );
+            }
+            if !wallet.is_clock_drift_detected() {
                 wallet.last_seal_timestamp = Some(crate::services::utils::now_utc());
             }
             Ok(())
@@ -753,7 +760,7 @@ impl AppService {
         let pre_budget = tx.pre_budget_snapshot();
         let recovery_res = (|| -> Result<(), Error> {
             if needs_wallet_save {
-                wallet.save(&mut storage, &identity, auth_method)?;
+                storage.commit_wallet_atomic(&mut wallet, &identity, auth_method)?;
             }
 
             Wallet::reset_password(&mut storage, &identity, new_password)?;
@@ -858,7 +865,16 @@ impl AppService {
             }
             storage.verify_scope_snapshot_budget(&scope, budget, pre_budget)?;
             tx.commit(&storage)?;
-            if !wallet.clock_drift_detected {
+            if needs_wallet_save {
+                wallet.needs_lifecycle_persist = false;
+                if let Err(e) = storage.persist_non_sealed_tiers(&auth_for_seal, &wallet) {
+                    log::warn!(
+                        "Non-sealed tier persistence failed after recovery commit: {}",
+                        e
+                    );
+                }
+            }
+            if !wallet.is_clock_drift_detected() {
                 wallet.last_seal_timestamp =
                     crate::services::utils::parse_rfc3339_utc(&sealed_record.payload.timestamp)
                         .ok();
@@ -1532,7 +1548,7 @@ impl AppService {
         let pre_budget = tx.pre_budget_snapshot();
         let handover_res = (|| -> Result<(), Error> {
             if needs_wallet_save {
-                wallet.save(&mut storage, &identity, &auth)?;
+                storage.commit_wallet_atomic(&mut wallet, &identity, &auth)?;
             }
 
             let new_seal = wallet.force_device_handover(&identity, Some(&old_record.seal))?;
@@ -1563,7 +1579,16 @@ impl AppService {
             }
             storage.verify_scope_snapshot_budget(&scope, budget, pre_budget)?;
             tx.commit(&storage)?;
-            if !wallet.clock_drift_detected {
+            if needs_wallet_save {
+                wallet.needs_lifecycle_persist = false;
+                if let Err(e) = storage.persist_non_sealed_tiers(&auth, &wallet) {
+                    log::warn!(
+                        "Non-sealed tier persistence failed after handover commit: {}",
+                        e
+                    );
+                }
+            }
+            if !wallet.is_clock_drift_detected() {
                 wallet.last_seal_timestamp =
                     crate::services::utils::parse_rfc3339_utc(&new_seal.payload.timestamp).ok();
             }
@@ -2397,6 +2422,70 @@ mod tests {
         assert_eq!(
             app.check_integrity(Some(new_pw)).unwrap(),
             crate::models::storage_integrity::IntegrityReport::Valid
+        );
+    }
+
+    #[test]
+    fn m1_persist_lifecycle_wallet_and_seal_keeps_non_sealed_witness_untouched_on_precommit_fault() {
+        let dir = tempdir().unwrap();
+        let pw = "pw-m1";
+        let (mut app, _) = setup_service_with_profile(dir.path(), &ACTORS.alice, "M1Test", pw);
+        let wp = crate::services::conflict_manager::create_proof_of_double_spend(
+            ACTORS.bob.user_id.clone(),
+            bs58::encode([0x21; 32]).into_string(),
+            bs58::encode([0x22; 32]).into_string(),
+            vec![],
+            "2099-01-01T00:00:00Z".into(),
+            &ACTORS.alice.identity,
+            false,
+        )
+        .unwrap();
+        let wp_id = wp.proof_id.clone();
+
+        // Seed witness proof durably to disk via standard transaction.
+        app.with_transactional_mut(Some(pw), |wallet, _, _, _| {
+            assert!(wallet.witness_proof_store.insert_live_witness(wp.clone()));
+            TransactionOutcome::Commit(())
+        })
+        .unwrap();
+
+        // Mutate in-memory witness store (simulating cleanup drop) and move seal.enc aside so
+        // SealService fails before tx.commit().
+        let folder = app.active_profile_folder_name().unwrap();
+        let seal_path = dir.path().join(&folder).join("seal.enc");
+        let seal_bak = dir.path().join(&folder).join("seal.enc.bak");
+        fs::rename(&seal_path, &seal_bak).unwrap();
+        let auth = crate::storage::AuthMethod::Password(pw);
+        let err = match &mut app.state {
+            AppState::Unlocked {
+                storage,
+                wallet,
+                identity,
+                ..
+            } => {
+                wallet.witness_proof_store.entries.clear();
+                AppService::persist_lifecycle_wallet_and_seal(storage, wallet, identity, &auth)
+                    .unwrap_err()
+            }
+            AppState::Locked => panic!("wallet must be unlocked"),
+        };
+        assert!(matches!(err, Error::App(crate::error::AppError::MissingLocalSeal)));
+        fs::rename(&seal_bak, &seal_path).unwrap();
+
+        // Disk witness_proofs.enc must remain completely untouched because commit never succeeded!
+        let disk_witness_count = match &app.state {
+            AppState::Unlocked { storage, .. } => storage
+                .load_witness_proofs(&auth)
+                .unwrap()
+                .entries
+                .into_iter()
+                .filter(|e| e.proof_id == wp_id)
+                .count(),
+            AppState::Locked => unreachable!(),
+        };
+        assert_eq!(
+            disk_witness_count, 1,
+            "M1: non-sealed witness_proofs on disk must NOT be modified when lifecycle tx aborts before commit"
         );
     }
 }

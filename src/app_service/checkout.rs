@@ -296,7 +296,8 @@ impl AppService {
                     mutated = true;
                     return Ok(contexts);
                 }
-                pruned = wallet.profile.prune_expired_checkout_purchases(now_ms);
+                pruned = !wallet.is_clock_drift_detected()
+                    && wallet.profile.prune_expired_checkout_purchases(now_ms);
                 if wallet.profile.active_checkout_purchase_count(now_ms)
                     >= MAX_ACTIVE_CHECKOUT_PURCHASES
                 {
@@ -2686,5 +2687,382 @@ mod tests {
                 }
             })
             .unwrap();
+    }
+
+    fn sign_randomized_ed25519(sk: &SigningKey, msg: &[u8], seed: [u8; 32]) -> [u8; 64] {
+        use curve25519_dalek::{constants::ED25519_BASEPOINT_TABLE, scalar::Scalar};
+        use sha2::{Digest, Sha512};
+        let a = sk.to_scalar();
+        let r = Scalar::from_bytes_mod_order(seed);
+        let r_point = (&r * ED25519_BASEPOINT_TABLE).compress().to_bytes();
+        let k_hash: [u8; 64] = Sha512::new()
+            .chain_update(r_point)
+            .chain_update(sk.verifying_key().as_bytes())
+            .chain_update(msg)
+            .finalize()
+            .into();
+        let k = Scalar::from_bytes_mod_order_wide(&k_hash);
+        let s = r + k * a;
+        let mut sig = [0u8; 64];
+        sig[..32].copy_from_slice(&r_point);
+        sig[32..].copy_from_slice(&s.to_bytes());
+        sig
+    }
+
+    fn reseal_bundle_with_mutated_root_mig_sig(
+        sender_id: &crate::UserIdentity,
+        recipient_id: &crate::UserIdentity,
+        recipient_did: &str,
+        orig_bundle_bytes: &[u8],
+        init_t_id: &str,
+        rms_hex: String,
+    ) -> Vec<u8> {
+        let mut bundle = bundle_processor::open_and_verify_bundle(recipient_id, orig_bundle_bytes).unwrap();
+        bundle.root_mig_sigs.insert(init_t_id.to_string(), rms_hex);
+        bundle.bundle_id.clear();
+        bundle.sender_signature.clear();
+        bundle.bundle_id =
+            crate::services::crypto::get_hash(crate::services::utils::to_canonical_json(&bundle).unwrap());
+        let sig = crate::services::crypto::sign_ed25519_domain(
+            &sender_id.signing_key,
+            crate::services::crypto::SIG_DOMAIN_BUNDLE,
+            bundle.bundle_id.as_bytes(),
+        );
+        bundle.sender_signature = bs58::encode(sig.to_bytes()).into_string();
+        let container = crate::SecureContainer::seal(
+            sender_id,
+            &crate::ContainerConfig::TargetDid(
+                recipient_did.to_string(),
+                crate::models::secure_container::PrivacyMode::TrialDecryption,
+            ),
+            &serde_json::to_vec(&bundle).unwrap(),
+            crate::models::secure_container::PayloadType::TransactionBundle,
+        )
+        .unwrap();
+        serde_json::to_vec(&container).unwrap()
+    }
+
+    fn create_anchored_100_voucher_and_split_pair(
+        fix: &mut CheckoutFixture,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let toml = fix.standards.values().next().unwrap().clone();
+        let voucher = fix
+            .sender
+            .create_new_voucher(
+                &toml,
+                NewVoucherData {
+                    creator_profile: PublicProfile {
+                        id: Some(fix.sender_id.clone()),
+                        ..Default::default()
+                    },
+                    nominal_value: ValueDefinition {
+                        amount: "100.00".into(),
+                        ..Default::default()
+                    },
+                    validity_duration: Some("P2Y".into()),
+                    layer2_anchor: Some(fix.anchor_id),
+                    ..Default::default()
+                },
+                Some(fix.sender_pw),
+            )
+            .unwrap();
+        let init = &voucher.transactions[0];
+        let ds_tag =
+            crate::services::crypto::decode_bs58_fixed::<32>(&init.t_id, "init.t_id").unwrap();
+        let root_slot = derive_slot(&fix.anchor_id, &ds_tag);
+        let gen_pub = crate::services::crypto::decode_bs58_fixed::<32>(
+            init.sender_ephemeral_pub.as_deref().unwrap(),
+            "gen_pub",
+        )
+        .unwrap();
+        let root_mig_sig = l2_gateway::sign_root_mig_auth(
+            &fix.creator_mig_sk,
+            &fix.anchor_id,
+            &root_slot,
+            &gen_pub,
+        );
+        fix.sender
+            .register_l2_root_mig_sig(&init.t_id, root_mig_sig, Some(fix.sender_pw))
+            .unwrap();
+        let (local_id, _) = sign_and_attach_guarantor(fix, &voucher);
+        let bundle_1 = fix
+            .sender
+            .create_transfer_bundle_with_l2_intents(
+                crate::wallet::types::MultiTransferRequest::new(
+                    fix.receiver_id.clone(),
+                    vec![crate::wallet::types::SourceTransfer {
+                        local_instance_id: local_id.clone(),
+                        amount_to_send: "50.00".into(),
+                    }],
+                ),
+                &fix.standards,
+                None,
+                Some(fix.sender_pw),
+                0,
+            )
+            .unwrap()
+            .bundle_bytes;
+        // Unlock the sender's remaining 50.00 split change cleanly so a second real transfer sharing `init` can be sent.
+        fix.sender
+            .abandon_dead_quorum_l2_intent(
+                &local_id,
+                crate::services::utils::current_unix_timestamp_ms(),
+                Some(fix.sender_pw),
+            )
+            .unwrap();
+        let change_lid = fix
+            .sender
+            .with_wallet(|w| {
+                w.voucher_store
+                    .vouchers
+                    .values()
+                    .find(|i| i.status == crate::VoucherStatus::Active)
+                    .unwrap()
+                    .local_instance_id
+                    .clone()
+            })
+            .unwrap();
+        let bundle_2 = fix
+            .sender
+            .create_transfer_bundle_with_l2_intents(
+                crate::wallet::types::MultiTransferRequest::new(
+                    fix.receiver_id.clone(),
+                    vec![crate::wallet::types::SourceTransfer {
+                        local_instance_id: change_lid,
+                        amount_to_send: "25.00".into(),
+                    }],
+                ),
+                &fix.standards,
+                None,
+                Some(fix.sender_pw),
+                0,
+            )
+            .unwrap()
+            .bundle_bytes;
+        (bundle_1, bundle_2)
+    }
+
+    #[test]
+    fn k1_two_way_finalized_sidecars_immune_to_randomized_offline_sig_and_quarantine() {
+        let mut fix = checkout_fixture();
+        let (bundle_1, bundle_2_raw) = create_anchored_100_voucher_and_split_pair(&mut fix);
+        let now_ms = crate::services::utils::current_unix_timestamp_ms();
+        let all_trusted: Vec<LockPubKey> = fix
+            .server_keys
+            .iter()
+            .map(|k| k.verifying_key().to_bytes())
+            .collect();
+
+        // Bob finalizes V1 (50.00) via genuine Online-Green checkout.
+        let (ctx, _) = fix
+            .receiver
+            .prepare_checkout_requests("k1-dir-a", &bundle_1, 0, now_ms, &HashMap::new(), Some(fix.receiver_pw))
+            .unwrap();
+        let receipts_1 = sign_chain_receipts_for_app(&fix, &fix.receiver, &bundle_1, 0, &ctx);
+        fix.receiver
+            .complete_checkout_purchase(
+                "k1-dir-a",
+                &bundle_1,
+                &receipts_1,
+                &all_trusted,
+                &[],
+                std::slice::from_ref(&fix.guarantor_id),
+                &fix.standards,
+                now_ms + 50,
+                Some(fix.receiver_pw),
+            )
+            .unwrap();
+
+        let (v1, init_t_id, rms_1_hex, sender_ident, receiver_ident) = (
+            fix.receiver
+                .with_wallet(|w| w.voucher_store.vouchers.values().next().unwrap().voucher.clone())
+                .unwrap(),
+            fix.receiver
+                .with_wallet(|w| {
+                    w.voucher_store
+                        .vouchers
+                        .values()
+                        .next()
+                        .unwrap()
+                        .voucher
+                        .transactions[0]
+                        .t_id
+                        .clone()
+                })
+                .unwrap(),
+            fix.receiver
+                .with_wallet(|w| w.profile.l2_root_mig_sigs.values().next().unwrap().clone())
+                .unwrap(),
+            fix.sender.get_identity().unwrap().clone(),
+            fix.receiver.get_identity().unwrap().clone(),
+        );
+        assert!(
+            fix.receiver.with_wallet(|w| w.is_hop_locally_final(&v1, 0)).unwrap(),
+            "K1-a precondition: hop 0 of V1 must start locally finalized"
+        );
+
+        let ds0 = l2_gateway::derive_challenge_tag_bytes(&v1.transactions[0]).unwrap();
+        let slot0 = derive_slot(&fix.anchor_id, &ds0);
+        let gen_pub = crate::services::crypto::decode_bs58_fixed::<32>(
+            v1.transactions[0].sender_ephemeral_pub.as_deref().unwrap(),
+            "gen_pub",
+        )
+        .unwrap();
+        let digest = humoco_proto::compute_root_mig_auth_digest(&fix.anchor_id, &slot0, &gen_pub);
+        let rms_2 = sign_randomized_ed25519(&fix.creator_mig_sk, &digest, [0x77; 32]);
+        let rms_2_hex = hex::encode(rms_2);
+        assert_ne!(rms_2_hex, rms_1_hex);
+        assert!(humoco_proto::verify_root_mig_auth(
+            &fix.anchor_id,
+            &slot0,
+            &gen_pub,
+            &fix.creator_mig_sk.verifying_key().to_bytes(),
+            &rms_2
+        ));
+
+        let bundle_2_mutated = reseal_bundle_with_mutated_root_mig_sig(
+            &sender_ident,
+            &receiver_ident,
+            &fix.receiver_id,
+            &bundle_2_raw,
+            &init_t_id,
+            rms_2_hex,
+        );
+
+        fix.receiver
+            .receive_bundle(&bundle_2_mutated, &fix.standards, None, Some(fix.receiver_pw), false)
+            .unwrap();
+
+        // K1 invariant: finalized `l2_root_mig_sigs` & Online-Green finality on V1 MUST remain immutable!
+        fix.receiver
+            .with_wallet(|w| {
+                assert_eq!(
+                    w.profile.l2_root_mig_sigs.get(&init_t_id).map(String::as_str),
+                    Some(rms_1_hex.as_str()),
+                    "K1-a: finalized root_mig_sig must never be overwritten by incoming offline signature variant"
+                );
+                assert!(
+                    w.is_hop_locally_final(&v1, 0),
+                    "K1-a: Online-Green hop 0 finality must remain intact after offline signature variant ingress"
+                );
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn k1_unfinalized_offline_sidecars_do_not_block_later_online_green_checkout() {
+        let mut fix = checkout_fixture();
+        let (bundle_1, bundle_off_raw) = create_anchored_100_voucher_and_split_pair(&mut fix);
+        let sender_ident = fix.sender.get_identity().unwrap().clone();
+        let receiver_ident = fix.receiver.get_identity().unwrap().clone();
+        let opened_1 = bundle_processor::open_and_verify_bundle(&receiver_ident, &bundle_1).unwrap();
+        let v1 = opened_1.vouchers[0].clone();
+        let init_t_id = v1.transactions[0].t_id.clone();
+        let orig_rms_hex = opened_1.root_mig_sigs.get(&init_t_id).unwrap().clone();
+        let ds0 = l2_gateway::derive_challenge_tag_bytes(&v1.transactions[0]).unwrap();
+        let slot0 = derive_slot(&fix.anchor_id, &ds0);
+        let gen_pub = crate::services::crypto::decode_bs58_fixed::<32>(
+            v1.transactions[0].sender_ephemeral_pub.as_deref().unwrap(),
+            "gen_pub",
+        )
+        .unwrap();
+        let digest = humoco_proto::compute_root_mig_auth_digest(&fix.anchor_id, &slot0, &gen_pub);
+        let rms_2 = sign_randomized_ed25519(&fix.creator_mig_sk, &digest, [0x88; 32]);
+        let rms_2_hex = hex::encode(rms_2);
+        assert_ne!(rms_2_hex, orig_rms_hex);
+        let bundle_off_mut = reseal_bundle_with_mutated_root_mig_sig(
+            &sender_ident,
+            &receiver_ident,
+            &fix.receiver_id,
+            &bundle_off_raw,
+            &init_t_id,
+            rms_2_hex.clone(),
+        );
+        fix.receiver
+            .receive_bundle(&bundle_off_mut, &fix.standards, None, Some(fix.receiver_pw), false)
+            .unwrap();
+
+        // Bob now holds unfinalized `rms_2` in cache. Later genuine Online-Green checkout for `bundle_1` (carrying `orig_rms_hex`) MUST succeed!
+        let now_ms = crate::services::utils::current_unix_timestamp_ms();
+        let all_trusted: Vec<LockPubKey> = fix
+            .server_keys
+            .iter()
+            .map(|k| k.verifying_key().to_bytes())
+            .collect();
+        let (ctx, _) = fix
+            .receiver
+            .prepare_checkout_requests("k1-dir-b", &bundle_1, 0, now_ms, &HashMap::new(), Some(fix.receiver_pw))
+            .unwrap();
+        let receipts_1 = sign_chain_receipts_for_app(&fix, &fix.receiver, &bundle_1, 0, &ctx);
+        let comp = fix
+            .receiver
+            .complete_checkout_purchase(
+                "k1-dir-b",
+                &bundle_1,
+                &receipts_1,
+                &all_trusted,
+                &[],
+                std::slice::from_ref(&fix.guarantor_id),
+                &fix.standards,
+                now_ms + 50,
+                Some(fix.receiver_pw),
+            )
+            .expect("K1-b: unfinalized offline signature variant must never block genuine Online-Green checkout");
+        assert!(comp.verdict.is_goods_release_authorized);
+        fix.receiver
+            .with_wallet(|w| {
+                assert_eq!(
+                    w.profile.l2_root_mig_sigs.get(&init_t_id).map(String::as_str),
+                    Some(orig_rms_hex.as_str()),
+                    "K1-b: fresh Online-Green checkout must supersede unfinalized offline cache with confirmed rms_1"
+                );
+                assert!(
+                    w.is_hop_locally_final(&v1, 0),
+                    "K1-b: freshly confirmed hop 0 must be recognized as locally final"
+                );
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn m3_begin_multi_checkout_skips_pruning_under_clock_drift() {
+        let mut fix = checkout_fixture();
+        fix.receiver
+            .with_transactional_mut(Some(fix.receiver_pw), |wallet, _, _, _| {
+                wallet.clock_drift_detected = true;
+                wallet.profile.l2_checkout_purchases.insert(
+                    "keep-under-drift".into(),
+                    super::CheckoutPurchase {
+                        bundle_hash: [0x11; 32],
+                        contexts: vec![],
+                        expires_at_ms: 1000,
+                        completed: false,
+                        imported_local_instance_ids: vec![],
+                    },
+                );
+                crate::app_service::TransactionOutcome::Commit(())
+            })
+            .unwrap();
+
+        // Trigger begin_multi_checkout_purchase with a malformed bundle far in the future (`now_ms = 9_999_999`):
+        // without the drift check, line 299 + `CommitAndReturnError` would wipe `keep-under-drift`.
+        let err = fix
+            .receiver
+            .begin_multi_checkout_purchase(
+                "bad-bundle",
+                b"not-a-bundle",
+                9_999_999,
+                Some(fix.receiver_pw),
+            )
+            .unwrap_err();
+        assert!(!matches!(err, crate::Error::Storage(_)));
+        let remaining = fix
+            .receiver
+            .with_wallet(|w| w.profile.l2_checkout_purchases.contains_key("keep-under-drift"))
+            .unwrap();
+        assert!(
+            remaining,
+            "M3: clock drift must prevent begin_multi_checkout_purchase from pruning stored purchases"
+        );
     }
 }

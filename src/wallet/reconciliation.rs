@@ -94,25 +94,22 @@ impl Wallet {
                 "offline voucher (N=0) has no Sync Lock committee".into(),
             ))
         })?;
-        let owned_manifest;
-        let manifest_ref = match manifest {
-            Some(m) => m,
-            None => {
-                owned_manifest = self
-                    .profile
-                    .l2_anchor_manifests
-                    .get(&hex::encode(anchor_id))
-                    .cloned()
-                    .ok_or_else(|| {
-                        VoucherCoreError::Validation(
-                            crate::error::ValidationError::SecurityViolation(
-                                "AnchorManifest missing for voucher".into(),
-                            ),
-                        )
-                    })?;
-                &owned_manifest
-            }
-        };
+        let anchor_hex = hex::encode(anchor_id);
+        let merged_manifest = humoco_proto::AnchorManifest::merge_verified_pair(
+            &anchor_id,
+            self.profile.l2_anchor_manifests.get(&anchor_hex),
+            manifest,
+        )
+        .map_err(|e| {
+            VoucherCoreError::Validation(crate::error::ValidationError::SecurityViolation(
+                format!("Conflicting AnchorManifest for {anchor_hex}: {e}"),
+            ))
+        })?;
+        let manifest_ref = merged_manifest.as_ref().ok_or_else(|| {
+            VoucherCoreError::Validation(crate::error::ValidationError::SecurityViolation(
+                "AnchorManifest missing for voucher".into(),
+            ))
+        })?;
         manifest_ref.verify_anchor_id(&anchor_id).map_err(|e| {
             VoucherCoreError::Validation(crate::error::ValidationError::SecurityViolation(e.into()))
         })?;
@@ -354,19 +351,27 @@ impl Wallet {
                 "offline N=0 voucher cannot reconcile Sync Lock entry".into(),
             ))
         })?;
-        let effective_manifest = anchor_manifest.or_else(|| {
-            self.profile
-                .l2_anchor_manifests
-                .get(&hex::encode(anchor_id))
-        });
-        if let Some(m) = effective_manifest {
+        let anchor_hex = hex::encode(anchor_id);
+        let effective_manifest = humoco_proto::AnchorManifest::merge_verified_pair(
+            &anchor_id,
+            self.profile.l2_anchor_manifests.get(&anchor_hex),
+            anchor_manifest,
+        )
+        .map_err(|e| {
+            VoucherCoreError::Validation(crate::error::ValidationError::SecurityViolation(
+                format!("Conflicting AnchorManifest for {anchor_hex}: {e}"),
+            ))
+        })?;
+        if let Some(ref m) = effective_manifest {
             m.verify_anchor_id(&anchor_id).map_err(|e| {
                 VoucherCoreError::Validation(crate::error::ValidationError::SecurityViolation(
                     e.into(),
                 ))
             })?;
         }
-        let creator_mig_pub = effective_manifest.map(|m| m.authority.creator_mig_pub);
+        let creator_mig_pub = effective_manifest
+            .as_ref()
+            .map(|m| m.authority.creator_mig_pub);
 
         let last_tx = voucher.transactions.last().ok_or(crate::Error::Wallet(
             crate::error::WalletError::MissingTransactions,
@@ -1028,5 +1033,108 @@ mod block_3e_tests {
             ),
             "#14a: L2 QC-confirmed winner voucher MUST remain Active (not quarantined) on reconcile_voucher_hop_entry!"
         );
+    }
+
+    #[test]
+    fn h1_read_targets_and_outgoing_verify_prefer_newer_local_manifest_over_stale_arg() {
+        use crate::models::profile::PublicProfile;
+        use crate::models::voucher::{NewVoucherData, ValueDefinition};
+        use crate::test_utils::{
+            ACTORS, REGULAR_TEST_STANDARD, create_custom_standard, setup_in_memory_wallet,
+            signed_server_entry,
+        };
+        use ed25519_dalek::{Signer, SigningKey};
+        use humoco_proto::{
+            AnchorAuthority, AnchorManifest, CommitteeSignature, CosignerCosig, ImportAck,
+            MigrationCert, MigrationProposal, NominatedBy, ProposalInitiator, encode_quarter,
+        };
+
+        let alice = &ACTORS.alice.identity;
+        let bob = &ACTORS.bob.identity;
+        let mut wallet = setup_in_memory_wallet(bob);
+        let c_sk = SigningKey::from_bytes(&[0x31; 32]);
+        let g_sk = SigningKey::from_bytes(&[0x32; 32]);
+        let s_keys = [
+            SigningKey::from_bytes(&[0x41; 32]),
+            SigningKey::from_bytes(&[0x42; 32]),
+            SigningKey::from_bytes(&[0x43; 32]),
+        ];
+        let q = encode_quarter(2032, 1).unwrap();
+        let mk_srvs = |pfx: &str| {
+            vec![
+                signed_server_entry(format!("https://{pfx}-s0.example"), format!("https://{pfx}-s0.example"), &s_keys[0], s_keys[0].verifying_key().to_bytes(), NominatedBy::Creator),
+                signed_server_entry(format!("https://{pfx}-s1.example"), format!("https://{pfx}-s1.example"), &s_keys[1], s_keys[1].verifying_key().to_bytes(), NominatedBy::Cosigner(0)),
+                signed_server_entry(format!("https://{pfx}-s2.example"), format!("https://{pfx}-s2.example"), &s_keys[2], s_keys[2].verifying_key().to_bytes(), NominatedBy::Cosigner(0)),
+            ]
+        };
+        let rev1 = AnchorManifest {
+            revision: 1,
+            threshold: 2,
+            servers: mk_srvs("rev1"),
+            authority: AnchorAuthority {
+                creator_mig_pub: c_sk.verifying_key().to_bytes(),
+                cosigner_mig_pubs: vec![g_sk.verifying_key().to_bytes()],
+            },
+            migration_chain: vec![],
+            issued_at_ms: 1_760_000_000_000,
+            retain_until_quarter: q,
+        };
+        let aid = rev1.rev1_anchor_id().unwrap();
+        let mut prop = MigrationProposal {
+            anchor_id: aid,
+            from_rev: 1,
+            to_rev: 2,
+            new_servers: mk_srvs("rev2"),
+            new_threshold: 2,
+            initiator: ProposalInitiator::Creator,
+            proposed_at: 1_760_000_100,
+            retain_until_quarter: q,
+            proposer_sig: [0; 64],
+            cosigner_cosigs: vec![],
+        };
+        let pd = prop.core_digest().unwrap();
+        prop.proposer_sig = c_sk.sign(&pd).to_bytes();
+        prop.cosigner_cosigs = vec![CosignerCosig { cosigner_index: 0, sig: g_sk.sign(&pd).to_bytes() }];
+        let sh = humoco_proto::compute_import_union_state_hash(&aid, 2, None, &Default::default()).unwrap();
+        let acks = s_keys.iter().map(|sk| {
+            let mut a = ImportAck { anchor_id: aid, proposal_hash: pd, to_rev: 2, imported_state_hash: sh, retain_until_quarter: q, acked_at: 1_760_000_110, lock_pub: sk.verifying_key().to_bytes(), sig: [0; 64] };
+            a.sig = sk.sign(&a.digest()).to_bytes();
+            a
+        }).collect();
+        let cd = MigrationCert::commit_digest(&aid, &pd, 2, &sh);
+        let cert = MigrationCert {
+            anchor_id: aid,
+            proposal: prop,
+            genesis_manifest: Some(Box::new(rev1.clone())),
+            imported_state_hash: sh,
+            import_acks: acks,
+            commit_sigs: s_keys[1..3].iter().map(|sk| CommitteeSignature { lock_pub: sk.verifying_key().to_bytes(), committed_at: 1_760_000_120, sig: sk.sign(&cd).to_bytes() }).collect(),
+        };
+        let (rev2, _) = cert.verify_step(&aid, &rev1).unwrap();
+
+        let (std_def, std_hash) = create_custom_standard(&REGULAR_TEST_STANDARD.0, |_| {});
+        let v = Voucher::create_with_key(
+            NewVoucherData {
+                creator_profile: PublicProfile { id: Some(alice.user_id.clone()), ..Default::default() },
+                nominal_value: ValueDefinition { unit: std_def.immutable.blueprint.unit.clone(), amount: "50.00".into(), ..Default::default() },
+                validity_duration: Some("P2Y".into()),
+                non_redeemable_test_voucher: true,
+                layer2_anchor: Some(aid),
+                ..Default::default()
+            },
+            &std_def, &std_hash, &alice.signing_key,
+        ).unwrap();
+        let hk = crate::test_utils::derive_holder_key(&v, &alice.signing_key);
+        let (v_bob, _) = Voucher::create_transaction(&v, &std_def, &alice.user_id, &alice.signing_key, &hk, &bob.user_id, "50.00", Some(false)).unwrap();
+        wallet.add_voucher_instance(crate::Wallet::calculate_local_instance_id(&v_bob, &bob.user_id).unwrap(), v_bob.clone(), VoucherStatus::Active);
+        wallet.profile.l2_anchor_manifests.insert(hex::encode(aid), rev2.clone());
+
+        let targets = wallet.build_voucher_read_targets_for_voucher(bob, &v_bob, Some(&rev1)).unwrap();
+        assert!(targets.server_paths.iter().all(|(srv, _)| srv.read_url.starts_with("https://rev2-")));
+
+        let mut forked_rev2 = rev2;
+        forked_rev2.issued_at_ms += 1;
+        let err = wallet.build_voucher_read_targets_for_voucher(bob, &v_bob, Some(&forked_rev2)).unwrap_err();
+        assert!(matches!(err, crate::Error::Validation(crate::error::ValidationError::SecurityViolation(_))));
     }
 }

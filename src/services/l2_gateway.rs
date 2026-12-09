@@ -1446,26 +1446,56 @@ pub fn merge_verified_voucher_l2_sidecars(
 ) -> VerifiedVoucherL2Sidecars {
     let anchor_hex = hex::encode(anchor_id);
     let init_tid = voucher.transactions.first().map(|t| t.t_id.as_str());
+    let finalized_slots = profile.and_then(|p| init_tid.and_then(|id| p.l2_finalized_hops.get(id)));
+    let hop_is_finalized = |tx: &crate::models::voucher::Transaction| -> bool {
+        let Some(slots) = finalized_slots else {
+            return false;
+        };
+        let Ok(ds) = derive_challenge_tag_bytes(tx) else {
+            return false;
+        };
+        let Ok(child_bytes) = crypto::decode_bs58_fixed::<32>(&tx.t_id, "tx.t_id") else {
+            return false;
+        };
+        let slot_hex = hex::encode(derive_slot(anchor_id, &ds));
+        let child_hex = hex::encode(child_bytes);
+        slots
+            .get(&slot_hex)
+            .is_some_and(|e| e.child_lock == child_hex)
+    };
+    let hop0_finalized = voucher.transactions.first().is_some_and(hop_is_finalized);
     let init_mig_sig = init_tid.and_then(|id| {
-        bundle
-            .root_mig_sig_for(id)
-            .and_then(|sig| verified_root_mig_sig_for_voucher(voucher, anchor_id, manifest, sig))
-            .or_else(|| {
-                profile
-                    .and_then(|p| p.l2_root_mig_sigs.get(id))
-                    .and_then(|h| humoco_proto::types::decode_hex_fixed::<64>(h).ok())
-                    .and_then(|sig| {
-                        verified_root_mig_sig_for_voucher(voucher, anchor_id, manifest, sig)
-                    })
-            })
+        let bundle_rms = || {
+            bundle
+                .root_mig_sig_for(id)
+                .and_then(|sig| verified_root_mig_sig_for_voucher(voucher, anchor_id, manifest, sig))
+        };
+        let profile_rms = || {
+            profile
+                .and_then(|p| p.l2_root_mig_sigs.get(id))
+                .and_then(|h| humoco_proto::types::decode_hex_fixed::<64>(h).ok())
+                .and_then(|sig| {
+                    verified_root_mig_sig_for_voucher(voucher, anchor_id, manifest, sig)
+                })
+        };
+        if hop0_finalized {
+            profile_rms().or_else(bundle_rms)
+        } else {
+            bundle_rms().or_else(profile_rms)
+        }
     });
 
     let mut causal_outputs = BTreeMap::new();
-    if let Some(p) = profile {
-        for tx in &voucher.transactions {
-            if let Some(co) = p.l2_causal_outputs.get(&tx.t_id) {
-                causal_outputs.insert(tx.t_id.clone(), co.clone());
-            }
+    for tx in &voucher.transactions {
+        let bundle_co = bundle.causal_outputs.get(&tx.t_id);
+        let profile_co = profile.and_then(|p| p.l2_causal_outputs.get(&tx.t_id));
+        let chosen = if hop_is_finalized(tx) {
+            profile_co.or(bundle_co)
+        } else {
+            bundle_co.or(profile_co)
+        };
+        if let Some(co) = chosen {
+            causal_outputs.insert(tx.t_id.clone(), co.clone());
         }
     }
     for (k, v) in &bundle.causal_outputs {
@@ -1563,7 +1593,7 @@ pub fn merge_verified_voucher_l2_sidecars(
         quorum_certificates,
         genesis_tickets,
         equivocation_detected,
-        all_slot_receipts,
+        all_slot_receipts: verified_slot_receipts,
     }
 }
 

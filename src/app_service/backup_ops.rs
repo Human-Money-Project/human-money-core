@@ -750,7 +750,6 @@ impl AppService {
             }
             if let Ok(Some(sib_record)) = sib_storage.load_seal(&rec_auth)
                 && sib_record.seal.payload.user_id == identity.user_id
-                && !sib_record.is_locked()
                 && (sib_record.seal.payload.epoch, sib_record.seal.payload.tx_nonce)
                     > (own_seal.payload.epoch, own_seal.payload.tx_nonce)
                 && matches!(
@@ -2154,5 +2153,53 @@ mod tests {
             confirmed_status,
             VoucherStatus::Archived | VoucherStatus::PendingReconciliation { .. }
         ));
+    }
+
+    #[test]
+    fn m4_locked_higher_epoch_sibling_still_blocks_stale_profile_login() {
+        let (dir, mut app) = setup();
+        let old_folder = app.active_profile_folder_name().unwrap();
+        let backup = app
+            .create_differential_backup(None, BackupProtection::MnemonicOnly, Some("1234"))
+            .unwrap();
+        let outcome = app
+            .restore_backup(
+                &backup.encrypted_manifest_bytes,
+                &backup.put_blobs,
+                mnemonic(),
+                "restored-pw",
+                "device-b".into(),
+            )
+            .unwrap();
+        assert_ne!(outcome.folder_name, old_folder);
+
+        // Simulate crash window: clear lock on old profile AND mark the newer epoch-1 sibling as ForkDetected/locked!
+        let auth_rec = crate::storage::AuthMethod::RecoveryIdentity(
+            app.get_identity().expect("restored unlocked"),
+        );
+        let mut new_fs = crate::storage::FileStorage::new(dir.path().join(&outcome.folder_name));
+        let mut new_rec = new_fs.load_seal(&auth_rec).unwrap().unwrap();
+        new_rec.lock_reason = Some(crate::models::seal::SealLockReason::ForkDetected);
+        new_fs.save_seal(&auth_rec, &new_rec).unwrap();
+
+        let mut old_fs = crate::storage::FileStorage::new(dir.path().join(&old_folder));
+        let mut old_rec = old_fs.load_seal(&auth_rec).unwrap().unwrap();
+        old_rec.lock_reason = None;
+        old_fs.save_seal(&auth_rec, &old_rec).unwrap();
+
+        app.logout();
+        let err = app
+            .login(&old_folder, "1234", false, "device-a".into())
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::WalletSupersededByHandover {
+                    target_epoch: 1,
+                    is_seed_recovery: false
+                }
+            ),
+            "M4: even when newer epoch-1 sibling is locked, older epoch-0 sibling must stay blocked, got: {err:?}"
+        );
     }
 }

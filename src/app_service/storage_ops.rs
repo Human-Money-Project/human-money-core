@@ -881,7 +881,7 @@ impl AppService {
                 &wallet,
             )?;
             storage.persist_non_sealed_tiers(&auth, &wallet)?;
-            if !wallet.clock_drift_detected {
+            if !wallet.is_clock_drift_detected() {
                 wallet.last_seal_timestamp = Some(crate::services::utils::now_utc());
             }
             Ok(())

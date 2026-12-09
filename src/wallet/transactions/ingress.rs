@@ -537,9 +537,9 @@ impl Wallet {
     fn commit_staged_l2_sidecars(
         &mut self,
         staged: StagedBundleL2Sidecars,
+        extra_finalized: Option<&super::conflicts::ExtraL2FinalizedMap>,
     ) -> Result<std::collections::HashSet<(String, String)>, VoucherCoreError> {
         let mut tainted_slots = std::collections::HashSet::new();
-        self.profile.l2_causal_outputs.extend(staged.causal_outputs);
         for (anchor_hex, manifest) in staged.manifests {
             if let Ok(anchor_bytes) = hex::decode(&anchor_hex)
                 && let Ok(anchor_id) = <[u8; 32]>::try_from(anchor_bytes.as_slice())
@@ -571,9 +571,6 @@ impl Wallet {
                 }
             }
         }
-        for (init_t_id, sig_hex) in staged.rms {
-            self.profile.l2_root_mig_sigs.insert(init_t_id, sig_hex);
-        }
         for (init_t_id, slot_hex) in staged.tainted_finalized_slots {
             if let Some(map) = self.profile.l2_finalized_hops.get_mut(&init_t_id) {
                 map.remove(&slot_hex);
@@ -599,6 +596,78 @@ impl Wallet {
                 }
             }
         }
+
+        let hex_tid_to_bs58 = |child_hex: &str| -> Option<String> {
+            humoco_proto::types::decode_hex_fixed::<32>(child_hex)
+                .ok()
+                .map(|bytes| bs58::encode(bytes).into_string())
+        };
+        let mut already_finalized_tids = std::collections::HashSet::new();
+        let mut already_finalized_inits = std::collections::HashSet::new();
+        for (init_t_id, slots) in &self.profile.l2_finalized_hops {
+            let init_hex = crate::services::crypto::decode_bs58_fixed::<32>(init_t_id, "init_t_id")
+                .ok()
+                .map(hex::encode);
+            for entry in slots.values() {
+                if let Some(tid_b58) = hex_tid_to_bs58(&entry.child_lock) {
+                    already_finalized_tids.insert(tid_b58);
+                }
+                if init_hex.as_deref() == Some(entry.child_lock.as_str()) {
+                    already_finalized_inits.insert(init_t_id.clone());
+                }
+            }
+        }
+        let mut freshly_finalized_tids: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut freshly_finalized_inits: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        if let Some(fin_map) = extra_finalized {
+            for (init_t_id, slots) in fin_map {
+                let init_hex =
+                    crate::services::crypto::decode_bs58_fixed::<32>(init_t_id, "init_t_id")
+                        .ok()
+                        .map(hex::encode);
+                for (slot_hex, entry) in slots {
+                    if tainted_slots.contains(&((*init_t_id).to_string(), slot_hex.clone())) {
+                        continue;
+                    }
+                    if let Some(tid_b58) = hex_tid_to_bs58(&entry.child_lock) {
+                        freshly_finalized_tids.insert(tid_b58);
+                    }
+                    if init_hex.as_deref() == Some(entry.child_lock.as_str()) {
+                        freshly_finalized_inits.insert((*init_t_id).to_string());
+                    }
+                }
+            }
+        }
+
+        // Law 1 two-way immutability: already finalized entries are never overwritten;
+        // unfinalized offline entries are preserved across offline bundles and only updated
+        // when a fresh Online-Green checkout finalizes the corresponding slot.
+        for (t_id, co) in staged.causal_outputs {
+            if already_finalized_tids.contains(&t_id) {
+                continue;
+            }
+            if freshly_finalized_tids.contains(&t_id) {
+                self.profile.l2_causal_outputs.insert(t_id, co);
+            } else {
+                self.profile.l2_causal_outputs.entry(t_id).or_insert(co);
+            }
+        }
+        for (init_t_id, sig_hex) in staged.rms {
+            if already_finalized_inits.contains(&init_t_id) {
+                continue;
+            }
+            if freshly_finalized_inits.contains(&init_t_id) {
+                self.profile.l2_root_mig_sigs.insert(init_t_id, sig_hex);
+            } else {
+                self.profile
+                    .l2_root_mig_sigs
+                    .entry(init_t_id)
+                    .or_insert(sig_hex);
+            }
+        }
+
         Ok(tainted_slots)
     }
 
@@ -981,7 +1050,7 @@ impl Wallet {
 
         // Commit validated L2 sidecars and Pool-2 finality after voucher ingestion so incoming
         // vouchers' frontier slots are protected and Pool-2 finality precedes conflict resolution.
-        let tainted_slots = self.commit_staged_l2_sidecars(staged_sidecars)?;
+        let tainted_slots = self.commit_staged_l2_sidecars(staged_sidecars, extra_finalized)?;
         if let Some(fin_map) = extra_finalized {
             for (init_t_id, slot_map) in fin_map {
                 let filtered: std::collections::BTreeMap<
