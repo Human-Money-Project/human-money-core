@@ -7,6 +7,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use chrono::{Duration, Utc};
 use ed25519_dalek::{Signer, SigningKey};
+use human_money_core::VoucherStatus;
 use human_money_core::app_service::AppService;
 use human_money_core::error::{AppError, Error, ValidationError};
 use human_money_core::humoco_proto::{
@@ -28,17 +29,14 @@ use human_money_core::storage::{
 };
 use human_money_core::test_utils::{
     ACTORS, REGULAR_TEST_STANDARD, REGULAR_TEST_STANDARD_TOML, create_custom_standard,
-    create_guarantor_signature_with_time, create_voucher_for_manipulation,
-    derive_holder_key, setup_in_memory_wallet, setup_service_with_profile,
+    create_guarantor_signature_with_time, create_voucher_for_manipulation, derive_holder_key,
+    setup_in_memory_wallet, setup_service_with_profile,
 };
 use human_money_core::wallet::coin_selection::{
     StandardSelectionRules, prepare_transfer_with_rules,
 };
 use human_money_core::wallet::instance::PendingRestoreStatus;
-use human_money_core::wallet::{
-    MultiTransferRequest, SourceTransfer, Wallet,
-};
-use human_money_core::VoucherStatus;
+use human_money_core::wallet::{MultiTransferRequest, SourceTransfer, Wallet};
 use rust_decimal_macros::dec;
 use tempfile::TempDir;
 
@@ -101,8 +99,7 @@ type AnchoredAppFixture = (
 
 fn setup_anchored_app(root: &std::path::Path, seed: u8) -> AnchoredAppFixture {
     let stds = freetaler_map();
-    let (mut app, profile_info) =
-        setup_service_with_profile(root, &ACTORS.alice, "AliceW2b", "pw");
+    let (mut app, profile_info) = setup_service_with_profile(root, &ACTORS.alice, "AliceW2b", "pw");
     let keys = [
         SigningKey::from_bytes(&[seed; 32]),
         SigningKey::from_bytes(&[seed + 1; 32]),
@@ -281,7 +278,10 @@ fn b_04_clock_jump_seal_preserves_timestamp_and_blocks_intent_cleanup() {
     let cleaned = app
         .cleanup_terminal_intents(0, jumped_ms, Some("pw"))
         .unwrap();
-    assert_eq!(cleaned, 0, "#4: cleanup_terminal_intents must clean 0 under clock drift");
+    assert_eq!(
+        cleaned, 0,
+        "#4: cleanup_terminal_intents must clean 0 under clock drift"
+    );
     drop(clock_guard);
 }
 
@@ -388,10 +388,7 @@ fn b_05_recovery_blocks_unlock_of_unfinalized_own_split_change_until_parent_hop_
 
     // Simulate backup-restore recovery on Alice's wallet (clears pending intents & sets PendingReconciliation).
     let mut alice_w = app.get_wallet_for_test().unwrap().clone();
-    alice_w
-        .profile
-        .l2_send_intents
-        .clear();
+    alice_w.profile.l2_send_intents.clear();
     alice_w.update_voucher_status(
         &change_lid,
         VoucherStatus::PendingReconciliation {
@@ -635,7 +632,8 @@ fn b_06b_abandon_dead_quorum_unblocks_change() {
         Error::App(AppError::InsufficientAccessMode { .. })
     ));
     app.logout();
-    app.login(&folder, "pw", false, "test-id".to_string()).unwrap();
+    app.login(&folder, "pw", false, "test-id".to_string())
+        .unwrap();
 
     // Abandoning the unreachable dead-quorum intent marks it AbandonedByUser and unblocks change.
     let now_ms = current_unix_timestamp_ms();
@@ -669,8 +667,7 @@ fn b_06b_abandon_dead_quorum_unblocks_change() {
 #[test]
 fn b_06c_abandon_dead_quorum_refuses_conflicted_intent() {
     let dir = TempDir::new().unwrap();
-    let (mut app2, _f2, keys, cmig, manifest, anchor_id, stds) =
-        setup_anchored_app(dir.path(), 32);
+    let (mut app2, _f2, keys, cmig, manifest, anchor_id, stds) = setup_anchored_app(dir.path(), 32);
     let toml_str = stds.values().next().unwrap().clone();
     let now_ms = current_unix_timestamp_ms();
     let alice2 = app2.with_wallet(|w| w.get_user_id().to_string()).unwrap();
@@ -809,7 +806,13 @@ fn b_07_handover_and_password_recovery_reject_superseded_same_identity_sibling()
         ProfileCreationOrigin::Fresh,
     )
     .unwrap();
-    let old_folder = svc.list_profiles().unwrap().into_iter().next().unwrap().folder_name;
+    let old_folder = svc
+        .list_profiles()
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap()
+        .folder_name;
     let old_dir = dir.path().join(&old_folder);
     let saved_seal = std::fs::read(old_dir.join("seal.enc")).unwrap();
     let saved_integrity = std::fs::read(old_dir.join("storage_integrity.json")).unwrap();
@@ -867,7 +870,9 @@ fn b_07_handover_and_password_recovery_reject_superseded_same_identity_sibling()
             "dev-1".to_string(),
             None,
         )
-        .expect_err("#7: recover_wallet_and_set_new_password must reject superseded same-identity sibling");
+        .expect_err(
+            "#7: recover_wallet_and_set_new_password must reject superseded same-identity sibling",
+        );
     assert!(
         matches!(recover_err, Error::WalletSupersededByHandover { .. }),
         "expected WalletSupersededByHandover from password recovery, got {recover_err:?}"
@@ -925,23 +930,24 @@ fn b_13_deferred_non_sealed_writes_on_rollback_and_reserved_blob_names() {
         Some(false),
     )
     .unwrap();
-    let (bundle_bytes, _) = human_money_core::services::bundle_processor::create_and_encrypt_bundle_with_sync_locks(
-        &ACTORS.bob.identity,
-        vec![v_to_alice],
-        &alice_did,
-        None,
-        vec![fp1],
-        vec![],
-        None,
-        BTreeMap::new(),
-        BTreeMap::new(),
-        vec![],
-        BTreeMap::new(),
-        vec![],
-        None,
-        None,
-    )
-    .unwrap();
+    let (bundle_bytes, _) =
+        human_money_core::services::bundle_processor::create_and_encrypt_bundle_with_sync_locks(
+            &ACTORS.bob.identity,
+            vec![v_to_alice],
+            &alice_did,
+            None,
+            vec![fp1],
+            vec![],
+            None,
+            BTreeMap::new(),
+            BTreeMap::new(),
+            vec![],
+            BTreeMap::new(),
+            vec![],
+            None,
+            None,
+        )
+        .unwrap();
     inject_write_fault_once("seal.enc");
     let _tx_err = app
         .receive_bundle(&bundle_bytes, &stds, None, Some("pw"), false)
@@ -1009,7 +1015,9 @@ fn b_16_receive_firewall_72h_auto_and_force_accept_over_72h_and_hard_expired() {
     let stds = HashMap::from([(std_def.immutable.identity.uuid.clone(), std_toml.clone())]);
 
     let alice_id = alice.with_wallet(|w| w.get_user_id().to_string()).unwrap();
-    let bob_id = bob_48h.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+    let bob_id = bob_48h
+        .with_wallet(|w| w.get_user_id().to_string())
+        .unwrap();
 
     // Voucher created at t0 with P2Y validity; Alice transfers right at the 1Y firewall boundary
     // minus 1 hour (`t0 + 365d - 1h`) -> still valid for sender (`1Y + 1h >= P1Y`).
@@ -1093,7 +1101,10 @@ fn b_16_receive_firewall_72h_auto_and_force_accept_over_72h_and_hard_expired() {
         .receive_bundle(&bundle.bundle_bytes, &stds, None, Some(pw), true)
         .expect_err("#16: expired voucher must remain hard-blocked even with force_accept=true");
     assert!(
-        matches!(err_exp, Error::Validation(ValidationError::VoucherExpired { .. })),
+        matches!(
+            err_exp,
+            Error::Validation(ValidationError::VoucherExpired { .. })
+        ),
         "expected VoucherExpired, got {err_exp:?}"
     );
     drop(clock_guard);
@@ -1135,7 +1146,14 @@ fn b_17_canonical_amount_grammar_rejects_underscores_plus_and_over28_digits() {
             .expect("positive control: canonical amount must pass validate_voucher_structure");
     }
 
-    for bad_amt in ["1_000", "+100", " 10", ".5", "5.", "100.12345678901234567890123456789"] {
+    for bad_amt in [
+        "1_000",
+        "+100",
+        " 10",
+        ".5",
+        "5.",
+        "100.12345678901234567890123456789",
+    ] {
         let mut v = create_voucher_for_manipulation(
             NewVoucherData {
                 creator_profile: PublicProfile {
@@ -1237,7 +1255,8 @@ fn b_18_consolidation_zone_oversized_filtered_and_l1_sig_time_le_valid_until() {
         recipient_id: bob.user_id.clone(),
         ..Default::default()
     };
-    while v_big_128.transactions.len() < human_money_core::models::voucher::CONSOLIDATION_ZONE_THRESHOLD
+    while v_big_128.transactions.len()
+        < human_money_core::models::voucher::CONSOLIDATION_ZONE_THRESHOLD
     {
         v_big_128.transactions.push(dummy_tx.clone());
     }
@@ -1314,7 +1333,9 @@ fn b_18_consolidation_zone_oversized_filtered_and_l1_sig_time_le_valid_until() {
     assert!(
         matches!(
             err_struct,
-            human_money_core::error::VoucherCoreError::Validation(ValidationError::InvalidTimeOrder { .. })
+            human_money_core::error::VoucherCoreError::Validation(
+                ValidationError::InvalidTimeOrder { .. }
+            )
         ),
         "expected InvalidTimeOrder from validate_voucher_structure, got {err_struct:?}"
     );
@@ -1339,7 +1360,9 @@ fn b_18_consolidation_zone_oversized_filtered_and_l1_sig_time_le_valid_until() {
     assert!(
         matches!(
             err_req,
-            human_money_core::error::VoucherCoreError::Validation(ValidationError::InvalidTimeOrder { .. })
+            human_money_core::error::VoucherCoreError::Validation(
+                ValidationError::InvalidTimeOrder { .. }
+            )
         ),
         "expected InvalidTimeOrder from signing-request check, got {err_req:?}"
     );
@@ -1598,8 +1621,7 @@ fn c_05_corrupt_witness_corrupt_sibling_restore_and_corrupt_store_delete_profile
 
     let dir = TempDir::new().unwrap();
     let pw = "pw-c05";
-    let (mut app, profile_a) =
-        setup_service_with_profile(dir.path(), &ACTORS.alice, "Alice", pw);
+    let (mut app, profile_a) = setup_service_with_profile(dir.path(), &ACTORS.alice, "Alice", pw);
     let backup = app
         .create_differential_backup(None, BackupProtection::MnemonicOnly, Some(pw))
         .unwrap();
@@ -1621,13 +1643,10 @@ fn c_05_corrupt_witness_corrupt_sibling_restore_and_corrupt_store_delete_profile
         )
         .expect_err("#5 security: wrong password must still fail closed");
     assert!(matches!(wrong_pw_err, Error::Crypto(_)));
-    app.login(
-        &profile_a.folder_name,
-        pw,
-        false,
-        "test-id".to_string(),
-    )
-    .expect("#5: corrupt witness_proofs.enc must reset on valid login instead of locking wallet");
+    app.login(&profile_a.folder_name, pw, false, "test-id".to_string())
+        .expect(
+            "#5: corrupt witness_proofs.enc must reset on valid login instead of locking wallet",
+        );
     app.logout();
 
     // 2. Corrupt seal.enc + voucher_store.enc on existing sibling before backup restore.
@@ -1660,4 +1679,72 @@ fn c_05_corrupt_witness_corrupt_sibling_restore_and_corrupt_store_delete_profile
     app.delete_profile(&profile_a.folder_name, pw)
         .expect("#5 INVARIANT: delete_profile with valid password must succeed even with corrupt voucher_store.enc and seal.enc");
     assert!(!sib_dir.exists());
+}
+
+#[test]
+fn c_04b_companion_only_moderate_forward_jump_threshold_1h() {
+    let _time_guard = MockTimeGuard::set("2026-06-01T12:00:00Z".parse().unwrap());
+    let dir = TempDir::new().unwrap();
+    let pw = "pw-c04b";
+    let (mut app, profile_info) =
+        setup_service_with_profile(dir.path(), &ACTORS.alice, "Alice", pw);
+    let read_seal_ts = || {
+        FileStorage::new(dir.path().join(&profile_info.folder_name))
+            .load_seal(&AuthMethod::Password(pw))
+            .unwrap()
+            .unwrap()
+            .seal
+            .payload
+            .timestamp
+    };
+    let t0_ts = read_seal_ts();
+
+    // +30m (<= 1h threshold): CompanionOnly commit advances seal timestamp cleanly.
+    set_mock_time(Some("2026-06-01T12:30:00Z".to_string()));
+    app.save_blob(
+        human_money_core::StorageTier::Sealed,
+        "c04b_blob",
+        b"v1",
+        Some(pw),
+    )
+    .unwrap();
+    let t1_ts = read_seal_ts();
+    assert_ne!(
+        t1_ts, t0_ts,
+        "positive control: CompanionOnly within <=1h must update seal timestamp"
+    );
+
+    // +2h (> 1h threshold): CompanionOnly preserves prior seal timestamp (`PreserveOnModerateForwardJump`).
+    set_mock_time(Some("2026-06-01T14:30:00Z".to_string()));
+    app.save_blob(
+        human_money_core::StorageTier::Sealed,
+        "c04b_blob",
+        b"v2",
+        Some(pw),
+    )
+    .unwrap();
+    let t2_ts = read_seal_ts();
+    assert_eq!(
+        t2_ts, t1_ts,
+        "PreserveOnModerateForwardJump: >1h forward jump must preserve seal timestamp on CompanionOnly"
+    );
+    assert!(
+        !app.is_clock_drift_detected(),
+        "clock drift must remain false when preserving seal under moderate jump"
+    );
+
+    // -10m backward relative to t1_ts: must also preserve seal timestamp (kills `now < prev_utc` -> `==`).
+    set_mock_time(Some("2026-06-01T12:20:00Z".to_string()));
+    app.save_blob(
+        human_money_core::StorageTier::Sealed,
+        "c04b_blob",
+        b"v3",
+        Some(pw),
+    )
+    .unwrap();
+    assert_eq!(
+        read_seal_ts(),
+        t1_ts,
+        "PreserveOnModerateForwardJump: backward clock move must preserve seal timestamp"
+    );
 }

@@ -1106,10 +1106,7 @@ async fn a9_scenario_2_parallel_double_spend_2to1_split_and_sst_v4_exposure() {
     let (receipts_c_rest, conf_c_s12) = post_checkout_to_servers(&client, &reqs_c[0..2]).await;
     assert_eq!(conf_c_s12.len(), 2, "S1 & S2 must return ConflictSeen");
     let _ = ctx_c.target_slot;
-    let mut all_c: Vec<LockReceipt> = receipts_c_1of3
-        .into_iter()
-        .chain(receipts_c_rest)
-        .collect();
+    let mut all_c: Vec<LockReceipt> = receipts_c_1of3.into_iter().chain(receipts_c_rest).collect();
     all_c.dedup_by_key(|r| (r.slot, r.lock_pub, r.kind as u8));
 
     let charlie_err = charlie

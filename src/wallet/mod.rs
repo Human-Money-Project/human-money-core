@@ -89,8 +89,7 @@ impl Wallet {
             || self.last_seal_timestamp.is_some_and(|seal_ts| {
                 let now = crate::services::utils::now_utc();
                 now < seal_ts
-                    || now
-                        > seal_ts + chrono::Duration::days(MAX_FORWARD_CLOCK_DRIFT_DAYS)
+                    || now > seal_ts + chrono::Duration::days(MAX_FORWARD_CLOCK_DRIFT_DAYS)
             })
     }
     // Wallet methods are organized across focused submodules:
@@ -156,17 +155,12 @@ impl Wallet {
         let ephem_pub_str = bs58::encode(ephem_key.verifying_key().to_bytes()).into_string();
         let ds_tag = crate::services::crypto::get_ds_tag(&last_tx.t_id, &ephem_pub_str)?;
         let is_test = voucher.non_redeemable_test_voucher;
-        if let Some(own_fp) = self
-            .own_fingerprints
-            .history
-            .get(&ds_tag)
-            .and_then(|v| {
-                v.iter().find(|fp| {
-                    fp.non_redeemable_test_voucher == is_test
-                        && fp.sender_ephemeral_pub == ephem_pub_str
-                })
+        if let Some(own_fp) = self.own_fingerprints.history.get(&ds_tag).and_then(|v| {
+            v.iter().find(|fp| {
+                fp.non_redeemable_test_voucher == is_test
+                    && fp.sender_ephemeral_pub == ephem_pub_str
             })
-        {
+        }) {
             return Ok(Some((ds_tag, own_fp.t_id.clone())));
         }
         let matching = self

@@ -1987,8 +1987,7 @@ impl Wallet {
     ) -> Result<ReceivedFingerprintDelta, VoucherCoreError> {
         let mut newly_added_keys: std::collections::HashSet<ForkKey> =
             std::collections::HashSet::new();
-        let mut voucher_keys: std::collections::HashSet<ForkKey> =
-            std::collections::HashSet::new();
+        let mut voucher_keys: std::collections::HashSet<ForkKey> = std::collections::HashSet::new();
         let mut immediate_gossip_collisions: Vec<[TransactionFingerprint; 2]> = Vec::new();
 
         for v in vouchers {
@@ -2130,10 +2129,8 @@ impl Wallet {
                 continue;
             }
 
-            match conflict_manager::insert_foreign_gossip_trace(
-                &mut self.gossip_cache,
-                fp_admitted,
-            ) {
+            match conflict_manager::insert_foreign_gossip_trace(&mut self.gossip_cache, fp_admitted)
+            {
                 conflict_manager::ForeignGossipOutcome::Inserted => {
                     newly_added_keys.insert(fk);
                 }
@@ -3010,8 +3007,7 @@ mod block_3c_tests {
             let mut b = [0u8; 32];
             b[..8].copy_from_slice(&i.to_le_bytes());
             let tag = bs58::encode(b).into_string();
-            let mut fp =
-                crate::test_utils::make_signed_fingerprint(&tag, &tag, 10 + u128::from(i));
+            let mut fp = crate::test_utils::make_signed_fingerprint(&tag, &tag, 10 + u128::from(i));
             fp.deletable_at = "2040-01-01T00:00:00Z".into();
             wallet
                 .known_fingerprints
@@ -3093,8 +3089,7 @@ mod block_3c_tests {
             sender_id: alice.user_id.clone(),
             ..Default::default()
         };
-        let mut fresh_foreign =
-            make_signed_fingerprint("fresh_foreign_post_2k", "fresh_tx_1", 123);
+        let mut fresh_foreign = make_signed_fingerprint("fresh_foreign_post_2k", "fresh_tx_1", 123);
         fresh_foreign.deletable_at = "2099-01-01T00:00:00Z".into();
         let fresh_fk = conflict_manager::fork_key_for_fingerprint(&fresh_foreign).unwrap();
         wallet

@@ -1218,14 +1218,18 @@ fn test_remove_signature_fails_active_state() {
         "Creator must be able to remove surplus signature on unspent single-init Active voucher, got: {result:?}"
     );
 
-    // Verify that the surplus signature was removed while status remains Active (min_sigs still met)
+    // Verify that the surplus signature was removed; L1 Wallet::remove_signature conservatively
+    // marks Active -> Incomplete (AppService revalidates against standard).
     let instance_after = alice_wallet
         .voucher_store
         .vouchers
         .get(&voucher_id)
         .unwrap();
     assert_eq!(instance_after.voucher.signatures.len(), 3);
-    assert_eq!(instance_after.status, VoucherStatus::Active);
+    assert!(matches!(
+        instance_after.status,
+        VoucherStatus::Incomplete { .. }
+    ));
     assert!(
         instance_after
             .voucher
@@ -1338,13 +1342,18 @@ fn test_remove_signature_triggers_status_downgrade() {
         "Creator must be able to remove signature on unspent single-init Active voucher, got: {result:?}"
     );
 
-    // Verify that the guarantor signature was removed cleanly
+    // Verify that the guarantor signature was removed cleanly and status conservatively downgraded to Incomplete (#7 + C4)
     let instance_final = alice_wallet
         .voucher_store
         .vouchers
         .get(&voucher_id)
         .unwrap();
     assert_eq!(instance_final.voucher.signatures.len(), 2);
+    assert!(
+        matches!(instance_final.status, VoucherStatus::Incomplete { .. }),
+        "Removing guarantor signature via L1 Wallet::remove_signature from Active MUST conservatively downgrade status to Incomplete, got: {:?}",
+        instance_final.status
+    );
     assert!(
         instance_final
             .voucher

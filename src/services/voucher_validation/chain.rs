@@ -8,9 +8,7 @@ use rust_decimal::Decimal;
 
 /// Parses a strictly canonical ASCII decimal amount string (`[0-9]+(\.[0-9]+)?`)
 /// without underscores, signs, whitespace, leading/trailing dots, or silent rounding (`#17`).
-pub fn parse_canonical_decimal_amount(
-    s: &str,
-) -> Result<Decimal, crate::error::VoucherCoreError> {
+pub fn parse_canonical_decimal_amount(s: &str) -> Result<Decimal, crate::error::VoucherCoreError> {
     if s.is_empty() || s.starts_with('.') || s.ends_with('.') {
         return Err(crate::error::VoucherCoreError::AmountConversion(format!(
             "Non-canonical decimal amount string '{}'",
@@ -676,7 +674,9 @@ pub fn verify_transactions(
             if Some(&my_revealed_pub_hash) == prev_tx.receiver_ephemeral_pub_hash.as_ref() {
                 parse_canonical_decimal_amount(&prev_tx.amount)?
             } else if Some(&my_revealed_pub_hash) == prev_tx.change_ephemeral_pub_hash.as_ref() {
-                parse_canonical_decimal_amount(prev_tx.sender_remaining_amount.as_deref().unwrap_or("0"))?
+                parse_canonical_decimal_amount(
+                    prev_tx.sender_remaining_amount.as_deref().unwrap_or("0"),
+                )?
             } else {
                 Decimal::ZERO
             }

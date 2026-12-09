@@ -286,8 +286,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             false,
         )?;
 
-        let bob_summaries = service_bob
-            .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))?;
+        let bob_summaries =
+            service_bob.with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))?;
         let bob_summary = bob_summaries.first().unwrap();
         let bob_details = service_bob
             .with_wallet(|w| w.get_voucher_details(&bob_summary.local_instance_id))??;

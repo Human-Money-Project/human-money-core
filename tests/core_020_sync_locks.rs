@@ -653,9 +653,7 @@ fn test_retention_covers_blocks_short_manifest_or_short_receipt() {
         &short_server_keys,
         short_q,
     );
-    let alice_did = alice
-        .with_wallet(|w| w.get_user_id().to_string())
-        .unwrap();
+    let alice_did = alice.with_wallet(|w| w.get_user_id().to_string()).unwrap();
 
     // #18: Honest voucher creation MUST immediately reject a registered manifest with short retention.
     alice
@@ -684,7 +682,8 @@ fn test_retention_covers_blocks_short_manifest_or_short_receipt() {
         Some(pw_a),
     ) {
         Err(VoucherCoreError::Validation(ValidationError::SecurityViolation(ref msg)))
-            if msg.contains("manifest retain_until_quarter does not cover voucher.valid_until") => {}
+            if msg.contains("manifest retain_until_quarter does not cover voucher.valid_until") => {
+        }
         other => panic!("Expected #18 creation-time retention rejection, got: {other:?}"),
     }
 
@@ -748,7 +747,8 @@ fn test_retention_covers_blocks_short_manifest_or_short_receipt() {
     }
     match bob.receive_bundle(&bundle_short, &standards, None, Some(pw_b), false) {
         Err(VoucherCoreError::Validation(ValidationError::SecurityViolation(ref msg)))
-            if msg.contains("manifest retain_until_quarter does not cover voucher.valid_until") => {}
+            if msg.contains("manifest retain_until_quarter does not cover voucher.valid_until") => {
+        }
         other => panic!(
             "Expected #18 offline receive rejection for short retain_until_quarter, got: {:?}",
             other

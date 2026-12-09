@@ -137,15 +137,10 @@ fn test_list_vouchers_respects_test_filter() {
     );
 
     // None -> 5
-    assert_eq!(
-        wallet.list_vouchers(identity, None, None, None).len(),
-        5
-    );
+    assert_eq!(wallet.list_vouchers(identity, None, None, None).len(), 5);
     // Some(true) -> 3
     assert_eq!(
-        wallet
-            .list_vouchers(identity, None, None, Some(true))
-            .len(),
+        wallet.list_vouchers(identity, None, None, Some(true)).len(),
         3
     );
     // Some(false) -> 2

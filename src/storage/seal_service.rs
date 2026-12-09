@@ -156,12 +156,10 @@ impl SealService {
 
         let max_forward = match policy {
             SealTimestampPolicy::AlwaysPreserve => None,
-            SealTimestampPolicy::PreserveOnModerateForwardJump => {
-                Some(chrono::Duration::hours(1))
-            }
-            SealTimestampPolicy::Normal => {
-                Some(chrono::Duration::days(crate::wallet::MAX_FORWARD_CLOCK_DRIFT_DAYS))
-            }
+            SealTimestampPolicy::PreserveOnModerateForwardJump => Some(chrono::Duration::hours(1)),
+            SealTimestampPolicy::Normal => Some(chrono::Duration::days(
+                crate::wallet::MAX_FORWARD_CLOCK_DRIFT_DAYS,
+            )),
         };
         let preserve_seal_timestamp = wallet.is_clock_drift_detected()
             || max_forward.is_none()

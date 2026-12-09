@@ -149,8 +149,7 @@ pub fn verify_nominal_value(
         }
         .into());
     }
-    let nom_amt =
-        super::chain::parse_canonical_decimal_amount(&voucher.nominal_value.amount)?;
+    let nom_amt = super::chain::parse_canonical_decimal_amount(&voucher.nominal_value.amount)?;
     if let Some(min_str) = &standard.immutable.features.min_transfer_amount {
         let min_amt = super::chain::parse_canonical_decimal_amount(min_str)?;
         if nom_amt < min_amt {

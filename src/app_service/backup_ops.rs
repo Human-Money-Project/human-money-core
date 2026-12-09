@@ -750,8 +750,10 @@ impl AppService {
             }
             if let Ok(Some(sib_record)) = sib_storage.load_seal(&rec_auth)
                 && sib_record.seal.payload.user_id == identity.user_id
-                && (sib_record.seal.payload.epoch, sib_record.seal.payload.tx_nonce)
-                    > (own_seal.payload.epoch, own_seal.payload.tx_nonce)
+                && (
+                    sib_record.seal.payload.epoch,
+                    sib_record.seal.payload.tx_nonce,
+                ) > (own_seal.payload.epoch, own_seal.payload.tx_nonce)
                 && matches!(
                     sib_record.seal.verify_integrity(
                         &identity.user_id,
@@ -1005,10 +1007,8 @@ impl AppService {
         // candidate via login, and atomically commit `profiles.json` together under `.profiles.lock`
         // so concurrent orphan cleanup cannot delete `target` before it is indexed.
         let candidate = match self.with_profiles_index_lock(|| -> Result<AppService, Error> {
-            let current_same_id = self.find_same_identity_profiles_and_cleanup_orphans(
-                &identity,
-                Some(&folder_name),
-            )?;
+            let current_same_id = self
+                .find_same_identity_profiles_and_cleanup_orphans(&identity, Some(&folder_name))?;
             if current_same_id
                 .iter()
                 .any(|f| !locked_sibling_names.contains(f))

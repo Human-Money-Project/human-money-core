@@ -934,7 +934,14 @@ fn test_h12_complete_checkout_with_companions_honors_force_accept_tolerance_bund
 
     let now_ms = 1_760_000_000_000;
     let (ctx, reqs) = restored
-        .prepare_checkout_requests("p-tol-1", &bundle_bytes, 0, now_ms, &HashMap::new(), Some(PW))
+        .prepare_checkout_requests(
+            "p-tol-1",
+            &bundle_bytes,
+            0,
+            now_ms,
+            &HashMap::new(),
+            Some(PW),
+        )
         .unwrap();
     let trusted: Vec<[u8; 32]> = server_keys
         .iter()

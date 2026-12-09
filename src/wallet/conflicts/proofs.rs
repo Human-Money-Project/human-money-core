@@ -365,7 +365,8 @@ impl Wallet {
                 EndorsementInsertOutcome::DuplicateIgnored => Ok(false),
                 EndorsementInsertOutcome::CapacityFullIgnored => Err(VoucherCoreError::Wallet(
                     crate::error::WalletError::EndorsementError {
-                        reason: "Resolution endorsement capacity reached for this proof".to_string(),
+                        reason: "Resolution endorsement capacity reached for this proof"
+                            .to_string(),
                     },
                 )),
             };

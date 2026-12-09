@@ -70,7 +70,8 @@ pub(crate) fn derive_secondary_wrap_key(
     sec_key: &[u8; KEY_SIZE],
     password_kdf_salt: &[u8; SALT_SIZE],
 ) -> Result<[u8; KEY_SIZE], StorageError> {
-    let hk = hkdf::Hkdf::<sha2::Sha256>::new(Some(password_kdf_salt.as_slice()), sec_key.as_slice());
+    let hk =
+        hkdf::Hkdf::<sha2::Sha256>::new(Some(password_kdf_salt.as_slice()), sec_key.as_slice());
     let mut wrap_key = [0u8; KEY_SIZE];
     hk.expand(SECONDARY_WRAP_HKDF_INFO, &mut wrap_key)
         .map_err(|e| StorageError::KeyDerivationFailed {

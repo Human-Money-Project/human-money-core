@@ -543,7 +543,9 @@ mod tests {
             .to_bytes();
         assert_eq!(
             evaluate_cosigner_veto_reason(&prev_3, &prop_raise_thresh, 0),
-            Some("cannot alter committee threshold without creator and all active cosigners signing"),
+            Some(
+                "cannot alter committee threshold without creator and all active cosigners signing"
+            ),
             "#12: Unconsented threshold change (!=) MUST trigger cosigner auto-veto"
         );
     }

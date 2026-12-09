@@ -812,7 +812,8 @@ pub fn check_for_double_spend_with_witnesses(
 
     // Include non-overridden sealed proofs and witness proofs so clearing volatile cache or
     // intermediary-forwarded burned vouchers cannot hide proven fraud (#2).
-    let mut overridden_proof_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut overridden_proof_ids: std::collections::HashSet<&str> =
+        std::collections::HashSet::new();
     let mut overridden_keys: std::collections::HashSet<ForkKey> = std::collections::HashSet::new();
     for entry in proof_store.proofs.values() {
         if entry.local_override {
@@ -1839,24 +1840,37 @@ pub(crate) fn verify_resolution_endorsement_for_proof_key(
 /// `#10`: Retains gossip traces across the 180-day courtesy-redeem grace window after
 /// `deletable_at` (`valid_until`) so offline double-spend detection remains active until courtesy
 /// redemption closes.
-pub fn cleanup_gossip_cache(gossip_cache: &mut OfflineGossipCache, now: &DateTime<chrono::Utc>) -> usize {
+pub fn cleanup_gossip_cache(
+    gossip_cache: &mut OfflineGossipCache,
+    now: &DateTime<chrono::Utc>,
+) -> usize {
     let grace = chrono::Duration::days(crate::models::voucher::COURTESY_REDEEM_GRACE_DAYS);
-    let before = gossip_cache.foreign_traces.len() + gossip_cache.local_tips.len();
+    let is_within_grace = |deletable_at: &str| {
+        DateTime::parse_from_rfc3339(deletable_at)
+            .is_ok_and(|dt| dt.with_timezone(&chrono::Utc) + grace > *now)
+    };
+    let before = gossip_cache.foreign_traces.len()
+        + gossip_cache.local_tips.len()
+        + gossip_cache.proven_live_pairs.len();
     gossip_cache.foreign_traces.retain(|fp| {
         !fp.non_redeemable_test_voucher
             && !is_init_fingerprint(fp)
-            && DateTime::parse_from_rfc3339(&fp.deletable_at)
-                .is_ok_and(|dt| dt.with_timezone(&chrono::Utc) + grace > *now)
+            && is_within_grace(&fp.deletable_at)
             && verify_fingerprint_signature(fp)
     });
     gossip_cache.local_tips.retain(|fp| {
         !fp.non_redeemable_test_voucher
             && !is_init_fingerprint(fp)
-            && (fp.deletable_at.is_empty()
-                || DateTime::parse_from_rfc3339(&fp.deletable_at)
-                    .is_ok_and(|dt| dt.with_timezone(&chrono::Utc) + grace > *now))
+            && (fp.deletable_at.is_empty() || is_within_grace(&fp.deletable_at))
     });
-    before.saturating_sub(gossip_cache.foreign_traces.len() + gossip_cache.local_tips.len())
+    gossip_cache.proven_live_pairs.retain(|pair| {
+        is_within_grace(&pair[0].deletable_at) || is_within_grace(&pair[1].deletable_at)
+    });
+    before.saturating_sub(
+        gossip_cache.foreign_traces.len()
+            + gossip_cache.local_tips.len()
+            + gossip_cache.proven_live_pairs.len(),
+    )
 }
 
 /// Cleans up the persistent fingerprint history based on a longer retention period.
@@ -2055,29 +2069,89 @@ mod law1_gossip_and_fork_key_tests {
 
     #[test]
     fn issue10_cleanup_gossip_cache_retains_traces_across_180d_courtesy_grace() {
-        let mut cache = OfflineGossipCache::default();
-        let deletable_dt = DateTime::parse_from_rfc3339("2030-03-31T23:59:59Z")
+        let mut wallet =
+            crate::test_utils::setup_in_memory_wallet(&crate::test_utils::ACTORS.alice.identity);
+        let mut std_defs = std::collections::HashMap::new();
+        std_defs.insert(
+            crate::test_utils::REGULAR_TEST_STANDARD
+                .0
+                .immutable
+                .identity
+                .uuid
+                .clone(),
+            crate::test_utils::REGULAR_TEST_STANDARD.0.clone(),
+        );
+        let lid = crate::test_utils::add_voucher_to_wallet(
+            &mut wallet,
+            &crate::test_utils::ACTORS.alice.identity,
+            "40",
+            &crate::test_utils::REGULAR_TEST_STANDARD.0,
+            true,
+        )
+        .unwrap();
+        let tx_res = wallet
+            .execute_multi_transfer_and_bundle(
+                &crate::test_utils::ACTORS.alice.identity,
+                &std_defs,
+                crate::wallet::MultiTransferRequest {
+                    recipient_id: crate::test_utils::ACTORS.bob.identity.user_id.clone(),
+                    sources: vec![crate::wallet::SourceTransfer {
+                        local_instance_id: lid,
+                        amount_to_send: "40.00".into(),
+                    }],
+                    notes: None,
+                    sender_profile_name: None,
+                    use_privacy_mode: Some(false),
+                    wot_sync_json: None,
+                    contact_card_json: None,
+                },
+                None,
+            )
+            .unwrap();
+        let opened = crate::services::bundle_processor::open_and_verify_bundle(
+            &crate::test_utils::ACTORS.bob.identity,
+            &tx_res.bundle_bytes,
+        )
+        .unwrap();
+        let v = &opened.vouchers[0];
+        let valid_fp =
+            create_fingerprint_for_transaction(v.transactions.last().unwrap(), v).unwrap();
+        let deletable_dt = DateTime::parse_from_rfc3339(&valid_fp.deletable_at)
             .unwrap()
             .with_timezone(&chrono::Utc);
-        let tip = TransactionFingerprint {
-            ds_tag: "ds_grace".to_string(),
-            t_id: "tx_grace".to_string(),
-            sender_ephemeral_pub: "eph_grace".to_string(),
-            commitment_c: "comm_grace".to_string(),
-            deletable_at: deletable_dt.to_rfc3339(),
-            non_redeemable_test_voucher: false,
-            ..Default::default()
-        };
-        cache.local_tips.push(tip);
 
-        // Day +90 inside 180d grace window -> retained
-        let day_90 = deletable_dt + chrono::Duration::days(90);
+        let mut cache = OfflineGossipCache::default();
+        cache.local_tips.push(valid_fp.clone());
+        assert_eq!(
+            insert_foreign_gossip_trace(&mut cache, valid_fp.clone()),
+            ForeignGossipOutcome::Inserted
+        );
+        let mut fp_alt = valid_fp.clone();
+        fp_alt.t_id = "alt_pair_tid".to_string();
+        cache.proven_live_pairs.push([valid_fp, fp_alt]);
+
+        let foreign_dt = DateTime::parse_from_rfc3339(&cache.foreign_traces[0].deletable_at)
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert!(foreign_dt < deletable_dt);
+
+        // Day foreign_dt + 90 (inside 180d grace window for both foreign_dt and deletable_dt) -> all 3 retain
+        let day_90 = foreign_dt + chrono::Duration::days(90);
         assert_eq!(cleanup_gossip_cache(&mut cache, &day_90), 0);
         assert_eq!(cache.local_tips.len(), 1);
+        assert_eq!(cache.foreign_traces.len(), 1);
+        assert_eq!(cache.proven_live_pairs.len(), 1);
 
-        // Day +181 after grace window expires -> pruned
+        // Day foreign_dt + 181 -> only foreign_traces expires; local_tips & proven_live_pairs stay inside 180d grace
+        let foreign_expired = foreign_dt + chrono::Duration::days(181);
+        assert_eq!(cleanup_gossip_cache(&mut cache, &foreign_expired), 1);
+        assert_eq!(cache.local_tips.len(), 1);
+        assert!(cache.foreign_traces.is_empty());
+        assert_eq!(cache.proven_live_pairs.len(), 1);
+
+        // Day deletable_dt + 181 after courtesy grace window expires -> local_tips & proven_live_pairs pruned
         let day_181 = deletable_dt + chrono::Duration::days(181);
-        assert_eq!(cleanup_gossip_cache(&mut cache, &day_181), 1);
-        assert!(cache.local_tips.is_empty());
+        assert_eq!(cleanup_gossip_cache(&mut cache, &day_181), 2);
+        assert!(cache.is_empty());
     }
 }

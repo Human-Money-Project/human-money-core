@@ -336,7 +336,13 @@ fn mint_test_voucher_proof_pair(
         )
         .unwrap();
     relay_a
-        .receive_bundle(&relay_b_to_a.bundle_bytes, &standards, None, Some(pw), false)
+        .receive_bundle(
+            &relay_b_to_a.bundle_bytes,
+            &standards,
+            None,
+            Some(pw),
+            false,
+        )
         .unwrap();
     let witness_proof = relay_a
         .with_wallet(|w| {

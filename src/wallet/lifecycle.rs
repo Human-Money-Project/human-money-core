@@ -294,11 +294,9 @@ impl Wallet {
                 .filter(|(_, instance)| {
                     matches!(instance.status, VoucherStatus::Expired)
                         && !instance.voucher.is_expired(Some(&now_str))
-                        && !instance
-                            .voucher
-                            .transactions
-                            .last()
-                            .is_some_and(|tx| matches!(tx.t_type.as_str(), "redeem" | "split_redeem"))
+                        && !instance.voucher.transactions.last().is_some_and(|tx| {
+                            matches!(tx.t_type.as_str(), "redeem" | "split_redeem")
+                        })
                 })
                 .map(|(local_id, _)| local_id.clone())
                 .collect();
@@ -628,8 +626,10 @@ impl Wallet {
 
         // #7: Permit creator cleanup for unspent single-`init` vouchers even if already `Active`
         // (e.g., if an unsolicited signature flipped an unused draft from Incomplete -> Active).
-        let is_deletable_status =
-            matches!(instance.status, VoucherStatus::Incomplete { .. } | VoucherStatus::Active);
+        let is_deletable_status = matches!(
+            instance.status,
+            VoucherStatus::Incomplete { .. } | VoucherStatus::Active
+        );
         let has_single_init = instance.voucher.transactions.len() == 1
             && instance
                 .voucher

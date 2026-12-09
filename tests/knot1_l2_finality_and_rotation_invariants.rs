@@ -838,7 +838,8 @@ fn k1_02a_merge_quorum_certificates_rejects_equivocation_and_allows_honest_minor
             existing
                 .iter()
                 .flat_map(|qc| qc.receipts.iter())
-                .all(|r| !(r.lock_pub == sks[0].verifying_key().to_bytes() && r.child_lock == child_b)),
+                .all(|r| !(r.lock_pub == sks[0].verifying_key().to_bytes()
+                    && r.child_lock == child_b)),
             "#1c: equivocating server's competing claim must not be merged into existing QCs"
         );
     });
@@ -1490,18 +1491,72 @@ fn k1_08_evaluate_checkout_heals_historical_rev1_and_quarantines_rev1_equivocati
         ];
         // B2 / Law 2: historical rev-1 receipts on e0.slot must NOT confirm under active rev-2.
         assert!(matches!(
-            evaluate_voucher_chain_checkout(&v_spent, &rev2, &expected_hops, None, &nonce, &good, &[], policy),
+            evaluate_voucher_chain_checkout(
+                &v_spent,
+                &rev2,
+                &expected_hops,
+                None,
+                &nonce,
+                &good,
+                &[],
+                policy
+            ),
             L2ProcessingOutcome::Yellow { .. }
         ));
         // Active rev-2 receipts across e0 & e1 confirm Green and produce finalized entries for both hops.
         let good_rev2 = vec![
-            sign_slot_receipt(&s2, &anchor_id, retain_q, 2, e0.slot, e0.child_lock, e0.entry_hash().unwrap(), nonce),
-            sign_slot_receipt(&s3, &anchor_id, retain_q, 2, e0.slot, e0.child_lock, e0.entry_hash().unwrap(), nonce),
-            sign_slot_receipt(&s2, &anchor_id, retain_q, 2, e1.slot, e1.child_lock, e1.entry_hash().unwrap(), nonce),
-            sign_slot_receipt(&s3, &anchor_id, retain_q, 2, e1.slot, e1.child_lock, e1.entry_hash().unwrap(), nonce),
+            sign_slot_receipt(
+                &s2,
+                &anchor_id,
+                retain_q,
+                2,
+                e0.slot,
+                e0.child_lock,
+                e0.entry_hash().unwrap(),
+                nonce,
+            ),
+            sign_slot_receipt(
+                &s3,
+                &anchor_id,
+                retain_q,
+                2,
+                e0.slot,
+                e0.child_lock,
+                e0.entry_hash().unwrap(),
+                nonce,
+            ),
+            sign_slot_receipt(
+                &s2,
+                &anchor_id,
+                retain_q,
+                2,
+                e1.slot,
+                e1.child_lock,
+                e1.entry_hash().unwrap(),
+                nonce,
+            ),
+            sign_slot_receipt(
+                &s3,
+                &anchor_id,
+                retain_q,
+                2,
+                e1.slot,
+                e1.child_lock,
+                e1.entry_hash().unwrap(),
+                nonce,
+            ),
         ];
         assert!(matches!(
-            evaluate_voucher_chain_checkout(&v_spent, &rev2, &expected_hops, None, &nonce, &good_rev2, &[], policy),
+            evaluate_voucher_chain_checkout(
+                &v_spent,
+                &rev2,
+                &expected_hops,
+                None,
+                &nonce,
+                &good_rev2,
+                &[],
+                policy
+            ),
             L2ProcessingOutcome::Confirmed { .. }
         ));
         let finalized_map = expected_hops_to_finalized_map(&expected_hops);
@@ -1520,13 +1575,31 @@ fn k1_08_evaluate_checkout_heals_historical_rev1_and_quarantines_rev1_equivocati
         let mut bad = good;
         bad.push(equiv_s1.clone());
         assert!(matches!(
-            evaluate_voucher_chain_checkout(&v_spent, &rev2, &expected_hops, None, &nonce, &bad, &[], policy),
+            evaluate_voucher_chain_checkout(
+                &v_spent,
+                &rev2,
+                &expected_hops,
+                None,
+                &nonce,
+                &bad,
+                &[],
+                policy
+            ),
             L2ProcessingOutcome::Yellow { .. }
         ));
         let mut rev2_plus_equiv = good_rev2;
         rev2_plus_equiv.push(equiv_s1);
         assert!(matches!(
-            evaluate_voucher_chain_checkout(&v_spent, &rev2, &expected_hops, None, &nonce, &rev2_plus_equiv, &[], policy),
+            evaluate_voucher_chain_checkout(
+                &v_spent,
+                &rev2,
+                &expected_hops,
+                None,
+                &nonce,
+                &rev2_plus_equiv,
+                &[],
+                policy
+            ),
             L2ProcessingOutcome::Confirmed { .. }
         ));
     });

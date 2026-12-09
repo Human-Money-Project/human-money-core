@@ -573,8 +573,11 @@ impl DetachedSignature {
                 ));
             }
             let sig_dt = if now <= creation_dt {
-                let skew_secs = creation_dt.signed_duration_since(now).num_seconds();
-                if skew_secs > crate::services::utils::MAX_FUTURE_GRACE_PERIOD_SECONDS {
+                if creation_dt.signed_duration_since(now)
+                    > chrono::Duration::seconds(
+                        crate::services::utils::MAX_FUTURE_GRACE_PERIOD_SECONDS,
+                    )
+                {
                     return Err(VoucherCoreError::Validation(
                         crate::error::ValidationError::InvalidTimeOrder {
                             entity: "DetachedSignature".to_string(),

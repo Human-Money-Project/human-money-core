@@ -598,7 +598,9 @@ fn test_v8_closure_hierarchy_firewall_filter_and_newcomer_protection() {
     bonuses.insert("06-wot".to_string(), 4_000);
 
     let rec_geo = vec!["51.11:10.93:5".to_string()];
-    let ranked = rank_vouchers_with_rules(&wallet, alice,
+    let ranked = rank_vouchers_with_rules(
+        &wallet,
+        alice,
         dec!(20),
         Some(&std_uuid),
         None,
@@ -688,7 +690,9 @@ fn test_v8_closure_hierarchy_firewall_filter_and_newcomer_protection() {
         ),
         VoucherStatus::Active,
     );
-    let ranked_age = rank_vouchers_with_rules(&w_age, alice,
+    let ranked_age = rank_vouchers_with_rules(
+        &w_age,
+        alice,
         dec!(20),
         Some(&std_uuid),
         None,
@@ -848,7 +852,9 @@ fn test_v8_equal_expiry_closure_order_and_consolidation_firewall() {
     );
 
     let bonuses = HashMap::from([("06-wot-only".to_string(), 4_000)]);
-    let ranked = rank_vouchers_with_rules(&wallet, alice,
+    let ranked = rank_vouchers_with_rules(
+        &wallet,
+        alice,
         dec!(20),
         Some(&std_uuid),
         None,
@@ -924,7 +930,9 @@ fn test_v8_soft_combine_exact_math() {
         ("guarantor-wot-geo".to_string(), 4_000),
         ("wot-and-geo".to_string(), 4_000),
     ]);
-    let ranked = rank_vouchers_with_rules(&wallet, alice,
+    let ranked = rank_vouchers_with_rules(
+        &wallet,
+        alice,
         dec!(20),
         Some(&std_uuid),
         None,
@@ -1571,9 +1579,7 @@ fn test_wallet_partial_return_to_creator_in_time_firewall_uses_self_split_and_re
         "redeem"
     );
     assert!(
-        alice_w
-            .get_total_balance_by_currency(alice)
-            .is_empty(),
+        alice_w.get_total_balance_by_currency(alice).is_empty(),
         "#15a Opt B2: creator must have zero ghost Active balance after partial return"
     );
 

@@ -910,7 +910,13 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
         &expected_hops,
         None,
         &ctx.recipient_nonce,
-        &[h0_r1.clone(), h0_r2.clone(), r0.clone(), r1.clone(), conflict_r2.clone()],
+        &[
+            h0_r1.clone(),
+            h0_r2.clone(),
+            r0.clone(),
+            r1.clone(),
+            conflict_r2.clone(),
+        ],
         &[],
         CheckoutTrustPolicy {
             merchant_id: &rec_id,
@@ -929,7 +935,13 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
         &expected_hops,
         None,
         &ctx.recipient_nonce,
-        &[h0_r1.clone(), h0_r2.clone(), r0.clone(), r1.clone(), conflict_r2],
+        &[
+            h0_r1.clone(),
+            h0_r2.clone(),
+            r0.clone(),
+            r1.clone(),
+            conflict_r2,
+        ],
         &[],
         pinned_trusted_policy,
     );
@@ -951,7 +963,13 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
         &expected_hops,
         None,
         &ctx.recipient_nonce,
-        &[h0_r1.clone(), h0_r2.clone(), r0.clone(), r1.clone(), wrong_child_r2],
+        &[
+            h0_r1.clone(),
+            h0_r2.clone(),
+            r0.clone(),
+            r1.clone(),
+            wrong_child_r2,
+        ],
         &[],
         pinned_trusted_policy,
     );
@@ -974,7 +992,14 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
         &expected_hops,
         None,
         &ctx.recipient_nonce,
-        &[h0_r0.clone(), h0_r1.clone(), h0_r2.clone(), r0.clone(), r1.clone(), bad_ret_r2],
+        &[
+            h0_r0.clone(),
+            h0_r1.clone(),
+            h0_r2.clone(),
+            r0.clone(),
+            r1.clone(),
+            bad_ret_r2,
+        ],
         &[],
         pinned_trusted_policy,
     );
@@ -1002,7 +1027,14 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
         &expected_hops,
         None,
         &ctx.recipient_nonce,
-        &[h0_r0.clone(), h0_r1.clone(), h0_r2.clone(), r0.clone(), r1.clone(), eq_r1.clone()],
+        &[
+            h0_r0.clone(),
+            h0_r1.clone(),
+            h0_r2.clone(),
+            r0.clone(),
+            r1.clone(),
+            eq_r1.clone(),
+        ],
         &[],
         pinned_trusted_policy,
     );

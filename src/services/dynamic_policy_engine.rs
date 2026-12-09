@@ -1277,7 +1277,9 @@ impl DynamicPolicyEngine {
                     {
                         if (0..=18).contains(&p)
                             && let Ok(dec) =
-                                crate::services::voucher_validation::parse_canonical_decimal_amount(&s)
+                                crate::services::voucher_validation::parse_canonical_decimal_amount(
+                                    &s,
+                                )
                         {
                             return Ok(JsonValue::Bool(dec.scale() <= p as u32));
                         }

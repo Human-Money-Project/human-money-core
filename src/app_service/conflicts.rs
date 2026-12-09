@@ -273,9 +273,7 @@ impl AppService {
                 }
             },
         );
-        if drift_observed
-            && let super::AppState::Unlocked { wallet, .. } = &mut self.state
-        {
+        if drift_observed && let super::AppState::Unlocked { wallet, .. } = &mut self.state {
             wallet.clock_drift_detected = true;
         }
         result

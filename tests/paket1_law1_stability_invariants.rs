@@ -7,7 +7,9 @@ use human_money_core::error::{ValidationError, VoucherCoreError};
 use human_money_core::models::conflict::{
     ConflictRole, ForkKey, ProofOrigin, ProofStoreEntry, TransactionFingerprint, TrustStatus,
 };
-use human_money_core::models::profile::{FinalizedHopEntry, PublicProfile, TransactionBundleHeader};
+use human_money_core::models::profile::{
+    FinalizedHopEntry, PublicProfile, TransactionBundleHeader,
+};
 use human_money_core::models::voucher::{NewVoucherData, Transaction, ValueDefinition, Voucher};
 use human_money_core::services::conflict_manager::{
     self, ForeignGossipOutcome, check_for_double_spend, create_fingerprint_for_transaction,
@@ -88,11 +90,9 @@ fn law1_finding3_decoy_ec_isolated_and_endorsed_excluded_from_local_conflict_rou
 
     // Endorsed voucher only -> rebuild must NEVER enter local_history / own_fingerprints.
     let endorsed_v = make_live_voucher_with_spend(alice, bob, "50.00");
-    let spend_fp = create_fingerprint_for_transaction(
-        endorsed_v.transactions.last().unwrap(),
-        &endorsed_v,
-    )
-    .unwrap();
+    let spend_fp =
+        create_fingerprint_for_transaction(endorsed_v.transactions.last().unwrap(), &endorsed_v)
+            .unwrap();
     wallet.voucher_store.vouchers.insert(
         "endorsed_lid".into(),
         VoucherInstance {
@@ -179,7 +179,11 @@ fn law1_finding5_local_override_top_tier_and_witness_subordinate() {
 
     // Insert a DeviceState witness copy of the SAME overridden proof -> must stay subordinate to sealed local_override!
     let overridden_proof = wallet.proof_store.proofs[&override_proof_id].proof.clone();
-    assert!(wallet.witness_proof_store.insert_live_witness(overridden_proof));
+    assert!(
+        wallet
+            .witness_proof_store
+            .insert_live_witness(overridden_proof)
+    );
 
     assert!(
         matches!(
@@ -302,26 +306,47 @@ fn law1_finding12_three_way_fork_honest_winner_remains_spendable() {
     clock.update("2026-08-01T10:00:00Z");
     let (v_tx1, _) = v0
         .create_transaction(
-            std_def, &alice.user_id, &alice.signing_key, hk.clone(), &bob.user_id, "100.00", None,
+            std_def,
+            &alice.user_id,
+            &alice.signing_key,
+            hk.clone(),
+            &bob.user_id,
+            "100.00",
+            None,
         )
         .unwrap();
     clock.update("2026-08-01T10:05:00Z");
     let (v_tx2, _) = v0
         .create_transaction(
-            std_def, &alice.user_id, &alice.signing_key, hk.clone(), &charlie.user_id, "100.00", None,
+            std_def,
+            &alice.user_id,
+            &alice.signing_key,
+            hk.clone(),
+            &charlie.user_id,
+            "100.00",
+            None,
         )
         .unwrap();
     clock.update("2026-08-01T10:10:00Z");
     let (v_tx3, _) = v0
         .create_transaction(
-            std_def, &alice.user_id, &alice.signing_key, hk, &david.user_id, "100.00", None,
+            std_def,
+            &alice.user_id,
+            &alice.signing_key,
+            hk,
+            &david.user_id,
+            "100.00",
+            None,
         )
         .unwrap();
     drop(clock);
 
-    let fp1 = create_fingerprint_for_transaction(v_tx1.transactions.last().unwrap(), &v_tx1).unwrap();
-    let fp2 = create_fingerprint_for_transaction(v_tx2.transactions.last().unwrap(), &v_tx2).unwrap();
-    let fp3 = create_fingerprint_for_transaction(v_tx3.transactions.last().unwrap(), &v_tx3).unwrap();
+    let fp1 =
+        create_fingerprint_for_transaction(v_tx1.transactions.last().unwrap(), &v_tx1).unwrap();
+    let fp2 =
+        create_fingerprint_for_transaction(v_tx2.transactions.last().unwrap(), &v_tx2).unwrap();
+    let fp3 =
+        create_fingerprint_for_transaction(v_tx3.transactions.last().unwrap(), &v_tx3).unwrap();
 
     let mut proof_23 = create_proof_of_double_spend(
         alice.user_id.clone(),
@@ -398,21 +423,18 @@ fn law1_finding13_online_green_overrides_offline_quarantined_split_sibling() {
     let slot = humoco_proto::derive_slot(&anchor, &ds_tag);
     let child_lock = decode_bs58_fixed::<32>(&spend_tx.t_id, "t_id").unwrap();
     let hk = derive_holder_key(&v, &alice.signing_key);
-    let spend_causal = human_money_core::services::l2_causality::create_output_proof(&v, &hk).unwrap();
+    let spend_causal =
+        human_money_core::services::l2_causality::create_output_proof(&v, &hk).unwrap();
 
     let mut wallet = setup_in_memory_wallet(bob);
     wallet
         .profile
         .l2_causal_outputs
         .insert(spend_tx.t_id.clone(), spend_causal);
-    let entry_hash = l2_gateway::compute_expected_hop_lock(
-        &v,
-        1,
-        &wallet.profile.l2_causal_outputs,
-        None,
-    )
-    .unwrap()
-    .expected_entry_hash;
+    let entry_hash =
+        l2_gateway::compute_expected_hop_lock(&v, 1, &wallet.profile.l2_causal_outputs, None)
+            .unwrap()
+            .expected_entry_hash;
     wallet.add_voucher_instance(
         "stale_quarantined_sibling".into(),
         v.clone(),
@@ -526,7 +548,9 @@ fn law1_cache_seal_firewall_and_witness_survives_clear_cache() {
         "Law 1 Firewall: sealed item hashes must never include offline_gossip_cache or witness_proofs"
     );
     assert!(
-        !sealed_keys_after.iter().any(|k| k.contains("gossip") || k.contains("witness")),
+        !sealed_keys_after
+            .iter()
+            .any(|k| k.contains("gossip") || k.contains("witness")),
         "Cache/DeviceState files must never enter sealed storage hashes: {sealed_keys_after:?}"
     );
 
@@ -563,9 +587,11 @@ fn law1_ein_topf_silent_when_empty_and_enforces_8_plus_1_caps() {
     assert!(sel0.is_empty() && pairs0.is_empty());
 
     for i in 0..10 {
-        wallet
-            .gossip_cache
-            .push_local_tip(make_signed_fingerprint(&format!("lt_{i}"), &format!("ltx_{i}"), i));
+        wallet.gossip_cache.push_local_tip(make_signed_fingerprint(
+            &format!("lt_{i}"),
+            &format!("ltx_{i}"),
+            i,
+        ));
     }
     for i in 0..80 {
         assert_eq!(
@@ -584,10 +610,19 @@ fn law1_ein_topf_silent_when_empty_and_enforces_8_plus_1_caps() {
     let (sel, pairs) = wallet
         .select_fingerprints_for_bundle(&bob.user_id, std::slice::from_ref(&carrier))
         .unwrap();
-    assert_eq!(sel.len(), 8, "Ein-Topf novelty mix must emit strictly 8 traces");
-    assert_eq!(pairs.len(), 1, "Ein-Topf must emit strictly 1 proven Live pair");
+    assert_eq!(
+        sel.len(),
+        8,
+        "Ein-Topf novelty mix must emit strictly 8 traces"
+    );
+    assert_eq!(
+        pairs.len(),
+        1,
+        "Ein-Topf must emit strictly 1 proven Live pair"
+    );
     assert!(
-        sel.iter().all(|fp| fp.deletable_at == conflict_manager::NEUTRAL_WIRE_DEADLINE),
+        sel.iter()
+            .all(|fp| fp.deletable_at == conflict_manager::NEUTRAL_WIRE_DEADLINE),
         "Outbound gossip traces must neutralize deletable_at"
     );
 
@@ -602,7 +637,9 @@ fn law1_ein_topf_silent_when_empty_and_enforces_8_plus_1_caps() {
     );
     assert!(matches!(
         err_fps,
-        Err(VoucherCoreError::Validation(ValidationError::SecurityViolation(_)))
+        Err(VoucherCoreError::Validation(
+            ValidationError::SecurityViolation(_)
+        ))
     ));
 
     let pair_a = make_conflicting_fingerprint_pair(&hacker.signing_key, 901, 1, 2);
@@ -615,6 +652,8 @@ fn law1_ein_topf_silent_when_empty_and_enforces_8_plus_1_caps() {
     );
     assert!(matches!(
         err_pairs,
-        Err(VoucherCoreError::Validation(ValidationError::SecurityViolation(_)))
+        Err(VoucherCoreError::Validation(
+            ValidationError::SecurityViolation(_)
+        ))
     ));
 }

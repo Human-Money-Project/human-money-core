@@ -198,6 +198,17 @@ impl AppService {
         }
     }
 
+    /// Returns Core's conservative Law-4 cleanup timestamp (`min(now_utc, last_seal_timestamp)`)
+    /// in Unix seconds, or `None` if locked or if clock drift has been detected (`#4` systemic guard).
+    pub fn conservative_cleanup_now_secs(&mut self) -> Option<u64> {
+        match &mut self.state {
+            AppState::Unlocked { wallet, .. } => wallet
+                .conservative_cleanup_now()
+                .map(|dt| dt.timestamp().max(0) as u64),
+            AppState::Locked => None,
+        }
+    }
+
     /// Returns true if the service is in the `Unlocked` state.
     pub fn is_wallet_unlocked(&self) -> bool {
         matches!(self.state, AppState::Unlocked { .. })
@@ -673,11 +684,7 @@ impl AppService {
         let existing_record = storage
             .load_seal(auth_method)?
             .ok_or(Error::App(crate::error::AppError::MissingLocalSeal))?;
-        self.assert_no_newer_same_identity_sibling(
-            folder_name,
-            &identity,
-            &existing_record.seal,
-        )?;
+        self.assert_no_newer_same_identity_sibling(folder_name, &identity, &existing_record.seal)?;
 
         if preserve_lock_reason {
             match existing_record.seal.verify_integrity(
@@ -1506,11 +1513,7 @@ impl AppService {
             .load_seal(&auth)
             .map_err(|e| Error::Crypto(format!("Loading seal for handover failed: {}", e)))?
             .ok_or(Error::RequiresSealRecovery)?;
-        self.assert_no_newer_same_identity_sibling(
-            folder_name,
-            &identity,
-            &old_record.seal,
-        )?;
+        self.assert_no_newer_same_identity_sibling(folder_name, &identity, &old_record.seal)?;
         if old_record.is_locked() {
             if let Some(reason) = &old_record.lock_reason {
                 return Err(reason.to_error());
@@ -1804,9 +1807,9 @@ impl AppService {
         let auth = AuthMethod::Password(password);
 
         // Decrypt only `profile.enc` to verify credentials and obtain the identity ID (#5).
-        storage.load_profile_user_id(&auth).map_err(|e| {
-            Error::Crypto(format!("Password verification failed: {}", e))
-        })
+        storage
+            .load_profile_user_id(&auth)
+            .map_err(|e| Error::Crypto(format!("Password verification failed: {}", e)))
     }
 
     /// Loads the event history of the wallet (BFF query).
@@ -2445,7 +2448,8 @@ mod tests {
     }
 
     #[test]
-    fn m1_persist_lifecycle_wallet_and_seal_keeps_non_sealed_witness_untouched_on_precommit_fault() {
+    fn m1_persist_lifecycle_wallet_and_seal_keeps_non_sealed_witness_untouched_on_precommit_fault()
+    {
         let dir = tempdir().unwrap();
         let pw = "pw-m1";
         let (mut app, _) = setup_service_with_profile(dir.path(), &ACTORS.alice, "M1Test", pw);
@@ -2488,7 +2492,10 @@ mod tests {
             }
             AppState::Locked => panic!("wallet must be unlocked"),
         };
-        assert!(matches!(err, Error::App(crate::error::AppError::MissingLocalSeal)));
+        assert!(matches!(
+            err,
+            Error::App(crate::error::AppError::MissingLocalSeal)
+        ));
         fs::rename(&seal_bak, &seal_path).unwrap();
 
         // Disk witness_proofs.enc must remain completely untouched because commit never succeeded!

@@ -1055,7 +1055,9 @@ fn sync_l2(ctx: &CliContext, profile: &str, local_id: &str) -> Result<()> {
                         Ok::<_, anyhow::Error>(l2_gateway::ExpectedHopLock {
                             slot: e.slot,
                             child_lock: e.child_lock,
-                            expected_entry_hash: e.entry_hash().map_err(|err| anyhow::anyhow!(err))?,
+                            expected_entry_hash: e
+                                .entry_hash()
+                                .map_err(|err| anyhow::anyhow!(err))?,
                         })
                     })
                     .collect::<Result<Vec<_>, _>>()?;
@@ -1066,7 +1068,7 @@ fn sync_l2(ctx: &CliContext, profile: &str, local_id: &str) -> Result<()> {
                     already_finalized.as_ref(),
                     &nonce,
                     &collected,
-                    &[],
+                    &competing,
                     l2_gateway::CheckoutTrustPolicy {
                         merchant_id: "",
                         base_trusted_keys: &trusted,

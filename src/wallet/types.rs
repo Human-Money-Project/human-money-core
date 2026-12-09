@@ -109,21 +109,18 @@ impl TransferSummary {
                 .or_insert_with(|| "0.0".to_string());
 
             let val1 =
-                crate::services::voucher_validation::parse_canonical_decimal_amount(
-                    current_sum,
-                )
-                .map_err(|e| {
-                    crate::Error::Wallet(crate::error::WalletError::InvalidAmount {
-                        reason: format!("Invalid decimal amount in summary: {}", e),
-                    })
-                })?;
-            let val2 =
-                crate::services::voucher_validation::parse_canonical_decimal_amount(amount)
+                crate::services::voucher_validation::parse_canonical_decimal_amount(current_sum)
                     .map_err(|e| {
                         crate::Error::Wallet(crate::error::WalletError::InvalidAmount {
-                            reason: format!("Invalid decimal amount in transaction: {}", e),
+                            reason: format!("Invalid decimal amount in summary: {}", e),
                         })
                     })?;
+            let val2 = crate::services::voucher_validation::parse_canonical_decimal_amount(amount)
+                .map_err(|e| {
+                    crate::Error::Wallet(crate::error::WalletError::InvalidAmount {
+                        reason: format!("Invalid decimal amount in transaction: {}", e),
+                    })
+                })?;
 
             // SECURITY (HMC-SEC-04-01): checked_add to avoid panic on overflow.
             let new_sum = val1.checked_add(val2).ok_or_else(|| {
@@ -187,13 +184,12 @@ impl TransferSummaryBuilder {
             });
 
         if balances_are_summable {
-            let val =
-                crate::services::voucher_validation::parse_canonical_decimal_amount(amount)
-                    .map_err(|e| {
-                        crate::Error::Wallet(crate::error::WalletError::InvalidAmount {
-                            reason: format!("Invalid decimal amount in transaction: {}", e),
-                        })
-                    })?;
+            let val = crate::services::voucher_validation::parse_canonical_decimal_amount(amount)
+                .map_err(|e| {
+                crate::Error::Wallet(crate::error::WalletError::InvalidAmount {
+                    reason: format!("Invalid decimal amount in transaction: {}", e),
+                })
+            })?;
             bucket.summable_total = bucket.summable_total.checked_add(val).ok_or_else(|| {
                 crate::Error::Wallet(crate::error::WalletError::AmountOverflow {
                     details: "Amount overflow while aggregating received voucher amounts."
@@ -280,7 +276,8 @@ pub struct ProcessBundleResult {
 /// The result of a double-spend check (keyed strictly by indivisible `ForkKey` — Law 1).
 #[derive(Serialize, Deserialize, Debug, Default, Clone)]
 pub struct DoubleSpendCheckResult {
-    pub verifiable_conflicts: HashMap<crate::models::conflict::ForkKey, Vec<TransactionFingerprint>>,
+    pub verifiable_conflicts:
+        HashMap<crate::models::conflict::ForkKey, Vec<TransactionFingerprint>>,
 }
 
 /// Contains detailed information about a single voucher involved in a

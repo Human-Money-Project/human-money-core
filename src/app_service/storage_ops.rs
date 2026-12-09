@@ -1184,8 +1184,7 @@ impl AppService {
         }
 
         // 4. Query wallet vouchers matching resolved UUIDs
-        let matching_vouchers =
-            wallet.list_vouchers(identity, Some(&uuid_to_check), None, None);
+        let matching_vouchers = wallet.list_vouchers(identity, Some(&uuid_to_check), None, None);
 
         if !matching_vouchers.is_empty() {
             return Err(Error::App(crate::error::AppError::StandardInUse {

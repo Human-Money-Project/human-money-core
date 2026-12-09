@@ -17,7 +17,7 @@ impl Wallet {
     /// or the system clock moved backward behind `last_seal_timestamp`. Otherwise returns
     /// `min(now, last_seal_timestamp)` so an arbitrary forward clock jump before a regular
     /// wallet commit can never prematurely purge histories, proofs, or manifests.
-    fn conservative_cleanup_now(&mut self) -> Option<DateTime<Utc>> {
+    pub(crate) fn conservative_cleanup_now(&mut self) -> Option<DateTime<Utc>> {
         let now = crate::services::utils::now_utc();
         if self.clock_drift_detected {
             return None;
@@ -56,17 +56,9 @@ impl Wallet {
             return Ok(report);
         };
 
-        let is_expired = |deletable_at: &str| {
-            DateTime::parse_from_rfc3339(deletable_at)
-                .is_ok_and(|valid_until| valid_until.with_timezone(&Utc) < now)
-        };
-
         // --- Phase 1: Prune expired/invalid entries in discardable OfflineGossipCache ---
         report.expired_fingerprints_removed =
             conflict_manager::cleanup_gossip_cache(&mut self.gossip_cache, &now);
-        self.gossip_cache.proven_live_pairs.retain(|pair| {
-            !(is_expired(&pair[0].deletable_at) && is_expired(&pair[1].deletable_at))
-        });
 
         // (Legacy Phase 2 limit-based foreign_fingerprints eviction removed under Law 1.)
         // --- Phase 3: Archive cleanup ---

@@ -631,9 +631,7 @@ mod security_audit_module_01 {
         // quarantined by unauthenticated gossip data.
         let target_uuids: Vec<String> = standards_map.keys().cloned().collect();
         let status_after = victim
-            .with_wallet_and_identity(|w, id| {
-                w.list_vouchers(id, Some(&target_uuids), None, None)
-            })
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, Some(&target_uuids), None, None))
             .unwrap()[0]
             .status
             .clone();
@@ -2143,9 +2141,7 @@ mod security_audit_module_01 {
         // the candidate must be discarded and the honest branch stays Active.
         let target_uuids: Vec<String> = standards_map.keys().cloned().collect();
         let status_after = victim
-            .with_wallet_and_identity(|w, id| {
-                w.list_vouchers(id, Some(&target_uuids), None, None)
-            })
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, Some(&target_uuids), None, None))
             .unwrap()[0]
             .status
             .clone();
@@ -2561,9 +2557,7 @@ mod security_audit_module_01 {
 
         let target_uuids: Vec<String> = standards_map.keys().cloned().collect();
         let status_after = victim
-            .with_wallet_and_identity(|w, id| {
-                w.list_vouchers(id, Some(&target_uuids), None, None)
-            })
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, Some(&target_uuids), None, None))
             .unwrap()[0]
             .status
             .clone();
@@ -2613,9 +2607,7 @@ mod security_audit_module_01 {
 
         let target_uuids: Vec<String> = standards_map.keys().cloned().collect();
         let status_after = victim
-            .with_wallet_and_identity(|w, id| {
-                w.list_vouchers(id, Some(&target_uuids), None, None)
-            })
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, Some(&target_uuids), None, None))
             .unwrap()[0]
             .status
             .clone();
@@ -2727,9 +2719,7 @@ mod security_audit_module_01 {
 
         let target_uuids: Vec<String> = standards_map.keys().cloned().collect();
         let status_after = victim
-            .with_wallet_and_identity(|w, id| {
-                w.list_vouchers(id, Some(&target_uuids), None, None)
-            })
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, Some(&target_uuids), None, None))
             .unwrap()[0]
             .status
             .clone();

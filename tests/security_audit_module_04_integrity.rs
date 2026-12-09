@@ -556,21 +556,19 @@ fn sa04_04_failed_multi_voucher_receive_must_not_partially_commit() {
         create_test_wallet("sa04-04-victim-seed", "victim-instance".to_string())
             .expect("victim wallet setup failed");
 
-    let (minuto, _minuto_hash) = &*MINUTO_STANDARD;
-    let (freetaler, _freetaler_hash) = &*REGULAR_TEST_STANDARD;
+    let (freetaler, _) = &*REGULAR_TEST_STANDARD;
 
-    // Two healthy single-standard transfers packaged into one multi-voucher bundle so receiver
-    // succeeds on voucher 1 (FreeTaler) and aborts mid-ingestion on voucher 2 (unknown Minuto).
+    // Two FreeTaler transfers packaged together where voucher 2 carries a corrupted transaction
+    // (same-standard mid-ingestion failure verifies all-or-nothing wallet rollback).
     let id_known =
         add_voucher_to_wallet(&mut sender_wallet, &sender_identity, "100", freetaler, true)
             .expect("voucher A (known standard) setup failed");
-    let id_unknown =
-        add_voucher_to_wallet(&mut sender_wallet, &sender_identity, "100", minuto, true)
-            .expect("voucher B (unknown standard) setup failed");
+    let id_second =
+        add_voucher_to_wallet(&mut sender_wallet, &sender_identity, "100", freetaler, true)
+            .expect("voucher B (same standard) setup failed");
 
     let mut sender_defs = HashMap::new();
     sender_defs.insert(freetaler.immutable.identity.uuid.clone(), freetaler.clone());
-    sender_defs.insert(minuto.immutable.identity.uuid.clone(), minuto.clone());
     let mut victim_defs = HashMap::new();
     victim_defs.insert(freetaler.immutable.identity.uuid.clone(), freetaler.clone());
 
@@ -593,14 +591,14 @@ fn sa04_04_failed_multi_voucher_receive_must_not_partially_commit() {
             None,
         )
         .expect("sender transfer A must succeed");
-    let res_unknown = sender_wallet
+    let res_second = sender_wallet
         .execute_multi_transfer_and_bundle(
             &sender_identity,
             &sender_defs,
             MultiTransferRequest {
                 recipient_id: victim_identity.user_id.clone(),
                 sources: vec![SourceTransfer {
-                    local_instance_id: id_unknown,
+                    local_instance_id: id_second,
                     amount_to_send: "100".to_string(),
                 }],
                 notes: None,
@@ -620,13 +618,17 @@ fn sa04_04_failed_multi_voucher_receive_must_not_partially_commit() {
     .unwrap();
     let b2 = human_money_core::services::bundle_processor::open_and_verify_bundle(
         &victim_identity,
-        &res_unknown.bundle_bytes,
+        &res_second.bundle_bytes,
     )
     .unwrap();
-    let (mixed_bundle_bytes, _) =
+
+    // Same-standard atomic rollback test: voucher 1 valid FreeTaler, voucher 2 corrupted FreeTaler.
+    let mut bad_v2 = b2.vouchers[0].clone();
+    bad_v2.transactions.last_mut().unwrap().t_id = bs58::encode([0x55u8; 32]).into_string();
+    let (bundle_bytes, _) =
         human_money_core::services::bundle_processor::create_and_encrypt_bundle_with_sync_locks(
             &sender_identity,
-            vec![b1.vouchers[0].clone(), b2.vouchers[0].clone()],
+            vec![b1.vouchers[0].clone(), bad_v2],
             &victim_identity.user_id,
             None,
             vec![],
@@ -651,19 +653,15 @@ fn sa04_04_failed_multi_voucher_receive_must_not_partially_commit() {
 
     let result = victim_wallet.process_encrypted_transaction_bundle(
         &victim_identity,
-        &mixed_bundle_bytes,
+        &bundle_bytes,
         None,
         &victim_defs,
     );
 
-    // Precondition: ingestion must indeed fail (unknown standard UUID).
+    // Precondition: ingestion must fail cleanly on corrupted second voucher.
     assert!(
-        matches!(
-            result,
-            Err(VoucherCoreError::Wallet(WalletError::StandardNotFound { ref uuid }))
-                if uuid == &minuto.immutable.identity.uuid
-        ),
-        "Test precondition violated: expected StandardNotFound for unknown Minuto standard, got: {:?}",
+        matches!(result, Err(VoucherCoreError::Validation(_))),
+        "Test precondition violated: expected Validation error on corrupted second voucher, got: {:?}",
         result
     );
 
@@ -682,6 +680,134 @@ fn sa04_04_failed_multi_voucher_receive_must_not_partially_commit() {
         victim_wallet.bundle_meta_store.history.is_empty(),
         "HMSEC-SA04-04 VIOLATION: aborted receive left bundle history entries behind."
     );
+}
+
+#[test]
+fn c5_bundle_processor_rejects_mixed_standards_on_egress_and_ingress() {
+    let (mut sender_wallet, sender_identity) =
+        create_test_wallet("c5-mixed-sender", "sender-inst".to_string()).unwrap();
+    let (_victim_wallet, victim_identity) =
+        create_test_wallet("c5-mixed-victim", "victim-inst".to_string()).unwrap();
+    let (freetaler, _) = &*REGULAR_TEST_STANDARD;
+    let (minuto, _) = &*MINUTO_STANDARD;
+
+    let id_ft =
+        add_voucher_to_wallet(&mut sender_wallet, &sender_identity, "50", freetaler, true).unwrap();
+    let id_mn =
+        add_voucher_to_wallet(&mut sender_wallet, &sender_identity, "50", minuto, true).unwrap();
+    let mut defs = HashMap::new();
+    defs.insert(freetaler.immutable.identity.uuid.clone(), freetaler.clone());
+    defs.insert(minuto.immutable.identity.uuid.clone(), minuto.clone());
+
+    let b_ft = human_money_core::services::bundle_processor::open_and_verify_bundle(
+        &victim_identity,
+        &sender_wallet
+            .execute_multi_transfer_and_bundle(
+                &sender_identity,
+                &defs,
+                MultiTransferRequest {
+                    recipient_id: victim_identity.user_id.clone(),
+                    sources: vec![SourceTransfer {
+                        local_instance_id: id_ft,
+                        amount_to_send: "50".to_string(),
+                    }],
+                    notes: None,
+                    sender_profile_name: None,
+                    use_privacy_mode: None,
+                    wot_sync_json: None,
+                    contact_card_json: None,
+                },
+                None,
+            )
+            .unwrap()
+            .bundle_bytes,
+    )
+    .unwrap();
+    let b_mn = human_money_core::services::bundle_processor::open_and_verify_bundle(
+        &victim_identity,
+        &sender_wallet
+            .execute_multi_transfer_and_bundle(
+                &sender_identity,
+                &defs,
+                MultiTransferRequest {
+                    recipient_id: victim_identity.user_id.clone(),
+                    sources: vec![SourceTransfer {
+                        local_instance_id: id_mn,
+                        amount_to_send: "50".to_string(),
+                    }],
+                    notes: None,
+                    sender_profile_name: None,
+                    use_privacy_mode: None,
+                    wot_sync_json: None,
+                    contact_card_json: None,
+                },
+                None,
+            )
+            .unwrap()
+            .bundle_bytes,
+    )
+    .unwrap();
+
+    let err_egress =
+        human_money_core::services::bundle_processor::create_and_encrypt_bundle_with_sync_locks(
+            &sender_identity,
+            vec![b_ft.vouchers[0].clone(), b_mn.vouchers[0].clone()],
+            &victim_identity.user_id,
+            None,
+            vec![],
+            vec![],
+            None,
+            Default::default(),
+            Default::default(),
+            vec![],
+            Default::default(),
+            vec![],
+            None,
+            None,
+        )
+        .expect_err("C5: bundle_processor creation must forbid mixed standards");
+    assert!(matches!(
+        err_egress,
+        VoucherCoreError::Validation(ValidationError::MixedStandardsInBundleForbidden)
+    ));
+
+    let mut mixed_bundle = b_ft;
+    mixed_bundle
+        .vouchers
+        .push(b_mn.vouchers.into_iter().next().unwrap());
+    mixed_bundle.bundle_id.clear();
+    mixed_bundle.sender_signature.clear();
+    mixed_bundle.bundle_id = human_money_core::services::crypto::get_hash(
+        human_money_core::services::utils::to_canonical_json(&mixed_bundle).unwrap(),
+    );
+    mixed_bundle.sender_signature = bs58::encode(
+        human_money_core::services::crypto::sign_ed25519_domain(
+            &sender_identity.signing_key,
+            human_money_core::services::crypto::SIG_DOMAIN_BUNDLE,
+            mixed_bundle.bundle_id.as_bytes(),
+        )
+        .to_bytes(),
+    )
+    .into_string();
+    let sealed = human_money_core::models::secure_container::SecureContainer::seal(
+        &sender_identity,
+        &human_money_core::ContainerConfig::TargetDid(
+            victim_identity.user_id.clone(),
+            human_money_core::PrivacyMode::TrialDecryption,
+        ),
+        &serde_json::to_vec(&mixed_bundle).unwrap(),
+        human_money_core::models::secure_container::PayloadType::TransactionBundle,
+    )
+    .unwrap();
+    let err_ingress = human_money_core::services::bundle_processor::open_and_verify_bundle(
+        &victim_identity,
+        &serde_json::to_vec(&sealed).unwrap(),
+    )
+    .expect_err("C5: open_and_verify_bundle must forbid mixed standards");
+    assert!(matches!(
+        err_ingress,
+        VoucherCoreError::Validation(ValidationError::MixedStandardsInBundleForbidden)
+    ));
 }
 
 // =============================================================================
@@ -1994,9 +2120,7 @@ fn sa04_10_fingerprint_ingress_must_bind_to_local_input_context() {
 
     let target_uuids: Vec<String> = standards_map.keys().cloned().collect();
     let status_after = victim
-        .with_wallet_and_identity(|w, id| {
-            w.list_vouchers(id, Some(&target_uuids), None, None)
-        })
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, Some(&target_uuids), None, None))
         .unwrap()[0]
         .status
         .clone();

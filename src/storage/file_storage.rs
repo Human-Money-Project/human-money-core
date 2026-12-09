@@ -1484,10 +1484,7 @@ impl FileStorage {
 
     /// Loads the single-pot offline gossip cache from `StorageTier::Cache`.
     /// Missing or corrupt cache blobs reset cleanly to an empty cache (never fail-closed).
-    pub fn load_gossip_cache(
-        &self,
-        auth: &AuthMethod,
-    ) -> Result<OfflineGossipCache, StorageError> {
+    pub fn load_gossip_cache(&self, auth: &AuthMethod) -> Result<OfflineGossipCache, StorageError> {
         self.load_non_sealed_json_or_reset(StorageTier::Cache, auth, GOSSIP_CACHE_BLOB_NAME)
     }
 
@@ -1503,7 +1500,10 @@ impl FileStorage {
         Ok(())
     }
 
-    fn reject_reserved_internal_blob_name(tier: StorageTier, name: &str) -> Result<(), StorageError> {
+    fn reject_reserved_internal_blob_name(
+        tier: StorageTier,
+        name: &str,
+    ) -> Result<(), StorageError> {
         let reserved = matches!(
             (tier, name),
             (StorageTier::DeviceState, n) if n.eq_ignore_ascii_case(WITNESS_PROOFS_BLOB_NAME)
@@ -1530,8 +1530,8 @@ impl FileStorage {
             let _ = self.delete_blob_internal(StorageTier::Cache, GOSSIP_CACHE_BLOB_NAME)?;
             return Ok(());
         }
-        let bytes = serde_json::to_vec(gossip)
-            .map_err(|e| StorageError::InvalidFormat(e.to_string()))?;
+        let bytes =
+            serde_json::to_vec(gossip).map_err(|e| StorageError::InvalidFormat(e.to_string()))?;
         self.save_blob_internal(StorageTier::Cache, auth, GOSSIP_CACHE_BLOB_NAME, &bytes)
     }
 
@@ -1552,7 +1552,8 @@ impl FileStorage {
         witness_store: &WitnessProofStore,
     ) -> Result<(), StorageError> {
         if witness_store.is_empty() {
-            let _ = self.delete_blob_internal(StorageTier::DeviceState, WITNESS_PROOFS_BLOB_NAME)?;
+            let _ =
+                self.delete_blob_internal(StorageTier::DeviceState, WITNESS_PROOFS_BLOB_NAME)?;
             return Ok(());
         }
         let bytes = serde_json::to_vec(witness_store)
@@ -1720,7 +1721,11 @@ impl FileStorage {
         self.delete_blob_internal(tier, name)
     }
 
-    fn delete_blob_internal(&mut self, tier: StorageTier, name: &str) -> Result<bool, StorageError> {
+    fn delete_blob_internal(
+        &mut self,
+        tier: StorageTier,
+        name: &str,
+    ) -> Result<bool, StorageError> {
         let rel_path = Self::tier_relative_path(tier, name)?;
         self.ensure_safe_tier_dir(tier)?;
         let path = self.user_storage_path.join(&rel_path);
@@ -2224,7 +2229,9 @@ mod tests {
         // Positive baseline: cached raw secondary session key decrypts before password change.
         FileStorage::new(&profile_dir)
             .test_secondary_session_key(&cached_raw_sec_key)
-            .expect("positive control: cached raw SecondarySessionKey works before password change");
+            .expect(
+                "positive control: cached raw SecondarySessionKey works before password change",
+            );
 
         app.change_password(pw1, pw2).unwrap();
         app.logout();

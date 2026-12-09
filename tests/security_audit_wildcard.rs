@@ -283,23 +283,26 @@ fn audit_00_wildcard_05_gossip_ingress_must_enforce_global_cap() {
 
     // Fill disposable OfflineGossipCache up to MAX_FOREIGN_GOSSIP_CACHE (2,000)
     for i in 0..human_money_core::models::conflict::MAX_FOREIGN_GOSSIP_CACHE {
-        wallet.gossip_cache.foreign_traces.push(TransactionFingerprint {
-            ds_tag: format!("tag_{}", i),
-            t_id: format!("t_{}", i),
-            commitment_c: format!("c_{}", i),
-            trap_p: "none".to_string(),
-            sigma_c: "none".to_string(),
-            sigma_z_x: "none".to_string(),
-            sigma_z_h: "none".to_string(),
-            encrypted_timestamp: 1000u128,
-            created_at_ms: 0,
-            sender_ephemeral_pub: bs58::encode([3u8; 32]).into_string(),
-            layer2_signature: bs58::encode([4u8; 64]).into_string(),
-            layer2_voucher_id: "none".to_string(),
-            privacy_guard_hash: "".to_string(),
-            deletable_at: "2099-01-01T00:00:00Z".to_string(),
-            non_redeemable_test_voucher: false,
-        });
+        wallet
+            .gossip_cache
+            .foreign_traces
+            .push(TransactionFingerprint {
+                ds_tag: format!("tag_{}", i),
+                t_id: format!("t_{}", i),
+                commitment_c: format!("c_{}", i),
+                trap_p: "none".to_string(),
+                sigma_c: "none".to_string(),
+                sigma_z_x: "none".to_string(),
+                sigma_z_h: "none".to_string(),
+                encrypted_timestamp: 1000u128,
+                created_at_ms: 0,
+                sender_ephemeral_pub: bs58::encode([3u8; 32]).into_string(),
+                layer2_signature: bs58::encode([4u8; 64]).into_string(),
+                layer2_voucher_id: "none".to_string(),
+                privacy_guard_hash: "".to_string(),
+                deletable_at: "2099-01-01T00:00:00Z".to_string(),
+                non_redeemable_test_voucher: false,
+            });
     }
 
     // Unsigned/forged entry must be rejected without mutating the cache
@@ -330,11 +333,8 @@ fn audit_00_wildcard_05_gossip_ingress_must_enforce_global_cap() {
     );
 
     // Validly signed trace triggers random eviction so total stays strictly <= MAX_FOREIGN_GOSSIP_CACHE
-    let valid_extra = human_money_core::test_utils::make_signed_fingerprint(
-        "tag_extra_99999",
-        "t_extra",
-        1000,
-    );
+    let valid_extra =
+        human_money_core::test_utils::make_signed_fingerprint("tag_extra_99999", "t_extra", 1000);
     assert_eq!(
         human_money_core::services::conflict_manager::insert_foreign_gossip_trace(
             &mut wallet.gossip_cache,
@@ -1196,9 +1196,7 @@ fn audit_00_wildcard_40_foreign_gossip_must_survive_wallet_load() {
     storage
         .commit_wallet_atomic(&mut wallet, &identity, &auth)
         .unwrap();
-    storage
-        .persist_non_sealed_tiers(&auth, &wallet)
-        .unwrap();
+    storage.persist_non_sealed_tiers(&auth, &wallet).unwrap();
     let (reloaded_wallet, _) =
         human_money_core::wallet::Wallet::load(&storage, &auth, "device-40".to_string()).unwrap();
     let has_foreign = reloaded_wallet

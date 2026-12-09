@@ -893,9 +893,9 @@ impl AppService {
                             &local_instance_id,
                             "Self-healing: Detected state inconsistency during transfer attempt.",
                         );
-                        TransactionOutcome::CommitAndReturnError(
-                            Error::DoubleSpendAttemptBlocked { local_instance_id },
-                        )
+                        TransactionOutcome::CommitAndReturnError(Error::DoubleSpendAttemptBlocked {
+                            local_instance_id,
+                        })
                     }
                     Err(e) => TransactionOutcome::Rollback(e),
                 }
@@ -1462,6 +1462,11 @@ impl AppService {
         self.require_access_mode(AccessMode::Full, password)?;
         self.with_transactional_mut(password, |temp_wallet, identity, _, _| {
             use crate::services::crypto::get_hash_from_slices;
+            if let Err(e) =
+                voucher_validation::verify_signing_request_voucher_integrity(voucher_to_sign)
+            {
+                return TransactionOutcome::Rollback(e);
+            }
             // #15: Reject co-signing already-expired drafts.
             if voucher_to_sign.is_expired(None) {
                 return TransactionOutcome::Rollback(

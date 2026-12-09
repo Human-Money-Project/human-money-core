@@ -1479,11 +1479,9 @@ mod tests {
             tx.t_time = "2024-01-01T00:00:00Z".to_string();
         }
         let seed_arr = [0x42u8; 32];
-        let recv_key = crate::services::crypto::derive_owned_ephemeral_key(
-            &owner.signing_key,
-            &seed_arr,
-        )
-        .unwrap();
+        let recv_key =
+            crate::services::crypto::derive_owned_ephemeral_key(&owner.signing_key, &seed_arr)
+                .unwrap();
         let payload = crate::models::voucher::RecipientPayload {
             next_key_seed: bs58::encode(seed_arr).into_string(),
             sender_permanent_did: sender_did.to_string(),
@@ -1527,8 +1525,15 @@ mod tests {
         );
 
         // Without WoT bonus: lexicographic tie-break: inst-a before inst-b
-        let unranked =
-            rank_vouchers_with_context(&wallet, alice, dec!(10), Some("std-1"), None, &bob_id, None);
+        let unranked = rank_vouchers_with_context(
+            &wallet,
+            alice,
+            dec!(10),
+            Some("std-1"),
+            None,
+            &bob_id,
+            None,
+        );
         assert_eq!(unranked[0].local_instance_id, "inst-a");
         assert_eq!(unranked[0].breakdown.s_wot, 0);
 
@@ -1807,8 +1812,15 @@ mod tests {
             crate::wallet::instance::VoucherStatus::Active,
         );
 
-        let ranked =
-            rank_vouchers_with_context(&wallet, alice, dec!(10), Some("std-q4"), None, &bob_id, None);
+        let ranked = rank_vouchers_with_context(
+            &wallet,
+            alice,
+            dec!(10),
+            Some("std-q4"),
+            None,
+            &bob_id,
+            None,
+        );
         assert!(
             ranked.is_empty(),
             "Both empty valid_until and unkeyed ambiguous split must be excluded, got {:?}",

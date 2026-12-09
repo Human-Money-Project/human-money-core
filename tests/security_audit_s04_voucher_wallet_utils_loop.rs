@@ -771,7 +771,9 @@ fn s04_f3_detached_signature_preserves_endorsed_status_and_rolls_back_duplicate_
     let mut direct_wallet = app_victim.get_wallet_for_test().unwrap().clone();
     let direct_err = direct_wallet
         .process_encrypted_transaction_bundle(victim, &detached_bytes, None, &standards_map)
-        .expect_err("general Wallet::process_encrypted_transaction_bundle must reject DetachedSignature");
+        .expect_err(
+            "general Wallet::process_encrypted_transaction_bundle must reject DetachedSignature",
+        );
     assert!(
         matches!(direct_err, VoucherCoreError::InvalidPayloadType),
         "S04-F3: expected InvalidPayloadType on direct bundle ingress, got: {:?}",
@@ -1560,7 +1562,9 @@ fn s04_f6_coin_selection_overflow_guard_and_unspendable_exclusion() {
     v_bad_vu.valid_until = "not-a-valid-date".into();
     wallet.add_voucher_instance("v_bad_vu".into(), v_bad_vu, VoucherStatus::Active);
 
-    let ranked_none = rank_vouchers_with_context(&wallet, alice,
+    let ranked_none = rank_vouchers_with_context(
+        &wallet,
+        alice,
         dec!(10),
         Some(&std_uuid),
         None,
@@ -1619,7 +1623,9 @@ fn s04_f6_coin_selection_non_creator_flexible_boomerang() {
         .process_encrypted_transaction_bundle(alice, &b_bob_alice, None, &standards_map)
         .unwrap();
 
-    let ranked_boom = rank_vouchers_with_context(&alice_clean, alice,
+    let ranked_boom = rank_vouchers_with_context(
+        &alice_clean,
+        alice,
         dec!(10),
         Some(&std_uuid),
         None,

@@ -85,7 +85,10 @@ mod tests {
         assert_eq!(report.limit_based_fingerprints_removed, 0);
         assert_eq!(report.expired_fingerprints_removed, 1);
         assert_eq!(wallet_state.gossip_cache.foreign_traces.len(), 1);
-        assert_eq!(wallet_state.gossip_cache.foreign_traces[0].ds_tag, valid_ds_tag);
+        assert_eq!(
+            wallet_state.gossip_cache.foreign_traces[0].ds_tag,
+            valid_ds_tag
+        );
         assert!(
             wallet_state
                 .known_fingerprints
@@ -296,7 +299,9 @@ mod tests {
         fingerprint.deletable_at = (Utc::now() + Duration::days(10)).to_rfc3339();
 
         let (alice_wallet, _) = alice_service.get_unlocked_mut_for_test();
-        alice_wallet.gossip_cache.push_local_tip(fingerprint.clone());
+        alice_wallet
+            .gossip_cache
+            .push_local_tip(fingerprint.clone());
 
         let mut standards = HashMap::new();
         standards.insert(
@@ -499,7 +504,10 @@ mod tests {
             .unwrap();
         let bob_identity = &bob_service.get_unlocked_mut_for_test().1;
         let bundle = bundle_processor::open_and_verify_bundle(bob_identity, &bundle_bytes).unwrap();
-        assert_eq!(bundle.forwarded_fingerprints.len(), MAX_OUTBOUND_GOSSIP_TOTAL);
+        assert_eq!(
+            bundle.forwarded_fingerprints.len(),
+            MAX_OUTBOUND_GOSSIP_TOTAL
+        );
     }
 
     #[test]
@@ -617,11 +625,8 @@ mod tests {
 
         wallet.gossip_cache.foreign_traces.push(voucher_fp.clone());
         for i in 0..10 {
-            let fp = human_money_core::test_utils::make_signed_fingerprint(
-                &format!("other_{i}"),
-                "",
-                0,
-            );
+            let fp =
+                human_money_core::test_utils::make_signed_fingerprint(&format!("other_{i}"), "", 0);
             wallet.gossip_cache.foreign_traces.push(fp);
         }
 
@@ -682,7 +687,10 @@ mod tests {
             wallet.gossip_cache.push_proven_live_pair(pair);
         }
 
-        assert_eq!(wallet.gossip_cache.proven_live_pairs.len(), MAX_PROVEN_PAIR_CACHE);
+        assert_eq!(
+            wallet.gossip_cache.proven_live_pairs.len(),
+            MAX_PROVEN_PAIR_CACHE
+        );
         assert_eq!(wallet.gossip_cache.proven_live_pairs[0][0].ds_tag, tags[5]);
         assert_eq!(
             wallet.gossip_cache.proven_live_pairs[MAX_PROVEN_PAIR_CACHE - 1][0].ds_tag,

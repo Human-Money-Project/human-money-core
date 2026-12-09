@@ -25,9 +25,9 @@ use human_money_core::models::profile::{PublicProfile, UserIdentity};
 use human_money_core::models::voucher::{NewVoucherData, Transaction, ValueDefinition, Voucher};
 use human_money_core::services::bundle_processor::create_and_encrypt_bundle;
 use human_money_core::services::conflict_manager::{
-    ForeignGossipOutcome, create_and_sign_resolution_endorsement, create_fingerprint_for_transaction,
-    create_proof_of_double_spend, derive_proof_id, encrypt_transaction_timestamp,
-    insert_foreign_gossip_trace, resign_proof_of_double_spend,
+    ForeignGossipOutcome, create_and_sign_resolution_endorsement,
+    create_fingerprint_for_transaction, create_proof_of_double_spend, derive_proof_id,
+    encrypt_transaction_timestamp, insert_foreign_gossip_trace, resign_proof_of_double_spend,
 };
 use human_money_core::services::crypto::{
     EphemeralKey, create_user_id, decode_bs58_fixed, derive_ed25519_keypair,

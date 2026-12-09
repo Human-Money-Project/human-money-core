@@ -43,9 +43,7 @@ use human_money_core::storage::{AuthMethod, FileStorage, SecondaryScope, Storage
 use human_money_core::test_utils::{
     ACTORS, REGULAR_TEST_STANDARD, create_custom_standard, setup_service_with_profile,
 };
-use human_money_core::wallet::coin_selection::{
-    StandardSelectionRules, rank_vouchers_with_rules,
-};
+use human_money_core::wallet::coin_selection::{StandardSelectionRules, rank_vouchers_with_rules};
 use human_money_core::wallet::{
     MultiTransferRequest, SignatureAttachPolicy, SourceTransfer, Wallet,
 };
@@ -101,8 +99,7 @@ fn setup_active_guarantor_fixture() -> GuarantorFixture {
     let (mut alice, _) =
         setup_service_with_profile(&dir.path().join("alice"), &ACTORS.alice, "Alice", pw);
     let (mut g1, _) = setup_service_with_profile(&dir.path().join("g1"), &ACTORS.bob, "G1", pw);
-    let (g2, _) =
-        setup_service_with_profile(&dir.path().join("g2"), &ACTORS.charlie, "G2", pw);
+    let (g2, _) = setup_service_with_profile(&dir.path().join("g2"), &ACTORS.charlie, "G2", pw);
 
     let (std_def, _) = create_custom_standard(&REGULAR_TEST_STANDARD.0, |s| {
         s.immutable.issuance.additional_signatures_range = vec![1, 2];
@@ -462,7 +459,9 @@ fn law4_07_receive_time_firewall_blocks_backdated_tx_time() {
     // Attack 2: Bob sends the voucher back to creator Alice as a normal transfer at t0 + 60d
     // (outside firewall at send time), then Alice receives it at t0 + 14m (inside 1Y firewall)
     // -> MUST fail with RedeemRequiredForExpiredIssuance despite backdated `last_tx.t_time`!
-    set_mock_time(Some((t0 + Duration::days(60) + Duration::seconds(1)).to_rfc3339()));
+    set_mock_time(Some(
+        (t0 + Duration::days(60) + Duration::seconds(1)).to_rfc3339(),
+    ));
     let bob_lid = bob_ok
         .with_wallet(|w| {
             w.voucher_store
@@ -587,12 +586,10 @@ fn law4_08_detached_signature_rejects_future_and_post_expiry_timestamps() {
         err_cosign_exp,
         Error::VoucherNotActive(VoucherStatus::Expired)
     ));
-    let rogue_sig = DetachedSignature::new(
-        human_money_core::models::voucher::VoucherSignature {
-            role: "guarantor".to_string(),
-            ..Default::default()
-        },
-    )
+    let rogue_sig = DetachedSignature::new(human_money_core::models::voucher::VoucherSignature {
+        role: "guarantor".to_string(),
+        ..Default::default()
+    })
     .complete_and_sign(
         &ACTORS.guarantor1.identity,
         None,
@@ -686,7 +683,12 @@ fn law4_08_background_policy_rejects_new_signature_on_active_while_manual_import
     );
     let sig_count_bg = fx
         .alice
-        .with_wallet(|w| w.voucher_store.vouchers[&fx.active_lid].voucher.signatures.len())
+        .with_wallet(|w| {
+            w.voucher_store.vouchers[&fx.active_lid]
+                .voucher
+                .signatures
+                .len()
+        })
         .unwrap();
     assert_eq!(sig_count_bg, 2);
 
@@ -703,7 +705,12 @@ fn law4_08_background_policy_rejects_new_signature_on_active_while_manual_import
         .expect("ManualImport must allow attaching optional signature on uncirculated Active");
     let sig_count_manual = fx
         .alice
-        .with_wallet(|w| w.voucher_store.vouchers[&fx.active_lid].voucher.signatures.len())
+        .with_wallet(|w| {
+            w.voucher_store.vouchers[&fx.active_lid]
+                .voucher
+                .signatures
+                .len()
+        })
         .unwrap();
     assert_eq!(sig_count_manual, 3);
 }
@@ -718,10 +725,7 @@ fn law4_08_background_policy_allows_late_genesis_ticket_for_already_attached_sig
         .alice
         .with_wallet_and_identity(|_, id| id.clone())
         .unwrap();
-    let g1_identity = fx
-        .g1
-        .with_wallet_and_identity(|_, id| id.clone())
-        .unwrap();
+    let g1_identity = fx.g1.with_wallet_and_identity(|_, id| id.clone()).unwrap();
 
     let container = SecureContainer::from_json_bytes(&fx.g1_sig_no_ticket).unwrap();
     let payload = container.open(Some(&alice_identity), None).unwrap();
@@ -757,7 +761,10 @@ fn law4_08_background_policy_allows_late_genesis_ticket_for_already_attached_sig
                 .map_or(0, Vec::len)
         })
         .unwrap();
-    assert_eq!(ticket_count, 2, "late GenesisTicket from G1 must be persisted");
+    assert_eq!(
+        ticket_count, 2,
+        "late GenesisTicket from G1 must be persisted"
+    );
 }
 
 /// `#9` (Law 4): `create_profile` checks ALL indexed profiles (including `restore_<uuid>`) for
@@ -766,8 +773,7 @@ fn law4_08_background_policy_allows_late_genesis_ticket_for_already_attached_sig
 fn law4_09_create_profile_blocks_restore_folder_duplicate_and_cleans_unindexed_orphans() {
     let dir = tempfile::tempdir().unwrap();
     let pw = "pw-law4-09";
-    let mnemonic =
-        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+    let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 
     let src_dir = dir.path().join("src");
     fs::create_dir_all(&src_dir).unwrap();
@@ -852,8 +858,7 @@ fn law4_09_create_profile_blocks_restore_folder_duplicate_and_cleans_unindexed_o
 fn law4_10_pre_commit_profiles_failure_leaves_original_sibling_unlocked() {
     let dir = tempfile::tempdir().unwrap();
     let pw = "pw-law4-10a";
-    let mnemonic =
-        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+    let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 
     let mut app = AppService::new(dir.path()).unwrap();
     app.create_profile(
@@ -893,7 +898,9 @@ fn law4_10_pre_commit_profiles_failure_leaves_original_sibling_unlocked() {
     );
 
     app.login(&orig_folder, pw, false, "dev-orig".into())
-        .expect("original sibling must stay unlocked when restore fails before profiles.json commit");
+        .expect(
+            "original sibling must stay unlocked when restore fails before profiles.json commit",
+        );
 }
 
 /// `#10b` (Law 4): If a crash occurs AFTER `profiles.json` commit BEFORE the older sibling's
@@ -904,8 +911,7 @@ fn law4_10_superseded_unlocked_sibling_fails_closed_on_password_and_secondary_lo
     let dir = tempfile::tempdir().unwrap();
     let pw = "pw-law4-10b";
     let pin = "123456";
-    let mnemonic =
-        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+    let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 
     let mut app = AppService::new(dir.path()).unwrap();
     app.create_profile(
@@ -1136,8 +1142,7 @@ fn law4_11_create_profile_populates_last_seal_timestamp_immediately() {
     set_mock_time(Some(t0.to_rfc3339()));
 
     let dir = tempfile::tempdir().unwrap();
-    let (alice, _) =
-        setup_service_with_profile(dir.path(), &ACTORS.alice, "Alice", "pw-law4-11b");
+    let (alice, _) = setup_service_with_profile(dir.path(), &ACTORS.alice, "Alice", "pw-law4-11b");
     assert!(!alice.is_clock_drift_detected());
 
     set_mock_time(Some((t0 - Duration::minutes(10)).to_rfc3339()));
@@ -1157,8 +1162,7 @@ fn law4_17_password_change_and_reset_cryptographically_invalidate_quick_pin() {
     let pw2 = "pw-changed-2";
     let pw3 = "pw-reset-3";
     let pin = "654321";
-    let mnemonic =
-        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+    let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 
     let mut app = AppService::new(dir.path()).unwrap();
     app.create_profile(
@@ -1194,7 +1198,9 @@ fn law4_17_password_change_and_reset_cryptographically_invalidate_quick_pin() {
     fs::write(&sec_file_path, &stolen_sec_file).unwrap();
     let err_change = app
         .login_with_secondary(&folder, pin, false, "dev-17".into())
-        .expect_err("restored .secondary_auth.json must fail cryptographically after change_password");
+        .expect_err(
+            "restored .secondary_auth.json must fail cryptographically after change_password",
+        );
     assert!(
         matches!(err_change, Error::Crypto(_)),
         "expected Error::Crypto after change_password, got: {err_change:?}"
@@ -1223,7 +1229,9 @@ fn law4_17_password_change_and_reset_cryptographically_invalidate_quick_pin() {
     fs::write(&sec_file_path, &stolen_sec_file_2).unwrap();
     let err_reset = app
         .login_with_secondary(&folder, pin, false, "dev-17".into())
-        .expect_err("restored .secondary_auth.json must fail cryptographically after reset_password");
+        .expect_err(
+            "restored .secondary_auth.json must fail cryptographically after reset_password",
+        );
     assert!(
         matches!(err_reset, Error::Crypto(_)),
         "expected Error::Crypto after reset_password, got: {err_reset:?}"
@@ -1340,7 +1348,10 @@ fn law4_20_own_time_firewall_parity_between_balance_and_coin_selection() {
             (bal, ranked)
         })
         .unwrap();
-    assert_eq!(Decimal::from_str(&bal_t0[0].total_amount).unwrap(), dec!(70));
+    assert_eq!(
+        Decimal::from_str(&bal_t0[0].total_amount).unwrap(),
+        dec!(70)
+    );
     assert_eq!(ranked_t0.len(), 2);
 
     // Advance 14 months (~10 months left < 1Y firewall): own 30 excluded, foreign 40 stays spendable.
@@ -1363,7 +1374,10 @@ fn law4_20_own_time_firewall_parity_between_balance_and_coin_selection() {
             (bal, ranked)
         })
         .unwrap();
-    assert_eq!(Decimal::from_str(&bal_fw[0].total_amount).unwrap(), dec!(40));
+    assert_eq!(
+        Decimal::from_str(&bal_fw[0].total_amount).unwrap(),
+        dec!(40)
+    );
     assert_eq!(ranked_fw.len(), 1);
     assert_eq!(ranked_fw[0].local_instance_id, fx.lid_foreign);
 }
@@ -1425,7 +1439,12 @@ fn law4_20_unparseable_last_tx_time_fails_closed_across_balance_selection_and_tr
     let std_defs: HashMap<String, VoucherStandardDefinition> = fx
         .stds
         .iter()
-        .map(|(k, v)| (k.clone(), VoucherStandardDefinition::from_toml(v).unwrap().0))
+        .map(|(k, v)| {
+            (
+                k.clone(),
+                VoucherStandardDefinition::from_toml(v).unwrap().0,
+            )
+        })
         .collect();
     let err_send = wallet
         .execute_multi_transfer_and_bundle(

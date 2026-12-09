@@ -377,10 +377,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         false,
     )?;
 
-    let balance_creator = service_creator
-        .with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(id))?;
-    let balance_recipient = service_recipient
-        .with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(id))?;
+    let balance_creator =
+        service_creator.with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(id))?;
+    let balance_recipient =
+        service_recipient.with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(id))?;
 
     println!("   -> Kontostand Ersteller: {:?}", balance_creator);
     println!("   -> Kontostand Empfänger: {:?}", balance_recipient);
@@ -442,10 +442,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
 
     // Verify final balances
-    let balance_recipient_after_send = service_recipient
-        .with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(id))?;
-    let balance_charlie = service_charlie
-        .with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(id))?;
+    let balance_recipient_after_send =
+        service_recipient.with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(id))?;
+    let balance_charlie =
+        service_charlie.with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(id))?;
     println!(
         "   -> Kontostand Empfänger (jetzt Sender): {:?}",
         balance_recipient_after_send

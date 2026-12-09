@@ -17,7 +17,11 @@ use rust_decimal_macros::dec;
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn bind_tx_to_owner(tx: &mut human_money_core::Transaction, owner: &UserIdentity, sender_did: &str) {
+fn bind_tx_to_owner(
+    tx: &mut human_money_core::Transaction,
+    owner: &UserIdentity,
+    sender_did: &str,
+) {
     let seed_arr = [0x42u8; 32];
     let recv_key = human_money_core::services::crypto::derive_owned_ephemeral_key(
         &owner.signing_key,
@@ -152,7 +156,15 @@ fn test_bumerang_priority_dominates() {
     );
     insert_active(&mut wallet, "local-b", v_b);
 
-    let ranked = rank_vouchers_with_context(&wallet, alice, dec!(10), Some(std_uuid), None, &bob_id, None);
+    let ranked = rank_vouchers_with_context(
+        &wallet,
+        alice,
+        dec!(10),
+        Some(std_uuid),
+        None,
+        &bob_id,
+        None,
+    );
     assert_eq!(ranked.len(), 2);
     // B (boomerang) must be first
     assert_eq!(ranked[0].local_instance_id, "local-b");
@@ -207,7 +219,15 @@ fn test_unsigned_sender_id_does_not_get_boomerang_priority() {
 
     insert_active(&mut wallet, "local-spoofed", v_spoofed);
 
-    let ranked = rank_vouchers_with_context(&wallet, alice, dec!(10), Some(std_uuid), None, &bob_id, None);
+    let ranked = rank_vouchers_with_context(
+        &wallet,
+        alice,
+        dec!(10),
+        Some(std_uuid),
+        None,
+        &bob_id,
+        None,
+    );
     assert_eq!(ranked.len(), 1);
     // Must NOT receive boomerang closure score when sender_identity_signature is missing
     assert_eq!(ranked[0].breakdown.s_closure, 0);
@@ -221,8 +241,15 @@ fn test_unsigned_sender_id_does_not_get_boomerang_priority() {
         .voucher
         .transactions[0]
         .sender_identity_signature = Some("sig".to_string());
-    let ranked_signed =
-        rank_vouchers_with_context(&wallet, alice, dec!(10), Some(std_uuid), None, &bob_id, None);
+    let ranked_signed = rank_vouchers_with_context(
+        &wallet,
+        alice,
+        dec!(10),
+        Some(std_uuid),
+        None,
+        &bob_id,
+        None,
+    );
     assert_eq!(ranked_signed.len(), 1);
     assert_eq!(ranked_signed[0].breakdown.s_closure, 8_000);
 }
@@ -262,9 +289,16 @@ fn test_exact_match_single_avoids_split() {
     insert_active(&mut wallet, "local-100", v100);
     insert_active(&mut wallet, "local-60", v60);
 
-    let plan =
-        prepare_transfer_with_context(&wallet, alice, dec!(60), Some(std_uuid), None, &bob_id, None)
-            .unwrap();
+    let plan = prepare_transfer_with_context(
+        &wallet,
+        alice,
+        dec!(60),
+        Some(std_uuid),
+        None,
+        &bob_id,
+        None,
+    )
+    .unwrap();
     assert_eq!(plan.plan_reason, SelectionReason::ExactMatch);
     assert_eq!(plan.selected.len(), 1);
     assert_eq!(plan.selected[0].local_instance_id, "local-60");
@@ -325,9 +359,16 @@ fn test_subset_sum_preferred_over_greedy_split() {
     insert_active(&mut wallet, "local-30b", v30b);
     insert_active(&mut wallet, "local-100b", v100);
 
-    let plan =
-        prepare_transfer_with_context(&wallet, alice, dec!(60), Some(std_uuid), None, &bob_id, None)
-            .unwrap();
+    let plan = prepare_transfer_with_context(
+        &wallet,
+        alice,
+        dec!(60),
+        Some(std_uuid),
+        None,
+        &bob_id,
+        None,
+    )
+    .unwrap();
     // Should find exact subset 30+30, not greedy
     assert_eq!(plan.plan_reason, SelectionReason::SubsetExact);
     assert!(!plan.needs_split);
@@ -375,9 +416,16 @@ fn test_greedy_split_when_no_exact_available() {
     insert_active(&mut wallet, "local-50c", v50);
     insert_active(&mut wallet, "local-40", v40);
 
-    let plan =
-        prepare_transfer_with_context(&wallet, alice, dec!(60), Some(std_uuid), None, &bob_id, None)
-            .unwrap();
+    let plan = prepare_transfer_with_context(
+        &wallet,
+        alice,
+        dec!(60),
+        Some(std_uuid),
+        None,
+        &bob_id,
+        None,
+    )
+    .unwrap();
     assert_eq!(plan.plan_reason, SelectionReason::Greedy);
     assert!(plan.needs_split);
     // Total selected > target (50+40=90) and last will be split
@@ -422,8 +470,15 @@ fn test_relative_fefo_older_scores_higher() {
     insert_active(&mut wallet, "local-soon", v_soon);
     insert_active(&mut wallet, "local-later", v_later);
 
-    let ranked =
-        rank_vouchers_with_context(&wallet, alice, dec!(10), Some(std_uuid), None, &bob_id, None);
+    let ranked = rank_vouchers_with_context(
+        &wallet,
+        alice,
+        dec!(10),
+        Some(std_uuid),
+        None,
+        &bob_id,
+        None,
+    );
     assert_eq!(ranked.len(), 2);
     let soon_entry = ranked
         .iter()

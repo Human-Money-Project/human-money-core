@@ -2495,8 +2495,15 @@ mod tests {
             .unwrap();
         assert_eq!(prepared.len(), 2);
         assert_ne!(prepared[0].0.recipient_nonce, prepared[1].0.recipient_nonce);
-        let mut receipts = sign_chain_receipts_for_app(&fix, &fix.receiver, &bundle, 0, &prepared[0].0);
-        receipts.extend(sign_chain_receipts_for_app(&fix, &fix.receiver, &bundle, 1, &prepared[1].0));
+        let mut receipts =
+            sign_chain_receipts_for_app(&fix, &fix.receiver, &bundle, 0, &prepared[0].0);
+        receipts.extend(sign_chain_receipts_for_app(
+            &fix,
+            &fix.receiver,
+            &bundle,
+            1,
+            &prepared[1].0,
+        ));
         let trusted: Vec<LockPubKey> = fix
             .server_keys
             .iter()
@@ -2635,8 +2642,15 @@ mod tests {
             )
             .unwrap();
         assert_eq!(prepared.len(), 2);
-        let mut receipts = sign_chain_receipts_for_app(&fix, &fix.receiver, &bundle, 0, &prepared[0].0);
-        receipts.extend(sign_chain_receipts_for_app(&fix, &fix.receiver, &bundle, 1, &prepared[1].0));
+        let mut receipts =
+            sign_chain_receipts_for_app(&fix, &fix.receiver, &bundle, 0, &prepared[0].0);
+        receipts.extend(sign_chain_receipts_for_app(
+            &fix,
+            &fix.receiver,
+            &bundle,
+            1,
+            &prepared[1].0,
+        ));
         let trusted: Vec<LockPubKey> = fix
             .server_keys
             .iter()
@@ -2733,12 +2747,14 @@ mod tests {
         init_t_id: &str,
         rms_hex: String,
     ) -> Vec<u8> {
-        let mut bundle = bundle_processor::open_and_verify_bundle(recipient_id, orig_bundle_bytes).unwrap();
+        let mut bundle =
+            bundle_processor::open_and_verify_bundle(recipient_id, orig_bundle_bytes).unwrap();
         bundle.root_mig_sigs.insert(init_t_id.to_string(), rms_hex);
         bundle.bundle_id.clear();
         bundle.sender_signature.clear();
-        bundle.bundle_id =
-            crate::services::crypto::get_hash(crate::services::utils::to_canonical_json(&bundle).unwrap());
+        bundle.bundle_id = crate::services::crypto::get_hash(
+            crate::services::utils::to_canonical_json(&bundle).unwrap(),
+        );
         let sig = crate::services::crypto::sign_ed25519_domain(
             &sender_id.signing_key,
             crate::services::crypto::SIG_DOMAIN_BUNDLE,
@@ -2758,9 +2774,7 @@ mod tests {
         serde_json::to_vec(&container).unwrap()
     }
 
-    fn create_anchored_100_voucher_and_split_pair(
-        fix: &mut CheckoutFixture,
-    ) -> (Vec<u8>, Vec<u8>) {
+    fn create_anchored_100_voucher_and_split_pair(fix: &mut CheckoutFixture) -> (Vec<u8>, Vec<u8>) {
         let toml = fix.standards.values().next().unwrap().clone();
         let voucher = fix
             .sender
@@ -2872,7 +2886,14 @@ mod tests {
         // Bob finalizes V1 (50.00) via genuine Online-Green checkout.
         let (ctx, _) = fix
             .receiver
-            .prepare_checkout_requests("k1-dir-a", &bundle_1, 0, now_ms, &HashMap::new(), Some(fix.receiver_pw))
+            .prepare_checkout_requests(
+                "k1-dir-a",
+                &bundle_1,
+                0,
+                now_ms,
+                &HashMap::new(),
+                Some(fix.receiver_pw),
+            )
             .unwrap();
         let receipts_1 = sign_chain_receipts_for_app(&fix, &fix.receiver, &bundle_1, 0, &ctx);
         fix.receiver
@@ -2892,7 +2913,15 @@ mod tests {
 
         let (v1, init_t_id, rms_1_hex, sender_ident, receiver_ident) = (
             fix.receiver
-                .with_wallet(|w| w.voucher_store.vouchers.values().next().unwrap().voucher.clone())
+                .with_wallet(|w| {
+                    w.voucher_store
+                        .vouchers
+                        .values()
+                        .next()
+                        .unwrap()
+                        .voucher
+                        .clone()
+                })
                 .unwrap(),
             fix.receiver
                 .with_wallet(|w| {
@@ -2914,7 +2943,9 @@ mod tests {
             fix.receiver.get_identity().unwrap().clone(),
         );
         assert!(
-            fix.receiver.with_wallet(|w| w.is_hop_locally_final(&v1, 0)).unwrap(),
+            fix.receiver
+                .with_wallet(|w| w.is_hop_locally_final(&v1, 0))
+                .unwrap(),
             "K1-a precondition: hop 0 of V1 must start locally finalized"
         );
 
@@ -2947,7 +2978,13 @@ mod tests {
         );
 
         fix.receiver
-            .receive_bundle(&bundle_2_mutated, &fix.standards, None, Some(fix.receiver_pw), false)
+            .receive_bundle(
+                &bundle_2_mutated,
+                &fix.standards,
+                None,
+                Some(fix.receiver_pw),
+                false,
+            )
             .unwrap();
 
         // K1 invariant: finalized `l2_root_mig_sigs` & Online-Green finality on V1 MUST remain immutable!
@@ -2972,7 +3009,8 @@ mod tests {
         let (bundle_1, bundle_off_raw) = create_anchored_100_voucher_and_split_pair(&mut fix);
         let sender_ident = fix.sender.get_identity().unwrap().clone();
         let receiver_ident = fix.receiver.get_identity().unwrap().clone();
-        let opened_1 = bundle_processor::open_and_verify_bundle(&receiver_ident, &bundle_1).unwrap();
+        let opened_1 =
+            bundle_processor::open_and_verify_bundle(&receiver_ident, &bundle_1).unwrap();
         let v1 = opened_1.vouchers[0].clone();
         let init_t_id = v1.transactions[0].t_id.clone();
         let orig_rms_hex = opened_1.root_mig_sigs.get(&init_t_id).unwrap().clone();
@@ -2996,7 +3034,13 @@ mod tests {
             rms_2_hex.clone(),
         );
         fix.receiver
-            .receive_bundle(&bundle_off_mut, &fix.standards, None, Some(fix.receiver_pw), false)
+            .receive_bundle(
+                &bundle_off_mut,
+                &fix.standards,
+                None,
+                Some(fix.receiver_pw),
+                false,
+            )
             .unwrap();
 
         // Bob now holds unfinalized `rms_2` in cache. Later genuine Online-Green checkout for `bundle_1` (carrying `orig_rms_hex`) MUST succeed!
@@ -3008,7 +3052,14 @@ mod tests {
             .collect();
         let (ctx, _) = fix
             .receiver
-            .prepare_checkout_requests("k1-dir-b", &bundle_1, 0, now_ms, &HashMap::new(), Some(fix.receiver_pw))
+            .prepare_checkout_requests(
+                "k1-dir-b",
+                &bundle_1,
+                0,
+                now_ms,
+                &HashMap::new(),
+                Some(fix.receiver_pw),
+            )
             .unwrap();
         let receipts_1 = sign_chain_receipts_for_app(&fix, &fix.receiver, &bundle_1, 0, &ctx);
         let comp = fix
@@ -3076,7 +3127,11 @@ mod tests {
         assert!(!matches!(err, crate::Error::Storage(_)));
         let remaining = fix
             .receiver
-            .with_wallet(|w| w.profile.l2_checkout_purchases.contains_key("keep-under-drift"))
+            .with_wallet(|w| {
+                w.profile
+                    .l2_checkout_purchases
+                    .contains_key("keep-under-drift")
+            })
             .unwrap();
         assert!(
             remaining,

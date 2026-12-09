@@ -48,7 +48,8 @@ impl TestPoSFixture {
     ) -> Vec<LockReceipt> {
         let mut out = Vec::new();
         for entry_hex in entries {
-            let entry = human_money_core::humoco_proto::LockEntry::from_wire_hex(entry_hex).unwrap();
+            let entry =
+                human_money_core::humoco_proto::LockEntry::from_wire_hex(entry_hex).unwrap();
             let entry_hash = entry.entry_hash().unwrap();
             for sk in keys {
                 let lp = sk.verifying_key().to_bytes();
@@ -515,7 +516,8 @@ fn test_complete_checkout_purchase_authority_mismatch_network_or_committee() {
         SigningKey::from_bytes(&[92; 32]),
         SigningKey::from_bytes(&[93; 32]),
     ];
-    let bad_receipts = pos.receipts_for_entries(&ctx, &reqs[0].1.entries, &[&alt_keys[1], &alt_keys[2]]);
+    let bad_receipts =
+        pos.receipts_for_entries(&ctx, &reqs[0].1.entries, &[&alt_keys[1], &alt_keys[2]]);
     let trusted: Vec<LockPubKey> = alt_keys
         .iter()
         .map(|k| k.verifying_key().to_bytes())
@@ -566,7 +568,8 @@ fn test_complete_checkout_purchase_fails_closed_on_conflicts_or_warnings() {
         )
         .unwrap();
     let entries = &reqs[0].1.entries;
-    let mut conf_receipts = pos.receipts_for_entries(&ctx, &entries[..1], &[&pos.keys[1], &pos.keys[2]]);
+    let mut conf_receipts =
+        pos.receipts_for_entries(&ctx, &entries[..1], &[&pos.keys[1], &pos.keys[2]]);
     conf_receipts.extend(pos.receipts_for_context(&ctx, &[&pos.keys[1]]));
     let lp = pos.keys[2].verifying_key().to_bytes();
     let mut cr = LockReceipt {

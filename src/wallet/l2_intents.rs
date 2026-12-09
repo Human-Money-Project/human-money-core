@@ -40,7 +40,9 @@ impl Wallet {
         let cached = self.profile.l2_anchor_manifests.get(&anchor_hex);
         if let Some(c) = cached {
             c.verify_anchor_id(&anchor_id).map_err(|e| {
-                invalid(&format!("invalid cached AnchorManifest migration chain in wallet: {e}"))
+                invalid(&format!(
+                    "invalid cached AnchorManifest migration chain in wallet: {e}"
+                ))
             })?;
         }
         if reject_stale_incoming

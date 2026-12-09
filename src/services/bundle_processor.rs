@@ -231,6 +231,7 @@ pub fn create_and_encrypt_bundle_with_sync_locks(
     }
     validate_bundle_privacy_homogeneity(&vouchers)?;
     validate_bundle_realm_homogeneity(&vouchers)?;
+    validate_bundle_standard_homogeneity(&vouchers)?;
     let validated_recipient = ValidatedUserId::parse(recipient_id)?;
     let canonical_recipient = validated_recipient.as_str();
 
@@ -344,6 +345,19 @@ fn validate_bundle_realm_homogeneity(vouchers: &[Voucher]) -> Result<(), Validat
     let has_live = vouchers.iter().any(|v| !v.non_redeemable_test_voucher);
     if has_test && has_live {
         return Err(ValidationError::MixedTestAndLiveVouchersInBundleForbidden);
+    }
+    Ok(())
+}
+
+/// Validates that all vouchers in a bundle share the same standard UUID (`#6`).
+/// Mixed-standard bundles are rejected on both egress creation and ingress open.
+fn validate_bundle_standard_homogeneity(vouchers: &[Voucher]) -> Result<(), ValidationError> {
+    if let Some(first_uuid) = vouchers.first().map(|v| v.voucher_standard.uuid.as_str())
+        && vouchers
+            .iter()
+            .any(|v| v.voucher_standard.uuid.as_str() != first_uuid)
+    {
+        return Err(ValidationError::MixedStandardsInBundleForbidden);
     }
     Ok(())
 }
@@ -498,6 +512,7 @@ pub fn open_and_verify_bundle(
 
     validate_bundle_privacy_homogeneity(&bundle.vouchers)?;
     validate_bundle_realm_homogeneity(&bundle.vouchers)?;
+    validate_bundle_standard_homogeneity(&bundle.vouchers)?;
 
     // HMC-SEC-06-01 (bundle level): Recompute `bundle_id` from the received
     // content and require an exact match. `bundle_id` and `sender_signature`

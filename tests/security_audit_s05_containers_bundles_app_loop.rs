@@ -408,7 +408,9 @@ fn s05_f5_receive_bundle_access_mode_detached_sig_gating_and_fail_closed_seal() 
             None,
             |_, _| Ok(Vec::new()),
         )
-        .expect_err("ReceiveOnly session must reject DetachedSignature bundle with InvalidPayloadType");
+        .expect_err(
+            "ReceiveOnly session must reject DetachedSignature bundle with InvalidPayloadType",
+        );
     assert!(
         matches!(err, Error::InvalidPayloadType),
         "expected InvalidPayloadType, got {err:?}"

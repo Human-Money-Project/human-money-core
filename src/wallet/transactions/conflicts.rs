@@ -772,8 +772,7 @@ impl Wallet {
             return false;
         }
         stored.is_some_and(|e| e.child_lock == child_hex && e.entry_hash == expected_eh_hex)
-            || staged
-                .is_some_and(|e| e.child_lock == child_hex && e.entry_hash == expected_eh_hex)
+            || staged.is_some_and(|e| e.child_lock == child_hex && e.entry_hash == expected_eh_hex)
     }
 
     /// Returns `true` when Pool-2 already holds local Green finality for a DIFFERENT
@@ -1036,26 +1035,26 @@ impl Wallet {
         extra_finalized: Option<&ExtraL2FinalizedMap>,
         staged_sidecars: Option<StagedL2CausalContext<'_>>,
     ) -> Result<(), VoucherCoreError> {
-        let has_blocking_proof = self
-            .all_conflict_proofs()
-            .into_iter()
-            .any(|(local_override, proof)| {
-                let matches_voucher = !local_override
-                    && voucher.transactions.iter().any(|tx| {
-                        conflict_manager::tx_matches_proof_fork(
-                            tx,
-                            voucher.non_redeemable_test_voucher,
+        let has_blocking_proof =
+            self.all_conflict_proofs()
+                .into_iter()
+                .any(|(local_override, proof)| {
+                    let matches_voucher = !local_override
+                        && voucher.transactions.iter().any(|tx| {
+                            conflict_manager::tx_matches_proof_fork(
+                                tx,
+                                voucher.non_redeemable_test_voucher,
+                                proof,
+                            )
+                        });
+                    matches_voucher
+                        && !self.is_local_surviving_winner_with_context(
+                            voucher,
                             proof,
+                            extra_finalized,
+                            staged_sidecars,
                         )
-                    });
-                matches_voucher
-                    && !self.is_local_surviving_winner_with_context(
-                        voucher,
-                        proof,
-                        extra_finalized,
-                        staged_sidecars,
-                    )
-            });
+                });
         if has_blocking_proof {
             return Err(VoucherCoreError::VoucherInQuarantine);
         }
@@ -1094,11 +1093,8 @@ impl Wallet {
             .map(|(lid, inst)| (lid.clone(), inst.status.clone()))
             .collect();
 
-        let equivocated_slots = resolve_conflict_offline_with_protected(
-            voucher_store,
-            fingerprints,
-            qc_protected_lids,
-        );
+        let equivocated_slots =
+            resolve_conflict_offline_with_protected(voucher_store, fingerprints, qc_protected_lids);
 
         for (lid, prev_status) in pre_statuses {
             if let Some(inst) = voucher_store.vouchers.get(&lid)
@@ -1145,8 +1141,7 @@ mod review_pass_unit_tests {
         let d_live = live_pair[0].ds_tag.clone();
         w.gossip_cache.push_proven_live_pair(live_pair);
         for i in 2..=64u64 {
-            let mut test_pair =
-                make_conflicting_fingerprint_pair(&ACTORS.bob.signing_key, i, 1, 2);
+            let mut test_pair = make_conflicting_fingerprint_pair(&ACTORS.bob.signing_key, i, 1, 2);
             for fp in &mut test_pair {
                 fp.non_redeemable_test_voucher = true;
                 sign_fingerprint_in_place(fp);
@@ -1171,6 +1166,9 @@ mod review_pass_unit_tests {
             let pair = make_conflicting_fingerprint_pair(&ACTORS.bob.signing_key, 100 + i, 1, 2);
             w.gossip_cache.push_proven_live_pair(pair);
         }
-        assert_eq!(w.gossip_cache.proven_live_pairs.len(), MAX_PROVEN_PAIR_CACHE);
+        assert_eq!(
+            w.gossip_cache.proven_live_pairs.len(),
+            MAX_PROVEN_PAIR_CACHE
+        );
     }
 }

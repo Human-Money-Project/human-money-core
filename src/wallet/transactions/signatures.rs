@@ -437,24 +437,23 @@ impl Wallet {
 
             // #8 + #15 (Law 4): Detached signatures must satisfy
             // `voucher.creation_date <= signature_time <= voucher.valid_until`.
-            let sig_dt = crate::services::utils::parse_rfc3339_utc(
-                &signature_obj_inner.signature_time,
+            let sig_dt =
+                crate::services::utils::parse_rfc3339_utc(&signature_obj_inner.signature_time)
+                    .map_err(|_| {
+                        VoucherCoreError::Validation(ValidationError::InvalidDateLogic {
+                            creation: signature_obj_inner.signature_time.clone(),
+                            valid_until: best.voucher.valid_until.clone(),
+                        })
+                    })?;
+            let creation_dt = crate::services::utils::parse_rfc3339_utc(
+                &best.voucher.creation_date,
             )
             .map_err(|_| {
                 VoucherCoreError::Validation(ValidationError::InvalidDateLogic {
-                    creation: signature_obj_inner.signature_time.clone(),
+                    creation: best.voucher.creation_date.clone(),
                     valid_until: best.voucher.valid_until.clone(),
                 })
             })?;
-            let creation_dt =
-                crate::services::utils::parse_rfc3339_utc(&best.voucher.creation_date).map_err(
-                    |_| {
-                        VoucherCoreError::Validation(ValidationError::InvalidDateLogic {
-                            creation: best.voucher.creation_date.clone(),
-                            valid_until: best.voucher.valid_until.clone(),
-                        })
-                    },
-                )?;
             if sig_dt < creation_dt {
                 return Err(VoucherCoreError::Validation(
                     ValidationError::InvalidTimeOrder {
@@ -465,15 +464,15 @@ impl Wallet {
                     },
                 ));
             }
-            let valid_until_dt =
-                crate::services::utils::parse_rfc3339_utc(&best.voucher.valid_until).map_err(
-                    |_| {
-                        VoucherCoreError::Validation(ValidationError::InvalidDateLogic {
-                            creation: signature_obj_inner.signature_time.clone(),
-                            valid_until: best.voucher.valid_until.clone(),
-                        })
-                    },
-                )?;
+            let valid_until_dt = crate::services::utils::parse_rfc3339_utc(
+                &best.voucher.valid_until,
+            )
+            .map_err(|_| {
+                VoucherCoreError::Validation(ValidationError::InvalidDateLogic {
+                    creation: signature_obj_inner.signature_time.clone(),
+                    valid_until: best.voucher.valid_until.clone(),
+                })
+            })?;
             if sig_dt > valid_until_dt {
                 return Err(VoucherCoreError::Validation(
                     ValidationError::InvalidDateLogic {
@@ -710,11 +709,17 @@ impl Wallet {
             .signatures
             .retain(|sig| sig.signature_id != signature_id);
 
-        // 6. Status re-evaluation: If required signatures are missing, set to Incomplete
-        // Note: Full validation against standard requires access to the standard,
-        // which is not available at this layer. We conservatively set to Incomplete
-        // when signatures are removed. The AppService layer can revalidate as needed.
-        // (`Incomplete` status is already enforced in step 1 above.)
+        // 6. Status re-evaluation: Removing a signature from an Active unspent voucher conservatively
+        // marks it Incomplete (full standard revalidation happens in AppService::remove_voucher_signature).
+        if matches!(instance.status, VoucherStatus::Active) {
+            instance.status = VoucherStatus::Incomplete {
+                reasons: vec![
+                    crate::wallet::instance::ValidationFailureReason::BusinessRule {
+                        message: "Signature removed; standard revalidation required".to_string(),
+                    },
+                ],
+            };
+        }
 
         Ok(())
     }

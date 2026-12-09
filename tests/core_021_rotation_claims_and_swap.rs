@@ -274,7 +274,9 @@ fn build_3rev_chain(f: &RotationFixture) -> (AnchorManifest, AnchorManifest, Anc
     let d12 = prop_1_2.core_digest().unwrap();
     prop_1_2.proposer_sig = f.c_mig_sk.sign(&d12).to_bytes();
     cosign_proposal_as_cosigner(&mut prop_1_2, &f.rev1, 0, &f.g_mig_sk).unwrap();
-    prop_1_2.verify_against_manifest(&f.anchor_id, &f.rev1).unwrap();
+    prop_1_2
+        .verify_against_manifest(&f.anchor_id, &f.rev1)
+        .unwrap();
     assert!(evaluate_cosigner_veto_reason(&f.rev1, &prop_1_2, 0).is_none());
     let rev2 = simulate_phase2_and_3(
         &f.anchor_id,

@@ -6,9 +6,9 @@ mod tests {
     use crate::VoucherStatus;
     use crate::error::{ValidationError, VoucherCoreError};
     use crate::models::conflict::{
-        ConflictRole, MAX_FOREIGN_GOSSIP_CACHE, MAX_LOCAL_OFFLINE_TIPS,
-        MAX_OUTBOUND_GOSSIP_TOTAL, OfflineGossipCache, ProofOfDoubleSpend, ProofOrigin,
-        ProofStoreEntry, TransactionFingerprint, WitnessProofStore,
+        ConflictRole, MAX_FOREIGN_GOSSIP_CACHE, MAX_LOCAL_OFFLINE_TIPS, MAX_OUTBOUND_GOSSIP_TOTAL,
+        OfflineGossipCache, ProofOfDoubleSpend, ProofOrigin, ProofStoreEntry,
+        TransactionFingerprint, WitnessProofStore,
     };
     use crate::models::profile::TransactionBundleHeader;
     use crate::models::voucher::{Transaction, Voucher};
@@ -435,9 +435,11 @@ mod tests {
             wallet.gossip_cache.push_proven_live_pair(pair);
         }
         for i in 0..10 {
-            wallet
-                .gossip_cache
-                .push_local_tip(make_signed_fingerprint(&format!("ds_lt_{i}"), &format!("lt_{i}"), 0));
+            wallet.gossip_cache.push_local_tip(make_signed_fingerprint(
+                &format!("ds_lt_{i}"),
+                &format!("lt_{i}"),
+                0,
+            ));
         }
         for i in 0..80 {
             let fp = make_signed_fingerprint(&format!("ds_fg_{i}"), &format!("fg_{i}"), 0);
@@ -484,10 +486,8 @@ mod tests {
         // Bundle with 2 quarantine pairs (> hard per-bundle cap of 1)
         let q_pairs: Vec<[TransactionFingerprint; 2]> = (0..2)
             .map(|i| {
-                let fp1 =
-                    make_signed_fingerprint(&format!("ds_spam_{i}"), &format!("t1_{i}"), 0);
-                let fp2 =
-                    make_signed_fingerprint(&format!("ds_spam_{i}"), &format!("t2_{i}"), 0);
+                let fp1 = make_signed_fingerprint(&format!("ds_spam_{i}"), &format!("t1_{i}"), 0);
+                let fp2 = make_signed_fingerprint(&format!("ds_spam_{i}"), &format!("t2_{i}"), 0);
                 [fp1, fp2]
             })
             .collect();
@@ -756,9 +756,7 @@ mod tests {
             .collect();
 
         let fps_8: Vec<TransactionFingerprint> = (0..8)
-            .map(|i| {
-                make_signed_fingerprint(&format!("ds_scale_{i}"), &format!("tx_scale_{i}"), 0)
-            })
+            .map(|i| make_signed_fingerprint(&format!("ds_scale_{i}"), &format!("tx_scale_{i}"), 0))
             .collect();
         let q_pair_1 = vec![[
             make_signed_fingerprint("ds_qscale_0", "tx_q1_0", 0),
@@ -788,7 +786,11 @@ mod tests {
 
         // Exceeding 8 forwarded fingerprints (e.g. 9) MUST be rejected regardless of voucher count
         let mut fps_9 = fps_8;
-        fps_9.push(make_signed_fingerprint("ds_scale_extra", "tx_scale_extra", 0));
+        fps_9.push(make_signed_fingerprint(
+            "ds_scale_extra",
+            "tx_scale_extra",
+            0,
+        ));
         let Err(VoucherCoreError::Validation(ValidationError::InvalidTransaction(msg))) =
             create_and_encrypt_bundle(
                 alice,
@@ -822,7 +824,11 @@ mod tests {
             let fps: Vec<TransactionFingerprint> = (0..8)
                 .map(|j| {
                     let idx = batch * 8 + j;
-                    make_signed_fingerprint(&format!("ds_bound_{idx}"), &format!("tx_bound_{idx}"), 0)
+                    make_signed_fingerprint(
+                        &format!("ds_bound_{idx}"),
+                        &format!("tx_bound_{idx}"),
+                        0,
+                    )
                 })
                 .collect();
             wallet
@@ -1565,7 +1571,10 @@ mod tests {
                 .process_received_fingerprints(&header, &[Voucher::default()], &fps, &[])
                 .unwrap();
         }
-        assert_eq!(wallet.gossip_cache.foreign_traces.len(), MAX_FOREIGN_GOSSIP_CACHE);
+        assert_eq!(
+            wallet.gossip_cache.foreign_traces.len(),
+            MAX_FOREIGN_GOSSIP_CACHE
+        );
         let snapshot_tags: std::collections::HashSet<String> = wallet
             .gossip_cache
             .foreign_traces
@@ -1581,7 +1590,10 @@ mod tests {
                 .process_received_fingerprints(&header, &[Voucher::default()], &dup_fps, &[])
                 .unwrap();
         }
-        assert_eq!(wallet.gossip_cache.foreign_traces.len(), MAX_FOREIGN_GOSSIP_CACHE);
+        assert_eq!(
+            wallet.gossip_cache.foreign_traces.len(),
+            MAX_FOREIGN_GOSSIP_CACHE
+        );
         let after_tags: std::collections::HashSet<String> = wallet
             .gossip_cache
             .foreign_traces
@@ -1601,8 +1613,12 @@ mod tests {
             sender_id: "sender".to_string(),
             ..Default::default()
         };
-        let [fp1, fp2] =
-            crate::test_utils::make_conflicting_fingerprint_pair(&ACTORS.bob.signing_key, 701, 1, 2);
+        let [fp1, fp2] = crate::test_utils::make_conflicting_fingerprint_pair(
+            &ACTORS.bob.signing_key,
+            701,
+            1,
+            2,
+        );
         let delta = wallet
             .process_received_fingerprints_with_delta(
                 &header,
@@ -1628,8 +1644,12 @@ mod tests {
     #[test]
     fn phase5b_14a_proven_live_pair_dedups_reversed_order_in_gossip_cache() {
         let mut wallet = setup_in_memory_wallet(&ACTORS.alice.identity);
-        let [p0, p1] =
-            crate::test_utils::make_conflicting_fingerprint_pair(&ACTORS.bob.signing_key, 702, 1, 2);
+        let [p0, p1] = crate::test_utils::make_conflicting_fingerprint_pair(
+            &ACTORS.bob.signing_key,
+            702,
+            1,
+            2,
+        );
         wallet
             .gossip_cache
             .push_proven_live_pair([p0.clone(), p1.clone()]);

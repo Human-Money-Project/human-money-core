@@ -1113,15 +1113,7 @@ mod tests {
             nonce1,
         );
         let (term1, eq1) = app
-            .record_intent_server_receipts(
-                &local_id,
-                &nonce1,
-                &[r0],
-                &[],
-                0,
-                now_ms,
-                Some("pw"),
-            )
+            .record_intent_server_receipts(&local_id, &nonce1, &[r0], &[], 0, now_ms, Some("pw"))
             .unwrap();
         assert!(term1.is_none());
         assert!(eq1.is_none());
@@ -3260,7 +3252,8 @@ mod tests {
     }
 
     #[test]
-    fn h2_record_intent_server_receipts_quarantines_unfinalized_sibling_on_ancestor_tier1_conflict() {
+    fn h2_record_intent_server_receipts_quarantines_unfinalized_sibling_on_ancestor_tier1_conflict()
+    {
         let dir = tempdir().unwrap();
         let (mut app, keys, manifest, standards) = intent_fixture(dir.path());
         let root_lid = app
@@ -3340,7 +3333,8 @@ mod tests {
 
         // Build Tier-1 unreadable competing entry on ancestor hop 1 (`root_v` -> conflicting spend)
         // with re-signed B1 causal_sig over corrupted encrypted_payload so AEAD decrypt fails (Tier 1 only).
-        let root_hk = crate::test_utils::derive_holder_key(&root_v, &ACTORS.alice.identity.signing_key);
+        let root_hk =
+            crate::test_utils::derive_holder_key(&root_v, &ACTORS.alice.identity.signing_key);
         let mut comp_entry = build_valid_competing_entry_for_slot(
             &root_v,
             1,
@@ -3361,7 +3355,9 @@ mod tests {
             sender_pubkey: comp_entry.sender_pubkey,
             receiver_pubkey_hash: comp_entry.receiver_pubkey_hash,
             change_pubkey_hash: comp_entry.change_pubkey_hash,
-            encrypted_payload_hash: humoco_proto::hash_encrypted_payload(&comp_entry.encrypted_payload),
+            encrypted_payload_hash: humoco_proto::hash_encrypted_payload(
+                &comp_entry.encrypted_payload,
+            ),
             causal_sig: [0; 64],
         };
         comp_entry.causal_sig = root_hk.sign(&poisoned_co.digest().unwrap()).to_bytes();
@@ -3458,7 +3454,8 @@ mod tests {
             .unwrap();
 
         // Build competing L2 winner T_C (Tier-1 unreadable AEAD so tier2_fp == None).
-        let root_hk = crate::test_utils::derive_holder_key(&root_v, &ACTORS.alice.identity.signing_key);
+        let root_hk =
+            crate::test_utils::derive_holder_key(&root_v, &ACTORS.alice.identity.signing_key);
         let mut comp_entry = build_valid_competing_entry_for_slot(
             &root_v,
             1,
@@ -3479,7 +3476,9 @@ mod tests {
             sender_pubkey: comp_entry.sender_pubkey,
             receiver_pubkey_hash: comp_entry.receiver_pubkey_hash,
             change_pubkey_hash: comp_entry.change_pubkey_hash,
-            encrypted_payload_hash: humoco_proto::hash_encrypted_payload(&comp_entry.encrypted_payload),
+            encrypted_payload_hash: humoco_proto::hash_encrypted_payload(
+                &comp_entry.encrypted_payload,
+            ),
             causal_sig: [0; 64],
         };
         comp_entry.causal_sig = root_hk.sign(&poisoned_co.digest().unwrap()).to_bytes();
@@ -3497,8 +3496,16 @@ mod tests {
         let loser_b_lid = format!("{change1_lid}-fork-loser-b");
         let winner_c_lid = format!("{change1_lid}-fork-winner-c");
         app.with_transactional_mut(Some("pw"), |wallet, _, _, _| {
-            wallet.add_voucher_instance(loser_b_lid.clone(), v_loser_b.clone(), crate::VoucherStatus::Active);
-            wallet.add_voucher_instance(winner_c_lid.clone(), v_winner_c.clone(), crate::VoucherStatus::Active);
+            wallet.add_voucher_instance(
+                loser_b_lid.clone(),
+                v_loser_b.clone(),
+                crate::VoucherStatus::Active,
+            );
+            wallet.add_voucher_instance(
+                winner_c_lid.clone(),
+                v_winner_c.clone(),
+                crate::VoucherStatus::Active,
+            );
             TransactionOutcome::Commit(())
         })
         .unwrap();
@@ -3547,7 +3554,10 @@ mod tests {
                 Some("pw"),
             )
             .unwrap();
-        assert!(matches!(res, Some(IntentTerminalResolution::Conflicted { .. })));
+        assert!(matches!(
+            res,
+            Some(IntentTerminalResolution::Conflicted { .. })
+        ));
 
         let loser_status = app
             .with_wallet(|w| w.voucher_store.vouchers[&loser_b_lid].status.clone())
@@ -3596,13 +3606,41 @@ mod tests {
         let nonce = [0x44; 32];
 
         // Keys[0] & keys[1] sign honest matching FirstWrite (2-of-3 threshold satisfied).
-        let honest_r0 = make_receipt(&keys[0], &intent, LockReceiptKind::FirstWrite, entry.child_lock, eh, nonce);
-        let honest_r1 = make_receipt(&keys[1], &intent, LockReceiptKind::FirstWrite, entry.child_lock, eh, nonce);
+        let honest_r0 = make_receipt(
+            &keys[0],
+            &intent,
+            LockReceiptKind::FirstWrite,
+            entry.child_lock,
+            eh,
+            nonce,
+        );
+        let honest_r1 = make_receipt(
+            &keys[1],
+            &intent,
+            LockReceiptKind::FirstWrite,
+            entry.child_lock,
+            eh,
+            nonce,
+        );
         // Keys[2] self-equivocates on the same (slot, manifest_revision) with matching + mismatched entry_hash.
-        let bad_r2_a = make_receipt(&keys[2], &intent, LockReceiptKind::FirstWrite, entry.child_lock, eh, nonce);
+        let bad_r2_a = make_receipt(
+            &keys[2],
+            &intent,
+            LockReceiptKind::FirstWrite,
+            entry.child_lock,
+            eh,
+            nonce,
+        );
         let mut alt_eh = eh;
         alt_eh[0] ^= 0xFF;
-        let bad_r2_b = make_receipt(&keys[2], &intent, LockReceiptKind::FirstWrite, entry.child_lock, alt_eh, nonce);
+        let bad_r2_b = make_receipt(
+            &keys[2],
+            &intent,
+            LockReceiptKind::FirstWrite,
+            entry.child_lock,
+            alt_eh,
+            nonce,
+        );
 
         let (term, eq_opt) = app
             .record_intent_server_receipts(
@@ -3626,7 +3664,10 @@ mod tests {
         let stored = app.pending_l2_send_intent(&local_id).unwrap();
         let k2_pub = keys[2].verifying_key().to_bytes();
         assert!(
-            stored.collected_receipts.iter().all(|r| r.lock_pub != k2_pub),
+            stored
+                .collected_receipts
+                .iter()
+                .all(|r| r.lock_pub != k2_pub),
             "M5: self-equivocating server key must be excluded from collected_receipts"
         );
     }

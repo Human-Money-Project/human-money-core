@@ -113,7 +113,9 @@ fn test_delete_incomplete_voucher() {
     assert!(
         matches!(
             endorsed_del,
-            Err(VoucherCoreError::Validation(ValidationError::InvalidTransaction(_)))
+            Err(VoucherCoreError::Validation(
+                ValidationError::InvalidTransaction(_)
+            ))
         ),
         "Endorsed voucher must not be allowed to be deleted, got: {endorsed_del:?}"
     );
@@ -191,7 +193,10 @@ fn test_detached_signature_reception_in_process_bundle() {
     let res1 =
         wallet.process_encrypted_transaction_bundle(alice, &sig1_container, None, &standards_map);
     assert!(
-        matches!(res1, Err(human_money_core::VoucherCoreError::InvalidPayloadType)),
+        matches!(
+            res1,
+            Err(human_money_core::VoucherCoreError::InvalidPayloadType)
+        ),
         "General bundle ingress must reject DetachedSignature with InvalidPayloadType, got: {res1:?}"
     );
 
@@ -237,7 +242,10 @@ fn test_detached_signature_reception_in_process_bundle() {
     let res2 =
         wallet.process_encrypted_transaction_bundle(alice, &sig2_container, None, &standards_map);
     assert!(
-        matches!(res2, Err(human_money_core::VoucherCoreError::InvalidPayloadType)),
+        matches!(
+            res2,
+            Err(human_money_core::VoucherCoreError::InvalidPayloadType)
+        ),
         "General bundle ingress must reject DetachedSignature with InvalidPayloadType, got: {res2:?}"
     );
     wallet
