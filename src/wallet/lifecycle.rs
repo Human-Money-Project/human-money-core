@@ -284,6 +284,30 @@ impl Wallet {
                     bff_data,
                 );
             }
+
+            // #4 (Law 4): Self-heal non-terminal `Expired` vouchers if the system clock
+            // returned from an earlier moderate forward jump before actual `valid_until`.
+            let healed_local_ids: Vec<String> = wallet
+                .voucher_store
+                .vouchers
+                .iter()
+                .filter(|(_, instance)| {
+                    matches!(instance.status, VoucherStatus::Expired)
+                        && !instance.voucher.is_expired(Some(&now_str))
+                        && !instance
+                            .voucher
+                            .transactions
+                            .last()
+                            .is_some_and(|tx| matches!(tx.t_type.as_str(), "redeem" | "split_redeem"))
+                })
+                .map(|(local_id, _)| local_id.clone())
+                .collect();
+            for local_id in healed_local_ids {
+                if let Some(instance) = wallet.voucher_store.vouchers.get_mut(&local_id) {
+                    instance.status = VoucherStatus::Active;
+                    wallet.needs_lifecycle_persist = true;
+                }
+            }
         }
         // --- END EXPIRATION SWEEP ---
 
@@ -595,13 +619,17 @@ impl Wallet {
             None => {
                 return Err(VoucherCoreError::Validation(
                     ValidationError::InvalidTransaction(
-                        "Cannot delete active, circulating, or foreign voucher".into(),
+                        "Cannot delete circulating, endorsed, quarantined, or foreign voucher"
+                            .into(),
                     ),
                 ));
             }
         };
 
-        let is_incomplete = matches!(instance.status, VoucherStatus::Incomplete { .. });
+        // #7: Permit creator cleanup for unspent single-`init` vouchers even if already `Active`
+        // (e.g., if an unsolicited signature flipped an unused draft from Incomplete -> Active).
+        let is_deletable_status =
+            matches!(instance.status, VoucherStatus::Incomplete { .. } | VoucherStatus::Active);
         let has_single_init = instance.voucher.transactions.len() == 1
             && instance
                 .voucher
@@ -610,10 +638,10 @@ impl Wallet {
                 .is_some_and(|tx| tx.t_type == "init");
         let is_creator = instance.voucher.creator_profile.id.as_deref() == Some(user_id);
 
-        if !is_incomplete || !has_single_init || !is_creator {
+        if !is_deletable_status || !has_single_init || !is_creator {
             return Err(VoucherCoreError::Validation(
                 ValidationError::InvalidTransaction(
-                    "Cannot delete active, circulating, or foreign voucher".into(),
+                    "Cannot delete circulating, endorsed, quarantined, or foreign voucher".into(),
                 ),
             ));
         }

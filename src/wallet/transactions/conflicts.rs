@@ -424,6 +424,9 @@ impl Wallet {
             }
         }
 
+        // DESIGN INTENT (#11): Tier-1 (opaque/unreadable AEAD) and Hop-0 L2 conflicts intentionally
+        // quarantine via L2 gateway / Online-Green outcomes without persisting a separate Tier-1
+        // offline conflict table (KISS): SST V5 covers decryptable L1 fraud, while L2 blocks Tier-1 online.
         self.gossip_cache
             .push_proven_live_pair([local_fp, competing_fp]);
     }

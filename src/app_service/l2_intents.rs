@@ -427,6 +427,7 @@ impl AppService {
 
             let mut verified_conflicts: Vec<(
                 LockReceipt,
+                humoco_proto::LockEntry,
                 crate::models::voucher::Transaction,
                 Option<crate::models::conflict::TransactionFingerprint>,
             )> = Vec::new();
@@ -497,7 +498,12 @@ impl AppService {
                                 pow_base_bits,
                             )
                             .ok();
-                            verified_conflicts.push((conf_r.clone(), hop_tx.clone(), tier2_fp));
+                            verified_conflicts.push((
+                                conf_r.clone(),
+                                comp.clone(),
+                                hop_tx.clone(),
+                                tier2_fp,
+                            ));
                             break;
                         }
                     }
@@ -508,7 +514,7 @@ impl AppService {
                 let verification_voucher = verification_voucher_opt.as_ref().unwrap().clone();
                 let mut local_fps: Vec<Option<crate::models::conflict::TransactionFingerprint>> =
                     Vec::with_capacity(verified_conflicts.len());
-                for (_, hop_tx, tier2_fp) in &verified_conflicts {
+                for (_, _, hop_tx, tier2_fp) in &verified_conflicts {
                     if tier2_fp.is_some() {
                         match crate::services::conflict_manager::create_fingerprint_for_transaction(
                             hop_tx,
@@ -523,9 +529,9 @@ impl AppService {
                 }
                 let primary_conf_r = verified_conflicts
                     .iter()
-                    .find(|(_, hop_tx, _)| hop_tx.t_id == target_child_b58)
+                    .find(|(_, _, hop_tx, _)| hop_tx.t_id == target_child_b58)
                     .or_else(|| verified_conflicts.first())
-                    .map(|(conf_r, _, _)| conf_r)
+                    .map(|(conf_r, _, _, _)| conf_r)
                     .expect("verified_conflicts checked non-empty");
                 let observed_child = bs58::encode(primary_conf_r.child_lock).into_string();
                 let res = IntentTerminalResolution::Conflicted {
@@ -608,7 +614,7 @@ impl AppService {
                         }
                     };
 
-                for ((conf_r, hop_tx, competing_fp_opt), local_fp_opt) in
+                for ((conf_r, comp_entry, hop_tx, competing_fp_opt), local_fp_opt) in
                     verified_conflicts.into_iter().zip(local_fps)
                 {
                     let branch_child = bs58::encode(conf_r.child_lock).into_string();
@@ -628,9 +634,10 @@ impl AppService {
                             false,
                         );
                     }
-                    // #H2: Propagate quarantine to all unfinalized sibling/descendant branches
-                    // in the wallet sharing any verified conflicting hop (by t_id or ForkKey),
-                    // even when the conflict sits on an ancestor hop with Tier-1 unreadable AEAD.
+                    // #H2 / #8b: Propagate quarantine to all unfinalized sibling/descendant branches
+                    // in the wallet sharing any verified conflicting hop (by t_id or ForkKey)
+                    // unless that local branch matches the competing L2 LockEntry in BOTH
+                    // `child_lock` and `entry_hash` (`local_hop_matches_l2_entry`).
                     let target_fk = crate::services::conflict_manager::fork_key_for_transaction(
                         &hop_tx,
                         verification_voucher.non_redeemable_test_voucher,
@@ -646,6 +653,14 @@ impl AppService {
                             {
                                 return None;
                             }
+                            let inst_rms = inst
+                                .voucher
+                                .transactions
+                                .first()
+                                .and_then(|init| wallet.profile.l2_root_mig_sigs.get(&init.t_id))
+                                .and_then(|h| {
+                                    humoco_proto::types::decode_hex_fixed::<64>(h).ok()
+                                });
                             let matched_tid =
                                 inst.voucher.transactions.iter().enumerate().find_map(|(pos, t)| {
                                     let same_fork = t.t_id == hop_tx.t_id
@@ -655,8 +670,14 @@ impl AppService {
                                                 inst.voucher.non_redeemable_test_voucher,
                                             ) == target_fk);
                                     if same_fork
-                                        && t.t_id != branch_child
                                         && !wallet.is_hop_locally_final(&inst.voucher, pos)
+                                        && !l2_gateway::local_hop_matches_l2_entry(
+                                            &inst.voucher,
+                                            pos,
+                                            &wallet.profile.l2_causal_outputs,
+                                            inst_rms,
+                                            &comp_entry,
+                                        )
                                     {
                                         Some(t.t_id.clone())
                                     } else {
@@ -3535,13 +3556,15 @@ mod tests {
             matches!(loser_status, crate::VoucherStatus::Quarantined { .. }),
             "H2 ReCheck: distinct-t_id losing branch T_B sharing ForkKey must be quarantined, got: {loser_status:?}"
         );
+        // #8b: Because `comp_entry` has a poisoned B1 payload (mismatched `entry_hash` for
+        // `winner_tid_c`), `v_winner_c` is NOT an exact `(child_lock, entry_hash)` L2 match
+        // and MUST also be quarantined instead of falsely spared on `child_lock` alone.
         let winner_status = app
             .with_wallet(|w| w.voucher_store.vouchers[&winner_c_lid].status.clone())
             .unwrap();
-        assert_eq!(
-            winner_status,
-            crate::VoucherStatus::Active,
-            "H2 ReCheck: L2 winning branch T_C must stay Active, got: {winner_status:?}"
+        assert!(
+            matches!(winner_status, crate::VoucherStatus::Quarantined { .. }),
+            "#8b INVARIANT: B1 payload-mismatched branch T_C sharing child_lock must be quarantined, got: {winner_status:?}"
         );
     }
 

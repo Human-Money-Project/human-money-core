@@ -900,6 +900,7 @@ mod s07_s13_open_points_regressions {
                 "p-redeem",
                 &redeem_bytes,
                 &receipts,
+                &[],
                 &trusted,
                 &[],
                 &[],
@@ -1195,6 +1196,7 @@ mod s07_s13_open_points_regressions {
         let mut def = VoucherStandardDefinition::default();
         def.immutable.identity.uuid = "valid-uuid".into();
         def.immutable.features.amount_decimal_places = 2;
+        def.immutable.features.allowed_t_types = vec!["init".into(), "transfer".into()];
         assert!(def.validate_draft_invariants().is_ok());
         let err_empty_issuer = def.validate_invariants().unwrap_err();
         assert!(

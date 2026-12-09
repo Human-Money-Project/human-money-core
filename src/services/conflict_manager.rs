@@ -1836,13 +1836,17 @@ pub(crate) fn verify_resolution_endorsement_for_proof_key(
 }
 
 /// Prunes expired or invalid foreign traces from `OfflineGossipCache` (`StorageTier::Cache`).
+/// `#10`: Retains gossip traces across the 180-day courtesy-redeem grace window after
+/// `deletable_at` (`valid_until`) so offline double-spend detection remains active until courtesy
+/// redemption closes.
 pub fn cleanup_gossip_cache(gossip_cache: &mut OfflineGossipCache, now: &DateTime<chrono::Utc>) -> usize {
+    let grace = chrono::Duration::days(crate::models::voucher::COURTESY_REDEEM_GRACE_DAYS);
     let before = gossip_cache.foreign_traces.len() + gossip_cache.local_tips.len();
     gossip_cache.foreign_traces.retain(|fp| {
         !fp.non_redeemable_test_voucher
             && !is_init_fingerprint(fp)
             && DateTime::parse_from_rfc3339(&fp.deletable_at)
-                .is_ok_and(|dt| dt.with_timezone(&chrono::Utc) > *now)
+                .is_ok_and(|dt| dt.with_timezone(&chrono::Utc) + grace > *now)
             && verify_fingerprint_signature(fp)
     });
     gossip_cache.local_tips.retain(|fp| {
@@ -1850,7 +1854,7 @@ pub fn cleanup_gossip_cache(gossip_cache: &mut OfflineGossipCache, now: &DateTim
             && !is_init_fingerprint(fp)
             && (fp.deletable_at.is_empty()
                 || DateTime::parse_from_rfc3339(&fp.deletable_at)
-                    .is_ok_and(|dt| dt.with_timezone(&chrono::Utc) > *now))
+                    .is_ok_and(|dt| dt.with_timezone(&chrono::Utc) + grace > *now))
     });
     before.saturating_sub(gossip_cache.foreign_traces.len() + gossip_cache.local_tips.len())
 }
@@ -2047,5 +2051,33 @@ mod law1_gossip_and_fork_key_tests {
             ForeignGossipOutcome::Rejected
         );
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn issue10_cleanup_gossip_cache_retains_traces_across_180d_courtesy_grace() {
+        let mut cache = OfflineGossipCache::default();
+        let deletable_dt = DateTime::parse_from_rfc3339("2030-03-31T23:59:59Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let tip = TransactionFingerprint {
+            ds_tag: "ds_grace".to_string(),
+            t_id: "tx_grace".to_string(),
+            sender_ephemeral_pub: "eph_grace".to_string(),
+            commitment_c: "comm_grace".to_string(),
+            deletable_at: deletable_dt.to_rfc3339(),
+            non_redeemable_test_voucher: false,
+            ..Default::default()
+        };
+        cache.local_tips.push(tip);
+
+        // Day +90 inside 180d grace window -> retained
+        let day_90 = deletable_dt + chrono::Duration::days(90);
+        assert_eq!(cleanup_gossip_cache(&mut cache, &day_90), 0);
+        assert_eq!(cache.local_tips.len(), 1);
+
+        // Day +181 after grace window expires -> pruned
+        let day_181 = deletable_dt + chrono::Duration::days(181);
+        assert_eq!(cleanup_gossip_cache(&mut cache, &day_181), 1);
+        assert!(cache.local_tips.is_empty());
     }
 }

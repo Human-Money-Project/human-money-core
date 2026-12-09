@@ -428,7 +428,7 @@ fn s04_f2_issuance_firewall_rejects_malformed_option_eq_and_deletable_at_fails_c
         fw_res
     );
 
-    // 2. Malformed validity_duration must fail closed cleanly, while DEFAULT_L2_HISTORY_RETENTION sets init.deletable_at = valid_until + P3M.
+    // 2. Malformed validity_duration must fail closed cleanly, while DEFAULT_L2_HISTORY_RETENTION sets init.deletable_at = valid_until + P6M.
     let create_res = Voucher::create(
         alice,
         standard,

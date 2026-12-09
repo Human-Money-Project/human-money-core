@@ -62,6 +62,10 @@ impl Wallet {
         crate::services::voucher_validation::verify_signing_request_voucher_integrity(
             &instance.voucher,
         )?;
+        // #15: Reject signing requests for already-expired drafts.
+        if instance.voucher.is_expired(None) {
+            return Err(VoucherCoreError::VoucherNotActive(VoucherStatus::Expired));
+        }
 
         let delegations =
             crate::models::signature::normalize_anchor_delegations_json(anchor_delegations_json)?;
@@ -208,6 +212,10 @@ impl Wallet {
         crate::services::voucher_validation::verify_signing_request_voucher_integrity(
             voucher_to_sign,
         )?;
+        // #15: Reject co-signing already-expired drafts.
+        if voucher_to_sign.is_expired(None) {
+            return Err(VoucherCoreError::VoucherNotActive(VoucherStatus::Expired));
+        }
         if voucher_to_sign.is_to_creator(&identity.user_id) {
             return Err(ValidationError::DuplicateIdentityDetected {
                 signer_id: identity.user_id.clone(),
@@ -234,11 +242,13 @@ impl Wallet {
             init_t_id,
         )?;
 
-        let signed_signature = signature_data.complete_and_sign(
+        let signed_signature = signature_data.complete_and_sign_with_bounds(
             identity,
             details,
             &voucher_to_sign.voucher_id,
             init_t_id,
+            &voucher_to_sign.creation_date,
+            &voucher_to_sign.valid_until,
         )?;
 
         let payload = to_canonical_json(&signed_signature)?;
@@ -416,8 +426,17 @@ impl Wallet {
                 .clone();
             signature.validate(&init_t_id)?;
 
-            // #8 (Law 4): Detached signatures must also satisfy `signature_time <= voucher.valid_until`
-            // (parsed strictly as RFC 3339 instants, fail-closed on parse errors).
+            // #15: Reject creator self-signatures attached as detached non-creator signatures.
+            if best.voucher.is_to_creator(&signature_obj_inner.signer_id) {
+                return Err(VoucherCoreError::Validation(
+                    ValidationError::DuplicateIdentityDetected {
+                        signer_id: signature_obj_inner.signer_id.clone(),
+                    },
+                ));
+            }
+
+            // #8 + #15 (Law 4): Detached signatures must satisfy
+            // `voucher.creation_date <= signature_time <= voucher.valid_until`.
             let sig_dt = crate::services::utils::parse_rfc3339_utc(
                 &signature_obj_inner.signature_time,
             )
@@ -427,6 +446,25 @@ impl Wallet {
                     valid_until: best.voucher.valid_until.clone(),
                 })
             })?;
+            let creation_dt =
+                crate::services::utils::parse_rfc3339_utc(&best.voucher.creation_date).map_err(
+                    |_| {
+                        VoucherCoreError::Validation(ValidationError::InvalidDateLogic {
+                            creation: best.voucher.creation_date.clone(),
+                            valid_until: best.voucher.valid_until.clone(),
+                        })
+                    },
+                )?;
+            if sig_dt < creation_dt {
+                return Err(VoucherCoreError::Validation(
+                    ValidationError::InvalidTimeOrder {
+                        entity: "VoucherSignature".to_string(),
+                        id: signature_obj_inner.signature_id.clone(),
+                        time1: best.voucher.creation_date.clone(),
+                        time2: signature_obj_inner.signature_time.clone(),
+                    },
+                ));
+            }
             let valid_until_dt =
                 crate::services::utils::parse_rfc3339_utc(&best.voucher.valid_until).map_err(
                     |_| {
@@ -525,9 +563,26 @@ impl Wallet {
                 )));
             }
         } else {
+            // #15: Reject duplicate non-creator signer on the same voucher in public L1 API.
+            if target_instance
+                .voucher
+                .signatures
+                .iter()
+                .any(|sig| sig.signer_id == signature_obj.signer_id)
+            {
+                return Err(VoucherCoreError::Validation(
+                    ValidationError::DuplicateIdentityDetected {
+                        signer_id: signature_obj.signer_id,
+                    },
+                ));
+            }
             // #8 (Law 4): Unattended background inbox polling must never attach a NEW signature
             // to an already `Active` or `Endorsed` voucher (late GenesisTicket delivery for an
             // already-attached signature is handled by the branch above).
+            // DESIGN INTENT (#7): `Incomplete` drafts intentionally continue accepting background
+            // signatures because offline QR signing requests do not pre-bind target signer DIDs;
+            // unsolicited hijacking is neutralized because the creator can always remove unwanted
+            // signatures or delete an unspent single-`init` voucher even after it turns `Active`.
             if policy == SignatureAttachPolicy::BackgroundInboxOnlyIncomplete
                 && !matches!(target_instance.status, VoucherStatus::Incomplete { .. })
             {
@@ -596,8 +651,11 @@ impl Wallet {
             .get_mut(local_instance_id)
             .ok_or_else(|| VoucherCoreError::VoucherNotFound(local_instance_id.to_string()))?;
 
-        // 1. Status check: Only Incomplete allowed
-        if !matches!(instance.status, VoucherStatus::Incomplete { .. }) {
+        // 1. Status check: Incomplete or unspent creator Active allowed (#7)
+        if !matches!(
+            instance.status,
+            VoucherStatus::Incomplete { .. } | VoucherStatus::Active
+        ) {
             return Err(VoucherCoreError::SignatureRemovalRequiresIncomplete(
                 instance.status.clone(),
             ));

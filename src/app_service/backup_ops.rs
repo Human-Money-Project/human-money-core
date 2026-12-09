@@ -872,7 +872,15 @@ impl AppService {
         for sib_folder in sibling_folders {
             let sib_storage = FileStorage::new(self.base_storage_path.join(&sib_folder));
             let sib_guard = WalletLockGuard::new(&sib_storage)?;
-            sib_storage.recover_wallet_transaction(&rec_auth)?;
+            if let Err(err) = sib_storage.recover_wallet_transaction(&rec_auth) {
+                if matches!(err, StorageError::AuthenticationFailed) {
+                    return Err(err.into());
+                }
+                log::warn!(
+                    "[BackupRestore] Tolerating corrupt transaction journal in same-identity sibling '{}': {err}",
+                    sib_folder
+                );
+            }
             locked_siblings.push((sib_storage, sib_guard));
         }
 
@@ -888,24 +896,46 @@ impl AppService {
         let mut last_known_seal = payload.seal.clone();
         let mut last_known_chain = payload.seal_chain.clone();
         for (sib_storage, _) in &locked_siblings {
-            if let Some(record) = sib_storage.load_seal(&rec_auth)?
-                && record.seal.payload.user_id == identity.user_id
-                && (record.seal.payload.epoch, record.seal.payload.tx_nonce)
-                    > (
-                        last_known_seal.payload.epoch,
-                        last_known_seal.payload.tx_nonce,
-                    )
-                && matches!(
-                    record.seal.verify_integrity(
-                        &identity.user_id,
-                        &identity.user_id,
-                        &record.seal.payload.instance_id
-                    )?,
-                    SealValidationResult::Valid
-                )
-            {
-                last_known_seal = record.seal;
-                last_known_chain = record.recent_seals;
+            match sib_storage.load_seal(&rec_auth) {
+                Ok(Some(record)) => {
+                    if record.seal.payload.user_id == identity.user_id
+                        && (record.seal.payload.epoch, record.seal.payload.tx_nonce)
+                            > (
+                                last_known_seal.payload.epoch,
+                                last_known_seal.payload.tx_nonce,
+                            )
+                    {
+                        match record.seal.verify_integrity(
+                            &identity.user_id,
+                            &identity.user_id,
+                            &record.seal.payload.instance_id,
+                        ) {
+                            Ok(SealValidationResult::Valid) => {
+                                last_known_seal = record.seal;
+                                last_known_chain = record.recent_seals;
+                            }
+                            Ok(other) => {
+                                log::warn!(
+                                    "[BackupRestore] Ignoring non-valid seal ({other:?}) in same-identity sibling"
+                                );
+                            }
+                            Err(err) => {
+                                log::warn!(
+                                    "[BackupRestore] Tolerating unverifiable seal in same-identity sibling: {err}"
+                                );
+                            }
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(StorageError::AuthenticationFailed) => {
+                    return Err(StorageError::AuthenticationFailed.into());
+                }
+                Err(err) => {
+                    log::warn!(
+                        "[BackupRestore] Tolerating corrupt seal in same-identity sibling: {err}"
+                    );
+                }
             }
         }
         let epoch = last_known_seal
@@ -971,28 +1001,28 @@ impl AppService {
         probe.logout();
         let target = self.base_storage_path.join(&folder_name);
         stage_storage.sync_directory(&staging_path)?;
-        fs::rename(&staging_path, &target)?;
-        stage_storage.sync_directory(&self.base_storage_path)?;
-        let mut candidate = AppService::new(&self.base_storage_path)?;
-        // #10 (Law 4): Single Commit Point — validate candidate and atomically commit `profiles.json`
-        // FIRST under `.profiles.lock` BEFORE locking any same-identity siblings. If committing
-        // `profiles.json` fails, original siblings remain completely untouched & unlocked.
-        let pre_commit_activation = (|| -> Result<(), Error> {
-            candidate.login(&folder_name, new_local_password, false, local_instance_id)?;
-            self.with_profiles_index_lock(|| {
-                let current_same_id = self.find_same_identity_profiles_and_cleanup_orphans(
-                    &identity,
-                    Some(&folder_name),
-                )?;
-                if current_same_id
-                    .iter()
-                    .any(|f| !locked_sibling_names.contains(f))
-                {
-                    return Err(Error::Storage(StorageError::StateConflict(
-                        "Concurrent same-identity profile appeared during restore commit"
-                            .to_string(),
-                    )));
-                }
+        // #10 + #12 (Law 4): Single Commit Point — move staged folder into final target, validate
+        // candidate via login, and atomically commit `profiles.json` together under `.profiles.lock`
+        // so concurrent orphan cleanup cannot delete `target` before it is indexed.
+        let candidate = match self.with_profiles_index_lock(|| -> Result<AppService, Error> {
+            let current_same_id = self.find_same_identity_profiles_and_cleanup_orphans(
+                &identity,
+                Some(&folder_name),
+            )?;
+            if current_same_id
+                .iter()
+                .any(|f| !locked_sibling_names.contains(f))
+            {
+                return Err(Error::Storage(StorageError::StateConflict(
+                    "Concurrent same-identity profile appeared during restore commit".to_string(),
+                )));
+            }
+
+            fs::rename(&staging_path, &target)?;
+            stage_storage.sync_directory(&self.base_storage_path)?;
+            let mut candidate = AppService::new(&self.base_storage_path)?;
+            let activation_res = (|| -> Result<(), Error> {
+                candidate.login(&folder_name, new_local_password, false, local_instance_id)?;
                 let mut profiles = self.list_profiles()?;
                 let mut target_name = payload.profile_name.clone();
                 if profiles.iter().any(|p| p.profile_name == target_name) {
@@ -1012,14 +1042,23 @@ impl AppService {
                 index_storage
                     .write_atomic("profiles.json", &serde_json::to_vec_pretty(&profiles)?)?;
                 Ok(())
-            })?;
-            Ok(())
-        })();
-        if let Err(err) = pre_commit_activation {
-            candidate.logout();
-            let _ = fs::remove_dir_all(&target);
-            return Err(err);
-        }
+            })();
+            if let Err(err) = activation_res {
+                candidate.logout();
+                let _ = fs::remove_dir_all(&target);
+                return Err(err);
+            }
+            Ok(candidate)
+        }) {
+            Ok(candidate) => candidate,
+            Err(err) => {
+                if staging_path.exists() {
+                    let _ = fs::remove_dir_all(&staging_path);
+                }
+                return Err(err);
+            }
+        };
+        let mut candidate = candidate;
 
         // Post-commit sibling handover lockdown: `profiles.json` has already durably committed
         // the higher-epoch restored profile (and `AppService::login` independently enforces

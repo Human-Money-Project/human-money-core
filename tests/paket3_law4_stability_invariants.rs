@@ -570,9 +570,10 @@ fn law4_08_detached_signature_rejects_future_and_post_expiry_timestamps() {
         "expected FutureTimestampRejected, got: {err_future:?}"
     );
 
-    // 2. Signature created after voucher.valid_until -> InvalidDateLogic.
+    // 2. Signature created after voucher.valid_until -> #15 rejects co-signing expired drafts
+    //    AND receiver ingress rejects rogue post-expiry detached containers with InvalidDateLogic.
     set_mock_time(Some((t0 + Duration::days(800)).to_rfc3339()));
-    let post_expiry_bytes = g1
+    let err_cosign_exp = g1
         .create_detached_signature_response_bundle(
             &v,
             "guarantor",
@@ -581,7 +582,34 @@ fn law4_08_detached_signature_rejects_future_and_post_expiry_timestamps() {
             ContainerConfig::TargetDid(alice_id.clone(), PrivacyMode::TrialDecryption),
             Some(pw),
         )
-        .unwrap();
+        .expect_err("#15: co-signing already-expired draft must fail");
+    assert!(matches!(
+        err_cosign_exp,
+        Error::VoucherNotActive(VoucherStatus::Expired)
+    ));
+    let rogue_sig = DetachedSignature::new(
+        human_money_core::models::voucher::VoucherSignature {
+            role: "guarantor".to_string(),
+            ..Default::default()
+        },
+    )
+    .complete_and_sign(
+        &ACTORS.guarantor1.identity,
+        None,
+        &v.voucher_id,
+        &v.transactions[0].t_id,
+    )
+    .unwrap();
+    let rogue_container = SecureContainer::seal(
+        &ACTORS.guarantor1.identity,
+        &ContainerConfig::TargetDid(alice_id.clone(), PrivacyMode::TrialDecryption),
+        human_money_core::services::utils::to_canonical_json(&rogue_sig)
+            .unwrap()
+            .as_bytes(),
+        human_money_core::models::secure_container::PayloadType::DetachedSignature,
+    )
+    .unwrap();
+    let post_expiry_bytes = serde_json::to_vec(&rogue_container).unwrap();
     let err_post_exp = alice
         .process_and_attach_signature(&post_expiry_bytes, &stds, None, Some(pw))
         .expect_err("signature signed after valid_until must be rejected");

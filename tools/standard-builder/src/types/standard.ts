@@ -466,7 +466,7 @@ keywords = ["regionalwaehrung", "verein", "kommune", "approver"]
 
 [mutable.app_config]
 default_validity_duration = "P2Y"
-server_history_retention = "P3M"
+server_history_retention = "P6M"
 
 [mutable.i18n.descriptions]
 de = "Regionalgutschein über {{amount}} Taler, freigegeben durch die registrierte Ausgabestelle."

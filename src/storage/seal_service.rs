@@ -19,6 +19,13 @@ use crate::wallet::Wallet;
 /// Stateless service for cryptographic wallet seals.
 pub struct SealService;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SealTimestampPolicy {
+    Normal,
+    PreserveOnModerateForwardJump,
+    AlwaysPreserve,
+}
+
 impl SealService {
     /// Calculates the SHA3-256 state hash over the canonical JSON representation
     /// of `own_fingerprints`.
@@ -100,11 +107,28 @@ impl SealService {
     /// 4. Saves the new `LocalSealRecord` with `SyncStatus::PendingUpload`.
     /// 5. Recomputes all item hashes and creates/saves a new
     ///    `StorageIntegrityRecord` bound to the updated seal.
+    /// Policy controlling whether `WalletSeal` timestamp advances on persistence (`#4`).
     pub fn persist_seal_for_wallet_state(
         storage: &mut FileStorage,
         identity: &UserIdentity,
         auth: &AuthMethod<'_>,
         wallet: &Wallet,
+    ) -> Result<(), Error> {
+        Self::persist_seal_for_wallet_state_with_policy(
+            storage,
+            identity,
+            auth,
+            wallet,
+            SealTimestampPolicy::Normal,
+        )
+    }
+
+    pub fn persist_seal_for_wallet_state_with_policy(
+        storage: &mut FileStorage,
+        identity: &UserIdentity,
+        auth: &AuthMethod<'_>,
+        wallet: &Wallet,
+        policy: SealTimestampPolicy,
     ) -> Result<(), Error> {
         let mut record = storage
             .load_seal(auth)?
@@ -130,15 +154,22 @@ impl SealService {
             &own_fp_hash,
         );
 
+        let max_forward = match policy {
+            SealTimestampPolicy::AlwaysPreserve => None,
+            SealTimestampPolicy::PreserveOnModerateForwardJump => {
+                Some(chrono::Duration::hours(1))
+            }
+            SealTimestampPolicy::Normal => {
+                Some(chrono::Duration::days(crate::wallet::MAX_FORWARD_CLOCK_DRIFT_DAYS))
+            }
+        };
         let preserve_seal_timestamp = wallet.is_clock_drift_detected()
+            || max_forward.is_none()
             || match chrono::DateTime::parse_from_rfc3339(&record.seal.payload.timestamp) {
                 Ok(prev_dt) => {
                     let prev_utc = prev_dt.with_timezone(&chrono::Utc);
                     let now = crate::services::utils::now_utc();
-                    now < prev_utc
-                        || now
-                            > prev_utc
-                                + chrono::Duration::days(crate::wallet::MAX_FORWARD_CLOCK_DRIFT_DAYS)
+                    now < prev_utc || now > prev_utc + max_forward.unwrap()
                 }
                 Err(_) => true,
             };

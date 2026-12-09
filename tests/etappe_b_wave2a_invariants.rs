@@ -1213,7 +1213,7 @@ fn b_14_unsigned_fake_receipt_no_false_equivocation() {
         sender_profile_name: None, wot_sync_json: None, contact_card_json: None,
     };
     let sidecars = merge_verified_voucher_l2_sidecars(&v1, &anchor_id, &manifest, &bundle, None);
-    assert!(!sidecars.equivocation_detected, "#14: unsigned fake receipt in sidecars must NOT trigger false equivocation abort");
+    assert!(!sidecars.dual_qc_conflict_detected, "#14: unsigned fake receipt in sidecars must NOT trigger false Dual-QC abort");
 }
 
 #[test]

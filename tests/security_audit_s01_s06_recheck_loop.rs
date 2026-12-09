@@ -3253,6 +3253,7 @@ mod open_points_and_removals {
                 &[],
                 &[],
                 &[],
+                &[],
                 &HashMap::new(),
                 0,
                 Some("wrong-secret"),

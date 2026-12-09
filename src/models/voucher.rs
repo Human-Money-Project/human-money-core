@@ -18,7 +18,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 pub use crate::wallet::instance::VoucherInstance;
 
 /// Default L2 history retention duration appended after `valid_until` when setting `init.deletable_at`.
-pub const DEFAULT_L2_HISTORY_RETENTION: &str = "P3M";
+pub const DEFAULT_L2_HISTORY_RETENTION: &str = "P6M";
 
 /// Current canonical schema version for `Voucher` documents.
 pub const CURRENT_VOUCHER_SCHEMA_VERSION: u32 = 1;
@@ -1927,7 +1927,7 @@ mod tests {
     }
 
     #[test]
-    fn test_default_l2_history_retention_sets_deletable_at_valid_until_plus_p3m() {
+    fn test_default_l2_history_retention_sets_deletable_at_valid_until_plus_p6m() {
         let alice = &ACTORS.alice.identity;
         let (standard, standard_hash) = &*crate::test_utils::REGULAR_TEST_STANDARD;
         let data = NewVoucherData {

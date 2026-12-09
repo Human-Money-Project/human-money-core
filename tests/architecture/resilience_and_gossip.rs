@@ -63,7 +63,7 @@ mod tests {
             .unwrap();
         let wallet_state = service.get_unlocked_mut_for_test().0;
         let now = Utc::now();
-        let expired_date = (now - Duration::days(1)).to_rfc3339();
+        let expired_date = (now - Duration::days(181)).to_rfc3339();
         let valid_date = (now + Duration::days(1)).to_rfc3339();
         let mut expired_fp = test_utils::make_signed_fingerprint("expired_key", "", 0);
         expired_fp.deletable_at = expired_date.clone();

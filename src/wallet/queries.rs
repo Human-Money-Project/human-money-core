@@ -361,9 +361,16 @@ impl Wallet {
         }
         if self.assert_no_blocking_l2_intent(local_id).is_err()
             || self.assert_no_upstream_conflict(&inst.voucher).is_err()
+            || self
+                .find_verified_own_spend_evidence(&inst.voucher, identity)
+                .ok()
+                .flatten()
+                .is_some()
         {
             return None;
         }
+        // DESIGN INTENT (#13 deferred): CreatorKnownOffender is intentionally excluded from spendability
+        // queries (red/blocked), while direct manual `_execute_single_transfer_internal` leaves recipient/redemption checks explicit.
         if inst
             .voucher
             .creator_profile

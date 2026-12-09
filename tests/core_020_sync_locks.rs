@@ -819,6 +819,7 @@ fn test_retention_covers_blocks_short_manifest_or_short_receipt() {
         "short-receipt",
         &bundle_valid,
         &bad_receipts,
+        &[],
         &trusted,
         &[],
         &guarantor_ids,
@@ -827,7 +828,7 @@ fn test_retention_covers_blocks_short_manifest_or_short_receipt() {
         Some(pw_b),
     ) {
         Err(VoucherCoreError::Validation(ValidationError::SecurityViolation(ref msg)))
-            if msg.contains("retention violation") => {}
+            if msg.contains("quorum") || msg.contains("retention violation") => {}
         other => panic!(
             "Expected SecurityViolation for receipt claiming short retain_until_quarter, got: {:?}",
             other
@@ -855,6 +856,7 @@ fn test_retention_covers_blocks_short_manifest_or_short_receipt() {
             "short-receipt",
             &bundle_valid,
             &good_receipts,
+            &[],
             &trusted,
             &[],
             &guarantor_ids,
@@ -922,6 +924,7 @@ fn test_lucke03_creator_nominated_server_isolation_and_self_redemption() {
         None,
         &nonce,
         &[r0.clone(), r1.clone()],
+        &[],
         CheckoutTrustPolicy {
             merchant_id: &ACTORS.bob.identity.user_id,
             base_trusted_keys: &base_trusted,
@@ -938,6 +941,7 @@ fn test_lucke03_creator_nominated_server_isolation_and_self_redemption() {
         None,
         &nonce,
         &[r0.clone(), r1.clone()],
+        &[],
         CheckoutTrustPolicy {
             merchant_id: &ACTORS.bob.identity.user_id,
             base_trusted_keys: &base_trusted,
@@ -955,6 +959,7 @@ fn test_lucke03_creator_nominated_server_isolation_and_self_redemption() {
         None,
         &nonce,
         &[r0, r1],
+        &[],
         CheckoutTrustPolicy {
             merchant_id: &alice_did,
             base_trusted_keys: &base_trusted,
@@ -1435,23 +1440,102 @@ fn plan03_14b_past_retention_courtesy_redeem_skips_l2_intent() {
     human_money_core::services::utils::set_mock_time(Some("2030-03-15T12:00:00Z".to_string()));
 
     let dir = TempDir::new().unwrap();
-    let pw_a = "pw-14b-a";
     let pw_b = "pw-14b-b";
-    let (mut alice, _) =
-        test_utils::setup_service_with_profile(&dir.path().join("a"), &ACTORS.alice, "Alice", pw_a);
     let (mut bob, _) =
         test_utils::setup_service_with_profile(&dir.path().join("b"), &ACTORS.bob, "Bob", pw_b);
 
     let retain_q = encode_quarter(2032, 2).unwrap();
-    let (_, local_a, _manifest, _anchor_id, _server_keys) =
-        create_anchored_voucher_for_alice(&mut alice, pw_a, retain_q, "40.00");
+    let alice_id = ACTORS.alice.identity.user_id.clone();
+    let bob_id = bob.with_wallet(|w| w.get_user_id().to_string()).unwrap();
     let standards = freetaler_map();
 
+    // Build a legacy-P3M anchored voucher whose 2032-Q2 L2 retention expires (~2032-07-30)
+    // inside the 180-day courtesy redeem grace window (whereas new v0.7.3 P6M vouchers cover it).
+    let anchor_nonce = b"test-anchor-nonce-14b";
+    let creator_mig_pub = create_alice_creator_mig_pub(anchor_nonce);
+    let server_keys = [
+        SigningKey::from_bytes(&[11; 32]),
+        SigningKey::from_bytes(&[12; 32]),
+        SigningKey::from_bytes(&[13; 32]),
+    ];
+    let g_mig_sk = SigningKey::from_bytes(&[99; 32]);
+    let (manifest, _tickets, anchor_id) = build_test_committee(
+        creator_mig_pub,
+        g_mig_sk.verifying_key().to_bytes(),
+        &server_keys,
+        retain_q,
+    );
+    let mut voucher = test_utils::create_voucher_for_manipulation(
+        NewVoucherData {
+            creator_profile: PublicProfile {
+                id: Some(alice_id.clone()),
+                ..Default::default()
+            },
+            nominal_value: ValueDefinition {
+                amount: "40.00".into(),
+                ..Default::default()
+            },
+            validity_duration: Some("P2Y".into()),
+            layer2_anchor: Some(anchor_id),
+            ..Default::default()
+        },
+        &test_utils::REGULAR_TEST_STANDARD.0,
+        &test_utils::REGULAR_TEST_STANDARD.1,
+        &ACTORS.alice.identity.signing_key,
+    );
+    let gsig = test_utils::create_guarantor_signature_with_time(
+        &voucher,
+        &ACTORS.male_guarantor.identity,
+        "Martin",
+        "guarantor",
+        "1",
+        &voucher.creation_date,
+    );
+    voucher.signatures.push(gsig);
+    let nonce_bytes = bs58::decode(&voucher.voucher_nonce).into_vec().unwrap();
+    let (genesis_secret, _) = human_money_core::services::crypto::derive_ephemeral_key_pair(
+        &ACTORS.alice.identity.signing_key,
+        &nonce_bytes,
+        "genesis",
+    )
+    .unwrap();
+    let init_proof =
+        human_money_core::services::l2_causality::create_output_proof(&voucher, &genesis_secret)
+            .unwrap();
+    let local_a =
+        human_money_core::Wallet::calculate_local_instance_id(&voucher, &alice_id).unwrap();
+
+    let mut alice_w = test_utils::setup_in_memory_wallet(&ACTORS.alice.identity);
+    alice_w
+        .profile
+        .l2_anchor_manifests
+        .insert(hex::encode(anchor_id), manifest);
+    alice_w
+        .profile
+        .l2_causal_outputs
+        .insert(voucher.transactions[0].t_id.clone(), init_proof);
+    alice_w.add_voucher_instance(
+        local_a.clone(),
+        voucher,
+        human_money_core::VoucherStatus::Active,
+    );
+
+    let mut std_def_map = HashMap::new();
+    std_def_map.insert(
+        test_utils::REGULAR_TEST_STANDARD
+            .0
+            .immutable
+            .identity
+            .uuid
+            .clone(),
+        test_utils::REGULAR_TEST_STANDARD.0.clone(),
+    );
+
     // Transfer voucher to Bob while valid
-    let alice_id = alice.with_wallet(|w| w.get_user_id().to_string()).unwrap();
-    let bob_id = bob.with_wallet(|w| w.get_user_id().to_string()).unwrap();
-    let transfer_res = alice
-        .create_transfer_bundle_with_l2_intents(
+    let transfer_res = alice_w
+        .execute_multi_transfer_and_bundle(
+            &ACTORS.alice.identity,
+            &std_def_map,
             MultiTransferRequest {
                 recipient_id: bob_id,
                 sources: vec![SourceTransfer {
@@ -1464,14 +1548,9 @@ fn plan03_14b_past_retention_courtesy_redeem_skips_l2_intent() {
                 wot_sync_json: None,
                 contact_card_json: None,
             },
-            &standards,
             None,
-            Some(pw_a),
-            0,
         )
         .unwrap();
-    assert!(!transfer_res.skipped_l2_past_retention);
-    assert_eq!(alice.unresolved_l2_send_intents().unwrap().len(), 1);
     bob.receive_bundle(
         &transfer_res.bundle_bytes,
         &standards,

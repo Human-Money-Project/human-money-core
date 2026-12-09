@@ -474,6 +474,7 @@ fn merge_quorum_certificates_combines_late_server_receipts_and_multi_hop_eval() 
         None,
         &nonce1,
         &batch1,
+        &[],
         CheckoutTrustPolicy {
             merchant_id: &bob_id_str,
             base_trusted_keys: &trusted,
@@ -614,6 +615,7 @@ fn phase_a_creator_redeem_checkout_succeeds_public_and_stealth_while_non_creator
             &recv_id,
             &tx_res.bundle_bytes,
             &bob_receipts,
+            &[],
             &trusted,
             &[],
             std::slice::from_ref(&ACTORS.male_guarantor.identity.user_id),
@@ -792,6 +794,7 @@ fn phase_a_creator_redeem_checkout_succeeds_public_and_stealth_while_non_creator
                 pid,
                 bundle_bytes,
                 &receipts,
+                &[],
                 &trusted,
                 &[],
                 std::slice::from_ref(&ACTORS.male_guarantor.identity.user_id),
@@ -924,6 +927,7 @@ fn batch_start_clamp_when_all_hops_confirmed_keeps_target_slot_in_stage_and_conf
         "p-bob-all",
         &tx_res.bundle_bytes,
         &receipts,
+        &[],
         &trusted,
         &[],
         std::slice::from_ref(&ACTORS.male_guarantor.identity.user_id),
@@ -1378,6 +1382,7 @@ fn pure_growth_manifest_revision_downgrade_rejected_in_record_qc_and_evaluate_ch
         None,
         &nonce,
         &[old_rev1_s1, old_rev1_s2],
+        &[],
         CheckoutTrustPolicy {
             merchant_id: &bob_id,
             base_trusted_keys: &trusted_all,
@@ -1440,6 +1445,7 @@ fn pure_growth_manifest_revision_downgrade_rejected_in_record_qc_and_evaluate_ch
         None,
         &nonce,
         &rev2_receipts,
+        &[],
         CheckoutTrustPolicy {
             merchant_id: &bob_id,
             base_trusted_keys: &trusted_all,
@@ -1815,6 +1821,7 @@ fn split_qc_cap_prunes_archived_splits_preserves_active_frontiers_and_never_roll
             "p-split-cap",
             &b_ba,
             &checkout_receipts,
+            &[],
             &[sk1.verifying_key().to_bytes()],
             &[],
             &[],
@@ -2569,6 +2576,7 @@ fn evaluate_checkout_ignores_stale_rev1_minority_first_write_but_quarantines_sam
         None,
         &nonce,
         &rev2_green,
+        &[],
         CheckoutTrustPolicy {
             merchant_id: &bob_id,
             base_trusted_keys: &trusted_all,
@@ -2635,6 +2643,12 @@ fn evaluate_checkout_ignores_stale_rev1_minority_first_write_but_quarantines_sam
             nonce,
         ),
     ];
+    let policy = CheckoutTrustPolicy {
+        merchant_id: &bob_id,
+        base_trusted_keys: &trusted_all,
+        independently_pinned_creator_keys: &trusted_all,
+        trusted_guarantor_ids: &[],
+    };
     let eval_bad = evaluate_voucher_chain_checkout(
         &v_spent,
         &rev2,
@@ -2642,16 +2656,49 @@ fn evaluate_checkout_ignores_stale_rev1_minority_first_write_but_quarantines_sam
         None,
         &nonce,
         &rev2_poisoned,
-        CheckoutTrustPolicy {
-            merchant_id: &bob_id,
-            base_trusted_keys: &trusted_all,
-            independently_pinned_creator_keys: &trusted_all,
-            trusted_guarantor_ids: &[],
-        },
+        &[],
+        policy,
+    );
+    // #1c: Single equivocating server `sk1` on rev-2 is excluded instead of poisoning honest checkouts:
+    // with only `sk2` remaining (1/3 < 2/3) it returns Yellow; adding honest `sk3` restores Confirmed.
+    assert!(
+        matches!(eval_bad, L2ProcessingOutcome::Yellow { .. }),
+        "#1c: excluding single rev-2 equivocator S1 with only S2 left must return Yellow: {eval_bad:?}"
+    );
+    let mut rev2_with_s3 = rev2_poisoned;
+    rev2_with_s3.push(sign_receipt(
+        &sk3,
+        &anchor_id,
+        e0.slot,
+        e0.child_lock,
+        e0.entry_hash().unwrap(),
+        retain_q,
+        2,
+        nonce,
+    ));
+    rev2_with_s3.push(sign_receipt(
+        &sk3,
+        &anchor_id,
+        target.slot,
+        target.child_lock,
+        target.entry_hash().unwrap(),
+        retain_q,
+        2,
+        nonce,
+    ));
+    let eval_recovered = evaluate_voucher_chain_checkout(
+        &v_spent,
+        &rev2,
+        &expected_hops,
+        None,
+        &nonce,
+        &rev2_with_s3,
+        &[],
+        policy,
     );
     assert!(
-        matches!(eval_bad, L2ProcessingOutcome::Quarantined { .. }),
-        "same-revision rev-2 equivocation must quarantine checkout: {eval_bad:?}"
+        matches!(eval_recovered, L2ProcessingOutcome::Confirmed { .. }),
+        "#1c: excluding equivocating S1 allows remaining honest S2+S3 quorum to confirm: {eval_recovered:?}"
     );
 }
 

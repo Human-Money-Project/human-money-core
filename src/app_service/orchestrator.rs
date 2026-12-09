@@ -480,11 +480,18 @@ impl TransactionOrchestrator {
                 CommitMode::FullWallet => &temp_wallet,
                 CommitMode::CompanionOnly => &current_wallet,
             };
-            SealService::persist_seal_for_wallet_state(
+            let seal_policy = match commit_mode {
+                CommitMode::FullWallet => crate::storage::seal_service::SealTimestampPolicy::Normal,
+                CommitMode::CompanionOnly => {
+                    crate::storage::seal_service::SealTimestampPolicy::PreserveOnModerateForwardJump
+                }
+            };
+            SealService::persist_seal_for_wallet_state_with_policy(
                 &mut storage,
                 &identity,
                 &auth,
                 seal_wallet,
+                seal_policy,
             )?;
             storage.verify_scope_snapshot_budget(&scope, effective_budget, pre_budget)?;
             transaction.commit(&storage)?;
@@ -506,7 +513,7 @@ impl TransactionOrchestrator {
                 }
                 if committed_wallet.is_clock_drift_detected() {
                     committed_wallet.clock_drift_detected = true;
-                } else {
+                } else if matches!(commit_mode, CommitMode::FullWallet) {
                     committed_wallet.last_seal_timestamp = Some(crate::services::utils::now_utc());
                 }
                 service.state = AppState::Unlocked {

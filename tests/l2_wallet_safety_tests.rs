@@ -205,6 +205,7 @@ fn test_gateway_retry_preserves_identical_payload_and_handles_200_and_201() {
         None,
         &nonce,
         &receipts,
+        &[],
         CheckoutTrustPolicy {
             merchant_id: &ACTORS.bob.identity.user_id,
             base_trusted_keys: &trusted,

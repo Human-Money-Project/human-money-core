@@ -82,10 +82,16 @@ impl Wallet {
     pub(crate) fn classify_detached_signature_status(
         previous_status: &VoucherStatus,
         validation_result: Result<(), VoucherCoreError>,
+        allow_downgrade_from_active: bool,
     ) -> Result<VoucherStatus, VoucherCoreError> {
         let new_status = match validation_result {
             Ok(_) => VoucherStatus::Active,
-            Err(err) if matches!(previous_status, VoucherStatus::Active) => return Err(err),
+            Err(err)
+                if matches!(previous_status, VoucherStatus::Active)
+                    && !allow_downgrade_from_active =>
+            {
+                return Err(err);
+            }
             Err(
                 err @ VoucherCoreError::Validation(ValidationError::StandardUuidMismatch { .. }),
             )

@@ -613,6 +613,25 @@ pub fn prepare_transfer_with_rules(
         }
     }
 
+    // #6: Reject mixing distinct voucher standards (e.g. Minuto + FreeTaler) in a single plan.
+    // DESIGN INTENT (#13 deferred): `StandardSelectionRules` stays minimal without an extra
+    // `amount_decimal_places` field; callers pass `standard_rules` when selecting per standard.
+    let mut plan_standard_uuid: Option<&str> = None;
+    for r in &ranked {
+        if let Some(inst) = wallet.voucher_store.vouchers.get(&r.local_instance_id) {
+            let uuid = inst.voucher.voucher_standard.uuid.as_str();
+            if let Some(first) = plan_standard_uuid {
+                if first != uuid {
+                    return Err(crate::error::VoucherCoreError::Validation(
+                        crate::error::ValidationError::MixedStandardsInBundleForbidden,
+                    ));
+                }
+            } else {
+                plan_standard_uuid = Some(uuid);
+            }
+        }
+    }
+
     // Quick insufficient funds check (safe saturating summation)
     let total_available: Decimal = ranked
         .iter()

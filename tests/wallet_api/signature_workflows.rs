@@ -1157,27 +1157,33 @@ fn test_remove_signature_fails_active_state() {
             .unwrap();
     }
 
-    // Add a third (surplus) signature
+    // Add a third (surplus) signature from a distinct third signer (#15 forbids duplicate signer_id)
+    let surplus_signer = &ACTORS.guarantor1;
+    let surplus_wallet = setup_in_memory_wallet(&surplus_signer.identity);
     let request_bytes = alice_wallet
         .create_signing_request(
             &alice.identity,
             &voucher_id,
-            ContainerConfig::TargetDid(bob.identity.user_id.clone(), PrivacyMode::TrialDecryption),
+            ContainerConfig::TargetDid(
+                surplus_signer.identity.user_id.clone(),
+                PrivacyMode::TrialDecryption,
+            ),
             None,
         )
         .unwrap();
 
-    let voucher_for_signing = debug_open_container(&request_bytes, &bob.identity).unwrap();
+    let voucher_for_signing =
+        debug_open_container(&request_bytes, &surplus_signer.identity).unwrap();
 
     let signature_data_enum = test_utils::create_guarantor_signature_data(
-        &bob.identity,
-        "1",
+        &surplus_signer.identity,
+        "2",
         &voucher_for_signing.voucher_id,
     );
 
-    let response_bytes = bob_wallet
+    let response_bytes = surplus_wallet
         .create_detached_signature_response(
-            &bob.identity,
+            &surplus_signer.identity,
             &voucher_for_signing,
             signature_data_enum,
             None,
@@ -1205,22 +1211,28 @@ fn test_remove_signature_fails_active_state() {
     assert_eq!(instance_before.voucher.signatures.len(), 4);
     let extra_signature_id = instance_before.voucher.signatures[3].signature_id.clone();
 
-    // Remove surplus signature
+    // #7: Removing surplus/unwanted signature from an unspent single-`init` Active voucher succeeds cleanly
     let result = alice_wallet.remove_signature(&alice.identity, &voucher_id, &extra_signature_id);
+    assert!(
+        result.is_ok(),
+        "Creator must be able to remove surplus signature on unspent single-init Active voucher, got: {result:?}"
+    );
 
-    assert!(matches!(
-        result.expect_err("Should fail to remove signature from active voucher"),
-        VoucherCoreError::SignatureRemovalRequiresIncomplete(VoucherStatus::Active)
-    ));
-
-    // Verify that the signature is still present
+    // Verify that the surplus signature was removed while status remains Active (min_sigs still met)
     let instance_after = alice_wallet
         .voucher_store
         .vouchers
         .get(&voucher_id)
         .unwrap();
-    assert_eq!(instance_after.voucher.signatures.len(), 4);
+    assert_eq!(instance_after.voucher.signatures.len(), 3);
     assert_eq!(instance_after.status, VoucherStatus::Active);
+    assert!(
+        instance_after
+            .voucher
+            .signatures
+            .iter()
+            .all(|s| s.signature_id != extra_signature_id)
+    );
 }
 
 /// Tests that guarantor signatures cannot be removed once a voucher reaches `Active` status.
@@ -1316,23 +1328,30 @@ fn test_remove_signature_triggers_status_downgrade() {
         .signature_id
         .clone();
 
-    // Remove one of the guarantors -> Should fail because Active
+    // #7: Removing a guarantor signature from an unspent single-`init` Active voucher succeeds cleanly
+    // (AppService::remove_signature also re-evaluates status back to Incomplete when min_sigs drops below threshold).
     let result =
         alice_wallet.remove_signature(&alice.identity, &voucher_id, &guarantor_signature_id);
 
-    assert!(matches!(
-        result.expect_err("Should fail to remove signature from active voucher"),
-        VoucherCoreError::SignatureRemovalRequiresIncomplete(VoucherStatus::Active)
-    ));
+    assert!(
+        result.is_ok(),
+        "Creator must be able to remove signature on unspent single-init Active voucher, got: {result:?}"
+    );
 
-    // Verify that status remained Active and nothing was removed
+    // Verify that the guarantor signature was removed cleanly
     let instance_final = alice_wallet
         .voucher_store
         .vouchers
         .get(&voucher_id)
         .unwrap();
-    assert_eq!(instance_final.status, VoucherStatus::Active);
-    assert_eq!(instance_final.voucher.signatures.len(), 3);
+    assert_eq!(instance_final.voucher.signatures.len(), 2);
+    assert!(
+        instance_final
+            .voucher
+            .signatures
+            .iter()
+            .all(|s| s.signature_id != guarantor_signature_id)
+    );
 }
 
 /// Tests that the creator signature cannot be removed.

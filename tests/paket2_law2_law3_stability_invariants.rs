@@ -540,6 +540,7 @@ fn b2_deep_chain_exceeding_64_hops_chunks_cleanly_and_confirms_full_chain() {
         None,
         &req_nonce,
         &receipts,
+        &[],
         policy,
     );
     assert!(matches!(ok, L2ProcessingOutcome::Confirmed { .. }));
@@ -556,6 +557,7 @@ fn b2_deep_chain_exceeding_64_hops_chunks_cleanly_and_confirms_full_chain() {
         None,
         &req_nonce,
         &without_hop0,
+        &[],
         policy,
     );
     assert!(matches!(missing, L2ProcessingOutcome::Yellow { .. }));
@@ -587,21 +589,21 @@ fn bug1_and_bug2a_untrusted_ancestor_and_poisoned_ancestor_entry_hash_rejected()
     let mut untrusted_anc = h1_green.to_vec();
     untrusted_anc.push(sign_receipt(&keys[0], LockReceiptKind::FirstWrite, &anchor_id, retain_q, 1, h0.slot, h0.child_lock, h0.expected_entry_hash, nonce));
     untrusted_anc.push(sign_receipt(&keys[1], LockReceiptKind::FirstWrite, &anchor_id, retain_q, 1, h0.slot, h0.child_lock, h0.expected_entry_hash, nonce));
-    let out_bug1 = evaluate_voucher_chain_checkout(&v1, &manifest, &expected_hops, None, &nonce, &untrusted_anc, policy);
+    let out_bug1 = evaluate_voucher_chain_checkout(&v1, &manifest, &expected_hops, None, &nonce, &untrusted_anc, &[], policy);
     assert!(matches!(out_bug1, L2ProcessingOutcome::Yellow { .. }), "got {out_bug1:?}");
 
     // #2a: Ancestor hop 0 has matching child_lock on s1+s2, but poisoned entry_hash -> Quarantined!
     let mut wrong_eh_anc = h1_green.to_vec();
     wrong_eh_anc.push(sign_receipt(&keys[1], LockReceiptKind::FirstWrite, &anchor_id, retain_q, 1, h0.slot, h0.child_lock, [0xEE; 32], nonce));
     wrong_eh_anc.push(sign_receipt(&keys[2], LockReceiptKind::FirstWrite, &anchor_id, retain_q, 1, h0.slot, h0.child_lock, [0xEE; 32], nonce));
-    let out_bug2a = evaluate_voucher_chain_checkout(&v1, &manifest, &expected_hops, None, &nonce, &wrong_eh_anc, policy);
+    let out_bug2a = evaluate_voucher_chain_checkout(&v1, &manifest, &expected_hops, None, &nonce, &wrong_eh_anc, &[], policy);
     assert!(matches!(out_bug2a, L2ProcessingOutcome::Quarantined { .. }), "got {out_bug2a:?}");
 
     // Positive control: both hop 0 and hop 1 have exact expected_entry_hash on s1+s2 -> Confirmed!
     let mut full_green = h1_green.to_vec();
     full_green.push(sign_receipt(&keys[1], LockReceiptKind::FirstWrite, &anchor_id, retain_q, 1, h0.slot, h0.child_lock, h0.expected_entry_hash, nonce));
     full_green.push(sign_receipt(&keys[2], LockReceiptKind::FirstWrite, &anchor_id, retain_q, 1, h0.slot, h0.child_lock, h0.expected_entry_hash, nonce));
-    let out_ok = evaluate_voucher_chain_checkout(&v1, &manifest, &expected_hops, None, &nonce, &full_green, policy);
+    let out_ok = evaluate_voucher_chain_checkout(&v1, &manifest, &expected_hops, None, &nonce, &full_green, &[], policy);
     assert!(matches!(out_ok, L2ProcessingOutcome::Confirmed { .. }), "got {out_ok:?}");
 }
 
@@ -892,6 +894,7 @@ fn bug4_stale_manifest_rejected_when_wallet_already_knows_newer_revision() {
             "p-stale",
             &bundle,
             &rev1_receipts,
+            &[],
             &trusted,
             &[],
             &gids,
@@ -1058,6 +1061,7 @@ fn bug16_multi_voucher_checkout_isolates_per_voucher_trust_policies() {
             "p-bug16",
             &bundle,
             &receipts,
+            &[],
             &[
                 VoucherCheckoutTrustPolicy {
                     base_trusted_servers: &trusted1,
@@ -1091,6 +1095,7 @@ fn bug16_multi_voucher_checkout_isolates_per_voucher_trust_policies() {
             "p-bug16",
             &bundle,
             &receipts,
+            &[],
             &[
                 VoucherCheckoutTrustPolicy {
                     base_trusted_servers: &trusted1,
@@ -1156,5 +1161,206 @@ fn bug18_signing_request_bundle_rejects_short_manifest_retention() {
                 if msg.contains("manifest retain_until_quarter does not cover voucher.valid_until")
         ),
         "#18: SigningRequestBundle must reject short retention coverage, got {err:?}"
+    );
+}
+
+#[test]
+fn issue8b_b1_payload_conflict_same_child_lock_quarantines_split_change() {
+    human_money_core::set_signature_bypass(false);
+    let dir = TempDir::new().unwrap();
+    let pw = "pw-8b";
+    let (mut alice, _) = setup_service_with_profile(&dir.path().join("a"), &ACTORS.alice, "A", pw);
+    let (bob, _) = setup_service_with_profile(&dir.path().join("b"), &ACTORS.bob, "B", pw);
+    let bob_did = bob.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+
+    let anchor_nonce = b"paket2-issue8b-anchor";
+    let cmig_pub = alice
+        .with_wallet_and_identity(|_, id| {
+            derive_anchor_mig_signing_key(id, anchor_nonce).map(|sk| sk.verifying_key().to_bytes())
+        })
+        .unwrap()
+        .unwrap();
+    let gmig = SigningKey::from_bytes(&[66; 32]);
+    let retain_q = encode_quarter(2035, 4).unwrap();
+    let (_, tickets, keys, anchor_id) =
+        make_3_server_manifest(61, cmig_pub, gmig.verifying_key().to_bytes(), retain_q);
+    let (manifest, _, _, _) =
+        make_3_server_manifest(61, cmig_pub, gmig.verifying_key().to_bytes(), retain_q);
+    alice
+        .register_l2_anchor_template_with_nonce(manifest, tickets, Some(anchor_nonce), Some(pw))
+        .unwrap();
+
+    let (v0, lid0) = mint_guaranteed_voucher_on_app(&mut alice, pw, anchor_id, "100.00");
+    let holder_key = alice
+        .with_wallet_and_identity(|_, id| derive_holder_key(&v0, &id.signing_key))
+        .unwrap();
+
+    alice
+        .create_transfer_bundle_with_l2_intents(
+            MultiTransferRequest::new(
+                bob_did,
+                vec![SourceTransfer {
+                    local_instance_id: lid0.clone(),
+                    amount_to_send: "40.00".into(),
+                }],
+            ),
+            &freetaler_standards(),
+            None,
+            Some(pw),
+            0,
+        )
+        .unwrap();
+    let intent = alice.pending_l2_send_intent(&lid0).unwrap();
+    let change_lid = intent.created_change_local_id.clone().unwrap();
+    let honest_hop1 = intent.entries[1].clone();
+
+    // #8b: SAME child_lock, DIFFERENT B1 encrypted_payload -> entry_hash differs!
+    let mut b1_comp = honest_hop1.clone();
+    b1_comp.encrypted_payload = [0xFA; HOP_ENCRYPTED_PAYLOAD_LEN];
+    let comp_causal = CausalOutputProof {
+        anchor_id,
+        slot: b1_comp.slot,
+        parent_slot: b1_comp.parent_slot,
+        output_branch: b1_comp.output_branch,
+        depth: b1_comp.depth,
+        child_lock: b1_comp.child_lock,
+        sender_pubkey: b1_comp.sender_pubkey,
+        receiver_pubkey_hash: b1_comp.receiver_pubkey_hash,
+        change_pubkey_hash: b1_comp.change_pubkey_hash,
+        encrypted_payload_hash: hash_encrypted_payload(&b1_comp.encrypted_payload),
+        causal_sig: [0u8; 64],
+    };
+    b1_comp.causal_sig = holder_key.sign(&comp_causal.digest().unwrap()).to_bytes();
+    let comp_eh = b1_comp.entry_hash().unwrap();
+
+    let nonce = [0x83; 32];
+    let conflict_r = sign_receipt(
+        &keys[1],
+        LockReceiptKind::ConflictSeen,
+        &anchor_id,
+        retain_q,
+        1,
+        b1_comp.slot,
+        b1_comp.child_lock,
+        comp_eh,
+        nonce,
+    );
+    let (res, _) = alice
+        .record_intent_server_receipts(
+            &lid0,
+            &nonce,
+            &[conflict_r],
+            &[b1_comp],
+            0,
+            current_unix_timestamp_ms(),
+            Some(pw),
+        )
+        .unwrap();
+    assert!(matches!(res, Some(IntentTerminalResolution::Conflicted { .. })));
+    alice
+        .with_wallet(|w| {
+            assert!(
+                matches!(w.voucher_store.vouchers[&change_lid].status, VoucherStatus::Quarantined { .. }),
+                "#8b: split change sharing child_lock on B1 payload conflict must be Quarantined"
+            );
+        })
+        .unwrap();
+}
+
+#[test]
+fn issue1b_verified_causal_competing_entry_quarantines_target() {
+    human_money_core::set_signature_bypass(false);
+    let dir = TempDir::new().unwrap();
+    let pw = "pw-1b-pos";
+    let (mut alice, _) = setup_service_with_profile(&dir.path().join("a"), &ACTORS.alice, "A", pw);
+    let (bob, _) = setup_service_with_profile(&dir.path().join("b"), &ACTORS.bob, "B", pw);
+    let bob_did = bob.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+    let charlie_did = ACTORS.charlie.identity.user_id.clone();
+
+    let anchor_nonce = b"paket2-issue1b-pos";
+    let cmig_pub = alice
+        .with_wallet_and_identity(|_, id| {
+            derive_anchor_mig_signing_key(id, anchor_nonce).map(|sk| sk.verifying_key().to_bytes())
+        })
+        .unwrap()
+        .unwrap();
+    let gmig = SigningKey::from_bytes(&[67; 32]);
+    let retain_q = encode_quarter(2035, 4).unwrap();
+    let (manifest, tickets, keys, anchor_id) =
+        make_3_server_manifest(62, cmig_pub, gmig.verifying_key().to_bytes(), retain_q);
+    alice
+        .register_l2_anchor_template_with_nonce(manifest.clone(), tickets, Some(anchor_nonce), Some(pw))
+        .unwrap();
+
+    let (v0, _) = mint_guaranteed_voucher_on_app(&mut alice, pw, anchor_id, "100.00");
+    let holder_key = alice
+        .with_wallet_and_identity(|_, id| derive_holder_key(&v0, &id.signing_key))
+        .unwrap();
+    let (std_def, _) = &*REGULAR_TEST_STANDARD;
+    let alice_id = &ACTORS.alice.identity;
+    let (v_win, _) = Voucher::create_transaction(
+        &v0, std_def, &alice_id.user_id, &alice_id.signing_key, &holder_key, &bob_did, "40.00", Some(false),
+    ).unwrap();
+    let (v_lose, _) = Voucher::create_transaction(
+        &v0, std_def, &alice_id.user_id, &alice_id.signing_key, &holder_key, &charlie_did, "30.00", Some(false),
+    ).unwrap();
+
+    let mut causal_map = alice
+        .with_wallet(|w| w.profile.l2_causal_outputs.clone())
+        .unwrap();
+    causal_map.insert(
+        v_win.transactions[1].t_id.clone(),
+        human_money_core::services::l2_causality::create_output_proof(&v_win, &holder_key).unwrap(),
+    );
+    causal_map.insert(
+        v_lose.transactions[1].t_id.clone(),
+        human_money_core::services::l2_causality::create_output_proof(&v_lose, &holder_key).unwrap(),
+    );
+    let root_sig = human_money_core::services::l2_gateway::sign_root_mig_auth(
+        &alice_id.signing_key,
+        &derive_slot(&anchor_id, &derive_challenge_tag_bytes(&v_win.transactions[0]).unwrap()),
+        &human_money_core::services::crypto::decode_bs58_fixed::<32>(
+            v_win.transactions[0].sender_ephemeral_pub.as_deref().unwrap(),
+            "ephem",
+        ).unwrap(),
+        &anchor_id,
+    );
+    let win_entry = build_hop_lock_entry(&v_win, 1, &causal_map, None, 0).unwrap();
+    let lose_hops = human_money_core::services::l2_gateway::compute_voucher_expected_hop_locks(
+        &v_lose, &causal_map, Some(root_sig),
+    ).unwrap();
+
+    let nonce = [0x84; 32];
+    let trusted = [keys[1].verifying_key().to_bytes(), keys[2].verifying_key().to_bytes()];
+    let c3 = sign_receipt(
+        &keys[0], LockReceiptKind::ConflictSeen, &anchor_id, retain_q, 1,
+        lose_hops[1].slot, win_entry.child_lock, win_entry.entry_hash().unwrap(), nonce,
+    );
+    let r1 = sign_receipt(
+        &keys[1], LockReceiptKind::FirstWrite, &anchor_id, retain_q, 1,
+        lose_hops[1].slot, lose_hops[1].child_lock, lose_hops[1].expected_entry_hash, nonce,
+    );
+    let r2 = sign_receipt(
+        &keys[2], LockReceiptKind::FirstWrite, &anchor_id, retain_q, 1,
+        lose_hops[1].slot, lose_hops[1].child_lock, lose_hops[1].expected_entry_hash, nonce,
+    );
+    let q_out = evaluate_voucher_chain_checkout(
+        &v_lose,
+        &manifest,
+        &lose_hops,
+        None,
+        &nonce,
+        &[r1, r2, c3],
+        &[win_entry],
+        CheckoutTrustPolicy {
+            merchant_id: &bob_did,
+            base_trusted_keys: &trusted,
+            independently_pinned_creator_keys: &[],
+            trusted_guarantor_ids: std::slice::from_ref(&ACTORS.male_guarantor.identity.user_id),
+        },
+    );
+    assert!(
+        matches!(q_out, L2ProcessingOutcome::Quarantined { .. }),
+        "#1b: genuine verified causal competing_entry on target hop must Quarantine, got {q_out:?}"
     );
 }

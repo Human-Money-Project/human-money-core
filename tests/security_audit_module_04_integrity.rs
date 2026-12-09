@@ -559,8 +559,8 @@ fn sa04_04_failed_multi_voucher_receive_must_not_partially_commit() {
     let (minuto, _minuto_hash) = &*MINUTO_STANDARD;
     let (freetaler, _freetaler_hash) = &*REGULAR_TEST_STANDARD;
 
-    // Two healthy source vouchers of DIFFERENT standards. The receiver will
-    // only know FreeTaler, so the Minuto bundle member must abort ingestion.
+    // Two healthy single-standard transfers packaged into one multi-voucher bundle so receiver
+    // succeeds on voucher 1 (FreeTaler) and aborts mid-ingestion on voucher 2 (unknown Minuto).
     let id_known =
         add_voucher_to_wallet(&mut sender_wallet, &sender_identity, "100", freetaler, true)
             .expect("voucher A (known standard) setup failed");
@@ -568,35 +568,79 @@ fn sa04_04_failed_multi_voucher_receive_must_not_partially_commit() {
         add_voucher_to_wallet(&mut sender_wallet, &sender_identity, "100", minuto, true)
             .expect("voucher B (unknown standard) setup failed");
 
-    // Sender knows both standards; victim only knows FreeTaler.
     let mut sender_defs = HashMap::new();
     sender_defs.insert(freetaler.immutable.identity.uuid.clone(), freetaler.clone());
     sender_defs.insert(minuto.immutable.identity.uuid.clone(), minuto.clone());
     let mut victim_defs = HashMap::new();
     victim_defs.insert(freetaler.immutable.identity.uuid.clone(), freetaler.clone());
 
-    let request = MultiTransferRequest {
-        recipient_id: victim_identity.user_id.clone(),
-        sources: vec![
-            SourceTransfer {
-                local_instance_id: id_known,
-                amount_to_send: "100".to_string(), // processed first...
+    let res_known = sender_wallet
+        .execute_multi_transfer_and_bundle(
+            &sender_identity,
+            &sender_defs,
+            MultiTransferRequest {
+                recipient_id: victim_identity.user_id.clone(),
+                sources: vec![SourceTransfer {
+                    local_instance_id: id_known,
+                    amount_to_send: "100".to_string(),
+                }],
+                notes: None,
+                sender_profile_name: None,
+                use_privacy_mode: None,
+                wot_sync_json: None,
+                contact_card_json: None,
             },
-            SourceTransfer {
-                local_instance_id: id_unknown,
-                amount_to_send: "100".to_string(), // ...then this aborts ingestion
+            None,
+        )
+        .expect("sender transfer A must succeed");
+    let res_unknown = sender_wallet
+        .execute_multi_transfer_and_bundle(
+            &sender_identity,
+            &sender_defs,
+            MultiTransferRequest {
+                recipient_id: victim_identity.user_id.clone(),
+                sources: vec![SourceTransfer {
+                    local_instance_id: id_unknown,
+                    amount_to_send: "100".to_string(),
+                }],
+                notes: None,
+                sender_profile_name: None,
+                use_privacy_mode: None,
+                wot_sync_json: None,
+                contact_card_json: None,
             },
-        ],
-        notes: None,
-        sender_profile_name: None,
-        use_privacy_mode: None,
-        wot_sync_json: None,
-        contact_card_json: None,
-    };
+            None,
+        )
+        .expect("sender transfer B must succeed");
 
-    let bundle_result = sender_wallet
-        .execute_multi_transfer_and_bundle(&sender_identity, &sender_defs, request, None)
-        .expect("sender multi-transfer must succeed on valid input");
+    let b1 = human_money_core::services::bundle_processor::open_and_verify_bundle(
+        &victim_identity,
+        &res_known.bundle_bytes,
+    )
+    .unwrap();
+    let b2 = human_money_core::services::bundle_processor::open_and_verify_bundle(
+        &victim_identity,
+        &res_unknown.bundle_bytes,
+    )
+    .unwrap();
+    let (mixed_bundle_bytes, _) =
+        human_money_core::services::bundle_processor::create_and_encrypt_bundle_with_sync_locks(
+            &sender_identity,
+            vec![b1.vouchers[0].clone(), b2.vouchers[0].clone()],
+            &victim_identity.user_id,
+            None,
+            vec![],
+            vec![],
+            None,
+            Default::default(),
+            Default::default(),
+            vec![],
+            Default::default(),
+            vec![],
+            None,
+            None,
+        )
+        .unwrap();
 
     // Precondition: victim store starts empty.
     assert_eq!(
@@ -607,7 +651,7 @@ fn sa04_04_failed_multi_voucher_receive_must_not_partially_commit() {
 
     let result = victim_wallet.process_encrypted_transaction_bundle(
         &victim_identity,
-        &bundle_result.bundle_bytes,
+        &mixed_bundle_bytes,
         None,
         &victim_defs,
     );

@@ -28,7 +28,7 @@ mod tests {
         let lock_file = wallet_path.join(".wallet.lock");
 
         let wallet = service.get_unlocked_mut_for_test().0;
-        let expired_date = (Utc::now() - Duration::days(1)).to_rfc3339();
+        let expired_date = (Utc::now() - Duration::days(181)).to_rfc3339();
         let fresh_date = (Utc::now() + Duration::days(30)).to_rfc3339();
         let expired_key = "expired_key".to_string();
         let fresh_key = "fresh_key".to_string();

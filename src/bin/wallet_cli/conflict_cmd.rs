@@ -1017,8 +1017,8 @@ fn sync_l2(ctx: &CliContext, profile: &str, local_id: &str) -> Result<()> {
         Some(&pwd),
     )?;
     if let Some(ep) = eq {
-        bail!(
-            "Server equivocation detected during Sync: {:?}",
+        log::warn!(
+            "Equivocating L2 server excluded during CLI sync: {:?}",
             ep.verify()
         );
     }
@@ -1066,6 +1066,7 @@ fn sync_l2(ctx: &CliContext, profile: &str, local_id: &str) -> Result<()> {
                     already_finalized.as_ref(),
                     &nonce,
                     &collected,
+                    &[],
                     l2_gateway::CheckoutTrustPolicy {
                         merchant_id: "",
                         base_trusted_keys: &trusted,

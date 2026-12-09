@@ -822,36 +822,73 @@ fn test_balances_are_summable_behavior() {
             .unwrap();
     }
 
-    // 4. Sender transfers all vouchers to Recipient
+    // 4. Sender transfers each standard in its own single-standard bundle (#6 forbids mixing standards in one bundle)
     let source_vouchers = service_sender
         .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap();
-    let sources = source_vouchers
-        .into_iter()
+    let summable_sources = source_vouchers
+        .iter()
+        .filter(|s| s.voucher_standard_uuid == "SUMMABLE-V1")
         .map(|s| human_money_core::wallet::SourceTransfer {
-            local_instance_id: s.local_instance_id,
-            amount_to_send: s.current_amount,
+            local_instance_id: s.local_instance_id.clone(),
+            amount_to_send: s.current_amount.clone(),
+        })
+        .collect::<Vec<_>>();
+    let non_summable_sources = source_vouchers
+        .iter()
+        .filter(|s| s.voucher_standard_uuid == "NON-SUMMABLE-V1")
+        .map(|s| human_money_core::wallet::SourceTransfer {
+            local_instance_id: s.local_instance_id.clone(),
+            amount_to_send: s.current_amount.clone(),
         })
         .collect::<Vec<_>>();
 
-    let request = human_money_core::wallet::MultiTransferRequest {
-        recipient_id: user_id.clone(),
-        sources,
-        notes: None,
-        sender_profile_name: None,
-        use_privacy_mode: None,
-        wot_sync_json: None,
-        contact_card_json: None,
-    };
-
-    let bundle_res = service_sender
-        .create_transfer_bundle(request, &standards_map, None, Some("pwd"))
+    let bundle_summable = service_sender
+        .create_transfer_bundle(
+            human_money_core::wallet::MultiTransferRequest {
+                recipient_id: user_id.clone(),
+                sources: summable_sources,
+                notes: None,
+                sender_profile_name: None,
+                use_privacy_mode: None,
+                wot_sync_json: None,
+                contact_card_json: None,
+            },
+            &standards_map,
+            None,
+            Some("pwd"),
+        )
+        .unwrap();
+    let bundle_non_summable = service_sender
+        .create_transfer_bundle(
+            human_money_core::wallet::MultiTransferRequest {
+                recipient_id: user_id.clone(),
+                sources: non_summable_sources,
+                notes: None,
+                sender_profile_name: None,
+                use_privacy_mode: None,
+                wot_sync_json: None,
+                contact_card_json: None,
+            },
+            &standards_map,
+            None,
+            Some("pwd"),
+        )
         .unwrap();
 
-    // 5. Process bundle in Recipient wallet
-    let result = service
+    // 5. Process both bundles in Recipient wallet
+    let result_summable = service
         .receive_bundle(
-            &bundle_res.bundle_bytes,
+            &bundle_summable.bundle_bytes,
+            &standards_map,
+            None,
+            Some("pwd"),
+            false,
+        )
+        .unwrap();
+    let result_non_summable = service
+        .receive_bundle(
+            &bundle_non_summable.bundle_bytes,
             &standards_map,
             None,
             Some("pwd"),
@@ -863,18 +900,31 @@ fn test_balances_are_summable_behavior() {
     // Summable (EUR): 10.0 + 10.0 = 20.0 (in summable_amounts)
     // Note: current_amount in summaries is formatted with 4 decimal places, hence "20.00"
     assert_eq!(
-        result.transfer_summary.summable_amounts.get("EUR").unwrap(),
+        result_summable
+            .transfer_summary
+            .summable_amounts
+            .get("EUR")
+            .unwrap(),
         "20.00"
     );
-    assert!(!result.transfer_summary.countable_items.contains_key("EUR"));
+    assert!(
+        !result_summable
+            .transfer_summary
+            .countable_items
+            .contains_key("EUR")
+    );
 
     // Non-Summable (ITEM): 2 items (in countable_items)
     assert_eq!(
-        *result.transfer_summary.countable_items.get("ITEM").unwrap(),
+        *result_non_summable
+            .transfer_summary
+            .countable_items
+            .get("ITEM")
+            .unwrap(),
         2
     );
     assert!(
-        !result
+        !result_non_summable
             .transfer_summary
             .summable_amounts
             .contains_key("ITEM")

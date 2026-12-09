@@ -257,9 +257,9 @@ pub fn evaluate_cosigner_veto_reason(
         Ok(o) => o,
         Err(reason) => return Some(reason),
     };
-    if outcome.cosigner_protection_reduced {
-        return Some("proposal reduces cosigner protection without co-signature");
-    }
+    // #3: Explicit self-consent (proposer or co-signer) MUST be checked BEFORE
+    // `cosigner_protection_reduced` so a surviving co-signer who co-signed a dead co-signer's
+    // seat removal does not trigger an automatic self-veto against their own signature.
     if matches!(
         proposal.initiator,
         ProposalInitiator::Cosigner {
@@ -271,6 +271,9 @@ pub fn evaluate_cosigner_veto_reason(
         .any(|c| c.cosigner_index == cosigner_index)
     {
         return None;
+    }
+    if outcome.cosigner_protection_reduced {
+        return Some("proposal reduces cosigner protection without co-signature");
     }
 
     if proposal.new_threshold != prev_manifest.threshold {
@@ -580,6 +583,55 @@ mod tests {
             evaluate_cosigner_veto_reason(&prev, &prop_swap, 0),
             None,
             "Law 3: 1-for-1 self-replacement of Creator's own seat must NOT trigger cosigner auto-veto"
+        );
+    }
+
+    #[test]
+    fn issue3_cosigner_co_signed_dead_shrink_does_not_auto_veto() {
+        let quarter = humoco_proto::encode_quarter(2030, 4).unwrap();
+        let creator_sk = SigningKey::from_bytes(&[101u8; 32]);
+        let g0_sk = SigningKey::from_bytes(&[102u8; 32]);
+        let g1_sk = SigningKey::from_bytes(&[103u8; 32]);
+        let s1 = mk_srv(104, "https://s1.example/sync.php", NominatedBy::Creator);
+        let s2 = mk_srv(105, "https://s2.example/sync.php", NominatedBy::Cosigner(0));
+        let s3_dead = mk_srv(106, "https://s3.example/sync.php", NominatedBy::Cosigner(1));
+
+        let prev = AnchorManifest {
+            revision: 1,
+            threshold: 2,
+            servers: vec![s1.clone(), s2.clone(), s3_dead],
+            authority: AnchorAuthority {
+                creator_mig_pub: creator_sk.verifying_key().to_bytes(),
+                cosigner_mig_pubs: vec![
+                    g0_sk.verifying_key().to_bytes(),
+                    g1_sk.verifying_key().to_bytes(),
+                ],
+            },
+            migration_chain: Vec::new(),
+            issued_at_ms: 1_795_000_000_000,
+            retain_until_quarter: quarter,
+        };
+        let aid = prev.rev1_anchor_id().unwrap();
+        let mut shrink_prop = build_creator_rotation_proposal(
+            aid,
+            &prev,
+            2,
+            vec![s1, s2],
+            1_795_000_100,
+            &creator_sk,
+        )
+        .unwrap();
+        cosign_proposal_as_cosigner(&mut shrink_prop, &prev, 0, &g0_sk).unwrap();
+
+        assert_eq!(
+            evaluate_cosigner_veto_reason(&prev, &shrink_prop, 0),
+            None,
+            "#3: co-signing Cosigner(0) must NOT auto-veto a shrink proposal it co-signed"
+        );
+        assert_eq!(
+            evaluate_cosigner_veto_reason(&prev, &shrink_prop, 1),
+            Some("proposal reduces cosigner protection without co-signature"),
+            "non-signing Cosigner(1) whose protection/seat is reduced MUST still auto-veto"
         );
     }
 }

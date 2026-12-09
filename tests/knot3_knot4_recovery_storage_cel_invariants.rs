@@ -643,6 +643,7 @@ fn k3_07_checkout_manifest_unbloat_l2_gc_and_16_32_mib_recovery_shrink() {
                 "p-abort",
                 &sent.bundle_bytes,
                 &receipts,
+                &[],
                 &[lp],
                 &[lp],
                 &[],

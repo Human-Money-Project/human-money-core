@@ -356,7 +356,7 @@ fn test_core021_rotation_authority_veto_and_30d_takeover() {
         f.t0 + 200,
     )
     .unwrap();
-    veto.verify(&f.rev1, &ProposalInitiator::Creator).unwrap();
+    veto.verify(&f.rev1, &bad_prop).unwrap();
 
     // Co-signed Creator rotation keeping Guarantor(0) seats passes veto check.
     let mut cosigned_prop = build_creator_rotation_proposal(
@@ -533,6 +533,7 @@ fn test_core021_3rev_chain_drawer_voucher_and_monotonic_manifest() {
         None,
         &[0xA1; 32],
         &qc_rev1.receipts,
+        &[],
         policy,
     );
     assert!(matches!(outcome_hist, L2ProcessingOutcome::Yellow { .. }));
@@ -578,6 +579,7 @@ fn test_core021_3rev_chain_drawer_voucher_and_monotonic_manifest() {
         None,
         &nonce_now,
         &rcpts_rev4,
+        &[],
         policy,
     );
     assert!(matches!(outcome, L2ProcessingOutcome::Confirmed { .. }));
@@ -1096,6 +1098,7 @@ fn checkout_upgrades_incomplete_purchase_manifest_and_completes_on_rev2() {
             "purchase-upgrade",
             &created.bundle_bytes,
             &receipts,
+            &[],
             &[s3.lock_pub, s2.lock_pub],
             &[s3.lock_pub, s2.lock_pub],
             &[],

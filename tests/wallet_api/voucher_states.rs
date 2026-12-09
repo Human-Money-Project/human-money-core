@@ -93,24 +93,35 @@ fn test_delete_incomplete_voucher() {
         matches!(
             foreign_del,
             Err(VoucherCoreError::Validation(ValidationError::InvalidTransaction(ref msg)))
-                if msg.contains("Cannot delete active, circulating, or foreign voucher")
+                if msg.contains("Cannot delete circulating, endorsed, quarantined, or foreign voucher")
         ),
         "Foreign user must not be allowed to delete voucher, got: {foreign_del:?}"
     );
     assert!(wallet.voucher_store.vouchers.contains_key(&incomplete_id));
 
-    // 3. Create active voucher - cannot be deleted
+    // 3. Create unspent single-`init` active voucher (#7) - creator CAN clean up unused drafts,
+    //    while circulating/endorsed/foreign vouchers remain undeletable.
     let active_id = add_voucher_to_wallet(&mut wallet, alice, "100", standard, true).unwrap();
-    let active_del = wallet.delete_incomplete_voucher(&active_id, &alice.user_id);
+    let endorsed_id = add_voucher_to_wallet(&mut wallet, alice, "100", standard, false).unwrap();
+    wallet.update_voucher_status(
+        &endorsed_id,
+        VoucherStatus::Endorsed {
+            role: "guarantor".to_string(),
+        },
+    );
+    let endorsed_del = wallet.delete_incomplete_voucher(&endorsed_id, &alice.user_id);
     assert!(
         matches!(
-            active_del,
-            Err(VoucherCoreError::Validation(ValidationError::InvalidTransaction(ref msg)))
-                if msg.contains("Cannot delete active, circulating, or foreign voucher")
+            endorsed_del,
+            Err(VoucherCoreError::Validation(ValidationError::InvalidTransaction(_)))
         ),
-        "Active voucher must not be allowed to be deleted, got: {active_del:?}"
+        "Endorsed voucher must not be allowed to be deleted, got: {endorsed_del:?}"
     );
-    assert!(wallet.voucher_store.vouchers.contains_key(&active_id));
+    assert!(wallet.voucher_store.vouchers.contains_key(&endorsed_id));
+    wallet
+        .delete_incomplete_voucher(&active_id, &alice.user_id)
+        .expect("#7: unspent single-init creator Active voucher must be deletable");
+    assert!(!wallet.voucher_store.vouchers.contains_key(&active_id));
 
     // 4. Non-existent voucher cannot be deleted
     let non_existent_del = wallet.delete_incomplete_voucher("non-existent-id", &alice.user_id);
@@ -118,7 +129,7 @@ fn test_delete_incomplete_voucher() {
         matches!(
             non_existent_del,
             Err(VoucherCoreError::Validation(ValidationError::InvalidTransaction(ref msg)))
-                if msg.contains("Cannot delete active, circulating, or foreign voucher")
+                if msg.contains("Cannot delete circulating, endorsed, quarantined, or foreign voucher")
         ),
         "Non-existent voucher deletion must fail with InvalidTransaction, got: {non_existent_del:?}"
     );

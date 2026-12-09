@@ -1344,3 +1344,320 @@ fn b_18_consolidation_zone_oversized_filtered_and_l1_sig_time_le_valid_until() {
         "expected InvalidTimeOrder from signing-request check, got {err_req:?}"
     );
 }
+
+#[test]
+fn c_02_create_profile_preserves_existing_profile_despite_stale_creating_sentinel() {
+    let _time_guard = MockTimeGuard::set("2026-06-01T12:00:00Z".parse().unwrap());
+
+    let dir = TempDir::new().unwrap();
+    let pw = "pw-c02";
+    let (mut app, profile_info) =
+        setup_service_with_profile(dir.path(), &ACTORS.alice, "Alice", pw);
+    app.logout();
+
+    let profile_dir = dir.path().join(&profile_info.folder_name);
+    assert!(profile_dir.exists());
+    // Simulate a leftover `.creating` sentinel from an interrupted previous commit.
+    std::fs::write(profile_dir.join(".creating"), b"creating").unwrap();
+
+    let err = app
+        .create_profile(
+            "Alice Dup",
+            &ACTORS.alice.mnemonic,
+            ACTORS.alice.passphrase,
+            pw,
+            human_money_core::MnemonicLanguage::English,
+            "inst-c02".to_string(),
+            true,
+            ProfileCreationOrigin::Fresh,
+        )
+        .expect_err("#2: create_profile with duplicate identity must fail");
+    assert!(
+        matches!(err, Error::ProfileAlreadyExists(_)),
+        "expected ProfileAlreadyExists, got {err:?}"
+    );
+    assert!(
+        profile_dir.exists(),
+        "#2 INVARIANT: failed create_profile MUST NOT delete an existing committed profile even if .creating lingered"
+    );
+
+    app.login(&profile_info.folder_name, pw, false, "test-id".to_string())
+        .expect("existing profile must still log in cleanly");
+    assert!(
+        !profile_dir.join(".creating").exists(),
+        "#2: regular login must remove any stale .creating sentinel"
+    );
+}
+
+#[test]
+fn c_12_restore_backup_rename_and_index_commit_atomic_against_concurrent_create() {
+    let _time_guard = MockTimeGuard::set("2026-06-01T12:00:00Z".parse().unwrap());
+
+    let dir = TempDir::new().unwrap();
+    let pw = "pw-c12";
+    let (mut alice_src, _) =
+        setup_service_with_profile(&dir.path().join("src_a"), &ACTORS.alice, "Alice", pw);
+    let backup = alice_src
+        .create_differential_backup(None, BackupProtection::MnemonicOnly, Some(pw))
+        .unwrap();
+    alice_src.logout();
+
+    let root = dir.path().join("target_root");
+    std::fs::create_dir_all(&root).unwrap();
+    let root_a = root.clone();
+    let root_b = root.clone();
+    let manifest = backup.encrypted_manifest_bytes.clone();
+    let blobs = backup.put_blobs.clone();
+
+    let t_restore = std::thread::spawn(move || {
+        let mut svc = AppService::new(&root_a).unwrap();
+        svc.restore_backup(
+            &manifest,
+            &blobs,
+            BackupRestoreCredentials::Mnemonic {
+                phrase: &ACTORS.alice.mnemonic,
+                passphrase: ACTORS.alice.passphrase,
+                language: human_money_core::MnemonicLanguage::English,
+            },
+            "pw-restored",
+            "inst-r".to_string(),
+        )
+    });
+    let t_create = std::thread::spawn(move || {
+        let mut svc = AppService::new(&root_b).unwrap();
+        svc.create_profile(
+            "Bob",
+            &ACTORS.bob.mnemonic,
+            ACTORS.bob.passphrase,
+            "pw-bob",
+            human_money_core::MnemonicLanguage::English,
+            "inst-b".to_string(),
+            true,
+            ProfileCreationOrigin::Fresh,
+        )
+    });
+
+    let restore_outcome = t_restore.join().unwrap().unwrap();
+    t_create.join().unwrap().unwrap();
+
+    assert!(
+        root.join(&restore_outcome.folder_name).exists(),
+        "#12 INVARIANT: restored profile folder must survive concurrent create_profile orphan scan"
+    );
+    let viewer = AppService::new(&root).unwrap();
+    let profiles = viewer.list_profiles().unwrap();
+    assert_eq!(
+        profiles.len(),
+        2,
+        "both restored Alice and created Bob must be indexed"
+    );
+    let mut checker = AppService::new(&root).unwrap();
+    checker
+        .login(
+            &restore_outcome.folder_name,
+            "pw-restored",
+            false,
+            "inst-r".to_string(),
+        )
+        .expect("restored profile must log in cleanly after concurrent create");
+}
+
+#[test]
+fn c_04_login_under_3y_forward_jump_preserves_seal_ts_and_heals_vouchers_when_clock_fixed() {
+    let _time_guard = MockTimeGuard::set("2026-06-01T12:00:00Z".parse().unwrap());
+
+    let dir = TempDir::new().unwrap();
+    let pw = "pw-c04";
+    let (mut app, profile_info) =
+        setup_service_with_profile(dir.path(), &ACTORS.alice, "Alice", pw);
+    let alice_id = app.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+
+    // Positive control: mint an active P2Y voucher valid through 2028-06-30.
+    app.create_new_voucher(
+        &REGULAR_TEST_STANDARD_TOML,
+        NewVoucherData {
+            creator_profile: PublicProfile {
+                id: Some(alice_id.clone()),
+                ..Default::default()
+            },
+            nominal_value: ValueDefinition {
+                amount: "50.00".into(),
+                ..Default::default()
+            },
+            validity_duration: Some("P2Y".into()),
+            non_redeemable_test_voucher: true,
+            ..Default::default()
+        },
+        Some(pw),
+    )
+    .unwrap();
+    // Attach guarantor so status starts Active before any clock jump.
+    let mut active_v = app
+        .with_wallet(|w| {
+            w.voucher_store
+                .vouchers
+                .values()
+                .next()
+                .unwrap()
+                .voucher
+                .clone()
+        })
+        .unwrap();
+    let gsig = create_guarantor_signature_with_time(
+        &active_v,
+        &ACTORS.male_guarantor.identity,
+        "Martin",
+        "guarantor",
+        "1",
+        &active_v.creation_date,
+    );
+    active_v.signatures.push(gsig);
+    let gsig_bytes = {
+        let gw = setup_in_memory_wallet(&ACTORS.male_guarantor.identity);
+        let detached = human_money_core::models::signature::DetachedSignature::new(
+            active_v.signatures.last().unwrap().clone(),
+        );
+        gw.create_detached_signature_response(
+            &ACTORS.male_guarantor.identity,
+            &active_v,
+            detached,
+            None,
+            human_money_core::models::secure_container::ContainerConfig::Cleartext,
+        )
+        .unwrap()
+    };
+    let std_map = freetaler_map();
+    app.process_and_attach_signature(&gsig_bytes, &std_map, None, Some(pw))
+        .unwrap();
+    let initial_seal_ts = FileStorage::new(dir.path().join(&profile_info.folder_name))
+        .load_seal(&AuthMethod::Password(pw))
+        .unwrap()
+        .unwrap()
+        .seal
+        .payload
+        .timestamp;
+    app.logout();
+
+    // Jump system clock +3 years (2029, inside 5y forward threshold) on pure login.
+    set_mock_time(Some("2029-06-01T12:00:00Z".to_string()));
+    app.login(&profile_info.folder_name, pw, false, "test-id".to_string())
+        .unwrap();
+    let mid_status = app
+        .with_wallet(|w| {
+            w.voucher_store
+                .vouchers
+                .values()
+                .next()
+                .unwrap()
+                .status
+                .clone()
+        })
+        .unwrap();
+    assert!(matches!(mid_status, VoucherStatus::Expired));
+    app.logout();
+
+    // Restore real clock back to 2026-06-02 and log in again.
+    set_mock_time(Some("2026-06-02T12:00:00Z".to_string()));
+    app.login(&profile_info.folder_name, pw, false, "test-id".to_string())
+        .unwrap();
+    assert!(
+        !app.is_clock_drift_detected(),
+        "#4 INVARIANT: login under +3y forward jump must preserve original seal timestamp so fixing the clock does not lock the wallet"
+    );
+    let after_seal_ts = FileStorage::new(dir.path().join(&profile_info.folder_name))
+        .load_seal(&AuthMethod::Password(pw))
+        .unwrap()
+        .unwrap()
+        .seal
+        .payload
+        .timestamp;
+    assert_eq!(
+        after_seal_ts, initial_seal_ts,
+        "#4: seal timestamp must remain anchored at initial seal time after login-only persistence"
+    );
+    let healed_status = app
+        .with_wallet(|w| {
+            w.voucher_store
+                .vouchers
+                .values()
+                .next()
+                .unwrap()
+                .status
+                .clone()
+        })
+        .unwrap();
+    assert!(
+        matches!(healed_status, VoucherStatus::Active),
+        "#4 INVARIANT: valid voucher mistakenly swept Expired during +3y jump must self-heal to Active once clock returns (got {healed_status:?})"
+    );
+}
+
+#[test]
+fn c_05_corrupt_witness_corrupt_sibling_restore_and_corrupt_store_delete_profile() {
+    let _time_guard = MockTimeGuard::set("2026-06-01T12:00:00Z".parse().unwrap());
+
+    let dir = TempDir::new().unwrap();
+    let pw = "pw-c05";
+    let (mut app, profile_a) =
+        setup_service_with_profile(dir.path(), &ACTORS.alice, "Alice", pw);
+    let backup = app
+        .create_differential_backup(None, BackupProtection::MnemonicOnly, Some(pw))
+        .unwrap();
+    app.logout();
+
+    // 1. Corrupt witness_proofs.enc on disk: wrong password MUST fail, right password logs in & resets.
+    let witness_path = dir
+        .path()
+        .join(&profile_a.folder_name)
+        .join("device/witness_proofs.enc");
+    std::fs::create_dir_all(witness_path.parent().unwrap()).unwrap();
+    std::fs::write(&witness_path, b"corrupted-witness-ciphertext").unwrap();
+    let wrong_pw_err = app
+        .login(
+            &profile_a.folder_name,
+            "wrong-password",
+            false,
+            "test-id".to_string(),
+        )
+        .expect_err("#5 security: wrong password must still fail closed");
+    assert!(matches!(wrong_pw_err, Error::Crypto(_)));
+    app.login(
+        &profile_a.folder_name,
+        pw,
+        false,
+        "test-id".to_string(),
+    )
+    .expect("#5: corrupt witness_proofs.enc must reset on valid login instead of locking wallet");
+    app.logout();
+
+    // 2. Corrupt seal.enc + voucher_store.enc on existing sibling before backup restore.
+    let sib_dir = dir.path().join(&profile_a.folder_name);
+    std::fs::write(sib_dir.join("seal.enc"), b"corrupt-seal").unwrap();
+    std::fs::write(sib_dir.join("voucher_store.enc"), b"corrupt-store").unwrap();
+
+    // Restore must tolerate corrupt sibling and succeed.
+    let restored = app
+        .restore_backup(
+            &backup.encrypted_manifest_bytes,
+            &backup.put_blobs,
+            BackupRestoreCredentials::Mnemonic {
+                phrase: &ACTORS.alice.mnemonic,
+                passphrase: ACTORS.alice.passphrase,
+                language: human_money_core::MnemonicLanguage::English,
+            },
+            "pw-restored-c05",
+            "inst-c05-r".to_string(),
+        )
+        .expect("#5 INVARIANT: corrupt sibling profile must not block backup restore");
+    assert!(dir.path().join(&restored.folder_name).exists());
+    app.logout();
+
+    // 3. delete_profile on corrupt sibling (voucher_store.enc corrupt): wrong password rejected, right password deletes!
+    let wrong_del = app
+        .delete_profile(&profile_a.folder_name, "wrong-password")
+        .expect_err("#5 security: delete_profile must fail closed on wrong password");
+    assert!(matches!(wrong_del, Error::Crypto(_)));
+    app.delete_profile(&profile_a.folder_name, pw)
+        .expect("#5 INVARIANT: delete_profile with valid password must succeed even with corrupt voucher_store.enc and seal.enc");
+    assert!(!sib_dir.exists());
+}

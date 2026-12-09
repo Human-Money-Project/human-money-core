@@ -728,6 +728,7 @@ fn f1_equivocating_bundle_qc_against_profile_qc_quarantines_checkout_and_blocks_
                 "p-f1",
                 &bundle_evil,
                 &hop2_only,
+                &[],
                 &trusted,
                 &[],
                 &gids,
@@ -963,6 +964,7 @@ fn f2_cross_revision_conflicting_qcs_rejected_in_merge_and_checkout() {
             None,
             &nonce,
             &receipts,
+            &[],
             policy,
         );
         assert!(
@@ -1027,6 +1029,7 @@ fn f2_cross_revision_conflicting_qcs_rejected_in_merge_and_checkout() {
             None,
             &nonce,
             &cross_no_cs,
+            &[],
             policy,
         );
         assert!(
@@ -1067,6 +1070,7 @@ fn f2_cross_revision_conflicting_qcs_rejected_in_merge_and_checkout() {
             None,
             &nonce,
             &clean_cross,
+            &[],
             policy,
         );
         assert!(

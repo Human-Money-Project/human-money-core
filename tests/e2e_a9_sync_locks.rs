@@ -912,6 +912,7 @@ async fn a9_scenario_1_normal_purchase_2of3_and_3of4_with_leap_lock() {
             "pos-1a",
             &b_bc,
             &receipts3,
+            &[],
             &trusted3,
             &[],
             &guarantor_ids,
@@ -985,6 +986,7 @@ async fn a9_scenario_1_normal_purchase_2of3_and_3of4_with_leap_lock() {
             "pos-1b",
             &b4,
             &receipts4,
+            &[],
             &trusted4,
             &[],
             &guarantor_ids,
@@ -1089,6 +1091,7 @@ async fn a9_scenario_2_parallel_double_spend_2to1_split_and_sst_v4_exposure() {
             "pos-bob",
             &bundle_bob,
             &receipts_b_2of3,
+            &[],
             &trusted,
             &[s1.lock_pub],
             &guarantor_ids,
@@ -1114,6 +1117,7 @@ async fn a9_scenario_2_parallel_double_spend_2to1_split_and_sst_v4_exposure() {
             "pos-charlie",
             &bundle_charlie,
             &all_c,
+            &[],
             &trusted,
             &[s1.lock_pub],
             &guarantor_ids,
@@ -1279,6 +1283,7 @@ async fn a9_scenario_3_three_way_tie_1_1_1_hard_freeze() {
             None,
             &ctx.recipient_nonce,
             &all_r,
+            &[],
             CheckoutTrustPolicy {
                 merchant_id: merchant_did,
                 base_trusted_keys: &trusted,
@@ -1329,15 +1334,10 @@ async fn a9_scenario_4_lying_server_equivocation_proof() {
         retain_until_quarter: retain_q,
     };
     let anchor_id = manifest.rev1_anchor_id().unwrap();
-    let tickets = vec![
-        s1.acquire_ticket(anchor_id, retain_q).await,
-        s2.acquire_ticket(anchor_id, retain_q).await,
-        s3_fake.genesis_ticket(anchor_id, retain_q),
-    ];
     alice
         .register_l2_anchor_template_with_nonce(
             manifest.clone(),
-            tickets,
+            Vec::new(),
             Some(anchor_nonce),
             Some(pw),
         )
@@ -1360,6 +1360,46 @@ async fn a9_scenario_4_lying_server_equivocation_proof() {
                 layer2_anchor: Some(anchor_id),
                 ..Default::default()
             },
+            Some(pw),
+        )
+        .unwrap();
+    let gsig = test_utils::create_guarantor_signature_with_time(
+        &v,
+        &ACTORS.male_guarantor.identity,
+        "Martin",
+        "guarantor",
+        "1",
+        &v.creation_date,
+    );
+    let detached = human_money_core::models::signature::DetachedSignature::new(gsig);
+    let gwallet = test_utils::setup_in_memory_wallet(&ACTORS.male_guarantor.identity);
+    let sig_bytes = gwallet
+        .create_detached_signature_response(
+            &ACTORS.male_guarantor.identity,
+            &v,
+            detached,
+            None,
+            human_money_core::ContainerConfig::Cleartext,
+        )
+        .unwrap();
+    alice
+        .process_and_attach_signature(&sig_bytes, &standards, None, Some(pw))
+        .unwrap();
+    let init_ds = bs58::decode(&v.transactions[0].t_id).into_vec().unwrap();
+    let init_ds_32: [u8; 32] = init_ds.try_into().unwrap();
+    let root_slot = derive_slot(&anchor_id, &init_ds_32);
+    let tickets = vec![
+        s1.acquire_ticket_with_slot(anchor_id, retain_q, Some(root_slot))
+            .await,
+        s2.acquire_ticket_with_slot(anchor_id, retain_q, Some(root_slot))
+            .await,
+        s3_fake.genesis_ticket(anchor_id, retain_q),
+    ];
+    alice
+        .register_l2_anchor_template_with_nonce(
+            manifest.clone(),
+            tickets,
+            Some(anchor_nonce),
             Some(pw),
         )
         .unwrap();
@@ -1388,7 +1428,12 @@ async fn a9_scenario_4_lying_server_equivocation_proof() {
     .vouchers
     .remove(0);
     let client = reqwest::Client::new();
-    let target_r = post_slot_receipts(&client, &reqs, ctx.target_slot).await;
+    let (all_r, _) = post_checkout_to_servers(&client, &reqs).await;
+    let target_r: Vec<_> = all_r
+        .iter()
+        .filter(|r| r.slot == ctx.target_slot)
+        .cloned()
+        .collect();
 
     let proof: EquivocationProof = detect_equivocation(&target_r).expect("equivocation detected");
     assert_eq!(proof.verify().unwrap(), s3_fake.lock_pub);
@@ -1407,13 +1452,16 @@ async fn a9_scenario_4_lying_server_equivocation_proof() {
             }
         })
         .collect();
-    let eval = evaluate_voucher_chain_checkout(
+    // Without pinning creator server s1, LÜCKE-03 strips s1 so excluding equivocating s3_fake
+    // yields Yellow (never falsely Quarantined by a single lying server).
+    let eval_unpinned = evaluate_voucher_chain_checkout(
         &transferred_v,
         &manifest,
         &expected_hops,
         None,
         &ctx.recipient_nonce,
-        &target_r,
+        &all_r,
+        &[],
         CheckoutTrustPolicy {
             merchant_id: &bob_did,
             base_trusted_keys: &trusted,
@@ -1421,7 +1469,39 @@ async fn a9_scenario_4_lying_server_equivocation_proof() {
             trusted_guarantor_ids: std::slice::from_ref(&ACTORS.male_guarantor.identity.user_id),
         },
     );
-    assert!(matches!(eval, L2ProcessingOutcome::Quarantined { .. }));
+    assert!(
+        matches!(eval_unpinned, L2ProcessingOutcome::Yellow { .. }),
+        "#1c: excluding single equivocator s3_fake without pinned s1 must return Yellow, got {eval_unpinned:?}"
+    );
+
+    // When creator server s1 is independently pinned, honest (s1, s2) satisfy 2-of-3 Green-Rule
+    // and confirm Confirmed despite s3_fake equivocating.
+    let eval = evaluate_voucher_chain_checkout(
+        &transferred_v,
+        &manifest,
+        &expected_hops,
+        None,
+        &ctx.recipient_nonce,
+        &all_r,
+        &[],
+        CheckoutTrustPolicy {
+            merchant_id: &bob_did,
+            base_trusted_keys: &trusted,
+            independently_pinned_creator_keys: &[s1.lock_pub],
+            trusted_guarantor_ids: std::slice::from_ref(&ACTORS.male_guarantor.identity.user_id),
+        },
+    );
+    assert!(
+        matches!(
+            &eval,
+            L2ProcessingOutcome::Confirmed { quorum_certificates }
+                if !quorum_certificates.is_empty()
+                    && quorum_certificates.iter().all(|qc| {
+                        qc.receipts.iter().all(|r| r.lock_pub != s3_fake.lock_pub)
+                    })
+        ),
+        "#1c: 1 lying equivocating server in a 2-of-3 committee must be excluded so remaining honest quorum (s1, s2) confirms Confirmed, got {eval:?}"
+    );
 
     s3_fake.shutdown();
 }
@@ -1463,6 +1543,7 @@ async fn verify_a9_s5_outage_green_phase(
             "outage-1",
             &b1,
             &all_r1,
+            &[],
             trusted,
             &[s1.lock_pub],
             std::slice::from_ref(&ACTORS.male_guarantor.identity.user_id),
@@ -1565,6 +1646,7 @@ async fn a9_scenario_5_outage_green_yellow_and_recovery_catchup() {
         None,
         &nonce_y,
         &target_r_outage,
+        &[],
         CheckoutTrustPolicy {
             merchant_id: &bob_did,
             base_trusted_keys: &trusted,
@@ -1734,6 +1816,7 @@ async fn a9_scenario_6_mid_batch_abort_and_byte_identical_retry() {
             "pos-abort",
             &b_bc,
             &all_receipts,
+            &[],
             &trusted,
             &[],
             &guarantor_ids,

@@ -1061,6 +1061,8 @@ impl AppService {
                 for (_, qcs) in ev.quorum_certificates {
                     extra_qcs.extend(qcs.iter().cloned());
                 }
+                let competing_entries: Vec<humoco_proto::LockEntry> =
+                    ev.competing_entries.iter().map(|(e, _)| e.clone()).collect();
                 if !ev.green_checkouts.is_empty() || !ev.competing_entries.is_empty() {
                     let opened = match crate::services::bundle_processor::open_and_verify_bundle(
                         identity,
@@ -1127,11 +1129,11 @@ impl AppService {
                                 &opened,
                                 Some(&temp_wallet.profile),
                             );
-                        if sidecars.equivocation_detected {
+                        if sidecars.dual_qc_conflict_detected {
                             return TransactionOutcome::Rollback(
                                 Error::Validation(
                                     crate::error::ValidationError::SecurityViolation(
-                                        "L2 server equivocation or conflicting quorum certificates detected in voucher sidecars".into(),
+                                        "conflicting L2 quorum certificates detected in voucher sidecars".into(),
                                     ),
                                 ),
                             );
@@ -1165,6 +1167,7 @@ impl AppService {
                                 .get(gc.voucher_init_t_id),
                             gc.expected_recipient_nonce,
                             &eval_receipts,
+                            &competing_entries,
                             policy,
                         ) {
                             crate::models::layer2_api::L2ProcessingOutcome::Confirmed {
@@ -1459,6 +1462,14 @@ impl AppService {
         self.require_access_mode(AccessMode::Full, password)?;
         self.with_transactional_mut(password, |temp_wallet, identity, _, _| {
             use crate::services::crypto::get_hash_from_slices;
+            // #15: Reject co-signing already-expired drafts.
+            if voucher_to_sign.is_expired(None) {
+                return TransactionOutcome::Rollback(
+                    crate::error::VoucherCoreError::VoucherNotActive(
+                        crate::wallet::instance::VoucherStatus::Expired,
+                    ),
+                );
+            }
             let normalized_details = signer_details
                 .clone()
                 .and_then(PublicProfile::normalize_for_signature);
@@ -1469,6 +1480,11 @@ impl AppService {
                     Ok(s) => s,
                     Err(e) => return TransactionOutcome::Rollback(e),
                 };
+
+            let creation_dt =
+                crate::services::utils::parse_rfc3339_utc(&voucher_to_sign.creation_date).ok();
+            let valid_until_dt =
+                crate::services::utils::parse_rfc3339_utc(&voucher_to_sign.valid_until).ok();
 
             let local_id = get_hash_from_slices(&[
                 voucher_to_sign.voucher_id.as_bytes(),
@@ -1482,10 +1498,20 @@ impl AppService {
                     .get_voucher_instance(&local_id)
                     .and_then(|inst| {
                         inst.voucher.signatures.iter().find(|sig| {
+                            let valid_bounds = matches!(
+                                (
+                                    creation_dt,
+                                    valid_until_dt,
+                                    crate::services::utils::parse_rfc3339_utc(&sig.signature_time)
+                                        .ok(),
+                                ),
+                                (Some(c), Some(v), Some(s)) if s >= c && s <= v
+                            );
                             sig.signer_id == identity.user_id
                                 && sig.role == role
                                 && sig.statement == normalized_statement
                                 && sig.details == normalized_details
+                                && valid_bounds
                         })
                     })
                     .cloned()
@@ -1728,6 +1754,7 @@ impl AppService {
             let final_status = match crate::wallet::Wallet::classify_detached_signature_status(
                 &previous_status,
                 validation_result,
+                false,
             ) {
                 Ok(status) => status,
                 Err(fatal_error) => return TransactionOutcome::Rollback(fatal_error),
@@ -1827,6 +1854,7 @@ impl AppService {
             let final_status = match crate::wallet::Wallet::classify_detached_signature_status(
                 &previous_status,
                 validation_result,
+                true,
             ) {
                 Ok(status) => status,
                 Err(fatal_error) => return TransactionOutcome::Rollback(fatal_error),

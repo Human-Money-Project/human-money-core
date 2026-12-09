@@ -851,6 +851,7 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
         r.sig = pos.keys[key_idx].sign(&r.digest()).to_bytes();
         r
     };
+    let h0_r0 = mk_hop0_r(0);
     let h0_r1 = mk_hop0_r(1);
     let h0_r2 = mk_hop0_r(2);
     let guarantor_ids = [ACTORS.male_guarantor.identity.user_id.clone()];
@@ -875,6 +876,7 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
                 1,
             ),
         ],
+        &[],
         CheckoutTrustPolicy {
             merchant_id: &rec_id,
             base_trusted_keys: &pos.trusted_all(),
@@ -884,7 +886,15 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
     );
     assert!(matches!(base_ok, L2ProcessingOutcome::Confirmed { .. }));
 
-    // Cross-nonce ConflictSeen on slot must Quarantine even alongside 2 valid matching receipts.
+    let pinned_trusted_policy = CheckoutTrustPolicy {
+        merchant_id: &rec_id,
+        base_trusted_keys: &pos.trusted_all(),
+        independently_pinned_creator_keys: &pos.trusted_all(),
+        trusted_guarantor_ids: &guarantor_ids,
+    };
+
+    // #1b: Cross-nonce ConflictSeen from an UNTRUSTED server (`independently_pinned_creator_keys: &[]`)
+    // without a causal competing entry must NOT falsely Quarantine; from a TRUSTED server it Quarantines.
     let conflict_r2 = pos.sign_receipt(
         2,
         &ctx,
@@ -894,13 +904,14 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
         wrong_nonce,
         1,
     );
-    let out1 = evaluate_voucher_chain_checkout(
+    let out1_untrusted = evaluate_voucher_chain_checkout(
         received_v,
         &pos.manifest,
         &expected_hops,
         None,
         &ctx.recipient_nonce,
-        &[h0_r1.clone(), h0_r2.clone(), r0.clone(), r1.clone(), conflict_r2],
+        &[h0_r1.clone(), h0_r2.clone(), r0.clone(), r1.clone(), conflict_r2.clone()],
+        &[],
         CheckoutTrustPolicy {
             merchant_id: &rec_id,
             base_trusted_keys: &pos.trusted_all(),
@@ -908,9 +919,23 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
             trusted_guarantor_ids: &guarantor_ids,
         },
     );
+    assert!(
+        matches!(out1_untrusted, L2ProcessingOutcome::Yellow { .. }),
+        "#1b: untrusted bare ConflictSeen must not quarantine checkout: {out1_untrusted:?}"
+    );
+    let out1 = evaluate_voucher_chain_checkout(
+        received_v,
+        &pos.manifest,
+        &expected_hops,
+        None,
+        &ctx.recipient_nonce,
+        &[h0_r1.clone(), h0_r2.clone(), r0.clone(), r1.clone(), conflict_r2],
+        &[],
+        pinned_trusted_policy,
+    );
     assert!(matches!(out1, L2ProcessingOutcome::Quarantined { .. }));
 
-    // Cross-nonce wrong child_lock must Quarantine.
+    // Trusted cross-nonce wrong child_lock must Quarantine.
     let wrong_child_r2 = pos.sign_receipt(
         2,
         &ctx,
@@ -927,16 +952,13 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
         None,
         &ctx.recipient_nonce,
         &[h0_r1.clone(), h0_r2.clone(), r0.clone(), r1.clone(), wrong_child_r2],
-        CheckoutTrustPolicy {
-            merchant_id: &rec_id,
-            base_trusted_keys: &pos.trusted_all(),
-            independently_pinned_creator_keys: &[],
-            trusted_guarantor_ids: &guarantor_ids,
-        },
+        &[],
+        pinned_trusted_policy,
     );
     assert!(matches!(out2, L2ProcessingOutcome::Quarantined { .. }));
 
-    // Cross-nonce retention mismatch must Quarantine.
+    // #1a: Single-server retention mismatch (`retain_until_quarter - 1`) is excluded per-server
+    // so honest quorum (r0, r1) still confirms Confirmed.
     let bad_ret_r2 = pos.sign_receipt(
         2,
         &ctx,
@@ -952,17 +974,17 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
         &expected_hops,
         None,
         &ctx.recipient_nonce,
-        &[h0_r1.clone(), h0_r2.clone(), r0.clone(), r1.clone(), bad_ret_r2],
-        CheckoutTrustPolicy {
-            merchant_id: &rec_id,
-            base_trusted_keys: &pos.trusted_all(),
-            independently_pinned_creator_keys: &[],
-            trusted_guarantor_ids: &guarantor_ids,
-        },
+        &[h0_r0.clone(), h0_r1.clone(), h0_r2.clone(), r0.clone(), r1.clone(), bad_ret_r2],
+        &[],
+        pinned_trusted_policy,
     );
-    assert!(matches!(out3, L2ProcessingOutcome::Quarantined { .. }));
+    assert!(
+        matches!(out3, L2ProcessingOutcome::Confirmed { .. }),
+        "#1a: single bad-retention server must be excluded leaving honest quorum Confirmed: {out3:?}"
+    );
 
-    // Cross-nonce server equivocation by key 1 (divergent entry_hash) must Quarantine.
+    // #1c: Cross-nonce server equivocation by key 1 (divergent entry_hash) excludes ONLY key 1
+    // instead of poisoning honest checkouts: with (r0) alone -> Yellow, with (r0, r2) -> Confirmed.
     let mut eq_r1 = pos.sign_receipt(
         1,
         &ctx,
@@ -980,15 +1002,37 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
         &expected_hops,
         None,
         &ctx.recipient_nonce,
-        &[h0_r1, h0_r2, r0, r1, eq_r1],
-        CheckoutTrustPolicy {
-            merchant_id: &rec_id,
-            base_trusted_keys: &pos.trusted_all(),
-            independently_pinned_creator_keys: &[],
-            trusted_guarantor_ids: &guarantor_ids,
-        },
+        &[h0_r0.clone(), h0_r1.clone(), h0_r2.clone(), r0.clone(), r1.clone(), eq_r1.clone()],
+        &[],
+        pinned_trusted_policy,
     );
-    assert!(matches!(out4, L2ProcessingOutcome::Quarantined { .. }));
+    assert!(
+        matches!(out4, L2ProcessingOutcome::Yellow { .. }),
+        "#1c: excluding single equivocator key 1 with only r0 remaining must yield Yellow: {out4:?}"
+    );
+    let r2_ok = pos.sign_receipt(
+        2,
+        &ctx,
+        LockReceiptKind::FirstWrite,
+        ctx.target_child_lock,
+        pos.manifest.retain_until_quarter,
+        ctx.recipient_nonce,
+        1,
+    );
+    let out4_confirmed = evaluate_voucher_chain_checkout(
+        received_v,
+        &pos.manifest,
+        &expected_hops,
+        None,
+        &ctx.recipient_nonce,
+        &[h0_r0, h0_r1, h0_r2, r0, r1, eq_r1, r2_ok],
+        &[],
+        pinned_trusted_policy,
+    );
+    assert!(
+        matches!(out4_confirmed, L2ProcessingOutcome::Confirmed { .. }),
+        "#1c: excluding single equivocator key 1 allows honest r0+r2 to confirm Confirmed: {out4_confirmed:?}"
+    );
 }
 
 #[test]
@@ -2345,6 +2389,7 @@ fn audit_p9_checkout_accepts_archived_guarantor_claim() {
             "claim-pos-1",
             &claim_bundle_bytes,
             &receipts,
+            &[],
             &trusted_all,
             &[],
             std::slice::from_ref(&charlie_id),

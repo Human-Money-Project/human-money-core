@@ -176,7 +176,9 @@ fn seed_poisoned_endorsed_after_frontdoor_reject(
     assert!(
         matches!(
             sign_err,
-            VoucherCoreError::Validation(_) | VoucherCoreError::VoucherAlreadyInCirculation
+            VoucherCoreError::Validation(_)
+                | VoucherCoreError::VoucherAlreadyInCirculation
+                | VoucherCoreError::VoucherNotActive(human_money_core::VoucherStatus::Expired)
         ),
         "unexpected front-door response error: {sign_err:?}"
     );

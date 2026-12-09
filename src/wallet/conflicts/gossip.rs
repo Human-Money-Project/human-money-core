@@ -7,6 +7,11 @@
 //!   using the novelty mix (`3` fresh local offline tips + `3` random from newest `~50` foreign
 //!   + `2` random from the full foreign cache, excluding tags of the current bundle)
 //!   plus at most `1` already SST-V5-proven Live conflict pair.
+//!
+//! DESIGN INTENT (Gossip pair amplification): Outbound `push_proven_live_pair` attaches at most 1
+//! proven pair per bundle; inbound `process_bundle` limits ingress to at most 8 gossip traces per
+//! bundle (<= 4 newly combinable pairs) + 1 proven pair. An extra stateful pair-dedup quota across
+//! inbound traces is intentionally omitted by KISS because `WitnessProofStore` is bounded (100 FIFO).
 
 use super::super::Wallet;
 use crate::error::VoucherCoreError;

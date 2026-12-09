@@ -689,6 +689,21 @@ impl Wallet {
                 request.contact_card_json,
             )?;
 
+        // #6: Reject mixing distinct voucher standards in a single multi-transfer bundle
+        // (checked after privacy-mode & live/test realm guards in bundle creation so those
+        // security invariants keep their established error precedence).
+        if let Some(first_uuid) = transferred_states
+            .first()
+            .map(|v| v.voucher_standard.uuid.as_str())
+            && transferred_states
+                .iter()
+                .any(|v| v.voucher_standard.uuid.as_str() != first_uuid)
+        {
+            return Err(VoucherCoreError::Validation(
+                crate::error::ValidationError::MixedStandardsInBundleForbidden,
+            ));
+        }
+
         // 4. **Commit:** If all operations were successful, replace the
         //    original wallet state with that of the temporary instance.
         *self = temp_wallet;

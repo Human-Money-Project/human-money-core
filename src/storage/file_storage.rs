@@ -358,6 +358,51 @@ impl FileStorage {
         matches!(self.load_secondary_slot(), Ok(Some(_)))
     }
 
+    /// Fetches the authenticated user's `user_id` strictly from `profile.enc` without loading
+    /// `voucher_store.enc`, `seal.enc`, or non-sealed stores (#5: allows deleting profiles with
+    /// corrupted store blobs while staying fail-closed on authentication and secondary binding).
+    pub(crate) fn load_profile_user_id(&self, auth: &AuthMethod) -> Result<String, StorageError> {
+        let profile_container = self.load_profile_container()?;
+        let secondary_slot = if matches!(
+            auth,
+            AuthMethod::Secondary(_) | AuthMethod::SecondarySessionKey(_)
+        ) {
+            self.load_secondary_slot()?
+        } else {
+            None
+        };
+        let file_key_bytes =
+            get_file_key_with_secondary(auth, &profile_container, secondary_slot.as_ref())?;
+        let file_key = Zeroizing::new(
+            <[u8; KEY_SIZE]>::try_from(file_key_bytes.as_slice())
+                .map_err(|_| StorageError::InvalidFormat("Invalid file key length".to_string()))?,
+        );
+        let profile_subkey = derive_file_subkey(&file_key, PROFILE_FILE_NAME);
+        let payload_bytes = Zeroizing::new(
+            crypto::decrypt_data(
+                &profile_subkey,
+                &profile_container.encrypted_profile_payload,
+            )
+            .map_err(|_| StorageError::AuthenticationFailed)?,
+        );
+        let payload: ProfilePayload = serde_json::from_slice(&payload_bytes)
+            .map_err(|e| StorageError::InvalidFormat(e.to_string()))?;
+
+        if let Some(ref slot) = secondary_slot {
+            let scope_key = Zeroizing::new(derive_scope_auth_key(&file_key));
+            let scope_plain = Zeroizing::new(
+                crypto::decrypt_data(&scope_key, &slot.encrypted_scope_payload)
+                    .map_err(|_| StorageError::AuthenticationFailed)?,
+            );
+            let binding: SecondaryScopeBinding = serde_json::from_slice(&scope_plain)
+                .map_err(|e| StorageError::InvalidFormat(e.to_string()))?;
+            if binding.user_id != payload.profile.user_id {
+                return Err(StorageError::AuthenticationFailed);
+            }
+        }
+        Ok(payload.profile.user_id.clone())
+    }
+
     /// Fetches the master file key using any `AuthMethod`.
     pub(crate) fn get_master_key_from_auth(
         &self,
@@ -1398,21 +1443,52 @@ impl FileStorage {
         self.save_encrypted_payload(PROOF_STORE_FILE_NAME, auth, proof_store)
     }
 
+    fn load_non_sealed_json_or_reset<T: serde::de::DeserializeOwned + Default>(
+        &self,
+        tier: StorageTier,
+        auth: &AuthMethod,
+        name: &str,
+    ) -> Result<T, StorageError> {
+        // Authenticate against `profile.enc` first so wrong credentials always fail closed,
+        // while corrupt non-sealed `Cache`/`DeviceState` blobs reset cleanly instead of blocking login (#5).
+        let _ = self.get_master_key_from_auth(auth)?;
+        match self.load_blob(tier, auth, name) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(parsed) => Ok(parsed),
+                Err(err) => {
+                    log::warn!(
+                        "[FileStorage] Resetting corrupt JSON in {:?}/{}: {}",
+                        tier,
+                        name,
+                        err
+                    );
+                    Ok(T::default())
+                }
+            },
+            Err(StorageError::NotFound) => Ok(T::default()),
+            Err(
+                err @ (StorageError::IntegrityViolation(_)
+                | StorageError::InvalidDataBlockName { .. }),
+            ) => Err(err),
+            Err(err) => {
+                log::warn!(
+                    "[FileStorage] Resetting unreadable {:?}/{} blob: {}",
+                    tier,
+                    name,
+                    err
+                );
+                Ok(T::default())
+            }
+        }
+    }
+
     /// Loads the single-pot offline gossip cache from `StorageTier::Cache`.
     /// Missing or corrupt cache blobs reset cleanly to an empty cache (never fail-closed).
     pub fn load_gossip_cache(
         &self,
         auth: &AuthMethod,
     ) -> Result<OfflineGossipCache, StorageError> {
-        match self.load_blob(StorageTier::Cache, auth, GOSSIP_CACHE_BLOB_NAME) {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes).unwrap_or_default()),
-            Err(StorageError::NotFound) => Ok(OfflineGossipCache::default()),
-            Err(StorageError::AuthenticationFailed) => Err(StorageError::AuthenticationFailed),
-            Err(err) => {
-                log::warn!("[FileStorage] Resetting unreadable gossip cache: {err}");
-                Ok(OfflineGossipCache::default())
-            }
-        }
+        self.load_non_sealed_json_or_reset(StorageTier::Cache, auth, GOSSIP_CACHE_BLOB_NAME)
     }
 
     /// Persists Law-1 non-sealed wallet state (`gossip_cache`, `witness_proof_store`)
@@ -1460,16 +1536,12 @@ impl FileStorage {
     }
 
     /// Loads the separated foreign witness proof store from `StorageTier::DeviceState`.
+    /// Missing or corrupt blobs reset cleanly after password authentication instead of locking login (#5).
     pub fn load_witness_proofs(
         &self,
         auth: &AuthMethod,
     ) -> Result<WitnessProofStore, StorageError> {
-        match self.load_blob(StorageTier::DeviceState, auth, WITNESS_PROOFS_BLOB_NAME) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|e| StorageError::InvalidFormat(e.to_string())),
-            Err(StorageError::NotFound) => Ok(WitnessProofStore::default()),
-            Err(err) => Err(err),
-        }
+        self.load_non_sealed_json_or_reset(StorageTier::DeviceState, auth, WITNESS_PROOFS_BLOB_NAME)
     }
 
     /// Saves the separated foreign witness proof store to `StorageTier::DeviceState`

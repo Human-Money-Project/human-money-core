@@ -572,6 +572,7 @@ fn k1_01_descendant_hop2_finality_does_not_suppress_ancestor_hop1_proof() {
                 "p-k1-01",
                 &b_mb,
                 &hop2_only,
+                &[],
                 &trusted,
                 &[],
                 &gids,
@@ -602,6 +603,7 @@ fn k1_01_descendant_hop2_finality_does_not_suppress_ancestor_hop1_proof() {
                 "p-k1-01",
                 &b_mb,
                 &all_hops,
+                &[],
                 &trusted,
                 &[],
                 &gids,
@@ -811,7 +813,18 @@ fn k1_02a_merge_quorum_certificates_rejects_equivocation_and_allows_honest_minor
         let equiv_s0 = sign_slot_receipt(
             &sks[0], &anchor_id, retain_q, 1, slot, child_b, eh_b, [0x93; 32],
         );
-        let err = merge_quorum_certificates(
+        // #1c: Equivocating server sks[0] is excluded rather than poisoning merge_quorum_certificates;
+        // detect_all_equivocations still exposes the cryptographic equivocation proof.
+        let mut combined = existing[0].receipts.clone();
+        combined.push(equiv_s0.clone());
+        let equivocators =
+            human_money_core::services::l2_gateway::detect_all_equivocations(&combined);
+        assert_eq!(equivocators.len(), 1);
+        assert!(equivocators.contains(&sks[0].verifying_key().to_bytes()));
+        let proof = human_money_core::services::l2_gateway::detect_equivocation(&combined)
+            .expect("equivocation proof must still be extracted");
+        assert_eq!(proof.verify().unwrap(), sks[0].verifying_key().to_bytes());
+        let res = merge_quorum_certificates(
             &mut existing,
             &[equiv_s0],
             &manifest,
@@ -819,13 +832,14 @@ fn k1_02a_merge_quorum_certificates_rejects_equivocation_and_allows_honest_minor
             None,
             MAX_QUORUM_CERTIFICATES_PER_VOUCHER,
         )
-        .unwrap_err();
+        .expect("#1c: single equivocating server must be excluded instead of hard-failing merge");
+        let _ = res;
         assert!(
-            matches!(
-                err,
-                VoucherCoreError::Validation(ValidationError::SecurityViolation(_))
-            ),
-            "expected SecurityViolation on server equivocation, got {err:?}"
+            existing
+                .iter()
+                .flat_map(|qc| qc.receipts.iter())
+                .all(|r| !(r.lock_pub == sks[0].verifying_key().to_bytes() && r.child_lock == child_b)),
+            "#1c: equivocating server's competing claim must not be merged into existing QCs"
         );
     });
 }
@@ -922,6 +936,7 @@ fn k1_02b_import_proof_keeps_green_b_active_and_quarantines_offline_earlier_a() 
             "p-b",
             &b_b,
             &receipts,
+            &[],
             &trusted,
             &[],
             &gids,
@@ -1044,6 +1059,7 @@ fn k1_02b_ingress_keeps_green_b_active_and_quarantines_offline_earlier_a() {
             "p-bi",
             &b_b,
             &receipts,
+            &[],
             &trusted,
             &[],
             &gids,
@@ -1152,6 +1168,7 @@ fn k1_02a_equivocating_sidecar_qc_purges_pool2_finality_on_slot() {
             "p-eq",
             &b_a,
             &receipts_a,
+            &[],
             &trusted,
             &[],
             &gids,
@@ -1473,7 +1490,7 @@ fn k1_08_evaluate_checkout_heals_historical_rev1_and_quarantines_rev1_equivocati
         ];
         // B2 / Law 2: historical rev-1 receipts on e0.slot must NOT confirm under active rev-2.
         assert!(matches!(
-            evaluate_voucher_chain_checkout(&v_spent, &rev2, &expected_hops, None, &nonce, &good, policy),
+            evaluate_voucher_chain_checkout(&v_spent, &rev2, &expected_hops, None, &nonce, &good, &[], policy),
             L2ProcessingOutcome::Yellow { .. }
         ));
         // Active rev-2 receipts across e0 & e1 confirm Green and produce finalized entries for both hops.
@@ -1484,7 +1501,7 @@ fn k1_08_evaluate_checkout_heals_historical_rev1_and_quarantines_rev1_equivocati
             sign_slot_receipt(&s3, &anchor_id, retain_q, 2, e1.slot, e1.child_lock, e1.entry_hash().unwrap(), nonce),
         ];
         assert!(matches!(
-            evaluate_voucher_chain_checkout(&v_spent, &rev2, &expected_hops, None, &nonce, &good_rev2, policy),
+            evaluate_voucher_chain_checkout(&v_spent, &rev2, &expected_hops, None, &nonce, &good_rev2, &[], policy),
             L2ProcessingOutcome::Confirmed { .. }
         ));
         let finalized_map = expected_hops_to_finalized_map(&expected_hops);
@@ -1494,13 +1511,23 @@ fn k1_08_evaluate_checkout_heals_historical_rev1_and_quarantines_rev1_equivocati
             "expected_hops_to_finalized_map must record both hops"
         );
 
-        let mut bad = good;
-        bad.push(sign_slot_receipt(
+        // #1c: A single equivocating server (`s1`) on rev-1 is excluded by Byzantine exclusion
+        // instead of freezing honest vouchers into Quarantined: without rev-2 e0 quorum -> Yellow,
+        // and with honest rev-2 (s2, s3) quorum -> Confirmed while excluding `s1`.
+        let equiv_s1 = sign_slot_receipt(
             &s1, &anchor_id, retain_q, 1, e0.slot, [0xFE; 32], [0xFD; 32], nonce,
-        ));
+        );
+        let mut bad = good;
+        bad.push(equiv_s1.clone());
         assert!(matches!(
-            evaluate_voucher_chain_checkout(&v_spent, &rev2, &expected_hops, None, &nonce, &bad, policy),
-            L2ProcessingOutcome::Quarantined { .. }
+            evaluate_voucher_chain_checkout(&v_spent, &rev2, &expected_hops, None, &nonce, &bad, &[], policy),
+            L2ProcessingOutcome::Yellow { .. }
+        ));
+        let mut rev2_plus_equiv = good_rev2;
+        rev2_plus_equiv.push(equiv_s1);
+        assert!(matches!(
+            evaluate_voucher_chain_checkout(&v_spent, &rev2, &expected_hops, None, &nonce, &rev2_plus_equiv, &[], policy),
+            L2ProcessingOutcome::Confirmed { .. }
         ));
     });
 }
@@ -1587,6 +1614,7 @@ fn k1_m1_sockpuppet_guarantor_stays_yellow_while_trusted_guarantor_confirms() {
             None,
             &nonce,
             &rcpts,
+            &[],
             CheckoutTrustPolicy {
                 merchant_id: &ACTORS.bob.identity.user_id,
                 base_trusted_keys: &trusted,
@@ -1605,6 +1633,7 @@ fn k1_m1_sockpuppet_guarantor_stays_yellow_while_trusted_guarantor_confirms() {
             None,
             &nonce,
             &rcpts,
+            &[],
             CheckoutTrustPolicy {
                 merchant_id: &ACTORS.bob.identity.user_id,
                 base_trusted_keys: &trusted,

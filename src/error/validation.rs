@@ -172,6 +172,12 @@ pub enum ValidationError {
     )]
     MixedTestAndLiveVouchersInBundleForbidden,
 
+    /// Mixed voucher standards in a transaction bundle or selection plan are forbidden (`#6`).
+    #[error(
+        "Mixed voucher standards in transaction bundle are forbidden: a bundle cannot mix vouchers of different standards."
+    )]
+    MixedStandardsInBundleForbidden,
+
     /// Error during signature decoding (e.g. Base58).
     #[error("Failed to decode signature: {0}")]
     SignatureDecodeError(String),

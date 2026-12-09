@@ -688,6 +688,49 @@ impl VoucherStandardDefinition {
             ));
         }
 
+        const VALID_TX_TYPES: [&str; 7] = [
+            "init",
+            "transfer",
+            "split",
+            "merge",
+            "redeem",
+            "split_redeem",
+            "claim",
+        ];
+        if self.immutable.features.allowed_t_types.is_empty() {
+            return Err(VoucherCoreError::Standard(
+                StandardDefinitionError::InvalidFormat(
+                    "allowed_t_types must not be empty".to_string(),
+                ),
+            ));
+        }
+        let mut seen_t_types = std::collections::HashSet::new();
+        for t_type in &self.immutable.features.allowed_t_types {
+            if t_type.trim() != t_type || !VALID_TX_TYPES.contains(&t_type.as_str()) {
+                return Err(VoucherCoreError::Standard(
+                    StandardDefinitionError::InvalidFormat(format!(
+                        "allowed_t_types contains invalid transaction type '{}'",
+                        t_type
+                    )),
+                ));
+            }
+            if !seen_t_types.insert(t_type.as_str()) {
+                return Err(VoucherCoreError::Standard(
+                    StandardDefinitionError::InvalidFormat(format!(
+                        "allowed_t_types contains duplicate transaction type '{}'",
+                        t_type
+                    )),
+                ));
+            }
+        }
+        if !seen_t_types.contains("init") {
+            return Err(VoucherCoreError::Standard(
+                StandardDefinitionError::InvalidFormat(
+                    "allowed_t_types must include 'init'".to_string(),
+                ),
+            ));
+        }
+
         Ok(())
     }
 

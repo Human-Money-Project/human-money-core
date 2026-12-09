@@ -411,11 +411,45 @@ impl DetachedSignature {
     /// # Returns
     /// A `Result` containing the completed `DetachedSignature`.
     pub fn complete_and_sign(
+        self,
+        signer_identity: &UserIdentity,
+        details: Option<PublicProfile>,
+        voucher_id: &str,
+        init_t_id: &str,
+    ) -> Result<Self, VoucherCoreError> {
+        self.complete_and_sign_inner(signer_identity, details, voucher_id, init_t_id, None)
+    }
+
+    /// Completes and signs a detached signature while enforcing creation/expiry bounds (`#9`, `#15`):
+    /// - Rejects already-expired drafts (`now > valid_until`).
+    /// - If the creator's clock is slightly ahead (`now < creation_date` within `MAX_FUTURE_GRACE_PERIOD_SECONDS`),
+    ///   clamps `signature_time` to `creation_date + 1ms` so F2F signing succeeds cleanly without
+    ///   violating `signature_time >= creation_date`.
+    pub fn complete_and_sign_with_bounds(
+        self,
+        signer_identity: &UserIdentity,
+        details: Option<PublicProfile>,
+        voucher_id: &str,
+        init_t_id: &str,
+        creation_date: &str,
+        valid_until: &str,
+    ) -> Result<Self, VoucherCoreError> {
+        self.complete_and_sign_inner(
+            signer_identity,
+            details,
+            voucher_id,
+            init_t_id,
+            Some((creation_date, valid_until)),
+        )
+    }
+
+    fn complete_and_sign_inner(
         mut self,
         signer_identity: &UserIdentity,
         details: Option<PublicProfile>,
         voucher_id: &str,
         init_t_id: &str,
+        time_bounds: Option<(&str, &str)>,
     ) -> Result<Self, VoucherCoreError> {
         let role = self.signature.role.as_str();
         if role.is_empty() || role.trim() != role || role.eq_ignore_ascii_case("creator") {
@@ -524,7 +558,68 @@ impl DetachedSignature {
         }
 
         // Reset cryptographic fields and determine timestamp uniformly
-        let signature_time = get_current_timestamp();
+        let signature_time = if let Some((creation_date, valid_until)) = time_bounds {
+            let now = crate::services::utils::now_utc();
+            let creation_dt = crate::services::utils::parse_rfc3339_utc(creation_date)?;
+            let valid_until_dt = crate::services::utils::parse_rfc3339_utc(valid_until)?;
+            if now > valid_until_dt {
+                return Err(VoucherCoreError::Validation(
+                    crate::error::ValidationError::InvalidTimeOrder {
+                        entity: "DetachedSignature".to_string(),
+                        id: voucher_id.to_string(),
+                        time1: now.to_rfc3339(),
+                        time2: valid_until.to_string(),
+                    },
+                ));
+            }
+            let sig_dt = if now <= creation_dt {
+                let skew_secs = creation_dt.signed_duration_since(now).num_seconds();
+                if skew_secs > crate::services::utils::MAX_FUTURE_GRACE_PERIOD_SECONDS {
+                    return Err(VoucherCoreError::Validation(
+                        crate::error::ValidationError::InvalidTimeOrder {
+                            entity: "DetachedSignature".to_string(),
+                            id: voucher_id.to_string(),
+                            time1: creation_date.to_string(),
+                            time2: now.to_rfc3339(),
+                        },
+                    ));
+                }
+                let clamped = creation_dt + chrono::Duration::milliseconds(1);
+                if clamped > valid_until_dt {
+                    return Err(VoucherCoreError::Validation(
+                        crate::error::ValidationError::InvalidTimeOrder {
+                            entity: "DetachedSignature".to_string(),
+                            id: voucher_id.to_string(),
+                            time1: clamped.to_rfc3339(),
+                            time2: valid_until.to_string(),
+                        },
+                    ));
+                }
+                clamped
+            } else {
+                now
+            };
+            let mut formatted = sig_dt.to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+            if let Ok(parsed) = crate::services::utils::parse_rfc3339_utc(&formatted)
+                && parsed < creation_dt
+            {
+                let bumped = creation_dt + chrono::Duration::milliseconds(1);
+                if bumped > valid_until_dt {
+                    return Err(VoucherCoreError::Validation(
+                        crate::error::ValidationError::InvalidTimeOrder {
+                            entity: "DetachedSignature".to_string(),
+                            id: voucher_id.to_string(),
+                            time1: bumped.to_rfc3339(),
+                            time2: valid_until.to_string(),
+                        },
+                    ));
+                }
+                formatted = bumped.to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+            }
+            formatted
+        } else {
+            get_current_timestamp()
+        };
         self.signature.signature_time = signature_time;
         let signature_id = self.signature.calculate_signature_id(init_t_id)?;
         let digital_signature = crate::services::crypto::sign_ed25519_domain(

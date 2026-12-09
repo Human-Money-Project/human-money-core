@@ -147,8 +147,12 @@ impl AppService {
         let pre_budget = tx.pre_budget_snapshot();
         let res = (|| -> Result<(), Error> {
             storage.commit_wallet_atomic(wallet, identity, auth)?;
-            crate::storage::seal_service::SealService::persist_seal_for_wallet_state(
-                storage, identity, auth, wallet,
+            crate::storage::seal_service::SealService::persist_seal_for_wallet_state_with_policy(
+                storage,
+                identity,
+                auth,
+                wallet,
+                crate::storage::seal_service::SealTimestampPolicy::AlwaysPreserve,
             )?;
             storage.verify_scope_snapshot_budget(&scope, budget, pre_budget)?;
             tx.commit(storage)?;
@@ -158,9 +162,6 @@ impl AppService {
                     "Non-sealed tier persistence failed after lifecycle commit: {}",
                     e
                 );
-            }
-            if !wallet.is_clock_drift_detected() {
-                wallet.last_seal_timestamp = Some(crate::services::utils::now_utc());
             }
             Ok(())
         })();
@@ -429,20 +430,33 @@ impl AppService {
                 }
 
                 fs::rename(&staging_path, &profile_path)?;
-                let committed_storage = FileStorage::new(profile_path.clone());
-                committed_storage.sync_directory(&self.base_storage_path)?;
-                committed_storage.lock()?;
+                let mut committed_to_index = false;
+                let commit_result = (|| -> Result<FileStorage, Error> {
+                    let committed_storage = FileStorage::new(profile_path.clone());
+                    committed_storage.sync_directory(&self.base_storage_path)?;
+                    committed_storage.lock()?;
 
-                current_profiles.push(ProfileInfo {
-                    profile_name: profile_name.to_string(),
-                    folder_name,
-                });
-                let updated_index = serde_json::to_string_pretty(&current_profiles)?;
-                FileStorage::new(self.base_storage_path.clone())
-                    .write_atomic(PROFILES_INDEX_FILE, updated_index.as_bytes())?;
+                    current_profiles.push(ProfileInfo {
+                        profile_name: profile_name.to_string(),
+                        folder_name,
+                    });
+                    let updated_index = serde_json::to_string_pretty(&current_profiles)?;
+                    FileStorage::new(self.base_storage_path.clone())
+                        .write_atomic(PROFILES_INDEX_FILE, updated_index.as_bytes())?;
+                    committed_to_index = true;
 
-                committed_storage.remove_durable(".creating")?;
-                Ok(committed_storage)
+                    committed_storage.remove_durable(".creating")?;
+                    Ok(committed_storage)
+                })();
+                match commit_result {
+                    Ok(committed_storage) => Ok(committed_storage),
+                    Err(err) => {
+                        if !committed_to_index {
+                            let _ = fs::remove_dir_all(&profile_path);
+                        }
+                        Err(err)
+                    }
+                }
             })
         })();
 
@@ -451,11 +465,6 @@ impl AppService {
             Err(err) => {
                 drop(storage);
                 let _ = fs::remove_dir_all(&staging_path);
-                if fs::symlink_metadata(profile_path.join(".creating"))
-                    .is_ok_and(|m| m.file_type().is_file())
-                {
-                    let _ = fs::remove_dir_all(&profile_path);
-                }
                 return Err(err);
             }
         };
@@ -541,6 +550,11 @@ impl AppService {
 
         // Acquire lock
         storage.lock()?;
+        if fs::symlink_metadata(storage.user_storage_path.join(".creating"))
+            .is_ok_and(|m| m.file_type().is_file())
+        {
+            let _ = storage.remove_durable(".creating");
+        }
         login_guard.keep_session_lock();
         storage.adopt_session_lock();
         drop(login_guard);
@@ -1160,6 +1174,11 @@ impl AppService {
         )?;
 
         storage.lock()?;
+        if fs::symlink_metadata(storage.user_storage_path.join(".creating"))
+            .is_ok_and(|m| m.file_type().is_file())
+        {
+            let _ = storage.remove_durable(".creating");
+        }
         login_guard.keep_session_lock();
         storage.adopt_session_lock();
         drop(login_guard);
@@ -1656,8 +1675,9 @@ impl AppService {
         let wallet_lock = WalletLockGuard::new(&storage)?;
         let auth = AuthMethod::Password(password);
 
-        // 2. Verify password against encrypted wallet files on disk.
-        let _ = Wallet::load(&storage, &auth, "password_check".to_string()).map_err(|e| {
+        // 2. Verify password against encrypted profile container only (#5: allow deleting a
+        // profile whose non-profile wallet files are corrupt while remaining fail-closed on auth).
+        let _ = storage.load_profile_user_id(&auth).map_err(|e| {
             Error::Crypto(format!(
                 "Password verification failed (check password): {}",
                 e
@@ -1783,11 +1803,10 @@ impl AppService {
         let storage = FileStorage::new(profile_path);
         let auth = AuthMethod::Password(password);
 
-        // Try to load the wallet to get the identity.
-        let (_, identity) = Wallet::load(&storage, &auth, "password_check".to_string())
-            .map_err(|e| Error::Crypto(format!("Password verification failed: {}", e)))?;
-
-        Ok(identity.user_id.clone())
+        // Decrypt only `profile.enc` to verify credentials and obtain the identity ID (#5).
+        storage.load_profile_user_id(&auth).map_err(|e| {
+            Error::Crypto(format!("Password verification failed: {}", e))
+        })
     }
 
     /// Loads the event history of the wallet (BFF query).
