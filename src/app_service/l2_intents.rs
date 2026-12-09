@@ -635,32 +635,43 @@ impl AppService {
                         &hop_tx,
                         verification_voucher.non_redeemable_test_voucher,
                     );
-                    let mut matching_descendants: Vec<String> = wallet
+                    let mut matching_descendants: Vec<(String, String)> = wallet
                         .voucher_store
                         .vouchers
                         .iter()
-                        .filter(|(k, inst)| {
-                            *k != local_id
-                                && inst.voucher.non_redeemable_test_voucher
-                                    == verification_voucher.non_redeemable_test_voucher
-                                && inst.voucher.transactions.iter().enumerate().any(|(pos, t)| {
-                                    (t.t_id == hop_tx.t_id
+                        .filter_map(|(k, inst)| {
+                            if *k == local_id
+                                || inst.voucher.non_redeemable_test_voucher
+                                    != verification_voucher.non_redeemable_test_voucher
+                            {
+                                return None;
+                            }
+                            let matched_tid =
+                                inst.voucher.transactions.iter().enumerate().find_map(|(pos, t)| {
+                                    let same_fork = t.t_id == hop_tx.t_id
                                         || (target_fk.is_some()
                                             && crate::services::conflict_manager::fork_key_for_transaction(
                                                 t,
                                                 inst.voucher.non_redeemable_test_voucher,
-                                            ) == target_fk))
+                                            ) == target_fk);
+                                    if same_fork
+                                        && t.t_id != branch_child
                                         && !wallet.is_hop_locally_final(&inst.voucher, pos)
-                                })
+                                    {
+                                        Some(t.t_id.clone())
+                                    } else {
+                                        None
+                                    }
+                                })?;
+                            Some((k.clone(), matched_tid))
                         })
-                        .map(|(k, _)| k.clone())
                         .collect();
-                    matching_descendants.sort();
-                    for desc_lid in matching_descendants {
+                    matching_descendants.sort_by(|a, b| a.0.cmp(&b.0));
+                    for (desc_lid, matched_tid) in matching_descendants {
                         quarantine_for_conflict(
                             wallet,
                             &desc_lid,
-                            &hop_tx.t_id,
+                            &matched_tid,
                             q_reason.clone(),
                             false,
                         );
@@ -3373,6 +3384,164 @@ mod tests {
         assert!(
             matches!(sibling_status, crate::VoucherStatus::Quarantined { .. }),
             "H2: unfinalized sibling sharing ancestor hop with Tier-1 ConflictSeen must be quarantined, got: {sibling_status:?}"
+        );
+    }
+
+    #[test]
+    fn h2_fork_key_tier1_conflict_quarantines_distinct_tid_loser_and_spares_l2_winner() {
+        let dir = tempdir().unwrap();
+        let (mut app, keys, manifest, standards) = intent_fixture(dir.path());
+        let root_lid = app
+            .with_wallet(|w| w.voucher_store.vouchers.keys().next().cloned())
+            .unwrap()
+            .unwrap();
+        let root_v = app
+            .with_wallet(|w| w.voucher_store.vouchers[&root_lid].voucher.clone())
+            .unwrap();
+
+        // Branch T_A: Split root 100 -> 40 Bob + 60 change1, abandon quorum so hop 1 stays unfinalized,
+        // then create an L2SendIntent spending change1 -> Charlie.
+        app.create_transfer_bundle_with_l2_intents(
+            crate::wallet::types::MultiTransferRequest::new(
+                ACTORS.bob.identity.user_id.clone(),
+                vec![crate::wallet::types::SourceTransfer {
+                    local_instance_id: root_lid,
+                    amount_to_send: "40.00".into(),
+                }],
+            ),
+            &standards,
+            None,
+            Some("pw"),
+            0,
+        )
+        .unwrap();
+        let change1_lid = app
+            .with_wallet(|w| {
+                w.voucher_store
+                    .vouchers
+                    .values()
+                    .find(|i| i.status == crate::VoucherStatus::Active)
+                    .unwrap()
+                    .local_instance_id
+                    .clone()
+            })
+            .unwrap();
+        let intent1_id = app
+            .with_wallet(|w| w.profile.l2_send_intents.keys().next().unwrap().clone())
+            .unwrap();
+        app.abandon_dead_quorum_l2_intent(&intent1_id, 50, Some("pw"))
+            .unwrap();
+
+        let change1_v = app
+            .with_wallet(|w| w.voucher_store.vouchers[&change1_lid].voucher.clone())
+            .unwrap();
+
+        // Build competing L2 winner T_C (Tier-1 unreadable AEAD so tier2_fp == None).
+        let root_hk = crate::test_utils::derive_holder_key(&root_v, &ACTORS.alice.identity.signing_key);
+        let mut comp_entry = build_valid_competing_entry_for_slot(
+            &root_v,
+            1,
+            &root_hk,
+            &ACTORS.alice.identity,
+            "55.00",
+            None,
+            &standards,
+        );
+        comp_entry.encrypted_payload[0] ^= 0xFF;
+        let poisoned_co = humoco_proto::CausalOutputProof {
+            anchor_id: manifest.rev1_anchor_id().unwrap(),
+            slot: comp_entry.slot,
+            parent_slot: comp_entry.parent_slot,
+            output_branch: comp_entry.output_branch,
+            depth: comp_entry.depth,
+            child_lock: comp_entry.child_lock,
+            sender_pubkey: comp_entry.sender_pubkey,
+            receiver_pubkey_hash: comp_entry.receiver_pubkey_hash,
+            change_pubkey_hash: comp_entry.change_pubkey_hash,
+            encrypted_payload_hash: humoco_proto::hash_encrypted_payload(&comp_entry.encrypted_payload),
+            causal_sig: [0; 64],
+        };
+        comp_entry.causal_sig = root_hk.sign(&poisoned_co.digest().unwrap()).to_bytes();
+        let winner_tid_c = bs58::encode(comp_entry.child_lock).into_string();
+        let loser_tid_b = bs58::encode([0x9B; 32]).into_string();
+        assert_ne!(change1_v.transactions[1].t_id, loser_tid_b);
+        assert_ne!(winner_tid_c, loser_tid_b);
+
+        // Construct distinct-t_id losing branch T_B and L2 winning branch T_C sharing T_A's ForkKey.
+        let mut v_loser_b = change1_v.clone();
+        v_loser_b.transactions[1].t_id = loser_tid_b.clone();
+        let mut v_winner_c = change1_v;
+        v_winner_c.transactions[1].t_id = winner_tid_c;
+
+        let loser_b_lid = format!("{change1_lid}-fork-loser-b");
+        let winner_c_lid = format!("{change1_lid}-fork-winner-c");
+        app.with_transactional_mut(Some("pw"), |wallet, _, _, _| {
+            wallet.add_voucher_instance(loser_b_lid.clone(), v_loser_b.clone(), crate::VoucherStatus::Active);
+            wallet.add_voucher_instance(winner_c_lid.clone(), v_winner_c.clone(), crate::VoucherStatus::Active);
+            TransactionOutcome::Commit(())
+        })
+        .unwrap();
+
+        app.create_transfer_bundle_with_l2_intents(
+            crate::wallet::types::MultiTransferRequest::new(
+                ACTORS.charlie.identity.user_id.clone(),
+                vec![crate::wallet::types::SourceTransfer {
+                    local_instance_id: change1_lid.clone(),
+                    amount_to_send: "20.00".into(),
+                }],
+            ),
+            &standards,
+            None,
+            Some("pw"),
+            0,
+        )
+        .unwrap();
+
+        let nonce = [0x56; 32];
+        let lp0 = keys[0].verifying_key().to_bytes();
+        let mut c0 = LockReceipt {
+            kind: LockReceiptKind::ConflictSeen,
+            lock_pub: lp0,
+            bucket: derive_bucket(&manifest.rev1_anchor_id().unwrap(), &lp0),
+            slot: comp_entry.slot,
+            child_lock: comp_entry.child_lock,
+            entry_hash: comp_entry.entry_hash().unwrap(),
+            retain_until_quarter: manifest.retain_until_quarter,
+            manifest_revision: manifest.revision,
+            write_seq: 0,
+            bucket_head: [0x11; 32],
+            recipient_nonce: nonce,
+            sig: [0; 64],
+        };
+        c0.sig = keys[0].sign(&c0.digest()).to_bytes();
+
+        let (res, _) = app
+            .record_intent_server_receipts(
+                &change1_lid,
+                &nonce,
+                &[c0],
+                &[comp_entry],
+                0,
+                500,
+                Some("pw"),
+            )
+            .unwrap();
+        assert!(matches!(res, Some(IntentTerminalResolution::Conflicted { .. })));
+
+        let loser_status = app
+            .with_wallet(|w| w.voucher_store.vouchers[&loser_b_lid].status.clone())
+            .unwrap();
+        assert!(
+            matches!(loser_status, crate::VoucherStatus::Quarantined { .. }),
+            "H2 ReCheck: distinct-t_id losing branch T_B sharing ForkKey must be quarantined, got: {loser_status:?}"
+        );
+        let winner_status = app
+            .with_wallet(|w| w.voucher_store.vouchers[&winner_c_lid].status.clone())
+            .unwrap();
+        assert_eq!(
+            winner_status,
+            crate::VoucherStatus::Active,
+            "H2 ReCheck: L2 winning branch T_C must stay Active, got: {winner_status:?}"
         );
     }
 
