@@ -9,7 +9,6 @@ use crate::wallet::Wallet;
 use crate::wallet::instance::VoucherStatus;
 use crate::wallet::types::CreateBundleResult;
 use rust_decimal::Decimal;
-use std::str::FromStr;
 
 impl Wallet {
     /// Creates a guarantor claim (`t_type = "claim"`) bundle for `amount_to_claim` addressed to
@@ -78,7 +77,13 @@ impl Wallet {
             standard_definition,
             Some(&revealed_pub_hash),
         )?;
-        let claim_dec = Decimal::from_str(amount_to_claim)?;
+        let claim_dec =
+            crate::services::voucher_validation::parse_canonical_decimal_amount(amount_to_claim)
+                .map_err(|e| {
+                    crate::Error::Wallet(crate::error::WalletError::InvalidAmount {
+                        reason: e.to_string(),
+                    })
+                })?;
         if claim_dec <= Decimal::ZERO {
             return Err(crate::Error::Wallet(
                 crate::error::WalletError::InvariantViolation {

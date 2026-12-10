@@ -42,6 +42,14 @@ impl Wallet {
             .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
     }
 
+    /// Monotonic UTC floor (`max(now_utc(), last_seal_timestamp)`) for assigning
+    /// retention deadlines to newly recorded proofs so a temporary backward RTC jump
+    /// cannot backdate a 5-year proof into immediate post-NTP deletion (#12).
+    pub(crate) fn monotonic_retention_now(&self) -> DateTime<Utc> {
+        let now = crate::services::utils::now_utc();
+        self.last_seal_timestamp.map_or(now, |seal| now.max(seal))
+    }
+
     /// Removes expired/invalid traces from the discardable offline gossip cache.
     pub fn cleanup_expired_fingerprints(&mut self) -> usize {
         let Some(now) = self.conservative_cleanup_now() else {
@@ -110,9 +118,41 @@ impl Wallet {
             .l2_finalized_hops
             .retain(|init_tid, _| active_init_ids.contains(init_tid.as_str()));
 
-        // 3. Clean up old double-spend proofs
+        // 3. Clean up old double-spend proofs (preserving manual `local_override` and proofs
+        // still referenced by any unpruned `Quarantined` voucher in `voucher_store`).
+        let quarantined: Vec<(&crate::models::voucher::Voucher, Option<&str>)> = self
+            .voucher_store
+            .vouchers
+            .values()
+            .filter_map(|inst| match &inst.status {
+                VoucherStatus::Quarantined { conflict_tx_id, .. } => {
+                    Some((&inst.voucher, conflict_tx_id.as_deref()))
+                }
+                _ => None,
+            })
+            .collect();
         let before_proofs = self.proof_store.proofs.len();
         self.proof_store.proofs.retain(|_, entry| {
+            if entry.local_override {
+                return true;
+            }
+            if quarantined.iter().any(|(v, ctx_id)| {
+                ctx_id.is_some_and(|tid| {
+                    entry
+                        .proof
+                        .conflicting_transactions
+                        .iter()
+                        .any(|t| t.t_id == tid)
+                }) || v.transactions.iter().any(|tx| {
+                    conflict_manager::tx_matches_proof_fork(
+                        tx,
+                        v.non_redeemable_test_voucher,
+                        &entry.proof,
+                    )
+                })
+            }) {
+                return true;
+            }
             let retention_ts = DateTime::parse_from_rfc3339(&entry.proof.deletable_at)
                 .map(|dt| dt.with_timezone(&Utc))
                 .ok()
@@ -213,7 +253,8 @@ impl Wallet {
                 .filter(|(k, _)| !live_anchors.contains(*k))
                 .min_by(|(ka, ma), (kb, mb)| {
                     ma.issued_at_ms
-                        .cmp(&mb.issued_at_ms)
+                        .min(now_ms)
+                        .cmp(&mb.issued_at_ms.min(now_ms))
                         .then_with(|| ka.cmp(kb))
                 })
                 .map(|(k, _)| k.clone())

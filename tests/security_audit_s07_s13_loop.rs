@@ -1105,6 +1105,7 @@ mod s07_s13_open_points_regressions {
                     root_valid_until_ms: 200,
                     collected_receipts: vec![],
                     created_change_local_id: None,
+                    excluded_equivocating_pubs: vec![],
                     terminal_resolution: Some(IntentTerminalResolution::Conflicted {
                         resolved_at_ms: 10,
                         observed_child: "aa".repeat(32),

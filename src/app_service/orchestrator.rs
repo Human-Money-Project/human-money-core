@@ -889,7 +889,11 @@ impl TransactionOrchestrator {
             .iter()
             .map(|ev| ev.timestamp.format("%Y_%m").to_string())
             .collect();
-        event_months.insert(chrono::Utc::now().format("%Y_%m").to_string());
+        event_months.insert(
+            crate::services::utils::now_utc()
+                .format("%Y_%m")
+                .to_string(),
+        );
         if let Ok(ts_dt) =
             chrono::DateTime::parse_from_rfc3339(&crate::services::utils::get_current_timestamp())
         {

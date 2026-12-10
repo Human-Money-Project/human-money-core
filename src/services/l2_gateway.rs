@@ -2480,7 +2480,8 @@ fn effective_trusted_servers_for_entries(
 ) -> Vec<LockPubKey> {
     let creator_id = voucher.creator_profile.id.as_deref();
     let has_trusted_guarantor = voucher.signatures.iter().any(|s| {
-        s.role == "guarantor"
+        crate::models::signature::KnownSignatureRole::parse(&s.role)
+            == Some(crate::models::signature::KnownSignatureRole::Guarantor)
             && policy
                 .trusted_guarantor_ids
                 .iter()
@@ -2512,7 +2513,16 @@ pub fn effective_trusted_servers_for_voucher(
     manifest: &AnchorManifest,
     policy: CheckoutTrustPolicy<'_>,
 ) -> Vec<LockPubKey> {
-    effective_trusted_servers_for_entries(voucher, &manifest.servers, policy)
+    let reduced = manifest.has_reduced_cosigner_protection().unwrap_or(true);
+    let effective_policy = if reduced {
+        CheckoutTrustPolicy {
+            trusted_guarantor_ids: &[],
+            ..policy
+        }
+    } else {
+        policy
+    };
+    effective_trusted_servers_for_entries(voucher, &manifest.servers, effective_policy)
 }
 
 /// Derives the root-slot identifier `[u8; 32]` from a voucher's `init` transaction and `anchor_id`.
@@ -2986,16 +2996,13 @@ pub fn evaluate_voucher_chain_checkout(
             child_lock: hex::encode(hop.child_lock),
             entry_hash: hex::encode(hop.expected_entry_hash),
         };
-        if let Some(existing) = already_finalized_hops.and_then(|m| m.get(&slot_hex)) {
-            if *existing != expected_finalized {
-                return L2ProcessingOutcome::Quarantined {
-                    reason: "hop mismatches locally Green-finalized entry_hash or child_lock"
-                        .to_string(),
-                };
-            }
-            if !is_target {
-                continue;
-            }
+        if let Some(existing) = already_finalized_hops.and_then(|m| m.get(&slot_hex))
+            && *existing != expected_finalized
+        {
+            return L2ProcessingOutcome::Quarantined {
+                reason: "hop mismatches locally Green-finalized entry_hash or child_lock"
+                    .to_string(),
+            };
         }
 
         let hop_ds_tag = voucher

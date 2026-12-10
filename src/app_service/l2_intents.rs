@@ -337,7 +337,11 @@ impl AppService {
                 type ReceiptWritePair = ([u8; 32], [u8; 32]);
                 let mut seen_by_pub_slot_rev: HashMap<ReceiptSlotRevKey, ReceiptWritePair> =
                     HashMap::new();
-                let mut bad = HashSet::new();
+                let mut bad: HashSet<humoco_proto::LockPubKey> = intent_snapshot
+                    .excluded_equivocating_pubs
+                    .iter()
+                    .copied()
+                    .collect();
                 for r in &combined {
                     if r.kind != LockReceiptKind::FirstWrite || !r.verify_signature() {
                         continue;
@@ -537,9 +541,13 @@ impl AppService {
                     resolved_at_ms: now_ms,
                     observed_child: observed_child.clone(),
                 };
+                let mut excluded_sorted: Vec<humoco_proto::LockPubKey> =
+                    equivocating_pubs.into_iter().collect();
+                excluded_sorted.sort_unstable();
                 if let Some(intent_mut) = wallet.profile.l2_send_intents.get_mut(local_id) {
                     intent_mut.manifest = intent_snapshot.manifest.clone();
                     intent_mut.collected_receipts = combined;
+                    intent_mut.excluded_equivocating_pubs = excluded_sorted;
                     intent_mut.terminal_resolution = Some(res.clone());
                 }
                 let quarantine_for_conflict =
@@ -717,13 +725,15 @@ impl AppService {
                         .map(|e| bs58::encode(e.child_lock).into_string())
                 });
             if let Some(init_t_id) = init_t_id_for_qc {
-                let _ = wallet.merge_and_prune_l2_receipts(
+                if let Err(err) = wallet.merge_and_prune_l2_receipts(
                     &init_t_id,
                     &deduped,
                     &intent_snapshot.manifest,
                     &intent_snapshot.anchor_id,
                     Some(&intent_slots),
-                );
+                ) {
+                    return TransactionOutcome::Rollback(err);
+                }
                 // #7: When full N-of-N active committee members confirm `target_entry`, record
                 // it directly in Pool 2 (`l2_finalized_hops`) so restored own split-change hops
                 // already carry Pool-2 finality without waiting to receive an external bundle.
@@ -744,9 +754,13 @@ impl AppService {
                 }
             }
 
+            let mut excluded_sorted: Vec<humoco_proto::LockPubKey> =
+                equivocating_pubs.into_iter().collect();
+            excluded_sorted.sort_unstable();
             if let Some(intent_mut) = wallet.profile.l2_send_intents.get_mut(local_id) {
                 intent_mut.manifest = intent_snapshot.manifest;
                 intent_mut.collected_receipts = deduped;
+                intent_mut.excluded_equivocating_pubs = excluded_sorted;
                 intent_mut.terminal_resolution = terminal.clone();
             }
             TransactionOutcome::Commit((terminal, equiv_proof))
@@ -3028,6 +3042,7 @@ mod tests {
                     root_valid_until_ms: 9_999_999_999_000,
                     collected_receipts: vec![],
                     created_change_local_id: None,
+                    excluded_equivocating_pubs: vec![],
                     terminal_resolution: None,
                 },
             );

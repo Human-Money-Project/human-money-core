@@ -49,6 +49,9 @@ pub struct L2SendIntent {
     pub collected_receipts: Vec<LockReceipt>,
     /// Local instance ID of any split-change voucher created during this transfer.
     pub created_change_local_id: Option<String>,
+    /// Committee keys that self-equivocated during earlier attempts of this intent (#10).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_equivocating_pubs: Vec<LockPubKey>,
     /// Terminal completion state once finalized.
     pub terminal_resolution: Option<IntentTerminalResolution>,
 }

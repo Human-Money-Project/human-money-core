@@ -1326,7 +1326,7 @@ mod tests {
             Some(data_dir),
             Some(std_dir),
             Some(pw.to_string()),
-            None,
+            Some("test-id".to_string()),
             true,
             false,
         );
@@ -1433,7 +1433,7 @@ mod tests {
             Some(data_dir),
             Some(std_dir),
             Some(pw.to_string()),
-            None,
+            Some("test-id".to_string()),
             true,
             false,
         );

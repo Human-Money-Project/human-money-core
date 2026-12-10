@@ -491,6 +491,53 @@ impl AppService {
         )
     }
 
+    /// Verifies signed L2 `LockReceipt`s (`0..=k`) for an offline-quarantined voucher under
+    /// `CheckoutTrustPolicy` and records Pool-2 `l2_finalized_hops` ONLY when `Confirmed` (#7).
+    #[allow(clippy::too_many_arguments)]
+    pub fn confirm_quarantined_voucher_chain_l2(
+        &mut self,
+        local_instance_id: &str,
+        manifest: &AnchorManifest,
+        expected_recipient_nonce: &[u8; 32],
+        receipts: &[humoco_proto::LockReceipt],
+        competing_entries: &[humoco_proto::LockEntry],
+        base_trusted_keys: &[humoco_proto::LockPubKey],
+        independently_pinned_creator_keys: &[humoco_proto::LockPubKey],
+        trusted_guarantor_ids: &[String],
+        password: Option<&str>,
+    ) -> Result<crate::models::layer2_api::L2ProcessingOutcome, Error> {
+        self.require_access_mode(AccessMode::ReceiveOnly, password)?;
+        let local_id = local_instance_id.to_string();
+        let policy_base = base_trusted_keys.to_vec();
+        let policy_pinned = independently_pinned_creator_keys.to_vec();
+        let policy_guarantors = trusted_guarantor_ids.to_vec();
+        TransactionOrchestrator::execute_with_policy(
+            self,
+            password,
+            ReloadPolicy::VoucherReconcile,
+            move |temp_wallet, identity, _storage, _auth| {
+                let policy = crate::services::l2_gateway::CheckoutTrustPolicy {
+                    merchant_id: &identity.user_id,
+                    base_trusted_keys: &policy_base,
+                    independently_pinned_creator_keys: &policy_pinned,
+                    trusted_guarantor_ids: &policy_guarantors,
+                };
+                match temp_wallet.confirm_quarantined_voucher_chain_l2(
+                    identity,
+                    &local_id,
+                    manifest,
+                    expected_recipient_nonce,
+                    receipts,
+                    competing_entries,
+                    policy,
+                ) {
+                    Ok(outcome) => TransactionOutcome::Commit(outcome),
+                    Err(e) => TransactionOutcome::Rollback(e),
+                }
+            },
+        )
+    }
+
     /// Evaluates goods release for a verified Sync Lock outcome under the Z01 fail-closed contract.
     pub fn evaluate_checkout_release(
         &self,

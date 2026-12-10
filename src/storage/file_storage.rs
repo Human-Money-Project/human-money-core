@@ -774,17 +774,11 @@ impl FileStorage {
         self.user_storage_path.join(PROFILE_FILE_NAME).exists()
     }
 
-    pub fn load_wallet(
+    fn load_profile_payload_and_key(
         &self,
         auth: &AuthMethod,
-    ) -> Result<(UserProfile, VoucherStore, UserIdentity), StorageError> {
-        // Recovery is performed by the guarded AppService entry points before loading.
-        // Reject malformed counters here as well; the counter does not select file versions.
-        self.read_generation()?;
-
+    ) -> Result<(ProfilePayload, Zeroizing<[u8; KEY_SIZE]>, ProfileStorageContainer), StorageError> {
         let profile_path = self.user_storage_path.join(PROFILE_FILE_NAME);
-        let store_path = self.user_storage_path.join(VOUCHER_STORE_FILE_NAME);
-
         let profile_container_bytes =
             read_file_if_exists(&profile_path)?.ok_or(StorageError::NotFound)?;
         let profile_container: ProfileStorageContainer =
@@ -818,7 +812,7 @@ impl FileStorage {
                 StorageError::InvalidFormat(format!("Failed to decrypt profile payload: {}", e))
             })?,
         );
-        let mut payload: ProfilePayload = serde_json::from_slice(&payload_bytes)
+        let payload: ProfilePayload = serde_json::from_slice(&payload_bytes)
             .map_err(|e| StorageError::InvalidFormat(e.to_string()))?;
 
         // Enforce authentic secondary scope binding if unlocking via secondary credentials.
@@ -834,6 +828,27 @@ impl FileStorage {
                 return Err(StorageError::AuthenticationFailed);
             }
         }
+        Ok((payload, file_key, profile_container))
+    }
+
+    /// Loads only `UserProfile` from `profile.enc`, tolerating corrupt `vouchers.enc` in sibling recovery (#3).
+    pub(crate) fn load_profile_only(&self, auth: &AuthMethod) -> Result<UserProfile, StorageError> {
+        self.read_generation()?;
+        let (mut payload, _, _) = self.load_profile_payload_and_key(auth)?;
+        Ok(std::mem::take(&mut payload.profile))
+    }
+
+    pub fn load_wallet(
+        &self,
+        auth: &AuthMethod,
+    ) -> Result<(UserProfile, VoucherStore, UserIdentity), StorageError> {
+        // Recovery is performed by the guarded AppService entry points before loading.
+        // Reject malformed counters here as well; the counter does not select file versions.
+        self.read_generation()?;
+
+        let store_path = self.user_storage_path.join(VOUCHER_STORE_FILE_NAME);
+        let (mut payload, file_key, profile_container) =
+            self.load_profile_payload_and_key(auth)?;
 
         // Unwrap the cryptographically isolated mnemonic vault ONLY for primary/mnemonic auth.
         let mut mnemonic_vault: MnemonicVaultPayload = match auth {
@@ -1495,9 +1510,9 @@ impl FileStorage {
         auth: &AuthMethod,
         wallet: &crate::wallet::Wallet,
     ) -> Result<(), StorageError> {
-        self.save_gossip_cache(auth, &wallet.gossip_cache)?;
-        self.save_witness_proofs(auth, &wallet.witness_proof_store)?;
-        Ok(())
+        let witness_res = self.save_witness_proofs(auth, &wallet.witness_proof_store);
+        let gossip_res = self.save_gossip_cache(auth, &wallet.gossip_cache);
+        witness_res.and(gossip_res)
     }
 
     fn reject_reserved_internal_blob_name(

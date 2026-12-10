@@ -886,26 +886,17 @@ impl AppService {
             locked_siblings.push((sib_storage, sib_guard));
         }
 
-        let voucher_ids_to_check = wallet.prepare_for_recovery_restore();
-        wallet.save(&mut storage, &identity, &auth)?;
-        storage.reset_password(&identity, new_local_password)?;
-        let merkle =
-            crate::models::seal::calculate_voucher_merkle_root(&wallet.voucher_store.vouchers);
-        let fp = crate::storage::seal_service::SealService::calculate_state_hash(
-            &wallet.own_fingerprints,
-        )?;
-        // Advance beyond the newest locally known epoch across locked siblings when restoring.
+        // #3: Read newer monotone facts (seal epochs, own_fingerprints, proof_store, witness_proof_store,
+        // l2_anchor_manifests) from same-identity siblings BEFORE prepare_for_recovery_restore / save / seal.
         let mut last_known_seal = payload.seal.clone();
         let mut last_known_chain = payload.seal_chain.clone();
         for (sib_storage, _) in &locked_siblings {
+            let mut sib_is_newer = false;
             match sib_storage.load_seal(&rec_auth) {
                 Ok(Some(record)) => {
                     if record.seal.payload.user_id == identity.user_id
                         && (record.seal.payload.epoch, record.seal.payload.tx_nonce)
-                            > (
-                                last_known_seal.payload.epoch,
-                                last_known_seal.payload.tx_nonce,
-                            )
+                            > (payload.seal.payload.epoch, payload.seal.payload.tx_nonce)
                     {
                         match record.seal.verify_integrity(
                             &identity.user_id,
@@ -913,8 +904,16 @@ impl AppService {
                             &record.seal.payload.instance_id,
                         ) {
                             Ok(SealValidationResult::Valid) => {
-                                last_known_seal = record.seal;
-                                last_known_chain = record.recent_seals;
+                                sib_is_newer = true;
+                                if (record.seal.payload.epoch, record.seal.payload.tx_nonce)
+                                    > (
+                                        last_known_seal.payload.epoch,
+                                        last_known_seal.payload.tx_nonce,
+                                    )
+                                {
+                                    last_known_seal = record.seal;
+                                    last_known_chain = record.recent_seals;
+                                }
                             }
                             Ok(other) => {
                                 log::warn!(
@@ -939,7 +938,147 @@ impl AppService {
                     );
                 }
             }
+
+            match sib_storage.load_own_fingerprints(&rec_auth) {
+                Ok(sib_fps) => {
+                    for (tag, fps) in sib_fps.history {
+                        let entry = wallet.own_fingerprints.history.entry(tag).or_default();
+                        for fp in fps {
+                            if crate::services::conflict_manager::verify_fingerprint_signature(&fp)
+                                && !entry.iter().any(|e| {
+                                    crate::services::conflict_manager::same_spend_evidence(e, &fp)
+                                })
+                            {
+                                entry.push(fp);
+                            }
+                        }
+                        crate::services::conflict_manager::sort_and_dedup_fingerprints(entry);
+                    }
+                }
+                Err(StorageError::AuthenticationFailed) | Err(StorageError::NotFound) => {}
+                Err(err) => {
+                    log::warn!(
+                        "[BackupRestore] Tolerating corrupt own_fingerprints in sibling: {err}"
+                    );
+                }
+            }
+
+            match sib_storage.load_proofs(&rec_auth) {
+                Ok(sib_proofs) => {
+                    for (_, sib_entry) in sib_proofs.proofs {
+                        let proof_id = sib_entry.proof.proof_id.clone();
+                        let sib_override = sib_entry.local_override;
+                        let sib_note = sib_entry.local_note.clone();
+                        if let Err(err) = wallet.insert_or_merge_local_proof(sib_entry, Some(&identity))
+                        {
+                            log::warn!(
+                                "[BackupRestore] Tolerating unmergeable proof '{}' in sibling: {:?}",
+                                proof_id,
+                                err
+                            );
+                            continue;
+                        }
+                        if sib_is_newer
+                            && sib_override
+                            && let Some(merged_entry) = wallet.proof_store.proofs.get_mut(&proof_id)
+                        {
+                            merged_entry.local_override = true;
+                            if sib_note.is_some() {
+                                merged_entry.local_note = sib_note;
+                            }
+                        }
+                    }
+                }
+                Err(StorageError::AuthenticationFailed) | Err(StorageError::NotFound) => {}
+                Err(err) => {
+                    log::warn!("[BackupRestore] Tolerating corrupt proof_store in sibling: {err}");
+                }
+            }
+
+            match sib_storage.load_witness_proofs(&rec_auth) {
+                Ok(sib_witness) => {
+                    for proof in sib_witness.entries {
+                        let _ = wallet.witness_proof_store.insert_live_witness(proof);
+                    }
+                }
+                Err(StorageError::AuthenticationFailed) | Err(StorageError::NotFound) => {}
+                Err(err) => {
+                    log::warn!(
+                        "[BackupRestore] Tolerating corrupt witness_proof_store in sibling: {err}"
+                    );
+                }
+            }
+
+            match sib_storage.load_profile_only(&rec_auth) {
+                Ok(sib_profile) if sib_profile.user_id == identity.user_id => {
+                    for (anchor_hex, sib_manifest) in sib_profile.l2_anchor_manifests {
+                        if let Ok(anchor_id) =
+                            humoco_proto::types::decode_hex_fixed::<32>(&anchor_hex)
+                        {
+                            let existing = wallet.profile.l2_anchor_manifests.get(&anchor_hex);
+                            match humoco_proto::AnchorManifest::merge_verified_pair(
+                                &anchor_id,
+                                existing,
+                                Some(&sib_manifest),
+                            ) {
+                                Ok(Some(merged)) => {
+                                    wallet
+                                        .profile
+                                        .l2_anchor_manifests
+                                        .insert(anchor_hex, merged);
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    log::warn!(
+                                        "[BackupRestore] Ignoring incompatible manifest '{}' in sibling: {err}",
+                                        anchor_hex
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(_)
+                | Err(StorageError::AuthenticationFailed)
+                | Err(StorageError::NotFound) => {}
+                Err(err) => {
+                    log::warn!("[BackupRestore] Tolerating corrupt profile in sibling: {err}");
+                }
+            }
         }
+
+        let mut voucher_ids_to_check = wallet.prepare_for_recovery_restore();
+        let pending_ids: Vec<String> = wallet
+            .voucher_store
+            .vouchers
+            .iter()
+            .filter_map(|(id, inst)| {
+                matches!(
+                    inst.status,
+                    crate::wallet::instance::VoucherStatus::PendingReconciliation { .. }
+                )
+                .then_some(id.clone())
+            })
+            .collect();
+        for id in pending_ids {
+            let spent_found = {
+                let voucher = &wallet.voucher_store.vouchers[&id].voucher;
+                wallet
+                    .find_verified_own_spend_evidence(voucher, &identity)?
+                    .is_some()
+            };
+            if spent_found {
+                wallet.update_voucher_status(&id, crate::wallet::instance::VoucherStatus::Archived);
+                voucher_ids_to_check.retain(|v_id| v_id != &id);
+            }
+        }
+        wallet.save(&mut storage, &identity, &auth)?;
+        storage.reset_password(&identity, new_local_password)?;
+        let merkle =
+            crate::models::seal::calculate_voucher_merkle_root(&wallet.voucher_store.vouchers);
+        let fp = crate::storage::seal_service::SealService::calculate_state_hash(
+            &wallet.own_fingerprints,
+        )?;
         let epoch = last_known_seal
             .payload
             .epoch
@@ -1864,6 +2003,7 @@ mod tests {
                     root_valid_until_ms: 2000,
                     collected_receipts: vec![],
                     created_change_local_id: None,
+                    excluded_equivocating_pubs: vec![],
                     terminal_resolution: None,
                 },
             );

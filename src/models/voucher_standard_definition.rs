@@ -25,7 +25,6 @@ use ed25519_dalek::{Signature, SigningKey};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
-use std::str::FromStr;
 
 pub const BUILTIN_MINUTO_V1_TOML: &str =
     include_str!("../../voucher_standards/minuto_v1/standard.toml");
@@ -543,11 +542,16 @@ impl VoucherStandardDefinition {
 
         // Fail-Fast validation for min_transfer_amount (AUDIT-WC-EABA-02)
         if let Some(min_str) = &self.immutable.features.min_transfer_amount {
-            let min_val = Decimal::from_str(min_str).map_err(|e| {
-                VoucherCoreError::Standard(StandardDefinitionError::InvalidMinTransferAmount(
-                    format!("Cannot parse min_transfer_amount '{}': {}", min_str, e),
-                ))
-            })?;
+            let min_val =
+                crate::services::voucher_validation::parse_canonical_decimal_amount(min_str)
+                    .map_err(|e| {
+                        VoucherCoreError::Standard(
+                            StandardDefinitionError::InvalidMinTransferAmount(format!(
+                                "Cannot parse min_transfer_amount '{}': {}",
+                                min_str, e
+                            )),
+                        )
+                    })?;
             if min_val <= Decimal::ZERO {
                 return Err(VoucherCoreError::Standard(
                     StandardDefinitionError::InvalidMinTransferAmount(format!(

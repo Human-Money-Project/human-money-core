@@ -1550,10 +1550,14 @@ impl AppService {
             &identity.user_id,
         )?;
 
-        // 2. Wrap conditional pending_events flush, handover seal, and integrity update in a scoped
+        // #4: Move active/expired/endorsed vouchers into PendingReconciliation and clear
+        // uncompleted L2 intents/checkouts on device handover, identically to restore/fork recovery.
+        let _ = wallet.prepare_for_recovery_restore();
+
+        // 2. Wrap wallet save, handover seal, and integrity update in a scoped
         // undo-journaled WalletTransaction.
         let initial_gen = storage.read_generation()?;
-        let needs_wallet_save = !wallet.pending_events.is_empty() || wallet.needs_lifecycle_persist;
+        let needs_wallet_save = true;
         let scope = if needs_wallet_save {
             let event_months: std::collections::BTreeSet<String> = wallet
                 .pending_events

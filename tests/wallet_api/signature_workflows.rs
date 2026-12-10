@@ -1915,8 +1915,9 @@ fn test_evaluate_signature_suitability_uses_caller_signer_details_snapshot() {
         setup_minuto_signing_pair(dir_c.path(), dir_g.path(), "pw");
     let minuto_toml = generate_signed_standard_toml("voucher_standards/minuto_v1/standard.toml");
 
-    // None MUST NOT falsely resolve the gender rule and MUST surface the real CEL
-    // NoSuchKey("details") fatal conflict matching an actual details:None signature.
+    // #16a: Under `has(s.details) &&`, None signer_details MUST NOT raise NoSuchKey("details")
+    // or resolve the gender rule from any hidden wallet profile; instead it yields 0 fatal
+    // conflicts and surfaces the gender gentle hint cleanly.
     let impact_none = svc_guarantor
         .evaluate_signature_suitability(&voucher, "guarantor", &minuto_toml, None)
         .unwrap();
@@ -1925,11 +1926,12 @@ fn test_evaluate_signature_suitability_uses_caller_signer_details_snapshot() {
         "None signer_details must not resolve gender rule from hidden wallet profile: {impact_none:?}"
     );
     assert!(
-        impact_none
-            .fatal_conflicts
-            .iter()
-            .any(|msg| msg.contains("NoSuchKey") && msg.contains("details")),
-        "None signer_details must surface the real CEL NoSuchKey(\"details\") conflict: {impact_none:?}"
+        impact_none.fatal_conflicts.is_empty(),
+        "#16a: None signer_details must not cause CEL NoSuchKey(\"details\") crash: {impact_none:?}"
+    );
+    assert!(
+        impact_none.gentle_hints.iter().any(|h| h.contains("gender")),
+        "#16a: None signer_details should surface gentle hint mentioning gender: {impact_none:?}"
     );
 
     // Explicit snapshot with gender="1" MUST resolve the Minuto male guarantor rule cleanly.

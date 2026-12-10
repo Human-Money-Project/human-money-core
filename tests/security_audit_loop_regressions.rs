@@ -2078,6 +2078,7 @@ fn audit_p1_l2_chunking_handles_over_64_offline_hops_within_256_depth() {
                 root_valid_until_ms: 1_900_000_000_000,
                 collected_receipts: Vec::new(),
                 created_change_local_id: None,
+                excluded_equivocating_pubs: Vec::new(),
                 terminal_resolution: None,
             },
         );

@@ -345,6 +345,26 @@ impl AppService {
                         .get(&anchor_hex)
                         .filter(|m| m.verify_anchor_id(&anchor_id).is_ok())
                         .cloned();
+                    // #9: Also include active incomplete checkout purchases for this anchor so
+                    // parallel checkouts on a brand-new anchor never split-brain revisions.
+                    let mut best_known = cached_manifest;
+                    for purchase in wallet.profile.l2_checkout_purchases.values() {
+                        if purchase.completed {
+                            continue;
+                        }
+                        for ctx in &purchase.contexts {
+                            if ctx.anchor_id == anchor_id
+                                && ctx.manifest.verify_anchor_id(&anchor_id).is_ok()
+                            {
+                                best_known = AnchorManifest::merge_verified_pair(
+                                    &anchor_id,
+                                    best_known.as_ref(),
+                                    Some(&ctx.manifest),
+                                )
+                                .map_err(|e| invalid(&format!("conflicting AnchorManifest: {e}")))?;
+                            }
+                        }
+                    }
                     if bundle.anchor_manifests.contains_key(&anchor_hex)
                         && bundle.anchor_manifest_for(&anchor_id).is_none()
                     {
@@ -353,7 +373,7 @@ impl AppService {
                     let sidecar_manifest = bundle.anchor_manifest_for(&anchor_id).cloned();
                     let merged = AnchorManifest::merge_verified_pair(
                         &anchor_id,
-                        cached_manifest.as_ref(),
+                        best_known.as_ref(),
                         sidecar_manifest.as_ref(),
                     )
                     .map_err(|e| invalid(&format!("conflicting AnchorManifest: {e}")))?
@@ -485,6 +505,24 @@ impl AppService {
                             .any(|v| v.voucher.layer2_anchor == Some(anchor_id));
                     if anchor_already_tracked && Some(&context.manifest) != cached_manifest {
                         tracked_propagations.insert(anchor_id, context.manifest.clone());
+                    }
+                    // #9: Upgrade any incomplete checkout purchase contexts on this anchor
+                    // even when the anchor is not yet cached in `l2_anchor_manifests`.
+                    for purchase in wallet.profile.l2_checkout_purchases.values_mut() {
+                        if purchase.completed {
+                            continue;
+                        }
+                        for ctx in &mut purchase.contexts {
+                            if ctx.anchor_id == anchor_id
+                                && let Ok(Some(upgraded)) = AnchorManifest::merge_verified_pair(
+                                    &anchor_id,
+                                    Some(&ctx.manifest),
+                                    Some(&context.manifest),
+                                )
+                            {
+                                ctx.manifest = upgraded;
+                            }
+                        }
                     }
                     contexts.push(context);
                 }

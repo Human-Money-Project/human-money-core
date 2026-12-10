@@ -178,7 +178,7 @@ fn build_rev2_rotation(
             rev1_manifest.servers[1].clone(),
             rev1_manifest.servers[2].clone(),
         ],
-        rev1_manifest.issued_at_ms + 1_000,
+        rev1_manifest.issued_at_ms / 1_000 + 1_000,
         cmig,
     )
     .unwrap();
@@ -194,7 +194,7 @@ fn build_rev2_rotation(
                 imported_state_hash: sh,
                 retain_until_quarter: retain_q,
                 lock_pub: sk.verifying_key().to_bytes(),
-                acked_at: rev1_manifest.issued_at_ms + 1_010,
+                acked_at: rev1_manifest.issued_at_ms / 1_000 + 1_010,
                 sig: [0; 64],
             };
             a.sig = sk.sign(&a.digest()).to_bytes();
@@ -206,7 +206,7 @@ fn build_rev2_rotation(
         .iter()
         .map(|sk| CommitteeSignature {
             lock_pub: sk.verifying_key().to_bytes(),
-            committed_at: rev1_manifest.issued_at_ms + 1_020,
+            committed_at: rev1_manifest.issued_at_ms / 1_000 + 1_020,
             sig: sk.sign(&cd).to_bytes(),
         })
         .collect();
@@ -961,6 +961,36 @@ fn setup_f5_rev2_finalized_bob(pw: &str, stds: &HashMap<String, String>) -> F5Fi
     );
     let slot1_hex = hex::encode(slot1);
     let eh2 = built_entry.entry_hash().unwrap();
+    // #1: Unsigned HTTP `GET` reconciliation on a foreign transfer hop must NOT pollute Pool-2 finality.
+    bob_app
+        .with_wallet(|w| {
+            assert!(w
+                .profile
+                .l2_finalized_hops
+                .get(&init_t_id)
+                .and_then(|m| m.get(&slot1_hex))
+                .is_none());
+        })
+        .unwrap();
+    // Pre-seed Pool-2 finality on Bob's wallet (as produced by a prior verified Green checkout)
+    // so `wave3_f5a` / `wave3_f5b` verify active-revision finality protection against stale Rev-1 QCs.
+    bob_app
+        .get_wallet_mut()
+        .unwrap()
+        .profile
+        .l2_finalized_hops
+        .entry(init_t_id.clone())
+        .or_default()
+        .insert(
+            slot1_hex.clone(),
+            human_money_core::FinalizedHopEntry {
+                child_lock: hex::encode(built_entry.child_lock),
+                entry_hash: hex::encode(eh2),
+            },
+        );
+    bob_app
+        .update_l2_anchor_manifest(rev2_manifest.clone(), Some(pw))
+        .unwrap();
     let rev2_finalized_before = bob_app
         .with_wallet(|w| {
             w.profile

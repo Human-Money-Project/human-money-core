@@ -217,6 +217,7 @@ fn k3_05_recovery_locks_vouchers_blocks_hard_locks_and_resets_keep_seal_intact()
                     root_valid_until_ms: 999_999_999_999,
                     collected_receipts: vec![],
                     created_change_local_id: None,
+                    excluded_equivocating_pubs: vec![],
                     terminal_resolution: None,
                 },
             );

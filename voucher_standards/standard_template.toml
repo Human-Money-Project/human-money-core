@@ -72,11 +72,11 @@ allowed_signature_roles = ["guarantor"]
 
 # -- Dynamic CEL rules (optional) --
 [immutable.custom_rules.gender_balance_male]
-expression = "Voucher.signatures.filter(s, s.role != 'creator' && has(s.details.gender) && s.details.gender == '1').size() == 1"
+expression = "Voucher.signatures.filter(s, s.role != 'creator' && has(s.details) && has(s.details.gender) && s.details.gender == '1').size() == 1"
 message = "According to ISO 5218, exactly one male (1) guarantor is required."
 
 [immutable.custom_rules.gender_balance_female]
-expression = "Voucher.signatures.filter(s, s.role != 'creator' && has(s.details.gender) && s.details.gender == '2').size() == 1"
+expression = "Voucher.signatures.filter(s, s.role != 'creator' && has(s.details) && has(s.details.gender) && s.details.gender == '2').size() == 1"
 message = "According to ISO 5218, exactly one female (2) guarantor is required."
 
 # =================================================================================

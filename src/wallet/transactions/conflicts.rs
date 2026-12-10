@@ -941,7 +941,7 @@ impl Wallet {
             return false;
         }
 
-        let now_nanos = chrono::Utc::now()
+        let now_nanos = crate::services::utils::now_utc()
             .timestamp_nanos_opt()
             .and_then(|n| u128::try_from(n).ok())
             .unwrap_or_default();

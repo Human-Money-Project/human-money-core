@@ -348,6 +348,33 @@ impl Wallet {
                     }
                     return Ok(VoucherReconciliationResult::AlreadySpent { successor_t_id });
                 }
+                if matches!(instance.status, VoucherStatus::Quarantined { .. }) {
+                    let require_full_committee = true;
+                    return match self.verify_confirmed_empty_slot(
+                        &instance.voucher,
+                        (responded_404, total_servers, threshold),
+                        anchor_manifest,
+                        false,
+                        require_full_committee,
+                    ) {
+                        Ok(())
+                            if self.can_heal_offline_quarantined_voucher(identity, &instance) =>
+                        {
+                            let next_status = if instance.voucher.is_expired(None) {
+                                VoucherStatus::Expired
+                            } else {
+                                VoucherStatus::Active
+                            };
+                            self.update_voucher_status(&local_id, next_status);
+                            Ok(VoucherReconciliationResult::UnspentSafe)
+                        }
+                        Ok(()) => Ok(VoucherReconciliationResult::Inconclusive {
+                            reason: "Quarantined voucher does not satisfy all authoritative L2 healing invariants"
+                                .to_string(),
+                        }),
+                        Err(reason) => Ok(VoucherReconciliationResult::Inconclusive { reason }),
+                    };
+                }
                 let pending_restore = match &instance.status {
                     VoucherStatus::PendingReconciliation { restore_status, .. } => {
                         Some(restore_status.clone())
@@ -512,7 +539,7 @@ impl Wallet {
         anchor_manifest: Option<&AnchorManifest>,
         pow_base_bits: u32,
     ) -> Result<VoucherReconciliationResult, VoucherCoreError> {
-        let (_local_id, instance) = {
+        let (local_id, instance) = {
             let (k, v) = self.find_voucher_instance_deterministic(voucher_id_or_local_id)?;
             (k.to_string(), v.clone())
         };
@@ -744,7 +771,10 @@ impl Wallet {
                         ),
                     ));
                 }
-                if let Some(init_tx) = instance.voucher.transactions.first() {
+                if self.unfinalized_own_split_change_hop_index(identity, &local_id)
+                    == Some(hop_index)
+                    && let Some(init_tx) = instance.voucher.transactions.first()
+                {
                     let mut finalized_map = std::collections::BTreeMap::new();
                     finalized_map.insert(
                         hex::encode(entry.slot),
@@ -758,6 +788,149 @@ impl Wallet {
             }
             Ok(VoucherReconciliationResult::UnspentSafe)
         }
+    }
+
+    fn can_heal_offline_quarantined_voucher(
+        &self,
+        identity: &UserIdentity,
+        inst: &crate::wallet::instance::VoucherInstance,
+    ) -> bool {
+        if inst.voucher.layer2_anchor.is_none() {
+            return false;
+        }
+        if !matches!(
+            inst.status,
+            VoucherStatus::Quarantined {
+                conflict_tx_id: Some(_),
+                ..
+            }
+        ) {
+            return false;
+        }
+        if inst.voucher.transactions.len() < 2
+            || inst
+                .voucher
+                .transactions
+                .iter()
+                .any(|tx| matches!(tx.t_type.as_str(), "redeem" | "claim"))
+        {
+            return false;
+        }
+        if !(0..inst.voucher.transactions.len()).all(|pos| self.is_hop_locally_final(&inst.voucher, pos))
+        {
+            return false;
+        }
+        if self.assert_no_upstream_conflict(&inst.voucher).is_err() {
+            return false;
+        }
+        self.rederive_secret_seed(&inst.voucher, identity).is_ok()
+    }
+
+    /// Cryptographically verifies signed L2 `LockReceipt`s (`0..=k`) for an offline-quarantined
+    /// voucher under `CheckoutTrustPolicy` and records Pool-2 `l2_finalized_hops` ONLY when
+    /// `evaluate_voucher_chain_checkout` returns `L2ProcessingOutcome::Confirmed` (#7).
+    #[allow(clippy::too_many_arguments)]
+    pub fn confirm_quarantined_voucher_chain_l2(
+        &mut self,
+        _identity: &UserIdentity,
+        voucher_id_or_local_id: &str,
+        manifest: &AnchorManifest,
+        expected_recipient_nonce: &[u8; 32],
+        receipts: &[humoco_proto::LockReceipt],
+        competing_entries: &[humoco_proto::LockEntry],
+        trust_policy: l2_gateway::CheckoutTrustPolicy<'_>,
+    ) -> Result<crate::models::layer2_api::L2ProcessingOutcome, VoucherCoreError> {
+        let (_local_id, instance) = {
+            let (k, v) = self.find_voucher_instance_deterministic(voucher_id_or_local_id)?;
+            (k.to_string(), v.clone())
+        };
+        let anchor_id = instance.voucher.layer2_anchor.ok_or_else(|| {
+            VoucherCoreError::Validation(crate::error::ValidationError::SecurityViolation(
+                "offline N=0 voucher cannot confirm L2 chain".into(),
+            ))
+        })?;
+        if !matches!(
+            instance.status,
+            VoucherStatus::Quarantined {
+                conflict_tx_id: Some(_),
+                ..
+            }
+        ) {
+            return Err(VoucherCoreError::Validation(
+                crate::error::ValidationError::InvalidTransaction(
+                    "voucher is not an offline-quarantined instance".into(),
+                ),
+            ));
+        }
+        let init_t_id = instance
+            .voucher
+            .transactions
+            .first()
+            .map(|t| t.t_id.as_str())
+            .ok_or(crate::Error::Wallet(
+                crate::error::WalletError::MissingTransactions,
+            ))?;
+        let init_mig_sig = self
+            .profile
+            .l2_root_mig_sigs
+            .get(init_t_id)
+            .map(|h| humoco_proto::types::decode_hex_fixed::<64>(h))
+            .transpose()
+            .map_err(|e| {
+                VoucherCoreError::Validation(crate::error::ValidationError::InvalidTransaction(
+                    format!("invalid root_mig_sig hex: {e}"),
+                ))
+            })?;
+        let resolved_manifest = self
+            .resolve_and_verify_voucher_manifest(&instance.voucher, Some(manifest), true)?
+            .ok_or_else(|| {
+                VoucherCoreError::Validation(crate::error::ValidationError::InvalidTransaction(
+                    "missing AnchorManifest for quarantined voucher".into(),
+                ))
+            })?;
+        let expected_hops = l2_gateway::compute_voucher_expected_hop_locks(
+            &instance.voucher,
+            &self.profile.l2_causal_outputs,
+            init_mig_sig,
+        )?;
+        let mut eval_receipts = receipts.to_vec();
+        if let Some(qcs) = self.profile.l2_quorum_certificates.get(init_t_id) {
+            for qc in qcs {
+                eval_receipts.extend(qc.receipts.clone());
+            }
+        }
+        let outcome = l2_gateway::evaluate_voucher_chain_checkout(
+            &instance.voucher,
+            &resolved_manifest,
+            &expected_hops,
+            self.profile.l2_finalized_hops.get(init_t_id),
+            expected_recipient_nonce,
+            &eval_receipts,
+            competing_entries,
+            trust_policy,
+        );
+        if let crate::models::layer2_api::L2ProcessingOutcome::Confirmed {
+            ref quorum_certificates,
+        } = outcome
+        {
+            self.propagate_l2_anchor_manifest(anchor_id, resolved_manifest.clone())?;
+            let confirmed_receipts: Vec<humoco_proto::LockReceipt> = quorum_certificates
+                .iter()
+                .flat_map(|qc| qc.receipts.iter().cloned())
+                .collect();
+            let slots: std::collections::HashSet<[u8; 32]> =
+                expected_hops.iter().map(|h| h.slot).collect();
+            self.merge_and_prune_l2_receipts(
+                init_t_id,
+                &confirmed_receipts,
+                &resolved_manifest,
+                &anchor_id,
+                Some(&slots),
+            )?;
+            let hop_map = l2_gateway::expected_hops_to_finalized_map(&expected_hops);
+            self.record_l2_finalized_hop_entries(init_t_id, &hop_map)?;
+        }
+        Ok(outcome)
     }
 }
 

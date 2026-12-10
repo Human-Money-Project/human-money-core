@@ -688,7 +688,9 @@ impl Voucher {
 
         let decimal_places = verified_standard.immutable.features.amount_decimal_places as u32;
 
-        let initial_amount = Decimal::from_str(&temp_voucher.nominal_value.amount)?;
+        let initial_amount = crate::services::voucher_validation::parse_canonical_decimal_amount(
+            &temp_voucher.nominal_value.amount,
+        )?;
         if initial_amount.normalize().scale() > decimal_places {
             return Err(VoucherCoreError::AmountPrecisionExceeded {
                 allowed: decimal_places,
@@ -1005,7 +1007,13 @@ impl Voucher {
         let spendable_balance =
             self.spendable_balance_for_user(sender_id, standard, Some(&revealed_pub_hash))?;
 
-        let amount_to_send = Decimal::from_str(amount_to_send_str)?;
+        let amount_to_send =
+            crate::services::voucher_validation::parse_canonical_decimal_amount(amount_to_send_str)
+                .map_err(|e| {
+                    crate::Error::Wallet(crate::error::WalletError::InvalidAmount {
+                        reason: e.to_string(),
+                    })
+                })?;
         let normalized_scale = amount_to_send.normalize().scale();
         if normalized_scale > decimal_places {
             return Err(VoucherCoreError::AmountPrecisionExceeded {
@@ -1756,7 +1764,7 @@ impl Voucher {
                     &crate::services::utils::get_current_timestamp(),
                 )
                 .map(|dt| dt.with_timezone(&chrono::Utc))
-                .unwrap_or_else(|_| chrono::Utc::now()),
+                .unwrap_or_else(|_| crate::services::utils::now_utc()),
             )
         }
     }

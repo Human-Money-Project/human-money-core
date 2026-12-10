@@ -8,7 +8,7 @@ schema_version = 1
 [immutable.identity]
 uuid = "MINUTO-V1-2025-09"
 name = "Minuto"
-issuer_id = "did:key:z6MkvRbEPKKVHmhKacp7KaXwxoHqHE45cedCcXj6s6om2A8N"
+issuer_id = "did:key:z6Mkis9kjqMUCyP1nM6MmyTgN6JGpG9XyUYYCfQSwr9CVPox"
 [immutable.blueprint]
 unit = "Minuto"
 abbreviation = "Minuto"
@@ -32,11 +32,11 @@ round_up_validity_to = "P1Y"
 
 # CEL rules: Gender parity for personal guarantees according to ISO 5218
 [immutable.custom_rules.gender_balance_male]
-expression = "Voucher.signatures.filter(s, s.role != 'creator' && has(s.details.gender) && s.details.gender == '1').size() == 1"
+expression = "Voucher.signatures.filter(s, s.role != 'creator' && has(s.details) && has(s.details.gender) && s.details.gender == '1').size() == 1"
 message = "According to ISO 5218, exactly one male (1) guarantor is required."
 
 [immutable.custom_rules.gender_balance_female]
-expression = "Voucher.signatures.filter(s, s.role != 'creator' && has(s.details.gender) && s.details.gender == '2').size() == 1"
+expression = "Voucher.signatures.filter(s, s.role != 'creator' && has(s.details) && has(s.details.gender) && s.details.gender == '2').size() == 1"
 message = "According to ISO 5218, exactly one female (2) guarantor is required."
 
 # ==============================================================================
@@ -112,4 +112,4 @@ gender_balance_female = "Secondo la norma ISO 5218, è richiesta esattamente una
 
 [signature]
 # The final Base58-encoded Ed25519 signature bound to immutable.identity.issuer_id.
-signature = "5MxMMKZvcqTjcsMRYoG6zVKavYGThCytfbyU9Jxr3nhQp6495eyVNiFPybERSsPDTzvExd6FABv7jqfXPaiknTfm"
+signature = "2RPApwYH3C7AGywnVnCRR7DhfS9SmrQWWyrZ8r1wXh7yYsaeSxUFKwNnaH9z2BKncB4gLLPGcanvRDfn94sRNr2Y"

@@ -1098,7 +1098,7 @@ pub fn verify_reporter_signature(proof: &ProofOfDoubleSpend) -> Result<(), Vouch
             "Cannot import proof: invalid RFC3339 report_timestamp.".to_string(),
         )
     })?;
-    if report_dt > chrono::Utc::now() + chrono::Duration::minutes(5) {
+    if report_dt > crate::services::utils::now_utc() + chrono::Duration::minutes(5) {
         return Err(VoucherCoreError::ProofImport(
             "Cannot import proof: report_timestamp is too far in the future.".to_string(),
         ));
@@ -1600,7 +1600,7 @@ pub fn merge_proof_of_double_spend(
     // 4. Enforce DoS cap (`MAX_CONFLICT_BRANCHES = 16`), prioritizing local branches,
     // plausible earliest timestamps, and full transactions over placeholders.
     if existing.conflicting_transactions.len() > MAX_CONFLICT_BRANCHES {
-        let now_nanos = chrono::Utc::now()
+        let now_nanos = crate::services::utils::now_utc()
             .timestamp_nanos_opt()
             .and_then(|n| u128::try_from(n).ok())
             .unwrap_or_default();
@@ -2061,7 +2061,8 @@ pub fn proof_retention_floor_days(offender_id: &str) -> i64 {
 /// Replaces a foreign fingerprint's wire retention claim with the uniform
 /// locally chosen deadline ([`FOREIGN_FINGERPRINT_RETENTION_DAYS`]).
 pub fn assign_local_retention_to_wire_entry(fp: &mut TransactionFingerprint) {
-    let deadline = chrono::Utc::now() + chrono::Duration::days(FOREIGN_FINGERPRINT_RETENTION_DAYS);
+    let deadline =
+        crate::services::utils::now_utc() + chrono::Duration::days(FOREIGN_FINGERPRINT_RETENTION_DAYS);
     fp.deletable_at = deadline.to_rfc3339_opts(SecondsFormat::Micros, true);
 }
 

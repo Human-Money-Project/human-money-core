@@ -840,6 +840,7 @@ fn test_cleanup_terminal_intents_exact_boundary_and_retention() {
         root_valid_until_ms: 1_000,
         collected_receipts: vec![],
         created_change_local_id: None,
+        excluded_equivocating_pubs: vec![],
         terminal_resolution: Some(resolution),
     };
 

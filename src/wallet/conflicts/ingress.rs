@@ -494,7 +494,11 @@ impl Wallet {
     where
         F: Fn(&str) -> bool,
     {
-        let now_utc = chrono::Utc::now();
+        let ref_now = self.monotonic_retention_now();
+        let min_del = ref_now
+            + chrono::Duration::days(conflict_manager::proof_retention_floor_days(
+                &proof.offender_id,
+            ));
         if chrono::DateTime::parse_from_rfc3339(&proof.deletable_at).is_ok() {
             let local_valid_until = self
                 .voucher_store
@@ -515,32 +519,27 @@ impl Wallet {
                         .map(|dt| dt.with_timezone(&chrono::Utc))
                 })
                 .max();
-            proof.deletable_at = if let Some(vu) = local_valid_until {
-                vu.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
-            } else {
-                let min_del = now_utc
-                    + chrono::Duration::days(conflict_manager::proof_retention_floor_days(
-                        &proof.offender_id,
-                    ));
-                let max_del = now_utc + chrono::Duration::days(3650);
-                let clamped = chrono::DateTime::parse_from_rfc3339(&proof.deletable_at)
-                    .map(|dt| dt.with_timezone(&chrono::Utc).clamp(min_del, max_del))
-                    .unwrap_or(min_del);
-                let bounded = if let Some(existing) = self.proof_store.proofs.get(&proof.proof_id)
-                    && let Ok(ex_dt) =
-                        chrono::DateTime::parse_from_rfc3339(&existing.proof.deletable_at)
-                {
-                    let ex_utc = ex_dt.with_timezone(&chrono::Utc);
-                    if is_placeholder_proof(&existing.proof) && !is_placeholder_proof(&proof) {
-                        ex_utc.max(clamped)
-                    } else {
-                        clamped.min(ex_utc)
-                    }
+            let max_del = ref_now + chrono::Duration::days(3650);
+            let clamped = chrono::DateTime::parse_from_rfc3339(&proof.deletable_at)
+                .map(|dt| dt.with_timezone(&chrono::Utc).clamp(min_del, max_del))
+                .unwrap_or(min_del);
+            let target_new = local_valid_until.map_or(clamped, |vu| vu.max(min_del));
+            let bounded = if let Some(existing) = self.proof_store.proofs.get(&proof.proof_id)
+                && let Ok(ex_dt) =
+                    chrono::DateTime::parse_from_rfc3339(&existing.proof.deletable_at)
+            {
+                let ex_utc = ex_dt.with_timezone(&chrono::Utc);
+                if is_placeholder_proof(&existing.proof) && !is_placeholder_proof(&proof) {
+                    ex_utc.max(target_new)
+                } else if let Some(vu) = local_valid_until {
+                    ex_utc.max(vu)
                 } else {
-                    clamped
-                };
-                bounded.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+                    clamped.min(ex_utc)
+                }
+            } else {
+                target_new
             };
+            proof.deletable_at = bounded.to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
         }
 
         let existing_entry_opt = self.proof_store.proofs.get(&proof.proof_id);
@@ -1355,8 +1354,11 @@ impl Wallet {
                 if !fp.non_redeemable_test_voucher
                     && !conflict_manager::is_init_fingerprint(fp)
                     && conflict_manager::verify_fingerprint_signature(fp)
+                    && let conflict_manager::ForeignGossipOutcome::Collision { existing, incoming } =
+                        self.admit_foreign_gossip_trace(fp.clone())
                 {
-                    let _ = self.admit_foreign_gossip_trace(fp.clone());
+                    self.gossip_cache
+                        .push_proven_live_pair([*existing, *incoming]);
                 }
             }
             return Ok(ProofImportOutcome {
@@ -1559,7 +1561,7 @@ impl Wallet {
                 && fp.non_redeemable_test_voucher == context.3
         });
         if selected.len() > conflict_manager::MAX_CONFLICT_BRANCHES {
-            let now_nanos = chrono::Utc::now()
+            let now_nanos = crate::services::utils::now_utc()
                 .timestamp_nanos_opt()
                 .and_then(|n| u128::try_from(n).ok())
                 .unwrap_or_default();
@@ -1782,23 +1784,26 @@ impl Wallet {
             }
         }
 
+        let ref_now = self.monotonic_retention_now();
+        let floor_dt = ref_now
+            + chrono::Duration::days(conflict_manager::proof_retention_floor_days(&offender_id));
         if let Some(voucher) = &context_voucher {
             if voucher.non_redeemable_test_voucher != is_test_voucher {
                 return Ok(None);
             }
-            if chrono::DateTime::parse_from_rfc3339(&voucher.valid_until).is_ok() {
-                voucher_valid_until = Some(voucher.valid_until.clone());
+            if let Ok(vu_dt) = chrono::DateTime::parse_from_rfc3339(&voucher.valid_until) {
+                voucher_valid_until = Some(
+                    vu_dt
+                        .with_timezone(&chrono::Utc)
+                        .max(floor_dt)
+                        .to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+                );
             }
             affected_voucher_name = Some(voucher.voucher_standard.name.clone());
             voucher_standard_uuid = Some(voucher.voucher_standard.uuid.clone());
         }
         let voucher_valid_until = voucher_valid_until.unwrap_or_else(|| {
-            let now_utc = chrono::Utc::now();
-            let floor_dt = now_utc
-                + chrono::Duration::days(conflict_manager::proof_retention_floor_days(
-                    &offender_id,
-                ));
-            let max_dt = now_utc + chrono::Duration::days(3650);
+            let max_dt = ref_now + chrono::Duration::days(3650);
             let fp_max_dt = fingerprints
                 .iter()
                 .filter_map(|fp| {
@@ -2308,7 +2313,7 @@ pub(crate) fn resolve_conflict_offline_with_protected(
         })
     }
 
-    let now_nanos = chrono::Utc::now()
+    let now_nanos = crate::services::utils::now_utc()
         .timestamp_nanos_opt()
         .and_then(|n| u128::try_from(n).ok())
         .unwrap_or_default();

@@ -45,6 +45,30 @@ impl Wallet {
                 ))
             })?;
         }
+        if let Some(inc) = incoming {
+            let max_allowed_secs = crate::services::utils::now_utc()
+                .timestamp()
+                .saturating_add(crate::services::utils::MAX_FUTURE_GRACE_PERIOD_SECONDS);
+            let max_allowed_ms = u64::try_from(max_allowed_secs)
+                .unwrap_or(0)
+                .saturating_mul(1_000);
+            if inc.issued_at_ms > max_allowed_ms {
+                return Err(invalid(
+                    "incoming AnchorManifest issued_at_ms is too far in the future",
+                ));
+            }
+            if inc.revision > 1
+                && inc
+                    .migration_chain
+                    .first()
+                    .and_then(|c| c.genesis_manifest.as_deref())
+                    .is_some_and(|g| g.issued_at_ms > max_allowed_ms)
+            {
+                return Err(invalid(
+                    "incoming AnchorManifest genesis issued_at_ms is too far in the future",
+                ));
+            }
+        }
         if reject_stale_incoming
             && let (Some(c), Some(inc)) = (cached, incoming)
             && inc.revision < c.revision
@@ -115,10 +139,7 @@ impl Wallet {
             .ok_or_else(|| invalid("offline voucher (N=0) does not produce L2SyncIntent"))?;
         let anchor_hex = hex::encode(anchor_id);
         let manifest = self
-            .profile
-            .l2_anchor_manifests
-            .get(&anchor_hex)
-            .cloned()
+            .resolve_and_verify_voucher_manifest(voucher, None, false)?
             .ok_or_else(|| invalid("missing AnchorManifest for voucher layer2_anchor"))?;
         let stored_tickets = self
             .profile
@@ -188,6 +209,7 @@ impl Wallet {
             root_valid_until_ms,
             collected_receipts: Vec::new(),
             created_change_local_id,
+            excluded_equivocating_pubs: Vec::new(),
             terminal_resolution: None,
         })
     }
