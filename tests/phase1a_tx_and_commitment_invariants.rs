@@ -151,7 +151,14 @@ fn build_signed_proof(
 ) -> ProofOfDoubleSpend {
     let reporter = &ACTORS.charlie;
     let ds_tag = fps[0].ds_tag.clone();
-    let proof_id = derive_proof_id(offender_id, &ds_tag, false).unwrap();
+    let proof_id = derive_proof_id(
+        offender_id,
+        &ds_tag,
+        &fps[0].sender_ephemeral_pub,
+        &fps[0].commitment_c,
+        false,
+    )
+    .unwrap();
     let mut proof = ProofOfDoubleSpend {
         fingerprints: fps,
         relay_evidence: None,
@@ -664,6 +671,24 @@ fn merge_proof_of_double_spend_rejects_mismatched_commitment_c() {
     .unwrap();
     incoming.fingerprints = vec![fp_b];
 
+    assert_ne!(
+        existing.proof_id, incoming.proof_id,
+        "#4: distinct commitment_c on same ds_tag must produce distinct proof_ids"
+    );
+    let id_mismatch = human_money_core::services::conflict_manager::merge_proof_of_double_spend(
+        &mut existing,
+        incoming.clone(),
+        &std::collections::HashSet::new(),
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(id_mismatch, VoucherCoreError::ProofImport(_)),
+        "expected ProofImport on differing proof_id, got {id_mismatch:?}"
+    );
+
+    incoming.proof_id = existing.proof_id.clone();
     let err = human_money_core::services::conflict_manager::merge_proof_of_double_spend(
         &mut existing,
         incoming,

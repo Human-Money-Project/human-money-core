@@ -1241,7 +1241,6 @@ fn multi_split_bundle_with_same_voucher_id_detects_second_spent_split() {
                 &nonce1,
                 &batch1,
                 &[],
-                0,
                 1_760_000_000_000,
                 Some(pw),
             )

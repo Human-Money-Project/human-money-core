@@ -1603,7 +1603,6 @@ fn b_15a_single_byzantine_batch_receipt_does_not_rollback_honest_quorum() {
             &send_nonce,
             std::slice::from_ref(&batch[0]),
             &[],
-            0,
             current_unix_timestamp_ms(),
             Some("pw"),
         )
@@ -1620,7 +1619,6 @@ fn b_15a_single_byzantine_batch_receipt_does_not_rollback_honest_quorum() {
         &send_nonce,
         &batch,
         &[],
-        0,
         current_unix_timestamp_ms(),
         Some("pw"),
     )
@@ -1970,6 +1968,15 @@ fn b_18b_reimport_preserves_local_override_and_skips_quarantine() {
     )
     .unwrap();
     soft_proof.fingerprints = vec![fp_bob.clone()];
+    // Under #4, proof_id binds (sender_ephemeral_pub, commitment_c) even for 1-fingerprint soft proofs.
+    soft_proof.proof_id = human_money_core::services::conflict_manager::derive_proof_id(
+        &hacker.user_id,
+        &fp_bob.ds_tag,
+        &fp_bob.sender_ephemeral_pub,
+        &fp_bob.commitment_c,
+        false,
+    )
+    .unwrap();
     let proof_id = soft_proof.proof_id.clone();
 
     let mut w = setup_in_memory_wallet(bob);

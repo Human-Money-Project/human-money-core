@@ -1840,7 +1840,17 @@ fn sa06_14_l2_lock_request_anchors_must_be_absent_or_digest_bound() {
         deletable_at_ms: None,
         layer2_signature: [0xAAu8; 64],
     };
-    let blob = encrypt_hop_payload(&anchor_id, &ds_bytes, &slot, &child_lock, &eph, &pt).unwrap();
+    let v_secret = [0x91u8; 32];
+    let blob = encrypt_hop_payload(
+        &anchor_id,
+        &v_secret,
+        &ds_bytes,
+        &slot,
+        &child_lock,
+        &eph,
+        &pt,
+    )
+    .unwrap();
     assert_eq!(blob.len(), HOP_ENCRYPTED_PAYLOAD_LEN);
     assert!(
         !blob
@@ -1865,14 +1875,14 @@ fn sa06_14_l2_lock_request_anchors_must_be_absent_or_digest_bound() {
     };
 
     // Positive round-trip baseline under full verification
-    let decrypted = decrypt_hop_payload(&anchor_id, &ds_bytes, &entry)
+    let decrypted = decrypt_hop_payload(&anchor_id, &v_secret, &ds_bytes, &entry)
         .expect("untampered LockEntry hop payload must decrypt and verify");
     assert_eq!(decrypted, pt);
 
     // Tamper 1: mutating child_lock breaks AEAD AAD authentication
     let mut bad_child = entry.clone();
     bad_child.child_lock[0] ^= 0xFF;
-    let res_child = decrypt_hop_payload(&anchor_id, &ds_bytes, &bad_child);
+    let res_child = decrypt_hop_payload(&anchor_id, &v_secret, &ds_bytes, &bad_child);
     assert!(
         matches!(
             res_child,
@@ -1886,7 +1896,7 @@ fn sa06_14_l2_lock_request_anchors_must_be_absent_or_digest_bound() {
     // Tamper 2: flipping a byte in encrypted_payload breaks AEAD authentication
     let mut bad_ct = entry.clone();
     bad_ct.encrypted_payload[30] ^= 0x01;
-    let res_ct = decrypt_hop_payload(&anchor_id, &ds_bytes, &bad_ct);
+    let res_ct = decrypt_hop_payload(&anchor_id, &v_secret, &ds_bytes, &bad_ct);
     assert!(
         matches!(
             res_ct,
@@ -1900,7 +1910,7 @@ fn sa06_14_l2_lock_request_anchors_must_be_absent_or_digest_bound() {
     // Tamper 3: mutating slot breaks explicit slot-derivation binding check
     let mut bad_slot = entry;
     bad_slot.slot[0] ^= 0x01;
-    let res_slot = decrypt_hop_payload(&anchor_id, &ds_bytes, &bad_slot);
+    let res_slot = decrypt_hop_payload(&anchor_id, &v_secret, &ds_bytes, &bad_slot);
     assert!(
         matches!(
             res_slot,

@@ -59,6 +59,8 @@ impl L2SendIntent {
     ///
     /// Allows split-change outputs to become spendable at quorum (`Q/N`) while keeping the
     /// underlying `L2SendIntent` active until all `N/N` committee servers are healed.
+    /// Note (#8): Delta upload batches (`start > 0`) intentionally skip already-confirmed prefix hops,
+    /// so `self.entries.last()` always identifies the newly appended target spend slot.
     pub fn has_target_slot_quorum(&self) -> bool {
         if matches!(
             self.terminal_resolution,

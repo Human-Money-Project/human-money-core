@@ -185,7 +185,11 @@ pub(super) fn apply_pre_epoch_outgoing_slot_guard(
         if instance.voucher.layer2_anchor.is_some() {
             // Check ALL observations for this voucher first so ConfirmedEmpty cannot mask an Entry!
             for obs in &matching_obs {
-                if let crate::models::layer2_api::ObservedSlotState::Entry(entry) = obs {
+                if let crate::models::layer2_api::ObservedSlotState::Entry(entry)
+                | crate::models::layer2_api::ObservedSlotState::ConfirmedEntry {
+                    entry, ..
+                } = obs
+                {
                     let successor_t_id = wallet.verify_outgoing_slot_entry(
                         identity,
                         &instance.voucher,

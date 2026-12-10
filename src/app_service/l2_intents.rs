@@ -188,7 +188,6 @@ impl AppService {
         expected_nonce: &[u8; 32],
         receipts: &[LockReceipt],
         conflicting_entries: &[LockEntry],
-        pow_base_bits: u32,
         now_ms: u64,
         password: Option<&str>,
     ) -> Result<(Option<IntentTerminalResolution>, Option<EquivocationProof>), Error> {
@@ -483,7 +482,7 @@ impl AppService {
                                 verification_voucher,
                                 expected_local_eh.as_ref(),
                                 Some(&intent_snapshot.manifest.authority.creator_mig_pub),
-                                pow_base_bits,
+                                0,
                             )
                             .is_ok()
                         {
@@ -495,7 +494,7 @@ impl AppService {
                                 comp,
                                 verification_voucher,
                                 Some(&intent_snapshot.manifest.authority.creator_mig_pub),
-                                pow_base_bits,
+                                0,
                             )
                             .ok();
                             verified_conflicts.push((
@@ -634,69 +633,16 @@ impl AppService {
                             false,
                         );
                     }
-                    // #H2 / #8b: Propagate quarantine to all unfinalized sibling/descendant branches
-                    // in the wallet sharing any verified conflicting hop (by t_id or ForkKey)
-                    // unless that local branch matches the competing L2 LockEntry in BOTH
-                    // `child_lock` and `entry_hash` (`local_hop_matches_l2_entry`).
-                    let target_fk = crate::services::conflict_manager::fork_key_for_transaction(
+                    // #H2 / #8b / #14a: Propagate quarantine to all unfinalized sibling/descendant
+                    // branches in the wallet sharing any verified conflicting hop unless that local
+                    // branch matches `comp_entry` in both `child_lock` and `entry_hash`.
+                    wallet.quarantine_unfinalized_fork_siblings_for_l2_entry(
                         &hop_tx,
                         verification_voucher.non_redeemable_test_voucher,
+                        &comp_entry,
+                        &q_reason,
+                        Some(local_id),
                     );
-                    let mut matching_descendants: Vec<(String, String)> = wallet
-                        .voucher_store
-                        .vouchers
-                        .iter()
-                        .filter_map(|(k, inst)| {
-                            if *k == local_id
-                                || inst.voucher.non_redeemable_test_voucher
-                                    != verification_voucher.non_redeemable_test_voucher
-                            {
-                                return None;
-                            }
-                            let inst_rms = inst
-                                .voucher
-                                .transactions
-                                .first()
-                                .and_then(|init| wallet.profile.l2_root_mig_sigs.get(&init.t_id))
-                                .and_then(|h| {
-                                    humoco_proto::types::decode_hex_fixed::<64>(h).ok()
-                                });
-                            let matched_tid =
-                                inst.voucher.transactions.iter().enumerate().find_map(|(pos, t)| {
-                                    let same_fork = t.t_id == hop_tx.t_id
-                                        || (target_fk.is_some()
-                                            && crate::services::conflict_manager::fork_key_for_transaction(
-                                                t,
-                                                inst.voucher.non_redeemable_test_voucher,
-                                            ) == target_fk);
-                                    if same_fork
-                                        && !wallet.is_hop_locally_final(&inst.voucher, pos)
-                                        && !l2_gateway::local_hop_matches_l2_entry(
-                                            &inst.voucher,
-                                            pos,
-                                            &wallet.profile.l2_causal_outputs,
-                                            inst_rms,
-                                            &comp_entry,
-                                        )
-                                    {
-                                        Some(t.t_id.clone())
-                                    } else {
-                                        None
-                                    }
-                                })?;
-                            Some((k.clone(), matched_tid))
-                        })
-                        .collect();
-                    matching_descendants.sort_by(|a, b| a.0.cmp(&b.0));
-                    for (desc_lid, matched_tid) in matching_descendants {
-                        quarantine_for_conflict(
-                            wallet,
-                            &desc_lid,
-                            &matched_tid,
-                            q_reason.clone(),
-                            false,
-                        );
-                    }
                     if let Some(change_id) = &intent_snapshot.created_change_local_id {
                         quarantine_for_conflict(
                             wallet,
@@ -778,6 +724,24 @@ impl AppService {
                     &intent_snapshot.anchor_id,
                     Some(&intent_slots),
                 );
+                // #7: When full N-of-N active committee members confirm `target_entry`, record
+                // it directly in Pool 2 (`l2_finalized_hops`) so restored own split-change hops
+                // already carry Pool-2 finality without waiting to receive an external bundle.
+                if target_seen_pubs.len() == committee.members.len()
+                    && let Ok(target_eh) = target_entry.entry_hash()
+                {
+                    let mut fin_map = std::collections::BTreeMap::new();
+                    fin_map.insert(
+                        hex::encode(target_entry.slot),
+                        crate::models::profile::FinalizedHopEntry {
+                            child_lock: hex::encode(target_entry.child_lock),
+                            entry_hash: hex::encode(target_eh),
+                        },
+                    );
+                    if let Err(err) = wallet.record_l2_finalized_hop_entries(&init_t_id, &fin_map) {
+                        return TransactionOutcome::Rollback(err);
+                    }
+                }
             }
 
             if let Some(intent_mut) = wallet.profile.l2_send_intents.get_mut(local_id) {
@@ -789,11 +753,9 @@ impl AppService {
         })
     }
 
-    fn intent_clock_drift_blocked(wallet: &crate::wallet::Wallet, _now_ms: u64) -> bool {
-        wallet.is_clock_drift_detected()
-    }
-
-    /// Checks and marks the intent Expired if physical root validity has passed.
+    /// Checks and marks the intent Expired if physical root validity has passed, clamping
+    /// evaluation to the Law-4 conservative seal bound so moderate forward clock jumps cannot
+    /// prematurely expire active L2 intents or advance `WalletSeal` timestamps (#9).
     pub fn expire_intent_if_overdue(
         &mut self,
         local_id: &str,
@@ -801,13 +763,11 @@ impl AppService {
         password: Option<&str>,
     ) -> Result<Option<IntentTerminalResolution>, Error> {
         self.require_access_mode(crate::storage::AccessMode::ReceiveOnly, password)?;
-        if Self::intent_clock_drift_blocked(self.get_wallet()?, now_ms) {
-            return Ok(None);
-        }
         self.with_transactional_mut(password, |wallet, _, _, _| {
-            if Self::intent_clock_drift_blocked(wallet, now_ms) {
+            let Some(bound_ms) = wallet.conservative_cleanup_now_ms() else {
                 return TransactionOutcome::Abort(None);
-            }
+            };
+            let effective_now_ms = now_ms.min(bound_ms);
             let Some(intent) = wallet.profile.l2_send_intents.get_mut(local_id) else {
                 return TransactionOutcome::Abort(None);
             };
@@ -818,19 +778,23 @@ impl AppService {
                 .retention_deadline_ms()
                 .unwrap_or(intent.root_valid_until_ms)
                 .max(intent.root_valid_until_ms);
-            if now_ms >= deadline_ms {
+            if effective_now_ms >= deadline_ms {
                 let res = IntentTerminalResolution::Expired {
-                    resolved_at_ms: now_ms,
+                    resolved_at_ms: effective_now_ms,
                 };
                 intent.terminal_resolution = Some(res.clone());
-                TransactionOutcome::Commit(Some(res))
+                TransactionOutcome::CommitWithSealPolicy {
+                    value: Some(res),
+                    policy: crate::storage::seal_service::SealTimestampPolicy::AlwaysPreserve,
+                }
             } else {
                 TransactionOutcome::Abort(None)
             }
         })
     }
 
-    /// Cleans up terminally resolved intents past `max_retain_ms`.
+    /// Cleans up terminally resolved intents past `max_retain_ms`, respecting the Law-4
+    /// conservative cleanup bound and preserving the `WalletSeal` timestamp (#9).
     pub fn cleanup_terminal_intents(
         &mut self,
         max_retain_ms: u64,
@@ -838,10 +802,11 @@ impl AppService {
         password: Option<&str>,
     ) -> Result<usize, Error> {
         self.require_access_mode(crate::storage::AccessMode::ReceiveOnly, password)?;
-        let wallet_snapshot = self.get_wallet()?;
-        if Self::intent_clock_drift_blocked(wallet_snapshot, now_ms) {
+        let mut wallet_snapshot = self.get_wallet()?.clone();
+        let Some(snap_bound_ms) = wallet_snapshot.conservative_cleanup_now_ms() else {
             return Ok(0);
-        }
+        };
+        let snap_effective_now_ms = now_ms.min(snap_bound_ms);
         let needs_cleanup = wallet_snapshot
             .profile
             .l2_send_intents
@@ -849,7 +814,8 @@ impl AppService {
             .any(|intent| {
                 if let Some(res) = &intent.terminal_resolution {
                     !matches!(res, IntentTerminalResolution::Conflicted { .. })
-                        && now_ms >= terminal_resolved_at(res).saturating_add(max_retain_ms)
+                        && snap_effective_now_ms
+                            >= terminal_resolved_at(res).saturating_add(max_retain_ms)
                 } else {
                     false
                 }
@@ -858,14 +824,16 @@ impl AppService {
             return Ok(0);
         }
         self.with_transactional_mut(password, |wallet, _, _, _| {
-            if Self::intent_clock_drift_blocked(wallet, now_ms) {
+            let Some(bound_ms) = wallet.conservative_cleanup_now_ms() else {
                 return TransactionOutcome::Abort(0);
-            }
+            };
+            let effective_now_ms = now_ms.min(bound_ms);
             let initial_count = wallet.profile.l2_send_intents.len();
             wallet.profile.l2_send_intents.retain(|_, intent| {
                 if let Some(res) = &intent.terminal_resolution {
                     matches!(res, IntentTerminalResolution::Conflicted { .. })
-                        || now_ms < terminal_resolved_at(res).saturating_add(max_retain_ms)
+                        || effective_now_ms
+                            < terminal_resolved_at(res).saturating_add(max_retain_ms)
                 } else {
                     true
                 }
@@ -874,7 +842,10 @@ impl AppService {
             if removed == 0 {
                 TransactionOutcome::Abort(0)
             } else {
-                TransactionOutcome::Commit(removed)
+                TransactionOutcome::CommitWithSealPolicy {
+                    value: removed,
+                    policy: crate::storage::seal_service::SealTimestampPolicy::AlwaysPreserve,
+                }
             }
         })
     }
@@ -1113,7 +1084,7 @@ mod tests {
             nonce1,
         );
         let (term1, eq1) = app
-            .record_intent_server_receipts(&local_id, &nonce1, &[r0], &[], 0, now_ms, Some("pw"))
+            .record_intent_server_receipts(&local_id, &nonce1, &[r0], &[], now_ms, Some("pw"))
             .unwrap();
         assert!(term1.is_none());
         assert!(eq1.is_none());
@@ -1135,15 +1106,7 @@ mod tests {
             nonce2,
         );
         let (term2, eq2) = app
-            .record_intent_server_receipts(
-                &local_id,
-                &nonce2,
-                &[r1],
-                &[],
-                0,
-                now_ms + 1,
-                Some("pw"),
-            )
+            .record_intent_server_receipts(&local_id, &nonce2, &[r1], &[], now_ms + 1, Some("pw"))
             .unwrap();
         assert!(matches!(
             term2,
@@ -1201,7 +1164,7 @@ mod tests {
             eh,
             n1,
         );
-        app.record_intent_server_receipts(&local_id, &n1, &[r0_good], &[], 0, 100, Some("pw"))
+        app.record_intent_server_receipts(&local_id, &n1, &[r0_good], &[], 100, Some("pw"))
             .unwrap();
 
         let r0_evil = make_receipt(
@@ -1213,7 +1176,7 @@ mod tests {
             n2,
         );
         let (term, eq) = app
-            .record_intent_server_receipts(&local_id, &n2, &[r0_evil], &[], 0, 200, Some("pw"))
+            .record_intent_server_receipts(&local_id, &n2, &[r0_evil], &[], 200, Some("pw"))
             .unwrap();
         assert!(
             term.is_none(),
@@ -1589,7 +1552,6 @@ mod tests {
                 &nonce,
                 &[hop0_conflict],
                 std::slice::from_ref(&comp_entry),
-                0,
                 999,
                 Some("pw"),
             )
@@ -1684,7 +1646,7 @@ mod tests {
             nonce1,
         );
         let (term1, eq1) = app
-            .record_intent_server_receipts(&local_id, &nonce1, &[r0], &[], 0, now_ms, Some("pw"))
+            .record_intent_server_receipts(&local_id, &nonce1, &[r0], &[], now_ms, Some("pw"))
             .unwrap();
         assert!(term1.is_none());
         assert!(eq1.is_none());
@@ -1733,15 +1695,7 @@ mod tests {
             nonce1,
         );
         let (term2, eq2) = app
-            .record_intent_server_receipts(
-                &local_id,
-                &nonce1,
-                &[r1],
-                &[],
-                0,
-                now_ms + 10,
-                Some("pw"),
-            )
+            .record_intent_server_receipts(&local_id, &nonce1, &[r1], &[], now_ms + 10, Some("pw"))
             .unwrap();
         assert!(
             matches!(term2, Some(IntentTerminalResolution::Confirmed { .. })),
@@ -1844,6 +1798,30 @@ mod tests {
                 .is_none()
         );
 
+        // Advance mock clock and committed WalletSeal cleanly to `deadline_ms` so Law-4
+        // conservative cleanup bounds permit boundary expiry without moderate clock-jump blocking.
+        let deadline_dt = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
+            i64::try_from(deadline_ms).unwrap(),
+        )
+        .unwrap();
+        struct ResetMockTime;
+        impl Drop for ResetMockTime {
+            fn drop(&mut self) {
+                crate::services::utils::set_mock_time(None);
+            }
+        }
+        let reset_mock = ResetMockTime;
+        // Advance in <= 4-year steps so SealService respects MAX_FORWARD_CLOCK_DRIFT_DAYS (5Y).
+        let mut cursor = crate::services::utils::now_utc();
+        let step_days = chrono::Duration::days(1460);
+        while cursor + step_days < deadline_dt {
+            cursor += step_days;
+            crate::services::utils::set_mock_time(Some(cursor.to_rfc3339()));
+            app.update_seal_after_state_change(Some("pw")).unwrap();
+        }
+        crate::services::utils::set_mock_time(Some(deadline_dt.to_rfc3339()));
+        app.update_seal_after_state_change(Some("pw")).unwrap();
+
         // Exact boundary (now_ms == deadline_ms): transitions to Expired { resolved_at_ms: deadline_ms }
         let expired = app
             .expire_intent_if_overdue(&local_id, deadline_ms, Some("pw"))
@@ -1867,6 +1845,7 @@ mod tests {
                 resolved_at_ms: deadline_ms,
             }
         );
+        drop(reset_mock);
     }
 
     #[test]
@@ -2015,7 +1994,6 @@ mod tests {
                 &nonce,
                 &[c0],
                 std::slice::from_ref(&comp_entry),
-                0,
                 999,
                 Some("pw"),
             )
@@ -2113,7 +2091,7 @@ mod tests {
             r.sig = sk.sign(&r.digest()).to_bytes();
             q_receipts.push(r);
         }
-        app.record_intent_server_receipts(&local_id, &nonce, &q_receipts, &[], 0, 100, Some("pw"))
+        app.record_intent_server_receipts(&local_id, &nonce, &q_receipts, &[], 100, Some("pw"))
             .unwrap();
 
         // Re-spend change_id_1 -> 20 Charlie + 40 change_id_2 (so local_id & change_id_1 are removed!)
@@ -2173,7 +2151,6 @@ mod tests {
                 &nonce,
                 &[s3_conflict],
                 std::slice::from_ref(&comp_entry),
-                0,
                 200,
                 Some("pw"),
             )
@@ -2270,7 +2247,6 @@ mod tests {
                 &nonce,
                 &[fw0, rogue_cs.clone()],
                 &[],
-                0,
                 300,
                 Some("pw"),
             )
@@ -2323,7 +2299,6 @@ mod tests {
                 &nonce_b,
                 &[fw1, rogue_cs_b],
                 std::slice::from_ref(&forged_entry),
-                0,
                 310,
                 Some("pw"),
             )
@@ -2425,7 +2400,6 @@ mod tests {
                 &nonce,
                 &[rogue_s1, real_s2],
                 std::slice::from_ref(&comp_entry),
-                0,
                 320,
                 Some("pw"),
             )
@@ -2521,7 +2495,7 @@ mod tests {
         r0.sig = keys[0].sign(&r0.digest()).to_bytes();
 
         let (term, _) = app
-            .record_intent_server_receipts(&local_id, &nonce, &[r0], &[], 0, 400, Some("pw"))
+            .record_intent_server_receipts(&local_id, &nonce, &[r0], &[], 400, Some("pw"))
             .unwrap();
         assert!(
             term.is_none(),
@@ -2606,7 +2580,7 @@ mod tests {
                 )
             })
             .collect();
-        app.record_intent_server_receipts(&local_id, &nonce, &q_receipts, &[], 0, 100, Some("pw"))
+        app.record_intent_server_receipts(&local_id, &nonce, &q_receipts, &[], 100, Some("pw"))
             .unwrap();
 
         let split2_req = crate::wallet::types::MultiTransferRequest::new(
@@ -2677,7 +2651,6 @@ mod tests {
                 &nonce,
                 &[s3_conflict],
                 std::slice::from_ref(&comp_entry),
-                0,
                 200,
                 Some("pw"),
             )
@@ -2753,7 +2726,7 @@ mod tests {
                 r
             })
             .collect();
-        app.record_intent_server_receipts(&local_id, &nonce1, &q1, &[], 0, 100, Some("pw"))
+        app.record_intent_server_receipts(&local_id, &nonce1, &q1, &[], 100, Some("pw"))
             .unwrap();
 
         // Re-spend change_1 -> 20 Charlie + 40 change_2; ensure split1_entry is also present in
@@ -2821,7 +2794,6 @@ mod tests {
                 &nonce2,
                 &[s3_anc_conflict],
                 std::slice::from_ref(&comp_entry),
-                0,
                 300,
                 Some("pw"),
             )
@@ -3221,7 +3193,6 @@ mod tests {
                 &nonce,
                 &[stale_rev1_receipt],
                 &[],
-                0,
                 100,
                 Some("pw"),
             )
@@ -3232,15 +3203,7 @@ mod tests {
         ));
 
         let (term, eq) = app
-            .record_intent_server_receipts(
-                &local_id,
-                &nonce,
-                &rev2_receipts,
-                &[],
-                0,
-                200,
-                Some("pw"),
-            )
+            .record_intent_server_receipts(&local_id, &nonce, &rev2_receipts, &[], 200, Some("pw"))
             .unwrap();
         assert!(eq.is_none());
         assert!(matches!(
@@ -3386,7 +3349,6 @@ mod tests {
                 &nonce,
                 &[c0],
                 &[comp_entry],
-                0,
                 500,
                 Some("pw"),
             )
@@ -3549,7 +3511,6 @@ mod tests {
                 &nonce,
                 &[c0],
                 &[comp_entry],
-                0,
                 500,
                 Some("pw"),
             )
@@ -3648,7 +3609,6 @@ mod tests {
                 &nonce,
                 &[honest_r0, honest_r1, bad_r2_a, bad_r2_b],
                 &[],
-                0,
                 500,
                 Some("pw"),
             )

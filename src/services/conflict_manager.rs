@@ -449,13 +449,14 @@ pub fn is_own_transaction(tx: &Transaction, user_id: &str) -> bool {
         || (tx.sender_id.is_none() && tx.recipient_id == crate::models::voucher::ANONYMOUS_ID)
 }
 
-/// Local `(ds_tag -> {(eph, is_test)})` and output anchor `(H(E) -> {(H(C), is_test)})` bindings
-/// preventing commitment re-splitting and cross-realm relabeling across local ingress paths.
+/// Local `(ds_tag -> {(eph, is_test)})` and scoped output anchor `(H(E) -> {(parent_t_id, H(C))})`
+/// bindings preventing commitment re-splitting and cross-realm relabeling without allowing
+/// unrelated transactions to poison gossip admission (#3).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct LocalInputBindings {
     pub(crate) ephs_by_ds_tag: HashMap<(String, bool), std::collections::HashSet<String>>,
     pub(crate) by_ds_tag: HashMap<(String, bool), std::collections::HashSet<(String, String)>>,
-    pub(crate) by_eph_hash: HashMap<(String, bool), std::collections::HashSet<String>>,
+    pub(crate) output_anchors_by_eph_hash: HashMap<(String, bool), Vec<(String, String)>>,
 }
 
 impl LocalInputBindings {
@@ -471,7 +472,7 @@ impl LocalInputBindings {
             return false;
         }
         let realm_key = (ds_tag.to_string(), is_test);
-        // Reject Test evidence whenever ANY local Live voucher shares the same `ds_tag` or ephemeral key.
+        // Reject Test evidence whenever ANY local Live voucher shares the same `ds_tag`.
         if is_test {
             let live_key = (ds_tag.to_string(), false);
             if self.ephs_by_ds_tag.contains_key(&live_key) || self.by_ds_tag.contains_key(&live_key)
@@ -495,17 +496,37 @@ impl LocalInputBindings {
             crate::services::crypto::decode_bs58_fixed::<32>(eph_pub, "sender_ephemeral_pub")
         {
             let eph_hash = crate::services::crypto::get_hash(eph_bytes);
-            if is_test && self.by_eph_hash.contains_key(&(eph_hash.clone(), false)) {
+            if is_test
+                && let Some(live_anchors) = self
+                    .output_anchors_by_eph_hash
+                    .get(&(eph_hash.clone(), false))
+                && live_anchors.iter().any(|(parent_tid, _)| {
+                    crate::services::crypto::get_ds_tag(parent_tid, eph_pub)
+                        .ok()
+                        .as_deref()
+                        == Some(ds_tag)
+                })
+            {
                 return false;
             }
-            if let Some(allowed_c_hashes) = self.by_eph_hash.get(&(eph_hash, is_test)) {
-                let Ok(c_bytes) =
-                    crate::services::crypto::decode_bs58_fixed::<32>(commitment_c, "commitment_c")
-                else {
-                    return false;
-                };
-                if !allowed_c_hashes.contains(&crate::services::crypto::get_hash(c_bytes)) {
-                    return false;
+            if let Some(anchors) = self.output_anchors_by_eph_hash.get(&(eph_hash, is_test)) {
+                let mut matching_parent_anchors = anchors.iter().filter(|(parent_tid, _)| {
+                    crate::services::crypto::get_ds_tag(parent_tid, eph_pub)
+                        .ok()
+                        .as_deref()
+                        == Some(ds_tag)
+                });
+                if let Some(first) = matching_parent_anchors.next() {
+                    let Ok(c_bytes) = crate::services::crypto::decode_bs58_fixed::<32>(
+                        commitment_c,
+                        "commitment_c",
+                    ) else {
+                        return false;
+                    };
+                    let c_hash = crate::services::crypto::get_hash(c_bytes);
+                    if first.1 != c_hash && !matching_parent_anchors.any(|(_, ch)| ch == &c_hash) {
+                        return false;
+                    }
                 }
             }
         }
@@ -537,6 +558,21 @@ pub(crate) fn proof_fork_key(proof: &ProofOfDoubleSpend) -> Option<(&str, &str, 
     Some((proof.ds_tag.as_str(), eph, c))
 }
 
+/// Returns `true` iff `tx` binds cryptographically to `fork_key` (`is_test, ds_tag, E, C`).
+pub fn tx_matches_fork_key(tx: &Transaction, voucher_is_test: bool, fork_key: &ForkKey) -> bool {
+    if voucher_is_test != fork_key.is_test || !fork_key.is_valid_spend_key() {
+        return false;
+    }
+    let Some(trap) = tx.trap_data.as_ref() else {
+        return false;
+    };
+    tx.sender_ephemeral_pub.as_deref() == Some(fork_key.sender_ephemeral_pub.as_str())
+        && spend_commitment_matches(&trap.commitment_c, &fork_key.commitment_c)
+        && (trap.ds_tag == fork_key.ds_tag
+            || crate::services::crypto::get_ds_tag(&tx.prev_hash, &fork_key.sender_ephemeral_pub)
+                .is_ok_and(|t| t == fork_key.ds_tag))
+}
+
 /// Returns `true` iff `tx` binds cryptographically to the same `(non_redeemable_test_voucher, ds_tag, E, C)`
 /// spend fork as `proof` (via stored `trap_data` or recomputed `get_ds_tag(prev_hash, eph)`).
 pub fn tx_matches_proof_fork(
@@ -544,20 +580,16 @@ pub fn tx_matches_proof_fork(
     voucher_is_test: bool,
     proof: &ProofOfDoubleSpend,
 ) -> bool {
-    if voucher_is_test != proof.non_redeemable_test_voucher {
-        return false;
-    }
     let Some((proof_ds_tag, proof_eph, proof_c)) = proof_fork_key(proof) else {
         return false;
     };
-    let Some(trap) = tx.trap_data.as_ref() else {
-        return false;
-    };
-    tx.sender_ephemeral_pub.as_deref() == Some(proof_eph)
-        && trap.commitment_c == proof_c
-        && (trap.ds_tag == proof_ds_tag
-            || crate::services::crypto::get_ds_tag(&tx.prev_hash, proof_eph)
-                .is_ok_and(|t| t == proof_ds_tag))
+    let fk = ForkKey::new(
+        proof_ds_tag.to_string(),
+        proof_eph.to_string(),
+        proof_c.to_string(),
+        proof.non_redeemable_test_voucher,
+    );
+    tx_matches_fork_key(tx, voucher_is_test, &fk)
 }
 
 /// Scans the `VoucherStore` and builds the current fingerprint collections.
@@ -779,6 +811,20 @@ pub fn check_for_double_spend_with_witnesses(
     for fp in &gossip_cache.foreign_traces {
         add_fp(fp);
     }
+    for [fp_a, fp_b] in &gossip_cache.proven_live_pairs {
+        if fp_a.non_redeemable_test_voucher != fp_b.non_redeemable_test_voucher {
+            continue;
+        }
+        let key_a = ForkKey::from_fingerprint(fp_a);
+        if !key_a.is_valid_spend_key() || key_a != ForkKey::from_fingerprint(fp_b) {
+            continue;
+        }
+        if !verify_fingerprint_signature(fp_a) || !verify_fingerprint_signature(fp_b) {
+            continue;
+        }
+        add_fp(fp_a);
+        add_fp(fp_b);
+    }
 
     let add_proof_evidence =
         |proof: &ProofOfDoubleSpend, add_fp: &mut dyn FnMut(&TransactionFingerprint)| {
@@ -855,21 +901,16 @@ pub fn check_for_double_spend_with_witnesses(
     result
 }
 
-/// Derives the deterministic `proof_id` for a double-spend conflict.
+/// Derives the deterministic `proof_id` for a double-spend conflict bound to the full 4-tuple
+/// `ForkKey` (`ds_tag, sender_ephemeral_pub, commitment_c, is_test_voucher`) (#4).
 ///
 /// Formula (canonical, shared by creation AND import verification):
-/// `proof_id = SHA3-256_len_prefixed(offender_pk_bytes || ds_tag_bytes)`.
-///
-/// For anonymous/unresolvable offender identifiers the raw bytes of the
-/// identifier string are used as a deterministic fallback.
-///
-/// # Security (AUDIT-01-F10)
-/// The offender_id is normalized by stripping whitespace before decoding
-/// canonical `did:key:z...` identifiers.
-/// For anonymous/unresolvable offender identifiers the raw bytes are used.
+/// `proof_id = SHA3-256_len_prefixed("HMC_PROOF_ID_V1" || is_test || offender_pk_bytes || ds_tag_bytes || eph_bytes || c_bytes)`.
 pub fn derive_proof_id(
     offender_id: &str,
     ds_tag: &str,
+    sender_ephemeral_pub: &str,
+    commitment_c: &str,
     is_test_voucher: bool,
 ) -> Result<String, VoucherCoreError> {
     if offender_id.len() > 256 {
@@ -898,12 +939,41 @@ pub fn derive_proof_id(
 
     let ds_tag_bytes = crate::services::crypto::decode_bs58_fixed::<32>(ds_tag, "ds_tag")
         .map_err(|_| VoucherCoreError::ProofImport("Invalid ds_tag format".to_string()))?;
+    let encode_component = |value: &str, allow_none_placeholder: bool| -> Vec<u8> {
+        if value.is_empty() {
+            Vec::new()
+        } else if allow_none_placeholder
+            && value == crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER
+        {
+            b"none".to_vec()
+        } else if let Ok(raw) =
+            crate::services::crypto::decode_bs58_fixed::<32>(value, "proof_id_field")
+        {
+            let mut v = Vec::with_capacity(33);
+            v.push(0x01);
+            v.extend_from_slice(&raw);
+            v
+        } else {
+            // Canonical length-prefixed encoding for synthetic/non-32B test placeholders;
+            // disjoint from 0x00 (empty), 0x01 (32B Base58), and b"none" (0x6e).
+            let raw = value.as_bytes();
+            let mut v = Vec::with_capacity(5 + raw.len());
+            v.push(0x02);
+            v.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+            v.extend_from_slice(raw);
+            v
+        }
+    };
+    let eph_bytes = encode_component(sender_ephemeral_pub, false);
+    let c_bytes = encode_component(commitment_c, true);
 
     Ok(get_hash_from_slices(&[
         b"HMC_PROOF_ID_V1",
         &[u8::from(is_test_voucher)],
         &offender_pk_bytes,
         &ds_tag_bytes,
+        &eph_bytes,
+        &c_bytes,
     ]))
 }
 
@@ -1301,9 +1371,12 @@ pub fn verify_proof_structure(proof: &ProofOfDoubleSpend) -> Result<(), VoucherC
             ));
         }
     }
+    let expected_eph = input_keys.iter().next().and_then(|o| *o).unwrap_or("");
     let expected_proof_id = derive_proof_id(
         &proof.offender_id,
         &proof.ds_tag,
+        expected_eph,
+        expected_commitment,
         proof.non_redeemable_test_voucher,
     )?;
     if proof.proof_id != expected_proof_id {
@@ -1337,7 +1410,21 @@ pub fn create_proof_of_double_spend(
             "Cannot create proof: invalid RFC3339 deletable_at timestamp.".to_string(),
         ));
     }
-    let proof_id = derive_proof_id(&offender_id, &ds_tag, non_redeemable_test_voucher)?;
+    let eph_for_id = conflicting_transactions
+        .iter()
+        .find_map(|tx| tx.sender_ephemeral_pub.as_deref())
+        .unwrap_or("");
+    let c_for_id = conflicting_transactions
+        .iter()
+        .find_map(|tx| tx.trap_data.as_ref().map(|td| td.commitment_c.as_str()))
+        .unwrap_or("");
+    let proof_id = derive_proof_id(
+        &offender_id,
+        &ds_tag,
+        eph_for_id,
+        c_for_id,
+        non_redeemable_test_voucher,
+    )?;
     let mut proof = ProofOfDoubleSpend {
         fingerprints: Vec::new(),
         relay_evidence: None,
@@ -1392,6 +1479,31 @@ pub fn merge_proof_of_double_spend(
         ));
     }
     let none = crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER;
+    let extract_eph = |p: &ProofOfDoubleSpend| -> Option<String> {
+        proof_fork_key(p)
+            .map(|k| k.1.to_string())
+            .or_else(|| {
+                p.conflicting_transactions
+                    .iter()
+                    .filter_map(|tx| tx.sender_ephemeral_pub.as_deref())
+                    .find(|e| !e.is_empty())
+                    .map(str::to_string)
+            })
+            .or_else(|| {
+                p.fingerprints
+                    .iter()
+                    .map(|fp| fp.sender_ephemeral_pub.as_str())
+                    .find(|e| !e.is_empty())
+                    .map(str::to_string)
+            })
+    };
+    if let (Some(ex_e), Some(in_e)) = (extract_eph(existing), extract_eph(&incoming))
+        && ex_e != in_e
+    {
+        return Err(VoucherCoreError::ProofImport(
+            "Cannot merge proofs with differing sender_ephemeral_pub".to_string(),
+        ));
+    }
     let extract_c = |p: &ProofOfDoubleSpend| -> Option<String> {
         proof_fork_key(p).map(|k| k.2.to_string()).or_else(|| {
             p.fingerprints

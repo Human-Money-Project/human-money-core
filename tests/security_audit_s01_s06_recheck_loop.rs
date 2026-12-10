@@ -785,8 +785,10 @@ fn s01_r2_genesis_competing_entry_builds_valid_fingerprint() {
         deletable_at_ms: Some(del_ms),
         layer2_signature: l2_sig,
     };
+    let v_secret = l2_gateway::extract_hop_aead_secret(&voucher).unwrap();
     let encrypted_payload = l2_gateway::encrypt_hop_payload(
         &anchor_id,
+        &v_secret,
         &gen_ds,
         &root_slot,
         &forged_child,
@@ -1109,7 +1111,6 @@ fn s01_r3_record_intent_server_receipts_quarantines_full_transfer_and_upstream_c
             &nonce,
             &[conflict_receipt],
             std::slice::from_ref(&competing_hop1_entry),
-            0,
             1_760_000_100_000,
             Some(pw),
         )
@@ -2647,7 +2648,6 @@ mod open_points_and_removals {
                 &nonce,
                 &[conf_r],
                 std::slice::from_ref(&competing_hop1_entry),
-                0,
                 1_760_000_200_000,
                 Some(pw),
             )

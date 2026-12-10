@@ -758,7 +758,8 @@ impl Wallet {
 
         // 1. Check if we are the SENDER (change) via crypto matching (E and C anchors)
         let prev_hash = &last_tx.prev_hash;
-        if let Ok(candidate_key) = derive_deterministic_change_key(identity, prev_hash) {
+        let input_eph = last_tx.sender_ephemeral_pub.as_deref().unwrap_or("");
+        if let Ok(candidate_key) = derive_deterministic_change_key(identity, prev_hash, input_eph) {
             let candidate_hash =
                 crate::services::crypto::get_hash(candidate_key.verifying_key().to_bytes());
             let commit_match = last_tx

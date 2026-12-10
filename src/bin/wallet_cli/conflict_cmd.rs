@@ -1012,7 +1012,6 @@ fn sync_l2(ctx: &CliContext, profile: &str, local_id: &str) -> Result<()> {
         &nonce,
         &collected,
         &competing,
-        l2_gateway::DEFAULT_LOCK_POW_BASE_BITS,
         now_ms,
         Some(&pwd),
     )?;

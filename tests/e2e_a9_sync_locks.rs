@@ -1660,7 +1660,6 @@ async fn a9_scenario_5_outage_green_yellow_and_recovery_catchup() {
             &nonce_y,
             &target_r_outage,
             &[],
-            POW_BITS,
             now_ms + 50,
             Some(pw),
         )
@@ -1692,7 +1691,6 @@ async fn a9_scenario_5_outage_green_yellow_and_recovery_catchup() {
             &nonce_rec,
             &target_r_rec,
             &[],
-            POW_BITS,
             now_ms + 100,
             Some(pw),
         )

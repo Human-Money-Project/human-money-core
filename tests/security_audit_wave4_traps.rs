@@ -195,7 +195,12 @@ fn wh4_01_201_import_rejects_unverified_ephemeral_offender_claims() {
 
     // Reporter authentication is genuinely signed BY THE ATTACKER — every
     // structural/reporter gate passes; only evidence-authenticity is missing.
-    let proof_id = derive_proof_id(&offender_claim, &ds_tag, false).expect("proof_id");
+    let first_eph = conflicting_transactions[0]
+        .sender_ephemeral_pub
+        .as_deref()
+        .unwrap_or("");
+    let proof_id =
+        derive_proof_id(&offender_claim, &ds_tag, first_eph, &shared_c, false).expect("proof_id");
     let mut forged = ProofOfDoubleSpend {
         fingerprints: Vec::new(),
         relay_evidence: None,

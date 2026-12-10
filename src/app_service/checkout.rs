@@ -296,8 +296,9 @@ impl AppService {
                     mutated = true;
                     return Ok(contexts);
                 }
-                pruned = !wallet.is_clock_drift_detected()
-                    && wallet.profile.prune_expired_checkout_purchases(now_ms);
+                // Keep capacity evaluation against caller `now_ms` (unclamped) so 30s TTL
+                // challenges never deadlock, while deferring durable storage pruning until after
+                // validation succeeds under `conservative_cleanup_now_ms()` (#9).
                 if wallet.profile.active_checkout_purchase_count(now_ms)
                     >= MAX_ACTIVE_CHECKOUT_PURCHASES
                 {
@@ -508,13 +509,17 @@ impl AppService {
                         imported_local_instance_ids: Vec::new(),
                     },
                 );
+                if let Some(bound_ms) = wallet.conservative_cleanup_now_ms() {
+                    pruned = wallet
+                        .profile
+                        .prune_expired_checkout_purchases(now_ms.min(bound_ms));
+                }
                 mutated = true;
                 Ok(contexts)
             })();
             match result {
                 Ok(contexts) if mutated || pruned => TransactionOutcome::Commit(contexts),
                 Ok(contexts) => TransactionOutcome::Abort(contexts),
-                Err(error) if pruned => TransactionOutcome::CommitAndReturnError(error),
                 Err(error) => TransactionOutcome::Rollback(error),
             }
         })

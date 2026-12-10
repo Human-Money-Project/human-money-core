@@ -113,7 +113,7 @@ impl SealService {
         identity: &UserIdentity,
         auth: &AuthMethod<'_>,
         wallet: &Wallet,
-    ) -> Result<(), Error> {
+    ) -> Result<crate::models::seal::WalletSeal, Error> {
         Self::persist_seal_for_wallet_state_with_policy(
             storage,
             identity,
@@ -129,7 +129,7 @@ impl SealService {
         auth: &AuthMethod<'_>,
         wallet: &Wallet,
         policy: SealTimestampPolicy,
-    ) -> Result<(), Error> {
+    ) -> Result<crate::models::seal::WalletSeal, Error> {
         let mut record = storage
             .load_seal(auth)?
             .ok_or(Error::App(crate::error::AppError::MissingLocalSeal))?;
@@ -199,6 +199,6 @@ impl SealService {
 
         storage.save_integrity(&integrity_record)?;
 
-        Ok(())
+        Ok(updated_seal)
     }
 }

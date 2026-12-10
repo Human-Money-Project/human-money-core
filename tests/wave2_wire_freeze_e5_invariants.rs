@@ -30,7 +30,8 @@ use human_money_core::services::crypto::{
 use human_money_core::services::l2_gateway::{
     HMC_TX_AUTH_V5_DOMAIN, HMC_TX_AUTH_V5_TEST_DOMAIN, HOP_PLAINTEXT_LEN, HopPlaintextPayload,
     build_hop_lock_entry, calculate_l2_payload_hash_raw, derive_challenge_tag_bytes,
-    extract_layer2_voucher_id, sign_root_mig_auth, verify_lock_entry_proof,
+    extract_hop_aead_secret, extract_layer2_voucher_id, sign_root_mig_auth,
+    verify_lock_entry_proof,
 };
 use human_money_core::services::utils::{current_unix_timestamp_ms, to_canonical_json};
 use human_money_core::services::{
@@ -852,10 +853,12 @@ fn e5a_verify_lock_entry_proof_rejects_test_vs_live_mismatch() {
             let rms = sign_root_mig_auth(&cmig, &anchor_id, &root_slot, &init_eph);
             let entry = build_hop_lock_entry(v, 0, &outputs, Some(rms), 0).unwrap();
             let l2_vid = extract_layer2_voucher_id(v).unwrap();
+            let v_secret = extract_hop_aead_secret(v).unwrap();
 
             let hp_match = verify_lock_entry_proof(
                 &entry,
                 &anchor_id,
+                &v_secret,
                 &init_ds,
                 &l2_vid,
                 Some(&manifest.authority.creator_mig_pub),
@@ -874,6 +877,7 @@ fn e5a_verify_lock_entry_proof_rejects_test_vs_live_mismatch() {
             let mismatch_err = verify_lock_entry_proof(
                 &entry,
                 &anchor_id,
+                &v_secret,
                 &init_ds,
                 &l2_vid,
                 Some(&manifest.authority.creator_mig_pub),

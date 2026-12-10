@@ -369,13 +369,16 @@ impl TransactionOrchestrator {
         let mut temp_wallet = current_wallet.clone();
         let outcome = f(&mut temp_wallet, &identity, &storage, &auth);
         enum CommitMode {
-            FullWallet,
+            FullWallet(crate::storage::seal_service::SealTimestampPolicy),
             CompanionOnly,
+            NonSealedOnly,
         }
         let (result, commit_mode, companion_writes, companion_deletes) = match outcome {
             TransactionOutcome::Commit(value) => (
                 Ok(value),
-                Some(CommitMode::FullWallet),
+                Some(CommitMode::FullWallet(
+                    crate::storage::seal_service::SealTimestampPolicy::Normal,
+                )),
                 Vec::new(),
                 Vec::new(),
             ),
@@ -383,7 +386,26 @@ impl TransactionOrchestrator {
                 value,
                 writes,
                 deletes,
-            } => (Ok(value), Some(CommitMode::FullWallet), writes, deletes),
+            } => (
+                Ok(value),
+                Some(CommitMode::FullWallet(
+                    crate::storage::seal_service::SealTimestampPolicy::Normal,
+                )),
+                writes,
+                deletes,
+            ),
+            TransactionOutcome::CommitWithSealPolicy { value, policy } => (
+                Ok(value),
+                Some(CommitMode::FullWallet(policy)),
+                Vec::new(),
+                Vec::new(),
+            ),
+            TransactionOutcome::CommitNonSealedOnly(value) => (
+                Ok(value),
+                Some(CommitMode::NonSealedOnly),
+                Vec::new(),
+                Vec::new(),
+            ),
             TransactionOutcome::CommitCompanionOnly {
                 value,
                 writes,
@@ -391,7 +413,9 @@ impl TransactionOrchestrator {
             } => (Ok(value), Some(CommitMode::CompanionOnly), writes, deletes),
             TransactionOutcome::CommitAndReturnError(error) => (
                 Err(error),
-                Some(CommitMode::FullWallet),
+                Some(CommitMode::FullWallet(
+                    crate::storage::seal_service::SealTimestampPolicy::Normal,
+                )),
                 Vec::new(),
                 Vec::new(),
             ),
@@ -409,9 +433,23 @@ impl TransactionOrchestrator {
             return result;
         };
 
+        if matches!(commit_mode, CommitMode::NonSealedOnly) {
+            if let Err(e) = storage.persist_non_sealed_tiers(&auth, &temp_wallet) {
+                log::warn!("Non-sealed tier persistence failed: {}", e);
+            }
+            service.state = AppState::Unlocked {
+                storage,
+                wallet: temp_wallet,
+                identity,
+                session_cache,
+                base_access_mode,
+            };
+            return result;
+        }
+
         let write_names: Vec<String> = companion_writes.iter().map(|(n, _)| n.clone()).collect();
         let scope = match commit_mode {
-            CommitMode::FullWallet => {
+            CommitMode::FullWallet(_) => {
                 let event_months: std::collections::BTreeSet<String> = temp_wallet
                     .pending_events
                     .iter()
@@ -429,6 +467,7 @@ impl TransactionOrchestrator {
                     deletes: companion_deletes.clone(),
                 }
             }
+            CommitMode::NonSealedOnly => unreachable!(),
         };
         let effective_budget =
             if matches!(commit_mode, CommitMode::CompanionOnly) && !companion_deletes.is_empty() {
@@ -453,7 +492,7 @@ impl TransactionOrchestrator {
             };
         let pre_budget = transaction.pre_budget_snapshot();
 
-        let persistence = (|| -> Result<(), crate::Error> {
+        let persistence = (|| -> Result<crate::models::seal::WalletSeal, crate::Error> {
             storage.precheck_companion_changes_scoped(
                 &scope,
                 effective_budget,
@@ -462,13 +501,14 @@ impl TransactionOrchestrator {
                 &companion_deletes,
             )?;
             match commit_mode {
-                CommitMode::FullWallet => {
+                CommitMode::FullWallet(_) => {
                     storage.commit_wallet_atomic(&mut temp_wallet, &identity, &auth)?;
                 }
                 CommitMode::CompanionOnly => {
                     let next_gen = storage.advance_generation(current_wallet.loaded_generation)?;
                     current_wallet.loaded_generation = next_gen;
                 }
+                CommitMode::NonSealedOnly => unreachable!(),
             }
             for name in &companion_deletes {
                 storage.delete_blob(crate::storage::StorageTier::Sealed, name)?;
@@ -477,16 +517,18 @@ impl TransactionOrchestrator {
                 storage.save_blob(crate::storage::StorageTier::Sealed, &auth, name, bytes)?;
             }
             let seal_wallet = match commit_mode {
-                CommitMode::FullWallet => &temp_wallet,
+                CommitMode::FullWallet(_) => &temp_wallet,
                 CommitMode::CompanionOnly => &current_wallet,
+                CommitMode::NonSealedOnly => unreachable!(),
             };
             let seal_policy = match commit_mode {
-                CommitMode::FullWallet => crate::storage::seal_service::SealTimestampPolicy::Normal,
+                CommitMode::FullWallet(policy) => policy,
                 CommitMode::CompanionOnly => {
                     crate::storage::seal_service::SealTimestampPolicy::PreserveOnModerateForwardJump
                 }
+                CommitMode::NonSealedOnly => unreachable!(),
             };
-            SealService::persist_seal_for_wallet_state_with_policy(
+            let updated_seal = SealService::persist_seal_for_wallet_state_with_policy(
                 &mut storage,
                 &identity,
                 &auth,
@@ -495,26 +537,33 @@ impl TransactionOrchestrator {
             )?;
             storage.verify_scope_snapshot_budget(&scope, effective_budget, pre_budget)?;
             transaction.commit(&storage)?;
-            Ok(())
+            Ok(updated_seal)
         })();
         match persistence {
-            Ok(()) => {
+            Ok(updated_seal) => {
+                let is_full_wallet = matches!(commit_mode, CommitMode::FullWallet(_));
                 let mut committed_wallet = match commit_mode {
-                    CommitMode::FullWallet => temp_wallet,
+                    CommitMode::FullWallet(_) => temp_wallet,
                     CommitMode::CompanionOnly => current_wallet,
+                    CommitMode::NonSealedOnly => unreachable!(),
                 };
-                if matches!(commit_mode, CommitMode::FullWallet)
-                    && let Err(e) = storage.persist_non_sealed_tiers(&auth, &committed_wallet)
-                {
-                    log::warn!(
-                        "Non-sealed tier persistence failed after durable commit: {}",
-                        e
-                    );
+                if is_full_wallet {
+                    // #14b: Sealed wallet file has just been committed, clear login-persist flag.
+                    committed_wallet.needs_lifecycle_persist = false;
+                    if let Err(e) = storage.persist_non_sealed_tiers(&auth, &committed_wallet) {
+                        log::warn!(
+                            "Non-sealed tier persistence failed after durable commit: {}",
+                            e
+                        );
+                    }
                 }
                 if committed_wallet.is_clock_drift_detected() {
                     committed_wallet.clock_drift_detected = true;
-                } else if matches!(commit_mode, CommitMode::FullWallet) {
-                    committed_wallet.last_seal_timestamp = Some(crate::services::utils::now_utc());
+                } else {
+                    committed_wallet.last_seal_timestamp =
+                        chrono::DateTime::parse_from_rfc3339(&updated_seal.payload.timestamp)
+                            .ok()
+                            .map(|dt| dt.with_timezone(&chrono::Utc));
                 }
                 service.state = AppState::Unlocked {
                     storage,

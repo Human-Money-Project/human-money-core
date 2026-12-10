@@ -1511,8 +1511,10 @@ mod security_audit_module_02 {
             deletable_at_ms: None,
             layer2_signature: l2_signature,
         };
+        let v_secret = [0xC3u8; 32];
         let blob = encrypt_hop_payload(
             &anchor_id,
+            &v_secret,
             &ds_tag_bytes,
             &slot,
             &t_id_bytes,
@@ -1556,6 +1558,7 @@ mod security_audit_module_02 {
             verify_lock_entry_proof(
                 &entry_a,
                 &anchor_id,
+                &v_secret,
                 &ds_tag_bytes,
                 &voucher_a_hex,
                 None,
@@ -1572,6 +1575,7 @@ mod security_audit_module_02 {
         let err = verify_lock_entry_proof(
             &entry_a,
             &anchor_id,
+            &v_secret,
             &ds_tag_bytes,
             &voucher_b_hex,
             None,

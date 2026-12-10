@@ -249,6 +249,7 @@ impl Wallet {
                                 crate::wallet::transactions::derive_deterministic_change_key(
                                     identity,
                                     &tx.prev_hash,
+                                    tx.sender_ephemeral_pub.as_deref().unwrap_or(""),
                                 )
                                 .is_ok_and(|k| {
                                     crate::services::crypto::get_hash(k.verifying_key().to_bytes())

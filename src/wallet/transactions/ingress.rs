@@ -417,27 +417,66 @@ impl Wallet {
                             let entry = qcs
                                 .entry(init_t_id.to_string())
                                 .or_insert_with(|| (*expected_anchor, existing_stored));
-                            if let Err(err) =
-                                crate::services::l2_gateway::merge_preverified_quorum_certificates(
-                                    &mut entry.1,
-                                    &verified_qcs,
-                                    effective_manifest,
-                                    expected_anchor,
-                                    Some(&voucher_slots),
-                                    usize::MAX,
-                                )
-                            {
-                                log::warn!(
-                                    "stage_validated_l2_sidecars: rejecting equivocating QC for init_t_id={}: {:?}",
-                                    init_t_id,
-                                    err
-                                );
-                                qcs.remove(init_t_id);
-                                for qc in &verified_qcs {
-                                    if voucher_slots.contains(&qc.slot) {
+                            let finalized_map = self.profile.l2_finalized_hops.get(init_t_id);
+                            let mut by_slot: std::collections::BTreeMap<
+                                [u8; 32],
+                                Vec<humoco_proto::QuorumCertificate>,
+                            > = std::collections::BTreeMap::new();
+                            for qc in &verified_qcs {
+                                if voucher_slots.contains(&qc.slot) {
+                                    by_slot.entry(qc.slot).or_default().push(qc.clone());
+                                }
+                            }
+                            for (slot, mut slot_qcs) in by_slot {
+                                let slot_hex = hex::encode(slot);
+                                // Law 2 (#5): Never let historical-revision QCs overwrite or taint
+                                // an already finalized/active-revision slot in `l2_finalized_hops`.
+                                let slot_already_final_or_active = finalized_map
+                                    .is_some_and(|m| m.contains_key(&slot_hex))
+                                    || entry.1.iter().any(|eq| {
+                                        eq.slot == slot
+                                            && eq.manifest_revision()
+                                                == Ok(effective_manifest.revision)
+                                    });
+                                if slot_already_final_or_active {
+                                    slot_qcs.retain(|qc| {
+                                        qc.manifest_revision() == Ok(effective_manifest.revision)
+                                    });
+                                }
+                                if slot_qcs.is_empty() {
+                                    continue;
+                                }
+                                let mut slot_set = std::collections::HashSet::with_capacity(1);
+                                slot_set.insert(slot);
+                                let mut candidate = entry.1.clone();
+                                if let Err(err) =
+                                    crate::services::l2_gateway::merge_preverified_quorum_certificates(
+                                        &mut candidate,
+                                        &slot_qcs,
+                                        effective_manifest,
+                                        expected_anchor,
+                                        Some(&slot_set),
+                                        usize::MAX,
+                                    )
+                                {
+                                    log::warn!(
+                                        "stage_validated_l2_sidecars: rejecting conflicting QC on slot={} init_t_id={}: {:?}",
+                                        slot_hex,
+                                        init_t_id,
+                                        err
+                                    );
+                                    if Self::has_active_rev_slot_conflict(
+                                        &entry.1,
+                                        &slot_qcs,
+                                        slot,
+                                        effective_manifest,
+                                        expected_anchor,
+                                    ) {
                                         tainted_finalized_slots
-                                            .push((init_t_id.to_string(), hex::encode(qc.slot)));
+                                            .push((init_t_id.to_string(), slot_hex));
                                     }
+                                } else {
+                                    entry.1 = candidate;
                                 }
                             }
                         }
@@ -540,6 +579,40 @@ impl Wallet {
         Ok(())
     }
 
+    fn has_active_rev_slot_conflict(
+        stored_qcs: &[humoco_proto::QuorumCertificate],
+        incoming_slot_qcs: &[humoco_proto::QuorumCertificate],
+        slot: [u8; 32],
+        manifest: &humoco_proto::AnchorManifest,
+        anchor_id: &[u8; 32],
+    ) -> bool {
+        let active_rev = manifest.revision;
+        let active_incoming: Vec<humoco_proto::QuorumCertificate> = incoming_slot_qcs
+            .iter()
+            .filter(|qc| qc.slot == slot && qc.manifest_revision() == Ok(active_rev))
+            .cloned()
+            .collect();
+        if active_incoming.is_empty() {
+            return false;
+        }
+        let mut active_stored: Vec<humoco_proto::QuorumCertificate> = stored_qcs
+            .iter()
+            .filter(|qc| qc.slot == slot && qc.manifest_revision() == Ok(active_rev))
+            .cloned()
+            .collect();
+        let mut slot_set = std::collections::HashSet::with_capacity(1);
+        slot_set.insert(slot);
+        crate::services::l2_gateway::merge_preverified_quorum_certificates(
+            &mut active_stored,
+            &active_incoming,
+            manifest,
+            anchor_id,
+            Some(&slot_set),
+            usize::MAX,
+        )
+        .is_err()
+    }
+
     fn commit_staged_l2_sidecars(
         &mut self,
         staged: StagedBundleL2Sidecars,
@@ -585,20 +658,40 @@ impl Wallet {
         }
         for (init_t_id, (aid, qcs)) in staged.qcs {
             let anchor_hex = hex::encode(aid);
-            if let Some(manifest) = self.profile.l2_anchor_manifests.get(&anchor_hex).cloned()
-                && let Err(err) = self.merge_and_prune_l2_qcs(&init_t_id, &qcs, &manifest, &aid)
-            {
-                log::warn!(
-                    "commit_staged_l2_sidecars: equivocation or error merging QCs for init_t_id={}: {:?}",
-                    init_t_id,
-                    err
-                );
-                for qc in &qcs {
-                    let slot_hex = hex::encode(qc.slot);
-                    if let Some(map) = self.profile.l2_finalized_hops.get_mut(&init_t_id) {
-                        map.remove(&slot_hex);
+            if let Some(manifest) = self.profile.l2_anchor_manifests.get(&anchor_hex).cloned() {
+                let mut by_slot: std::collections::BTreeMap<
+                    [u8; 32],
+                    Vec<humoco_proto::QuorumCertificate>,
+                > = std::collections::BTreeMap::new();
+                for qc in qcs {
+                    by_slot.entry(qc.slot).or_default().push(qc);
+                }
+                for (slot, slot_qcs) in by_slot {
+                    if let Err(err) =
+                        self.merge_and_prune_l2_qcs(&init_t_id, &slot_qcs, &manifest, &aid)
+                    {
+                        log::warn!(
+                            "commit_staged_l2_sidecars: ignoring or tainting conflicting slot={} init_t_id={}: {:?}",
+                            hex::encode(slot),
+                            init_t_id,
+                            err
+                        );
+                        let stored = self
+                            .profile
+                            .l2_quorum_certificates
+                            .get(&init_t_id)
+                            .cloned()
+                            .unwrap_or_default();
+                        if Self::has_active_rev_slot_conflict(
+                            &stored, &slot_qcs, slot, &manifest, &aid,
+                        ) {
+                            let slot_hex = hex::encode(slot);
+                            if let Some(map) = self.profile.l2_finalized_hops.get_mut(&init_t_id) {
+                                map.remove(&slot_hex);
+                            }
+                            tainted_slots.insert((init_t_id.clone(), slot_hex));
+                        }
                     }
-                    tainted_slots.insert((init_t_id.clone(), slot_hex));
                 }
             }
         }

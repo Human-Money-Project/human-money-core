@@ -103,7 +103,15 @@ fn build_test_proof(
             })
         })
         .unwrap_or_else(|| fork_point_prev_hash.to_string());
-    let proof_id = derive_proof_id(offender_id, &ds_tag, false).unwrap();
+    let eph = txs
+        .first()
+        .and_then(|tx| tx.sender_ephemeral_pub.as_deref())
+        .unwrap_or("");
+    let comm_c = txs
+        .first()
+        .and_then(|tx| tx.trap_data.as_ref().map(|t| t.commitment_c.as_str()))
+        .unwrap_or("");
+    let proof_id = derive_proof_id(offender_id, &ds_tag, eph, comm_c, false).unwrap();
     let mut proof = ProofOfDoubleSpend {
         fingerprints: Vec::new(),
         relay_evidence: None,

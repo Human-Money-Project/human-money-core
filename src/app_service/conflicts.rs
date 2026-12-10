@@ -260,11 +260,15 @@ impl AppService {
                 }
                 match res {
                     Ok(report) => {
-                        if report.expired_fingerprints_removed > 0
-                            || report.limit_based_fingerprints_removed > 0
+                        if report.limit_based_fingerprints_removed > 0
                             || report.archived_items_removed > 0
                         {
-                            TransactionOutcome::Commit(report)
+                            TransactionOutcome::CommitWithSealPolicy {
+                                value: report,
+                                policy: crate::storage::seal_service::SealTimestampPolicy::AlwaysPreserve,
+                            }
+                        } else if report.expired_fingerprints_removed > 0 {
+                            TransactionOutcome::CommitNonSealedOnly(report)
                         } else {
                             TransactionOutcome::Abort(report)
                         }

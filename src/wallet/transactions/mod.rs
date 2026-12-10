@@ -68,15 +68,20 @@ pub(super) fn sanitize_display_name(raw: Option<String>) -> Option<String> {
 // Helper functions for de-nesting and deduplication (refactoring plan)
 // ---------------------------------------------------------------------------
 
-/// Derives the identity-bound change key using the identity's IKM and the
-/// transaction's `prev_hash`.
+/// Derives the identity-bound change key using the identity's IKM, `prev_hash`,
+/// and the spent input's `sender_ephemeral_pub`.
 ///
 /// Delegates to the canonical implementation in `crate::services::crypto`.
 pub(crate) fn derive_deterministic_change_key(
     identity: &UserIdentity,
     prev_hash: &str,
+    input_eph_pub: &str,
 ) -> Result<crate::services::crypto::EphemeralKey, VoucherCoreError> {
-    crate::services::crypto::derive_deterministic_change_key(&identity.signing_key, prev_hash)
+    crate::services::crypto::derive_deterministic_change_key(
+        &identity.signing_key,
+        prev_hash,
+        input_eph_pub,
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

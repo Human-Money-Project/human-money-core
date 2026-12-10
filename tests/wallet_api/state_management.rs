@@ -232,9 +232,12 @@ fn build_test_v4_spend_tx(
     .unwrap();
 
     let (chg_pub_hash, chg_commit_hash) = if t_type == "split" {
-        let chg_sk =
-            crypto::derive_deterministic_change_key(&sender_identity.signing_key, &prev_hash)
-                .unwrap();
+        let chg_sk = crypto::derive_deterministic_change_key(
+            &sender_identity.signing_key,
+            &prev_hash,
+            &holder_pub,
+        )
+        .unwrap();
         (
             Some(crypto::get_hash(chg_sk.verifying_key().to_bytes())),
             Some(crypto::get_hash(chg_sk.commitment_bytes().unwrap())),

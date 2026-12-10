@@ -346,7 +346,7 @@ fn setup_phase2_env(root: &std::path::Path) -> Phase2Env {
     };
     r1.sig = keys[0].sign(&r1.digest()).to_bytes();
     alice
-        .record_intent_server_receipts(&v1_lid, &[0x22; 32], &[r1], &[], 0, 100, Some(pw))
+        .record_intent_server_receipts(&v1_lid, &[0x22; 32], &[r1], &[], 100, Some(pw))
         .unwrap();
 
     // Voucher 1b created by Bob at Rev 1 -> sent to Alice so Alice has a Rev-1 checkout purchase

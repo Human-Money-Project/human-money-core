@@ -37,6 +37,11 @@ impl Wallet {
         Some(now)
     }
 
+    pub(crate) fn conservative_cleanup_now_ms(&mut self) -> Option<u64> {
+        self.conservative_cleanup_now()
+            .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
+    }
+
     /// Removes expired/invalid traces from the discardable offline gossip cache.
     pub fn cleanup_expired_fingerprints(&mut self) -> usize {
         let Some(now) = self.conservative_cleanup_now() else {

@@ -517,7 +517,6 @@ fn b_06a_intent_confirms_at_threshold_quorum_despite_dead_minority_server() {
             &nonce,
             &receipts,
             &[],
-            0,
             current_unix_timestamp_ms(),
             Some("pw"),
         )
@@ -770,7 +769,6 @@ fn b_06c_abandon_dead_quorum_refuses_conflicted_intent() {
             &nonce2,
             &[r_conf],
             std::slice::from_ref(&comp_entry),
-            0,
             now_ms,
             Some("pw"),
         )

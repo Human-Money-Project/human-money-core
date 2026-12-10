@@ -671,7 +671,6 @@ fn test_complete_intent_reconciliation_invalid_proof_before_root_valid_until_rol
         &[0xAA; 32],
         &[bad_receipt],
         &[],
-        0,
         pos.now + 30_000,
         Some(pos.sender_pw),
     ) {
@@ -794,7 +793,6 @@ fn test_complete_intent_reconciliation_conflict_quarantines_only_matching_tx_id(
             &nonce,
             &[cr],
             std::slice::from_ref(&competing_entry),
-            0,
             pos.now + 31_000,
             Some(pos.sender_pw),
         )

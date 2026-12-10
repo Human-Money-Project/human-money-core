@@ -300,9 +300,11 @@ fn b1_third_party_encrypted_payload_tamper_rejected_before_aead() {
     // Positive control: authentic entry passes verify_lock_entry_proof.
     let expected_l2_vid =
         human_money_core::services::l2_gateway::extract_layer2_voucher_id(&v1).unwrap();
+    let v_secret = human_money_core::services::l2_gateway::extract_hop_aead_secret(&v1).unwrap();
     verify_lock_entry_proof(
         &valid,
         &anchor_id,
+        &v_secret,
         &ds1,
         &expected_l2_vid,
         Some(&manifest.authority.creator_mig_pub),
@@ -829,7 +831,6 @@ fn bug2b_poisoned_aead_competing_entry_quarantines_intent_and_split_change() {
             &nonce,
             &[conflict_r],
             &[poisoned_comp],
-            0,
             current_unix_timestamp_ms(),
             Some(pw),
         )
@@ -1443,7 +1444,6 @@ fn issue8b_b1_payload_conflict_same_child_lock_quarantines_split_change() {
             &nonce,
             &[conflict_r],
             &[b1_comp],
-            0,
             current_unix_timestamp_ms(),
             Some(pw),
         )

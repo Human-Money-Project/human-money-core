@@ -684,6 +684,8 @@ fn historical_junk_shard_must_not_evade_attribution_through_a_sockpuppet() {
     mixed.proof_id = human_money_core::services::conflict_manager::derive_proof_id(
         &mixed.offender_id,
         &mixed.fork_point_prev_hash,
+        &honest_fp.sender_ephemeral_pub,
+        &honest_fp.commitment_c,
         mixed.non_redeemable_test_voucher,
     )
     .unwrap();
@@ -851,7 +853,7 @@ fn all_output_types_have_the_same_unambiguous_owner_binding() {
     let fake = &ACTORS.charlie.identity;
     let keys = [
         crypto::derive_owned_ephemeral_key(&owner.signing_key, &[41; 32]).unwrap(),
-        crypto::derive_deterministic_change_key(&owner.signing_key, "previous").unwrap(),
+        crypto::derive_deterministic_change_key(&owner.signing_key, "previous", "eph").unwrap(),
         crypto::derive_holder_ephemeral_key(&owner.signing_key, &[42; 16]).unwrap(),
     ];
     for key in keys {

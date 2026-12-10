@@ -438,6 +438,36 @@ impl ValidationPipeline {
                 None
             };
 
+            // #6: Reject foreign split transactions whose change anchor collides with this
+            // recipient's own deterministic change key (self-splits keep sender_id == own_user_id).
+            if last_tx.t_type == "split"
+                && bundle.sender_id != *own_user_id
+                && let Ok(own_chg_key) = crate::services::crypto::derive_deterministic_change_key(
+                    &identity.signing_key,
+                    &last_tx.prev_hash,
+                    last_tx.sender_ephemeral_pub.as_deref().unwrap_or(""),
+                )
+            {
+                let own_chg_pub_hash =
+                    crate::services::crypto::get_hash(own_chg_key.verifying_key().to_bytes());
+                let own_chg_commit_hash = own_chg_key
+                    .commitment_bytes()
+                    .ok()
+                    .map(crate::services::crypto::get_hash);
+                let collides = last_tx.change_ephemeral_pub_hash.as_deref()
+                    == Some(own_chg_pub_hash.as_str())
+                    || (own_chg_commit_hash.is_some()
+                        && last_tx.change_commitment_hash == own_chg_commit_hash);
+                if collides {
+                    return Err(VoucherCoreError::Validation(
+                        ValidationError::SecurityViolation(
+                            "Foreign split change anchor collides with recipient deterministic change key"
+                                .to_string(),
+                        ),
+                    ));
+                }
+            }
+
             if last_tx.t_type == "claim" {
                 if voucher.is_to_creator(&bundle.sender_id)
                     || voucher

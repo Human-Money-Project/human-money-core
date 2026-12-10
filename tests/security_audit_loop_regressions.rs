@@ -612,8 +612,17 @@ fn a1_3_import_proof_fail_closed_and_tier_eviction() {
         let mut proof =
             build_signed_ephemeral_proof(&ACTORS.alice.identity, 1, "2026-01-01T00:00:00Z");
         proof.offender_id = bad_id.clone();
-        proof.proof_id =
-            derive_proof_id(&bad_id, &proof.ds_tag, false).unwrap_or_else(|_| "bad".into());
+        let first_eph = proof.conflicting_transactions[0]
+            .sender_ephemeral_pub
+            .as_deref()
+            .unwrap_or("");
+        let first_c = proof.conflicting_transactions[0]
+            .trap_data
+            .as_ref()
+            .map(|t| t.commitment_c.as_str())
+            .unwrap_or("");
+        proof.proof_id = derive_proof_id(&bad_id, &proof.ds_tag, first_eph, first_c, false)
+            .unwrap_or_else(|_| "bad".into());
         let digest =
             human_money_core::services::conflict_manager::compute_proof_reporter_digest(&proof)
                 .unwrap();
@@ -2110,7 +2119,6 @@ fn audit_p1_l2_chunking_handles_over_64_offline_hops_within_256_depth() {
             &nonce,
             &wave1_receipts,
             &[],
-            0,
             1_760_000_000_100,
             Some(PW),
         )
@@ -2145,7 +2153,6 @@ fn audit_p1_l2_chunking_handles_over_64_offline_hops_within_256_depth() {
             &nonce,
             &wave2_receipts,
             &[],
-            0,
             1_760_000_000_200,
             Some(PW),
         )

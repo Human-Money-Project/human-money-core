@@ -1077,12 +1077,14 @@ fn test_v5_l2_lock_entry_rejects_swapped_output_branch() {
 fn test_v5_l2_lock_entry_rejects_mismatched_parent_commitment_c() {
     let f = build_split_fork_fixture();
     let expected_vid = extract_layer2_voucher_id(&f.v_bob_to_david).unwrap();
+    let expected_secret = l2_gateway::extract_hop_aead_secret(&f.v_bob_to_david).unwrap();
     let expected_commit_hash = f.v_bob_to_david.transactions[1]
         .receiver_commitment_hash
         .as_deref();
     verify_lock_entry_proof(
         &f.entry_branch_0,
         &f.anchor_id,
+        &expected_secret,
         &f.ds_tag_bob,
         &expected_vid,
         None,
@@ -1098,6 +1100,7 @@ fn test_v5_l2_lock_entry_rejects_mismatched_parent_commitment_c() {
     let err = verify_lock_entry_proof(
         &f.entry_branch_0,
         &f.anchor_id,
+        &expected_secret,
         &f.ds_tag_bob,
         &expected_vid,
         None,
@@ -1190,7 +1193,14 @@ fn test_v5_import_proof_rejects_cross_fork_replay() {
     let fp_b1 = create_fingerprint_for_transaction(&tx_b1, &v_b1).unwrap();
 
     // Positive baseline: valid proof on (tx_a1, tx_a2) imports cleanly.
-    let valid_proof_id = derive_proof_id(&bob.user_id, &fp_a1.ds_tag, false).unwrap();
+    let valid_proof_id = derive_proof_id(
+        &bob.user_id,
+        &fp_a1.ds_tag,
+        &fp_a1.sender_ephemeral_pub,
+        &fp_a1.commitment_c,
+        false,
+    )
+    .unwrap();
     let mut valid_proof = ProofOfDoubleSpend {
         proof_id: valid_proof_id.clone(),
         offender_id: bob.user_id.clone(),
@@ -1487,6 +1497,7 @@ fn test_v5_gossip_skips_predecessors_already_in_local_history() {
 
 fn craft_depth0_spoof_entry_for_spend_slot(
     anchor_id: [u8; 32],
+    voucher_secret: &[u8; 32],
     creator_mig_sk: &SigningKey,
     holder_key: &EphemeralKey,
     spend_tx: &human_money_core::models::voucher::Transaction,
@@ -1539,6 +1550,7 @@ fn craft_depth0_spoof_entry_for_spend_slot(
     };
     let encrypted_payload = l2_gateway::encrypt_hop_payload(
         &anchor_id,
+        voucher_secret,
         &ds_tag,
         &slot,
         &bogus_child_lock,
@@ -1678,9 +1690,11 @@ fn test_v5_l2_competing_entry_rejects_depth0_genesis_spoof_on_spend_slot() {
     let mig_seed = derive_anchor_mig_seed(&alice_sk.to_bytes(), b"sst-v5-test-nonce").unwrap();
     let creator_mig_sk = SigningKey::from_bytes(&mig_seed);
     let l2_vid = l2_gateway::extract_layer2_voucher_id_bytes(&v_to_bob).unwrap();
+    let v_secret = l2_gateway::extract_hop_aead_secret(&v_to_bob).unwrap();
     let gen_del = v_to_bob.transactions[0].deletable_at.as_deref().unwrap();
     let (_, spoofed_entry) = craft_depth0_spoof_entry_for_spend_slot(
         anchor_id,
+        &v_secret,
         &creator_mig_sk,
         &alice_k0,
         &v_to_bob.transactions[1],
@@ -1711,6 +1725,7 @@ fn test_v5_l2_competing_entry_rejects_depth0_genesis_spoof_on_spend_slot() {
     let direct_err = verify_lock_entry_proof(
         &spoofed_entry,
         &anchor_id,
+        &v_secret,
         &ds_tag_1,
         &hex::encode(l2_vid),
         Some(&manifest.authority.creator_mig_pub),
@@ -1824,8 +1839,10 @@ fn test_v5_reconcile_voucher_state_rejects_wrong_depth_and_swapped_branch() {
         &derive_anchor_mig_seed(&alice_sk.to_bytes(), b"sst-v5-test-nonce").unwrap(),
     );
     let l2_vid = l2_gateway::extract_layer2_voucher_id_bytes(&v0).unwrap();
+    let v_secret = l2_gateway::extract_hop_aead_secret(&v0).unwrap();
     let (_, spoofed_depth0) = craft_depth0_spoof_entry_for_spend_slot(
         anchor_id,
+        &v_secret,
         &creator_mig_sk,
         &alice_k0,
         &v_spend.transactions[1],
@@ -1952,8 +1969,10 @@ fn test_v5_reconcile_voucher_hop_entry_rejects_depth0_spoof_on_spend_hop() {
         &derive_anchor_mig_seed(&alice_sk.to_bytes(), b"sst-v5-test-nonce").unwrap(),
     );
     let l2_vid = l2_gateway::extract_layer2_voucher_id_bytes(&v_at_bob).unwrap();
+    let v_secret = l2_gateway::extract_hop_aead_secret(&v_at_bob).unwrap();
     let (_, spoofed_depth0) = craft_depth0_spoof_entry_for_spend_slot(
         anchor_id,
+        &v_secret,
         &creator_mig_sk,
         &alice_k0,
         &v_at_bob.transactions[1],

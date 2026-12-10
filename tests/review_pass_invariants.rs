@@ -1221,7 +1221,6 @@ fn f4_l2_intent_receipts_never_suppress_ancestor_conflict_via_unverified_pool1_q
                 &nonce,
                 &receipts,
                 &[comp_rival],
-                0,
                 current_unix_timestamp_ms(),
                 Some(pw),
             )

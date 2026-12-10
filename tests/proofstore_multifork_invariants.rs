@@ -353,8 +353,11 @@ fn unified_ds_tag_proof_id_across_gossip_and_full_tx_while_split_outputs_distinc
         let ds_tag_out1 = crypto::get_ds_tag(&same_parent_prev_hash, &eph_1_b58).unwrap();
         let ds_tag_out2 = crypto::get_ds_tag(&same_parent_prev_hash, &eph_2_b58).unwrap();
 
-        let id_out1 = derive_proof_id(&offender.user_id, &ds_tag_out1, false).unwrap();
-        let id_out2 = derive_proof_id(&offender.user_id, &ds_tag_out2, false).unwrap();
+        let dummy_c = bs58::encode([0xC1; 32]).into_string();
+        let id_out1 =
+            derive_proof_id(&offender.user_id, &ds_tag_out1, &eph_1_b58, &dummy_c, false).unwrap();
+        let id_out2 =
+            derive_proof_id(&offender.user_id, &ds_tag_out2, &eph_2_b58, &dummy_c, false).unwrap();
         assert_ne!(
             id_out1, id_out2,
             "#10a-1: distinct split outputs of the same parent prev_hash must derive distinct proof_ids"

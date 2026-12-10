@@ -141,8 +141,10 @@ fn build_signed_proof(
 ) -> ProofOfDoubleSpend {
     let reporter = &ACTORS.charlie;
     let ds_tag = txs[0].trap_data.as_ref().unwrap().ds_tag.clone();
+    let eph = txs[0].sender_ephemeral_pub.as_deref().unwrap_or("");
+    let comm_c = &txs[0].trap_data.as_ref().unwrap().commitment_c;
     let fork_prev = txs[0].prev_hash.clone();
-    let proof_id = derive_proof_id(&offender.user_id, &ds_tag, false).unwrap();
+    let proof_id = derive_proof_id(&offender.user_id, &ds_tag, eph, comm_c, false).unwrap();
     let mut proof = ProofOfDoubleSpend {
         fingerprints,
         relay_evidence: None,

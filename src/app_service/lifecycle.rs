@@ -147,7 +147,7 @@ impl AppService {
         let pre_budget = tx.pre_budget_snapshot();
         let res = (|| -> Result<(), Error> {
             storage.commit_wallet_atomic(wallet, identity, auth)?;
-            crate::storage::seal_service::SealService::persist_seal_for_wallet_state_with_policy(
+            let updated_seal = crate::storage::seal_service::SealService::persist_seal_for_wallet_state_with_policy(
                 storage,
                 identity,
                 auth,
@@ -157,6 +157,12 @@ impl AppService {
             storage.verify_scope_snapshot_budget(&scope, budget, pre_budget)?;
             tx.commit(storage)?;
             wallet.needs_lifecycle_persist = false;
+            if !wallet.is_clock_drift_detected() {
+                wallet.last_seal_timestamp =
+                    chrono::DateTime::parse_from_rfc3339(&updated_seal.payload.timestamp)
+                        .ok()
+                        .map(|dt| dt.with_timezone(&chrono::Utc));
+            }
             if let Err(e) = storage.persist_non_sealed_tiers(auth, wallet) {
                 log::warn!(
                     "Non-sealed tier persistence failed after lifecycle commit: {}",

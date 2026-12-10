@@ -186,6 +186,15 @@ pub(super) enum TransactionOutcome<T, E> {
         writes: Vec<(String, Vec<u8>)>,
         deletes: Vec<String>,
     },
+    /// Commits the wallet state under an explicit [`SealTimestampPolicy`] (e.g. preserving the
+    /// seal timestamp during passive intent/cleanup maintenance under clock drift).
+    CommitWithSealPolicy {
+        value: T,
+        policy: crate::storage::seal_service::SealTimestampPolicy,
+    },
+    /// Persists ONLY non-sealed device tiers (`gossip_cache` / `witness_proof_store`) without
+    /// rewriting the sealed wallet or advancing the `WalletSeal` timestamp.
+    CommitNonSealedOnly(T),
     /// Commits ONLY sealed companion blob writes/deletes (`generic_<name>.enc`), advancing the
     /// generation counter and updating `WalletSeal` / `StorageIntegrityRecord` without re-encrypting
     /// the 7 unchanged L1 wallet files.

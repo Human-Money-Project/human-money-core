@@ -216,6 +216,14 @@ impl CheckoutReleaseVerdict {
 pub enum ObservedSlotState<'a> {
     /// A 701-byte `LockEntry` returned by a committee server.
     Entry(&'a LockEntry),
+    /// A matching 701-byte `LockEntry` confirmed uniformly across `responded_matching` of
+    /// `total_servers` active committee members (used to prove N-of-N finality for restored splits).
+    ConfirmedEntry {
+        entry: &'a LockEntry,
+        responded_matching: usize,
+        total_servers: usize,
+        threshold: u16,
+    },
     // DESIGN INTENT (not a vulnerability): Core performs zero network I/O (DESIGN_INTENT_TRIAGE #6) and static
     // PHP hosting cannot sign HTTP 404s; the trusted in-process host supplies observed 404 counts while Core
     // validates committee quorum-intersection geometry against the verified AnchorManifest.

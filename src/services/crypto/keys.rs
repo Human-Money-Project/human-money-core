@@ -94,16 +94,15 @@ pub fn derive_ephemeral_key_pair(
 
 /// Derives an identity-bound change key from a deterministic HKDF blinding seed.
 ///
-/// This is the canonical central implementation consolidating previously duplicated
-/// HKDF logic in `wallet/transactions.rs` and `models/voucher.rs`.
-// DESIGN INTENT (not a vulnerability): Deriving the change key deterministically via HKDF from
-// `(signing_key, prev_hash)` ensures recovery from seed without storing per-split private keys
-// separately, while domain-separated `"change_seed"` prevents cross-purpose key reuse.
+/// Binds `(signing_key, prev_hash, input_eph_pub)` under `"HMC_CHANGE_SEED_V2:"` so
+/// change keys cannot be collided or pre-claimed across unrelated inputs on the same
+/// transaction history (`#6`).
 pub fn derive_deterministic_change_key(
     signing_key: &SigningKey,
     prev_hash: &str,
+    input_eph_pub: &str,
 ) -> Result<EphemeralKey, VoucherCoreError> {
-    let seed = derive_deterministic_change_seed(signing_key, prev_hash)?;
+    let seed = derive_deterministic_change_seed(signing_key, prev_hash, input_eph_pub)?;
     derive_owned_ephemeral_key(signing_key, &seed)
 }
 
@@ -111,9 +110,16 @@ pub fn derive_deterministic_change_key(
 pub(crate) fn derive_deterministic_change_seed(
     signing_key: &SigningKey,
     prev_hash: &str,
+    input_eph_pub: &str,
 ) -> Result<Zeroizing<[u8; 32]>, VoucherCoreError> {
     let ikm = Zeroizing::new(signing_key.to_bytes());
-    let (prk, _) = Hkdf::<Sha256>::extract(Some(prev_hash.as_bytes()), &*ikm);
+    let salt = crate::services::crypto::get_raw_hash_from_slices(&[
+        b"HMC_CHANGE_SEED_V2:",
+        prev_hash.as_bytes(),
+        b":",
+        input_eph_pub.as_bytes(),
+    ]);
+    let (prk, _) = Hkdf::<Sha256>::extract(Some(&salt), &*ikm);
     let prk_bytes: Zeroizing<[u8; 32]> = Zeroizing::new(prk.into());
     let hkdf = Hkdf::<Sha256>::from_prk(&*prk_bytes)
         .map_err(|_| VoucherCoreError::Crypto("Invalid PRK".to_string()))?;
@@ -545,20 +551,28 @@ mod tests {
         let (_, signing_key) =
             derive_ed25519_keypair(mnemonic, None, MnemonicLanguage::English).unwrap();
         let prev_hash = "5HueCGU8rMjxEXxiPuD5BDu4V9a2a3P8F6Z7xW9Y2qN3m";
+        let eph_a = "5HueCGU8rMjxEXxiPuD5BDu4V9a2a3P8F6Z7xW9Y2qN3m";
+        let eph_b = "6HueCGU8rMjxEXxiPuD5BDu4V9a2a3P8F6Z7xW9Y2qN3m";
 
         // Determinism: same inputs yield same key
-        let key1 = derive_deterministic_change_key(&signing_key, prev_hash).unwrap();
-        let key2 = derive_deterministic_change_key(&signing_key, prev_hash).unwrap();
+        let key1 = derive_deterministic_change_key(&signing_key, prev_hash, eph_a).unwrap();
+        let key2 = derive_deterministic_change_key(&signing_key, prev_hash, eph_a).unwrap();
         assert_eq!(
             key1.verifying_key().to_bytes(),
             key2.verifying_key().to_bytes()
         );
 
-        // Different prev_hash yields different key
-        let key3 = derive_deterministic_change_key(&signing_key, "different_prev_hash").unwrap();
+        // Different prev_hash or input_eph_pub yields different key (#6)
+        let key3 =
+            derive_deterministic_change_key(&signing_key, "different_prev_hash", eph_a).unwrap();
+        let key4 = derive_deterministic_change_key(&signing_key, prev_hash, eph_b).unwrap();
         assert_ne!(
             key1.verifying_key().to_bytes(),
             key3.verifying_key().to_bytes()
+        );
+        assert_ne!(
+            key1.verifying_key().to_bytes(),
+            key4.verifying_key().to_bytes()
         );
     }
 }

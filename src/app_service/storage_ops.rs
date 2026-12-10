@@ -812,8 +812,8 @@ impl AppService {
 
         // Check seal integrity and instance ID
         let validation = record.seal.verify_integrity(
-            &record.seal.payload.user_id,
-            &record.seal.payload.user_id,
+            &wallet.profile.user_id,
+            &wallet.profile.user_id,
             local_instance_id,
         )?;
 
@@ -874,15 +874,19 @@ impl AppService {
                 &storage,
             )?;
             storage.commit_wallet_atomic(&mut wallet, &identity, &auth)?;
-            crate::storage::seal_service::SealService::persist_seal_for_wallet_state(
-                &mut storage,
-                &identity,
-                &auth,
-                &wallet,
-            )?;
+            let updated_seal =
+                crate::storage::seal_service::SealService::persist_seal_for_wallet_state(
+                    &mut storage,
+                    &identity,
+                    &auth,
+                    &wallet,
+                )?;
             storage.persist_non_sealed_tiers(&auth, &wallet)?;
             if !wallet.is_clock_drift_detected() {
-                wallet.last_seal_timestamp = Some(crate::services::utils::now_utc());
+                wallet.last_seal_timestamp =
+                    chrono::DateTime::parse_from_rfc3339(&updated_seal.payload.timestamp)
+                        .ok()
+                        .map(|dt| dt.with_timezone(&chrono::Utc));
             }
             Ok(())
         })();

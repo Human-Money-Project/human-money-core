@@ -407,9 +407,22 @@ pub fn sign_root_mig_auth(
     creator_mig_sk.sign(&digest).to_bytes()
 }
 
+/// Extracts the 32-byte L1 `voucher_secret` (`init.prev_hash`, Base58) for Zero-Knowledge Pro-Hop AEAD keys (#2).
+///
+/// `init.prev_hash` never leaves Layer 1 in plaintext over the Sync Lock wire protocol, so mixing it
+/// into `derive_hop_aead_key` ensures Sync servers cannot decrypt hop payloads even though they see
+/// `anchor_id`, `ds_tag`, and `sender_pubkey`.
+pub fn extract_hop_aead_secret(voucher: &Voucher) -> Result<[u8; 32], VoucherCoreError> {
+    let init = voucher.transactions.first().ok_or(crate::Error::Wallet(
+        crate::error::WalletError::MissingTransactions,
+    ))?;
+    crypto::decode_bs58_fixed::<32>(&init.prev_hash, "init.prev_hash")
+}
+
 /// Encrypts a 321-byte `HopPlaintextPayload` into the canonical 361-byte Pro-Hop AEAD blob (`SPEC.md` §6.4).
 pub fn encrypt_hop_payload(
     anchor_id: &[u8; 32],
+    voucher_secret: &[u8; 32],
     ds_tag: &[u8; 32],
     slot: &[u8; 32],
     child_lock: &[u8; 32],
@@ -423,7 +436,7 @@ pub fn encrypt_hop_payload(
         ));
     }
     let pt = plaintext.to_bytes()?;
-    let key = derive_hop_aead_key(anchor_id, ds_tag, sender_pubkey);
+    let key = derive_hop_aead_key(anchor_id, voucher_secret, ds_tag, sender_pubkey);
     let nonce = derive_hop_aead_nonce(anchor_id, ds_tag, child_lock, &plaintext.layer2_signature);
     let aad = derive_hop_aead_aad(slot, child_lock, sender_pubkey);
 
@@ -450,6 +463,7 @@ pub fn encrypt_hop_payload(
 /// Decrypts and verifies deterministic nonce binding on a 701-byte `LockEntry::encrypted_payload` (`SPEC.md` §6.4).
 pub fn decrypt_hop_payload(
     anchor_id: &[u8; 32],
+    voucher_secret: &[u8; 32],
     ds_tag: &[u8; 32],
     entry: &LockEntry,
 ) -> Result<HopPlaintextPayload, VoucherCoreError> {
@@ -458,7 +472,7 @@ pub fn decrypt_hop_payload(
             "LockEntry slot mismatch for anchor_id and ds_tag",
         ));
     }
-    let key = derive_hop_aead_key(anchor_id, ds_tag, &entry.sender_pubkey);
+    let key = derive_hop_aead_key(anchor_id, voucher_secret, ds_tag, &entry.sender_pubkey);
     let aad = derive_hop_aead_aad(&entry.slot, &entry.child_lock, &entry.sender_pubkey);
     let nonce: [u8; 24] = entry.encrypted_payload[..24]
         .try_into()
@@ -508,6 +522,7 @@ pub fn encrypt_hop_payload_for_tx(
         "sender_ephemeral_pub",
     )?;
     let is_genesis = tx.t_type == "init";
+    let voucher_secret = extract_hop_aead_secret(voucher)?;
     let l2_voucher_id = extract_layer2_voucher_id_bytes(voucher)?;
 
     let (commitment_c, trap_p, sigma_c, sigma_z_x, sigma_z_h) = match &tx.trap_data {
@@ -565,6 +580,7 @@ pub fn encrypt_hop_payload_for_tx(
 
     encrypt_hop_payload(
         anchor_id,
+        &voucher_secret,
         &ds_tag,
         &slot,
         &child_lock,
@@ -1904,6 +1920,7 @@ pub fn build_per_server_chunked_batch_requests(
 pub fn verify_lock_entry_proof(
     lock_entry: &LockEntry,
     anchor_id: &[u8; 32],
+    voucher_secret: &[u8; 32],
     ds_tag: &[u8; 32],
     expected_voucher_id: &str,
     creator_mig_pub: Option<&[u8; 32]>,
@@ -1964,7 +1981,7 @@ pub fn verify_lock_entry_proof(
         }
     }
 
-    let pt = decrypt_hop_payload(anchor_id, ds_tag, lock_entry)?;
+    let pt = decrypt_hop_payload(anchor_id, voucher_secret, ds_tag, lock_entry)?;
     if pt.non_redeemable_test_voucher != expected_non_redeemable_test_voucher {
         return Err(invalid_l2(
             "hop plaintext non_redeemable_test_voucher flag mismatches expected voucher classification",
@@ -2353,9 +2370,11 @@ pub fn verify_competing_entry_and_build_fingerprint(
         commit_opt
     };
 
+    let voucher_secret = extract_hop_aead_secret(local_voucher)?;
     let pt = verify_lock_entry_proof(
         conflicting_entry,
         anchor_id,
+        &voucher_secret,
         ds_tag,
         &expected_voucher_id,
         creator_mig_pub,
@@ -3198,6 +3217,7 @@ mod tests {
     #[test]
     fn test_hop_aead_roundtrip_and_tamper_rejected() {
         let anchor_id = [0x11; 32];
+        let voucher_secret = [0x19; 32];
         let ds_tag = [0x22; 32];
         let slot = derive_slot(&anchor_id, &ds_tag);
         let child_lock = [0x33; 32];
@@ -3219,8 +3239,16 @@ mod tests {
             layer2_signature: [0x99; 64],
         };
 
-        let blob = encrypt_hop_payload(&anchor_id, &ds_tag, &slot, &child_lock, &sender_pub, &pt)
-            .expect("AEAD encrypt must succeed");
+        let blob = encrypt_hop_payload(
+            &anchor_id,
+            &voucher_secret,
+            &ds_tag,
+            &slot,
+            &child_lock,
+            &sender_pub,
+            &pt,
+        )
+        .expect("AEAD encrypt must succeed");
         let entry = LockEntry {
             slot,
             parent_slot: [0xAA; 32],
@@ -3235,14 +3263,25 @@ mod tests {
             encrypted_payload: blob,
             pow_nonce: 0,
         };
-        let dec = decrypt_hop_payload(&anchor_id, &ds_tag, &entry).expect("AEAD decrypt must pass");
+        let dec = decrypt_hop_payload(&anchor_id, &voucher_secret, &ds_tag, &entry)
+            .expect("AEAD decrypt must pass");
         assert_eq!(dec, pt);
+
+        // Invariant: wrong L1 voucher_secret fails AEAD decryption even with identical L2 wire metadata.
+        let mut wrong_secret = voucher_secret;
+        wrong_secret[0] ^= 0x01;
+        assert!(matches!(
+            decrypt_hop_payload(&anchor_id, &wrong_secret, &ds_tag, &entry),
+            Err(VoucherCoreError::Validation(
+                crate::error::ValidationError::SecurityViolation(ref msg)
+            )) if msg.contains("hop AEAD decryption or authentication failed")
+        ));
 
         // Invariant: ciphertext bit-flips and AAD (`child_lock`) tampering must fail AEAD authentication.
         let mut tampered = entry.clone();
         tampered.encrypted_payload[30] ^= 0x01;
         assert!(matches!(
-            decrypt_hop_payload(&anchor_id, &ds_tag, &tampered),
+            decrypt_hop_payload(&anchor_id, &voucher_secret, &ds_tag, &tampered),
             Err(VoucherCoreError::Validation(
                 crate::error::ValidationError::SecurityViolation(ref msg)
             )) if msg.contains("hop AEAD decryption or authentication failed")
@@ -3252,7 +3291,7 @@ mod tests {
         let mut wrong_child = entry.clone();
         wrong_child.child_lock[0] ^= 0xFF;
         assert!(matches!(
-            decrypt_hop_payload(&anchor_id, &ds_tag, &wrong_child),
+            decrypt_hop_payload(&anchor_id, &voucher_secret, &ds_tag, &wrong_child),
             Err(VoucherCoreError::Validation(
                 crate::error::ValidationError::SecurityViolation(ref msg)
             )) if msg.contains("hop AEAD decryption or authentication failed")

@@ -1192,6 +1192,17 @@ impl Voucher {
                 }
                 .into());
             }
+            if self.transactions.len() >= crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD
+                && self.is_to_creator(sender_id)
+            {
+                return Err(
+                    crate::error::ValidationError::IssuerRecirculationForbidden {
+                        depth: self.transactions.len(),
+                        threshold: crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD,
+                    }
+                    .into(),
+                );
+            }
             self.validate_issuance_firewall(standard, sender_id, recipient_id)?;
             if is_to_creator {
                 if enters_consolidation_zone {
@@ -1312,6 +1323,7 @@ impl Voucher {
                 let change_signing_key = crate::services::crypto::derive_deterministic_change_key(
                     sender_permanent_key,
                     &prev_hash,
+                    &sender_ephemeral_pub,
                 )?;
                 let change_pub = change_signing_key.verifying_key();
                 let change_hash = crate::services::crypto::get_hash(change_pub.to_bytes());
@@ -1605,14 +1617,27 @@ impl Voucher {
                 }
             }
 
-            // B) Check the deterministic change key
+            // B) Check the deterministic change key (#6: bind input_eph_pub + verify change_commitment_hash)
+            let input_eph_pub = last_tx.sender_ephemeral_pub.as_deref().unwrap_or("");
             if let Ok(candidate_key) = crate::services::crypto::derive_deterministic_change_key(
                 &id.signing_key,
                 &last_tx.prev_hash,
+                input_eph_pub,
             ) {
                 let candidate_hash =
                     crate::services::crypto::get_hash(candidate_key.verifying_key().to_bytes());
-                if Some(&candidate_hash) == last_tx.change_ephemeral_pub_hash.as_ref() {
+                let commit_match = last_tx
+                    .change_commitment_hash
+                    .as_deref()
+                    .is_some_and(|exp| {
+                        candidate_key
+                            .commitment_bytes()
+                            .map(|c| crate::services::crypto::get_hash(c) == exp)
+                            .unwrap_or(false)
+                    });
+                if Some(&candidate_hash) == last_tx.change_ephemeral_pub_hash.as_ref()
+                    && commit_match
+                {
                     change_match = true;
                 }
             }

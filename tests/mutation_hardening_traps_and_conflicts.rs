@@ -163,10 +163,19 @@ fn test_derive_proof_id_whitespace_insensitivity() {
     let raw_key = [42u8; 32];
     let did = format!("did:key:z{}", bs58::encode(raw_key).into_string());
     let prev_hash = bs58::encode([1u8; 32]).into_string();
+    let eph = bs58::encode([2u8; 32]).into_string();
+    let comm_c = bs58::encode([3u8; 32]).into_string();
 
-    let clean_id = derive_proof_id(&did, &prev_hash, false).expect("clean derivation failed");
-    let dirty_id = derive_proof_id(&format!("  \n\t {} \r\n ", did), &prev_hash, false)
-        .expect("dirty derivation failed");
+    let clean_id =
+        derive_proof_id(&did, &prev_hash, &eph, &comm_c, false).expect("clean derivation failed");
+    let dirty_id = derive_proof_id(
+        &format!("  \n\t {} \r\n ", did),
+        &prev_hash,
+        &eph,
+        &comm_c,
+        false,
+    )
+    .expect("dirty derivation failed");
 
     assert_eq!(
         clean_id, dirty_id,
@@ -178,8 +187,10 @@ fn test_derive_proof_id_whitespace_insensitivity() {
 fn test_derive_proof_id_invalid_did_format() {
     let invalid_did = "did:key:z!!!NOT_VALID_BASE58###";
     let prev_hash = bs58::encode([3u8; 32]).into_string();
+    let eph = bs58::encode([4u8; 32]).into_string();
+    let comm_c = bs58::encode([5u8; 32]).into_string();
 
-    let res = derive_proof_id(invalid_did, &prev_hash, false);
+    let res = derive_proof_id(invalid_did, &prev_hash, &eph, &comm_c, false);
     assert!(
         matches!(
             res,
@@ -195,9 +206,11 @@ fn test_derive_proof_id_anonymous_fallback_deterministic() {
     let anon1 = "   anonymous_offender_id   ";
     let anon2 = "anonymous_offender_id";
     let prev_hash = bs58::encode([4u8; 32]).into_string();
+    let eph = bs58::encode([5u8; 32]).into_string();
+    let comm_c = bs58::encode([6u8; 32]).into_string();
 
-    let res1 = derive_proof_id(anon1, &prev_hash, false).expect("anon1 failed");
-    let res2 = derive_proof_id(anon2, &prev_hash, false).expect("anon2 failed");
+    let res1 = derive_proof_id(anon1, &prev_hash, &eph, &comm_c, false).expect("anon1 failed");
+    let res2 = derive_proof_id(anon2, &prev_hash, &eph, &comm_c, false).expect("anon2 failed");
 
     assert_eq!(
         res1, res2,

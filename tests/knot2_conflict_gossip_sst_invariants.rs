@@ -345,9 +345,11 @@ fn k2_03_test_proof_isolated_from_live_proof_id_spend_and_reputation() {
         let tx_live2 = v_live2.transactions[1].clone();
         let fp_live2 = create_fingerprint_for_transaction(&tx_live2, &v_live2).unwrap();
         let fp_live1 = create_fingerprint_for_transaction(&tx_live, &v_live).unwrap();
+        let dummy_eph = bs58::encode([0xE1; 32]).into_string();
+        let dummy_c = bs58::encode([0xC1; 32]).into_string();
         assert_ne!(
-            derive_proof_id(&alice_real.user_id, &ds_tag, false).unwrap(),
-            derive_proof_id(&alice_real.user_id, &ds_tag, true).unwrap()
+            derive_proof_id(&alice_real.user_id, &ds_tag, &dummy_eph, &dummy_c, false).unwrap(),
+            derive_proof_id(&alice_real.user_id, &ds_tag, &dummy_eph, &dummy_c, true).unwrap()
         );
 
         let (tx_t1, fp_t1) = mk_sst_branch(
@@ -963,7 +965,6 @@ fn k2_13b_record_intent_server_receipts_processes_multiple_competing_entries() {
                 &nonce,
                 &[mk_cs(&sks[0], &comp1), mk_cs(&sks[1], &comp2)],
                 &[comp1, comp2],
-                0,
                 current_unix_timestamp_ms(),
                 Some(pw),
             )

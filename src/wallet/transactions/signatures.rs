@@ -634,7 +634,7 @@ impl Wallet {
     ///
     /// # Errors
     /// * `VoucherNotFound` - The voucher was not found.
-    /// * `SignatureRemovalRequiresIncomplete` - Removal only allowed in 'Incomplete' status.
+    /// * `SignatureRemovalRequiresIncomplete` - Removal only allowed in 'Incomplete' or uncirculated creator 'Active' status (#7).
     /// * `NotTheCreator` - The requesting identity is not the voucher creator.
     /// * `VoucherAlreadyInCirculation` - The voucher already has more than one transaction (is in circulation).
     /// * `CannotRemoveCreatorSignature` - An attempt was made to remove the creator's core signature.

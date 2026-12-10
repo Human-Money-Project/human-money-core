@@ -156,36 +156,28 @@ impl Wallet {
                     .entry((tag.to_string(), is_test))
                     .or_default()
                     .insert((eph_pub.to_string(), commitment_c.to_string()));
-                if let (Ok(eph_bytes), Ok(c_bytes)) = (
-                    crate::services::crypto::decode_bs58_fixed::<32>(
-                        eph_pub,
-                        "sender_ephemeral_pub",
-                    ),
-                    crate::services::crypto::decode_bs58_fixed::<32>(commitment_c, "commitment_c"),
-                ) {
-                    bindings
-                        .by_eph_hash
-                        .entry((crate::services::crypto::get_hash(eph_bytes), is_test))
-                        .or_default()
-                        .insert(crate::services::crypto::get_hash(c_bytes));
-                }
             }
         }
         fn record_output_anchor(
             bindings: &mut conflict_manager::LocalInputBindings,
+            parent_t_id: &str,
             eph_hash_opt: &Option<String>,
             c_hash_opt: &Option<String>,
             is_test: bool,
         ) {
-            if let (Some(eh), Some(ch)) = (eph_hash_opt, c_hash_opt)
+            if !parent_t_id.is_empty()
+                && let (Some(eh), Some(ch)) = (eph_hash_opt, c_hash_opt)
                 && !eh.is_empty()
                 && !ch.is_empty()
             {
-                bindings
-                    .by_eph_hash
+                let entries = bindings
+                    .output_anchors_by_eph_hash
                     .entry((eh.clone(), is_test))
-                    .or_default()
-                    .insert(ch.clone());
+                    .or_default();
+                let item = (parent_t_id.to_string(), ch.clone());
+                if !entries.contains(&item) {
+                    entries.push(item);
+                }
             }
         }
         for instance in self.voucher_store.vouchers.values() {
@@ -205,12 +197,14 @@ impl Wallet {
                 }
                 record_output_anchor(
                     &mut bindings,
+                    &tx.t_id,
                     &tx.receiver_ephemeral_pub_hash,
                     &tx.receiver_commitment_hash,
                     is_test,
                 );
                 record_output_anchor(
                     &mut bindings,
+                    &tx.t_id,
                     &tx.change_ephemeral_pub_hash,
                     &tx.change_commitment_hash,
                     is_test,
@@ -655,17 +649,6 @@ impl Wallet {
         // --- SECURITY GATE 1-3: structure, reporter signature, proof id ---
         conflict_manager::verify_proof_structure(&proof)?;
         conflict_manager::verify_reporter_signature(&proof)?;
-        let expected_proof_id = conflict_manager::derive_proof_id(
-            &proof.offender_id,
-            &proof.ds_tag,
-            proof.non_redeemable_test_voucher,
-        )?;
-        if expected_proof_id != proof.proof_id {
-            return Err(crate::Error::Wallet(crate::error::WalletError::InvariantViolation { message:
-                "Cannot import proof: proof_id is inconsistent with offender/fork-point data."
-                    .to_string(),
-             }));
-        }
 
         let sanitized_offender: String = proof
             .offender_id
@@ -3301,7 +3284,7 @@ mod block_3f_tests {
         );
 
         let mut tampered_fps = proof.clone();
-        tampered_fps.fingerprints = vec![fp1, fp2];
+        tampered_fps.fingerprints = vec![fp1.clone(), fp2];
         assert!(
             matches!(
                 conflict_manager::verify_reporter_signature(&tampered_fps),
@@ -3311,7 +3294,14 @@ mod block_3f_tests {
         );
 
         proof.report_timestamp = (chrono::Utc::now() + Duration::minutes(10)).to_rfc3339();
-        let digest = conflict_manager::derive_proof_id(&alice.user_id, &ds_tag, false).unwrap();
+        let digest = conflict_manager::derive_proof_id(
+            &alice.user_id,
+            &ds_tag,
+            &fp1.sender_ephemeral_pub,
+            &fp1.commitment_c,
+            false,
+        )
+        .unwrap();
         let _ = digest;
         assert!(
             matches!(
