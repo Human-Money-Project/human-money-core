@@ -381,7 +381,7 @@ fn s06_f10_fail_closed_on_tampering_and_manifest_mismatch() {
     assert!(
         matches!(
             err_mismatch_open,
-            Err(Error::Validation(ValidationError::InvalidTransaction(ref msg)))
+            Err(Error::Validation(ValidationError::SecurityViolation(ref msg)))
                 if msg.contains("verify_anchor_id")
         ),
         "Mismatched anchor_manifest for a different anchor_id must fail closed, got: {err_mismatch_open:?}"

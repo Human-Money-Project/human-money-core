@@ -491,10 +491,11 @@ impl AppService {
         )
     }
 
-    /// Verifies signed L2 `LockReceipt`s (`0..=k`) for an offline-quarantined voucher under
-    /// `CheckoutTrustPolicy` and records Pool-2 `l2_finalized_hops` ONLY when `Confirmed` (#7).
+    /// Verifies signed L2 `LockReceipt`s (`0..=k`) for an offline-quarantined or unfinalized
+    /// `PendingReconciliation` own-split-change voucher under `CheckoutTrustPolicy` and records
+    /// Pool-2 `l2_finalized_hops` ONLY when `Confirmed` (#7 / #9).
     #[allow(clippy::too_many_arguments)]
-    pub fn confirm_quarantined_voucher_chain_l2(
+    pub fn confirm_voucher_chain_l2(
         &mut self,
         local_instance_id: &str,
         manifest: &AnchorManifest,
@@ -522,7 +523,7 @@ impl AppService {
                     independently_pinned_creator_keys: &policy_pinned,
                     trusted_guarantor_ids: &policy_guarantors,
                 };
-                match temp_wallet.confirm_quarantined_voucher_chain_l2(
+                match temp_wallet.confirm_voucher_chain_l2(
                     identity,
                     &local_id,
                     manifest,

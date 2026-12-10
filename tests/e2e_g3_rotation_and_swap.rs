@@ -1981,7 +1981,15 @@ async fn g3_07_long_term_drawer_find_across_three_revisions_rev1_to_rev4_reaches
     );
     let client = reqwest::Client::new();
     let (receipts, _) = post_checkout_to_servers(&client, &reqs).await;
-    let trusted = vec![s4.lock_pub, s5.lock_pub];
+    // CommitSigGreenRule (#1 / RotationTrustChain.tla): Charlie must independently trust
+    // historical committee transitions (`Rev 1..=3` -> `Rev 4`), not only the terminal Rev 4 seats.
+    let trusted = vec![
+        s1.lock_pub,
+        s2.lock_pub,
+        s3.lock_pub,
+        s4.lock_pub,
+        s5.lock_pub,
+    ];
     let completion = charlie
         .complete_checkout_purchase(
             "pos-g3-07",

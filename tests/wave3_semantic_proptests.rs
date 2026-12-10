@@ -1281,21 +1281,46 @@ fn wave3_f6_foreign_colliding_change_anchor_rejected_positive_control_exact() {
 /// `#7`: Restored own L2 split-change voucher starts in `PendingReconciliation`, exposes
 /// `unfinalized_own_split_change_hop_index`, rejects `< N` coverage on `ConfirmedEntry` as
 /// `Inconclusive`, finalizes on full `N/N` active-rev `ConfirmedEntry`, and then unlocks via empty outgoing slot `k+1`.
+fn sign_full_chain_receipts_for_intent(
+    intent: &human_money_core::models::l2_intent::L2SendIntent,
+    keys: &[SigningKey; 3],
+    anchor_id: &[u8; 32],
+    retain_q: u16,
+    nonce: [u8; 32],
+) -> Vec<LockReceipt> {
+    let mut receipts = Vec::new();
+    for entry in &intent.entries {
+        let eh = entry.entry_hash().unwrap();
+        for sk in keys {
+            receipts.push(sign_receipt(
+                sk,
+                LockReceiptKind::FirstWrite,
+                anchor_id,
+                retain_q,
+                1,
+                entry.slot,
+                entry.child_lock,
+                eh,
+                nonce,
+            ));
+        }
+    }
+    receipts
+}
+
+/// `#7`: Restored own split-change stays `PendingReconciliation` until signed `confirm_voucher_chain_l2`
+/// populates Pool-2 finality (unsigned static-GET `reconcile_voucher_hop_entry` must not clear it).
 #[test]
 fn wave3_f7_restored_own_split_change_requires_full_nn_entry_before_unlock() {
-    let dir_a = TempDir::new().unwrap();
-    let dir_b = TempDir::new().unwrap();
-    let bob = &ACTORS.bob.identity;
+    let (dir_a, dir_b) = (TempDir::new().unwrap(), TempDir::new().unwrap());
     let pw = "pw-f7";
     let stds = standards_map();
-
     let (mut alice_app, _) = setup_service_with_profile(dir_a.path(), &ACTORS.alice, "Alice", pw);
-    let (manifest, _, _, anchor_id, _) =
+    let (manifest, _, keys, anchor_id, _) =
         setup_anchored_committee_on_app(&mut alice_app, pw, b"wave3-f7-committee", 90);
     let (_, v0_lid) = mint_anchored_active_voucher_on_app(&mut alice_app, pw, anchor_id, "100.00");
-
     let req = MultiTransferRequest {
-        recipient_id: bob.user_id.clone(),
+        recipient_id: ACTORS.bob.identity.user_id.clone(),
         sources: vec![SourceTransfer {
             local_instance_id: v0_lid.clone(),
             amount_to_send: "40.00".into(),
@@ -1309,12 +1334,7 @@ fn wave3_f7_restored_own_split_change_requires_full_nn_entry_before_unlock() {
     alice_app
         .create_transfer_bundle_with_l2_intents(req, &stds, None, Some(pw), 0)
         .unwrap();
-    let intent = alice_app
-        .unresolved_l2_send_intents()
-        .unwrap()
-        .into_iter()
-        .next()
-        .unwrap();
+    let intent = alice_app.unresolved_l2_send_intents().unwrap().remove(0);
     let split_lid = alice_app
         .with_wallet(|w| {
             w.voucher_store
@@ -1339,26 +1359,22 @@ fn wave3_f7_restored_own_split_change_requires_full_nn_entry_before_unlock() {
             "dev-r2".into(),
         )
         .unwrap();
-
-    let (split_status_before, unfin_hop) = restored
-        .with_wallet_and_identity(|w, id| {
-            (
-                w.voucher_store.vouchers[&split_lid].status.clone(),
-                w.unfinalized_own_split_change_hop_index(id, &split_lid),
-            )
-        })
-        .unwrap();
     assert_eq!(
-        split_status_before,
+        restored
+            .with_wallet(|w| w.voucher_store.vouchers[&split_lid].status.clone())
+            .unwrap(),
         VoucherStatus::PendingReconciliation {
             has_l2_anchor: true,
             restore_status: PendingRestoreStatus::Active,
         }
     );
     assert_eq!(
-        unfin_hop,
-        Some(1),
-        "#7: Unfinalized own split-change hop must be reported at hop_index 1"
+        restored
+            .with_wallet_and_identity(
+                |w, id| w.unfinalized_own_split_change_hop_index(id, &split_lid)
+            )
+            .unwrap(),
+        Some(1)
     );
 
     let hop_entry = intent.entries.last().unwrap();
@@ -1377,10 +1393,10 @@ fn wave3_f7_restored_own_split_change_requires_full_nn_entry_before_unlock() {
             Some("pw-restored"),
         )
         .unwrap();
-    assert!(
-        matches!(partial, VoucherReconciliationResult::Inconclusive { .. }),
-        "#7: Restored own split-change entry with only 2/3 (< N) must remain Inconclusive, got: {partial:?}"
-    );
+    assert!(matches!(
+        partial,
+        VoucherReconciliationResult::Inconclusive { .. }
+    ));
 
     let full = restored
         .reconcile_voucher_hop_entry(
@@ -1398,11 +1414,66 @@ fn wave3_f7_restored_own_split_change_requires_full_nn_entry_before_unlock() {
         )
         .unwrap();
     assert_eq!(full, VoucherReconciliationResult::UnspentSafe);
-    let hop_after = restored
-        .with_wallet_and_identity(|w, id| w.unfinalized_own_split_change_hop_index(id, &split_lid))
+    assert_eq!(
+        restored
+            .with_wallet_and_identity(
+                |w, id| w.unfinalized_own_split_change_hop_index(id, &split_lid)
+            )
+            .unwrap(),
+        Some(1)
+    );
+    let unsigned_unlock = restored
+        .reconcile_voucher_state(
+            &split_lid,
+            ObservedSlotState::ConfirmedEmpty {
+                responded_404: 3,
+                total_servers: 3,
+                threshold: 2,
+            },
+            Some(&manifest),
+            0,
+            Some("pw-restored"),
+        )
         .unwrap();
-    assert_eq!(hop_after, None);
+    assert!(matches!(
+        unsigned_unlock,
+        VoucherReconciliationResult::Inconclusive { .. }
+    ));
 
+    let confirm_nonce = [0x66u8; 32];
+    let chain_receipts = sign_full_chain_receipts_for_intent(
+        &intent,
+        &keys,
+        &anchor_id,
+        manifest.retain_until_quarter,
+        confirm_nonce,
+    );
+    let trusted_keys: Vec<[u8; 32]> = keys.iter().map(|k| k.verifying_key().to_bytes()).collect();
+    let confirm_out = restored
+        .confirm_voucher_chain_l2(
+            &split_lid,
+            &manifest,
+            &confirm_nonce,
+            &chain_receipts,
+            &[],
+            &trusted_keys,
+            &trusted_keys,
+            &[],
+            Some("pw-restored"),
+        )
+        .unwrap();
+    assert!(matches!(
+        confirm_out,
+        human_money_core::L2ProcessingOutcome::Confirmed { .. }
+    ));
+    assert_eq!(
+        restored
+            .with_wallet_and_identity(
+                |w, id| w.unfinalized_own_split_change_hop_index(id, &split_lid)
+            )
+            .unwrap(),
+        None
+    );
     let outgoing_unlock = restored
         .reconcile_voucher_state(
             &split_lid,
@@ -1417,10 +1488,12 @@ fn wave3_f7_restored_own_split_change_requires_full_nn_entry_before_unlock() {
         )
         .unwrap();
     assert_eq!(outgoing_unlock, VoucherReconciliationResult::UnspentSafe);
-    let final_status = restored
-        .with_wallet(|w| w.voucher_store.vouchers[&split_lid].status.clone())
-        .unwrap();
-    assert_eq!(final_status, VoucherStatus::Active);
+    assert_eq!(
+        restored
+            .with_wallet(|w| w.voucher_store.vouchers[&split_lid].status.clone())
+            .unwrap(),
+        VoucherStatus::Active
+    );
 }
 
 /// `#7` (intent N/N path): `AppService::record_intent_server_receipts` records Pool-2
@@ -1465,71 +1538,64 @@ fn wave3_f7_intent_nn_receipts_record_l2_finalized_hops() {
     let slot_hex = hex::encode(target_entry.slot);
     let nonce = [0x42u8; 32];
 
-    let r0 = sign_receipt(
-        &keys[0],
-        LockReceiptKind::FirstWrite,
-        &anchor_id,
-        retain_q,
-        1,
-        target_entry.slot,
-        target_entry.child_lock,
-        target_eh,
-        nonce,
-    );
-    let r1 = sign_receipt(
-        &keys[1],
-        LockReceiptKind::FirstWrite,
-        &anchor_id,
-        retain_q,
-        1,
-        target_entry.slot,
-        target_entry.child_lock,
-        target_eh,
-        nonce,
-    );
-    let r2 = sign_receipt(
-        &keys[2],
-        LockReceiptKind::FirstWrite,
-        &anchor_id,
-        retain_q,
-        1,
-        target_entry.slot,
-        target_entry.child_lock,
-        target_eh,
-        nonce,
-    );
+    let mut all_receipts: Vec<LockReceipt> = Vec::new();
+    for entry in &intent.entries {
+        let eh = entry.entry_hash().unwrap();
+        for sk in &keys {
+            all_receipts.push(sign_receipt(
+                sk,
+                LockReceiptKind::FirstWrite,
+                &anchor_id,
+                retain_q,
+                1,
+                entry.slot,
+                entry.child_lock,
+                eh,
+                nonce,
+            ));
+        }
+    }
 
-    // Step 1: Partial 2-of-3 (Q=2 < N=3) must confirm intent without writing Pool-2 finality.
-    let (term_partial, equiv_partial) = app
+    // Step 1 (#9): Without explicit CheckoutTrustPolicy (`None`), even full N/N receipts confirm
+    // the intent without bypassing full-chain checkout to write Pool-2 `l2_finalized_hops`.
+    let (term_no_policy, equiv_no_policy) = app
         .record_intent_server_receipts(
             &intent.local_instance_id,
             &nonce,
-            &[r0.clone(), r1.clone()],
+            &all_receipts,
             &[],
             current_unix_timestamp_ms(),
             Some(pw),
         )
         .unwrap();
-    assert!(equiv_partial.is_none());
+    assert!(equiv_no_policy.is_none());
     assert!(matches!(
-        term_partial,
+        term_no_policy,
         Some(IntentTerminalResolution::Confirmed { .. })
     ));
-    let partial_finalized = app
+    let no_policy_finalized = app
         .with_wallet(|w| w.profile.l2_finalized_hops.get(&init_t_id).cloned())
         .unwrap();
     assert!(
-        partial_finalized.is_none(),
-        "#7: Partial 2/3 intent confirmation must NOT record N/N l2_finalized_hops"
+        no_policy_finalized.is_none(),
+        "#9: record_intent_server_receipts(trust_policy=None) must NOT write l2_finalized_hops"
     );
 
-    // Step 2: Full 3-of-3 matching receipts must record exact `(child_lock, entry_hash)` in `l2_finalized_hops`.
+    // Step 2 (#9): With explicit IntentCheckoutTrustPolicy passing full-chain Confirmed evaluation,
+    // Pool-2 `l2_finalized_hops` IS populated for the unfinalized chain hops.
+    let trusted_keys: Vec<[u8; 32]> = keys.iter().map(|k| k.verifying_key().to_bytes()).collect();
+    let tp = human_money_core::models::l2_intent::IntentCheckoutTrustPolicy {
+        base_trusted_keys: trusted_keys.clone(),
+        independently_pinned_creator_keys: trusted_keys,
+        trusted_guarantor_ids: Vec::new(),
+    };
     let (term_full, equiv_full) = app
-        .record_intent_server_receipts(
+        .record_intent_server_receipts_with_trust_policy(
             &intent.local_instance_id,
             &nonce,
-            &[r0, r1, r2],
+            &all_receipts,
             &[],
+            Some(tp),
             current_unix_timestamp_ms(),
             Some(pw),
         )
@@ -1548,7 +1614,9 @@ fn wave3_f7_intent_nn_receipts_record_l2_finalized_hops() {
                 .cloned()
         })
         .unwrap()
-        .expect("#7: N/N receipts on target_entry must persist l2_finalized_hops");
+        .expect(
+            "#9: confirmed full-chain evaluation under trust policy must persist l2_finalized_hops",
+        );
     assert_eq!(finalized.child_lock, hex::encode(target_entry.child_lock));
     assert_eq!(finalized.entry_hash, hex::encode(target_eh));
 }
@@ -2055,6 +2123,7 @@ fn wave3_f13_login_rejects_seal_signed_by_different_identity() {
         lock_reason: None,
         recent_seals: vec![],
         pinned_backup_hashes: vec![],
+        pending_clock_advance: None,
     };
     storage.save_seal(&auth, &forged_record).unwrap();
 

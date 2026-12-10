@@ -47,6 +47,10 @@ pub struct L2SendIntent {
     pub root_valid_until_ms: u64,
     /// Distinct committee `FirstWrite` / `ConflictSeen` receipts collected so far.
     pub collected_receipts: Vec<LockReceipt>,
+    /// Conflicting `FirstWrite` receipts whose `(child_lock, entry_hash)` differed from
+    /// this intent's target entry (`#8` — retained so later dispatch waves detect equivocation).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mismatched_first_write_receipts: Vec<LockReceipt>,
     /// Local instance ID of any split-change voucher created during this transfer.
     pub created_change_local_id: Option<String>,
     /// Committee keys that self-equivocated during earlier attempts of this intent (#10).
@@ -54,6 +58,16 @@ pub struct L2SendIntent {
     pub excluded_equivocating_pubs: Vec<LockPubKey>,
     /// Terminal completion state once finalized.
     pub terminal_resolution: Option<IntentTerminalResolution>,
+}
+
+/// Optional checkout trust policy passed when completing L2 send intents (`#9`).
+/// Only intents backed by an explicit trust policy may promote Pool-2 (`l2_finalized_hops`)
+/// after running the full chain checkout evaluation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IntentCheckoutTrustPolicy {
+    pub base_trusted_keys: Vec<LockPubKey>,
+    pub independently_pinned_creator_keys: Vec<LockPubKey>,
+    pub trusted_guarantor_ids: Vec<String>,
 }
 
 impl L2SendIntent {

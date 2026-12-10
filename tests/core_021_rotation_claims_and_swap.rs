@@ -281,7 +281,7 @@ fn build_3rev_chain(f: &RotationFixture) -> (AnchorManifest, AnchorManifest, Anc
     let rev2 = simulate_phase2_and_3(
         &f.anchor_id,
         &f.rev1,
-        &[&f.sk1, &f.sk2],
+        &[&f.sk1, &f.sk2, &f.sk3],
         &[&f.sk1, &f.sk2, &f.sk4],
         prop_1_2,
         f.t0 + 260_000,
@@ -299,7 +299,7 @@ fn build_3rev_chain(f: &RotationFixture) -> (AnchorManifest, AnchorManifest, Anc
     let rev3 = simulate_phase2_and_3(
         &f.anchor_id,
         &rev2,
-        &[&f.sk1, &f.sk2],
+        &[&f.sk1, &f.sk2, &f.sk4],
         &[&f.sk1, &f.sk5, &f.sk4],
         prop_2_3,
         f.t0 + 560_000,
@@ -317,7 +317,7 @@ fn build_3rev_chain(f: &RotationFixture) -> (AnchorManifest, AnchorManifest, Anc
     let rev4 = simulate_phase2_and_3(
         &f.anchor_id,
         &rev3,
-        &[&f.sk1, &f.sk5],
+        &[&f.sk1, &f.sk5, &f.sk4],
         &[&f.sk1, &f.sk6, &f.sk4],
         prop_3_4,
         f.t0 + 860_000,
@@ -517,10 +517,27 @@ fn test_core021_3rev_chain_drawer_voucher_and_monotonic_manifest() {
         child_lock: child0,
         expected_entry_hash: eh0,
     }];
-    let trusted = vec![
+    // CommitSigGreenRule (#1 / RotationTrustChain.tla): Trusting only Rev-4 servers [sk4, sk6]
+    // leaves Rev 1->2..3->4 below historical `needed_trusted()` and stays Yellow.
+    let trusted_rev4_only = vec![
         f.sk4.verifying_key().to_bytes(),
         f.sk6.verifying_key().to_bytes(),
     ];
+    // Full historical trust across Rev 1..=4 transitions confirms Green once active Rev-4 QCs verify.
+    let trusted = vec![
+        f.sk1.verifying_key().to_bytes(),
+        f.sk2.verifying_key().to_bytes(),
+        f.sk3.verifying_key().to_bytes(),
+        f.sk4.verifying_key().to_bytes(),
+        f.sk5.verifying_key().to_bytes(),
+        f.sk6.verifying_key().to_bytes(),
+    ];
+    let policy_rev4_only = CheckoutTrustPolicy {
+        merchant_id: creator_id.user_id.as_str(),
+        base_trusted_keys: &trusted_rev4_only,
+        independently_pinned_creator_keys: &[],
+        trusted_guarantor_ids: &[],
+    };
     let policy = CheckoutTrustPolicy {
         merchant_id: creator_id.user_id.as_str(),
         base_trusted_keys: &trusted,
@@ -574,6 +591,20 @@ fn test_core021_3rev_chain_drawer_voucher_and_monotonic_manifest() {
             nonce_now,
         ),
     ];
+    let outcome_rev4_only = evaluate_voucher_chain_checkout(
+        &voucher,
+        &rev4,
+        &expected_hops,
+        None,
+        &nonce_now,
+        &rcpts_rev4,
+        &[],
+        policy_rev4_only,
+    );
+    assert!(matches!(
+        outcome_rev4_only,
+        L2ProcessingOutcome::Yellow { .. }
+    ));
     let outcome = evaluate_voucher_chain_checkout(
         &voucher,
         &rev4,

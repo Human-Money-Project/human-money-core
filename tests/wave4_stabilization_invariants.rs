@@ -561,7 +561,7 @@ fn confirm_bob_quarantined_chain(fx: &mut BobQuarantinedFixture, pw: &str) {
     let g_id = fx.bob_v.signatures[1].signer_id.clone();
     let out = fx
         .bob_app
-        .confirm_quarantined_voucher_chain_l2(
+        .confirm_voucher_chain_l2(
             &fx.bob_lid,
             &fx.manifest,
             &[0x91; 32],
@@ -843,7 +843,6 @@ fn w4_01b_unsigned_reconcile_skips_foreign_hop_but_finalizes_own_split_change() 
                 .unwrap()
         })
         .unwrap();
-    let own_slot_hex = hex::encode(own_entry.slot);
     let own_res = restored
         .reconcile_voucher_hop_entry(
             &split_change_lid,
@@ -869,6 +868,93 @@ fn w4_01b_unsigned_reconcile_skips_foreign_hop_but_finalizes_own_split_change() 
                 .clone()
         })
         .unwrap();
+    // #9: Unsigned static-GET reconcile must NEVER populate Pool-2 `l2_finalized_hops`.
+    assert!(
+        restored
+            .with_wallet(|w| !w.profile.l2_finalized_hops.contains_key(&init_tid))
+            .unwrap()
+    );
+}
+
+#[test]
+fn w4_01c_signed_confirm_finalizes_restored_split_change() {
+    let (alice_dir, restore_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let pw = "pw-w4-01c";
+    let retain_q = encode_quarter(2032, 1).unwrap();
+    let (mut alice_app, _) =
+        setup_service_with_profile(alice_dir.path(), &ACTORS.alice, "Alice", pw);
+    let (manifest, _, keys, anchor_id, _) =
+        setup_anchored_on_app(&mut alice_app, pw, b"w4-01c-anchor", 16, retain_q);
+    let (_v0, v0_lid) = mint_anchored_voucher(&mut alice_app, pw, anchor_id, "100", "P2Y");
+    let bundle = transfer_anchored_to_bob(
+        &mut alice_app,
+        &ACTORS.bob.identity.user_id,
+        &v0_lid,
+        "40",
+        pw,
+    );
+    assert!(!bundle.is_empty());
+    let split_change_lid = alice_app
+        .with_wallet(|w| {
+            w.voucher_store
+                .vouchers
+                .keys()
+                .find(|k| *k != &v0_lid)
+                .cloned()
+                .unwrap()
+        })
+        .unwrap();
+    let own_slot_hex = alice_app
+        .with_wallet(|w| {
+            hex::encode(
+                w.profile.l2_send_intents[&v0_lid]
+                    .entries
+                    .last()
+                    .unwrap()
+                    .slot,
+            )
+        })
+        .unwrap();
+    let backup = alice_app
+        .create_differential_backup(None, BackupProtection::CustomBackupPassword(pw), Some(pw))
+        .unwrap();
+    let (mut restored, _) =
+        setup_service_with_profile(restore_dir.path(), &ACTORS.charlie, "Tmp", pw);
+    restored
+        .restore_backup(
+            &backup.encrypted_manifest_bytes,
+            &backup.put_blobs,
+            BackupRestoreCredentials::BackupPassword(pw),
+            "pw-r",
+            "dev-r".into(),
+        )
+        .unwrap();
+    let (split_v, init_tid) = restored
+        .with_wallet(|w| {
+            let v = &w.voucher_store.vouchers[&split_change_lid].voucher;
+            (v.clone(), v.transactions[0].t_id.clone())
+        })
+        .unwrap();
+    let (_hops, signed_receipts) = restored
+        .with_wallet(|rw| {
+            build_final_checkout_context(rw, &split_v, &manifest, &keys, anchor_id, [0x91; 32])
+        })
+        .unwrap();
+    let trusted_keys: Vec<[u8; 32]> = keys.iter().map(|k| k.verifying_key().to_bytes()).collect();
+    let confirm_out = restored
+        .confirm_voucher_chain_l2(
+            &split_change_lid,
+            &manifest,
+            &[0x91; 32],
+            &signed_receipts,
+            &[],
+            &trusted_keys,
+            &trusted_keys,
+            &[],
+            Some("pw-r"),
+        )
+        .unwrap();
+    assert!(matches!(confirm_out, L2ProcessingOutcome::Confirmed { .. }));
     assert!(
         restored
             .with_wallet(|w| {
@@ -1431,7 +1517,7 @@ fn w4_06_rejects_future_incoming_manifest_while_cached_survives_backward_clock()
     );
 
     let err = app
-        .confirm_quarantined_voucher_chain_l2(
+        .confirm_voucher_chain_l2(
             &v0_lid,
             &future_manifest,
             &[0x11; 32],
@@ -1571,7 +1657,8 @@ fn w4_07a_offline_quarantined_healing_requires_full_chain_and_nn_empty() {
     };
     fx.bob_app.flush_wallet_and_seal_for_test(Some(pw)).unwrap();
     let _guard = MockTimeGuard;
-    set_mock_time(Some((Utc::now() + Duration::days(365 * 5)).to_rfc3339()));
+    // Jump +3y (< 5y clock drift threshold, > P2Y voucher validity, < 2032-Q1 retention deadline).
+    set_mock_time(Some((Utc::now() + Duration::days(365 * 3)).to_rfc3339()));
     let healed_exp = fx
         .bob_app
         .reconcile_voucher_state(
@@ -1832,7 +1919,7 @@ fn w4_07d_quarantine_healing_rejects_single_tx_init_voucher() {
     let trusted_keys: Vec<[u8; 32]> = keys.iter().map(|k| k.verifying_key().to_bytes()).collect();
     let g_id = v0.signatures[1].signer_id.clone();
     let out = alice_app
-        .confirm_quarantined_voucher_chain_l2(
+        .confirm_voucher_chain_l2(
             &v0_lid,
             &manifest,
             &[0x92; 32],
@@ -1966,14 +2053,19 @@ fn w4_08_12_monotonic_proof_retention_quarantine_guard_and_mock_clock_consistenc
     let pid_pruned = proof_pruned.proof_id.clone();
     app.import_proof(proof_pruned, Some(pw)).unwrap();
 
-    // Re-login at `+4y` (within < 5y of `past_seal`), flushing a fresh non-drifted seal, then advance to `+7y` (< 5y step)
-    // so `run_storage_cleanup` genuinely executes proof pruning at `+7y`.
+    // Re-login at `+4y` (within < 5y of `past_seal`), wait out Law-4 `#7` 24h soak + confirm seal
+    // timestamp advance to `+4y`, then advance to `+7y` (< 5y step) so `run_storage_cleanup` prunes.
     set_mock_time(Some((past_seal + Duration::days(365 * 4)).to_rfc3339()));
     app.logout();
     app.login(&prof.folder_name, pw, false, "test-id".to_string())
         .unwrap();
     app.unlock_session(pw, 600).unwrap();
     assert!(!app.with_wallet(|w| w.is_clock_drift_detected()).unwrap());
+    app.flush_wallet_and_seal_for_test(Some(pw)).unwrap();
+    set_mock_time(Some(
+        (past_seal + Duration::days(365 * 4) + Duration::hours(24) + Duration::seconds(10))
+            .to_rfc3339(),
+    ));
     app.flush_wallet_and_seal_for_test(Some(pw)).unwrap();
 
     let far_future = past_seal + Duration::days(365 * 7);
@@ -1983,6 +2075,10 @@ fn w4_08_12_monotonic_proof_retention_quarantine_guard_and_mock_clock_consistenc
         .unwrap();
     app.unlock_session(pw, 600).unwrap();
     assert!(!app.with_wallet(|w| w.is_clock_drift_detected()).unwrap());
+    app.flush_wallet_and_seal_for_test(Some(pw)).unwrap();
+    set_mock_time(Some(
+        (far_future + Duration::hours(24) + Duration::seconds(10)).to_rfc3339(),
+    ));
     app.flush_wallet_and_seal_for_test(Some(pw)).unwrap();
     app.run_storage_cleanup(Some(pw)).unwrap();
     app.with_wallet(|w| {

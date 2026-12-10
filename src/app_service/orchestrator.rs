@@ -74,6 +74,7 @@ impl StateMergeHook {
             }
             fresh_wallet.pending_events = merged;
         }
+        fresh_wallet.clock_drift_detected |= ram_wallet.clock_drift_detected;
     }
 }
 
@@ -524,7 +525,7 @@ impl TransactionOrchestrator {
             let seal_policy = match commit_mode {
                 CommitMode::FullWallet(policy) => policy,
                 CommitMode::CompanionOnly => {
-                    crate::storage::seal_service::SealTimestampPolicy::PreserveOnModerateForwardJump
+                    crate::storage::seal_service::SealTimestampPolicy::Normal
                 }
                 CommitMode::NonSealedOnly => unreachable!(),
             };
@@ -557,14 +558,7 @@ impl TransactionOrchestrator {
                         );
                     }
                 }
-                if committed_wallet.is_clock_drift_detected() {
-                    committed_wallet.clock_drift_detected = true;
-                } else {
-                    committed_wallet.last_seal_timestamp =
-                        chrono::DateTime::parse_from_rfc3339(&updated_seal.payload.timestamp)
-                            .ok()
-                            .map(|dt| dt.with_timezone(&chrono::Utc));
-                }
+                committed_wallet.adopt_committed_seal(&updated_seal);
                 service.state = AppState::Unlocked {
                     storage,
                     wallet: committed_wallet,
@@ -948,11 +942,16 @@ impl TransactionOrchestrator {
                                 crate::storage::StorageError::IntegrityViolation(e.to_string())
                             })?;
                         storage.save_integrity(&record)?;
-                        storage.verify_scope_snapshot_budget(&scope, budget, pre_budget)
+                        storage.verify_scope_snapshot_budget(&scope, budget, pre_budget)?;
+                        Ok(seal.seal)
                     })
-                    .and_then(|()| transaction.commit(&storage));
+                    .and_then(|committed_seal| {
+                        transaction.commit(&storage)?;
+                        Ok(committed_seal)
+                    });
                 match commit_res {
-                    Ok(()) => {
+                    Ok(committed_seal) => {
+                        temp_wallet.adopt_committed_seal(&committed_seal);
                         if let Err(e) = storage.persist_non_sealed_tiers(&auth, &temp_wallet) {
                             log::warn!(
                                 "Non-sealed tier persistence failed after reconciliation commit: {}",

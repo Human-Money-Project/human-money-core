@@ -1,38 +1,136 @@
 //! # src/storage/seal_service.rs
 //!
-//! Centralized cryptographic seal operations for wallet state integrity.
+//! Single canonical gateway for cryptographic wallet seals (`CREATE`, `UPDATE`, `RECOVER_EPOCH`).
 //!
-//! Bundles all seal-related pure storage logic that was previously scattered
-//! across `AppService` handlers. This module is stateless and storage-oriented:
-//! it operates on `FileStorage`, `UserIdentity` and `Wallet` without holding
-//! any `AppService` state.
+//! Enforces Law-4 clock & monotonic timestamp invariants across every seal writer in the
+//! crate: direct `WalletSeal` minting methods are test-gated so no production path can bypass
+//! two-step moderate forward-jump confirmation or epoch-recovery clock bounds.
 
 use crate::Error;
 use crate::models::profile::UserIdentity;
-use crate::models::seal::SyncStatus;
+use crate::models::seal::{LocalSealRecord, ProfileCreationOrigin, SyncStatus, WalletSeal};
 use crate::models::storage_integrity::StorageIntegrityRecord;
 use crate::services::crypto::get_hash;
-use crate::services::utils::to_canonical_json;
+use crate::services::utils::{now_utc, parse_rfc3339_utc, to_canonical_json};
 use crate::storage::{AuthMethod, FileStorage};
 use crate::wallet::Wallet;
+use chrono::{DateTime, Duration, SecondsFormat, Utc};
+
+const IMMEDIATE_SEAL_ADVANCE_SECS: i64 = 3600; // 1 hour
+const SEAL_ADVANCE_CONFIRM_SOAK_SECS: i64 = 86_400; // 24 hours
+const SEAL_ADVANCE_CONFIRM_MAX_LAG_DAYS: i64 = 90;
 
 /// Stateless service for cryptographic wallet seals.
 pub struct SealService;
 
+/// Policy controlling whether `WalletSeal` timestamp may advance on persistence (`#4`, `#7`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SealTimestampPolicy {
     Normal,
-    PreserveOnModerateForwardJump,
     AlwaysPreserve,
+}
+
+/// Parameters for creating an epoch-incremented recovery/handover/rollback seal.
+pub(crate) struct EpochRecoveryParams<'a> {
+    pub previous_seal: Option<&'a WalletSeal>,
+    pub initial_tx_nonce: u64,
+    pub recent_seals: Vec<WalletSeal>,
+    pub pinned_backup_hashes: Vec<String>,
+    pub write_integrity: bool,
+}
+
+fn format_utc(dt: DateTime<Utc>) -> String {
+    dt.to_rfc3339_opts(SecondsFormat::Micros, true)
+}
+
+fn resolve_sequential_seal_timestamp(
+    record: &LocalSealRecord,
+    wallet_drift: bool,
+    policy: SealTimestampPolicy,
+    now: DateTime<Utc>,
+) -> (Option<String>, Option<String>) {
+    let prev_ts = record.seal.payload.timestamp.as_str();
+    let max_forward = Duration::days(crate::wallet::MAX_FORWARD_CLOCK_DRIFT_DAYS);
+    let immediate = Duration::seconds(IMMEDIATE_SEAL_ADVANCE_SECS);
+
+    let Ok(prev_utc) = parse_rfc3339_utc(prev_ts) else {
+        return (Some(prev_ts.to_string()), None);
+    };
+
+    if policy == SealTimestampPolicy::AlwaysPreserve
+        || wallet_drift
+        || now < prev_utc
+        || now > prev_utc + max_forward
+    {
+        let next_pending = if now < prev_utc || now > prev_utc + max_forward {
+            None
+        } else {
+            record.pending_clock_advance.clone()
+        };
+        return (Some(prev_ts.to_string()), next_pending);
+    }
+
+    if now <= prev_utc + immediate {
+        return (Some(format_utc(now)), None);
+    }
+
+    // Moderate forward jump (`1h < delta <= 5y`): require a second commit >= 24h later
+    // (within 90d of the first observation) before advancing `seal.payload.timestamp`.
+    let soak_min = Duration::seconds(SEAL_ADVANCE_CONFIRM_SOAK_SECS);
+    let soak_max = Duration::days(SEAL_ADVANCE_CONFIRM_MAX_LAG_DAYS);
+    if let Some(pending_str) = record.pending_clock_advance.as_deref()
+        && let Ok(pending_utc) = parse_rfc3339_utc(pending_str)
+        && pending_utc > prev_utc
+    {
+        if now >= pending_utc + soak_min && now <= pending_utc + soak_max {
+            return (Some(format_utc(now)), None);
+        }
+        if now >= pending_utc && now < pending_utc + soak_min {
+            // Keep the original observation timestamp so rapid same-day commits don't reset 24h.
+            return (Some(prev_ts.to_string()), Some(pending_str.to_string()));
+        }
+    }
+
+    (Some(prev_ts.to_string()), Some(format_utc(now)))
+}
+
+fn resolve_recovered_epoch_timestamps(
+    last_known_seal: Option<&WalletSeal>,
+    wallet_drift: bool,
+    now: DateTime<Utc>,
+) -> Result<(String, String, Option<String>), Error> {
+    let now_str = format_utc(now);
+    let Some(prev) = last_known_seal else {
+        return Ok((now_str.clone(), now_str, None));
+    };
+
+    let prev_ts = parse_rfc3339_utc(&prev.payload.timestamp)?;
+    let prev_epoch_ts = parse_rfc3339_utc(&prev.payload.epoch_start_time)?;
+    let prev_floor = prev_ts.max(prev_epoch_ts);
+    let prev_floor_str = format_utc(prev_floor);
+    let immediate = Duration::seconds(IMMEDIATE_SEAL_ADVANCE_SECS);
+    let max_forward = Duration::days(crate::wallet::MAX_FORWARD_CLOCK_DRIFT_DAYS);
+
+    if wallet_drift || now < prev_floor || now > prev_floor + max_forward {
+        // Backward or >5y forward clock jump during epoch recovery: clamp BOTH timestamps to
+        // `prev_floor` so replay protection cannot weaken and receiving never permanently bricks.
+        return Ok((prev_floor_str.clone(), prev_floor_str, None));
+    }
+
+    if now <= prev_floor + immediate {
+        return Ok((now_str.clone(), now_str, None));
+    }
+
+    // Moderate forward delta (`1h < delta <= 5y`): could be a genuine old backup/handover OR
+    // a moderate clock skew. Keep `epoch_start_time = now` for pre-recovery replay protection
+    // (with pipeline future-epoch tolerance protection post-NTP) while holding `timestamp` at
+    // `prev_floor` until 24h soak confirmation prevents premature cleanup (#6, #7).
+    Ok((now_str.clone(), prev_floor_str, Some(now_str)))
 }
 
 impl SealService {
     /// Calculates the SHA3-256 state hash over the canonical JSON representation
     /// of `own_fingerprints`.
-    ///
-    /// This is the single canonical definition of the wallet state anchor that
-    /// is signed inside `WalletSeal.payload.state_hash`. All call sites must
-    /// use this function to avoid divergent hash computations.
     pub fn calculate_state_hash(
         own_fingerprints: &crate::models::conflict::OwnFingerprints,
     ) -> Result<String, Error> {
@@ -42,12 +140,6 @@ impl SealService {
 
     /// Calculates the comprehensive Blake3 state hash binding
     /// `(epoch, tx_nonce, voucher_merkle_root, own_fingerprints_hash)`.
-    ///
-    /// Formula:
-    /// `Blake3("HMC_WALLET_STATE_V1" || epoch || tx_nonce || voucher_merkle_root || own_fingerprints_hash)`
-    ///
-    /// Ensures strict time-insensitivity: expired vouchers remain in the active
-    /// Merkle root until an explicit archive/cleanup mutation occurs.
     pub fn calculate_comprehensive_state_hash(
         epoch: u64,
         tx_nonce: u64,
@@ -63,14 +155,41 @@ impl SealService {
         hex::encode(hasher.finalize().as_bytes())
     }
 
+    fn wallet_comprehensive_state_hash(
+        wallet: &Wallet,
+        epoch: u64,
+        tx_nonce: u64,
+    ) -> Result<String, Error> {
+        let merkle_root =
+            crate::models::seal::calculate_voucher_merkle_root(&wallet.voucher_store.vouchers);
+        let own_fp_hash = Self::calculate_state_hash(&wallet.own_fingerprints)?;
+        Ok(Self::calculate_comprehensive_state_hash(
+            epoch,
+            tx_nonce,
+            &merkle_root,
+            &own_fp_hash,
+        ))
+    }
+
+    fn save_seal_and_optional_integrity(
+        storage: &mut FileStorage,
+        identity: &UserIdentity,
+        auth: &AuthMethod<'_>,
+        record: &LocalSealRecord,
+        write_integrity: bool,
+    ) -> Result<(), Error> {
+        storage.save_seal(auth, record)?;
+        if write_integrity {
+            let item_hashes = storage.get_all_item_hashes()?;
+            let integrity_record =
+                StorageIntegrityRecord::create_record(identity, &record.seal, item_hashes)?;
+            storage.save_integrity(&integrity_record)?;
+        }
+        Ok(())
+    }
+
     /// Verifies that a freshly loaded wallet state is covered by the current
     /// cryptographic seal before it may be operated on.
-    ///
-    /// Fails closed with [`Error::App(AppError::MissingLocalSeal)`] if no local seal
-    /// exists. Otherwise the current state hash (via
-    /// [`Self::calculate_comprehensive_state_hash`]) is compared against
-    /// `seal.payload.state_hash`; a mismatch is treated as a rollback attack and
-    /// returns [`Error::StateRollbackDetected`].
     pub fn verify_state_matches_seal(
         storage: &FileStorage,
         auth: &AuthMethod<'_>,
@@ -80,16 +199,11 @@ impl SealService {
             .load_seal(auth)?
             .ok_or(Error::App(crate::error::AppError::MissingLocalSeal))?;
 
-        let merkle_root =
-            crate::models::seal::calculate_voucher_merkle_root(&wallet.voucher_store.vouchers);
-        let own_fp_hash = Self::calculate_state_hash(&wallet.own_fingerprints)?;
-
-        let comp_hash = Self::calculate_comprehensive_state_hash(
+        let comp_hash = Self::wallet_comprehensive_state_hash(
+            wallet,
             record.seal.payload.epoch as u64,
             record.seal.payload.tx_nonce,
-            &merkle_root,
-            &own_fp_hash,
-        );
+        )?;
 
         if record.seal.payload.state_hash == comp_hash {
             return Ok(());
@@ -98,22 +212,46 @@ impl SealService {
         Err(Error::StateRollbackDetected)
     }
 
-    /// Persists the `WalletSeal` and the `StorageIntegrityRecord` for the given
-    /// wallet state without touching the `AppService`'s in-memory state.
-    ///
-    /// 1. Loads the existing seal (failing closed with `MissingLocalSeal` if absent).
-    /// 2. Computes the comprehensive state hash via [`Self::calculate_comprehensive_state_hash`].
-    /// 3. Updates the existing seal (`seal.update`) with monotonic nonce increment.
-    /// 4. Saves the new `LocalSealRecord` with `SyncStatus::PendingUpload`.
-    /// 5. Recomputes all item hashes and creates/saves a new
-    ///    `StorageIntegrityRecord` bound to the updated seal.
-    /// Policy controlling whether `WalletSeal` timestamp advances on persistence (`#4`).
+    /// Creates and persists the genesis `WalletSeal`, `LocalSealRecord`, and
+    /// `StorageIntegrityRecord` for a newly initialized profile (`Fresh` or `SeedOnlyRecovery`).
+    pub(crate) fn create_initial_seal(
+        storage: &mut FileStorage,
+        identity: &UserIdentity,
+        auth: &AuthMethod<'_>,
+        wallet: &Wallet,
+        origin: ProfileCreationOrigin,
+    ) -> Result<WalletSeal, Error> {
+        let initial_epoch = match origin {
+            ProfileCreationOrigin::Fresh => 0,
+            ProfileCreationOrigin::SeedOnlyRecovery => 1,
+        };
+        let genesis_hash = Self::wallet_comprehensive_state_hash(wallet, initial_epoch as u64, 0)?;
+        let initial_seal = WalletSeal::create_with_epoch_internal(
+            &identity.user_id,
+            identity,
+            &genesis_hash,
+            &wallet.local_instance_id,
+            initial_epoch,
+        )?;
+        let record = LocalSealRecord {
+            seal: initial_seal.clone(),
+            sync_status: SyncStatus::PendingUpload,
+            lock_reason: None,
+            recent_seals: vec![initial_seal.clone()],
+            pinned_backup_hashes: Vec::new(),
+            pending_clock_advance: None,
+        };
+        Self::save_seal_and_optional_integrity(storage, identity, auth, &record, true)?;
+        Ok(initial_seal)
+    }
+
+    /// Persists the `WalletSeal` and the `StorageIntegrityRecord` for the given wallet state.
     pub fn persist_seal_for_wallet_state(
         storage: &mut FileStorage,
         identity: &UserIdentity,
         auth: &AuthMethod<'_>,
         wallet: &Wallet,
-    ) -> Result<crate::models::seal::WalletSeal, Error> {
+    ) -> Result<WalletSeal, Error> {
         Self::persist_seal_for_wallet_state_with_policy(
             storage,
             identity,
@@ -129,14 +267,10 @@ impl SealService {
         auth: &AuthMethod<'_>,
         wallet: &Wallet,
         policy: SealTimestampPolicy,
-    ) -> Result<crate::models::seal::WalletSeal, Error> {
+    ) -> Result<WalletSeal, Error> {
         let mut record = storage
             .load_seal(auth)?
             .ok_or(Error::App(crate::error::AppError::MissingLocalSeal))?;
-
-        let merkle_root =
-            crate::models::seal::calculate_voucher_merkle_root(&wallet.voucher_store.vouchers);
-        let own_fp_hash = Self::calculate_state_hash(&wallet.own_fingerprints)?;
 
         let next_epoch = record.seal.payload.epoch as u64;
         let next_nonce = record.seal.payload.tx_nonce.checked_add(1).ok_or_else(|| {
@@ -147,40 +281,19 @@ impl SealService {
                 ),
             )
         })?;
-        let comp_hash = Self::calculate_comprehensive_state_hash(
-            next_epoch,
-            next_nonce,
-            &merkle_root,
-            &own_fp_hash,
-        );
+        let comp_hash = Self::wallet_comprehensive_state_hash(wallet, next_epoch, next_nonce)?;
 
-        let max_forward = match policy {
-            SealTimestampPolicy::AlwaysPreserve => None,
-            SealTimestampPolicy::PreserveOnModerateForwardJump => Some(chrono::Duration::hours(1)),
-            SealTimestampPolicy::Normal => Some(chrono::Duration::days(
-                crate::wallet::MAX_FORWARD_CLOCK_DRIFT_DAYS,
-            )),
-        };
-        let preserve_seal_timestamp = wallet.is_clock_drift_detected()
-            || max_forward.is_none()
-            || match chrono::DateTime::parse_from_rfc3339(&record.seal.payload.timestamp) {
-                Ok(prev_dt) => {
-                    let prev_utc = prev_dt.with_timezone(&chrono::Utc);
-                    let now = crate::services::utils::now_utc();
-                    now < prev_utc || now > prev_utc + max_forward.unwrap()
-                }
-                Err(_) => true,
-            };
-        let timestamp_override = if preserve_seal_timestamp {
-            Some(record.seal.payload.timestamp.as_str())
-        } else {
-            None
-        };
-        let updated_seal = record.seal.update_with_timestamp(
+        let (timestamp_override, next_pending) = resolve_sequential_seal_timestamp(
+            &record,
+            wallet.is_clock_drift_detected(),
+            policy,
+            now_utc(),
+        );
+        let updated_seal = record.seal.update_with_timestamp_internal(
             identity,
             &comp_hash,
             &wallet.local_instance_id,
-            timestamp_override,
+            timestamp_override.as_deref(),
         )?;
 
         if record.recent_seals.is_empty() {
@@ -189,16 +302,73 @@ impl SealService {
         record.push_seal(updated_seal.clone());
         record.seal = updated_seal.clone();
         record.sync_status = SyncStatus::PendingUpload;
+        record.pending_clock_advance = next_pending;
 
-        storage.save_seal(auth, &record)?;
-
-        // --- INTEGRITY UPDATE ---
-        let item_hashes = storage.get_all_item_hashes()?;
-        let integrity_record =
-            StorageIntegrityRecord::create_record(identity, &updated_seal, item_hashes)?;
-
-        storage.save_integrity(&integrity_record)?;
-
+        Self::save_seal_and_optional_integrity(storage, identity, auth, &record, true)?;
         Ok(updated_seal)
+    }
+
+    /// Persists an epoch-incremented recovery/handover/rollback seal using Law-4 bounds (#6).
+    pub(crate) fn persist_recovered_epoch_seal(
+        storage: &mut FileStorage,
+        identity: &UserIdentity,
+        auth: &AuthMethod<'_>,
+        wallet: &Wallet,
+        params: EpochRecoveryParams<'_>,
+    ) -> Result<WalletSeal, Error> {
+        let next_epoch = match params.previous_seal {
+            Some(prev) => u64::from(prev.payload.epoch.checked_add(1).ok_or_else(|| {
+                Error::Storage(crate::StorageError::IntegrityViolation(
+                    "WalletSeal epoch overflow during recovery".to_string(),
+                ))
+            })?),
+            None => 1,
+        };
+        let comp_hash =
+            Self::wallet_comprehensive_state_hash(wallet, next_epoch, params.initial_tx_nonce)?;
+        let (epoch_start_time, seal_timestamp, pending_clock_advance) =
+            resolve_recovered_epoch_timestamps(
+                params.previous_seal,
+                wallet.is_clock_drift_detected(),
+                now_utc(),
+            )?;
+
+        let recovered_seal = WalletSeal::recover_epoch_with_timestamps_internal(
+            params.previous_seal,
+            &identity.user_id,
+            identity,
+            &comp_hash,
+            &wallet.local_instance_id,
+            params.initial_tx_nonce,
+            &epoch_start_time,
+            &seal_timestamp,
+        )?;
+
+        let mut new_record = LocalSealRecord {
+            seal: recovered_seal.clone(),
+            sync_status: SyncStatus::PendingUpload,
+            lock_reason: None,
+            recent_seals: params.recent_seals,
+            pinned_backup_hashes: Vec::new(),
+            pending_clock_advance,
+        };
+        for hash in params.pinned_backup_hashes {
+            new_record.pin_backup_hash(hash);
+        }
+        if new_record.recent_seals.is_empty()
+            && let Some(prev) = params.previous_seal
+        {
+            new_record.push_seal(prev.clone());
+        }
+        new_record.push_seal(recovered_seal.clone());
+
+        Self::save_seal_and_optional_integrity(
+            storage,
+            identity,
+            auth,
+            &new_record,
+            params.write_integrity,
+        )?;
+        Ok(recovered_seal)
     }
 }

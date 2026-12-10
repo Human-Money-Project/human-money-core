@@ -271,7 +271,12 @@ impl ValidationPipeline {
                     const ZONE_2_LIMIT_HOURS: i64 = 24;
                     const ZONE_3_LIMIT_DAYS: i64 = 28;
 
-                    if delta > chrono::Duration::days(ZONE_3_LIMIT_DAYS) {
+                    let epoch_is_in_future = epoch_dt
+                        > crate::services::utils::now_utc()
+                            + chrono::Duration::seconds(
+                                crate::services::utils::MAX_FUTURE_GRACE_PERIOD_SECONDS,
+                            );
+                    if delta > chrono::Duration::days(ZONE_3_LIMIT_DAYS) && !epoch_is_in_future {
                         return Err(crate::Error::BundlePredatesCurrentEpoch);
                     } else if delta > chrono::Duration::hours(ZONE_2_LIMIT_HOURS) {
                         if !force_accept {

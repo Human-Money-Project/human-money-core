@@ -12,7 +12,7 @@ use std::collections::HashMap;
 
 struct StagedBundleL2Sidecars {
     causal_outputs: std::collections::BTreeMap<String, humoco_proto::CausalOutputProof>,
-    manifests: std::collections::BTreeMap<String, crate::models::layer2_api::AnchorManifest>,
+    manifests: std::collections::BTreeMap<[u8; 32], crate::models::layer2_api::AnchorManifest>,
     tickets: std::collections::BTreeMap<String, Vec<humoco_proto::GenesisTicket>>,
     rms: std::collections::BTreeMap<String, String>,
     qcs: std::collections::BTreeMap<String, ([u8; 32], Vec<humoco_proto::QuorumCertificate>)>,
@@ -207,12 +207,6 @@ impl Wallet {
                     format!("invalid AnchorManifest in bundle: {e}"),
                 ))
             })?;
-            manifest.verify_anchor_id(&expected_anchor).map_err(|e| {
-                VoucherCoreError::Validation(crate::error::ValidationError::SecurityViolation(
-                    format!("invalid AnchorManifest migration chain in bundle: {e}"),
-                ))
-            })?;
-            crate::wallet::l2_intents::verify_incoming_manifest_not_future(manifest)?;
             let anchor_hex = hex::encode(expected_anchor);
             if anchor_key != &anchor_hex {
                 return Err(VoucherCoreError::Validation(
@@ -233,30 +227,13 @@ impl Wallet {
                     ),
                 ));
             }
-            let effective_manifest = match humoco_proto::AnchorManifest::merge_verified_pair(
-                &expected_anchor,
-                self.profile.l2_anchor_manifests.get(&anchor_hex),
-                Some(manifest),
-            ) {
-                Ok(Some(merged)) => {
-                    if self.profile.l2_anchor_manifests.get(&anchor_hex) == Some(&merged) {
-                        std::borrow::Cow::Owned(merged)
-                    } else {
-                        manifests.insert(anchor_hex.clone(), merged.clone());
-                        std::borrow::Cow::Owned(merged)
-                    }
-                }
-                Ok(None) => unreachable!("manifest argument is Some"),
-                Err(reason) => {
-                    return Err(VoucherCoreError::Validation(
-                        crate::error::ValidationError::SecurityViolation(format!(
-                            "conflicting AnchorManifest for anchor {}: {reason}",
-                            anchor_hex
-                        )),
-                    ));
-                }
-            };
-            effective_manifests.insert(expected_anchor, effective_manifest);
+            let resolved = self
+                .admit_external_manifest(&expected_anchor, Some(manifest), None, false)?
+                .expect("incoming manifest argument is Some");
+            if self.profile.l2_anchor_manifests.get(&anchor_hex) != Some(&resolved) {
+                manifests.insert(expected_anchor, resolved.clone());
+            }
+            effective_manifests.insert(expected_anchor, std::borrow::Cow::Owned(resolved));
         }
 
         // Resolve cached manifests from local profile for anchored vouchers whose bundles omitted
@@ -264,19 +241,10 @@ impl Wallet {
         for v in &bundle.vouchers {
             if let Some(expected_anchor) = v.layer2_anchor
                 && !effective_manifests.contains_key(&expected_anchor)
+                && let Some(existing) =
+                    self.admit_external_manifest(&expected_anchor, None, None, false)?
             {
-                let anchor_hex = hex::encode(expected_anchor);
-                if let Some(existing) = self.profile.l2_anchor_manifests.get(&anchor_hex) {
-                    existing.verify_anchor_id(&expected_anchor).map_err(|e| {
-                        VoucherCoreError::Validation(
-                            crate::error::ValidationError::SecurityViolation(format!(
-                                "invalid cached AnchorManifest migration chain in wallet: {e}"
-                            )),
-                        )
-                    })?;
-                    effective_manifests
-                        .insert(expected_anchor, std::borrow::Cow::Borrowed(existing));
-                }
+                effective_manifests.insert(expected_anchor, std::borrow::Cow::Owned(existing));
             }
         }
 
@@ -634,16 +602,8 @@ impl Wallet {
         extra_finalized: Option<&super::conflicts::ExtraL2FinalizedMap>,
     ) -> Result<std::collections::HashSet<(String, String)>, VoucherCoreError> {
         let mut tainted_slots = std::collections::HashSet::new();
-        for (anchor_hex, manifest) in staged.manifests {
-            if let Ok(anchor_bytes) = hex::decode(&anchor_hex)
-                && let Ok(anchor_id) = <[u8; 32]>::try_from(anchor_bytes.as_slice())
-            {
-                self.propagate_l2_anchor_manifest(anchor_id, manifest)?;
-            } else {
-                self.profile
-                    .l2_anchor_manifests
-                    .insert(anchor_hex, manifest);
-            }
+        for (anchor_id, manifest) in staged.manifests {
+            self.propagate_l2_anchor_manifest(anchor_id, manifest)?;
         }
         for (anchor_hex, tickets) in staged.tickets {
             let entry = self
@@ -1028,6 +988,10 @@ impl Wallet {
                 &mut quarantined_events,
             );
         }
+
+        // #3/#5 (Law 1): Immediately promote any verified own-spend fingerprints discovered across
+        // gossip/proof caches into sealed `own_fingerprints` (preserving `Quarantined`).
+        self.promote_verified_own_spends_from_caches(identity);
 
         // Transition clean terminal `redeem`/`claim` vouchers to `Archived` strictly AFTER
         // conflict detection & quarantine have run, so double-spent `redeem`/`claim` items

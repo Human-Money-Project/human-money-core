@@ -7,7 +7,6 @@
 use super::{AppFacadeError, AppService, AppState, ProfileInfo, TransactionOutcome};
 use crate::Error;
 use crate::models::profile::PublicProfile;
-use crate::models::seal::{LocalSealRecord, SyncStatus, WalletSeal};
 use crate::models::storage_integrity::StorageIntegrityRecord;
 use crate::services::mnemonic::MnemonicLanguage;
 use crate::storage::{AccessMode, AuthMethod, FileStorage, SecondaryScope, WalletLockGuard};
@@ -157,12 +156,7 @@ impl AppService {
             storage.verify_scope_snapshot_budget(&scope, budget, pre_budget)?;
             tx.commit(storage)?;
             wallet.needs_lifecycle_persist = false;
-            if !wallet.is_clock_drift_detected() {
-                wallet.last_seal_timestamp =
-                    chrono::DateTime::parse_from_rfc3339(&updated_seal.payload.timestamp)
-                        .ok()
-                        .map(|dt| dt.with_timezone(&chrono::Utc));
-            }
+            wallet.adopt_committed_seal(&updated_seal);
             if let Err(e) = storage.persist_non_sealed_tiers(auth, wallet) {
                 log::warn!(
                     "Non-sealed tier persistence failed after lifecycle commit: {}",
@@ -356,56 +350,14 @@ impl AppService {
             wallet.save(&mut storage, &identity, &AuthMethod::Password(password))?;
 
             // --- WALLET SEAL: Create initial seal (Epoch 0 for Fresh, Epoch 1 for SeedOnlyRecovery) ---
-            let initial_epoch = match origin {
-                crate::models::seal::ProfileCreationOrigin::Fresh => 0,
-                crate::models::seal::ProfileCreationOrigin::SeedOnlyRecovery => 1,
-            };
-            let merkle_root =
-                crate::models::seal::calculate_voucher_merkle_root(&wallet.voucher_store.vouchers);
-            let own_fp_hash = crate::storage::seal_service::SealService::calculate_state_hash(
-                &wallet.own_fingerprints,
-            )?;
-            let genesis_hash =
-                crate::storage::seal_service::SealService::calculate_comprehensive_state_hash(
-                    initial_epoch,
-                    0,
-                    &merkle_root,
-                    &own_fp_hash,
-                );
-            let initial_seal = match origin {
-                crate::models::seal::ProfileCreationOrigin::Fresh => WalletSeal::create_initial(
-                    &identity.user_id,
-                    &identity,
-                    &genesis_hash,
-                    &local_instance_id,
-                )?,
-                crate::models::seal::ProfileCreationOrigin::SeedOnlyRecovery => {
-                    WalletSeal::create_seed_recovery_initial(
-                        &identity.user_id,
-                        &identity,
-                        &genesis_hash,
-                        &local_instance_id,
-                    )?
-                }
-            };
-
-            let seal_record = LocalSealRecord {
-                seal: initial_seal.clone(),
-                sync_status: SyncStatus::PendingUpload,
-                lock_reason: None,
-                recent_seals: vec![initial_seal],
-                pinned_backup_hashes: Vec::new(),
-            };
-            storage.save_seal(&AuthMethod::Password(password), &seal_record)?;
-            wallet.last_seal_timestamp =
-                crate::services::utils::parse_rfc3339_utc(&seal_record.seal.payload.timestamp).ok();
-            let initial_hashes = storage.get_all_item_hashes()?;
-            let initial_integrity = StorageIntegrityRecord::create_record(
+            let initial_seal = crate::storage::seal_service::SealService::create_initial_seal(
+                &mut storage,
                 &identity,
-                &seal_record.seal,
-                initial_hashes,
+                &AuthMethod::Password(password),
+                &wallet,
+                origin,
             )?;
-            storage.save_integrity(&initial_integrity)?;
+            wallet.adopt_committed_seal(&initial_seal);
             storage.sync_directory(&staging_path)?;
             // --- WALLET SEAL END ---
 
@@ -800,84 +752,31 @@ impl AppService {
                 existing_record.seal.clone()
             } else if preserve_lock_reason {
                 if needs_wallet_save {
-                    let merkle_root = crate::models::seal::calculate_voucher_merkle_root(
-                        &wallet.voucher_store.vouchers,
-                    );
-                    let own_fp_hash =
-                        crate::storage::seal_service::SealService::calculate_state_hash(
-                            &wallet.own_fingerprints,
-                        )?;
-                    let next_epoch = existing_record.seal.payload.epoch as u64;
-                    let next_nonce = existing_record
-                        .seal
-                        .payload
-                        .tx_nonce
-                        .checked_add(1)
-                        .ok_or_else(|| {
-                            Error::Storage(crate::StorageError::IntegrityViolation(
-                                "Seal tx_nonce overflow during password reset".to_string(),
-                            ))
-                        })?;
-                    let comp_hash =
-                        crate::storage::seal_service::SealService::calculate_comprehensive_state_hash(
-                            next_epoch,
-                            next_nonce,
-                            &merkle_root,
-                            &own_fp_hash,
-                        );
-                    let updated_seal =
-                        existing_record
-                            .seal
-                            .update(&identity, &comp_hash, &local_instance_id)?;
-                    let mut new_record = existing_record.clone();
-                    if new_record.recent_seals.is_empty() {
-                        new_record.push_seal(existing_record.seal.clone());
-                    }
-                    new_record.push_seal(updated_seal.clone());
-                    new_record.seal = updated_seal.clone();
-                    new_record.sync_status = SyncStatus::PendingUpload;
-                    storage.save_seal(&auth_for_seal, &new_record)?;
-                    updated_seal
+                    crate::storage::seal_service::SealService::persist_seal_for_wallet_state_with_policy(
+                        &mut storage,
+                        &identity,
+                        &auth_for_seal,
+                        &wallet,
+                        crate::storage::seal_service::SealTimestampPolicy::AlwaysPreserve,
+                    )?
                 } else {
                     storage.save_seal(&auth_for_seal, &existing_record)?;
                     existing_record.seal.clone()
                 }
             } else {
-                let merkle_root = crate::models::seal::calculate_voucher_merkle_root(
-                    &wallet.voucher_store.vouchers,
-                );
-                let own_fp_hash = crate::storage::seal_service::SealService::calculate_state_hash(
-                    &wallet.own_fingerprints,
-                )?;
-                let next_epoch = (existing_record.seal.payload.epoch as u64) + 1;
-                let comp_hash =
-                    crate::storage::seal_service::SealService::calculate_comprehensive_state_hash(
-                        next_epoch,
-                        0,
-                        &merkle_root,
-                        &own_fp_hash,
-                    );
-
-                let recovered_seal = WalletSeal::recover_epoch(
-                    Some(&existing_record.seal),
-                    &identity.user_id,
+                crate::storage::seal_service::SealService::persist_recovered_epoch_seal(
+                    &mut storage,
                     &identity,
-                    &comp_hash,
-                    &local_instance_id,
-                )?;
-                let mut new_record = LocalSealRecord {
-                    seal: recovered_seal.clone(),
-                    sync_status: SyncStatus::PendingUpload,
-                    lock_reason: None, // Explicit fork recovery lifts ForkDetected.
-                    recent_seals: existing_record.recent_seals.clone(),
-                    pinned_backup_hashes: existing_record.pinned_backup_hashes.clone(),
-                };
-                if new_record.recent_seals.is_empty() {
-                    new_record.push_seal(existing_record.seal.clone());
-                }
-                new_record.push_seal(recovered_seal.clone());
-                storage.save_seal(&auth_for_seal, &new_record)?;
-                new_record.seal
+                    &auth_for_seal,
+                    &wallet,
+                    crate::storage::seal_service::EpochRecoveryParams {
+                        previous_seal: Some(&existing_record.seal),
+                        initial_tx_nonce: 0,
+                        recent_seals: existing_record.recent_seals.clone(),
+                        pinned_backup_hashes: existing_record.pinned_backup_hashes.clone(),
+                        write_integrity: false,
+                    },
+                )?
             };
 
             // --- INTEGRITY UPDATE ---
@@ -901,11 +800,7 @@ impl AppService {
                     );
                 }
             }
-            if !wallet.is_clock_drift_detected() {
-                wallet.last_seal_timestamp =
-                    crate::services::utils::parse_rfc3339_utc(&sealed_record.payload.timestamp)
-                        .ok();
-            }
+            wallet.adopt_committed_seal(&sealed_record);
             Ok(())
         })();
         if let Err(err) = recovery_res {
@@ -1583,27 +1478,19 @@ impl AppService {
                 storage.commit_wallet_atomic(&mut wallet, &identity, &auth)?;
             }
 
-            let new_seal = wallet.force_device_handover(&identity, Some(&old_record.seal))?;
-
-            let mut new_record = LocalSealRecord {
-                seal: new_seal.clone(),
-                sync_status: SyncStatus::PendingUpload,
-                lock_reason: None,
-                recent_seals: old_record.recent_seals.clone(),
-                pinned_backup_hashes: old_record.pinned_backup_hashes.clone(),
-            };
-            if new_record.recent_seals.is_empty() {
-                new_record.push_seal(old_record.seal.clone());
-            }
-            new_record.push_seal(new_seal.clone());
-            storage
-                .save_seal(&auth, &new_record)
-                .map_err(|e| Error::Crypto(format!("Saving new seal failed: {}", e)))?;
-
-            let item_hashes = storage.get_all_item_hashes()?;
-            let integrity_record =
-                StorageIntegrityRecord::create_record(&identity, &new_seal, item_hashes)?;
-            storage.save_integrity(&integrity_record)?;
+            let new_seal = crate::storage::seal_service::SealService::persist_recovered_epoch_seal(
+                &mut storage,
+                &identity,
+                &auth,
+                &wallet,
+                crate::storage::seal_service::EpochRecoveryParams {
+                    previous_seal: Some(&old_record.seal),
+                    initial_tx_nonce: 0,
+                    recent_seals: old_record.recent_seals.clone(),
+                    pinned_backup_hashes: old_record.pinned_backup_hashes.clone(),
+                    write_integrity: true,
+                },
+            )?;
 
             if storage.read_generation()? == initial_gen {
                 let new_gen = storage.advance_generation(initial_gen)?;
@@ -1620,10 +1507,7 @@ impl AppService {
                     );
                 }
             }
-            if !wallet.is_clock_drift_detected() {
-                wallet.last_seal_timestamp =
-                    crate::services::utils::parse_rfc3339_utc(&new_seal.payload.timestamp).ok();
-            }
+            wallet.adopt_committed_seal(&new_seal);
             Ok(())
         })();
         if let Err(err) = handover_res {

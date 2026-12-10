@@ -339,15 +339,19 @@ impl AppService {
                         invalid("offline voucher (N=0) cannot use automatic online checkout")
                     })?;
                     let anchor_hex = hex::encode(anchor_id);
-                    let cached_manifest = wallet
-                        .profile
-                        .l2_anchor_manifests
-                        .get(&anchor_hex)
-                        .filter(|m| m.verify_anchor_id(&anchor_id).is_ok())
-                        .cloned();
+                    if bundle.anchor_manifests.contains_key(&anchor_hex)
+                        && bundle.anchor_manifest_for(&anchor_id).is_none()
+                    {
+                        return Err(invalid("bundle contains invalid AnchorManifest sidecar"));
+                    }
+                    let sidecar_manifest = bundle.anchor_manifest_for(&anchor_id).cloned();
+                    let mut best_known = wallet.resolve_and_verify_voucher_manifest(
+                        voucher,
+                        sidecar_manifest.as_ref(),
+                        false,
+                    )?;
                     // #9: Also include active incomplete checkout purchases for this anchor so
                     // parallel checkouts on a brand-new anchor never split-brain revisions.
-                    let mut best_known = cached_manifest;
                     for purchase in wallet.profile.l2_checkout_purchases.values() {
                         if purchase.completed {
                             continue;
@@ -365,22 +369,8 @@ impl AppService {
                             }
                         }
                     }
-                    if bundle.anchor_manifests.contains_key(&anchor_hex)
-                        && bundle.anchor_manifest_for(&anchor_id).is_none()
-                    {
-                        return Err(invalid("bundle contains invalid AnchorManifest sidecar"));
-                    }
-                    let sidecar_manifest = bundle.anchor_manifest_for(&anchor_id).cloned();
-                    if let Some(ref sm) = sidecar_manifest {
-                        crate::wallet::l2_intents::verify_incoming_manifest_not_future(sm)?;
-                    }
-                    let merged = AnchorManifest::merge_verified_pair(
-                        &anchor_id,
-                        best_known.as_ref(),
-                        sidecar_manifest.as_ref(),
-                    )
-                    .map_err(|e| invalid(&format!("conflicting AnchorManifest: {e}")))?
-                    .ok_or_else(|| invalid("bundle missing AnchorManifest sidecar"))?;
+                    let merged = best_known
+                        .ok_or_else(|| invalid("bundle missing AnchorManifest sidecar"))?;
                     if let Some(prev) = manifests_by_anchor.get(&anchor_id) {
                         let combined = AnchorManifest::merge_verified_pair(
                             &anchor_id,

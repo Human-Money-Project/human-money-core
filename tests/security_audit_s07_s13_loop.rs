@@ -1104,6 +1104,7 @@ mod s07_s13_open_points_regressions {
                     created_at_ms: 100,
                     root_valid_until_ms: 200,
                     collected_receipts: vec![],
+                    mismatched_first_write_receipts: vec![],
                     created_change_local_id: None,
                     excluded_equivocating_pubs: vec![],
                     terminal_resolution: Some(IntentTerminalResolution::Conflicted {

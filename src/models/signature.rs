@@ -340,15 +340,10 @@ impl SigningRequestBundle {
             }
             Some(aid) => {
                 if let Some(ref manifest) = self.anchor_manifest {
-                    manifest.verify_anchor_id(&aid).map_err(|e| {
-                        VoucherCoreError::Validation(ValidationError::InvalidTransaction(format!(
-                            "SigningRequestBundle anchor_manifest failed verify_anchor_id: {}",
-                            e
-                        )))
-                    })?;
-                    crate::services::l2_gateway::verify_voucher_l2_retention_coverage(
-                        &self.voucher,
+                    crate::services::l2_gateway::validate_external_manifest(
+                        &aid,
                         manifest,
+                        Some(&self.voucher),
                     )?;
                 }
             }

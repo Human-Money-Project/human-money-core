@@ -125,15 +125,24 @@ fn verify_and_insert_qcs(
 
 pub(super) fn quarantine_self_healing_instance(
     wallet: &mut crate::wallet::Wallet,
+    identity: &crate::models::profile::UserIdentity,
     local_instance_id: &str,
     reason: &str,
 ) {
-    let conflict_tx_id = wallet
-        .voucher_store
-        .vouchers
-        .get(local_instance_id)
-        .and_then(|inst| inst.voucher.transactions.last())
-        .map(|tx| tx.t_id.clone());
+    let mut conflict_tx_id = None;
+    let mut promoted_spend: Option<(crate::models::conflict::TransactionFingerprint, String)> =
+        None;
+    if let Some(inst) = wallet.voucher_store.vouchers.get(local_instance_id) {
+        conflict_tx_id = inst.voucher.transactions.last().map(|tx| tx.t_id.clone());
+        if let Ok(Some((_, fp))) =
+            wallet.find_verified_own_spend_fingerprint(&inst.voucher, identity)
+        {
+            promoted_spend = Some((fp, inst.voucher.valid_until.clone()));
+        }
+    }
+    if let Some((fp, valid_until)) = promoted_spend {
+        wallet.record_promoted_own_spend(fp, Some(&valid_until));
+    }
     wallet.update_voucher_status(
         local_instance_id,
         crate::wallet::instance::VoucherStatus::Quarantined {
@@ -141,20 +150,6 @@ pub(super) fn quarantine_self_healing_instance(
             conflict_tx_id,
         },
     );
-}
-
-fn select_best_verified_manifest_for_voucher(
-    wallet: &crate::wallet::Wallet,
-    bundle: &crate::models::profile::TransactionBundle,
-    anchor_id: &[u8; 32],
-) -> Result<Option<humoco_proto::AnchorManifest>, Error> {
-    let anchor_hex = hex::encode(anchor_id);
-    humoco_proto::AnchorManifest::merge_verified_pair(
-        anchor_id,
-        bundle.anchor_manifests.get(&anchor_hex),
-        wallet.profile.l2_anchor_manifests.get(&anchor_hex),
-    )
-    .map_err(|e| Error::Validation(ValidationError::SecurityViolation(e.into())))
 }
 
 pub(super) fn apply_pre_epoch_outgoing_slot_guard(
@@ -708,24 +703,57 @@ impl AppService {
         if receipts.is_empty() {
             return Ok(false);
         }
-        manifest
-            .verify_anchor_id(anchor_id)
-            .map_err(|_| Error::Validation(ValidationError::InvalidL2Proof))?;
         let key = init_t_id.to_string();
+        let anchor_hex = hex::encode(anchor_id);
         self.with_transactional_mut(password, move |wallet, _, _, _| {
-            if let Some(inst) = wallet
+            let matching_voucher = wallet
                 .voucher_store
                 .vouchers
                 .values()
                 .find(|v| v.voucher.transactions.first().map(|t| t.t_id.as_str()) == Some(&key))
-                && inst.voucher.layer2_anchor != Some(*anchor_id)
-            {
+                .map(|v| &v.voucher);
+            if matching_voucher.is_some_and(|v| v.layer2_anchor != Some(*anchor_id)) {
                 return TransactionOutcome::Rollback(Error::Validation(
                     ValidationError::InvalidL2Proof,
                 ));
             }
-            match wallet.merge_and_prune_l2_receipts(&key, receipts, manifest, anchor_id, None) {
-                Ok(true) => TransactionOutcome::Commit(true),
+            let effective_manifest = match wallet.admit_external_manifest(
+                anchor_id,
+                Some(manifest),
+                matching_voucher,
+                false,
+            ) {
+                Ok(Some(m)) => m,
+                Ok(None) => unreachable!("incoming manifest argument is Some"),
+                Err(e) => {
+                    let mapped = match e {
+                        Error::Validation(ValidationError::SecurityViolation(ref msg))
+                            if msg.contains("verify_anchor_id") =>
+                        {
+                            Error::Validation(ValidationError::InvalidL2Proof)
+                        }
+                        other => other,
+                    };
+                    return TransactionOutcome::Rollback(mapped);
+                }
+            };
+            match wallet.merge_and_prune_l2_receipts(
+                &key,
+                receipts,
+                &effective_manifest,
+                anchor_id,
+                None,
+            ) {
+                Ok(true) => {
+                    if wallet.profile.l2_anchor_manifests.get(&anchor_hex)
+                        != Some(&effective_manifest)
+                        && let Err(e) =
+                            wallet.propagate_l2_anchor_manifest(*anchor_id, effective_manifest)
+                    {
+                        return TransactionOutcome::Rollback(e);
+                    }
+                    TransactionOutcome::Commit(true)
+                }
                 Ok(false) => TransactionOutcome::Abort(false),
                 Err(e) => TransactionOutcome::Rollback(e),
             }
@@ -743,12 +771,6 @@ impl AppService {
         self.require_access_mode(AccessMode::ReceiveOnly, password)?;
         let anchor_id = manifest
             .effective_anchor_id()
-            .map_err(|e| Error::Validation(ValidationError::SecurityViolation(e.into())))?;
-        manifest
-            .verify_anchor_id(&anchor_id)
-            .map_err(|e| Error::Validation(ValidationError::SecurityViolation(e.into())))?;
-        manifest
-            .verified_committees()
             .map_err(|e| Error::Validation(ValidationError::SecurityViolation(e.into())))?;
         let anchor_hex = hex::encode(anchor_id);
 
@@ -860,6 +882,7 @@ impl AppService {
                 Err(Error::DoubleSpendAttemptBlocked { local_instance_id }) => {
                     quarantine_self_healing_instance(
                         temp_wallet,
+                        identity,
                         &local_instance_id,
                         "Self-healing: Detected state inconsistency during guarantor claim attempt.",
                     );
@@ -922,6 +945,7 @@ impl AppService {
                     Err(Error::DoubleSpendAttemptBlocked { local_instance_id }) => {
                         quarantine_self_healing_instance(
                             temp_wallet,
+                            identity,
                             &local_instance_id,
                             "Self-healing: Detected state inconsistency during transfer attempt.",
                         );
@@ -980,8 +1004,12 @@ impl AppService {
             let mut targets = Vec::new();
             for voucher in &bundle.vouchers {
                 if let Some(anchor_id) = voucher.layer2_anchor {
-                    let Some(manifest) =
-                        select_best_verified_manifest_for_voucher(wallet, &bundle, &anchor_id)?
+                    let anchor_hex = hex::encode(anchor_id);
+                    let Some(manifest) = wallet.resolve_and_verify_voucher_manifest(
+                        voucher,
+                        bundle.anchor_manifests.get(&anchor_hex),
+                        false,
+                    )?
                     else {
                         continue;
                     };
@@ -1024,14 +1052,14 @@ impl AppService {
                 .ok_or_else(|| Error::VoucherNotFound(local_instance_id.to_string()))?;
             let manifest = voucher
                 .layer2_anchor
-                .map(|aid| select_best_verified_manifest_for_voucher(wallet, &bundle, &aid))
-                .transpose()?
-                .flatten();
+                .and_then(|aid| bundle.anchor_manifests.get(&hex::encode(aid)));
+            let resolved_manifest =
+                wallet.resolve_and_verify_voucher_manifest(voucher, manifest, false)?;
             wallet.verify_outgoing_slot_entry(
                 identity,
                 voucher,
                 entry,
-                manifest.as_ref(),
+                resolved_manifest.as_ref(),
                 humoco_proto::crypto::DEFAULT_LOCK_POW_BASE_BITS,
             )
         })
@@ -1384,7 +1412,7 @@ impl AppService {
             ));
         }
 
-        self.with_unlocked_ref(|_, identity, _| {
+        self.with_unlocked_ref(|wallet, identity, _| {
             let container =
                 crate::models::secure_container::SecureContainer::from_json_bytes(container_bytes)?;
 
@@ -1435,8 +1463,13 @@ impl AppService {
             }
             container.verify_container_signature(creator_id)?;
 
-            // Fail-closed anchor manifest and delegation bounds validation.
+            // Fail-closed anchor manifest and delegation bounds validation (including cache merge).
             bundle.validate_and_normalize()?;
+            wallet.resolve_and_verify_voucher_manifest(
+                &bundle.voucher,
+                bundle.anchor_manifest.as_ref(),
+                false,
+            )?;
 
             // Verify cryptographic voucher draft integrity (`voucher_id`, `init`, date logic, creator & co-signer signatures).
             crate::services::voucher_validation::verify_signing_request_voucher_integrity(

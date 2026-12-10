@@ -58,26 +58,40 @@ impl WalletSeal {
     /// * `identity` - The cryptographic identity for signing.
     /// * `initial_state_hash` - Hash of the initial OwnFingerprints store.
     /// * `local_instance_id` - Unique ID of the local device.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn create_initial(
         user_id: &str,
         identity: &UserIdentity,
         initial_state_hash: &str,
         local_instance_id: &str,
     ) -> Result<Self, VoucherCoreError> {
-        Self::create_with_epoch(user_id, identity, initial_state_hash, local_instance_id, 0)
+        Self::create_with_epoch_internal(
+            user_id,
+            identity,
+            initial_state_hash,
+            local_instance_id,
+            0,
+        )
     }
 
     /// Creates an initial WalletSeal for a seed-only recovery (Epoch 1, `tx_nonce = 0`).
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn create_seed_recovery_initial(
         user_id: &str,
         identity: &UserIdentity,
         initial_state_hash: &str,
         local_instance_id: &str,
     ) -> Result<Self, VoucherCoreError> {
-        Self::create_with_epoch(user_id, identity, initial_state_hash, local_instance_id, 1)
+        Self::create_with_epoch_internal(
+            user_id,
+            identity,
+            initial_state_hash,
+            local_instance_id,
+            1,
+        )
     }
 
-    fn create_with_epoch(
+    pub(crate) fn create_with_epoch_internal(
         user_id: &str,
         identity: &UserIdentity,
         initial_state_hash: &str,
@@ -109,29 +123,37 @@ impl WalletSeal {
         Self::sign_payload(payload, identity)
     }
 
-    /// Updates a seal after a transaction.
-    ///
-    /// - Increments `tx_nonce` by 1
-    /// - Chains the hash of the previous seal into `prev_seal_hash`
-    /// - Updates `state_hash` and `timestamp`
-    /// - Epoch and `epoch_start_time` remain unchanged
-    ///
-    /// # Arguments
-    /// * `identity` - The cryptographic identity for signing.
-    /// * `new_state_hash` - Hash of the updated OwnFingerprints store.
-    /// * `local_instance_id` - Unique ID of the local device.
+    /// Updates a seal after a transaction (test-only direct entry point; production code
+    /// MUST route through `SealService`).
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn update(
         &self,
         identity: &UserIdentity,
         new_state_hash: &str,
         local_instance_id: &str,
     ) -> Result<Self, VoucherCoreError> {
-        self.update_with_timestamp(identity, new_state_hash, local_instance_id, None)
+        self.update_with_timestamp_internal(identity, new_state_hash, local_instance_id, None)
     }
 
     /// Creates a new sequential `WalletSeal`, optionally preserving a specific RFC3339 timestamp
-    /// (used to avoid stamping disk seals with a drifted system clock).
+    /// (test-only direct entry point; production code MUST route through `SealService`).
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn update_with_timestamp(
+        &self,
+        identity: &UserIdentity,
+        new_state_hash: &str,
+        local_instance_id: &str,
+        timestamp_override: Option<&str>,
+    ) -> Result<Self, VoucherCoreError> {
+        self.update_with_timestamp_internal(
+            identity,
+            new_state_hash,
+            local_instance_id,
+            timestamp_override,
+        )
+    }
+
+    pub(crate) fn update_with_timestamp_internal(
         &self,
         identity: &UserIdentity,
         new_state_hash: &str,
@@ -270,7 +292,8 @@ impl WalletSeal {
     /// * `identity` - The cryptographic identity for signing.
     /// * `current_state_hash` - Hash of current OwnFingerprints store after recovery.
     /// * `local_instance_id` - Unique ID of the local device.
-    /// Initiates a new epoch (Recovery). Epoch is strictly incremented and `tx_nonce` resets to `0`.
+    /// Initiates a new epoch (Recovery; test-only direct entry point, production code MUST route through `SealService`).
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn recover_epoch(
         last_known_seal: Option<&Self>,
         user_id: &str,
@@ -278,17 +301,22 @@ impl WalletSeal {
         current_state_hash: &str,
         local_instance_id: &str,
     ) -> Result<Self, VoucherCoreError> {
-        Self::recover_epoch_with_nonce(
+        let now = get_current_timestamp();
+        Self::recover_epoch_with_timestamps_internal(
             last_known_seal,
             user_id,
             identity,
             current_state_hash,
             local_instance_id,
             0,
+            &now,
+            &now,
         )
     }
 
-    /// Initiates a new epoch with an explicit starting `tx_nonce` (e.g. from L2 rollback reconciliation).
+    /// Initiates a new epoch with an explicit starting `tx_nonce` (test-only direct entry point;
+    /// production code MUST route through `SealService`).
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn recover_epoch_with_nonce(
         last_known_seal: Option<&Self>,
         user_id: &str,
@@ -297,6 +325,30 @@ impl WalletSeal {
         local_instance_id: &str,
         initial_tx_nonce: u64,
     ) -> Result<Self, VoucherCoreError> {
+        let now = get_current_timestamp();
+        Self::recover_epoch_with_timestamps_internal(
+            last_known_seal,
+            user_id,
+            identity,
+            current_state_hash,
+            local_instance_id,
+            initial_tx_nonce,
+            &now,
+            &now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn recover_epoch_with_timestamps_internal(
+        last_known_seal: Option<&Self>,
+        user_id: &str,
+        identity: &UserIdentity,
+        current_state_hash: &str,
+        local_instance_id: &str,
+        initial_tx_nonce: u64,
+        epoch_start_time: &str,
+        timestamp: &str,
+    ) -> Result<Self, VoucherCoreError> {
         if local_instance_id.trim().is_empty() {
             return Err(VoucherCoreError::Validation(
                 crate::error::ValidationError::InvalidTransaction(
@@ -304,8 +356,6 @@ impl WalletSeal {
                 ),
             ));
         }
-
-        let now = get_current_timestamp();
 
         // SECURITY (AUDIT-00-WILDCARD-22 / CWE-190): checked epoch bump — wrap
         // at u32::MAX would collide with genesis epoch 0.
@@ -332,11 +382,11 @@ impl WalletSeal {
             version: CURRENT_SEAL_VERSION,
             user_id: user_id.to_string(),
             epoch: new_epoch,
-            epoch_start_time: now.clone(),
+            epoch_start_time: epoch_start_time.to_string(),
             tx_nonce: initial_tx_nonce,
             prev_seal_hash: prev_hash,
             state_hash: current_state_hash.to_string(),
-            timestamp: now,
+            timestamp: timestamp.to_string(),
             instance_id: local_instance_id.to_string(),
         };
 
@@ -681,6 +731,10 @@ pub struct LocalSealRecord {
     pub recent_seals: Vec<WalletSeal>,
     /// Local backup-pinned ancestor seal hashes (FIFO-bounded to `MAX_PINNED_BACKUP_HASHES`).
     pub pinned_backup_hashes: Vec<String>,
+    /// Uncorroborated moderate forward OS clock jump (`> 1h..=5y`) awaiting 24h confirmation
+    /// before advancing the monotonic seal timestamp (never serialized onto wire seals).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_clock_advance: Option<String>,
 }
 
 impl LocalSealRecord {

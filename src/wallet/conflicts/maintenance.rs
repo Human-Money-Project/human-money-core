@@ -18,23 +18,19 @@ impl Wallet {
     /// `min(now, last_seal_timestamp)` so an arbitrary forward clock jump before a regular
     /// wallet commit can never prematurely purge histories, proofs, or manifests.
     pub(crate) fn conservative_cleanup_now(&mut self) -> Option<DateTime<Utc>> {
-        let now = crate::services::utils::now_utc();
-        if self.clock_drift_detected {
+        if self.is_clock_drift_detected() {
+            self.clock_drift_detected = true;
+            log::warn!(
+                "System clock drift detected during cleanup (seal ts: {:?}, current ts: {}); skipping purge",
+                self.last_seal_timestamp.map(|dt| dt.to_rfc3339()),
+                crate::services::utils::now_utc().to_rfc3339()
+            );
             return None;
         }
         if let Some(seal_ts) = self.last_seal_timestamp {
-            if now < seal_ts {
-                self.clock_drift_detected = true;
-                log::warn!(
-                    "Backward system clock jump detected during cleanup (seal ts: {}, current ts: {}); skipping purge",
-                    seal_ts.to_rfc3339(),
-                    now.to_rfc3339()
-                );
-                return None;
-            }
             return Some(seal_ts);
         }
-        Some(now)
+        Some(crate::services::utils::now_utc())
     }
 
     pub(crate) fn conservative_cleanup_now_ms(&mut self) -> Option<u64> {
@@ -43,11 +39,16 @@ impl Wallet {
     }
 
     /// Monotonic UTC floor (`max(now_utc(), last_seal_timestamp)`) for assigning
-    /// retention deadlines to newly recorded proofs so a temporary backward RTC jump
-    /// cannot backdate a 5-year proof into immediate post-NTP deletion (#12).
-    pub(crate) fn monotonic_retention_now(&self) -> DateTime<Utc> {
+    /// retention deadlines and 404 retention cutoffs so a temporary backward RTC jump
+    /// cannot backdate proofs or spoof server GC cutoffs (#11, #12).
+    pub(crate) fn monotonic_guard_now(&self) -> DateTime<Utc> {
         let now = crate::services::utils::now_utc();
         self.last_seal_timestamp.map_or(now, |seal| now.max(seal))
+    }
+
+    pub(crate) fn monotonic_guard_now_ms(&self) -> u64 {
+        let now = self.monotonic_guard_now();
+        u64::try_from(now.timestamp_millis()).unwrap_or(0)
     }
 
     /// Removes expired/invalid traces from the discardable offline gossip cache.

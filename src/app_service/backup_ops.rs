@@ -1062,70 +1062,39 @@ impl AppService {
         for id in pending_ids {
             let spent_found = {
                 let voucher = &wallet.voucher_store.vouchers[&id].voucher;
-                match wallet.find_verified_own_spend_evidence(voucher, &identity) {
-                    Ok(ev) => ev.is_some(),
+                match wallet.find_verified_own_spend_fingerprint(voucher, &identity) {
+                    Ok(ev) => ev.map(|(_, fp)| (fp, voucher.valid_until.clone())),
                     Err(err) => {
                         log::warn!(
                             "restore_backup: skipping own-spend seed check for voucher {id}: {err}"
                         );
-                        false
+                        None
                     }
                 }
             };
-            if spent_found {
+            if let Some((fp, valid_until)) = spent_found {
+                wallet.record_promoted_own_spend(fp, Some(&valid_until));
                 wallet.update_voucher_status(&id, crate::wallet::instance::VoucherStatus::Archived);
                 voucher_ids_to_check.retain(|v_id| v_id != &id);
             }
         }
         wallet.save(&mut storage, &identity, &auth)?;
         storage.reset_password(&identity, new_local_password)?;
-        let merkle =
-            crate::models::seal::calculate_voucher_merkle_root(&wallet.voucher_store.vouchers);
-        let fp = crate::storage::seal_service::SealService::calculate_state_hash(
-            &wallet.own_fingerprints,
-        )?;
-        let epoch = last_known_seal
-            .payload
-            .epoch
-            .checked_add(1)
-            .ok_or_else(|| invalid("Epoch exhausted"))?;
-        let state_hash =
-            crate::storage::seal_service::SealService::calculate_comprehensive_state_hash(
-                epoch as u64,
-                0,
-                &merkle,
-                &fp,
-            );
-        let seal = WalletSeal::recover_epoch(
-            Some(&last_known_seal),
-            &identity.user_id,
-            &identity,
-            &state_hash,
-            &local_instance_id,
-        )?;
-
-        let mut restored_seal_record = crate::models::seal::LocalSealRecord {
-            seal: seal.clone(),
-            sync_status: crate::models::seal::SyncStatus::PendingUpload,
-            lock_reason: None,
-            recent_seals: last_known_chain,
-            pinned_backup_hashes: Vec::new(),
-        };
-        restored_seal_record.pin_backup_hash(payload.seal.compute_hash()?);
         let last_known_hash = last_known_seal.compute_hash()?;
-        restored_seal_record.pin_backup_hash(last_known_hash);
-        restored_seal_record.push_seal(last_known_seal);
-        restored_seal_record.push_seal(seal.clone());
-
-        storage.save_seal(
-            &AuthMethod::Password(new_local_password),
-            &restored_seal_record,
-        )?;
-        storage.save_integrity(&StorageIntegrityRecord::create_record(
-            &identity,
-            &seal,
-            storage.get_all_item_hashes()?,
-        )?)?;
+        let recovered_seal =
+            crate::storage::seal_service::SealService::persist_recovered_epoch_seal(
+                &mut storage,
+                &identity,
+                &AuthMethod::Password(new_local_password),
+                &wallet,
+                crate::storage::seal_service::EpochRecoveryParams {
+                    previous_seal: Some(&last_known_seal),
+                    initial_tx_nonce: 0,
+                    recent_seals: last_known_chain,
+                    pinned_backup_hashes: vec![payload.seal.compute_hash()?, last_known_hash],
+                    write_integrity: true,
+                },
+            )?;
         storage.verify_scope_snapshot_budget(
             &crate::storage::wallet_transaction::TransactionScope::FullWallet {
                 event_months: std::collections::BTreeSet::new(),
@@ -1214,7 +1183,7 @@ impl AppService {
             {
                 sib_record.lock_reason =
                     Some(crate::models::seal::SealLockReason::SupersededByHandover {
-                        target_epoch: epoch,
+                        target_epoch: recovered_seal.payload.epoch,
                         is_seed_recovery: false,
                         detected_at: detected_at.clone(),
                     });
@@ -2007,6 +1976,7 @@ mod tests {
                     created_at_ms: 1000,
                     root_valid_until_ms: 2000,
                     collected_receipts: vec![],
+                    mismatched_first_write_receipts: vec![],
                     created_change_local_id: None,
                     excluded_equivocating_pubs: vec![],
                     terminal_resolution: None,

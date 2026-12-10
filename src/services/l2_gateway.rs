@@ -63,6 +63,62 @@ fn invalid_l2(msg: impl Into<String>) -> VoucherCoreError {
     VoucherCoreError::Validation(crate::error::ValidationError::SecurityViolation(msg.into()))
 }
 
+fn verify_incoming_manifest_not_future(manifest: &AnchorManifest) -> Result<(), VoucherCoreError> {
+    let max_allowed_secs = crate::services::utils::now_utc()
+        .timestamp()
+        .saturating_add(crate::services::utils::MAX_FUTURE_GRACE_PERIOD_SECONDS);
+    let max_allowed_secs_u64 = u64::try_from(max_allowed_secs).unwrap_or(0);
+    let max_allowed_ms = max_allowed_secs_u64.saturating_mul(1_000);
+    if manifest.issued_at_ms > max_allowed_ms {
+        return Err(invalid_l2(
+            "incoming AnchorManifest issued_at_ms is too far in the future",
+        ));
+    }
+    for cert in &manifest.migration_chain {
+        if cert.proposal.proposed_at > max_allowed_secs_u64 {
+            return Err(invalid_l2(
+                "incoming AnchorManifest migration_chain proposed_at is too far in the future",
+            ));
+        }
+    }
+    if manifest.revision > 1
+        && manifest
+            .migration_chain
+            .first()
+            .and_then(|c| c.genesis_manifest.as_deref())
+            .is_some_and(|g| g.issued_at_ms > max_allowed_ms)
+    {
+        return Err(invalid_l2(
+            "incoming AnchorManifest genesis issued_at_ms is too far in the future",
+        ));
+    }
+    Ok(())
+}
+
+/// Pure external `AnchorManifest` gatekeeper enforcing:
+/// (a) `verify_anchor_id(anchor_id)` (returning `ChainVerificationReport`),
+/// (b) `verify_incoming_manifest_not_future(manifest)`,
+/// (d) `voucher.layer2_anchor == Some(*anchor_id)` and `verify_voucher_l2_retention_coverage` when `voucher` is `Some`.
+pub(crate) fn validate_external_manifest(
+    anchor_id: &[u8; 32],
+    manifest: &AnchorManifest,
+    voucher: Option<&Voucher>,
+) -> Result<humoco_proto::ChainVerificationReport, VoucherCoreError> {
+    let report = manifest
+        .verify_anchor_id(anchor_id)
+        .map_err(|e| invalid_l2(format!("AnchorManifest failed verify_anchor_id: {e}")))?;
+    verify_incoming_manifest_not_future(manifest)?;
+    if let Some(v) = voucher {
+        if v.layer2_anchor != Some(*anchor_id) {
+            return Err(invalid_l2(
+                "AnchorManifest anchor_id mismatches voucher.layer2_anchor",
+            ));
+        }
+        verify_voucher_l2_retention_coverage(v, manifest)?;
+    }
+    Ok(report)
+}
+
 /// Decoded 321-byte Pro-Hop AEAD plaintext payload (`SPEC.md` §6.4).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HopPlaintextPayload {
@@ -2189,6 +2245,11 @@ pub fn verify_competing_causal_conflict(
     pow_base_bits: u32,
 ) -> Result<VerifiedCausalConflict, VoucherCoreError> {
     let _ = conflicting_entry.to_wire_bytes().map_err(invalid_l2)?;
+    if local_voucher.layer2_anchor != Some(*anchor_id) {
+        return Err(invalid_l2(
+            "local voucher layer2_anchor mismatches anchor_id",
+        ));
+    }
     let expected_slot = derive_slot(anchor_id, ds_tag);
     if conflicting_entry.slot != expected_slot {
         return Err(invalid_l2(
@@ -2211,11 +2272,15 @@ pub fn verify_competing_causal_conflict(
     }
 
     let entry_hash = conflicting_entry.entry_hash().map_err(invalid_l2)?;
-    let matching_hop_t_id =
-        crypto::decode_bs58_fixed::<32>(&matching_hop.t_id, "matching_hop.t_id")?;
     let differs = match expected_local_entry_hash {
         Some(exp_eh) => entry_hash != *exp_eh,
-        None => conflicting_entry.child_lock != matching_hop_t_id,
+        None => !local_hop_matches_l2_entry(
+            local_voucher,
+            hop_idx,
+            &std::collections::BTreeMap::new(),
+            None,
+            conflicting_entry,
+        ),
     };
     if !differs {
         return Err(invalid_l2(
@@ -2674,6 +2739,7 @@ pub fn detect_all_equivocations(receipts: &[LockReceipt]) -> std::collections::H
         for b in &receipts[i + 1..] {
             if b.kind != LockReceiptKind::FirstWrite
                 || b.lock_pub != a.lock_pub
+                || b.bucket != a.bucket
                 || b.slot != a.slot
                 || b.manifest_revision != a.manifest_revision
                 || (b.child_lock == a.child_lock && b.entry_hash == a.entry_hash)
@@ -2777,6 +2843,7 @@ pub fn detect_equivocation(receipts: &[LockReceipt]) -> Option<EquivocationProof
         for b in &receipts[i + 1..] {
             if b.kind != LockReceiptKind::FirstWrite
                 || b.lock_pub != a.lock_pub
+                || b.bucket != a.bucket
                 || b.slot != a.slot
                 || b.manifest_revision != a.manifest_revision
                 || (b.child_lock == a.child_lock && b.entry_hash == a.entry_hash)
@@ -2860,24 +2927,45 @@ pub fn evaluate_voucher_chain_checkout(
     competing_entries: &[LockEntry],
     policy: CheckoutTrustPolicy<'_>,
 ) -> L2ProcessingOutcome {
+    evaluate_voucher_chain_checkout_with_nonce(
+        voucher,
+        manifest,
+        expected_hops,
+        already_finalized_hops,
+        Some(expected_recipient_nonce),
+        receipts,
+        competing_entries,
+        policy,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_voucher_chain_checkout_with_nonce(
+    voucher: &Voucher,
+    manifest: &AnchorManifest,
+    expected_hops: &[ExpectedHopLock],
+    already_finalized_hops: Option<&BTreeMap<String, crate::models::profile::FinalizedHopEntry>>,
+    expected_recipient_nonce: Option<&[u8; 32]>,
+    receipts: &[LockReceipt],
+    competing_entries: &[LockEntry],
+    policy: CheckoutTrustPolicy<'_>,
+) -> L2ProcessingOutcome {
     let Some(anchor_id) = voucher.layer2_anchor else {
         return L2ProcessingOutcome::OfflineOnly;
     };
-    if let Err(err) = manifest.verify_anchor_id(&anchor_id) {
-        return L2ProcessingOutcome::Quarantined {
-            reason: format!("invalid AnchorManifest: {err}"),
-        };
-    }
+    let chain_report = match validate_external_manifest(&anchor_id, manifest, Some(voucher)) {
+        Ok(report) => report,
+        Err(err) => {
+            return L2ProcessingOutcome::Quarantined {
+                reason: err.to_string(),
+            };
+        }
+    };
     let Ok(committee) = manifest.committee() else {
         return L2ProcessingOutcome::Quarantined {
             reason: "invalid AnchorManifest committee".to_string(),
         };
     };
-    if let Err(err) = verify_voucher_l2_retention_coverage(voucher, manifest) {
-        return L2ProcessingOutcome::Quarantined {
-            reason: err.to_string(),
-        };
-    }
     let Some(init_del_str) = voucher
         .transactions
         .first()
@@ -2892,7 +2980,7 @@ pub fn evaluate_voucher_chain_checkout(
             reason: "invalid init.deletable_at timestamp".to_string(),
         };
     };
-    if *expected_recipient_nonce == [0u8; 32] {
+    if expected_recipient_nonce.is_some_and(|n| *n == [0u8; 32]) {
         return L2ProcessingOutcome::Yellow {
             reason: "missing non-zero recipient_nonce".to_string(),
         };
@@ -2980,12 +3068,64 @@ pub fn evaluate_voucher_chain_checkout(
         }
     }
 
-    let trusted = effective_trusted_servers_for_voucher(voucher, manifest, policy);
+    let effective_policy = if chain_report.cosigner_protection_reduced {
+        CheckoutTrustPolicy {
+            trusted_guarantor_ids: &[],
+            ..policy
+        }
+    } else {
+        policy
+    };
+    let trusted =
+        effective_trusted_servers_for_entries(voucher, &manifest.servers, effective_policy);
     let trusted_set: std::collections::HashSet<LockPubKey> = trusted.iter().copied().collect();
     let needed_trusted = committee.needed_trusted();
     let threshold = usize::from(committee.threshold);
 
     let mut yellow_reason: Option<String> = None;
+    // CommitSigGreenRule (#1 / RotationTrustChain.tla): EVERY historical committee rotation step
+    // must carry >= prev_comm.needed_trusted() commit_sigs from servers trusted under that
+    // predecessor committee (`prev_servers`). Set `yellow_reason` before the hop loop so any Red
+    // (`Quarantined`) conflict still takes precedence over Yellow.
+    for cert in &manifest.migration_chain {
+        let prev_rev = cert.proposal.from_rev;
+        let Some(prev_idx) = usize::try_from(prev_rev.saturating_sub(1)).ok() else {
+            return L2ProcessingOutcome::Quarantined {
+                reason: "historical committee revision overflow".to_string(),
+            };
+        };
+        let (Some(prev_comm), Ok(prev_servers)) = (
+            chain_report.historical_committees.get(prev_idx),
+            manifest.servers_for_revision(prev_rev),
+        ) else {
+            return L2ProcessingOutcome::Quarantined {
+                reason: format!("missing verified committee for historical revision {prev_rev}"),
+            };
+        };
+        let prev_trusted_set: std::collections::HashSet<LockPubKey> =
+            effective_trusted_servers_for_entries(voucher, prev_servers, effective_policy)
+                .into_iter()
+                .collect();
+        let trusted_commit_sigs: std::collections::HashSet<LockPubKey> = cert
+            .commit_sigs
+            .iter()
+            .filter(|cs| prev_trusted_set.contains(&cs.lock_pub))
+            .map(|cs| cs.lock_pub)
+            .collect();
+        let needed_prev_trusted = prev_comm.needed_trusted();
+        if trusted_commit_sigs.len() < needed_prev_trusted {
+            yellow_reason.get_or_insert_with(|| {
+                format!(
+                    "Historical committee rotation {}->{} trusted commit signatures ({}/{}) below threshold",
+                    cert.proposal.from_rev,
+                    cert.proposal.to_rev,
+                    trusted_commit_sigs.len(),
+                    needed_prev_trusted
+                )
+            });
+            break;
+        }
+    }
     let target_idx = expected_hops.len() - 1;
     let mut confirmed_hop_qcs: Vec<QuorumCertificate> = Vec::new();
 
@@ -3043,7 +3183,10 @@ pub fn evaluate_voucher_chain_checkout(
                 continue;
             }
             let nonce_ok = if is_target {
-                r.recipient_nonce == *expected_recipient_nonce
+                match expected_recipient_nonce {
+                    Some(exp_nonce) => r.recipient_nonce == *exp_nonce,
+                    None => r.recipient_nonce != [0u8; 32],
+                }
             } else {
                 r.recipient_nonce != [0u8; 32]
             };

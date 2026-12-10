@@ -585,10 +585,11 @@ impl AppService {
             else {
                 return TransactionOutcome::Rollback(Error::VoucherNotActive(inst.status));
             };
-            match temp_wallet.find_verified_own_spend_evidence(&inst.voucher, identity) {
+            match temp_wallet.find_verified_own_spend_fingerprint(&inst.voucher, identity) {
                 Ok(Some(_)) => {
                     super::transactions::quarantine_self_healing_instance(
                         temp_wallet,
+                        identity,
                         &local_id,
                         "Verified own prior spend evidence detected on restored voucher.",
                     );
@@ -671,39 +672,7 @@ impl AppService {
                 // reconciled rollback states are unmistakably separated from normal epochs.
                 let record_opt = storage.load_seal(auth)?;
                 let next_nonce = remote_nonce.unwrap_or(0);
-                let next_epoch = match &record_opt {
-                    Some(r) => u64::from(r.seal.payload.epoch.checked_add(1).ok_or_else(|| {
-                        Error::Storage(crate::StorageError::IntegrityViolation(
-                            "WalletSeal epoch overflow during reconciliation".to_string(),
-                        ))
-                    })?),
-                    None => 1,
-                };
-
-                let merkle_root = crate::models::seal::calculate_voucher_merkle_root(
-                    &temp_wallet.voucher_store.vouchers,
-                );
-                let of_hash = crate::storage::seal_service::SealService::calculate_state_hash(
-                    &temp_wallet.own_fingerprints,
-                )?;
-                let consolidated_hash =
-                    crate::storage::seal_service::SealService::calculate_comprehensive_state_hash(
-                        next_epoch,
-                        next_nonce,
-                        &merkle_root,
-                        &of_hash,
-                    );
-
-                let updated_seal = WalletSeal::recover_epoch_with_nonce(
-                    record_opt.as_ref().map(|r| &r.seal),
-                    &identity.user_id,
-                    identity,
-                    &consolidated_hash,
-                    &temp_wallet.local_instance_id,
-                    next_nonce,
-                )?;
-
-                let mut recent_seals = record_opt
+                let recent_seals = record_opt
                     .as_ref()
                     .map(|r| r.recent_seals.clone())
                     .unwrap_or_default();
@@ -711,28 +680,26 @@ impl AppService {
                     .as_ref()
                     .map(|r| r.pinned_backup_hashes.clone())
                     .unwrap_or_default();
-                let mut new_record = crate::models::seal::LocalSealRecord {
-                    seal: updated_seal.clone(),
-                    sync_status: SyncStatus::PendingUpload,
-                    lock_reason: None,
-                    recent_seals: Vec::new(),
-                    pinned_backup_hashes,
-                };
-                new_record.recent_seals = std::mem::take(&mut recent_seals);
-                if new_record.recent_seals.is_empty()
-                    && let Some(prev) = record_opt.as_ref()
-                {
-                    new_record.push_seal(prev.seal.clone());
-                }
-                new_record.push_seal(updated_seal.clone());
-                storage.save_seal(auth, &new_record)?;
-
+                let updated_seal =
+                    crate::storage::seal_service::SealService::persist_recovered_epoch_seal(
+                        storage,
+                        identity,
+                        auth,
+                        temp_wallet,
+                        crate::storage::seal_service::EpochRecoveryParams {
+                            previous_seal: record_opt.as_ref().map(|r| &r.seal),
+                            initial_tx_nonce: next_nonce,
+                            recent_seals,
+                            pinned_backup_hashes,
+                            write_integrity: false,
+                        },
+                    )?;
                 let report = crate::models::seal::RollbackReconciliationReport {
                     quarantined_voucher_ids: quarantined,
                     archived_voucher_ids: archived.clone(),
                     retained_voucher_ids: retained,
                     new_tx_nonce: next_nonce,
-                    consolidated_state_hash: consolidated_hash,
+                    consolidated_state_hash: updated_seal.payload.state_hash.clone(),
                     message: format!(
                         "Backup successfully reconciled with network: {} spent voucher(s) archived, remaining balance secured.",
                         archived.len()
@@ -882,12 +849,7 @@ impl AppService {
                     &wallet,
                 )?;
             storage.persist_non_sealed_tiers(&auth, &wallet)?;
-            if !wallet.is_clock_drift_detected() {
-                wallet.last_seal_timestamp =
-                    chrono::DateTime::parse_from_rfc3339(&updated_seal.payload.timestamp)
-                        .ok()
-                        .map(|dt| dt.with_timezone(&chrono::Utc));
-            }
+            wallet.adopt_committed_seal(&updated_seal);
             Ok(())
         })();
         self.state = AppState::unlocked(storage, wallet, identity, session_cache, base_access_mode);

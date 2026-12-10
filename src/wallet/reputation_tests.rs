@@ -1000,6 +1000,7 @@ mod tests {
             lock_reason: None,
             recent_seals: Vec::new(),
             pinned_backup_hashes: Vec::new(),
+            pending_clock_advance: None,
         };
         storage.save_seal(&auth, &seal_record).unwrap();
 
@@ -1035,6 +1036,7 @@ mod tests {
             lock_reason: None,
             recent_seals: Vec::new(),
             pinned_backup_hashes: Vec::new(),
+            pending_clock_advance: None,
         };
         storage.save_seal(&auth, &seal_record_past).unwrap();
 

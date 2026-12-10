@@ -180,7 +180,7 @@ impl AppService {
 
     /// Validates incoming committee server receipts for an unresolved `L2SendIntent`, persists
     /// receipts atomically, detects equivocation, handles `ConflictSeen` (quarantining local state),
-    /// and resolves `Confirmed` strictly after all `N` committee members acknowledge (`1..=N`).
+    /// and promotes Pool-2 finality only when an explicit `trust_policy` passes full chain checkout.
     #[allow(clippy::too_many_arguments)]
     pub fn record_intent_server_receipts(
         &mut self,
@@ -188,6 +188,30 @@ impl AppService {
         expected_nonce: &[u8; 32],
         receipts: &[LockReceipt],
         conflicting_entries: &[LockEntry],
+        now_ms: u64,
+        password: Option<&str>,
+    ) -> Result<(Option<IntentTerminalResolution>, Option<EquivocationProof>), Error> {
+        self.record_intent_server_receipts_with_trust_policy(
+            local_id,
+            expected_nonce,
+            receipts,
+            conflicting_entries,
+            None,
+            now_ms,
+            password,
+        )
+    }
+
+    /// Extended variant of [`Self::record_intent_server_receipts`] accepting an optional
+    /// [`crate::models::l2_intent::IntentCheckoutTrustPolicy`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_intent_server_receipts_with_trust_policy(
+        &mut self,
+        local_id: &str,
+        expected_nonce: &[u8; 32],
+        receipts: &[LockReceipt],
+        conflicting_entries: &[LockEntry],
+        trust_policy: Option<crate::models::l2_intent::IntentCheckoutTrustPolicy>,
         now_ms: u64,
         password: Option<&str>,
     ) -> Result<(Option<IntentTerminalResolution>, Option<EquivocationProof>), Error> {
@@ -324,40 +348,20 @@ impl AppService {
             }
 
             let mut combined = intent_snapshot.collected_receipts.clone();
+            combined.extend(intent_snapshot.mismatched_first_write_receipts.iter().cloned());
             combined.extend(valid_incoming);
 
             // Keep cross-retry equivocation detection intact to return EquivocationProof to the host
             // (so the app can ban offending servers), but never quarantine the honest sender's
             // change or mark the intent Conflicted unless a real L1 competing entry verifies.
-            // #M5: Exclude self-equivocating server keys individually so remaining honest servers
-            // at or above threshold still settle the intent cleanly.
+            // #M5 / #2: Exclude self-equivocating server keys individually across (lock_pub, bucket, slot, rev).
             let equiv_proof = l2_gateway::detect_equivocation(&combined);
-            let equivocating_pubs: HashSet<humoco_proto::LockPubKey> = {
-                type ReceiptSlotRevKey = (humoco_proto::LockPubKey, [u8; 32], u64);
-                type ReceiptWritePair = ([u8; 32], [u8; 32]);
-                let mut seen_by_pub_slot_rev: HashMap<ReceiptSlotRevKey, ReceiptWritePair> =
-                    HashMap::new();
-                let mut bad: HashSet<humoco_proto::LockPubKey> = intent_snapshot
-                    .excluded_equivocating_pubs
-                    .iter()
-                    .copied()
-                    .collect();
-                for r in &combined {
-                    if r.kind != LockReceiptKind::FirstWrite || !r.verify_signature() {
-                        continue;
-                    }
-                    let key = (r.lock_pub, r.slot, r.manifest_revision);
-                    let val = (r.child_lock, r.entry_hash);
-                    if let Some(prev) = seen_by_pub_slot_rev.get(&key)
-                        && *prev != val
-                    {
-                        bad.insert(r.lock_pub);
-                    } else {
-                        seen_by_pub_slot_rev.insert(key, val);
-                    }
-                }
-                bad
-            };
+            let mut equivocating_pubs: HashSet<humoco_proto::LockPubKey> = intent_snapshot
+                .excluded_equivocating_pubs
+                .iter()
+                .copied()
+                .collect();
+            equivocating_pubs.extend(l2_gateway::detect_all_equivocations(&combined));
 
             let ancestor_hop_is_confirmed_for_intent =
                 |wallet: &crate::wallet::Wallet,
@@ -547,6 +551,7 @@ impl AppService {
                 if let Some(intent_mut) = wallet.profile.l2_send_intents.get_mut(local_id) {
                     intent_mut.manifest = intent_snapshot.manifest.clone();
                     intent_mut.collected_receipts = combined;
+                    intent_mut.mismatched_first_write_receipts.clear();
                     intent_mut.excluded_equivocating_pubs = excluded_sorted;
                     intent_mut.terminal_resolution = Some(res.clone());
                 }
@@ -675,26 +680,32 @@ impl AppService {
 
             // Dedup receipts per (lock_pub, slot) for the active manifest revision and active
             // committee only, strictly binding `(child_lock, entry_hash)` so forged/mismatched
-            // FirstWrite receipts can never leak into `Confirmed`.
+            // FirstWrite receipts can never leak into `Confirmed`, while preserving mismatched
+            // FirstWrite receipts in `mismatched_first_write_receipts` (#8) for multi-wave equivocation.
             let active_revision = intent_snapshot.manifest.revision;
             let intent_slots: HashSet<[u8; 32]> = expected_by_slot.keys().copied().collect();
             let mut deduped: Vec<LockReceipt> = Vec::new();
+            let mut retained_mismatched: Vec<LockReceipt> = Vec::new();
             let mut seen_pub_slots = HashSet::new();
+            let mut seen_mismatched_pub_slots = HashSet::new();
             let mut target_seen_pubs = HashSet::new();
             for r in combined {
                 if r.kind == LockReceiptKind::FirstWrite
                     && r.manifest_revision == active_revision
                     && committee.contains(&r.lock_pub)
                     && !equivocating_pubs.contains(&r.lock_pub)
-                    && expected_by_slot
-                        .get(&r.slot)
-                        .is_some_and(|&(cl, eh)| r.child_lock == cl && r.entry_hash == eh)
-                    && seen_pub_slots.insert((r.lock_pub, r.slot))
+                    && let Some(&(cl, eh)) = expected_by_slot.get(&r.slot)
                 {
-                    if r.slot == target_entry.slot {
-                        target_seen_pubs.insert(r.lock_pub);
+                    if r.child_lock == cl && r.entry_hash == eh {
+                        if seen_pub_slots.insert((r.lock_pub, r.slot)) {
+                            if r.slot == target_entry.slot {
+                                target_seen_pubs.insert(r.lock_pub);
+                            }
+                            deduped.push(r);
+                        }
+                    } else if seen_mismatched_pub_slots.insert((r.lock_pub, r.slot)) {
+                        retained_mismatched.push(r);
                     }
-                    deduped.push(r);
                 }
             }
 
@@ -734,22 +745,74 @@ impl AppService {
                 ) {
                     return TransactionOutcome::Rollback(err);
                 }
-                // #7: When full N-of-N active committee members confirm `target_entry`, record
-                // it directly in Pool 2 (`l2_finalized_hops`) so restored own split-change hops
-                // already carry Pool-2 finality without waiting to receive an external bundle.
-                if target_seen_pubs.len() == committee.members.len()
-                    && let Ok(target_eh) = target_entry.entry_hash()
+                // #9: Only promote Pool 2 (`l2_finalized_hops`) when an explicit trust policy is
+                // provided AND full-chain evaluation (0..=k) passes `Confirmed` under that policy.
+                if terminal.is_some()
+                    && let Some(ref tp) = trust_policy
+                    && let Some(active_inst) = intent_snapshot
+                        .created_change_local_id
+                        .as_deref()
+                        .and_then(|cid| wallet.voucher_store.vouchers.get(cid))
+                        .or_else(|| wallet.voucher_store.vouchers.get(local_id))
+                        .filter(|inst| {
+                            !matches!(inst.status, crate::wallet::instance::VoucherStatus::Archived)
+                        })
                 {
-                    let mut fin_map = std::collections::BTreeMap::new();
-                    fin_map.insert(
-                        hex::encode(target_entry.slot),
-                        crate::models::profile::FinalizedHopEntry {
-                            child_lock: hex::encode(target_entry.child_lock),
-                            entry_hash: hex::encode(target_eh),
-                        },
-                    );
-                    if let Err(err) = wallet.record_l2_finalized_hop_entries(&init_t_id, &fin_map) {
-                        return TransactionOutcome::Rollback(err);
+                    let init_mig_sig = wallet
+                        .profile
+                        .l2_root_mig_sigs
+                        .get(&init_t_id)
+                        .map(|h| humoco_proto::types::decode_hex_fixed::<64>(h))
+                        .transpose()
+                        .map_err(|e| invalid(&format!("invalid root_mig_sig hex: {e}")));
+                    let init_mig_sig = match init_mig_sig {
+                        Ok(s) => s,
+                        Err(e) => return TransactionOutcome::Rollback(e),
+                    };
+                    let expected_hops = match l2_gateway::compute_voucher_expected_hop_locks(
+                        &active_inst.voucher,
+                        &wallet.profile.l2_causal_outputs,
+                        init_mig_sig,
+                    ) {
+                        Ok(h) => h,
+                        Err(e) => return TransactionOutcome::Rollback(e),
+                    };
+                    let mut eval_receipts = deduped.clone();
+                    if let Some(qcs) = wallet.profile.l2_quorum_certificates.get(&init_t_id) {
+                        for qc in qcs {
+                            eval_receipts.extend(
+                                qc.receipts
+                                    .iter()
+                                    .filter(|r| !equivocating_pubs.contains(&r.lock_pub))
+                                    .cloned(),
+                            );
+                        }
+                    }
+                    let checkout_policy = l2_gateway::CheckoutTrustPolicy {
+                        merchant_id: &identity.user_id,
+                        base_trusted_keys: &tp.base_trusted_keys,
+                        independently_pinned_creator_keys: &tp.independently_pinned_creator_keys,
+                        trusted_guarantor_ids: &tp.trusted_guarantor_ids,
+                    };
+                    if matches!(
+                        l2_gateway::evaluate_voucher_chain_checkout_with_nonce(
+                            &active_inst.voucher,
+                            &intent_snapshot.manifest,
+                            &expected_hops,
+                            wallet.profile.l2_finalized_hops.get(&init_t_id),
+                            None,
+                            &eval_receipts,
+                            &[],
+                            checkout_policy,
+                        ),
+                        crate::models::layer2_api::L2ProcessingOutcome::Confirmed { .. }
+                    ) {
+                        let fin_map = l2_gateway::expected_hops_to_finalized_map(&expected_hops);
+                        if let Err(err) =
+                            wallet.record_l2_finalized_hop_entries(&init_t_id, &fin_map)
+                        {
+                            return TransactionOutcome::Rollback(err);
+                        }
                     }
                 }
             }
@@ -760,6 +823,7 @@ impl AppService {
             if let Some(intent_mut) = wallet.profile.l2_send_intents.get_mut(local_id) {
                 intent_mut.manifest = intent_snapshot.manifest;
                 intent_mut.collected_receipts = deduped;
+                intent_mut.mismatched_first_write_receipts = retained_mismatched;
                 intent_mut.excluded_equivocating_pubs = excluded_sorted;
                 intent_mut.terminal_resolution = terminal.clone();
             }
@@ -1825,14 +1889,21 @@ mod tests {
             }
         }
         let reset_mock = ResetMockTime;
-        // Advance in <= 4-year steps so SealService respects MAX_FORWARD_CLOCK_DRIFT_DAYS (5Y).
+        // Advance in <= 4-year steps (paired with a +24h confirmation commit so SealService's
+        // two-step forward-jump guard advances the monotonic seal timestamp cleanly).
         let mut cursor = crate::services::utils::now_utc();
         let step_days = chrono::Duration::days(1460);
-        while cursor + step_days < deadline_dt {
+        let soak = chrono::Duration::hours(24);
+        while cursor + step_days + soak < deadline_dt {
             cursor += step_days;
             crate::services::utils::set_mock_time(Some(cursor.to_rfc3339()));
             app.update_seal_after_state_change(Some("pw")).unwrap();
+            cursor += soak;
+            crate::services::utils::set_mock_time(Some(cursor.to_rfc3339()));
+            app.update_seal_after_state_change(Some("pw")).unwrap();
         }
+        crate::services::utils::set_mock_time(Some((deadline_dt - soak).to_rfc3339()));
+        app.update_seal_after_state_change(Some("pw")).unwrap();
         crate::services::utils::set_mock_time(Some(deadline_dt.to_rfc3339()));
         app.update_seal_after_state_change(Some("pw")).unwrap();
 
@@ -3041,6 +3112,7 @@ mod tests {
                     created_at_ms: 100,
                     root_valid_until_ms: 9_999_999_999_000,
                     collected_receipts: vec![],
+                    mismatched_first_write_receipts: vec![],
                     created_change_local_id: None,
                     excluded_equivocating_pubs: vec![],
                     terminal_resolution: None,

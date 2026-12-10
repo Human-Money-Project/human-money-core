@@ -4,7 +4,6 @@
 //! (creation, loading, saving) and the creation of new vouchers.
 
 use crate::error::{ValidationError, VoucherCoreError};
-use crate::models::seal::WalletSeal;
 use crate::models::voucher_standard_definition::VoucherStandardDefinition;
 use crate::models::{
     conflict::{
@@ -564,40 +563,6 @@ impl Wallet {
         }
 
         Ok(new_voucher)
-    }
-
-    /// Pure in-memory device handover: increments epoch and binds to `self.local_instance_id`.
-    ///
-    /// **Decoupled:** This method mutates only in-memory state and takes no
-    /// `&mut FileStorage`. Persistence (loading the old seal and saving the new
-    /// `LocalSealRecord`) is owned by the caller / `FileStorage`.
-    pub fn force_device_handover(
-        &self,
-        identity: &UserIdentity,
-        old_seal: Option<&crate::models::seal::WalletSeal>,
-    ) -> Result<crate::models::seal::WalletSeal, VoucherCoreError> {
-        let merkle_root =
-            crate::models::seal::calculate_voucher_merkle_root(&self.voucher_store.vouchers);
-        let own_fp_hash = crate::storage::seal_service::SealService::calculate_state_hash(
-            &self.own_fingerprints,
-        )?;
-        let next_epoch = old_seal.map_or(1, |s| (s.payload.epoch as u64) + 1);
-        let next_nonce = 0;
-        let comp_hash =
-            crate::storage::seal_service::SealService::calculate_comprehensive_state_hash(
-                next_epoch,
-                next_nonce,
-                &merkle_root,
-                &own_fp_hash,
-            );
-
-        WalletSeal::recover_epoch(
-            old_seal,
-            &identity.user_id,
-            identity,
-            &comp_hash,
-            &self.local_instance_id,
-        )
     }
 
     /// Deletes an incomplete voucher from the wallet.

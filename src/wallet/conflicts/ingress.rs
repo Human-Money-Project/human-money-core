@@ -494,7 +494,7 @@ impl Wallet {
     where
         F: Fn(&str) -> bool,
     {
-        let ref_now = self.monotonic_retention_now();
+        let ref_now = self.monotonic_guard_now();
         let min_del = ref_now
             + chrono::Duration::days(conflict_manager::proof_retention_floor_days(
                 &proof.offender_id,
@@ -1347,18 +1347,55 @@ impl Wallet {
             );
         }
 
-        // SECURITY (P1-OP-01): Retain verified Live fingerprints & local losing-branch quarantine,
-        // but never store a self-incriminating ProofStoreEntry targeting this wallet's own identity.
+        // SECURITY (P1-OP-01, #3/#5): Retain verified Live fingerprints & local losing-branch
+        // quarantine, promote verified own spends into sealed `own_fingerprints`, and never store
+        // a self-incriminating ProofStoreEntry targeting this wallet's own identity.
         if proof.offender_id == self.profile.user_id {
+            let mut verified_fps: Vec<TransactionFingerprint> = Vec::new();
             for fp in &proof.fingerprints {
                 if !fp.non_redeemable_test_voucher
                     && !conflict_manager::is_init_fingerprint(fp)
                     && conflict_manager::verify_fingerprint_signature(fp)
-                    && let conflict_manager::ForeignGossipOutcome::Collision { existing, incoming } =
-                        self.admit_foreign_gossip_trace(fp.clone())
                 {
-                    self.gossip_cache
-                        .push_proven_live_pair([*existing, *incoming]);
+                    verified_fps.push(fp.clone());
+                    if let conflict_manager::ForeignGossipOutcome::Collision {
+                        existing,
+                        incoming,
+                    } = self.admit_foreign_gossip_trace(fp.clone())
+                    {
+                        self.gossip_cache
+                            .push_proven_live_pair([*existing, *incoming]);
+                    }
+                }
+            }
+            if let Some(identity) = local_identity {
+                self.promote_verified_own_spends_from_caches(identity);
+            } else if let Ok(validated_self) =
+                crate::services::crypto::ValidatedUserId::parse_exact(&self.profile.user_id)
+                && let Ok(self_point) =
+                    crate::services::crypto::ed25519_pk_to_curve_point(validated_self.public_key())
+            {
+                let mut extracted_indices: std::collections::HashSet<usize> =
+                    std::collections::HashSet::new();
+                for i in 0..verified_fps.len() {
+                    for j in (i + 1)..verified_fps.len() {
+                        if crate::services::trap_manager::extract_sst_v5_identity(
+                            &verified_fps[i],
+                            &verified_fps[j],
+                        )
+                        .is_ok_and(|pt| pt == self_point)
+                        {
+                            extracted_indices.insert(i);
+                            extracted_indices.insert(j);
+                        }
+                    }
+                }
+                if !extracted_indices.is_empty() {
+                    let extracting_fps: Vec<TransactionFingerprint> = extracted_indices
+                        .into_iter()
+                        .map(|idx| verified_fps[idx].clone())
+                        .collect();
+                    self.promote_verified_own_spends_without_identity(&extracting_fps);
                 }
             }
             return Ok(ProofImportOutcome {
@@ -1784,7 +1821,7 @@ impl Wallet {
             }
         }
 
-        let ref_now = self.monotonic_retention_now();
+        let ref_now = self.monotonic_guard_now();
         let floor_dt = ref_now
             + chrono::Duration::days(conflict_manager::proof_retention_floor_days(&offender_id));
         if let Some(voucher) = &context_voucher {
