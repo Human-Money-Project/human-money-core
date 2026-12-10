@@ -90,7 +90,35 @@ fn verify_and_insert_qcs(
     }
 
     for ((aid, manifest), target_qcs) in matched_by_target {
-        wallet.merge_and_prune_l2_qcs(init_t_id, &target_qcs, manifest, aid)?;
+        let active_rev = manifest.revision;
+        let filtered_qcs: Vec<humoco_proto::QuorumCertificate> = target_qcs
+            .into_iter()
+            .filter(|qc| {
+                let is_historical = qc.manifest_revision().ok().is_some_and(|r| r < active_rev);
+                if !is_historical {
+                    return true;
+                }
+                let slot_hex = hex::encode(qc.slot);
+                let finalized = wallet
+                    .profile
+                    .l2_finalized_hops
+                    .get(init_t_id)
+                    .is_some_and(|m| m.contains_key(&slot_hex));
+                let has_active_stored = wallet
+                    .profile
+                    .l2_quorum_certificates
+                    .get(init_t_id)
+                    .is_some_and(|v| {
+                        v.iter().any(|sq| {
+                            sq.slot == qc.slot && sq.manifest_revision() == Ok(active_rev)
+                        })
+                    });
+                !(finalized || has_active_stored)
+            })
+            .collect();
+        if !filtered_qcs.is_empty() {
+            wallet.merge_and_prune_l2_qcs(init_t_id, &filtered_qcs, manifest, aid)?;
+        }
     }
     Ok(())
 }

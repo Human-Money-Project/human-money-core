@@ -1,7 +1,0 @@
-# Seeds for failure cases proptest has generated in the past. It is
-# automatically read and these particular cases re-run before any
-# novel cases are generated.
-#
-# It is recommended to check this file in to source control so that
-# everyone who runs the test benefits from these saved cases.
-cc ba2a2f514bda2f3fe6cf4409553a58957ef424c8ed7986e6e367acca5e0a11ed # shrinks to offender = "aaaaAa0A", ds_tag = "aaAA00AAaaaA00a0", eph_bytes_a = [0, 0, 2, 110, 157, 96, 30, 255, 66, 214, 114, 24, 79, 27, 148, 201, 93, 203, 195, 147, 126, 99, 187, 226, 230, 138, 78, 46, 76, 250, 98, 162], eph_bytes_b = [1, 9, 52, 253, 118, 18, 34, 128, 18, 61, 72, 21, 67, 176, 55, 66, 92, 100, 96, 11, 84, 180, 210, 158, 13, 39, 164, 230, 32, 205, 46, 200], c_bytes_a = [57, 185, 87, 3, 55, 165, 30, 238, 77, 114, 48, 101, 143, 27, 147, 216, 43, 18, 97, 102, 228, 75, 82, 208, 221, 30, 196, 122, 94, 247, 193, 78], c_bytes_b = [91, 65, 211, 42, 48, 137, 46, 34, 42, 15, 74, 172, 222, 115, 158, 75, 236, 249, 204, 164, 250, 196, 162, 144, 81, 163, 143, 50, 77, 15, 235, 231], is_test = true

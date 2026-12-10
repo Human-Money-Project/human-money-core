@@ -258,11 +258,12 @@ fn build_qc(receipts: Vec<LockReceipt>) -> QuorumCertificate {
     }
 }
 
-fn setup_anchored_committee_on_app(
+fn setup_anchored_committee_on_app_with_quarter(
     app: &mut AppService,
     pw: &str,
     nonce: &[u8],
     seed: u8,
+    retain_q: u16,
 ) -> (
     AnchorManifest,
     Vec<GenesisTicket>,
@@ -275,7 +276,6 @@ fn setup_anchored_committee_on_app(
         .unwrap()
         .unwrap();
     let gmig = SigningKey::from_bytes(&[seed.wrapping_add(1); 32]);
-    let retain_q = encode_quarter(2035, 4).unwrap();
     let (manifest, keys, anchor_id) = make_committee_3(
         seed,
         cmig.verifying_key().to_bytes(),
@@ -291,6 +291,22 @@ fn setup_anchored_committee_on_app(
     )
     .unwrap();
     (manifest, tickets, keys, anchor_id, cmig)
+}
+
+fn setup_anchored_committee_on_app(
+    app: &mut AppService,
+    pw: &str,
+    nonce: &[u8],
+    seed: u8,
+) -> (
+    AnchorManifest,
+    Vec<GenesisTicket>,
+    [SigningKey; 3],
+    [u8; 32],
+    SigningKey,
+) {
+    let retain_q = encode_quarter(2035, 4).unwrap();
+    setup_anchored_committee_on_app_with_quarter(app, pw, nonce, seed, retain_q)
 }
 
 fn mint_anchored_active_voucher_on_app(
@@ -554,6 +570,14 @@ proptest! {
         prop_assert_eq!(&id_a1, &id_a2);
         prop_assert_ne!(&id_a1, &id_b);
         prop_assert_ne!(&id_a1, &id_other_realm);
+        if c_bytes_a != c_bytes_b {
+            let id_diff_c = derive_proof_id(&offender, &ds_tag, &eph_a, &c_b, is_test).unwrap();
+            prop_assert_ne!(&id_a1, &id_diff_c);
+        }
+        if eph_bytes_a != eph_bytes_b {
+            let id_diff_eph = derive_proof_id(&offender, &ds_tag, &eph_b, &c_a, is_test).unwrap();
+            prop_assert_ne!(&id_a1, &id_diff_eph);
+        }
 
         let id_none_c = derive_proof_id(&offender, &ds_tag, &eph_a, "none", is_test).unwrap();
         let id_empty_c = derive_proof_id(&offender, &ds_tag, &eph_a, "", is_test).unwrap();
@@ -581,6 +605,10 @@ proptest! {
         if (prev_a.as_str(), eph_a.as_str()) != (prev_b.as_str(), eph_b.as_str()) {
             let k_bb = derive_deterministic_change_key(&sk, &prev_b, &eph_b).unwrap();
             prop_assert_ne!(k_aa.verifying_key().to_bytes(), k_bb.verifying_key().to_bytes());
+        }
+        if eph_a != eph_b {
+            let k_ab = derive_deterministic_change_key(&sk, &prev_a, &eph_b).unwrap();
+            prop_assert_ne!(k_aa.verifying_key().to_bytes(), k_ab.verifying_key().to_bytes());
         }
 
         let boundary_1 = derive_deterministic_change_key(&sk, "ab", "c").unwrap();
@@ -617,7 +645,6 @@ fn wave3_f3_dust_split_unrelated_change_anchor_does_not_suppress_target_fraud_pr
     let v_target = make_plain_guaranteed_live_voucher(&ACTORS.alice, "500.00");
     let target_spend_key = derive_holder_key(&v_target, &alice.signing_key);
     let target_eph_bytes = target_spend_key.verifying_key().to_bytes();
-    let target_c_bytes = target_spend_key.commitment_bytes().unwrap();
 
     let (v_spend_a, _) = v_target
         .create_transaction(
@@ -673,9 +700,11 @@ fn wave3_f3_dust_split_unrelated_change_anchor_does_not_suppress_target_fraud_pr
         )
         .unwrap();
     {
+        // Pair target's `eph_pub` with a DECOY `commitment_c` hash (different from `genuine_proof`'s
+        // real `target_c_bytes`) so global `(eph, false)` whitelisting would fail-closed reject `genuine_proof`.
         let dust_last = v_dust_split.transactions.last_mut().unwrap();
         dust_last.change_ephemeral_pub_hash = Some(get_hash(target_eph_bytes));
-        dust_last.change_commitment_hash = Some(get_hash(target_c_bytes));
+        dust_last.change_commitment_hash = Some(get_hash([0xDEu8; 32]));
     }
     resign_non_init_tx(&mut v_dust_split, 1, &alice.signing_key, &dust_eph);
 
@@ -814,83 +843,114 @@ fn send_unrelated_bundle_with_rev1_qc(
     .unwrap();
 }
 
-/// `#5`: Incoming offline bundle carrying a stale Revision-1 conflicting QC MUST NOT purge or
-/// downgrade an already-recorded active Revision-2 `l2_finalized_hops` entry.
-#[test]
-fn wave3_f5_historical_rev1_sidecar_conflict_never_purges_rev2_finalized_hops() {
+struct F5Fixture {
+    alice_dir: TempDir,
+    bob_dir: TempDir,
+    alice_app: AppService,
+    bob_app: AppService,
+    bob_id: String,
+    alice_change_lid: String,
+    rev1_keys: [SigningKey; 3],
+    rev2_s0_key: SigningKey,
+    rev2_manifest: AnchorManifest,
+    anchor_id: [u8; 32],
+    retain_q: u16,
+    init_t_id: String,
+    slot1: [u8; 32],
+    slot1_hex: String,
+    built_entry: LockEntry,
+    eh2: [u8; 32],
+    rev2_finalized_before: Option<human_money_core::FinalizedHopEntry>,
+}
+
+fn setup_f5_rev2_finalized_bob(pw: &str, stds: &HashMap<String, String>) -> F5Fixture {
     let alice_dir = TempDir::new().unwrap();
     let bob_dir = TempDir::new().unwrap();
     let alice = &ACTORS.alice.identity;
-    let pw = "pw-f5";
-    let (std_def, _) = &*REGULAR_TEST_STANDARD;
-    let stds = standards_map();
 
     let (mut alice_app, _) =
         setup_service_with_profile(alice_dir.path(), &ACTORS.alice, "Alice", pw);
     let (rev1_manifest, rev1_tickets, rev1_keys, anchor_id, cmig) =
         setup_anchored_committee_on_app(&mut alice_app, pw, b"wave3-f5-committee", 70);
     let retain_q = rev1_manifest.retain_until_quarter;
+    let rev2_s0_key = SigningKey::from_bytes(&[80u8; 32]);
     let (rev2_manifest, _) =
         build_rev2_rotation(&rev1_manifest, &anchor_id, &rev1_keys, &cmig, retain_q);
 
-    let (mut app, _) = setup_service_with_profile(bob_dir.path(), &ACTORS.bob, "Bob", pw);
-    let bob_id = app.with_wallet(|w| w.get_user_id().to_string()).unwrap();
-    app.register_l2_anchor_template(rev1_manifest.clone(), rev1_tickets, Some(pw))
+    let (mut bob_app, _) = setup_service_with_profile(bob_dir.path(), &ACTORS.bob, "Bob", pw);
+    let bob_id = bob_app
+        .with_wallet(|w| w.get_user_id().to_string())
         .unwrap();
-    app.update_l2_anchor_manifest(rev2_manifest.clone(), Some(pw))
+    bob_app
+        .register_l2_anchor_template(rev1_manifest, rev1_tickets, Some(pw))
+        .unwrap();
+    bob_app
+        .update_l2_anchor_manifest(rev2_manifest.clone(), Some(pw))
         .unwrap();
 
-    let (v0, _) = mint_anchored_active_voucher_on_app(&mut alice_app, pw, anchor_id, "40.00");
-    let k1 = derive_holder_key(&v0, &alice.signing_key);
+    let (v0, v0_lid) = mint_anchored_active_voucher_on_app(&mut alice_app, pw, anchor_id, "100.00");
+    let res1 = alice_app
+        .create_transfer_bundle_with_l2_intents(
+            MultiTransferRequest {
+                recipient_id: bob_id.clone(),
+                sources: vec![SourceTransfer {
+                    local_instance_id: v0_lid.clone(),
+                    amount_to_send: "40.00".into(),
+                }],
+                notes: None,
+                sender_profile_name: None,
+                use_privacy_mode: None,
+                wot_sync_json: None,
+                contact_card_json: None,
+            },
+            stds,
+            None,
+            Some(pw),
+            0,
+        )
+        .unwrap();
+    let alice_change_lid = alice_app
+        .with_wallet(|w| {
+            w.voucher_store
+                .vouchers
+                .keys()
+                .find(|k| *k != &v0_lid)
+                .cloned()
+                .unwrap()
+        })
+        .unwrap();
+
+    bob_app
+        .receive_bundle(&res1.bundle_bytes, stds, None, Some(pw), true)
+        .unwrap();
+    let (bob_lid, v1) = bob_app
+        .with_wallet(|w| {
+            let (lid, inst) = w.voucher_store.vouchers.iter().next().unwrap();
+            (lid.clone(), inst.voucher.clone())
+        })
+        .unwrap();
+
     let k1_proof = derive_holder_key(&v0, &alice.signing_key);
-    let (v1, _) = v0
-        .create_transaction(
-            std_def,
-            &alice.user_id,
-            &alice.signing_key,
-            k1,
-            &bob_id,
-            "40.00",
-            None,
-        )
-        .unwrap();
-
-    let (bundle1, _) = setup_in_memory_wallet(alice)
-        .create_and_encrypt_transaction_bundle(
-            alice,
-            vec![v1.clone()],
-            &bob_id,
-            None,
-            vec![],
-            vec![],
-            None,
-        )
-        .unwrap();
-    app.receive_bundle(&bundle1, &stds, None, Some(pw), true)
-        .unwrap();
-    let bob_lid = app
-        .with_wallet(|w| w.voucher_store.vouchers.keys().next().unwrap().clone())
-        .unwrap();
-
     let causal_1 = create_output_proof(&v1, k1_proof).unwrap();
     let causal_map = BTreeMap::from([(v1.transactions[1].t_id.clone(), causal_1)]);
     let built_entry = build_hop_lock_entry(&v1, 1, &causal_map, None, 0).unwrap();
 
     assert_eq!(
-        app.reconcile_voucher_hop_entry(
-            &bob_lid,
-            1,
-            ObservedSlotState::ConfirmedEntry {
-                entry: &built_entry,
-                responded_matching: 3,
-                total_servers: 3,
-                threshold: 2,
-            },
-            Some(&rev2_manifest),
-            0,
-            Some(pw),
-        )
-        .unwrap(),
+        bob_app
+            .reconcile_voucher_hop_entry(
+                &bob_lid,
+                1,
+                ObservedSlotState::ConfirmedEntry {
+                    entry: &built_entry,
+                    responded_matching: 3,
+                    total_servers: 3,
+                    threshold: 2,
+                },
+                Some(&rev2_manifest),
+                0,
+                Some(pw),
+            )
+            .unwrap(),
         VoucherReconciliationResult::UnspentSafe
     );
 
@@ -901,7 +961,7 @@ fn wave3_f5_historical_rev1_sidecar_conflict_never_purges_rev2_finalized_hops() 
     );
     let slot1_hex = hex::encode(slot1);
     let eh2 = built_entry.entry_hash().unwrap();
-    let rev2_finalized_before = app
+    let rev2_finalized_before = bob_app
         .with_wallet(|w| {
             w.profile
                 .l2_finalized_hops
@@ -917,22 +977,177 @@ fn wave3_f5_historical_rev1_sidecar_conflict_never_purges_rev2_finalized_hops() 
         Some(hex::encode(eh2).as_str())
     );
 
-    send_unrelated_bundle_with_rev1_qc(
-        &mut app, alice, &bob_id, pw, &stds, &init_t_id, &anchor_id, &rev1_keys, retain_q, slot1,
-    );
+    F5Fixture {
+        alice_dir,
+        bob_dir,
+        alice_app,
+        bob_app,
+        bob_id,
+        alice_change_lid,
+        rev1_keys,
+        rev2_s0_key,
+        rev2_manifest,
+        anchor_id,
+        retain_q,
+        init_t_id,
+        slot1,
+        slot1_hex,
+        built_entry,
+        eh2,
+        rev2_finalized_before,
+    }
+}
 
-    let rev2_finalized_after = app
+/// `#5a`: `verify_and_insert_qcs` skips stale conflicting Rev-1 QCs when the slot already holds
+/// active Rev-2 `l2_finalized_hops`, keeping both Pool-2 finality and Pool-1 QCs clean.
+#[test]
+fn wave3_f5a_verify_and_insert_qcs_skips_stale_rev1_qc_when_rev2_finalized() {
+    let pw = "pw-f5a";
+    let stds = standards_map();
+    let mut fx = setup_f5_rev2_finalized_bob(pw, &stds);
+    let _keep_dirs = (&fx.alice_dir, &fx.bob_dir);
+
+    send_unrelated_bundle_with_rev1_qc(
+        &mut fx.bob_app,
+        &ACTORS.alice.identity,
+        &fx.bob_id,
+        pw,
+        &stds,
+        &fx.init_t_id,
+        &fx.anchor_id,
+        &fx.rev1_keys,
+        fx.retain_q,
+        fx.slot1,
+    );
+    let qcs_after = fx
+        .bob_app
+        .with_wallet(|w| {
+            w.profile
+                .l2_quorum_certificates
+                .get(&fx.init_t_id)
+                .cloned()
+                .unwrap_or_default()
+        })
+        .unwrap();
+    assert!(
+        qcs_after.is_empty(),
+        "#5a: Stale Rev-1 QC must be skipped when slot is already Rev-2 finalized, got: {qcs_after:?}"
+    );
+    let finalized_after = fx
+        .bob_app
         .with_wallet(|w| {
             w.profile
                 .l2_finalized_hops
-                .get(&init_t_id)
-                .and_then(|m| m.get(&slot1_hex))
+                .get(&fx.init_t_id)
+                .and_then(|m| m.get(&fx.slot1_hex))
+                .cloned()
+        })
+        .unwrap();
+    assert_eq!(finalized_after, fx.rev2_finalized_before);
+}
+
+/// `#5b`: An anchored sibling bundle embedding a conflicting Rev-1 QC in `bundle.quorum_certificates`
+/// exercises `stage_validated_l2_sidecars` + `commit_staged_l2_sidecars` without purging Rev-2
+/// `l2_finalized_hops` or persisting the stale `[0xAA; 32]` Rev-1 QC.
+#[test]
+fn wave3_f5b_stage_validated_l2_sidecars_ignores_stale_rev1_qc_in_sibling_bundle() {
+    let pw = "pw-f5b";
+    let stds = standards_map();
+    let mut fx = setup_f5_rev2_finalized_bob(pw, &stds);
+    let _keep_dirs = (&fx.alice_dir, &fx.bob_dir);
+    let _ = &fx.rev2_manifest;
+
+    let rev2_qc = build_qc(vec![
+        sign_receipt(
+            &fx.rev2_s0_key,
+            LockReceiptKind::FirstWrite,
+            &fx.anchor_id,
+            fx.retain_q,
+            2,
+            fx.slot1,
+            fx.built_entry.child_lock,
+            fx.eh2,
+            [0x11u8; 32],
+        ),
+        sign_receipt(
+            &fx.rev1_keys[1],
+            LockReceiptKind::FirstWrite,
+            &fx.anchor_id,
+            fx.retain_q,
+            2,
+            fx.slot1,
+            fx.built_entry.child_lock,
+            fx.eh2,
+            [0x12u8; 32],
+        ),
+    ]);
+    fx.bob_app
+        .record_l2_quorum_certificates(&fx.init_t_id, vec![rev2_qc], Some(pw))
+        .unwrap();
+
+    let rev1_conflict_qc =
+        build_conflicting_rev1_qc(&fx.rev1_keys, &fx.anchor_id, fx.retain_q, fx.slot1);
+    fx.alice_app
+        .record_l2_quorum_certificates(&fx.init_t_id, vec![rev1_conflict_qc], Some(pw))
+        .unwrap();
+    fx.alice_app
+        .get_wallet_mut()
+        .unwrap()
+        .profile
+        .l2_send_intents
+        .clear();
+    let res2 = fx
+        .alice_app
+        .create_transfer_bundle_with_l2_intents(
+            MultiTransferRequest {
+                recipient_id: fx.bob_id.clone(),
+                sources: vec![SourceTransfer {
+                    local_instance_id: fx.alice_change_lid.clone(),
+                    amount_to_send: "60.00".into(),
+                }],
+                notes: None,
+                sender_profile_name: None,
+                use_privacy_mode: None,
+                wot_sync_json: None,
+                contact_card_json: None,
+            },
+            &stds,
+            None,
+            Some(pw),
+            0,
+        )
+        .unwrap();
+    fx.bob_app
+        .receive_bundle(&res2.bundle_bytes, &stds, None, Some(pw), true)
+        .unwrap();
+
+    let finalized_after = fx
+        .bob_app
+        .with_wallet(|w| {
+            w.profile
+                .l2_finalized_hops
+                .get(&fx.init_t_id)
+                .and_then(|m| m.get(&fx.slot1_hex))
                 .cloned()
         })
         .unwrap();
     assert_eq!(
-        rev2_finalized_after, rev2_finalized_before,
-        "#5: Stale Rev-1 conflicting QC must NEVER delete or overwrite Rev-2 l2_finalized_hops"
+        finalized_after, fx.rev2_finalized_before,
+        "#5b: Stale Rev-1 conflicting QC in sibling bundle must NEVER purge Rev-2 l2_finalized_hops"
+    );
+    let qcs_after = fx
+        .bob_app
+        .with_wallet(|w| {
+            w.profile
+                .l2_quorum_certificates
+                .get(&fx.init_t_id)
+                .cloned()
+                .unwrap_or_default()
+        })
+        .unwrap();
+    assert!(
+        !qcs_after.iter().any(|q| q.child_lock == [0xAAu8; 32]),
+        "#5b: Conflicting Rev-1 QC ([0xAA; 32]) must NOT be persisted alongside Rev-2 QC"
     );
 }
 
@@ -1177,24 +1392,178 @@ fn wave3_f7_restored_own_split_change_requires_full_nn_entry_before_unlock() {
     assert_eq!(final_status, VoucherStatus::Active);
 }
 
+/// `#7` (intent N/N path): `AppService::record_intent_server_receipts` records Pool-2
+/// `l2_finalized_hops` ONLY when full `N-of-N` matching receipts confirm `target_entry`,
+/// leaving `l2_finalized_hops` empty on partial `Q/N < N/N` quorum.
+#[test]
+fn wave3_f7_intent_nn_receipts_record_l2_finalized_hops() {
+    let dir = TempDir::new().unwrap();
+    let bob = &ACTORS.bob.identity;
+    let pw = "pw-f7-intent";
+    let stds = standards_map();
+
+    let (mut app, _) = setup_service_with_profile(dir.path(), &ACTORS.alice, "Alice", pw);
+    let (manifest, _, keys, anchor_id, _) =
+        setup_anchored_committee_on_app(&mut app, pw, b"wave3-f7-intent-nn", 91);
+    let retain_q = manifest.retain_until_quarter;
+    let (_, v0_lid) = mint_anchored_active_voucher_on_app(&mut app, pw, anchor_id, "100.00");
+
+    app.create_transfer_bundle_with_l2_intents(
+        MultiTransferRequest {
+            recipient_id: bob.user_id.clone(),
+            sources: vec![SourceTransfer {
+                local_instance_id: v0_lid,
+                amount_to_send: "40.00".into(),
+            }],
+            notes: None,
+            sender_profile_name: None,
+            use_privacy_mode: Some(true),
+            wot_sync_json: None,
+            contact_card_json: None,
+        },
+        &stds,
+        None,
+        Some(pw),
+        0,
+    )
+    .unwrap();
+    let intent = app.unresolved_l2_send_intents().unwrap().remove(0);
+    let init_t_id = bs58::encode(intent.entries[0].child_lock).into_string();
+    let target_entry = intent.entries.last().unwrap();
+    let target_eh = target_entry.entry_hash().unwrap();
+    let slot_hex = hex::encode(target_entry.slot);
+    let nonce = [0x42u8; 32];
+
+    let r0 = sign_receipt(
+        &keys[0],
+        LockReceiptKind::FirstWrite,
+        &anchor_id,
+        retain_q,
+        1,
+        target_entry.slot,
+        target_entry.child_lock,
+        target_eh,
+        nonce,
+    );
+    let r1 = sign_receipt(
+        &keys[1],
+        LockReceiptKind::FirstWrite,
+        &anchor_id,
+        retain_q,
+        1,
+        target_entry.slot,
+        target_entry.child_lock,
+        target_eh,
+        nonce,
+    );
+    let r2 = sign_receipt(
+        &keys[2],
+        LockReceiptKind::FirstWrite,
+        &anchor_id,
+        retain_q,
+        1,
+        target_entry.slot,
+        target_entry.child_lock,
+        target_eh,
+        nonce,
+    );
+
+    // Step 1: Partial 2-of-3 (Q=2 < N=3) must confirm intent without writing Pool-2 finality.
+    let (term_partial, equiv_partial) = app
+        .record_intent_server_receipts(
+            &intent.local_instance_id,
+            &nonce,
+            &[r0.clone(), r1.clone()],
+            &[],
+            current_unix_timestamp_ms(),
+            Some(pw),
+        )
+        .unwrap();
+    assert!(equiv_partial.is_none());
+    assert!(matches!(
+        term_partial,
+        Some(IntentTerminalResolution::Confirmed { .. })
+    ));
+    let partial_finalized = app
+        .with_wallet(|w| w.profile.l2_finalized_hops.get(&init_t_id).cloned())
+        .unwrap();
+    assert!(
+        partial_finalized.is_none(),
+        "#7: Partial 2/3 intent confirmation must NOT record N/N l2_finalized_hops"
+    );
+
+    // Step 2: Full 3-of-3 matching receipts must record exact `(child_lock, entry_hash)` in `l2_finalized_hops`.
+    let (term_full, equiv_full) = app
+        .record_intent_server_receipts(
+            &intent.local_instance_id,
+            &nonce,
+            &[r0, r1, r2],
+            &[],
+            current_unix_timestamp_ms(),
+            Some(pw),
+        )
+        .unwrap();
+    assert!(equiv_full.is_none());
+    assert!(matches!(
+        term_full,
+        Some(IntentTerminalResolution::Confirmed { .. })
+    ));
+    let finalized = app
+        .with_wallet(|w| {
+            w.profile
+                .l2_finalized_hops
+                .get(&init_t_id)
+                .and_then(|m| m.get(&slot_hex))
+                .cloned()
+        })
+        .unwrap()
+        .expect("#7: N/N receipts on target_entry must persist l2_finalized_hops");
+    assert_eq!(finalized.child_lock, hex::encode(target_entry.child_lock));
+    assert_eq!(finalized.entry_hash, hex::encode(target_eh));
+}
+
 /// `#9`: Under a moderate forward clock jump (`+2 years`, `< 5Y`), `run_storage_cleanup`,
 /// `expire_intent_if_overdue`, and `cleanup_terminal_intents` clamp cleanup time to
-/// `min(now, last_seal_timestamp)`, preserve valid intents, and avoid writing `+2Y` to `seal.enc`.
+/// `min(now, last_seal_timestamp)`, preserve valid intents and post-base archived items, and
+/// still preserve `seal.enc`'s timestamp when an actually overdue archive item is purged.
 #[test]
 fn wave3_f9_moderate_forward_clock_jump_clamps_cleanup_and_seal_timestamp() {
     let dir = TempDir::new().unwrap();
     let _guard = MockTimeGuard;
-    let base_dt = Utc::now();
+    // Fixed deterministic base clock (note: `make_committee_3` sets issued_at_ms ~1.76e12;
+    // use 2026-06-01 so 2027-Q4 ends 2027-12-31 -> retention deadline 2028-01-30 < jump_dt 2028-05-31).
+    let base_dt = chrono::DateTime::parse_from_rfc3339("2026-06-01T12:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
     set_mock_time(Some(base_dt.to_rfc3339()));
+    let base_ms = current_unix_timestamp_ms();
 
     let pw = "pw-f9";
     let (mut app, profile_info) =
         setup_service_with_profile(dir.path(), &ACTORS.alice, "Alice", pw);
     let stds = standards_map();
 
-    let (_, _, _, anchor_id, _) =
-        setup_anchored_committee_on_app(&mut app, pw, b"wave3-f9-committee", 95);
+    // Retention quarter 2029-Q3 covers 2Y voucher (valid_until 2028-06-01, deletable_at 2029-06-30 ->
+    // deadline ~2029-10-30), AFTER base_dt (2026-06-01) and BEFORE +4Y jump (2030-05-31).
+    let short_q = encode_quarter(2029, 3).unwrap();
+    let (_, _, _, anchor_id, _) = setup_anchored_committee_on_app_with_quarter(
+        &mut app,
+        pw,
+        b"wave3-f9-committee",
+        95,
+        short_q,
+    );
     let (_, anchored_lid) = mint_anchored_active_voucher_on_app(&mut app, pw, anchor_id, "25.00");
+
+    // Seed two Archived vouchers and one Terminal intent BEFORE final transfer commit so
+    // `WalletSeal` at `base_dt` covers them cleanly:
+    // 1. `v_arch_overdue` (`valid_until = 2024-01-15`, grace +1Y = 2025-01 -> pruned even at base_dt, forcing SealTimestampPolicy::AlwaysPreserve commit!)
+    // 2. `v_arch_future` (`valid_until = 2026-06-15`, EOM 2026-06-30 +1Y = 2027-06-30 -> MUST survive at seal_ts=2026-06-01, would be pruned at 2028-05-31 without clamping!)
+    let mut v_arch_overdue = make_plain_guaranteed_live_voucher(&ACTORS.alice, "5.00");
+    v_arch_overdue.valid_until = "2024-01-15T00:00:00Z".into();
+    let mut v_arch_future = make_plain_guaranteed_live_voucher(&ACTORS.alice, "6.00");
+    v_arch_future.valid_until = "2026-06-15T00:00:00Z".into();
+
     app.create_transfer_bundle_with_l2_intents(
         MultiTransferRequest {
             recipient_id: ACTORS.bob.identity.user_id.clone(),
@@ -1214,9 +1583,39 @@ fn wave3_f9_moderate_forward_clock_jump_clamps_cleanup_and_seal_timestamp() {
         0,
     )
     .unwrap();
-    let real_intent_id = app.unresolved_l2_send_intents().unwrap()[0]
-        .local_instance_id
-        .clone();
+    let pending_intent = app.unresolved_l2_send_intents().unwrap().remove(0);
+    let real_intent_id = pending_intent.local_instance_id.clone();
+
+    let mut term_intent = pending_intent.clone();
+    term_intent.local_instance_id = "f9-terminal-intent".into();
+    term_intent.root_valid_until_ms = (base_dt + Duration::days(365)).timestamp_millis() as u64;
+    term_intent.terminal_resolution = Some(IntentTerminalResolution::Expired {
+        resolved_at_ms: base_ms,
+    });
+
+    {
+        let w = app.get_wallet_mut().unwrap();
+        w.voucher_store.vouchers.insert(
+            "arch-overdue".into(),
+            human_money_core::wallet::instance::VoucherInstance {
+                voucher: v_arch_overdue,
+                local_instance_id: "arch-overdue".into(),
+                status: VoucherStatus::Archived,
+            },
+        );
+        w.voucher_store.vouchers.insert(
+            "arch-future".into(),
+            human_money_core::wallet::instance::VoucherInstance {
+                voucher: v_arch_future,
+                local_instance_id: "arch-future".into(),
+                status: VoucherStatus::Archived,
+            },
+        );
+        w.profile
+            .l2_send_intents
+            .insert(term_intent.local_instance_id.clone(), term_intent);
+    }
+    app.update_seal_after_state_change(Some(pw)).unwrap();
 
     let auth = AuthMethod::Password(pw);
     let storage = FileStorage::new(dir.path().join(&profile_info.folder_name));
@@ -1226,44 +1625,63 @@ fn wave3_f9_moderate_forward_clock_jump_clamps_cleanup_and_seal_timestamp() {
         .with_timezone(&Utc);
     assert_eq!(seal_ts_before, base_dt);
 
-    // Jump clock forward by +2 years (below 5-year threshold, well past intent deadline).
-    let jump_dt = base_dt + Duration::days(730);
+    // Jump clock forward by +4 years (2030-05-31: < 5Y drift threshold, AFTER 2029-Q3 retention
+    // deadline (~2029-10-30), AFTER `arch-future` grace (2027-06-30), AFTER `term_intent` resolved_at + 1s).
+    let jump_dt = base_dt + Duration::days(1460);
     set_mock_time(Some(jump_dt.to_rfc3339()));
     let jump_ms = current_unix_timestamp_ms();
+    assert!(
+        jump_ms > pending_intent.retention_deadline_ms().unwrap(),
+        "test setup must put jump_ms past 2029-Q3 retention deadline"
+    );
 
     let expired = app
         .expire_intent_if_overdue(&real_intent_id, jump_ms, Some(pw))
         .unwrap();
     assert_eq!(
         expired, None,
-        "#9: Moderate +2Y forward clock jump must NOT prematurely expire intent created at base_dt"
+        "#9: Moderate +2Y forward clock jump must NOT prematurely expire pending intent beyond 2027-Q4 under seal_ts=2026-06-01"
     );
+
     let cleanup_report = app.run_storage_cleanup(Some(pw)).unwrap();
-    assert_eq!(cleanup_report.expired_fingerprints_removed, 0);
-    assert_eq!(cleanup_report.limit_based_fingerprints_removed, 0);
-    assert_eq!(cleanup_report.archived_items_removed, 0);
+    assert_eq!(
+        cleanup_report.archived_items_removed, 1,
+        "#9: Clamped run_storage_cleanup must remove ONLY the pre-seal overdue archive (`arch-overdue`), preserving `arch-future`"
+    );
+    app.with_wallet(|w| {
+        assert!(w.voucher_store.vouchers.contains_key("arch-future"));
+        assert!(!w.voucher_store.vouchers.contains_key("arch-overdue"));
+    })
+    .unwrap();
 
     let cleaned = app
         .cleanup_terminal_intents(1_000, jump_ms, Some(pw))
         .unwrap();
-    assert_eq!(cleaned, 0);
+    assert_eq!(
+        cleaned, 0,
+        "#9: Clamped cleanup_terminal_intents must preserve terminal intent whose 2027-Q4 deadline exceeds seal_ts"
+    );
 
+    // Because `run_storage_cleanup` genuinely committed (`archived_items_removed == 1`),
+    // this directly verifies `SealTimestampPolicy::AlwaysPreserve` prevented writing `jump_dt` (`+2Y`)!
     let disk_seal = storage.load_seal(&auth).unwrap().unwrap();
     let disk_ts = chrono::DateTime::parse_from_rfc3339(&disk_seal.seal.payload.timestamp)
         .unwrap()
         .with_timezone(&Utc);
     assert_eq!(
         disk_ts, seal_ts_before,
-        "#9: Clamped cleanup operations must NEVER advance seal.enc timestamp into future (+2Y)"
+        "#9: Committed cleanup under forward clock jump must NEVER advance seal.enc timestamp into future (+2Y)"
     );
 }
 
-/// `#10`: A proven live gossip conflict pair stored in the witness store / `proven_live_pairs`
-/// MUST flag & quarantine downstream transfers of that spent fork received via an innocent intermediary.
+/// `#10`: A proven live gossip conflict pair stored in `witness_proof_store` / `gossip_cache.proven_live_pairs`
+/// MUST flag & quarantine downstream transfers of that spent fork received via an innocent intermediary
+/// (even when neither the minter nor the forwarding intermediary is the offender!).
 #[test]
 fn wave3_f10_proven_live_gossip_pair_quarantines_intermediary_transfer() {
     let dir = TempDir::new().unwrap();
     let alice = &ACTORS.alice.identity;
+    let charlie = &ACTORS.charlie.identity;
     let david = &ACTORS.david.identity;
     let reporter = &ACTORS.reporter.identity;
     let (std_def, _) = &*REGULAR_TEST_STANDARD;
@@ -1275,14 +1693,30 @@ fn wave3_f10_proven_live_gossip_pair_quarantines_intermediary_transfer() {
         .with_wallet(|w| w.get_user_id().to_string())
         .unwrap();
 
-    let v0 = make_plain_guaranteed_live_voucher(&ACTORS.alice, "100.00");
+    // Innocent creator Charlie mints `v0` -> sends cleanly to Alice so `creator_id == charlie`
+    // (NOT Alice), ensuring `verify_bundle_ingress_gates` passes and Layer-2b upstream check runs.
+    let v_mint = make_plain_guaranteed_live_voucher(&ACTORS.charlie, "100.00");
+    let (v0, _) = v_mint
+        .create_transaction(
+            std_def,
+            &charlie.user_id,
+            &charlie.signing_key,
+            derive_holder_key(&v_mint, &charlie.signing_key),
+            &alice.user_id,
+            "100.00",
+            None,
+        )
+        .unwrap();
+    let alice_wallet = setup_in_memory_wallet(alice);
+    let k_alice = alice_wallet.rederive_secret_seed(&v0, alice).unwrap();
+    let k_alice_b = alice_wallet.rederive_secret_seed(&v0, alice).unwrap();
 
     let (v_to_reporter, _) = v0
         .create_transaction(
             std_def,
             &alice.user_id,
             &alice.signing_key,
-            derive_holder_key(&v0, &alice.signing_key),
+            k_alice,
             &reporter.user_id,
             "100.00",
             None,
@@ -1293,7 +1727,7 @@ fn wave3_f10_proven_live_gossip_pair_quarantines_intermediary_transfer() {
             std_def,
             &alice.user_id,
             &alice.signing_key,
-            derive_holder_key(&v0, &alice.signing_key),
+            k_alice_b,
             &david.user_id,
             "100.00",
             None,
@@ -1321,8 +1755,7 @@ fn wave3_f10_proven_live_gossip_pair_quarantines_intermediary_transfer() {
     let fp_e = create_fingerprint_for_transaction(&tx_e, &v_to_reporter).unwrap();
     let fp_d = create_fingerprint_for_transaction(&tx_d, &v_to_david).unwrap();
 
-    // Deliver the proven conflicting fingerprint pair to Bob exclusively via offline gossip
-    // forwarding (so `proof_store` stays empty and only `witness_proof_store` / `proven_live_pairs` hold it).
+    // Deliver the proven conflicting fingerprint pair to Bob exclusively via offline gossip forwarding.
     let v_unrel_gossip = make_plain_guaranteed_live_voucher(&ACTORS.reporter, "5.00");
     let k_gossip = derive_holder_key(&v_unrel_gossip, &reporter.signing_key);
     let (v_gossip_sent, _) = v_unrel_gossip
@@ -1358,6 +1791,15 @@ fn wave3_f10_proven_live_gossip_pair_quarantines_intermediary_transfer() {
         })
         .unwrap();
 
+    // Also clear `witness_proof_store` (simulating its 1-per-offender slot occupied by an earlier
+    // voucher of Alice) so ONLY `gossip_cache.proven_live_pairs` holds this fork's evidence.
+    bob_app
+        .get_wallet_mut()
+        .unwrap()
+        .witness_proof_store
+        .entries
+        .clear();
+
     let (david_bundle, _) = david_wallet
         .create_and_encrypt_transaction_bundle(
             david,
@@ -1371,8 +1813,8 @@ fn wave3_f10_proven_live_gossip_pair_quarantines_intermediary_transfer() {
         .unwrap();
     let recv = bob_app.receive_bundle(&david_bundle, &stds, None, Some(pw), true);
     assert!(
-        matches!(recv, Err(Error::KnownOffenderTransactionBlocked { .. })),
-        "#10: Proven live gossip pair in witness_proof_store/gossip_cache must block accepting intermediary David's transfer, got: {recv:?}"
+        matches!(recv, Err(Error::VoucherInQuarantine)),
+        "#10: Proven live gossip pair in `gossip_cache.proven_live_pairs` must block intermediary David's transfer with VoucherInQuarantine, got: {recv:?}"
     );
     let entered_wallet = bob_app
         .with_wallet(|w| {

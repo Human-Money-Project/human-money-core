@@ -252,8 +252,18 @@ impl Wallet {
                                     tx.sender_ephemeral_pub.as_deref().unwrap_or(""),
                                 )
                                 .is_ok_and(|k| {
-                                    crate::services::crypto::get_hash(k.verifying_key().to_bytes())
-                                        == exp
+                                    let eph_ok = crate::services::crypto::get_hash(
+                                        k.verifying_key().to_bytes(),
+                                    ) == exp;
+                                    let commit_ok =
+                                        tx.change_commitment_hash.as_deref().is_some_and(|exp_c| {
+                                            k.commitment_bytes()
+                                                .map(|c| {
+                                                    crate::services::crypto::get_hash(c) == exp_c
+                                                })
+                                                .unwrap_or(false)
+                                        });
+                                    eph_ok && commit_ok
                                 })
                             });
 

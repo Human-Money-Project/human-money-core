@@ -446,6 +446,18 @@ impl Wallet {
                                 if slot_qcs.is_empty() {
                                     continue;
                                 }
+                                let finalized_hop = finalized_map.and_then(|m| m.get(&slot_hex));
+                                if Self::has_active_rev_slot_conflict(
+                                    &entry.1,
+                                    finalized_hop,
+                                    &slot_qcs,
+                                    slot,
+                                    effective_manifest,
+                                    expected_anchor,
+                                ) {
+                                    tainted_finalized_slots.push((init_t_id.to_string(), slot_hex));
+                                    continue;
+                                }
                                 let mut slot_set = std::collections::HashSet::with_capacity(1);
                                 slot_set.insert(slot);
                                 let mut candidate = entry.1.clone();
@@ -465,16 +477,6 @@ impl Wallet {
                                         init_t_id,
                                         err
                                     );
-                                    if Self::has_active_rev_slot_conflict(
-                                        &entry.1,
-                                        &slot_qcs,
-                                        slot,
-                                        effective_manifest,
-                                        expected_anchor,
-                                    ) {
-                                        tainted_finalized_slots
-                                            .push((init_t_id.to_string(), slot_hex));
-                                    }
                                 } else {
                                     entry.1 = candidate;
                                 }
@@ -581,6 +583,7 @@ impl Wallet {
 
     fn has_active_rev_slot_conflict(
         stored_qcs: &[humoco_proto::QuorumCertificate],
+        finalized_hop: Option<&crate::models::profile::FinalizedHopEntry>,
         incoming_slot_qcs: &[humoco_proto::QuorumCertificate],
         slot: [u8; 32],
         manifest: &humoco_proto::AnchorManifest,
@@ -594,6 +597,17 @@ impl Wallet {
             .collect();
         if active_incoming.is_empty() {
             return false;
+        }
+        if let Some(fh) = finalized_hop
+            && active_incoming.iter().any(|qc| {
+                hex::encode(qc.child_lock) != fh.child_lock
+                    || qc
+                        .receipts
+                        .iter()
+                        .any(|r| hex::encode(r.entry_hash) != fh.entry_hash)
+            })
+        {
+            return true;
         }
         let mut active_stored: Vec<humoco_proto::QuorumCertificate> = stored_qcs
             .iter()
@@ -667,30 +681,42 @@ impl Wallet {
                     by_slot.entry(qc.slot).or_default().push(qc);
                 }
                 for (slot, slot_qcs) in by_slot {
+                    let slot_hex = hex::encode(slot);
+                    let stored = self
+                        .profile
+                        .l2_quorum_certificates
+                        .get(&init_t_id)
+                        .cloned()
+                        .unwrap_or_default();
+                    let finalized_hop = self
+                        .profile
+                        .l2_finalized_hops
+                        .get(&init_t_id)
+                        .and_then(|m| m.get(&slot_hex))
+                        .cloned();
+                    if Self::has_active_rev_slot_conflict(
+                        &stored,
+                        finalized_hop.as_ref(),
+                        &slot_qcs,
+                        slot,
+                        &manifest,
+                        &aid,
+                    ) {
+                        if let Some(map) = self.profile.l2_finalized_hops.get_mut(&init_t_id) {
+                            map.remove(&slot_hex);
+                        }
+                        tainted_slots.insert((init_t_id.clone(), slot_hex));
+                        continue;
+                    }
                     if let Err(err) =
                         self.merge_and_prune_l2_qcs(&init_t_id, &slot_qcs, &manifest, &aid)
                     {
                         log::warn!(
-                            "commit_staged_l2_sidecars: ignoring or tainting conflicting slot={} init_t_id={}: {:?}",
-                            hex::encode(slot),
+                            "commit_staged_l2_sidecars: ignoring non-active conflicting QC on slot={} init_t_id={}: {:?}",
+                            slot_hex,
                             init_t_id,
                             err
                         );
-                        let stored = self
-                            .profile
-                            .l2_quorum_certificates
-                            .get(&init_t_id)
-                            .cloned()
-                            .unwrap_or_default();
-                        if Self::has_active_rev_slot_conflict(
-                            &stored, &slot_qcs, slot, &manifest, &aid,
-                        ) {
-                            let slot_hex = hex::encode(slot);
-                            if let Some(map) = self.profile.l2_finalized_hops.get_mut(&init_t_id) {
-                                map.remove(&slot_hex);
-                            }
-                            tainted_slots.insert((init_t_id.clone(), slot_hex));
-                        }
                     }
                 }
             }
