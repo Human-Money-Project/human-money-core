@@ -212,6 +212,7 @@ impl Wallet {
                     format!("invalid AnchorManifest migration chain in bundle: {e}"),
                 ))
             })?;
+            crate::wallet::l2_intents::verify_incoming_manifest_not_future(manifest)?;
             let anchor_hex = hex::encode(expected_anchor);
             if anchor_key != &anchor_hex {
                 return Err(VoucherCoreError::Validation(

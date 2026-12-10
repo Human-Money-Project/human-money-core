@@ -969,7 +969,8 @@ impl AppService {
                         let proof_id = sib_entry.proof.proof_id.clone();
                         let sib_override = sib_entry.local_override;
                         let sib_note = sib_entry.local_note.clone();
-                        if let Err(err) = wallet.insert_or_merge_local_proof(sib_entry, Some(&identity))
+                        if let Err(err) =
+                            wallet.insert_or_merge_local_proof(sib_entry, Some(&identity))
                         {
                             log::warn!(
                                 "[BackupRestore] Tolerating unmergeable proof '{}' in sibling: {:?}",
@@ -1038,9 +1039,7 @@ impl AppService {
                         }
                     }
                 }
-                Ok(_)
-                | Err(StorageError::AuthenticationFailed)
-                | Err(StorageError::NotFound) => {}
+                Ok(_) | Err(StorageError::AuthenticationFailed) | Err(StorageError::NotFound) => {}
                 Err(err) => {
                     log::warn!("[BackupRestore] Tolerating corrupt profile in sibling: {err}");
                 }
@@ -1063,9 +1062,15 @@ impl AppService {
         for id in pending_ids {
             let spent_found = {
                 let voucher = &wallet.voucher_store.vouchers[&id].voucher;
-                wallet
-                    .find_verified_own_spend_evidence(voucher, &identity)?
-                    .is_some()
+                match wallet.find_verified_own_spend_evidence(voucher, &identity) {
+                    Ok(ev) => ev.is_some(),
+                    Err(err) => {
+                        log::warn!(
+                            "restore_backup: skipping own-spend seed check for voucher {id}: {err}"
+                        );
+                        false
+                    }
+                }
             };
             if spent_found {
                 wallet.update_voucher_status(&id, crate::wallet::instance::VoucherStatus::Archived);

@@ -12,6 +12,41 @@ fn invalid(reason: &str) -> Error {
     ))
 }
 
+/// Rejects an incoming untrusted `AnchorManifest` whose `issued_at_ms`,
+/// `genesis_manifest.issued_at_ms`, or any `migration_chain[i].proposal.proposed_at` exceeds
+/// `now_utc() + MAX_FUTURE_GRACE_PERIOD_SECONDS`.
+pub(crate) fn verify_incoming_manifest_not_future(manifest: &AnchorManifest) -> Result<(), Error> {
+    let max_allowed_secs = crate::services::utils::now_utc()
+        .timestamp()
+        .saturating_add(crate::services::utils::MAX_FUTURE_GRACE_PERIOD_SECONDS);
+    let max_allowed_secs_u64 = u64::try_from(max_allowed_secs).unwrap_or(0);
+    let max_allowed_ms = max_allowed_secs_u64.saturating_mul(1_000);
+    if manifest.issued_at_ms > max_allowed_ms {
+        return Err(invalid(
+            "incoming AnchorManifest issued_at_ms is too far in the future",
+        ));
+    }
+    for cert in &manifest.migration_chain {
+        if cert.proposal.proposed_at > max_allowed_secs_u64 {
+            return Err(invalid(
+                "incoming AnchorManifest migration_chain proposed_at is too far in the future",
+            ));
+        }
+    }
+    if manifest.revision > 1
+        && manifest
+            .migration_chain
+            .first()
+            .and_then(|c| c.genesis_manifest.as_deref())
+            .is_some_and(|g| g.issued_at_ms > max_allowed_ms)
+    {
+        return Err(invalid(
+            "incoming AnchorManifest genesis issued_at_ms is too far in the future",
+        ));
+    }
+    Ok(())
+}
+
 impl Wallet {
     /// Single canonical manifest resolver and L2 retention verifier (`CORE_STABILITY_SPEC` §2.2 / #4, #18).
     ///
@@ -46,28 +81,7 @@ impl Wallet {
             })?;
         }
         if let Some(inc) = incoming {
-            let max_allowed_secs = crate::services::utils::now_utc()
-                .timestamp()
-                .saturating_add(crate::services::utils::MAX_FUTURE_GRACE_PERIOD_SECONDS);
-            let max_allowed_ms = u64::try_from(max_allowed_secs)
-                .unwrap_or(0)
-                .saturating_mul(1_000);
-            if inc.issued_at_ms > max_allowed_ms {
-                return Err(invalid(
-                    "incoming AnchorManifest issued_at_ms is too far in the future",
-                ));
-            }
-            if inc.revision > 1
-                && inc
-                    .migration_chain
-                    .first()
-                    .and_then(|c| c.genesis_manifest.as_deref())
-                    .is_some_and(|g| g.issued_at_ms > max_allowed_ms)
-            {
-                return Err(invalid(
-                    "incoming AnchorManifest genesis issued_at_ms is too far in the future",
-                ));
-            }
+            verify_incoming_manifest_not_future(inc)?;
         }
         if reject_stale_incoming
             && let (Some(c), Some(inc)) = (cached, incoming)
@@ -492,6 +506,7 @@ impl Wallet {
         manifest: humoco_proto::AnchorManifest,
     ) -> Result<bool, Error> {
         manifest.verify_anchor_id(&anchor_id).map_err(invalid)?;
+        verify_incoming_manifest_not_future(&manifest)?;
         let anchor_hex = hex::encode(anchor_id);
         let mut changed = false;
 

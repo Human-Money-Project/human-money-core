@@ -181,4 +181,4 @@ impl Wallet {
     }
 }
 
-mod l2_intents;
+pub(crate) mod l2_intents;

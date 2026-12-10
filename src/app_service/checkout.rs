@@ -371,6 +371,9 @@ impl AppService {
                         return Err(invalid("bundle contains invalid AnchorManifest sidecar"));
                     }
                     let sidecar_manifest = bundle.anchor_manifest_for(&anchor_id).cloned();
+                    if let Some(ref sm) = sidecar_manifest {
+                        crate::wallet::l2_intents::verify_incoming_manifest_not_future(sm)?;
+                    }
                     let merged = AnchorManifest::merge_verified_pair(
                         &anchor_id,
                         best_known.as_ref(),
