@@ -1930,7 +1930,10 @@ fn test_evaluate_signature_suitability_uses_caller_signer_details_snapshot() {
         "#16a: None signer_details must not cause CEL NoSuchKey(\"details\") crash: {impact_none:?}"
     );
     assert!(
-        impact_none.gentle_hints.iter().any(|h| h.contains("gender")),
+        impact_none
+            .gentle_hints
+            .iter()
+            .any(|h| h.contains("gender")),
         "#16a: None signer_details should surface gentle hint mentioning gender: {impact_none:?}"
     );
 

@@ -2061,8 +2061,8 @@ pub fn proof_retention_floor_days(offender_id: &str) -> i64 {
 /// Replaces a foreign fingerprint's wire retention claim with the uniform
 /// locally chosen deadline ([`FOREIGN_FINGERPRINT_RETENTION_DAYS`]).
 pub fn assign_local_retention_to_wire_entry(fp: &mut TransactionFingerprint) {
-    let deadline =
-        crate::services::utils::now_utc() + chrono::Duration::days(FOREIGN_FINGERPRINT_RETENTION_DAYS);
+    let deadline = crate::services::utils::now_utc()
+        + chrono::Duration::days(FOREIGN_FINGERPRINT_RETENTION_DAYS);
     fp.deletable_at = deadline.to_rfc3339_opts(SecondsFormat::Micros, true);
 }
 

@@ -816,7 +816,8 @@ impl Wallet {
         {
             return false;
         }
-        if !(0..inst.voucher.transactions.len()).all(|pos| self.is_hop_locally_final(&inst.voucher, pos))
+        if !(0..inst.voucher.transactions.len())
+            .all(|pos| self.is_hop_locally_final(&inst.voucher, pos))
         {
             return false;
         }

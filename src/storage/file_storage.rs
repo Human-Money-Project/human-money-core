@@ -777,7 +777,14 @@ impl FileStorage {
     fn load_profile_payload_and_key(
         &self,
         auth: &AuthMethod,
-    ) -> Result<(ProfilePayload, Zeroizing<[u8; KEY_SIZE]>, ProfileStorageContainer), StorageError> {
+    ) -> Result<
+        (
+            ProfilePayload,
+            Zeroizing<[u8; KEY_SIZE]>,
+            ProfileStorageContainer,
+        ),
+        StorageError,
+    > {
         let profile_path = self.user_storage_path.join(PROFILE_FILE_NAME);
         let profile_container_bytes =
             read_file_if_exists(&profile_path)?.ok_or(StorageError::NotFound)?;
@@ -847,8 +854,7 @@ impl FileStorage {
         self.read_generation()?;
 
         let store_path = self.user_storage_path.join(VOUCHER_STORE_FILE_NAME);
-        let (mut payload, file_key, profile_container) =
-            self.load_profile_payload_and_key(auth)?;
+        let (mut payload, file_key, profile_container) = self.load_profile_payload_and_key(auth)?;
 
         // Unwrap the cryptographically isolated mnemonic vault ONLY for primary/mnemonic auth.
         let mut mnemonic_vault: MnemonicVaultPayload = match auth {

@@ -964,12 +964,13 @@ fn setup_f5_rev2_finalized_bob(pw: &str, stds: &HashMap<String, String>) -> F5Fi
     // #1: Unsigned HTTP `GET` reconciliation on a foreign transfer hop must NOT pollute Pool-2 finality.
     bob_app
         .with_wallet(|w| {
-            assert!(w
-                .profile
-                .l2_finalized_hops
-                .get(&init_t_id)
-                .and_then(|m| m.get(&slot1_hex))
-                .is_none());
+            assert!(
+                w.profile
+                    .l2_finalized_hops
+                    .get(&init_t_id)
+                    .and_then(|m| m.get(&slot1_hex))
+                    .is_none()
+            );
         })
         .unwrap();
     // Pre-seed Pool-2 finality on Bob's wallet (as produced by a prior verified Green checkout)
