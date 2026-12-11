@@ -1271,7 +1271,7 @@ fn w5_08_mismatched_first_write_retained_across_waves_exposes_equivocation() {
         )
         .unwrap();
     assert!(term1.is_none());
-    assert!(eq1.is_none());
+    assert!(eq1.is_empty());
     assert_eq!(
         app.unresolved_l2_send_intents().unwrap()[0]
             .mismatched_first_write_receipts
@@ -1326,8 +1326,15 @@ fn w5_08_mismatched_first_write_retained_across_waves_exposes_equivocation() {
         term2,
         Some(IntentTerminalResolution::Confirmed { .. })
     ));
-    let proof = eq2.expect("cross-wave mismatched FirstWrite must trigger EquivocationProof");
-    assert_eq!(proof.receipt_a.lock_pub, keys[0].verifying_key().to_bytes());
+    assert_eq!(
+        eq2.len(),
+        1,
+        "cross-wave mismatched FirstWrite must trigger EquivocationProof"
+    );
+    assert_eq!(
+        eq2[0].receipt_a.lock_pub,
+        keys[0].verifying_key().to_bytes()
+    );
     let stored = app
         .with_wallet(|w| w.profile.l2_send_intents[&intent.local_instance_id].clone())
         .unwrap();
@@ -1406,7 +1413,7 @@ fn w5_09_pool2_finality_requires_signed_full_chain_under_trust_policy() {
         t1,
         Some(IntentTerminalResolution::Confirmed { .. })
     ));
-    assert!(e1.is_none());
+    assert!(e1.is_empty());
     assert!(
         app.with_wallet(|w| !w.profile.l2_finalized_hops.contains_key(&init_tid))
             .unwrap()
@@ -1432,7 +1439,7 @@ fn w5_09_pool2_finality_requires_signed_full_chain_under_trust_policy() {
         t2,
         Some(IntentTerminalResolution::Confirmed { .. })
     ));
-    assert!(e2.is_none());
+    assert!(e2.is_empty());
     assert!(
         app.with_wallet(|w| !w.profile.l2_finalized_hops.contains_key(&init_tid))
             .unwrap()
@@ -1459,7 +1466,7 @@ fn w5_09_pool2_finality_requires_signed_full_chain_under_trust_policy() {
         t3,
         Some(IntentTerminalResolution::Confirmed { .. })
     ));
-    assert!(e3.is_none());
+    assert!(e3.is_empty());
     assert_eq!(
         app.with_wallet(|w| w.profile.l2_finalized_hops[&init_tid].len())
             .unwrap(),

@@ -1889,6 +1889,7 @@ fn k1_09_receive_bundle_with_green_checkout_sets_pool2_before_conflict_check() {
             base_trusted_servers: &trusted,
             independently_pinned_creator_keys: &[],
             trusted_guarantor_ids: &gids,
+            extra_excluded_pubs: &[],
         };
         let ev = ReceiveL2Evidence {
             green_checkouts: &[gc],

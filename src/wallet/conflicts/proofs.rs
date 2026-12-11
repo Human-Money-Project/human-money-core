@@ -419,22 +419,31 @@ impl Wallet {
         value: bool,
         note: Option<String>,
     ) -> Result<(), VoucherCoreError> {
-        if !self.proof_store.proofs.contains_key(proof_id)
-            && let Some(witness_proof) = self.witness_proof_store.remove_by_proof_id(proof_id)
-        {
-            let fks = witness_proof.extract_fork_keys();
-            self.witness_proof_store.remove_matching(proof_id, &fks);
-            self.proof_store.proofs.insert(
-                witness_proof.proof_id.clone(),
-                crate::models::conflict::ProofStoreEntry {
+        if !self.proof_store.proofs.contains_key(proof_id) {
+            if let Some(idx) = self
+                .witness_proof_store
+                .entries
+                .iter()
+                .position(|e| e.proof_id == proof_id)
+            {
+                if !value {
+                    // #17c.4: Never promote a non-overridden foreign witness proof into the sealed
+                    // `proof_store` when clearing/disabling `local_override`.
+                    return Ok(());
+                }
+                let witness_proof = self
+                    .witness_proof_store
+                    .remove_by_proof_id(proof_id)
+                    .unwrap_or_else(|| self.witness_proof_store.entries.remove(idx));
+                self.insert_proof_entry_with_cap(crate::models::conflict::ProofStoreEntry {
                     proof: witness_proof,
-                    local_override: value,
+                    local_override: true,
                     local_note: note,
                     conflict_role: crate::models::conflict::ConflictRole::Witness,
                     origin: crate::models::conflict::ProofOrigin::Imported,
-                },
-            );
-            return Ok(());
+                });
+                return Ok(());
+            }
         }
         let fks = {
             let entry = self.proof_store.proofs.get_mut(proof_id).ok_or_else(|| {

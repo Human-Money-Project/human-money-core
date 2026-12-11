@@ -1102,7 +1102,8 @@ impl Voucher {
             .ok()
             .is_none_or(|vu| vu.with_timezone(&chrono::Utc) <= t_time_dt);
 
-        let auto_redeem = is_to_creator && (enters_consolidation_zone || is_expired_issuance);
+        let auto_redeem =
+            is_to_creator && (enters_consolidation_zone || is_expired_issuance || is_post_expiry);
 
         let (t_type, sender_remaining_amount) = match explicit_t_type {
             Some("redeem") => {

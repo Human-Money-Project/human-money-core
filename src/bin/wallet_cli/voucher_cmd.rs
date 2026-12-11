@@ -409,7 +409,10 @@ pub fn handle_standards(ctx: &CliContext, args: StandardsArgs) -> Result<()> {
 /// Handles the `balance` subcommand: displays aggregated balances across active vouchers.
 pub fn handle_balance(ctx: &CliContext, args: BalanceArgs) -> Result<()> {
     let (app, profile_info, _pwd) = ctx.unlock_profile(&args.profile)?;
-    let balances = app.with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(id))?;
+    let rules_map = ctx.load_standard_selection_rules(&[])?;
+    let balances = app.with_wallet_and_identity(|w, id| {
+        w.get_total_balance_by_currency_with_rules(id, Some(&rules_map))
+    })?;
 
     ctx.output(&balances, |list| {
         println!("Balances for profile '{}':", profile_info.profile_name);

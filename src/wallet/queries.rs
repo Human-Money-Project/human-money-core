@@ -526,39 +526,44 @@ impl Wallet {
             .collect()
     }
 
-    /// Determines all active asset classes in the wallet (standard + test status).
-    /// Serves the UI for properly populating filter dropdowns.
-    pub fn get_active_asset_classes(&self) -> Vec<super::types::AssetClassSummary> {
+    /// Determines all active, spendable asset classes in the wallet (standard + test status)
+    /// using the unified [`Wallet::evaluate_voucher_spendability`] rules (`#17a.2`).
+    pub fn get_active_asset_classes(
+        &self,
+        identity: &crate::models::profile::UserIdentity,
+        standard_rules: Option<
+            &HashMap<String, crate::wallet::coin_selection::StandardSelectionRules>,
+        >,
+    ) -> Vec<super::types::AssetClassSummary> {
+        let now = crate::services::utils::now_utc();
         let mut classes = std::collections::HashSet::new();
 
-        for instance in self.voucher_store.vouchers.values() {
-            if matches!(instance.effective_status(None), VoucherStatus::Active) {
-                let voucher = &instance.voucher;
-                if voucher
-                    .transactions
-                    .iter()
-                    .any(|tx| tx.t_type == "redeem" || tx.t_type == "claim")
-                {
-                    continue;
-                }
-                let unit = voucher
-                    .nominal_value
-                    .abbreviation
-                    .clone()
-                    .unwrap_or_else(|| voucher.nominal_value.unit.clone());
-
-                let is_test = voucher.non_redeemable_test_voucher;
-
-                classes.insert(super::types::AssetClassSummary {
-                    standard_uuid: voucher.voucher_standard.uuid.clone(),
-                    is_test_voucher: is_test,
-                    display_standard_name: super::format_bff_name(
-                        &voucher.voucher_standard.name,
-                        is_test,
-                    ),
-                    display_currency: super::format_bff_name(&unit, is_test),
-                });
+        for (local_id, instance) in &self.voucher_store.vouchers {
+            let rule = standard_rules.and_then(|m| m.get(&instance.voucher.voucher_standard.uuid));
+            if self
+                .evaluate_voucher_spendability(local_id, instance, identity, None, rule, now)
+                .is_none()
+            {
+                continue;
             }
+            let voucher = &instance.voucher;
+            let unit = voucher
+                .nominal_value
+                .abbreviation
+                .clone()
+                .unwrap_or_else(|| voucher.nominal_value.unit.clone());
+
+            let is_test = voucher.non_redeemable_test_voucher;
+
+            classes.insert(super::types::AssetClassSummary {
+                standard_uuid: voucher.voucher_standard.uuid.clone(),
+                is_test_voucher: is_test,
+                display_standard_name: super::format_bff_name(
+                    &voucher.voucher_standard.name,
+                    is_test,
+                ),
+                display_currency: super::format_bff_name(&unit, is_test),
+            });
         }
 
         classes.into_iter().collect()
@@ -572,6 +577,9 @@ impl Wallet {
         &self.profile.user_id
     }
 
+    // DESIGN INTENT (#9): `human-money-core` stays below `humoco-wot`; double-spend reputation is
+    // queried here over local `proof_store` / `witness_proof_store` and optional external
+    // `TrustProvider`, never wired back into `conflict_manager`.
     /// Checks the reputation of a user ID based on locally stored proofs.
     ///
     /// This function implements the implicit Web-of-Trust. It searches the
@@ -1645,7 +1653,7 @@ mod block_3d2_tests {
             "Spendable balance must exclude effectively expired vouchers"
         );
         assert!(
-            wallet.get_active_asset_classes().is_empty(),
+            wallet.get_active_asset_classes(alice, None).is_empty(),
             "Active asset classes must exclude effectively expired vouchers"
         );
     }

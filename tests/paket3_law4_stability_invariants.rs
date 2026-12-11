@@ -932,6 +932,7 @@ fn law4_10_superseded_unlocked_sibling_fails_closed_on_password_and_secondary_lo
     let orig_dir = dir.path().join(&orig_folder);
     let saved_seal = fs::read(orig_dir.join("seal.enc")).unwrap();
     let saved_integrity = fs::read(orig_dir.join("storage_integrity.json")).unwrap();
+    let saved_secondary = fs::read(orig_dir.join(".secondary_auth.json")).unwrap();
 
     let backup = app
         .create_differential_backup(None, BackupProtection::MnemonicOnly, Some(pw))
@@ -957,6 +958,7 @@ fn law4_10_superseded_unlocked_sibling_fails_closed_on_password_and_secondary_lo
     // Simulate crash window: older sibling still unlocked while newer epoch-2 sibling is in profiles.json.
     fs::write(orig_dir.join("seal.enc"), &saved_seal).unwrap();
     fs::write(orig_dir.join("storage_integrity.json"), &saved_integrity).unwrap();
+    fs::write(orig_dir.join(".secondary_auth.json"), &saved_secondary).unwrap();
 
     let err_pw = app
         .login(&orig_folder, pw, false, "dev-a".into())

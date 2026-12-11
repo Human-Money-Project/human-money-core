@@ -362,20 +362,16 @@ impl Wallet {
                     Ok(()) => {
                         if let Some(restore_status) = pending_restore {
                             if let Err(err) = self.assert_no_upstream_conflict(&instance.voucher) {
-                                let conflict_tid =
-                                    instance.voucher.transactions.last().map(|t| t.t_id.clone());
+                                let earliest_tid =
+                                    self.find_earliest_upstream_conflict_tx_id(&instance.voucher);
                                 let reason = format!(
                                     "Upstream double-spend conflict blocks unlocking restored voucher: {err}"
                                 );
-                                if let Some(inst_mut) =
-                                    self.voucher_store.vouchers.get_mut(&local_id)
-                                {
-                                    crate::wallet::transactions::conflicts::quarantine_instance_preserving_earliest_hop(
-                                        inst_mut,
-                                        reason.clone(),
-                                        conflict_tid.as_deref(),
-                                    );
-                                }
+                                self.quarantine_voucher_preserving_earliest_hop(
+                                    &local_id,
+                                    reason.clone(),
+                                    earliest_tid.as_deref(),
+                                );
                                 return Ok(VoucherReconciliationResult::Inconclusive { reason });
                             }
                             let next_status = restore_status.resolve_for_voucher(&instance.voucher);
@@ -387,13 +383,15 @@ impl Wallet {
                 }
             }
             ObservedSlotState::Entry(entry) | ObservedSlotState::ConfirmedEntry { entry, .. } => {
-                let lock_t_id_str = self.verify_outgoing_slot_entry(
+                let (lock_t_id_str, fp) = self.verify_outgoing_slot_entry_with_fingerprint(
                     identity,
                     &instance.voucher,
                     entry,
                     anchor_manifest,
                     pow_base_bits,
                 )?;
+                let valid_until = instance.voucher.valid_until.clone();
+                self.record_promoted_own_spend(fp, Some(&valid_until));
                 if !matches!(instance.status, VoucherStatus::Quarantined { .. }) {
                     self.update_voucher_status(&local_id, VoucherStatus::Archived);
                 }
@@ -414,6 +412,26 @@ impl Wallet {
         anchor_manifest: Option<&AnchorManifest>,
         pow_base_bits: u32,
     ) -> Result<String, VoucherCoreError> {
+        let (lock_t_id_str, _) = self.verify_outgoing_slot_entry_with_fingerprint(
+            identity,
+            voucher,
+            entry,
+            anchor_manifest,
+            pow_base_bits,
+        )?;
+        Ok(lock_t_id_str)
+    }
+
+    /// Verifies a Sync Lock `Entry` against a voucher's outgoing slot `k+1` (both Public and Stealth)
+    /// and returns `(child_lock_b58, TransactionFingerprint)` for immediate own-spend promotion (`#5`).
+    pub(crate) fn verify_outgoing_slot_entry_with_fingerprint(
+        &self,
+        identity: &UserIdentity,
+        voucher: &crate::models::voucher::Voucher,
+        entry: &humoco_proto::LockEntry,
+        anchor_manifest: Option<&AnchorManifest>,
+        pow_base_bits: u32,
+    ) -> Result<(String, crate::models::conflict::TransactionFingerprint), VoucherCoreError> {
         let anchor_id = voucher.layer2_anchor.ok_or_else(|| {
             VoucherCoreError::Validation(crate::error::ValidationError::SecurityViolation(
                 "offline N=0 voucher cannot reconcile Sync Lock entry".into(),
@@ -475,7 +493,7 @@ impl Wallet {
             ));
         }
         let voucher_secret = l2_gateway::extract_hop_aead_secret(voucher)?;
-        l2_gateway::verify_lock_entry_proof(
+        let pt = l2_gateway::verify_lock_entry_proof(
             entry,
             &anchor_id,
             &voucher_secret,
@@ -488,7 +506,19 @@ impl Wallet {
             expected_commitment_hash,
             voucher.non_redeemable_test_voucher,
         )?;
-        Ok(lock_t_id_str)
+        let genesis_del = voucher
+            .transactions
+            .first()
+            .and_then(|t| t.deletable_at.as_deref());
+        let fp = l2_gateway::build_fingerprint_from_verified_hop_payload(
+            &expected_ds_tag_bytes,
+            entry,
+            pt,
+            &expected_l2_voucher_id,
+            genesis_del,
+            &voucher.valid_until,
+        );
+        Ok((lock_t_id_str, fp))
     }
 
     /// Reconciles a historical hop (`hop_index < voucher.transactions.len()`) against an observed
@@ -684,6 +714,25 @@ impl Wallet {
                 expected_commitment_hash,
                 instance.voucher.non_redeemable_test_voucher,
             )?;
+            // #12: Heal missing L2 sidecar causality/root-sig caches on honest verified hop entries
+            // without overwriting existing finalized entries.
+            self.profile
+                .l2_causal_outputs
+                .entry(hop_tx.t_id.clone())
+                .or_insert_with(|| entry.causal_proof(anchor_id));
+            if hop_index == 0
+                && let Some(rms) = entry.root_mig_sig
+                && let Some(init_t_id) = instance
+                    .voucher
+                    .transactions
+                    .first()
+                    .map(|t| t.t_id.clone())
+            {
+                self.profile
+                    .l2_root_mig_sigs
+                    .entry(init_t_id)
+                    .or_insert_with(|| hex::encode(rms));
+            }
             if let Some((responded_matching, total_servers, threshold)) = confirmed_coverage
                 && let Err(reason) = self.verify_confirmed_empty_slot(
                     &instance.voucher,
@@ -756,6 +805,7 @@ impl Wallet {
         receipts: &[humoco_proto::LockReceipt],
         competing_entries: &[humoco_proto::LockEntry],
         trust_policy: l2_gateway::CheckoutTrustPolicy<'_>,
+        extra_excluded_pubs: &[humoco_proto::LockPubKey],
     ) -> Result<crate::models::layer2_api::L2ProcessingOutcome, VoucherCoreError> {
         let (local_id, instance) = {
             let (k, v) = self.find_voucher_instance_deterministic(voucher_id_or_local_id)?;
@@ -829,7 +879,9 @@ impl Wallet {
                 eval_receipts.extend(qc.receipts.clone());
             }
         }
-        let outcome = l2_gateway::evaluate_voucher_chain_checkout(
+        let excluded_set: std::collections::HashSet<humoco_proto::LockPubKey> =
+            extra_excluded_pubs.iter().copied().collect();
+        let outcome = l2_gateway::evaluate_voucher_chain_checkout_with_excluded(
             &instance.voucher,
             &resolved_manifest,
             &expected_hops,
@@ -838,6 +890,7 @@ impl Wallet {
             &eval_receipts,
             competing_entries,
             trust_policy,
+            (!excluded_set.is_empty()).then_some(&excluded_set),
         );
         match &outcome {
             crate::models::layer2_api::L2ProcessingOutcome::Confirmed {
@@ -860,9 +913,7 @@ impl Wallet {
                 let hop_map = l2_gateway::expected_hops_to_finalized_map(&expected_hops);
                 self.record_l2_finalized_hop_entries(init_t_id, &hop_map)?;
             }
-            crate::models::layer2_api::L2ProcessingOutcome::Quarantined { reason }
-                if is_pending_reconciliation || is_unfinalized_active =>
-            {
+            crate::models::layer2_api::L2ProcessingOutcome::Quarantined { reason } => {
                 let creator_mig_pub = Some(&resolved_manifest.authority.creator_mig_pub);
                 for (hop_idx, hop) in expected_hops.iter().enumerate() {
                     let Some(hop_tx) = instance.voucher.transactions.get(hop_idx) else {
@@ -910,14 +961,26 @@ impl Wallet {
                             | VoucherStatus::Expired
                     )
                 }) {
-                    let conflict_tx_id =
-                        instance.voucher.transactions.last().map(|t| t.t_id.clone());
-                    self.update_voucher_status(
+                    // #8: Anchor fallback conflict_tx_id to the earliest non-finalized hop (or init),
+                    // never unconditionally to `transactions.last()`.
+                    let fallback_tid = instance
+                        .voucher
+                        .transactions
+                        .iter()
+                        .enumerate()
+                        .find(|(pos, _)| !self.is_hop_locally_final(&instance.voucher, *pos))
+                        .or_else(|| {
+                            instance
+                                .voucher
+                                .transactions
+                                .first()
+                                .map(|init| (0usize, init))
+                        })
+                        .map(|(_, tx)| tx.t_id.clone());
+                    self.quarantine_voucher_preserving_earliest_hop(
                         &local_id,
-                        VoucherStatus::Quarantined {
-                            reason: reason.clone(),
-                            conflict_tx_id,
-                        },
+                        reason.clone(),
+                        fallback_tid.as_deref(),
                     );
                 }
             }

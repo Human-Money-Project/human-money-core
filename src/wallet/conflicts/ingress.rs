@@ -302,9 +302,30 @@ impl Wallet {
     ///
     /// Foreign gossip witness proofs never enter `proof_store`; they live strictly separated in
     /// `witness_proof_store` (`StorageTier::DeviceState`).
+    fn merge_unique_endorsements(
+        dst: &mut Option<Vec<crate::models::conflict::ResolutionEndorsement>>,
+        src: Option<&Vec<crate::models::conflict::ResolutionEndorsement>>,
+    ) {
+        let Some(src_list) = src else {
+            return;
+        };
+        if src_list.is_empty() {
+            return;
+        }
+        let target = dst.get_or_insert_with(Vec::new);
+        for end in src_list {
+            if !target.iter().any(|existing| {
+                existing.endorser_id == end.endorser_id
+                    && existing.endorser_signature == end.endorser_signature
+            }) {
+                target.push(end.clone());
+            }
+        }
+    }
+
     pub(crate) fn insert_proof_entry_with_cap(
         &mut self,
-        entry: crate::models::conflict::ProofStoreEntry,
+        mut entry: crate::models::conflict::ProofStoreEntry,
     ) {
         const MAX_PROOFS: usize = 1000;
 
@@ -365,6 +386,15 @@ impl Wallet {
 
         let fks = entry.proof.extract_fork_keys();
         let proof_id = entry.proof.proof_id.clone();
+        // #17c.5: Preserve any already-attached resolutions when promoting a witness proof into `proof_store`.
+        for witness in self.witness_proof_store.entries.iter().filter(|w| {
+            w.proof_id == proof_id || w.extract_fork_keys().iter().any(|fk| fks.contains(fk))
+        }) {
+            Self::merge_unique_endorsements(
+                &mut entry.proof.resolutions,
+                witness.resolutions.as_ref(),
+            );
+        }
         self.witness_proof_store.remove_matching(&proof_id, &fks);
         self.proof_store.proofs.insert(proof_id, entry);
     }
@@ -1313,17 +1343,18 @@ impl Wallet {
                         }
                     }
                 }
-                if !existing_local_override {
-                    let equivocated_slots = Self::apply_offline_resolution_and_collect(
-                        &mut self.voucher_store,
-                        &fp_candidates,
-                        &qc_protected_lids,
-                        &mut quarantined_events,
-                    );
-                    for (init_t_id, slot_hex) in equivocated_slots {
-                        if let Some(map) = self.profile.l2_finalized_hops.get_mut(&init_t_id) {
-                            map.remove(&slot_hex);
-                        }
+                // #16: Even when `existing_local_override` is true, Pool-2 equivocation MUST still
+                // quarantine equivocating protected branches and revoke `l2_finalized_hops`.
+                let equivocated_slots = Self::apply_offline_resolution_and_collect_with_mode(
+                    &mut self.voucher_store,
+                    &fp_candidates,
+                    &qc_protected_lids,
+                    &mut quarantined_events,
+                    existing_local_override,
+                );
+                for (init_t_id, slot_hex) in equivocated_slots {
+                    if let Some(map) = self.profile.l2_finalized_hops.get_mut(&init_t_id) {
+                        map.remove(&slot_hex);
                     }
                 }
             }
@@ -1840,9 +1871,19 @@ impl Wallet {
         proof.voucher_standard_uuid = voucher_standard_uuid;
         conflict_manager::resign_proof_of_double_spend(&mut proof, identity)?;
 
-        // If we already know the proof and have resolutions, adopt them!
+        // #17c.5: Adopt any existing resolutions from both `proof_store` and `witness_proof_store`
+        // so promotion/regeneration preserves prior witness endorsements cleanly.
         if let Some(existing_entry) = self.proof_store.proofs.get(&proof.proof_id) {
-            proof.resolutions = existing_entry.proof.resolutions.clone();
+            Self::merge_unique_endorsements(
+                &mut proof.resolutions,
+                existing_entry.proof.resolutions.as_ref(),
+            );
+        }
+        if let Some(witness_entry) = self.witness_proof_store.find_by_proof_id(&proof.proof_id) {
+            Self::merge_unique_endorsements(
+                &mut proof.resolutions,
+                witness_entry.resolutions.as_ref(),
+            );
         }
 
         Ok(Some(proof))
@@ -2239,17 +2280,19 @@ pub(crate) fn resolve_conflict_offline(
     voucher_store: &mut VoucherStore,
     fingerprints: &[crate::models::conflict::TransactionFingerprint],
 ) {
-    let _ = resolve_conflict_offline_with_protected(
+    let _ = resolve_conflict_offline_with_protected_mode(
         voucher_store,
         fingerprints,
         &std::collections::HashSet::new(),
+        false,
     );
 }
 
-pub(crate) fn resolve_conflict_offline_with_protected(
+pub(crate) fn resolve_conflict_offline_with_protected_mode(
     voucher_store: &mut VoucherStore,
     fingerprints: &[crate::models::conflict::TransactionFingerprint],
     qc_protected_lids: &std::collections::HashSet<String>,
+    skip_unless_equivocated: bool,
 ) -> Vec<(String, String)> {
     use crate::services::conflict_manager::{parse_rfc3339_nanos, strict_max_floor};
 
@@ -2509,7 +2552,9 @@ pub(crate) fn resolve_conflict_offline_with_protected(
         };
 
         drop(conflicting_txs);
-        if equivocated_finality || winner_id.is_some() {
+        if (!skip_unless_equivocated || equivocated_finality)
+            && (equivocated_finality || winner_id.is_some())
+        {
             for instance in voucher_store.vouchers.values_mut() {
                 if !equivocated_finality && qc_protected_lids.contains(&instance.local_instance_id)
                 {
@@ -2826,10 +2871,11 @@ mod block_3c_tests {
                 local_instance_id: lid.clone(),
             },
         );
-        resolve_conflict_offline_with_protected(
+        resolve_conflict_offline_with_protected_mode(
             &mut bob_wallet.voucher_store,
             &[fp_local, fp_foreign_540d],
             &std::collections::HashSet::new(),
+            false,
         );
         assert!(
             matches!(

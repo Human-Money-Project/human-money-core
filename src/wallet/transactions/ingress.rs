@@ -764,33 +764,23 @@ impl Wallet {
         Ok(tainted_slots)
     }
 
-    fn ingest_bundle_vouchers_and_emit_received(
+    fn ingest_bundle_vouchers(
         &mut self,
-        vouchers: Vec<crate::models::voucher::Voucher>,
+        vouchers: &[crate::models::voucher::Voucher],
         bundle_sender_id: &str,
         bundle_sender_profile_name: &Option<String>,
         identity: &UserIdentity,
         registry: &StandardRegistry,
-    ) -> Result<
-        (
-            super::types::TransferSummary,
-            Vec<String>,
-            Vec<super::types::InvolvedVoucherInfo>,
-        ),
-        VoucherCoreError,
-    > {
-        let mut summary_builder = super::types::TransferSummaryBuilder::default();
+    ) -> Result<(Vec<String>, Vec<super::types::InvolvedVoucherInfo>), VoucherCoreError> {
         let mut involved_vouchers = Vec::new();
         let mut involved_vouchers_details = Vec::new();
 
         // --- INGESTION PASS (Phase 2) ---
-        // Consumes the bundle's vouchers exactly once via `into_iter()`, adding them
-        // to the store and building the transfer summary. Uses cached standards.
-        for voucher in vouchers.into_iter() {
-            // CORRECTION: The `retain` logic was removed. It was the cause of
-            // failed double-spend detection, as it incorrectly removed one of the two
-            // conflicting voucher instances.
-            let local_id = Self::calculate_local_instance_id(&voucher, &identity.user_id)?;
+        // Ingests newly received vouchers as `Active` first; `transfer_summary` and
+        // `TransferReceived` events are finalized strictly AFTER conflict & L2 quarantine (#3)
+        // so quarantined forks/32x-fork bundles never report inflated received totals.
+        for voucher in vouchers {
+            let local_id = Self::calculate_local_instance_id(voucher, &identity.user_id)?;
 
             // Guard against same-t_id equivocations overwriting an existing instance
             // and never double-credit transfer_summary / TransferReceived on duplicate `local_id`.
@@ -802,7 +792,6 @@ impl Wallet {
             }
             self.add_voucher_instance(local_id.clone(), voucher.clone(), VoucherStatus::Active);
 
-            // --- TransferSummary logic ---
             involved_vouchers.push(local_id.clone());
 
             let standard_uuid = &voucher.voucher_standard.uuid;
@@ -814,26 +803,8 @@ impl Wallet {
                 crate::Error::Wallet(crate::error::WalletError::MissingTransactions)
             })?;
 
-            let display_currency = super::format_bff_name(
-                voucher
-                    .nominal_value
-                    .abbreviation
-                    .as_deref()
-                    .unwrap_or(&voucher.nominal_value.unit),
-                voucher.non_redeemable_test_voucher,
-            );
-
-            // Fungible currency units are summed; non-fungible items are counted as distinct certificates.
-            summary_builder.add_voucher_entry(
-                standard_uuid,
-                voucher.non_redeemable_test_voucher,
-                display_currency,
-                &last_tx.amount,
-                standard.immutable.features.balances_are_summable,
-            )?;
-
             involved_vouchers_details.push(super::types::InvolvedVoucherInfo {
-                local_instance_id: local_id.clone(),
+                local_instance_id: local_id,
                 voucher_id: voucher.voucher_id.clone(),
                 standard_uuid: standard_uuid.clone(),
                 standard_name: standard.immutable.identity.name.clone(),
@@ -859,6 +830,55 @@ impl Wallet {
             });
         }
 
+        Ok((involved_vouchers, involved_vouchers_details))
+    }
+
+    /// Computes `TransferSummary` and emits `TransferReceived` events strictly AFTER
+    /// conflict detection and L2 competing-entry quarantine (`#3`), excluding any quarantined
+    /// voucher instance while preserving `involved_vouchers_details` for history/audit linking.
+    fn finalize_received_summary_and_events(
+        &mut self,
+        involved_vouchers_details: &[super::types::InvolvedVoucherInfo],
+        bundle_sender_id: &str,
+        registry: &StandardRegistry,
+    ) -> Result<super::types::TransferSummary, VoucherCoreError> {
+        let mut summary_builder = super::types::TransferSummaryBuilder::default();
+        let mut received_events: Vec<(String, String, crate::models::wallet_event::EventBffData)> =
+            Vec::new();
+
+        for info in involved_vouchers_details {
+            let Some(inst) = self.voucher_store.vouchers.get(&info.local_instance_id) else {
+                continue;
+            };
+            if matches!(inst.status, VoucherStatus::Quarantined { .. }) {
+                continue;
+            }
+            let standard = registry.get(&info.standard_uuid).expect(
+                "Standard must have been validated and cached in registry; missing entry is a logic error",
+            );
+            summary_builder.add_voucher_entry(
+                &info.standard_uuid,
+                info.is_test_voucher,
+                info.display_currency.clone(),
+                &info.amount,
+                standard.immutable.features.balances_are_summable,
+            )?;
+            received_events.push((
+                info.local_instance_id.clone(),
+                info.voucher_id.clone(),
+                crate::models::wallet_event::EventBffData {
+                    display_currency: info.display_currency.clone(),
+                    amount: info.amount.clone(),
+                    is_test_voucher: info.is_test_voucher,
+                    counterparty_id: info
+                        .counterparty_id
+                        .clone()
+                        .or_else(|| Some(bundle_sender_id.to_string())),
+                    counterparty_name: info.counterparty_name.clone(),
+                },
+            ));
+        }
+
         // [INTENTIONAL DESIGN REQUIREMENT: HOP-BY-HOP OFFLINE FORENSICS IN STEALTH MODE]
         // In Stealth Mode, the public voucher transaction chain (`voucher.transactions`) is anonymized
         // to protect user privacy against third parties and subsequent chain hops.
@@ -867,38 +887,23 @@ impl Wallet {
         // This hop-by-hop traceability (A -> B -> C) is the ONLY mechanism to resolve offline double-spends
         // and hold fraudsters accountable. Since this ledger is encrypted at rest (PBKDF2 + ChaCha20-Poly1305)
         // and protected by `WalletSeal`, it never leaks across the network.
-        // Generate TransferReceived events for each successfully received voucher.
-        for info in &involved_vouchers_details {
-            let bff_data = crate::models::wallet_event::EventBffData {
-                display_currency: info.display_currency.clone(),
-                amount: info.amount.clone(),
-                is_test_voucher: info.is_test_voucher,
-                counterparty_id: info
-                    .counterparty_id
-                    .clone()
-                    .or_else(|| Some(bundle_sender_id.to_string())),
-                counterparty_name: info.counterparty_name.clone(),
-            };
+        for (local_id, voucher_id, bff_data) in received_events {
             self.emit_event(
                 crate::models::wallet_event::WalletEventType::TransferReceived,
-                &info.local_instance_id,
-                &info.voucher_id,
+                &local_id,
+                &voucher_id,
                 bff_data,
             );
         }
 
-        Ok((
-            summary_builder.build(),
-            involved_vouchers,
-            involved_vouchers_details,
-        ))
+        Ok(summary_builder.build())
     }
 
     fn run_ingress_conflict_detection_and_quarantine(
         &mut self,
         identity: &UserIdentity,
         archive: Option<&FileVoucherArchive>,
-        involved_vouchers: &[String],
+        _involved_vouchers: &[String],
         delta: &crate::wallet::conflicts::ReceivedFingerprintDelta,
     ) -> Result<crate::wallet::DoubleSpendCheckResult, VoucherCoreError> {
         let mut check_result = conflict_manager::check_for_double_spend_with_witnesses(
@@ -1000,23 +1005,6 @@ impl Wallet {
         // gossip/proof caches into sealed `own_fingerprints` (preserving `Quarantined`).
         self.promote_verified_own_spends_from_caches(identity);
 
-        // Transition clean terminal `redeem`/`claim` vouchers to `Archived` strictly AFTER
-        // conflict detection & quarantine have run, so double-spent `redeem`/`claim` items
-        // stay `Quarantined` while valid re-spendable creator returns (`t_type == "transfer"`)
-        // remain `Active`.
-        for local_id in involved_vouchers {
-            if let Some(inst) = self.voucher_store.vouchers.get(local_id)
-                && matches!(inst.status, VoucherStatus::Active)
-                && inst
-                    .voucher
-                    .transactions
-                    .iter()
-                    .any(|tx| tx.t_type == "redeem" || tx.t_type == "claim")
-            {
-                self.update_voucher_status(local_id, VoucherStatus::Archived);
-            }
-        }
-
         // Record emitted VoucherQuarantined events into pending_events.
         for (local_id, voucher_id, bff_data) in quarantined_events {
             self.emit_event(
@@ -1056,6 +1044,7 @@ impl Wallet {
             force_accept,
             &[],
             None,
+            &[],
         )
     }
 
@@ -1071,6 +1060,7 @@ impl Wallet {
         force_accept: bool,
         extra_l2_qcs: &[humoco_proto::QuorumCertificate],
         extra_finalized: Option<&super::conflicts::ExtraL2FinalizedMap>,
+        extra_competing_entries: &[(crate::models::layer2_api::LockEntry, u32)],
     ) -> Result<ProcessBundleResult, VoucherCoreError> {
         if container_bytes.len() > bundle_processor::MAX_CONTAINER_BYTES {
             return Err(VoucherCoreError::Validation(
@@ -1128,7 +1118,7 @@ impl Wallet {
             )?;
         }
 
-        // Take ownership of gossip data and capture metadata before consuming `bundle.vouchers`.
+        // Take ownership of gossip data and capture metadata before ingesting vouchers.
         let forwarded_fingerprints = std::mem::take(&mut bundle.forwarded_fingerprints);
         let quarantine_pairs = std::mem::take(&mut bundle.quarantine_pairs);
         let received_vouchers = bundle.vouchers.clone();
@@ -1136,14 +1126,13 @@ impl Wallet {
         let bundle_sender_profile_name = bundle.sender_profile_name.clone();
         let header = bundle.to_header(TransactionDirection::Received);
 
-        let (transfer_summary, involved_vouchers, involved_vouchers_details) = self
-            .ingest_bundle_vouchers_and_emit_received(
-                bundle.vouchers,
-                &bundle_sender_id,
-                &bundle_sender_profile_name,
-                identity,
-                registry,
-            )?;
+        let (involved_vouchers, involved_vouchers_details) = self.ingest_bundle_vouchers(
+            &bundle.vouchers,
+            &bundle_sender_id,
+            &bundle_sender_profile_name,
+            identity,
+            registry,
+        )?;
 
         // Commit validated L2 sidecars and Pool-2 finality after voucher ingestion so incoming
         // vouchers' frontier slots are protected and Pool-2 finality precedes conflict resolution.
@@ -1183,6 +1172,44 @@ impl Wallet {
             archive,
             &involved_vouchers,
             &delta,
+        )?;
+
+        for (competing_entry, entry_pow_bits) in extra_competing_entries {
+            match self.verify_and_apply_competing_l2_entry_on_bundle(
+                identity,
+                &bundle,
+                competing_entry,
+                *entry_pow_bits,
+            ) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(VoucherCoreError::Validation(
+                        ValidationError::InvalidL2Proof,
+                    ));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        // Transition clean terminal `redeem`/`claim` vouchers to `Archived` strictly AFTER
+        // both offline conflict detection and L2 competing-entry quarantine have run (#3).
+        for local_id in &involved_vouchers {
+            if let Some(inst) = self.voucher_store.vouchers.get(local_id)
+                && matches!(inst.status, VoucherStatus::Active)
+                && inst
+                    .voucher
+                    .transactions
+                    .iter()
+                    .any(|tx| tx.t_type == "redeem" || tx.t_type == "claim")
+            {
+                self.update_voucher_status(local_id, VoucherStatus::Archived);
+            }
+        }
+
+        let transfer_summary = self.finalize_received_summary_and_events(
+            &involved_vouchers_details,
+            &bundle_sender_id,
+            registry,
         )?;
 
         Ok(ProcessBundleResult {

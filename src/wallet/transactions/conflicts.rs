@@ -3,7 +3,6 @@ use crate::models::profile::{FinalizedHopEntry, UserIdentity};
 use crate::models::voucher::Voucher;
 use crate::services::conflict_manager::{self, parse_rfc3339_nanos, strict_max_floor};
 use crate::wallet::Wallet;
-use crate::wallet::conflicts::resolve_conflict_offline_with_protected;
 use crate::wallet::instance::{VoucherInstance, VoucherStatus};
 use std::collections::{HashMap, HashSet};
 
@@ -53,6 +52,24 @@ pub(crate) fn compute_local_proof_deletable_at(
         .to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
 }
 
+pub(crate) fn is_quarantinable_status_for_conflict(
+    status: &VoucherStatus,
+    voucher: &Voucher,
+) -> bool {
+    matches!(
+        status,
+        VoucherStatus::Active
+            | VoucherStatus::Expired
+            | VoucherStatus::PendingReconciliation { .. }
+            | VoucherStatus::Endorsed { .. }
+            | VoucherStatus::Quarantined { .. }
+    ) || (matches!(status, VoucherStatus::Archived)
+        && voucher
+            .transactions
+            .iter()
+            .any(|tx| tx.t_type == "redeem" || tx.t_type == "claim"))
+}
+
 /// Transitions `inst` into `VoucherStatus::Quarantined` while preserving the earliest conflicting
 /// hop's `conflict_tx_id` if already quarantined. Returns `true` iff `inst` transitioned from a
 /// non-Quarantined status to `Quarantined` (caller should emit `VoucherQuarantined`).
@@ -91,6 +108,25 @@ pub(crate) fn quarantine_instance_preserving_earliest_hop(
             };
             true
         }
+    }
+}
+
+impl Wallet {
+    /// Transitions voucher `local_id` into `Quarantined` preserving the earliest conflicting hop
+    /// when its status allows conflict quarantine (#8).
+    pub(crate) fn quarantine_voucher_preserving_earliest_hop(
+        &mut self,
+        local_id: &str,
+        reason: String,
+        new_conflict_tx_id: Option<&str>,
+    ) -> bool {
+        let Some(inst) = self.voucher_store.vouchers.get_mut(local_id) else {
+            return false;
+        };
+        if !is_quarantinable_status_for_conflict(&inst.status, &inst.voucher) {
+            return false;
+        }
+        quarantine_instance_preserving_earliest_hop(inst, reason, new_conflict_tx_id)
     }
 }
 
@@ -280,6 +316,7 @@ impl Wallet {
         competing_fp: crate::models::conflict::TransactionFingerprint,
         hop_tx: &crate::models::voucher::Transaction,
         voucher: &Voucher,
+        skip_local_id: Option<&str>,
         identity: &UserIdentity,
     ) {
         let ds_tag_str = competing_fp.ds_tag.clone();
@@ -296,7 +333,9 @@ impl Wallet {
             .vouchers
             .iter()
             .filter_map(|(lid, inst)| {
-                if inst.voucher.non_redeemable_test_voucher != is_test {
+                if skip_local_id.is_some_and(|skip| skip == lid.as_str())
+                    || inst.voucher.non_redeemable_test_voucher != is_test
+                {
                     return None;
                 }
                 let matched_tid =
@@ -592,6 +631,7 @@ impl Wallet {
                 competing_fp,
                 hop_tx,
                 voucher,
+                skip_local_id,
                 identity,
             );
         }
@@ -1163,36 +1203,62 @@ impl Wallet {
         self.assert_no_upstream_conflict_with_context(voucher, extra_finalized, None)
     }
 
-    pub(crate) fn assert_no_upstream_conflict_with_context(
+    /// Returns the earliest conflicting transaction `t_id` on `voucher` referenced by an
+    /// unresolved, non-overridden double-spend proof or proven Live pair (`#8`).
+    pub(crate) fn find_earliest_upstream_conflict_tx_id(
+        &self,
+        voucher: &Voucher,
+    ) -> Option<String> {
+        self.find_earliest_upstream_conflict_tx_id_with_context(voucher, None, None)
+    }
+
+    pub(crate) fn find_earliest_upstream_conflict_tx_id_with_context(
         &self,
         voucher: &Voucher,
         extra_finalized: Option<&ExtraL2FinalizedMap>,
         staged_sidecars: Option<StagedL2CausalContext<'_>>,
-    ) -> Result<(), VoucherCoreError> {
+    ) -> Option<String> {
         let all_proofs = self.all_conflict_proofs();
         let overridden_keys: HashSet<crate::models::conflict::ForkKey> = all_proofs
             .iter()
             .filter(|(overridden, _)| *overridden)
             .flat_map(|(_, proof)| proof.extract_fork_keys())
             .collect();
-        let has_blocking_proof = all_proofs.into_iter().any(|(local_override, proof)| {
-            let matches_voucher = !local_override
-                && voucher.transactions.iter().any(|tx| {
-                    conflict_manager::tx_matches_proof_fork(
-                        tx,
-                        voucher.non_redeemable_test_voucher,
-                        proof,
-                    )
-                });
-            matches_voucher
-                && !self.is_local_surviving_winner_with_context(
-                    voucher,
+
+        let mut earliest: Option<(usize, String)> = None;
+        let mut record_hop = |pos: usize, t_id: &str| {
+            if earliest
+                .as_ref()
+                .is_none_or(|(best_pos, _)| pos < *best_pos)
+            {
+                earliest = Some((pos, t_id.to_string()));
+            }
+        };
+
+        for (local_override, proof) in all_proofs {
+            if local_override {
+                continue;
+            }
+            let Some((pos, tx)) = voucher.transactions.iter().enumerate().find(|(_, tx)| {
+                conflict_manager::tx_matches_proof_fork(
+                    tx,
+                    voucher.non_redeemable_test_voucher,
                     proof,
-                    extra_finalized,
-                    staged_sidecars,
                 )
-        });
-        let has_blocking_live_pair = self.gossip_cache.proven_live_pairs.iter().any(|pair| {
+            }) else {
+                continue;
+            };
+            if !self.is_local_surviving_winner_with_context(
+                voucher,
+                proof,
+                extra_finalized,
+                staged_sidecars,
+            ) {
+                record_hop(pos, &tx.t_id);
+            }
+        }
+
+        for pair in &self.gossip_cache.proven_live_pairs {
             let [fp_a, fp_b] = pair;
             let pair_fk = crate::models::conflict::ForkKey::from_fingerprint(fp_a);
             if !pair_fk.is_valid_spend_key()
@@ -1202,26 +1268,46 @@ impl Wallet {
                 || !conflict_manager::verify_fingerprint_signature(fp_a)
                 || !conflict_manager::verify_fingerprint_signature(fp_b)
             {
-                return false;
+                continue;
             }
-            let matches_voucher = voucher.transactions.iter().any(|tx| {
+            let Some((pos, tx)) = voucher.transactions.iter().enumerate().find(|(_, tx)| {
                 conflict_manager::tx_matches_fork_key(
                     tx,
                     voucher.non_redeemable_test_voucher,
                     &pair_fk,
                 )
-            });
-            matches_voucher
-                && !self.is_local_surviving_winner_for_fork_with_context(
-                    voucher,
-                    &pair_fk,
-                    &[],
-                    pair,
-                    extra_finalized,
-                    staged_sidecars,
-                )
-        });
-        if has_blocking_proof || has_blocking_live_pair {
+            }) else {
+                continue;
+            };
+            if !self.is_local_surviving_winner_for_fork_with_context(
+                voucher,
+                &pair_fk,
+                &[],
+                pair,
+                extra_finalized,
+                staged_sidecars,
+            ) {
+                record_hop(pos, &tx.t_id);
+            }
+        }
+
+        earliest.map(|(_, tid)| tid)
+    }
+
+    pub(crate) fn assert_no_upstream_conflict_with_context(
+        &self,
+        voucher: &Voucher,
+        extra_finalized: Option<&ExtraL2FinalizedMap>,
+        staged_sidecars: Option<StagedL2CausalContext<'_>>,
+    ) -> Result<(), VoucherCoreError> {
+        if self
+            .find_earliest_upstream_conflict_tx_id_with_context(
+                voucher,
+                extra_finalized,
+                staged_sidecars,
+            )
+            .is_some()
+        {
             return Err(VoucherCoreError::VoucherInQuarantine);
         }
         Ok(())
@@ -1236,6 +1322,22 @@ impl Wallet {
         fingerprints: &[crate::models::conflict::TransactionFingerprint],
         qc_protected_lids: &HashSet<String>,
         quarantined_events: &mut Vec<(String, String, crate::models::wallet_event::EventBffData)>,
+    ) -> Vec<(String, String)> {
+        Self::apply_offline_resolution_and_collect_with_mode(
+            voucher_store,
+            fingerprints,
+            qc_protected_lids,
+            quarantined_events,
+            false,
+        )
+    }
+
+    pub(in crate::wallet) fn apply_offline_resolution_and_collect_with_mode(
+        voucher_store: &mut crate::models::profile::VoucherStore,
+        fingerprints: &[crate::models::conflict::TransactionFingerprint],
+        qc_protected_lids: &HashSet<String>,
+        quarantined_events: &mut Vec<(String, String, crate::models::wallet_event::EventBffData)>,
+        skip_unless_equivocated: bool,
     ) -> Vec<(String, String)> {
         let pre_statuses: HashMap<String, VoucherStatus> = voucher_store
             .vouchers
@@ -1260,7 +1362,12 @@ impl Wallet {
             .collect();
 
         let equivocated_slots =
-            resolve_conflict_offline_with_protected(voucher_store, fingerprints, qc_protected_lids);
+            crate::wallet::conflicts::resolve_conflict_offline_with_protected_mode(
+                voucher_store,
+                fingerprints,
+                qc_protected_lids,
+                skip_unless_equivocated,
+            );
 
         for (lid, prev_status) in pre_statuses {
             if let Some(inst) = voucher_store.vouchers.get(&lid)

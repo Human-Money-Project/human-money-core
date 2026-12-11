@@ -259,7 +259,7 @@ mod tests {
         service
             .get_unlocked_mut_for_test()
             .0
-            .rebuild_derived_stores()
+            .scan_and_rebuild_fingerprints()
             .expect("Rebuild on empty wallet should not fail");
 
         // Check state afterwards

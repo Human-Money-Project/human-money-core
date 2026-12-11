@@ -1459,6 +1459,7 @@ fn wave3_f7_restored_own_split_change_requires_full_nn_entry_before_unlock() {
             &trusted_keys,
             &trusted_keys,
             &[],
+            &[],
             Some("pw-restored"),
         )
         .unwrap();
@@ -1568,7 +1569,7 @@ fn wave3_f7_intent_nn_receipts_record_l2_finalized_hops() {
             Some(pw),
         )
         .unwrap();
-    assert!(equiv_no_policy.is_none());
+    assert!(equiv_no_policy.is_empty());
     assert!(matches!(
         term_no_policy,
         Some(IntentTerminalResolution::Confirmed { .. })
@@ -1600,7 +1601,7 @@ fn wave3_f7_intent_nn_receipts_record_l2_finalized_hops() {
             Some(pw),
         )
         .unwrap();
-    assert!(equiv_full.is_none());
+    assert!(equiv_full.is_empty());
     assert!(matches!(
         term_full,
         Some(IntentTerminalResolution::Confirmed { .. })
@@ -2083,7 +2084,7 @@ fn wave3_f12_record_intent_server_receipts_accepts_pow0_competing_entry() {
             Some(pw),
         )
         .unwrap();
-    assert!(equiv.is_none());
+    assert!(equiv.is_empty());
     assert!(
         matches!(term, Some(IntentTerminalResolution::Conflicted { .. })),
         "#12: Competing entry with PoW = 0 must be accepted and resolve intent as Conflicted, got: {term:?}"

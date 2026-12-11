@@ -1317,6 +1317,7 @@ fn b_11_receive_bundle_merges_bundle_manifest_before_green_receipt_eval() {
         base_trusted_servers: &[],
         independently_pinned_creator_keys: &[],
         trusted_guarantor_ids: &[],
+        extra_excluded_pubs: &[],
     };
     let ev = ReceiveL2Evidence {
         green_checkouts: &[gc],

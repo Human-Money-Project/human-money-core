@@ -366,19 +366,21 @@ impl Wallet {
 
         // #4 (Law 4): Self-heal non-terminal `Expired` vouchers if the system clock
         // returned from an earlier moderate forward jump before actual `valid_until`.
-        let healed_local_ids: Vec<String> =
-            self.voucher_store
-                .vouchers
-                .iter()
-                .filter(|(_, instance)| {
-                    matches!(instance.status, VoucherStatus::Expired)
-                        && !instance.voucher.is_expired(Some(&now_str))
-                        && !instance.voucher.transactions.last().is_some_and(|tx| {
-                            matches!(tx.t_type.as_str(), "redeem" | "split_redeem")
-                        })
-                })
-                .map(|(local_id, _)| local_id.clone())
-                .collect();
+        let healed_local_ids: Vec<String> = self
+            .voucher_store
+            .vouchers
+            .iter()
+            .filter(|(_, instance)| {
+                matches!(instance.status, VoucherStatus::Expired)
+                    && !instance.voucher.is_expired(Some(&now_str))
+                    && !instance
+                        .voucher
+                        .transactions
+                        .last()
+                        .is_some_and(|tx| matches!(tx.t_type.as_str(), "redeem" | "claim"))
+            })
+            .map(|(local_id, _)| local_id.clone())
+            .collect();
         for local_id in healed_local_ids {
             if let Some(instance) = self.voucher_store.vouchers.get_mut(&local_id) {
                 instance.status = VoucherStatus::Active;

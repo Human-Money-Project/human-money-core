@@ -427,6 +427,9 @@ fn release_lock_at(lock_file_path: &Path) -> Result<(), StorageError> {
 /// holder is never removed; stale/unparseable locks are cleaned up so crash
 /// recovery keeps working.
 pub(crate) fn release_lock(storage: &FileStorage) -> Result<(), StorageError> {
+    if has_active_session_lock(&get_canonical_path(storage)) {
+        return Ok(());
+    }
     release_lock_at(storage.get_lock_file_path())
 }
 

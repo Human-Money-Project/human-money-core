@@ -190,7 +190,7 @@ impl AppService {
         conflicting_entries: &[LockEntry],
         now_ms: u64,
         password: Option<&str>,
-    ) -> Result<(Option<IntentTerminalResolution>, Option<EquivocationProof>), Error> {
+    ) -> Result<(Option<IntentTerminalResolution>, Vec<EquivocationProof>), Error> {
         self.record_intent_server_receipts_with_trust_policy(
             local_id,
             expected_nonce,
@@ -214,7 +214,7 @@ impl AppService {
         trust_policy: Option<crate::models::l2_intent::IntentCheckoutTrustPolicy>,
         now_ms: u64,
         password: Option<&str>,
-    ) -> Result<(Option<IntentTerminalResolution>, Option<EquivocationProof>), Error> {
+    ) -> Result<(Option<IntentTerminalResolution>, Vec<EquivocationProof>), Error> {
         self.require_access_mode(crate::storage::AccessMode::ReceiveOnly, password)?;
         if *expected_nonce == [0u8; 32] {
             return Err(invalid("expected_nonce must be non-zero"));
@@ -232,7 +232,10 @@ impl AppService {
                         | IntentTerminalResolution::AbandonedByUser { .. }
                 )
             ) {
-                return TransactionOutcome::Abort((intent_snapshot.terminal_resolution, None));
+                return TransactionOutcome::Abort((
+                    intent_snapshot.terminal_resolution,
+                    Vec::new(),
+                ));
             }
             let anchor_hex = hex::encode(intent_snapshot.anchor_id);
             if let Some(cached) = wallet.profile.l2_anchor_manifests.get(&anchor_hex) {
@@ -383,17 +386,43 @@ impl AppService {
             combined.extend(intent_snapshot.mismatched_first_write_receipts.iter().cloned());
             combined.extend(valid_incoming);
 
-            // Keep cross-retry equivocation detection intact to return EquivocationProof to the host
-            // (so the app can ban offending servers), but never quarantine the honest sender's
+            let init_t_id_for_qc = resolved_inst_opt
+                .as_ref()
+                .and_then(|inst| inst.voucher.transactions.first())
+                .map(|t| t.t_id.clone())
+                .or_else(|| {
+                    intent_snapshot
+                        .entries
+                        .first()
+                        .filter(|e| e.depth == 0)
+                        .map(|e| bs58::encode(e.child_lock).into_string())
+                });
+
+            let mut equiv_scan_receipts = combined.clone();
+            if let Some(ref init_t_id) = init_t_id_for_qc
+                && let Some(qcs) = wallet.profile.l2_quorum_certificates.get(init_t_id)
+            {
+                for qc in qcs {
+                    equiv_scan_receipts.extend(qc.receipts.iter().cloned());
+                }
+            }
+
+            // Keep cross-retry equivocation detection intact to return EquivocationProofs to the host
+            // (so the app can ban offending servers), while never quarantining the honest sender's
             // change or mark the intent Conflicted unless a real L1 competing entry verifies.
-            // #M5 / #2: Exclude self-equivocating server keys individually across (lock_pub, bucket, slot, rev).
-            let equiv_proof = l2_gateway::detect_equivocation(&combined);
+            // #M5 / #2: Scan both intent receipts and stored QCs for bucket-scoped equivocations.
+            let equiv_proofs = l2_gateway::collect_equivocation_proofs_for_anchor(
+                &intent_snapshot.anchor_id,
+                &equiv_scan_receipts,
+            );
             let mut equivocating_pubs: HashSet<humoco_proto::LockPubKey> = intent_snapshot
                 .excluded_equivocating_pubs
                 .iter()
                 .copied()
                 .collect();
-            equivocating_pubs.extend(l2_gateway::detect_all_equivocations(&combined));
+            for proof in &equiv_proofs {
+                equivocating_pubs.insert(proof.receipt_a.lock_pub);
+            }
 
             let ancestor_hop_is_confirmed_for_intent =
                 |wallet: &crate::wallet::Wallet,
@@ -560,6 +589,7 @@ impl AppService {
                     intent_mut.mismatched_first_write_receipts.clear();
                     intent_mut.conflict_seen_receipts = retained_conflict_seen;
                     intent_mut.excluded_equivocating_pubs = excluded_sorted;
+                    intent_mut.created_change_local_id = None;
                     intent_mut.terminal_resolution = Some(res.clone());
                 }
                 let quarantine_for_conflict =
@@ -675,7 +705,31 @@ impl AppService {
                         identity,
                     );
                 }
-                return TransactionOutcome::Commit((Some(res), equiv_proof));
+                // #11: Never leave an unfinalized split-change voucher `Active` on a Conflicted
+                // intent when its status was neither Quarantined nor Archived.
+                if let Some(change_id) = &intent_snapshot.created_change_local_id
+                    && let Some(change_inst) = wallet.voucher_store.vouchers.get(change_id)
+                    && !matches!(
+                        change_inst.status,
+                        crate::wallet::instance::VoucherStatus::Quarantined { .. }
+                            | crate::wallet::instance::VoucherStatus::Archived
+                    )
+                    && !(0..change_inst.voucher.transactions.len())
+                        .all(|pos| wallet.is_hop_locally_final(&change_inst.voucher, pos))
+                    && let Some(restore_status) =
+                        crate::wallet::instance::PendingRestoreStatus::from_restorable_status(
+                            &change_inst.status,
+                        )
+                {
+                    wallet.update_voucher_status(
+                        change_id,
+                        crate::wallet::instance::VoucherStatus::PendingReconciliation {
+                            has_l2_anchor: true,
+                            restore_status,
+                        },
+                    );
+                }
+                return TransactionOutcome::Commit((Some(res), equiv_proofs));
             }
 
             // Dedup receipts per (lock_pub, slot) for the active manifest revision and active
@@ -724,17 +778,6 @@ impl AppService {
                 None
             };
 
-            let init_t_id_for_qc = resolved_inst_opt
-                .as_ref()
-                .and_then(|inst| inst.voucher.transactions.first())
-                .map(|t| t.t_id.clone())
-                .or_else(|| {
-                    intent_snapshot
-                        .entries
-                        .first()
-                        .filter(|e| e.depth == 0)
-                        .map(|e| bs58::encode(e.child_lock).into_string())
-                });
             if let Some(init_t_id) = init_t_id_for_qc {
                 if let Err(err) = wallet.merge_and_prune_l2_receipts(
                     &init_t_id,
@@ -745,8 +788,11 @@ impl AppService {
                 ) {
                     return TransactionOutcome::Rollback(err);
                 }
-                // #9: Only promote Pool 2 (`l2_finalized_hops`) when an explicit trust policy is
-                // provided AND full-chain evaluation (0..=k) passes `Confirmed` under that policy.
+                // #9 / #2: Only promote Pool 2 (`l2_finalized_hops`) when an explicit trust policy
+                // is provided AND full-chain evaluation (0..=k) passes `Confirmed` under that
+                // policy; evaluate unfiltered `equiv_scan_receipts` + `retained_conflict_seen` so
+                // cross-revision competing quorums remain visible before `equivocating_pubs`
+                // exclusion applies to active Green-Rule counts.
                 if terminal.is_some()
                     && let Some(ref tp) = trust_policy
                     && let Some(active_inst) = intent_snapshot
@@ -777,19 +823,8 @@ impl AppService {
                         Ok(h) => h,
                         Err(e) => return TransactionOutcome::Rollback(e),
                     };
-                    let mut eval_receipts = deduped.clone();
-                    eval_receipts.extend(retained_mismatched.iter().cloned());
+                    let mut eval_receipts = equiv_scan_receipts;
                     eval_receipts.extend(retained_conflict_seen.iter().cloned());
-                    if let Some(qcs) = wallet.profile.l2_quorum_certificates.get(&init_t_id) {
-                        for qc in qcs {
-                            eval_receipts.extend(
-                                qc.receipts
-                                    .iter()
-                                    .filter(|r| !equivocating_pubs.contains(&r.lock_pub))
-                                    .cloned(),
-                            );
-                        }
-                    }
                     let checkout_policy = l2_gateway::CheckoutTrustPolicy {
                         merchant_id: &identity.user_id,
                         base_trusted_keys: &tp.base_trusted_keys,
@@ -831,7 +866,7 @@ impl AppService {
                 intent_mut.excluded_equivocating_pubs = excluded_sorted;
                 intent_mut.terminal_resolution = terminal.clone();
             }
-            TransactionOutcome::Commit((terminal, equiv_proof))
+            TransactionOutcome::Commit((terminal, equiv_proofs))
         })
     }
 
@@ -1169,7 +1204,7 @@ mod tests {
             .record_intent_server_receipts(&local_id, &nonce1, &[r0], &[], now_ms, Some("pw"))
             .unwrap();
         assert!(term1.is_none());
-        assert!(eq1.is_none());
+        assert!(eq1.is_empty());
         assert_eq!(app.unresolved_l2_send_intents().unwrap().len(), 1);
 
         // Missing server requests returns S1 and S2; 2nd server reaches quorum Q=2 -> Confirmed!
@@ -1194,7 +1229,7 @@ mod tests {
             term2,
             Some(IntentTerminalResolution::Confirmed { .. })
         ));
-        assert!(eq2.is_none());
+        assert!(eq2.is_empty());
         assert!(app.unresolved_l2_send_intents().unwrap().is_empty());
 
         // Remaining server S2 is still selectable if best-effort delivery continues.
@@ -1264,8 +1299,8 @@ mod tests {
             term.is_none(),
             "lying server equivocation without competing L1 entry must not mark intent Conflicted"
         );
-        let proof = eq.expect("must return EquivocationProof");
-        assert_eq!(proof.verify().unwrap(), keys[0].verifying_key().to_bytes());
+        assert_eq!(eq.len(), 1, "must return EquivocationProof");
+        assert_eq!(eq[0].verify().unwrap(), keys[0].verifying_key().to_bytes());
     }
 
     #[test]
@@ -1731,7 +1766,7 @@ mod tests {
             .record_intent_server_receipts(&local_id, &nonce1, &[r0], &[], now_ms, Some("pw"))
             .unwrap();
         assert!(term1.is_none());
-        assert!(eq1.is_none());
+        assert!(eq1.is_empty());
         assert!(
             !app.pending_l2_send_intent(&local_id)
                 .unwrap()
@@ -1783,7 +1818,7 @@ mod tests {
             matches!(term2, Some(IntentTerminalResolution::Confirmed { .. })),
             "2/3 quorum must confirm intent: {term2:?}"
         );
-        assert!(eq2.is_none());
+        assert!(eq2.is_empty());
         assert!(
             app.pending_l2_send_intent(&local_id)
                 .unwrap()
@@ -2341,7 +2376,7 @@ mod tests {
             )
             .unwrap();
         assert!(
-            term_a.is_none() && equiv_a.is_none(),
+            term_a.is_none() && equiv_a.is_empty(),
             "#12: Unverified ConflictSeen must not resolve Conflicted"
         );
         app.with_wallet(|w| {
@@ -2394,7 +2429,7 @@ mod tests {
             .unwrap();
         assert!(
             !matches!(term_b, Some(IntentTerminalResolution::Conflicted { .. }))
-                && equiv_b.is_none(),
+                && equiv_b.is_empty(),
             "#12(b): Forged competing entry must not quarantine or mark Conflicted"
         );
         app.with_wallet(|w| {
@@ -3297,7 +3332,7 @@ mod tests {
         let (term, eq) = app
             .record_intent_server_receipts(&local_id, &nonce, &rev2_receipts, &[], 200, Some("pw"))
             .unwrap();
-        assert!(eq.is_none());
+        assert!(eq.is_empty());
         assert!(matches!(
             term,
             Some(IntentTerminalResolution::Confirmed { .. })
@@ -3706,7 +3741,7 @@ mod tests {
             )
             .unwrap();
         assert!(
-            eq_opt.is_some(),
+            !eq_opt.is_empty(),
             "M5: self-equivocation proof for malicious server keys[2] must still be returned"
         );
         assert!(

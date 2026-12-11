@@ -116,6 +116,25 @@ fn fsync_dir(_dir: &Path) -> Result<(), StorageError> {
     Ok(())
 }
 
+static ARCHIVE_PROCESS_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[cfg(not(target_arch = "wasm32"))]
+const ARCHIVE_LOCK_FILE_NAME: &str = ".archive.lock";
+
+struct ArchiveOpGuard<'a> {
+    _proc_guard: std::sync::MutexGuard<'a, ()>,
+    #[cfg(not(target_arch = "wasm32"))]
+    lock_file: Option<fs::File>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for ArchiveOpGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(file) = self.lock_file.take() {
+            let _ = file.unlock();
+        }
+    }
+}
+
 /// Reads an archive file strictly from a non-symlink regular file with an
 /// explicit upper size bound so symlinks or oversized files cannot exhaust memory.
 fn read_archive_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, StorageError> {
@@ -278,9 +297,7 @@ impl FileVoucherArchive {
         }
     }
 
-    /// Encrypts `plaintext` (canonical voucher JSON) into a JSON envelope
-    /// value according to the configured key source.
-    fn seal_record(&self, plaintext: &[u8]) -> Result<serde_json::Value, StorageError> {
+    fn validate_key_source(&self) -> Result<(), StorageError> {
         // Empty credential guard (HMSEC-SA05-10): an empty password yields a
         // fully deterministic PBKDF2("") key that any offline scanner can
         // reconstruct from the public envelope format; an all-zero raw key is
@@ -297,6 +314,13 @@ impl FileVoucherArchive {
             }
             _ => {}
         }
+        Ok(())
+    }
+
+    /// Encrypts `plaintext` (canonical voucher JSON) into a JSON envelope
+    /// value according to the configured key source.
+    fn seal_record(&self, plaintext: &[u8]) -> Result<serde_json::Value, StorageError> {
+        self.validate_key_source()?;
 
         match &self.key_source {
             ArchiveKeySource::Password(password) => {
@@ -910,12 +934,79 @@ impl FileVoucherArchive {
         publish
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+    fn acquire_archive_lock(
+        &self,
+        create_if_missing: bool,
+    ) -> Result<ArchiveOpGuard<'_>, StorageError> {
+        let proc_guard = ARCHIVE_PROCESS_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        #[cfg(not(target_arch = "wasm32"))]
+        let lock_file = {
+            if create_if_missing {
+                create_dir_all_restricted(&self.archive_directory)?;
+            } else {
+                match fs::symlink_metadata(&self.archive_directory) {
+                    Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
+                        return Err(StorageError::IntegrityViolation(format!(
+                            "Archive root {} is a symlink or not a regular directory.",
+                            self.archive_directory.display()
+                        )));
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        return Ok(ArchiveOpGuard {
+                            _proc_guard: proc_guard,
+                            lock_file: None,
+                        });
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            let lock_path = self.archive_directory.join(ARCHIVE_LOCK_FILE_NAME);
+            match fs::symlink_metadata(&lock_path) {
+                Ok(meta) if !meta.file_type().is_file() => {
+                    return Err(StorageError::IntegrityViolation(format!(
+                        "Refusing non-regular archive lock file or symlink at {}",
+                        lock_path.display()
+                    )));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            let mut opts = fs::OpenOptions::new();
+            opts.read(true).write(true).create(true).truncate(false);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let file = opts.open(&lock_path)?;
+            match file.lock() {
+                Ok(()) => Some(file),
+                Err(e) if cfg!(target_os = "android") && e.kind() == io::ErrorKind::Unsupported => {
+                    None
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
+        Ok(ArchiveOpGuard {
+            _proc_guard: proc_guard,
+            #[cfg(not(target_arch = "wasm32"))]
+            lock_file,
+        })
+    }
+
     pub fn archive_voucher(
         &self,
         voucher: &Voucher,
         _owner_id: &str,
         _standard: &VoucherStandardDefinition,
     ) -> Result<(), StorageError> {
+        self.validate_key_source()?;
+        let _archive_guard = self.acquire_archive_lock(true)?;
         // Validate voucher_id against path traversal before joining
         validate_archive_id(&voucher.voucher_id, "voucher_id")?;
 
@@ -1134,6 +1225,7 @@ impl FileVoucherArchive {
     }
 
     pub fn get_archived_voucher(&self, voucher_id: &str) -> Result<Voucher, StorageError> {
+        let _archive_guard = self.acquire_archive_lock(false)?;
         validate_archive_id(voucher_id, "voucher_id")?;
         let voucher_dir = self.archive_directory.join(voucher_id);
         match fs::symlink_metadata(&voucher_dir) {
@@ -1193,6 +1285,7 @@ impl FileVoucherArchive {
         &self,
         t_id: &str,
     ) -> Result<Option<(Voucher, Transaction)>, StorageError> {
+        let _archive_guard = self.acquire_archive_lock(false)?;
         let Some(voucher_dir_paths) = self.list_archive_voucher_dirs()? else {
             return Ok(None);
         };
@@ -1215,6 +1308,7 @@ impl FileVoucherArchive {
         &self,
         t_ids: &[&str],
     ) -> Result<std::collections::HashMap<String, (Voucher, Transaction)>, StorageError> {
+        let _archive_guard = self.acquire_archive_lock(false)?;
         let mut found = std::collections::HashMap::new();
         let targets: std::collections::HashSet<&str> = t_ids.iter().copied().collect();
         if targets.is_empty() {

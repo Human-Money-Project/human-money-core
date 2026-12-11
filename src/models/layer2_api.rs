@@ -307,6 +307,7 @@ pub struct ReceiveGreenCheckout<'a> {
     pub base_trusted_servers: &'a [LockPubKey],
     pub independently_pinned_creator_keys: &'a [LockPubKey],
     pub trusted_guarantor_ids: &'a [String],
+    pub extra_excluded_pubs: &'a [LockPubKey],
 }
 
 /// Verified Layer-2 Sync Lock evidence supplied to an atomic bundle receive commit.

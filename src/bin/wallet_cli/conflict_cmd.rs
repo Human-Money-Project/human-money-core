@@ -923,7 +923,18 @@ fn sync_l2(ctx: &CliContext, profile: &str, local_id: &str) -> Result<()> {
         l2_gateway::DEFAULT_LOCK_POW_BASE_BITS,
     )?;
     if waves.is_empty() {
-        return Ok(());
+        let out = SyncOutput {
+            local_instance_id: local_id.to_string(),
+            outcome: L2ProcessingOutcome::Yellow {
+                reason: "No unsynced committee waves to dispatch (L2 state unchanged)".into(),
+            },
+        };
+        return ctx.output(&out, |o| {
+            println!(
+                "Sync Lock result for '{}': {:?}",
+                o.local_instance_id, o.outcome
+            )
+        });
     }
 
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -1015,7 +1026,7 @@ fn sync_l2(ctx: &CliContext, profile: &str, local_id: &str) -> Result<()> {
         now_ms,
         Some(&pwd),
     )?;
-    if let Some(ep) = eq {
+    for ep in eq {
         log::warn!(
             "Equivocating L2 server excluded during CLI sync: {:?}",
             ep.verify()
@@ -1033,54 +1044,9 @@ fn sync_l2(ctx: &CliContext, profile: &str, local_id: &str) -> Result<()> {
         }) => L2ProcessingOutcome::Confirmed {
             quorum_certificates: Vec::new(),
         },
-        _ => {
-            let trusted: Vec<_> = intent.manifest.servers.iter().map(|s| s.lock_pub).collect();
-            let voucher_and_finalized = app.with_wallet(|w| {
-                w.get_voucher_instance(local_id).map(|inst| {
-                    let fin = inst
-                        .voucher
-                        .transactions
-                        .first()
-                        .and_then(|init| w.profile.l2_finalized_hops.get(&init.t_id))
-                        .cloned();
-                    (inst.voucher.clone(), fin)
-                })
-            })?;
-            if let Some((v, already_finalized)) = voucher_and_finalized {
-                let expected_hops: Vec<l2_gateway::ExpectedHopLock> = intent
-                    .entries
-                    .iter()
-                    .map(|e| {
-                        Ok::<_, anyhow::Error>(l2_gateway::ExpectedHopLock {
-                            slot: e.slot,
-                            child_lock: e.child_lock,
-                            expected_entry_hash: e
-                                .entry_hash()
-                                .map_err(|err| anyhow::anyhow!(err))?,
-                        })
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                l2_gateway::evaluate_voucher_chain_checkout(
-                    &v,
-                    &intent.manifest,
-                    &expected_hops,
-                    already_finalized.as_ref(),
-                    &nonce,
-                    &collected,
-                    &competing,
-                    l2_gateway::CheckoutTrustPolicy {
-                        merchant_id: "",
-                        base_trusted_keys: &trusted,
-                        independently_pinned_creator_keys: &[],
-                        trusted_guarantor_ids: &[],
-                    },
-                )
-            } else {
-                L2ProcessingOutcome::Yellow {
-                    reason: "Voucher archived after spend; intent receipts updated".into(),
-                }
-            }
-        }
+        _ => L2ProcessingOutcome::Yellow {
+            reason: "L2 sync incomplete (awaiting committee quorum or conflict resolution)".into(),
+        },
     };
     let _manifest: &AnchorManifest = &intent.manifest;
     let out = SyncOutput {

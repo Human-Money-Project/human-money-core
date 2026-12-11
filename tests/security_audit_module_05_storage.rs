@@ -131,8 +131,18 @@ fn sa05_01_archived_voucher_states_must_be_encrypted_at_rest() {
     markers.push(("signature material", sig.signature.clone()));
 
     // 3. SECURE INVARIANT (Soll-Verhalten): at-rest confidentiality.
+    let mut checked_records = 0usize;
     for file in &files {
         let bytes = fs::read(file).expect("archive file must be readable");
+        if file.file_name().and_then(|n| n.to_str()) == Some(".archive.lock") {
+            assert!(
+                bytes.is_empty(),
+                "archive flock file {} must remain 0 bytes and never store plaintext",
+                file.display()
+            );
+            continue;
+        }
+        checked_records += 1;
         let text = String::from_utf8_lossy(&bytes);
 
         // Ciphertext property: an encrypted record cannot deserialize as Voucher.
@@ -158,6 +168,10 @@ fn sa05_01_archived_voucher_states_must_be_encrypted_at_rest() {
             );
         }
     }
+    assert!(
+        checked_records > 0,
+        "test setup: must inspect at least one encrypted archive file"
+    );
 }
 
 // =============================================================================

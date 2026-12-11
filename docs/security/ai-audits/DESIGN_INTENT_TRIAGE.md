@@ -85,6 +85,14 @@ Auditors must evaluate findings against these non-negotiable architectural invar
 - **Invariant:** Ingress and L2 checkout hard-block `KnownOffender` direct `sender_id` and voucher `creator`, while leaving secondary guarantor reputation, missing WoT paths, deterministic HKDF change-key derivation (`"change_seed"`), `sanitize_user_id` input normalization, and pure-WASM storage/network omission as deliberate design boundaries (*"Trust people, verify math"*).
 - **Rule:** Flagging any of those boundaries is a `[FALSE POSITIVE / MISINTERPRETATION]` or `[INTENTIONAL DESIGN REQUIREMENT]`.
 
+### 14. Launch-Sync Collusion Boundary vs. L1 Schema Purity (`#1a`)
+- **Invariant:** Launch `humoco-sync` committees remain purely an L2 mechanism referenced via the opaque 32-byte `Voucher.layer2_anchor` (`CORE-019`); `VoucherSignature` carries no L2 committee-seat fields (`layer2_cosigner_pub`). Under Launch-Sync trust assumptions, `effective_trusted_servers_for_entries` uses one `has_trusted_guarantor` trust gate per voucher, while intentional multi-server or strawman-cosigner collusion is deterred over time by autonomous Layer-1 SST-V5 exposure in the real-world social network (with `human-money-node` / HMNN v2 providing the future neutral strangers-only upgrade path per `ADR-001`). Post-circulation guarantor signature stripping when `layer2_anchor.is_some()` is blocked via `#1b`.
+- **Rule:** Demanding a `VoucherSignature` L1 schema extension (`layer2_cosigner_pub`) or per-cosigner seat binding in `Voucher.signatures` for Launch-Sync is an `[INTENTIONAL DESIGN REQUIREMENT]` (`CORE-019` / Launch-Sync collusion boundary).
+
+### 15. `Core -> WoT` Direction & Canonical Double-Spend Storage (`#9`)
+- **Invariant:** `human-money-core` sits below `humoco-wot`: Core detects equivocation/double-spending locally via canonical `proof_store` (`ProofOfDoubleSpend`) and `witness_proof_store` (`WitnessProofStore`) and produces portable proofs consumed upstream by `humoco-wot` / `human-money-app` (`check_reputation`, `ServerOffenderList`), rather than Core pulling `TrustProvider` back down into `conflict_manager`.
+- **Rule:** Flagging Core's lack of an upward `TrustProvider` dependency in `conflict_manager` as an architectural gap is a `[FALSE POSITIVE / MISINTERPRETATION]`.
+
 ---
 
 ## 🔍 The 4-Step Triage Questionnaire

@@ -752,19 +752,6 @@ impl AppService {
                     }));
                 }
             }
-            Self::verify_raw_state_matches_seal(&storage, auth_method, &existing_record.seal)?;
-            if !wallet.needs_lifecycle_persist {
-                crate::storage::seal_service::SealService::verify_state_matches_seal(
-                    &storage,
-                    auth_method,
-                    &wallet,
-                )?;
-            }
-            super::orchestrator::verify_storage_integrity_for_storage(
-                &storage,
-                Some(&existing_record.seal),
-                &identity.user_id,
-            )?;
         } else {
             if let Some(reason) = &existing_record.lock_reason
                 && !matches!(reason, crate::models::seal::SealLockReason::ForkDetected)
@@ -783,11 +770,24 @@ impl AppService {
                     }));
                 }
             }
-            super::orchestrator::verify_storage_integrity_for_storage(
+        }
+
+        // #6B: Unify raw-state/seal/integrity verification across both password-reset and recovery paths
+        // BEFORE mutating wallet status via `prepare_for_recovery_restore`.
+        Self::verify_raw_state_matches_seal(&storage, auth_method, &existing_record.seal)?;
+        if !wallet.needs_lifecycle_persist {
+            crate::storage::seal_service::SealService::verify_state_matches_seal(
                 &storage,
-                Some(&existing_record.seal),
-                &identity.user_id,
+                auth_method,
+                &wallet,
             )?;
+        }
+        super::orchestrator::verify_storage_integrity_for_storage(
+            &storage,
+            Some(&existing_record.seal),
+            &identity.user_id,
+        )?;
+        if !preserve_lock_reason {
             let _ = wallet.prepare_for_recovery_restore();
         }
 
@@ -916,7 +916,8 @@ impl AppService {
             return Ok(Some(lock_reason));
         }
 
-        // Acquire lock
+        // Acquire lock (ensure any previously unlocked AppState is cleanly released first, #17c.2).
+        self.logout();
         storage.lock()?;
         recovery_guard.keep_session_lock();
         storage.adopt_session_lock();
@@ -1578,6 +1579,10 @@ impl AppService {
                 storage.commit_wallet_atomic(&mut wallet, &identity, &auth)?;
             }
 
+            // #7: Rotate `profile.enc` KDF salt (`password_kdf_salt`) on device handover so
+            // HKDF-derived quick-PIN keys on any prior state/backup are cryptographically invalidated.
+            storage.rekey_profile_password_container(password, password)?;
+
             let new_seal = crate::storage::seal_service::SealService::persist_recovered_epoch_seal(
                 &mut storage,
                 &identity,
@@ -1605,7 +1610,18 @@ impl AppService {
                 return Err(err);
             }
         };
-        Self::finish_lifecycle_tx(tx, &storage, &mut wallet)?;
+        if let Err(err) = Self::finish_lifecycle_tx(tx, &storage, &mut wallet) {
+            if err.is_uncertain_outcome() {
+                let _ = storage.wipe_secondary_auth_slot();
+            }
+            return Err(err);
+        }
+        if let Err(err) = storage.wipe_secondary_auth_slot() {
+            log::warn!(
+                "Failed to remove secondary auth slot after handover commit: {}",
+                err
+            );
+        }
         if needs_wallet_save {
             wallet.needs_lifecycle_persist = false;
             if let Err(e) = storage.persist_non_sealed_tiers(&auth, &wallet) {
@@ -1617,7 +1633,8 @@ impl AppService {
         }
         wallet.adopt_committed_seal(&new_seal);
 
-        // 3. Perform login
+        // 3. Perform login (release any prior unlocked session before re-locking, #17c.2).
+        self.logout();
         storage.lock()?;
         handover_guard.keep_session_lock();
         storage.adopt_session_lock();

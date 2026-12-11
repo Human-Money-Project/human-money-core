@@ -570,6 +570,7 @@ fn confirm_bob_quarantined_chain(fx: &mut BobQuarantinedFixture, pw: &str) {
             &trusted_keys,
             &trusted_keys,
             &[g_id],
+            &[],
             Some(pw),
         )
         .unwrap();
@@ -950,6 +951,7 @@ fn w4_01c_signed_confirm_finalizes_restored_split_change() {
             &[],
             &trusted_keys,
             &trusted_keys,
+            &[],
             &[],
             Some("pw-r"),
         )
@@ -1358,7 +1360,7 @@ fn w4_04_handover_to_this_device_requires_reconciliation_and_clears_intents() {
 }
 
 // ---------------------------------------------------------------------------
-// #5: `record_intent_server_receipts` rolls back on Dual-QC error instead of confirming
+// #5 (+ Wave-7 #2): Cross-QC equivocation surfaces proof without confirming while direct dual-QC merge rolls back
 // ---------------------------------------------------------------------------
 #[test]
 fn w4_05_record_intent_server_receipts_rolls_back_on_dual_qc_error() {
@@ -1397,7 +1399,7 @@ fn w4_05_record_intent_server_receipts_rolls_back_on_dual_qc_error() {
         })
         .unwrap();
 
-    let fake_qc = QuorumCertificate {
+    let mk_fake_qc = || QuorumCertificate {
         slot: target.slot,
         child_lock: [0xAAu8; 32],
         receipts: vec![
@@ -1425,39 +1427,54 @@ fn w4_05_record_intent_server_receipts_rolls_back_on_dual_qc_error() {
             ),
         ],
     };
-    app.record_l2_quorum_certificates(&init_t_id, vec![fake_qc], Some(pw))
+    app.record_l2_quorum_certificates(&init_t_id, vec![mk_fake_qc()], Some(pw))
         .unwrap();
 
     let nonce = [0x77u8; 32];
-    let r1 = sign_rcpt(
-        &keys[1],
-        LockReceiptKind::FirstWrite,
-        &aid,
-        retain_q,
-        manifest.revision,
-        target.slot,
-        target.child_lock,
-        target_eh,
-        nonce,
+    let mk_incoming = || {
+        vec![
+            sign_rcpt(
+                &keys[1],
+                LockReceiptKind::FirstWrite,
+                &aid,
+                retain_q,
+                manifest.revision,
+                target.slot,
+                target.child_lock,
+                target_eh,
+                nonce,
+            ),
+            sign_rcpt(
+                &keys[2],
+                LockReceiptKind::FirstWrite,
+                &aid,
+                retain_q,
+                manifest.revision,
+                target.slot,
+                target.child_lock,
+                target_eh,
+                nonce,
+            ),
+        ]
+    };
+    // Wave-7 #2: Cross-QC equivocation (`keys[1]`) excludes `keys[1]` before `deduped`, returning
+    // its `EquivocationProof` without confirming the intent and keeping change blocked.
+    let (term, proofs) = app
+        .record_intent_server_receipts(
+            &v0_lid,
+            &nonce,
+            &mk_incoming(),
+            &[],
+            1_760_000_000_000,
+            Some(pw),
+        )
+        .unwrap();
+    assert!(term.is_none());
+    assert_eq!(proofs.len(), 1);
+    assert_eq!(
+        proofs[0].receipt_a.lock_pub,
+        keys[1].verifying_key().to_bytes()
     );
-    let r2 = sign_rcpt(
-        &keys[2],
-        LockReceiptKind::FirstWrite,
-        &aid,
-        retain_q,
-        manifest.revision,
-        target.slot,
-        target.child_lock,
-        target_eh,
-        nonce,
-    );
-    let err = app
-        .record_intent_server_receipts(&v0_lid, &nonce, &[r1, r2], &[], 1_760_000_000_000, Some(pw))
-        .unwrap_err();
-    assert!(matches!(
-        err,
-        Error::Validation(ValidationError::SecurityViolation(_))
-    ));
     assert!(
         app.with_wallet(|w| w.profile.l2_send_intents[&v0_lid]
             .terminal_resolution
@@ -1471,6 +1488,21 @@ fn w4_05_record_intent_server_receipts_rolls_back_on_dual_qc_error() {
     assert!(matches!(
         change_err,
         Error::Validation(ValidationError::SecurityViolation(_))
+    ));
+    // Direct dual-QC insertion without pre-filtering still rejects with SecurityViolation.
+    let mut direct_qcs = vec![mk_fake_qc()];
+    let dual_err = human_money_core::services::l2_gateway::merge_quorum_certificates(
+        &mut direct_qcs,
+        &mk_incoming(),
+        &manifest,
+        &aid,
+        None,
+        usize::MAX,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        dual_err,
+        VoucherCoreError::Validation(ValidationError::SecurityViolation(_))
     ));
 }
 
@@ -1521,6 +1553,7 @@ fn w4_06_rejects_future_incoming_manifest_while_cached_survives_backward_clock()
             &v0_lid,
             &future_manifest,
             &[0x11; 32],
+            &[],
             &[],
             &[],
             &[],
@@ -1928,6 +1961,7 @@ fn w4_07d_quarantine_healing_rejects_single_tx_init_voucher() {
             &trusted_keys,
             &trusted_keys,
             &[g_id],
+            &[],
             Some(pw),
         )
         .unwrap();
@@ -2228,8 +2262,12 @@ fn w4_10_equivocating_server_persists_in_intent_exclusion_across_retries() {
         )
         .unwrap();
     assert!(res1.is_none());
-    let eq_proof = equiv1.expect("equivocating S0 must emit EquivocationProof");
-    assert_eq!(eq_proof.receipt_a.lock_pub, s0_pub);
+    assert_eq!(
+        equiv1.len(),
+        1,
+        "equivocating S0 must emit EquivocationProof"
+    );
+    assert_eq!(equiv1[0].receipt_a.lock_pub, s0_pub);
 
     let n2 = [0x12u8; 32];
     let r_retry = sign_rcpt(

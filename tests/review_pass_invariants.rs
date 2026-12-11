@@ -1360,6 +1360,7 @@ fn f6_receive_bundle_with_companions_propagates_manifest_conflict_error() {
             base_trusted_servers: &trusted,
             independently_pinned_creator_keys: &[],
             trusted_guarantor_ids: &gids,
+            extra_excluded_pubs: &[],
         };
         let ev = ReceiveL2Evidence {
             green_checkouts: &[gc],

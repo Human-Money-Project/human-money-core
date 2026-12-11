@@ -1258,15 +1258,20 @@ fn s01_f7_rebuild_derived_stores_populates_own_history_local_history_and_purges_
     let valid_ds_tag = valid_foreign.ds_tag.clone();
     wallet.gossip_cache.foreign_traces.push(valid_foreign);
 
-    wallet.rebuild_derived_stores().unwrap();
+    wallet.scan_and_rebuild_fingerprints().unwrap();
+    let cleanup_now = human_money_core::services::utils::now_utc();
+    human_money_core::services::conflict_manager::cleanup_gossip_cache(
+        &mut wallet.gossip_cache,
+        &cleanup_now,
+    );
 
     assert!(
         !wallet.own_fingerprints.history.is_empty(),
-        "S01-F7: rebuild_derived_stores must populate own_fingerprints.history for Active vouchers"
+        "S01-F7: scan_and_rebuild_fingerprints must populate own_fingerprints.history for Active vouchers"
     );
     assert!(
         !wallet.known_fingerprints.local_history.is_empty(),
-        "S01-F7: rebuild_derived_stores must include own transactions in known_fingerprints.local_history"
+        "S01-F7: scan_and_rebuild_fingerprints must include own transactions in known_fingerprints.local_history"
     );
     assert!(
         !wallet
@@ -1274,7 +1279,7 @@ fn s01_f7_rebuild_derived_stores_populates_own_history_local_history_and_purges_
             .foreign_traces
             .iter()
             .any(|fp| fp.ds_tag == "forged_foreign_tag"),
-        "S01-F7: rebuild_derived_stores must purge forged/unsigned foreign fingerprints"
+        "S01-F7: cleanup_gossip_cache must purge forged/unsigned foreign fingerprints"
     );
     assert_eq!(
         wallet
@@ -1284,7 +1289,7 @@ fn s01_f7_rebuild_derived_stores_populates_own_history_local_history_and_purges_
             .filter(|fp| fp.ds_tag == valid_ds_tag)
             .count(),
         1,
-        "S01-F7: rebuild_derived_stores must preserve validly signed non-init foreign fingerprints"
+        "S01-F7: cleanup_gossip_cache must preserve validly signed non-init foreign fingerprints"
     );
 }
 

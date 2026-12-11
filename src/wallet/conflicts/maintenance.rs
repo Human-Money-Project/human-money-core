@@ -89,10 +89,42 @@ impl Wallet {
             &grace_period,
         );
 
-        // 2. Clean up voucher instances in archive
+        // 2. Clean up voucher instances in archive (preserving Archived parents/change referenced by
+        // unresolved L2 send intents, #15b).
+        let unresolved_intent_lids: std::collections::HashSet<&str> = self
+            .profile
+            .l2_send_intents
+            .values()
+            .filter(|intent| intent.terminal_resolution.is_none())
+            .flat_map(|intent| {
+                std::iter::once(intent.local_instance_id.as_str())
+                    .chain(intent.created_change_local_id.as_deref())
+            })
+            .collect();
+        let unresolved_intent_tids: std::collections::HashSet<String> = self
+            .profile
+            .l2_send_intents
+            .values()
+            .filter(|intent| intent.terminal_resolution.is_none())
+            .flat_map(|intent| {
+                intent
+                    .entries
+                    .iter()
+                    .map(|e| bs58::encode(e.child_lock).into_string())
+            })
+            .collect();
         let before_vouchers = self.voucher_store.vouchers.len();
         self.voucher_store.vouchers.retain(|_, instance| {
             if !matches!(instance.status, VoucherStatus::Archived) {
+                return true;
+            }
+            if unresolved_intent_lids.contains(instance.local_instance_id.as_str())
+                || instance
+                    .voucher
+                    .transactions
+                    .iter()
+                    .any(|tx| unresolved_intent_tids.contains(&tx.t_id))
+            {
                 return true;
             }
             if let Ok(rounded_eom) = crate::services::conflict_manager::end_of_month_rfc3339(
@@ -110,15 +142,6 @@ impl Wallet {
             true
         });
         archived_removed += before_vouchers - self.voucher_store.vouchers.len();
-        let active_init_ids: std::collections::HashSet<&str> = self
-            .voucher_store
-            .vouchers
-            .values()
-            .filter_map(|inst| inst.voucher.transactions.first().map(|t| t.t_id.as_str()))
-            .collect();
-        self.profile
-            .l2_finalized_hops
-            .retain(|init_tid, _| active_init_ids.contains(init_tid.as_str()));
 
         // 3. Clean up old double-spend proofs (preserving manual `local_override` and proofs
         // still referenced by any unpruned `Quarantined` voucher in `voucher_store`).
@@ -300,23 +323,15 @@ impl Wallet {
             .retain(|tid, _| live_t_ids.contains(tid));
         archived_removed += before_causal - self.profile.l2_causal_outputs.len();
 
+        let before_fin = self.profile.l2_finalized_hops.len();
+        self.profile
+            .l2_finalized_hops
+            .retain(|init_tid, _| live_init_t_ids.contains(init_tid));
+        archived_removed += before_fin - self.profile.l2_finalized_hops.len();
+
         report.archived_items_removed = archived_removed;
 
         Ok(report)
-    }
-
-    /// Rebuilds derived stores from the `VoucherStore` and purges forged/expired gossip traces.
-    pub fn rebuild_derived_stores(&mut self) -> Result<(), VoucherCoreError> {
-        let (own, known) = conflict_manager::scan_and_rebuild_fingerprints(
-            &self.voucher_store,
-            &self.profile.user_id,
-        )?;
-        self.own_fingerprints = own;
-        self.known_fingerprints = known;
-        if let Some(now) = self.conservative_cleanup_now() {
-            conflict_manager::cleanup_gossip_cache(&mut self.gossip_cache, &now);
-        }
-        Ok(())
     }
 }
 

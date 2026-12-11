@@ -103,7 +103,7 @@ fn law1_finding3_decoy_ec_isolated_and_endorsed_excluded_from_local_conflict_rou
             local_instance_id: "endorsed_lid".into(),
         },
     );
-    wallet.rebuild_derived_stores().unwrap();
+    wallet.scan_and_rebuild_fingerprints().unwrap();
     assert!(
         wallet.own_fingerprints.history.is_empty()
             && wallet.known_fingerprints.local_history.is_empty(),

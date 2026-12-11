@@ -1021,6 +1021,7 @@ fn w6_03_confirm_voucher_chain_l2_unlocks_active_zombie_and_pending_reconcile_su
             &trusted,
             &trusted,
             &[],
+            &[],
             Some(pw),
         )
         .unwrap();

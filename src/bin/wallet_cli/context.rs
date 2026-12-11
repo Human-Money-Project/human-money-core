@@ -372,6 +372,22 @@ impl CliContext {
         Ok(list.into_iter().map(|s| (s.uuid, s.toml_content)).collect())
     }
 
+    /// Builds `StandardSelectionRules` per loaded standard for unified CLI spendability & balance queries (`#17a.1`).
+    pub fn load_standard_selection_rules(
+        &self,
+        extra_files: &[PathBuf],
+    ) -> Result<HashMap<String, human_money_core::wallet::coin_selection::StandardSelectionRules>>
+    {
+        use human_money_core::wallet::coin_selection::StandardSelectionRules;
+        let standards = self.load_standards(extra_files)?;
+        let mut map = HashMap::with_capacity(standards.len());
+        for s in standards {
+            let (def, _) = VoucherStandardDefinition::from_toml(&s.toml_content)?;
+            map.insert(s.uuid, StandardSelectionRules::from_standard(&def)?);
+        }
+        Ok(map)
+    }
+
     /// Resolves a single voucher standard by `.toml` file path, exact UUID, unit/abbreviation, or substring match.
     pub fn resolve_standard(&self, spec: &str, extra_files: &[PathBuf]) -> Result<LoadedStandard> {
         let candidate_path = Path::new(spec);

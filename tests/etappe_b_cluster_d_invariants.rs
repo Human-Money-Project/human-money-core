@@ -159,10 +159,12 @@ fn d_09_detached_signature_5s_ahead_creator_clock_clamps_and_avoids_broken_cache
             ContainerConfig::Cleartext,
             Some(pw),
         )
-        .expect_err("#9: >7200s skew behind creation_date must fail InvalidTimeOrder");
+        .expect_err(
+            "#13: >7200s future creation_date in signing request must fail FutureTimestampRejected",
+        );
     assert!(matches!(
         skew_err,
-        VoucherCoreError::Validation(ValidationError::InvalidTimeOrder { .. })
+        VoucherCoreError::Validation(ValidationError::FutureTimestampRejected { .. })
     ));
 }
 

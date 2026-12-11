@@ -1665,7 +1665,7 @@ async fn a9_scenario_5_outage_green_yellow_and_recovery_catchup() {
         )
         .unwrap();
     assert!(term_partial.is_none());
-    assert!(eq_p.is_none());
+    assert!(eq_p.is_empty());
 
     // 5c: Recover S2 & S3 -> catch-up completes 3/3 (including idempotent S1 replay with unchanged write_seq)
     s2.start().await;
@@ -1695,7 +1695,7 @@ async fn a9_scenario_5_outage_green_yellow_and_recovery_catchup() {
             Some(pw),
         )
         .unwrap();
-    assert!(eq_f.is_none());
+    assert!(eq_f.is_empty());
     assert!(matches!(
         term_full,
         Some(IntentTerminalResolution::Confirmed { .. })

@@ -62,10 +62,6 @@ impl Wallet {
         crate::services::voucher_validation::verify_signing_request_voucher_integrity(
             &instance.voucher,
         )?;
-        // #15: Reject signing requests for already-expired drafts.
-        if instance.voucher.is_expired(None) {
-            return Err(VoucherCoreError::VoucherNotActive(VoucherStatus::Expired));
-        }
 
         let delegations =
             crate::models::signature::normalize_anchor_delegations_json(anchor_delegations_json)?;
@@ -212,10 +208,6 @@ impl Wallet {
         crate::services::voucher_validation::verify_signing_request_voucher_integrity(
             voucher_to_sign,
         )?;
-        // #15: Reject co-signing already-expired drafts.
-        if voucher_to_sign.is_expired(None) {
-            return Err(VoucherCoreError::VoucherNotActive(VoucherStatus::Expired));
-        }
         if voucher_to_sign.is_to_creator(&identity.user_id) {
             return Err(ValidationError::DuplicateIdentityDetected {
                 signer_id: identity.user_id.clone(),
@@ -729,6 +721,19 @@ impl Wallet {
 
         if signature_to_remove.role == "creator" {
             return Err(VoucherCoreError::CannotRemoveCreatorSignature);
+        }
+        // #1b: L2 committee co-signer seats and L1 liability are anchored together in `layer2_anchor`.
+        // Allowing post-hoc guarantor stripping on an anchored voucher decouples L1 liability from
+        // the frozen L2 committee without invalidating `voucher_id`.
+        if instance.voucher.layer2_anchor.is_some()
+            && crate::models::signature::KnownSignatureRole::parse(&signature_to_remove.role)
+                == Some(crate::models::signature::KnownSignatureRole::Guarantor)
+        {
+            return Err(VoucherCoreError::Validation(
+                crate::error::ValidationError::SecurityViolation(
+                    "Cannot remove guarantor signature from an L2-anchored voucher (L1 liability is bound to the frozen L2 committee)".to_string(),
+                ),
+            ));
         }
 
         // 5. Remove signature

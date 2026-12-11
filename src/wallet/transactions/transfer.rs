@@ -319,7 +319,15 @@ impl Wallet {
         let is_sender = created_tx.sender_id.as_ref() == Some(&identity.user_id)
             || (created_tx.sender_id.is_none()
                 && created_tx.recipient_id == crate::models::voucher::ANONYMOUS_ID);
-        let new_status = if is_sender && created_tx.sender_remaining_amount.is_some() {
+        let at_consolidation_ceiling = new_voucher_state.transactions.len()
+            >= crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD;
+        let is_retired_creator_split = at_consolidation_ceiling
+            && created_tx.t_type == "split"
+            && new_voucher_state.is_to_creator(&identity.user_id);
+        let new_status = if is_sender
+            && created_tx.sender_remaining_amount.is_some()
+            && !is_retired_creator_split
+        {
             VoucherStatus::Active
         } else {
             VoucherStatus::Archived

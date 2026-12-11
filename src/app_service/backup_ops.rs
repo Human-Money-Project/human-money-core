@@ -330,8 +330,13 @@ impl AppService {
         protection: BackupProtection<'_>,
         password: Option<&str>,
     ) -> Result<BackupDiff, Error> {
-        if matches!(protection, BackupProtection::CustomBackupPassword(_)) {
-            self.require_access_mode(AccessMode::Full, password)?;
+        match protection {
+            BackupProtection::CustomBackupPassword(_) => {
+                self.require_access_mode(AccessMode::Full, password)?;
+            }
+            BackupProtection::MnemonicOnly => {
+                self.require_access_mode(AccessMode::DailyPay, password)?;
+            }
         }
         let profiles = self.list_profiles()?;
         let AppState::Unlocked {
@@ -565,7 +570,9 @@ impl AppService {
     pub fn inspect_mnemonic_backup_with_unlocked_identity(
         &self,
         bytes: &[u8],
+        password: Option<&str>,
     ) -> Result<BackupInspectionReport, Error> {
+        self.require_access_mode(AccessMode::DailyPay, password)?;
         let AppState::Unlocked { identity, .. } = &self.state else {
             return Err(Error::WalletLocked);
         };
@@ -1077,23 +1084,19 @@ impl AppService {
                 wallet.update_voucher_status(&id, crate::wallet::instance::VoucherStatus::Archived);
                 voucher_ids_to_check.retain(|v_id| v_id != &id);
             } else {
-                let upstream_err = {
+                let (upstream_err, earliest_tid) = {
                     let voucher = &wallet.voucher_store.vouchers[&id].voucher;
-                    wallet.assert_no_upstream_conflict(voucher).err()
+                    (
+                        wallet.assert_no_upstream_conflict(voucher).err(),
+                        wallet.find_earliest_upstream_conflict_tx_id(voucher),
+                    )
                 };
                 if let Some(err) = upstream_err {
-                    let conflict_tid = wallet.voucher_store.vouchers[&id]
-                        .voucher
-                        .transactions
-                        .last()
-                        .map(|t| t.t_id.clone());
-                    if let Some(inst_mut) = wallet.voucher_store.vouchers.get_mut(&id) {
-                        crate::wallet::transactions::conflicts::quarantine_instance_preserving_earliest_hop(
-                            inst_mut,
-                            format!("Upstream double-spend conflict during backup restore: {err}"),
-                            conflict_tid.as_deref(),
-                        );
-                    }
+                    wallet.quarantine_voucher_preserving_earliest_hop(
+                        &id,
+                        format!("Upstream double-spend conflict during backup restore: {err}"),
+                        earliest_tid.as_deref(),
+                    );
                     voucher_ids_to_check.retain(|v_id| v_id != &id);
                 }
             }
@@ -1207,10 +1210,11 @@ impl AppService {
                         is_seed_recovery: false,
                         detected_at: detected_at.clone(),
                     });
-                if sib_storage.save_seal(&rec_auth, &sib_record).is_ok()
-                    && let Ok(sib_gen) = sib_storage.read_generation()
-                {
-                    let _ = sib_storage.advance_generation(sib_gen);
+                if sib_storage.save_seal(&rec_auth, &sib_record).is_ok() {
+                    let _ = sib_storage.wipe_secondary_auth_slot();
+                    if let Ok(sib_gen) = sib_storage.read_generation() {
+                        let _ = sib_storage.advance_generation(sib_gen);
+                    }
                 }
             }
         }
@@ -1578,7 +1582,10 @@ mod tests {
             .create_differential_backup(None, BackupProtection::MnemonicOnly, Some("1234"))
             .unwrap();
         let report = app
-            .inspect_mnemonic_backup_with_unlocked_identity(&backup.encrypted_manifest_bytes)
+            .inspect_mnemonic_backup_with_unlocked_identity(
+                &backup.encrypted_manifest_bytes,
+                Some("1234"),
+            )
             .unwrap();
         assert_eq!(
             report.sync_state,
@@ -1700,7 +1707,8 @@ mod tests {
             .unwrap();
         assert_eq!(
             app.inspect_mnemonic_backup_with_unlocked_identity(
-                &initial_backup.encrypted_manifest_bytes
+                &initial_backup.encrypted_manifest_bytes,
+                Some("1234"),
             )
             .unwrap()
             .sync_state,
@@ -1715,7 +1723,8 @@ mod tests {
         assert_eq!(
             stale_app
                 .inspect_mnemonic_backup_with_unlocked_identity(
-                    &newer_backup.encrypted_manifest_bytes
+                    &newer_backup.encrypted_manifest_bytes,
+                    Some("1234"),
                 )
                 .unwrap()
                 .sync_state,
@@ -1734,7 +1743,8 @@ mod tests {
         assert_eq!(
             stale_app
                 .inspect_mnemonic_backup_with_unlocked_identity(
-                    &newer_backup.encrypted_manifest_bytes
+                    &newer_backup.encrypted_manifest_bytes,
+                    Some("1234"),
                 )
                 .unwrap()
                 .sync_state,
@@ -1915,7 +1925,10 @@ mod tests {
             )
             .unwrap();
         let report_pw = app
-            .inspect_mnemonic_backup_with_unlocked_identity(&pw_backup.encrypted_manifest_bytes)
+            .inspect_mnemonic_backup_with_unlocked_identity(
+                &pw_backup.encrypted_manifest_bytes,
+                Some("1234"),
+            )
             .expect("inspect_mnemonic_backup_with_unlocked_identity must also open backup_password manifests via mnemonic wrap");
         assert_eq!(report_pw.sync_state, Some(SealSyncState::Synchronized));
 

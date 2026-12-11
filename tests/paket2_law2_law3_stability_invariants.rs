@@ -1002,6 +1002,7 @@ fn bug4_stale_manifest_rejected_when_wallet_already_knows_newer_revision() {
         base_trusted_servers: &trusted,
         independently_pinned_creator_keys: &[],
         trusted_guarantor_ids: &gids,
+        extra_excluded_pubs: &[],
     };
     let stale_ev = human_money_core::ReceiveL2Evidence {
         green_checkouts: &[stale_gc],

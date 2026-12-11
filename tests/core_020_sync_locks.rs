@@ -1021,7 +1021,7 @@ fn test_mandatory_1_to_n_completion_requires_all_committee_servers() {
         res_partial.is_none(),
         "1/3 receipts (< Q=2) must NOT resolve intent before threshold quorum"
     );
-    assert!(eq_partial.is_none());
+    assert!(eq_partial.is_empty());
     assert_eq!(alice.unresolved_l2_send_intents().unwrap().len(), 1);
 
     let nonce2 = [0x22; 32];
@@ -1045,7 +1045,7 @@ fn test_mandatory_1_to_n_completion_requires_all_committee_servers() {
         res_quorum,
         Some(IntentTerminalResolution::Confirmed { .. })
     ));
-    assert!(eq_quorum.is_none());
+    assert!(eq_quorum.is_empty());
     assert!(alice.unresolved_l2_send_intents().unwrap().is_empty());
 
     let reqs_after_quorum = alice
@@ -1118,9 +1118,13 @@ fn test_conflicting_server_receipts_emit_verifiable_equivocation_proof() {
         term_eq.is_none(),
         "server equivocation must not falsely resolve honest intent as Conflicted, got: {term_eq:?}"
     );
-    let proof = proof_opt.expect("double-signing server must emit verifiable EquivocationProof");
     assert_eq!(
-        proof.verify().unwrap(),
+        proof_opt.len(),
+        1,
+        "double-signing server must emit verifiable EquivocationProof"
+    );
+    assert_eq!(
+        proof_opt[0].verify().unwrap(),
         server_keys[0].verifying_key().to_bytes()
     );
 }

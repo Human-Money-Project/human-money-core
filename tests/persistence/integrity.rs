@@ -298,8 +298,8 @@ fn test_check_integrity_missing_both_integrity_and_seal_fails_closed() {
 
 #[test]
 fn test_wallet_integrity_repair() {
-    // Invariant: Explicit repair_integrity re-signs the current disk state so check_integrity
-    // transitions from ManipulatedItems(["vouchers.enc"]) back to Valid.
+    // Invariant: Explicit repair_integrity re-signs valid, unlocked, seal-matching disk state
+    // (transitioning UnknownItems -> Valid) while failing closed if sealed state is corrupt.
     let dir = tempdir().unwrap();
     let base_path = dir.path();
     let mut app = AppService::new(base_path).unwrap();
@@ -329,23 +329,46 @@ fn test_wallet_integrity_repair() {
     let folder_name = &profiles[0].folder_name;
     let wallet_path = base_path.join(folder_name);
 
-    // 1. Manipulate a file
+    // 1. Corrupting vouchers.enc must NOT be whitewashed by repair_integrity (#6A).
     let vouchers_file = wallet_path.join("vouchers.enc");
-    fs::write(vouchers_file, b"legitimate manual change").unwrap();
+    let orig_vouchers = fs::read(&vouchers_file).unwrap();
+    fs::write(&vouchers_file, b"tampered-ciphertext").unwrap();
+    assert!(
+        matches!(
+            app.check_integrity(Some(password)).unwrap(),
+            IntegrityReport::ManipulatedItems(ref items) if items.contains(&"vouchers.enc".to_string())
+        ),
+        "tampered vouchers.enc must surface ManipulatedItems"
+    );
+    let repair_err = app.repair_integrity(Some(password)).unwrap_err();
+    assert!(
+        matches!(
+            repair_err,
+            human_money_core::Error::Storage(
+                human_money_core::StorageError::InvalidFormat(_)
+                    | human_money_core::StorageError::EncryptionFailed { .. }
+                    | human_money_core::StorageError::StateConflict(_)
+            )
+        ),
+        "repair_integrity must fail closed with storage parse/decryption/generation error on corrupt vouchers.enc, got: {repair_err:?}"
+    );
+    fs::write(&vouchers_file, orig_vouchers).unwrap();
 
-    // 2. Check - should report ManipulatedItems(["vouchers.enc"])
+    // 2. Adding an unsealed extra file transitions check_integrity to UnknownItems; repair restores Valid.
+    let extra_file = wallet_path.join("manual_extra_file.bin");
+    fs::write(&extra_file, b"legitimate unsealed artifact").unwrap();
     let report = app.check_integrity(Some(password)).unwrap();
-    match report {
-        IntegrityReport::ManipulatedItems(items) => {
-            assert!(items.contains(&"vouchers.enc".to_string()));
-        }
-        other => panic!("Expected ManipulatedItems, got {:?}", other),
-    }
+    assert!(
+        matches!(
+            report,
+            IntegrityReport::UnknownItems(ref items) if items.contains(&"manual_extra_file.bin".to_string())
+        ),
+        "Expected UnknownItems, got {report:?}"
+    );
 
-    // 3. Execute repair (user confirms "OK")
-    app.repair_integrity(Some(password)).expect("Repair failed");
+    app.repair_integrity(Some(password))
+        .expect("Repair on valid seal-matching state failed");
 
-    // 4. Check again - should now be Valid
     let report = app.check_integrity(Some(password)).unwrap();
     assert_eq!(report, IntegrityReport::Valid);
 }

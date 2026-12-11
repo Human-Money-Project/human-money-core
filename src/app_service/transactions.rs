@@ -129,11 +129,11 @@ pub(super) fn quarantine_self_healing_instance(
     local_instance_id: &str,
     reason: &str,
 ) {
-    let mut conflict_tx_id = None;
     let mut promoted_spend: Option<(crate::models::conflict::TransactionFingerprint, String)> =
         None;
+    let mut last_tid: Option<String> = None;
     if let Some(inst) = wallet.voucher_store.vouchers.get(local_instance_id) {
-        conflict_tx_id = inst.voucher.transactions.last().map(|tx| tx.t_id.clone());
+        last_tid = inst.voucher.transactions.last().map(|tx| tx.t_id.clone());
         if let Ok(Some((_, fp))) =
             wallet.find_verified_own_spend_fingerprint(&inst.voucher, identity)
         {
@@ -143,12 +143,12 @@ pub(super) fn quarantine_self_healing_instance(
     if let Some((fp, valid_until)) = promoted_spend {
         wallet.record_promoted_own_spend(fp, Some(&valid_until));
     }
-    wallet.update_voucher_status(
+    // Preserve earlier hop conflicts (0..k-1, #8) while stamping last_tx.t_id for tip-spend
+    // self-healing (#18) when no earlier hop is already recorded.
+    wallet.quarantine_voucher_preserving_earliest_hop(
         local_instance_id,
-        crate::wallet::instance::VoucherStatus::Quarantined {
-            reason: reason.to_string(),
-            conflict_tx_id,
-        },
+        reason.to_string(),
+        last_tid.as_deref(),
     );
 }
 
@@ -1278,6 +1278,9 @@ impl AppService {
                             independently_pinned_creator_keys: gc.independently_pinned_creator_keys,
                             trusted_guarantor_ids: gc.trusted_guarantor_ids,
                         };
+                        let mut excluded_for_gc =
+                            excluded_by_anchor.get(&anchor_id).cloned().unwrap_or_default();
+                        excluded_for_gc.extend(gc.extra_excluded_pubs.iter().copied());
                         match crate::services::l2_gateway::evaluate_voucher_chain_checkout_with_excluded(
                             voucher,
                             &resolved_manifest,
@@ -1290,7 +1293,7 @@ impl AppService {
                             &eval_receipts,
                             &competing_entries,
                             policy,
-                            excluded_by_anchor.get(&anchor_id),
+                            (!excluded_for_gc.is_empty()).then_some(&excluded_for_gc),
                         ) {
                             crate::models::layer2_api::L2ProcessingOutcome::Confirmed {
                                 quorum_certificates,
@@ -1326,6 +1329,10 @@ impl AppService {
                     opened_opt = Some(opened);
                 }
             }
+            let empty_competing: &[(crate::models::layer2_api::LockEntry, u32)] = &[];
+            let competing_for_ingress = l2_evidence
+                .map(|ev| ev.competing_entries)
+                .unwrap_or(empty_competing);
             let proc_result = match temp_wallet.process_bundle_with_registry_inner_with_l2(
                 identity,
                 bundle_data,
@@ -1336,43 +1343,17 @@ impl AppService {
                 force_accept_tolerance_bundle,
                 &extra_qcs,
                 (!extra_finalized.is_empty()).then_some(&extra_finalized),
+                competing_for_ingress,
             ) {
                 Ok(res) => res,
                 Err(e) => return TransactionOutcome::Rollback(e),
             };
+            let _ = opened_opt;
 
             if let Some(ev) = l2_evidence {
                 for (init_t_id, qcs) in ev.quorum_certificates {
                     if let Err(e) = verify_and_insert_qcs(temp_wallet, init_t_id, qcs) {
                         return TransactionOutcome::Rollback(e);
-                    }
-                }
-                if !ev.competing_entries.is_empty() {
-                    let opened = match opened_opt {
-                        Some(b) => b,
-                        None => match crate::services::bundle_processor::open_and_verify_bundle(
-                            identity,
-                            bundle_data,
-                        ) {
-                            Ok(b) => b,
-                            Err(e) => return TransactionOutcome::Rollback(e),
-                        },
-                    };
-                    for (competing_entry, entry_pow_bits) in ev.competing_entries {
-                        match temp_wallet.verify_and_apply_competing_l2_entry_on_bundle(
-                            identity,
-                            &opened,
-                            competing_entry,
-                            *entry_pow_bits,
-                        ) {
-                            Ok(true) => {}
-                            Ok(false) => {
-                                return TransactionOutcome::Rollback(Error::Validation(
-                                    crate::error::ValidationError::InvalidL2Proof,
-                                ));
-                            }
-                            Err(e) => return TransactionOutcome::Rollback(e),
-                        }
                     }
                 }
             }

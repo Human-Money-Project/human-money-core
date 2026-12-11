@@ -2309,11 +2309,6 @@ pub fn verify_competing_causal_conflict(
                 "depth == 0 competing LockEntry has invalid parent_slot or output_branch",
             ));
         }
-        if conflicting_entry.child_lock != *ds_tag {
-            return Err(invalid_l2(
-                "depth == 0 competing LockEntry child_lock must match genesis ds_tag",
-            ));
-        }
         let rms = conflicting_entry
             .root_mig_sig
             .ok_or_else(|| invalid_l2("depth == 0 LockEntry missing root_mig_sig"))?;
@@ -2450,6 +2445,26 @@ pub fn verify_competing_entry_and_build_fingerprint(
         local_voucher.non_redeemable_test_voucher,
     )?;
 
+    Ok(build_fingerprint_from_verified_hop_payload(
+        ds_tag,
+        conflicting_entry,
+        pt,
+        &expected_voucher_id,
+        genesis_del,
+        &local_voucher.valid_until,
+    ))
+}
+
+/// Converts an already-verified 701-byte `LockEntry` and its decrypted `HopPlaintextPayload`
+/// into a canonical `TransactionFingerprint` for SST V5 promotion and conflict extraction (`#5`).
+pub(crate) fn build_fingerprint_from_verified_hop_payload(
+    ds_tag: &[u8; 32],
+    entry: &LockEntry,
+    pt: HopPlaintextPayload,
+    expected_voucher_id: &str,
+    genesis_del: Option<&str>,
+    fallback_valid_until: &str,
+) -> TransactionFingerprint {
     let (commitment_c, trap_p, sigma_c, sigma_z_x, sigma_z_h) = if pt.is_genesis {
         (
             TRAP_NONE_PLACEHOLDER.to_string(),
@@ -2476,17 +2491,17 @@ pub fn verify_competing_entry_and_build_fingerprint(
             .ok()
             .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
             .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
-            .unwrap_or_else(|| local_voucher.valid_until.clone())
+            .unwrap_or_else(|| fallback_valid_until.to_string())
     } else {
-        local_voucher.valid_until.clone()
+        fallback_valid_until.to_string()
     };
 
-    Ok(TransactionFingerprint {
+    TransactionFingerprint {
         ds_tag: bs58::encode(ds_tag).into_string(),
-        t_id: bs58::encode(conflicting_entry.child_lock).into_string(),
+        t_id: bs58::encode(entry.child_lock).into_string(),
         encrypted_timestamp: pt.encrypted_timestamp,
         layer2_signature: bs58::encode(pt.layer2_signature).into_string(),
-        sender_ephemeral_pub: bs58::encode(conflicting_entry.sender_pubkey).into_string(),
+        sender_ephemeral_pub: bs58::encode(entry.sender_pubkey).into_string(),
         deletable_at,
         commitment_c,
         trap_p,
@@ -2496,7 +2511,7 @@ pub fn verify_competing_entry_and_build_fingerprint(
         layer2_voucher_id: if pt.is_genesis {
             TRAP_NONE_PLACEHOLDER.to_string()
         } else {
-            expected_voucher_id
+            expected_voucher_id.to_string()
         },
         privacy_guard_hash: pt
             .privacy_guard_hash
@@ -2504,7 +2519,7 @@ pub fn verify_competing_entry_and_build_fingerprint(
             .unwrap_or_default(),
         created_at_ms: pt.created_at_ms,
         non_redeemable_test_voucher: pt.non_redeemable_test_voucher,
-    })
+    }
 }
 
 /// Caller-supplied trust policy governing L2 Green-Rule & `LÜCKE-03` server verification.
@@ -2538,6 +2553,9 @@ pub fn is_server_trusted_for_checkout(
     }
 }
 
+// DESIGN INTENT (#1a): Launch-Sync treats a voucher with at least one trusted guarantor as sharing
+// one voucher-level guarantor trust gate (`has_trusted_guarantor`), keeping `VoucherSignature`
+// schema-pure (`CORE-019`); intentional multi-server/strawman collusion is deterred via SST V5.
 fn effective_trusted_servers_for_entries(
     voucher: &Voucher,
     servers: &[ServerEntry],
@@ -2727,17 +2745,18 @@ fn has_cross_revision_quorum_conflict(
     })
 }
 
-/// Returns the set of all server `LockPubKey`s that equivocated on any `(bucket, slot, manifest_revision)`
-/// in `receipts` (two validly signed `FirstWrite` claims committing distinct `(child_lock, entry_hash)`),
-/// running in O(R) time via keyed grouping (`#2a`).
-pub fn detect_all_equivocations(receipts: &[LockReceipt]) -> std::collections::HashSet<LockPubKey> {
+/// Collects one verified [`EquivocationProof`] per server `LockPubKey` that equivocated on
+/// any `(bucket, slot, manifest_revision)` in `receipts` (two validly signed `FirstWrite` claims
+/// committing distinct `(child_lock, entry_hash)`), running in O(R) time via keyed grouping (`#2`).
+pub fn collect_equivocation_proofs(receipts: &[LockReceipt]) -> Vec<EquivocationProof> {
     type EquivocationSlotKey = (LockPubKey, [u8; 32], [u8; 32], u64);
     let mut first_by_key: std::collections::HashMap<EquivocationSlotKey, &LockReceipt> =
         std::collections::HashMap::new();
-    let mut bad = std::collections::HashSet::new();
+    let mut seen_pubs = std::collections::HashSet::new();
+    let mut proofs = Vec::new();
     for r in receipts {
         if r.kind != LockReceiptKind::FirstWrite
-            || bad.contains(&r.lock_pub)
+            || seen_pubs.contains(&r.lock_pub)
             || !r.verify_signature()
         {
             continue;
@@ -2756,12 +2775,37 @@ pub fn detect_all_equivocations(receipts: &[LockReceipt]) -> std::collections::H
                     receipt_b: r.clone(),
                 };
                 if proof.verify().is_ok() {
-                    bad.insert(r.lock_pub);
+                    seen_pubs.insert(r.lock_pub);
+                    proofs.push(proof);
                 }
             }
         }
     }
-    bad
+    proofs
+}
+
+/// Bucket-scoped O(R) equivocation proof collector for a specific `anchor_id` (`#2`).
+/// Only considers receipts whose `bucket == derive_bucket(anchor_id, &r.lock_pub)`.
+pub fn collect_equivocation_proofs_for_anchor(
+    anchor_id: &[u8; 32],
+    receipts: &[LockReceipt],
+) -> Vec<EquivocationProof> {
+    let scoped: Vec<LockReceipt> = receipts
+        .iter()
+        .filter(|r| r.bucket == derive_bucket(anchor_id, &r.lock_pub))
+        .cloned()
+        .collect();
+    collect_equivocation_proofs(&scoped)
+}
+
+/// Returns the set of all server `LockPubKey`s that equivocated on any `(bucket, slot, manifest_revision)`
+/// in `receipts` (two validly signed `FirstWrite` claims committing distinct `(child_lock, entry_hash)`),
+/// running in O(R) time via keyed grouping (`#2a`).
+pub fn detect_all_equivocations(receipts: &[LockReceipt]) -> std::collections::HashSet<LockPubKey> {
+    collect_equivocation_proofs(receipts)
+        .into_iter()
+        .map(|p| p.receipt_a.lock_pub)
+        .collect()
 }
 
 /// Bucket-scoped O(R) equivocation detection for a specific `anchor_id` (`#2a`).
@@ -2770,12 +2814,10 @@ pub fn detect_equivocations_for_anchor(
     anchor_id: &[u8; 32],
     receipts: &[LockReceipt],
 ) -> std::collections::HashSet<LockPubKey> {
-    let scoped: Vec<LockReceipt> = receipts
-        .iter()
-        .filter(|r| r.bucket == derive_bucket(anchor_id, &r.lock_pub))
-        .cloned()
-        .collect();
-    detect_all_equivocations(&scoped)
+    collect_equivocation_proofs_for_anchor(anchor_id, receipts)
+        .into_iter()
+        .map(|p| p.receipt_a.lock_pub)
+        .collect()
 }
 
 /// Checks whether local hop `hop_index` of `voucher` matches a concrete L2 lock claim
@@ -2822,7 +2864,7 @@ pub fn local_hop_matches_l2_entry(
     if local_t_id != entry.child_lock {
         return false;
     }
-    if causal_outputs.contains_key(&hop_tx.t_id) {
+    if causal_outputs.contains_key(&hop_tx.t_id) && (hop_index > 0 || init_mig_sig.is_some()) {
         return compute_expected_hop_lock(voucher, hop_index, causal_outputs, init_mig_sig)
             .is_ok_and(|exp| {
                 exp.slot == entry.slot
@@ -2834,6 +2876,11 @@ pub fn local_hop_matches_l2_entry(
         return false;
     };
     let causal = entry.causal_proof(anchor_id);
+    if let Some(cached_causal) = causal_outputs.get(&hop_tx.t_id)
+        && *cached_causal != causal
+    {
+        return false;
+    }
     if crate::services::l2_causality::validate_output_proof(voucher, hop_tx, &causal).is_err() {
         return false;
     }

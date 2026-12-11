@@ -509,7 +509,10 @@ fn k3_06_pinned_backup_hash_survives_300_offline_mutations_while_clone_fork_fail
         assert_eq!(cmp_res, SealSyncState::LocalIsNewer);
 
         let inspect = app
-            .inspect_mnemonic_backup_with_unlocked_identity(&diff_old.encrypted_manifest_bytes)
+            .inspect_mnemonic_backup_with_unlocked_identity(
+                &diff_old.encrypted_manifest_bytes,
+                Some(pw),
+            )
             .unwrap();
         assert_eq!(inspect.sync_state, Some(SealSyncState::LocalIsNewer));
 

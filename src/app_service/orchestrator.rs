@@ -1190,12 +1190,10 @@ mod tests {
         );
         let profile_dir = dir.path().join(&profile.folder_name);
 
-        // Tamper known_fingerprints.enc directly on disk (breaking storage_integrity.json).
-        let kf_path = profile_dir.join("known_fingerprints.enc");
-        assert!(kf_path.exists());
-        std::fs::write(&kf_path, b"corrupted-kf-bytes").unwrap();
-
-        // Any mutating transaction must be blocked with IntegrityViolation instead of whitewashing proofs.enc!
+        // Step 1: Unsealed extra file blocks TransactionOrchestrator, while explicit repair_integrity
+        // still succeeds when disk state and seal remain valid & unlocked (#6A).
+        let extra_path = profile_dir.join("manual_extra_item.txt");
+        std::fs::write(&extra_path, b"extra").unwrap();
         let mut closure_ran = false;
         let tx_err =
             super::TransactionOrchestrator::execute(&mut service, Some(pw), |_w, _, _, _| {
@@ -1203,26 +1201,58 @@ mod tests {
                 crate::app_service::TransactionOutcome::Commit(())
             })
             .unwrap_err();
+        assert!(!closure_ran);
+        assert!(matches!(
+            tx_err,
+            crate::Error::Storage(crate::StorageError::IntegrityViolation(_))
+        ));
+        service
+            .repair_integrity(Some(pw))
+            .expect("explicit repair_integrity must succeed on valid unlocked seal-matching state");
+
+        // Step 2: Corrupt known_fingerprints.enc directly on disk -> both TransactionOrchestrator
+        // AND repair_integrity fail closed, while persist_seal_lock_reason latch stays operational.
+        let kf_path = profile_dir.join("known_fingerprints.enc");
+        assert!(kf_path.exists());
+        std::fs::write(&kf_path, b"corrupted-kf-bytes").unwrap();
+
+        let mut closure_ran_2 = false;
+        let tx_err_2 =
+            super::TransactionOrchestrator::execute(&mut service, Some(pw), |_w, _, _, _| {
+                closure_ran_2 = true;
+                crate::app_service::TransactionOutcome::Commit(())
+            })
+            .unwrap_err();
         assert!(
-            !closure_ran,
+            !closure_ran_2,
             "closure must never execute when disk integrity fails"
         );
         assert!(
             matches!(
-                tx_err,
+                tx_err_2,
                 crate::Error::Storage(crate::StorageError::IntegrityViolation(_))
             ),
-            "orchestrator must fail closed with IntegrityViolation, got: {tx_err:?}"
+            "orchestrator must fail closed with IntegrityViolation, got: {tx_err_2:?}"
+        );
+        let repair_err = service.repair_integrity(Some(pw)).unwrap_err();
+        assert!(
+            matches!(
+                repair_err,
+                crate::Error::Storage(
+                    crate::StorageError::InvalidFormat(_)
+                        | crate::StorageError::EncryptionFailed { .. }
+                )
+            ),
+            "#6A: repair_integrity must refuse corrupted encrypted wallet files, got: {repair_err:?}"
         );
 
-        // Positive baseline 1: execute_seal_lock_latch (persist_seal_lock_reason) must still work!
         service
             .persist_seal_lock_reason(crate::models::seal::SealLockReason::ForkDetected, Some(pw))
             .expect("persist_seal_lock_reason must remain functional even when another storage file is dirty");
-
-        // Positive baseline 2: explicit user repair_integrity still works!
-        service
-            .repair_integrity(Some(pw))
-            .expect("explicit repair_integrity must remain unblocked");
+        let locked_repair_err = service.repair_integrity(Some(pw)).unwrap_err();
+        assert!(
+            matches!(locked_repair_err, crate::Error::WalletLockedDueToFork),
+            "#6A: repair_integrity must refuse locked seal even if disk files exist, got: {locked_repair_err:?}"
+        );
     }
 }

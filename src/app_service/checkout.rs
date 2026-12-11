@@ -1129,6 +1129,7 @@ impl AppService {
                     force_accept_tolerance_bundle,
                     &all_new_qcs,
                     (!extra_finalized.is_empty()).then_some(&extra_finalized),
+                    &[],
                 ) {
                     Ok(o) => o,
                     Err(e) => return TransactionOutcome::Rollback(e),

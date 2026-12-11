@@ -907,15 +907,31 @@ pub fn verify_transaction_basics(
             }
             .into());
         }
-        // SECURITY (AUDIT-W4-INT-502): instant-based comparison (see above).
-        if parse_rfc3339_instant(&tx.t_time, "Initial Transaction", &tx.t_id)?
-            < parse_rfc3339_instant(&voucher.creation_date, "Initial Transaction", &tx.t_id)?
-        {
+        // SECURITY (AUDIT-W4-INT-502 / #13): instant-based comparison; enforce init < valid_until
+        // alongside creation_date <= init_t_time without wall-clock checks in chain validation.
+        let init_dt = parse_rfc3339_instant(&tx.t_time, "Initial Transaction", &tx.t_id)?;
+        let creation_dt =
+            parse_rfc3339_instant(&voucher.creation_date, "Initial Transaction", &tx.t_id)?;
+        if init_dt < creation_dt {
             return Err(ValidationError::InvalidTimeOrder {
                 entity: "Initial Transaction".to_string(),
                 id: tx.t_id.clone(),
                 time1: voucher.creation_date.clone(),
                 time2: tx.t_time.clone(),
+            }
+            .into());
+        }
+        let valid_until_dt =
+            chrono::DateTime::parse_from_rfc3339(&voucher.valid_until).map_err(|_| {
+                ValidationError::InvalidDateLogic {
+                    creation: voucher.creation_date.clone(),
+                    valid_until: voucher.valid_until.clone(),
+                }
+            })?;
+        if init_dt >= valid_until_dt.with_timezone(&chrono::Utc) {
+            return Err(ValidationError::InvalidDateLogic {
+                creation: tx.t_time.clone(),
+                valid_until: voucher.valid_until.clone(),
             }
             .into());
         }

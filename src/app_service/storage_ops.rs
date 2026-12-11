@@ -217,18 +217,37 @@ impl AppService {
                 let _guard = crate::storage::WalletLockGuard::new(storage)?;
 
                 // 0. Settle any interrupted journal or orphaned .tmp.* files before signing hashes,
-                //    and refresh in-memory wallet if recovery modified disk state.
-                if storage.recover_wallet_transaction(&auth)? {
-                    let local_instance_id = wallet.local_instance_id.clone();
-                    let (fresh_wallet, _) =
-                        crate::wallet::Wallet::load(storage, &auth, local_instance_id)?;
-                    *wallet = fresh_wallet;
-                }
+                //    then enforce an unlocked valid seal BEFORE loading/checking disk state so a locked
+                //    seal always surfaces `WalletLockedDueToFork` cleanly even with dirty side files (#6A).
+                let _ = storage.recover_wallet_transaction(&auth)?;
+                let local_instance_id = wallet.local_instance_id.clone();
 
-                // 1. Load current seal (base point for the integrity record)
+                // 1. Load current seal (base point for the integrity record) and enforce unlocked valid seal
                 let record = storage.load_seal(&auth)?.ok_or_else(|| {
                     Error::App(crate::error::AppError::MissingSealForIntegrityRepair)
                 })?;
+                if record.is_locked() {
+                    if let Some(reason) = &record.lock_reason {
+                        return Err(reason.to_error());
+                    }
+                    return Err(Error::WalletLockedDueToFork);
+                }
+                match record.seal.verify_integrity(
+                    &identity.user_id,
+                    &identity.user_id,
+                    &local_instance_id,
+                )? {
+                    crate::models::seal::SealValidationResult::Valid => {}
+                    other => {
+                        return Err(Error::App(crate::error::AppError::SealIntegrityFailed {
+                            details: format!("{other:?}"),
+                        }));
+                    }
+                }
+                let (fresh_wallet, _) =
+                    crate::wallet::Wallet::load(storage, &auth, local_instance_id.clone())?;
+                Self::verify_raw_state_matches_seal(storage, &auth, &record.seal)?;
+                *wallet = fresh_wallet;
 
                 // 2. Read current hashes from disk
                 let hashes = storage.get_all_item_hashes()?;
@@ -603,13 +622,11 @@ impl AppService {
                 Err(e) => return TransactionOutcome::Rollback(e),
             }
             if let Err(err) = temp_wallet.assert_no_upstream_conflict(&inst.voucher) {
-                super::transactions::quarantine_self_healing_instance(
-                    temp_wallet,
-                    identity,
+                let earliest_tid = temp_wallet.find_earliest_upstream_conflict_tx_id(&inst.voucher);
+                temp_wallet.quarantine_voucher_preserving_earliest_hop(
                     &local_id,
-                    &format!(
-                        "Upstream double-spend conflict detected during restore unlock: {err}"
-                    ),
+                    format!("Upstream double-spend conflict detected during restore unlock: {err}"),
+                    earliest_tid.as_deref(),
                 );
                 return TransactionOutcome::CommitAndReturnError(Error::VoucherInQuarantine);
             }

@@ -245,6 +245,7 @@ fn run_scenario(ctx: &CliContext, scenario_path: &Path) -> Result<()> {
     }
 
     // Collect final state and balances for all registered actors
+    let rules_map = ctx.load_standard_selection_rules(&[])?;
     let mut actor_summaries = Vec::new();
     let mut actor_keys: Vec<String> = known_actors.keys().cloned().collect();
     actor_keys.sort();
@@ -252,7 +253,7 @@ fn run_scenario(ctx: &CliContext, scenario_path: &Path) -> Result<()> {
     for name in actor_keys {
         let actor = get_or_unlock_actor(&mut actors, &known_actors, ctx, &name)?;
         let balances = actor.app.with_wallet_and_identity(|wallet, identity| {
-            wallet.get_total_balance_by_currency(identity)
+            wallet.get_total_balance_by_currency_with_rules(identity, Some(&rules_map))
         })?;
 
         actor_summaries.push(ActorSummary {

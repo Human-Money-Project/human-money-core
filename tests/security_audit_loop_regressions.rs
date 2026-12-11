@@ -2126,7 +2126,7 @@ fn audit_p1_l2_chunking_handles_over_64_offline_hops_within_256_depth() {
             Some(PW),
         )
         .unwrap();
-    assert!(equiv1.is_none());
+    assert!(equiv1.is_empty());
     assert!(res1.is_none(), "Wave 1 does not yet confirm target slot 69");
 
     // Execute Wave 2 (remaining entries 64..70): confirms target slot 69.
@@ -2160,7 +2160,7 @@ fn audit_p1_l2_chunking_handles_over_64_offline_hops_within_256_depth() {
             Some(PW),
         )
         .unwrap();
-    assert!(equiv2.is_none());
+    assert!(equiv2.is_empty());
     assert!(
         matches!(
             res2,

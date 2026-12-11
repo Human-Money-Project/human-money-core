@@ -502,6 +502,7 @@ impl AppService {
         base_trusted_keys: &[humoco_proto::LockPubKey],
         independently_pinned_creator_keys: &[humoco_proto::LockPubKey],
         trusted_guarantor_ids: &[String],
+        extra_excluded_pubs: &[humoco_proto::LockPubKey],
         password: Option<&str>,
     ) -> Result<crate::models::layer2_api::L2ProcessingOutcome, Error> {
         self.require_access_mode(AccessMode::ReceiveOnly, password)?;
@@ -509,6 +510,7 @@ impl AppService {
         let policy_base = base_trusted_keys.to_vec();
         let policy_pinned = independently_pinned_creator_keys.to_vec();
         let policy_guarantors = trusted_guarantor_ids.to_vec();
+        let extra_excluded = extra_excluded_pubs.to_vec();
         TransactionOrchestrator::execute_with_policy(
             self,
             password,
@@ -528,6 +530,7 @@ impl AppService {
                     receipts,
                     competing_entries,
                     policy,
+                    &extra_excluded,
                 ) {
                     Ok(outcome) => TransactionOutcome::Commit(outcome),
                     Err(e) => TransactionOutcome::Rollback(e),
