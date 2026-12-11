@@ -368,7 +368,7 @@ fn same_id_signed_metadata_equivocation_survives_proof_import() {
     conflict_manager::resign_proof_of_double_spend(&mut proof, &ACTORS.alice.identity).unwrap();
     let mut receiver = setup_in_memory_wallet(&ACTORS.charlie.identity);
     receiver
-        .import_proof(proof)
+        .import_proof(proof, &ACTORS.charlie.identity)
         .expect("distinct signed double-spend forks must pass autonomous SST V5 proof import");
     assert_eq!(receiver.proof_store.proofs.len(), 1);
 }
@@ -699,18 +699,18 @@ fn historical_junk_shard_must_not_evade_attribution_through_a_sockpuppet() {
     )
     .into_string();
     let mut mixed_receiver = human_money_core::test_utils::setup_in_memory_wallet(victim);
-    let error = mixed_receiver.import_proof(mixed).unwrap_err();
+    let error = mixed_receiver.import_proof(mixed, victim).unwrap_err();
     assert!(error.to_string().contains("share one ephemeral input key"));
     let mut independent = human_money_core::test_utils::setup_in_memory_wallet(victim);
     let encoded = serde_json::to_vec(&proof).unwrap();
     let imported = serde_json::from_slice(&encoded).unwrap();
     independent
-        .import_proof(imported)
+        .import_proof(imported, victim)
         .expect("a third party must verify autonomous SST V5 attribution");
     let mut tampered = proof;
     tampered.offender_id = victim.user_id.clone();
     let mut clean = human_money_core::test_utils::setup_in_memory_wallet(victim);
-    let err_tampered = clean.import_proof(tampered).unwrap_err();
+    let err_tampered = clean.import_proof(tampered, victim).unwrap_err();
     assert!(
         matches!(
             err_tampered,
@@ -759,7 +759,9 @@ fn private_handover_witness_does_not_authorize_fabricated_double_spend_reports()
     )
     .unwrap();
     let mut wallet = setup_in_memory_wallet(&ACTORS.charlie.identity);
-    let err = wallet.import_proof(proof).unwrap_err();
+    let err = wallet
+        .import_proof(proof, &ACTORS.charlie.identity)
+        .unwrap_err();
     assert!(
         matches!(
             err,
@@ -929,7 +931,7 @@ fn synthetic_signed_evidence_cannot_quarantine_an_unrelated_transaction_id() {
         unrelated,
         human_money_core::VoucherStatus::Active,
     );
-    wallet.import_proof(proof).unwrap();
+    wallet.import_proof(proof, recipient).unwrap();
     assert_eq!(
         wallet.voucher_store.vouchers["unrelated"].status,
         human_money_core::VoucherStatus::Active,

@@ -558,7 +558,16 @@ impl TransactionOrchestrator {
                         );
                     }
                 }
-                committed_wallet.adopt_committed_seal(&updated_seal);
+                if matches!(
+                    commit_mode,
+                    CommitMode::FullWallet(
+                        crate::storage::seal_service::SealTimestampPolicy::ConfirmForwardAdvance
+                    )
+                ) {
+                    committed_wallet.adopt_confirmed_clock_seal(&updated_seal);
+                } else {
+                    committed_wallet.adopt_committed_seal(&updated_seal);
+                }
                 service.state = AppState::Unlocked {
                     storage,
                     wallet: committed_wallet,

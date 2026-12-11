@@ -632,7 +632,7 @@ fn a1_3_import_proof_fail_closed_and_tier_eviction() {
             digest.as_bytes(),
         );
         proof.reporter_signature = bs58::encode(sig.to_bytes()).into_string();
-        let res = wallet.import_proof_with_priority(proof, |_| false);
+        let res = wallet.import_proof_with_priority(proof, |_| false, &ACTORS.alice.identity);
         match res {
             Err(VoucherCoreError::Wallet(WalletError::InvariantViolation { ref message })) => {
                 assert!(
@@ -675,7 +675,7 @@ fn a1_3_import_proof_fail_closed_and_tier_eviction() {
         build_signed_ephemeral_proof(&ACTORS.alice.identity, 250, "2026-01-02T00:00:00Z");
     let low_id = low_proof.proof_id.clone();
     wallet
-        .import_proof_with_priority(low_proof, |_| false)
+        .import_proof_with_priority(low_proof, |_| false, &ACTORS.alice.identity)
         .unwrap();
 
     assert_eq!(wallet.proof_store.proofs.len(), 1000);
@@ -1686,7 +1686,7 @@ fn audit_p5_placeholder_proof_upgrades_to_full_proof_preserving_local_override()
     assert_eq!(placeholder_proof.proof_id, full_proof.proof_id);
 
     let first = wallet
-        .import_proof_with_priority(placeholder_proof, |_| false)
+        .import_proof_with_priority(placeholder_proof, |_| false, &ACTORS.alice.identity)
         .unwrap();
     assert!(!first.already_known);
 
@@ -1701,7 +1701,7 @@ fn audit_p5_placeholder_proof_upgrades_to_full_proof_preserving_local_override()
     }
 
     let upgraded = wallet
-        .import_proof_with_priority(full_proof.clone(), |_| false)
+        .import_proof_with_priority(full_proof.clone(), |_| false, &ACTORS.alice.identity)
         .unwrap();
     assert!(upgraded.already_known);
 
@@ -2080,6 +2080,7 @@ fn audit_p1_l2_chunking_handles_over_64_offline_hops_within_256_depth() {
                 mismatched_first_write_receipts: Vec::new(),
                 created_change_local_id: None,
                 excluded_equivocating_pubs: Vec::new(),
+                conflict_seen_receipts: Vec::new(),
                 terminal_resolution: None,
             },
         );

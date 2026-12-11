@@ -2727,35 +2727,55 @@ fn has_cross_revision_quorum_conflict(
     })
 }
 
-/// Returns the set of all server `LockPubKey`s that equivocated on any `(slot, manifest_revision)`
-/// in `receipts` (two validly signed `FirstWrite` claims committing distinct `(child_lock, entry_hash)`).
+/// Returns the set of all server `LockPubKey`s that equivocated on any `(bucket, slot, manifest_revision)`
+/// in `receipts` (two validly signed `FirstWrite` claims committing distinct `(child_lock, entry_hash)`),
+/// running in O(R) time via keyed grouping (`#2a`).
 pub fn detect_all_equivocations(receipts: &[LockReceipt]) -> std::collections::HashSet<LockPubKey> {
+    type EquivocationSlotKey = (LockPubKey, [u8; 32], [u8; 32], u64);
+    let mut first_by_key: std::collections::HashMap<EquivocationSlotKey, &LockReceipt> =
+        std::collections::HashMap::new();
     let mut bad = std::collections::HashSet::new();
-    for i in 0..receipts.len() {
-        let a = &receipts[i];
-        if a.kind != LockReceiptKind::FirstWrite || !a.verify_signature() {
+    for r in receipts {
+        if r.kind != LockReceiptKind::FirstWrite
+            || bad.contains(&r.lock_pub)
+            || !r.verify_signature()
+        {
             continue;
         }
-        for b in &receipts[i + 1..] {
-            if b.kind != LockReceiptKind::FirstWrite
-                || b.lock_pub != a.lock_pub
-                || b.bucket != a.bucket
-                || b.slot != a.slot
-                || b.manifest_revision != a.manifest_revision
-                || (b.child_lock == a.child_lock && b.entry_hash == a.entry_hash)
-            {
-                continue;
+        let key = (r.lock_pub, r.bucket, r.slot, r.manifest_revision);
+        match first_by_key.get(&key) {
+            None => {
+                first_by_key.insert(key, r);
             }
-            let proof = EquivocationProof {
-                receipt_a: a.clone(),
-                receipt_b: b.clone(),
-            };
-            if proof.verify().is_ok() {
-                bad.insert(a.lock_pub);
+            Some(prev) => {
+                if prev.child_lock == r.child_lock && prev.entry_hash == r.entry_hash {
+                    continue;
+                }
+                let proof = EquivocationProof {
+                    receipt_a: (*prev).clone(),
+                    receipt_b: r.clone(),
+                };
+                if proof.verify().is_ok() {
+                    bad.insert(r.lock_pub);
+                }
             }
         }
     }
     bad
+}
+
+/// Bucket-scoped O(R) equivocation detection for a specific `anchor_id` (`#2a`).
+/// Only considers receipts whose `bucket == derive_bucket(anchor_id, &r.lock_pub)`.
+pub fn detect_equivocations_for_anchor(
+    anchor_id: &[u8; 32],
+    receipts: &[LockReceipt],
+) -> std::collections::HashSet<LockPubKey> {
+    let scoped: Vec<LockReceipt> = receipts
+        .iter()
+        .filter(|r| r.bucket == derive_bucket(anchor_id, &r.lock_pub))
+        .cloned()
+        .collect();
+    detect_all_equivocations(&scoped)
 }
 
 /// Checks whether local hop `hop_index` of `voucher` matches a concrete L2 lock claim
@@ -2936,6 +2956,34 @@ pub fn evaluate_voucher_chain_checkout(
         receipts,
         competing_entries,
         policy,
+        None,
+    )
+}
+
+/// Variant of [`evaluate_voucher_chain_checkout`] accepting caller-supplied bucket-scoped
+/// equivocating server keys (`#2a`) discovered on sibling receipts in the same bundle.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_voucher_chain_checkout_with_excluded(
+    voucher: &Voucher,
+    manifest: &AnchorManifest,
+    expected_hops: &[ExpectedHopLock],
+    already_finalized_hops: Option<&BTreeMap<String, crate::models::profile::FinalizedHopEntry>>,
+    expected_recipient_nonce: &[u8; 32],
+    receipts: &[LockReceipt],
+    competing_entries: &[LockEntry],
+    policy: CheckoutTrustPolicy<'_>,
+    extra_excluded_pubs: Option<&std::collections::HashSet<LockPubKey>>,
+) -> L2ProcessingOutcome {
+    evaluate_voucher_chain_checkout_with_nonce(
+        voucher,
+        manifest,
+        expected_hops,
+        already_finalized_hops,
+        Some(expected_recipient_nonce),
+        receipts,
+        competing_entries,
+        policy,
+        extra_excluded_pubs,
     )
 }
 
@@ -2949,6 +2997,7 @@ pub(crate) fn evaluate_voucher_chain_checkout_with_nonce(
     receipts: &[LockReceipt],
     competing_entries: &[LockEntry],
     policy: CheckoutTrustPolicy<'_>,
+    extra_excluded_pubs: Option<&std::collections::HashSet<LockPubKey>>,
 ) -> L2ProcessingOutcome {
     let Some(anchor_id) = voucher.layer2_anchor else {
         return L2ProcessingOutcome::OfflineOnly;
@@ -3059,7 +3108,10 @@ pub(crate) fn evaluate_voucher_chain_checkout_with_nonce(
     // retain_until_quarter or true FirstWrite equivocations (`detect_all_equivocations`).
     // Honest servers legitimately emit FirstWrite(B) + ConflictSeen(B) or multiple ConflictSeen
     // claims across locked branches; those must NEVER trigger exclusion.
-    let mut excluded_pubs = detect_all_equivocations(&all_revision_receipts);
+    let mut excluded_pubs = detect_equivocations_for_anchor(&anchor_id, receipts);
+    if let Some(extra) = extra_excluded_pubs {
+        excluded_pubs.extend(extra.iter().copied());
+    }
     for r in &active_receipts {
         if r.retain_until_quarter != manifest.retain_until_quarter
             || !retention_covers(init_del_ms, r.retain_until_quarter)
@@ -3109,7 +3161,9 @@ pub(crate) fn evaluate_voucher_chain_checkout_with_nonce(
         let trusted_commit_sigs: std::collections::HashSet<LockPubKey> = cert
             .commit_sigs
             .iter()
-            .filter(|cs| prev_trusted_set.contains(&cs.lock_pub))
+            .filter(|cs| {
+                prev_trusted_set.contains(&cs.lock_pub) && !excluded_pubs.contains(&cs.lock_pub)
+            })
             .map(|cs| cs.lock_pub)
             .collect();
         let needed_prev_trusted = prev_comm.needed_trusted();

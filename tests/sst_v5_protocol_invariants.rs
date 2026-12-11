@@ -1229,7 +1229,7 @@ fn test_v5_import_proof_rejects_cross_fork_replay() {
     valid_proof.reporter_signature = bs58::encode(valid_sig.to_bytes()).into_string();
     let mut wallet_ok = setup_in_memory_wallet(david);
     wallet_ok
-        .import_proof_with_priority(valid_proof, |_| true)
+        .import_proof_with_priority(valid_proof, |_| true, david)
         .expect("positive baseline proof import");
 
     // Cross-fork replay: splice tx_a1 (voucher A) with tx_b1 (voucher B) under voucher A's fork_point_prev_hash
@@ -1262,7 +1262,7 @@ fn test_v5_import_proof_rejects_cross_fork_replay() {
     .into_string();
     let mut wallet_bad = setup_in_memory_wallet(david);
     let err = wallet_bad
-        .import_proof_with_priority(replay_proof, |_| true)
+        .import_proof_with_priority(replay_proof, |_| true, david)
         .expect_err("cross-fork replay proof must be rejected");
     assert!(
         matches!(

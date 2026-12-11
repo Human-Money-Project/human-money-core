@@ -104,8 +104,12 @@ impl Wallet {
                     // Count transactions excluding initial "init" transaction.
                     transaction_count: (voucher.transactions.len() as u32).saturating_sub(1),
                     signatures_count: voucher.signatures.len() as u32,
-                    // A voucher is considered collateralized if the `collateral` object exists and has a `collateral_type`.
-                    has_collateral: voucher.collateral.is_some(),
+                    // A voucher is considered collateralized if `collateral` exists and has a non-empty `collateral_type`.
+                    has_collateral: voucher
+                        .collateral
+                        .as_ref()
+                        .and_then(|c| c.collateral_type.as_deref())
+                        .is_some_and(|t| !t.trim().is_empty()),
                     creator_first_name: voucher
                         .creator_profile
                         .first_name

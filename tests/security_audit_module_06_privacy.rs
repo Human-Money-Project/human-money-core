@@ -1667,7 +1667,7 @@ fn sa06_12_unverified_endorsements_and_verdicts_must_not_flip_reputation() {
     let offender_1 = proof_1.offender_id.clone();
     let proof_id_1 = proof_1.proof_id.clone();
 
-    SignatureBypassGuard::run(|| wallet.import_proof(proof_1))
+    SignatureBypassGuard::run(|| wallet.import_proof(proof_1, &ACTORS.bob.identity))
         .expect("well-formed soft proof must import (baseline)");
     // Baseline control: unresolved proof => KnownOffender.
     assert!(
@@ -1754,7 +1754,7 @@ fn sa06_13_suspected_identity_must_be_bound_or_neutralized_on_import() {
     // valid SST V5 / reporter proof-id binding -> must be rejected fail-closed!
     tampered.offender_id = innocent_third_party.user_id.clone();
 
-    let outcome = SignatureBypassGuard::run(|| wallet.import_proof(tampered));
+    let outcome = SignatureBypassGuard::run(|| wallet.import_proof(tampered, &ACTORS.bob.identity));
     assert!(
         matches!(
             outcome,

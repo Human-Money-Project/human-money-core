@@ -611,7 +611,9 @@ fn k2_04b_test_proofs_never_evict_live_proofs_across_caps() {
             true,
         );
         let test_id = fresh_test.proof_id.clone();
-        wallet.import_proof(fresh_test).unwrap();
+        wallet
+            .import_proof(fresh_test, &ACTORS.alice.identity)
+            .unwrap();
         assert!(
             !wallet.proof_store.proofs.contains_key(&test_id),
             "fresh Test proof must not evict older Live proof"
@@ -648,7 +650,9 @@ fn k2_04b_test_proofs_never_evict_live_proofs_across_caps() {
             false,
         );
         let live_id = fresh_live.proof_id.clone();
-        wallet.import_proof(fresh_live).unwrap();
+        wallet
+            .import_proof(fresh_live, &ACTORS.alice.identity)
+            .unwrap();
         assert!(
             wallet.proof_store.proofs.contains_key(&live_id),
             "Live proof must evict older Test proof"
@@ -694,7 +698,9 @@ fn k2_10_extractable_sst_v5_ephemeral_rejected_and_self_endorsement_blocked() {
         )
         .unwrap();
 
-        let err = wallet.import_proof(eph_proof.clone()).unwrap_err();
+        let err = wallet
+            .import_proof(eph_proof.clone(), &ACTORS.bob.identity)
+            .unwrap_err();
         assert!(
             matches!(err, VoucherCoreError::Wallet(WalletError::InvariantViolation { ref message }) if message.contains("ephemeral:<pubkey> attribution is not allowed")),
             "Gate 3c must reject disguised ephemeral SST-V5 proof, got {err:?}"
@@ -1142,7 +1148,7 @@ fn k2_m6_merge_proof_enforces_causal_predecessor_floor() {
         init_p.fingerprints = vec![fp_valid_a.clone(), decoys[0].1.clone()];
         resign_proof_of_double_spend(&mut init_p, &ACTORS.alice.identity).unwrap();
         let pid = init_p.proof_id.clone();
-        wallet.import_proof(init_p).unwrap();
+        wallet.import_proof(init_p, &ACTORS.bob.identity).unwrap();
 
         for decoy in decoys.iter().take(15).skip(1) {
             let mut inc = create_proof_of_double_spend(
@@ -1157,7 +1163,7 @@ fn k2_m6_merge_proof_enforces_causal_predecessor_floor() {
             .unwrap();
             inc.fingerprints = vec![fp_valid_a.clone(), decoy.1.clone()];
             resign_proof_of_double_spend(&mut inc, &ACTORS.alice.identity).unwrap();
-            wallet.import_proof(inc).unwrap();
+            wallet.import_proof(inc, &ACTORS.bob.identity).unwrap();
         }
         let (mut plausible_tx, plausible_fp) = mk_sst_branch(
             &ACTORS.hacker.signing_key,
@@ -1182,7 +1188,9 @@ fn k2_m6_merge_proof_enforces_causal_predecessor_floor() {
         .unwrap();
         plausible_inc.fingerprints = vec![fp_valid_a, plausible_fp];
         resign_proof_of_double_spend(&mut plausible_inc, &ACTORS.alice.identity).unwrap();
-        wallet.import_proof(plausible_inc).unwrap();
+        wallet
+            .import_proof(plausible_inc, &ACTORS.bob.identity)
+            .unwrap();
 
         let kept_tids: Vec<&str> = wallet.proof_store.proofs[&pid]
             .proof

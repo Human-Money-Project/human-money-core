@@ -602,6 +602,17 @@ impl AppService {
                 Ok(None) => {}
                 Err(e) => return TransactionOutcome::Rollback(e),
             }
+            if let Err(err) = temp_wallet.assert_no_upstream_conflict(&inst.voucher) {
+                super::transactions::quarantine_self_healing_instance(
+                    temp_wallet,
+                    identity,
+                    &local_id,
+                    &format!(
+                        "Upstream double-spend conflict detected during restore unlock: {err}"
+                    ),
+                );
+                return TransactionOutcome::CommitAndReturnError(Error::VoucherInQuarantine);
+            }
             let next_status = restore_status.resolve_for_voucher(&inst.voucher);
             temp_wallet.update_voucher_status(&local_id, next_status.clone());
             TransactionOutcome::Commit(next_status)
@@ -3002,7 +3013,7 @@ signature = "placeholder"
             },
         );
         alice_wallet
-            .import_proof_with_priority(proof_with_fps, |_| false)
+            .import_proof_with_priority(proof_with_fps, |_| false, alice)
             .unwrap();
         assert!(
             alice_wallet.proof_store.proofs.is_empty(),

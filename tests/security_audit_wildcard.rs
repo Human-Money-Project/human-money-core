@@ -1438,7 +1438,7 @@ fn audit_00_wildcard_42_proof_store_must_enforce_cap() {
     for i in 0..ATTEMPTED {
         let proof = w42_build_signed_proof(&identity, &eph_sk, &eph_b58, i, base_ts);
         wallet
-            .import_proof(proof)
+            .import_proof(proof, &identity)
             .unwrap_or_else(|e| panic!("valid signed proof {i} must import, got {e:?}"));
     }
 

@@ -1483,6 +1483,7 @@ fn s04_f6_coin_selection_overflow_guard_and_unspendable_exclusion() {
             mismatched_first_write_receipts: vec![],
             created_change_local_id: Some("v_l2_change".into()),
             excluded_equivocating_pubs: vec![],
+            conflict_seen_receipts: vec![],
             terminal_resolution: None,
         },
     );

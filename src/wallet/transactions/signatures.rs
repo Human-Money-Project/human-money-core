@@ -481,6 +481,9 @@ impl Wallet {
                     },
                 ));
             }
+            if best.voucher.is_expired(None) {
+                return Err(VoucherCoreError::VoucherNotActive(VoucherStatus::Expired));
+            }
             (
                 best.local_instance_id.clone(),
                 best.voucher.layer2_anchor,
@@ -644,6 +647,31 @@ impl Wallet {
         local_instance_id: &str,
         signature_id: &str,
     ) -> Result<(), VoucherCoreError> {
+        self.remove_signature_preserving_status(identity, local_instance_id, signature_id)?;
+
+        // 6. Status re-evaluation: Removing a signature from an Active unspent voucher conservatively
+        // marks it Incomplete (full standard revalidation happens in AppService::remove_voucher_signature).
+        if let Some(instance) = self.voucher_store.vouchers.get_mut(local_instance_id)
+            && matches!(instance.status, VoucherStatus::Active)
+        {
+            instance.status = VoucherStatus::Incomplete {
+                reasons: vec![
+                    crate::wallet::instance::ValidationFailureReason::BusinessRule {
+                        message: "Signature removed; standard revalidation required".to_string(),
+                    },
+                ],
+            };
+        }
+
+        Ok(())
+    }
+
+    pub(crate) fn remove_signature_preserving_status(
+        &mut self,
+        identity: &UserIdentity,
+        local_instance_id: &str,
+        signature_id: &str,
+    ) -> Result<(), VoucherCoreError> {
         let instance = self
             .voucher_store
             .vouchers
@@ -708,18 +736,6 @@ impl Wallet {
             .voucher
             .signatures
             .retain(|sig| sig.signature_id != signature_id);
-
-        // 6. Status re-evaluation: Removing a signature from an Active unspent voucher conservatively
-        // marks it Incomplete (full standard revalidation happens in AppService::remove_voucher_signature).
-        if matches!(instance.status, VoucherStatus::Active) {
-            instance.status = VoucherStatus::Incomplete {
-                reasons: vec![
-                    crate::wallet::instance::ValidationFailureReason::BusinessRule {
-                        message: "Signature removed; standard revalidation required".to_string(),
-                    },
-                ],
-            };
-        }
 
         Ok(())
     }

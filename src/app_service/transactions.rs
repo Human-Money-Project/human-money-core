@@ -1131,6 +1131,67 @@ impl AppService {
                         Ok(b) => b,
                         Err(e) => return TransactionOutcome::Rollback(e),
                     };
+                    // #2a: Pre-collect raw receipts per anchor_id across all green checkouts in the bundle
+                    // before per-voucher slot filtering so bucket-scoped equivocations exclude the server bundle-wide.
+                    let mut raw_receipts_by_anchor: std::collections::HashMap<
+                        [u8; 32],
+                        Vec<humoco_proto::LockReceipt>,
+                    > = std::collections::HashMap::new();
+                    for gc in ev.green_checkouts {
+                        if let Some(voucher) = opened.vouchers.iter().find(|v| {
+                            v.transactions
+                                .first()
+                                .is_some_and(|t| t.t_id == gc.voucher_init_t_id)
+                                && v.transactions
+                                    .last()
+                                    .is_some_and(|t| t.t_id == gc.voucher_tip_t_id)
+                        }) && let Some(anchor_id) = voucher.layer2_anchor
+                        {
+                            let bundle_manifest = opened.anchor_manifest_for(&anchor_id);
+                            if !bundle_manifest.is_some_and(|bm| gc.manifest.revision < bm.revision)
+                                && let Ok(Some(combined_manifest)) =
+                                    humoco_proto::AnchorManifest::merge_verified_pair(
+                                        &anchor_id,
+                                        bundle_manifest,
+                                        Some(gc.manifest),
+                                    )
+                                && let Ok(Some(resolved_manifest)) = temp_wallet
+                                    .resolve_and_verify_voucher_manifest(
+                                        voucher,
+                                        Some(&combined_manifest),
+                                        true,
+                                    )
+                            {
+                                let sc = crate::services::l2_gateway::merge_verified_voucher_l2_sidecars(
+                                    voucher,
+                                    &anchor_id,
+                                    &resolved_manifest,
+                                    &opened,
+                                    Some(&temp_wallet.profile),
+                                );
+                                let anchor_rs =
+                                    raw_receipts_by_anchor.entry(anchor_id).or_default();
+                                anchor_rs.extend(gc.receipts.iter().cloned());
+                                anchor_rs.extend(sc.all_slot_receipts);
+                                for qc in sc.quorum_certificates {
+                                    anchor_rs.extend(qc.receipts);
+                                }
+                            }
+                        }
+                    }
+                    let excluded_by_anchor: std::collections::HashMap<
+                        [u8; 32],
+                        std::collections::HashSet<humoco_proto::LockPubKey>,
+                    > = raw_receipts_by_anchor
+                        .iter()
+                        .map(|(aid, rs)| {
+                            (
+                                *aid,
+                                crate::services::l2_gateway::detect_equivocations_for_anchor(aid, rs),
+                            )
+                        })
+                        .collect();
+
                     for gc in ev.green_checkouts {
                         let Some(voucher) = opened.vouchers.iter().find(|v| {
                             v.transactions
@@ -1217,7 +1278,7 @@ impl AppService {
                             independently_pinned_creator_keys: gc.independently_pinned_creator_keys,
                             trusted_guarantor_ids: gc.trusted_guarantor_ids,
                         };
-                        match crate::services::l2_gateway::evaluate_voucher_chain_checkout(
+                        match crate::services::l2_gateway::evaluate_voucher_chain_checkout_with_excluded(
                             voucher,
                             &resolved_manifest,
                             &expected_hops,
@@ -1229,6 +1290,7 @@ impl AppService {
                             &eval_receipts,
                             &competing_entries,
                             policy,
+                            excluded_by_anchor.get(&anchor_id),
                         ) {
                             crate::models::layer2_api::L2ProcessingOutcome::Confirmed {
                                 quorum_certificates,
@@ -1825,6 +1887,7 @@ impl AppService {
                 &previous_status,
                 validation_result,
                 false,
+                instance.voucher.is_expired(None),
             ) {
                 Ok(status) => status,
                 Err(fatal_error) => return TransactionOutcome::Rollback(fatal_error),
@@ -1904,7 +1967,9 @@ impl AppService {
         let registry = StandardRegistry::from_toml_map(standard_definitions_toml)?;
         let local_id = local_instance_id.to_string();
         self.with_transactional_mut(wallet_password, |temp_wallet, identity, _, _| {
-            if let Err(e) = temp_wallet.remove_signature(identity, &local_id, signature_id) {
+            if let Err(e) =
+                temp_wallet.remove_signature_preserving_status(identity, &local_id, signature_id)
+            {
                 return TransactionOutcome::Rollback(e);
             }
             let Some(instance) = temp_wallet.voucher_store.vouchers.get(&local_id) else {
@@ -1925,6 +1990,7 @@ impl AppService {
                 &previous_status,
                 validation_result,
                 true,
+                instance.voucher.is_expired(None),
             ) {
                 Ok(status) => status,
                 Err(fatal_error) => return TransactionOutcome::Rollback(fatal_error),

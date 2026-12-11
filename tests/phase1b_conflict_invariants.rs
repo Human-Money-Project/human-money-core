@@ -859,7 +859,7 @@ fn test_11_two_victim_offline_winner_stays_spendable_while_loser_and_relay_stay_
     // Alice holds ONLY v_alice (Earliest-Wins winner) and imports {tx_alice, tx_bob}
     let mut w_alice = setup_in_memory_wallet(&ACTORS.alice);
     w_alice.add_voucher_instance("v_a".to_string(), v_alice.clone(), VoucherStatus::Active);
-    w_alice.import_proof(proof.clone()).unwrap();
+    w_alice.import_proof(proof.clone(), alice).unwrap();
     assert_eq!(
         w_alice.voucher_store.vouchers["v_a"].status,
         VoucherStatus::Active
@@ -890,7 +890,7 @@ fn test_11_two_victim_offline_winner_stays_spendable_while_loser_and_relay_stay_
 
     // Negative control 1: Bob holding loser v_bob (even if artificially left Active!) is blocked
     let mut w_bob = setup_in_memory_wallet(&ACTORS.bob);
-    w_bob.import_proof(proof.clone()).unwrap();
+    w_bob.import_proof(proof.clone(), &ACTORS.bob).unwrap();
     w_bob.add_voucher_instance("v_b".to_string(), v_bob.clone(), VoucherStatus::Active);
     assert!(matches!(
         w_bob.assert_no_upstream_conflict(&v_bob),
@@ -903,7 +903,7 @@ fn test_11_two_victim_offline_winner_stays_spendable_while_loser_and_relay_stay_
 
     // Negative control 2: Dave (third party owning neither branch) blocks incoming v_alice at ingress
     let mut w_dave = setup_in_memory_wallet(&ACTORS.david);
-    w_dave.import_proof(proof).unwrap();
+    w_dave.import_proof(proof, &ACTORS.david).unwrap();
     assert!(matches!(
         w_dave.assert_no_upstream_conflict(&v_alice),
         Err(VoucherCoreError::VoucherInQuarantine)
@@ -1037,7 +1037,7 @@ fn test_4a_proof_admission_cap_enforces_max_conflict_branches() {
     .unwrap();
     let mut w_cap = setup_in_memory_wallet(&ACTORS.bob);
     w_cap
-        .import_proof(cap16.clone())
+        .import_proof(cap16.clone(), &ACTORS.bob)
         .expect("MAX_CONFLICT_BRANCHES (16) must import cleanly");
 
     let mut cap17 = cap16;
@@ -1053,7 +1053,7 @@ fn test_4a_proof_admission_cap_enforces_max_conflict_branches() {
     )
     .unwrap();
     let err = w_cap
-        .import_proof(cap17)
+        .import_proof(cap17, &ACTORS.bob)
         .expect_err("17th branch must exceed admission cap");
     assert!(
         matches!(err, VoucherCoreError::ProofImport(ref m) if m.contains("exceeds the admission limit"))
@@ -1155,7 +1155,9 @@ fn test_4b_cross_voucher_tid_framing_leaves_unrelated_vouchers_clean() {
     w_bob.add_voucher_instance("v1".into(), v1.clone(), VoucherStatus::Active);
     w_bob.add_voucher_instance("v2".into(), v2.clone(), VoucherStatus::Active);
     w_bob.add_voucher_instance("v3".into(), v3.clone(), VoucherStatus::Active);
-    w_bob.import_proof(exploit_proof.clone()).unwrap();
+    w_bob
+        .import_proof(exploit_proof.clone(), &ACTORS.bob)
+        .unwrap();
 
     for lid in ["v1", "v2", "v3"] {
         assert_eq!(

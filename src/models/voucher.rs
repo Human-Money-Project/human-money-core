@@ -598,15 +598,18 @@ impl Voucher {
             }
         }
 
-        let final_collateral = data.collateral.map(|user_collateral| Collateral {
-            value: user_collateral.value,
-            collateral_type: verified_standard
-                .immutable
-                .blueprint
-                .collateral_type
-                .clone(),
-            redeem_condition: None,
-        });
+        let final_collateral = verified_standard
+            .immutable
+            .blueprint
+            .collateral_type
+            .as_ref()
+            .and_then(|collateral_type| {
+                data.collateral.map(|user_collateral| Collateral {
+                    value: user_collateral.value,
+                    collateral_type: Some(collateral_type.clone()),
+                    redeem_condition: None,
+                })
+            });
 
         let voucher_standard = VoucherStandard {
             name: verified_standard.immutable.identity.name.clone(),

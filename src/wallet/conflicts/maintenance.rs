@@ -27,10 +27,11 @@ impl Wallet {
             );
             return None;
         }
+        let now = crate::services::utils::now_utc();
         if let Some(seal_ts) = self.last_seal_timestamp {
-            return Some(seal_ts);
+            return Some(now.min(seal_ts));
         }
-        Some(crate::services::utils::now_utc())
+        Some(now)
     }
 
     pub(crate) fn conservative_cleanup_now_ms(&mut self) -> Option<u64> {
@@ -179,7 +180,7 @@ impl Wallet {
         });
         archived_removed += before_proofs - self.proof_store.proofs.len();
 
-        // 3b. Clean up expired foreign witness proofs in DeviceState store
+        // 3b. Clean up expired foreign witness proofs in DeviceState store (non-sealed tier)
         let before_witness = self.witness_proof_store.entries.len();
         self.witness_proof_store.entries.retain(|proof| {
             DateTime::parse_from_rfc3339(&proof.deletable_at)
@@ -188,7 +189,8 @@ impl Wallet {
                 .and_then(|ts| ts.checked_add_signed(grace_period))
                 .is_none_or(|purge_date| now < purge_date)
         });
-        archived_removed += before_witness - self.witness_proof_store.entries.len();
+        report.expired_witness_proofs_removed =
+            before_witness - self.witness_proof_store.entries.len();
 
         // --- Phase 4: Prune expired/unreferenced L2 profile sidecars (#7) ---
         const MAX_CACHED_ANCHOR_MANIFESTS: usize = 256;

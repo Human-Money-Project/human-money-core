@@ -219,6 +219,7 @@ fn k3_05_recovery_locks_vouchers_blocks_hard_locks_and_resets_keep_seal_intact()
                     mismatched_first_write_receipts: vec![],
                     created_change_local_id: None,
                     excluded_equivocating_pubs: vec![],
+                    conflict_seen_receipts: vec![],
                     terminal_resolution: None,
                 },
             );

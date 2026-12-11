@@ -13,7 +13,7 @@ use chrono::{DateTime, Datelike, Duration, NaiveDate, SecondsFormat, Utc};
 use human_money_core::app_service::AppService;
 use human_money_core::archive::file_archive::FileVoucherArchive;
 use human_money_core::models::conflict::TransactionFingerprint;
-use human_money_core::models::voucher::{Address, Collateral, ValueDefinition, Voucher};
+use human_money_core::models::voucher::{Address, ValueDefinition, Voucher};
 use human_money_core::models::voucher_standard_definition::VoucherStandardDefinition;
 use human_money_core::storage::AuthMethod;
 use human_money_core::wallet::{
@@ -77,7 +77,7 @@ fn new_test_voucher_data(creator_id: String) -> NewVoucherData {
             abbreviation: Some(String::new()),
             description: Some(String::new()),
         },
-        collateral: Some(Collateral::default()),
+        collateral: None,
         layer2_anchor: None,
         creator_profile: human_money_core::models::profile::PublicProfile {
             id: Some(creator_id),

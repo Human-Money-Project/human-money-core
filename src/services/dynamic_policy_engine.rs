@@ -1,6 +1,7 @@
 use cel::Program;
 use regex::RegexBuilder;
 use serde_json::Value as JsonValue;
+use std::borrow::Cow;
 
 /// Result enum for policy evaluation
 #[derive(Debug, PartialEq)]
@@ -54,11 +55,62 @@ const MAX_CEL_ARRAY_LEN: usize = 1024;
 /// Maximum cumulative estimated byte budget for intermediate CEL composite values.
 const MAX_CEL_VALUE_BYTES: usize = 262_144;
 
+/// Maximum number of entries in an intermediate or literal CEL map value.
+const MAX_CEL_MAP_LEN: usize = MAX_CEL_ARRAY_LEN;
+
+/// Maximum cumulative heap allocations allowed across a single rule evaluation (1 MiB).
+const MAX_CEL_TOTAL_ALLOC_BYTES: usize = 1_048_576;
+
+/// Maximum AST nodes permitted in a single compiled CEL expression.
+const MAX_AST_NODES: usize = 2048;
+
+/// Maximum `,` and `:` separators permitted in raw CEL expression text.
+const MAX_RULE_SEPARATORS: usize = 2048;
+
+/// Maximum recursive structural nodes compared across a single `cel_values_equal` call.
+const MAX_CEL_EQUALITY_NODES: usize = 8192;
+
 /// Maximum characters accepted for a regex pattern in CEL `matches` (ReDoS prevention).
 const MAX_REGEX_PATTERN_CHARS: usize = 128;
 
 /// Maximum compiled size in bytes for a regex in CEL `matches` (memory exhaustion prevention).
 const MAX_REGEX_COMPILED_SIZE_BYTES: usize = 2048;
+
+#[derive(Clone, Copy)]
+struct EvalBudget {
+    iter_remaining: usize,
+    alloc_remaining: usize,
+}
+
+impl EvalBudget {
+    fn new() -> Self {
+        Self {
+            iter_remaining: MAX_COMPREHENSION_ITERATIONS,
+            alloc_remaining: MAX_CEL_TOTAL_ALLOC_BYTES,
+        }
+    }
+
+    fn charge_alloc(&mut self, bytes: usize) -> Result<(), PolicyEngineError> {
+        if bytes > self.alloc_remaining {
+            return Err(PolicyEngineError::EvaluationError(format!(
+                "CEL evaluation exceeds maximum allowed byte budget ({MAX_CEL_TOTAL_ALLOC_BYTES} bytes)"
+            )));
+        }
+        self.alloc_remaining -= bytes;
+        Ok(())
+    }
+}
+
+fn json_type_name(val: &JsonValue) -> &'static str {
+    match val {
+        JsonValue::Null => "null",
+        JsonValue::Bool(_) => "boolean",
+        JsonValue::Number(_) => "number",
+        JsonValue::String(_) => "string",
+        JsonValue::Array(_) => "array",
+        JsonValue::Object(_) => "map",
+    }
+}
 
 #[derive(Clone, Copy)]
 enum CelNum {
@@ -124,7 +176,8 @@ impl DynamicPolicyEngine {
         // S03-F3: statically validate the entire AST (including short-circuited
         // branches) before execution so unsupported syntax/types cannot hide
         // behind dead branches.
-        Self::validate_ast_static(program.expression(), 0)?;
+        let mut node_count = 0usize;
+        Self::validate_ast_static(program.expression(), 0, &mut node_count)?;
         Ok(program)
     }
 
@@ -141,10 +194,10 @@ impl DynamicPolicyEngine {
 
         // Evaluate the validated AST under strict recursion, memory, regex, and
         // comprehension-iteration budgets with deterministic fail-closed semantics.
-        let mut iteration_budget = MAX_COMPREHENSION_ITERATIONS;
-        let val = Self::eval_and_check_ast(program.expression(), &env, 0, &mut iteration_budget)?;
-        match val {
-            JsonValue::Bool(b) => Ok(b),
+        let mut budget = EvalBudget::new();
+        let val = Self::eval_and_check_ast(program.expression(), &env, 0, &mut budget)?;
+        match val.as_ref() {
+            JsonValue::Bool(b) => Ok(*b),
             _ => Err(PolicyEngineError::TypeMismatch(
                 "Expression did not evaluate to a boolean".into(),
             )),
@@ -305,6 +358,7 @@ impl DynamicPolicyEngine {
         let mut depth = 0usize;
         let mut ternary_count = 0usize;
         let mut op_count = 0usize;
+        let mut sep_count = 0usize;
         let mut prev_token_was_ident = false;
         let mut has_token = false;
 
@@ -525,6 +579,14 @@ impl DynamicPolicyEngine {
                         )));
                     }
                 }
+                b',' | b':' => {
+                    sep_count += 1;
+                    if sep_count > MAX_RULE_SEPARATORS {
+                        return Err(PolicyEngineError::CompilationError(format!(
+                            "Rule expression exceeds maximum separator count of {MAX_RULE_SEPARATORS}"
+                        )));
+                    }
+                }
                 b'.' | b'+' | b'-' | b'*' | b'/' | b'%' | b'<' | b'>' | b'!' => {
                     op_count += 1;
                     if op_count > MAX_RULE_OPERATOR_TOKENS {
@@ -577,6 +639,11 @@ impl DynamicPolicyEngine {
                     }
                 }
                 JsonValue::Object(map) => {
+                    if map.len() > MAX_CEL_MAP_LEN {
+                        return Err(PolicyEngineError::EvaluationError(format!(
+                            "CEL map length exceeds maximum allowed limit ({MAX_CEL_MAP_LEN})"
+                        )));
+                    }
                     total = total.saturating_add(48);
                     for (k, v) in map {
                         total = total.saturating_add(32).saturating_add(k.len());
@@ -602,6 +669,7 @@ impl DynamicPolicyEngine {
     fn validate_ast_static(
         ided_expr: &cel::IdedExpr,
         depth: usize,
+        node_count: &mut usize,
     ) -> Result<(), PolicyEngineError> {
         use cel::common::ast::{EntryExpr, Expr};
         use cel::common::value::CelVal;
@@ -609,6 +677,12 @@ impl DynamicPolicyEngine {
         if depth > MAX_AST_RECURSION_DEPTH {
             return Err(PolicyEngineError::EvaluationError(format!(
                 "AST recursion depth exceeds evaluation budget ({MAX_AST_RECURSION_DEPTH})"
+            )));
+        }
+        *node_count += 1;
+        if *node_count > MAX_AST_NODES {
+            return Err(PolicyEngineError::CompilationError(format!(
+                "CEL AST node count exceeds evaluation budget ({MAX_AST_NODES})"
             )));
         }
 
@@ -637,19 +711,31 @@ impl DynamicPolicyEngine {
                     "Unsupported CEL literal type".into(),
                 )),
             },
-            Expr::Select(select) => Self::validate_ast_static(&select.operand, depth + 1),
+            Expr::Select(select) => {
+                Self::validate_ast_static(&select.operand, depth + 1, node_count)
+            }
             Expr::List(list) => {
+                if list.elements.len() > MAX_CEL_ARRAY_LEN {
+                    return Err(PolicyEngineError::CompilationError(format!(
+                        "CEL list literal exceeds maximum length ({MAX_CEL_ARRAY_LEN})"
+                    )));
+                }
                 for elem in &list.elements {
-                    Self::validate_ast_static(elem, depth + 1)?;
+                    Self::validate_ast_static(elem, depth + 1, node_count)?;
                 }
                 Ok(())
             }
             Expr::Map(map) => {
+                if map.entries.len() > MAX_CEL_MAP_LEN {
+                    return Err(PolicyEngineError::CompilationError(format!(
+                        "CEL map literal exceeds maximum length ({MAX_CEL_MAP_LEN})"
+                    )));
+                }
                 for entry in &map.entries {
                     match &entry.expr {
                         EntryExpr::MapEntry(me) => {
-                            Self::validate_ast_static(&me.key, depth + 1)?;
-                            Self::validate_ast_static(&me.value, depth + 1)?;
+                            Self::validate_ast_static(&me.key, depth + 1, node_count)?;
+                            Self::validate_ast_static(&me.value, depth + 1, node_count)?;
                         }
                         EntryExpr::StructField(_) => {
                             return Err(PolicyEngineError::EvaluationError(
@@ -661,11 +747,11 @@ impl DynamicPolicyEngine {
                 Ok(())
             }
             Expr::Comprehension(comp) => {
-                Self::validate_ast_static(&comp.iter_range, depth + 1)?;
-                Self::validate_ast_static(&comp.accu_init, depth + 1)?;
-                Self::validate_ast_static(&comp.loop_cond, depth + 1)?;
-                Self::validate_ast_static(&comp.loop_step, depth + 1)?;
-                Self::validate_ast_static(&comp.result, depth + 1)
+                Self::validate_ast_static(&comp.iter_range, depth + 1, node_count)?;
+                Self::validate_ast_static(&comp.accu_init, depth + 1, node_count)?;
+                Self::validate_ast_static(&comp.loop_cond, depth + 1, node_count)?;
+                Self::validate_ast_static(&comp.loop_step, depth + 1, node_count)?;
+                Self::validate_ast_static(&comp.result, depth + 1, node_count)
             }
             Expr::Call(call) => {
                 let name = call.func_name.as_str();
@@ -698,10 +784,10 @@ impl DynamicPolicyEngine {
                     )));
                 }
                 if let Some(target) = &call.target {
-                    Self::validate_ast_static(target, depth + 1)?;
+                    Self::validate_ast_static(target, depth + 1, node_count)?;
                 }
                 for arg in &call.args {
-                    Self::validate_ast_static(arg, depth + 1)?;
+                    Self::validate_ast_static(arg, depth + 1, node_count)?;
                 }
                 Ok(())
             }
@@ -710,12 +796,12 @@ impl DynamicPolicyEngine {
 
     /// Evaluates the parsed AST strictly against JSON environment to enforce fail-closed semantics
     /// for missing keys, out-of-bounds indices, unsupported operations, and resource budgets.
-    fn eval_and_check_ast(
+    fn eval_and_check_ast<'a>(
         ided_expr: &cel::IdedExpr,
-        env: &AstEnv,
+        env: &'a AstEnv<'a>,
         depth: usize,
-        iter_budget: &mut usize,
-    ) -> Result<JsonValue, PolicyEngineError> {
+        budget: &mut EvalBudget,
+    ) -> Result<Cow<'a, JsonValue>, PolicyEngineError> {
         use cel::common::ast::{EntryExpr, Expr};
         use cel::common::value::CelVal;
 
@@ -732,13 +818,16 @@ impl DynamicPolicyEngine {
                 "Unspecified expression is not supported".into(),
             )),
             Expr::Literal(val) => match val {
-                CelVal::String(s) => Ok(JsonValue::String(s.clone())),
-                CelVal::Boolean(b) => Ok(JsonValue::Bool(*b)),
-                CelVal::Int(i) => Ok(JsonValue::Number((*i).into())),
-                CelVal::UInt(u) => Ok(JsonValue::Number((*u).into())),
+                CelVal::String(s) => {
+                    budget.charge_alloc(32usize.saturating_add(s.len()))?;
+                    Ok(Cow::Owned(JsonValue::String(s.clone())))
+                }
+                CelVal::Boolean(b) => Ok(Cow::Owned(JsonValue::Bool(*b))),
+                CelVal::Int(i) => Ok(Cow::Owned(JsonValue::Number((*i).into()))),
+                CelVal::UInt(u) => Ok(Cow::Owned(JsonValue::Number((*u).into()))),
                 CelVal::Double(d) => {
                     if let Some(n) = serde_json::Number::from_f64(*d) {
-                        Ok(JsonValue::Number(n))
+                        Ok(Cow::Owned(JsonValue::Number(n)))
                     } else {
                         Err(PolicyEngineError::EvaluationError(
                             "Non-finite float literals are not supported".into(),
@@ -748,42 +837,40 @@ impl DynamicPolicyEngine {
                 CelVal::Bytes(_) => Err(PolicyEngineError::EvaluationError(
                     "Bytes literals are not supported by the policy engine".into(),
                 )),
-                CelVal::Null => Ok(JsonValue::Null),
+                CelVal::Null => Ok(Cow::Owned(JsonValue::Null)),
                 _ => Err(PolicyEngineError::EvaluationError(
                     "Unsupported CEL literal type".into(),
                 )),
             },
-            Expr::Ident(name) => {
-                if let Some(val) = env.get(name) {
-                    Ok(val.clone())
-                } else {
-                    Err(PolicyEngineError::EvaluationError(format!(
-                        "NoSuchKey(\"{name}\")"
-                    )))
-                }
-            }
+            Expr::Ident(name) => env.get(name).map(Cow::Borrowed).ok_or_else(|| {
+                PolicyEngineError::EvaluationError(format!("NoSuchKey(\"{name}\")"))
+            }),
             Expr::Select(select) => {
-                let target =
-                    Self::eval_and_check_ast(&select.operand, env, depth + 1, iter_budget)?;
+                let target = Self::eval_and_check_ast(&select.operand, env, depth + 1, budget)?;
                 if select.test {
                     // has(target.field)
-                    match target {
-                        JsonValue::Object(map) => {
-                            Ok(JsonValue::Bool(map.contains_key(&select.field)))
-                        }
-                        _ => Ok(JsonValue::Bool(false)),
-                    }
+                    let present = matches!(
+                        target.as_ref(),
+                        JsonValue::Object(map) if map.contains_key(&select.field)
+                    );
+                    Ok(Cow::Owned(JsonValue::Bool(present)))
                 } else {
                     match target {
-                        JsonValue::Object(map) => {
-                            if let Some(val) = map.get(&select.field) {
-                                Ok(val.clone())
-                            } else {
-                                Err(PolicyEngineError::EvaluationError(format!(
+                        Cow::Borrowed(JsonValue::Object(map)) => {
+                            map.get(&select.field).map(Cow::Borrowed).ok_or_else(|| {
+                                PolicyEngineError::EvaluationError(format!(
                                     "NoSuchKey(\"{}\")",
                                     select.field
-                                )))
-                            }
+                                ))
+                            })
+                        }
+                        Cow::Owned(JsonValue::Object(mut map)) => {
+                            map.remove(&select.field).map(Cow::Owned).ok_or_else(|| {
+                                PolicyEngineError::EvaluationError(format!(
+                                    "NoSuchKey(\"{}\")",
+                                    select.field
+                                ))
+                            })
                         }
                         _ => Err(PolicyEngineError::EvaluationError(format!(
                             "NoSuchKey(\"{}\")",
@@ -801,42 +888,54 @@ impl DynamicPolicyEngine {
                             "Invalid index call args length".into(),
                         ));
                     }
-                    let target =
-                        Self::eval_and_check_ast(&call.args[0], env, depth + 1, iter_budget)?;
-                    let idx_val =
-                        Self::eval_and_check_ast(&call.args[1], env, depth + 1, iter_budget)?;
+                    let target = Self::eval_and_check_ast(&call.args[0], env, depth + 1, budget)?;
+                    let idx_val = Self::eval_and_check_ast(&call.args[1], env, depth + 1, budget)?;
 
                     match target {
-                        JsonValue::Object(map) => match idx_val {
+                        Cow::Borrowed(JsonValue::Object(map)) => match idx_val.as_ref() {
                             JsonValue::String(k) => {
-                                if let Some(v) = map.get(&k) {
-                                    Ok(v.clone())
-                                } else {
-                                    Err(PolicyEngineError::EvaluationError(format!(
+                                map.get(k).map(Cow::Borrowed).ok_or_else(|| {
+                                    PolicyEngineError::EvaluationError(format!(
                                         "NoSuchKey(\"{k}\")"
-                                    )))
-                                }
+                                    ))
+                                })
                             }
                             _ => Err(PolicyEngineError::CompilationError(
                                 "Map bracket index must evaluate to a string".into(),
                             )),
                         },
-                        JsonValue::Array(arr) => {
-                            let idx = Self::parse_container_index(&idx_val, "Array")?;
+                        Cow::Owned(JsonValue::Object(mut map)) => match idx_val.as_ref() {
+                            JsonValue::String(k) => {
+                                map.remove(k).map(Cow::Owned).ok_or_else(|| {
+                                    PolicyEngineError::EvaluationError(format!(
+                                        "NoSuchKey(\"{k}\")"
+                                    ))
+                                })
+                            }
+                            _ => Err(PolicyEngineError::CompilationError(
+                                "Map bracket index must evaluate to a string".into(),
+                            )),
+                        },
+                        Cow::Borrowed(JsonValue::Array(arr)) => {
+                            let idx = Self::parse_container_index(idx_val.as_ref(), "Array")?;
+                            arr.get(idx).map(Cow::Borrowed).ok_or_else(|| {
+                                PolicyEngineError::EvaluationError(format!(
+                                    "IndexOutOfBounds({idx})"
+                                ))
+                            })
+                        }
+                        Cow::Owned(JsonValue::Array(mut arr)) => {
+                            let idx = Self::parse_container_index(idx_val.as_ref(), "Array")?;
                             if idx < arr.len() {
-                                Ok(arr[idx].clone())
+                                Ok(Cow::Owned(arr.swap_remove(idx)))
                             } else {
                                 Err(PolicyEngineError::EvaluationError(format!(
                                     "IndexOutOfBounds({idx})"
                                 )))
                             }
                         }
-                        JsonValue::String(s) => {
-                            let idx = Self::parse_container_index(&idx_val, "String")?;
-
-                            // SECURITY (AUDIT-W4-CEL-103): exact fail-closed
-                            // contract for string indexing. Indexing is defined
-                            // ONLY for in-range ASCII positions; anything else fails closed.
+                        Cow::Borrowed(JsonValue::String(s)) => {
+                            let idx = Self::parse_container_index(idx_val.as_ref(), "String")?;
                             if idx >= s.len()
                                 || !s.is_char_boundary(idx)
                                 || !s.as_bytes()[idx].is_ascii()
@@ -846,25 +945,40 @@ impl DynamicPolicyEngine {
                                      defined for in-range single-byte character positions"
                                 )));
                             }
-                            Ok(JsonValue::String((s.as_bytes()[idx] as char).to_string()))
+                            budget.charge_alloc(33)?;
+                            Ok(Cow::Owned(JsonValue::String(
+                                (s.as_bytes()[idx] as char).to_string(),
+                            )))
+                        }
+                        Cow::Owned(JsonValue::String(s)) => {
+                            let idx = Self::parse_container_index(idx_val.as_ref(), "String")?;
+                            if idx >= s.len()
+                                || !s.is_char_boundary(idx)
+                                || !s.as_bytes()[idx].is_ascii()
+                            {
+                                return Err(PolicyEngineError::EvaluationError(format!(
+                                    "StringIndexUndefined({idx}): string indexing is only \
+                                     defined for in-range single-byte character positions"
+                                )));
+                            }
+                            budget.charge_alloc(33)?;
+                            Ok(Cow::Owned(JsonValue::String(
+                                (s.as_bytes()[idx] as char).to_string(),
+                            )))
                         }
                         _ => Err(PolicyEngineError::EvaluationError(
                             "Cannot index into non-container type".into(),
                         )),
                     }
                 } else if func_name == "_&&_" {
-                    let lhs = Self::eval_and_check_ast(&call.args[0], env, depth + 1, iter_budget)?;
-                    match lhs {
-                        JsonValue::Bool(false) => Ok(JsonValue::Bool(false)),
+                    let lhs = Self::eval_and_check_ast(&call.args[0], env, depth + 1, budget)?;
+                    match lhs.as_ref() {
+                        JsonValue::Bool(false) => Ok(Cow::Owned(JsonValue::Bool(false))),
                         JsonValue::Bool(true) => {
-                            let rhs = Self::eval_and_check_ast(
-                                &call.args[1],
-                                env,
-                                depth + 1,
-                                iter_budget,
-                            )?;
-                            match rhs {
-                                JsonValue::Bool(b) => Ok(JsonValue::Bool(b)),
+                            let rhs =
+                                Self::eval_and_check_ast(&call.args[1], env, depth + 1, budget)?;
+                            match rhs.as_ref() {
+                                JsonValue::Bool(b) => Ok(Cow::Owned(JsonValue::Bool(*b))),
                                 _ => Err(PolicyEngineError::TypeMismatch(
                                     "Logical '&&' operands must evaluate to booleans".into(),
                                 )),
@@ -875,18 +989,14 @@ impl DynamicPolicyEngine {
                         )),
                     }
                 } else if func_name == "_||_" {
-                    let lhs = Self::eval_and_check_ast(&call.args[0], env, depth + 1, iter_budget)?;
-                    match lhs {
-                        JsonValue::Bool(true) => Ok(JsonValue::Bool(true)),
+                    let lhs = Self::eval_and_check_ast(&call.args[0], env, depth + 1, budget)?;
+                    match lhs.as_ref() {
+                        JsonValue::Bool(true) => Ok(Cow::Owned(JsonValue::Bool(true))),
                         JsonValue::Bool(false) => {
-                            let rhs = Self::eval_and_check_ast(
-                                &call.args[1],
-                                env,
-                                depth + 1,
-                                iter_budget,
-                            )?;
-                            match rhs {
-                                JsonValue::Bool(b) => Ok(JsonValue::Bool(b)),
+                            let rhs =
+                                Self::eval_and_check_ast(&call.args[1], env, depth + 1, budget)?;
+                            match rhs.as_ref() {
+                                JsonValue::Bool(b) => Ok(Cow::Owned(JsonValue::Bool(*b))),
                                 _ => Err(PolicyEngineError::TypeMismatch(
                                     "Logical '||' operands must evaluate to booleans".into(),
                                 )),
@@ -897,39 +1007,44 @@ impl DynamicPolicyEngine {
                         )),
                     }
                 } else if func_name == "!_" {
-                    let arg = Self::eval_and_check_ast(&call.args[0], env, depth + 1, iter_budget)?;
-                    match arg {
-                        JsonValue::Bool(b) => Ok(JsonValue::Bool(!b)),
+                    let arg = Self::eval_and_check_ast(&call.args[0], env, depth + 1, budget)?;
+                    match arg.as_ref() {
+                        JsonValue::Bool(b) => Ok(Cow::Owned(JsonValue::Bool(!*b))),
                         _ => Err(PolicyEngineError::TypeMismatch(
                             "Logical '!' operand must evaluate to a boolean".into(),
                         )),
                     }
                 } else if func_name == "_?_:_" {
-                    let cond =
-                        Self::eval_and_check_ast(&call.args[0], env, depth + 1, iter_budget)?;
-                    match cond {
+                    let cond = Self::eval_and_check_ast(&call.args[0], env, depth + 1, budget)?;
+                    match cond.as_ref() {
                         JsonValue::Bool(true) => {
-                            Self::eval_and_check_ast(&call.args[1], env, depth + 1, iter_budget)
+                            Self::eval_and_check_ast(&call.args[1], env, depth + 1, budget)
                         }
                         JsonValue::Bool(false) => {
-                            Self::eval_and_check_ast(&call.args[2], env, depth + 1, iter_budget)
+                            Self::eval_and_check_ast(&call.args[2], env, depth + 1, budget)
                         }
                         _ => Err(PolicyEngineError::TypeMismatch(
                             "Ternary '?:' condition must evaluate to a boolean".into(),
                         )),
                     }
                 } else if func_name == "_==_" {
-                    let lhs = Self::eval_and_check_ast(&call.args[0], env, depth + 1, iter_budget)?;
-                    let rhs = Self::eval_and_check_ast(&call.args[1], env, depth + 1, iter_budget)?;
-                    Ok(JsonValue::Bool(Self::cel_values_equal(&lhs, &rhs)))
+                    let lhs = Self::eval_and_check_ast(&call.args[0], env, depth + 1, budget)?;
+                    let rhs = Self::eval_and_check_ast(&call.args[1], env, depth + 1, budget)?;
+                    Ok(Cow::Owned(JsonValue::Bool(Self::cel_values_equal(
+                        lhs.as_ref(),
+                        rhs.as_ref(),
+                    ))))
                 } else if func_name == "_!=_" {
-                    let lhs = Self::eval_and_check_ast(&call.args[0], env, depth + 1, iter_budget)?;
-                    let rhs = Self::eval_and_check_ast(&call.args[1], env, depth + 1, iter_budget)?;
-                    Ok(JsonValue::Bool(!Self::cel_values_equal(&lhs, &rhs)))
+                    let lhs = Self::eval_and_check_ast(&call.args[0], env, depth + 1, budget)?;
+                    let rhs = Self::eval_and_check_ast(&call.args[1], env, depth + 1, budget)?;
+                    Ok(Cow::Owned(JsonValue::Bool(!Self::cel_values_equal(
+                        lhs.as_ref(),
+                        rhs.as_ref(),
+                    ))))
                 } else if matches!(func_name, "_<_" | "_<=_" | "_>_" | "_>=_") {
-                    let lhs = Self::eval_and_check_ast(&call.args[0], env, depth + 1, iter_budget)?;
-                    let rhs = Self::eval_and_check_ast(&call.args[1], env, depth + 1, iter_budget)?;
-                    match (&lhs, &rhs) {
+                    let lhs = Self::eval_and_check_ast(&call.args[0], env, depth + 1, budget)?;
+                    let rhs = Self::eval_and_check_ast(&call.args[1], env, depth + 1, budget)?;
+                    match (lhs.as_ref(), rhs.as_ref()) {
                         (JsonValue::Number(n1), JsonValue::Number(n2)) => {
                             let c1 = Self::cel_num_from_json(n1).ok_or_else(|| {
                                 PolicyEngineError::TypeMismatch("Unsupported number type".into())
@@ -949,17 +1064,19 @@ impl DynamicPolicyEngine {
                                 "_>=_" => ord != std::cmp::Ordering::Less,
                                 _ => false,
                             };
-                            Ok(JsonValue::Bool(res))
+                            Ok(Cow::Owned(JsonValue::Bool(res)))
                         }
                         _ => Err(PolicyEngineError::EvaluationError(format!(
                             "Ordering comparison '{func_name}' requires numeric operands \
-                             (lexicographic string ordering is not permitted), got: {lhs:?} vs {rhs:?}"
+                             (lexicographic string ordering is not permitted), got: {} vs {}",
+                            json_type_name(lhs.as_ref()),
+                            json_type_name(rhs.as_ref()),
                         ))),
                     }
                 } else if matches!(func_name, "_+_" | "_-_" | "_*_" | "_/_" | "_%_") {
-                    let lhs = Self::eval_and_check_ast(&call.args[0], env, depth + 1, iter_budget)?;
-                    let rhs = Self::eval_and_check_ast(&call.args[1], env, depth + 1, iter_budget)?;
-                    match (&lhs, &rhs) {
+                    let lhs = Self::eval_and_check_ast(&call.args[0], env, depth + 1, budget)?;
+                    let rhs = Self::eval_and_check_ast(&call.args[1], env, depth + 1, budget)?;
+                    match (lhs.as_ref(), rhs.as_ref()) {
                         (JsonValue::Number(n1), JsonValue::Number(n2)) => {
                             let c1 = Self::cel_num_from_json(n1).ok_or_else(|| {
                                 PolicyEngineError::TypeMismatch("Unsupported number type".into())
@@ -1011,7 +1128,7 @@ impl DynamicPolicyEngine {
                                         }
                                         _ => unreachable!(),
                                     };
-                                    Ok(JsonValue::Number(res.into()))
+                                    Ok(Cow::Owned(JsonValue::Number(res.into())))
                                 }
                                 (CelNum::UInt(u1), CelNum::UInt(u2)) => {
                                     let res = match func_name {
@@ -1048,7 +1165,7 @@ impl DynamicPolicyEngine {
                                         }
                                         _ => unreachable!(),
                                     };
-                                    Ok(JsonValue::Number(res.into()))
+                                    Ok(Cow::Owned(JsonValue::Number(res.into())))
                                 }
                                 (CelNum::Float(f1), CelNum::Float(f2)) => {
                                     let res = match func_name {
@@ -1072,7 +1189,7 @@ impl DynamicPolicyEngine {
                                         _ => unreachable!(),
                                     };
                                     serde_json::Number::from_f64(res)
-                                        .map(JsonValue::Number)
+                                        .map(|n| Cow::Owned(JsonValue::Number(n)))
                                         .ok_or_else(|| {
                                             PolicyEngineError::EvaluationError(
                                                 "Float calculation resulted in NaN/Infinite".into(),
@@ -1080,17 +1197,21 @@ impl DynamicPolicyEngine {
                                         })
                                 }
                                 _ => Err(PolicyEngineError::EvaluationError(format!(
-                                    "Arithmetic operator '{func_name}' unsupported numeric types: {lhs:?} vs {rhs:?}"
+                                    "Arithmetic operator '{func_name}' unsupported numeric types: {} vs {}",
+                                    json_type_name(lhs.as_ref()),
+                                    json_type_name(rhs.as_ref()),
                                 ))),
                             }
                         }
                         (JsonValue::String(s1), JsonValue::String(s2)) if func_name == "_+_" => {
-                            if s1.len().saturating_add(s2.len()) > MAX_CEL_STRING_BYTES {
+                            let total_len = s1.len().saturating_add(s2.len());
+                            if total_len > MAX_CEL_STRING_BYTES {
                                 return Err(PolicyEngineError::EvaluationError(format!(
                                     "CEL concatenated string exceeds maximum size ({MAX_CEL_STRING_BYTES} bytes)"
                                 )));
                             }
-                            Ok(JsonValue::String(format!("{}{}", s1, s2)))
+                            budget.charge_alloc(32usize.saturating_add(total_len))?;
+                            Ok(Cow::Owned(JsonValue::String(format!("{s1}{s2}"))))
                         }
                         (JsonValue::Array(a1), JsonValue::Array(a2)) if func_name == "_+_" => {
                             if a1.len().saturating_add(a2.len()) > MAX_CEL_ARRAY_LEN {
@@ -1098,35 +1219,68 @@ impl DynamicPolicyEngine {
                                     "CEL concatenated array exceeds maximum length ({MAX_CEL_ARRAY_LEN})"
                                 )));
                             }
-                            let sz1 = Self::check_json_value_size(&lhs, MAX_CEL_VALUE_BYTES)?;
-                            let sz2 = Self::check_json_value_size(&rhs, MAX_CEL_VALUE_BYTES)?;
+                            let sz1 =
+                                Self::check_json_value_size(lhs.as_ref(), MAX_CEL_VALUE_BYTES)?;
+                            let sz2 = Self::check_json_value_size(
+                                rhs.as_ref(),
+                                MAX_CEL_VALUE_BYTES.saturating_sub(sz1),
+                            )?;
                             if sz1.saturating_add(sz2) > MAX_CEL_VALUE_BYTES {
                                 return Err(PolicyEngineError::EvaluationError(format!(
                                     "CEL concatenated array exceeds byte budget ({MAX_CEL_VALUE_BYTES} bytes)"
                                 )));
                             }
-                            let mut combined = a1.clone();
-                            combined.extend(a2.iter().cloned());
-                            Ok(JsonValue::Array(combined))
+                            let charge_lhs = if matches!(&lhs, Cow::Borrowed(_)) {
+                                sz1
+                            } else {
+                                0
+                            };
+                            let charge_rhs = if matches!(&rhs, Cow::Borrowed(_)) {
+                                sz2
+                            } else {
+                                0
+                            };
+                            budget.charge_alloc(charge_lhs.saturating_add(charge_rhs))?;
+                            let mut combined = match lhs.into_owned() {
+                                JsonValue::Array(v) => v,
+                                _ => unreachable!(),
+                            };
+                            match rhs {
+                                Cow::Owned(JsonValue::Array(v)) => combined.extend(v),
+                                Cow::Borrowed(JsonValue::Array(v)) => {
+                                    combined.extend(v.iter().cloned())
+                                }
+                                _ => unreachable!(),
+                            }
+                            Ok(Cow::Owned(JsonValue::Array(combined)))
                         }
                         _ => Err(PolicyEngineError::EvaluationError(format!(
-                            "Arithmetic operator '{func_name}' requires numeric operands, got: {lhs:?} vs {rhs:?}"
+                            "Arithmetic operator '{func_name}' requires numeric operands, got: {} vs {}",
+                            json_type_name(lhs.as_ref()),
+                            json_type_name(rhs.as_ref()),
                         ))),
                     }
                 } else if func_name == "matches" {
                     let (target, pattern) = if let Some(t) = &call.target {
-                        let t_val = Self::eval_and_check_ast(t, env, depth + 1, iter_budget)?;
+                        let t_val = Self::eval_and_check_ast(t, env, depth + 1, budget)?;
                         let p_val =
-                            Self::eval_and_check_ast(&call.args[0], env, depth + 1, iter_budget)?;
+                            Self::eval_and_check_ast(&call.args[0], env, depth + 1, budget)?;
                         (t_val, p_val)
                     } else {
                         let t_val =
-                            Self::eval_and_check_ast(&call.args[0], env, depth + 1, iter_budget)?;
+                            Self::eval_and_check_ast(&call.args[0], env, depth + 1, budget)?;
                         let p_val =
-                            Self::eval_and_check_ast(&call.args[1], env, depth + 1, iter_budget)?;
+                            Self::eval_and_check_ast(&call.args[1], env, depth + 1, budget)?;
                         (t_val, p_val)
                     };
-                    if let (JsonValue::String(s), JsonValue::String(pat)) = (target, pattern) {
+                    if let (JsonValue::String(s), JsonValue::String(pat)) =
+                        (target.as_ref(), pattern.as_ref())
+                    {
+                        if s.len() > MAX_CEL_STRING_BYTES {
+                            return Err(PolicyEngineError::EvaluationError(format!(
+                                "CEL string value exceeds maximum allowed size ({MAX_CEL_STRING_BYTES} bytes)"
+                            )));
+                        }
                         if pat.len() > MAX_REGEX_PATTERN_CHARS {
                             return Err(PolicyEngineError::EvaluationError(format!(
                                 "Regex pattern length ({}) exceeds maximum allowed limit ({})",
@@ -1134,7 +1288,7 @@ impl DynamicPolicyEngine {
                                 MAX_REGEX_PATTERN_CHARS
                             )));
                         }
-                        let re = RegexBuilder::new(&pat)
+                        let re = RegexBuilder::new(pat)
                             .size_limit(MAX_REGEX_COMPILED_SIZE_BYTES)
                             .dfa_size_limit(MAX_REGEX_COMPILED_SIZE_BYTES)
                             .build()
@@ -1144,7 +1298,7 @@ impl DynamicPolicyEngine {
                                     e
                                 ))
                             })?;
-                        Ok(JsonValue::Bool(re.is_match(&s)))
+                        Ok(Cow::Owned(JsonValue::Bool(re.is_match(s))))
                     } else {
                         Err(PolicyEngineError::TypeMismatch(
                             "matches requires string arguments".into(),
@@ -1152,30 +1306,32 @@ impl DynamicPolicyEngine {
                     }
                 } else if func_name == "contains" {
                     let (target, search) = if let Some(t) = &call.target {
-                        let t_val = Self::eval_and_check_ast(t, env, depth + 1, iter_budget)?;
+                        let t_val = Self::eval_and_check_ast(t, env, depth + 1, budget)?;
                         let s_val =
-                            Self::eval_and_check_ast(&call.args[0], env, depth + 1, iter_budget)?;
+                            Self::eval_and_check_ast(&call.args[0], env, depth + 1, budget)?;
                         (t_val, s_val)
                     } else {
                         let t_val =
-                            Self::eval_and_check_ast(&call.args[0], env, depth + 1, iter_budget)?;
+                            Self::eval_and_check_ast(&call.args[0], env, depth + 1, budget)?;
                         let s_val =
-                            Self::eval_and_check_ast(&call.args[1], env, depth + 1, iter_budget)?;
+                            Self::eval_and_check_ast(&call.args[1], env, depth + 1, budget)?;
                         (t_val, s_val)
                     };
-                    match (target, search) {
+                    match (target.as_ref(), search.as_ref()) {
                         (JsonValue::String(s), JsonValue::String(sub)) => {
-                            Ok(JsonValue::Bool(s.contains(&sub)))
+                            Ok(Cow::Owned(JsonValue::Bool(s.contains(sub.as_str()))))
                         }
-                        (JsonValue::String(_), _) => Ok(JsonValue::Bool(false)),
-                        (JsonValue::Array(arr), elem) => Ok(JsonValue::Bool(
-                            arr.iter().any(|x| Self::cel_values_equal(x, &elem)),
-                        )),
+                        (JsonValue::String(_), _) => Ok(Cow::Owned(JsonValue::Bool(false))),
+                        (JsonValue::Array(arr), elem) => Ok(Cow::Owned(JsonValue::Bool(
+                            arr.iter().any(|x| Self::cel_values_equal(x, elem)),
+                        ))),
                         (JsonValue::Object(map), key) => match key {
-                            JsonValue::String(k) => Ok(JsonValue::Bool(map.contains_key(&k))),
-                            JsonValue::Bool(_) => Ok(JsonValue::Bool(false)),
+                            JsonValue::String(k) => {
+                                Ok(Cow::Owned(JsonValue::Bool(map.contains_key(k))))
+                            }
+                            JsonValue::Bool(_) => Ok(Cow::Owned(JsonValue::Bool(false))),
                             JsonValue::Number(n) if n.is_i64() || n.is_u64() => {
-                                Ok(JsonValue::Bool(false))
+                                Ok(Cow::Owned(JsonValue::Bool(false)))
                             }
                             _ => Err(PolicyEngineError::EvaluationError(
                                 "Unsupported map key type in contains".into(),
@@ -1187,19 +1343,21 @@ impl DynamicPolicyEngine {
                     }
                 } else if func_name == "startsWith" {
                     let (target, prefix) = if let Some(t) = &call.target {
-                        let t_val = Self::eval_and_check_ast(t, env, depth + 1, iter_budget)?;
+                        let t_val = Self::eval_and_check_ast(t, env, depth + 1, budget)?;
                         let p_val =
-                            Self::eval_and_check_ast(&call.args[0], env, depth + 1, iter_budget)?;
+                            Self::eval_and_check_ast(&call.args[0], env, depth + 1, budget)?;
                         (t_val, p_val)
                     } else {
                         let t_val =
-                            Self::eval_and_check_ast(&call.args[0], env, depth + 1, iter_budget)?;
+                            Self::eval_and_check_ast(&call.args[0], env, depth + 1, budget)?;
                         let p_val =
-                            Self::eval_and_check_ast(&call.args[1], env, depth + 1, iter_budget)?;
+                            Self::eval_and_check_ast(&call.args[1], env, depth + 1, budget)?;
                         (t_val, p_val)
                     };
-                    if let (JsonValue::String(s), JsonValue::String(pre)) = (target, prefix) {
-                        Ok(JsonValue::Bool(s.starts_with(&pre)))
+                    if let (JsonValue::String(s), JsonValue::String(pre)) =
+                        (target.as_ref(), prefix.as_ref())
+                    {
+                        Ok(Cow::Owned(JsonValue::Bool(s.starts_with(pre.as_str()))))
                     } else {
                         Err(PolicyEngineError::TypeMismatch(
                             "startsWith requires string arguments".into(),
@@ -1207,41 +1365,42 @@ impl DynamicPolicyEngine {
                     }
                 } else if func_name == "endsWith" {
                     let (target, suffix) = if let Some(t) = &call.target {
-                        let t_val = Self::eval_and_check_ast(t, env, depth + 1, iter_budget)?;
+                        let t_val = Self::eval_and_check_ast(t, env, depth + 1, budget)?;
                         let s_val =
-                            Self::eval_and_check_ast(&call.args[0], env, depth + 1, iter_budget)?;
+                            Self::eval_and_check_ast(&call.args[0], env, depth + 1, budget)?;
                         (t_val, s_val)
                     } else {
                         let t_val =
-                            Self::eval_and_check_ast(&call.args[0], env, depth + 1, iter_budget)?;
+                            Self::eval_and_check_ast(&call.args[0], env, depth + 1, budget)?;
                         let p_val =
-                            Self::eval_and_check_ast(&call.args[1], env, depth + 1, iter_budget)?;
+                            Self::eval_and_check_ast(&call.args[1], env, depth + 1, budget)?;
                         (t_val, p_val)
                     };
-                    if let (JsonValue::String(s), JsonValue::String(suf)) = (target, suffix) {
-                        Ok(JsonValue::Bool(s.ends_with(&suf)))
+                    if let (JsonValue::String(s), JsonValue::String(suf)) =
+                        (target.as_ref(), suffix.as_ref())
+                    {
+                        Ok(Cow::Owned(JsonValue::Bool(s.ends_with(suf.as_str()))))
                     } else {
                         Err(PolicyEngineError::TypeMismatch(
                             "endsWith requires string arguments".into(),
                         ))
                     }
                 } else if func_name == "@in" {
-                    let item =
-                        Self::eval_and_check_ast(&call.args[0], env, depth + 1, iter_budget)?;
+                    let item = Self::eval_and_check_ast(&call.args[0], env, depth + 1, budget)?;
                     let container =
-                        Self::eval_and_check_ast(&call.args[1], env, depth + 1, iter_budget)?;
-                    match (item, container) {
-                        (item, JsonValue::Array(arr)) => Ok(JsonValue::Bool(
-                            arr.iter().any(|x| Self::cel_values_equal(x, &item)),
+                        Self::eval_and_check_ast(&call.args[1], env, depth + 1, budget)?;
+                    match (item.as_ref(), container.as_ref()) {
+                        (item, JsonValue::Array(arr)) => Ok(Cow::Owned(JsonValue::Bool(
+                            arr.iter().any(|x| Self::cel_values_equal(x, item)),
+                        ))),
+                        (JsonValue::String(needle), JsonValue::String(haystack)) => Ok(Cow::Owned(
+                            JsonValue::Bool(haystack.contains(needle.as_str())),
                         )),
-                        (JsonValue::String(needle), JsonValue::String(haystack)) => {
-                            Ok(JsonValue::Bool(haystack.contains(&needle)))
-                        }
                         (item, JsonValue::Object(map)) => {
                             if let JsonValue::String(k) = item {
-                                Ok(JsonValue::Bool(map.contains_key(&k)))
+                                Ok(Cow::Owned(JsonValue::Bool(map.contains_key(k))))
                             } else {
-                                Ok(JsonValue::Bool(false))
+                                Ok(Cow::Owned(JsonValue::Bool(false)))
                             }
                         }
                         _ => Err(PolicyEngineError::EvaluationError(
@@ -1250,11 +1409,11 @@ impl DynamicPolicyEngine {
                     }
                 } else if func_name == "size" {
                     let target = if let Some(t) = &call.target {
-                        Self::eval_and_check_ast(t, env, depth + 1, iter_budget)?
+                        Self::eval_and_check_ast(t, env, depth + 1, budget)?
                     } else {
-                        Self::eval_and_check_ast(&call.args[0], env, depth + 1, iter_budget)?
+                        Self::eval_and_check_ast(&call.args[0], env, depth + 1, budget)?
                     };
-                    let len = match target {
+                    let len = match target.as_ref() {
                         JsonValue::Array(arr) => arr.len(),
                         JsonValue::String(s) => s.len(),
                         JsonValue::Object(map) => map.len(),
@@ -1267,39 +1426,40 @@ impl DynamicPolicyEngine {
                     let len_i64 = i64::try_from(len).map_err(|_| {
                         PolicyEngineError::EvaluationError("Container size exceeds i64".into())
                     })?;
-                    Ok(JsonValue::Number(len_i64.into()))
+                    Ok(Cow::Owned(JsonValue::Number(len_i64.into())))
                 } else if func_name == "check_decimals" {
-                    let amt = Self::eval_and_check_ast(&call.args[0], env, depth + 1, iter_budget)?;
-                    let places =
-                        Self::eval_and_check_ast(&call.args[1], env, depth + 1, iter_budget)?;
-                    if let (JsonValue::String(s), JsonValue::Number(n)) = (amt, places)
+                    let amt = Self::eval_and_check_ast(&call.args[0], env, depth + 1, budget)?;
+                    let places = Self::eval_and_check_ast(&call.args[1], env, depth + 1, budget)?;
+                    if let (JsonValue::String(s), JsonValue::Number(n)) =
+                        (amt.as_ref(), places.as_ref())
                         && let Some(p) = n.as_i64()
                     {
                         if (0..=18).contains(&p)
                             && let Ok(dec) =
                                 crate::services::voucher_validation::parse_canonical_decimal_amount(
-                                    &s,
+                                    s,
                                 )
                         {
-                            return Ok(JsonValue::Bool(dec.scale() <= p as u32));
+                            return Ok(Cow::Owned(JsonValue::Bool(dec.scale() <= p as u32)));
                         }
-                        Ok(JsonValue::Bool(false))
+                        Ok(Cow::Owned(JsonValue::Bool(false)))
                     } else {
                         Err(PolicyEngineError::TypeMismatch(
                             "check_decimals requires (string, int) arguments".into(),
                         ))
                     }
                 } else if func_name == "@not_strictly_false" {
-                    let val = Self::eval_and_check_ast(&call.args[0], env, depth + 1, iter_budget)?;
-                    match val {
-                        JsonValue::Bool(b) => Ok(JsonValue::Bool(b)),
-                        _ => Ok(JsonValue::Bool(true)),
-                    }
+                    let val = Self::eval_and_check_ast(&call.args[0], env, depth + 1, budget)?;
+                    let b = match val.as_ref() {
+                        JsonValue::Bool(b) => *b,
+                        _ => true,
+                    };
+                    Ok(Cow::Owned(JsonValue::Bool(b)))
                 } else {
-                    return Err(PolicyEngineError::EvaluationError(format!(
+                    Err(PolicyEngineError::EvaluationError(format!(
                         "unknown or unsupported CEL function: '{}'",
                         func_name
-                    )));
+                    )))
                 }
             }
             Expr::List(list) => {
@@ -1308,30 +1468,71 @@ impl DynamicPolicyEngine {
                         "CEL list literal exceeds maximum length ({MAX_CEL_ARRAY_LEN})"
                     )));
                 }
-                let mut elements = Vec::with_capacity(list.elements.len());
+                let mut elements = Vec::with_capacity(list.elements.len().min(64));
+                let mut list_bytes = 24usize;
                 for elem in &list.elements {
-                    elements.push(Self::eval_and_check_ast(elem, env, depth + 1, iter_budget)?);
+                    let val = Self::eval_and_check_ast(elem, env, depth + 1, budget)?;
+                    let remaining = MAX_CEL_VALUE_BYTES.saturating_sub(list_bytes);
+                    let elem_bytes = Self::check_json_value_size(val.as_ref(), remaining)?;
+                    list_bytes = list_bytes.saturating_add(elem_bytes);
+                    if matches!(&val, Cow::Borrowed(_)) {
+                        budget.charge_alloc(elem_bytes)?;
+                    }
+                    elements.push(val.into_owned());
                 }
-                let val = JsonValue::Array(elements);
-                Self::check_json_value_size(&val, MAX_CEL_VALUE_BYTES)?;
-                Ok(val)
+                Ok(Cow::Owned(JsonValue::Array(elements)))
             }
             Expr::Map(map) => {
-                let mut obj = serde_json::Map::with_capacity(map.entries.len());
+                if map.entries.len() > MAX_CEL_MAP_LEN {
+                    return Err(PolicyEngineError::EvaluationError(format!(
+                        "CEL map literal exceeds maximum length ({MAX_CEL_MAP_LEN})"
+                    )));
+                }
+                let mut obj = serde_json::Map::with_capacity(map.entries.len().min(32));
+                let mut map_bytes = 48usize;
                 for entry in &map.entries {
                     match &entry.expr {
                         EntryExpr::MapEntry(me) => {
                             let key_val =
-                                Self::eval_and_check_ast(&me.key, env, depth + 1, iter_budget)?;
-                            let val =
-                                Self::eval_and_check_ast(&me.value, env, depth + 1, iter_budget)?;
-                            if let JsonValue::String(k) = key_val {
-                                obj.insert(k, val);
-                            } else {
-                                return Err(PolicyEngineError::EvaluationError(
-                                    "Map literals require string keys".into(),
-                                ));
+                                Self::eval_and_check_ast(&me.key, env, depth + 1, budget)?;
+                            let k = match key_val {
+                                Cow::Owned(JsonValue::String(s)) => {
+                                    let k_bytes = 32usize.saturating_add(s.len());
+                                    if k_bytes > MAX_CEL_VALUE_BYTES.saturating_sub(map_bytes) {
+                                        return Err(PolicyEngineError::EvaluationError(format!(
+                                            "CEL intermediate value exceeds maximum allowed byte budget ({MAX_CEL_VALUE_BYTES} bytes)"
+                                        )));
+                                    }
+                                    map_bytes = map_bytes.saturating_add(k_bytes);
+                                    s
+                                }
+                                Cow::Borrowed(JsonValue::String(s)) => {
+                                    let k_bytes = 32usize.saturating_add(s.len());
+                                    if k_bytes > MAX_CEL_VALUE_BYTES.saturating_sub(map_bytes) {
+                                        return Err(PolicyEngineError::EvaluationError(format!(
+                                            "CEL intermediate value exceeds maximum allowed byte budget ({MAX_CEL_VALUE_BYTES} bytes)"
+                                        )));
+                                    }
+                                    budget.charge_alloc(k_bytes)?;
+                                    map_bytes = map_bytes.saturating_add(k_bytes);
+                                    s.clone()
+                                }
+                                _ => {
+                                    return Err(PolicyEngineError::EvaluationError(
+                                        "Map literals require string keys".into(),
+                                    ));
+                                }
+                            };
+                            let val = Self::eval_and_check_ast(&me.value, env, depth + 1, budget)?;
+                            let val_bytes = Self::check_json_value_size(
+                                val.as_ref(),
+                                MAX_CEL_VALUE_BYTES.saturating_sub(map_bytes),
+                            )?;
+                            map_bytes = map_bytes.saturating_add(val_bytes);
+                            if matches!(&val, Cow::Borrowed(_)) {
+                                budget.charge_alloc(val_bytes)?;
                             }
+                            obj.insert(k, val.into_owned());
                         }
                         EntryExpr::StructField(_) => {
                             return Err(PolicyEngineError::EvaluationError(
@@ -1340,22 +1541,11 @@ impl DynamicPolicyEngine {
                         }
                     }
                 }
-                let val = JsonValue::Object(obj);
-                Self::check_json_value_size(&val, MAX_CEL_VALUE_BYTES)?;
-                Ok(val)
+                Ok(Cow::Owned(JsonValue::Object(obj)))
             }
             Expr::Comprehension(comp) => {
-                let range_val =
-                    Self::eval_and_check_ast(&comp.iter_range, env, depth + 1, iter_budget)?;
-                // AUDIT-M03-007 / AUDIT-M03-008: cel-interpreter 0.10.0 supports
-                // ONLY List and Map ranges: every other range type ends in an
-                // uncatchable `todo!()` panic (objects.rs), and Map ranges
-                // iterate a RandomState HashMap whose order rotates per
-                // instance (non-deterministic verdicts). Both violate the
-                // fail-closed and determinism invariants, therefore ANY
-                // non-array range is rejected here before reaching the
-                // interpreter. Legitimate rules comprehend over arrays.
-                let arr = match range_val {
+                let range_val = Self::eval_and_check_ast(&comp.iter_range, env, depth + 1, budget)?;
+                let arr = match range_val.as_ref() {
                     JsonValue::Array(arr) => arr,
                     JsonValue::Object(_) => {
                         return Err(PolicyEngineError::EvaluationError(
@@ -1365,30 +1555,27 @@ impl DynamicPolicyEngine {
                         ));
                     }
                     other => {
-                        let type_name = match other {
-                            JsonValue::Null => "null",
-                            JsonValue::Bool(_) => "boolean",
-                            JsonValue::Number(_) => "number",
-                            JsonValue::String(_) => "string",
-                            _ => "unknown",
-                        };
+                        let type_name = json_type_name(other);
                         return Err(PolicyEngineError::EvaluationError(format!(
                             "cannot iterate non-array comprehension range (got {type_name})"
                         )));
                     }
                 };
 
-                let mut accu =
-                    Self::eval_and_check_ast(&comp.accu_init, env, depth + 1, iter_budget)?;
-                Self::check_json_value_size(&accu, MAX_CEL_VALUE_BYTES)?;
-                for item in &arr {
-                    // AUDIT-M03-005: Enforce a hard total-iteration budget.
-                    if *iter_budget == 0 {
+                let accu_init = Self::eval_and_check_ast(&comp.accu_init, env, depth + 1, budget)?;
+                let init_sz = Self::check_json_value_size(accu_init.as_ref(), MAX_CEL_VALUE_BYTES)?;
+                if matches!(&accu_init, Cow::Borrowed(_)) {
+                    budget.charge_alloc(init_sz)?;
+                }
+                let mut accu = accu_init.into_owned();
+
+                for item in arr {
+                    if budget.iter_remaining == 0 {
                         return Err(PolicyEngineError::EvaluationError(
                             "CEL comprehension iteration budget exceeded".into(),
                         ));
                     }
-                    *iter_budget -= 1;
+                    budget.iter_remaining -= 1;
 
                     let env_iter = AstEnv::Scope {
                         parent: env,
@@ -1401,13 +1588,9 @@ impl DynamicPolicyEngine {
                         var_value: &accu,
                     };
 
-                    let cond = Self::eval_and_check_ast(
-                        &comp.loop_cond,
-                        &loop_env,
-                        depth + 1,
-                        iter_budget,
-                    )?;
-                    match cond {
+                    let cond =
+                        Self::eval_and_check_ast(&comp.loop_cond, &loop_env, depth + 1, budget)?;
+                    match cond.as_ref() {
                         JsonValue::Bool(false) => break,
                         JsonValue::Bool(true) => {}
                         _ => {
@@ -1418,13 +1601,18 @@ impl DynamicPolicyEngine {
                         }
                     }
 
-                    accu = Self::eval_and_check_ast(
-                        &comp.loop_step,
-                        &loop_env,
-                        depth + 1,
-                        iter_budget,
-                    )?;
-                    Self::check_json_value_size(&accu, MAX_CEL_VALUE_BYTES)?;
+                    let next_val =
+                        Self::eval_and_check_ast(&comp.loop_step, &loop_env, depth + 1, budget)?;
+                    let keep_same =
+                        matches!(&next_val, Cow::Borrowed(r) if std::ptr::eq(*r, &accu));
+                    if !keep_same {
+                        let step_sz =
+                            Self::check_json_value_size(next_val.as_ref(), MAX_CEL_VALUE_BYTES)?;
+                        if matches!(&next_val, Cow::Borrowed(_)) {
+                            budget.charge_alloc(step_sz)?;
+                        }
+                        accu = next_val.into_owned();
+                    }
                 }
 
                 let final_env = AstEnv::Scope {
@@ -1432,14 +1620,19 @@ impl DynamicPolicyEngine {
                     var_name: &comp.accu_var,
                     var_value: &accu,
                 };
-                Self::eval_and_check_ast(&comp.result, &final_env, depth + 1, iter_budget)
+                let res = Self::eval_and_check_ast(&comp.result, &final_env, depth + 1, budget)?;
+                match res {
+                    Cow::Borrowed(r) if std::ptr::eq(r, &accu) => Ok(Cow::Owned(accu)),
+                    Cow::Borrowed(r) => {
+                        let res_sz = Self::check_json_value_size(r, MAX_CEL_VALUE_BYTES)?;
+                        budget.charge_alloc(res_sz)?;
+                        Ok(Cow::Owned(r.clone()))
+                    }
+                    Cow::Owned(v) => Ok(Cow::Owned(v)),
+                }
             }
             // SECURITY (AUDIT-W4-CEL-101): message/struct literals (`T{...}`)
-            // previously fell through the catch-all WITHOUT visiting any
-            // child, so `Program::execute` later hit the third-party
-            // interpreter's uncatchable `todo!("Support structs!")`
-            // (cel-interpreter objects.rs) — a process abort during routine
-            // voucher validation. Fail closed with a normal error instead.
+            // fail closed cleanly.
             Expr::Struct(_) => Err(PolicyEngineError::EvaluationError(
                 "Message/struct literals are not supported by the policy engine".into(),
             )),
@@ -1514,6 +1707,18 @@ impl DynamicPolicyEngine {
     }
 
     fn cel_values_equal(lhs: &JsonValue, rhs: &JsonValue) -> bool {
+        let mut eq_budget = MAX_CEL_EQUALITY_NODES;
+        Self::cel_values_equal_bounded(lhs, rhs, &mut eq_budget)
+    }
+
+    fn cel_values_equal_bounded(lhs: &JsonValue, rhs: &JsonValue, budget: &mut usize) -> bool {
+        if std::ptr::eq(lhs, rhs) {
+            return true;
+        }
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
         match (lhs, rhs) {
             (JsonValue::Null, JsonValue::Null) => true,
             (JsonValue::Bool(a), JsonValue::Bool(b)) => a == b,
@@ -1537,12 +1742,17 @@ impl DynamicPolicyEngine {
                 }
             }
             (JsonValue::Array(a), JsonValue::Array(b)) => {
-                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| Self::cel_values_equal(x, y))
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b)
+                        .all(|(x, y)| Self::cel_values_equal_bounded(x, y, budget))
             }
             (JsonValue::Object(a), JsonValue::Object(b)) => {
                 a.len() == b.len()
-                    && a.iter()
-                        .all(|(k, vx)| b.get(k).is_some_and(|vy| Self::cel_values_equal(vx, vy)))
+                    && a.iter().all(|(k, vx)| {
+                        b.get(k)
+                            .is_some_and(|vy| Self::cel_values_equal_bounded(vx, vy, budget))
+                    })
             }
             _ => false,
         }
@@ -1633,6 +1843,63 @@ mod tests {
                 Err(PolicyEngineError::CompilationError(ref m)) if m.contains("maximum operator count")
             ),
             "Adjacent `in\"...\"` without separating space must still count `in` operator tokens"
+        );
+    }
+
+    #[test]
+    fn w6_06_cel_repeated_ident_list_oom_fails_closed() {
+        let large_text = "x".repeat(4_000);
+        let voucher_json = json!({ "blob": large_text, "ok": true });
+        assert_eq!(
+            DynamicPolicyEngine::evaluate_rule("size([Voucher]) == 1 && Voucher.ok", &voucher_json),
+            Ok(true)
+        );
+        // 80 copies of `Voucher` (~320 KiB > MAX_CEL_VALUE_BYTES = 262_144) fits expression text & separator limits.
+        let copies = vec!["Voucher"; 80].join(",");
+        let expr = format!("size([{copies}]) > 0");
+        assert!(
+            matches!(
+                DynamicPolicyEngine::evaluate_rule(&expr, &voucher_json),
+                Err(PolicyEngineError::EvaluationError(ref m)) if m.contains("byte budget")
+            ),
+            "Repeated borrowed ident list exceeding MAX_CEL_VALUE_BYTES must fail EvaluationError"
+        );
+    }
+
+    #[test]
+    fn w6_14c_cel_map_key_and_nested_comprehension_budgets_fail_closed() {
+        let voucher_json = json!({
+            "items": (0..60).collect::<Vec<i64>>(),
+            "big_key": "k".repeat(40_000)
+        });
+        assert_eq!(
+            DynamicPolicyEngine::evaluate_rule(
+                "Voucher.items.all(x, x >= 0) && {'a': 1}['a'] == 1",
+                &voucher_json
+            ),
+            Ok(true)
+        );
+        // 7 * 40 KiB borrowed string keys (> MAX_CEL_VALUE_BYTES = 262_144) fail map_bytes check.
+        let entries = (0..7)
+            .map(|i| format!("Voucher.big_key: {i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let map_expr = format!("size({{{entries}}}) > 0");
+        assert!(
+            matches!(
+                DynamicPolicyEngine::evaluate_rule(&map_expr, &voucher_json),
+                Err(PolicyEngineError::EvaluationError(ref m)) if m.contains("byte budget")
+            ),
+            "Oversized map literal keys must charge map_bytes and fail byte budget"
+        );
+        // 60 * 60 = 3600 iterations > MAX_COMPREHENSION_ITERATIONS (512).
+        let nested_comp = "Voucher.items.all(a, Voucher.items.all(b, a + b >= 0))";
+        assert!(
+            matches!(
+                DynamicPolicyEngine::evaluate_rule(nested_comp, &voucher_json),
+                Err(PolicyEngineError::EvaluationError(ref m)) if m.contains("comprehension iteration budget exceeded")
+            ),
+            "Nested comprehension exceeding 512 steps must fail iteration budget"
         );
     }
 }

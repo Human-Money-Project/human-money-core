@@ -361,6 +361,23 @@ impl Wallet {
                 ) {
                     Ok(()) => {
                         if let Some(restore_status) = pending_restore {
+                            if let Err(err) = self.assert_no_upstream_conflict(&instance.voucher) {
+                                let conflict_tid =
+                                    instance.voucher.transactions.last().map(|t| t.t_id.clone());
+                                let reason = format!(
+                                    "Upstream double-spend conflict blocks unlocking restored voucher: {err}"
+                                );
+                                if let Some(inst_mut) =
+                                    self.voucher_store.vouchers.get_mut(&local_id)
+                                {
+                                    crate::wallet::transactions::conflicts::quarantine_instance_preserving_earliest_hop(
+                                        inst_mut,
+                                        reason.clone(),
+                                        conflict_tid.as_deref(),
+                                    );
+                                }
+                                return Ok(VoucherReconciliationResult::Inconclusive { reason });
+                            }
                             let next_status = restore_status.resolve_for_voucher(&instance.voucher);
                             self.update_voucher_status(&local_id, next_status);
                         }
@@ -637,40 +654,18 @@ impl Wallet {
                 creator_mig_pub.as_ref(),
                 pow_base_bits,
             )?;
-            if let Ok(competing_fp) = l2_gateway::verify_competing_entry_and_build_fingerprint(
+            self.apply_verified_competing_l2_entry(
                 &anchor_id,
                 &ds_tag_bytes,
                 entry,
+                &hop_tx,
                 &instance.voucher,
                 creator_mig_pub.as_ref(),
                 pow_base_bits,
-            ) {
-                let local_fp =
-                    crate::services::conflict_manager::create_fingerprint_for_transaction(
-                        &hop_tx,
-                        &instance.voucher,
-                    )?;
-                self.apply_l2_upstream_conflict_and_quarantine(
-                    local_fp,
-                    competing_fp,
-                    &hop_tx,
-                    &instance.voucher,
-                    identity,
-                );
-            }
-            // #14a: Quarantine every unfinalized local sibling sharing this fork unless its hop
-            // matches `entry` in both `child_lock` and `entry_hash`.
-            if !self.is_hop_locally_final(&instance.voucher, hop_index) {
-                self.quarantine_unfinalized_fork_siblings_for_l2_entry(
-                    &hop_tx,
-                    instance.voucher.non_redeemable_test_voucher,
-                    entry,
-                    &format!(
-                        "Upstream double-spend detected via Sync Lock entry at hop {hop_index}"
-                    ),
-                    None,
-                );
-            }
+                &format!("Upstream double-spend detected via Sync Lock entry at hop {hop_index}"),
+                None,
+                identity,
+            );
             Ok(VoucherReconciliationResult::ConflictDetected {
                 conflicting_entry: entry.clone(),
             })
@@ -785,10 +780,15 @@ impl Wallet {
                 ..
             }
         );
-        if !is_quarantined && !is_pending_reconciliation {
+        let is_unfinalized_active = matches!(
+            instance.status,
+            VoucherStatus::Active | VoucherStatus::Expired
+        );
+        if !is_quarantined && !is_pending_reconciliation && !is_unfinalized_active {
             return Err(VoucherCoreError::Validation(
                 crate::error::ValidationError::InvalidTransaction(
-                    "voucher is neither an offline-quarantined nor L2-pending instance".into(),
+                    "voucher is neither an offline-quarantined, L2-pending, nor active/expired instance"
+                        .into(),
                 ),
             ));
         }
@@ -861,7 +861,7 @@ impl Wallet {
                 self.record_l2_finalized_hop_entries(init_t_id, &hop_map)?;
             }
             crate::models::layer2_api::L2ProcessingOutcome::Quarantined { reason }
-                if is_pending_reconciliation =>
+                if is_pending_reconciliation || is_unfinalized_active =>
             {
                 let creator_mig_pub = Some(&resolved_manifest.authority.creator_mig_pub);
                 for (hop_idx, hop) in expected_hops.iter().enumerate() {
@@ -888,41 +888,27 @@ impl Wallet {
                         {
                             continue;
                         }
-                        if let Ok(competing_fp) =
-                            l2_gateway::verify_competing_entry_and_build_fingerprint(
-                                &anchor_id,
-                                &ds_tag,
-                                entry,
-                                &instance.voucher,
-                                creator_mig_pub,
-                                0,
-                            )
-                            && let Ok(local_fp) =
-                                crate::services::conflict_manager::create_fingerprint_for_transaction(
-                                    hop_tx,
-                                    &instance.voucher,
-                                )
-                        {
-                            self.apply_l2_upstream_conflict_and_quarantine(
-                                local_fp,
-                                competing_fp,
-                                hop_tx,
-                                &instance.voucher,
-                                identity,
-                            );
-                        } else if !self.is_hop_locally_final(&instance.voucher, hop_idx) {
-                            self.quarantine_unfinalized_fork_siblings_for_l2_entry(
-                                hop_tx,
-                                instance.voucher.non_redeemable_test_voucher,
-                                entry,
-                                reason,
-                                None,
-                            );
-                        }
+                        self.apply_verified_competing_l2_entry(
+                            &anchor_id,
+                            &ds_tag,
+                            entry,
+                            hop_tx,
+                            &instance.voucher,
+                            creator_mig_pub,
+                            0,
+                            reason,
+                            None,
+                            identity,
+                        );
                     }
                 }
                 if self.voucher_store.vouchers.get(&local_id).is_some_and(|v| {
-                    matches!(v.status, VoucherStatus::PendingReconciliation { .. })
+                    matches!(
+                        v.status,
+                        VoucherStatus::PendingReconciliation { .. }
+                            | VoucherStatus::Active
+                            | VoucherStatus::Expired
+                    )
                 }) {
                     let conflict_tx_id =
                         instance.voucher.transactions.last().map(|t| t.t_id.clone());

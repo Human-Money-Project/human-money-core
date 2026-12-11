@@ -1195,7 +1195,9 @@ impl FileStorage {
         Ok(())
     }
 
-    pub fn reset_password(
+    /// Re-wraps `file_key` and `vault_key` in `profile.enc` from `identity` to `new_password`
+    /// and writes `profile.enc` atomically without touching `.secondary_auth.json` (`#13c`).
+    pub(crate) fn reset_profile_password_container(
         &mut self,
         identity: &UserIdentity,
         new_password: &str,
@@ -1302,15 +1304,24 @@ impl FileStorage {
         container.password_kdf_salt = new_pw_salt;
         container.password_wrapped_key_with_nonce = new_pw_wrapped_key;
 
-        // Write updated profile BEFORE removing prior secondary auth slot so
-        // an interrupted profile write never leaves the user locked out of secondary auth.
+        // Write updated profile WITHOUT removing prior secondary auth slot so
+        // callers inside a `WalletTransaction` can defer the wipe until after commit (`#13c`).
         self.write_atomic(
             PROFILE_FILE_NAME,
             &serde_json::to_vec(&container)
                 .map_err(|e| StorageError::InvalidFormat(e.to_string()))?,
         )?;
-        self.remove_durable(SECONDARY_AUTH_FILE_NAME)?;
 
+        Ok(())
+    }
+
+    pub fn reset_password(
+        &mut self,
+        identity: &UserIdentity,
+        new_password: &str,
+    ) -> Result<(), StorageError> {
+        self.reset_profile_password_container(identity, new_password)?;
+        self.remove_durable(SECONDARY_AUTH_FILE_NAME)?;
         Ok(())
     }
 
@@ -1491,6 +1502,7 @@ impl FileStorage {
                 err @ (StorageError::IntegrityViolation(_)
                 | StorageError::InvalidDataBlockName { .. }),
             ) => Err(err),
+            Err(err @ StorageError::Io(_)) if tier == StorageTier::DeviceState => Err(err),
             Err(err) => {
                 log::warn!(
                     "[FileStorage] Resetting unreadable {:?}/{} blob: {}",
@@ -2266,5 +2278,63 @@ mod tests {
             matches!(err, StorageError::AuthenticationFailed),
             "expected StorageError::AuthenticationFailed, got: {err:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w6_13d_device_state_io_fails_closed_while_cache_resets() {
+        use std::os::unix::fs::PermissionsExt;
+        struct PermRestore(std::path::PathBuf, u32);
+        impl Drop for PermRestore {
+            fn drop(&mut self) {
+                std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1))
+                    .expect("restore permissions");
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let pw = "pw-w6-13d";
+        let (_app, folder) = crate::test_utils::setup_service_with_profile(
+            dir.path(),
+            &crate::test_utils::ACTORS.alice,
+            "Alice",
+            pw,
+        );
+        let profile_dir = dir.path().join(&folder.folder_name);
+        let storage = FileStorage::new(&profile_dir);
+        let auth = AuthMethod::Password(pw);
+
+        assert!(storage.load_witness_proofs(&auth).is_ok());
+        assert!(storage.load_gossip_cache(&auth).is_ok());
+
+        let witness_path = profile_dir.join(
+            FileStorage::tier_relative_path(StorageTier::DeviceState, WITNESS_PROOFS_BLOB_NAME)
+                .unwrap(),
+        );
+        let gossip_path = profile_dir.join(
+            FileStorage::tier_relative_path(StorageTier::Cache, GOSSIP_CACHE_BLOB_NAME).unwrap(),
+        );
+        std::fs::create_dir_all(witness_path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(gossip_path.parent().unwrap()).unwrap();
+        std::fs::write(&witness_path, b"corrupt-or-unreadable").unwrap();
+        std::fs::write(&gossip_path, b"corrupt-or-unreadable").unwrap();
+        let perm_w = PermRestore(witness_path.clone(), 0o600);
+        let perm_g = PermRestore(gossip_path.clone(), 0o600);
+        std::fs::set_permissions(&witness_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::set_permissions(&gossip_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let err = storage
+            .load_witness_proofs(&auth)
+            .expect_err("DeviceState I/O failure must fail closed");
+        assert!(
+            matches!(err, StorageError::Io(_)),
+            "expected StorageError::Io for DeviceState, got: {err:?}"
+        );
+        assert!(
+            storage.load_gossip_cache(&auth).is_ok(),
+            "Cache tier I/O failure resets to default per Law 1"
+        );
+        drop(perm_g);
+        drop(perm_w);
     }
 }

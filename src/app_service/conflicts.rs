@@ -151,8 +151,7 @@ impl AppService {
     {
         self.require_access_mode(AccessMode::ReceiveOnly, password)?;
         self.with_transactional_mut(password, |temp_wallet, identity, _, _| {
-            match temp_wallet.import_proof_with_priority_and_identity(proof, &is_trusted, identity)
-            {
+            match temp_wallet.import_proof_with_priority(proof, &is_trusted, identity) {
                 Ok(outcome) => TransactionOutcome::Commit(outcome),
                 Err(e) => TransactionOutcome::Rollback(e),
             }
@@ -260,14 +259,12 @@ impl AppService {
                 }
                 match res {
                     Ok(report) => {
-                        if report.limit_based_fingerprints_removed > 0
-                            || report.archived_items_removed > 0
-                        {
+                        if report.has_sealed_changes() {
                             TransactionOutcome::CommitWithSealPolicy {
                                 value: report,
                                 policy: crate::storage::seal_service::SealTimestampPolicy::AlwaysPreserve,
                             }
-                        } else if report.expired_fingerprints_removed > 0 {
+                        } else if report.has_non_sealed_changes() {
                             TransactionOutcome::CommitNonSealedOnly(report)
                         } else {
                             TransactionOutcome::Abort(report)

@@ -83,9 +83,16 @@ impl Wallet {
         previous_status: &VoucherStatus,
         validation_result: Result<(), VoucherCoreError>,
         allow_downgrade_from_active: bool,
+        voucher_expired: bool,
     ) -> Result<VoucherStatus, VoucherCoreError> {
         let new_status = match validation_result {
-            Ok(_) => VoucherStatus::Active,
+            Ok(_) => {
+                if voucher_expired {
+                    VoucherStatus::Expired
+                } else {
+                    VoucherStatus::Active
+                }
+            }
             Err(err)
                 if matches!(previous_status, VoucherStatus::Active)
                     && !allow_downgrade_from_active =>

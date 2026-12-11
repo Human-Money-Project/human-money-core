@@ -160,16 +160,29 @@ pub fn verify_nominal_value(
             .into());
         }
     }
-    if let Some(ref collateral) = voucher.collateral
-        && collateral.collateral_type.as_deref()
-            != standard.immutable.blueprint.collateral_type.as_deref()
-    {
-        return Err(ValidationError::FieldValueMismatch {
-            field: "collateral.collateral_type".to_string(),
-            expected: serde_json::json!(standard.immutable.blueprint.collateral_type),
-            found: serde_json::json!(collateral.collateral_type),
+    match (
+        &voucher.collateral,
+        &standard.immutable.blueprint.collateral_type,
+    ) {
+        (Some(collateral), Some(expected_type)) => {
+            if collateral.collateral_type.as_deref() != Some(expected_type.as_str()) {
+                return Err(ValidationError::FieldValueMismatch {
+                    field: "collateral.collateral_type".to_string(),
+                    expected: serde_json::json!(Some(expected_type)),
+                    found: serde_json::json!(collateral.collateral_type),
+                }
+                .into());
+            }
         }
-        .into());
+        (Some(collateral), None) => {
+            return Err(ValidationError::FieldValueMismatch {
+                field: "collateral".to_string(),
+                expected: serde_json::Value::Null,
+                found: serde_json::json!(collateral),
+            }
+            .into());
+        }
+        (None, _) => {}
     }
     Ok(())
 }

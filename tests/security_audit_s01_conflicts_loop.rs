@@ -111,7 +111,9 @@ fn s01_f1_import_proof_rejects_forged_self_signed_and_cross_proof_resolutions() 
         bogus_endorsement.endorser_signature = bs58::encode([0x55u8; 64]).into_string();
         proof.resolutions = Some(vec![bogus_endorsement]);
 
-        let err = wallet.import_proof(proof.clone()).unwrap_err();
+        let err = wallet
+            .import_proof(proof.clone(), &ACTORS.alice.identity)
+            .unwrap_err();
         assert!(
             matches!(
                 err,
@@ -139,7 +141,9 @@ fn s01_f1_import_proof_rejects_forged_self_signed_and_cross_proof_resolutions() 
                 .unwrap();
         proof.resolutions = Some(vec![self_endorsement]);
 
-        let err = wallet.import_proof(proof.clone()).unwrap_err();
+        let err = wallet
+            .import_proof(proof.clone(), &ACTORS.alice.identity)
+            .unwrap_err();
         assert!(
             matches!(
                 err,
@@ -164,7 +168,9 @@ fn s01_f1_import_proof_rejects_forged_self_signed_and_cross_proof_resolutions() 
         .unwrap();
         proof.resolutions = Some(vec![foreign_endorsement]);
 
-        let err = wallet.import_proof(proof.clone()).unwrap_err();
+        let err = wallet
+            .import_proof(proof.clone(), &ACTORS.alice.identity)
+            .unwrap_err();
         assert!(
             matches!(
                 err,
@@ -185,7 +191,9 @@ fn s01_f1_import_proof_rejects_forged_self_signed_and_cross_proof_resolutions() 
                 .unwrap();
         proof.resolutions = Some(vec![legit; MAX_RESOLUTION_ENDORSEMENTS + 1]);
 
-        let err = wallet.import_proof(proof).unwrap_err();
+        let err = wallet
+            .import_proof(proof, &ACTORS.alice.identity)
+            .unwrap_err();
         assert!(
             matches!(err, Error::ProofImport(ref msg) if msg.contains("admission limit")),
             "S01-F1: expected ProofImport admission limit error, got: {err:?}"
@@ -205,7 +213,7 @@ fn s01_f1_import_proof_rejects_forged_self_signed_and_cross_proof_resolutions() 
         .unwrap();
         proof_valid.resolutions = Some(vec![legit]);
         wallet
-            .import_proof(proof_valid.clone())
+            .import_proof(proof_valid.clone(), &ACTORS.alice.identity)
             .expect("Legitimate victim endorsement must import cleanly");
         assert!(matches!(
             wallet.check_reputation(&offender.user_id),
@@ -225,7 +233,7 @@ fn s01_f1_import_proof_rejects_forged_self_signed_and_cross_proof_resolutions() 
         let mut proof_empty = build_verified_sst_proof(17, offender, victim);
         proof_empty.resolutions = Some(Vec::new());
         wallet2
-            .import_proof(proof_empty.clone())
+            .import_proof(proof_empty.clone(), &ACTORS.alice.identity)
             .expect("Empty resolutions Some(vec![]) must normalize and import");
         assert!(
             wallet2
@@ -334,7 +342,9 @@ fn s01_f2_init_fingerprint_cannot_forge_double_spend_proof_or_alias_voucher_id()
     .unwrap();
 
     let mut wallet = setup_in_memory_wallet(&ACTORS.bob.identity);
-    let err = wallet.import_proof(forged_proof).unwrap_err();
+    let err = wallet
+        .import_proof(forged_proof, &ACTORS.bob.identity)
+        .unwrap_err();
     assert!(
         matches!(
             err,
@@ -396,7 +406,9 @@ fn s01_f3_whitespace_obfuscated_ephemeral_offender_cannot_bypass_gate_3c() {
     let proof_id = proof.proof_id.clone();
 
     let mut wallet = setup_in_memory_wallet(&ACTORS.alice.identity);
-    let err = wallet.import_proof(proof).unwrap_err();
+    let err = wallet
+        .import_proof(proof, &ACTORS.alice.identity)
+        .unwrap_err();
     assert!(
         matches!(
             err,
@@ -574,7 +586,10 @@ fn s01_f4_import_proof_equal_timestamp_tie_breaker_is_order_independent() {
         VoucherStatus::Active,
     );
     wallet_low_first
-        .import_proof(mk_proof(vec![tx_low.clone(), tx_high.clone()]))
+        .import_proof(
+            mk_proof(vec![tx_low.clone(), tx_high.clone()]),
+            &ACTORS.bob.identity,
+        )
         .unwrap();
 
     let mut wallet_high_first = setup_in_memory_wallet(&ACTORS.bob.identity);
@@ -584,7 +599,7 @@ fn s01_f4_import_proof_equal_timestamp_tie_breaker_is_order_independent() {
         VoucherStatus::Active,
     );
     wallet_high_first
-        .import_proof(mk_proof(vec![tx_high, tx_low]))
+        .import_proof(mk_proof(vec![tx_high, tx_low]), &ACTORS.bob.identity)
         .unwrap();
 
     assert_eq!(
@@ -673,7 +688,7 @@ fn s01_f4_import_proof_does_not_quarantine_when_all_candidates_disqualified() {
         &ACTORS.victim.identity,
     )
     .unwrap();
-    wallet.import_proof(proof).unwrap();
+    wallet.import_proof(proof, &ACTORS.bob.identity).unwrap();
 
     assert_eq!(
         wallet.voucher_store.vouchers[&local_id].status,
@@ -1492,7 +1507,7 @@ fn s01_q1_invariant_1_and_3_local_override_is_sole_truth_for_resolved() {
     proof.resolutions = Some(vec![victim_endorsement]);
 
     let import_outcome = wallet
-        .import_proof_with_priority(proof, |_| true)
+        .import_proof_with_priority(proof, |_| true, &ACTORS.alice.identity)
         .expect("Proof with valid endorsement must import");
     assert!(!import_outcome.already_known);
     assert_eq!(import_outcome.added_endorsements, 1);
@@ -1607,7 +1622,7 @@ fn s01_q1_invariant_2_eviction_priority_independent_of_foreign_endorsements() {
     // while BOTH the newer foreign-endorsed entry (idx == 1) and manual local_override (idx == 2, Law 1 top tier) survive!
     let new_proof = build_verified_sst_proof(202, &ACTORS.hacker.identity, victim);
     wallet
-        .import_proof(new_proof.clone())
+        .import_proof(new_proof.clone(), &ACTORS.alice.identity)
         .expect("Import at capacity must evict lowest-tier oldest entry");
 
     assert_eq!(wallet.proof_store.proofs.len(), 1000);
@@ -1664,7 +1679,9 @@ fn s01_q1_invariant_4_open_auth_stealth_gossip_non_self_and_field_bounds() {
             victim_b3,
         )
         .unwrap();
-        wallet.import_proof(stealth_proof.clone()).unwrap();
+        wallet
+            .import_proof(stealth_proof.clone(), &ACTORS.alice.identity)
+            .unwrap();
 
         let e_b3 = create_and_sign_resolution_endorsement(
             &stealth_proof.proof_id,
@@ -1695,7 +1712,9 @@ fn s01_q1_invariant_4_open_auth_stealth_gossip_non_self_and_field_bounds() {
     {
         let mut wallet = setup_in_memory_wallet(&ACTORS.alice.identity);
         let proof = build_verified_sst_proof(105, offender, victim_b3);
-        wallet.import_proof(proof.clone()).unwrap();
+        wallet
+            .import_proof(proof.clone(), &ACTORS.alice.identity)
+            .unwrap();
 
         let self_endorse = create_and_sign_resolution_endorsement(
             &proof.proof_id,
@@ -1753,7 +1772,9 @@ fn s01_q1_invariant_4_open_auth_stealth_gossip_non_self_and_field_bounds() {
     {
         let mut wallet = setup_in_memory_wallet(&ACTORS.alice.identity);
         let proof = build_verified_sst_proof(106, offender, victim_b3);
-        wallet.import_proof(proof.clone()).unwrap();
+        wallet
+            .import_proof(proof.clone(), &ACTORS.alice.identity)
+            .unwrap();
 
         let over_notes = "ä".repeat(257); // 514 UTF-8 bytes
         let err_create_notes = create_and_sign_resolution_endorsement(
@@ -1817,7 +1838,7 @@ fn s01_q1_invariant_5_single_per_pk_immutable_cap_and_wot_priority_eviction() {
     let mut wallet = setup_in_memory_wallet(alice);
     let proof = build_verified_sst_proof(107, offender, victim);
     let proof_id = proof.proof_id.clone();
-    wallet.import_proof(proof.clone()).unwrap();
+    wallet.import_proof(proof.clone(), alice).unwrap();
 
     // (a) Single Sybil DID gets max 1 slot & stays First-Seen-Immutable
     let sybil = make_synthetic_identity("single-sybil");
@@ -1859,7 +1880,7 @@ fn s01_q1_invariant_5_single_per_pk_immutable_cap_and_wot_priority_eviction() {
         )
         .unwrap();
         oversized_proof.resolutions = Some(vec![sybil_e; MAX_RESOLUTION_ENDORSEMENTS + 1]);
-        let err_oversized = wallet.import_proof(oversized_proof).unwrap_err();
+        let err_oversized = wallet.import_proof(oversized_proof, alice).unwrap_err();
         assert!(
             matches!(err_oversized, Error::ProofImport(ref msg) if msg.contains("admission limit")),
             "Invariant 5: expected ProofImport admission limit error, got: {err_oversized:?}"
@@ -1973,7 +1994,9 @@ fn s01_q1_invariant_6_immune_atomic_endorsement_merging_and_app_service_full_acc
     let base_proof = build_verified_sst_proof(109, offender, victim);
     let proof_id = base_proof.proof_id.clone();
 
-    wallet.import_proof(base_proof.clone()).unwrap();
+    wallet
+        .import_proof(base_proof.clone(), &ACTORS.alice.identity)
+        .unwrap();
     wallet
         .proof_store
         .proofs
@@ -2000,7 +2023,11 @@ fn s01_q1_invariant_6_immune_atomic_endorsement_merging_and_app_service_full_acc
     incoming_with_two.reporter_id = ACTORS.david.user_id.clone();
 
     let merge_outcome = wallet
-        .import_proof_with_priority(incoming_with_two, |d| d == witness_bob.user_id)
+        .import_proof_with_priority(
+            incoming_with_two,
+            |d| d == witness_bob.user_id,
+            &ACTORS.alice.identity,
+        )
         .expect("Merging new endorsements into existing proof must succeed");
     assert!(merge_outcome.already_known);
     assert_eq!(merge_outcome.added_endorsements, 2);
@@ -2020,7 +2047,9 @@ fn s01_q1_invariant_6_immune_atomic_endorsement_merging_and_app_service_full_acc
         create_and_sign_resolution_endorsement(&proof_id, offender, Some("sneaky self".into()))
             .unwrap();
     forged_merge.resolutions = Some(vec![offender_self]);
-    let err_forged_merge = wallet.import_proof(forged_merge).unwrap_err();
+    let err_forged_merge = wallet
+        .import_proof(forged_merge, &ACTORS.alice.identity)
+        .unwrap_err();
     assert!(
         matches!(
             err_forged_merge,
@@ -2046,7 +2075,9 @@ fn s01_q1_invariant_6_immune_atomic_endorsement_merging_and_app_service_full_acc
     .unwrap();
     forged.endorser_signature = bs58::encode([0x44u8; 64]).into_string();
     partial_invalid.resolutions = Some(vec![e_david.clone(), forged]);
-    let err_partial = wallet.import_proof(partial_invalid).unwrap_err();
+    let err_partial = wallet
+        .import_proof(partial_invalid, &ACTORS.alice.identity)
+        .unwrap_err();
     assert!(
         matches!(
             err_partial,
@@ -2149,7 +2180,7 @@ fn s01_r2_double_victim_keeps_active_survivor_spendable_and_blocks_quarantined_b
     );
 
     wallet
-        .import_proof(proof.clone())
+        .import_proof(proof.clone(), &ACTORS.alice.identity)
         .expect("Importing SST proof for double-victim wallet must succeed");
 
     let stored = wallet

@@ -842,6 +842,7 @@ fn test_cleanup_terminal_intents_exact_boundary_and_retention() {
         mismatched_first_write_receipts: vec![],
         created_change_local_id: None,
         excluded_equivocating_pubs: vec![],
+        conflict_seen_receipts: vec![],
         terminal_resolution: Some(resolution),
     };
 

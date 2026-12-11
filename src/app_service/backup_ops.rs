@@ -1076,6 +1076,26 @@ impl AppService {
                 wallet.record_promoted_own_spend(fp, Some(&valid_until));
                 wallet.update_voucher_status(&id, crate::wallet::instance::VoucherStatus::Archived);
                 voucher_ids_to_check.retain(|v_id| v_id != &id);
+            } else {
+                let upstream_err = {
+                    let voucher = &wallet.voucher_store.vouchers[&id].voucher;
+                    wallet.assert_no_upstream_conflict(voucher).err()
+                };
+                if let Some(err) = upstream_err {
+                    let conflict_tid = wallet.voucher_store.vouchers[&id]
+                        .voucher
+                        .transactions
+                        .last()
+                        .map(|t| t.t_id.clone());
+                    if let Some(inst_mut) = wallet.voucher_store.vouchers.get_mut(&id) {
+                        crate::wallet::transactions::conflicts::quarantine_instance_preserving_earliest_hop(
+                            inst_mut,
+                            format!("Upstream double-spend conflict during backup restore: {err}"),
+                            conflict_tid.as_deref(),
+                        );
+                    }
+                    voucher_ids_to_check.retain(|v_id| v_id != &id);
+                }
             }
         }
         wallet.save(&mut storage, &identity, &auth)?;
@@ -1979,6 +1999,7 @@ mod tests {
                     mismatched_first_write_receipts: vec![],
                     created_change_local_id: None,
                     excluded_equivocating_pubs: vec![],
+                    conflict_seen_receipts: vec![],
                     terminal_resolution: None,
                 },
             );

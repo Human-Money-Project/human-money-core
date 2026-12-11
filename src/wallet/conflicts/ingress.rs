@@ -454,26 +454,19 @@ impl Wallet {
     /// and local decisions (`local_override`, `local_note`, `conflict_role`) stay completely
     /// immune, while new cryptographically verified resolution endorsements are atomically
     /// verified against `existing.proof` and merged up to `MAX_RESOLUTION_ENDORSEMENTS`.
-    pub fn import_proof(&mut self, proof: ProofOfDoubleSpend) -> Result<(), VoucherCoreError> {
-        self.import_proof_with_priority(proof, |_| false)
+    pub fn import_proof(
+        &mut self,
+        proof: ProofOfDoubleSpend,
+        local_identity: &UserIdentity,
+    ) -> Result<(), VoucherCoreError> {
+        self.import_proof_with_priority(proof, |_| false, local_identity)
             .map(|_| ())
     }
 
     /// Imports an external proof (or merges new endorsements into an existing proof) using
     /// `is_trusted` for WoT-prioritized endorsement eviction when `MAX_RESOLUTION_ENDORSEMENTS`
-    /// is reached.
+    /// is reached (`#14f`: always requires `local_identity`).
     pub fn import_proof_with_priority<F>(
-        &mut self,
-        proof: ProofOfDoubleSpend,
-        is_trusted: F,
-    ) -> Result<ProofImportOutcome, VoucherCoreError>
-    where
-        F: Fn(&str) -> bool,
-    {
-        self.import_proof_with_priority_inner(proof, is_trusted, None)
-    }
-
-    pub(crate) fn import_proof_with_priority_and_identity<F>(
         &mut self,
         proof: ProofOfDoubleSpend,
         is_trusted: F,
@@ -482,14 +475,14 @@ impl Wallet {
     where
         F: Fn(&str) -> bool,
     {
-        self.import_proof_with_priority_inner(proof, is_trusted, Some(local_identity))
+        self.import_proof_with_priority_inner(proof, is_trusted, local_identity)
     }
 
     fn import_proof_with_priority_inner<F>(
         &mut self,
         mut proof: ProofOfDoubleSpend,
         is_trusted: F,
-        local_identity: Option<&UserIdentity>,
+        local_identity: &UserIdentity,
     ) -> Result<ProofImportOutcome, VoucherCoreError>
     where
         F: Fn(&str) -> bool,
@@ -1368,36 +1361,7 @@ impl Wallet {
                     }
                 }
             }
-            if let Some(identity) = local_identity {
-                self.promote_verified_own_spends_from_caches(identity);
-            } else if let Ok(validated_self) =
-                crate::services::crypto::ValidatedUserId::parse_exact(&self.profile.user_id)
-                && let Ok(self_point) =
-                    crate::services::crypto::ed25519_pk_to_curve_point(validated_self.public_key())
-            {
-                let mut extracted_indices: std::collections::HashSet<usize> =
-                    std::collections::HashSet::new();
-                for i in 0..verified_fps.len() {
-                    for j in (i + 1)..verified_fps.len() {
-                        if crate::services::trap_manager::extract_sst_v5_identity(
-                            &verified_fps[i],
-                            &verified_fps[j],
-                        )
-                        .is_ok_and(|pt| pt == self_point)
-                        {
-                            extracted_indices.insert(i);
-                            extracted_indices.insert(j);
-                        }
-                    }
-                }
-                if !extracted_indices.is_empty() {
-                    let extracting_fps: Vec<TransactionFingerprint> = extracted_indices
-                        .into_iter()
-                        .map(|idx| verified_fps[idx].clone())
-                        .collect();
-                    self.promote_verified_own_spends_without_identity(&extracting_fps);
-                }
-            }
+            self.promote_verified_own_spends_from_caches(local_identity);
             return Ok(ProofImportOutcome {
                 proof_id: proof.proof_id,
                 already_known: false,
@@ -1448,7 +1412,7 @@ impl Wallet {
                 &mut existing.proof,
                 proof,
                 &local_t_ids,
-                local_identity,
+                Some(local_identity),
                 causal_floor,
             )?;
             if matches!(conflict_role, crate::models::conflict::ConflictRole::Victim) {
@@ -2026,10 +1990,12 @@ impl Wallet {
         }
 
         // --- Ingress Firewall: Hard per-bundle Ein-Topf-Offline-Gossip caps (<= 8 traces, <= 1 proven pair) ---
-        let max_allowed_fps = if vouchers.is_empty() {
-            0
-        } else {
+        let live_gossip_allowed =
+            crate::services::bundle_processor::bundle_allows_live_gossip(vouchers);
+        let max_allowed_fps = if live_gossip_allowed {
             crate::services::bundle_processor::MAX_FORWARDED_FINGERPRINTS_PER_BUNDLE
+        } else {
+            0
         };
         if forwarded_fingerprints.len() > max_allowed_fps {
             return Err(VoucherCoreError::Validation(
@@ -2040,10 +2006,10 @@ impl Wallet {
                 )),
             ));
         }
-        let max_allowed_q_pairs = if vouchers.is_empty() {
-            0
-        } else {
+        let max_allowed_q_pairs = if live_gossip_allowed {
             crate::services::bundle_processor::MAX_QUARANTINE_PAIRS_PER_BUNDLE
+        } else {
+            0
         };
         if quarantine_pairs.len() > max_allowed_q_pairs {
             return Err(VoucherCoreError::Validation(
@@ -2990,7 +2956,7 @@ mod block_3c_tests {
 
         let mut witness = setup_in_memory_wallet(charlie);
         witness
-            .import_proof_with_priority(ph_proof.clone(), |_| false)
+            .import_proof_with_priority(ph_proof.clone(), |_| false, charlie)
             .unwrap();
 
         let long_del = (chrono::Utc::now() + Duration::days(2200))
@@ -3012,7 +2978,7 @@ mod block_3c_tests {
         full_proof.fingerprints = vec![fp1, fp2];
         conflict_manager::resign_proof_of_double_spend(&mut full_proof, bob).unwrap();
         witness
-            .import_proof_with_priority(full_proof, |_| false)
+            .import_proof_with_priority(full_proof, |_| false, charlie)
             .unwrap();
 
         let stored = witness.proof_store.proofs.values().next().unwrap();
@@ -3454,7 +3420,7 @@ mod block_3f_tests {
                 local_instance_id: "v1-lid".into(),
             },
         );
-        let err_local = w_local.import_proof(proof.clone()).unwrap_err();
+        let err_local = w_local.import_proof(proof.clone(), alice).unwrap_err();
         assert!(
             matches!(
                 err_local,
@@ -3468,7 +3434,7 @@ mod block_3f_tests {
 
         // Case B: NoLocalContext witness -> Gate 4 must still run verify_transaction_core_integrity on tx_fake!
         let mut w_witness = setup_in_memory_wallet(bob);
-        let err_witness = w_witness.import_proof(proof).unwrap_err();
+        let err_witness = w_witness.import_proof(proof, bob).unwrap_err();
         assert!(
             matches!(
                 err_witness,

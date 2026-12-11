@@ -1187,7 +1187,9 @@ fn sst_v5_autonomous_did_proof_creation_and_import() {
     let pk = crypto::get_pubkey_from_user_id(&proof.offender_id).unwrap();
     assert_eq!(pk, owner.public_key);
     let mut destination = setup_in_memory_wallet(&ACTORS.charlie.identity);
-    destination.import_proof(proof).unwrap();
+    destination
+        .import_proof(proof, &ACTORS.charlie.identity)
+        .unwrap();
     assert_eq!(destination.proof_store.proofs.len(), 1);
 }
 

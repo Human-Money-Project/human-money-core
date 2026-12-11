@@ -224,7 +224,7 @@ fn wh4_01_201_import_rejects_unverified_ephemeral_offender_claims() {
     )
     .unwrap();
 
-    let import_result = wallet.import_proof(forged);
+    let import_result = wallet.import_proof(forged, &_identity);
     let reputation = wallet.check_reputation(&offender_claim);
 
     // SECURE INVARIANT (Soll-Verhalten): the forged proof MUST be rejected at

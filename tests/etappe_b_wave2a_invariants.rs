@@ -2015,7 +2015,7 @@ fn b_18b_reimport_preserves_local_override_and_skips_quarantine() {
     resign_proof_of_double_spend(&mut upgrade_proof, alice).unwrap();
     let upgrade_proof_id = upgrade_proof.proof_id.clone();
     assert_eq!(upgrade_proof_id, proof_id);
-    w.import_proof(upgrade_proof).unwrap();
+    w.import_proof(upgrade_proof, bob).unwrap();
     assert!(
         w.proof_store.proofs[&proof_id].local_override,
         "#18: upgrade re-import must preserve local_override"

@@ -567,7 +567,7 @@ fn test_v051_03_import_proof_never_resurrects_quarantined_or_archived_voucher() 
     conflict_manager::resign_proof_of_double_spend(&mut proof, &ACTORS.charlie.identity).unwrap();
 
     wallet
-        .import_proof(proof)
+        .import_proof(proof, alice)
         .expect("signed proof import must succeed without bypass");
 
     assert_eq!(
@@ -710,7 +710,7 @@ fn test_v051_03_import_proof_disqualifies_epoch_backdated_transaction() {
         .unwrap();
 
     wallet
-        .import_proof(backdated_proof)
+        .import_proof(backdated_proof, alice)
         .expect("signed proof import must succeed without bypass");
 
     assert_eq!(
@@ -734,7 +734,7 @@ fn test_v051_03_import_proof_disqualifies_epoch_backdated_transaction() {
     conflict_manager::resign_proof_of_double_spend(&mut earlier_proof, &ACTORS.charlie.identity)
         .unwrap();
     control_wallet
-        .import_proof(earlier_proof)
+        .import_proof(earlier_proof, alice)
         .expect("control proof import must succeed");
     assert_eq!(
         control_wallet
@@ -858,7 +858,7 @@ fn test_v051_04_proof_store_eviction_protects_known_offender_against_ephemeral_s
             (ts_base - Duration::seconds(2000 - i64::from(i))).to_rfc3339(),
         );
         wallet
-            .import_proof(witness_proof)
+            .import_proof(witness_proof, alice)
             .expect("signed witness proof must be imported");
     }
 
@@ -873,7 +873,7 @@ fn test_v051_04_proof_store_eviction_protects_known_offender_against_ephemeral_s
         make_signed_witness_proof("ancient", (Utc::now() - Duration::hours(2)).to_rfc3339());
     let ancient_id = ancient_witness_proof.proof_id.clone();
     wallet
-        .import_proof(ancient_witness_proof)
+        .import_proof(ancient_witness_proof, alice)
         .expect("valid ancient witness proof import must return Ok(())");
     assert!(
         !wallet.proof_store.proofs.contains_key(&ancient_id),
@@ -950,7 +950,7 @@ fn test_v051_04_import_proof_clamps_future_report_timestamp() {
     .into_string();
 
     // #17b: report_timestamp > now + 5m is rejected fail-closed instead of being silently overwritten.
-    let err = wallet.import_proof(proof.clone()).unwrap_err();
+    let err = wallet.import_proof(proof.clone(), alice).unwrap_err();
     assert!(
         matches!(
             err,
@@ -974,7 +974,7 @@ fn test_v051_04_import_proof_clamps_future_report_timestamp() {
     )
     .into_string();
     let proof_id = proof.proof_id.clone();
-    wallet.import_proof(proof).unwrap();
+    wallet.import_proof(proof, alice).unwrap();
     assert_eq!(
         wallet
             .get_proof_of_double_spend(&proof_id)

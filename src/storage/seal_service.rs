@@ -28,6 +28,9 @@ pub struct SealService;
 pub enum SealTimestampPolicy {
     Normal,
     AlwaysPreserve,
+    /// Explicit user-confirmed forward clock advance (`confirm_forward_clock_advance`),
+    /// advancing `WalletSeal.payload.timestamp` to `now` whenever `now >= prev_utc`.
+    ConfirmForwardAdvance,
 }
 
 /// Parameters for creating an epoch-incremented recovery/handover/rollback seal.
@@ -43,6 +46,76 @@ fn format_utc(dt: DateTime<Utc>) -> String {
     dt.to_rfc3339_opts(SecondsFormat::Micros, true)
 }
 
+/// Monotonic seal-timestamp decision shared by sequential commits and epoch recovery.
+/// Keeps the 24h soak / 90d max-lag confirmation window (`#7b`), 60s backward NTP tolerance,
+/// and 5y forward drift guard in one place.
+fn advance_monotonic_seal_timestamp(
+    prev_ts_str: &str,
+    pending_clock_advance: Option<&str>,
+    wallet_drift: bool,
+    policy: SealTimestampPolicy,
+    now: DateTime<Utc>,
+) -> Result<(String, Option<String>, bool), Error> {
+    let prev_utc = parse_rfc3339_utc(prev_ts_str)?;
+    let backward_floor = prev_utc - Duration::seconds(crate::wallet::MAX_BACKWARD_NTP_DRIFT_SECS);
+    let max_forward = Duration::days(crate::wallet::MAX_FORWARD_CLOCK_DRIFT_DAYS);
+    let immediate = Duration::seconds(IMMEDIATE_SEAL_ADVANCE_SECS);
+
+    if now < prev_utc {
+        if policy == SealTimestampPolicy::ConfirmForwardAdvance || now < backward_floor {
+            return Ok((prev_ts_str.to_string(), None, true));
+        }
+        // Within 60s backward NTP jitter: preserve timestamp monotonically without clearing soak state.
+        return Ok((
+            prev_ts_str.to_string(),
+            pending_clock_advance.map(str::to_string),
+            false,
+        ));
+    }
+
+    if policy == SealTimestampPolicy::ConfirmForwardAdvance {
+        return Ok((format_utc(now), None, false));
+    }
+
+    if policy == SealTimestampPolicy::AlwaysPreserve || wallet_drift || now > prev_utc + max_forward
+    {
+        let drift = wallet_drift || now > prev_utc + max_forward;
+        let next_pending = if now > prev_utc + max_forward {
+            None
+        } else {
+            pending_clock_advance.map(str::to_string)
+        };
+        return Ok((prev_ts_str.to_string(), next_pending, drift));
+    }
+
+    if now <= prev_utc + immediate {
+        return Ok((format_utc(now), None, false));
+    }
+
+    // Moderate forward jump (`1h < delta <= 5y`): require a second commit >= 24h later
+    // (within 90d of the first observation) before advancing `seal.payload.timestamp`.
+    let soak_min = Duration::seconds(SEAL_ADVANCE_CONFIRM_SOAK_SECS);
+    let soak_max = Duration::days(SEAL_ADVANCE_CONFIRM_MAX_LAG_DAYS);
+    if let Some(pending_str) = pending_clock_advance
+        && let Ok(pending_utc) = parse_rfc3339_utc(pending_str)
+        && pending_utc > prev_utc
+    {
+        if now >= pending_utc + soak_min && now <= pending_utc + soak_max {
+            return Ok((format_utc(now), None, false));
+        }
+        if now >= pending_utc && now < pending_utc + soak_min {
+            // Keep the original observation timestamp so rapid same-day commits don't reset 24h.
+            return Ok((
+                prev_ts_str.to_string(),
+                Some(pending_str.to_string()),
+                false,
+            ));
+        }
+    }
+
+    Ok((prev_ts_str.to_string(), Some(format_utc(now)), false))
+}
+
 fn resolve_sequential_seal_timestamp(
     record: &LocalSealRecord,
     wallet_drift: bool,
@@ -50,48 +123,16 @@ fn resolve_sequential_seal_timestamp(
     now: DateTime<Utc>,
 ) -> (Option<String>, Option<String>) {
     let prev_ts = record.seal.payload.timestamp.as_str();
-    let max_forward = Duration::days(crate::wallet::MAX_FORWARD_CLOCK_DRIFT_DAYS);
-    let immediate = Duration::seconds(IMMEDIATE_SEAL_ADVANCE_SECS);
-
-    let Ok(prev_utc) = parse_rfc3339_utc(prev_ts) else {
-        return (Some(prev_ts.to_string()), None);
-    };
-
-    if policy == SealTimestampPolicy::AlwaysPreserve
-        || wallet_drift
-        || now < prev_utc
-        || now > prev_utc + max_forward
-    {
-        let next_pending = if now < prev_utc || now > prev_utc + max_forward {
-            None
-        } else {
-            record.pending_clock_advance.clone()
-        };
-        return (Some(prev_ts.to_string()), next_pending);
+    match advance_monotonic_seal_timestamp(
+        prev_ts,
+        record.pending_clock_advance.as_deref(),
+        wallet_drift,
+        policy,
+        now,
+    ) {
+        Ok((ts, pending, _)) => (Some(ts), pending),
+        Err(_) => (Some(prev_ts.to_string()), None),
     }
-
-    if now <= prev_utc + immediate {
-        return (Some(format_utc(now)), None);
-    }
-
-    // Moderate forward jump (`1h < delta <= 5y`): require a second commit >= 24h later
-    // (within 90d of the first observation) before advancing `seal.payload.timestamp`.
-    let soak_min = Duration::seconds(SEAL_ADVANCE_CONFIRM_SOAK_SECS);
-    let soak_max = Duration::days(SEAL_ADVANCE_CONFIRM_MAX_LAG_DAYS);
-    if let Some(pending_str) = record.pending_clock_advance.as_deref()
-        && let Ok(pending_utc) = parse_rfc3339_utc(pending_str)
-        && pending_utc > prev_utc
-    {
-        if now >= pending_utc + soak_min && now <= pending_utc + soak_max {
-            return (Some(format_utc(now)), None);
-        }
-        if now >= pending_utc && now < pending_utc + soak_min {
-            // Keep the original observation timestamp so rapid same-day commits don't reset 24h.
-            return (Some(prev_ts.to_string()), Some(pending_str.to_string()));
-        }
-    }
-
-    (Some(prev_ts.to_string()), Some(format_utc(now)))
 }
 
 fn resolve_recovered_epoch_timestamps(
@@ -104,28 +145,23 @@ fn resolve_recovered_epoch_timestamps(
         return Ok((now_str.clone(), now_str, None));
     };
 
-    let prev_ts = parse_rfc3339_utc(&prev.payload.timestamp)?;
-    let prev_epoch_ts = parse_rfc3339_utc(&prev.payload.epoch_start_time)?;
-    let prev_floor = prev_ts.max(prev_epoch_ts);
-    let prev_floor_str = format_utc(prev_floor);
-    let immediate = Duration::seconds(IMMEDIATE_SEAL_ADVANCE_SECS);
-    let max_forward = Duration::days(crate::wallet::MAX_FORWARD_CLOCK_DRIFT_DAYS);
-
-    if wallet_drift || now < prev_floor || now > prev_floor + max_forward {
-        // Backward or >5y forward clock jump during epoch recovery: clamp BOTH timestamps to
-        // `prev_floor` so replay protection cannot weaken and receiving never permanently bricks.
-        return Ok((prev_floor_str.clone(), prev_floor_str, None));
+    // #7a: Anchor epoch recovery strictly to `prev.payload.timestamp` (never `prev.epoch_start_time`)
+    // so an immediate post-restore reconciliation under moderate clock skew cannot bypass the 24h soak.
+    let (seal_ts_str, pending, is_drift) = advance_monotonic_seal_timestamp(
+        &prev.payload.timestamp,
+        None,
+        wallet_drift,
+        SealTimestampPolicy::Normal,
+        now,
+    )?;
+    let prev_utc = parse_rfc3339_utc(&prev.payload.timestamp)?;
+    if is_drift || now < prev_utc {
+        return Ok((seal_ts_str.clone(), seal_ts_str, None));
     }
 
-    if now <= prev_floor + immediate {
-        return Ok((now_str.clone(), now_str, None));
-    }
-
-    // Moderate forward delta (`1h < delta <= 5y`): could be a genuine old backup/handover OR
-    // a moderate clock skew. Keep `epoch_start_time = now` for pre-recovery replay protection
-    // (with pipeline future-epoch tolerance protection post-NTP) while holding `timestamp` at
-    // `prev_floor` until 24h soak confirmation prevents premature cleanup (#6, #7).
-    Ok((now_str.clone(), prev_floor_str, Some(now_str)))
+    // Within 5y non-drift window: `epoch_start_time = now` protects against pre-recovery replay
+    // while `seal_timestamp` stays pinned at `prev.payload.timestamp` until 24h soak confirms.
+    Ok((now_str, seal_ts_str, pending))
 }
 
 impl SealService {

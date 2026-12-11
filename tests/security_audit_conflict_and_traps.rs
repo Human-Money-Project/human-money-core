@@ -592,7 +592,7 @@ fn audit_5_forged_proof_import_is_rejected_and_victim_stays_active() {
     };
 
     // FIX: the forged proof is REJECTED, not applied.
-    let res_import = wallet.import_proof(forged_proof);
+    let res_import = wallet.import_proof(forged_proof, &_victim_identity);
     assert!(
         matches!(
             res_import,
@@ -699,7 +699,7 @@ fn audit_6_genuine_signed_proof_still_quarantines_the_loser() {
     )
     .unwrap();
     wallet
-        .import_proof(genuine_proof)
+        .import_proof(genuine_proof, &_identity)
         .expect("genuine proof must be accepted");
 
     // The loser held locally is quarantined by the authentic evidence.

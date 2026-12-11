@@ -32,6 +32,9 @@ pub use queries::SpendabilityEvaluation;
 /// Maximum forward jump relative to `WalletSeal.payload.timestamp` treated as normal elapsed time
 /// rather than a system clock jump (5 years).
 pub(crate) const MAX_FORWARD_CLOCK_DRIFT_DAYS: i64 = 365 * 5;
+/// Maximum backward RTC/NTP skew relative to `WalletSeal.payload.timestamp` tolerated
+/// without flagging clock drift (60 seconds).
+pub(crate) const MAX_BACKWARD_NTP_DRIFT_SECS: i64 = 60;
 pub use transactions::{L2TransferMode, SignatureAttachPolicy};
 
 use crate::models::conflict::{
@@ -81,15 +84,33 @@ pub struct Wallet {
 }
 
 impl Wallet {
+    /// Returns `true` when `now` exhibits clock drift relative to `seal_ts`
+    /// (backward beyond `MAX_BACKWARD_NTP_DRIFT_SECS` or forward beyond `MAX_FORWARD_CLOCK_DRIFT_DAYS`).
+    pub(crate) fn is_clock_drift_at(
+        now: chrono::DateTime<chrono::Utc>,
+        seal_ts: chrono::DateTime<chrono::Utc>,
+    ) -> bool {
+        let backward_tolerance = chrono::Duration::seconds(MAX_BACKWARD_NTP_DRIFT_SECS);
+        let max_forward = chrono::Duration::days(MAX_FORWARD_CLOCK_DRIFT_DAYS);
+        now + backward_tolerance < seal_ts || now > seal_ts + max_forward
+    }
+
+    /// Returns `true` when the system clock is ahead of `last_seal_timestamp` by more than
+    /// `MAX_FORWARD_CLOCK_DRIFT_DAYS`.
+    pub(crate) fn is_forward_clock_drift(&self) -> bool {
+        self.last_seal_timestamp.is_some_and(|seal_ts| {
+            crate::services::utils::now_utc()
+                > seal_ts + chrono::Duration::days(MAX_FORWARD_CLOCK_DRIFT_DAYS)
+        })
+    }
+
     /// Returns `true` when plausible system clock drift against the local `WalletSeal` was detected
-    /// (including a live mid-session backward jump behind `last_seal_timestamp` or a forward jump
-    /// exceeding `MAX_FORWARD_CLOCK_DRIFT_DAYS`).
+    /// (including a live mid-session backward jump behind `last_seal_timestamp` beyond NTP tolerance
+    /// or a forward jump exceeding `MAX_FORWARD_CLOCK_DRIFT_DAYS`).
     pub fn is_clock_drift_detected(&self) -> bool {
         self.clock_drift_detected
             || self.last_seal_timestamp.is_some_and(|seal_ts| {
-                let now = crate::services::utils::now_utc();
-                now < seal_ts
-                    || now > seal_ts + chrono::Duration::days(MAX_FORWARD_CLOCK_DRIFT_DAYS)
+                Self::is_clock_drift_at(crate::services::utils::now_utc(), seal_ts)
             })
     }
 
@@ -98,9 +119,17 @@ impl Wallet {
             self.clock_drift_detected = true;
         } else {
             self.last_seal_timestamp =
-                chrono::DateTime::parse_from_rfc3339(&seal.payload.timestamp)
-                    .ok()
-                    .map(|dt| dt.with_timezone(&chrono::Utc));
+                crate::services::utils::parse_rfc3339_utc(&seal.payload.timestamp).ok();
+        }
+    }
+
+    /// Adopts a user-confirmed forward clock seal, resetting `clock_drift_detected` strictly
+    /// relative to the newly confirmed `WalletSeal` timestamp.
+    pub(crate) fn adopt_confirmed_clock_seal(&mut self, seal: &crate::models::seal::WalletSeal) {
+        if let Ok(seal_ts) = crate::services::utils::parse_rfc3339_utc(&seal.payload.timestamp) {
+            self.last_seal_timestamp = Some(seal_ts);
+            self.clock_drift_detected =
+                Self::is_clock_drift_at(crate::services::utils::now_utc(), seal_ts);
         }
     }
     // Wallet methods are organized across focused submodules:
@@ -297,6 +326,7 @@ impl Wallet {
                 let should_archive = matches!(
                     inst.status,
                     crate::wallet::instance::VoucherStatus::Active
+                        | crate::wallet::instance::VoucherStatus::Expired
                         | crate::wallet::instance::VoucherStatus::PendingReconciliation { .. }
                 );
                 Some((
@@ -311,60 +341,6 @@ impl Wallet {
         for (local_id, fp, valid_until, should_archive) in candidates {
             self.record_promoted_own_spend(fp, Some(&valid_until));
             if should_archive {
-                self.update_voucher_status(
-                    &local_id,
-                    crate::wallet::instance::VoucherStatus::Archived,
-                );
-            }
-        }
-    }
-
-    /// Identity-less Law-1 self-spend promotion used when `import_proof_with_priority_inner`
-    /// receives a self-offender proof with `local_identity == None` whose SST-V5 trap extraction
-    /// cryptographically proved ownership under `self.profile.user_id`.
-    pub(crate) fn promote_verified_own_spends_without_identity(
-        &mut self,
-        verified_own_fps: &[crate::models::conflict::TransactionFingerprint],
-    ) {
-        for fp in verified_own_fps {
-            let mut max_valid_until: Option<(u64, String)> = None;
-            let mut to_archive: Vec<String> = Vec::new();
-            for (local_id, inst) in &self.voucher_store.vouchers {
-                if matches!(
-                    inst.status,
-                    crate::wallet::instance::VoucherStatus::Endorsed { .. }
-                ) || inst.voucher.non_redeemable_test_voucher != fp.non_redeemable_test_voucher
-                {
-                    continue;
-                }
-                let Some(last_tx) = inst.voucher.transactions.last() else {
-                    continue;
-                };
-                if crate::services::crypto::get_ds_tag(&last_tx.t_id, &fp.sender_ephemeral_pub)
-                    .is_ok_and(|ds| ds == fp.ds_tag)
-                {
-                    if let Ok(vu_ms) =
-                        crate::services::utils::parse_timestamp_ms(&inst.voucher.valid_until)
-                        && max_valid_until
-                            .as_ref()
-                            .is_none_or(|(curr_ms, _)| vu_ms > *curr_ms)
-                    {
-                        max_valid_until = Some((vu_ms, inst.voucher.valid_until.clone()));
-                    }
-                    if matches!(
-                        inst.status,
-                        crate::wallet::instance::VoucherStatus::Active
-                            | crate::wallet::instance::VoucherStatus::PendingReconciliation { .. }
-                    ) {
-                        to_archive.push(local_id.clone());
-                    }
-                }
-            }
-            self.record_promoted_own_spend(
-                fp.clone(),
-                max_valid_until.as_ref().map(|(_, s)| s.as_str()),
-            );
-            for local_id in to_archive {
                 self.update_voucher_status(
                     &local_id,
                     crate::wallet::instance::VoucherStatus::Archived,

@@ -203,8 +203,28 @@ impl Wallet {
             mismatched_first_write_receipts: Vec::new(),
             created_change_local_id,
             excluded_equivocating_pubs: Vec::new(),
+            conflict_seen_receipts: Vec::new(),
             terminal_resolution: None,
         })
+    }
+
+    /// Returns `true` when neither the source nor any split-change voucher referenced by a
+    /// `Conflicted` intent still exists as a non-Archived, non-Quarantined voucher.
+    pub(crate) fn is_conflicted_intent_orphaned(&self, intent: &L2SendIntent) -> bool {
+        let is_live_ref = |lid: &str| {
+            self.voucher_store.vouchers.get(lid).is_some_and(|inst| {
+                !matches!(
+                    inst.status,
+                    crate::wallet::instance::VoucherStatus::Archived
+                        | crate::wallet::instance::VoucherStatus::Quarantined { .. }
+                )
+            })
+        };
+        !is_live_ref(&intent.local_instance_id)
+            && !intent
+                .created_change_local_id
+                .as_deref()
+                .is_some_and(is_live_ref)
     }
 
     pub(crate) fn stage_l2_send_intent(
@@ -253,6 +273,61 @@ impl Wallet {
                         true
                     }
                 });
+                // Capacity relief step 2: evict oldest resolved Confirmed/Expired/AbandonedByUser intents.
+                if self.profile.l2_send_intents.len() >= 256 {
+                    let mut evictable_terminal: Vec<(u64, String)> = self
+                        .profile
+                        .l2_send_intents
+                        .iter()
+                        .filter_map(|(id, intent)| match &intent.terminal_resolution {
+                            Some(
+                                crate::models::l2_intent::IntentTerminalResolution::Confirmed {
+                                    resolved_at_ms,
+                                }
+                                | crate::models::l2_intent::IntentTerminalResolution::Expired {
+                                    resolved_at_ms,
+                                }
+                                | crate::models::l2_intent::IntentTerminalResolution::AbandonedByUser {
+                                    resolved_at_ms,
+                                },
+                            ) => Some((*resolved_at_ms, id.clone())),
+                            _ => None,
+                        })
+                        .collect();
+                    evictable_terminal.sort();
+                    for (_, id) in evictable_terminal {
+                        if self.profile.l2_send_intents.len() < 256 {
+                            break;
+                        }
+                        self.profile.l2_send_intents.remove(&id);
+                    }
+                }
+                // Capacity relief step 3: evict oldest orphaned Conflicted intents.
+                if self.profile.l2_send_intents.len() >= 256 {
+                    let mut evictable_orphans: Vec<(u64, String)> = self
+                        .profile
+                        .l2_send_intents
+                        .iter()
+                        .filter_map(|(id, intent)| match &intent.terminal_resolution {
+                            Some(
+                                crate::models::l2_intent::IntentTerminalResolution::Conflicted {
+                                    resolved_at_ms,
+                                    ..
+                                },
+                            ) if self.is_conflicted_intent_orphaned(intent) => {
+                                Some((*resolved_at_ms, id.clone()))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    evictable_orphans.sort();
+                    for (_, id) in evictable_orphans {
+                        if self.profile.l2_send_intents.len() < 256 {
+                            break;
+                        }
+                        self.profile.l2_send_intents.remove(&id);
+                    }
+                }
             }
             if self.profile.l2_send_intents.len() >= 256 {
                 return Err(invalid("pending intent capacity exhausted"));

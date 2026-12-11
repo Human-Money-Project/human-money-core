@@ -110,19 +110,57 @@ impl AppService {
             return Ok(());
         }
 
-        let mut cleanup_removed = false;
+        let mut cleanup_report = None;
         if cleanup_on_login && !wallet.clock_drift_detected {
-            let report =
-                wallet.run_storage_cleanup(None, super::DEFAULT_ARCHIVE_GRACE_PERIOD_YEARS)?;
-            cleanup_removed = report.expired_fingerprints_removed > 0
-                || report.limit_based_fingerprints_removed > 0
-                || report.archived_items_removed > 0;
+            cleanup_report =
+                Some(wallet.run_storage_cleanup(None, super::DEFAULT_ARCHIVE_GRACE_PERIOD_YEARS)?);
         }
 
-        if !wallet.pending_events.is_empty() || wallet.needs_lifecycle_persist || cleanup_removed {
+        let sealed_cleanup = cleanup_report
+            .as_ref()
+            .is_some_and(|r| r.has_sealed_changes());
+        let non_sealed_cleanup = cleanup_report
+            .as_ref()
+            .is_some_and(|r| r.has_non_sealed_changes());
+
+        if !wallet.pending_events.is_empty() || wallet.needs_lifecycle_persist || sealed_cleanup {
             Self::persist_lifecycle_wallet_and_seal(storage, wallet, identity, auth)?;
+        } else if non_sealed_cleanup {
+            if let Err(e) = storage.persist_non_sealed_tiers(auth, wallet) {
+                log::warn!(
+                    "Non-sealed tier persistence failed after login cleanup: {}",
+                    e
+                );
+            }
         }
         Ok(())
+    }
+
+    fn finish_lifecycle_tx(
+        tx: crate::storage::wallet_transaction::WalletTransaction,
+        storage: &FileStorage,
+        wallet: &mut Wallet,
+    ) -> Result<(), Error> {
+        match tx.commit(storage) {
+            Ok(()) => Ok(()),
+            Err(crate::StorageError::UncertainCommit {
+                reason,
+                transaction_id,
+                generation,
+            }) => {
+                let _ = tx.abort(storage);
+                wallet.loaded_generation = generation;
+                Err(Error::UncertainOutcome {
+                    reason,
+                    transaction_id,
+                    recovered_generation: generation,
+                })
+            }
+            Err(err) => {
+                let _ = tx.abort(storage);
+                Err(err.into())
+            }
+        }
     }
 
     fn persist_lifecycle_wallet_and_seal(
@@ -144,7 +182,7 @@ impl AppService {
         let budget = crate::storage::wallet_transaction::BudgetMode::Recovery;
         let tx = storage.begin_wallet_transaction_scoped(auth, &scope, budget)?;
         let pre_budget = tx.pre_budget_snapshot();
-        let res = (|| -> Result<(), Error> {
+        let updated_seal = match (|| -> Result<crate::models::seal::WalletSeal, Error> {
             storage.commit_wallet_atomic(wallet, identity, auth)?;
             let updated_seal = crate::storage::seal_service::SealService::persist_seal_for_wallet_state_with_policy(
                 storage,
@@ -154,23 +192,24 @@ impl AppService {
                 crate::storage::seal_service::SealTimestampPolicy::AlwaysPreserve,
             )?;
             storage.verify_scope_snapshot_budget(&scope, budget, pre_budget)?;
-            tx.commit(storage)?;
-            wallet.needs_lifecycle_persist = false;
-            wallet.adopt_committed_seal(&updated_seal);
-            if let Err(e) = storage.persist_non_sealed_tiers(auth, wallet) {
-                log::warn!(
-                    "Non-sealed tier persistence failed after lifecycle commit: {}",
-                    e
-                );
+            Ok(updated_seal)
+        })() {
+            Ok(seal) => seal,
+            Err(err) => {
+                let _ = tx.abort(storage);
+                return Err(err);
             }
-            Ok(())
-        })();
-        if let Err(ref err) = res
-            && !err.is_uncertain_outcome()
-        {
-            let _ = tx.abort(storage);
+        };
+        Self::finish_lifecycle_tx(tx, storage, wallet)?;
+        wallet.needs_lifecycle_persist = false;
+        wallet.adopt_committed_seal(&updated_seal);
+        if let Err(e) = storage.persist_non_sealed_tiers(auth, wallet) {
+            log::warn!(
+                "Non-sealed tier persistence failed after lifecycle commit: {}",
+                e
+            );
         }
-        res
+        Ok(())
     }
 
     // --- Lifecycle Management ---
@@ -198,6 +237,15 @@ impl AppService {
         }
     }
 
+    /// Returns `true` when the currently unlocked wallet sees a forward system-clock jump
+    /// beyond `MAX_FORWARD_CLOCK_DRIFT_DAYS` relative to its verified `WalletSeal`.
+    pub fn is_forward_clock_drift(&self) -> bool {
+        match &self.state {
+            AppState::Unlocked { wallet, .. } => wallet.is_forward_clock_drift(),
+            AppState::Locked => false,
+        }
+    }
+
     /// Returns Core's conservative Law-4 cleanup timestamp (`min(now_utc, last_seal_timestamp)`)
     /// in Unix seconds, or `None` if locked or if clock drift has been detected (`#4` systemic guard).
     pub fn conservative_cleanup_now_secs(&mut self) -> Option<u64> {
@@ -207,6 +255,45 @@ impl AppService {
                 .map(|dt| dt.timestamp().max(0) as u64),
             AppState::Locked => None,
         }
+    }
+
+    /// Explicitly confirms a forward system-clock advance (e.g. wallet dormant >5 years or >90d
+    /// soak lag, `#7b`), advancing `WalletSeal.payload.timestamp` to `now_utc()`, running the
+    /// voucher expiration sweep, and clearing `clock_drift_detected`.
+    /// Rejects if `now_utc() < last_seal_timestamp` or if no verified local seal timestamp exists.
+    pub fn confirm_forward_clock_advance(
+        &mut self,
+        wallet_password: Option<&str>,
+    ) -> Result<(), Error> {
+        self.require_access_mode(AccessMode::Full, wallet_password)?;
+        crate::app_service::orchestrator::TransactionOrchestrator::execute_with_policy_and_budget(
+            self,
+            wallet_password,
+            crate::app_service::orchestrator::ReloadPolicy::IfGenerationMismatch,
+            crate::storage::wallet_transaction::BudgetMode::Recovery,
+            |temp_wallet, identity, _, _| {
+                let now = crate::services::utils::now_utc();
+                let Some(seal_ts) = temp_wallet.last_seal_timestamp else {
+                    return TransactionOutcome::Rollback(Error::App(
+                        crate::error::AppError::MissingLocalSeal,
+                    ));
+                };
+                if now < seal_ts {
+                    return TransactionOutcome::Rollback(Error::InvalidTimestamp(format!(
+                        "Cannot confirm forward clock advance while current clock ({}) is behind seal timestamp ({})",
+                        now.to_rfc3339(),
+                        seal_ts.to_rfc3339()
+                    )));
+                }
+                temp_wallet.run_expiration_sweep(identity, now);
+                temp_wallet.clock_drift_detected = false;
+                TransactionOutcome::CommitWithSealPolicy {
+                    value: (),
+                    policy:
+                        crate::storage::seal_service::SealTimestampPolicy::ConfirmForwardAdvance,
+                }
+            },
+        )
     }
 
     /// Returns true if the service is in the `Unlocked` state.
@@ -737,12 +824,12 @@ impl AppService {
         let budget = crate::storage::wallet_transaction::BudgetMode::Recovery;
         let tx = storage.begin_wallet_transaction_scoped(auth_method, &scope, budget)?;
         let pre_budget = tx.pre_budget_snapshot();
-        let recovery_res = (|| -> Result<(), Error> {
+        let sealed_record = match (|| -> Result<crate::models::seal::WalletSeal, Error> {
             if needs_wallet_save {
                 storage.commit_wallet_atomic(&mut wallet, &identity, auth_method)?;
             }
 
-            Wallet::reset_password(&mut storage, &identity, new_password)?;
+            storage.reset_profile_password_container(&identity, new_password)?;
 
             let auth_for_seal = AuthMethod::Password(new_password);
             let sealed_record = if is_locked_reset {
@@ -790,25 +877,38 @@ impl AppService {
                 wallet.loaded_generation = new_gen;
             }
             storage.verify_scope_snapshot_budget(&scope, budget, pre_budget)?;
-            tx.commit(&storage)?;
-            if needs_wallet_save {
-                wallet.needs_lifecycle_persist = false;
-                if let Err(e) = storage.persist_non_sealed_tiers(&auth_for_seal, &wallet) {
-                    log::warn!(
-                        "Non-sealed tier persistence failed after recovery commit: {}",
-                        e
-                    );
-                }
-            }
-            wallet.adopt_committed_seal(&sealed_record);
-            Ok(())
-        })();
-        if let Err(err) = recovery_res {
-            if !err.is_uncertain_outcome() {
+            Ok(sealed_record)
+        })() {
+            Ok(seal) => seal,
+            Err(err) => {
                 let _ = tx.abort(&storage);
+                return Err(err);
+            }
+        };
+        if let Err(err) = Self::finish_lifecycle_tx(tx, &storage, &mut wallet) {
+            if err.is_uncertain_outcome() {
+                let _ = storage.wipe_secondary_auth_slot();
             }
             return Err(err);
         }
+        if let Err(err) = storage.wipe_secondary_auth_slot() {
+            log::warn!(
+                "Failed to remove secondary auth slot after recovery password reset: {}",
+                err
+            );
+        }
+        if needs_wallet_save {
+            wallet.needs_lifecycle_persist = false;
+            if let Err(e) =
+                storage.persist_non_sealed_tiers(&AuthMethod::Password(new_password), &wallet)
+            {
+                log::warn!(
+                    "Non-sealed tier persistence failed after recovery commit: {}",
+                    e
+                );
+            }
+        }
+        wallet.adopt_committed_seal(&sealed_record);
 
         if let Some(lock_reason) = preserved_lock_reason {
             drop(recovery_guard);
@@ -1473,7 +1573,7 @@ impl AppService {
         let budget = crate::storage::wallet_transaction::BudgetMode::Recovery;
         let tx = storage.begin_wallet_transaction_scoped(&auth, &scope, budget)?;
         let pre_budget = tx.pre_budget_snapshot();
-        let handover_res = (|| -> Result<(), Error> {
+        let new_seal = match (|| -> Result<crate::models::seal::WalletSeal, Error> {
             if needs_wallet_save {
                 storage.commit_wallet_atomic(&mut wallet, &identity, &auth)?;
             }
@@ -1497,25 +1597,25 @@ impl AppService {
                 wallet.loaded_generation = new_gen;
             }
             storage.verify_scope_snapshot_budget(&scope, budget, pre_budget)?;
-            tx.commit(&storage)?;
-            if needs_wallet_save {
-                wallet.needs_lifecycle_persist = false;
-                if let Err(e) = storage.persist_non_sealed_tiers(&auth, &wallet) {
-                    log::warn!(
-                        "Non-sealed tier persistence failed after handover commit: {}",
-                        e
-                    );
-                }
-            }
-            wallet.adopt_committed_seal(&new_seal);
-            Ok(())
-        })();
-        if let Err(err) = handover_res {
-            if !err.is_uncertain_outcome() {
+            Ok(new_seal)
+        })() {
+            Ok(seal) => seal,
+            Err(err) => {
                 let _ = tx.abort(&storage);
+                return Err(err);
             }
-            return Err(err);
+        };
+        Self::finish_lifecycle_tx(tx, &storage, &mut wallet)?;
+        if needs_wallet_save {
+            wallet.needs_lifecycle_persist = false;
+            if let Err(e) = storage.persist_non_sealed_tiers(&auth, &wallet) {
+                log::warn!(
+                    "Non-sealed tier persistence failed after handover commit: {}",
+                    e
+                );
+            }
         }
+        wallet.adopt_committed_seal(&new_seal);
 
         // 3. Perform login
         storage.lock()?;

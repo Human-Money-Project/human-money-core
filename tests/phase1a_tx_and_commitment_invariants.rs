@@ -460,14 +460,18 @@ fn resplit_same_dummy_commitment_proof_rejected_locally_and_isolated_on_prearriv
 
     let mut holder_wallet = setup_in_memory_wallet(&ACTORS.charlie);
     holder_wallet.add_voucher_instance("v2-holder".into(), v2.clone(), VoucherStatus::Active);
-    let err = holder_wallet.import_proof(proof.clone()).unwrap_err();
+    let err = holder_wallet
+        .import_proof(proof.clone(), &ACTORS.charlie.identity)
+        .unwrap_err();
     assert!(
         matches!(err, VoucherCoreError::ProofImport(_)),
         "#2: local holder must reject C_dummy proof with ProofImport error, got: {err:?}"
     );
 
     let mut david_wallet = setup_in_memory_wallet(&ACTORS.david);
-    david_wallet.import_proof(proof.clone()).unwrap();
+    david_wallet
+        .import_proof(proof.clone(), &ACTORS.david.identity)
+        .unwrap();
     assert_eq!(
         david_wallet.proof_store.proofs[&proof.proof_id].conflict_role,
         ConflictRole::Witness

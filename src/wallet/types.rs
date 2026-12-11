@@ -343,6 +343,22 @@ pub struct CleanupReport {
     pub expired_fingerprints_removed: usize,
     pub limit_based_fingerprints_removed: usize,
     pub archived_items_removed: usize,
+    #[serde(default)]
+    pub expired_witness_proofs_removed: usize,
+}
+
+impl CleanupReport {
+    /// Returns `true` when cleanup modified sealed state (`voucher_store`, `own_fingerprints`,
+    /// `known_fingerprints`, `proof_store`, `profile`) requiring a sealed commit and `WalletSeal` bump.
+    pub fn has_sealed_changes(&self) -> bool {
+        self.limit_based_fingerprints_removed > 0 || self.archived_items_removed > 0
+    }
+
+    /// Returns `true` when cleanup modified non-sealed state (`gossip_cache`, `witness_proof_store`)
+    /// that must never rewrite `wallet.enc` or bump `WalletSeal` on its own.
+    pub fn has_non_sealed_changes(&self) -> bool {
+        self.expired_fingerprints_removed > 0 || self.expired_witness_proofs_removed > 0
+    }
 }
 
 /// Serves as a type-safe key for aggregating balances.

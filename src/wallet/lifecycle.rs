@@ -206,13 +206,10 @@ impl Wallet {
         // irreversibly invalidating active vouchers or triggering premature cleanup.
         let mut skip_expiration_sweep = false;
         if let Some(record) = &seal_record {
-            match chrono::DateTime::parse_from_rfc3339(&record.seal.payload.timestamp) {
-                Ok(seal_dt) => {
-                    let seal_utc = seal_dt.with_timezone(&chrono::Utc);
+            match crate::services::utils::parse_rfc3339_utc(&record.seal.payload.timestamp) {
+                Ok(seal_utc) => {
                     wallet.last_seal_timestamp = Some(seal_utc);
-                    let max_forward_drift =
-                        chrono::Duration::days(crate::wallet::MAX_FORWARD_CLOCK_DRIFT_DAYS);
-                    if now < seal_utc || now > seal_utc + max_forward_drift {
+                    if Self::is_clock_drift_at(now, seal_utc) {
                         log::warn!(
                             "System clock drift detected; skipping voucher expiration sweep and cleanup to prevent irreversible invalidation (seal ts: {}, current ts: {})",
                             record.seal.payload.timestamp,
@@ -234,77 +231,7 @@ impl Wallet {
         }
 
         if !skip_expiration_sweep {
-            let expired_local_ids: Vec<(
-                String,
-                String,
-                crate::models::wallet_event::EventBffData,
-            )> = {
-                let mut expired = Vec::new();
-                for instance in wallet.voucher_store.vouchers.values() {
-                    if matches!(instance.status, VoucherStatus::Active)
-                        && instance.voucher.is_expired(Some(&now_str))
-                    {
-                        let bff_data = crate::models::wallet_event::EventBffData {
-                            display_currency: crate::wallet::format_bff_name(
-                                instance
-                                    .voucher
-                                    .nominal_value
-                                    .abbreviation
-                                    .as_deref()
-                                    .unwrap_or(&instance.voucher.nominal_value.unit),
-                                instance.voucher.non_redeemable_test_voucher,
-                            ),
-                            amount: wallet
-                                .resolve_last_tx_spendable_amount(&identity, &instance.voucher)
-                                .unwrap_or_else(|| "0".to_string()),
-                            is_test_voucher: instance.voucher.non_redeemable_test_voucher,
-                            counterparty_id: None,
-                            counterparty_name: None,
-                        };
-                        expired.push((
-                            instance.local_instance_id.clone(),
-                            instance.voucher.voucher_id.clone(),
-                            bff_data,
-                        ));
-                    }
-                }
-                expired
-            };
-
-            for (local_id, voucher_id, bff_data) in expired_local_ids {
-                if let Some(instance) = wallet.voucher_store.vouchers.get_mut(&local_id) {
-                    instance.status = VoucherStatus::Expired;
-                    wallet.needs_lifecycle_persist = true;
-                }
-                wallet.emit_event(
-                    crate::models::wallet_event::WalletEventType::VoucherExpired,
-                    &local_id,
-                    &voucher_id,
-                    bff_data,
-                );
-            }
-
-            // #4 (Law 4): Self-heal non-terminal `Expired` vouchers if the system clock
-            // returned from an earlier moderate forward jump before actual `valid_until`.
-            let healed_local_ids: Vec<String> = wallet
-                .voucher_store
-                .vouchers
-                .iter()
-                .filter(|(_, instance)| {
-                    matches!(instance.status, VoucherStatus::Expired)
-                        && !instance.voucher.is_expired(Some(&now_str))
-                        && !instance.voucher.transactions.last().is_some_and(|tx| {
-                            matches!(tx.t_type.as_str(), "redeem" | "split_redeem")
-                        })
-                })
-                .map(|(local_id, _)| local_id.clone())
-                .collect();
-            for local_id in healed_local_ids {
-                if let Some(instance) = wallet.voucher_store.vouchers.get_mut(&local_id) {
-                    instance.status = VoucherStatus::Active;
-                    wallet.needs_lifecycle_persist = true;
-                }
-            }
+            wallet.run_expiration_sweep(&identity, now);
         }
         // --- END EXPIRATION SWEEP ---
 
@@ -381,6 +308,83 @@ impl Wallet {
         storage.persist_non_sealed_tiers(auth, self)?;
         self.needs_lifecycle_persist = false;
         Ok(())
+    }
+
+    /// Sweeps `Active` <-> `Expired` voucher statuses at `now`, emitting `VoucherExpired` events
+    /// and healing non-terminal `Expired` vouchers whose `valid_until` is still in the future.
+    pub(crate) fn run_expiration_sweep(
+        &mut self,
+        identity: &UserIdentity,
+        now: chrono::DateTime<chrono::Utc>,
+    ) {
+        let now_str = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let expired_local_ids: Vec<(String, String, crate::models::wallet_event::EventBffData)> = {
+            let mut expired = Vec::new();
+            for instance in self.voucher_store.vouchers.values() {
+                if matches!(instance.status, VoucherStatus::Active)
+                    && instance.voucher.is_expired(Some(&now_str))
+                {
+                    let bff_data = crate::models::wallet_event::EventBffData {
+                        display_currency: crate::wallet::format_bff_name(
+                            instance
+                                .voucher
+                                .nominal_value
+                                .abbreviation
+                                .as_deref()
+                                .unwrap_or(&instance.voucher.nominal_value.unit),
+                            instance.voucher.non_redeemable_test_voucher,
+                        ),
+                        amount: self
+                            .resolve_last_tx_spendable_amount(identity, &instance.voucher)
+                            .unwrap_or_else(|| "0".to_string()),
+                        is_test_voucher: instance.voucher.non_redeemable_test_voucher,
+                        counterparty_id: None,
+                        counterparty_name: None,
+                    };
+                    expired.push((
+                        instance.local_instance_id.clone(),
+                        instance.voucher.voucher_id.clone(),
+                        bff_data,
+                    ));
+                }
+            }
+            expired
+        };
+
+        for (local_id, voucher_id, bff_data) in expired_local_ids {
+            if let Some(instance) = self.voucher_store.vouchers.get_mut(&local_id) {
+                instance.status = VoucherStatus::Expired;
+                self.needs_lifecycle_persist = true;
+            }
+            self.emit_event(
+                crate::models::wallet_event::WalletEventType::VoucherExpired,
+                &local_id,
+                &voucher_id,
+                bff_data,
+            );
+        }
+
+        // #4 (Law 4): Self-heal non-terminal `Expired` vouchers if the system clock
+        // returned from an earlier moderate forward jump before actual `valid_until`.
+        let healed_local_ids: Vec<String> =
+            self.voucher_store
+                .vouchers
+                .iter()
+                .filter(|(_, instance)| {
+                    matches!(instance.status, VoucherStatus::Expired)
+                        && !instance.voucher.is_expired(Some(&now_str))
+                        && !instance.voucher.transactions.last().is_some_and(|tx| {
+                            matches!(tx.t_type.as_str(), "redeem" | "split_redeem")
+                        })
+                })
+                .map(|(local_id, _)| local_id.clone())
+                .collect();
+        for local_id in healed_local_ids {
+            if let Some(instance) = self.voucher_store.vouchers.get_mut(&local_id) {
+                instance.status = VoucherStatus::Active;
+                self.needs_lifecycle_persist = true;
+            }
+        }
     }
 
     /// Resets the password for a wallet in a `Storage` backend.

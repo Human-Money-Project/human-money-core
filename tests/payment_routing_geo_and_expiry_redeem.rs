@@ -993,16 +993,21 @@ fn create_backdated_signed_voucher(
             abbreviation: standard.immutable.blueprint.abbreviation.clone(),
             description: None,
         },
-        collateral: Some(Collateral {
-            value: ValueDefinition {
-                amount: "60.00".to_string(),
-                unit: standard.immutable.blueprint.unit.clone(),
-                abbreviation: standard.immutable.blueprint.abbreviation.clone(),
-                description: None,
-            },
-            collateral_type: standard.immutable.blueprint.collateral_type.clone(),
-            redeem_condition: None,
-        }),
+        collateral: standard
+            .immutable
+            .blueprint
+            .collateral_type
+            .as_ref()
+            .map(|col_type| Collateral {
+                value: ValueDefinition {
+                    amount: "60.00".to_string(),
+                    unit: standard.immutable.blueprint.unit.clone(),
+                    abbreviation: standard.immutable.blueprint.abbreviation.clone(),
+                    description: None,
+                },
+                collateral_type: Some(col_type.clone()),
+                redeem_condition: None,
+            }),
         creator_profile: PublicProfile {
             id: Some(creator.user_id.clone()),
             first_name: Some("Alice".into()),
@@ -1233,7 +1238,12 @@ fn setup_expired_voucher_for_bob(
     drop(_reset_clock);
     assert!(voucher.is_expired(None));
     let bob_lid = recv_bob.involved_vouchers[0].clone();
-    bob_w.update_voucher_status(&bob_lid, bob_status);
+    bob_w
+        .voucher_store
+        .vouchers
+        .get_mut(&bob_lid)
+        .unwrap()
+        .status = bob_status;
 
     (std_def, standards_map, alice_w, bob_w, bob_lid)
 }

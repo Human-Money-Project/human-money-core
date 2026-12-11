@@ -953,6 +953,43 @@ impl AppService {
                 let mut context_by_tip: HashMap<String, &CheckoutChallengeContext> =
                     HashMap::with_capacity(purchase.contexts.len());
 
+                // #2a: Pre-collect raw receipts per anchor_id BEFORE slot-filtering so bucket-scoped
+                // equivocations on sibling vouchers/slots exclude the equivocator across the bundle.
+                let mut raw_receipts_by_anchor: HashMap<[u8; 32], Vec<LockReceipt>> =
+                    HashMap::new();
+                for ((voucher_for_eval, ctx), _) in bundle
+                    .vouchers
+                    .iter()
+                    .zip(purchase.contexts.iter())
+                    .zip(voucher_trust_policies.iter())
+                {
+                    if let Ok(Some(resolved_manifest)) = wallet.resolve_and_verify_voucher_manifest(
+                        voucher_for_eval,
+                        Some(&ctx.manifest),
+                        true,
+                    ) {
+                        let anchor_receipts = raw_receipts_by_anchor
+                            .entry(ctx.anchor_id)
+                            .or_insert_with(|| receipts.to_vec());
+                        let sc = l2_gateway::merge_verified_voucher_l2_sidecars(
+                            voucher_for_eval,
+                            &ctx.anchor_id,
+                            &resolved_manifest,
+                            &bundle,
+                            Some(&wallet.profile),
+                        );
+                        anchor_receipts.extend(sc.all_slot_receipts);
+                        for qc in sc.quorum_certificates {
+                            anchor_receipts.extend(qc.receipts);
+                        }
+                    }
+                }
+                let excluded_by_anchor: HashMap<[u8; 32], std::collections::HashSet<humoco_proto::LockPubKey>> =
+                    raw_receipts_by_anchor
+                        .iter()
+                        .map(|(aid, rs)| (*aid, l2_gateway::detect_equivocations_for_anchor(aid, rs)))
+                        .collect();
+
                 for ((voucher_for_eval, ctx), v_policy) in bundle
                     .vouchers
                     .iter()
@@ -1037,7 +1074,7 @@ impl AppService {
                             .independently_pinned_creator_keys,
                         trusted_guarantor_ids: v_policy.trusted_guarantor_ids,
                     };
-                    let eval_outcome = l2_gateway::evaluate_voucher_chain_checkout(
+                    let eval_outcome = l2_gateway::evaluate_voucher_chain_checkout_with_excluded(
                         voucher_for_eval,
                         &resolved_manifest,
                         &expected_hops,
@@ -1046,6 +1083,7 @@ impl AppService {
                         &eval_receipts,
                         competing_entries,
                         policy,
+                        excluded_by_anchor.get(&ctx.anchor_id),
                     );
                     let new_qcs = match eval_outcome {
                         L2ProcessingOutcome::Confirmed {

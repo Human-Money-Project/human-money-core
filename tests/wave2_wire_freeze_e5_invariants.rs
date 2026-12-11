@@ -1155,7 +1155,7 @@ fn e5a_import_proof_rejects_test_to_live_relabelling_all_variants() {
 
         // Variant (d): local test voucher present in wallet + did:key false proof with valid live sig -> Gate 4 ProofImport.
         let (mut wallet_d, var_d) = build_relabelling_variant_d(&relay_a);
-        let res_d = wallet_d.import_proof(var_d);
+        let res_d = wallet_d.import_proof(var_d, &ACTORS.issuer.identity);
         assert!(
             matches!(res_d, Err(VoucherCoreError::ProofImport(_))),
             "Variant (d) MUST fail Gate 4 local test-voucher check with ProofImport, got {res_d:?}"
@@ -1394,7 +1394,8 @@ fn assert_conflict_endorsement_standard_domains(dir: &std::path::Path, pw: &str)
         false,
     )
     .unwrap();
-    w_ok.import_proof(proof.clone()).unwrap();
+    w_ok.import_proof(proof.clone(), &ACTORS.issuer.identity)
+        .unwrap();
     w_ok.add_resolution_endorsement(endorsement.clone())
         .expect("baseline ENDORSEMENT must verify");
 
@@ -1412,7 +1413,9 @@ fn assert_conflict_endorsement_standard_domains(dir: &std::path::Path, pw: &str)
             false,
         )
         .unwrap();
-        w_bad.import_proof(proof.clone()).unwrap();
+        w_bad
+            .import_proof(proof.clone(), &ACTORS.issuer.identity)
+            .unwrap();
         let res_end = w_bad.add_resolution_endorsement(bad_end);
         assert!(
             matches!(

@@ -10,9 +10,7 @@ use human_money_core::models::profile::TransactionBundle;
 use human_money_core::models::secure_container::{
     ContainerConfig, PayloadType, PrivacyMode, SecureContainer,
 };
-use human_money_core::models::voucher::{
-    Collateral, Transaction, ValueDefinition, Voucher, VoucherSignature,
-};
+use human_money_core::models::voucher::{Transaction, ValueDefinition, Voucher, VoucherSignature};
 use human_money_core::services::crypto::{get_hash, get_hash_from_slices};
 use human_money_core::services::utils::get_current_timestamp;
 use human_money_core::services::voucher_validation::{self};
@@ -174,7 +172,7 @@ fn new_test_voucher_data(creator_id: String) -> NewVoucherData {
             amount: "100".to_string(),
             ..Default::default()
         },
-        collateral: Some(Collateral::default()),
+        collateral: None,
         creator_profile: human_money_core::models::profile::PublicProfile {
             id: Some(creator_id),
             ..Default::default()
@@ -397,7 +395,7 @@ fn create_test_voucher_data_with_amount(
             amount: amount.to_string(),
             ..Default::default()
         },
-        collateral: Some(Collateral::default()),
+        collateral: None,
         creator_profile,
         layer2_anchor: None,
         required_signatures: std::collections::BTreeMap::new(),
@@ -1521,6 +1519,7 @@ fn test_attack_fuzzing_random_mutations() {
                         | VoucherCoreError::ValidationFailed(_)
                         | VoucherCoreError::MismatchedSignatureData(_)
                         | VoucherCoreError::MissingTrapData
+                        | VoucherCoreError::UnsupportedFutureFormat { .. }
                 ),
                 "Unexpected error category at iter {i}: {err:?}"
             ),

@@ -170,10 +170,11 @@ pub fn create_and_encrypt_bundle_with_sync_locks(
         ));
     }
     reject_duplicate_bundle_vouchers(&vouchers)?;
-    let max_forwarded_fps = if vouchers.is_empty() {
-        0
-    } else {
+    let live_gossip_allowed = bundle_allows_live_gossip(&vouchers);
+    let max_forwarded_fps = if live_gossip_allowed {
         MAX_FORWARDED_FINGERPRINTS_PER_BUNDLE
+    } else {
+        0
     };
     if forwarded_fingerprints.len() > max_forwarded_fps {
         return Err(VoucherCoreError::Validation(
@@ -184,10 +185,10 @@ pub fn create_and_encrypt_bundle_with_sync_locks(
             )),
         ));
     }
-    let max_quarantine = if vouchers.is_empty() {
-        0
-    } else {
+    let max_quarantine = if live_gossip_allowed {
         MAX_QUARANTINE_PAIRS_PER_BUNDLE
+    } else {
+        0
     };
     if quarantine_pairs.len() > max_quarantine {
         return Err(VoucherCoreError::Validation(
@@ -392,6 +393,12 @@ pub const MAX_DECRYPTED_BUNDLE_BYTES: usize = 2 * 1024 * 1024;
 /// Base64url expansion of `MAX_DECRYPTED_BUNDLE_BYTES`.
 pub const MAX_CONTAINER_BYTES: usize = 3 * 1024 * 1024;
 
+/// Returns `true` iff live offline gossip (`forwarded_fingerprints` / `quarantine_pairs`) may travel
+/// in this bundle: non-empty voucher list with zero test vouchers (`#9`).
+pub(crate) fn bundle_allows_live_gossip(vouchers: &[Voucher]) -> bool {
+    !vouchers.is_empty() && vouchers.iter().all(|v| !v.non_redeemable_test_voucher)
+}
+
 pub fn open_and_verify_bundle(
     identity: &UserIdentity,
     container_bytes: &[u8],
@@ -481,10 +488,11 @@ pub fn open_and_verify_bundle(
             ValidationError::InvalidL2Proof,
         ));
     }
-    let max_forwarded_fps = if bundle.vouchers.is_empty() {
-        0
-    } else {
+    let live_gossip_allowed = bundle_allows_live_gossip(&bundle.vouchers);
+    let max_forwarded_fps = if live_gossip_allowed {
         MAX_FORWARDED_FINGERPRINTS_PER_BUNDLE
+    } else {
+        0
     };
     if bundle.forwarded_fingerprints.len() > max_forwarded_fps {
         return Err(VoucherCoreError::Validation(
@@ -495,10 +503,10 @@ pub fn open_and_verify_bundle(
             )),
         ));
     }
-    let max_quarantine = if bundle.vouchers.is_empty() {
-        0
-    } else {
+    let max_quarantine = if live_gossip_allowed {
         MAX_QUARANTINE_PAIRS_PER_BUNDLE
+    } else {
+        0
     };
     if bundle.quarantine_pairs.len() > max_quarantine {
         return Err(VoucherCoreError::Validation(
@@ -1443,5 +1451,32 @@ mod tests {
             ),
             "opening 0-voucher bundle with quarantine_pairs must fail, got: {open_err:?}"
         );
+    }
+
+    #[test]
+    fn w6_09_bundle_allows_live_gossip_rejects_empty_test_and_mixed_bundles() {
+        let std_def = &crate::test_utils::MINUTO_STANDARD.0;
+        let std_hash = &crate::test_utils::MINUTO_STANDARD.1;
+        let alice = &crate::test_utils::ACTORS.alice;
+        let mut v_data =
+            crate::test_utils::create_minuto_voucher_data(crate::models::profile::PublicProfile {
+                id: Some(alice.user_id.clone()),
+                ..Default::default()
+            });
+        v_data.nominal_value.amount = "10.00".into();
+        let mut live = crate::test_utils::create_voucher_for_manipulation(
+            v_data,
+            std_def,
+            std_hash,
+            &alice.signing_key,
+        );
+        live.non_redeemable_test_voucher = false;
+        let mut test_v = live.clone();
+        test_v.non_redeemable_test_voucher = true;
+
+        assert!(!bundle_allows_live_gossip(&[]));
+        assert!(bundle_allows_live_gossip(std::slice::from_ref(&live)));
+        assert!(!bundle_allows_live_gossip(std::slice::from_ref(&test_v)));
+        assert!(!bundle_allows_live_gossip(&[live, test_v]));
     }
 }

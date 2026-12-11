@@ -137,7 +137,7 @@ mod tests {
         );
 
         proof.reporter_id = "malicious_reporter".to_string();
-        wallet.import_proof(proof).unwrap();
+        wallet.import_proof(proof, &identity.identity).unwrap();
 
         let entry = wallet.proof_store.proofs.get(&proof_id).unwrap();
         assert!(entry.local_override);
@@ -248,7 +248,9 @@ mod tests {
         };
 
         let proof_a = mk_proof([1u8; 32], 0x10);
-        wallet.import_proof(proof_a.clone()).unwrap();
+        wallet
+            .import_proof(proof_a.clone(), &identity.identity)
+            .unwrap();
         wallet
             .set_conflict_local_override(
                 &wallet.list_conflicts()[0].proof_id.clone(),
@@ -259,7 +261,7 @@ mod tests {
 
         let proof_b = mk_proof([2u8; 32], 0x20);
         assert_ne!(proof_b.proof_id, proof_a.proof_id);
-        wallet.import_proof(proof_b).unwrap();
+        wallet.import_proof(proof_b, &identity.identity).unwrap();
 
         use crate::models::conflict::TrustStatus;
         let status = wallet.check_reputation(&offender);
@@ -1851,7 +1853,7 @@ mod tests {
         backdated_did.deletable_at = "1970-01-01T00:00:00Z".into();
         let did_id = backdated_did.proof_id.clone();
         wallet
-            .import_proof_with_priority(backdated_did, |_| false)
+            .import_proof_with_priority(backdated_did, |_| false, bob)
             .unwrap();
         let stored_did_del = wallet.proof_store.proofs[&did_id]
             .proof
@@ -1879,7 +1881,7 @@ mod tests {
         )
         .unwrap();
         let err = wallet
-            .import_proof_with_priority(eph_proof, |_| false)
+            .import_proof_with_priority(eph_proof, |_| false, bob)
             .unwrap_err();
         assert!(
             matches!(

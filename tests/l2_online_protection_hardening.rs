@@ -2382,11 +2382,12 @@ fn evaluate_checkout_ignores_stale_rev1_minority_first_write_but_quarantines_sam
     let anchor_nonce = b"plan02-stale-rev1";
     let mig_sk = alice_mig_signing_key(anchor_nonce);
 
+    let rev1_keys = [sk1.clone(), sk2.clone(), sk3.clone()];
     let (rev1, tickets1, anchor_id) = build_committee(
         mig_sk.verifying_key().to_bytes(),
         None,
-        std::slice::from_ref(&sk1),
-        1,
+        &rev1_keys,
+        2,
         retain_q,
     );
     let s1 = rev1.servers[0].clone();
@@ -2445,11 +2446,14 @@ fn evaluate_checkout_ignores_stale_rev1_minority_first_write_but_quarantines_sam
         genesis_manifest: Some(Box::new(rev1.clone())),
         imported_state_hash,
         import_acks,
-        commit_sigs: vec![CommitteeSignature {
-            lock_pub: sk1.verifying_key().to_bytes(),
-            committed_at: 1_760_050_100,
-            sig: sk1.sign(&commit_digest).to_bytes(),
-        }],
+        commit_sigs: [&sk1, &sk2, &sk3]
+            .iter()
+            .map(|sk| CommitteeSignature {
+                lock_pub: sk.verifying_key().to_bytes(),
+                committed_at: 1_760_050_100,
+                sig: sk.sign(&commit_digest).to_bytes(),
+            })
+            .collect(),
     };
     let (rev2, _) = cert_1_to_2.verify_step(&anchor_id, &rev1).unwrap();
 

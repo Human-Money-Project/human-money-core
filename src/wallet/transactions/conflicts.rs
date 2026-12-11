@@ -36,6 +36,23 @@ pub(crate) fn choose_earliest_conflict_tx_id(
     }
 }
 
+/// Computes a conservative Law-4 `deletable_at` deadline for a locally built proof:
+/// `max(voucher.valid_until, monotonic_now + proof_retention_floor_days(offender_id))` (#14d).
+pub(crate) fn compute_local_proof_deletable_at(
+    ref_now: chrono::DateTime<chrono::Utc>,
+    offender_id: &str,
+    valid_until: &str,
+) -> String {
+    let min_del =
+        ref_now + chrono::Duration::days(conflict_manager::proof_retention_floor_days(offender_id));
+    let parsed_vu = chrono::DateTime::parse_from_rfc3339(valid_until)
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+        .unwrap_or(min_del);
+    parsed_vu
+        .max(min_del)
+        .to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+}
+
 /// Transitions `inst` into `VoucherStatus::Quarantined` while preserving the earliest conflicting
 /// hop's `conflict_tx_id` if already quarantined. Returns `true` iff `inst` transitioned from a
 /// non-Quarantined status to `Quarantined` (caller should emit `VoucherQuarantined`).
@@ -185,27 +202,7 @@ impl Wallet {
                     .any(|tx| tx.sender_id.as_deref().is_some_and(is_own_id));
 
             if !is_own_spend {
-                // Any locally quarantined branch means this wallet suffered a double-spend hit (Victim),
-                // even if the Earliest-Wins branch also remains Active locally.
-                let has_quarantined = self.voucher_store.vouchers.values().any(|instance| {
-                    matches!(instance.status, VoucherStatus::Quarantined { .. })
-                        && proof.conflicting_transactions.iter().any(|tx| {
-                            instance.voucher.transactions.iter().any(|l| {
-                                l.t_id == tx.t_id
-                                    && conflict_manager::tx_matches_proof_fork(
-                                        l,
-                                        instance.voucher.non_redeemable_test_voucher,
-                                        &proof,
-                                    )
-                            })
-                        })
-                });
-
-                let conflict_role = if has_quarantined {
-                    crate::models::conflict::ConflictRole::Victim
-                } else {
-                    crate::models::conflict::ConflictRole::Witness
-                };
+                let conflict_role = self.compute_local_conflict_role(&proof);
 
                 let entry = crate::models::conflict::ProofStoreEntry {
                     proof,
@@ -248,10 +245,35 @@ impl Wallet {
         }
     }
 
+    fn compute_local_conflict_role(
+        &self,
+        proof: &crate::models::conflict::ProofOfDoubleSpend,
+    ) -> crate::models::conflict::ConflictRole {
+        let has_quarantined = self.voucher_store.vouchers.values().any(|instance| {
+            matches!(instance.status, VoucherStatus::Quarantined { .. })
+                && proof.conflicting_transactions.iter().any(|tx| {
+                    instance.voucher.transactions.iter().any(|l| {
+                        l.t_id == tx.t_id
+                            && conflict_manager::tx_matches_proof_fork(
+                                l,
+                                instance.voucher.non_redeemable_test_voucher,
+                                proof,
+                            )
+                    })
+                })
+        });
+        if has_quarantined {
+            crate::models::conflict::ConflictRole::Victim
+        } else {
+            crate::models::conflict::ConflictRole::Witness
+        }
+    }
+
     /// Canonical L2 upstream double-spend handler: records the competing fingerprint in the
     /// disposable gossip cache, quarantines any matching local voucher instances deterministically
     /// (preserving earliest `conflict_tx_id` and emitting `VoucherQuarantined`), stores the
-    /// `ProofOfDoubleSpend` with `ConflictRole::Victim`, and queues the Live proven pair.
+    /// `ProofOfDoubleSpend` with dynamic `Victim`/`Witness` role + >=5y retention (`#14d`),
+    /// and queues the Live proven pair.
     pub(crate) fn apply_l2_upstream_conflict_and_quarantine(
         &mut self,
         local_fp: crate::models::conflict::TransactionFingerprint,
@@ -393,23 +415,29 @@ impl Wallet {
                 }),
                 ..Default::default()
             };
+            let deletable_at = compute_local_proof_deletable_at(
+                self.monotonic_guard_now(),
+                &offender_id,
+                &voucher.valid_until,
+            );
             if let Ok(mut proof) = conflict_manager::create_proof_of_double_spend(
                 offender_id,
                 hop_tx.prev_hash.clone(),
                 ds_tag_str.clone(),
                 vec![hop_tx.clone(), competing_tx],
-                voucher.valid_until.clone(),
+                deletable_at,
                 identity,
                 voucher.non_redeemable_test_voucher,
             ) {
                 proof.fingerprints = fps;
                 proof.affected_voucher_name = Some(voucher.voucher_standard.name.clone());
                 proof.voucher_standard_uuid = Some(voucher.voucher_standard.uuid.clone());
+                let conflict_role = self.compute_local_conflict_role(&proof);
                 if conflict_manager::resign_proof_of_double_spend(&mut proof, identity).is_ok()
                     && let Err(err) = self.insert_or_merge_local_proof(
                         crate::models::conflict::ProofStoreEntry {
                             proof,
-                            conflict_role: crate::models::conflict::ConflictRole::Victim,
+                            conflict_role,
                             local_override: false,
                             local_note: None,
                             origin: crate::models::conflict::ProofOrigin::Local,
@@ -501,45 +529,72 @@ impl Wallet {
                     continue;
                 }
 
-                // Tier 1 passed: run Tier 2 best-effort for SST V5 offender extraction.
-                if let Ok(competing_fp) =
-                    crate::services::l2_gateway::verify_competing_entry_and_build_fingerprint(
-                        &anchor_id,
-                        &ds_tag,
-                        conflicting_entry,
-                        voucher,
-                        creator_mig_pub.as_ref(),
-                        pow_base_bits,
-                    )
-                {
-                    let local_fp =
-                        conflict_manager::create_fingerprint_for_transaction(hop_tx, voucher)?;
-                    self.apply_l2_upstream_conflict_and_quarantine(
-                        local_fp,
-                        competing_fp,
-                        hop_tx,
-                        voucher,
-                        identity,
-                    );
-                } else {
-                    // #2b / #14a: Tier-1 valid causal conflict with unreadable/poisoned AEAD must
-                    // still quarantine every non-finalized local branch matching `hop_tx`.
-                    let reason_prefix = format!(
+                self.apply_verified_competing_l2_entry(
+                    &anchor_id,
+                    &ds_tag,
+                    conflicting_entry,
+                    hop_tx,
+                    voucher,
+                    creator_mig_pub.as_ref(),
+                    pow_base_bits,
+                    &format!(
                         "Upstream L2 causal conflict detected on hop {} (Tier-1 competing entry)",
                         hop_tx.t_id
-                    );
-                    self.quarantine_unfinalized_fork_siblings_for_l2_entry(
-                        hop_tx,
-                        voucher.non_redeemable_test_voucher,
-                        conflicting_entry,
-                        &reason_prefix,
-                        None,
-                    );
-                }
+                    ),
+                    None,
+                    identity,
+                );
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    /// Unified L2 competing-entry processor (`#5`, `#11`, `#14d`):
+    /// 1. Unconditionally quarantines every unfinalized local fork sibling matching `hop_tx`
+    ///    whose hop entry does NOT match `competing_entry` in both `child_lock` and `entry_hash`.
+    /// 2. Best-effort extracts SST V5 offender proof & stores it with `Victim`/`Witness` role and >=5y retention.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_verified_competing_l2_entry(
+        &mut self,
+        anchor_id: &[u8; 32],
+        ds_tag: &[u8; 32],
+        competing_entry: &crate::models::layer2_api::LockEntry,
+        hop_tx: &crate::models::voucher::Transaction,
+        voucher: &Voucher,
+        creator_mig_pub: Option<&[u8; 32]>,
+        pow_base_bits: u32,
+        reason_prefix: &str,
+        skip_local_id: Option<&str>,
+        identity: &UserIdentity,
+    ) {
+        self.quarantine_unfinalized_fork_siblings_for_l2_entry(
+            hop_tx,
+            voucher.non_redeemable_test_voucher,
+            competing_entry,
+            reason_prefix,
+            skip_local_id,
+        );
+        if let Ok(competing_fp) =
+            crate::services::l2_gateway::verify_competing_entry_and_build_fingerprint(
+                anchor_id,
+                ds_tag,
+                competing_entry,
+                voucher,
+                creator_mig_pub,
+                pow_base_bits,
+            )
+            && let Ok(local_fp) =
+                conflict_manager::create_fingerprint_for_transaction(hop_tx, voucher)
+        {
+            self.apply_l2_upstream_conflict_and_quarantine(
+                local_fp,
+                competing_fp,
+                hop_tx,
+                voucher,
+                identity,
+            );
+        }
     }
 
     /// Quarantines every unfinalized local voucher branch matching `hop_tx` (by `t_id` or `ForkKey`)
@@ -994,7 +1049,12 @@ impl Wallet {
                     continue;
                 }
                 if inst.voucher.voucher_id == voucher.voucher_id
-                    && matches!(inst.status, VoucherStatus::Active | VoucherStatus::Expired)
+                    && matches!(
+                        inst.status,
+                        VoucherStatus::Active
+                            | VoucherStatus::Expired
+                            | VoucherStatus::PendingReconciliation { .. }
+                    )
                 {
                     has_local_non_quarantined_owner = true;
                 }
@@ -1275,6 +1335,147 @@ mod review_pass_unit_tests {
         assert_eq!(
             w.gossip_cache.proven_live_pairs.len(),
             MAX_PROVEN_PAIR_CACHE
+        );
+    }
+
+    #[test]
+    fn w6_05_apply_verified_competing_l2_entry_quarantines_b1_sibling_when_final() {
+        let mut w = test_utils::setup_in_memory_wallet(&ACTORS.alice.identity);
+        let std_def = &test_utils::REGULAR_TEST_STANDARD.0;
+        let std_hash = &test_utils::REGULAR_TEST_STANDARD.1;
+        let anchor_sk = ed25519_dalek::SigningKey::from_bytes(&[91; 32]);
+        let lp = anchor_sk.verifying_key().to_bytes();
+        let entry_s = test_utils::signed_server_entry(
+            "https://s.example/sync.php",
+            "https://s.example/locks",
+            &anchor_sk,
+            lp,
+            humoco_proto::NominatedBy::Creator,
+        );
+        let rq = humoco_proto::encode_quarter(2035, 2).unwrap();
+        let manifest = humoco_proto::AnchorManifest {
+            revision: 1,
+            authority: humoco_proto::AnchorAuthority {
+                creator_mig_pub: anchor_sk.verifying_key().to_bytes(),
+                cosigner_mig_pubs: vec![],
+            },
+            threshold: 1,
+            servers: vec![entry_s],
+            migration_chain: vec![],
+            issued_at_ms: 1_760_000_000_000,
+            retain_until_quarter: rq,
+        };
+        let aid = manifest.rev1_anchor_id().unwrap();
+        let mut v_data =
+            test_utils::create_minuto_voucher_data(crate::models::profile::PublicProfile {
+                id: Some(ACTORS.alice.identity.user_id.clone()),
+                ..Default::default()
+            });
+        v_data.layer2_anchor = Some(aid);
+        v_data.validity_duration = Some("P1Y".into());
+        let mut base = test_utils::create_voucher_for_manipulation(
+            v_data,
+            std_def,
+            std_hash,
+            &ACTORS.alice.identity.signing_key,
+        );
+        base.voucher_standard.uuid = std_def.immutable.identity.uuid.clone();
+        w.add_voucher_instance(
+            "src-lid".into(),
+            base.clone(),
+            crate::wallet::instance::VoucherStatus::Active,
+        );
+        let defs = std::collections::HashMap::from([(
+            std_def.immutable.identity.uuid.clone(),
+            std_def.clone(),
+        )]);
+        let res_bundle = w
+            .execute_multi_transfer_and_bundle(
+                &ACTORS.alice.identity,
+                &defs,
+                crate::wallet::types::MultiTransferRequest {
+                    recipient_id: ACTORS.bob.identity.user_id.clone(),
+                    sources: vec![crate::wallet::types::SourceTransfer {
+                        local_instance_id: "src-lid".into(),
+                        amount_to_send: "10.00".into(),
+                    }],
+                    notes: None,
+                    sender_profile_name: None,
+                    use_privacy_mode: Some(false),
+                    wot_sync_json: None,
+                    contact_card_json: None,
+                },
+                None,
+            )
+            .unwrap();
+        let v_sibling = crate::services::bundle_processor::open_and_verify_bundle(
+            &ACTORS.bob.identity,
+            &res_bundle.bundle_bytes,
+        )
+        .unwrap()
+        .vouchers
+        .pop()
+        .unwrap();
+        let bob_tx = v_sibling.transactions[1].clone();
+        let slot1 = humoco_proto::derive_slot(
+            &aid,
+            &crate::services::crypto::decode_bs58_fixed::<32>(
+                &base.transactions[0].t_id,
+                "init_t_id",
+            )
+            .unwrap(),
+        );
+        let mut entry = crate::services::l2_gateway::build_hop_lock_entry(
+            &v_sibling,
+            1,
+            &w.profile.l2_causal_outputs,
+            None,
+            0,
+        )
+        .unwrap();
+        entry.encrypted_payload[0] ^= 0xFF;
+
+        w.add_voucher_instance(
+            "sib-lid".into(),
+            v_sibling.clone(),
+            crate::wallet::instance::VoucherStatus::Active,
+        );
+        w.record_l2_finalized_hop_entries(
+            &base.transactions[0].t_id,
+            &std::collections::BTreeMap::from([(
+                hex::encode(slot1),
+                crate::models::profile::FinalizedHopEntry {
+                    child_lock: hex::encode(entry.child_lock),
+                    entry_hash: hex::encode([0x11; 32]),
+                },
+            )]),
+        )
+        .unwrap();
+
+        let ds_str = crate::services::crypto::get_ds_tag(
+            &bob_tx.prev_hash,
+            bob_tx.sender_ephemeral_pub.as_deref().unwrap(),
+        )
+        .unwrap();
+        let ds_tag = crate::services::crypto::decode_bs58_fixed::<32>(&ds_str, "ds_tag").unwrap();
+        w.apply_verified_competing_l2_entry(
+            &aid,
+            &ds_tag,
+            &entry,
+            &bob_tx,
+            &v_sibling,
+            None,
+            0,
+            "w6-05",
+            None,
+            &ACTORS.alice.identity,
+        );
+        assert!(
+            matches!(
+                w.voucher_store.vouchers.get("sib-lid").unwrap().status,
+                crate::wallet::instance::VoucherStatus::Quarantined { .. }
+            ),
+            "#5: B1 sibling entry_hash mismatch must still quarantine when hop is locally final"
         );
     }
 }

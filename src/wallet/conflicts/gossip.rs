@@ -41,7 +41,9 @@ impl Wallet {
         ),
         VoucherCoreError,
     > {
-        if vouchers_in_bundle.is_empty() || self.gossip_cache.is_empty() {
+        if !crate::services::bundle_processor::bundle_allows_live_gossip(vouchers_in_bundle)
+            || self.gossip_cache.is_empty()
+        {
             return Ok((Vec::new(), Vec::new()));
         }
 

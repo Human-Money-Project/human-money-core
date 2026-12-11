@@ -245,11 +245,16 @@ impl AppService {
                         if merged.revision != intent_snapshot.manifest.revision
                             && let Ok(eff_committee) = merged.committee()
                         {
-                            intent_snapshot.collected_receipts.retain(|r| {
+                            let retain_fn = |r: &LockReceipt| {
                                 eff_committee.contains(&r.lock_pub)
                                     && r.manifest_revision == merged.revision
                                     && r.retain_until_quarter == merged.retain_until_quarter
-                            });
+                            };
+                            intent_snapshot.collected_receipts.retain(retain_fn);
+                            intent_snapshot
+                                .mismatched_first_write_receipts
+                                .retain(retain_fn);
+                            intent_snapshot.conflict_seen_receipts.retain(retain_fn);
                         }
                         intent_snapshot.manifest = merged;
                     }
@@ -347,6 +352,33 @@ impl AppService {
                 ));
             }
 
+            type ConflictSeenKey = (LockPubKey, [u8; 32], [u8; 32], [u8; 32]);
+            let mut retained_conflict_seen: Vec<LockReceipt> = Vec::new();
+            let mut seen_conflict_seen: HashSet<ConflictSeenKey> = HashSet::new();
+            for r in intent_snapshot
+                .conflict_seen_receipts
+                .iter()
+                .chain(valid_incoming.iter())
+            {
+                if r.kind == LockReceiptKind::ConflictSeen
+                    && r.manifest_revision == intent_snapshot.manifest.revision
+                    && r.retain_until_quarter == intent_snapshot.manifest.retain_until_quarter
+                    && committee.contains(&r.lock_pub)
+                    && r.bucket == derive_bucket(&intent_snapshot.anchor_id, &r.lock_pub)
+                    && expected_by_slot.contains_key(&r.slot)
+                    && r.verify_signature()
+                    && seen_conflict_seen.insert((r.lock_pub, r.slot, r.child_lock, r.entry_hash))
+                {
+                    if !conflict_receipts
+                        .iter()
+                        .any(|existing| existing == r)
+                    {
+                        conflict_receipts.push(r.clone());
+                    }
+                    retained_conflict_seen.push(r.clone());
+                }
+            }
+
             let mut combined = intent_snapshot.collected_receipts.clone();
             combined.extend(intent_snapshot.mismatched_first_write_receipts.iter().cloned());
             combined.extend(valid_incoming);
@@ -436,7 +468,7 @@ impl AppService {
                 LockReceipt,
                 humoco_proto::LockEntry,
                 crate::models::voucher::Transaction,
-                Option<crate::models::conflict::TransactionFingerprint>,
+                [u8; 32],
             )> = Vec::new();
             let mut seen_conflict_entries: HashSet<[u8; 32]> = HashSet::new();
             if let Some(ref verification_voucher) = verification_voucher_opt {
@@ -494,22 +526,11 @@ impl AppService {
                             )
                             .is_ok()
                         {
-                            // #2b: Tier-1 causal conflict suffices for immediate Conflicted +
-                            // quarantine; Tier-2 AEAD/SST-V5 extraction is best-effort.
-                            let tier2_fp = l2_gateway::verify_competing_entry_and_build_fingerprint(
-                                &intent_snapshot.anchor_id,
-                                &hop_ds_tag,
-                                comp,
-                                verification_voucher,
-                                Some(&intent_snapshot.manifest.authority.creator_mig_pub),
-                                0,
-                            )
-                            .ok();
                             verified_conflicts.push((
                                 conf_r.clone(),
                                 comp.clone(),
                                 hop_tx.clone(),
-                                tier2_fp,
+                                hop_ds_tag,
                             ));
                             break;
                         }
@@ -519,21 +540,6 @@ impl AppService {
 
             if !verified_conflicts.is_empty() {
                 let verification_voucher = verification_voucher_opt.as_ref().unwrap().clone();
-                let mut local_fps: Vec<Option<crate::models::conflict::TransactionFingerprint>> =
-                    Vec::with_capacity(verified_conflicts.len());
-                for (_, _, hop_tx, tier2_fp) in &verified_conflicts {
-                    if tier2_fp.is_some() {
-                        match crate::services::conflict_manager::create_fingerprint_for_transaction(
-                            hop_tx,
-                            &verification_voucher,
-                        ) {
-                            Ok(fp) => local_fps.push(Some(fp)),
-                            Err(e) => return TransactionOutcome::Rollback(e),
-                        }
-                    } else {
-                        local_fps.push(None);
-                    }
-                }
                 let primary_conf_r = verified_conflicts
                     .iter()
                     .find(|(_, _, hop_tx, _)| hop_tx.t_id == target_child_b58)
@@ -552,6 +558,7 @@ impl AppService {
                     intent_mut.manifest = intent_snapshot.manifest.clone();
                     intent_mut.collected_receipts = combined;
                     intent_mut.mismatched_first_write_receipts.clear();
+                    intent_mut.conflict_seen_receipts = retained_conflict_seen;
                     intent_mut.excluded_equivocating_pubs = excluded_sorted;
                     intent_mut.terminal_resolution = Some(res.clone());
                 }
@@ -626,9 +633,7 @@ impl AppService {
                         }
                     };
 
-                for ((conf_r, comp_entry, hop_tx, competing_fp_opt), local_fp_opt) in
-                    verified_conflicts.into_iter().zip(local_fps)
-                {
+                for (conf_r, comp_entry, hop_tx, hop_ds_tag) in verified_conflicts {
                     let branch_child = bs58::encode(conf_r.child_lock).into_string();
                     let q_reason = format!(
                         "Sync Lock ConflictSeen observed competing lock {}",
@@ -646,16 +651,6 @@ impl AppService {
                             false,
                         );
                     }
-                    // #H2 / #8b / #14a: Propagate quarantine to all unfinalized sibling/descendant
-                    // branches in the wallet sharing any verified conflicting hop unless that local
-                    // branch matches `comp_entry` in both `child_lock` and `entry_hash`.
-                    wallet.quarantine_unfinalized_fork_siblings_for_l2_entry(
-                        &hop_tx,
-                        verification_voucher.non_redeemable_test_voucher,
-                        &comp_entry,
-                        &q_reason,
-                        Some(local_id),
-                    );
                     if let Some(change_id) = &intent_snapshot.created_change_local_id {
                         quarantine_for_conflict(
                             wallet,
@@ -665,15 +660,20 @@ impl AppService {
                             false,
                         );
                     }
-                    if let (Some(local_fp), Some(competing_fp)) = (local_fp_opt, competing_fp_opt) {
-                        wallet.apply_l2_upstream_conflict_and_quarantine(
-                            local_fp,
-                            competing_fp,
-                            &hop_tx,
-                            &verification_voucher,
-                            identity,
-                        );
-                    }
+                    // #5 / #11 / #14d: Unified competing-entry propagation across all unfinalized
+                    // siblings + best-effort SST V5 extraction with dynamic role and 5y retention.
+                    wallet.apply_verified_competing_l2_entry(
+                        &intent_snapshot.anchor_id,
+                        &hop_ds_tag,
+                        &comp_entry,
+                        &hop_tx,
+                        &verification_voucher,
+                        Some(&intent_snapshot.manifest.authority.creator_mig_pub),
+                        0,
+                        &q_reason,
+                        Some(local_id),
+                        identity,
+                    );
                 }
                 return TransactionOutcome::Commit((Some(res), equiv_proof));
             }
@@ -778,6 +778,8 @@ impl AppService {
                         Err(e) => return TransactionOutcome::Rollback(e),
                     };
                     let mut eval_receipts = deduped.clone();
+                    eval_receipts.extend(retained_mismatched.iter().cloned());
+                    eval_receipts.extend(retained_conflict_seen.iter().cloned());
                     if let Some(qcs) = wallet.profile.l2_quorum_certificates.get(&init_t_id) {
                         for qc in qcs {
                             eval_receipts.extend(
@@ -802,8 +804,9 @@ impl AppService {
                             wallet.profile.l2_finalized_hops.get(&init_t_id),
                             None,
                             &eval_receipts,
-                            &[],
+                            conflicting_entries,
                             checkout_policy,
+                            Some(&equivocating_pubs),
                         ),
                         crate::models::layer2_api::L2ProcessingOutcome::Confirmed { .. }
                     ) {
@@ -824,6 +827,7 @@ impl AppService {
                 intent_mut.manifest = intent_snapshot.manifest;
                 intent_mut.collected_receipts = deduped;
                 intent_mut.mismatched_first_write_receipts = retained_mismatched;
+                intent_mut.conflict_seen_receipts = retained_conflict_seen;
                 intent_mut.excluded_equivocating_pubs = excluded_sorted;
                 intent_mut.terminal_resolution = terminal.clone();
             }
@@ -3115,6 +3119,7 @@ mod tests {
                     mismatched_first_write_receipts: vec![],
                     created_change_local_id: None,
                     excluded_equivocating_pubs: vec![],
+                    conflict_seen_receipts: vec![],
                     terminal_resolution: None,
                 },
             );

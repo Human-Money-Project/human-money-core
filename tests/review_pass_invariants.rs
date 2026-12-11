@@ -1465,7 +1465,7 @@ fn r2_1_gate4_rejects_cross_realm_test_proof_colliding_with_live_ds_tag_despite_
             },
         );
 
-        let err = w.import_proof_with_priority(proof, |_| false)
+        let err = w.import_proof_with_priority(proof, |_| false, &bob_id)
             .expect_err("R2-1: cross-realm Test proof colliding with local Live ds_tag must be rejected despite Test decoy");
         assert!(
             matches!(err, VoucherCoreError::ProofImport(_)),
@@ -1567,7 +1567,9 @@ fn r2_4_import_double_spend_proof_upgrades_gossip_witness_to_imported() {
             &reporter,
             false,
         );
-        let outcome = w.import_proof_with_priority(up_proof, |_| false).unwrap();
+        let outcome = w
+            .import_proof_with_priority(up_proof, |_| false, &real_identity(&ACTORS.alice))
+            .unwrap();
         assert!(outcome.already_known);
         assert!(matches!(
             w.proof_store.proofs[&proof_id].origin,

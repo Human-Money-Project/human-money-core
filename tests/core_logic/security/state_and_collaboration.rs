@@ -9,7 +9,7 @@ use super::test_utils;
 use ed25519_dalek::SigningKey;
 use human_money_core::NewVoucherData;
 use human_money_core::crypto;
-use human_money_core::models::voucher::{Collateral, ValueDefinition, Voucher, VoucherSignature};
+use human_money_core::models::voucher::{ValueDefinition, Voucher, VoucherSignature};
 use human_money_core::services::crypto::{create_user_id, get_hash_from_slices};
 use human_money_core::services::utils::get_current_timestamp;
 
@@ -58,7 +58,7 @@ fn create_test_voucher_data_with_amount(
             amount: amount.to_string(),
             ..Default::default()
         },
-        collateral: Some(Collateral::default()),
+        collateral: None,
         creator_profile,
         layer2_anchor: None,
         required_signatures: std::collections::BTreeMap::new(),

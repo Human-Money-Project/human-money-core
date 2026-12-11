@@ -869,9 +869,9 @@ mod security_audit_module_01 {
         {
             let (wallet, _) = victim.get_unlocked_mut_for_test();
             wallet
-                .import_proof(valid_eph_proof)
+                .import_proof(valid_eph_proof, &ACTORS.charlie.identity)
                 .expect("control: signed ephemeral offender proof stays importable");
-            let anon_res = wallet.import_proof(unauthenticated_anon);
+            let anon_res = wallet.import_proof(unauthenticated_anon, &ACTORS.charlie.identity);
             assert!(
                 matches!(
                     anon_res,
@@ -889,7 +889,7 @@ mod security_audit_module_01 {
         let forged_claim = build_structural_proof(framed_did, &reporter);
 
         let (wallet, _) = victim.get_unlocked_mut_for_test();
-        let result = wallet.import_proof(forged_claim);
+        let result = wallet.import_proof(forged_claim, &ACTORS.charlie.identity);
         assert!(
             matches!(
                 result,
@@ -994,7 +994,7 @@ mod security_audit_module_01 {
         // transaction carrying real trap_data and persists the did:key offender attribution.
         let (wallet, _) = victim.get_unlocked_mut_for_test();
         wallet
-            .import_proof(proof.clone())
+            .import_proof(proof.clone(), &ACTORS.charlie.identity)
             .expect("AUDIT-01-F06: placeholder-typed real shard must still verify and import");
         let conflicts = wallet.list_conflicts();
         assert_eq!(conflicts.len(), 1);
@@ -1138,7 +1138,7 @@ mod security_audit_module_01 {
         {
             let (wallet, _) = victim.get_unlocked_mut_for_test();
             wallet
-                .import_proof(honest_proof)
+                .import_proof(honest_proof, &ACTORS.charlie.identity)
                 .expect("control: genuinely bound did:key attribution stays importable");
         }
 
@@ -1255,7 +1255,7 @@ mod security_audit_module_01 {
         .unwrap();
 
         let (wallet, _) = victim.get_unlocked_mut_for_test();
-        let result = wallet.import_proof(forged_framing);
+        let result = wallet.import_proof(forged_framing, &ACTORS.charlie.identity);
         assert!(
             matches!(
                 result,
@@ -1488,12 +1488,12 @@ mod security_audit_module_01 {
         {
             let (wallet, _) = victim.get_unlocked_mut_for_test();
             wallet
-                .import_proof(proof_a)
+                .import_proof(proof_a, &ACTORS.charlie.identity)
                 .expect("canonical conflict must import");
 
             // Second import: identical proof_id must be ignored via immunity/dedup.
             wallet
-                .import_proof(proof_b)
+                .import_proof(proof_b, &ACTORS.charlie.identity)
                 .expect("duplicate proof_id must not create a second entry");
             let count = wallet.list_conflicts().len();
             assert_eq!(
@@ -1524,7 +1524,7 @@ mod security_audit_module_01 {
                 &reporter,
             )
             .unwrap();
-            let ws_res = wallet.import_proof(ws_proof);
+            let ws_res = wallet.import_proof(ws_proof, &ACTORS.charlie.identity);
             assert!(
                 matches!(
                     ws_res,
@@ -1533,8 +1533,10 @@ mod security_audit_module_01 {
                 ),
                 "whitespace-obfuscated ephemeral offender_id must fail closed, got {ws_res:?}"
             );
-            let anon_res =
-                wallet.import_proof(build_structural_proof("anonymous ".to_string(), &reporter));
+            let anon_res = wallet.import_proof(
+                build_structural_proof("anonymous ".to_string(), &reporter),
+                &ACTORS.charlie.identity,
+            );
             assert!(
                 matches!(
                     anon_res,
@@ -2100,7 +2102,7 @@ mod security_audit_module_01 {
             "invalid Sigma junk fingerprint must fail V5 ingress signature gate"
         );
         let (wallet, _) = victim.get_unlocked_mut_for_test();
-        let junk_res = wallet.import_proof(junk_proof);
+        let junk_res = wallet.import_proof(junk_proof, &ACTORS.charlie.identity);
         assert!(
             matches!(
                 junk_res,
@@ -2149,7 +2151,7 @@ mod security_audit_module_01 {
             &mut proof, &reporter,
         )
         .unwrap();
-        wallet.import_proof(proof).expect(
+        wallet.import_proof(proof, &ACTORS.charlie.identity).expect(
             "AUDIT-01-F13: a 3rd valid colliding spend must not block the \
                      import of an honestly attributed double-spend proof",
         );

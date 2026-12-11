@@ -883,7 +883,7 @@ fn w5_03_05b_self_offender_import_proof_without_identity_preserves_quarantined()
         },
     );
 
-    alice_w.import_proof(proof).unwrap();
+    alice_w.import_proof(proof, &ACTORS.alice.identity).unwrap();
     assert_eq!(
         alice_w.voucher_store.vouchers[lid_active].status,
         VoucherStatus::Archived
@@ -1170,6 +1170,7 @@ fn w5_07b_large_forward_drift_blocks_cleanup_and_256_intent_eviction() {
                     mismatched_first_write_receipts: vec![],
                     created_change_local_id: None,
                     excluded_equivocating_pubs: vec![],
+                    conflict_seen_receipts: vec![],
                     terminal_resolution: Some(IntentTerminalResolution::Confirmed {
                         resolved_at_ms: 1_500,
                     }),
