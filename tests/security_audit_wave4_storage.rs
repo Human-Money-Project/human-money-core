@@ -511,7 +511,7 @@ fn wh4_05_003_file_storage_must_reject_empty_passwords_at_save_and_reset() {
     let profile_path = dir_b.path().join("wallet").join("profile.enc");
     let bytes_before = fs::read(&profile_path).expect("profile.enc readable after setup");
 
-    let reset_result = storage_b.reset_password(alice, "");
+    let reset_result = human_money_core::wallet::Wallet::reset_password(&mut storage_b, alice, "");
     assert!(
         matches!(reset_result, Err(StorageError::EmptyPassword)),
         "AUDIT-W4-STO-604 VIOLATION (b): FileStorage::reset_password accepted \

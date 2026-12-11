@@ -140,15 +140,20 @@ pub(super) fn quarantine_self_healing_instance(
             promoted_spend = Some((fp, inst.voucher.valid_until.clone()));
         }
     }
+    let stamp_tid = promoted_spend
+        .as_ref()
+        .map(|(fp, _)| fp.t_id.clone())
+        .or(last_tid);
     if let Some((fp, valid_until)) = promoted_spend {
         wallet.record_promoted_own_spend(fp, Some(&valid_until));
     }
-    // Preserve earlier hop conflicts (0..k-1, #8) while stamping last_tx.t_id for tip-spend
-    // self-healing (#18) when no earlier hop is already recorded.
+    // Preserve earlier hop conflicts (0..k-1, #8) while stamping the actual follow-up tip spend
+    // `fp.t_id` (hop `k+1`, W8-#11a) so clean split siblings sharing `last_tx.t_id` are never
+    // blamed for a downstream tip-spend quarantine.
     wallet.quarantine_voucher_preserving_earliest_hop(
         local_instance_id,
         reason.to_string(),
-        last_tid.as_deref(),
+        stamp_tid.as_deref(),
     );
 }
 
@@ -806,6 +811,7 @@ impl AppService {
         use_privacy_mode: Option<bool>,
         notes: Option<String>,
         l2_mode: crate::wallet::L2TransferMode,
+        archive: Option<&FileVoucherArchive>,
         password: Option<&str>,
     ) -> Result<
         (
@@ -822,13 +828,15 @@ impl AppService {
             use_privacy_mode,
             notes,
             l2_mode,
+            archive,
             password,
             |_, _| Ok(Vec::new()),
         )
     }
 
     /// Atomically commits a guarantor claim bundle, its durable L2 intent, and host-supplied
-    /// companion encrypted blobs in a single undo-journaled transaction.
+    /// companion encrypted blobs in a single undo-journaled transaction, then archives all
+    /// transferred/split voucher states strictly after commit (`#13c`).
     #[allow(clippy::too_many_arguments)]
     pub fn create_guarantor_claim_bundle_with_companions<F>(
         &mut self,
@@ -839,6 +847,7 @@ impl AppService {
         use_privacy_mode: Option<bool>,
         notes: Option<String>,
         l2_mode: crate::wallet::L2TransferMode,
+        archive: Option<&FileVoucherArchive>,
         password: Option<&str>,
         build_companions: F,
     ) -> Result<
@@ -859,38 +868,61 @@ impl AppService {
     {
         self.require_access_mode(AccessMode::DailyPay, password)?;
         let (verified_standard, _) = VoucherStandardDefinition::from_toml(standard_toml)?;
-        self.with_transactional_mut(password, |temp_wallet, identity, _, _| {
-            match temp_wallet.execute_guarantor_claim(
-                identity,
-                &verified_standard,
-                local_instance_id,
-                guarantor_id,
-                amount_to_claim,
-                use_privacy_mode,
-                notes.clone(),
-                l2_mode,
-            ) {
-                Ok(res) => match build_companions(&res, temp_wallet) {
-                    Ok(companions) if companions.is_empty() => TransactionOutcome::Commit(res),
-                    Ok(companions) => TransactionOutcome::CommitWithCompanionChanges {
-                        value: res,
-                        writes: companions,
-                        deletes: Vec::new(),
-                    },
+        let (mut res, staged_intent, states_to_archive) =
+            self.with_transactional_mut(password, |temp_wallet, identity, _, _| {
+                match temp_wallet.execute_guarantor_claim_deferring_archive(
+                    identity,
+                    &verified_standard,
+                    local_instance_id,
+                    guarantor_id,
+                    amount_to_claim,
+                    use_privacy_mode,
+                    notes.clone(),
+                    l2_mode,
+                ) {
+                    Ok((bundle_res, intent, states)) => {
+                        let cb_arg = (bundle_res, intent);
+                        match build_companions(&cb_arg, temp_wallet) {
+                            Ok(companions) if companions.is_empty() => {
+                                TransactionOutcome::Commit((cb_arg.0, cb_arg.1, states))
+                            }
+                            Ok(companions) => TransactionOutcome::CommitWithCompanionChanges {
+                                value: (cb_arg.0, cb_arg.1, states),
+                                writes: companions,
+                                deletes: Vec::new(),
+                            },
+                            Err(e) => TransactionOutcome::Rollback(e),
+                        }
+                    }
+                    Err(Error::DoubleSpendAttemptBlocked { local_instance_id }) => {
+                        quarantine_self_healing_instance(
+                            temp_wallet,
+                            identity,
+                            &local_instance_id,
+                            "Self-healing: Detected state inconsistency during guarantor claim attempt.",
+                        );
+                        TransactionOutcome::CommitAndReturnError(Error::DoubleSpendAttemptBlocked {
+                            local_instance_id,
+                        })
+                    }
                     Err(e) => TransactionOutcome::Rollback(e),
-                },
-                Err(Error::DoubleSpendAttemptBlocked { local_instance_id }) => {
-                    quarantine_self_healing_instance(
-                        temp_wallet,
-                        identity,
-                        &local_instance_id,
-                        "Self-healing: Detected state inconsistency during guarantor claim attempt.",
-                    );
-                    TransactionOutcome::CommitAndReturnError(Error::DoubleSpendAttemptBlocked { local_instance_id })
                 }
-                Err(e) => TransactionOutcome::Rollback(e),
-            }
-        })
+            })?;
+        if archive.is_some() {
+            let user_id = self.with_wallet(|w| w.get_user_id().to_string())?;
+            let mut defs = HashMap::new();
+            defs.insert(
+                verified_standard.immutable.identity.uuid.clone(),
+                verified_standard,
+            );
+            res.forensic_archive_incomplete = crate::wallet::Wallet::archive_transferred_states(
+                archive,
+                &states_to_archive,
+                &user_id,
+                &defs,
+            );
+        }
+        Ok((res, staged_intent))
     }
 
     fn create_transfer_bundle_inner<F>(
@@ -1583,6 +1615,19 @@ impl AppService {
                     ),
                 );
             }
+            if genesis_tickets.is_empty()
+                && voucher_to_sign
+                    .signatures
+                    .iter()
+                    .any(|s| s.signer_id == identity.user_id)
+            {
+                return TransactionOutcome::Rollback(
+                    crate::error::ValidationError::DuplicateIdentityDetected {
+                        signer_id: identity.user_id.clone(),
+                    }
+                    .into(),
+                );
+            }
             let normalized_details = signer_details
                 .clone()
                 .and_then(PublicProfile::normalize_for_signature);
@@ -1598,134 +1643,60 @@ impl AppService {
                 crate::services::utils::parse_rfc3339_utc(&voucher_to_sign.creation_date).ok();
             let valid_until_dt =
                 crate::services::utils::parse_rfc3339_utc(&voucher_to_sign.valid_until).ok();
+            let init_t_id = voucher_to_sign
+                .transactions
+                .first()
+                .map(|tx| tx.t_id.as_str())
+                .unwrap_or("");
 
             let local_id = get_hash_from_slices(&[
                 voucher_to_sign.voucher_id.as_bytes(),
                 temp_wallet.profile.user_id.as_bytes(),
                 role.as_bytes(),
             ]);
-            let reusable_sig = if genesis_tickets.is_empty() {
-                None
-            } else {
-                temp_wallet
-                    .get_voucher_instance(&local_id)
-                    .and_then(|inst| {
-                        inst.voucher.signatures.iter().find(|sig| {
-                            let valid_bounds = matches!(
-                                (
-                                    creation_dt,
-                                    valid_until_dt,
-                                    crate::services::utils::parse_rfc3339_utc(&sig.signature_time)
-                                        .ok(),
-                                ),
-                                (Some(c), Some(v), Some(s)) if s >= c && s <= v
-                            );
-                            sig.signer_id == identity.user_id
-                                && sig.role == role
-                                && sig.statement == normalized_statement
-                                && sig.details == normalized_details
-                                && valid_bounds
-                        })
+            let reusable_sig = temp_wallet
+                .get_voucher_instance(&local_id)
+                .and_then(|inst| {
+                    inst.voucher.signatures.iter().find(|sig| {
+                        let valid_bounds = matches!(
+                            (
+                                creation_dt,
+                                valid_until_dt,
+                                crate::services::utils::parse_rfc3339_utc(&sig.signature_time).ok(),
+                            ),
+                            (Some(c), Some(v), Some(s)) if s > c && s <= v
+                        );
+                        sig.voucher_id == voucher_to_sign.voucher_id
+                            && sig.signer_id == identity.user_id
+                            && sig.role == role
+                            && sig.statement == normalized_statement
+                            && sig.details == normalized_details
+                            && valid_bounds
+                            && DetachedSignature::new((*sig).clone())
+                                .validate(init_t_id)
+                                .is_ok()
                     })
-                    .cloned()
-            };
-
-            let (bundle_bytes, signed_sig) = if let Some(existing_sig) = reusable_sig {
-                if let Err(e) = temp_wallet.assert_not_known_offender(&identity.user_id) {
-                    return TransactionOutcome::Rollback(e);
-                }
-                if let Some(creator_id) = voucher_to_sign.creator_profile.id.as_deref()
-                    && let Err(e) = temp_wallet.assert_not_known_offender(creator_id)
-                {
-                    return TransactionOutcome::Rollback(e);
-                }
-                if let Err(e) =
-                    voucher_validation::verify_signing_request_voucher_integrity(voucher_to_sign)
-                {
-                    return TransactionOutcome::Rollback(e);
-                }
-                if voucher_to_sign.is_to_creator(&identity.user_id) {
-                    return TransactionOutcome::Rollback(
-                        ValidationError::DuplicateIdentityDetected {
-                            signer_id: identity.user_id.clone(),
-                        }
-                        .into(),
-                    );
-                }
-                let init_t_id = match voucher_to_sign.transactions.first() {
-                    Some(tx) => tx.t_id.as_str(),
-                    None => {
-                        return TransactionOutcome::Rollback(Error::Validation(
-                            ValidationError::VoucherHasNoTransactions,
-                        ));
-                    }
-                };
-                if let Err(e) = crate::wallet::Wallet::validate_detached_genesis_tickets(
-                    &genesis_tickets,
-                    voucher_to_sign.layer2_anchor,
-                    init_t_id,
-                ) {
-                    return TransactionOutcome::Rollback(e);
-                }
-                let detached = DetachedSignature::new(existing_sig.clone())
-                    .with_genesis_tickets(genesis_tickets);
-                if let Err(e) = detached.validate(init_t_id) {
-                    return TransactionOutcome::Rollback(e);
-                }
-                let payload = match crate::services::utils::to_canonical_json(&detached) {
-                    Ok(p) => p,
-                    Err(e) => return TransactionOutcome::Rollback(e.into()),
-                };
-                if payload.len() > crate::services::bundle_processor::MAX_DECRYPTED_BUNDLE_BYTES {
-                    return TransactionOutcome::Rollback(Error::Validation(
-                        ValidationError::InvalidTransaction(format!(
-                            "Detached signature payload exceeds maximum size ({} > {} bytes)",
-                            payload.len(),
-                            crate::services::bundle_processor::MAX_DECRYPTED_BUNDLE_BYTES
-                        )),
-                    ));
-                }
-                let container = match crate::models::secure_container::SecureContainer::seal(
-                    identity,
-                    &config,
-                    payload.as_bytes(),
-                    crate::models::secure_container::PayloadType::DetachedSignature,
-                ) {
-                    Ok(c) => c,
-                    Err(e) => return TransactionOutcome::Rollback(e),
-                };
-                let container_bytes = match serde_json::to_vec(&container) {
-                    Ok(b) => b,
-                    Err(e) => return TransactionOutcome::Rollback(e.into()),
-                };
-                if container_bytes.len() > crate::services::bundle_processor::MAX_CONTAINER_BYTES {
-                    return TransactionOutcome::Rollback(Error::Validation(
-                        ValidationError::InvalidTransaction(format!(
-                            "Detached signature container exceeds maximum size ({} > {} bytes)",
-                            container_bytes.len(),
-                            crate::services::bundle_processor::MAX_CONTAINER_BYTES
-                        )),
-                    ));
-                }
-                (container_bytes, existing_sig)
-            } else {
-                let signature_data = DetachedSignature::new(VoucherSignature {
-                    role: role.to_string(),
-                    statement: statement.map(str::to_string),
-                    ..Default::default()
                 })
-                .with_genesis_tickets(genesis_tickets);
+                .cloned();
 
-                match temp_wallet.create_detached_signature_response_inner(
+            let signature_data = DetachedSignature::new(VoucherSignature {
+                role: role.to_string(),
+                statement: statement.map(str::to_string),
+                ..Default::default()
+            })
+            .with_genesis_tickets(genesis_tickets);
+
+            let (bundle_bytes, signed_sig) = match temp_wallet
+                .create_detached_signature_response_inner(
                     identity,
                     voucher_to_sign,
                     signature_data,
                     signer_details,
                     config,
+                    reusable_sig,
                 ) {
-                    Ok(res) => res,
-                    Err(e) => return TransactionOutcome::Rollback(e),
-                }
+                Ok(res) => res,
+                Err(e) => return TransactionOutcome::Rollback(e),
             };
 
             // Store endorsed voucher copy in local wallet WITH our newly created signature attached

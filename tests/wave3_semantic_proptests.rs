@@ -989,6 +989,7 @@ fn setup_f5_rev2_finalized_bob(pw: &str, stds: &HashMap<String, String>) -> F5Fi
                 entry_hash: hex::encode(eh2),
             },
         );
+    bob_app.flush_wallet_and_seal_for_test(Some(pw)).unwrap();
     bob_app
         .update_l2_anchor_manifest(rev2_manifest.clone(), Some(pw))
         .unwrap();
@@ -1127,6 +1128,9 @@ fn wave3_f5b_stage_validated_l2_sidecars_ignores_stale_rev1_qc_in_sibling_bundle
         .profile
         .l2_send_intents
         .clear();
+    fx.alice_app
+        .flush_wallet_and_seal_for_test(Some(pw))
+        .unwrap();
     let res2 = fx
         .alice_app
         .create_transfer_bundle_with_l2_intents(
@@ -1715,7 +1719,7 @@ fn wave3_f9_moderate_forward_clock_jump_clamps_cleanup_and_seal_timestamp() {
             .l2_send_intents
             .insert(term_intent.local_instance_id.clone(), term_intent);
     }
-    app.update_seal_after_state_change(Some(pw)).unwrap();
+    app.flush_wallet_and_seal_for_test(Some(pw)).unwrap();
 
     let auth = AuthMethod::Password(pw);
     let storage = FileStorage::new(dir.path().join(&profile_info.folder_name));

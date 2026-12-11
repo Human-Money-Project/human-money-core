@@ -587,6 +587,9 @@ fn test_update_l2_anchor_manifest_heals_lagging_intent_even_when_cache_already_a
             .profile
             .l2_anchor_manifests
             .insert(anchor_hex, env.rev2.clone());
+        env.alice
+            .flush_wallet_and_seal_for_test(Some("pw"))
+            .unwrap();
 
         env.alice
             .update_l2_anchor_manifest(env.rev2.clone(), Some("pw"))
@@ -791,6 +794,9 @@ fn test_prepare_checkout_challenge_existing_purchase_rejects_conflicting_same_re
             .profile
             .l2_anchor_manifests
             .insert(anchor_hex, rev2_alt);
+        env.alice
+            .flush_wallet_and_seal_for_test(Some("pw"))
+            .unwrap();
 
         let err = env
             .alice

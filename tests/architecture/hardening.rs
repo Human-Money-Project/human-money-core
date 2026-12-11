@@ -66,6 +66,9 @@ mod tests {
                     .any(|f| f.ds_tag == fresh_tag),
             "Pre-condition: both expired and fresh traces must be in gossip_cache"
         );
+        service
+            .flush_wallet_and_seal_for_test(Some(PASSWORD))
+            .unwrap();
 
         // WHEN: Storage cleanup is executed.
         let report = service.run_storage_cleanup(Some(PASSWORD)).unwrap();

@@ -415,87 +415,261 @@ impl Wallet {
             return;
         }
 
-        // Autonomously extract permanent did:key offender from the two colliding SST V5 proofs.
-        let mut offender_id = format!("ephemeral:{}", local_fp.sender_ephemeral_pub);
-        if let Ok(pt) =
-            crate::services::trap_manager::extract_sst_v5_identity(&local_fp, &competing_fp)
-            && let Ok(pk) = ed25519_dalek::VerifyingKey::from_bytes(&pt.compress().to_bytes())
-            && let Ok(did) = crate::services::crypto::create_user_id(&pk)
-        {
-            offender_id = did;
-        }
-
-        let fps = vec![local_fp.clone(), competing_fp.clone()];
-
-        // P1-OP-01 (#3a): Own-slot / self-clone collisions must quarantine affected local vouchers,
-        // retain competing fingerprint evidence, and propagate gossip, WITHOUT writing a
-        // self-accusing ProofStoreEntry.
-        let own_user_id = identity.user_id.trim();
-        let is_own_id = |candidate: &str| candidate.trim() == own_user_id;
-        let is_own_spend =
-            is_own_id(&offender_id) || hop_tx.sender_id.as_deref().is_some_and(is_own_id);
-
-        if !is_own_spend {
-            let competing_tx = crate::models::voucher::Transaction {
-                t_id: competing_fp.t_id.clone(),
-                prev_hash: hop_tx.prev_hash.clone(),
-                t_type: "gossip_soft_placeholder".to_string(),
-                amount: "0.00 (L2 Conflict)".to_string(),
-                t_time: competing_fp.encrypted_timestamp.to_string(),
-                sender_ephemeral_pub: Some(competing_fp.sender_ephemeral_pub.clone()),
-                layer2_signature: Some(competing_fp.layer2_signature.clone()),
-                trap_data: Some(crate::models::voucher::TrapData {
-                    ds_tag: competing_fp.ds_tag.clone(),
-                    commitment_c: competing_fp.commitment_c.clone(),
-                    trap_p: competing_fp.trap_p.clone(),
-                    sigma_c: competing_fp.sigma_c.clone(),
-                    sigma_z_x: competing_fp.sigma_z_x.clone(),
-                    sigma_z_h: competing_fp.sigma_z_h.clone(),
-                }),
-                ..Default::default()
-            };
-            let deletable_at = compute_local_proof_deletable_at(
-                self.monotonic_guard_now(),
-                &offender_id,
-                &voucher.valid_until,
-            );
-            if let Ok(mut proof) = conflict_manager::create_proof_of_double_spend(
-                offender_id,
-                hop_tx.prev_hash.clone(),
-                ds_tag_str.clone(),
-                vec![hop_tx.clone(), competing_tx],
-                deletable_at,
-                identity,
-                voucher.non_redeemable_test_voucher,
-            ) {
-                proof.fingerprints = fps;
-                proof.affected_voucher_name = Some(voucher.voucher_standard.name.clone());
-                proof.voucher_standard_uuid = Some(voucher.voucher_standard.uuid.clone());
-                let conflict_role = self.compute_local_conflict_role(&proof);
-                if conflict_manager::resign_proof_of_double_spend(&mut proof, identity).is_ok()
-                    && let Err(err) = self.insert_or_merge_local_proof(
-                        crate::models::conflict::ProofStoreEntry {
-                            proof,
-                            conflict_role,
-                            local_override: false,
-                            local_note: None,
-                            origin: crate::models::conflict::ProofOrigin::Local,
-                        },
-                        Some(identity),
-                    )
-                {
-                    log::warn!(
-                        "Failed to store local resolution proof during conflict handling: {err}"
-                    );
-                }
-            }
-        }
+        self.promote_colliding_fp_pair_to_proof_store(
+            &local_fp,
+            &competing_fp,
+            hop_tx,
+            voucher,
+            identity,
+        );
 
         // DESIGN INTENT (#11): Tier-1 (opaque/unreadable AEAD) and Hop-0 L2 conflicts intentionally
         // quarantine via L2 gateway / Online-Green outcomes without persisting a separate Tier-1
         // offline conflict table (KISS): SST V5 covers decryptable L1 fraud, while L2 blocks Tier-1 online.
         self.gossip_cache
             .push_proven_live_pair([local_fp, competing_fp]);
+    }
+
+    /// Promotes a verified colliding SST V5 fingerprint pair (`local_fp`, `competing_fp`) at
+    /// `hop_tx` into the sealed `proof_store`, preserving the `P1-OP-01` self-accusation guard
+    /// (own-slot/self-clone collisions quarantine locally without writing a self-accusing proof).
+    fn promote_colliding_fp_pair_to_proof_store(
+        &mut self,
+        local_fp: &crate::models::conflict::TransactionFingerprint,
+        competing_fp: &crate::models::conflict::TransactionFingerprint,
+        hop_tx: &crate::models::voucher::Transaction,
+        voucher: &Voucher,
+        identity: &UserIdentity,
+    ) {
+        if hop_tx.t_type == "init" || conflict_manager::is_init_fingerprint(local_fp) {
+            return;
+        }
+        let mut offender_id = format!("ephemeral:{}", local_fp.sender_ephemeral_pub);
+        if let Ok(pt) =
+            crate::services::trap_manager::extract_sst_v5_identity(local_fp, competing_fp)
+            && let Ok(pk) = ed25519_dalek::VerifyingKey::from_bytes(&pt.compress().to_bytes())
+            && let Ok(did) = crate::services::crypto::create_user_id(&pk)
+        {
+            offender_id = did;
+        }
+
+        let own_user_id = identity.user_id.trim();
+        let is_own_id = |candidate: &str| candidate.trim() == own_user_id;
+        let is_own_spend =
+            is_own_id(&offender_id) || hop_tx.sender_id.as_deref().is_some_and(is_own_id);
+        if is_own_spend {
+            return;
+        }
+
+        let competing_tx = crate::models::voucher::Transaction {
+            t_id: competing_fp.t_id.clone(),
+            prev_hash: hop_tx.prev_hash.clone(),
+            t_type: "gossip_soft_placeholder".to_string(),
+            amount: "0.00 (L2 Conflict)".to_string(),
+            t_time: competing_fp.encrypted_timestamp.to_string(),
+            sender_ephemeral_pub: Some(competing_fp.sender_ephemeral_pub.clone()),
+            layer2_signature: Some(competing_fp.layer2_signature.clone()),
+            trap_data: Some(crate::models::voucher::TrapData {
+                ds_tag: competing_fp.ds_tag.clone(),
+                commitment_c: competing_fp.commitment_c.clone(),
+                trap_p: competing_fp.trap_p.clone(),
+                sigma_c: competing_fp.sigma_c.clone(),
+                sigma_z_x: competing_fp.sigma_z_x.clone(),
+                sigma_z_h: competing_fp.sigma_z_h.clone(),
+            }),
+            ..Default::default()
+        };
+        let deletable_at = compute_local_proof_deletable_at(
+            self.monotonic_guard_now(),
+            &offender_id,
+            &voucher.valid_until,
+        );
+        if let Ok(mut proof) = conflict_manager::create_proof_of_double_spend(
+            offender_id,
+            hop_tx.prev_hash.clone(),
+            competing_fp.ds_tag.clone(),
+            vec![hop_tx.clone(), competing_tx],
+            deletable_at,
+            identity,
+            voucher.non_redeemable_test_voucher,
+        ) {
+            proof.fingerprints = vec![local_fp.clone(), competing_fp.clone()];
+            proof.affected_voucher_name = Some(voucher.voucher_standard.name.clone());
+            proof.voucher_standard_uuid = Some(voucher.voucher_standard.uuid.clone());
+            let conflict_role = self.compute_local_conflict_role(&proof);
+            if conflict_manager::resign_proof_of_double_spend(&mut proof, identity).is_ok()
+                && let Err(err) = self.insert_or_merge_local_proof(
+                    crate::models::conflict::ProofStoreEntry {
+                        proof,
+                        conflict_role,
+                        local_override: false,
+                        local_note: None,
+                        origin: crate::models::conflict::ProofOrigin::Local,
+                    },
+                    Some(identity),
+                )
+            {
+                log::warn!(
+                    "Failed to store local resolution proof during conflict handling: {err}"
+                );
+            }
+        }
+    }
+
+    /// Unified upstream conflict check + quarantine + Law-1 Victim proof promotion (W8-#5a).
+    ///
+    /// If `local_id`'s voucher hits any non-overridden upstream conflict (from `proof_store`,
+    /// `witness_proof_store`, or `gossip_cache.proven_live_pairs`), quarantines `local_id` at the
+    /// earliest conflicting hop and promotes the triggering witness/gossip evidence into the
+    /// sealed `proof_store` as `ConflictRole::Victim` (strictly respecting `local_override` and
+    /// the `P1-OP-01` self-accusation guard). Returns `Some(reason)` if quarantined.
+    pub(crate) fn quarantine_on_upstream_conflict(
+        &mut self,
+        local_id: &str,
+        reason_prefix: &str,
+        identity: &UserIdentity,
+    ) -> Option<String> {
+        let voucher = self.voucher_store.vouchers.get(local_id)?.voucher.clone();
+        let earliest_tid = self.find_earliest_upstream_conflict_tx_id(&voucher)?;
+        let reason = format!(
+            "{reason_prefix}: {}",
+            crate::error::VoucherCoreError::VoucherInQuarantine
+        );
+
+        let own_user_id = identity.user_id.trim();
+        let is_own_offender = |proof: &crate::models::conflict::ProofOfDoubleSpend| -> bool {
+            if proof.offender_id.trim() == own_user_id {
+                return true;
+            }
+            conflict_manager::extract_sst_v5_did_from_proof_traps(proof)
+                .is_some_and(|(_, pk)| pk == identity.public_key)
+        };
+
+        let overridden_keys: HashSet<crate::models::conflict::ForkKey> = self
+            .proof_store
+            .proofs
+            .values()
+            .filter(|e| e.local_override)
+            .flat_map(|e| e.proof.extract_fork_keys())
+            .collect();
+
+        // Collect triggering witness proofs & existing proof_store Witness entries BEFORE
+        // mutating `voucher_store` so `is_local_surviving_winner` evaluates the exact pre-state.
+        let mut witness_to_promote: Vec<crate::models::conflict::ProofOfDoubleSpend> = Vec::new();
+        for w in self.non_overridden_witness_proofs() {
+            if is_own_offender(w) {
+                continue;
+            }
+            let matches_voucher = voucher.transactions.iter().any(|tx| {
+                conflict_manager::tx_matches_proof_fork(tx, voucher.non_redeemable_test_voucher, w)
+            });
+            if matches_voucher
+                && !self.is_local_surviving_winner_with_context(&voucher, w, None, None)
+            {
+                witness_to_promote.push(w.clone());
+            }
+        }
+        let mut proof_ids_to_upgrade: Vec<String> = Vec::new();
+        for (pid, entry) in &self.proof_store.proofs {
+            if entry.local_override
+                || entry.conflict_role == crate::models::conflict::ConflictRole::Victim
+                || is_own_offender(&entry.proof)
+            {
+                continue;
+            }
+            let matches_voucher = voucher.transactions.iter().any(|tx| {
+                conflict_manager::tx_matches_proof_fork(
+                    tx,
+                    voucher.non_redeemable_test_voucher,
+                    &entry.proof,
+                )
+            });
+            if matches_voucher
+                && !self.is_local_surviving_winner_with_context(&voucher, &entry.proof, None, None)
+            {
+                proof_ids_to_upgrade.push(pid.clone());
+            }
+        }
+
+        let mut pairs_to_promote: Vec<(
+            crate::models::conflict::TransactionFingerprint,
+            crate::models::conflict::TransactionFingerprint,
+            crate::models::voucher::Transaction,
+        )> = Vec::new();
+        for pair in &self.gossip_cache.proven_live_pairs {
+            let [fp_a, fp_b] = pair;
+            let pair_fk = crate::models::conflict::ForkKey::from_fingerprint(fp_a);
+            if !pair_fk.is_valid_spend_key()
+                || pair_fk != crate::models::conflict::ForkKey::from_fingerprint(fp_b)
+                || fp_a.t_id == fp_b.t_id
+                || overridden_keys.contains(&pair_fk)
+                || !conflict_manager::verify_fingerprint_signature(fp_a)
+                || !conflict_manager::verify_fingerprint_signature(fp_b)
+            {
+                continue;
+            }
+            let Some(hop_tx) = voucher.transactions.iter().find(|tx| {
+                conflict_manager::tx_matches_fork_key(
+                    tx,
+                    voucher.non_redeemable_test_voucher,
+                    &pair_fk,
+                )
+            }) else {
+                continue;
+            };
+            if !self.is_local_surviving_winner_for_fork_with_context(
+                &voucher,
+                &pair_fk,
+                &[],
+                pair,
+                None,
+                None,
+            ) {
+                let (local_fp, competing_fp) = if fp_a.t_id == hop_tx.t_id {
+                    (fp_a.clone(), fp_b.clone())
+                } else if fp_b.t_id == hop_tx.t_id {
+                    (fp_b.clone(), fp_a.clone())
+                } else {
+                    (fp_a.clone(), fp_b.clone())
+                };
+                pairs_to_promote.push((local_fp, competing_fp, hop_tx.clone()));
+            }
+        }
+
+        self.quarantine_voucher_preserving_earliest_hop(
+            local_id,
+            reason.clone(),
+            Some(&earliest_tid),
+        );
+
+        for pid in proof_ids_to_upgrade {
+            if let Some(entry) = self.proof_store.proofs.get_mut(&pid) {
+                entry.conflict_role = crate::models::conflict::ConflictRole::Victim;
+            }
+        }
+        for proof in witness_to_promote {
+            let _ = self.insert_or_merge_local_proof(
+                crate::models::conflict::ProofStoreEntry {
+                    proof,
+                    conflict_role: crate::models::conflict::ConflictRole::Victim,
+                    local_override: false,
+                    local_note: None,
+                    origin: crate::models::conflict::ProofOrigin::Imported,
+                },
+                Some(identity),
+            );
+        }
+        for (local_fp, competing_fp, hop_tx) in pairs_to_promote {
+            self.promote_colliding_fp_pair_to_proof_store(
+                &local_fp,
+                &competing_fp,
+                &hop_tx,
+                &voucher,
+                identity,
+            );
+        }
+
+        Some(reason)
     }
 
     /// Verifies a Sync Lock `LockEntry` against every anchored voucher hop in `bundle` using
@@ -1077,11 +1251,33 @@ impl Wallet {
                 if let VoucherStatus::Quarantined { conflict_tx_id, .. } = &inst.status {
                     let strictly_descendant_quarantine =
                         conflict_tx_id.as_deref().is_some_and(|q_tid| {
-                            inst.voucher
+                            if let Some(q_pos) = inst
+                                .voucher
                                 .transactions
                                 .iter()
                                 .position(|t| t.t_id == q_tid)
-                                .is_some_and(|q_pos| q_pos > inst_hop_pos)
+                            {
+                                q_pos > inst_hop_pos
+                            } else {
+                                // W8-#11a: A quarantined tip-spend (`k+1`) stamped from verified
+                                // own-spend evidence (`fp.t_id`) is strictly downstream of every
+                                // in-chain hop `0..=k` (sparing clean split siblings).
+                                inst.voucher.transactions.last().is_some_and(|last_tx| {
+                                    self.own_fingerprints.history.values().flatten().any(|fp| {
+                                        fp.t_id == q_tid
+                                            && !conflict_manager::is_init_fingerprint(fp)
+                                            && fp.non_redeemable_test_voucher
+                                                == inst.voucher.non_redeemable_test_voucher
+                                            && crate::services::crypto::get_ds_tag(
+                                                &last_tx.t_id,
+                                                &fp.sender_ephemeral_pub,
+                                            )
+                                            .ok()
+                                            .as_deref()
+                                                == Some(fp.ds_tag.as_str())
+                                    })
+                                })
+                            }
                         });
                     if !strictly_descendant_quarantine {
                         return false;

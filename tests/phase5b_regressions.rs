@@ -528,6 +528,7 @@ fn phase5b_18d_ingress_rejects_offender_before_sidecars() {
             origin: Default::default(),
         },
     );
+    bob.flush_wallet_and_seal_for_test(Some(pw)).unwrap();
     let bundle_hacker = create_and_encrypt_bundle_with_causal_outputs(
         &ACTORS.hacker.identity,
         vec![v_honest],
@@ -606,6 +607,7 @@ fn phase5b_18d_checkout_blocks_known_offender_before_sidecars_and_reservations()
             origin: Default::default(),
         },
     );
+    bob.flush_wallet_and_seal_for_test(Some(pw)).unwrap();
     // Bundle missing AnchorManifest (would error "bundle missing AnchorManifest sidecar" if KnownOffender check doesn't run first)
     let bundle_bytes = create_and_encrypt_bundle(
         &ACTORS.hacker.identity,

@@ -584,10 +584,15 @@ impl Voucher {
         final_nominal_value.unit = verified_standard.immutable.blueprint.unit.clone();
         final_nominal_value.abbreviation =
             Some(verified_standard.display_abbreviation().to_string());
+        let decimal_places_pre = verified_standard.immutable.features.amount_decimal_places as u32;
         if let Some(min_str) = &verified_standard.immutable.features.min_transfer_amount {
-            let min_amt = <rust_decimal::Decimal as std::str::FromStr>::from_str(min_str)?;
-            let nom_amt = <rust_decimal::Decimal as std::str::FromStr>::from_str(
+            let min_amt = crate::services::voucher_validation::parse_and_validate_standard_amount(
+                min_str,
+                decimal_places_pre,
+            )?;
+            let nom_amt = crate::services::voucher_validation::parse_and_validate_standard_amount(
                 &final_nominal_value.amount,
+                decimal_places_pre,
             )?;
             if nom_amt < min_amt {
                 return Err(crate::error::ValidationError::MinTransferAmountViolated {
@@ -691,19 +696,18 @@ impl Voucher {
 
         let decimal_places = verified_standard.immutable.features.amount_decimal_places as u32;
 
-        let initial_amount = crate::services::voucher_validation::parse_canonical_decimal_amount(
-            &temp_voucher.nominal_value.amount,
-        )?;
-        if initial_amount.normalize().scale() > decimal_places {
-            return Err(VoucherCoreError::AmountPrecisionExceeded {
-                allowed: decimal_places,
-                found: initial_amount.normalize().scale(),
-            });
-        }
+        let initial_amount =
+            crate::services::voucher_validation::parse_and_validate_standard_amount(
+                &temp_voucher.nominal_value.amount,
+                decimal_places,
+            )?;
         if initial_amount <= Decimal::ZERO {
             return Err(VoucherCoreError::InvalidNominalValue);
         }
-        init_transaction.amount = format!("{:.1$}", initial_amount, decimal_places as usize);
+        init_transaction.amount = crate::services::voucher_validation::format_exact_decimal_amount(
+            initial_amount,
+            decimal_places,
+        )?;
 
         let (genesis_secret, genesis_public) = crate::services::crypto::derive_ephemeral_key_pair(
             creator_signing_key,
@@ -1157,16 +1161,24 @@ impl Voucher {
                     if !standard.immutable.features.allow_partial_transfers {
                         return Err(VoucherCoreError::VoucherPartialTransferNotAllowed);
                     }
-                    let remaining = spendable_balance - amount_to_send;
-                    if remaining.normalize().scale() > decimal_places {
-                        return Err(VoucherCoreError::AmountPrecisionExceeded {
-                            allowed: decimal_places,
-                            found: remaining.normalize().scale(),
-                        });
-                    }
+                    let remaining = crate::services::voucher_validation::exact_sub_nonneg_decimal(
+                        spendable_balance,
+                        amount_to_send,
+                    )
+                    .ok_or_else(|| {
+                        VoucherCoreError::AmountConversion(format!(
+                            "Split subtraction overflow: {} - {}",
+                            spendable_balance, amount_to_send
+                        ))
+                    })?;
                     (
                         "split".to_string(),
-                        Some(format!("{:.1$}", remaining, decimal_places as usize)),
+                        Some(
+                            crate::services::voucher_validation::format_exact_decimal_amount(
+                                remaining,
+                                decimal_places,
+                            )?,
+                        ),
                     )
                 } else {
                     ("transfer".to_string(), None)
@@ -1177,16 +1189,24 @@ impl Voucher {
                     if !standard.immutable.features.allow_partial_transfers {
                         return Err(VoucherCoreError::VoucherPartialTransferNotAllowed);
                     }
-                    let remaining = spendable_balance - amount_to_send;
-                    if remaining.normalize().scale() > decimal_places {
-                        return Err(VoucherCoreError::AmountPrecisionExceeded {
-                            allowed: decimal_places,
-                            found: remaining.normalize().scale(),
-                        });
-                    }
+                    let remaining = crate::services::voucher_validation::exact_sub_nonneg_decimal(
+                        spendable_balance,
+                        amount_to_send,
+                    )
+                    .ok_or_else(|| {
+                        VoucherCoreError::AmountConversion(format!(
+                            "Split subtraction overflow: {} - {}",
+                            spendable_balance, amount_to_send
+                        ))
+                    })?;
                     (
                         "split".to_string(),
-                        Some(format!("{:.1$}", remaining, decimal_places as usize)),
+                        Some(
+                            crate::services::voucher_validation::format_exact_decimal_amount(
+                                remaining,
+                                decimal_places,
+                            )?,
+                        ),
                     )
                 } else if auto_redeem {
                     ("redeem".to_string(), None)
@@ -1352,7 +1372,10 @@ impl Voucher {
             };
 
         let ds_tag = crate::services::crypto::get_ds_tag(&prev_hash, &sender_ephemeral_pub)?;
-        let amount_str = format!("{:.1$}", amount_to_send, decimal_places as usize);
+        let amount_str = crate::services::voucher_validation::format_exact_decimal_amount(
+            amount_to_send,
+            decimal_places,
+        )?;
         let sender_input_seed = zeroize::Zeroizing::new(sender_ephemeral_key.input_seed()?);
         let sender_blinding_h = sender_ephemeral_key.blinding_scalar()?;
         let sender_e_point = sender_ephemeral_key.public_point()?;
@@ -1753,8 +1776,10 @@ impl Voucher {
             }
         };
 
-        let balance = Decimal::from_str(balance_str)?;
-        Ok(balance.round_dp(decimal_places))
+        crate::services::voucher_validation::parse_and_validate_standard_amount(
+            balance_str,
+            decimal_places,
+        )
     }
 
     fn resolve_utc_now(current_time: Option<&str>) -> Option<chrono::DateTime<chrono::Utc>> {

@@ -1724,21 +1724,9 @@ pub fn merge_proof_of_double_spend(
         signed_changed = true;
     }
     if let Some(in_res) = incoming.resolutions {
-        let existing_res = existing.resolutions.get_or_insert_with(Vec::new);
-        for r in in_res {
-            if existing_res.len() >= MAX_RESOLUTION_ENDORSEMENTS {
-                break;
-            }
-            let already_has = existing_res
-                .iter()
-                .any(|e| e.endorsement_id == r.endorsement_id || e.endorser_id == r.endorser_id);
-            if !already_has {
-                existing_res.push(r);
-                changed = true;
-            }
-        }
-        if existing_res.is_empty() {
-            existing.resolutions = None;
+        let own_pk = local_identity.map(|id| id.public_key);
+        if merge_unverified_endorsements_for_proof(existing, &in_res, own_pk, &|_| false) > 0 {
+            changed = true;
         }
     }
 
@@ -1747,6 +1735,130 @@ pub fn merge_proof_of_double_spend(
     }
 
     Ok(changed)
+}
+
+/// Result of attempting to insert a verified resolution endorsement into a proof's list.
+pub(crate) enum EndorsementInsertOutcome {
+    Added,
+    ReplacedLowerPriority,
+    DuplicateIgnored,
+    CapacityFullIgnored,
+}
+
+fn parse_endorsement_ts_key(ts: &str) -> (i64, u32) {
+    chrono::DateTime::parse_from_rfc3339(ts)
+        .map(|dt| (dt.timestamp(), dt.timestamp_subsec_nanos()))
+        .unwrap_or((i64::MIN, 0))
+}
+
+/// Inserts a cryptographically verified endorsement into `resolutions` enforcing:
+/// - First-Seen-Immutable deduplication per decoded Ed25519 public key (`endorser_pk`)
+/// - `MAX_RESOLUTION_ENDORSEMENTS` capacity with `OwnIdentity (2) > Trusted (1) > Unknown (0)` eviction
+pub(crate) fn insert_verified_endorsement(
+    resolutions: &mut Vec<ResolutionEndorsement>,
+    endorsement: ResolutionEndorsement,
+    endorser_pk: ed25519_dalek::VerifyingKey,
+    own_pk: Option<ed25519_dalek::VerifyingKey>,
+    is_trusted: &dyn Fn(&str) -> bool,
+) -> EndorsementInsertOutcome {
+    let new_pk_bytes = endorser_pk.to_bytes();
+
+    if resolutions.iter().any(|existing| {
+        crate::services::crypto::get_pubkey_from_user_id(&existing.endorser_id)
+            .ok()
+            .map(|pk| pk.to_bytes())
+            == Some(new_pk_bytes)
+    }) {
+        return EndorsementInsertOutcome::DuplicateIgnored;
+    }
+
+    if resolutions.len() < MAX_RESOLUTION_ENDORSEMENTS {
+        resolutions.push(endorsement);
+        return EndorsementInsertOutcome::Added;
+    }
+
+    let own_pk_bytes = own_pk.map(|pk| pk.to_bytes());
+    let priority_of = |did: &str, pk_bytes: Option<[u8; 32]>| -> u8 {
+        if own_pk_bytes.is_some() && pk_bytes == own_pk_bytes {
+            2
+        } else if is_trusted(did) {
+            1
+        } else {
+            0
+        }
+    };
+
+    let new_prio = priority_of(&endorsement.endorser_id, Some(new_pk_bytes));
+    let min_entry = resolutions.iter().enumerate().min_by_key(|(_, existing)| {
+        let existing_pk_bytes =
+            crate::services::crypto::get_pubkey_from_user_id(&existing.endorser_id)
+                .ok()
+                .map(|pk| pk.to_bytes());
+        (
+            priority_of(&existing.endorser_id, existing_pk_bytes),
+            parse_endorsement_ts_key(&existing.resolution_timestamp),
+            std::cmp::Reverse(existing.endorsement_id.as_str()),
+        )
+    });
+
+    if let Some((min_idx, existing)) = min_entry {
+        let min_pk_bytes = crate::services::crypto::get_pubkey_from_user_id(&existing.endorser_id)
+            .ok()
+            .map(|pk| pk.to_bytes());
+        let min_prio = priority_of(&existing.endorser_id, min_pk_bytes);
+        if new_prio > min_prio {
+            resolutions[min_idx] = endorsement;
+            return EndorsementInsertOutcome::ReplacedLowerPriority;
+        }
+    }
+
+    EndorsementInsertOutcome::CapacityFullIgnored
+}
+
+/// Merges already-verified `(ResolutionEndorsement, VerifyingKey)` pairs into `target`.
+pub(crate) fn merge_verified_endorsement_pairs(
+    target: &mut Option<Vec<ResolutionEndorsement>>,
+    verified: Vec<(ResolutionEndorsement, ed25519_dalek::VerifyingKey)>,
+    own_pk: Option<ed25519_dalek::VerifyingKey>,
+    is_trusted: &dyn Fn(&str) -> bool,
+) -> usize {
+    let resolutions = target.get_or_insert_with(Vec::new);
+    let mut added_endorsements = 0usize;
+    for (endorsement, endorser_pk) in verified {
+        if matches!(
+            insert_verified_endorsement(resolutions, endorsement, endorser_pk, own_pk, is_trusted),
+            EndorsementInsertOutcome::Added | EndorsementInsertOutcome::ReplacedLowerPriority
+        ) {
+            added_endorsements += 1;
+        }
+    }
+    if target.as_ref().is_some_and(Vec::is_empty) {
+        *target = None;
+    }
+    added_endorsements
+}
+
+/// Verifies and merges candidate endorsements bound to `target_proof.proof_id`, enforcing
+/// signature/content integrity, proof linkage, non-self-forgiveness, Ed25519 public-key
+/// deduplication, and `MAX_RESOLUTION_ENDORSEMENTS` priority eviction.
+pub(crate) fn merge_unverified_endorsements_for_proof(
+    target_proof: &mut ProofOfDoubleSpend,
+    candidates: &[ResolutionEndorsement],
+    own_pk: Option<ed25519_dalek::VerifyingKey>,
+    is_trusted: &dyn Fn(&str) -> bool,
+) -> usize {
+    if candidates.is_empty() {
+        return 0;
+    }
+    let verified: Vec<(ResolutionEndorsement, ed25519_dalek::VerifyingKey)> = candidates
+        .iter()
+        .filter_map(|cand| {
+            let endorser_pk = verify_resolution_endorsement_integrity(cand).ok()?;
+            verify_resolution_endorsement_authorization(target_proof, cand, &endorser_pk).ok()?;
+            Some((cand.clone(), endorser_pk))
+        })
+        .collect();
+    merge_verified_endorsement_pairs(&mut target_proof.resolutions, verified, own_pk, is_trusted)
 }
 
 /// Creates and signs a resolution endorsement (`ResolutionEndorsement`) for an

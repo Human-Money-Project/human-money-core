@@ -33,9 +33,7 @@ use human_money_core::error::{AppError, Error, StorageError, VoucherCoreError};
 use human_money_core::models::backup::{BackupProtection, BackupRestoreCredentials};
 use human_money_core::models::l2_intent::L2SendIntent;
 use human_money_core::models::profile::{PublicProfile, TransactionBundleHeader, UserIdentity};
-use human_money_core::models::seal::{
-    MAX_PINNED_BACKUP_HASHES, SealLockReason, SealSyncState, calculate_voucher_merkle_root,
-};
+use human_money_core::models::seal::{MAX_PINNED_BACKUP_HASHES, SealLockReason, SealSyncState};
 use human_money_core::models::storage_integrity::StorageIntegrityRecord;
 use human_money_core::models::voucher::{NewVoucherData, Voucher, VoucherSignature};
 use human_money_core::services::conflict_manager::create_fingerprint_for_transaction;
@@ -473,23 +471,19 @@ fn k3_06_pinned_backup_hash_survives_300_offline_mutations_while_clone_fork_fail
 
         // Advance seal chain >260 steps offline (beyond MAX_RECENT_SEALS=256) with valid state hashes.
         let alice_id = real_identity(&ACTORS.alice);
-        let (merkle_root, fp_hash) = app
-            .with_wallet(|w| {
-                (
-                    calculate_voucher_merkle_root(&w.voucher_store.vouchers),
-                    SealService::calculate_state_hash(&w.own_fingerprints).unwrap(),
-                )
-            })
-            .unwrap();
         let mut rec = storage.load_seal(&auth).unwrap().unwrap();
         for _ in 1..=265u64 {
             let next_nonce = rec.seal.payload.tx_nonce + 1;
-            let comp_hash = SealService::calculate_comprehensive_state_hash(
-                rec.seal.payload.epoch as u64,
-                next_nonce,
-                &merkle_root,
-                &fp_hash,
-            );
+            let comp_hash = app
+                .with_wallet(|w| {
+                    SealService::calculate_wallet_state_hash(
+                        w,
+                        rec.seal.payload.epoch as u64,
+                        next_nonce,
+                    )
+                    .unwrap()
+                })
+                .unwrap();
             let next_seal = rec
                 .seal
                 .update(&alice_id, &comp_hash, &rec.seal.payload.instance_id)

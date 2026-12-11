@@ -774,7 +774,11 @@ impl AppService {
 
         // #6B: Unify raw-state/seal/integrity verification across both password-reset and recovery paths
         // BEFORE mutating wallet status via `prepare_for_recovery_restore`.
-        Self::verify_raw_state_matches_seal(&storage, auth_method, &existing_record.seal)?;
+        crate::storage::seal_service::SealService::verify_raw_disk_state_matches_seal(
+            &storage,
+            auth_method,
+            &existing_record.seal,
+        )?;
         if !wallet.needs_lifecycle_persist {
             crate::storage::seal_service::SealService::verify_state_matches_seal(
                 &storage,
@@ -1041,60 +1045,92 @@ impl AppService {
         Ok(FileStorage::new(profile_path).has_secondary_slot())
     }
 
-    /// Configures or replaces the secondary authentication secret and permission scope.
-    /// Requires the profile to be unlocked and freshly verifies `master_password` against disk.
+    /// Configures or replaces the secondary authentication secret and permission scope (W8-#6).
+    ///
+    /// Transactionally rekeys `profile.enc` with a fresh `password_kdf_salt` (cryptographically
+    /// invalidating any stolen copy of an older `.secondary_auth.json`) BEFORE writing the new
+    /// `.secondary_auth.json` after commit. Preserves `base_access_mode` (never escalates to `Full`).
     pub fn enable_secondary_auth(
         &mut self,
         master_password: &str,
         secondary_secret: &str,
         scope: SecondaryScope,
     ) -> Result<(), Error> {
-        match &mut self.state {
-            AppState::Unlocked {
-                storage,
-                identity,
-                session_cache,
-                base_access_mode,
-                ..
-            } => {
-                let _guard = crate::storage::WalletLockGuard::new(storage)?;
-                storage.enable_secondary_auth(
-                    master_password,
+        if master_password.is_empty() || secondary_secret.is_empty() {
+            return Err(crate::storage::StorageError::EmptyPassword.into());
+        }
+        self.rekey_profile_password_transactional(
+            master_password,
+            master_password,
+            false,
+            false,
+            |storage,
+             identity,
+             new_pw_key,
+             new_pw_salt,
+             file_key,
+             session_cache,
+             base_access_mode| {
+                // Rotate session_cache immediately after `tx.commit()` committed the new salt so
+                // an I/O failure on `.secondary_auth.json` never leaves a stale `session_key`.
+                *session_cache = match session_cache.take() {
+                    Some(prev) if !prev.is_expired() && !prev.is_secondary() => {
+                        Some(super::SessionCache {
+                            session_key: **new_pw_key,
+                            granted_mode: AccessMode::Full,
+                            session_duration: prev.session_duration,
+                            last_activity: Instant::now(),
+                        })
+                    }
+                    _ => None,
+                };
+                storage.write_secondary_auth_slot_with_key(
+                    file_key,
+                    new_pw_salt,
                     secondary_secret,
                     scope,
                     &identity.user_id,
                 )?;
-                if session_cache.as_ref().is_some_and(|c| c.is_secondary()) {
-                    *session_cache = None;
-                }
                 if *base_access_mode != AccessMode::Full {
                     *base_access_mode = AccessMode::from(scope);
                 }
                 Ok(())
-            }
-            AppState::Locked => Err(Error::WalletLocked),
-        }
+            },
+        )
     }
 
-    /// Removes the local secondary authentication slot after freshly verifying `master_password`.
+    /// Removes the local secondary authentication slot after freshly verifying `master_password`
+    /// and transactionally rotating `profile.enc`'s `password_kdf_salt` (W8-#6) so any offline
+    /// backup of `.secondary_auth.json` can no longer unwrap `file_key`.
     pub fn disable_secondary_auth(&mut self, master_password: &str) -> Result<(), Error> {
-        if let AppState::Unlocked {
-            storage,
-            session_cache,
-            base_access_mode,
-            ..
-        } = &mut self.state
-        {
-            let _guard = crate::storage::WalletLockGuard::new(storage)?;
-            storage.disable_secondary_auth(master_password)?;
-            *base_access_mode = AccessMode::Full;
-            if session_cache.as_ref().is_some_and(|c| c.is_secondary()) {
-                *session_cache = None;
-            }
-            Ok(())
-        } else {
-            Err(Error::WalletLocked)
-        }
+        self.rekey_profile_password_transactional(
+            master_password,
+            master_password,
+            false,
+            true,
+            |storage,
+             _identity,
+             new_pw_key,
+             _new_pw_salt,
+             _file_key,
+             session_cache,
+             base_access_mode| {
+                *session_cache = match session_cache.take() {
+                    Some(prev) if !prev.is_expired() && !prev.is_secondary() => {
+                        Some(super::SessionCache {
+                            session_key: **new_pw_key,
+                            granted_mode: AccessMode::Full,
+                            session_duration: prev.session_duration,
+                            last_activity: Instant::now(),
+                        })
+                    }
+                    _ => None,
+                };
+                storage.wipe_secondary_auth_slot()?;
+                *base_access_mode = AccessMode::Full;
+                Ok(())
+            },
+        )
     }
 
     /// Unconditionally wipes the local secondary authentication slot (`.secondary_auth.json`)
@@ -1234,11 +1270,31 @@ impl AppService {
         }
     }
 
-    /// Changes the local profile password after freshly verifying `old_password` against
-    /// `profile.enc`, re-wrapping both file and mnemonic-vault keys inside a crash-atomic
-    /// `WalletTransaction`, updating `storage_integrity.json` and `.wallet.generation`,
-    /// wiping any secondary auth slot, and rotating any active in-memory session cache.
-    pub fn change_password(&mut self, old_password: &str, new_password: &str) -> Result<(), Error> {
+    /// Shared crash-atomic `profile.enc` password/salt rekey driver (`change_password`,
+    /// `enable_secondary_auth`, `disable_secondary_auth`, W8-#6).
+    ///
+    /// Re-wraps `file_key` and `vault_key` under a fresh `password_kdf_salt` inside a
+    /// `WalletTransaction`, updates `storage_integrity.json` and `.wallet.generation`,
+    /// and invokes `post_commit` strictly AFTER `tx.commit(&storage)` succeeds.
+    fn rekey_profile_password_transactional<F>(
+        &mut self,
+        old_password: &str,
+        new_password: &str,
+        require_different: bool,
+        promote_full_on_uncertain: bool,
+        post_commit: F,
+    ) -> Result<(), Error>
+    where
+        F: FnOnce(
+            &mut FileStorage,
+            &crate::models::profile::UserIdentity,
+            &zeroize::Zeroizing<[u8; 32]>,
+            &[u8; 16],
+            &[u8],
+            &mut Option<super::SessionCache>,
+            &mut AccessMode,
+        ) -> Result<(), Error>,
+    {
         if old_password.is_empty() || new_password.is_empty() {
             return Err(crate::storage::StorageError::EmptyPassword.into());
         }
@@ -1268,7 +1324,7 @@ impl AppService {
             let recovered = storage.recover_wallet_transaction(&old_auth)?;
             storage.verify_password(old_password)?;
 
-            if old_password == new_password {
+            if require_different && old_password == new_password {
                 return Err(Error::ValidationFailed(
                     "New password must differ from current password.".to_string(),
                 ));
@@ -1363,41 +1419,35 @@ impl AppService {
         }
 
         let budget = crate::storage::wallet_transaction::BudgetMode::Recovery;
-        let persistence = (|| -> Result<(zeroize::Zeroizing<[u8; 32]>, u64), Error> {
-            let new_pw_key =
-                storage.rekey_profile_password_container(old_password, new_password)?;
-            let item_hashes = storage.get_all_item_hashes()?;
-            let integrity_record = StorageIntegrityRecord::create_record(
-                &identity,
-                &existing_record.seal,
-                item_hashes,
-            )?;
-            storage.save_integrity(&integrity_record)?;
-            let new_gen = storage.advance_generation(initial_gen)?;
-            storage.verify_scope_snapshot_budget(&scope, budget, pre_budget)?;
-            tx.commit(&storage)?;
-            Ok((new_pw_key, new_gen))
-        })();
+        let persistence =
+            (|| -> Result<(crate::storage::file_storage::RekeyedPasswordMaterial, u64), Error> {
+                let rekeyed =
+                    storage.rekey_profile_password_container(old_password, new_password)?;
+                let item_hashes = storage.get_all_item_hashes()?;
+                let integrity_record = StorageIntegrityRecord::create_record(
+                    &identity,
+                    &existing_record.seal,
+                    item_hashes,
+                )?;
+                storage.save_integrity(&integrity_record)?;
+                let new_gen = storage.advance_generation(initial_gen)?;
+                storage.verify_scope_snapshot_budget(&scope, budget, pre_budget)?;
+                tx.commit(&storage)?;
+                Ok((rekeyed, new_gen))
+            })();
 
         match persistence {
-            Ok((new_pw_key, new_gen)) => {
+            Ok((rekeyed, new_gen)) => {
                 wallet.loaded_generation = new_gen;
-                if let Err(err) = storage.wipe_secondary_auth_slot() {
-                    log::warn!(
-                        "Failed to remove secondary auth slot after password change: {}",
-                        err
-                    );
-                }
-                base_access_mode = AccessMode::Full;
-                session_cache = match session_cache {
-                    Some(prev) if !prev.is_expired() => Some(super::SessionCache {
-                        session_key: *new_pw_key,
-                        granted_mode: AccessMode::Full,
-                        session_duration: prev.session_duration,
-                        last_activity: Instant::now(),
-                    }),
-                    _ => None,
-                };
+                let post_res = post_commit(
+                    &mut storage,
+                    &identity,
+                    &rekeyed.password_key,
+                    &rekeyed.password_salt,
+                    &rekeyed.file_key,
+                    &mut session_cache,
+                    &mut base_access_mode,
+                );
                 restore.saved = Some(AppState::Unlocked {
                     storage,
                     wallet,
@@ -1405,7 +1455,7 @@ impl AppService {
                     session_cache,
                     base_access_mode,
                 });
-                Ok(())
+                post_res
             }
             Err(Error::Storage(crate::StorageError::UncertainCommit {
                 reason,
@@ -1416,7 +1466,9 @@ impl AppService {
                 let _ = storage.wipe_secondary_auth_slot();
                 wallet.loaded_generation = generation;
                 session_cache = None;
-                base_access_mode = AccessMode::Full;
+                if promote_full_on_uncertain {
+                    base_access_mode = AccessMode::Full;
+                }
                 restore.saved = Some(AppState::Unlocked {
                     storage,
                     wallet,
@@ -1443,6 +1495,44 @@ impl AppService {
                 Err(err)
             }
         }
+    }
+
+    /// Changes the local profile password after freshly verifying `old_password` against
+    /// `profile.enc`, re-wrapping both file and mnemonic-vault keys inside a crash-atomic
+    /// `WalletTransaction`, updating `storage_integrity.json` and `.wallet.generation`,
+    /// wiping any secondary auth slot, and rotating any active in-memory session cache.
+    pub fn change_password(&mut self, old_password: &str, new_password: &str) -> Result<(), Error> {
+        self.rekey_profile_password_transactional(
+            old_password,
+            new_password,
+            true,
+            true,
+            |storage,
+             _identity,
+             new_pw_key,
+             _new_pw_salt,
+             _file_key,
+             session_cache,
+             base_access_mode| {
+                if let Err(err) = storage.wipe_secondary_auth_slot() {
+                    log::warn!(
+                        "Failed to remove secondary auth slot after password change: {}",
+                        err
+                    );
+                }
+                *base_access_mode = AccessMode::Full;
+                *session_cache = match session_cache.take() {
+                    Some(prev) if !prev.is_expired() => Some(super::SessionCache {
+                        session_key: **new_pw_key,
+                        granted_mode: AccessMode::Full,
+                        session_duration: prev.session_duration,
+                        last_activity: Instant::now(),
+                    }),
+                    _ => None,
+                };
+                Ok(())
+            },
+        )
     }
 
     /// Deactivates the "remember password" feature immediately and clears the cached storage key from RAM.
@@ -1534,7 +1624,11 @@ impl AppService {
                 }));
             }
         }
-        Self::verify_raw_state_matches_seal(&storage, &auth, &old_record.seal)?;
+        crate::storage::seal_service::SealService::verify_raw_disk_state_matches_seal(
+            &storage,
+            &auth,
+            &old_record.seal,
+        )?;
         if !wallet.needs_lifecycle_persist {
             crate::storage::seal_service::SealService::verify_state_matches_seal(
                 &storage, &auth, &wallet,

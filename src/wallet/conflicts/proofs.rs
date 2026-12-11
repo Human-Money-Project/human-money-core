@@ -7,87 +7,11 @@ use super::super::Wallet;
 use crate::error::VoucherCoreError;
 use crate::models::conflict::{ProofOfDoubleSpend, ResolutionEndorsement};
 use crate::models::profile::UserIdentity;
-use crate::services::conflict_manager;
+use crate::services::conflict_manager::{
+    self, EndorsementInsertOutcome, insert_verified_endorsement,
+};
 use crate::wallet::ProofOfDoubleSpendSummary;
 use crate::wallet::format_bff_name;
-use ed25519_dalek::VerifyingKey;
-
-pub(crate) enum EndorsementInsertOutcome {
-    Added,
-    ReplacedLowerPriority,
-    DuplicateIgnored,
-    CapacityFullIgnored,
-}
-
-fn parse_endorsement_ts_key(ts: &str) -> (i64, u32) {
-    chrono::DateTime::parse_from_rfc3339(ts)
-        .map(|dt| (dt.timestamp(), dt.timestamp_subsec_nanos()))
-        .unwrap_or((i64::MIN, 0))
-}
-
-/// Inserts a cryptographically verified endorsement into `resolutions` enforcing:
-/// - First-Seen-Immutable deduplication per decoded Ed25519 public key (`endorser_pk`)
-/// - `MAX_RESOLUTION_ENDORSEMENTS` capacity with `OwnIdentity (2) > Trusted (1) > Unknown (0)` eviction
-pub(crate) fn insert_verified_endorsement(
-    resolutions: &mut Vec<ResolutionEndorsement>,
-    endorsement: ResolutionEndorsement,
-    endorser_pk: VerifyingKey,
-    own_pk: Option<VerifyingKey>,
-    is_trusted: &dyn Fn(&str) -> bool,
-) -> EndorsementInsertOutcome {
-    let new_pk_bytes = endorser_pk.to_bytes();
-
-    if resolutions.iter().any(|existing| {
-        crate::services::crypto::get_pubkey_from_user_id(&existing.endorser_id)
-            .ok()
-            .map(|pk| pk.to_bytes())
-            == Some(new_pk_bytes)
-    }) {
-        return EndorsementInsertOutcome::DuplicateIgnored;
-    }
-
-    if resolutions.len() < conflict_manager::MAX_RESOLUTION_ENDORSEMENTS {
-        resolutions.push(endorsement);
-        return EndorsementInsertOutcome::Added;
-    }
-
-    let own_pk_bytes = own_pk.map(|pk| pk.to_bytes());
-    let priority_of = |did: &str, pk_bytes: Option<[u8; 32]>| -> u8 {
-        if own_pk_bytes.is_some() && pk_bytes == own_pk_bytes {
-            2
-        } else if is_trusted(did) {
-            1
-        } else {
-            0
-        }
-    };
-
-    let new_prio = priority_of(&endorsement.endorser_id, Some(new_pk_bytes));
-    let min_entry = resolutions.iter().enumerate().min_by_key(|(_, existing)| {
-        let existing_pk_bytes =
-            crate::services::crypto::get_pubkey_from_user_id(&existing.endorser_id)
-                .ok()
-                .map(|pk| pk.to_bytes());
-        (
-            priority_of(&existing.endorser_id, existing_pk_bytes),
-            parse_endorsement_ts_key(&existing.resolution_timestamp),
-            std::cmp::Reverse(existing.endorsement_id.as_str()),
-        )
-    });
-
-    if let Some((min_idx, existing)) = min_entry {
-        let min_pk_bytes = crate::services::crypto::get_pubkey_from_user_id(&existing.endorser_id)
-            .ok()
-            .map(|pk| pk.to_bytes());
-        let min_prio = priority_of(&existing.endorser_id, min_pk_bytes);
-        if new_prio > min_prio {
-            resolutions[min_idx] = endorsement;
-            return EndorsementInsertOutcome::ReplacedLowerPriority;
-        }
-    }
-
-    EndorsementInsertOutcome::CapacityFullIgnored
-}
 
 impl Wallet {
     /// Returns all separated `witness_proof_store` entries that are NOT shadowed or overridden

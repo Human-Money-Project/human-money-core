@@ -550,6 +550,7 @@ fn m7c_guarantor_claim_stages_l2_intent_under_input_local_instance_id() {
             Some(true),
             None,
             L2TransferMode::DurableIntent(0),
+            None,
             Some(pw),
         )
         .unwrap();

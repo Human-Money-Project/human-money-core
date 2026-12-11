@@ -56,21 +56,10 @@ fn verify_raw_state(
     auth: &AuthMethod<'_>,
     seal: &WalletSeal,
 ) -> Result<(), Error> {
-    let (_, store, _) = storage.load_wallet(auth)?;
-    let root = crate::models::seal::calculate_voucher_merkle_root(&store.vouchers);
-    let fp = crate::storage::seal_service::SealService::calculate_state_hash(
-        &storage.load_own_fingerprints(auth)?,
-    )?;
-    let expected = crate::storage::seal_service::SealService::calculate_comprehensive_state_hash(
-        seal.payload.epoch as u64,
-        seal.payload.tx_nonce,
-        &root,
-        &fp,
-    );
-    if expected != seal.payload.state_hash {
-        return Err(invalid("Backup state does not match seal"));
-    }
-    Ok(())
+    crate::storage::seal_service::SealService::verify_raw_disk_state_matches_seal(
+        storage, auth, seal,
+    )
+    .map_err(|_| invalid("Backup state does not match seal"))
 }
 fn blob_name(key: &[u8; 32], path: &str) -> String {
     let mut mac = Hmac::<sha3::Sha3_256>::new_from_slice(key).expect("HMAC accepts any key length");
@@ -1083,22 +1072,15 @@ impl AppService {
                 wallet.record_promoted_own_spend(fp, Some(&valid_until));
                 wallet.update_voucher_status(&id, crate::wallet::instance::VoucherStatus::Archived);
                 voucher_ids_to_check.retain(|v_id| v_id != &id);
-            } else {
-                let (upstream_err, earliest_tid) = {
-                    let voucher = &wallet.voucher_store.vouchers[&id].voucher;
-                    (
-                        wallet.assert_no_upstream_conflict(voucher).err(),
-                        wallet.find_earliest_upstream_conflict_tx_id(voucher),
-                    )
-                };
-                if let Some(err) = upstream_err {
-                    wallet.quarantine_voucher_preserving_earliest_hop(
-                        &id,
-                        format!("Upstream double-spend conflict during backup restore: {err}"),
-                        earliest_tid.as_deref(),
-                    );
-                    voucher_ids_to_check.retain(|v_id| v_id != &id);
-                }
+            } else if wallet
+                .quarantine_on_upstream_conflict(
+                    &id,
+                    "Upstream double-spend conflict during backup restore",
+                    &identity,
+                )
+                .is_some()
+            {
+                voucher_ids_to_check.retain(|v_id| v_id != &id);
             }
         }
         wallet.save(&mut storage, &identity, &auth)?;
@@ -1204,17 +1186,24 @@ impl AppService {
             if let Ok(Some(mut sib_record)) = sib_storage.load_seal(&rec_auth)
                 && sib_record.seal.payload.user_id == identity.user_id
             {
-                sib_record.lock_reason =
-                    Some(crate::models::seal::SealLockReason::SupersededByHandover {
+                let next_reason = crate::models::seal::SealLockReason::escalate(
+                    sib_record.lock_reason.clone(),
+                    crate::models::seal::SealLockReason::SupersededByHandover {
                         target_epoch: recovered_seal.payload.epoch,
                         is_seed_recovery: false,
                         detected_at: detected_at.clone(),
-                    });
-                if sib_storage.save_seal(&rec_auth, &sib_record).is_ok() {
-                    let _ = sib_storage.wipe_secondary_auth_slot();
-                    if let Ok(sib_gen) = sib_storage.read_generation() {
-                        let _ = sib_storage.advance_generation(sib_gen);
+                    },
+                );
+                if sib_record.lock_reason.as_ref() != Some(&next_reason) {
+                    sib_record.lock_reason = Some(next_reason);
+                    if sib_storage.save_seal(&rec_auth, &sib_record).is_ok() {
+                        let _ = sib_storage.wipe_secondary_auth_slot();
+                        if let Ok(sib_gen) = sib_storage.read_generation() {
+                            let _ = sib_storage.advance_generation(sib_gen);
+                        }
                     }
+                } else {
+                    let _ = sib_storage.wipe_secondary_auth_slot();
                 }
             }
         }

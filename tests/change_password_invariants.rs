@@ -375,7 +375,7 @@ fn test_change_password_rolls_back_atomically_on_storage_integrity_write_fault()
 }
 
 #[test]
-fn test_file_storage_change_password_direct_rekeys_and_rejects_empty() {
+fn test_app_service_change_password_wipes_secondary_slot_and_rekeys_disk_container() {
     let dir = tempdir().unwrap();
     let old_pw = "Direct-FS-Pw-1!";
     let new_pw = "Direct-FS-Pw-2!";
@@ -383,25 +383,24 @@ fn test_file_storage_change_password_direct_rekeys_and_rejects_empty() {
     let (mut app, _, folder) = setup_profile(dir.path(), old_pw, "dev-direct", true);
     app.enable_secondary_auth(old_pw, pin, SecondaryScope::DailyPay)
         .unwrap();
+
+    assert!(matches!(
+        app.change_password("", new_pw),
+        Err(Error::Storage(StorageError::EmptyPassword))
+    ));
+    assert!(matches!(
+        app.change_password(old_pw, ""),
+        Err(Error::Storage(StorageError::EmptyPassword))
+    ));
+    assert!(matches!(
+        app.change_password("wrong", new_pw),
+        Err(Error::Storage(StorageError::AuthenticationFailed))
+    ));
+    app.change_password(old_pw, new_pw)
+        .expect("AppService::change_password succeeds");
     app.logout();
 
-    let mut storage = FileStorage::new(dir.path().join(&folder));
-    assert!(matches!(
-        storage.change_password("", new_pw),
-        Err(StorageError::EmptyPassword)
-    ));
-    assert!(matches!(
-        storage.change_password(old_pw, ""),
-        Err(StorageError::EmptyPassword)
-    ));
-    assert!(matches!(
-        storage.change_password("wrong", new_pw),
-        Err(StorageError::AuthenticationFailed)
-    ));
-    storage
-        .change_password(old_pw, new_pw)
-        .expect("FileStorage::change_password succeeds");
-
+    let storage = FileStorage::new(dir.path().join(&folder));
     storage
         .verify_password(new_pw)
         .expect("new password verifies");
@@ -411,7 +410,7 @@ fn test_file_storage_change_password_direct_rekeys_and_rejects_empty() {
     ));
     assert!(
         !storage.has_secondary_slot(),
-        "FileStorage::change_password must remove secondary auth slot"
+        "AppService::change_password must remove secondary auth slot"
     );
     assert!(matches!(
         storage.load_seal(&AuthMethod::Password(new_pw)),

@@ -1115,7 +1115,7 @@ mod s07_s13_open_points_regressions {
                 },
             );
         }
-        svc.update_seal_after_state_change(Some(PW)).unwrap();
+        svc.flush_wallet_and_seal_for_test(Some(PW)).unwrap();
 
         let removed = svc.cleanup_terminal_intents(1, 100_000, Some(PW)).unwrap();
         assert_eq!(removed, 0);

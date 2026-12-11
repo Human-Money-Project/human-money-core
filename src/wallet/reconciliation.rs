@@ -361,17 +361,11 @@ impl Wallet {
                 ) {
                     Ok(()) => {
                         if let Some(restore_status) = pending_restore {
-                            if let Err(err) = self.assert_no_upstream_conflict(&instance.voucher) {
-                                let earliest_tid =
-                                    self.find_earliest_upstream_conflict_tx_id(&instance.voucher);
-                                let reason = format!(
-                                    "Upstream double-spend conflict blocks unlocking restored voucher: {err}"
-                                );
-                                self.quarantine_voucher_preserving_earliest_hop(
-                                    &local_id,
-                                    reason.clone(),
-                                    earliest_tid.as_deref(),
-                                );
+                            if let Some(reason) = self.quarantine_on_upstream_conflict(
+                                &local_id,
+                                "Upstream double-spend conflict blocks unlocking restored voucher",
+                                identity,
+                            ) {
                                 return Ok(VoucherReconciliationResult::Inconclusive { reason });
                             }
                             let next_status = restore_status.resolve_for_voucher(&instance.voucher);
@@ -881,12 +875,12 @@ impl Wallet {
         }
         let excluded_set: std::collections::HashSet<humoco_proto::LockPubKey> =
             extra_excluded_pubs.iter().copied().collect();
-        let outcome = l2_gateway::evaluate_voucher_chain_checkout_with_excluded(
+        let (outcome, conflict_hop_idx) = l2_gateway::evaluate_voucher_chain_checkout_with_nonce(
             &instance.voucher,
             &resolved_manifest,
             &expected_hops,
             self.profile.l2_finalized_hops.get(init_t_id),
-            expected_recipient_nonce,
+            Some(expected_recipient_nonce),
             &eval_receipts,
             competing_entries,
             trust_policy,
@@ -961,26 +955,34 @@ impl Wallet {
                             | VoucherStatus::Expired
                     )
                 }) {
-                    // #8: Anchor fallback conflict_tx_id to the earliest non-finalized hop (or init),
-                    // never unconditionally to `transactions.last()`.
-                    let fallback_tid = instance
-                        .voucher
-                        .transactions
-                        .iter()
-                        .enumerate()
-                        .find(|(pos, _)| !self.is_hop_locally_final(&instance.voucher, *pos))
+                    // W8-#11b: Prefer the exact conflicting hop reported by the L2 evaluator
+                    // before falling back to the earliest non-finalized hop (or init), never
+                    // unconditionally to `transactions.last()`.
+                    let exact_or_fallback_tid = conflict_hop_idx
+                        .and_then(|idx| instance.voucher.transactions.get(idx))
+                        .map(|tx| tx.t_id.clone())
                         .or_else(|| {
                             instance
                                 .voucher
                                 .transactions
-                                .first()
-                                .map(|init| (0usize, init))
-                        })
-                        .map(|(_, tx)| tx.t_id.clone());
+                                .iter()
+                                .enumerate()
+                                .find(|(pos, _)| {
+                                    !self.is_hop_locally_final(&instance.voucher, *pos)
+                                })
+                                .or_else(|| {
+                                    instance
+                                        .voucher
+                                        .transactions
+                                        .first()
+                                        .map(|init| (0usize, init))
+                                })
+                                .map(|(_, tx)| tx.t_id.clone())
+                        });
                     self.quarantine_voucher_preserving_earliest_hop(
                         &local_id,
                         reason.clone(),
-                        fallback_tid.as_deref(),
+                        exact_or_fallback_tid.as_deref(),
                     );
                 }
             }

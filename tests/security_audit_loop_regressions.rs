@@ -2359,6 +2359,7 @@ fn setup_guarantor_claim_bundle(
             Some(false),
             None,
             L2TransferMode::DurableIntent(0),
+            None,
             Some(PW),
         )
         .unwrap();

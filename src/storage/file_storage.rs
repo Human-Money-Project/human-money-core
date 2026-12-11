@@ -312,6 +312,13 @@ pub(crate) type VoucherStorageContainer = EncryptedStorageContainer;
 
 // --- FileStorage Implementation ---
 
+/// Freshly re-wrapped key material returned by [`FileStorage::rekey_profile_password_container`].
+pub(crate) struct RekeyedPasswordMaterial {
+    pub(crate) password_key: Zeroizing<[u8; KEY_SIZE]>,
+    pub(crate) password_salt: [u8; SALT_SIZE],
+    pub(crate) file_key: Zeroizing<Vec<u8>>,
+}
+
 /// An implementation of the `Storage` trait that stores data in encrypted files.
 pub struct FileStorage {
     /// The path to the user's specific, anonymous subdirectory.
@@ -622,19 +629,19 @@ impl FileStorage {
         Self::decrypt_mnemonic_vault(&profile_container, &vault_key_bytes)
     }
 
-    /// Enables or replaces `.secondary_auth.json` after verifying `master_password` against disk.
-    pub fn enable_secondary_auth(
+    /// Writes `.secondary_auth.json` using an already-decrypted `file_key` and the active
+    /// `password_kdf_salt` (avoids redundant Argon2id derivation during transactional salt rekey).
+    pub(crate) fn write_secondary_auth_slot_with_key(
         &mut self,
-        master_password: &str,
+        file_key: &[u8],
+        password_kdf_salt: &[u8; SALT_SIZE],
         secondary_secret: &str,
         scope: SecondaryScope,
         expected_user_id: &str,
     ) -> Result<(), StorageError> {
-        if master_password.is_empty() || secondary_secret.is_empty() {
+        if secondary_secret.is_empty() {
             return Err(StorageError::EmptyPassword);
         }
-        let profile_container = self.load_profile_container()?;
-        let file_key = self.get_master_key_from_auth(&AuthMethod::Password(master_password))?;
         let mut sec_salt = [0u8; SALT_SIZE];
         OsRng.fill_bytes(&mut sec_salt);
         let sec_key = Zeroizing::new(derive_secondary_key(
@@ -646,16 +653,21 @@ impl FileStorage {
         )?);
         let wrap_key = Zeroizing::new(super::key_manager::derive_secondary_wrap_key(
             &sec_key,
-            &profile_container.password_kdf_salt,
+            password_kdf_salt,
         )?);
-        let wrapped_file_key_with_nonce = crypto::encrypt_data(&wrap_key, file_key.as_slice())
-            .map_err(|e| StorageError::EncryptionFailed {
-                reason: e.to_string(),
+        let wrapped_file_key_with_nonce =
+            crypto::encrypt_data(&wrap_key, file_key).map_err(|e| {
+                StorageError::EncryptionFailed {
+                    reason: e.to_string(),
+                }
             })?;
         // DESIGN INTENT (not a vulnerability): CORE-017 cryptographically isolates ONLY MnemonicVaultPayload under
         // master_password. DailyPay and ReceiveOnly both require file_key/signing_key for bundle decryption and
         // WalletSeal signing; encrypted_scope_payload blocks blind/cross-profile tampering, not a PIN+disk attacker.
-        let scope_key = Zeroizing::new(derive_scope_auth_key(&file_key));
+        let file_key_arr: [u8; KEY_SIZE] = file_key.try_into().map_err(|_| {
+            StorageError::InvalidFormat("Invalid decrypted file_key length".to_string())
+        })?;
+        let scope_key = Zeroizing::new(derive_scope_auth_key(&file_key_arr));
         let binding = SecondaryScopeBinding {
             scope,
             user_id: expected_user_id.to_string(),
@@ -680,12 +692,6 @@ impl FileStorage {
         let slot_bytes =
             serde_json::to_vec(&slot).map_err(|e| StorageError::InvalidFormat(e.to_string()))?;
         self.write_atomic(SECONDARY_AUTH_FILE_NAME, &slot_bytes)
-    }
-
-    /// Removes `.secondary_auth.json` after verifying `master_password` against disk.
-    pub fn disable_secondary_auth(&mut self, master_password: &str) -> Result<(), StorageError> {
-        self.verify_password(master_password)?;
-        self.remove_durable(SECONDARY_AUTH_FILE_NAME)
     }
 
     /// Removes `.secondary_auth.json` unconditionally (e.g. after exceeding failed PIN strikes).
@@ -1315,7 +1321,7 @@ impl FileStorage {
         Ok(())
     }
 
-    pub fn reset_password(
+    pub(crate) fn reset_password(
         &mut self,
         identity: &UserIdentity,
         new_password: &str,
@@ -1326,15 +1332,18 @@ impl FileStorage {
     }
 
     /// Re-wraps `file_key` and `vault_key` in `profile.enc` from `old_password` to
-    /// `new_password` and writes `profile.enc` atomically without touching `.secondary_auth.json`.
+    /// `new_password` with a fresh `password_kdf_salt` and writes `profile.enc` atomically
+    /// without touching `.secondary_auth.json`.
     ///
+    /// Returns `(new_password_key, new_pw_salt, file_key)` so callers (e.g. `enable_secondary_auth`)
+    /// can bind a new secondary slot to the fresh salt without a redundant Argon2id derivation.
     /// Keeping `.secondary_auth.json` untouched until transaction commit allows
     /// `WalletTransaction::abort` to roll back cleanly on intermediate failures.
     pub(crate) fn rekey_profile_password_container(
         &mut self,
         old_password: &str,
         new_password: &str,
-    ) -> Result<Zeroizing<[u8; KEY_SIZE]>, StorageError> {
+    ) -> Result<RekeyedPasswordMaterial, StorageError> {
         if old_password.is_empty() || new_password.is_empty() {
             return Err(StorageError::EmptyPassword);
         }
@@ -1387,19 +1396,11 @@ impl FileStorage {
                 .map_err(|e| StorageError::InvalidFormat(e.to_string()))?,
         )?;
 
-        Ok(new_password_key)
-    }
-
-    /// Changes the local profile password after verifying `old_password`, preserving
-    /// `encrypted_mnemonic_vault` and removing any prior secondary auth slot.
-    pub fn change_password(
-        &mut self,
-        old_password: &str,
-        new_password: &str,
-    ) -> Result<(), StorageError> {
-        let _ = self.rekey_profile_password_container(old_password, new_password)?;
-        self.remove_durable(SECONDARY_AUTH_FILE_NAME)?;
-        Ok(())
+        Ok(RekeyedPasswordMaterial {
+            password_key: new_password_key,
+            password_salt: new_pw_salt,
+            file_key,
+        })
     }
 
     pub fn load_known_fingerprints(
@@ -1900,8 +1901,9 @@ impl FileStorage {
                     }
                     let name = entry.file_name();
                     let name_str = name.to_string_lossy();
-                    if name_str.starts_with('.')
-                        || crate::storage::wallet_transaction::is_recognized_temp_file(&name_str)
+                    if !(crate::storage::integrity::is_integrity_tracked_root_file(&name_str)
+                        || name_str == crate::models::storage_integrity::INTEGRITY_FILE_NAME
+                        || name_str == SEAL_FILE_NAME)
                     {
                         continue;
                     }
@@ -1932,7 +1934,9 @@ impl FileStorage {
                         )));
                     }
                     if meta.file_type().is_file()
-                        && entry.file_name().to_string_lossy().ends_with(".json.enc")
+                        && crate::storage::integrity::is_integrity_tracked_event_file(
+                            &entry.file_name().to_string_lossy(),
+                        )
                     {
                         summary.sealed_bytes = summary.sealed_bytes.saturating_add(meta.len());
                         summary.sealed_file_count = summary.sealed_file_count.saturating_add(1);

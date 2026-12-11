@@ -88,6 +88,9 @@ fn api_app_service_full_conflict_resolution_workflow() {
             origin: Default::default(),
         },
     );
+    service_reporter
+        .flush_wallet_and_seal_for_test(Some(password))
+        .unwrap();
 
     // --- 3. Action 1 (Reporter): List conflict as unresolved ---
     let conflicts_before = service_reporter.list_conflicts().unwrap();

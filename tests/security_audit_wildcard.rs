@@ -188,8 +188,27 @@ fn audit_00_wildcard_02_comprehensive_seal_must_detect_voucher_store_changes() {
         "Merkle roots must differ for distinct voucher sets"
     );
 
-    let comp_a = SealService::calculate_comprehensive_state_hash(1, 0, &merkle_a, &own_hash);
-    let comp_b = SealService::calculate_comprehensive_state_hash(1, 0, &merkle_b, &own_hash);
+    let empty_known = SealService::calculate_known_fingerprints_hash(&Default::default()).unwrap();
+    let empty_proofs = SealService::calculate_proof_store_hash(&Default::default()).unwrap();
+    let empty_l2 = SealService::calculate_l2_profile_hash(&Default::default()).unwrap();
+    let comp_a = SealService::calculate_comprehensive_state_hash(
+        1,
+        0,
+        &merkle_a,
+        &own_hash,
+        &empty_known,
+        &empty_proofs,
+        &empty_l2,
+    );
+    let comp_b = SealService::calculate_comprehensive_state_hash(
+        1,
+        0,
+        &merkle_b,
+        &own_hash,
+        &empty_known,
+        &empty_proofs,
+        &empty_l2,
+    );
     assert_ne!(
         comp_a, comp_b,
         "AUDIT-00-WILDCARD-02: comprehensive hashes must differ when voucher_store differs"
@@ -732,8 +751,8 @@ fn audit_00_wildcard_r2_09_seal_persist_must_be_comprehensive() {
     let merkle_b = calculate_voucher_merkle_root(&wallet_b.voucher_store.vouchers);
     assert_ne!(merkle_a, merkle_b, "Merkle roots must differ");
 
-    let comp_a = SealService::calculate_comprehensive_state_hash(0, 0, &merkle_a, &narrow_a);
-    let comp_b = SealService::calculate_comprehensive_state_hash(0, 0, &merkle_b, &narrow_b);
+    let comp_a = SealService::calculate_wallet_state_hash(&wallet_a, 0, 0).unwrap();
+    let comp_b = SealService::calculate_wallet_state_hash(&wallet_b, 0, 0).unwrap();
     assert_ne!(
         comp_a, comp_b,
         "AUDIT-00-WILDCARD-R2-09: comprehensive hashes must differ when voucher_store differs"

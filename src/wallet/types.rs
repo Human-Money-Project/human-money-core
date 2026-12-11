@@ -122,13 +122,14 @@ impl TransferSummary {
                     })
                 })?;
 
-            // SECURITY (HMC-SEC-04-01): checked_add to avoid panic on overflow.
-            let new_sum = val1.checked_add(val2).ok_or_else(|| {
-                crate::Error::Wallet(crate::error::WalletError::AmountOverflow {
-                    details: "Amount overflow while aggregating received voucher amounts."
-                        .to_string(),
-                })
-            })?;
+            // SECURITY (HMC-SEC-04-01 / Wave-8 #1): exact u128 addition avoids silent mixed-scale rounding and overflow panic.
+            let new_sum = crate::services::voucher_validation::exact_add_nonneg_decimal(val1, val2)
+                .ok_or_else(|| {
+                    crate::Error::Wallet(crate::error::WalletError::AmountOverflow {
+                        details: "Amount overflow while aggregating received voucher amounts."
+                            .to_string(),
+                    })
+                })?;
             *current_sum = new_sum.to_string();
         } else {
             let count = self.countable_items.entry(display_currency).or_insert(0);
@@ -190,7 +191,11 @@ impl TransferSummaryBuilder {
                     reason: format!("Invalid decimal amount in transaction: {}", e),
                 })
             })?;
-            bucket.summable_total = bucket.summable_total.checked_add(val).ok_or_else(|| {
+            bucket.summable_total = crate::services::voucher_validation::exact_add_nonneg_decimal(
+                bucket.summable_total,
+                val,
+            )
+            .ok_or_else(|| {
                 crate::Error::Wallet(crate::error::WalletError::AmountOverflow {
                     details: "Amount overflow while aggregating received voucher amounts."
                         .to_string(),

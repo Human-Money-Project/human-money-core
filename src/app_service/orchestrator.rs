@@ -24,6 +24,10 @@ pub enum ReloadPolicy {
     /// `ForkDetected` and bypasses `verify_state_matches_seal` because the seal is
     /// being intentionally re-anchored to the recovered state).
     RollbackRecovery,
+    /// Irreversible seal lock-latch mode (W8-#13a): permits monotonic lock escalation
+    /// regardless of existing `lock_reason` and skips `Wallet::load` + seal-state verification
+    /// so locks always latch even when disk state is dirty, rolled back, or already fork-locked.
+    LockLatch,
 }
 
 pub(crate) struct TxPreamble<'a> {
@@ -111,7 +115,7 @@ pub(super) fn verify_loaded_or_raw_seal(
         let record = storage
             .load_seal(auth)?
             .ok_or(crate::Error::App(crate::error::AppError::MissingLocalSeal))?;
-        AppService::verify_raw_state_matches_seal(storage, auth, &record.seal)
+        SealService::verify_raw_disk_state_matches_seal(storage, auth, &record.seal)
     } else {
         SealService::verify_state_matches_seal(storage, auth, wallet)
     }
@@ -186,7 +190,8 @@ impl TransactionOrchestrator {
                 // Recovery precedes every disk gate while the OS lock is held.
                 let recovered = storage.recover_wallet_transaction(&auth)?;
                 let seal_record = storage.load_seal(&auth)?;
-                if let Some(ref record) = seal_record
+                if policy != ReloadPolicy::LockLatch
+                    && let Some(ref record) = seal_record
                     && let Some(ref reason) = record.lock_reason
                 {
                     let allow_fork = matches!(
@@ -201,14 +206,19 @@ impl TransactionOrchestrator {
                 }
 
                 // Reload-Before-Write with policy
-                let should_reload = recovered
-                    || match policy {
-                        ReloadPolicy::IfGenerationMismatch => {
-                            let disk_gen = storage.read_generation()?;
-                            disk_gen != wallet.loaded_generation
+                let should_reload = if policy == ReloadPolicy::LockLatch {
+                    false
+                } else {
+                    recovered
+                        || match policy {
+                            ReloadPolicy::IfGenerationMismatch => {
+                                let disk_gen = storage.read_generation()?;
+                                disk_gen != wallet.loaded_generation
+                            }
+                            ReloadPolicy::VoucherReconcile | ReloadPolicy::RollbackRecovery => true,
+                            ReloadPolicy::LockLatch => false,
                         }
-                        ReloadPolicy::VoucherReconcile | ReloadPolicy::RollbackRecovery => true,
-                    };
+                };
 
                 let reloaded_wallet = if should_reload {
                     let local_instance_id = wallet.local_instance_id.clone();
@@ -229,7 +239,7 @@ impl TransactionOrchestrator {
                                         },
                                     )
                                 }
-                                ReloadPolicy::IfGenerationMismatch => {
+                                ReloadPolicy::IfGenerationMismatch | ReloadPolicy::LockLatch => {
                                     crate::Error::App(crate::error::AppError::ReloadFailed {
                                         reason: e.to_string(),
                                     })
@@ -238,7 +248,10 @@ impl TransactionOrchestrator {
                         }
                     }
                 } else {
-                    if policy != ReloadPolicy::RollbackRecovery {
+                    if !matches!(
+                        policy,
+                        ReloadPolicy::RollbackRecovery | ReloadPolicy::LockLatch
+                    ) {
                         verify_loaded_or_raw_seal(storage, &auth, wallet)?;
                     }
                     None
@@ -411,7 +424,19 @@ impl TransactionOrchestrator {
                 value,
                 writes,
                 deletes,
-            } => (Ok(value), Some(CommitMode::CompanionOnly), writes, deletes),
+            } => {
+                // W8-#2: Under Seal V2 (voucher statuses are sealed), never seal a RAM-swept
+                // `current_wallet` (`needs_lifecycle_persist == true`) without also flushing
+                // `voucher_store.enc` to disk — promote atomically to `FullWallet(Normal)`.
+                let mode = if current_wallet.needs_lifecycle_persist {
+                    CommitMode::FullWallet(
+                        crate::storage::seal_service::SealTimestampPolicy::Normal,
+                    )
+                } else {
+                    CommitMode::CompanionOnly
+                };
+                (Ok(value), Some(mode), writes, deletes)
+            }
             TransactionOutcome::CommitAndReturnError(error) => (
                 Err(error),
                 Some(CommitMode::FullWallet(
@@ -797,7 +822,7 @@ impl TransactionOrchestrator {
             _guard,
             session_cache,
             base_access_mode,
-        } = Self::prepare(service, password, ReloadPolicy::IfGenerationMismatch, false)?;
+        } = Self::prepare(service, password, ReloadPolicy::LockLatch, false)?;
 
         let initial_gen = match storage.read_generation() {
             Ok(g) => g,
@@ -1190,9 +1215,9 @@ mod tests {
         );
         let profile_dir = dir.path().join(&profile.folder_name);
 
-        // Step 1: Unsealed extra file blocks TransactionOrchestrator, while explicit repair_integrity
-        // still succeeds when disk state and seal remain valid & unlocked (#6A).
-        let extra_path = profile_dir.join("manual_extra_item.txt");
+        // Step 1: Unsealed extra `.enc` file blocks TransactionOrchestrator, while explicit repair_integrity
+        // still succeeds when disk state and seal remain valid & unlocked (#6A, W8-#13d).
+        let extra_path = profile_dir.join("manual_extra_item.enc");
         std::fs::write(&extra_path, b"extra").unwrap();
         let mut closure_ran = false;
         let tx_err =

@@ -445,7 +445,9 @@ impl Wallet {
         }
 
         let amount_str = self.resolve_last_tx_spendable_amount(identity, &inst.voucher)?;
-        let amount = Decimal::from_str(&amount_str).ok()?;
+        let amount =
+            crate::services::voucher_validation::parse_canonical_decimal_amount(&amount_str)
+                .ok()?;
         if amount <= Decimal::ZERO {
             return None;
         }
@@ -504,7 +506,9 @@ impl Wallet {
             let entry = balances
                 .entry(asset_class)
                 .or_insert_with(|| (Decimal::zero(), voucher.voucher_standard.name.clone()));
-            entry.0 = entry.0.saturating_add(eval.amount);
+            entry.0 =
+                crate::services::voucher_validation::exact_add_nonneg_decimal(entry.0, eval.amount)
+                    .unwrap_or(Decimal::MAX);
         }
 
         balances
@@ -766,11 +770,15 @@ impl Wallet {
         >,
         recipient_geo: Option<&[String]>,
     ) -> Result<Vec<crate::wallet::coin_selection::RankedVoucher>, VoucherCoreError> {
-        let target = Decimal::from_str(target_amount).map_err(|e| {
-            crate::error::VoucherCoreError::Wallet(crate::error::WalletError::InvalidAmount {
-                reason: format!("Invalid target amount '{}': {}", target_amount, e),
-            })
-        })?;
+        let target =
+            crate::services::voucher_validation::parse_canonical_decimal_amount(target_amount)
+                .map_err(|e| {
+                    crate::error::VoucherCoreError::Wallet(
+                        crate::error::WalletError::InvalidAmount {
+                            reason: format!("Invalid target amount '{}': {}", target_amount, e),
+                        },
+                    )
+                })?;
         let ranked = crate::wallet::coin_selection::rank_vouchers_with_rules(
             self,
             identity,
@@ -822,11 +830,15 @@ impl Wallet {
         >,
         recipient_geo: Option<&[String]>,
     ) -> Result<crate::wallet::coin_selection::TransferPlan, VoucherCoreError> {
-        let target = Decimal::from_str(target_amount).map_err(|e| {
-            crate::error::VoucherCoreError::Wallet(crate::error::WalletError::InvalidAmount {
-                reason: format!("Invalid target amount '{}': {}", target_amount, e),
-            })
-        })?;
+        let target =
+            crate::services::voucher_validation::parse_canonical_decimal_amount(target_amount)
+                .map_err(|e| {
+                    crate::error::VoucherCoreError::Wallet(
+                        crate::error::WalletError::InvalidAmount {
+                            reason: format!("Invalid target amount '{}': {}", target_amount, e),
+                        },
+                    )
+                })?;
         let plan = crate::wallet::coin_selection::prepare_transfer_with_rules(
             self,
             identity,
@@ -926,7 +938,10 @@ impl Wallet {
                 .iter()
                 .any(|inst| matches!(inst.status, VoucherStatus::Quarantined { .. }));
             let voucher = &rep.voucher;
-            let nominal = Decimal::from_str(&voucher.nominal_value.amount).unwrap_or(Decimal::ZERO);
+            let nominal = crate::services::voucher_validation::parse_canonical_decimal_amount(
+                &voucher.nominal_value.amount,
+            )
+            .unwrap_or(Decimal::ZERO);
             let is_expired = voucher.is_expired(Some(now_rfc3339));
 
             // Deduplicate terminal outflow transactions across non-quarantined instances of the same voucher_id.
@@ -937,7 +952,11 @@ impl Wallet {
                 }
                 for tx in &inst.voucher.transactions {
                     if tx.t_type == "redeem" || tx.t_type == "claim" {
-                        if let Ok(amt) = Decimal::from_str(&tx.amount) {
+                        if let Ok(amt) =
+                            crate::services::voucher_validation::parse_canonical_decimal_amount(
+                                &tx.amount,
+                            )
+                        {
                             terminal_txs.entry(tx.t_id.as_str()).or_insert(amt);
                         }
                     }
@@ -946,7 +965,10 @@ impl Wallet {
             let redeemed_sum = terminal_txs
                 .values()
                 .copied()
-                .fold(Decimal::ZERO, |acc, v| acc.saturating_add(v));
+                .fold(Decimal::ZERO, |acc, v| {
+                    crate::services::voucher_validation::exact_add_nonneg_decimal(acc, v)
+                        .unwrap_or(Decimal::MAX)
+                });
             let is_fully_redeemed = nominal > Decimal::ZERO && redeemed_sum >= nominal;
 
             let creator_id_opt = voucher.creator_profile.id.as_deref().or_else(|| {
@@ -1165,11 +1187,15 @@ impl Wallet {
                     cp.name = entry.counterparty_name.clone();
                 }
 
+                let sat_add = |a: Decimal, b: Decimal| {
+                    crate::services::voucher_validation::exact_add_nonneg_decimal(a, b)
+                        .unwrap_or(Decimal::MAX)
+                };
                 match entry.direction {
                     EndorsementDirection::Given => {
-                        group.given_all = group.given_all.saturating_add(nominal);
+                        group.given_all = sat_add(group.given_all, nominal);
                         group.given_all_count += 1;
-                        cp.given_all = cp.given_all.saturating_add(nominal);
+                        cp.given_all = sat_add(cp.given_all, nominal);
                         cp.given_all_count += 1;
                     }
                     EndorsementDirection::Received => {
@@ -1177,10 +1203,10 @@ impl Wallet {
                             .received_all_voucher_ids
                             .insert(entry.voucher_id.clone())
                         {
-                            group.received_all = group.received_all.saturating_add(nominal);
+                            group.received_all = sat_add(group.received_all, nominal);
                             group.received_all_count += 1;
                         }
-                        cp.received_all = cp.received_all.saturating_add(nominal);
+                        cp.received_all = sat_add(cp.received_all, nominal);
                         cp.received_all_count += 1;
                     }
                 }
@@ -1189,9 +1215,9 @@ impl Wallet {
                     EndorsementStatus::Active => {
                         match entry.direction {
                             EndorsementDirection::Given => {
-                                group.given_active = group.given_active.saturating_add(nominal);
+                                group.given_active = sat_add(group.given_active, nominal);
                                 group.given_active_count += 1;
-                                cp.given_active = cp.given_active.saturating_add(nominal);
+                                cp.given_active = sat_add(cp.given_active, nominal);
                                 cp.given_active_count += 1;
                             }
                             EndorsementDirection::Received => {
@@ -1199,11 +1225,10 @@ impl Wallet {
                                     .received_active_voucher_ids
                                     .insert(entry.voucher_id.clone())
                                 {
-                                    group.received_active =
-                                        group.received_active.saturating_add(nominal);
+                                    group.received_active = sat_add(group.received_active, nominal);
                                     group.received_active_count += 1;
                                 }
-                                cp.received_active = cp.received_active.saturating_add(nominal);
+                                cp.received_active = sat_add(cp.received_active, nominal);
                                 cp.received_active_count += 1;
                             }
                         }

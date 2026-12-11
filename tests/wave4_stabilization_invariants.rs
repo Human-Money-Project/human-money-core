@@ -1457,8 +1457,10 @@ fn w4_05_record_intent_server_receipts_rolls_back_on_dual_qc_error() {
             ),
         ]
     };
-    // Wave-7 #2: Cross-QC equivocation (`keys[1]`) excludes `keys[1]` before `deduped`, returning
-    // its `EquivocationProof` without confirming the intent and keeping change blocked.
+    // Wave-8 #12a: Cross-QC equivocation (`keys[1]`) forms a proven Dual-QC on `target.slot`
+    // (`[keys[0], keys[1]]` on `[0xBB; 32]` vs `[keys[1], keys[2]]` on `target_eh`), so the
+    // intent escalates directly to `Conflicted`, returns `keys[1]`'s `EquivocationProof`, and
+    // quarantines/blocks change without ever confirming.
     let (term, proofs) = app
         .record_intent_server_receipts(
             &v0_lid,
@@ -1469,26 +1471,37 @@ fn w4_05_record_intent_server_receipts_rolls_back_on_dual_qc_error() {
             Some(pw),
         )
         .unwrap();
-    assert!(term.is_none());
+    assert!(
+        matches!(
+            term,
+            Some(human_money_core::models::l2_intent::IntentTerminalResolution::Conflicted { .. })
+        ),
+        "W8-#12a: proven Dual-QC must escalate intent to Conflicted, got {term:?}"
+    );
     assert_eq!(proofs.len(), 1);
     assert_eq!(
         proofs[0].receipt_a.lock_pub,
         keys[1].verifying_key().to_bytes()
     );
     assert!(
-        app.with_wallet(|w| w.profile.l2_send_intents[&v0_lid]
-            .terminal_resolution
-            .is_none())
-            .unwrap()
-    );
-    let change_err = app
-        .with_wallet(|w| w.assert_no_blocking_l2_intent(&change_lid))
+        app.with_wallet(|w| matches!(
+            w.profile.l2_send_intents[&v0_lid].terminal_resolution,
+            Some(human_money_core::models::l2_intent::IntentTerminalResolution::Conflicted { .. })
+        ))
         .unwrap()
-        .unwrap_err();
-    assert!(matches!(
-        change_err,
-        Error::Validation(ValidationError::SecurityViolation(_))
-    ));
+    );
+    let change_quarantined = app
+        .with_wallet(|w| {
+            matches!(
+                w.voucher_store.vouchers[&change_lid].status,
+                VoucherStatus::Quarantined { .. }
+            )
+        })
+        .unwrap();
+    assert!(
+        change_quarantined,
+        "W8-#12a: proven Dual-QC must quarantine change voucher"
+    );
     // Direct dual-QC insertion without pre-filtering still rejects with SecurityViolation.
     let mut direct_qcs = vec![mk_fake_qc()];
     let dual_err = human_money_core::services::l2_gateway::merge_quorum_certificates(

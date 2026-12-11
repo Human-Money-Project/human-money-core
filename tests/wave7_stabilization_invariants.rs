@@ -316,6 +316,7 @@ fn w7_01b_blocks_guarantor_removal_on_anchored_voucher() {
         w.remove_signature(&alice_id, &unanchored_lid, &g_id_1)
             .expect("unanchored guarantor removal baseline must succeed");
     }
+    alice.flush_wallet_and_seal_for_test(Some(pw)).unwrap();
 
     let (_m, _, aid, _) = mk_anchored_3(&mut alice, pw, b"w7-01b", 21, retain_q);
     let (anchored_v, anchored_lid) = mint_voucher(&mut alice, pw, Some(aid), "50");

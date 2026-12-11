@@ -407,7 +407,7 @@ fn s06_f6_storage_and_archive_reject_symlinks_oversized_and_bad_block_names() {
 fn s06_f7_auth_before_optional_read_empty_secret_rejection_and_reset_password_order() {
     let dir = tempdir().unwrap();
     let pw = "pw-s06-f7";
-    let mut storage = setup_initialized_storage(dir.path(), pw, "S06F7");
+    let storage = setup_initialized_storage(dir.path(), pw, "S06F7");
 
     let wrong = AuthMethod::Password("definitely-wrong-password");
 
@@ -463,19 +463,25 @@ fn s06_f7_auth_before_optional_read_empty_secret_rejection_and_reset_password_or
     ));
 
     // Reset password removes .secondary_auth.json AFTER updating profile.enc cleanly
-    storage
-        .enable_secondary_auth(
-            pw,
-            "sec-pin",
-            human_money_core::storage::SecondaryScope::DailyPay,
-            &ACTORS.alice.user_id,
-        )
-        .unwrap();
-    assert!(storage.has_secondary_slot());
-    storage
-        .reset_password(&ACTORS.alice, "new-pw-s06-f7")
-        .unwrap();
-    assert!(!storage.has_secondary_slot());
+    let dir_reset = tempdir().unwrap();
+    let (mut app, profile) =
+        setup_service_with_profile(dir_reset.path(), &ACTORS.alice, "S06F7R", pw);
+    app.enable_secondary_auth(
+        pw,
+        "sec-pin",
+        human_money_core::storage::SecondaryScope::DailyPay,
+    )
+    .unwrap();
+    app.logout();
+    let mut reset_storage = FileStorage::new(dir_reset.path().join(&profile.folder_name));
+    assert!(reset_storage.has_secondary_slot());
+    human_money_core::wallet::Wallet::reset_password(
+        &mut reset_storage,
+        &ACTORS.alice,
+        "new-pw-s06-f7",
+    )
+    .unwrap();
+    assert!(!reset_storage.has_secondary_slot());
 }
 
 #[test]

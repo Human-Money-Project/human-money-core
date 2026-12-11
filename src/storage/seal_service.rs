@@ -164,6 +164,25 @@ fn resolve_recovered_epoch_timestamps(
     Ok((now_str, seal_ts_str, pending))
 }
 
+#[derive(serde::Serialize)]
+struct SealedL2ProfileState<'a> {
+    l2_send_intents: &'a std::collections::HashMap<String, crate::models::l2_intent::L2SendIntent>,
+    l2_checkout_purchases:
+        &'a std::collections::HashMap<String, crate::app_service::checkout::CheckoutPurchase>,
+    l2_causal_outputs:
+        &'a std::collections::BTreeMap<String, humoco_proto::causal::CausalOutputProof>,
+    l2_anchor_manifests: &'a std::collections::BTreeMap<String, humoco_proto::AnchorManifest>,
+    l2_anchor_nonces: &'a std::collections::BTreeMap<String, String>,
+    l2_genesis_tickets: &'a std::collections::BTreeMap<String, Vec<humoco_proto::GenesisTicket>>,
+    l2_root_mig_sigs: &'a std::collections::BTreeMap<String, String>,
+    l2_quorum_certificates:
+        &'a std::collections::BTreeMap<String, Vec<humoco_proto::QuorumCertificate>>,
+    l2_finalized_hops: &'a std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, crate::models::profile::FinalizedHopEntry>,
+    >,
+}
+
 impl SealService {
     /// Calculates the SHA3-256 state hash over the canonical JSON representation
     /// of `own_fingerprints`.
@@ -174,24 +193,73 @@ impl SealService {
         Ok(get_hash(canonical.as_bytes()))
     }
 
-    /// Calculates the comprehensive Blake3 state hash binding
-    /// `(epoch, tx_nonce, voucher_merkle_root, own_fingerprints_hash)`.
+    /// Calculates the SHA3-256 hash over canonical JSON of `known_fingerprints` (W8-#2).
+    pub fn calculate_known_fingerprints_hash(
+        known_fingerprints: &crate::models::conflict::KnownFingerprints,
+    ) -> Result<String, Error> {
+        let canonical = to_canonical_json(known_fingerprints)?;
+        Ok(get_hash(canonical.as_bytes()))
+    }
+
+    /// Calculates the SHA3-256 hash over canonical JSON of sealed `proof_store` (W8-#2).
+    pub fn calculate_proof_store_hash(
+        proof_store: &crate::models::conflict::ProofStore,
+    ) -> Result<String, Error> {
+        let canonical = to_canonical_json(proof_store)?;
+        Ok(get_hash(canonical.as_bytes()))
+    }
+
+    /// Calculates the SHA3-256 hash over canonical JSON of all 9 sealed `profile.l2_*` fields
+    /// (W8-#2; strictly excludes non-sealed `gossip_cache` and `witness_proof_store` per Law 1).
+    pub fn calculate_l2_profile_hash(
+        profile: &crate::models::profile::UserProfile,
+    ) -> Result<String, Error> {
+        let view = SealedL2ProfileState {
+            l2_send_intents: &profile.l2_send_intents,
+            l2_checkout_purchases: &profile.l2_checkout_purchases,
+            l2_causal_outputs: &profile.l2_causal_outputs,
+            l2_anchor_manifests: &profile.l2_anchor_manifests,
+            l2_anchor_nonces: &profile.l2_anchor_nonces,
+            l2_genesis_tickets: &profile.l2_genesis_tickets,
+            l2_root_mig_sigs: &profile.l2_root_mig_sigs,
+            l2_quorum_certificates: &profile.l2_quorum_certificates,
+            l2_finalized_hops: &profile.l2_finalized_hops,
+        };
+        let canonical = to_canonical_json(&view)?;
+        Ok(get_hash(canonical.as_bytes()))
+    }
+
+    /// Calculates the comprehensive V2 Blake3 state hash (W8-#2) binding:
+    /// `(epoch, tx_nonce, voucher_merkle_root_v2, own_fingerprints_hash,
+    ///   known_fingerprints_hash, proof_store_hash, l2_profile_hash)`.
     pub fn calculate_comprehensive_state_hash(
         epoch: u64,
         tx_nonce: u64,
         voucher_merkle_root: &str,
         own_fingerprints_hash: &str,
+        known_fingerprints_hash: &str,
+        proof_store_hash: &str,
+        l2_profile_hash: &str,
     ) -> String {
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"HMC_WALLET_STATE_V1");
+        hasher.update(b"HMC_WALLET_STATE_V2");
         hasher.update(&epoch.to_le_bytes());
         hasher.update(&tx_nonce.to_le_bytes());
-        hasher.update(voucher_merkle_root.as_bytes());
-        hasher.update(own_fingerprints_hash.as_bytes());
+        for part in [
+            voucher_merkle_root,
+            own_fingerprints_hash,
+            known_fingerprints_hash,
+            proof_store_hash,
+            l2_profile_hash,
+        ] {
+            hasher.update(&(part.len() as u32).to_le_bytes());
+            hasher.update(part.as_bytes());
+        }
         hex::encode(hasher.finalize().as_bytes())
     }
 
-    fn wallet_comprehensive_state_hash(
+    /// Computes the full V2 comprehensive state hash directly from an in-memory `Wallet`.
+    pub fn calculate_wallet_state_hash(
         wallet: &Wallet,
         epoch: u64,
         tx_nonce: u64,
@@ -199,12 +267,59 @@ impl SealService {
         let merkle_root =
             crate::models::seal::calculate_voucher_merkle_root(&wallet.voucher_store.vouchers);
         let own_fp_hash = Self::calculate_state_hash(&wallet.own_fingerprints)?;
+        let known_fp_hash = Self::calculate_known_fingerprints_hash(&wallet.known_fingerprints)?;
+        let proof_store_hash = Self::calculate_proof_store_hash(&wallet.proof_store)?;
+        let l2_profile_hash = Self::calculate_l2_profile_hash(&wallet.profile)?;
         Ok(Self::calculate_comprehensive_state_hash(
             epoch,
             tx_nonce,
             &merkle_root,
             &own_fp_hash,
+            &known_fp_hash,
+            &proof_store_hash,
+            &l2_profile_hash,
         ))
+    }
+
+    fn wallet_comprehensive_state_hash(
+        wallet: &Wallet,
+        epoch: u64,
+        tx_nonce: u64,
+    ) -> Result<String, Error> {
+        Self::calculate_wallet_state_hash(wallet, epoch, tx_nonce)
+    }
+
+    /// Single canonical raw-disk state verifier (W8-#2): loads sealed wallet files directly from
+    /// disk (without running RAM expiration/protocol sweeps) and verifies their V2 comprehensive
+    /// hash matches `seal.payload.state_hash`.
+    pub(crate) fn verify_raw_disk_state_matches_seal(
+        storage: &FileStorage,
+        auth: &AuthMethod<'_>,
+        seal: &WalletSeal,
+    ) -> Result<(), Error> {
+        let (profile, voucher_store, _) = storage.load_wallet(auth)?;
+        let own_fingerprints = storage.load_own_fingerprints(auth)?;
+        let known_fingerprints = storage.load_known_fingerprints(auth)?;
+        let proof_store = storage.load_proofs(auth)?;
+        let merkle_root =
+            crate::models::seal::calculate_voucher_merkle_root(&voucher_store.vouchers);
+        let own_fp_hash = Self::calculate_state_hash(&own_fingerprints)?;
+        let known_fp_hash = Self::calculate_known_fingerprints_hash(&known_fingerprints)?;
+        let proof_store_hash = Self::calculate_proof_store_hash(&proof_store)?;
+        let l2_profile_hash = Self::calculate_l2_profile_hash(&profile)?;
+        let comp_hash = Self::calculate_comprehensive_state_hash(
+            seal.payload.epoch as u64,
+            seal.payload.tx_nonce,
+            &merkle_root,
+            &own_fp_hash,
+            &known_fp_hash,
+            &proof_store_hash,
+            &l2_profile_hash,
+        );
+        if seal.payload.state_hash != comp_hash {
+            return Err(Error::StateRollbackDetected);
+        }
+        Ok(())
     }
 
     fn save_seal_and_optional_integrity(

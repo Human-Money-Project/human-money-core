@@ -1181,6 +1181,25 @@ pub fn is_creator_redeem_for_recipient(voucher: &Voucher, recipient_user_id: &st
         && voucher.is_to_creator(recipient_user_id)
 }
 
+/// Returns `true` iff `voucher` is eligible for post-expiry settlement / L2 verification when
+/// received by `recipient_user_id`: either a creator courtesy `redeem`, OR a timely guarantor
+/// `claim` (full or partial, `transactions.len() >= 3`, `last_tx.t_time < valid_until`) addressed
+/// to a guarantor matching `recipient_user_id` (`#4`).
+pub fn is_post_expiry_settlement_eligible_for_recipient(
+    voucher: &Voucher,
+    recipient_user_id: &str,
+) -> bool {
+    if is_creator_redeem_for_recipient(voucher, recipient_user_id) {
+        return true;
+    }
+    voucher.transactions.len() >= 3
+        && voucher
+            .transactions
+            .last()
+            .is_some_and(|tx| tx.t_type == "claim" && !voucher.is_expired(Some(&tx.t_time)))
+        && voucher.is_guarantor_user_id(recipient_user_id)
+}
+
 /// Authoritative Layer-2 bucket retention cutoff in UTC milliseconds
 /// (`bucket_purge_after_secs(manifest.retain_until_quarter) * 1000`), matching Sync Lock server
 /// `410 retention_expired` windows. Falls back to `init.deletable_at` when no manifest exists.
@@ -1202,15 +1221,16 @@ pub fn l2_retention_deadline_ms(
 }
 
 /// Computes the L2/checkout deadline in UTC milliseconds for `voucher` when received by
-/// `recipient_user_id`: extends past `voucher.valid_until` strictly ONLY for L2-anchored
-/// creator courtesy `redeem`s.
+/// `recipient_user_id`: extends past `voucher.valid_until` (up to `min(retention, 180d courtesy)`)
+/// strictly ONLY for L2-anchored post-expiry settlements (creator courtesy `redeem`s and timely
+/// guarantor `claim`s so manual `force_accept` retains online L2 verification across the 180d window).
 pub fn compute_l2_deadline_ms(
     voucher: &Voucher,
     recipient_user_id: &str,
     manifest: Option<&AnchorManifest>,
 ) -> Result<u64, VoucherCoreError> {
     let valid_until_ms = crate::services::utils::parse_timestamp_ms(&voucher.valid_until)?;
-    if is_creator_redeem_for_recipient(voucher, recipient_user_id)
+    if is_post_expiry_settlement_eligible_for_recipient(voucher, recipient_user_id)
         && voucher.layer2_anchor.is_some()
         && manifest.is_some()
     {
@@ -1671,7 +1691,7 @@ pub fn merge_verified_voucher_l2_sidecars(
             dual_qc_conflict_detected = true;
             Vec::new()
         };
-    if has_cross_revision_quorum_conflict(&verified_slot_receipts, manifest) {
+    if find_cross_revision_quorum_conflict_slot(&verified_slot_receipts, manifest).is_some() {
         dual_qc_conflict_detected = true;
     }
 
@@ -2024,16 +2044,16 @@ pub fn verify_lock_entry_proof(
         let rms = lock_entry
             .root_mig_sig
             .ok_or_else(|| invalid_l2("depth == 0 LockEntry missing root_mig_sig"))?;
-        if let Some(cmp) = creator_mig_pub {
-            if !verify_root_mig_auth(
-                anchor_id,
-                &lock_entry.slot,
-                &lock_entry.sender_pubkey,
-                cmp,
-                &rms,
-            ) {
-                return Err(invalid_l2("root_mig_sig invalid for creator_mig_pub"));
-            }
+        let cmp = creator_mig_pub
+            .ok_or_else(|| invalid_l2("depth == 0 LockEntry requires verified creator_mig_pub"))?;
+        if !verify_root_mig_auth(
+            anchor_id,
+            &lock_entry.slot,
+            &lock_entry.sender_pubkey,
+            cmp,
+            &rms,
+        ) {
+            return Err(invalid_l2("root_mig_sig invalid for creator_mig_pub"));
         }
     }
 
@@ -2312,15 +2332,15 @@ pub fn verify_competing_causal_conflict(
         let rms = conflicting_entry
             .root_mig_sig
             .ok_or_else(|| invalid_l2("depth == 0 LockEntry missing root_mig_sig"))?;
-        if let Some(cmp) = creator_mig_pub
-            && !verify_root_mig_auth(
-                anchor_id,
-                &conflicting_entry.slot,
-                &conflicting_entry.sender_pubkey,
-                cmp,
-                &rms,
-            )
-        {
+        let cmp = creator_mig_pub
+            .ok_or_else(|| invalid_l2("depth == 0 LockEntry requires verified creator_mig_pub"))?;
+        if !verify_root_mig_auth(
+            anchor_id,
+            &conflicting_entry.slot,
+            &conflicting_entry.sender_pubkey,
+            cmp,
+            &rms,
+        ) {
             return Err(invalid_l2("root_mig_sig invalid for creator_mig_pub"));
         }
     } else {
@@ -2706,21 +2726,27 @@ pub fn filter_valid_genesis_tickets_for_voucher(
 
 /// Scans verified receipts across all manifest revisions for any `slot` that achieved
 /// quorum for two distinct `(child_lock, entry_hash)` pairs across active or historical revisions.
-fn has_cross_revision_quorum_conflict(
+pub(crate) fn find_cross_revision_quorum_conflict_slot(
     all_revision_receipts: &[LockReceipt],
     manifest: &AnchorManifest,
-) -> bool {
+) -> Option<[u8; 32]> {
     type RevBranchKey = (u64, [u8; 32], [u8; 32]);
     type RevBranchPubsMap =
         std::collections::HashMap<RevBranchKey, std::collections::HashSet<LockPubKey>>;
-    let mut by_slot_rev_branch: std::collections::HashMap<[u8; 32], RevBranchPubsMap> =
-        std::collections::HashMap::new();
+    let mut by_slot_rev_branch: std::collections::BTreeMap<[u8; 32], RevBranchPubsMap> =
+        std::collections::BTreeMap::new();
     for r in all_revision_receipts {
         if r.kind != LockReceiptKind::FirstWrite
             || r.write_seq == 0
             || r.recipient_nonce == [0u8; 32]
             || r.retain_until_quarter != manifest.retain_until_quarter
         {
+            continue;
+        }
+        let Ok(rev_comm) = manifest.committee_for_revision(r.manifest_revision) else {
+            continue;
+        };
+        if !rev_comm.contains(&r.lock_pub) {
             continue;
         }
         by_slot_rev_branch
@@ -2730,19 +2756,154 @@ fn has_cross_revision_quorum_conflict(
             .or_default()
             .insert(r.lock_pub);
     }
-    by_slot_rev_branch.into_values().any(|rev_branches| {
-        let mut distinct_quorum_pairs: std::collections::HashSet<([u8; 32], [u8; 32])> =
-            std::collections::HashSet::new();
-        for ((rev, child_lock, entry_hash), pubs) in rev_branches {
-            if let Ok(committee) = manifest.committee_for_revision(rev)
-                && (rev == manifest.revision || committee.threshold >= 2)
-                && pubs.len() >= usize::from(committee.threshold)
+    by_slot_rev_branch
+        .into_iter()
+        .find_map(|(slot, rev_branches)| {
+            let mut distinct_quorum_pairs: std::collections::HashSet<([u8; 32], [u8; 32])> =
+                std::collections::HashSet::new();
+            for ((rev, child_lock, entry_hash), pubs) in rev_branches {
+                if let Ok(committee) = manifest.committee_for_revision(rev)
+                    && (rev == manifest.revision || committee.threshold >= 2)
+                    && pubs.len() >= usize::from(committee.threshold)
+                {
+                    distinct_quorum_pairs.insert((child_lock, entry_hash));
+                }
+            }
+            (distinct_quorum_pairs.len() > 1).then_some(slot)
+        })
+}
+
+/// Trust-independent proven conflict detector shared by checkout (`#11b`) and intent receipt
+/// recording (`#12a`). Returns `Some((hop_idx, observed_child_lock, reason))`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn detect_proven_chain_conflict(
+    expected_hops: &[ExpectedHopLock],
+    manifest: &AnchorManifest,
+    init_del_ms: u64,
+    all_revision_receipts: &[LockReceipt],
+    already_finalized_hops: Option<&BTreeMap<String, crate::models::profile::FinalizedHopEntry>>,
+    excluded_pubs: &std::collections::HashSet<LockPubKey>,
+    include_active_conflict_quorum: bool,
+) -> Option<(usize, [u8; 32], String)> {
+    let expected_slots: std::collections::HashSet<[u8; 32]> =
+        expected_hops.iter().map(|h| h.slot).collect();
+    let chain_receipts: Vec<LockReceipt> = all_revision_receipts
+        .iter()
+        .filter(|r| expected_slots.contains(&r.slot))
+        .cloned()
+        .collect();
+
+    if let Some(conflict_slot) = find_cross_revision_quorum_conflict_slot(&chain_receipts, manifest)
+        && let Some(hop_idx) = expected_hops.iter().position(|h| h.slot == conflict_slot)
+    {
+        let observed_child = chain_receipts
+            .iter()
+            .find(|r| {
+                r.kind == LockReceiptKind::FirstWrite
+                    && r.slot == conflict_slot
+                    && (r.child_lock != expected_hops[hop_idx].child_lock
+                        || r.entry_hash != expected_hops[hop_idx].expected_entry_hash)
+            })
+            .map(|r| r.child_lock)
+            .unwrap_or(expected_hops[hop_idx].child_lock);
+        return Some((
+            hop_idx,
+            observed_child,
+            "competing quorum detected across manifest revisions during checkout".to_string(),
+        ));
+    }
+
+    for (hop_idx, hop) in expected_hops.iter().enumerate() {
+        let mut by_rev_branch: std::collections::HashMap<
+            (u64, [u8; 32], [u8; 32]),
+            std::collections::HashSet<LockPubKey>,
+        > = std::collections::HashMap::new();
+        for r in &chain_receipts {
+            if r.kind == LockReceiptKind::FirstWrite
+                && r.slot == hop.slot
+                && r.recipient_nonce != [0u8; 32]
+                && r.retain_until_quarter == manifest.retain_until_quarter
+                && retention_covers(init_del_ms, r.retain_until_quarter)
+                && manifest
+                    .committee_for_revision(r.manifest_revision)
+                    .is_ok_and(|c| c.contains(&r.lock_pub))
             {
-                distinct_quorum_pairs.insert((child_lock, entry_hash));
+                by_rev_branch
+                    .entry((r.manifest_revision, r.child_lock, r.entry_hash))
+                    .or_default()
+                    .insert(r.lock_pub);
             }
         }
-        distinct_quorum_pairs.len() > 1
-    })
+        for ((rev, child_lock, entry_hash), pubs) in by_rev_branch {
+            if let Ok(rev_comm) = manifest.committee_for_revision(rev)
+                && (rev == manifest.revision || rev_comm.threshold >= 2)
+                && pubs.len() >= usize::from(rev_comm.threshold)
+                && (child_lock != hop.child_lock || entry_hash != hop.expected_entry_hash)
+            {
+                return Some((
+                    hop_idx,
+                    child_lock,
+                    "competing quorum detected on voucher slot".to_string(),
+                ));
+            }
+        }
+    }
+
+    for (hop_idx, hop) in expected_hops.iter().enumerate() {
+        let slot_hex = hex::encode(hop.slot);
+        let expected_finalized = crate::models::profile::FinalizedHopEntry {
+            child_lock: hex::encode(hop.child_lock),
+            entry_hash: hex::encode(hop.expected_entry_hash),
+        };
+        if let Some(existing) = already_finalized_hops.and_then(|m| m.get(&slot_hex))
+            && *existing != expected_finalized
+        {
+            let observed = humoco_proto::types::decode_hex_fixed::<32>(&existing.child_lock)
+                .unwrap_or(hop.child_lock);
+            return Some((
+                hop_idx,
+                observed,
+                "hop mismatches locally Green-finalized entry_hash or child_lock".to_string(),
+            ));
+        }
+    }
+
+    if include_active_conflict_quorum && let Ok(committee) = manifest.committee() {
+        let threshold = usize::from(committee.threshold);
+        for (hop_idx, hop) in expected_hops.iter().enumerate() {
+            let mut conflict_pubs: std::collections::HashSet<LockPubKey> =
+                std::collections::HashSet::new();
+            let mut observed_child = hop.child_lock;
+            for r in all_revision_receipts {
+                if r.manifest_revision != manifest.revision
+                    || r.slot != hop.slot
+                    || excluded_pubs.contains(&r.lock_pub)
+                    || !committee.contains(&r.lock_pub)
+                    || r.retain_until_quarter != manifest.retain_until_quarter
+                    || !retention_covers(init_del_ms, r.retain_until_quarter)
+                {
+                    continue;
+                }
+                if r.kind == LockReceiptKind::ConflictSeen
+                    || r.child_lock != hop.child_lock
+                    || r.entry_hash != hop.expected_entry_hash
+                {
+                    if conflict_pubs.insert(r.lock_pub) {
+                        observed_child = r.child_lock;
+                    }
+                }
+            }
+            if conflict_pubs.len() >= threshold {
+                return Some((
+                    hop_idx,
+                    observed_child,
+                    "quorum of conflict receipts detected on voucher slot".to_string(),
+                ));
+            }
+        }
+    }
+
+    None
 }
 
 /// Collects one verified [`EquivocationProof`] per server `LockPubKey` that equivocated on
@@ -3005,6 +3166,7 @@ pub fn evaluate_voucher_chain_checkout(
         policy,
         None,
     )
+    .0
 }
 
 /// Variant of [`evaluate_voucher_chain_checkout`] accepting caller-supplied bucket-scoped
@@ -3032,6 +3194,7 @@ pub fn evaluate_voucher_chain_checkout_with_excluded(
         policy,
         extra_excluded_pubs,
     )
+    .0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3045,104 +3208,99 @@ pub(crate) fn evaluate_voucher_chain_checkout_with_nonce(
     competing_entries: &[LockEntry],
     policy: CheckoutTrustPolicy<'_>,
     extra_excluded_pubs: Option<&std::collections::HashSet<LockPubKey>>,
-) -> L2ProcessingOutcome {
+) -> (L2ProcessingOutcome, Option<usize>) {
     let Some(anchor_id) = voucher.layer2_anchor else {
-        return L2ProcessingOutcome::OfflineOnly;
+        return (L2ProcessingOutcome::OfflineOnly, None);
     };
     let chain_report = match validate_external_manifest(&anchor_id, manifest, Some(voucher)) {
         Ok(report) => report,
         Err(err) => {
-            return L2ProcessingOutcome::Quarantined {
-                reason: err.to_string(),
-            };
+            return (
+                L2ProcessingOutcome::Quarantined {
+                    reason: err.to_string(),
+                },
+                None,
+            );
         }
     };
     let Ok(committee) = manifest.committee() else {
-        return L2ProcessingOutcome::Quarantined {
-            reason: "invalid AnchorManifest committee".to_string(),
-        };
+        return (
+            L2ProcessingOutcome::Quarantined {
+                reason: "invalid AnchorManifest committee".to_string(),
+            },
+            None,
+        );
     };
     let Some(init_del_str) = voucher
         .transactions
         .first()
         .and_then(|t| t.deletable_at.as_deref())
     else {
-        return L2ProcessingOutcome::Quarantined {
-            reason: "init transaction missing deletable_at".to_string(),
-        };
+        return (
+            L2ProcessingOutcome::Quarantined {
+                reason: "init transaction missing deletable_at".to_string(),
+            },
+            None,
+        );
     };
     let Ok(init_del_ms) = crate::services::utils::parse_timestamp_ms(init_del_str) else {
-        return L2ProcessingOutcome::Quarantined {
-            reason: "invalid init.deletable_at timestamp".to_string(),
-        };
+        return (
+            L2ProcessingOutcome::Quarantined {
+                reason: "invalid init.deletable_at timestamp".to_string(),
+            },
+            None,
+        );
     };
     if expected_recipient_nonce.is_some_and(|n| *n == [0u8; 32]) {
-        return L2ProcessingOutcome::Yellow {
-            reason: "missing non-zero recipient_nonce".to_string(),
-        };
+        return (
+            L2ProcessingOutcome::Yellow {
+                reason: "missing non-zero recipient_nonce".to_string(),
+            },
+            None,
+        );
     }
 
     let (ordered_hops, hop_expected_child) = match build_hop_expected_child_map(voucher, &anchor_id)
     {
         Ok(res) => res,
-        Err(reason) => return L2ProcessingOutcome::Quarantined { reason },
+        Err(reason) => return (L2ProcessingOutcome::Quarantined { reason }, None),
     };
     if expected_hops.is_empty() || expected_hops.len() != ordered_hops.len() {
-        return L2ProcessingOutcome::Quarantined {
-            reason: "expected_hops length mismatches voucher transaction chain".to_string(),
-        };
+        return (
+            L2ProcessingOutcome::Quarantined {
+                reason: "expected_hops length mismatches voucher transaction chain".to_string(),
+            },
+            None,
+        );
     }
     for (hop, &(exp_slot, exp_child)) in expected_hops.iter().zip(ordered_hops.iter()) {
         if hop.slot != exp_slot || hop.child_lock != exp_child {
-            return L2ProcessingOutcome::Quarantined {
-                reason: "expected_hops slot/child_lock mismatches voucher transaction chain"
-                    .to_string(),
-            };
+            return (
+                L2ProcessingOutcome::Quarantined {
+                    reason: "expected_hops slot/child_lock mismatches voucher transaction chain"
+                        .to_string(),
+                },
+                None,
+            );
         }
     }
 
     let all_revision_receipts =
         filter_verified_all_revision_receipts(receipts, manifest, &anchor_id, &hop_expected_child);
-    if has_cross_revision_quorum_conflict(&all_revision_receipts, manifest) {
-        return L2ProcessingOutcome::Quarantined {
-            reason: "competing quorum detected across manifest revisions during checkout"
-                .to_string(),
-        };
-    }
-
-    // DESIGN INTENT (#14): Single-slot checkout compares entries on each hop's derived `slot`
-    // without maintaining a cross-slot post-rotation conflict index (KISS).
-    // Check Dual-QC or competing-branch quorum on ANY voucher slot across active/historical revisions
-    // BEFORE per-server Byzantine exclusion.
-    for hop in expected_hops {
-        let mut by_rev_branch: std::collections::HashMap<
-            (u64, [u8; 32], [u8; 32]),
-            std::collections::HashSet<LockPubKey>,
-        > = std::collections::HashMap::new();
-        for r in &all_revision_receipts {
-            if r.kind == LockReceiptKind::FirstWrite
-                && r.slot == hop.slot
-                && r.recipient_nonce != [0u8; 32]
-                && r.retain_until_quarter == manifest.retain_until_quarter
-                && retention_covers(init_del_ms, r.retain_until_quarter)
-            {
-                by_rev_branch
-                    .entry((r.manifest_revision, r.child_lock, r.entry_hash))
-                    .or_default()
-                    .insert(r.lock_pub);
-            }
-        }
-        for ((rev, child_lock, entry_hash), pubs) in by_rev_branch {
-            if let Ok(rev_comm) = manifest.committee_for_revision(rev)
-                && (rev == manifest.revision || rev_comm.threshold >= 2)
-                && pubs.len() >= usize::from(rev_comm.threshold)
-                && (child_lock != hop.child_lock || entry_hash != hop.expected_entry_hash)
-            {
-                return L2ProcessingOutcome::Quarantined {
-                    reason: "competing quorum detected on voucher slot".to_string(),
-                };
-            }
-        }
+    let empty_excluded = std::collections::HashSet::new();
+    if let Some((conflict_hop_idx, _, reason)) = detect_proven_chain_conflict(
+        expected_hops,
+        manifest,
+        init_del_ms,
+        &all_revision_receipts,
+        already_finalized_hops,
+        &empty_excluded,
+        false,
+    ) {
+        return (
+            L2ProcessingOutcome::Quarantined { reason },
+            Some(conflict_hop_idx),
+        );
     }
 
     let active_receipts: Vec<LockReceipt> = all_revision_receipts
@@ -3189,17 +3347,25 @@ pub(crate) fn evaluate_voucher_chain_checkout_with_nonce(
     for cert in &manifest.migration_chain {
         let prev_rev = cert.proposal.from_rev;
         let Some(prev_idx) = usize::try_from(prev_rev.saturating_sub(1)).ok() else {
-            return L2ProcessingOutcome::Quarantined {
-                reason: "historical committee revision overflow".to_string(),
-            };
+            return (
+                L2ProcessingOutcome::Quarantined {
+                    reason: "historical committee revision overflow".to_string(),
+                },
+                None,
+            );
         };
         let (Some(prev_comm), Ok(prev_servers)) = (
             chain_report.historical_committees.get(prev_idx),
             manifest.servers_for_revision(prev_rev),
         ) else {
-            return L2ProcessingOutcome::Quarantined {
-                reason: format!("missing verified committee for historical revision {prev_rev}"),
-            };
+            return (
+                L2ProcessingOutcome::Quarantined {
+                    reason: format!(
+                        "missing verified committee for historical revision {prev_rev}"
+                    ),
+                },
+                None,
+            );
         };
         let prev_trusted_set: std::collections::HashSet<LockPubKey> =
             effective_trusted_servers_for_entries(voucher, prev_servers, effective_policy)
@@ -3240,10 +3406,13 @@ pub(crate) fn evaluate_voucher_chain_checkout_with_nonce(
         if let Some(existing) = already_finalized_hops.and_then(|m| m.get(&slot_hex))
             && *existing != expected_finalized
         {
-            return L2ProcessingOutcome::Quarantined {
-                reason: "hop mismatches locally Green-finalized entry_hash or child_lock"
-                    .to_string(),
-            };
+            return (
+                L2ProcessingOutcome::Quarantined {
+                    reason: "hop mismatches locally Green-finalized entry_hash or child_lock"
+                        .to_string(),
+                },
+                Some(idx),
+            );
         }
 
         let hop_ds_tag = voucher
@@ -3309,10 +3478,14 @@ pub(crate) fn evaluate_voucher_chain_checkout_with_nonce(
 
         if is_target {
             if has_verified_competing_entry || has_trusted_or_quorum_conflict {
-                return L2ProcessingOutcome::Quarantined {
-                    reason: "ConflictSeen, equivocation, wrong child_lock, or retention violation"
-                        .to_string(),
-                };
+                return (
+                    L2ProcessingOutcome::Quarantined {
+                        reason:
+                            "ConflictSeen, equivocation, wrong child_lock, or retention violation"
+                                .to_string(),
+                    },
+                    Some(idx),
+                );
             }
             if !hop_passes_green {
                 yellow_reason.get_or_insert_with(|| {
@@ -3331,10 +3504,14 @@ pub(crate) fn evaluate_voucher_chain_checkout_with_nonce(
             // the active revision achieves full Green-Rule for `expected_entry_hash`.
             if !hop_passes_green && (has_verified_competing_entry || has_trusted_or_quorum_conflict)
             {
-                return L2ProcessingOutcome::Quarantined {
-                    reason: "ConflictSeen, equivocation, wrong child_lock, or retention violation"
-                        .to_string(),
-                };
+                return (
+                    L2ProcessingOutcome::Quarantined {
+                        reason:
+                            "ConflictSeen, equivocation, wrong child_lock, or retention violation"
+                                .to_string(),
+                    },
+                    Some(idx),
+                );
             }
             if !hop_passes_green {
                 yellow_reason.get_or_insert_with(|| {
@@ -3360,24 +3537,30 @@ pub(crate) fn evaluate_voucher_chain_checkout_with_nonce(
             manifest.retain_until_quarter,
             manifest.revision,
         ) {
-            return L2ProcessingOutcome::Quarantined {
-                reason: format!("QuorumCertificate verification failed: {err}"),
-            };
+            return (
+                L2ProcessingOutcome::Quarantined {
+                    reason: format!("QuorumCertificate verification failed: {err}"),
+                },
+                Some(idx),
+            );
         }
         confirmed_hop_qcs.push(qc);
     }
 
     if let Some(reason) = yellow_reason {
-        return L2ProcessingOutcome::Yellow { reason };
+        return (L2ProcessingOutcome::Yellow { reason }, None);
     }
 
     // Place target hop QC first (canonical tip priority) and cap to MAX_QUORUM_CERTIFICATES_PER_VOUCHER.
     confirmed_hop_qcs.reverse();
     confirmed_hop_qcs
         .truncate(crate::services::bundle_processor::MAX_QUORUM_CERTIFICATES_PER_VOUCHER);
-    L2ProcessingOutcome::Confirmed {
-        quorum_certificates: confirmed_hop_qcs,
-    }
+    (
+        L2ProcessingOutcome::Confirmed {
+            quorum_certificates: confirmed_hop_qcs,
+        },
+        None,
+    )
 }
 
 #[cfg(test)]

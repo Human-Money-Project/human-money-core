@@ -572,7 +572,7 @@ impl Wallet {
             changed = true;
         }
 
-        let eff_committee = effective_manifest.committee().map_err(invalid)?;
+        let _eff_committee = effective_manifest.committee().map_err(invalid)?;
 
         for purchase in self.profile.l2_checkout_purchases.values_mut() {
             if !purchase.completed {
@@ -604,35 +604,8 @@ impl Wallet {
         let cached_tickets = self.profile.l2_genesis_tickets.get(&anchor_hex).cloned();
         for intent in self.profile.l2_send_intents.values_mut() {
             if intent.terminal_resolution.is_none() && intent.anchor_id == anchor_id {
-                match AnchorManifest::merge_verified_pair(
-                    &anchor_id,
-                    Some(&intent.manifest),
-                    Some(&effective_manifest),
-                ) {
-                    Ok(Some(merged)) => {
-                        if merged != intent.manifest {
-                            if merged.revision != intent.manifest.revision {
-                                intent.collected_receipts.retain(|r| {
-                                    eff_committee.contains(&r.lock_pub)
-                                        && r.manifest_revision == merged.revision
-                                        && r.retain_until_quarter == merged.retain_until_quarter
-                                });
-                                intent.mismatched_first_write_receipts.retain(|r| {
-                                    eff_committee.contains(&r.lock_pub)
-                                        && r.manifest_revision == merged.revision
-                                        && r.retain_until_quarter == merged.retain_until_quarter
-                                });
-                            }
-                            intent.manifest = merged;
-                            changed = true;
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(reason) => {
-                        return Err(invalid(&format!(
-                            "Conflicting AnchorManifest on send intent: {reason}"
-                        )));
-                    }
+                if Self::sync_unresolved_intent_manifest(intent, &effective_manifest)? {
+                    changed = true;
                 }
                 if let Some(ref tickets) = cached_tickets {
                     for t in tickets {
@@ -668,5 +641,49 @@ impl Wallet {
         }
 
         Ok(changed)
+    }
+
+    /// Canonical single manifest-sync helper for unresolved `L2SendIntent`s (`#12b`).
+    /// Preserves already-`Confirmed` intents' historical receipts untouched while keeping
+    /// unresolved intents' receipts (including `conflict_seen_receipts`) pruned to the active rev.
+    pub(crate) fn sync_unresolved_intent_manifest(
+        intent: &mut L2SendIntent,
+        incoming: &AnchorManifest,
+    ) -> Result<bool, crate::error::VoucherCoreError> {
+        if intent.terminal_resolution.is_some() {
+            return Ok(false);
+        }
+        let merged = match AnchorManifest::merge_verified_pair(
+            &intent.anchor_id,
+            Some(&intent.manifest),
+            Some(incoming),
+        ) {
+            Ok(Some(m)) => m,
+            Ok(None) => return Ok(false),
+            Err(reason) => {
+                return Err(crate::error::VoucherCoreError::Validation(
+                    crate::error::ValidationError::InvalidTransaction(format!(
+                        "Conflicting AnchorManifest on send intent: {reason}"
+                    )),
+                ));
+            }
+        };
+        if merged == intent.manifest {
+            return Ok(false);
+        }
+        if merged.revision != intent.manifest.revision
+            && let Ok(eff_committee) = merged.committee()
+        {
+            let retain_fn = |r: &humoco_proto::LockReceipt| {
+                eff_committee.contains(&r.lock_pub)
+                    && r.manifest_revision == merged.revision
+                    && r.retain_until_quarter == merged.retain_until_quarter
+            };
+            intent.collected_receipts.retain(retain_fn);
+            intent.mismatched_first_write_receipts.retain(retain_fn);
+            intent.conflict_seen_receipts.retain(retain_fn);
+        }
+        intent.manifest = merged;
+        Ok(true)
     }
 }

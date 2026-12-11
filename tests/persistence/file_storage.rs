@@ -166,8 +166,7 @@ fn test_password_recovery_and_reset_with_data() {
 
     // 3. Reset password.
     let new_password = "my-new-strong-password-456";
-    storage
-        .reset_password(identity, new_password)
+    Wallet::reset_password(&mut storage, identity, new_password)
         .expect("Password reset should succeed");
 
     // 4. Verification after reset.
@@ -340,8 +339,7 @@ fn test_empty_password_handling() {
             &AuthMethod::Password("a-real-password"),
         )
         .expect("Saving with a real password should succeed");
-    storage
-        .reset_password(identity, empty_password)
+    Wallet::reset_password(&mut storage, identity, empty_password)
         .expect_err("Resetting the password to empty must be rejected");
 
     // Loading with the still-valid password keeps working.

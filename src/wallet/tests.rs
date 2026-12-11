@@ -1281,6 +1281,7 @@ fn test_prefixed_user_ids_rejected_at_transfer_claim_and_container_boundaries() 
                 None,
                 None,
                 L2TransferMode::Offline,
+                None,
             )
             .unwrap_err();
         assert!(

@@ -78,6 +78,9 @@ mod tests {
             .known_fingerprints
             .local_history
             .insert("expired_local_key".to_string(), vec![expired_local_fp]);
+        service
+            .flush_wallet_and_seal_for_test(Some("password"))
+            .unwrap();
 
         let report = service.run_storage_cleanup(Some("password")).unwrap();
         let wallet_state = service.get_unlocked_mut_for_test().0;

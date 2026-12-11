@@ -12,9 +12,56 @@ use rust_decimal::Decimal;
 
 impl Wallet {
     /// Creates a guarantor claim (`t_type = "claim"`) bundle for `amount_to_claim` addressed to
-    /// `guarantor_id`, automatically performing an L1 split when `amount_to_claim < spendable_balance`.
+    /// `guarantor_id`, automatically performing an L1 split when `amount_to_claim < spendable_balance`,
+    /// and archives all transferred/split states strictly after the wallet state commits (`#13c`).
     #[allow(clippy::too_many_arguments)]
     pub fn execute_guarantor_claim(
+        &mut self,
+        identity: &UserIdentity,
+        standard_definition: &VoucherStandardDefinition,
+        local_instance_id: &str,
+        guarantor_id: &str,
+        amount_to_claim: &str,
+        use_privacy_mode: Option<bool>,
+        notes: Option<String>,
+        mode: L2TransferMode,
+        archive: Option<&crate::FileVoucherArchive>,
+    ) -> Result<
+        (
+            CreateBundleResult,
+            Option<crate::models::l2_intent::L2SendIntent>,
+        ),
+        VoucherCoreError,
+    > {
+        let (mut res, staged_intent, states_to_archive) = self
+            .execute_guarantor_claim_deferring_archive(
+                identity,
+                standard_definition,
+                local_instance_id,
+                guarantor_id,
+                amount_to_claim,
+                use_privacy_mode,
+                notes,
+                mode,
+            )?;
+        if archive.is_some() {
+            let mut defs = std::collections::HashMap::new();
+            defs.insert(
+                standard_definition.immutable.identity.uuid.clone(),
+                standard_definition.clone(),
+            );
+            res.forensic_archive_incomplete = Self::archive_transferred_states(
+                archive,
+                &states_to_archive,
+                &identity.user_id,
+                &defs,
+            );
+        }
+        Ok((res, staged_intent))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_guarantor_claim_deferring_archive(
         &mut self,
         identity: &UserIdentity,
         standard_definition: &VoucherStandardDefinition,
@@ -28,6 +75,7 @@ impl Wallet {
         (
             CreateBundleResult,
             Option<crate::models::l2_intent::L2SendIntent>,
+            Vec<Voucher>,
         ),
         VoucherCoreError,
     > {
@@ -77,13 +125,15 @@ impl Wallet {
             standard_definition,
             Some(&revealed_pub_hash),
         )?;
-        let claim_dec =
-            crate::services::voucher_validation::parse_canonical_decimal_amount(amount_to_claim)
-                .map_err(|e| {
-                    crate::Error::Wallet(crate::error::WalletError::InvalidAmount {
-                        reason: e.to_string(),
-                    })
-                })?;
+        let claim_dec = crate::services::voucher_validation::parse_and_validate_standard_amount(
+            amount_to_claim,
+            standard_definition.immutable.features.amount_decimal_places as u32,
+        )
+        .map_err(|e| {
+            crate::Error::Wallet(crate::error::WalletError::InvalidAmount {
+                reason: e.to_string(),
+            })
+        })?;
         if claim_dec <= Decimal::ZERO {
             return Err(crate::Error::Wallet(
                 crate::error::WalletError::InvariantViolation {
@@ -161,7 +211,9 @@ impl Wallet {
             Ok(())
         };
 
-        let (claim_voucher, claim_local_id, change_local_id_opt) = if claim_dec == spendable {
+        let (claim_voucher, claim_local_id, change_local_id_opt, states_to_archive) = if claim_dec
+            == spendable
+        {
             let (claimed, _) = voucher_to_spend.create_claim_transaction_monotonic(
                 standard_definition,
                 &identity.user_id,
@@ -178,7 +230,8 @@ impl Wallet {
                 claimed.clone(),
                 VoucherStatus::Archived,
             );
-            (claimed, claim_local_id, None)
+            let states = vec![claimed.clone()];
+            (claimed, claim_local_id, None, states)
         } else {
             let (split_voucher, split_secrets) = voucher_to_spend.create_transaction_monotonic(
                 standard_definition,
@@ -224,7 +277,8 @@ impl Wallet {
                 claimed.clone(),
                 VoucherStatus::Archived,
             );
-            (claimed, claim_local_id, Some(change_local_id))
+            let states = vec![split_voucher, claimed.clone()];
+            (claimed, claim_local_id, Some(change_local_id), states)
         };
 
         let staged_intent = match mode {
@@ -310,6 +364,7 @@ impl Wallet {
                 skipped_l2_past_retention: false,
             },
             staged_intent,
+            states_to_archive,
         ))
     }
 }
@@ -806,6 +861,7 @@ mod block_3d1_tests {
                 None,
                 None,
                 L2TransferMode::Offline,
+                None,
             )
             .unwrap();
         let mut reg = StandardRegistry::new();
@@ -911,6 +967,7 @@ mod block_3d1_tests {
                 None,
                 None,
                 L2TransferMode::Offline,
+                None,
             )
             .unwrap_err();
         assert!(
@@ -960,6 +1017,7 @@ mod block_3d1_tests {
                 None,
                 None,
                 L2TransferMode::Offline,
+                None,
             )
             .unwrap_err();
         assert!(

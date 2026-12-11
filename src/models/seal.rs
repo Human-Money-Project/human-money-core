@@ -691,6 +691,92 @@ pub enum SealLockReason {
 }
 
 impl SealLockReason {
+    /// Strict monotonic lockdown severity rank (W8-#13a):
+    /// `ForkDetected (1) < SupersededByHandover (2) < ConcurrentCloneDetected (3)`.
+    pub fn severity(&self) -> u8 {
+        match self {
+            Self::ForkDetected => 1,
+            Self::SupersededByHandover { .. } => 2,
+            Self::ConcurrentCloneDetected { .. } => 3,
+        }
+    }
+
+    /// Monotonically combines an existing lock reason with an incoming lock reason so hard
+    /// locks (`SupersededByHandover`, `ConcurrentCloneDetected`) can never be downgraded to
+    /// `ForkDetected` (or lower handover epoch).
+    pub fn escalate(existing: Option<Self>, incoming: Self) -> Self {
+        let Some(curr) = existing else {
+            return incoming;
+        };
+        if incoming.severity() > curr.severity() {
+            return incoming;
+        }
+        if incoming.severity() < curr.severity() {
+            return curr;
+        }
+        match (curr, incoming) {
+            (
+                Self::SupersededByHandover {
+                    target_epoch: curr_epoch,
+                    is_seed_recovery: curr_seed,
+                    detected_at: curr_at,
+                },
+                Self::SupersededByHandover {
+                    target_epoch: inc_epoch,
+                    is_seed_recovery: inc_seed,
+                    detected_at: inc_at,
+                },
+            ) => {
+                if inc_epoch > curr_epoch {
+                    Self::SupersededByHandover {
+                        target_epoch: inc_epoch,
+                        is_seed_recovery: inc_seed,
+                        detected_at: inc_at,
+                    }
+                } else if inc_epoch == curr_epoch {
+                    Self::SupersededByHandover {
+                        target_epoch: curr_epoch,
+                        is_seed_recovery: curr_seed || inc_seed,
+                        detected_at: curr_at,
+                    }
+                } else {
+                    Self::SupersededByHandover {
+                        target_epoch: curr_epoch,
+                        is_seed_recovery: curr_seed,
+                        detected_at: curr_at,
+                    }
+                }
+            }
+            (curr, _) => curr,
+        }
+    }
+
+    /// Returns `true` iff replacing `current` with `candidate` would strictly weaken the lock
+    /// (lower severity, lower `SupersededByHandover.target_epoch`, or clearing `is_seed_recovery`).
+    pub(crate) fn would_downgrade(current: &Self, candidate: Option<&Self>) -> bool {
+        let Some(cand) = candidate else {
+            return true;
+        };
+        if cand.severity() != current.severity() {
+            return cand.severity() < current.severity();
+        }
+        match (current, cand) {
+            (
+                Self::SupersededByHandover {
+                    target_epoch: cur_ep,
+                    is_seed_recovery: cur_seed,
+                    ..
+                },
+                Self::SupersededByHandover {
+                    target_epoch: cand_ep,
+                    is_seed_recovery: cand_seed,
+                    ..
+                },
+            ) => cand_ep < cur_ep || (cand_ep == cur_ep && *cur_seed && !*cand_seed),
+            _ => false,
+        }
+    }
+
     /// Maps a persistent seal lock reason to the corresponding public [`crate::Error`].
     pub fn to_error(&self) -> crate::Error {
         match self {
@@ -866,21 +952,16 @@ pub fn seal_state_hash_bytes(state_hash: &str) -> [u8; 32] {
     *blake3::hash(state_hash.as_bytes()).as_bytes()
 }
 
-/// Calculates the Merkle root of all active (non-archived) vouchers in the wallet.
+/// Calculates the V2 Merkle root over ALL voucher instances in the wallet (including `Archived`,
+/// W8-#2) binding `(voucher_id, current_leaf_tx_id, canonical_status_json)` per instance.
 ///
-/// Hashes `(voucher_id || current_leaf_hash)` for each non-archived voucher with
-/// length prefixes, sorts them lexicographically, and hashes them with the count.
+/// Sorting the 32-byte leaves lexicographically and hashing them with the leaf count commits
+/// deterministically to both voucher chains and their exact lifecycle/quarantine/archive statuses.
 pub fn calculate_voucher_merkle_root(
     vouchers: &std::collections::HashMap<String, crate::models::voucher::VoucherInstance>,
 ) -> String {
-    let mut leaf_hashes: Vec<[u8; 32]> = Vec::new();
+    let mut leaf_hashes: Vec<[u8; 32]> = Vec::with_capacity(vouchers.len());
     for instance in vouchers.values() {
-        if matches!(
-            instance.status,
-            crate::wallet::instance::VoucherStatus::Archived
-        ) {
-            continue;
-        }
         let voucher_id = &instance.voucher.voucher_id;
         let leaf_tx_hash = instance
             .voucher
@@ -888,12 +969,16 @@ pub fn calculate_voucher_merkle_root(
             .last()
             .map(|t| t.t_id.as_str())
             .unwrap_or("");
+        let status_json =
+            to_canonical_json(&instance.status).expect("VoucherStatus serialization is infallible");
         let mut h = blake3::Hasher::new();
-        h.update(b"HMC_VOUCHER_LEAF_V1");
+        h.update(b"HMC_VOUCHER_LEAF_V2");
         h.update(&(voucher_id.len() as u32).to_le_bytes());
         h.update(voucher_id.as_bytes());
         h.update(&(leaf_tx_hash.len() as u32).to_le_bytes());
         h.update(leaf_tx_hash.as_bytes());
+        h.update(&(status_json.len() as u32).to_le_bytes());
+        h.update(status_json.as_bytes());
         leaf_hashes.push(*h.finalize().as_bytes());
     }
 

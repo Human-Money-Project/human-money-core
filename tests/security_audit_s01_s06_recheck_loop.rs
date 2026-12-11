@@ -2036,6 +2036,7 @@ fn s04_r3_guarantor_claim_locked_until_monotonic_split_claim_time_and_standard_n
             Some(false),
             None,
             L2TransferMode::Offline,
+            None,
         )
         .expect_err("Future-dated voucher must be rejected by execute_guarantor_claim");
     assert!(
@@ -2067,6 +2068,7 @@ fn s04_r3_guarantor_claim_locked_until_monotonic_split_claim_time_and_standard_n
             Some(false),
             None,
             L2TransferMode::Offline,
+            None,
         )
         .unwrap();
     set_mock_time(None);
@@ -2764,6 +2766,7 @@ mod open_points_and_removals {
                 Some(false),
                 None,
                 L2TransferMode::Offline,
+                None,
             )
             .unwrap();
         let opened_claim = open_and_verify_bundle(&ACTORS.bob.identity, &claim_res.bundle_bytes)
@@ -3107,6 +3110,7 @@ mod open_points_and_removals {
                 Some(false),
                 None,
                 L2TransferMode::Offline,
+                None,
             )
             .expect("P2-OP-01: Public partial guarantor claim must succeed");
         let opened_pub_claim =

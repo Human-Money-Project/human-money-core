@@ -504,21 +504,49 @@ impl ValidationPipeline {
                 .into());
             }
 
+            // #16 & Wave-8 #4: Receive-side async transit tolerance (72h).
+            const RECEIVE_FIREWALL_TRANSIT_TOLERANCE_SECONDS: i64 = 72 * 3600;
+
             let is_valid_courtesy_redeem = last_tx.t_type == "redeem"
                 && voucher.is_to_creator(own_user_id)
                 && !voucher.is_past_courtesy_redeem_grace(None);
+            let is_timely_guarantor_claim = voucher
+                .is_incoming_guarantor_claim_for(own_user_id, &bundle.sender_id)
+                && crate::services::l2_gateway::is_post_expiry_settlement_eligible_for_recipient(
+                    voucher,
+                    own_user_id,
+                )
+                && !voucher.is_past_courtesy_redeem_grace(None);
+
             if voucher.is_expired(None) && !is_valid_courtesy_redeem {
-                return Err(ValidationError::VoucherExpired {
-                    valid_until: voucher.valid_until.clone(),
-                    tx_time: last_tx.t_time.clone(),
+                if is_timely_guarantor_claim {
+                    let within_auto_grace =
+                        chrono::DateTime::parse_from_rfc3339(&voucher.valid_until)
+                            .ok()
+                            .and_then(|vu| {
+                                vu.with_timezone(&chrono::Utc).checked_add_signed(
+                                    chrono::Duration::seconds(
+                                        RECEIVE_FIREWALL_TRANSIT_TOLERANCE_SECONDS,
+                                    ),
+                                )
+                            })
+                            .is_some_and(|grace_end| crate::services::utils::now_utc() < grace_end);
+                    if !within_auto_grace && !force_accept {
+                        return Err(ValidationError::DelayedGuarantorClaimPastExpiry {
+                            valid_until: voucher.valid_until.clone(),
+                            tx_time: last_tx.t_time.clone(),
+                        }
+                        .into());
+                    }
+                } else {
+                    return Err(ValidationError::VoucherExpired {
+                        valid_until: voucher.valid_until.clone(),
+                        tx_time: last_tx.t_time.clone(),
+                    }
+                    .into());
                 }
-                .into());
             }
 
-            // #16: Receive-side time firewall allows 72h offline/async transit tolerance
-            // against real wall clock unless the user explicitly overrides with `force_accept = true`
-            // (expired vouchers past `valid_until` remain hard-blocked above).
-            const RECEIVE_FIREWALL_TRANSIT_TOLERANCE_SECONDS: i64 = 72 * 3600;
             let effective_firewall_time = if force_accept {
                 last_tx.t_time.clone()
             } else {

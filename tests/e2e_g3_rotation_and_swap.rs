@@ -1736,6 +1736,7 @@ fn verify_dead_anchor_partial_claim_and_return(
             Some(true),
             Some("Partial G3 claim".into()),
             human_money_core::L2TransferMode::Offline,
+            None,
             Some(pw),
         )
         .unwrap();

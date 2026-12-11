@@ -136,15 +136,15 @@ fn test_wallet_integrity_unknown_item() {
     let folder_name = &profiles[0].folder_name;
     let wallet_path = base_path.join(folder_name);
 
-    // 2. Create an unknown file
-    let unknown_file = wallet_path.join("unknown_attacker_file.txt");
+    // 2. Create an unknown `.enc` file (W8-#13d allowlist tracks encrypted wallet files)
+    let unknown_file = wallet_path.join("unknown_attacker_file.enc");
     fs::write(unknown_file, b"evil").unwrap();
 
     // 3. Check - should report UnknownItems
     let report = app.check_integrity(Some(password)).unwrap();
     match report {
         IntegrityReport::UnknownItems(items) => {
-            assert!(items.contains(&"unknown_attacker_file.txt".to_string()));
+            assert!(items.contains(&"unknown_attacker_file.enc".to_string()));
         }
         other => panic!("Expected UnknownItems, got {:?}", other),
     }
@@ -354,14 +354,14 @@ fn test_wallet_integrity_repair() {
     );
     fs::write(&vouchers_file, orig_vouchers).unwrap();
 
-    // 2. Adding an unsealed extra file transitions check_integrity to UnknownItems; repair restores Valid.
-    let extra_file = wallet_path.join("manual_extra_file.bin");
+    // 2. Adding an unsealed extra `.enc` file transitions check_integrity to UnknownItems; repair restores Valid.
+    let extra_file = wallet_path.join("manual_extra_file.enc");
     fs::write(&extra_file, b"legitimate unsealed artifact").unwrap();
     let report = app.check_integrity(Some(password)).unwrap();
     assert!(
         matches!(
             report,
-            IntegrityReport::UnknownItems(ref items) if items.contains(&"manual_extra_file.bin".to_string())
+            IntegrityReport::UnknownItems(ref items) if items.contains(&"manual_extra_file.enc".to_string())
         ),
         "Expected UnknownItems, got {report:?}"
     );

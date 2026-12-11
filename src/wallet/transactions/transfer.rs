@@ -133,7 +133,16 @@ impl Wallet {
             standard_definition,
             Some(&revealed_pub_hash),
         )?;
-        let amount_dec = <rust_decimal::Decimal as std::str::FromStr>::from_str(amount_to_send)?;
+        let amount_dec = crate::services::voucher_validation::parse_and_validate_standard_amount(
+            amount_to_send,
+            standard_definition.immutable.features.amount_decimal_places as u32,
+        )
+        .map_err(|err| match err {
+            VoucherCoreError::AmountConversion(reason) => {
+                crate::Error::Wallet(crate::error::WalletError::InvalidAmount { reason })
+            }
+            other => other,
+        })?;
         let min_duration_str = &standard_definition
             .immutable
             .issuance

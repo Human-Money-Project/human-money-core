@@ -149,6 +149,7 @@ impl Wallet {
             signature_data,
             signer_details,
             config,
+            None,
         )?;
         Ok(bytes)
     }
@@ -200,6 +201,7 @@ impl Wallet {
         signature_data: DetachedSignature,
         signer_details: Option<crate::models::profile::PublicProfile>,
         config: ContainerConfig,
+        existing_sig: Option<crate::models::voucher::VoucherSignature>,
     ) -> Result<(Vec<u8>, crate::models::voucher::VoucherSignature), VoucherCoreError> {
         self.assert_not_known_offender(&identity.user_id)?;
         if let Some(creator_id) = voucher_to_sign.creator_profile.id.as_deref() {
@@ -234,14 +236,21 @@ impl Wallet {
             init_t_id,
         )?;
 
-        let signed_signature = signature_data.complete_and_sign_with_bounds(
-            identity,
-            details,
-            &voucher_to_sign.voucher_id,
-            init_t_id,
-            &voucher_to_sign.creation_date,
-            &voucher_to_sign.valid_until,
-        )?;
+        let signed_signature = if let Some(reused) = existing_sig {
+            let detached =
+                DetachedSignature::new(reused).with_genesis_tickets(signature_data.genesis_tickets);
+            detached.validate(init_t_id)?;
+            detached
+        } else {
+            signature_data.complete_and_sign_with_bounds(
+                identity,
+                details,
+                &voucher_to_sign.voucher_id,
+                init_t_id,
+                &voucher_to_sign.creation_date,
+                &voucher_to_sign.valid_until,
+            )?
+        };
 
         let payload = to_canonical_json(&signed_signature)?;
         if payload.len() > crate::services::bundle_processor::MAX_DECRYPTED_BUNDLE_BYTES {

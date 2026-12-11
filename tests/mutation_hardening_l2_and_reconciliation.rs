@@ -869,6 +869,7 @@ fn test_cleanup_terminal_intents_exact_boundary_and_retention() {
             .l2_send_intents
             .insert("intent_fresh".into(), intent_fresh);
     }
+    app.flush_wallet_and_seal_for_test(Some(pw)).unwrap();
 
     let removed = app
         .cleanup_terminal_intents(1_000, 2_000, Some(pw))

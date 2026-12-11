@@ -246,7 +246,11 @@ impl AppService {
                 }
                 let (fresh_wallet, _) =
                     crate::wallet::Wallet::load(storage, &auth, local_instance_id.clone())?;
-                Self::verify_raw_state_matches_seal(storage, &auth, &record.seal)?;
+                crate::storage::seal_service::SealService::verify_raw_disk_state_matches_seal(
+                    storage,
+                    &auth,
+                    &record.seal,
+                )?;
                 *wallet = fresh_wallet;
 
                 // 2. Read current hashes from disk
@@ -483,10 +487,17 @@ impl AppService {
 
                 let wrote_lock = if sync_state == SealSyncState::ForkDetected {
                     let mut locked_record = record;
-                    locked_record.lock_reason =
-                        Some(crate::models::seal::SealLockReason::ForkDetected);
-                    storage.save_seal(auth, &locked_record)?;
-                    true
+                    let next_reason = crate::models::seal::SealLockReason::escalate(
+                        locked_record.lock_reason.clone(),
+                        crate::models::seal::SealLockReason::ForkDetected,
+                    );
+                    if locked_record.lock_reason.as_ref() != Some(&next_reason) {
+                        locked_record.lock_reason = Some(next_reason);
+                        storage.save_seal(auth, &locked_record)?;
+                        true
+                    } else {
+                        false
+                    }
                 } else {
                     false
                 };
@@ -496,7 +507,8 @@ impl AppService {
         )
     }
 
-    /// Persists an explicit lock reason into the local seal record on disk.
+    /// Persists an explicit lock reason into the local seal record on disk (monotonic escalation,
+    /// W8-#13a: hard locks can never be downgraded to `ForkDetected`).
     pub fn persist_seal_lock_reason(
         &mut self,
         reason: crate::models::seal::SealLockReason,
@@ -508,9 +520,16 @@ impl AppService {
             password,
             |storage, auth, _wallet, _identity| {
                 if let Some(mut record) = storage.load_seal(auth)? {
-                    record.lock_reason = Some(reason);
-                    storage.save_seal(auth, &record)?;
-                    return Ok((true, true));
+                    let next_reason = crate::models::seal::SealLockReason::escalate(
+                        record.lock_reason.clone(),
+                        reason,
+                    );
+                    if record.lock_reason.as_ref() != Some(&next_reason) {
+                        record.lock_reason = Some(next_reason);
+                        storage.save_seal(auth, &record)?;
+                        return Ok((true, true));
+                    }
+                    return Ok((true, false));
                 }
                 Ok((false, false))
             },
@@ -621,13 +640,14 @@ impl AppService {
                 Ok(None) => {}
                 Err(e) => return TransactionOutcome::Rollback(e),
             }
-            if let Err(err) = temp_wallet.assert_no_upstream_conflict(&inst.voucher) {
-                let earliest_tid = temp_wallet.find_earliest_upstream_conflict_tx_id(&inst.voucher);
-                temp_wallet.quarantine_voucher_preserving_earliest_hop(
+            if temp_wallet
+                .quarantine_on_upstream_conflict(
                     &local_id,
-                    format!("Upstream double-spend conflict detected during restore unlock: {err}"),
-                    earliest_tid.as_deref(),
-                );
+                    "Upstream double-spend conflict detected during restore unlock",
+                    identity,
+                )
+                .is_some()
+            {
                 return TransactionOutcome::CommitAndReturnError(Error::VoucherInQuarantine);
             }
             let next_status = restore_status.resolve_for_voucher(&inst.voucher);
@@ -763,30 +783,6 @@ impl AppService {
         }
     }
 
-    pub(super) fn verify_raw_state_matches_seal(
-        storage: &FileStorage,
-        auth: &AuthMethod<'_>,
-        seal: &WalletSeal,
-    ) -> Result<(), Error> {
-        let raw_own_fingerprints = storage.load_own_fingerprints(auth)?;
-        let own_fp_hash =
-            crate::storage::seal_service::SealService::calculate_state_hash(&raw_own_fingerprints)?;
-        let (_, voucher_store, _) = storage.load_wallet(auth)?;
-        let merkle_root =
-            crate::models::seal::calculate_voucher_merkle_root(&voucher_store.vouchers);
-        let comp_hash =
-            crate::storage::seal_service::SealService::calculate_comprehensive_state_hash(
-                seal.payload.epoch as u64,
-                seal.payload.tx_nonce,
-                &merkle_root,
-                &own_fp_hash,
-            );
-        if seal.payload.state_hash != comp_hash {
-            return Err(Error::StateRollbackDetected);
-        }
-        Ok(())
-    }
-
     pub(super) fn verify_seal_on_login_with_auth(
         storage: &FileStorage,
         auth: &AuthMethod<'_>,
@@ -835,7 +831,11 @@ impl AppService {
             }
         }
 
-        Self::verify_raw_state_matches_seal(storage, auth, &record.seal)?;
+        crate::storage::seal_service::SealService::verify_raw_disk_state_matches_seal(
+            storage,
+            auth,
+            &record.seal,
+        )?;
         if !wallet.needs_lifecycle_persist {
             crate::storage::seal_service::SealService::verify_state_matches_seal(
                 storage, auth, wallet,
@@ -846,7 +846,7 @@ impl AppService {
 
     /// Test-only helper persisting direct in-memory `wallet` mutations alongside seal,
     /// integrity record, and generation advance without triggering the strict `prepare()` seal gate.
-    #[cfg(feature = "test-utils")]
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn flush_wallet_and_seal_for_test(&mut self, password: Option<&str>) -> Result<(), Error> {
         let old_state = std::mem::replace(&mut self.state, AppState::Locked);
         let AppState::Unlocked {

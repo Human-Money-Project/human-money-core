@@ -314,6 +314,7 @@ fn k2_03_test_proof_isolated_from_live_proof_id_spend_and_reputation() {
             setup_service_with_profile(&dir.path().join("a"), &ACTORS.alice, "A", pw);
         let (mut bob, _) = setup_service_with_profile(&dir.path().join("b"), &ACTORS.bob, "B", pw);
         let alice_real = real_identity(&ACTORS.alice);
+        bob.flush_wallet_and_seal_for_test(Some(pw)).unwrap();
         let bob_id = bob.with_wallet(|w| w.get_user_id().to_string()).unwrap();
         let (v0_alice, lid_a) = mint_standard_voucher(&mut alice, pw, "100.00", false, None);
         let b_ab = transfer_voucher_to(&mut alice, pw, &lid_a, &bob_id, "100.00");
@@ -471,6 +472,7 @@ fn k2_04a_two_wave_gossip_never_escalates_to_tier3_or_floods_cache() {
             })
             .collect();
 
+        bob.flush_wallet_and_seal_for_test(Some(pw)).unwrap();
         let bob_id = bob.with_wallet(|w| w.get_user_id().to_string()).unwrap();
         let (mut wave1, mut wave2, mut foreign_tags) = (Vec::new(), Vec::new(), Vec::new());
         for i in 0..25u8 {

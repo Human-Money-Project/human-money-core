@@ -2022,6 +2022,7 @@ mod tests {
                     None,
                     None,
                     crate::wallet::L2TransferMode::Offline,
+                    None,
                 )
             })
             .unwrap()

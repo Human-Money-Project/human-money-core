@@ -37,9 +37,9 @@ const MAX_RULE_NESTING_DEPTH: usize = 8;
 const MAX_AST_RECURSION_DEPTH: usize = 64;
 
 /// Maximum total comprehension iterations per rule evaluation.
-/// Comfortably covers a full-depth voucher chain (`MAX_PATH_DEPTH + 1 = 257`)
-/// while capping quadratic blowup on maliciously nested lists.
-const MAX_COMPREHENSION_ITERATIONS: usize = 512;
+/// Covers 2-3 chained comprehensions over a full-depth voucher chain (`MAX_PATH_DEPTH + 1 = 257`)
+/// while capping quadratic blowup on maliciously nested lists (`#13f`).
+const MAX_COMPREHENSION_ITERATIONS: usize = 1024;
 
 /// Maximum total operator / field-select tokens in a single rule expression.
 /// Prevents unparenthesized left-recursive chains (`1+1+...`, `a.b.c...`) from
@@ -1892,14 +1892,14 @@ mod tests {
             ),
             "Oversized map literal keys must charge map_bytes and fail byte budget"
         );
-        // 60 * 60 = 3600 iterations > MAX_COMPREHENSION_ITERATIONS (512).
+        // 60 * 60 = 3600 iterations > MAX_COMPREHENSION_ITERATIONS (1024).
         let nested_comp = "Voucher.items.all(a, Voucher.items.all(b, a + b >= 0))";
         assert!(
             matches!(
                 DynamicPolicyEngine::evaluate_rule(nested_comp, &voucher_json),
                 Err(PolicyEngineError::EvaluationError(ref m)) if m.contains("comprehension iteration budget exceeded")
             ),
-            "Nested comprehension exceeding 512 steps must fail iteration budget"
+            "Nested comprehension exceeding 1024 steps must fail iteration budget"
         );
     }
 }

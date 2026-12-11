@@ -1321,6 +1321,7 @@ fn test_post_expiry_blocks_third_party_transfer_partial_split_and_guarantor_clai
             None,
             None,
             L2TransferMode::Offline,
+            None,
         )
         .unwrap_err();
     assert_eq!(

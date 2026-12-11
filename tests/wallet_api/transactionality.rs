@@ -439,13 +439,23 @@ fn test_attach_signature_is_transactional_on_save_failure() {
     );
     assert!(matches!(details_mid.status, VoucherStatus::Active));
 
-    // 2. Prepare second signature from external signer & attempt with wrong password
+    // 2. Prepare second signature from a distinct external signer & attempt with wrong password
+    let dir_signer2 = tempdir().unwrap();
+    let (mut service_signer2, _) = test_utils::setup_service_with_profile(
+        dir_signer2.path(),
+        &ACTORS.guarantor2,
+        "Signer2",
+        "pwd",
+    );
+    let id_signer2 = service_signer2
+        .with_wallet(|w| w.get_user_id().to_string())
+        .unwrap();
     let detached_sig2 = create_detached_sig_for_voucher(
         &mut service_creator,
-        &mut service_signer,
+        &mut service_signer2,
         &local_id,
         &id_creator,
-        &id_signer,
+        &id_signer2,
         correct_password,
         "pwd",
     );
@@ -522,9 +532,9 @@ fn test_import_endorsement_is_transactional_on_save_failure() {
             },
         );
     }
-    // Flush the manually mutated in-memory wallet (`proof_store`) via a FullWallet seal update.
+    // Flush the manually mutated in-memory wallet (`proof_store`) alongside V2 seal.
     service_reporter
-        .update_seal_after_state_change(Some(correct_password))
+        .flush_wallet_and_seal_for_test(Some(correct_password))
         .unwrap();
 
     let conflicts_before = service_reporter.list_conflicts().unwrap();

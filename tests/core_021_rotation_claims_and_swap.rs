@@ -784,6 +784,7 @@ fn test_core021_tx_claim_partial_split_and_validator_guards() {
         Some(true),
         None,
         human_money_core::L2TransferMode::Offline,
+        None,
         Some("pw"),
     );
     assert!(
@@ -827,6 +828,7 @@ fn test_core021_tx_claim_partial_split_and_validator_guards() {
             Some(true),
             Some("Partial claim #1".into()),
             human_money_core::L2TransferMode::Offline,
+            None,
             Some("pw"),
         )
         .expect("partial claim to guarantor 1 must succeed");
@@ -855,6 +857,7 @@ fn test_core021_tx_claim_partial_split_and_validator_guards() {
             Some(true),
             Some("Partial claim #2".into()),
             human_money_core::L2TransferMode::Offline,
+            None,
             Some("pw"),
         )
         .expect("partial claim to guarantor 2 must succeed");

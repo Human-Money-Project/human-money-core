@@ -896,22 +896,27 @@ impl WalletTransaction {
             return self.remove_journal(storage);
         }
 
-        // Ensure rollback does not delete or unlock an active fork-locked seal
-        // before checking commit-chain preconditions.
+        // Ensure rollback does not delete, unlock, or downgrade an active locked seal
+        // before checking commit-chain preconditions (W8-#13a).
         if let Some(current_seal) = load_seal_record(storage, &self.key)?
-            && current_seal.is_locked()
+            && let Some(ref current_reason) = current_seal.lock_reason
         {
-            let undo_seal_locked = self
+            let undo_seal = self
                 .undo
                 .files
                 .get(super::file_storage::SEAL_FILE_NAME)
                 .ok_or_else(|| invalid("refusing rollback that would remove an active locked seal"))
-                .and_then(|file| decode_seal_bytes(&self.key, &file.0))?
-                .is_locked();
-            if !undo_seal_locked {
-                return Err(invalid(
-                    "refusing to restore unlocked seal over active fork lock",
-                ));
+                .and_then(|file| decode_seal_bytes(&self.key, &file.0))?;
+            if crate::models::seal::SealLockReason::would_downgrade(
+                current_reason,
+                undo_seal.lock_reason.as_ref(),
+            ) {
+                let msg = if undo_seal.lock_reason.is_none() {
+                    "refusing to restore unlocked seal over active fork lock"
+                } else {
+                    "refusing to downgrade active seal lock"
+                };
+                return Err(invalid(msg));
             }
         }
         if current_commit.as_ref().map(|m| &m.id) != self.undo.previous_commit.as_ref() {

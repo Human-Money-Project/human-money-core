@@ -10,7 +10,6 @@ use crate::models::conflict::{ForkKey, ProofOfDoubleSpend, TransactionFingerprin
 use crate::models::profile::{TransactionBundleHeader, UserIdentity, VoucherStore};
 use crate::models::voucher::Voucher;
 use crate::services::conflict_manager;
-use crate::wallet::conflicts::proofs::{EndorsementInsertOutcome, insert_verified_endorsement};
 use crate::wallet::instance::VoucherStatus;
 use crate::wallet::{DoubleSpendCheckResult, ProofImportOutcome, Wallet};
 
@@ -27,34 +26,6 @@ fn is_placeholder_proof(proof: &ProofOfDoubleSpend) -> bool {
         .conflicting_transactions
         .iter()
         .any(|tx| tx.t_type == "gossip_soft_placeholder")
-}
-
-fn merge_verified_endorsements<F>(
-    target: &mut Option<Vec<crate::models::conflict::ResolutionEndorsement>>,
-    verified: Vec<(
-        crate::models::conflict::ResolutionEndorsement,
-        ed25519_dalek::VerifyingKey,
-    )>,
-    own_pk: Option<ed25519_dalek::VerifyingKey>,
-    is_trusted: &F,
-) -> usize
-where
-    F: Fn(&str) -> bool,
-{
-    let resolutions = target.get_or_insert_with(Vec::new);
-    let mut added_endorsements = 0usize;
-    for (endorsement, endorser_pk) in verified {
-        if matches!(
-            insert_verified_endorsement(resolutions, endorsement, endorser_pk, own_pk, is_trusted),
-            EndorsementInsertOutcome::Added | EndorsementInsertOutcome::ReplacedLowerPriority
-        ) {
-            added_endorsements += 1;
-        }
-    }
-    if target.as_ref().is_some_and(Vec::is_empty) {
-        *target = None;
-    }
-    added_endorsements
 }
 
 impl Wallet {
@@ -302,27 +273,6 @@ impl Wallet {
     ///
     /// Foreign gossip witness proofs never enter `proof_store`; they live strictly separated in
     /// `witness_proof_store` (`StorageTier::DeviceState`).
-    fn merge_unique_endorsements(
-        dst: &mut Option<Vec<crate::models::conflict::ResolutionEndorsement>>,
-        src: Option<&Vec<crate::models::conflict::ResolutionEndorsement>>,
-    ) {
-        let Some(src_list) = src else {
-            return;
-        };
-        if src_list.is_empty() {
-            return;
-        }
-        let target = dst.get_or_insert_with(Vec::new);
-        for end in src_list {
-            if !target.iter().any(|existing| {
-                existing.endorser_id == end.endorser_id
-                    && existing.endorser_signature == end.endorser_signature
-            }) {
-                target.push(end.clone());
-            }
-        }
-    }
-
     pub(crate) fn insert_proof_entry_with_cap(
         &mut self,
         mut entry: crate::models::conflict::ProofStoreEntry,
@@ -386,14 +336,23 @@ impl Wallet {
 
         let fks = entry.proof.extract_fork_keys();
         let proof_id = entry.proof.proof_id.clone();
-        // #17c.5: Preserve any already-attached resolutions when promoting a witness proof into `proof_store`.
-        for witness in self.witness_proof_store.entries.iter().filter(|w| {
-            w.proof_id == proof_id || w.extract_fork_keys().iter().any(|fk| fks.contains(fk))
-        }) {
-            Self::merge_unique_endorsements(
-                &mut entry.proof.resolutions,
-                witness.resolutions.as_ref(),
-            );
+        let own_pk = crate::services::crypto::get_pubkey_from_user_id(&self.profile.user_id).ok();
+        // #17c.5 / W8-#13b: Preserve verified resolutions strictly bound to `w.proof_id == proof_id`
+        // when promoting a witness proof into `proof_store`.
+        for witness in self
+            .witness_proof_store
+            .entries
+            .iter()
+            .filter(|w| w.proof_id == proof_id)
+        {
+            if let Some(res) = witness.resolutions.as_deref() {
+                conflict_manager::merge_unverified_endorsements_for_proof(
+                    &mut entry.proof,
+                    res,
+                    own_pk,
+                    &|_| false,
+                );
+            }
         }
         self.witness_proof_store.remove_matching(&proof_id, &fks);
         self.proof_store.proofs.insert(proof_id, entry);
@@ -642,7 +601,7 @@ impl Wallet {
                 .proofs
                 .get_mut(&proof_id)
                 .expect("checked contains_key above");
-            let added_endorsements = merge_verified_endorsements(
+            let added_endorsements = conflict_manager::merge_verified_endorsement_pairs(
                 &mut existing.proof.resolutions,
                 verified,
                 own_pk,
@@ -1449,7 +1408,7 @@ impl Wallet {
             if matches!(conflict_role, crate::models::conflict::ConflictRole::Victim) {
                 existing.conflict_role = crate::models::conflict::ConflictRole::Victim;
             }
-            let added_endorsements = merge_verified_endorsements(
+            let added_endorsements = conflict_manager::merge_verified_endorsement_pairs(
                 &mut existing.proof.resolutions,
                 verified_incoming,
                 own_pk,
@@ -1462,7 +1421,7 @@ impl Wallet {
             });
         }
 
-        let added_endorsements = merge_verified_endorsements(
+        let added_endorsements = conflict_manager::merge_verified_endorsement_pairs(
             &mut proof.resolutions,
             verified_incoming,
             own_pk,
@@ -1871,18 +1830,31 @@ impl Wallet {
         proof.voucher_standard_uuid = voucher_standard_uuid;
         conflict_manager::resign_proof_of_double_spend(&mut proof, identity)?;
 
-        // #17c.5: Adopt any existing resolutions from both `proof_store` and `witness_proof_store`
-        // so promotion/regeneration preserves prior witness endorsements cleanly.
-        if let Some(existing_entry) = self.proof_store.proofs.get(&proof.proof_id) {
-            Self::merge_unique_endorsements(
-                &mut proof.resolutions,
-                existing_entry.proof.resolutions.as_ref(),
+        // #17c.5 / W8-#13b: Adopt verified resolutions bound to `proof.proof_id` from both
+        // `proof_store` and `witness_proof_store` using unified verification, cap, and dedup.
+        if let Some(res) = self
+            .proof_store
+            .proofs
+            .get(&proof.proof_id)
+            .and_then(|e| e.proof.resolutions.clone())
+        {
+            conflict_manager::merge_unverified_endorsements_for_proof(
+                &mut proof,
+                &res,
+                Some(identity.public_key),
+                &|_| false,
             );
         }
-        if let Some(witness_entry) = self.witness_proof_store.find_by_proof_id(&proof.proof_id) {
-            Self::merge_unique_endorsements(
-                &mut proof.resolutions,
-                witness_entry.resolutions.as_ref(),
+        if let Some(res) = self
+            .witness_proof_store
+            .find_by_proof_id(&proof.proof_id)
+            .and_then(|w| w.resolutions.clone())
+        {
+            conflict_manager::merge_unverified_endorsements_for_proof(
+                &mut proof,
+                &res,
+                Some(identity.public_key),
+                &|_| false,
             );
         }
 

@@ -2126,8 +2126,19 @@ fn b_18c_self_healing_quarantine_stamps_conflict_tx_id() {
     let healed_status = app
         .with_wallet(|wal| wal.voucher_store.vouchers[&orig_lid].status.clone())
         .unwrap();
+    let expected_own_spend_tid = app
+        .with_wallet(|wal| {
+            wal.own_fingerprints
+                .history
+                .values()
+                .flatten()
+                .find(|fp| fp.t_id != orig_last_tid)
+                .map(|fp| fp.t_id.clone())
+                .expect("promoted own prior spend fingerprint must exist")
+        })
+        .unwrap();
     assert!(
-        matches!(healed_status, VoucherStatus::Quarantined { conflict_tx_id: Some(ref tid), .. } if tid == &orig_last_tid),
-        "#18: self-healing quarantine must stamp conflict_tx_id = Some(last_tx.t_id), got {healed_status:?}"
+        matches!(healed_status, VoucherStatus::Quarantined { conflict_tx_id: Some(ref tid), .. } if tid == &expected_own_spend_tid),
+        "W8-#11a: self-healing quarantine must stamp conflict_tx_id = Some(fp.t_id) (outgoing tip spend), got {healed_status:?}"
     );
 }

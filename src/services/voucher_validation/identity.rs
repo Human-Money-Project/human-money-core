@@ -149,9 +149,24 @@ pub fn verify_nominal_value(
         }
         .into());
     }
-    let nom_amt = super::chain::parse_canonical_decimal_amount(&voucher.nominal_value.amount)?;
+    let decimal_places = standard.immutable.features.amount_decimal_places as u32;
+    let nom_amt = super::chain::parse_and_validate_standard_amount(
+        &voucher.nominal_value.amount,
+        decimal_places,
+    )
+    .map_err(|err| match err {
+        VoucherCoreError::AmountPrecisionExceeded { allowed, found } => {
+            ValidationError::InvalidAmountPrecision {
+                path: "nominal_value.amount".to_string(),
+                max_places: allowed as u8,
+                found,
+            }
+            .into()
+        }
+        other => other,
+    })?;
     if let Some(min_str) = &standard.immutable.features.min_transfer_amount {
-        let min_amt = super::chain::parse_canonical_decimal_amount(min_str)?;
+        let min_amt = super::chain::parse_and_validate_standard_amount(min_str, decimal_places)?;
         if nom_amt < min_amt {
             return Err(ValidationError::MinTransferAmountViolated {
                 amount: voucher.nominal_value.amount.clone(),
