@@ -6102,4 +6102,98 @@ mod tests {
             Err("invalid server locator_sig delegation signature")
         );
     }
+
+    #[test]
+    fn test_verify_incoming_manifest_not_future_exact_boundaries() {
+        use ed25519_dalek::{Signer, SigningKey};
+
+        struct MockClockReset;
+        impl Drop for MockClockReset {
+            fn drop(&mut self) {
+                crate::services::utils::set_mock_time(None);
+            }
+        }
+        crate::services::utils::set_mock_time(Some("2026-10-18T12:00:00Z".to_string()));
+        let _reset = MockClockReset;
+
+        let admin_sk = SigningKey::from_bytes(&[0x71; 32]);
+        let lock_sk = SigningKey::from_bytes(&[0x72; 32]);
+        let creator_sk = SigningKey::from_bytes(&[0x73; 32]);
+        let retain_q = humoco_proto::encode_quarter(2035, 4).unwrap();
+        let now_secs = crate::services::utils::now_utc().timestamp() as u64;
+        let grace = crate::services::utils::MAX_FUTURE_GRACE_PERIOD_SECONDS as u64;
+        let exact_limit_secs = now_secs + grace;
+
+        let mk_manifest = |issued_at_ms: u64, locator_issued_at: u64| {
+            let mut e = ServerEntry {
+                write_url: "https://verein.example/sync.php".into(),
+                read_url: "https://verein.example/d".into(),
+                admin_pub: admin_sk.verifying_key().to_bytes(),
+                lock_pub: lock_sk.verifying_key().to_bytes(),
+                locator_issued_at,
+                locator_sig: [0u8; 64],
+            };
+            let msg = humoco_proto::format_lock_delegate_message(
+                &e.admin_pub,
+                &e.lock_pub,
+                &e.write_url,
+                &e.read_url,
+                e.locator_issued_at,
+            );
+            e.locator_sig = admin_sk.sign(msg.as_bytes()).to_bytes();
+            AnchorManifest {
+                threshold: 1,
+                servers: vec![e],
+                creator_root_pub: creator_sk.verifying_key().to_bytes(),
+                issued_at_ms,
+                retain_until_quarter: retain_q,
+            }
+        };
+
+        // Positive baseline: past/current timestamp and exact inclusive limit `now + grace` must pass.
+        assert!(
+            verify_incoming_manifest_not_future(&mk_manifest(now_secs * 1_000, now_secs,)).is_ok()
+        );
+        assert!(
+            verify_incoming_manifest_not_future(&mk_manifest(
+                exact_limit_secs * 1_000,
+                exact_limit_secs,
+            ))
+            .is_ok()
+        );
+
+        // Past grace (+1ms) on `issued_at_ms` must fail with exact SecurityViolation message.
+        let future_issued_err = verify_incoming_manifest_not_future(&mk_manifest(
+            exact_limit_secs * 1_000 + 1,
+            now_secs,
+        ))
+        .unwrap_err();
+        assert!(
+            matches!(
+                future_issued_err,
+                VoucherCoreError::Validation(
+                    crate::error::ValidationError::SecurityViolation(ref m)
+                ) if m == "incoming AnchorManifest issued_at_ms is too far in the future"
+            ),
+            "unexpected error for future issued_at_ms: {:?}",
+            future_issued_err
+        );
+
+        // Past grace (+1s) on `server.locator_issued_at` must fail with exact SecurityViolation message.
+        let future_loc_err = verify_incoming_manifest_not_future(&mk_manifest(
+            now_secs * 1_000,
+            exact_limit_secs + 1,
+        ))
+        .unwrap_err();
+        assert!(
+            matches!(
+                future_loc_err,
+                VoucherCoreError::Validation(
+                    crate::error::ValidationError::SecurityViolation(ref m)
+                ) if m == "incoming AnchorManifest server locator_issued_at is too far in the future"
+            ),
+            "unexpected error for future locator_issued_at: {:?}",
+            future_loc_err
+        );
+    }
 }
