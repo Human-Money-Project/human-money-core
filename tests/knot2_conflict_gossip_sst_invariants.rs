@@ -50,8 +50,8 @@ use human_money_core::wallet::coin_selection::StandardSelectionRules;
 use human_money_core::wallet::instance::{VoucherInstance, VoucherStatus};
 use human_money_core::wallet::types::{MultiTransferRequest, SourceTransfer};
 use humoco_proto::{
-    AnchorAuthority, AnchorManifest, GenesisTicket, LockReceipt, LockReceiptKind, NominatedBy,
-    derive_bucket, derive_slot, encode_quarter,
+    AnchorManifest, GenesisTicket, LockReceipt, LockReceiptKind, derive_bucket, derive_slot,
+    encode_quarter,
 };
 use tempfile::TempDir;
 
@@ -848,39 +848,35 @@ fn k2_13b_record_intent_server_receipts_processes_multiple_competing_entries() {
         let alice_real = real_identity(&ACTORS.alice);
         let anchor_nonce = b"k2-13b-nonce";
         let cmig = SigningKey::from_bytes(
-            &humoco_proto::derive_anchor_mig_seed(&alice_real.signing_key.to_bytes(), anchor_nonce)
-                .unwrap(),
+            &humoco_proto::derive_anchor_root_seed(
+                &alice_real.signing_key.to_bytes(),
+                anchor_nonce,
+            )
+            .unwrap(),
         );
-        let gmig = SigningKey::from_bytes(&[34; 32]);
+        let _gmig = SigningKey::from_bytes(&[34; 32]);
         let retain_q = encode_quarter(2035, 4).unwrap();
         let manifest = AnchorManifest {
-            revision: 1,
-            authority: AnchorAuthority {
-                creator_mig_pub: cmig.verifying_key().to_bytes(),
-                cosigner_mig_pubs: vec![gmig.verifying_key().to_bytes()],
-            },
+            creator_root_pub: cmig.verifying_key().to_bytes(),
             servers: vec![
                 signed_server_entry(
                     "https://s0.example/s",
                     "https://s0.example/l",
                     &sks[0],
                     sks[0].verifying_key().to_bytes(),
-                    NominatedBy::Creator,
                 ),
                 signed_server_entry(
                     "https://s1.example/s",
                     "https://s1.example/l",
                     &sks[1],
                     sks[1].verifying_key().to_bytes(),
-                    NominatedBy::Cosigner(0),
                 ),
             ],
-            migration_chain: vec![],
             issued_at_ms: 1_760_000_000_000,
             threshold: 2,
             retain_until_quarter: retain_q,
         };
-        let anchor_id = manifest.rev1_anchor_id().unwrap();
+        let anchor_id = manifest.anchor_id().unwrap();
         let tickets: Vec<GenesisTicket> = sks
             .iter()
             .map(|sk| {
@@ -958,7 +954,6 @@ fn k2_13b_record_intent_server_receipts_processes_multiple_competing_entries() {
                 child_lock: e.child_lock,
                 entry_hash: e.entry_hash().unwrap(),
                 retain_until_quarter: retain_q,
-                manifest_revision: 1,
                 write_seq: 1,
                 bucket_head: [1; 32],
                 recipient_nonce: nonce,

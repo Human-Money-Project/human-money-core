@@ -78,7 +78,7 @@ fn verify_and_insert_qcs(
     for qc in qcs {
         let Some(target) = valid_targets
             .iter()
-            .find(|(aid, m)| qc.verify_for_historical_revision(m, aid).is_ok())
+            .find(|(aid, m)| qc.verify_against_manifest(m, aid).is_ok())
         else {
             return Err(Error::Validation(ValidationError::InvalidL2Proof));
         };
@@ -90,34 +90,8 @@ fn verify_and_insert_qcs(
     }
 
     for ((aid, manifest), target_qcs) in matched_by_target {
-        let active_rev = manifest.revision;
-        let filtered_qcs: Vec<humoco_proto::QuorumCertificate> = target_qcs
-            .into_iter()
-            .filter(|qc| {
-                let is_historical = qc.manifest_revision().ok().is_some_and(|r| r < active_rev);
-                if !is_historical {
-                    return true;
-                }
-                let slot_hex = hex::encode(qc.slot);
-                let finalized = wallet
-                    .profile
-                    .l2_finalized_hops
-                    .get(init_t_id)
-                    .is_some_and(|m| m.contains_key(&slot_hex));
-                let has_active_stored = wallet
-                    .profile
-                    .l2_quorum_certificates
-                    .get(init_t_id)
-                    .is_some_and(|v| {
-                        v.iter().any(|sq| {
-                            sq.slot == qc.slot && sq.manifest_revision() == Ok(active_rev)
-                        })
-                    });
-                !(finalized || has_active_stored)
-            })
-            .collect();
-        if !filtered_qcs.is_empty() {
-            wallet.merge_and_prune_l2_qcs(init_t_id, &filtered_qcs, manifest, aid)?;
+        if !target_qcs.is_empty() {
+            wallet.merge_and_prune_l2_qcs(init_t_id, &target_qcs, manifest, aid)?;
         }
     }
     Ok(())
@@ -435,7 +409,7 @@ impl AppService {
     ) -> Result<[u8; 32], Error> {
         self.require_access_mode(AccessMode::Full, password)?;
         let anchor_id = manifest
-            .rev1_anchor_id()
+            .anchor_id()
             .map_err(|e| Error::Validation(ValidationError::SecurityViolation(e.into())))?;
         let mut seen_ticket_keys = std::collections::HashSet::with_capacity(genesis_tickets.len());
         for ticket in &genesis_tickets {
@@ -460,21 +434,20 @@ impl AppService {
         let anchor_hex = hex::encode(anchor_id);
         let nonce_bytes_opt = anchor_nonce.map(|b| b.to_vec());
         let nonce_hex = nonce_bytes_opt.as_ref().map(hex::encode);
-        let expected_mig_pub = manifest.authority.creator_mig_pub;
+        let expected_root_pub = manifest.creator_root_pub;
         self.with_transactional_mut(password, move |wallet, identity, _, _| {
             if let Some(ref nonce_bytes) = nonce_bytes_opt {
-                let mig_sk = match crate::services::l2_gateway::derive_anchor_mig_signing_key(
+                let root_sk = match crate::services::l2_gateway::derive_anchor_root_signing_key(
                     identity,
                     nonce_bytes,
                 ) {
                     Ok(sk) => sk,
                     Err(e) => return TransactionOutcome::Rollback(e),
                 };
-                if mig_sk.verifying_key().to_bytes() != expected_mig_pub {
+                if root_sk.verifying_key().to_bytes() != expected_root_pub {
                     return TransactionOutcome::Rollback(Error::Validation(
                         ValidationError::SecurityViolation(
-                            "anchor_nonce does not derive manifest.authority.creator_mig_pub"
-                                .into(),
+                            "anchor_nonce does not derive manifest.creator_root_pub".into(),
                         ),
                     ));
                 }
@@ -658,7 +631,7 @@ impl AppService {
                 &anchor_id,
                 &root_slot,
                 &sender_pub,
-                &manifest.authority.creator_mig_pub,
+                &manifest.creator_root_pub,
                 &root_mig_sig,
             ) {
                 return TransactionOutcome::Rollback(Error::Validation(
@@ -775,21 +748,10 @@ impl AppService {
     ) -> Result<[u8; 32], Error> {
         self.require_access_mode(AccessMode::ReceiveOnly, password)?;
         let anchor_id = manifest
-            .effective_anchor_id()
+            .anchor_id()
             .map_err(|e| Error::Validation(ValidationError::SecurityViolation(e.into())))?;
-        let anchor_hex = hex::encode(anchor_id);
 
         self.with_transactional_mut(password, move |wallet, _, _, _| {
-            if let Some(existing) = wallet.profile.l2_anchor_manifests.get(&anchor_hex)
-                && manifest.revision < existing.revision
-            {
-                return TransactionOutcome::Rollback(Error::Validation(
-                    ValidationError::SecurityViolation(format!(
-                        "Cannot downgrade AnchorManifest from revision {} to {}",
-                        existing.revision, manifest.revision
-                    )),
-                ));
-            }
             match wallet.propagate_l2_anchor_manifest(anchor_id, manifest.clone()) {
                 Ok(true) => TransactionOutcome::Commit(anchor_id),
                 Ok(false) => TransactionOutcome::Abort(anchor_id),
@@ -1180,13 +1142,12 @@ impl AppService {
                         }) && let Some(anchor_id) = voucher.layer2_anchor
                         {
                             let bundle_manifest = opened.anchor_manifest_for(&anchor_id);
-                            if !bundle_manifest.is_some_and(|bm| gc.manifest.revision < bm.revision)
-                                && let Ok(Some(combined_manifest)) =
-                                    humoco_proto::AnchorManifest::merge_verified_pair(
-                                        &anchor_id,
-                                        bundle_manifest,
-                                        Some(gc.manifest),
-                                    )
+                            if let Ok(Some(combined_manifest)) =
+                                humoco_proto::AnchorManifest::merge_verified_locators(
+                                    &anchor_id,
+                                    bundle_manifest,
+                                    Some(gc.manifest),
+                                )
                                 && let Ok(Some(resolved_manifest)) = temp_wallet
                                     .resolve_and_verify_voucher_manifest(
                                         voucher,
@@ -1243,16 +1204,12 @@ impl AppService {
                             ));
                         };
                         let bundle_manifest = opened.anchor_manifest_for(&anchor_id);
-                        if bundle_manifest.is_some_and(|bm| gc.manifest.revision < bm.revision) {
-                            return TransactionOutcome::Rollback(Error::Validation(
-                                crate::error::ValidationError::InvalidL2Proof,
-                            ));
-                        }
-                        let combined_manifest = match humoco_proto::AnchorManifest::merge_verified_pair(
-                            &anchor_id,
-                            bundle_manifest,
-                            Some(gc.manifest),
-                        ) {
+                        let combined_manifest =
+                            match humoco_proto::AnchorManifest::merge_verified_locators(
+                                &anchor_id,
+                                bundle_manifest,
+                                Some(gc.manifest),
+                            ) {
                             Ok(m) => m,
                             Err(_) => {
                                 return TransactionOutcome::Rollback(Error::Validation(

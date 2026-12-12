@@ -689,13 +689,13 @@ impl Wallet {
             let anchor_hex = hex::encode(anchor_id);
             let creator_mig_pub = bundle
                 .anchor_manifest_for(&anchor_id)
-                .map(|m| m.authority.creator_mig_pub)
+                .map(|m| m.creator_root_pub)
                 .or_else(|| {
                     self.profile
                         .l2_anchor_manifests
                         .get(&anchor_hex)
                         .filter(|m| m.verify_anchor_id(&anchor_id).is_ok())
-                        .map(|m| m.authority.creator_mig_pub)
+                        .map(|m| m.creator_root_pub)
                 });
             let init_mig_sig = voucher.transactions.first().and_then(|init| {
                 bundle.root_mig_sig_for(&init.t_id).or_else(|| {
@@ -1653,22 +1653,16 @@ mod review_pass_unit_tests {
             "https://s.example/locks",
             &anchor_sk,
             lp,
-            humoco_proto::NominatedBy::Creator,
         );
         let rq = humoco_proto::encode_quarter(2035, 2).unwrap();
         let manifest = humoco_proto::AnchorManifest {
-            revision: 1,
-            authority: humoco_proto::AnchorAuthority {
-                creator_mig_pub: anchor_sk.verifying_key().to_bytes(),
-                cosigner_mig_pubs: vec![],
-            },
+            creator_root_pub: anchor_sk.verifying_key().to_bytes(),
             threshold: 1,
             servers: vec![entry_s],
-            migration_chain: vec![],
             issued_at_ms: 1_760_000_000_000,
             retain_until_quarter: rq,
         };
-        let aid = manifest.rev1_anchor_id().unwrap();
+        let aid = manifest.anchor_id().unwrap();
         let mut v_data =
             test_utils::create_minuto_voucher_data(crate::models::profile::PublicProfile {
                 id: Some(ACTORS.alice.identity.user_id.clone()),

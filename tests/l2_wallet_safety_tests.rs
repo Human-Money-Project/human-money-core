@@ -20,8 +20,7 @@ use human_money_core::services::l2_gateway::{
 use human_money_core::test_utils::{self, ACTORS, REGULAR_TEST_STANDARD};
 use human_money_core::wallet::instance::VoucherStatus;
 use humoco_proto::{
-    AnchorAuthority, AnchorManifest, LockReceipt, LockReceiptKind, NominatedBy, derive_bucket,
-    derive_slot, encode_quarter,
+    AnchorManifest, LockReceipt, LockReceiptKind, derive_bucket, derive_slot, encode_quarter,
 };
 
 fn make_manifest() -> (
@@ -35,9 +34,8 @@ fn make_manifest() -> (
     let s2 = SigningKey::from_bytes(&[2; 32]);
     let s3 = SigningKey::from_bytes(&[3; 32]);
     let creator_mig = SigningKey::from_bytes(&[10; 32]);
-    let g_mig = SigningKey::from_bytes(&[11; 32]);
+    let _g_mig = SigningKey::from_bytes(&[11; 32]);
     let manifest = AnchorManifest {
-        revision: 1,
         threshold: 2,
         servers: vec![
             human_money_core::test_utils::signed_server_entry(
@@ -45,28 +43,21 @@ fn make_manifest() -> (
                 "https://s1.example/locks",
                 &s1,
                 s1.verifying_key().to_bytes(),
-                NominatedBy::Cosigner(0),
             ),
             human_money_core::test_utils::signed_server_entry(
                 "https://s2.example/sync.php",
                 "https://s2.example/locks",
                 &s2,
                 s2.verifying_key().to_bytes(),
-                NominatedBy::Cosigner(0),
             ),
             human_money_core::test_utils::signed_server_entry(
                 "https://s3.example/sync.php",
                 "https://s3.example/locks",
                 &s3,
                 s3.verifying_key().to_bytes(),
-                NominatedBy::Creator,
             ),
         ],
-        authority: AnchorAuthority {
-            creator_mig_pub: creator_mig.verifying_key().to_bytes(),
-            cosigner_mig_pubs: vec![g_mig.verifying_key().to_bytes()],
-        },
-        migration_chain: vec![],
+        creator_root_pub: creator_mig.verifying_key().to_bytes(),
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: encode_quarter(2035, 4).unwrap(),
     };
@@ -78,7 +69,7 @@ fn test_gateway_retry_preserves_identical_payload_and_handles_200_and_201() {
     human_money_core::set_signature_bypass(false);
 
     let (manifest, s1, s2, s3, _cmig) = make_manifest();
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let anchor_id = manifest.anchor_id().unwrap();
     let (std_def, std_hash) = (*REGULAR_TEST_STANDARD).clone();
 
     let (mut wallet, identity) =
@@ -182,7 +173,6 @@ fn test_gateway_retry_preserves_identical_payload_and_handles_200_and_201() {
                 child_lock: hop.child_lock,
                 entry_hash: hop.expected_entry_hash,
                 retain_until_quarter: manifest.retain_until_quarter,
-                manifest_revision: manifest.revision,
                 write_seq: 1,
                 bucket_head: [0x11; 32],
                 recipient_nonce: nonce,
@@ -233,7 +223,7 @@ fn test_wallet_backup_restore_reconciles_already_spent_voucher_via_status_query(
     human_money_core::set_signature_bypass(false);
 
     let (manifest, _s1, _s2, _s3, creator_mig) = make_manifest();
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let anchor_id = manifest.anchor_id().unwrap();
     let (std_def, std_hash) = (*REGULAR_TEST_STANDARD).clone();
 
     let (mut wallet, identity) =
@@ -351,7 +341,7 @@ fn test_wallet_prevents_accidental_double_spend_after_status_detects_successor()
     human_money_core::set_signature_bypass(false);
 
     let (manifest, _s1, _s2, _s3, _cmig) = make_manifest();
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let anchor_id = manifest.anchor_id().unwrap();
     let (std_def, std_hash) = (*REGULAR_TEST_STANDARD).clone();
 
     let (mut wallet, identity) =
@@ -452,7 +442,7 @@ fn test_incoming_bundle_same_revision_does_not_overwrite_cached_manifest() {
     human_money_core::set_signature_bypass(false);
 
     let (manifest, s1, _s2, _s3, _creator_mig) = make_manifest();
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let anchor_id = manifest.anchor_id().unwrap();
     let anchor_hex = hex::encode(anchor_id);
     let (std_def, std_hash) = (*REGULAR_TEST_STANDARD).clone();
 
@@ -496,7 +486,7 @@ fn test_incoming_bundle_same_revision_does_not_overwrite_cached_manifest() {
     let mut unsigned_tamper = manifest.clone();
     unsigned_tamper.servers[0].read_url = "https://evil-404.example/locks".into();
     assert_eq!(
-        unsigned_tamper.rev1_anchor_id(),
+        unsigned_tamper.anchor_id(),
         Err("invalid server locator_sig delegation signature")
     );
 
@@ -515,7 +505,7 @@ fn test_incoming_bundle_same_revision_does_not_overwrite_cached_manifest() {
     stale_signed_manifest.servers[0].locator_issued_at = older_ia;
     stale_signed_manifest.servers[0].locator_sig =
         ed25519_dalek::Signer::sign(&s1, stale_msg.as_bytes()).to_bytes();
-    assert_eq!(stale_signed_manifest.rev1_anchor_id().unwrap(), anchor_id);
+    assert_eq!(stale_signed_manifest.anchor_id().unwrap(), anchor_id);
     alice_wallet
         .profile
         .l2_anchor_manifests

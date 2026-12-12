@@ -16,8 +16,8 @@ use ed25519_dalek::{Signer, SigningKey};
 use human_money_core::app_service::AppService;
 use human_money_core::error::{AppError, VoucherCoreError};
 use human_money_core::humoco_proto::{
-    AnchorAuthority, AnchorManifest, GenesisTicket, LockEntry, LockReceipt, LockReceiptKind,
-    NominatedBy, derive_anchor_mig_seed, derive_bucket, derive_slot, encode_quarter,
+    AnchorManifest, GenesisTicket, LockEntry, LockReceipt, LockReceiptKind,
+    derive_anchor_root_seed, derive_bucket, derive_slot, encode_quarter,
 };
 use human_money_core::models::layer2_api::{ObservedSlotState, ReceiveL2Evidence};
 use human_money_core::models::profile::PublicProfile;
@@ -151,7 +151,6 @@ fn build_committee(
     retain_until_quarter: u16,
 ) -> (AnchorManifest, Vec<GenesisTicket>, [u8; 32]) {
     let manifest = AnchorManifest {
-        revision: 1,
         threshold,
         servers: server_keys
             .iter()
@@ -162,19 +161,14 @@ fn build_committee(
                     format!("https://s{i}.example/locks"),
                     sk,
                     sk.verifying_key().to_bytes(),
-                    NominatedBy::Creator,
                 )
             })
             .collect(),
-        authority: AnchorAuthority {
-            creator_mig_pub,
-            cosigner_mig_pubs: vec![],
-        },
-        migration_chain: vec![],
+        creator_root_pub: creator_mig_pub,
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter,
     };
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let anchor_id = manifest.anchor_id().unwrap();
     let tickets = server_keys
         .iter()
         .map(|sk| {
@@ -203,7 +197,7 @@ fn mint_anchored_voucher_at(
     dt: chrono::DateTime<Utc>,
 ) -> (Voucher, String, AnchorManifest, [u8; 32]) {
     let mig_seed =
-        derive_anchor_mig_seed(&ACTORS.alice.identity.signing_key.to_bytes(), anchor_nonce)
+        derive_anchor_root_seed(&ACTORS.alice.identity.signing_key.to_bytes(), anchor_nonce)
             .unwrap();
     let mig_sk = SigningKey::from_bytes(&mig_seed);
     let retain_q = encode_quarter(2035, 4).unwrap();
@@ -310,7 +304,6 @@ fn sign_first_write_receipt(
     child_lock: [u8; 32],
     entry_hash: [u8; 32],
     retain_until_quarter: u16,
-    manifest_revision: u64,
     recipient_nonce: [u8; 32],
 ) -> LockReceipt {
     let lp = sk.verifying_key().to_bytes();
@@ -322,7 +315,6 @@ fn sign_first_write_receipt(
         child_lock,
         entry_hash,
         retain_until_quarter,
-        manifest_revision,
         write_seq: 1,
         bucket_head: [0x66; 32],
         recipient_nonce,
@@ -701,7 +693,6 @@ fn force_accept_tolerance_bundle_requires_full_access_mode() {
                     entry.child_lock,
                     entry_hash,
                     ctx.manifest.retain_until_quarter,
-                    ctx.manifest.revision,
                     ctx.recipient_nonce,
                 ));
             }
@@ -1225,7 +1216,6 @@ fn multi_split_bundle_with_same_voucher_id_detects_second_spent_split() {
                     child_lock: e.child_lock,
                     entry_hash: eh,
                     retain_until_quarter: manifest.retain_until_quarter,
-                    manifest_revision: manifest.revision,
                     write_seq: 1,
                     bucket_head: [0x66; 32],
                     recipient_nonce: nonce1,
@@ -1464,7 +1454,6 @@ fn checkout_force_accept_enforces_outgoing_slot_and_missing_manifest_graceful_fa
                     entry.child_lock,
                     entry_hash,
                     ctx.manifest.retain_until_quarter,
-                    ctx.manifest.revision,
                     ctx.recipient_nonce,
                 ));
             }

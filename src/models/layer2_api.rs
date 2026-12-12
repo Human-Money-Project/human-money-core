@@ -19,9 +19,6 @@ pub struct SyncLockBatchRequest {
     pub manifest: Option<AnchorManifest>,
     pub genesis_ticket: Option<GenesisTicket>,
     pub known_head_receipt: Option<LockReceipt>,
-    /// Optional predecessor/conflict `QuorumCertificate`s enabling lagging-server self-healing.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub quorum_certificates: Vec<QuorumCertificate>,
 }
 
 /// Wire payload sent to `POST ?lock_ticket` (`SPEC.md` §6.5).

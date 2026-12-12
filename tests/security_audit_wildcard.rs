@@ -493,7 +493,6 @@ fn audit_00_wildcard_32_multi_node_quorum_must_not_collapse_syncd_and_leap() {
             child_lock: child,
             entry_hash: [0x77; 32],
             retain_until_quarter: 8159,
-            manifest_revision: 1,
             write_seq: 1,
             bucket_head: [0x88; 32],
             recipient_nonce: nonce,
@@ -1477,7 +1476,7 @@ fn audit_00_wildcard_42_proof_store_must_enforce_cap() {
 fn audit_00_wildcard_43_l2_ephemeral_must_be_random() {
     use ed25519_dalek::SigningKey;
     use human_money_core::test_utils::ACTORS;
-    use humoco_proto::{AnchorAuthority, AnchorManifest, NominatedBy, derive_slot, encode_quarter};
+    use humoco_proto::{AnchorManifest, derive_slot, encode_quarter};
 
     let alice = &ACTORS.alice.identity;
     let (standard, standard_hash) =
@@ -1486,24 +1485,18 @@ fn audit_00_wildcard_43_l2_ephemeral_must_be_random() {
     let s1 = s1_sk.verifying_key().to_bytes();
     let creator_mig_sk = SigningKey::from_bytes(&[22; 32]);
     let manifest = AnchorManifest {
-        revision: 1,
         threshold: 1,
         servers: vec![human_money_core::test_utils::signed_server_entry(
             "https://s1.example/sync.php",
             "https://s1.example/locks",
             &s1_sk,
             s1,
-            NominatedBy::Creator,
         )],
-        authority: AnchorAuthority {
-            creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
-            cosigner_mig_pubs: vec![],
-        },
-        migration_chain: vec![],
+        creator_root_pub: creator_mig_sk.verifying_key().to_bytes(),
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: encode_quarter(2035, 4).unwrap(),
     };
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let anchor_id = manifest.anchor_id().unwrap();
     let mut data = human_money_core::test_utils::voucher_setup::create_minuto_voucher_data(
         human_money_core::models::profile::PublicProfile {
             id: Some(alice.user_id.clone()),

@@ -106,7 +106,6 @@ impl L2SendIntent {
             self.manifest.servers.iter().map(|s| s.lock_pub).collect();
         let excluded_pubs: HashSet<LockPubKey> =
             self.excluded_equivocating_pubs.iter().copied().collect();
-        let active_revision = self.manifest.revision;
         let confirmed_pubs: HashSet<LockPubKey> = self
             .collected_receipts
             .iter()
@@ -115,7 +114,6 @@ impl L2SendIntent {
                     && r.slot == target_slot
                     && r.child_lock == target_entry.child_lock
                     && r.entry_hash == target_entry_hash
-                    && r.manifest_revision == active_revision
                     && committee_pubs.contains(&r.lock_pub)
                     && !excluded_pubs.contains(&r.lock_pub)
             })

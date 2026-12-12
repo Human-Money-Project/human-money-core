@@ -254,21 +254,8 @@ impl Wallet {
             ));
         }
 
-        if allow_historical_committee {
-            let committees = manifest
-                .verified_committees()
-                .map_err(|err| format!("invalid AnchorManifest committees: {err}"))?;
-            if !committees
-                .iter()
-                .any(|c| c.members.len() == total_servers && u16::from(c.threshold) == threshold)
-            {
-                return Err(format!(
-                    "ConfirmedEmpty geometry ({total_servers}, threshold {threshold}) matches no verified committee in AnchorManifest"
-                ));
-            }
-        } else if total_servers != manifest.servers.len()
-            || threshold != u16::from(manifest.threshold)
-        {
+        let _ = allow_historical_committee;
+        if total_servers != manifest.servers.len() || threshold != u16::from(manifest.threshold) {
             return Err(format!(
                 "ConfirmedEmpty geometry ({total_servers}, threshold {threshold}) does not match AnchorManifest ({}, threshold {})",
                 manifest.servers.len(),
@@ -435,9 +422,7 @@ impl Wallet {
         // never suppresses double-spend detection.
         let effective_manifest =
             self.admit_external_manifest(&anchor_id, anchor_manifest, None, false)?;
-        let creator_mig_pub = effective_manifest
-            .as_ref()
-            .map(|m| m.authority.creator_mig_pub);
+        let creator_root_pub = effective_manifest.as_ref().map(|m| m.creator_root_pub);
 
         let last_tx = voucher.transactions.last().ok_or(crate::Error::Wallet(
             crate::error::WalletError::MissingTransactions,
@@ -493,7 +478,7 @@ impl Wallet {
             &voucher_secret,
             &expected_ds_tag_bytes,
             &expected_l2_voucher_id,
-            creator_mig_pub.as_ref(),
+            creator_root_pub.as_ref(),
             Some(&holder_pub_bytes),
             pow_base_bits,
             None,
@@ -577,9 +562,7 @@ impl Wallet {
         // suppresses double-spend detection on an already-held voucher.
         let effective_manifest =
             self.admit_external_manifest(&anchor_id, anchor_manifest, None, false)?;
-        let creator_mig_pub = effective_manifest
-            .as_ref()
-            .map(|m| m.authority.creator_mig_pub);
+        let creator_root_pub = effective_manifest.as_ref().map(|m| m.creator_root_pub);
 
         let expected_l2_voucher_id = l2_gateway::extract_layer2_voucher_id(&instance.voucher)?;
         let ds_tag_bytes = l2_gateway::derive_challenge_tag_bytes(&hop_tx)?;
@@ -675,7 +658,7 @@ impl Wallet {
                 entry,
                 &instance.voucher,
                 expected_local_eh.as_ref(),
-                creator_mig_pub.as_ref(),
+                creator_root_pub.as_ref(),
                 pow_base_bits,
             )?;
             self.apply_verified_competing_l2_entry(
@@ -684,7 +667,7 @@ impl Wallet {
                 entry,
                 &hop_tx,
                 &instance.voucher,
-                creator_mig_pub.as_ref(),
+                creator_root_pub.as_ref(),
                 pow_base_bits,
                 &format!("Upstream double-spend detected via Sync Lock entry at hop {hop_index}"),
                 None,
@@ -701,7 +684,7 @@ impl Wallet {
                 &voucher_secret,
                 &ds_tag_bytes,
                 &expected_l2_voucher_id,
-                creator_mig_pub.as_ref(),
+                creator_root_pub.as_ref(),
                 expected_sender.as_ref(),
                 pow_base_bits,
                 genesis_del,
@@ -908,7 +891,7 @@ impl Wallet {
                 self.record_l2_finalized_hop_entries(init_t_id, &hop_map)?;
             }
             crate::models::layer2_api::L2ProcessingOutcome::Quarantined { reason } => {
-                let creator_mig_pub = Some(&resolved_manifest.authority.creator_mig_pub);
+                let creator_mig_pub = Some(&resolved_manifest.creator_root_pub);
                 for (hop_idx, hop) in expected_hops.iter().enumerate() {
                     let Some(hop_tx) = instance.voucher.transactions.get(hop_idx) else {
                         continue;
@@ -1005,8 +988,8 @@ mod block_3e_tests {
     use crate::wallet::instance::VoucherStatus;
     use ed25519_dalek::{Signer, SigningKey};
     use humoco_proto::{
-        AnchorAuthority, AnchorManifest, LockEntry, LockReceipt, LockReceiptKind, NominatedBy,
-        QuorumCertificate, derive_slot, encode_quarter,
+        AnchorManifest, LockEntry, LockReceipt, LockReceiptKind, QuorumCertificate, derive_slot,
+        encode_quarter,
     };
 
     #[test]
@@ -1021,7 +1004,6 @@ mod block_3e_tests {
         // Retention expired in 2020 Q1 (+30d << now).
         let old_q = encode_quarter(2020, 1).unwrap();
         let manifest = AnchorManifest {
-            revision: 1,
             threshold: 2,
             servers: vec![
                 signed_server_entry(
@@ -1029,32 +1011,25 @@ mod block_3e_tests {
                     "https://s1.e/l",
                     &s1_sk,
                     s1_sk.verifying_key().to_bytes(),
-                    NominatedBy::Creator,
                 ),
                 signed_server_entry(
                     "https://s2.e/s",
                     "https://s2.e/l",
                     &s2_sk,
                     s2_sk.verifying_key().to_bytes(),
-                    NominatedBy::Creator,
                 ),
                 signed_server_entry(
                     "https://s3.e/s",
                     "https://s3.e/l",
                     &s3_sk,
                     s3_sk.verifying_key().to_bytes(),
-                    NominatedBy::Creator,
                 ),
             ],
-            authority: AnchorAuthority {
-                creator_mig_pub: creator_sk.verifying_key().to_bytes(),
-                cosigner_mig_pubs: vec![],
-            },
-            migration_chain: vec![],
+            creator_root_pub: creator_sk.verifying_key().to_bytes(),
             issued_at_ms: 1_577_836_800_000,
             retain_until_quarter: old_q,
         };
-        let aid = manifest.rev1_anchor_id().unwrap();
+        let aid = manifest.anchor_id().unwrap();
         let (std_def, std_hash) = create_custom_standard(&REGULAR_TEST_STANDARD.0, |_| {});
         let v0 = Voucher::create_with_key(
             NewVoucherData {
@@ -1128,7 +1103,6 @@ mod block_3e_tests {
         let s3_sk = SigningKey::from_bytes(&[0x94; 32]);
         let future_q = encode_quarter(2035, 4).unwrap();
         let manifest = AnchorManifest {
-            revision: 1,
             threshold: 2,
             servers: vec![
                 signed_server_entry(
@@ -1136,32 +1110,25 @@ mod block_3e_tests {
                     "https://s1.e/l",
                     &s1_sk,
                     s1_sk.verifying_key().to_bytes(),
-                    NominatedBy::Creator,
                 ),
                 signed_server_entry(
                     "https://s2.e/s",
                     "https://s2.e/l",
                     &s2_sk,
                     s2_sk.verifying_key().to_bytes(),
-                    NominatedBy::Creator,
                 ),
                 signed_server_entry(
                     "https://s3.e/s",
                     "https://s3.e/l",
                     &s3_sk,
                     s3_sk.verifying_key().to_bytes(),
-                    NominatedBy::Creator,
                 ),
             ],
-            authority: AnchorAuthority {
-                creator_mig_pub: creator_sk.verifying_key().to_bytes(),
-                cosigner_mig_pubs: vec![],
-            },
-            migration_chain: vec![],
+            creator_root_pub: creator_sk.verifying_key().to_bytes(),
             issued_at_ms: 1_760_000_000_000,
             retain_until_quarter: future_q,
         };
-        let aid = manifest.rev1_anchor_id().unwrap();
+        let aid = manifest.anchor_id().unwrap();
         let (std_def, std_hash) = create_custom_standard(&REGULAR_TEST_STANDARD.0, |_| {});
         let v0 = Voucher::create_with_key(
             NewVoucherData {
@@ -1233,7 +1200,6 @@ mod block_3e_tests {
                 child_lock: child1,
                 entry_hash: [0x22; 32],
                 retain_until_quarter: future_q,
-                manifest_revision: 1,
                 write_seq: 1,
                 bucket_head: [0x33; 32],
                 recipient_nonce: [0x44; 32],
@@ -1314,7 +1280,7 @@ mod block_3e_tests {
     }
 
     #[test]
-    fn h1_read_targets_and_outgoing_verify_prefer_newer_local_manifest_over_stale_arg() {
+    fn h1_read_targets_prefer_newer_relocated_local_manifest_over_stale_arg() {
         use crate::models::profile::PublicProfile;
         use crate::models::voucher::{NewVoucherData, ValueDefinition};
         use crate::test_utils::{
@@ -1322,114 +1288,58 @@ mod block_3e_tests {
             signed_server_entry,
         };
         use ed25519_dalek::{Signer, SigningKey};
-        use humoco_proto::{
-            AnchorAuthority, AnchorManifest, CommitteeSignature, CosignerCosig, ImportAck,
-            MigrationCert, MigrationProposal, NominatedBy, ProposalInitiator, encode_quarter,
-        };
+        use humoco_proto::{AnchorManifest, encode_quarter, format_lock_delegate_message};
 
         let alice = &ACTORS.alice.identity;
         let bob = &ACTORS.bob.identity;
         let mut wallet = setup_in_memory_wallet(bob);
         let c_sk = SigningKey::from_bytes(&[0x31; 32]);
-        let g_sk = SigningKey::from_bytes(&[0x32; 32]);
         let s_keys = [
             SigningKey::from_bytes(&[0x41; 32]),
             SigningKey::from_bytes(&[0x42; 32]),
             SigningKey::from_bytes(&[0x43; 32]),
         ];
         let q = encode_quarter(2032, 1).unwrap();
-        let mk_srvs = |pfx: &str| {
-            vec![
-                signed_server_entry(
-                    format!("https://{pfx}-s0.example"),
-                    format!("https://{pfx}-s0.example"),
-                    &s_keys[0],
-                    s_keys[0].verifying_key().to_bytes(),
-                    NominatedBy::Creator,
-                ),
-                signed_server_entry(
-                    format!("https://{pfx}-s1.example"),
-                    format!("https://{pfx}-s1.example"),
-                    &s_keys[1],
-                    s_keys[1].verifying_key().to_bytes(),
-                    NominatedBy::Cosigner(0),
-                ),
-                signed_server_entry(
-                    format!("https://{pfx}-s2.example"),
-                    format!("https://{pfx}-s2.example"),
-                    &s_keys[2],
-                    s_keys[2].verifying_key().to_bytes(),
-                    NominatedBy::Cosigner(0),
-                ),
-            ]
+        let mk_srvs = |pfx: &str, issued_at: u64| {
+            s_keys
+                .iter()
+                .enumerate()
+                .map(|(i, sk)| {
+                    let mut entry = signed_server_entry(
+                        format!("https://{pfx}-s{i}.example/sync.php"),
+                        format!("https://{pfx}-s{i}.example/data"),
+                        sk,
+                        sk.verifying_key().to_bytes(),
+                    );
+                    entry.locator_issued_at = issued_at;
+                    let msg = format_lock_delegate_message(
+                        &entry.admin_pub,
+                        &entry.lock_pub,
+                        &entry.write_url,
+                        &entry.read_url,
+                        entry.locator_issued_at,
+                    );
+                    entry.locator_sig = sk.sign(msg.as_bytes()).to_bytes();
+                    entry
+                })
+                .collect()
         };
-        let rev1 = AnchorManifest {
-            revision: 1,
+        let old_manifest = AnchorManifest {
             threshold: 2,
-            servers: mk_srvs("rev1"),
-            authority: AnchorAuthority {
-                creator_mig_pub: c_sk.verifying_key().to_bytes(),
-                cosigner_mig_pubs: vec![g_sk.verifying_key().to_bytes()],
-            },
-            migration_chain: vec![],
+            servers: mk_srvs("old", 1_794_916_800),
+            creator_root_pub: c_sk.verifying_key().to_bytes(),
             issued_at_ms: 1_760_000_000_000,
             retain_until_quarter: q,
         };
-        let aid = rev1.rev1_anchor_id().unwrap();
-        let mut prop = MigrationProposal {
-            anchor_id: aid,
-            from_rev: 1,
-            to_rev: 2,
-            new_servers: mk_srvs("rev2"),
-            new_threshold: 2,
-            initiator: ProposalInitiator::Creator,
-            proposed_at: 1_760_000_100,
+        let relocated_manifest = AnchorManifest {
+            threshold: 2,
+            servers: mk_srvs("new", 1_794_916_900),
+            creator_root_pub: c_sk.verifying_key().to_bytes(),
+            issued_at_ms: 1_760_000_000_000,
             retain_until_quarter: q,
-            proposer_sig: [0; 64],
-            cosigner_cosigs: vec![],
         };
-        let pd = prop.core_digest().unwrap();
-        prop.proposer_sig = c_sk.sign(&pd).to_bytes();
-        prop.cosigner_cosigs = vec![CosignerCosig {
-            cosigner_index: 0,
-            sig: g_sk.sign(&pd).to_bytes(),
-        }];
-        let sh = humoco_proto::compute_import_union_state_hash(&aid, 2, None, &Default::default())
-            .unwrap();
-        let acks = s_keys
-            .iter()
-            .map(|sk| {
-                let mut a = ImportAck {
-                    anchor_id: aid,
-                    proposal_hash: pd,
-                    to_rev: 2,
-                    imported_state_hash: sh,
-                    retain_until_quarter: q,
-                    acked_at: 1_760_000_110,
-                    lock_pub: sk.verifying_key().to_bytes(),
-                    sig: [0; 64],
-                };
-                a.sig = sk.sign(&a.digest()).to_bytes();
-                a
-            })
-            .collect();
-        let cd = MigrationCert::commit_digest(&aid, &pd, 2, &sh);
-        let cert = MigrationCert {
-            anchor_id: aid,
-            proposal: prop,
-            genesis_manifest: Some(Box::new(rev1.clone())),
-            imported_state_hash: sh,
-            import_acks: acks,
-            commit_sigs: s_keys[1..3]
-                .iter()
-                .map(|sk| CommitteeSignature {
-                    lock_pub: sk.verifying_key().to_bytes(),
-                    committed_at: 1_760_000_120,
-                    sig: sk.sign(&cd).to_bytes(),
-                })
-                .collect(),
-        };
-        let (rev2, _) = cert.verify_step(&aid, &rev1).unwrap();
+        let aid = old_manifest.anchor_id().unwrap();
+        assert_eq!(aid, relocated_manifest.anchor_id().unwrap());
 
         let (std_def, std_hash) = create_custom_standard(&REGULAR_TEST_STANDARD.0, |_| {});
         let v = Voucher::create_with_key(
@@ -1473,22 +1383,22 @@ mod block_3e_tests {
         wallet
             .profile
             .l2_anchor_manifests
-            .insert(hex::encode(aid), rev2.clone());
+            .insert(hex::encode(aid), relocated_manifest.clone());
 
         let targets = wallet
-            .build_voucher_read_targets_for_voucher(bob, &v_bob, Some(&rev1))
+            .build_voucher_read_targets_for_voucher(bob, &v_bob, Some(&old_manifest))
             .unwrap();
         assert!(
             targets
                 .server_paths
                 .iter()
-                .all(|(srv, _)| srv.read_url.starts_with("https://rev2-"))
+                .all(|(srv, _)| srv.read_url.starts_with("https://new-"))
         );
 
-        let mut forked_rev2 = rev2;
-        forked_rev2.issued_at_ms += 1;
+        let mut forged = relocated_manifest;
+        forged.issued_at_ms += 1;
         let err = wallet
-            .build_voucher_read_targets_for_voucher(bob, &v_bob, Some(&forked_rev2))
+            .build_voucher_read_targets_for_voucher(bob, &v_bob, Some(&forged))
             .unwrap_err();
         assert!(matches!(
             err,
@@ -1510,7 +1420,6 @@ mod block_3e_tests {
             SigningKey::from_bytes(&[73; 32]),
         ];
         let rev1 = AnchorManifest {
-            revision: 1,
             threshold: 2,
             servers: vec![
                 signed_server_entry(
@@ -1518,39 +1427,25 @@ mod block_3e_tests {
                     "https://r1-s0.example",
                     &s_keys[0],
                     s_keys[0].verifying_key().to_bytes(),
-                    NominatedBy::Creator,
                 ),
                 signed_server_entry(
                     "https://r1-s1.example",
                     "https://r1-s1.example",
                     &s_keys[1],
                     s_keys[1].verifying_key().to_bytes(),
-                    NominatedBy::Cosigner(0),
                 ),
                 signed_server_entry(
                     "https://r1-s2.example",
                     "https://r1-s2.example",
                     &s_keys[2],
                     s_keys[2].verifying_key().to_bytes(),
-                    NominatedBy::Cosigner(0),
                 ),
             ],
-            authority: AnchorAuthority {
-                creator_mig_pub: alice.signing_key.verifying_key().to_bytes(),
-                cosigner_mig_pubs: vec![
-                    ACTORS
-                        .guarantor1
-                        .identity
-                        .signing_key
-                        .verifying_key()
-                        .to_bytes(),
-                ],
-            },
-            migration_chain: vec![],
+            creator_root_pub: alice.signing_key.verifying_key().to_bytes(),
             issued_at_ms: 1_760_000_000_000,
             retain_until_quarter: q,
         };
-        let aid = rev1.rev1_anchor_id().unwrap();
+        let aid = rev1.anchor_id().unwrap();
         let (std_def, std_hash) = create_custom_standard(&REGULAR_TEST_STANDARD.0, |_| {});
         let v0 = Voucher::create_with_key(
             NewVoucherData {

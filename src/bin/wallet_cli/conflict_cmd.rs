@@ -1109,7 +1109,6 @@ mod tests {
             child_lock: [0x33; 32],
             entry_hash: [0x44; 32],
             retain_until_quarter: 8159,
-            manifest_revision: 1,
             write_seq: 1,
             bucket_head: [0x55; 32],
             recipient_nonce: [0x66; 32],

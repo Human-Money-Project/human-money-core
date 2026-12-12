@@ -20,46 +20,34 @@ use human_money_core::test_utils::{
     setup_in_memory_wallet, setup_service_with_profile, signed_server_entry,
 };
 use humoco_proto::{
-    AnchorAuthority, AnchorManifest, LockReceipt, LockReceiptKind, NominatedBy, ServerEntry,
-    derive_bucket, derive_slot, encode_quarter,
+    AnchorManifest, LockReceipt, LockReceiptKind, ServerEntry, derive_bucket, derive_slot,
+    encode_quarter,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use tempfile::TempDir;
 
 fn make_signed_test_manifest(keys: &[SigningKey; 3]) -> (AnchorManifest, [u8; 32]) {
     let cmig = SigningKey::from_bytes(&[91; 32]);
-    let gmig = SigningKey::from_bytes(&[92; 32]);
     let servers: Vec<ServerEntry> = keys
         .iter()
         .enumerate()
         .map(|(idx, sk)| {
-            let role = if idx == 0 {
-                NominatedBy::Creator
-            } else {
-                NominatedBy::Cosigner(0)
-            };
             signed_server_entry(
                 format!("https://s{idx}.example/sync.php"),
                 format!("https://s{idx}.example/locks"),
                 sk,
                 sk.verifying_key().to_bytes(),
-                role,
             )
         })
         .collect();
     let manifest = AnchorManifest {
-        revision: 1,
         threshold: 2,
         servers,
-        authority: AnchorAuthority {
-            creator_mig_pub: cmig.verifying_key().to_bytes(),
-            cosigner_mig_pubs: vec![gmig.verifying_key().to_bytes()],
-        },
-        migration_chain: Vec::new(),
+        creator_root_pub: cmig.verifying_key().to_bytes(),
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: encode_quarter(2035, 4).unwrap(),
     };
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let anchor_id = manifest.anchor_id().unwrap();
     (manifest, anchor_id)
 }
 
@@ -657,7 +645,6 @@ fn phase5b_18d_qc_merge_rejects_tampered_sig_and_merges_valid_once() {
             child_lock,
             entry_hash: eh,
             retain_until_quarter: manifest.retain_until_quarter,
-            manifest_revision: 1,
             write_seq: 1,
             bucket_head: [9u8; 32],
             recipient_nonce: nonce,

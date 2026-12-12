@@ -1,6 +1,6 @@
 //! Wave-7 Stabilization Invariant Tests for `human-money-core`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use chrono::{Duration, Utc};
 use ed25519_dalek::{Signer, SigningKey};
@@ -8,16 +8,12 @@ use human_money_core::app_service::AppService;
 use human_money_core::archive::file_archive::FileVoucherArchive;
 use human_money_core::error::{AppError, Error, ValidationError, VoucherCoreError};
 use human_money_core::humoco_proto::{
-    AnchorAuthority, AnchorManifest, CommitteeSignature, GenesisTicket, ImportAck, LockReceipt,
-    LockReceiptKind, MigrationCert, MigrationProposal, NominatedBy, ProposalInitiator,
-    derive_anchor_mig_seed, derive_bucket, derive_slot, encode_quarter,
-    rotation::compute_import_union_state_hash,
+    AnchorManifest, GenesisTicket, LockReceipt, LockReceiptKind, derive_anchor_root_seed,
+    derive_bucket, derive_slot, encode_quarter,
 };
 use human_money_core::models::backup::{BackupProtection, BackupRestoreCredentials};
 use human_money_core::models::l2_intent::IntentTerminalResolution;
-use human_money_core::models::layer2_api::{
-    L2ProcessingOutcome, ObservedSlotState, VoucherReconciliationResult,
-};
+use human_money_core::models::layer2_api::{ObservedSlotState, VoucherReconciliationResult};
 use human_money_core::models::profile::{FinalizedHopEntry, PublicProfile};
 use human_money_core::models::voucher::{NewVoucherData, ValueDefinition, Voucher};
 use human_money_core::models::wallet_event::WalletEventType;
@@ -31,9 +27,8 @@ use human_money_core::services::conflict_manager::{
 use human_money_core::services::crypto::derive_ephemeral_key_pair;
 use human_money_core::services::l2_causality::create_output_proof;
 use human_money_core::services::l2_gateway::{
-    CheckoutTrustPolicy, build_hop_lock_entry, collect_equivocation_proofs,
-    compute_expected_hop_lock, compute_voucher_expected_hop_locks, derive_challenge_tag_bytes,
-    evaluate_voucher_chain_checkout, sign_root_mig_auth,
+    build_hop_lock_entry, collect_equivocation_proofs, compute_expected_hop_lock,
+    derive_challenge_tag_bytes, sign_root_mig_auth,
 };
 use human_money_core::services::mnemonic::{MnemonicLanguage, MnemonicProcessor};
 use human_money_core::services::utils::{now_utc, set_mock_time};
@@ -85,17 +80,13 @@ fn setup_fresh_profile(
     (svc, folder, phrase)
 }
 
-fn mk_server(
-    seed: u8,
-    role: NominatedBy,
-) -> (SigningKey, human_money_core::humoco_proto::ServerEntry) {
+fn mk_server(seed: u8) -> (SigningKey, human_money_core::humoco_proto::ServerEntry) {
     let sk = SigningKey::from_bytes(&[seed; 32]);
     let entry = signed_server_entry(
         format!("https://s{seed}.example/sync.php"),
         format!("https://s{seed}.example/locks"),
         &sk,
         sk.verifying_key().to_bytes(),
-        role,
     );
     (sk, entry)
 }
@@ -108,26 +99,23 @@ fn mk_anchored_3(
     retain_q: u16,
 ) -> (AnchorManifest, [SigningKey; 3], [u8; 32], SigningKey) {
     let mig_seed = app
-        .with_wallet_and_identity(|_, id| derive_anchor_mig_seed(&id.signing_key.to_bytes(), nonce))
+        .with_wallet_and_identity(|_, id| {
+            derive_anchor_root_seed(&id.signing_key.to_bytes(), nonce)
+        })
         .unwrap()
         .unwrap();
     let cmig = SigningKey::from_bytes(&mig_seed);
-    let (sk0, s0) = mk_server(seed, NominatedBy::Creator);
-    let (sk1, s1) = mk_server(seed.wrapping_add(1), NominatedBy::Creator);
-    let (sk2, s2) = mk_server(seed.wrapping_add(2), NominatedBy::Creator);
+    let (sk0, s0) = mk_server(seed);
+    let (sk1, s1) = mk_server(seed.wrapping_add(1));
+    let (sk2, s2) = mk_server(seed.wrapping_add(2));
     let manifest = AnchorManifest {
-        revision: 1,
         threshold: 2,
         servers: vec![s0, s1, s2],
-        authority: AnchorAuthority {
-            creator_mig_pub: cmig.verifying_key().to_bytes(),
-            cosigner_mig_pubs: vec![],
-        },
-        migration_chain: vec![],
+        creator_root_pub: cmig.verifying_key().to_bytes(),
         issued_at_ms: 1_760_000_000_000 + u64::from(seed),
         retain_until_quarter: retain_q,
     };
-    let aid = manifest.rev1_anchor_id().unwrap();
+    let aid = manifest.anchor_id().unwrap();
     let issued_at = u64::try_from(now_utc().timestamp())
         .unwrap()
         .saturating_sub(3_600);
@@ -149,67 +137,6 @@ fn mk_anchored_3(
     app.register_l2_anchor_template_with_nonce(manifest.clone(), tickets, Some(nonce), Some(pw))
         .unwrap();
     (manifest, [sk0, sk1, sk2], aid, cmig)
-}
-
-fn sign_migration_to_rev2(
-    aid: [u8; 32],
-    rev1: &AnchorManifest,
-    new_servers: Vec<human_money_core::humoco_proto::ServerEntry>,
-    new_keys: &[&SigningKey],
-    commit_sks: &[&SigningKey],
-    cmig: &SigningKey,
-) -> AnchorManifest {
-    let proposed_at = rev1.issued_at_ms / 1_000 + 60;
-    let mut prop = MigrationProposal {
-        anchor_id: aid,
-        from_rev: 1,
-        to_rev: 2,
-        new_threshold: 2,
-        new_servers,
-        retain_until_quarter: rev1.retain_until_quarter,
-        proposed_at,
-        initiator: ProposalInitiator::Creator,
-        proposer_sig: [0; 64],
-        cosigner_cosigs: Vec::new(),
-    };
-    let ph = prop.core_digest().unwrap();
-    prop.proposer_sig = cmig.sign(&ph).to_bytes();
-    let sh = compute_import_union_state_hash(&aid, 2, None, &BTreeMap::new()).unwrap();
-    let acks = new_keys
-        .iter()
-        .map(|sk| {
-            let mut a = ImportAck {
-                anchor_id: aid,
-                proposal_hash: ph,
-                to_rev: 2,
-                imported_state_hash: sh,
-                retain_until_quarter: rev1.retain_until_quarter,
-                lock_pub: sk.verifying_key().to_bytes(),
-                acked_at: proposed_at + 1,
-                sig: [0; 64],
-            };
-            a.sig = sk.sign(&a.digest()).to_bytes();
-            a
-        })
-        .collect();
-    let cd = MigrationCert::commit_digest(&aid, &ph, 2, &sh);
-    let commit_sigs = commit_sks
-        .iter()
-        .map(|sk| CommitteeSignature {
-            lock_pub: sk.verifying_key().to_bytes(),
-            committed_at: proposed_at + 2,
-            sig: sk.sign(&cd).to_bytes(),
-        })
-        .collect();
-    let cert = MigrationCert {
-        anchor_id: aid,
-        proposal: prop,
-        genesis_manifest: Some(Box::new(rev1.clone())),
-        imported_state_hash: sh,
-        import_acks: acks,
-        commit_sigs,
-    };
-    cert.verify_step(&aid, rev1).unwrap().0
 }
 
 fn mint_voucher(
@@ -257,7 +184,7 @@ fn sign_rcpt(
     kind: LockReceiptKind,
     aid: &[u8; 32],
     retain_q: u16,
-    rev: u64,
+    _rev: u64,
     slot: [u8; 32],
     child: [u8; 32],
     eh: [u8; 32],
@@ -272,7 +199,6 @@ fn sign_rcpt(
         child_lock: child,
         entry_hash: eh,
         retain_until_quarter: retain_q,
-        manifest_revision: rev,
         write_seq: if kind == LockReceiptKind::FirstWrite {
             1
         } else {
@@ -414,166 +340,6 @@ fn w7_02a_collect_equivocation_proofs_returns_all_offenders() {
 // ---------------------------------------------------------------------------
 // #2b: Cross-revision competing QC still blocks Green even when equivocator excluded
 // ---------------------------------------------------------------------------
-#[allow(clippy::too_many_arguments)]
-fn build_cross_rev_receipts(
-    aid: &[u8; 32],
-    retain_q: u16,
-    rev1_slots: &[([u8; 32], [u8; 32], [u8; 32])],
-    keys1: &[SigningKey; 3],
-    keys2: [&SigningKey; 3],
-    nonce: [u8; 32],
-) -> Vec<LockReceipt> {
-    let mut receipts = Vec::new();
-    for (slot, cl, eh) in rev1_slots {
-        for sk in [&keys1[0], &keys1[1]] {
-            receipts.push(sign_rcpt(
-                sk,
-                LockReceiptKind::FirstWrite,
-                aid,
-                retain_q,
-                1,
-                *slot,
-                *cl,
-                *eh,
-                nonce,
-            ));
-        }
-        for sk in keys2 {
-            receipts.push(sign_rcpt(
-                sk,
-                LockReceiptKind::FirstWrite,
-                aid,
-                retain_q,
-                2,
-                *slot,
-                *cl,
-                *eh,
-                nonce,
-            ));
-        }
-    }
-    let last_slot = rev1_slots.last().unwrap().0;
-    for sk in [&keys1[0], &keys1[1]] {
-        receipts.push(sign_rcpt(
-            sk,
-            LockReceiptKind::FirstWrite,
-            aid,
-            retain_q,
-            1,
-            last_slot,
-            [0xBB; 32],
-            [0xBC; 32],
-            nonce,
-        ));
-    }
-    receipts.push(sign_rcpt(
-        keys2[0],
-        LockReceiptKind::FirstWrite,
-        aid,
-        retain_q,
-        2,
-        last_slot,
-        [0xCC; 32],
-        [0xCD; 32],
-        nonce,
-    ));
-    receipts
-}
-
-#[test]
-fn w7_02b_cross_revision_competing_quorum_surfaces_despite_equivocating_server() {
-    let dir = TempDir::new().unwrap();
-    let pw = "pw-02b";
-    let retain_q = encode_quarter(2032, 1).unwrap();
-    let (mut alice, _) = setup_service_with_profile(dir.path(), &ACTORS.alice, "Alice", pw);
-    let (rev1, keys1, aid, cmig) = mk_anchored_3(&mut alice, pw, b"w7-02b", 41, retain_q);
-    let (v0, v0_lid) = mint_voucher(&mut alice, pw, Some(aid), "100");
-    let stds = stds_map();
-    let res = alice
-        .create_transfer_bundle_with_l2_intents(
-            MultiTransferRequest::new(
-                ACTORS.bob.identity.user_id.clone(),
-                vec![SourceTransfer {
-                    local_instance_id: v0_lid,
-                    amount_to_send: "100".into(),
-                }],
-            ),
-            &stds,
-            None,
-            Some(pw),
-            0,
-        )
-        .unwrap();
-    let intent = alice.unresolved_l2_send_intents().unwrap().pop().unwrap();
-    let rev1_slots: Vec<_> = intent
-        .entries
-        .iter()
-        .map(|e| (e.slot, e.child_lock, e.entry_hash().unwrap()))
-        .collect();
-
-    let (nsk0, ns0) = mk_server(44, NominatedBy::Creator);
-    let (nsk1, ns1) = mk_server(45, NominatedBy::Creator);
-    let (nsk2, ns2) = mk_server(46, NominatedBy::Creator);
-    let rev2 = sign_migration_to_rev2(
-        aid,
-        &rev1,
-        vec![ns0, ns1, ns2],
-        &[&nsk0, &nsk1, &nsk2],
-        &[&keys1[0], &keys1[1], &keys1[2]],
-        &cmig,
-    );
-
-    let bundle = open_and_verify_bundle(&ACTORS.bob.identity, &res.bundle_bytes).unwrap();
-    let target_v = &bundle.vouchers[0];
-    let root_sig = alice
-        .with_wallet(|w| {
-            let h = w
-                .profile
-                .l2_root_mig_sigs
-                .get(&v0.transactions[0].t_id)
-                .unwrap();
-            human_money_core::humoco_proto::types::decode_hex_fixed::<64>(h).unwrap()
-        })
-        .unwrap();
-    let expected_hops =
-        compute_voucher_expected_hop_locks(target_v, &bundle.causal_outputs, Some(root_sig))
-            .unwrap();
-    let nonce = [7; 32];
-    let receipts = build_cross_rev_receipts(
-        &aid,
-        retain_q,
-        &rev1_slots,
-        &keys1,
-        [&nsk0, &nsk1, &nsk2],
-        nonce,
-    );
-    let trusted: Vec<_> = keys1
-        .iter()
-        .chain([&nsk0, &nsk1, &nsk2])
-        .map(|k| k.verifying_key().to_bytes())
-        .collect();
-    let policy = CheckoutTrustPolicy {
-        merchant_id: &ACTORS.bob.identity.user_id,
-        base_trusted_keys: &trusted,
-        independently_pinned_creator_keys: &[],
-        trusted_guarantor_ids: &[],
-    };
-    let outcome = evaluate_voucher_chain_checkout(
-        target_v,
-        &rev2,
-        &expected_hops,
-        None,
-        &nonce,
-        &receipts,
-        &[],
-        policy,
-    );
-    assert!(
-        matches!(outcome, L2ProcessingOutcome::Quarantined { .. }),
-        "#2: cross-revision competing quorum must quarantine even alongside equivocator exclusion, got: {outcome:?}"
-    );
-}
-
 // ---------------------------------------------------------------------------
 // #3: 32x conflicting fork bundle excludes quarantined forks from summary & events
 // ---------------------------------------------------------------------------

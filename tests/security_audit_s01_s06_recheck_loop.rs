@@ -51,7 +51,7 @@ use human_money_core::wallet::types::{MultiTransferRequest, SourceTransfer};
 use human_money_core::{
     Error, MnemonicLanguage, NewVoucherData, StorageError, UserIdentity, VoucherCoreError, Wallet,
 };
-use humoco_proto::{AnchorAuthority, NominatedBy, derive_bucket, derive_slot, encode_quarter};
+use humoco_proto::{derive_bucket, derive_slot, encode_quarter};
 use std::collections::{BTreeMap, HashMap};
 use tempfile::tempdir;
 
@@ -316,7 +316,7 @@ fn setup_anchored_alice(
     let (mut alice, _) = setup_service_with_profile(dir, &ACTORS.alice, "Alice", pw);
     let anchor_nonce = b"recheck-anchor-nonce";
     let seed =
-        humoco_proto::derive_anchor_mig_seed(&ACTORS.alice.signing_key.to_bytes(), anchor_nonce)
+        humoco_proto::derive_anchor_root_seed(&ACTORS.alice.signing_key.to_bytes(), anchor_nonce)
             .unwrap();
     let creator_mig_pub = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
     let server_keys = [
@@ -324,10 +324,9 @@ fn setup_anchored_alice(
         SigningKey::from_bytes(&[22; 32]),
         SigningKey::from_bytes(&[23; 32]),
     ];
-    let g_mig_sk = SigningKey::from_bytes(&[88; 32]);
+    let _g_mig_sk = SigningKey::from_bytes(&[88; 32]);
     let retain_q = encode_quarter(2035, 4).unwrap();
     let manifest = AnchorManifest {
-        revision: 1,
         threshold: 2,
         servers: vec![
             human_money_core::test_utils::signed_server_entry(
@@ -335,32 +334,25 @@ fn setup_anchored_alice(
                 "https://s1.example/locks",
                 &server_keys[0],
                 server_keys[0].verifying_key().to_bytes(),
-                NominatedBy::Creator,
             ),
             human_money_core::test_utils::signed_server_entry(
                 "https://s2.example/sync.php",
                 "https://s2.example/locks",
                 &server_keys[1],
                 server_keys[1].verifying_key().to_bytes(),
-                NominatedBy::Cosigner(0),
             ),
             human_money_core::test_utils::signed_server_entry(
                 "https://s3.example/sync.php",
                 "https://s3.example/locks",
                 &server_keys[2],
                 server_keys[2].verifying_key().to_bytes(),
-                NominatedBy::Cosigner(0),
             ),
         ],
-        authority: AnchorAuthority {
-            creator_mig_pub,
-            cosigner_mig_pubs: vec![g_mig_sk.verifying_key().to_bytes()],
-        },
-        migration_chain: vec![],
+        creator_root_pub: creator_mig_pub,
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: retain_q,
     };
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let anchor_id = manifest.anchor_id().unwrap();
     let tickets: Vec<GenesisTicket> = server_keys
         .iter()
         .map(|sk| {
@@ -673,7 +665,6 @@ fn make_conflict_receipt(
         child_lock: competing_entry.child_lock,
         entry_hash: competing_entry.entry_hash().unwrap(),
         retain_until_quarter: manifest.retain_until_quarter,
-        manifest_revision: manifest.revision,
         write_seq: 1,
         bucket_head,
         recipient_nonce: nonce,
@@ -702,7 +693,7 @@ fn s01_r2_genesis_competing_entry_builds_valid_fingerprint() {
     let mut init_outputs = BTreeMap::new();
     init_outputs.insert(voucher.transactions[0].t_id.clone(), ip);
 
-    let seed = humoco_proto::derive_anchor_mig_seed(
+    let seed = humoco_proto::derive_anchor_root_seed(
         &ACTORS.alice.signing_key.to_bytes(),
         b"recheck-anchor-nonce",
     )
@@ -734,7 +725,7 @@ fn s01_r2_genesis_competing_entry_builds_valid_fingerprint() {
         &gen_ds,
         &gen_entry,
         &voucher,
-        Some(&manifest.authority.creator_mig_pub),
+        Some(&manifest.creator_root_pub),
         0,
     );
     assert!(
@@ -832,7 +823,7 @@ fn s01_r2_genesis_competing_entry_builds_valid_fingerprint() {
         &gen_ds,
         &forged_gen_entry,
         &voucher,
-        Some(&manifest.authority.creator_mig_pub),
+        Some(&manifest.creator_root_pub),
         0,
     );
     assert!(
@@ -874,7 +865,7 @@ fn s01_r2_hop1_competing_entry_builds_valid_fingerprint() {
         &hop1_ds,
         &competing_hop1,
         &v_bob,
-        Some(&manifest.authority.creator_mig_pub),
+        Some(&manifest.creator_root_pub),
         0,
     )
     .expect("valid competing depth == 1 entry must build verified ConflictFingerprint");
@@ -1506,7 +1497,6 @@ fn build_committee_for_pass2(
     retain_q: u16,
 ) -> (AnchorManifest, Vec<GenesisTicket>, [u8; 32]) {
     let manifest = AnchorManifest {
-        revision: 1,
         threshold: 2,
         servers: vec![
             human_money_core::test_utils::signed_server_entry(
@@ -1514,32 +1504,25 @@ fn build_committee_for_pass2(
                 "https://s1.example/locks",
                 &server_keys[0],
                 server_keys[0].verifying_key().to_bytes(),
-                NominatedBy::Creator,
             ),
             human_money_core::test_utils::signed_server_entry(
                 "https://s2.example/sync.php",
                 "https://s2.example/locks",
                 &server_keys[1],
                 server_keys[1].verifying_key().to_bytes(),
-                NominatedBy::Cosigner(0),
             ),
             human_money_core::test_utils::signed_server_entry(
                 "https://s3.example/sync.php",
                 "https://s3.example/locks",
                 &server_keys[2],
                 server_keys[2].verifying_key().to_bytes(),
-                NominatedBy::Cosigner(0),
             ),
         ],
-        authority: AnchorAuthority {
-            creator_mig_pub,
-            cosigner_mig_pubs: vec![SigningKey::from_bytes(&[99; 32]).verifying_key().to_bytes()],
-        },
-        migration_chain: vec![],
+        creator_root_pub: creator_mig_pub,
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: retain_q,
     };
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let anchor_id = manifest.anchor_id().unwrap();
     let tickets = server_keys
         .iter()
         .map(|sk| {
@@ -1847,7 +1830,6 @@ fn s04_r2_outbound_bundle_filters_and_deduplicates_qcs_by_voucher_slots() {
                     child_lock,
                     entry_hash: [0x22; 32],
                     retain_until_quarter: retain_q,
-                    manifest_revision: 1,
                     write_seq: 1,
                     bucket_head: [0x33; 32],
                     recipient_nonce: [0x44; 32],

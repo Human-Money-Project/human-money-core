@@ -45,8 +45,7 @@ use human_money_core::test_utils::{
 use human_money_core::wallet::instance::{VoucherInstance, VoucherStatus};
 use human_money_core::wallet::types::{MultiTransferRequest, SourceTransfer};
 use humoco_proto::{
-    AnchorAuthority, AnchorManifest, GenesisTicket, NominatedBy, derive_anchor_mig_seed,
-    derive_slot, encode_quarter,
+    AnchorManifest, GenesisTicket, derive_anchor_root_seed, derive_slot, encode_quarter,
 };
 use sha3::{Digest, Sha3_256};
 use tempfile::tempdir;
@@ -586,34 +585,28 @@ fn setup_l2_anchored_alice(
     )
     .unwrap();
     let nonce = b"e5a-l2-test-nonce";
-    let mig_seed = derive_anchor_mig_seed(&alice_sk.to_bytes(), nonce).unwrap();
+    let mig_seed = derive_anchor_root_seed(&alice_sk.to_bytes(), nonce).unwrap();
     let cmig_sk = SigningKey::from_bytes(&mig_seed);
     let creator_mig_pub = cmig_sk.verifying_key().to_bytes();
-    let g_mig_pub = SigningKey::from_bytes(&[99u8; 32])
+    let _g_mig_pub = SigningKey::from_bytes(&[99u8; 32])
         .verifying_key()
         .to_bytes();
 
     let now_secs = current_unix_timestamp_ms() / 1000;
     let retain_q = encode_quarter(2035, 4).unwrap();
     let manifest = AnchorManifest {
-        revision: 1,
         threshold: 1,
         servers: vec![test_utils::signed_server_entry(
             "https://l2.invalid/sync.php",
             "https://l2.invalid/humoco_sync_data",
             &admin_sk,
             lock_sk.verifying_key().to_bytes(),
-            NominatedBy::Creator,
         )],
-        authority: AnchorAuthority {
-            creator_mig_pub,
-            cosigner_mig_pubs: vec![g_mig_pub],
-        },
-        migration_chain: vec![],
+        creator_root_pub: creator_mig_pub,
         issued_at_ms: now_secs * 1000,
         retain_until_quarter: retain_q,
     };
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let anchor_id = manifest.anchor_id().unwrap();
     let mut ticket = GenesisTicket {
         anchor_id,
         retain_until_quarter: retain_q,
@@ -861,7 +854,7 @@ fn e5a_verify_lock_entry_proof_rejects_test_vs_live_mismatch() {
                 &v_secret,
                 &init_ds,
                 &l2_vid,
-                Some(&manifest.authority.creator_mig_pub),
+                Some(&manifest.creator_root_pub),
                 None,
                 0,
                 v.transactions[0].deletable_at.as_deref(),
@@ -880,7 +873,7 @@ fn e5a_verify_lock_entry_proof_rejects_test_vs_live_mismatch() {
                 &v_secret,
                 &init_ds,
                 &l2_vid,
-                Some(&manifest.authority.creator_mig_pub),
+                Some(&manifest.creator_root_pub),
                 None,
                 0,
                 v.transactions[0].deletable_at.as_deref(),

@@ -261,7 +261,7 @@ impl AppService {
                     }
                     intent_snapshot.manifest.clone()
                 } else {
-                    match humoco_proto::AnchorManifest::merge_verified_pair(
+                    match humoco_proto::AnchorManifest::merge_verified_locators(
                         &intent_snapshot.anchor_id,
                         Some(&intent_snapshot.manifest),
                         Some(cached),
@@ -345,7 +345,6 @@ impl AppService {
                     || r.recipient_nonce != *expected_nonce
                     || (r.kind == LockReceiptKind::FirstWrite && r.write_seq == 0)
                     || r.retain_until_quarter != eval_manifest.retain_until_quarter
-                    || r.manifest_revision != eval_manifest.revision
                     || !r.verify_signature()
                 {
                     continue;
@@ -373,7 +372,6 @@ impl AppService {
                 .chain(valid_incoming.iter())
             {
                 if r.kind == LockReceiptKind::ConflictSeen
-                    && r.manifest_revision == eval_manifest.revision
                     && r.retain_until_quarter == eval_manifest.retain_until_quarter
                     && committee.contains(&r.lock_pub)
                     && r.bucket == derive_bucket(&intent_snapshot.anchor_id, &r.lock_pub)
@@ -486,7 +484,6 @@ impl AppService {
                                     && r.slot == *slot
                                     && r.child_lock == expected_child
                                     && r.entry_hash == last_eh
-                                    && r.manifest_revision == intent_snapshot.manifest.revision
                                     && r.retain_until_quarter
                                         == intent_snapshot.manifest.retain_until_quarter
                                     && committee.contains(&r.lock_pub)
@@ -559,7 +556,7 @@ impl AppService {
                                 comp,
                                 verification_voucher,
                                 expected_local_eh.as_ref(),
-                                Some(&intent_snapshot.manifest.authority.creator_mig_pub),
+                                Some(&intent_snapshot.manifest.creator_root_pub),
                                 0,
                             )
                             .is_ok()
@@ -791,7 +788,7 @@ impl AppService {
                             &comp_entry,
                             &hop_tx,
                             &verification_voucher,
-                            Some(&eval_manifest.authority.creator_mig_pub),
+                            Some(&eval_manifest.creator_root_pub),
                             0,
                             &q_reason,
                             Some(local_id),
@@ -874,8 +871,6 @@ impl AppService {
             // FirstWrite receipts can never leak into `Confirmed`, while preserving mismatched
             // FirstWrite receipts against `eval_manifest.revision` (#8 / W8-#12a) so multi-wave
             // post-rotation competing quorums accumulate cleanly on already-Confirmed intents.
-            let active_revision = intent_snapshot.manifest.revision;
-            let eval_revision = eval_manifest.revision;
             let intent_slots: HashSet<[u8; 32]> = expected_by_slot.keys().copied().collect();
             let mut deduped: Vec<LockReceipt> = Vec::new();
             let mut retained_mismatched: Vec<LockReceipt> = Vec::new();
@@ -888,20 +883,14 @@ impl AppService {
                     && !equivocating_pubs.contains(&r.lock_pub)
                     && let Some(&(cl, eh)) = expected_by_slot.get(&r.slot)
                 {
-                    if r.manifest_revision == active_revision
-                        && r.child_lock == cl
-                        && r.entry_hash == eh
-                    {
+                    if r.child_lock == cl && r.entry_hash == eh {
                         if seen_pub_slots.insert((r.lock_pub, r.slot)) {
                             if r.slot == target_entry.slot {
                                 target_seen_pubs.insert(r.lock_pub);
                             }
                             deduped.push(r);
                         }
-                    } else if r.manifest_revision == eval_revision
-                        && (r.child_lock != cl || r.entry_hash != eh)
-                        && seen_mismatched_pub_slots.insert((r.lock_pub, r.slot))
-                    {
+                    } else if seen_mismatched_pub_slots.insert((r.lock_pub, r.slot)) {
                         retained_mismatched.push(r);
                     }
                 }
@@ -1008,10 +997,8 @@ impl AppService {
                 equivocating_pubs.into_iter().collect();
             excluded_sorted.sort_unstable();
             if let Some(intent_mut) = wallet.profile.l2_send_intents.get_mut(local_id) {
-                if !was_confirmed || eval_manifest.revision == intent_snapshot.manifest.revision {
-                    intent_mut.manifest = eval_manifest;
-                    intent_mut.collected_receipts = deduped;
-                }
+                intent_mut.manifest = eval_manifest;
+                intent_mut.collected_receipts = deduped;
                 intent_mut.mismatched_first_write_receipts = retained_mismatched;
                 intent_mut.conflict_seen_receipts = retained_conflict_seen;
                 intent_mut.excluded_equivocating_pubs = excluded_sorted;
@@ -1158,8 +1145,7 @@ mod tests {
     };
     use ed25519_dalek::{Signer, SigningKey};
     use humoco_proto::{
-        AnchorAuthority, AnchorManifest, GenesisTicket, LockReceiptKind, NominatedBy,
-        derive_bucket, derive_slot, encode_quarter,
+        AnchorManifest, GenesisTicket, LockReceiptKind, derive_bucket, derive_slot, encode_quarter,
     };
     use tempfile::tempdir;
 
@@ -1188,10 +1174,9 @@ mod tests {
             SigningKey::from_bytes(&[3; 32]),
         ];
         let creator_mig_sk = SigningKey::from_bytes(&[9; 32]);
-        let g_mig_sk = SigningKey::from_bytes(&[10; 32]);
+        let _g_mig_sk = SigningKey::from_bytes(&[10; 32]);
         let retain_q = encode_quarter(2035, 4).unwrap();
         let manifest = AnchorManifest {
-            revision: 1,
             threshold: 2,
             servers: vec![
                 crate::test_utils::signed_server_entry(
@@ -1199,32 +1184,25 @@ mod tests {
                     "https://s1.example/locks",
                     &keys[0],
                     keys[0].verifying_key().to_bytes(),
-                    NominatedBy::Creator,
                 ),
                 crate::test_utils::signed_server_entry(
                     "https://s2.example/sync.php",
                     "https://s2.example/locks",
                     &keys[1],
                     keys[1].verifying_key().to_bytes(),
-                    NominatedBy::Cosigner(0),
                 ),
                 crate::test_utils::signed_server_entry(
                     "https://s3.example/sync.php",
                     "https://s3.example/locks",
                     &keys[2],
                     keys[2].verifying_key().to_bytes(),
-                    NominatedBy::Cosigner(0),
                 ),
             ],
-            authority: AnchorAuthority {
-                creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
-                cosigner_mig_pubs: vec![g_mig_sk.verifying_key().to_bytes()],
-            },
-            migration_chain: vec![],
+            creator_root_pub: creator_mig_sk.verifying_key().to_bytes(),
             issued_at_ms: 1_760_000_000_000,
             retain_until_quarter: retain_q,
         };
-        let anchor_id = manifest.rev1_anchor_id().unwrap();
+        let anchor_id = manifest.anchor_id().unwrap();
         let tickets: Vec<GenesisTicket> = keys
             .iter()
             .map(|sk| {
@@ -1297,7 +1275,6 @@ mod tests {
             child_lock: child,
             entry_hash: eh,
             retain_until_quarter: intent.manifest.retain_until_quarter,
-            manifest_revision: intent.manifest.revision,
             write_seq: 1,
             bucket_head: [0x11; 32],
             recipient_nonce: nonce,
@@ -1546,7 +1523,7 @@ mod tests {
         String,
         String,
     ) {
-        let anchor_id = manifest.rev1_anchor_id().unwrap();
+        let anchor_id = manifest.anchor_id().unwrap();
 
         let dir_g = tempdir().unwrap();
         let (mut app_g, _) =
@@ -1656,7 +1633,6 @@ mod tests {
                             child_lock: entry.child_lock,
                             entry_hash: eh,
                             retain_until_quarter: manifest.retain_until_quarter,
-                            manifest_revision: manifest.revision,
                             write_seq: 1,
                             bucket_head: [0x11; 32],
                             recipient_nonce: qc_nonce,
@@ -1807,7 +1783,6 @@ mod tests {
             child_lock: comp_entry.child_lock,
             entry_hash: comp_entry.entry_hash().unwrap(),
             retain_until_quarter: claim_intent.manifest.retain_until_quarter,
-            manifest_revision: claim_intent.manifest.revision,
             write_seq: 2,
             bucket_head: [0x22; 32],
             recipient_nonce: nonce,
@@ -1978,14 +1953,12 @@ mod tests {
         );
         assert!(app.unresolved_l2_send_intents().unwrap().is_empty());
 
-        // Remaining request for S3 MUST also carry the synthesized QuorumCertificate from S1+S2
+        // Remaining request targets S3 only
         let rem_reqs = app
             .build_intent_committee_requests(&local_id, &[0x42; 32], &HashMap::new(), true)
             .unwrap();
         assert_eq!(rem_reqs.len(), 1);
         assert_eq!(rem_reqs[0].0.lock_pub, keys[2].verifying_key().to_bytes());
-        assert_eq!(rem_reqs[0].1.quorum_certificates.len(), 1);
-        assert_eq!(rem_reqs[0].1.quorum_certificates[0].slot, entry.slot);
 
         // Spending change_id now SUCCEEDS at Q/N!
         let spend_res = app
@@ -2125,89 +2098,6 @@ mod tests {
     }
 
     #[test]
-    fn test_build_intent_committee_request_chunks_attaches_heal_qcs_to_later_waves() {
-        let dir = tempdir().unwrap();
-        let (mut app, keys, manifest, standards) = intent_fixture(dir.path());
-        let local_id = app
-            .with_wallet(|w| w.voucher_store.vouchers.keys().next().cloned())
-            .unwrap()
-            .unwrap();
-
-        app.create_transfer_bundle_with_l2_intents(
-            crate::wallet::types::MultiTransferRequest {
-                recipient_id: ACTORS.bob.identity.user_id.clone(),
-                sources: vec![crate::wallet::types::SourceTransfer {
-                    local_instance_id: local_id.clone(),
-                    amount_to_send: "40.00".into(),
-                }],
-                notes: None,
-                sender_profile_name: None,
-                use_privacy_mode: Some(false),
-                wot_sync_json: None,
-                contact_card_json: None,
-            },
-            &standards,
-            None,
-            Some("pw"),
-            0,
-        )
-        .unwrap();
-
-        // Extend the intent entries to 66 entries so chunking yields wave 0 (64) + wave 1 (2),
-        // and place a valid QuorumCertificate specifically on entry #65 (in wave 1) from S1+S2.
-        let mut wave1_slot = [0u8; 32];
-        app.with_transactional_mut(Some("pw"), |wallet, _, _, _| {
-            let intent = wallet.profile.l2_send_intents.get_mut(&local_id).unwrap();
-            let base = intent.entries[0].clone();
-            while intent.entries.len() < 66 {
-                let mut e = base.clone();
-                let idx = intent.entries.len() as u8;
-                e.slot[0] ^= idx;
-                e.slot[31] = idx;
-                intent.entries.push(e);
-            }
-            let target = &intent.entries[65];
-            wave1_slot = target.slot;
-            let nonce = [0x99; 32];
-            for sk in [&keys[0], &keys[1]] {
-                let bucket = humoco_proto::derive_bucket(
-                    &manifest.rev1_anchor_id().unwrap(),
-                    sk.verifying_key().as_bytes(),
-                );
-                let mut r = LockReceipt {
-                    kind: LockReceiptKind::FirstWrite,
-                    lock_pub: sk.verifying_key().to_bytes(),
-                    bucket,
-                    slot: target.slot,
-                    child_lock: target.child_lock,
-                    entry_hash: target.entry_hash().unwrap(),
-                    retain_until_quarter: manifest.retain_until_quarter,
-                    manifest_revision: manifest.revision,
-                    write_seq: 1,
-                    bucket_head: [0x11; 32],
-                    recipient_nonce: nonce,
-                    sig: [0; 64],
-                };
-                r.sig = sk.sign(&r.digest()).to_bytes();
-                intent.collected_receipts.push(r);
-            }
-            TransactionOutcome::Commit(())
-        })
-        .unwrap();
-
-        let waves = app
-            .build_intent_committee_request_chunks(&local_id, &[0x55; 32], &HashMap::new(), true, 0)
-            .unwrap();
-        assert_eq!(waves.len(), 2, "66 entries must split into 2 waves");
-        assert!(
-            waves[0][0].1.quorum_certificates.is_empty(),
-            "wave 0 must not carry wave 1 QCs"
-        );
-        assert_eq!(waves[1][0].1.quorum_certificates.len(), 1);
-        assert_eq!(waves[1][0].1.quorum_certificates[0].slot, wave1_slot);
-    }
-
-    #[test]
     fn record_intent_server_receipts_accepts_verified_conflict_seen_with_write_seq_zero() {
         let dir = tempdir().unwrap();
         let (mut app, keys, manifest, standards) = intent_fixture(dir.path());
@@ -2257,7 +2147,6 @@ mod tests {
             child_lock: comp_entry.child_lock,
             entry_hash: comp_entry.entry_hash().unwrap(),
             retain_until_quarter: manifest.retain_until_quarter,
-            manifest_revision: manifest.revision,
             write_seq: 0,
             bucket_head: [0x11; 32],
             recipient_nonce: nonce,
@@ -2358,7 +2247,6 @@ mod tests {
                 child_lock: intent1.entries.last().unwrap().child_lock,
                 entry_hash: intent1.entries.last().unwrap().entry_hash().unwrap(),
                 retain_until_quarter: manifest.retain_until_quarter,
-                manifest_revision: manifest.revision,
                 write_seq: 1,
                 bucket_head: [0x11; 32],
                 recipient_nonce: nonce,
@@ -2413,7 +2301,6 @@ mod tests {
             child_lock: comp_entry.child_lock,
             entry_hash: comp_entry.entry_hash().unwrap(),
             retain_until_quarter: manifest.retain_until_quarter,
-            manifest_revision: manifest.revision,
             write_seq: 1,
             bucket_head: [0x22; 32],
             recipient_nonce: nonce,
@@ -2491,7 +2378,6 @@ mod tests {
             child_lock: target.child_lock,
             entry_hash: target.entry_hash().unwrap(),
             retain_until_quarter: manifest.retain_until_quarter,
-            manifest_revision: manifest.revision,
             write_seq: 1,
             bucket_head: [0x11; 32],
             recipient_nonce: nonce,
@@ -2508,7 +2394,6 @@ mod tests {
             child_lock: [0xAA; 32],
             entry_hash: [0xBB; 32],
             retain_until_quarter: manifest.retain_until_quarter,
-            manifest_revision: manifest.revision,
             write_seq: 0,
             bucket_head: [0x33; 32],
             recipient_nonce: nonce,
@@ -2557,7 +2442,6 @@ mod tests {
             child_lock: target.child_lock,
             entry_hash: target.entry_hash().unwrap(),
             retain_until_quarter: manifest.retain_until_quarter,
-            manifest_revision: manifest.revision,
             write_seq: 1,
             bucket_head: [0x11; 32],
             recipient_nonce: nonce_b,
@@ -2647,7 +2531,6 @@ mod tests {
             child_lock: [0x99; 32],
             entry_hash: [0x88; 32],
             retain_until_quarter: manifest.retain_until_quarter,
-            manifest_revision: manifest.revision,
             write_seq: 0,
             bucket_head: [0x22; 32],
             recipient_nonce: nonce,
@@ -2663,7 +2546,6 @@ mod tests {
             child_lock: comp_entry.child_lock,
             entry_hash: comp_entry.entry_hash().unwrap(),
             retain_until_quarter: manifest.retain_until_quarter,
-            manifest_revision: manifest.revision,
             write_seq: 1,
             bucket_head: [0x33; 32],
             recipient_nonce: nonce,
@@ -2723,7 +2605,6 @@ mod tests {
             child_lock: target.child_lock,
             entry_hash: target.entry_hash().unwrap(),
             retain_until_quarter: manifest.retain_until_quarter,
-            manifest_revision: manifest.revision,
             write_seq: 1,
             bucket_head: [0x11; 32],
             recipient_nonce: nonce,
@@ -2738,7 +2619,6 @@ mod tests {
             child_lock: [0xEE; 32],
             entry_hash: [0xFF; 32],
             retain_until_quarter: manifest.retain_until_quarter,
-            manifest_revision: manifest.revision,
             write_seq: 1,
             bucket_head: [0x11; 32],
             recipient_nonce: nonce,
@@ -2763,7 +2643,6 @@ mod tests {
             child_lock: target.child_lock,
             entry_hash: target.entry_hash().unwrap(),
             retain_until_quarter: manifest.retain_until_quarter,
-            manifest_revision: manifest.revision,
             write_seq: 1,
             bucket_head: [0x11; 32],
             recipient_nonce: nonce,
@@ -2806,7 +2685,6 @@ mod tests {
             child_lock: entry.child_lock,
             entry_hash: entry.entry_hash().unwrap(),
             retain_until_quarter: manifest.retain_until_quarter,
-            manifest_revision: manifest.revision,
             write_seq: 1,
             bucket_head: [0x11; 32],
             recipient_nonce: nonce,
@@ -2994,7 +2872,6 @@ mod tests {
                     child_lock: split1_entry.child_lock,
                     entry_hash: split1_entry.entry_hash().unwrap(),
                     retain_until_quarter: manifest.retain_until_quarter,
-                    manifest_revision: manifest.revision,
                     write_seq: 1,
                     bucket_head: [0x11; 32],
                     recipient_nonce: nonce1,
@@ -3059,7 +2936,6 @@ mod tests {
             child_lock: comp_entry.child_lock,
             entry_hash: comp_entry.entry_hash().unwrap(),
             retain_until_quarter: manifest.retain_until_quarter,
-            manifest_revision: manifest.revision,
             write_seq: 1,
             bucket_head: [0x22; 32],
             recipient_nonce: nonce2,
@@ -3091,174 +2967,6 @@ mod tests {
         .unwrap();
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn build_test_migration_step(
-        aid: [u8; 32],
-        from: &AnchorManifest,
-        from_rev: u64,
-        to_rev: u64,
-        creator_sk: &SigningKey,
-        cosigner_sk: Option<&SigningKey>,
-        new_servers: Vec<humoco_proto::ServerEntry>,
-        ack_keys: &[&SigningKey],
-        commit_keys: &[&SigningKey],
-        retain_q: u16,
-        ts: u64,
-        include_genesis: bool,
-    ) -> AnchorManifest {
-        let mut prop = humoco_proto::MigrationProposal {
-            anchor_id: aid,
-            from_rev,
-            to_rev,
-            new_threshold: 2,
-            new_servers,
-            retain_until_quarter: retain_q,
-            proposed_at: ts,
-            initiator: humoco_proto::ProposalInitiator::Creator,
-            proposer_sig: [0u8; 64],
-            cosigner_cosigs: vec![],
-        };
-        let pd = prop.core_digest().unwrap();
-        prop.proposer_sig = creator_sk.sign(&pd).to_bytes();
-        if let Some(g_sk) = cosigner_sk {
-            prop.cosigner_cosigs = vec![humoco_proto::CosignerCosig {
-                cosigner_index: 0,
-                sig: g_sk.sign(&pd).to_bytes(),
-            }];
-        }
-        let sh =
-            humoco_proto::compute_import_union_state_hash(&aid, to_rev, None, &Default::default())
-                .unwrap();
-        let acks = ack_keys
-            .iter()
-            .map(|sk| {
-                let mut a = humoco_proto::ImportAck {
-                    anchor_id: aid,
-                    proposal_hash: pd,
-                    to_rev,
-                    imported_state_hash: sh,
-                    retain_until_quarter: retain_q,
-                    acked_at: ts + 10,
-                    lock_pub: sk.verifying_key().to_bytes(),
-                    sig: [0; 64],
-                };
-                a.sig = sk.sign(&a.digest()).to_bytes();
-                a
-            })
-            .collect();
-        let cd = humoco_proto::MigrationCert::commit_digest(&aid, &pd, to_rev, &sh);
-        let cert = humoco_proto::MigrationCert {
-            anchor_id: aid,
-            proposal: prop,
-            genesis_manifest: include_genesis.then(|| Box::new(from.clone())),
-            imported_state_hash: sh,
-            import_acks: acks,
-            commit_sigs: commit_keys
-                .iter()
-                .map(|sk| humoco_proto::CommitteeSignature {
-                    lock_pub: sk.verifying_key().to_bytes(),
-                    committed_at: ts + 20,
-                    sig: sk.sign(&cd).to_bytes(),
-                })
-                .collect(),
-        };
-        cert.verify_step(&aid, from).unwrap().0
-    }
-
-    #[test]
-    fn test_5b_propagate_manifest_rejects_forked_migration_chain() {
-        let mut wallet = crate::test_utils::setup_in_memory_wallet(&ACTORS.alice.identity);
-        let creator_sk = SigningKey::from_bytes(&[0x71; 32]);
-        let g_sk = SigningKey::from_bytes(&[0x72; 32]);
-        let s1_sk = SigningKey::from_bytes(&[0x73; 32]);
-        let s2_sk = SigningKey::from_bytes(&[0x74; 32]);
-        let s3_sk = SigningKey::from_bytes(&[0x75; 32]);
-        let s4_sk = SigningKey::from_bytes(&[0x76; 32]);
-        let q = encode_quarter(2035, 1).unwrap();
-        let mk_s = |sk: &SigningKey, url: &str, nom| {
-            crate::test_utils::signed_server_entry(url, url, sk, sk.verifying_key().to_bytes(), nom)
-        };
-        let rev1 = AnchorManifest {
-            revision: 1,
-            threshold: 2,
-            servers: vec![
-                mk_s(&s1_sk, "https://s1.example/a", NominatedBy::Creator),
-                mk_s(&s2_sk, "https://s2.example/b", NominatedBy::Cosigner(0)),
-            ],
-            authority: AnchorAuthority {
-                creator_mig_pub: creator_sk.verifying_key().to_bytes(),
-                cosigner_mig_pubs: vec![g_sk.verifying_key().to_bytes()],
-            },
-            migration_chain: vec![],
-            issued_at_ms: 1_760_000_000_000,
-            retain_until_quarter: q,
-        };
-        let aid = rev1.rev1_anchor_id().unwrap();
-        wallet
-            .propagate_l2_anchor_manifest(aid, rev1.clone())
-            .unwrap();
-
-        let rev2_a = build_test_migration_step(
-            aid,
-            &rev1,
-            1,
-            2,
-            &creator_sk,
-            Some(&g_sk),
-            vec![
-                rev1.servers[0].clone(),
-                rev1.servers[1].clone(),
-                mk_s(&s3_sk, "https://s3a.example/c", NominatedBy::Creator),
-            ],
-            &[&s1_sk, &s2_sk, &s3_sk],
-            &[&s1_sk, &s2_sk],
-            q,
-            1_760_050_000,
-            true,
-        );
-        let rev2_b = build_test_migration_step(
-            aid,
-            &rev1,
-            1,
-            2,
-            &creator_sk,
-            Some(&g_sk),
-            vec![
-                rev1.servers[0].clone(),
-                rev1.servers[1].clone(),
-                mk_s(&s4_sk, "https://s3b.example/d", NominatedBy::Creator),
-            ],
-            &[&s1_sk, &s2_sk, &s4_sk],
-            &[&s1_sk, &s2_sk],
-            q,
-            1_760_060_000,
-            true,
-        );
-        let rev3_b = build_test_migration_step(
-            aid,
-            &rev2_b,
-            2,
-            3,
-            &creator_sk,
-            None,
-            rev2_b.servers.clone(),
-            &[&s1_sk, &s2_sk, &s4_sk],
-            &[&s1_sk, &s2_sk],
-            q,
-            1_760_070_000,
-            false,
-        );
-
-        wallet.propagate_l2_anchor_manifest(aid, rev2_a).unwrap();
-        let err = wallet
-            .propagate_l2_anchor_manifest(aid, rev3_b)
-            .unwrap_err();
-        assert!(
-            matches!(err, crate::Error::Validation(crate::error::ValidationError::SecurityViolation(ref msg)) if msg.contains("fork")),
-            "#5b: Higher-revision forked manifest MUST be rejected, got: {err:?}"
-        );
-    }
-
     #[test]
     fn test_20c_fail_closed_multiwave_requests_and_unverified_root_mig_sig() {
         let dir = tempdir().unwrap();
@@ -3275,7 +2983,7 @@ mod tests {
             "#20c: register_l2_root_mig_sig must fail closed without voucher/manifest, got: {err_sig:?}"
         );
 
-        let aid = manifest.rev1_anchor_id().unwrap();
+        let aid = manifest.anchor_id().unwrap();
         app.with_transactional_mut(Some("pw"), |w, _, _, _| {
             let mut fake_entries = Vec::new();
             for i in 0..65usize {
@@ -3333,7 +3041,7 @@ mod tests {
     fn test_s3_9_register_l2_genesis_tickets_refreshes_pending_intent() {
         let dir = tempdir().unwrap();
         let (mut app, keys, manifest, standards) = intent_fixture(dir.path());
-        let aid = manifest.rev1_anchor_id().unwrap();
+        let aid = manifest.anchor_id().unwrap();
         let bob = &ACTORS.bob.identity;
 
         let local_id = app
@@ -3384,116 +3092,6 @@ mod tests {
             }),
             "S3-9: register_l2_genesis_tickets must refresh genesis_tickets on pending intents"
         );
-    }
-
-    #[test]
-    fn h2_record_intent_server_receipts_upgrades_lagging_intent_manifest_from_profile() {
-        let dir = tempdir().unwrap();
-        let (mut app, keys, rev1, standards) = intent_fixture(dir.path());
-        let aid = rev1.rev1_anchor_id().unwrap();
-        let bob_id = ACTORS.bob.identity.user_id.clone();
-        let local_id = app
-            .with_wallet(|w| w.voucher_store.vouchers.keys().next().unwrap().clone())
-            .unwrap();
-        app.create_transfer_bundle_with_l2_intents(
-            crate::wallet::MultiTransferRequest {
-                recipient_id: bob_id,
-                sources: vec![crate::wallet::SourceTransfer {
-                    local_instance_id: local_id.clone(),
-                    amount_to_send: "50.00".into(),
-                }],
-                use_privacy_mode: Some(false),
-                ..Default::default()
-            },
-            &standards,
-            None,
-            Some("pw"),
-            0,
-        )
-        .unwrap();
-
-        let rev2 = build_test_migration_step(
-            aid,
-            &rev1,
-            1,
-            2,
-            &SigningKey::from_bytes(&[9; 32]),
-            Some(&SigningKey::from_bytes(&[10; 32])),
-            rev1.servers.clone(),
-            &[&keys[0], &keys[1], &keys[2]],
-            &[&keys[0], &keys[1]],
-            rev1.retain_until_quarter,
-            1_760_050_000,
-            true,
-        );
-        // Simulate profile cache advancing to Rev 2 while intent.manifest lagged at Rev 1.
-        app.with_transactional_mut(Some("pw"), |wallet, _, _, _| {
-            wallet
-                .profile
-                .l2_anchor_manifests
-                .insert(hex::encode(aid), rev2.clone());
-            TransactionOutcome::Commit(())
-        })
-        .unwrap();
-
-        let intent_rev1 = app.pending_l2_send_intent(&local_id).unwrap();
-        assert_eq!(intent_rev1.manifest.revision, 1);
-        let entry = intent_rev1.entries.last().unwrap();
-        let nonce = [0x77; 32];
-        let mut stale_rev1_receipt = make_receipt(
-            &keys[0],
-            &intent_rev1,
-            LockReceiptKind::FirstWrite,
-            entry.child_lock,
-            entry.entry_hash().unwrap(),
-            nonce,
-        );
-        stale_rev1_receipt.manifest_revision = 1;
-        stale_rev1_receipt.sig = keys[0].sign(&stale_rev1_receipt.digest()).to_bytes();
-
-        let rev2_receipts: Vec<LockReceipt> = keys
-            .iter()
-            .map(|sk| {
-                let mut r = make_receipt(
-                    sk,
-                    &intent_rev1,
-                    LockReceiptKind::FirstWrite,
-                    entry.child_lock,
-                    entry.entry_hash().unwrap(),
-                    nonce,
-                );
-                r.manifest_revision = 2;
-                r.sig = sk.sign(&r.digest()).to_bytes();
-                r
-            })
-            .collect();
-
-        // Negative control: stale Rev-1 receipt must be rejected once profile holds Rev 2.
-        let stale_err = app
-            .record_intent_server_receipts(
-                &local_id,
-                &nonce,
-                &[stale_rev1_receipt],
-                &[],
-                100,
-                Some("pw"),
-            )
-            .unwrap_err();
-        assert!(matches!(
-            stale_err,
-            Error::Validation(crate::error::ValidationError::SecurityViolation(_))
-        ));
-
-        let (term, eq) = app
-            .record_intent_server_receipts(&local_id, &nonce, &rev2_receipts, &[], 200, Some("pw"))
-            .unwrap();
-        assert!(eq.is_empty());
-        assert!(matches!(
-            term,
-            Some(IntentTerminalResolution::Confirmed { .. })
-        ));
-        let updated = app.pending_l2_send_intent(&local_id).unwrap();
-        assert_eq!(updated.manifest.revision, 2);
     }
 
     #[test]
@@ -3591,7 +3189,7 @@ mod tests {
         );
         comp_entry.encrypted_payload[0] ^= 0xFF;
         let poisoned_co = humoco_proto::CausalOutputProof {
-            anchor_id: manifest.rev1_anchor_id().unwrap(),
+            anchor_id: manifest.anchor_id().unwrap(),
             slot: comp_entry.slot,
             parent_slot: comp_entry.parent_slot,
             output_branch: comp_entry.output_branch,
@@ -3612,12 +3210,11 @@ mod tests {
         let mut c0 = LockReceipt {
             kind: LockReceiptKind::ConflictSeen,
             lock_pub: lp0,
-            bucket: derive_bucket(&manifest.rev1_anchor_id().unwrap(), &lp0),
+            bucket: derive_bucket(&manifest.anchor_id().unwrap(), &lp0),
             slot: comp_entry.slot,
             child_lock: comp_entry.child_lock,
             entry_hash: comp_entry.entry_hash().unwrap(),
             retain_until_quarter: manifest.retain_until_quarter,
-            manifest_revision: manifest.revision,
             write_seq: 0,
             bucket_head: [0x11; 32],
             recipient_nonce: nonce,
@@ -3711,7 +3308,7 @@ mod tests {
         );
         comp_entry.encrypted_payload[0] ^= 0xFF;
         let poisoned_co = humoco_proto::CausalOutputProof {
-            anchor_id: manifest.rev1_anchor_id().unwrap(),
+            anchor_id: manifest.anchor_id().unwrap(),
             slot: comp_entry.slot,
             parent_slot: comp_entry.parent_slot,
             output_branch: comp_entry.output_branch,
@@ -3774,12 +3371,11 @@ mod tests {
         let mut c0 = LockReceipt {
             kind: LockReceiptKind::ConflictSeen,
             lock_pub: lp0,
-            bucket: derive_bucket(&manifest.rev1_anchor_id().unwrap(), &lp0),
+            bucket: derive_bucket(&manifest.anchor_id().unwrap(), &lp0),
             slot: comp_entry.slot,
             child_lock: comp_entry.child_lock,
             entry_hash: comp_entry.entry_hash().unwrap(),
             retain_until_quarter: manifest.retain_until_quarter,
-            manifest_revision: manifest.revision,
             write_seq: 0,
             bucket_head: [0x11; 32],
             recipient_nonce: nonce,

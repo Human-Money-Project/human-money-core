@@ -26,7 +26,7 @@ use human_money_core::storage::{AccessMode, SecondaryScope};
 use human_money_core::test_utils::{ACTORS, REGULAR_TEST_STANDARD, setup_service_with_profile};
 use human_money_core::wallet::types::{MultiTransferRequest, SourceTransfer};
 use human_money_core::{Error, MnemonicLanguage};
-use humoco_proto::{AnchorAuthority, NominatedBy, derive_bucket, encode_quarter};
+use humoco_proto::{derive_bucket, encode_quarter};
 use sha2::Sha256;
 use tempfile::TempDir;
 
@@ -558,7 +558,7 @@ fn s05_f6_open_voucher_signing_request_requires_non_empty_container_signature() 
 fn make_test_manifest_and_tickets(
     server_keys: &[SigningKey; 3],
     creator_mig_pub: [u8; 32],
-    guarantor_mig_pub: [u8; 32],
+    _guarantor_mig_pub: [u8; 32],
     retain_q: u16,
     host_suffix: &str,
 ) -> (AnchorManifest, [u8; 32], Vec<GenesisTicket>) {
@@ -571,27 +571,17 @@ fn make_test_manifest_and_tickets(
                 format!("https://s{i}.{host_suffix}/locks"),
                 sk,
                 sk.verifying_key().to_bytes(),
-                if i == 0 {
-                    NominatedBy::Creator
-                } else {
-                    NominatedBy::Cosigner(0)
-                },
             )
         })
         .collect();
     let manifest = AnchorManifest {
-        revision: 1,
         threshold: 2,
         servers,
-        authority: AnchorAuthority {
-            creator_mig_pub,
-            cosigner_mig_pubs: vec![guarantor_mig_pub],
-        },
-        migration_chain: vec![],
+        creator_root_pub: creator_mig_pub,
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: retain_q,
     };
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let anchor_id = manifest.anchor_id().unwrap();
     let tickets = server_keys
         .iter()
         .map(|sk| {
@@ -610,77 +600,8 @@ fn make_test_manifest_and_tickets(
     (manifest, anchor_id, tickets)
 }
 
-fn build_signed_rev2_manifest(
-    anchor_id: [u8; 32],
-    prev: &AnchorManifest,
-    server_keys: &[SigningKey; 3],
-    mig_sk: &SigningKey,
-    retain_q: u16,
-    ts_secs: u64,
-) -> AnchorManifest {
-    let mut servers_b = prev.servers.clone();
-    servers_b[0] = human_money_core::test_utils::signed_server_entry(
-        format!("https://s0.rot{ts_secs}/sync.php"),
-        servers_b[0].read_url.clone(),
-        &server_keys[0],
-        servers_b[0].lock_pub,
-        servers_b[0].nominated_by,
-    );
-    let proposal = human_money_core::services::l2_rotation::build_creator_rotation_proposal(
-        anchor_id,
-        prev,
-        prev.threshold,
-        servers_b,
-        ts_secs,
-        mig_sk,
-    )
-    .unwrap();
-    let prop_hash = proposal.core_digest().unwrap();
-    let empty_state_hash =
-        humoco_proto::compute_import_union_state_hash(&anchor_id, 2, None, &Default::default())
-            .unwrap();
-    let acks: Vec<humoco_proto::ImportAck> = server_keys
-        .iter()
-        .map(|sk| {
-            let mut ack = humoco_proto::ImportAck {
-                anchor_id,
-                proposal_hash: prop_hash,
-                to_rev: 2,
-                imported_state_hash: empty_state_hash,
-                retain_until_quarter: retain_q,
-                lock_pub: sk.verifying_key().to_bytes(),
-                acked_at: ts_secs,
-                sig: [0; 64],
-            };
-            ack.sig = sk.sign(&ack.digest()).to_bytes();
-            ack
-        })
-        .collect();
-    let commit_digest =
-        humoco_proto::MigrationCert::commit_digest(&anchor_id, &prop_hash, 2, &empty_state_hash);
-    let commit_sigs: Vec<humoco_proto::CommitteeSignature> = server_keys
-        .iter()
-        .take(2)
-        .map(|sk| humoco_proto::CommitteeSignature {
-            lock_pub: sk.verifying_key().to_bytes(),
-            committed_at: ts_secs,
-            sig: sk.sign(&commit_digest).to_bytes(),
-        })
-        .collect();
-    human_money_core::services::l2_rotation::assemble_migrated_manifest(
-        prev,
-        &anchor_id,
-        proposal,
-        empty_state_hash,
-        acks,
-        commit_sigs,
-    )
-    .unwrap()
-    .0
-}
-
 #[test]
-fn s05_f7_l2_qc_verification_and_anchor_manifest_conflict_at_same_revision() {
+fn s05_f7_l2_qc_verification_and_anchor_manifest_locator_integrity() {
     let dir = TempDir::new().unwrap();
     let pw = "pw-f7";
     let (mut alice, _) =
@@ -692,7 +613,8 @@ fn s05_f7_l2_qc_verification_and_anchor_manifest_conflict_at_same_revision() {
         MnemonicLanguage::English,
     )
     .unwrap();
-    let mig_seed = humoco_proto::derive_anchor_mig_seed(&alice_sk.to_bytes(), b"f7-nonce").unwrap();
+    let mig_seed =
+        humoco_proto::derive_anchor_root_seed(&alice_sk.to_bytes(), b"f7-nonce").unwrap();
     let mig_sk = SigningKey::from_bytes(&mig_seed);
     let server_keys = [
         SigningKey::from_bytes(&[21u8; 32]),
@@ -725,7 +647,6 @@ fn s05_f7_l2_qc_verification_and_anchor_manifest_conflict_at_same_revision() {
             child_lock: [0x22; 32],
             entry_hash: [0x33; 32],
             retain_until_quarter: retain_q,
-            manifest_revision: 1,
             write_seq: 1,
             bucket_head: [0x44; 32],
             recipient_nonce: [0x55; 32],
@@ -740,7 +661,8 @@ fn s05_f7_l2_qc_verification_and_anchor_manifest_conflict_at_same_revision() {
         "expected InvalidL2Proof, got {err:?}"
     );
 
-    // 2. Identical manifest at same revision succeeds cleanly; conflicting manifest at same revision (rev 2) is rejected
+    // 2. Identical manifest and newer signed domain-relocation update succeed cleanly;
+    // forged locator_sig (signed by wrong key) is rejected with SecurityViolation.
     assert_eq!(
         alice
             .update_l2_anchor_manifest(manifest.clone(), Some(pw))
@@ -748,35 +670,40 @@ fn s05_f7_l2_qc_verification_and_anchor_manifest_conflict_at_same_revision() {
         anchor_id
     );
 
-    let rev2_a = build_signed_rev2_manifest(
-        anchor_id,
-        &manifest,
-        &server_keys,
-        &mig_sk,
-        retain_q,
-        1_760_000_100,
+    let mut relocated = manifest.clone();
+    let new_write = "https://s0.relocated.example/sync.php".to_string();
+    let new_read = relocated.servers[0].read_url.clone();
+    let new_ts = relocated.servers[0].locator_issued_at + 100;
+    let msg = humoco_proto::format_lock_delegate_message(
+        &relocated.servers[0].admin_pub,
+        &relocated.servers[0].lock_pub,
+        &new_write,
+        &new_read,
+        new_ts,
     );
-    let rev2_b = build_signed_rev2_manifest(
-        anchor_id,
-        &manifest,
-        &server_keys,
-        &mig_sk,
-        retain_q,
-        1_760_000_200,
-    );
+    relocated.servers[0].write_url = new_write;
+    relocated.servers[0].locator_issued_at = new_ts;
+    relocated.servers[0].locator_sig = server_keys[0].sign(msg.as_bytes()).to_bytes();
+
     assert_eq!(
         alice
-            .update_l2_anchor_manifest(rev2_a.clone(), Some(pw))
+            .update_l2_anchor_manifest(relocated.clone(), Some(pw))
             .unwrap(),
         anchor_id
     );
     assert_eq!(
-        alice.update_l2_anchor_manifest(rev2_a, Some(pw)).unwrap(),
+        alice
+            .update_l2_anchor_manifest(relocated, Some(pw))
+            .unwrap(),
         anchor_id
     );
+
+    let mut forged = manifest.clone();
+    forged.servers[0].write_url = "https://evil.example/sync.php".to_string();
+    forged.servers[0].locator_issued_at += 200;
     let err = alice
-        .update_l2_anchor_manifest(rev2_b, Some(pw))
-        .expect_err("conflicting manifest at identical revision must be rejected");
+        .update_l2_anchor_manifest(forged, Some(pw))
+        .expect_err("forged locator update must be rejected");
     assert!(
         matches!(
             err,
@@ -812,27 +739,17 @@ fn s05_q1_access_mode_gates_and_root_mig_sig_verification() {
                 format!("https://s{i}.example/locks"),
                 sk,
                 sk.verifying_key().to_bytes(),
-                if i == 0 {
-                    NominatedBy::Creator
-                } else {
-                    NominatedBy::Cosigner(0)
-                },
             )
         })
         .collect();
     let manifest = AnchorManifest {
-        revision: 1,
         threshold: 2,
         servers,
-        authority: AnchorAuthority {
-            creator_mig_pub: mig_sk.verifying_key().to_bytes(),
-            cosigner_mig_pubs: vec![SigningKey::from_bytes(&[85; 32]).verifying_key().to_bytes()],
-        },
-        migration_chain: vec![],
+        creator_root_pub: mig_sk.verifying_key().to_bytes(),
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: retain_q,
     };
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let anchor_id = manifest.anchor_id().unwrap();
     let tickets: Vec<GenesisTicket> = srv_keys
         .iter()
         .map(|sk| {

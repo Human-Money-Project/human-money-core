@@ -11,8 +11,8 @@ use human_money_core::VoucherStatus;
 use human_money_core::app_service::AppService;
 use human_money_core::error::{AppError, Error, ValidationError};
 use human_money_core::humoco_proto::{
-    AnchorAuthority, AnchorManifest, GenesisTicket, LockReceipt, LockReceiptKind, NominatedBy,
-    ServerEntry, derive_bucket, derive_slot, encode_quarter, format_lock_delegate_message,
+    AnchorManifest, GenesisTicket, LockReceipt, LockReceiptKind, ServerEntry, derive_bucket,
+    derive_slot, encode_quarter, format_lock_delegate_message,
 };
 use human_money_core::models::backup::{BackupProtection, BackupRestoreCredentials};
 use human_money_core::models::l2_intent::IntentTerminalResolution;
@@ -83,7 +83,6 @@ fn make_signed_server(sk: &SigningKey, idx: usize) -> ServerEntry {
         lock_pub: lp,
         locator_issued_at: issued_at,
         locator_sig: sig,
-        nominated_by: NominatedBy::Creator,
     }
 }
 
@@ -108,22 +107,17 @@ fn setup_anchored_app(root: &std::path::Path, seed: u8) -> AnchoredAppFixture {
     let cmig = SigningKey::from_bytes(&[seed + 30; 32]);
     let retain_q = encode_quarter(2035, 4).unwrap();
     let manifest = AnchorManifest {
-        revision: 1,
         threshold: 2,
         servers: vec![
             make_signed_server(&keys[0], 0),
             make_signed_server(&keys[1], 1),
             make_signed_server(&keys[2], 2),
         ],
-        authority: AnchorAuthority {
-            creator_mig_pub: cmig.verifying_key().to_bytes(),
-            cosigner_mig_pubs: vec![],
-        },
-        migration_chain: vec![],
+        creator_root_pub: cmig.verifying_key().to_bytes(),
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: retain_q,
     };
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let anchor_id = manifest.anchor_id().unwrap();
     let tickets: Vec<GenesisTicket> = keys
         .iter()
         .map(|sk| {
@@ -500,7 +494,6 @@ fn b_06a_intent_confirms_at_threshold_quorum_despite_dead_minority_server() {
                 child_lock: entry.child_lock,
                 entry_hash: eh,
                 retain_until_quarter: manifest.retain_until_quarter,
-                manifest_revision: manifest.revision,
                 write_seq: 1,
                 bucket_head: [0x22; 32],
                 recipient_nonce: nonce,
@@ -756,7 +749,6 @@ fn b_06c_abandon_dead_quorum_refuses_conflicted_intent() {
         child_lock: comp_entry.child_lock,
         entry_hash: comp_entry.entry_hash().unwrap(),
         retain_until_quarter: manifest.retain_until_quarter,
-        manifest_revision: manifest.revision,
         write_seq: 1,
         bucket_head: [0x22; 32],
         recipient_nonce: nonce2,

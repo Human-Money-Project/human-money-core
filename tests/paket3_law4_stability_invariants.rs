@@ -23,8 +23,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use human_money_core::app_service::AppService;
 use human_money_core::error::{Error, ValidationError};
 use human_money_core::humoco_proto::{
-    AnchorAuthority, AnchorManifest, GenesisTicket, NominatedBy, ServerEntry, encode_quarter,
-    format_lock_delegate_message,
+    AnchorManifest, GenesisTicket, ServerEntry, encode_quarter, format_lock_delegate_message,
 };
 use human_money_core::models::backup::{BackupProtection, BackupRestoreCredentials};
 use human_money_core::models::profile::PublicProfile;
@@ -60,7 +59,7 @@ impl Drop for MockTimeGuard {
     }
 }
 
-fn signed_server(sk: &SigningKey, url: &str, nominated_by: NominatedBy) -> ServerEntry {
+fn signed_server(sk: &SigningKey, url: &str) -> ServerEntry {
     let pub_bytes = sk.verifying_key().to_bytes();
     let write_url = format!("{url}/sync.php");
     let read_url = format!("{url}/d");
@@ -75,7 +74,6 @@ fn signed_server(sk: &SigningKey, url: &str, nominated_by: NominatedBy) -> Serve
         lock_pub: pub_bytes,
         locator_issued_at: issued_at,
         locator_sig: sig,
-        nominated_by,
     }
 }
 
@@ -114,36 +112,37 @@ fn setup_active_guarantor_fixture() -> GuarantorFixture {
     let anchor_nonce = [93u8; 32];
     let creator_mig_pub = alice
         .with_wallet_and_identity(|_, id| {
-            human_money_core::services::l2_gateway::derive_anchor_mig_signing_key(id, &anchor_nonce)
-                .unwrap()
-                .verifying_key()
-                .to_bytes()
+            human_money_core::services::l2_gateway::derive_anchor_root_signing_key(
+                id,
+                &anchor_nonce,
+            )
+            .unwrap()
+            .verifying_key()
+            .to_bytes()
         })
         .unwrap();
-    let g1_mig_pub = g1
+    let _g1_mig_pub = g1
         .with_wallet_and_identity(|_, id| {
-            human_money_core::services::l2_gateway::derive_anchor_mig_signing_key(id, &anchor_nonce)
-                .unwrap()
-                .verifying_key()
-                .to_bytes()
+            human_money_core::services::l2_gateway::derive_anchor_root_signing_key(
+                id,
+                &anchor_nonce,
+            )
+            .unwrap()
+            .verifying_key()
+            .to_bytes()
         })
         .unwrap();
     let manifest = AnchorManifest {
-        revision: 1,
         threshold: 2,
         servers: vec![
-            signed_server(&srv_creator, "https://creator.l4", NominatedBy::Creator),
-            signed_server(&srv_g1, "https://g1.l4", NominatedBy::Cosigner(0)),
+            signed_server(&srv_creator, "https://creator.l4"),
+            signed_server(&srv_g1, "https://g1.l4"),
         ],
-        authority: AnchorAuthority {
-            creator_mig_pub,
-            cosigner_mig_pubs: vec![g1_mig_pub],
-        },
-        migration_chain: vec![],
+        creator_root_pub: creator_mig_pub,
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: encode_quarter(2035, 4).unwrap(),
     };
-    let aid = manifest.rev1_anchor_id().unwrap();
+    let aid = manifest.anchor_id().unwrap();
     let mut ticket_creator = GenesisTicket {
         anchor_id: aid,
         retain_until_quarter: manifest.retain_until_quarter,

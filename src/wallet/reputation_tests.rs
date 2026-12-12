@@ -1401,7 +1401,7 @@ mod tests {
         };
         use crate::test_utils::{ACTORS, REGULAR_TEST_STANDARD};
         use ed25519_dalek::{Signer, SigningKey};
-        use humoco_proto::{AnchorAuthority, NominatedBy, encode_quarter};
+        use humoco_proto::encode_quarter;
         use std::collections::BTreeMap;
 
         let alice = &ACTORS.alice.identity;
@@ -1416,7 +1416,6 @@ mod tests {
         ];
         let retain_q = encode_quarter(2035, 4).unwrap();
         let manifest = AnchorManifest {
-            revision: 1,
             threshold: 2,
             servers: srv_keys
                 .iter()
@@ -1427,25 +1426,14 @@ mod tests {
                         format!("https://s{i}.example/locks"),
                         sk,
                         sk.verifying_key().to_bytes(),
-                        if i == 0 {
-                            NominatedBy::Creator
-                        } else {
-                            NominatedBy::Cosigner(0)
-                        },
                     )
                 })
                 .collect(),
-            authority: AnchorAuthority {
-                creator_mig_pub: SigningKey::from_bytes(&[74; 32]).verifying_key().to_bytes(),
-                cosigner_mig_pubs: vec![
-                    SigningKey::from_bytes(&[75; 32]).verifying_key().to_bytes(),
-                ],
-            },
-            migration_chain: vec![],
+            creator_root_pub: SigningKey::from_bytes(&[74; 32]).verifying_key().to_bytes(),
             issued_at_ms: 1_760_000_000_000,
             retain_until_quarter: retain_q,
         };
-        let anchor_id = manifest.rev1_anchor_id().unwrap();
+        let anchor_id = manifest.anchor_id().unwrap();
         let mut ticket = GenesisTicket {
             anchor_id,
             retain_until_quarter: retain_q,

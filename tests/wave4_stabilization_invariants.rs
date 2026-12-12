@@ -8,9 +8,8 @@ use ed25519_dalek::{Signer, SigningKey};
 use human_money_core::app_service::AppService;
 use human_money_core::error::{Error, ValidationError, VoucherCoreError, WalletError};
 use human_money_core::humoco_proto::{
-    AnchorAuthority, AnchorManifest, CommitteeSignature, GenesisTicket, ImportAck, LockReceipt,
-    LockReceiptKind, MigrationCert, NominatedBy, QuorumCertificate, encode_quarter,
-    rotation::compute_import_union_state_hash,
+    AnchorManifest, GenesisTicket, LockReceipt, LockReceiptKind, encode_quarter,
+    format_lock_delegate_message,
 };
 use human_money_core::models::backup::{BackupProtection, BackupRestoreCredentials};
 use human_money_core::models::conflict::{ProofOfDoubleSpend, TrustStatus};
@@ -18,7 +17,7 @@ use human_money_core::models::layer2_api::{
     L2ProcessingOutcome, ObservedSlotState, VoucherReconciliationResult,
 };
 use human_money_core::models::profile::{FinalizedHopEntry, PublicProfile};
-use human_money_core::models::signature::{DetachedSignature, KnownSignatureRole};
+use human_money_core::models::signature::DetachedSignature;
 use human_money_core::models::voucher::{NewVoucherData, ValueDefinition, Voucher};
 use human_money_core::models::voucher_standard_definition::{
     BUILTIN_MINUTO_V1_TOML, PrivacyMode as StandardPrivacyMode, VoucherStandardDefinition,
@@ -31,11 +30,8 @@ use human_money_core::services::conflict_manager::{
 use human_money_core::services::l2_causality::create_output_proof;
 use human_money_core::services::l2_gateway::{
     CheckoutTrustPolicy, ExpectedHopLock, build_hop_lock_entry, compute_voucher_expected_hop_locks,
-    derive_anchor_mig_signing_key, effective_trusted_servers_for_voucher,
-    evaluate_voucher_chain_checkout, merge_verified_voucher_l2_sidecars,
-};
-use human_money_core::services::l2_rotation::{
-    assemble_migrated_manifest, build_creator_rotation_proposal,
+    derive_anchor_root_signing_key, evaluate_voucher_chain_checkout,
+    merge_verified_voucher_l2_sidecars,
 };
 use human_money_core::services::utils::{now_utc, set_mock_time};
 use human_money_core::services::voucher_validation::{
@@ -69,7 +65,7 @@ fn stds_map() -> HashMap<String, String> {
 fn mk_committee_3(
     seed: u8,
     creator_mig_pub: [u8; 32],
-    cosigner_mig_pub: [u8; 32],
+    _cosigner_mig_pub: [u8; 32],
     retain_q: u16,
 ) -> (AnchorManifest, [SigningKey; 3], [u8; 32]) {
     let keys = [
@@ -78,7 +74,6 @@ fn mk_committee_3(
         SigningKey::from_bytes(&[seed.wrapping_add(2); 32]),
     ];
     let m = AnchorManifest {
-        revision: 1,
         threshold: 2,
         servers: vec![
             signed_server_entry(
@@ -86,32 +81,25 @@ fn mk_committee_3(
                 format!("https://s{seed}a.example/locks"),
                 &keys[0],
                 keys[0].verifying_key().to_bytes(),
-                NominatedBy::Creator,
             ),
             signed_server_entry(
                 format!("https://s{seed}b.example/sync.php"),
                 format!("https://s{seed}b.example/locks"),
                 &keys[1],
                 keys[1].verifying_key().to_bytes(),
-                NominatedBy::Cosigner(0),
             ),
             signed_server_entry(
                 format!("https://s{seed}c.example/sync.php"),
                 format!("https://s{seed}c.example/locks"),
                 &keys[2],
                 keys[2].verifying_key().to_bytes(),
-                NominatedBy::Cosigner(0),
             ),
         ],
-        authority: AnchorAuthority {
-            creator_mig_pub,
-            cosigner_mig_pubs: vec![cosigner_mig_pub],
-        },
-        migration_chain: vec![],
+        creator_root_pub: creator_mig_pub,
         issued_at_ms: 1_760_000_000_000 + u64::from(seed),
         retain_until_quarter: retain_q,
     };
-    let aid = m.rev1_anchor_id().unwrap();
+    let aid = m.anchor_id().unwrap();
     (m, keys, aid)
 }
 
@@ -143,7 +131,7 @@ fn sign_rcpt(
     kind: LockReceiptKind,
     anchor_id: &[u8; 32],
     retain_q: u16,
-    rev: u64,
+    _rev: u64,
     slot: [u8; 32],
     child_lock: [u8; 32],
     entry_hash: [u8; 32],
@@ -158,7 +146,6 @@ fn sign_rcpt(
         child_lock,
         entry_hash,
         retain_until_quarter: retain_q,
-        manifest_revision: rev,
         write_seq: if kind == LockReceiptKind::FirstWrite {
             1
         } else {
@@ -186,7 +173,7 @@ fn setup_anchored_on_app(
     SigningKey,
 ) {
     let cmig = app
-        .with_wallet_and_identity(|_, id| derive_anchor_mig_signing_key(id, nonce))
+        .with_wallet_and_identity(|_, id| derive_anchor_root_signing_key(id, nonce))
         .unwrap()
         .unwrap();
     let gmig = SigningKey::from_bytes(&[seed.wrapping_add(1); 32]);
@@ -382,7 +369,7 @@ fn build_final_checkout_context(
                 LockReceiptKind::FirstWrite,
                 &anchor_id,
                 manifest.retain_until_quarter,
-                manifest.revision,
+                1,
                 hop.slot,
                 hop.child_lock,
                 hop.expected_entry_hash,
@@ -391,57 +378,6 @@ fn build_final_checkout_context(
         }
     }
     (expected_hops, receipts)
-}
-
-fn build_rev2_with_servers(
-    anchor_id: &[u8; 32],
-    rev1: &AnchorManifest,
-    rev1_keys: &[SigningKey; 3],
-    cmig: &SigningKey,
-    new_servers: Vec<human_money_core::humoco_proto::ServerEntry>,
-    new_keys: &[&SigningKey],
-    proposed_at: u64,
-) -> AnchorManifest {
-    let prop = build_creator_rotation_proposal(
-        *anchor_id,
-        rev1,
-        rev1.threshold,
-        new_servers,
-        proposed_at,
-        cmig,
-    )
-    .unwrap();
-    let ph = prop.core_digest().unwrap();
-    let sh = compute_import_union_state_hash(anchor_id, 2, None, &BTreeMap::new()).unwrap();
-    let acks: Vec<_> = new_keys
-        .iter()
-        .map(|sk| {
-            let mut a = ImportAck {
-                anchor_id: *anchor_id,
-                proposal_hash: ph,
-                to_rev: 2,
-                imported_state_hash: sh,
-                retain_until_quarter: rev1.retain_until_quarter,
-                lock_pub: sk.verifying_key().to_bytes(),
-                acked_at: proposed_at + 10,
-                sig: [0; 64],
-            };
-            a.sig = sk.sign(&a.digest()).to_bytes();
-            a
-        })
-        .collect();
-    let cd = MigrationCert::commit_digest(anchor_id, &ph, 2, &sh);
-    let csigs: Vec<_> = [&rev1_keys[0], &rev1_keys[1]]
-        .iter()
-        .map(|sk| CommitteeSignature {
-            lock_pub: sk.verifying_key().to_bytes(),
-            committed_at: proposed_at + 20,
-            sig: sk.sign(&cd).to_bytes(),
-        })
-        .collect();
-    assemble_migrated_manifest(rev1, anchor_id, prop, sh, acks, csigs)
-        .unwrap()
-        .0
 }
 
 fn transfer_anchored_to_bob(
@@ -655,7 +591,7 @@ fn w4_01a_finalized_ancestor_never_skips_active_conflict_or_competing_entry() {
                     LockReceiptKind::FirstWrite,
                     &anchor_id,
                     retain_q,
-                    manifest.revision,
+                    1,
                     hop.slot,
                     hop.child_lock,
                     hop.expected_entry_hash,
@@ -716,7 +652,7 @@ fn w4_01a_finalized_ancestor_never_skips_active_conflict_or_competing_entry() {
             LockReceiptKind::ConflictSeen,
             &anchor_id,
             retain_q,
-            manifest.revision,
+            1,
             hops2[1].slot,
             comp_entry.child_lock,
             comp_eh,
@@ -966,108 +902,6 @@ fn w4_01c_signed_confirm_finalizes_restored_split_change() {
                     .is_some_and(|m| m.contains_key(&own_slot_hex))
             })
             .unwrap()
-    );
-}
-
-// ---------------------------------------------------------------------------
-// #2 + #16b: `has_reduced_cosigner_protection()` downgrades Cosigner(_) seats;
-//            `KnownSignatureRole::parse` accepts mixed-case "Guarantor"
-// ---------------------------------------------------------------------------
-#[test]
-fn w4_02_reduced_cosigner_protection_downgrades_seats_and_case_insensitive_guarantor() {
-    let retain_q = encode_quarter(2032, 1).unwrap();
-    let cmig = SigningKey::from_bytes(&[0x21; 32]);
-    let gmig = SigningKey::from_bytes(&[0x22; 32]);
-    let (rev1, keys, anchor_id) = mk_committee_3(
-        31,
-        cmig.verifying_key().to_bytes(),
-        gmig.verifying_key().to_bytes(),
-        retain_q,
-    );
-    let mut v = Voucher {
-        voucher_id: "w4-02-v".to_string(),
-        creation_date: "2026-01-01T00:00:00Z".to_string(),
-        creator_profile: PublicProfile {
-            id: Some(ACTORS.alice.identity.user_id.clone()),
-            ..Default::default()
-        },
-        transactions: vec![human_money_core::models::voucher::Transaction {
-            t_id: "w4-02-init".to_string(),
-            ..Default::default()
-        }],
-        ..Default::default()
-    };
-    let mut gsig = create_guarantor_signature_with_time(
-        &v,
-        &ACTORS.male_guarantor.identity,
-        "Martin",
-        "guarantor",
-        "1",
-        "2026-01-01T00:00:00Z",
-    );
-    gsig.role = "Guarantor".to_string();
-    assert_eq!(
-        KnownSignatureRole::parse(&gsig.role),
-        Some(KnownSignatureRole::Guarantor)
-    );
-    v.signatures.push(gsig);
-
-    let base_keys: Vec<[u8; 32]> = keys.iter().map(|k| k.verifying_key().to_bytes()).collect();
-    let guarantor_id = v.signatures[0].signer_id.clone();
-
-    assert_eq!(
-        effective_trusted_servers_for_voucher(
-            &v,
-            &rev1,
-            CheckoutTrustPolicy {
-                merchant_id: &ACTORS.bob.identity.user_id,
-                trusted_guarantor_ids: std::slice::from_ref(&guarantor_id),
-                base_trusted_keys: &base_keys,
-                independently_pinned_creator_keys: &[],
-            },
-        )
-        .len(),
-        2
-    );
-
-    let reduced_servers = rev1.servers[0..2].to_vec();
-    let rev2 = build_rev2_with_servers(
-        &anchor_id,
-        &rev1,
-        &keys,
-        &cmig,
-        reduced_servers,
-        &[&keys[0], &keys[1]],
-        rev1.issued_at_ms / 1_000 + 1_000,
-    );
-    assert!(rev2.has_reduced_cosigner_protection().unwrap());
-
-    assert!(
-        effective_trusted_servers_for_voucher(
-            &v,
-            &rev2,
-            CheckoutTrustPolicy {
-                merchant_id: &ACTORS.bob.identity.user_id,
-                trusted_guarantor_ids: std::slice::from_ref(&guarantor_id),
-                base_trusted_keys: &base_keys,
-                independently_pinned_creator_keys: &[],
-            },
-        )
-        .is_empty()
-    );
-    assert_eq!(
-        effective_trusted_servers_for_voucher(
-            &v,
-            &rev2,
-            CheckoutTrustPolicy {
-                merchant_id: &ACTORS.bob.identity.user_id,
-                trusted_guarantor_ids: &[guarantor_id],
-                base_trusted_keys: &base_keys,
-                independently_pinned_creator_keys: &base_keys,
-            },
-        )
-        .len(),
-        2
     );
 }
 
@@ -1360,166 +1194,6 @@ fn w4_04_handover_to_this_device_requires_reconciliation_and_clears_intents() {
 }
 
 // ---------------------------------------------------------------------------
-// #5 (+ Wave-7 #2): Cross-QC equivocation surfaces proof without confirming while direct dual-QC merge rolls back
-// ---------------------------------------------------------------------------
-#[test]
-fn w4_05_record_intent_server_receipts_rolls_back_on_dual_qc_error() {
-    let dir = TempDir::new().unwrap();
-    let pw = "pw-w4-05";
-    let retain_q = encode_quarter(2032, 1).unwrap();
-    let (mut app, _) = setup_service_with_profile(dir.path(), &ACTORS.alice, "Alice", pw);
-    let (manifest, _, keys, aid, _) =
-        setup_anchored_on_app(&mut app, pw, b"w4-05-anchor", 61, retain_q);
-    let (_v0, v0_lid) = mint_anchored_voucher(&mut app, pw, aid, "100", "P2Y");
-    transfer_anchored_to_bob(&mut app, &ACTORS.bob.identity.user_id, &v0_lid, "40", pw);
-
-    let change_lid = app
-        .with_wallet(|w| {
-            w.voucher_store
-                .vouchers
-                .keys()
-                .find(|k| *k != &v0_lid)
-                .cloned()
-                .unwrap()
-        })
-        .unwrap();
-    let intent = app
-        .unresolved_l2_send_intents()
-        .unwrap()
-        .into_iter()
-        .next()
-        .unwrap();
-    let target = intent.entries.last().unwrap().clone();
-    let target_eh = target.entry_hash().unwrap();
-    let init_t_id = app
-        .with_wallet(|w| {
-            w.voucher_store.vouchers[&change_lid].voucher.transactions[0]
-                .t_id
-                .clone()
-        })
-        .unwrap();
-
-    let mk_fake_qc = || QuorumCertificate {
-        slot: target.slot,
-        child_lock: [0xAAu8; 32],
-        receipts: vec![
-            sign_rcpt(
-                &keys[0],
-                LockReceiptKind::FirstWrite,
-                &aid,
-                retain_q,
-                1,
-                target.slot,
-                [0xAA; 32],
-                [0xBB; 32],
-                [0x12; 32],
-            ),
-            sign_rcpt(
-                &keys[1],
-                LockReceiptKind::FirstWrite,
-                &aid,
-                retain_q,
-                1,
-                target.slot,
-                [0xAA; 32],
-                [0xBB; 32],
-                [0x13; 32],
-            ),
-        ],
-    };
-    app.record_l2_quorum_certificates(&init_t_id, vec![mk_fake_qc()], Some(pw))
-        .unwrap();
-
-    let nonce = [0x77u8; 32];
-    let mk_incoming = || {
-        vec![
-            sign_rcpt(
-                &keys[1],
-                LockReceiptKind::FirstWrite,
-                &aid,
-                retain_q,
-                manifest.revision,
-                target.slot,
-                target.child_lock,
-                target_eh,
-                nonce,
-            ),
-            sign_rcpt(
-                &keys[2],
-                LockReceiptKind::FirstWrite,
-                &aid,
-                retain_q,
-                manifest.revision,
-                target.slot,
-                target.child_lock,
-                target_eh,
-                nonce,
-            ),
-        ]
-    };
-    // Wave-8 #12a: Cross-QC equivocation (`keys[1]`) forms a proven Dual-QC on `target.slot`
-    // (`[keys[0], keys[1]]` on `[0xBB; 32]` vs `[keys[1], keys[2]]` on `target_eh`), so the
-    // intent escalates directly to `Conflicted`, returns `keys[1]`'s `EquivocationProof`, and
-    // quarantines/blocks change without ever confirming.
-    let (term, proofs) = app
-        .record_intent_server_receipts(
-            &v0_lid,
-            &nonce,
-            &mk_incoming(),
-            &[],
-            1_760_000_000_000,
-            Some(pw),
-        )
-        .unwrap();
-    assert!(
-        matches!(
-            term,
-            Some(human_money_core::models::l2_intent::IntentTerminalResolution::Conflicted { .. })
-        ),
-        "W8-#12a: proven Dual-QC must escalate intent to Conflicted, got {term:?}"
-    );
-    assert_eq!(proofs.len(), 1);
-    assert_eq!(
-        proofs[0].receipt_a.lock_pub,
-        keys[1].verifying_key().to_bytes()
-    );
-    assert!(
-        app.with_wallet(|w| matches!(
-            w.profile.l2_send_intents[&v0_lid].terminal_resolution,
-            Some(human_money_core::models::l2_intent::IntentTerminalResolution::Conflicted { .. })
-        ))
-        .unwrap()
-    );
-    let change_quarantined = app
-        .with_wallet(|w| {
-            matches!(
-                w.voucher_store.vouchers[&change_lid].status,
-                VoucherStatus::Quarantined { .. }
-            )
-        })
-        .unwrap();
-    assert!(
-        change_quarantined,
-        "W8-#12a: proven Dual-QC must quarantine change voucher"
-    );
-    // Direct dual-QC insertion without pre-filtering still rejects with SecurityViolation.
-    let mut direct_qcs = vec![mk_fake_qc()];
-    let dual_err = human_money_core::services::l2_gateway::merge_quorum_certificates(
-        &mut direct_qcs,
-        &mk_incoming(),
-        &manifest,
-        &aid,
-        None,
-        usize::MAX,
-    )
-    .unwrap_err();
-    assert!(matches!(
-        dual_err,
-        VoucherCoreError::Validation(ValidationError::SecurityViolation(_))
-    ));
-}
-
-// ---------------------------------------------------------------------------
 // #6: Future incoming manifest rejected; cached manifest survives backward clock jump
 // ---------------------------------------------------------------------------
 #[test]
@@ -1532,7 +1206,7 @@ fn w4_06_rejects_future_incoming_manifest_while_cached_survives_backward_clock()
     // Mint `v0` with timestamp 10h earlier so later -4h mock jump is still strictly after `v0.t_time`.
     set_mock_time(Some((real_now - Duration::hours(10)).to_rfc3339()));
     let (mut app, _) = setup_service_with_profile(dir.path(), &ACTORS.alice, "Alice", pw);
-    let (rev1, _, keys, aid, cmig) =
+    let (rev1, _, keys, aid, _cmig) =
         setup_anchored_on_app(&mut app, pw, b"w4-06-anchor", 71, retain_q);
     let (_v0, v0_lid) = mint_anchored_voucher(&mut app, pw, aid, "50", "P2Y");
     set_mock_time(Some(real_now.to_rfc3339()));
@@ -1551,15 +1225,16 @@ fn w4_06_rejects_future_incoming_manifest_while_cached_survives_backward_clock()
     app.flush_wallet_and_seal_for_test(Some(pw)).unwrap();
 
     let far_future_secs = u64::try_from(now_utc().timestamp()).unwrap() + 10_800;
-    let future_manifest = build_rev2_with_servers(
-        &aid,
-        &rev1,
-        &keys,
-        &cmig,
-        rev1.servers.clone(),
-        &[&keys[0], &keys[1], &keys[2]],
+    let mut future_manifest = rev1.clone();
+    future_manifest.servers[0].locator_issued_at = far_future_secs;
+    let fut_msg = format_lock_delegate_message(
+        &future_manifest.servers[0].admin_pub,
+        &future_manifest.servers[0].lock_pub,
+        &future_manifest.servers[0].write_url,
+        &future_manifest.servers[0].read_url,
         far_future_secs,
     );
+    future_manifest.servers[0].locator_sig = keys[0].sign(fut_msg.as_bytes()).to_bytes();
 
     let err = app
         .confirm_voucher_chain_l2(
@@ -1590,16 +1265,18 @@ fn w4_06_rejects_future_incoming_manifest_while_cached_survives_backward_clock()
     ));
 
     let now_s = u64::try_from(Utc::now().timestamp()).unwrap();
-    let rev2_now = build_rev2_with_servers(
-        &aid,
-        &rev1,
-        &keys,
-        &cmig,
-        rev1.servers.clone(),
-        &[&keys[0], &keys[1], &keys[2]],
+    let mut relocated_now = rev1.clone();
+    relocated_now.servers[0].locator_issued_at = now_s;
+    let now_msg = format_lock_delegate_message(
+        &relocated_now.servers[0].admin_pub,
+        &relocated_now.servers[0].lock_pub,
+        &relocated_now.servers[0].write_url,
+        &relocated_now.servers[0].read_url,
         now_s,
     );
-    app.update_l2_anchor_manifest(rev2_now, Some(pw)).unwrap();
+    relocated_now.servers[0].locator_sig = keys[0].sign(now_msg.as_bytes()).to_bytes();
+    app.update_l2_anchor_manifest(relocated_now, Some(pw))
+        .unwrap();
     app.get_wallet_mut()
         .unwrap()
         .voucher_store
@@ -2140,84 +1817,6 @@ fn w4_08_12_monotonic_proof_retention_quarantine_guard_and_mock_clock_consistenc
 }
 
 // ---------------------------------------------------------------------------
-// #9: Concurrent `begin_multi_checkout_purchase` anti-bloat & stale-rev guard
-// ---------------------------------------------------------------------------
-#[test]
-fn w4_09_concurrent_begin_checkout_blocks_stale_rev_and_upgrades_in_place() {
-    let dir_a = TempDir::new().unwrap();
-    let dir_b = TempDir::new().unwrap();
-    let dir_c = TempDir::new().unwrap();
-    let pw = "pw-w4-09";
-    let retain_q = encode_quarter(2032, 1).unwrap();
-    let (mut alice_app, _) = setup_service_with_profile(dir_a.path(), &ACTORS.alice, "Alice", pw);
-    let (rev1, _, keys, aid, cmig) =
-        setup_anchored_on_app(&mut alice_app, pw, b"w4-09-anchor", 91, retain_q);
-    let (_v0a, v0a_lid) = mint_anchored_voucher(&mut alice_app, pw, aid, "100", "P2Y");
-    let (_v0b, v0b_lid) = mint_anchored_voucher(&mut alice_app, pw, aid, "100", "P2Y");
-
-    let now_s = u64::try_from(Utc::now().timestamp()).unwrap();
-    let rev2 = build_rev2_with_servers(
-        &aid,
-        &rev1,
-        &keys,
-        &cmig,
-        rev1.servers.clone(),
-        &[&keys[0], &keys[1], &keys[2]],
-        now_s,
-    );
-
-    let (mut bob_app, _) = setup_service_with_profile(dir_b.path(), &ACTORS.bob, "Bob", pw);
-    let bob_id = bob_app
-        .with_wallet(|w| w.get_user_id().to_string())
-        .unwrap();
-    let (mut charlie_app, _) =
-        setup_service_with_profile(dir_c.path(), &ACTORS.charlie, "Charlie", pw);
-    let charlie_id = charlie_app
-        .with_wallet(|w| w.get_user_id().to_string())
-        .unwrap();
-
-    let b_rev1 = transfer_anchored_to_bob(&mut alice_app, &bob_id, &v0a_lid, "20", pw);
-    let c_rev1 = transfer_anchored_to_bob(&mut alice_app, &charlie_id, &v0b_lid, "20", pw);
-    alice_app.update_l2_anchor_manifest(rev2, Some(pw)).unwrap();
-    let (_v1a, v1a_lid) = mint_anchored_voucher(&mut alice_app, pw, aid, "100", "P2Y");
-    let (_v1b, v1b_lid) = mint_anchored_voucher(&mut alice_app, pw, aid, "100", "P2Y");
-    let b_rev2 = transfer_anchored_to_bob(&mut alice_app, &bob_id, &v1a_lid, "20", pw);
-    let c_rev2 = transfer_anchored_to_bob(&mut alice_app, &charlie_id, &v1b_lid, "20", pw);
-
-    let now_ms = u64::try_from(Utc::now().timestamp_millis()).unwrap();
-    bob_app
-        .begin_multi_checkout_purchase("p-rev2", &b_rev2, now_ms, Some(pw))
-        .unwrap();
-    assert!(
-        !bob_app
-            .with_wallet(|w| w
-                .profile
-                .l2_anchor_manifests
-                .contains_key(&hex::encode(aid)))
-            .unwrap()
-    );
-    let upgraded_ctx = bob_app
-        .begin_multi_checkout_purchase("p-rev1", &b_rev1, now_ms, Some(pw))
-        .unwrap();
-    assert_eq!(upgraded_ctx[0].manifest.revision, 2);
-
-    charlie_app
-        .begin_multi_checkout_purchase("c-rev1", &c_rev1, now_ms, Some(pw))
-        .unwrap();
-    charlie_app
-        .begin_multi_checkout_purchase("c-rev2", &c_rev2, now_ms, Some(pw))
-        .unwrap();
-    let upgraded_rev = charlie_app
-        .with_wallet(|w| {
-            w.profile.l2_checkout_purchases["c-rev1"].contexts[0]
-                .manifest
-                .revision
-        })
-        .unwrap();
-    assert_eq!(upgraded_rev, 2);
-}
-
-// ---------------------------------------------------------------------------
 // #10: Equivocating server in L2SendIntent stays excluded across retries
 // ---------------------------------------------------------------------------
 #[test]
@@ -2226,7 +1825,7 @@ fn w4_10_equivocating_server_persists_in_intent_exclusion_across_retries() {
     let pw = "pw-w4-10";
     let retain_q = encode_quarter(2032, 1).unwrap();
     let (mut app, _) = setup_service_with_profile(dir.path(), &ACTORS.alice, "Alice", pw);
-    let (manifest, _, keys, aid, _) =
+    let (_manifest, _, keys, aid, _) =
         setup_anchored_on_app(&mut app, pw, b"w4-10-anchor", 101, retain_q);
     let (_v0, v0_lid) = mint_anchored_voucher(&mut app, pw, aid, "100", "P2Y");
     transfer_anchored_to_bob(&mut app, &ACTORS.bob.identity.user_id, &v0_lid, "25", pw);
@@ -2247,7 +1846,7 @@ fn w4_10_equivocating_server_persists_in_intent_exclusion_across_retries() {
         LockReceiptKind::FirstWrite,
         &aid,
         retain_q,
-        manifest.revision,
+        1,
         target.slot,
         target.child_lock,
         eh,
@@ -2258,7 +1857,7 @@ fn w4_10_equivocating_server_persists_in_intent_exclusion_across_retries() {
         LockReceiptKind::FirstWrite,
         &aid,
         retain_q,
-        manifest.revision,
+        1,
         target.slot,
         [0xCC; 32],
         [0xDD; 32],
@@ -2288,7 +1887,7 @@ fn w4_10_equivocating_server_persists_in_intent_exclusion_across_retries() {
         LockReceiptKind::FirstWrite,
         &aid,
         retain_q,
-        manifest.revision,
+        1,
         target.slot,
         target.child_lock,
         eh,

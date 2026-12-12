@@ -1636,9 +1636,7 @@ struct TimeFirewallL2Fixture {
 fn setup_time_firewall_l2_fixture() -> TimeFirewallL2Fixture {
     use ed25519_dalek::{Signer, SigningKey};
     use human_money_core::test_utils::{self, setup_service_with_profile};
-    use humoco_proto::{
-        AnchorAuthority, AnchorManifest, GenesisTicket, NominatedBy, encode_quarter,
-    };
+    use humoco_proto::{AnchorManifest, GenesisTicket, encode_quarter};
 
     set_signature_bypass(false);
     let pw = "PwL2Firewall1!";
@@ -1674,38 +1672,42 @@ fn setup_time_firewall_l2_fixture() -> TimeFirewallL2Fixture {
     let anchor_nonce = b"test-firewall-l2-nonce";
     let srv_sk = SigningKey::from_bytes(&[71u8; 32]);
     let creator_mig = SigningKey::from_bytes(
-        &humoco_proto::derive_anchor_mig_seed(
+        &humoco_proto::derive_anchor_root_seed(
             &ACTORS.alice.identity.signing_key.to_bytes(),
             anchor_nonce,
         )
         .unwrap(),
     );
-    let g_mig = SigningKey::from_bytes(&[73u8; 32]);
+    let _g_mig = SigningKey::from_bytes(&[73u8; 32]);
     let retain_q = encode_quarter(2035, 4).unwrap();
+    let issued_secs = u64::try_from((now - Duration::days(3 * 365 + 180)).timestamp()).unwrap();
+    let mut srv_entry = test_utils::signed_server_entry(
+        "https://s1.example/sync.php",
+        "https://s1.example/locks",
+        &srv_sk,
+        srv_sk.verifying_key().to_bytes(),
+    );
+    srv_entry.locator_issued_at = issued_secs;
+    let loc_msg = humoco_proto::format_lock_delegate_message(
+        &srv_entry.admin_pub,
+        &srv_entry.lock_pub,
+        &srv_entry.write_url,
+        &srv_entry.read_url,
+        issued_secs,
+    );
+    srv_entry.locator_sig = srv_sk.sign(loc_msg.as_bytes()).to_bytes();
     let manifest = AnchorManifest {
-        revision: 1,
         threshold: 1,
-        servers: vec![test_utils::signed_server_entry(
-            "https://s1.example/sync.php",
-            "https://s1.example/locks",
-            &srv_sk,
-            srv_sk.verifying_key().to_bytes(),
-            NominatedBy::Creator,
-        )],
-        authority: AnchorAuthority {
-            creator_mig_pub: creator_mig.verifying_key().to_bytes(),
-            cosigner_mig_pubs: vec![g_mig.verifying_key().to_bytes()],
-        },
-        migration_chain: vec![],
-        issued_at_ms: u64::try_from((now - Duration::days(3 * 365 + 180)).timestamp_millis())
-            .unwrap(),
+        servers: vec![srv_entry],
+        creator_root_pub: creator_mig.verifying_key().to_bytes(),
+        issued_at_ms: issued_secs.saturating_mul(1_000),
         retain_until_quarter: retain_q,
     };
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let anchor_id = manifest.anchor_id().unwrap();
     let mut ticket = GenesisTicket {
         anchor_id,
         retain_until_quarter: retain_q,
-        issued_at: u64::try_from((now - Duration::days(3 * 365 + 180)).timestamp()).unwrap(),
+        issued_at: issued_secs,
         lock_pub: srv_sk.verifying_key().to_bytes(),
         bound_root_slot: None,
         sig: [0; 64],

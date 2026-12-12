@@ -36,7 +36,6 @@ use human_money_core::services::l2_gateway::{
     CheckoutTrustPolicy, ExpectedHopLock, build_hop_lock_entry, calculate_l2_payload_hash_raw,
     evaluate_voucher_chain_checkout, sign_root_mig_auth,
 };
-use human_money_core::services::l2_rotation::evaluate_cosigner_veto_reason;
 use human_money_core::services::utils::parse_timestamp_ms;
 use human_money_core::services::voucher_validation::verify_transactions;
 use human_money_core::test_utils::{
@@ -45,10 +44,7 @@ use human_money_core::test_utils::{
 use human_money_core::wallet::coin_selection::SelectionReason;
 use human_money_core::wallet::instance::{VoucherInstance, VoucherStatus};
 use human_money_core::wallet::types::{MultiTransferRequest, SourceTransfer};
-use humoco_proto::{
-    AnchorAuthority, LockEntry, MigrationProposal, NominatedBy, ProposalInitiator, derive_bucket,
-    derive_slot, encode_quarter,
-};
+use humoco_proto::{LockEntry, derive_bucket, derive_slot, encode_quarter};
 use rust_decimal_macros::dec;
 use serde_json::json;
 use tempfile::tempdir;
@@ -87,10 +83,9 @@ fn make_test_committee_manifest(
         SigningKey::from_bytes(&[key_seeds[2]; 32]),
     ];
     let cmig = SigningKey::from_bytes(&[cmig_seed; 32]);
-    let gmig = SigningKey::from_bytes(&[gmig_seed; 32]);
+    let _gmig = SigningKey::from_bytes(&[gmig_seed; 32]);
     let retain_q = encode_quarter(2035, 4).unwrap();
     let manifest = AnchorManifest {
-        revision: 1,
         threshold: 2,
         servers: vec![
             human_money_core::test_utils::signed_server_entry(
@@ -98,32 +93,25 @@ fn make_test_committee_manifest(
                 "https://s1.example/locks",
                 &keys[0],
                 keys[0].verifying_key().to_bytes(),
-                NominatedBy::Creator,
             ),
             human_money_core::test_utils::signed_server_entry(
                 "https://s2.example/sync.php",
                 "https://s2.example/locks",
                 &keys[1],
                 keys[1].verifying_key().to_bytes(),
-                NominatedBy::Cosigner(0),
             ),
             human_money_core::test_utils::signed_server_entry(
                 "https://s3.example/sync.php",
                 "https://s3.example/locks",
                 &keys[2],
                 keys[2].verifying_key().to_bytes(),
-                NominatedBy::Cosigner(0),
             ),
         ],
-        authority: AnchorAuthority {
-            creator_mig_pub: cmig.verifying_key().to_bytes(),
-            cosigner_mig_pubs: vec![gmig.verifying_key().to_bytes()],
-        },
-        migration_chain: vec![],
+        creator_root_pub: cmig.verifying_key().to_bytes(),
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: retain_q,
     };
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let anchor_id = manifest.anchor_id().unwrap();
     let tickets: Vec<GenesisTicket> = keys
         .iter()
         .map(|sk| {
@@ -192,7 +180,6 @@ fn sign_first_write_receipts_for_entries(
                 child_lock: entry.child_lock,
                 entry_hash: eh,
                 retain_until_quarter,
-                manifest_revision: 1,
                 write_seq: start_write_seq + idx as u64,
                 bucket_head,
                 recipient_nonce,
@@ -243,7 +230,6 @@ impl LocalPoSFixture {
             child_lock,
             entry_hash: ctx.target_entry_hash,
             retain_until_quarter,
-            manifest_revision: ctx.manifest.revision,
             write_seq,
             bucket_head: [0x66; 32],
             recipient_nonce,
@@ -268,7 +254,7 @@ fn setup_local_pos_fixture(dir: &Path) -> LocalPoSFixture {
         .unwrap();
 
     let (manifest, tickets, keys, cmig) = make_test_committee_manifest([61, 62, 63], 64, 65);
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let anchor_id = manifest.anchor_id().unwrap();
     sender
         .register_l2_anchor_template(manifest.clone(), tickets, Some(sender_pw))
         .unwrap();
@@ -851,7 +837,6 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
             child_lock: hop0_child,
             entry_hash: hop0_eh,
             retain_until_quarter: pos.manifest.retain_until_quarter,
-            manifest_revision: pos.manifest.revision,
             write_seq: 1,
             bucket_head: [0x11; 32],
             recipient_nonce: ctx.recipient_nonce,
@@ -1160,7 +1145,7 @@ fn a2_3_self_clone_detected_in_reconciliation_without_own_fingerprints() {
         .with_wallet(|w| w.get_user_id().to_string())
         .unwrap();
     let (manifest, tickets, _, _) = make_test_committee_manifest([71, 72, 73], 74, 75);
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let anchor_id = manifest.anchor_id().unwrap();
     cafe_app
         .register_l2_anchor_template(manifest.clone(), tickets, Some(PW))
         .unwrap();
@@ -1265,65 +1250,6 @@ fn a2_3_self_clone_detected_in_reconciliation_without_own_fingerprints() {
             );
         })
         .unwrap();
-}
-
-#[test]
-fn a2_4_guarantor_veto_rejects_threshold_reduction() {
-    let keys: [SigningKey; 4] = [
-        SigningKey::from_bytes(&[81; 32]),
-        SigningKey::from_bytes(&[82; 32]),
-        SigningKey::from_bytes(&[83; 32]),
-        SigningKey::from_bytes(&[84; 32]),
-    ];
-    let cmig = SigningKey::from_bytes(&[85; 32]);
-    let gmig = SigningKey::from_bytes(&[86; 32]);
-    let retain_q = encode_quarter(2035, 4).unwrap();
-    let mk_srv = |idx: usize, nom: NominatedBy| {
-        human_money_core::test_utils::signed_server_entry(
-            format!("https://s{idx}.example/sync.php"),
-            format!("https://s{idx}.example/locks"),
-            &keys[idx],
-            keys[idx].verifying_key().to_bytes(),
-            nom,
-        )
-    };
-    let rev1 = AnchorManifest {
-        revision: 1,
-        threshold: 3,
-        servers: vec![
-            mk_srv(0, NominatedBy::Creator),
-            mk_srv(1, NominatedBy::Creator),
-            mk_srv(2, NominatedBy::Cosigner(0)),
-            mk_srv(3, NominatedBy::Cosigner(0)),
-        ],
-        authority: AnchorAuthority {
-            creator_mig_pub: cmig.verifying_key().to_bytes(),
-            cosigner_mig_pubs: vec![gmig.verifying_key().to_bytes()],
-        },
-        migration_chain: vec![],
-        issued_at_ms: 1_760_000_000_000,
-        retain_until_quarter: retain_q,
-    };
-    let anchor_id = rev1.rev1_anchor_id().unwrap();
-    let mut prop = MigrationProposal {
-        anchor_id,
-        from_rev: 1,
-        to_rev: 2,
-        new_threshold: 2, // Reduction below prev_manifest.threshold (3)
-        new_servers: rev1.servers.clone(),
-        retain_until_quarter: retain_q,
-        proposed_at: 1_760_000_100,
-        initiator: ProposalInitiator::Creator,
-        proposer_sig: [0u8; 64],
-        cosigner_cosigs: Vec::new(),
-    };
-    prop.proposer_sig = cmig.sign(&prop.core_digest().unwrap()).to_bytes();
-
-    let veto = evaluate_cosigner_veto_reason(&rev1, &prop, 0);
-    assert!(
-        veto.is_some_and(|r| r.contains("threshold")),
-        "Un-cosigned threshold reduction must trigger guarantor veto reason, got: {veto:?}"
-    );
 }
 
 #[test]
@@ -2022,7 +1948,7 @@ fn audit_p1_l2_chunking_handles_over_64_offline_hops_within_256_depth() {
     let dir = tempdir().unwrap();
     let (mut app, prof) = setup_service_with_profile(dir.path(), &ACTORS.alice, "P1", PW);
     let (manifest, _, keys, _) = make_test_committee_manifest([21, 22, 23], 29, 30);
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let anchor_id = manifest.anchor_id().unwrap();
 
     // Build 70 sequential entries (> 64 PHP request bound, well within MAX_PATH_DEPTH = 256).
     let entries = build_sequential_dummy_lock_entries(&anchor_id, 70);
@@ -2257,7 +2183,7 @@ fn setup_guarantor_claim_bundle(
         .unwrap();
 
     let (manifest, tickets, keys, cmig) = make_test_committee_manifest([41, 42, 43], 49, 50);
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let anchor_id = manifest.anchor_id().unwrap();
     alice
         .register_l2_anchor_template(manifest.clone(), tickets.clone(), Some(PW))
         .unwrap();
@@ -2413,7 +2339,6 @@ fn audit_p9_checkout_accepts_archived_guarantor_claim() {
                 child_lock: entry.child_lock,
                 entry_hash: eh,
                 retain_until_quarter: manifest.retain_until_quarter,
-                manifest_revision: manifest.revision,
                 write_seq: (idx + 1) as u64,
                 bucket_head: [0x5A; 32],
                 recipient_nonce: ctx.recipient_nonce,

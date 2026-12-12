@@ -24,20 +24,16 @@ use human_money_core::services::utils::current_unix_timestamp_ms;
 use human_money_core::test_utils::{self, ACTORS, REGULAR_TEST_STANDARD};
 use human_money_core::wallet::instance::VoucherStatus;
 use human_money_core::wallet::types::{MultiTransferRequest, SourceTransfer};
-use humoco_proto::{
-    AnchorAuthority, NominatedBy, derive_bucket, derive_slot, encode_quarter,
-    quarter_of_timestamp_ms,
-};
+use humoco_proto::{derive_bucket, derive_slot, encode_quarter, quarter_of_timestamp_ms};
 use tempfile::TempDir;
 
 fn build_test_committee(
     creator_mig_pub: [u8; 32],
-    guarantor_mig_pub: [u8; 32],
+    _guarantor_mig_pub: [u8; 32],
     server_keys: &[SigningKey; 3],
     retain_until_quarter: u16,
 ) -> (AnchorManifest, Vec<GenesisTicket>, [u8; 32]) {
     let manifest = AnchorManifest {
-        revision: 1,
         threshold: 2,
         servers: vec![
             human_money_core::test_utils::signed_server_entry(
@@ -45,32 +41,25 @@ fn build_test_committee(
                 "https://s1.example/locks",
                 &server_keys[0],
                 server_keys[0].verifying_key().to_bytes(),
-                NominatedBy::Creator,
             ),
             human_money_core::test_utils::signed_server_entry(
                 "https://s2.example/sync.php",
                 "https://s2.example/locks",
                 &server_keys[1],
                 server_keys[1].verifying_key().to_bytes(),
-                NominatedBy::Cosigner(0),
             ),
             human_money_core::test_utils::signed_server_entry(
                 "https://s3.example/sync.php",
                 "https://s3.example/locks",
                 &server_keys[2],
                 server_keys[2].verifying_key().to_bytes(),
-                NominatedBy::Cosigner(0),
             ),
         ],
-        authority: AnchorAuthority {
-            creator_mig_pub,
-            cosigner_mig_pubs: vec![guarantor_mig_pub],
-        },
-        migration_chain: vec![],
+        creator_root_pub: creator_mig_pub,
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter,
     };
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let anchor_id = manifest.anchor_id().unwrap();
     let tickets = server_keys
         .iter()
         .map(|sk| {
@@ -117,7 +106,6 @@ fn sign_lock_receipt(
         child_lock,
         entry_hash,
         retain_until_quarter,
-        manifest_revision: 1,
         write_seq: 1,
         bucket_head: [0x22; 32],
         recipient_nonce,
@@ -162,7 +150,7 @@ fn create_alice_creator_mig_pub(nonce: &[u8]) -> [u8; 32] {
         MnemonicLanguage::English,
     )
     .unwrap();
-    let seed = humoco_proto::derive_anchor_mig_seed(&alice_sk.to_bytes(), nonce).unwrap();
+    let seed = humoco_proto::derive_anchor_root_seed(&alice_sk.to_bytes(), nonce).unwrap();
     SigningKey::from_bytes(&seed).verifying_key().to_bytes()
 }
 
@@ -633,7 +621,7 @@ fn test_retention_covers_blocks_short_manifest_or_short_receipt() {
     let anchor_nonce_short = b"core020-short-retention";
     let creator_mig_pub_short = alice
         .with_wallet_and_identity(|_, id| {
-            human_money_core::services::l2_gateway::derive_anchor_mig_signing_key(
+            human_money_core::services::l2_gateway::derive_anchor_root_signing_key(
                 id,
                 anchor_nonce_short,
             )
@@ -909,6 +897,9 @@ fn test_lucke03_creator_nominated_server_isolation_and_self_redemption() {
         .iter()
         .map(|k| k.verifying_key().to_bytes())
         .collect();
+    // LÜCKE-03: creator-only server s0 is excluded from foreign merchant `base_trusted_keys`
+    // unless independently pinned.
+    let foreign_base_trusted = &base_trusted[1..];
 
     let guarantor_ids = [ACTORS.male_guarantor.identity.user_id.clone()];
     let expected_hops = vec![ExpectedHopLock {
@@ -927,7 +918,7 @@ fn test_lucke03_creator_nominated_server_isolation_and_self_redemption() {
         &[],
         CheckoutTrustPolicy {
             merchant_id: &ACTORS.bob.identity.user_id,
-            base_trusted_keys: &base_trusted,
+            base_trusted_keys: foreign_base_trusted,
             independently_pinned_creator_keys: &[],
             trusted_guarantor_ids: &guarantor_ids,
         },
@@ -944,7 +935,7 @@ fn test_lucke03_creator_nominated_server_isolation_and_self_redemption() {
         &[],
         CheckoutTrustPolicy {
             merchant_id: &ACTORS.bob.identity.user_id,
-            base_trusted_keys: &base_trusted,
+            base_trusted_keys: foreign_base_trusted,
             independently_pinned_creator_keys: &[server_keys[0].verifying_key().to_bytes()],
             trusted_guarantor_ids: &guarantor_ids,
         },

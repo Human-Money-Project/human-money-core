@@ -1013,7 +1013,7 @@ impl AppService {
                             humoco_proto::types::decode_hex_fixed::<32>(&anchor_hex)
                         {
                             let existing = wallet.profile.l2_anchor_manifests.get(&anchor_hex);
-                            match humoco_proto::AnchorManifest::merge_verified_pair(
+                            match humoco_proto::AnchorManifest::merge_verified_locators(
                                 &anchor_id,
                                 existing,
                                 Some(&sib_manifest),
@@ -1981,14 +1981,9 @@ mod tests {
                     local_instance_id: "lid-old".to_string(),
                     anchor_id: [0x11; 32],
                     manifest: humoco_proto::AnchorManifest {
-                        revision: 1,
                         threshold: 1,
                         servers: vec![],
-                        authority: humoco_proto::AnchorAuthority {
-                            creator_mig_pub: dummy_sk.verifying_key().to_bytes(),
-                            cosigner_mig_pubs: vec![],
-                        },
-                        migration_chain: vec![],
+                        creator_root_pub: dummy_sk.verifying_key().to_bytes(),
                         issued_at_ms: 1_760_000_000_000,
                         retain_until_quarter: humoco_proto::encode_quarter(2030, 1).unwrap(),
                     },
@@ -2164,7 +2159,7 @@ mod tests {
     ) {
         use crate::wallet::instance::{VoucherInstance, VoucherStatus};
         use ed25519_dalek::SigningKey;
-        use humoco_proto::{AnchorAuthority, AnchorManifest};
+        use humoco_proto::AnchorManifest;
 
         let (dir, mut app) = setup();
         let (std_def, std_hash) = (
@@ -2174,24 +2169,18 @@ mod tests {
         let creator_sk = SigningKey::from_bytes(&[0x51; 32]);
         let s1_sk = SigningKey::from_bytes(&[0x52; 32]);
         let manifest = AnchorManifest {
-            revision: 1,
             threshold: 1,
             servers: vec![crate::test_utils::signed_server_entry(
                 "https://s1.example/sync.php",
                 "https://s1.example/d",
                 &s1_sk,
                 s1_sk.verifying_key().to_bytes(),
-                humoco_proto::NominatedBy::Creator,
             )],
-            authority: AnchorAuthority {
-                creator_mig_pub: creator_sk.verifying_key().to_bytes(),
-                cosigner_mig_pubs: vec![],
-            },
-            migration_chain: vec![],
+            creator_root_pub: creator_sk.verifying_key().to_bytes(),
             issued_at_ms: 1_760_000_000_000,
             retain_until_quarter: humoco_proto::encode_quarter(2028, 4).unwrap(),
         };
-        let aid = manifest.rev1_anchor_id().unwrap();
+        let aid = manifest.anchor_id().unwrap();
         let lid = "lid-e4-post-gc".to_string();
         let alice = &crate::test_utils::ACTORS.alice.identity;
         let voucher = crate::models::voucher::Voucher::create_with_key(

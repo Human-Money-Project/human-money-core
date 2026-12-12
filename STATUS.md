@@ -1,12 +1,18 @@
 ---
 project: human-money-core
-version: "0.6.1"
+version: "0.8.0"
 phase: "active-development"
 health: "green"
-last_updated: "2026-12-08"
+last_updated: "2026-12-12"
 blocks: []
 blocked_by: []
 priority_tasks:
+  - id: "CORE-032"
+    title: "Static, Pubkey-Pinned Sync-Locks without Rotation (`v0.8.0` / WASM `v0.6.0`, Plan B)"
+    status: "completed"
+    priority: "critical"
+    depends_on: ["CORE-031", "PROTO-010"]
+    description: "Removed 3-phase committee rotation (`src/services/l2_rotation.rs`, `manifest_revision`, `AnchorAuthority`, `NominatedBy`, `reduced_guarantor_protection`, `quorum_certificates` in `SyncLockBatchRequest`, `ConflictProvenance`) under `zero-compat` + `humoco-proto v0.3.0`; preserved full `N = 1..=5` static committees (first-class `N = 1` neutral regional server support) and pubkey-based domain relocation (`merge_verified_locators`, locator-timestamp future-skew guard in `verify_incoming_manifest_not_future` and `begin_checkout_purchase`). Verified with `cargo fmt`, `clippy --workspace --all-targets --offline -- -D warnings`, `wasm32-unknown-unknown`, and 1670/1670 `cargo nextest` tests passing."
   - id: "CORE-031"
     title: "v1.0 Core Stabilization Packages 1–3 (`CORE_STABILITY_SPEC.md` Laws 1–4)"
     status: "completed"

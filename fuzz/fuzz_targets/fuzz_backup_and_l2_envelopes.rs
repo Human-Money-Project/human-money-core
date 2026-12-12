@@ -116,7 +116,7 @@ fuzz_target!(|data: &[u8]| {
     // 2. Sync Lock JSON envelopes & committee manifests
     if let Ok(manifest) = serde_json::from_slice::<AnchorManifest>(data) {
         let _ = manifest.validate();
-        let _ = manifest.rev1_anchor_id();
+        let _ = manifest.anchor_id();
     }
     if let Ok(ticket) = serde_json::from_slice::<GenesisTicket>(data) {
         let _ = ticket.verify();

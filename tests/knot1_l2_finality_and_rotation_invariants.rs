@@ -41,10 +41,7 @@ use human_money_core::services::crypto::{
 use human_money_core::services::l2_causality::create_output_proof;
 use human_money_core::services::l2_gateway::{
     CheckoutTrustPolicy, ExpectedHopLock, build_hop_lock_entry, evaluate_voucher_chain_checkout,
-    expected_hops_to_finalized_map, merge_quorum_certificates, sign_root_mig_auth,
-};
-use human_money_core::services::l2_rotation::{
-    assemble_migrated_manifest, cosign_proposal_as_cosigner, evaluate_cosigner_veto_reason,
+    merge_quorum_certificates, sign_root_mig_auth,
 };
 use human_money_core::services::utils::{current_unix_timestamp_ms, set_mock_time};
 use human_money_core::test_utils::{
@@ -53,11 +50,7 @@ use human_money_core::test_utils::{
 use human_money_core::wallet::instance::VoucherStatus;
 use human_money_core::wallet::types::{MultiTransferRequest, SourceTransfer};
 use humoco_proto::causal::CausalOutputProof;
-use humoco_proto::{
-    AnchorAuthority, CommitteeSignature, ImportAck, MigrationCert, MigrationProposal, NominatedBy,
-    ProposalInitiator, derive_bucket, derive_slot, encode_quarter,
-    rotation::compute_import_union_state_hash,
-};
+use humoco_proto::{derive_bucket, derive_slot, encode_quarter};
 use tempfile::TempDir;
 
 struct StrictEnvGuard {
@@ -90,13 +83,12 @@ fn freetaler_map() -> HashMap<String, String> {
     )])
 }
 
-fn mk_server(idx: u8, sk: &SigningKey, nom: NominatedBy) -> ServerEntry {
+fn mk_server(idx: u8, sk: &SigningKey) -> ServerEntry {
     test_utils::signed_server_entry(
         format!("https://s{idx}.example/sync.php"),
         format!("https://s{idx}.example/locks"),
         sk,
         sk.verifying_key().to_bytes(),
-        nom,
     )
 }
 
@@ -105,7 +97,7 @@ fn sign_slot_receipt(
     sk: &SigningKey,
     anchor_id: &[u8; 32],
     retain_q: u16,
-    rev: u64,
+    _rev: u64,
     slot: [u8; 32],
     child_lock: [u8; 32],
     entry_hash: [u8; 32],
@@ -120,7 +112,6 @@ fn sign_slot_receipt(
         child_lock,
         entry_hash,
         retain_until_quarter: retain_q,
-        manifest_revision: rev,
         write_seq: 1,
         bucket_head: [0x66; 32],
         recipient_nonce: nonce,
@@ -132,31 +123,26 @@ fn sign_slot_receipt(
 
 fn build_anchored_committee(
     creator_mig_pub: [u8; 32],
-    cosigner_mig_pub: Option<[u8; 32]>,
-    server_specs: &[(u8, &SigningKey, NominatedBy)],
+    _cosigner_mig_pub: Option<[u8; 32]>,
+    server_specs: &[(u8, &SigningKey)],
     threshold: u8,
     retain_q: u16,
 ) -> (AnchorManifest, Vec<GenesisTicket>, [u8; 32]) {
     let servers = server_specs
         .iter()
-        .map(|&(idx, sk, nom)| mk_server(idx, sk, nom))
+        .map(|&(idx, sk)| mk_server(idx, sk))
         .collect();
     let manifest = AnchorManifest {
-        revision: 1,
         threshold,
         servers,
-        authority: AnchorAuthority {
-            creator_mig_pub,
-            cosigner_mig_pubs: cosigner_mig_pub.into_iter().collect(),
-        },
-        migration_chain: vec![],
+        creator_root_pub: creator_mig_pub,
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: retain_q,
     };
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let anchor_id = manifest.anchor_id().unwrap();
     let tickets = server_specs
         .iter()
-        .map(|(_, sk, _)| {
+        .map(|(_, sk)| {
             let mut t = GenesisTicket {
                 anchor_id,
                 retain_until_quarter: retain_q,
@@ -453,11 +439,7 @@ fn k1_01_descendant_hop2_finality_does_not_suppress_ancestor_hop1_proof() {
         let (manifest, tickets, anchor_id) = build_anchored_committee(
             cmig.verifying_key().to_bytes(),
             Some(gmig.verifying_key().to_bytes()),
-            &[
-                (1, &sks[0], NominatedBy::Creator),
-                (2, &sks[1], NominatedBy::Cosigner(0)),
-                (3, &sks[2], NominatedBy::Cosigner(0)),
-            ],
+            &[(1, &sks[0]), (2, &sks[1]), (3, &sks[2])],
             2,
             retain_q,
         );
@@ -652,7 +634,7 @@ fn k1_02a_foreign_1of1_bundle_qc_stays_in_pool1_never_pool2_and_fraud_quarantine
         let (manifest, tickets, anchor_id) = build_anchored_committee(
             cmig.verifying_key().to_bytes(),
             None,
-            &[(1, &evil_sk, NominatedBy::Creator)],
+            &[(1, &evil_sk)],
             1,
             retain_q,
         );
@@ -769,11 +751,7 @@ fn k1_02a_merge_quorum_certificates_rejects_equivocation_and_allows_honest_minor
         let (manifest, _, anchor_id) = build_anchored_committee(
             cmig.verifying_key().to_bytes(),
             None,
-            &[
-                (1, &sks[0], NominatedBy::Creator),
-                (2, &sks[1], NominatedBy::Creator),
-                (3, &sks[2], NominatedBy::Creator),
-            ],
+            &[(1, &sks[0]), (2, &sks[1]), (3, &sks[2])],
             2,
             retain_q,
         );
@@ -866,11 +844,7 @@ fn k1_02b_import_proof_keeps_green_b_active_and_quarantines_offline_earlier_a() 
         let (manifest, tickets, anchor_id) = build_anchored_committee(
             cmig.verifying_key().to_bytes(),
             Some(gmig.verifying_key().to_bytes()),
-            &[
-                (1, &sks[0], NominatedBy::Creator),
-                (2, &sks[1], NominatedBy::Cosigner(0)),
-                (3, &sks[2], NominatedBy::Cosigner(0)),
-            ],
+            &[(1, &sks[0]), (2, &sks[1]), (3, &sks[2])],
             2,
             retain_q,
         );
@@ -991,11 +965,7 @@ fn k1_02b_ingress_keeps_green_b_active_and_quarantines_offline_earlier_a() {
         let (manifest, tickets, anchor_id) = build_anchored_committee(
             cmig.verifying_key().to_bytes(),
             Some(gmig.verifying_key().to_bytes()),
-            &[
-                (1, &sks[0], NominatedBy::Creator),
-                (2, &sks[1], NominatedBy::Cosigner(0)),
-                (3, &sks[2], NominatedBy::Cosigner(0)),
-            ],
+            &[(1, &sks[0]), (2, &sks[1]), (3, &sks[2])],
             2,
             retain_q,
         );
@@ -1114,11 +1084,7 @@ fn k1_02a_equivocating_sidecar_qc_purges_pool2_finality_on_slot() {
         let (manifest, tickets, anchor_id) = build_anchored_committee(
             cmig.verifying_key().to_bytes(),
             Some(gmig.verifying_key().to_bytes()),
-            &[
-                (1, &sks[0], NominatedBy::Creator),
-                (2, &sks[1], NominatedBy::Cosigner(0)),
-                (3, &sks[2], NominatedBy::Cosigner(0)),
-            ],
+            &[(1, &sks[0]), (2, &sks[1]), (3, &sks[2])],
             2,
             retain_q,
         );
@@ -1264,7 +1230,7 @@ fn k1_02_offline_l2_anchored_winner_stays_spendable_without_pool2() {
         let (manifest, tickets, anchor_id) = build_anchored_committee(
             cmig.verifying_key().to_bytes(),
             None,
-            &[(1, &sk, NominatedBy::Creator)],
+            &[(1, &sk)],
             1,
             retain_q,
         );
@@ -1320,292 +1286,6 @@ fn k1_02_offline_l2_anchored_winner_stays_spendable_without_pool2() {
 }
 
 #[test]
-fn k1_08_evaluate_checkout_heals_historical_rev1_and_quarantines_rev1_equivocation() {
-    StrictEnvGuard::run(|| {
-        let dir = TempDir::new().unwrap();
-        let pw = "pw-k1-08";
-        let (mut alice, _) =
-            test_utils::setup_service_with_profile(&dir.path().join("a"), &ACTORS.alice, "A", pw);
-        let (bob, _) =
-            test_utils::setup_service_with_profile(&dir.path().join("b"), &ACTORS.bob, "B", pw);
-        let s1 = SigningKey::from_bytes(&[71; 32]);
-        let s2 = SigningKey::from_bytes(&[72; 32]);
-        let s3 = SigningKey::from_bytes(&[73; 32]);
-        let cmig = SigningKey::from_bytes(&[74; 32]);
-        let gmig = SigningKey::from_bytes(&[75; 32]);
-        let retain_q = encode_quarter(2035, 4).unwrap();
-        let (rev1, tickets1, anchor_id) = build_anchored_committee(
-            cmig.verifying_key().to_bytes(),
-            Some(gmig.verifying_key().to_bytes()),
-            &[
-                (1, &s1, NominatedBy::Cosigner(0)),
-                (2, &s2, NominatedBy::Cosigner(0)),
-            ],
-            2,
-            retain_q,
-        );
-        let mut p = MigrationProposal {
-            anchor_id,
-            from_rev: 1,
-            to_rev: 2,
-            new_threshold: 2,
-            new_servers: vec![
-                rev1.servers[0].clone(),
-                rev1.servers[1].clone(),
-                mk_server(3, &s3, NominatedBy::Cosigner(0)),
-            ],
-            retain_until_quarter: retain_q,
-            proposed_at: 1_760_000_100,
-            initiator: ProposalInitiator::Creator,
-            proposer_sig: [0u8; 64],
-            cosigner_cosigs: vec![],
-        };
-        p.proposer_sig = cmig.sign(&p.core_digest().unwrap()).to_bytes();
-        cosign_proposal_as_cosigner(&mut p, &rev1, 0, &gmig).unwrap();
-        let ph = p.core_digest().unwrap();
-        let empty =
-            compute_import_union_state_hash(&anchor_id, 2, None, &Default::default()).unwrap();
-        let acks: Vec<_> = [&s1, &s2, &s3]
-            .iter()
-            .map(|sk| {
-                let mut a = ImportAck {
-                    anchor_id,
-                    proposal_hash: ph,
-                    to_rev: 2,
-                    imported_state_hash: empty,
-                    retain_until_quarter: retain_q,
-                    lock_pub: sk.verifying_key().to_bytes(),
-                    acked_at: 1_760_000_101,
-                    sig: [0; 64],
-                };
-                a.sig = sk.sign(&a.digest()).to_bytes();
-                a
-            })
-            .collect();
-        let cd = MigrationCert::commit_digest(&anchor_id, &ph, 2, &empty);
-        let cs = [&s1, &s2]
-            .iter()
-            .map(|sk| CommitteeSignature {
-                lock_pub: sk.verifying_key().to_bytes(),
-                committed_at: 1_760_000_101,
-                sig: sk.sign(&cd).to_bytes(),
-            })
-            .collect();
-        let rev2 = assemble_migrated_manifest(&rev1, &anchor_id, p, empty, acks, cs)
-            .unwrap()
-            .0;
-
-        let (v0, _) = mint_anchored_voucher_with_guarantor(
-            &mut alice,
-            pw,
-            &ACTORS.male_guarantor,
-            &cmig,
-            &rev1,
-            &tickets1,
-            anchor_id,
-        );
-        let bob_id = bob.with_wallet(|w| w.get_user_id().to_string()).unwrap();
-        let alice_id = real_identity(&ACTORS.alice);
-        let bob_real = real_identity(&ACTORS.bob);
-        let (v_spent, bundle) = build_tx_and_bundle(
-            &alice_id,
-            &v0,
-            &bob_id,
-            "100.00",
-            &cmig,
-            &rev1,
-            &tickets1,
-            vec![],
-        );
-        let causal = open_and_verify_bundle(&bob_real, &bundle)
-            .unwrap()
-            .causal_outputs;
-        let rms = compute_root_mig_sig(&v0, &cmig);
-        let e0 = build_hop_lock_entry(&v_spent, 0, &causal, Some(rms), 0).unwrap();
-        let e1 = build_hop_lock_entry(&v_spent, 1, &causal, None, 0).unwrap();
-        let trusted: Vec<LockPubKey> = [&s1, &s2, &s3]
-            .iter()
-            .map(|k| k.verifying_key().to_bytes())
-            .collect();
-        let gids = [ACTORS.male_guarantor.identity.user_id.clone()];
-        let policy = CheckoutTrustPolicy {
-            merchant_id: &bob_id,
-            base_trusted_keys: &trusted,
-            independently_pinned_creator_keys: &[],
-            trusted_guarantor_ids: &gids,
-        };
-        let nonce = [0x44; 32];
-        let good = vec![
-            sign_slot_receipt(
-                &s1,
-                &anchor_id,
-                retain_q,
-                1,
-                e0.slot,
-                e0.child_lock,
-                e0.entry_hash().unwrap(),
-                nonce,
-            ),
-            sign_slot_receipt(
-                &s2,
-                &anchor_id,
-                retain_q,
-                1,
-                e0.slot,
-                e0.child_lock,
-                e0.entry_hash().unwrap(),
-                nonce,
-            ),
-            sign_slot_receipt(
-                &s2,
-                &anchor_id,
-                retain_q,
-                2,
-                e1.slot,
-                e1.child_lock,
-                e1.entry_hash().unwrap(),
-                nonce,
-            ),
-            sign_slot_receipt(
-                &s3,
-                &anchor_id,
-                retain_q,
-                2,
-                e1.slot,
-                e1.child_lock,
-                e1.entry_hash().unwrap(),
-                nonce,
-            ),
-        ];
-        let expected_hops = vec![
-            ExpectedHopLock {
-                slot: e0.slot,
-                child_lock: e0.child_lock,
-                expected_entry_hash: e0.entry_hash().unwrap(),
-            },
-            ExpectedHopLock {
-                slot: e1.slot,
-                child_lock: e1.child_lock,
-                expected_entry_hash: e1.entry_hash().unwrap(),
-            },
-        ];
-        // B2 / Law 2: historical rev-1 receipts on e0.slot must NOT confirm under active rev-2.
-        assert!(matches!(
-            evaluate_voucher_chain_checkout(
-                &v_spent,
-                &rev2,
-                &expected_hops,
-                None,
-                &nonce,
-                &good,
-                &[],
-                policy
-            ),
-            L2ProcessingOutcome::Yellow { .. }
-        ));
-        // Active rev-2 receipts across e0 & e1 confirm Green and produce finalized entries for both hops.
-        let good_rev2 = vec![
-            sign_slot_receipt(
-                &s2,
-                &anchor_id,
-                retain_q,
-                2,
-                e0.slot,
-                e0.child_lock,
-                e0.entry_hash().unwrap(),
-                nonce,
-            ),
-            sign_slot_receipt(
-                &s3,
-                &anchor_id,
-                retain_q,
-                2,
-                e0.slot,
-                e0.child_lock,
-                e0.entry_hash().unwrap(),
-                nonce,
-            ),
-            sign_slot_receipt(
-                &s2,
-                &anchor_id,
-                retain_q,
-                2,
-                e1.slot,
-                e1.child_lock,
-                e1.entry_hash().unwrap(),
-                nonce,
-            ),
-            sign_slot_receipt(
-                &s3,
-                &anchor_id,
-                retain_q,
-                2,
-                e1.slot,
-                e1.child_lock,
-                e1.entry_hash().unwrap(),
-                nonce,
-            ),
-        ];
-        assert!(matches!(
-            evaluate_voucher_chain_checkout(
-                &v_spent,
-                &rev2,
-                &expected_hops,
-                None,
-                &nonce,
-                &good_rev2,
-                &[],
-                policy
-            ),
-            L2ProcessingOutcome::Confirmed { .. }
-        ));
-        let finalized_map = expected_hops_to_finalized_map(&expected_hops);
-        assert!(
-            finalized_map.contains_key(&hex::encode(e1.slot))
-                && finalized_map.contains_key(&hex::encode(e0.slot)),
-            "expected_hops_to_finalized_map must record both hops"
-        );
-
-        // #1c: A single equivocating server (`s1`) on rev-1 is excluded by Byzantine exclusion
-        // instead of freezing honest vouchers into Quarantined: without rev-2 e0 quorum -> Yellow,
-        // and with honest rev-2 (s2, s3) quorum -> Confirmed while excluding `s1`.
-        let equiv_s1 = sign_slot_receipt(
-            &s1, &anchor_id, retain_q, 1, e0.slot, [0xFE; 32], [0xFD; 32], nonce,
-        );
-        let mut bad = good;
-        bad.push(equiv_s1.clone());
-        assert!(matches!(
-            evaluate_voucher_chain_checkout(
-                &v_spent,
-                &rev2,
-                &expected_hops,
-                None,
-                &nonce,
-                &bad,
-                &[],
-                policy
-            ),
-            L2ProcessingOutcome::Yellow { .. }
-        ));
-        let mut rev2_plus_equiv = good_rev2;
-        rev2_plus_equiv.push(equiv_s1);
-        assert!(matches!(
-            evaluate_voucher_chain_checkout(
-                &v_spent,
-                &rev2,
-                &expected_hops,
-                None,
-                &nonce,
-                &rev2_plus_equiv,
-                &[],
-                policy
-            ),
-            L2ProcessingOutcome::Confirmed { .. }
-        ));
-    });
-}
-
-#[test]
 fn k1_m1_sockpuppet_guarantor_stays_yellow_while_trusted_guarantor_confirms() {
     StrictEnvGuard::run(|| {
         let dir = TempDir::new().unwrap();
@@ -1622,10 +1302,7 @@ fn k1_m1_sockpuppet_guarantor_stays_yellow_while_trusted_guarantor_confirms() {
         let (manifest, tickets, anchor_id) = build_anchored_committee(
             cmig.verifying_key().to_bytes(),
             Some(gmig.verifying_key().to_bytes()),
-            &[
-                (1, &sks[0], NominatedBy::Cosigner(0)),
-                (2, &sks[1], NominatedBy::Cosigner(0)),
-            ],
+            &[(1, &sks[0]), (2, &sks[1])],
             2,
             retain_q,
         );
@@ -1719,57 +1396,6 @@ fn k1_m1_sockpuppet_guarantor_stays_yellow_while_trusted_guarantor_confirms() {
 }
 
 #[test]
-fn k1_m2_cosign_and_veto_reject_wrong_anchor_id_without_mutating_proposal() {
-    StrictEnvGuard::run(|| {
-        let sks = [
-            SigningKey::from_bytes(&[91; 32]),
-            SigningKey::from_bytes(&[92; 32]),
-        ];
-        let cmig = SigningKey::from_bytes(&[93; 32]);
-        let gmig = SigningKey::from_bytes(&[94; 32]);
-        let retain_q = encode_quarter(2035, 4).unwrap();
-        let (prev, _, anchor_id) = build_anchored_committee(
-            cmig.verifying_key().to_bytes(),
-            Some(gmig.verifying_key().to_bytes()),
-            &[
-                (1, &sks[0], NominatedBy::Cosigner(0)),
-                (2, &sks[1], NominatedBy::Cosigner(0)),
-            ],
-            2,
-            retain_q,
-        );
-        let mut wrong_anchor = anchor_id;
-        wrong_anchor[0] ^= 0xFF;
-        let mut prop = MigrationProposal {
-            anchor_id: wrong_anchor,
-            from_rev: 1,
-            to_rev: 2,
-            new_threshold: 2,
-            new_servers: prev.servers.clone(),
-            retain_until_quarter: retain_q,
-            proposed_at: 1_760_000_200,
-            initiator: ProposalInitiator::Creator,
-            proposer_sig: [0u8; 64],
-            cosigner_cosigs: vec![],
-        };
-        let veto = evaluate_cosigner_veto_reason(&prev, &prop, 0);
-        assert!(
-            veto.is_some_and(|r| r.contains("anchor_id")),
-            "expected anchor_id mismatch veto, got {veto:?}"
-        );
-        let err = cosign_proposal_as_cosigner(&mut prop, &prev, 0, &gmig).unwrap_err();
-        assert!(
-            matches!(err, VoucherCoreError::Validation(ValidationError::SecurityViolation(ref msg)) if msg.contains("anchor_id")),
-            "expected anchor_id SecurityViolation, got {err:?}"
-        );
-        assert!(
-            prop.cosigner_cosigs.is_empty(),
-            "failed cosign must not mutate cosigner_cosigs"
-        );
-    });
-}
-
-#[test]
 fn k1_09_receive_bundle_with_green_checkout_sets_pool2_before_conflict_check() {
     StrictEnvGuard::run(|| {
         let dir = TempDir::new().unwrap();
@@ -1789,11 +1415,7 @@ fn k1_09_receive_bundle_with_green_checkout_sets_pool2_before_conflict_check() {
         let (manifest, tickets, anchor_id) = build_anchored_committee(
             cmig.verifying_key().to_bytes(),
             Some(gmig.verifying_key().to_bytes()),
-            &[
-                (1, &sks[0], NominatedBy::Creator),
-                (2, &sks[1], NominatedBy::Cosigner(0)),
-                (3, &sks[2], NominatedBy::Cosigner(0)),
-            ],
+            &[(1, &sks[0]), (2, &sks[1]), (3, &sks[2])],
             2,
             retain_q,
         );

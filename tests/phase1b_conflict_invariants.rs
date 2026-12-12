@@ -45,7 +45,7 @@ use human_money_core::test_utils::{
 use human_money_core::wallet::coin_selection;
 use human_money_core::wallet::types::{MultiTransferRequest, SourceTransfer};
 use human_money_core::{UserIdentity, VoucherStatus};
-use humoco_proto::{AnchorAuthority, NominatedBy, derive_bucket, derive_slot, encode_quarter};
+use humoco_proto::{derive_bucket, derive_slot, encode_quarter};
 use rust_decimal::Decimal;
 use tempfile::TempDir;
 
@@ -197,10 +197,9 @@ fn build_l2_committee_env(
         SigningKey::from_bytes(&[63; 32]),
     ];
     let cmig = SigningKey::from_bytes(&[64; 32]);
-    let gmig = SigningKey::from_bytes(&[65; 32]);
+    let _gmig = SigningKey::from_bytes(&[65; 32]);
     let retain_q = encode_quarter(2035, 4).unwrap();
     let manifest = AnchorManifest {
-        revision: 1,
         threshold: 2,
         servers: vec![
             test_utils::signed_server_entry(
@@ -208,32 +207,25 @@ fn build_l2_committee_env(
                 "https://s1.example/locks",
                 &keys[0],
                 keys[0].verifying_key().to_bytes(),
-                NominatedBy::Creator,
             ),
             test_utils::signed_server_entry(
                 "https://s2.example/sync.php",
                 "https://s2.example/locks",
                 &keys[1],
                 keys[1].verifying_key().to_bytes(),
-                NominatedBy::Cosigner(0),
             ),
             test_utils::signed_server_entry(
                 "https://s3.example/sync.php",
                 "https://s3.example/locks",
                 &keys[2],
                 keys[2].verifying_key().to_bytes(),
-                NominatedBy::Cosigner(0),
             ),
         ],
-        authority: AnchorAuthority {
-            creator_mig_pub: cmig.verifying_key().to_bytes(),
-            cosigner_mig_pubs: vec![gmig.verifying_key().to_bytes()],
-        },
-        migration_chain: vec![],
+        creator_root_pub: cmig.verifying_key().to_bytes(),
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: retain_q,
     };
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let anchor_id = manifest.anchor_id().unwrap();
     let tickets: Vec<GenesisTicket> = keys
         .iter()
         .map(|sk| {
@@ -283,7 +275,6 @@ fn sign_checkout_receipts(
                 child_lock: entry.child_lock,
                 entry_hash,
                 retain_until_quarter: ctx.manifest.retain_until_quarter,
-                manifest_revision: ctx.manifest.revision,
                 write_seq: 1,
                 bucket_head: [0x77; 32],
                 recipient_nonce: ctx.recipient_nonce,

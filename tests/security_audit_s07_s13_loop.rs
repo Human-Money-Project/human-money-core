@@ -343,7 +343,7 @@ mod s07_s13_open_points_regressions {
     use human_money_core::services::l2_gateway::sign_root_mig_auth;
     use human_money_core::test_utils::{REGULAR_TEST_STANDARD, setup_service_with_profile};
     use human_money_core::wallet::types::{MultiTransferRequest, SourceTransfer};
-    use humoco_proto::{AnchorAuthority, NominatedBy, derive_bucket, derive_slot, encode_quarter};
+    use humoco_proto::{derive_bucket, derive_slot, encode_quarter};
     use std::collections::HashMap;
     use std::fs::File;
     use std::path::Path;
@@ -664,12 +664,11 @@ mod s07_s13_open_points_regressions {
             SigningKey::from_bytes(&[63; 32]),
         ];
         let cmig = SigningKey::from_bytes(&[64; 32]);
-        let gmig = SigningKey::from_bytes(&[65; 32]);
+        let _gmig = SigningKey::from_bytes(&[65; 32]);
 
         let layer2_anchor = if with_anchor {
             let retain_q = encode_quarter(2035, 4).unwrap();
             let manifest = AnchorManifest {
-                revision: 1,
                 threshold: 2,
                 servers: vec![
                     human_money_core::test_utils::signed_server_entry(
@@ -677,32 +676,25 @@ mod s07_s13_open_points_regressions {
                         "https://s1.example/locks",
                         &keys[0],
                         keys[0].verifying_key().to_bytes(),
-                        NominatedBy::Creator,
                     ),
                     human_money_core::test_utils::signed_server_entry(
                         "https://s2.example/sync.php",
                         "https://s2.example/locks",
                         &keys[1],
                         keys[1].verifying_key().to_bytes(),
-                        NominatedBy::Cosigner(0),
                     ),
                     human_money_core::test_utils::signed_server_entry(
                         "https://s3.example/sync.php",
                         "https://s3.example/locks",
                         &keys[2],
                         keys[2].verifying_key().to_bytes(),
-                        NominatedBy::Cosigner(0),
                     ),
                 ],
-                authority: AnchorAuthority {
-                    creator_mig_pub: cmig.verifying_key().to_bytes(),
-                    cosigner_mig_pubs: vec![gmig.verifying_key().to_bytes()],
-                },
-                migration_chain: vec![],
+                creator_root_pub: cmig.verifying_key().to_bytes(),
                 issued_at_ms: 1_760_000_000_000,
                 retain_until_quarter: retain_q,
             };
-            let anchor_id = manifest.rev1_anchor_id().unwrap();
+            let anchor_id = manifest.anchor_id().unwrap();
             let tickets: Vec<GenesisTicket> = keys
                 .iter()
                 .map(|sk| {
@@ -885,7 +877,6 @@ mod s07_s13_open_points_regressions {
                     child_lock: entry.child_lock,
                     entry_hash,
                     retain_until_quarter: ctx.manifest.retain_until_quarter,
-                    manifest_revision: ctx.manifest.revision,
                     write_seq: 1,
                     bucket_head: [0x33; 32],
                     recipient_nonce: ctx.recipient_nonce,
@@ -1088,14 +1079,9 @@ mod s07_s13_open_points_regressions {
                     anchor_id: [1u8; 32],
                     entries: vec![],
                     manifest: AnchorManifest {
-                        revision: 1,
                         threshold: 1,
                         servers: vec![],
-                        authority: AnchorAuthority {
-                            creator_mig_pub: [0u8; 32],
-                            cosigner_mig_pubs: vec![],
-                        },
-                        migration_chain: vec![],
+                        creator_root_pub: [0u8; 32],
                         issued_at_ms: 0,
                         retain_until_quarter: 0,
                     },

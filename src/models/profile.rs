@@ -586,7 +586,7 @@ impl From<&UserProfile> for PublicProfile {
 mod tests {
     use super::UserProfile;
     use crate::app_service::checkout::{CheckoutChallengeContext, CheckoutPurchase};
-    use humoco_proto::{AnchorAuthority, AnchorManifest};
+    use humoco_proto::AnchorManifest;
 
     fn dummy_ctx(l2_deadline_ms: u64) -> CheckoutChallengeContext {
         CheckoutChallengeContext {
@@ -597,14 +597,9 @@ mod tests {
             recipient_nonce: [4u8; 32],
             init_deletable_at_ms: l2_deadline_ms,
             manifest: AnchorManifest {
-                revision: 1,
                 threshold: 1,
                 servers: vec![],
-                authority: AnchorAuthority {
-                    creator_mig_pub: [0u8; 32],
-                    cosigner_mig_pubs: vec![],
-                },
-                migration_chain: vec![],
+                creator_root_pub: [0u8; 32],
                 issued_at_ms: 0,
                 retain_until_quarter: 0,
             },

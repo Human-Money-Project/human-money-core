@@ -21,7 +21,7 @@ use human_money_core::services::l2_gateway::{
 use human_money_core::test_utils::{self, ACTORS, REGULAR_TEST_STANDARD};
 use human_money_core::wallet::instance::VoucherStatus;
 use human_money_core::wallet::types::{MultiTransferRequest, SourceTransfer};
-use humoco_proto::{AnchorAuthority, NominatedBy, derive_bucket, derive_slot, encode_quarter};
+use humoco_proto::{derive_bucket, derive_slot, encode_quarter};
 
 struct TestPoSFixture {
     sender: AppService,
@@ -66,7 +66,6 @@ impl TestPoSFixture {
                     child_lock: entry.child_lock,
                     entry_hash: entry_eh,
                     retain_until_quarter: ctx.manifest.retain_until_quarter,
-                    manifest_revision: ctx.manifest.revision,
                     write_seq: 1,
                     bucket_head: [0x66; 32],
                     recipient_nonce: ctx.recipient_nonce,
@@ -92,7 +91,6 @@ impl TestPoSFixture {
                     child_lock: ctx.target_child_lock,
                     entry_hash: ctx.target_entry_hash,
                     retain_until_quarter: ctx.manifest.retain_until_quarter,
-                    manifest_revision: ctx.manifest.revision,
                     write_seq: 1,
                     bucket_head: [0x66; 32],
                     recipient_nonce: ctx.recipient_nonce,
@@ -133,10 +131,9 @@ fn setup_pos_fixture(dir: &Path) -> TestPoSFixture {
         SigningKey::from_bytes(&[53; 32]),
     ];
     let cmig = SigningKey::from_bytes(&[54; 32]);
-    let gmig = SigningKey::from_bytes(&[55; 32]);
+    let _gmig = SigningKey::from_bytes(&[55; 32]);
     let retain_q = encode_quarter(2035, 4).unwrap();
     let manifest = AnchorManifest {
-        revision: 1,
         threshold: 2,
         servers: vec![
             human_money_core::test_utils::signed_server_entry(
@@ -144,32 +141,25 @@ fn setup_pos_fixture(dir: &Path) -> TestPoSFixture {
                 "https://s1.example/locks",
                 &keys[0],
                 keys[0].verifying_key().to_bytes(),
-                NominatedBy::Creator,
             ),
             human_money_core::test_utils::signed_server_entry(
                 "https://s2.example/sync.php",
                 "https://s2.example/locks",
                 &keys[1],
                 keys[1].verifying_key().to_bytes(),
-                NominatedBy::Cosigner(0),
             ),
             human_money_core::test_utils::signed_server_entry(
                 "https://s3.example/sync.php",
                 "https://s3.example/locks",
                 &keys[2],
                 keys[2].verifying_key().to_bytes(),
-                NominatedBy::Cosigner(0),
             ),
         ],
-        authority: AnchorAuthority {
-            creator_mig_pub: cmig.verifying_key().to_bytes(),
-            cosigner_mig_pubs: vec![gmig.verifying_key().to_bytes()],
-        },
-        migration_chain: vec![],
+        creator_root_pub: cmig.verifying_key().to_bytes(),
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: retain_q,
     };
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let anchor_id = manifest.anchor_id().unwrap();
     let tickets: Vec<GenesisTicket> = keys
         .iter()
         .map(|sk| {
@@ -497,7 +487,6 @@ fn audit_07_03_zero_child_lock_rejected_split_change_quarantined_and_confirmed_s
         child_lock: [0u8; 32],
         entry_hash: eh,
         retain_until_quarter: intent.manifest.retain_until_quarter,
-        manifest_revision: intent.manifest.revision,
         write_seq: 1,
         bucket_head: [0x12; 32],
         recipient_nonce: nonce,

@@ -19,17 +19,12 @@ use human_money_core::models::layer2_api::{
 use human_money_core::models::profile::PublicProfile;
 use human_money_core::models::voucher::{NewVoucherData, ValueDefinition};
 use human_money_core::services::l2_gateway::sign_root_mig_auth;
-use human_money_core::services::l2_rotation::{
-    assemble_migrated_manifest, build_creator_rotation_proposal,
-};
 use human_money_core::test_utils::{
     ACTORS, FREETALER_STANDARD, setup_service_with_profile, signed_server_entry,
 };
 use human_money_core::wallet::types::{MultiTransferRequest, SourceTransfer};
 use humoco_proto::{
-    AnchorAuthority, CommitteeSignature, ImportAck, MigrationCert, MigrationProposal, NominatedBy,
-    ServerEntry, compute_import_union_state_hash, derive_bucket, derive_slot, encode_quarter,
-    format_lock_delegate_message,
+    ServerEntry, derive_bucket, derive_slot, encode_quarter, format_lock_delegate_message,
 };
 use tempfile::TempDir;
 
@@ -70,93 +65,17 @@ fn relocate_server_entry(entry: &ServerEntry, sk: &SigningKey, suffix: &str) -> 
     updated
 }
 
-fn make_rev2_manifest(
-    anchor_id: &[u8; 32],
-    rev1: &AnchorManifest,
-    old_keys: &[&SigningKey],
-    new_keys: &[&SigningKey],
-    new_servers: Vec<ServerEntry>,
-    cmig: &SigningKey,
-) -> AnchorManifest {
-    make_rev2_manifest_at(
-        anchor_id,
-        rev1,
-        old_keys,
-        new_keys,
-        new_servers,
-        cmig,
-        1_760_300_000,
-    )
-}
-
-fn make_rev2_manifest_at(
-    anchor_id: &[u8; 32],
-    rev1: &AnchorManifest,
-    old_keys: &[&SigningKey],
-    new_keys: &[&SigningKey],
-    new_servers: Vec<ServerEntry>,
-    cmig: &SigningKey,
-    ts_secs: u64,
-) -> AnchorManifest {
-    let proposal: MigrationProposal = build_creator_rotation_proposal(
-        *anchor_id,
-        rev1,
-        rev1.threshold,
-        new_servers,
-        ts_secs,
-        cmig,
-    )
-    .unwrap();
-    let prop_hash = proposal.core_digest().unwrap();
-    let state_hash =
-        compute_import_union_state_hash(anchor_id, proposal.to_rev, None, &Default::default())
-            .unwrap();
-    let acks: Vec<ImportAck> = new_keys
-        .iter()
-        .map(|sk| {
-            let mut ack = ImportAck {
-                anchor_id: *anchor_id,
-                proposal_hash: prop_hash,
-                to_rev: proposal.to_rev,
-                imported_state_hash: state_hash,
-                retain_until_quarter: proposal.retain_until_quarter,
-                lock_pub: sk.verifying_key().to_bytes(),
-                acked_at: ts_secs + 10,
-                sig: [0; 64],
-            };
-            ack.sig = sk.sign(&ack.digest()).to_bytes();
-            ack
-        })
-        .collect();
-    let commit_digest =
-        MigrationCert::commit_digest(anchor_id, &prop_hash, proposal.to_rev, &state_hash);
-    let commit_sigs: Vec<CommitteeSignature> = old_keys
-        .iter()
-        .take(usize::from(rev1.threshold))
-        .map(|sk| CommitteeSignature {
-            lock_pub: sk.verifying_key().to_bytes(),
-            committed_at: ts_secs + 10,
-            sig: sk.sign(&commit_digest).to_bytes(),
-        })
-        .collect();
-    let (rev2, _) =
-        assemble_migrated_manifest(rev1, anchor_id, proposal, state_hash, acks, commit_sigs)
-            .unwrap();
-    rev2
-}
-
 struct Phase2Env {
     alice: AppService,
     bob: AppService,
     keys: [SigningKey; 4],
-    cmig: SigningKey,
     rev1: AnchorManifest,
-    rev2: AnchorManifest,
+    relocated: AnchorManifest,
     anchor_id: [u8; 32],
     standards: HashMap<String, String>,
     alice_lid: String,
     bundle_from_bob_v1: Vec<u8>,
-    bundle_rev2_from_bob: Vec<u8>,
+    bundle_relocated_from_bob: Vec<u8>,
 }
 
 fn setup_phase2_env(root: &std::path::Path) -> Phase2Env {
@@ -171,10 +90,8 @@ fn setup_phase2_env(root: &std::path::Path) -> Phase2Env {
         SigningKey::from_bytes(&[74; 32]),
     ];
     let cmig = SigningKey::from_bytes(&[75; 32]);
-    let gmig = SigningKey::from_bytes(&[76; 32]);
     let retain_q = encode_quarter(2035, 4).unwrap();
     let rev1 = AnchorManifest {
-        revision: 1,
         threshold: 2,
         servers: vec![
             signed_server_entry(
@@ -182,47 +99,27 @@ fn setup_phase2_env(root: &std::path::Path) -> Phase2Env {
                 "https://s1.example/locks",
                 &keys[0],
                 keys[0].verifying_key().to_bytes(),
-                NominatedBy::Creator,
             ),
             signed_server_entry(
                 "https://s2.example/sync.php",
                 "https://s2.example/locks",
                 &keys[1],
                 keys[1].verifying_key().to_bytes(),
-                NominatedBy::Cosigner(0),
             ),
             signed_server_entry(
                 "https://s3.example/sync.php",
                 "https://s3.example/locks",
                 &keys[2],
                 keys[2].verifying_key().to_bytes(),
-                NominatedBy::Cosigner(0),
             ),
         ],
-        authority: AnchorAuthority {
-            creator_mig_pub: cmig.verifying_key().to_bytes(),
-            cosigner_mig_pubs: vec![gmig.verifying_key().to_bytes()],
-        },
-        migration_chain: vec![],
+        creator_root_pub: cmig.verifying_key().to_bytes(),
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: retain_q,
     };
-    let s4 = signed_server_entry(
-        "https://s4.example/sync.php",
-        "https://s4.example/locks",
-        &keys[3],
-        keys[3].verifying_key().to_bytes(),
-        NominatedBy::Creator,
-    );
-    let anchor_id = rev1.rev1_anchor_id().unwrap();
-    let rev2 = make_rev2_manifest(
-        &anchor_id,
-        &rev1,
-        &[&keys[0], &keys[1]],
-        &[&keys[3], &keys[1], &keys[2]],
-        vec![s4, rev1.servers[1].clone(), rev1.servers[2].clone()],
-        &cmig,
-    );
+    let anchor_id = rev1.anchor_id().unwrap();
+    let mut relocated = rev1.clone();
+    relocated.servers[0] = relocate_server_entry(&rev1.servers[0], &keys[0], "s1-relocated");
     let tickets: Vec<GenesisTicket> = keys
         .iter()
         .map(|sk| {
@@ -338,7 +235,6 @@ fn setup_phase2_env(root: &std::path::Path) -> Phase2Env {
         child_lock: target.child_lock,
         entry_hash: target.entry_hash().unwrap(),
         retain_until_quarter: rev1.retain_until_quarter,
-        manifest_revision: 1,
         write_seq: 1,
         bucket_head: [0x11; 32],
         recipient_nonce: [0x22; 32],
@@ -470,7 +366,7 @@ fn setup_phase2_env(root: &std::path::Path) -> Phase2Env {
         Some(pw),
     )
     .unwrap();
-    bob.update_l2_anchor_manifest(rev2.clone(), Some(pw))
+    bob.update_l2_anchor_manifest(relocated.clone(), Some(pw))
         .unwrap();
     let res2 = bob
         .create_transfer_bundle_with_l2_intents(
@@ -492,23 +388,23 @@ fn setup_phase2_env(root: &std::path::Path) -> Phase2Env {
         alice,
         bob,
         keys,
-        cmig,
         rev1,
-        rev2,
+        relocated,
         anchor_id,
         standards,
         alice_lid: v1_lid,
         bundle_from_bob_v1: res_bob_v1.bundle_bytes,
-        bundle_rev2_from_bob: res2.bundle_bytes,
+        bundle_relocated_from_bob: res2.bundle_bytes,
     }
 }
 
 #[test]
-fn test_receive_bundle_with_rev2_manifest_updates_pending_send_intents_and_drops_rev1_receipts() {
+fn test_receive_bundle_with_relocated_manifest_updates_pending_send_intents_and_preserves_receipts()
+{
     SignatureBypassGuard::run(|| {
         let dir = TempDir::new().unwrap();
         let mut env = setup_phase2_env(dir.path());
-        // Create an incomplete checkout purchase on Alice at Rev 1 before Rev 2 arrives
+        // Create an incomplete checkout purchase on Alice at old locator before relocation arrives
         env.alice
             .begin_checkout_purchase(
                 "chk-1",
@@ -520,7 +416,7 @@ fn test_receive_bundle_with_rev2_manifest_updates_pending_send_intents_and_drops
 
         env.alice
             .receive_bundle(
-                &env.bundle_rev2_from_bob,
+                &env.bundle_relocated_from_bob,
                 &env.standards,
                 None,
                 Some("pw"),
@@ -531,21 +427,26 @@ fn test_receive_bundle_with_rev2_manifest_updates_pending_send_intents_and_drops
         let anchor_hex = hex::encode(env.anchor_id);
         env.alice
             .with_wallet(|w| {
-                assert_eq!(w.profile.l2_anchor_manifests[&anchor_hex].revision, 2);
+                assert_eq!(
+                    w.profile.l2_anchor_manifests[&anchor_hex].servers[0].write_url,
+                    "https://s1-relocated.example/sync.php"
+                );
                 let intent = &w.profile.l2_send_intents[&env.alice_lid];
                 assert_eq!(
-                    intent.manifest.revision, 2,
-                    "#13b: receive_bundle must upgrade pending send intent to Rev 2"
+                    intent.manifest.servers[0].write_url, "https://s1-relocated.example/sync.php",
+                    "#13b: receive_bundle must propagate newer locator to pending send intent"
                 );
-                assert!(
-                    intent.collected_receipts.is_empty(),
-                    "#13b: obsolete Rev 1 receipt from removed server must be dropped"
+                assert_eq!(
+                    intent.collected_receipts.len(),
+                    1,
+                    "Domain relocation under same lock_pub must preserve collected_receipts"
                 );
                 assert_eq!(
                     w.profile.l2_checkout_purchases["chk-1"].contexts[0]
                         .manifest
-                        .revision,
-                    2
+                        .servers[0]
+                        .write_url,
+                    "https://s1-relocated.example/sync.php"
                 );
             })
             .unwrap();
@@ -553,52 +454,57 @@ fn test_receive_bundle_with_rev2_manifest_updates_pending_send_intents_and_drops
 }
 
 #[test]
-fn test_prepare_checkout_challenge_with_rev2_manifest_updates_pending_send_intents() {
+fn test_prepare_checkout_challenge_with_relocated_manifest_updates_pending_send_intents() {
     SignatureBypassGuard::run(|| {
         let dir = TempDir::new().unwrap();
         let mut env = setup_phase2_env(dir.path());
         let now_ms = 1_760_400_000_000u64;
         env.alice
-            .begin_checkout_purchase("chk-2", &env.bundle_rev2_from_bob, now_ms, Some("pw"))
+            .begin_checkout_purchase("chk-2", &env.bundle_relocated_from_bob, now_ms, Some("pw"))
             .unwrap();
         env.alice
             .with_wallet(|w| {
                 let intent = &w.profile.l2_send_intents[&env.alice_lid];
                 assert_eq!(
-                    intent.manifest.revision, 2,
-                    "#13b: begin_checkout_purchase must upgrade lagging send intents"
+                    intent.manifest.servers[0].write_url,
+                    "https://s1-relocated.example/sync.php",
+                    "#13b: begin_checkout_purchase must propagate relocated locator to lagging send intents"
                 );
-                assert!(intent.collected_receipts.is_empty());
+                assert_eq!(intent.collected_receipts.len(), 1);
             })
             .unwrap();
     });
 }
 
 #[test]
-fn test_update_l2_anchor_manifest_heals_lagging_intent_even_when_cache_already_at_rev2() {
+fn test_update_l2_anchor_manifest_heals_lagging_intent_even_when_cache_already_relocated() {
     SignatureBypassGuard::run(|| {
         let dir = TempDir::new().unwrap();
         let mut env = setup_phase2_env(dir.path());
         let anchor_hex = hex::encode(env.anchor_id);
-        // Simulate cache already upgraded to Rev 2 while intent lagged behind at Rev 1
+        // Simulate cache already upgraded to relocated locator while intent lagged behind
         env.alice
             .get_wallet_mut()
             .unwrap()
             .profile
             .l2_anchor_manifests
-            .insert(anchor_hex, env.rev2.clone());
+            .insert(anchor_hex, env.relocated.clone());
         env.alice
             .flush_wallet_and_seal_for_test(Some("pw"))
             .unwrap();
 
         env.alice
-            .update_l2_anchor_manifest(env.rev2.clone(), Some("pw"))
+            .update_l2_anchor_manifest(env.relocated.clone(), Some("pw"))
             .unwrap();
         env.alice
             .with_wallet(|w| {
                 let intent = &w.profile.l2_send_intents[&env.alice_lid];
-                assert_eq!(intent.manifest.revision, 2, "#13b: update_l2_anchor_manifest must heal lagging intent instead of early-Abort");
-                assert!(intent.collected_receipts.is_empty());
+                assert_eq!(
+                    intent.manifest.servers[0].write_url,
+                    "https://s1-relocated.example/sync.php",
+                    "#13b: update_l2_anchor_manifest must heal lagging intent instead of early-abort"
+                );
+                assert_eq!(intent.collected_receipts.len(), 1);
             })
             .unwrap();
     });
@@ -763,8 +669,7 @@ fn test_register_l2_anchor_manifest_accepts_same_rev_locator_update() {
 }
 
 #[test]
-fn test_prepare_checkout_challenge_existing_purchase_rejects_conflicting_same_rev_cached_manifest()
-{
+fn test_prepare_checkout_challenge_existing_purchase_rejects_forged_cached_manifest() {
     SignatureBypassGuard::run(|| {
         let dir = TempDir::new().unwrap();
         let mut env = setup_phase2_env(dir.path());
@@ -772,28 +677,21 @@ fn test_prepare_checkout_challenge_existing_purchase_rejects_conflicting_same_re
         env.alice
             .begin_checkout_purchase(
                 "chk-conflict",
-                &env.bundle_rev2_from_bob,
+                &env.bundle_relocated_from_bob,
                 now_ms,
                 Some("pw"),
             )
             .unwrap();
 
-        let rev2_alt = make_rev2_manifest_at(
-            &env.anchor_id,
-            &env.rev1,
-            &[&env.keys[0], &env.keys[1]],
-            &[&env.keys[3], &env.keys[1], &env.keys[2]],
-            env.rev2.servers.clone(),
-            &env.cmig,
-            1_760_305_000,
-        );
+        let mut forged = env.relocated.clone();
+        forged.servers[0].write_url = "https://forged.example/sync.php".into();
         let anchor_hex = hex::encode(env.anchor_id);
         env.alice
             .get_wallet_mut()
             .unwrap()
             .profile
             .l2_anchor_manifests
-            .insert(anchor_hex, rev2_alt);
+            .insert(anchor_hex, forged);
         env.alice
             .flush_wallet_and_seal_for_test(Some("pw"))
             .unwrap();
@@ -802,11 +700,11 @@ fn test_prepare_checkout_challenge_existing_purchase_rejects_conflicting_same_re
             .alice
             .begin_checkout_purchase(
                 "chk-conflict",
-                &env.bundle_rev2_from_bob,
+                &env.bundle_relocated_from_bob,
                 now_ms + 1_000,
                 Some("pw"),
             )
-            .expect_err("conflicting same-rev cached manifest must not be silently swallowed");
+            .expect_err("forged cached manifest must not be silently swallowed");
         assert!(matches!(
             err,
             Error::Validation(ValidationError::SecurityViolation(_))

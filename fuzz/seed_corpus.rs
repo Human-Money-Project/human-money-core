@@ -18,8 +18,8 @@ use human_money_core::{MnemonicLanguage, ProfileCreationOrigin};
 use humoco_proto::crypto::{derive_bucket, format_lock_delegate_message};
 use humoco_proto::retention::encode_quarter;
 use humoco_proto::{
-    AnchorAuthority, AnchorManifest, EquivocationProof, GenesisTicket, LockReceipt,
-    LockReceiptKind, NominatedBy, QuorumCertificate, ServerEntry,
+    AnchorManifest, EquivocationProof, GenesisTicket, LockReceipt, LockReceiptKind,
+    QuorumCertificate, ServerEntry,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -45,14 +45,14 @@ impl Drop for ScratchDirGuard {
     }
 }
 
-fn sample_server(seed: u8, role: NominatedBy) -> (ServerEntry, SigningKey) {
+fn sample_server(seed: u8) -> (ServerEntry, SigningKey) {
     let admin_sk = SigningKey::from_bytes(&[seed; 32]);
     let admin_pub = admin_sk.verifying_key().to_bytes();
     let lock_sk = SigningKey::from_bytes(&[seed.wrapping_add(100); 32]);
     let lock_pub = lock_sk.verifying_key().to_bytes();
     let write_url = format!("https://s{seed}.example/sync.php");
     let read_url = format!("https://s{seed}.example/locks");
-    let locator_issued_at = 1_794_916_800;
+    let locator_issued_at = 1_760_000_000;
     let msg = format_lock_delegate_message(&admin_pub, &lock_pub, &write_url, &read_url, locator_issued_at);
     let locator_sig = admin_sk.sign(msg.as_bytes()).to_bytes();
     (
@@ -61,7 +61,6 @@ fn sample_server(seed: u8, role: NominatedBy) -> (ServerEntry, SigningKey) {
             read_url,
             admin_pub,
             lock_pub,
-            nominated_by: role,
             locator_issued_at,
             locator_sig,
         },
@@ -87,7 +86,6 @@ fn sign_receipt(
         child_lock,
         entry_hash,
         retain_until_quarter,
-        manifest_revision: 1,
         write_seq: 1,
         bucket_head: [0x55; 32],
         recipient_nonce,
@@ -310,25 +308,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     drop(scratch);
 
     // Sync-Lock committee & L2 voucher artifacts
-    let (s1, sk1) = sample_server(1, NominatedBy::Creator);
-    let (s2, sk2) = sample_server(2, NominatedBy::Creator);
-    let (s3, _sk3) = sample_server(3, NominatedBy::Creator);
+    let (s1, sk1) = sample_server(1);
+    let (s2, sk2) = sample_server(2);
+    let (s3, _sk3) = sample_server(3);
     let anchor_nonce = b"fuzz-seed-anchor-nonce";
-    let creator_mig_sk = l2_gateway::derive_anchor_mig_signing_key(alice, anchor_nonce)?;
+    let creator_mig_sk = l2_gateway::derive_anchor_root_signing_key(alice, anchor_nonce)?;
     let retain_until_quarter = encode_quarter(2031, 4).expect("valid quarter");
     let anchor_manifest = AnchorManifest {
-        revision: 1,
         threshold: 2,
         servers: vec![s1.clone(), s2.clone(), s3],
-        authority: AnchorAuthority {
-            creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
-            cosigner_mig_pubs: Vec::new(),
-        },
-        migration_chain: Vec::new(),
-        issued_at_ms: 1_794_916_800_000,
+        creator_root_pub: creator_mig_sk.verifying_key().to_bytes(),
+        issued_at_ms: 1_760_000_000_000,
         retain_until_quarter,
     };
-    let anchor_id = anchor_manifest.rev1_anchor_id()?;
+    let anchor_id = anchor_manifest.anchor_id()?;
     fs::write(
         c5_dir.join("seed_anchor_manifest.json"),
         serde_json::to_vec_pretty(&anchor_manifest)?,

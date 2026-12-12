@@ -30,7 +30,7 @@ use human_money_core::services::crypto::{
     generate_ephemeral_x25519_keypair, get_ds_tag, get_hash, perform_diffie_hellman,
 };
 use human_money_core::services::l2_gateway::{
-    calculate_l2_payload_hash_raw, derive_anchor_mig_signing_key, derive_challenge_tag_bytes,
+    calculate_l2_payload_hash_raw, derive_anchor_root_signing_key, derive_challenge_tag_bytes,
     extract_layer2_voucher_id, privacy_guard_commitment,
 };
 use human_money_core::services::trap_manager::generate_sst_v5_proof;
@@ -45,7 +45,7 @@ use human_money_core::test_utils::{
 use human_money_core::wallet::coin_selection::{rank_vouchers_with_context, score_voucher};
 use human_money_core::wallet::instance::VoucherStatus;
 use human_money_core::wallet::types::{MultiTransferRequest, SourceTransfer};
-use humoco_proto::{AnchorAuthority, NominatedBy, derive_bucket, derive_slot, encode_quarter};
+use humoco_proto::{derive_bucket, derive_slot, encode_quarter};
 use rust_decimal_macros::dec;
 use tempfile::tempdir;
 
@@ -193,7 +193,6 @@ fn build_test_committee(
     retain_until_quarter: u16,
 ) -> (AnchorManifest, Vec<GenesisTicket>, [u8; 32]) {
     let manifest = AnchorManifest {
-        revision: 1,
         threshold: 2,
         servers: vec![
             human_money_core::test_utils::signed_server_entry(
@@ -201,32 +200,25 @@ fn build_test_committee(
                 "https://s1.example/locks",
                 &server_keys[0],
                 server_keys[0].verifying_key().to_bytes(),
-                NominatedBy::Creator,
             ),
             human_money_core::test_utils::signed_server_entry(
                 "https://s2.example/sync.php",
                 "https://s2.example/locks",
                 &server_keys[1],
                 server_keys[1].verifying_key().to_bytes(),
-                NominatedBy::Cosigner(0),
             ),
             human_money_core::test_utils::signed_server_entry(
                 "https://s3.example/sync.php",
                 "https://s3.example/locks",
                 &server_keys[2],
                 server_keys[2].verifying_key().to_bytes(),
-                NominatedBy::Cosigner(0),
             ),
         ],
-        authority: AnchorAuthority {
-            creator_mig_pub,
-            cosigner_mig_pubs: vec![SigningKey::from_bytes(&[99; 32]).verifying_key().to_bytes()],
-        },
-        migration_chain: vec![],
+        creator_root_pub: creator_mig_pub,
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter,
     };
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let anchor_id = manifest.anchor_id().unwrap();
     let tickets = sign_genesis_tickets(server_keys, anchor_id, retain_until_quarter, 1_760_000_000);
     (manifest, tickets, anchor_id)
 }
@@ -1016,7 +1008,7 @@ fn s04_f5_heterogeneous_mixed_bundle_accepted_and_foreign_manifest_rejected() {
         SigningKey::from_bytes(&[12; 32]),
         SigningKey::from_bytes(&[13; 32]),
     ];
-    let mig_pub = derive_anchor_mig_signing_key(alice, b"s04-f5-nonce")
+    let mig_pub = derive_anchor_root_signing_key(alice, b"s04-f5-nonce")
         .unwrap()
         .verifying_key()
         .to_bytes();
@@ -1075,7 +1067,7 @@ fn s04_f5_heterogeneous_mixed_bundle_accepted_and_foreign_manifest_rejected() {
     // Control: unrelated manifest matching 0 vouchers in bundle must still be rejected.
     let (mut foreign_manifest, _, _) = build_test_committee([0x77; 32], &srv_keys, retain_q);
     foreign_manifest.issued_at_ms += 1;
-    let foreign_anchor_hex = hex::encode(foreign_manifest.rev1_anchor_id().unwrap());
+    let foreign_anchor_hex = hex::encode(foreign_manifest.anchor_id().unwrap());
     let mut bundle_bad_m = human_money_core::services::bundle_processor::open_and_verify_bundle(
         bob,
         &mixed_res.bundle_bytes,
@@ -1128,7 +1120,7 @@ fn s04_f5_same_anchor_qc_scoped_strictly_by_slot() {
         SigningKey::from_bytes(&[12; 32]),
         SigningKey::from_bytes(&[13; 32]),
     ];
-    let mig_pub = derive_anchor_mig_signing_key(alice, b"s04-f5-nonce")
+    let mig_pub = derive_anchor_root_signing_key(alice, b"s04-f5-nonce")
         .unwrap()
         .verifying_key()
         .to_bytes();
@@ -1202,7 +1194,6 @@ fn s04_f5_same_anchor_qc_scoped_strictly_by_slot() {
                 child_lock,
                 entry_hash: [0x44; 32],
                 retain_until_quarter: retain_q,
-                manifest_revision: 1,
                 write_seq: 1,
                 bucket_head: [0x22; 32],
                 recipient_nonce: [0x51; 32],
@@ -1263,7 +1254,7 @@ fn s04_f5_same_anchor_qc_scoped_strictly_by_slot() {
 #[test]
 fn s04_q5_multi_anchor_bundle_delivers_all_manifests_tickets_sigs_and_qcs() {
     use human_money_core::services::l2_gateway::{
-        derive_anchor_mig_signing_key, derive_challenge_tag_bytes, sign_root_mig_auth,
+        derive_anchor_root_signing_key, derive_challenge_tag_bytes, sign_root_mig_auth,
     };
 
     human_money_core::set_signature_bypass(false);
@@ -1281,14 +1272,14 @@ fn s04_q5_multi_anchor_bundle_delivers_all_manifests_tickets_sigs_and_qcs() {
         SigningKey::from_bytes(&[73u8; 32]),
     ];
     let retain_q = encode_quarter(2035, 4).unwrap();
-    let mig_sk_a = derive_anchor_mig_signing_key(alice, b"s04-q5-a").unwrap();
-    let mig_sk_b = derive_anchor_mig_signing_key(alice, b"s04-q5-b").unwrap();
+    let mig_sk_a = derive_anchor_root_signing_key(alice, b"s04-q5-a").unwrap();
+    let mig_sk_b = derive_anchor_root_signing_key(alice, b"s04-q5-b").unwrap();
     let (manifest_a, _, anchor_a) =
         build_test_committee(mig_sk_a.verifying_key().to_bytes(), &srv_keys, retain_q);
     let (mut manifest_b, _, _) =
         build_test_committee(mig_sk_b.verifying_key().to_bytes(), &srv_keys, retain_q);
     manifest_b.issued_at_ms += 1000;
-    let anchor_b = manifest_b.rev1_anchor_id().unwrap();
+    let anchor_b = manifest_b.anchor_id().unwrap();
 
     let v_a = create_ft_voucher(alice, "20.00", "P2Y", Some(anchor_a));
     let v_b = create_ft_voucher(alice, "30.00", "P2Y", Some(anchor_b));
@@ -1464,14 +1455,9 @@ fn s04_f6_coin_selection_overflow_guard_and_unspendable_exclusion() {
             anchor_id: [1; 32],
             entries: vec![],
             manifest: AnchorManifest {
-                revision: 1,
                 threshold: 1,
                 servers: vec![],
-                authority: AnchorAuthority {
-                    creator_mig_pub: [1; 32],
-                    cosigner_mig_pubs: vec![],
-                },
-                migration_chain: vec![],
+                creator_root_pub: [1; 32],
                 issued_at_ms: 0,
                 retain_until_quarter: 0,
             },

@@ -9,8 +9,7 @@ use human_money_core::VoucherStatus;
 use human_money_core::app_service::AppService;
 use human_money_core::error::{ValidationError, VoucherCoreError};
 use human_money_core::humoco_proto::{
-    AnchorAuthority, AnchorManifest, NominatedBy, ServerEntry, encode_quarter,
-    format_lock_delegate_message,
+    AnchorManifest, ServerEntry, encode_quarter, format_lock_delegate_message,
 };
 use human_money_core::models::profile::PublicProfile;
 use human_money_core::models::secure_container::{ContainerConfig, PrivacyMode};
@@ -34,7 +33,7 @@ impl Drop for MockTimeGuard {
     }
 }
 
-fn signed_server(sk: &SigningKey, url: &str, nominated_by: NominatedBy) -> ServerEntry {
+fn signed_server(sk: &SigningKey, url: &str) -> ServerEntry {
     let pub_bytes = sk.verifying_key().to_bytes();
     let write_url = format!("{url}/sync.php");
     let read_url = format!("{url}/d");
@@ -49,7 +48,6 @@ fn signed_server(sk: &SigningKey, url: &str, nominated_by: NominatedBy) -> Serve
         lock_pub: pub_bytes,
         locator_issued_at: issued_at,
         locator_sig: sig,
-        nominated_by,
     }
 }
 
@@ -406,25 +404,23 @@ fn register_single_server_anchor(
     let anchor_nonce = [seed; 32];
     let creator_mig_pub = creator
         .with_wallet_and_identity(|_, id| {
-            human_money_core::services::l2_gateway::derive_anchor_mig_signing_key(id, &anchor_nonce)
-                .unwrap()
-                .verifying_key()
-                .to_bytes()
+            human_money_core::services::l2_gateway::derive_anchor_root_signing_key(
+                id,
+                &anchor_nonce,
+            )
+            .unwrap()
+            .verifying_key()
+            .to_bytes()
         })
         .unwrap();
     let manifest = AnchorManifest {
-        revision: 1,
         threshold: 1,
-        servers: vec![signed_server(&srv_sk, url, NominatedBy::Creator)],
-        authority: AnchorAuthority {
-            creator_mig_pub,
-            cosigner_mig_pubs: vec![],
-        },
-        migration_chain: vec![],
+        servers: vec![signed_server(&srv_sk, url)],
+        creator_root_pub: creator_mig_pub,
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: encode_quarter(2035, 4).unwrap(),
     };
-    let aid = manifest.rev1_anchor_id().unwrap();
+    let aid = manifest.anchor_id().unwrap();
     let mut ticket = human_money_core::humoco_proto::GenesisTicket {
         anchor_id: aid,
         retain_until_quarter: manifest.retain_until_quarter,

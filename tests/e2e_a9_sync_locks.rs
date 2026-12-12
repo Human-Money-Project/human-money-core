@@ -35,8 +35,8 @@ use human_money_core::services::utils::current_unix_timestamp_ms;
 use human_money_core::test_utils::{self, ACTORS, REGULAR_TEST_STANDARD};
 use human_money_core::wallet::types::{MultiTransferRequest, SourceTransfer};
 use humoco_proto::{
-    AnchorAuthority, NominatedBy, ServerEntry, bucket_purge_after_secs, derive_bucket, derive_slot,
-    derive_slot_file_id, encode_quarter, format_quarter, solve_ticket_pow,
+    ServerEntry, bucket_purge_after_secs, derive_bucket, derive_slot, derive_slot_file_id,
+    encode_quarter, format_quarter, solve_ticket_pow,
 };
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -263,13 +263,12 @@ max_inodes = {max_inodes}
         format!("{}/humoco_sync_data", self.base_url)
     }
 
-    fn server_entry(&self, nominated_by: NominatedBy) -> ServerEntry {
+    fn server_entry(&self) -> ServerEntry {
         human_money_core::test_utils::signed_server_entry(
             self.write_url(),
             self.read_url(),
             &self.admin_sk,
             self.lock_pub,
-            nominated_by,
         )
     }
 
@@ -368,7 +367,7 @@ fn actor_mig_pub(actor: &human_money_core::test_utils::TestUser, nonce: &[u8]) -
     let (_, sk) =
         derive_ed25519_keypair(&actor.mnemonic, actor.passphrase, MnemonicLanguage::English)
             .unwrap();
-    let seed = humoco_proto::derive_anchor_mig_seed(&sk.to_bytes(), nonce).unwrap();
+    let seed = humoco_proto::derive_anchor_root_seed(&sk.to_bytes(), nonce).unwrap();
     SigningKey::from_bytes(&seed).verifying_key().to_bytes()
 }
 
@@ -382,32 +381,16 @@ async fn setup_committee_and_voucher(
     nonce: &[u8],
 ) -> (Voucher, String, AnchorManifest, [u8; 32]) {
     let creator_mig_pub = actor_mig_pub(&ACTORS.alice, nonce);
-    let g_mig_sk = SigningKey::from_bytes(&[99u8; 32]);
-    let servers: Vec<ServerEntry> = nodes
-        .iter()
-        .enumerate()
-        .map(|(i, n)| {
-            let role = if i == 0 {
-                NominatedBy::Creator
-            } else {
-                NominatedBy::Cosigner(0)
-            };
-            n.server_entry(role)
-        })
-        .collect();
+    let _g_mig_sk = SigningKey::from_bytes(&[99u8; 32]);
+    let servers: Vec<ServerEntry> = nodes.iter().map(|n| n.server_entry()).collect();
     let manifest = AnchorManifest {
-        revision: 1,
         threshold,
         servers,
-        authority: AnchorAuthority {
-            creator_mig_pub,
-            cosigner_mig_pubs: vec![g_mig_sk.verifying_key().to_bytes()],
-        },
-        migration_chain: vec![],
+        creator_root_pub: creator_mig_pub,
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: retain_q,
     };
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let anchor_id = manifest.anchor_id().unwrap();
 
     alice
         .register_l2_anchor_template_with_nonce(
@@ -485,7 +468,7 @@ async fn setup_committee_and_voucher(
         .unwrap();
     let init_ds_32: [u8; 32] = init_ds.try_into().unwrap();
     let root_slot = derive_slot(&anchor_id, &init_ds_32);
-    let bound_slot = if manifest.authority.cosigner_mig_pubs.is_empty() {
+    let bound_slot = if nodes.len() <= 1 {
         None
     } else {
         Some(root_slot)
@@ -675,7 +658,6 @@ impl EquivocatingServer {
                         child_lock: entry.child_lock,
                         entry_hash: eh,
                         retain_until_quarter: retain_q,
-                        manifest_revision: 1,
                         write_seq: 1,
                         bucket_head: eh,
                         recipient_nonce: nonce,
@@ -691,7 +673,6 @@ impl EquivocatingServer {
                         child_lock: [0xEE; 32],
                         entry_hash: [0xDD; 32],
                         retain_until_quarter: retain_q,
-                        manifest_revision: 1,
                         write_seq: 1,
                         bucket_head: [0xDD; 32],
                         recipient_nonce: nonce,
@@ -733,13 +714,12 @@ impl EquivocatingServer {
         }
     }
 
-    fn server_entry(&self, nominated_by: NominatedBy) -> ServerEntry {
+    fn server_entry(&self) -> ServerEntry {
         human_money_core::test_utils::signed_server_entry(
             self.url.clone(),
             self.url.clone(),
             &self.admin_sk,
             self.lock_pub,
-            nominated_by,
         )
     }
 
@@ -1315,22 +1295,13 @@ async fn a9_scenario_4_lying_server_equivocation_proof() {
 
     let anchor_nonce = b"a9-s4-equiv";
     let manifest = AnchorManifest {
-        revision: 1,
         threshold: 2,
-        servers: vec![
-            s1.server_entry(NominatedBy::Creator),
-            s2.server_entry(NominatedBy::Cosigner(0)),
-            s3_fake.server_entry(NominatedBy::Cosigner(0)),
-        ],
-        authority: AnchorAuthority {
-            creator_mig_pub: actor_mig_pub(&ACTORS.alice, anchor_nonce),
-            cosigner_mig_pubs: vec![[0x77; 32]],
-        },
-        migration_chain: vec![],
+        servers: vec![s1.server_entry(), s2.server_entry(), s3_fake.server_entry()],
+        creator_root_pub: actor_mig_pub(&ACTORS.alice, anchor_nonce),
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: retain_q,
     };
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let anchor_id = manifest.anchor_id().unwrap();
     alice
         .register_l2_anchor_template_with_nonce(
             manifest.clone(),
@@ -1435,7 +1406,9 @@ async fn a9_scenario_4_lying_server_equivocation_proof() {
     let proof: EquivocationProof = detect_equivocation(&target_r).expect("equivocation detected");
     assert_eq!(proof.verify().unwrap(), s3_fake.lock_pub);
 
-    let trusted = vec![s1.lock_pub, s2.lock_pub, s3_fake.lock_pub];
+    // LÜCKE-03: creator-only server s1 is excluded from foreign merchant `base_trusted_keys`
+    // unless independently pinned.
+    let trusted = vec![s2.lock_pub, s3_fake.lock_pub];
     let expected_hops: Vec<ExpectedHopLock> = reqs[0]
         .1
         .entries
@@ -1832,18 +1805,13 @@ async fn a9_scenario_7_simulated_hoster_rollback_triggers_self_freeze() {
     let admin_mig_pub = admin_mig_sk.verifying_key().to_bytes();
 
     let manifest = AnchorManifest {
-        revision: 1,
         threshold: 1,
-        servers: vec![s1.server_entry(NominatedBy::Creator)],
-        authority: AnchorAuthority {
-            creator_mig_pub: admin_mig_pub,
-            cosigner_mig_pubs: vec![],
-        },
-        migration_chain: vec![],
+        servers: vec![s1.server_entry()],
+        creator_root_pub: admin_mig_pub,
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: retain_q,
     };
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let anchor_id = manifest.anchor_id().unwrap();
     let bucket = derive_bucket(&anchor_id, &s1.lock_pub);
     let ticket = s1.acquire_ticket(anchor_id, retain_q).await;
 
@@ -1902,7 +1870,6 @@ async fn a9_scenario_7_simulated_hoster_rollback_triggers_self_freeze() {
             manifest: Some(manifest.clone()),
             genesis_ticket: Some(ticket.clone()),
             known_head_receipt: None,
-            quorum_certificates: Vec::new(),
         })
         .await;
     assert_eq!(c1, 200);
@@ -1925,7 +1892,6 @@ async fn a9_scenario_7_simulated_hoster_rollback_triggers_self_freeze() {
             manifest: None,
             genesis_ticket: None,
             known_head_receipt: None,
-            quorum_certificates: Vec::new(),
         })
         .await;
     assert_eq!(c2, 200);
@@ -1949,7 +1915,6 @@ async fn a9_scenario_7_simulated_hoster_rollback_triggers_self_freeze() {
             manifest: None,
             genesis_ticket: None,
             known_head_receipt: Some(head_receipt_seq2),
-            quorum_certificates: Vec::new(),
         })
         .await;
     assert_eq!(c3, 409, "rollback must return HTTP 409: {body3}");
@@ -1968,7 +1933,6 @@ async fn a9_scenario_7_simulated_hoster_rollback_triggers_self_freeze() {
             manifest: None,
             genesis_ticket: None,
             known_head_receipt: None,
-            quorum_certificates: Vec::new(),
         })
         .await;
     assert_eq!(c4, 409);
@@ -1986,18 +1950,13 @@ fn verify_a9_s8a_short_retention_rejected(
     let short_q = encode_quarter(2020, 1).unwrap();
     let short_nonce = b"a9-s8-short";
     let short_manifest = AnchorManifest {
-        revision: 1,
         threshold: 1,
-        servers: vec![s1.server_entry(NominatedBy::Creator)],
-        authority: AnchorAuthority {
-            creator_mig_pub: actor_mig_pub(&ACTORS.alice, short_nonce),
-            cosigner_mig_pubs: vec![],
-        },
-        migration_chain: vec![],
+        servers: vec![s1.server_entry()],
+        creator_root_pub: actor_mig_pub(&ACTORS.alice, short_nonce),
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: short_q,
     };
-    let short_anchor_id = short_manifest.rev1_anchor_id().unwrap();
+    let short_anchor_id = short_manifest.anchor_id().unwrap();
     alice
         .register_l2_anchor_template_with_nonce(
             short_manifest.clone(),
@@ -2206,7 +2165,7 @@ async fn a9_scenario_8_retention_short_manifest_gc_and_account_immunity() {
 #[tokio::test]
 async fn a9_server_url_relocation_preserves_anchor_id_and_receipt_verification() {
     use human_money_core::humoco_proto::{
-        AnchorAuthority, AnchorManifest, NominatedBy, derive_bucket, derive_slot, encode_quarter,
+        AnchorManifest, derive_bucket, derive_slot, encode_quarter,
     };
 
     let admin_sk = SigningKey::from_bytes(&[31u8; 32]);
@@ -2215,20 +2174,14 @@ async fn a9_server_url_relocation_preserves_anchor_id_and_receipt_verification()
     let q = encode_quarter(2031, 4).unwrap();
 
     let m_old = AnchorManifest {
-        revision: 1,
         threshold: 1,
         servers: vec![human_money_core::test_utils::signed_server_entry(
             "https://old-host.example/sync.php",
             "https://old-host.example/d-0001",
             &admin_sk,
             lock_sk.verifying_key().to_bytes(),
-            NominatedBy::Creator,
         )],
-        authority: AnchorAuthority {
-            creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
-            cosigner_mig_pubs: Vec::new(),
-        },
-        migration_chain: Vec::new(),
+        creator_root_pub: creator_mig_sk.verifying_key().to_bytes(),
         issued_at_ms: 1_794_916_800_000,
         retain_until_quarter: q,
     };
@@ -2239,11 +2192,10 @@ async fn a9_server_url_relocation_preserves_anchor_id_and_receipt_verification()
         "https://new-host.example/d-0001",
         &admin_sk,
         lock_sk.verifying_key().to_bytes(),
-        NominatedBy::Creator,
     )];
 
-    let id_old = m_old.rev1_anchor_id().unwrap();
-    let id_relocated = m_relocated.rev1_anchor_id().unwrap();
+    let id_old = m_old.anchor_id().unwrap();
+    let id_relocated = m_relocated.anchor_id().unwrap();
     assert_eq!(
         id_old, id_relocated,
         "server domain relocation must preserve anchor_id"

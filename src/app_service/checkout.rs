@@ -244,10 +244,9 @@ impl AppService {
                             .profile
                             .l2_anchor_manifests
                             .get(&anchor_hex)
-                            .filter(|m| m.verify_anchor_id(&ctx.anchor_id).is_ok())
                             .cloned();
                         if let Some(cached) = cached_manifest {
-                            let merged = AnchorManifest::merge_verified_pair(
+                            let merged = AnchorManifest::merge_verified_locators(
                                 &ctx.anchor_id,
                                 Some(&ctx.manifest),
                                 Some(&cached),
@@ -360,7 +359,7 @@ impl AppService {
                             if ctx.anchor_id == anchor_id
                                 && ctx.manifest.verify_anchor_id(&anchor_id).is_ok()
                             {
-                                best_known = AnchorManifest::merge_verified_pair(
+                                best_known = AnchorManifest::merge_verified_locators(
                                     &anchor_id,
                                     best_known.as_ref(),
                                     Some(&ctx.manifest),
@@ -372,7 +371,7 @@ impl AppService {
                     let merged = best_known
                         .ok_or_else(|| invalid("bundle missing AnchorManifest sidecar"))?;
                     if let Some(prev) = manifests_by_anchor.get(&anchor_id) {
-                        let combined = AnchorManifest::merge_verified_pair(
+                        let combined = AnchorManifest::merge_verified_locators(
                             &anchor_id,
                             Some(prev),
                             Some(&merged),
@@ -391,11 +390,9 @@ impl AppService {
                 // Validate every QuorumCertificate in the bundle against at least one voucher's anchor manifest.
                 for qc in &bundle.quorum_certificates {
                     if !manifests_by_anchor.iter().any(|(aid, manifest)| {
-                        qc.verify_for_historical_revision(manifest, aid).is_ok()
+                        qc.verify_against_manifest(manifest, aid).is_ok()
                     }) {
-                        return Err(invalid(
-                            "QuorumCertificate invalid for declared committee revision",
-                        ));
+                        return Err(invalid("QuorumCertificate invalid for declared committee"));
                     }
                 }
                 // Validate every CausalOutputProof in the bundle against at least one voucher.
@@ -507,7 +504,7 @@ impl AppService {
                         }
                         for ctx in &mut purchase.contexts {
                             if ctx.anchor_id == anchor_id
-                                && let Ok(Some(upgraded)) = AnchorManifest::merge_verified_pair(
+                                && let Ok(Some(upgraded)) = AnchorManifest::merge_verified_locators(
                                     &anchor_id,
                                     Some(&ctx.manifest),
                                     Some(&context.manifest),
@@ -1313,8 +1310,7 @@ mod tests {
     };
     use ed25519_dalek::{Signer, SigningKey};
     use humoco_proto::{
-        AnchorAuthority, AnchorManifest, GenesisTicket, LockReceiptKind, NominatedBy, derive_slot,
-        encode_quarter,
+        AnchorManifest, GenesisTicket, LockReceiptKind, derive_slot, encode_quarter,
     };
     use tempfile::tempdir;
 
@@ -1382,10 +1378,9 @@ mod tests {
             SigningKey::from_bytes(&[33; 32]),
         ];
         let creator_mig_sk = SigningKey::from_bytes(&[41; 32]);
-        let g_mig_sk = SigningKey::from_bytes(&[42; 32]);
+        let _g_mig_sk = SigningKey::from_bytes(&[42; 32]);
         let retain_q = encode_quarter(2035, 4).unwrap();
         let manifest = AnchorManifest {
-            revision: 1,
             threshold: 2,
             servers: vec![
                 crate::test_utils::signed_server_entry(
@@ -1393,32 +1388,25 @@ mod tests {
                     "https://s1.example/locks",
                     &server_keys[0],
                     server_keys[0].verifying_key().to_bytes(),
-                    NominatedBy::Creator,
                 ),
                 crate::test_utils::signed_server_entry(
                     "https://s2.example/sync.php",
                     "https://s2.example/locks",
                     &server_keys[1],
                     server_keys[1].verifying_key().to_bytes(),
-                    NominatedBy::Cosigner(0),
                 ),
                 crate::test_utils::signed_server_entry(
                     "https://s3.example/sync.php",
                     "https://s3.example/locks",
                     &server_keys[2],
                     server_keys[2].verifying_key().to_bytes(),
-                    NominatedBy::Cosigner(0),
                 ),
             ],
-            authority: AnchorAuthority {
-                creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
-                cosigner_mig_pubs: vec![g_mig_sk.verifying_key().to_bytes()],
-            },
-            migration_chain: vec![],
+            creator_root_pub: creator_mig_sk.verifying_key().to_bytes(),
             issued_at_ms: 1_760_000_000_000,
             retain_until_quarter: retain_q,
         };
-        let anchor_id = manifest.rev1_anchor_id().unwrap();
+        let anchor_id = manifest.anchor_id().unwrap();
         let tickets: Vec<GenesisTicket> = server_keys
             .iter()
             .map(|sk| {
@@ -1599,7 +1587,6 @@ mod tests {
                     child_lock: hop.child_lock,
                     entry_hash: hop.expected_entry_hash,
                     retain_until_quarter: ctx.manifest.retain_until_quarter,
-                    manifest_revision: ctx.manifest.revision,
                     write_seq: 1,
                     bucket_head: [0x66; 32],
                     recipient_nonce: ctx.recipient_nonce,
@@ -1625,7 +1612,6 @@ mod tests {
                     child_lock: ctx.target_child_lock,
                     entry_hash: ctx.target_entry_hash,
                     retain_until_quarter: ctx.manifest.retain_until_quarter,
-                    manifest_revision: ctx.manifest.revision,
                     write_seq: 1,
                     bucket_head: [0x66; 32],
                     recipient_nonce: ctx.recipient_nonce,
@@ -1673,7 +1659,6 @@ mod tests {
                     child_lock: ctx.target_child_lock,
                     entry_hash: ctx.target_entry_hash,
                     retain_until_quarter: ctx.manifest.retain_until_quarter,
-                    manifest_revision: ctx.manifest.revision,
                     write_seq: 1,
                     bucket_head: [0x66; 32],
                     recipient_nonce: ctx.recipient_nonce,
@@ -2195,7 +2180,6 @@ mod tests {
                         child_lock: e.child_lock,
                         entry_hash: eh,
                         retain_until_quarter: fix.manifest.retain_until_quarter,
-                        manifest_revision: fix.manifest.revision,
                         write_seq: 1,
                         bucket_head: [0x11; 32],
                         recipient_nonce: [0x21; 32],
@@ -2303,7 +2287,6 @@ mod tests {
             child_lock: [0xFE; 32],
             entry_hash: [0xFD; 32],
             retain_until_quarter: fix.manifest.retain_until_quarter,
-            manifest_revision: fix.manifest.revision,
             write_seq: 2,
             bucket_head: [0x77; 32],
             recipient_nonce: ctx_pow0.recipient_nonce,
@@ -2380,7 +2363,7 @@ mod tests {
                 &ds1,
                 &competing_entry,
                 v_win,
-                Some(&fix.manifest.authority.creator_mig_pub),
+                Some(&fix.manifest.creator_root_pub),
                 0,
             )
             .unwrap();

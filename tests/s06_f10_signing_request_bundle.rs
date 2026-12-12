@@ -9,9 +9,7 @@ use ed25519_dalek::SigningKey;
 use human_money_core::Error;
 use human_money_core::app_service::AppService;
 use human_money_core::error::ValidationError;
-use human_money_core::humoco_proto::{
-    AnchorAuthority, AnchorManifest, NominatedBy, encode_quarter,
-};
+use human_money_core::humoco_proto::{AnchorManifest, encode_quarter};
 use human_money_core::models::profile::PublicProfile;
 use human_money_core::models::secure_container::{
     ContainerConfig, PayloadType, PrivacyMode, SecureContainer,
@@ -30,10 +28,9 @@ fn make_manifest(seed_base: u8, url_tag: &str) -> (AnchorManifest, [u8; 32], Str
     let s1_sk = SigningKey::from_bytes(&[seed_base; 32]);
     let s2_sk = SigningKey::from_bytes(&[seed_base + 1; 32]);
     let creator_mig_sk = SigningKey::from_bytes(&[seed_base + 2; 32]);
-    let guar_mig_sk = SigningKey::from_bytes(&[seed_base + 3; 32]);
+    let _guar_mig_sk = SigningKey::from_bytes(&[seed_base + 3; 32]);
     let creator_mig_pub = creator_mig_sk.verifying_key().to_bytes();
     let manifest = AnchorManifest {
-        revision: 1,
         threshold: 2,
         servers: vec![
             human_money_core::test_utils::signed_server_entry(
@@ -41,25 +38,19 @@ fn make_manifest(seed_base: u8, url_tag: &str) -> (AnchorManifest, [u8; 32], Str
                 format!("https://{}-a.example/d", url_tag),
                 &s1_sk,
                 s1_sk.verifying_key().to_bytes(),
-                NominatedBy::Creator,
             ),
             human_money_core::test_utils::signed_server_entry(
                 format!("https://{}-b.example/sync.php", url_tag),
                 format!("https://{}-b.example/d", url_tag),
                 &s2_sk,
                 s2_sk.verifying_key().to_bytes(),
-                NominatedBy::Cosigner(0),
             ),
         ],
-        authority: AnchorAuthority {
-            creator_mig_pub,
-            cosigner_mig_pubs: vec![guar_mig_sk.verifying_key().to_bytes()],
-        },
-        migration_chain: vec![],
+        creator_root_pub: creator_mig_pub,
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: encode_quarter(2035, 4).unwrap(),
     };
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let anchor_id = manifest.anchor_id().unwrap();
     (manifest, anchor_id, hex::encode(creator_mig_pub))
 }
 
@@ -405,7 +396,7 @@ fn s06_f10_fail_closed_on_tampering_and_manifest_mismatch() {
         matches!(
             err_mismatch_create,
             Err(Error::Validation(ValidationError::SecurityViolation(ref msg)))
-                if msg.contains("rev1_anchor_id mismatches expected anchor_id")
+                if msg.contains("manifest anchor_id mismatch")
         ),
         "Corrupted local manifest failing verify_anchor_id must fail closed on create, got: {err_mismatch_create:?}"
     );

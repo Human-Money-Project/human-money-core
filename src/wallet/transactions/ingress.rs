@@ -209,7 +209,7 @@ impl Wallet {
         > = std::collections::BTreeMap::new();
 
         for (anchor_key, manifest) in &bundle.anchor_manifests {
-            let expected_anchor = manifest.effective_anchor_id().map_err(|e| {
+            let expected_anchor = manifest.anchor_id().map_err(|e| {
                 VoucherCoreError::Validation(crate::error::ValidationError::SecurityViolation(
                     format!("invalid AnchorManifest in bundle: {e}"),
                 ))
@@ -336,7 +336,7 @@ impl Wallet {
                         expected_anchor,
                         &root_slot,
                         &sender_pub,
-                        &effective_manifest.authority.creator_mig_pub,
+                        &effective_manifest.creator_root_pub,
                         &rms_sig,
                     ) {
                         rms.insert(init.t_id.clone(), hex::encode(rms_sig));
@@ -374,10 +374,7 @@ impl Wallet {
                         .filter(|qc| {
                             anchor_slots.contains(&qc.slot)
                                 && qc
-                                    .verify_for_historical_revision(
-                                        effective_manifest,
-                                        expected_anchor,
-                                    )
+                                    .verify_against_manifest(effective_manifest, expected_anchor)
                                     .is_ok()
                         })
                         .cloned()
@@ -403,25 +400,8 @@ impl Wallet {
                                     by_slot.entry(qc.slot).or_default().push(qc.clone());
                                 }
                             }
-                            for (slot, mut slot_qcs) in by_slot {
+                            for (slot, slot_qcs) in by_slot {
                                 let slot_hex = hex::encode(slot);
-                                // Law 2 (#5): Never let historical-revision QCs overwrite or taint
-                                // an already finalized/active-revision slot in `l2_finalized_hops`.
-                                let slot_already_final_or_active = finalized_map
-                                    .is_some_and(|m| m.contains_key(&slot_hex))
-                                    || entry.1.iter().any(|eq| {
-                                        eq.slot == slot
-                                            && eq.manifest_revision()
-                                                == Ok(effective_manifest.revision)
-                                    });
-                                if slot_already_final_or_active {
-                                    slot_qcs.retain(|qc| {
-                                        qc.manifest_revision() == Ok(effective_manifest.revision)
-                                    });
-                                }
-                                if slot_qcs.is_empty() {
-                                    continue;
-                                }
                                 let finalized_hop = finalized_map.and_then(|m| m.get(&slot_hex));
                                 if Self::has_active_rev_slot_conflict(
                                     &entry.1,
@@ -565,10 +545,9 @@ impl Wallet {
         manifest: &humoco_proto::AnchorManifest,
         anchor_id: &[u8; 32],
     ) -> bool {
-        let active_rev = manifest.revision;
         let active_incoming: Vec<humoco_proto::QuorumCertificate> = incoming_slot_qcs
             .iter()
-            .filter(|qc| qc.slot == slot && qc.manifest_revision() == Ok(active_rev))
+            .filter(|qc| qc.slot == slot)
             .cloned()
             .collect();
         if active_incoming.is_empty() {
@@ -587,7 +566,7 @@ impl Wallet {
         }
         let mut active_stored: Vec<humoco_proto::QuorumCertificate> = stored_qcs
             .iter()
-            .filter(|qc| qc.slot == slot && qc.manifest_revision() == Ok(active_rev))
+            .filter(|qc| qc.slot == slot)
             .cloned()
             .collect();
         let mut slot_set = std::collections::HashSet::with_capacity(1);

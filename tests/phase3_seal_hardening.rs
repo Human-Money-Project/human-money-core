@@ -16,7 +16,7 @@ use human_money_core::test_utils::{
     create_voucher_for_manipulation, setup_service_with_profile,
 };
 use human_money_core::{Error, StorageTier, VoucherStatus};
-use humoco_proto::{AnchorAuthority, AnchorManifest, GenesisTicket, NominatedBy, encode_quarter};
+use humoco_proto::{AnchorManifest, GenesisTicket, encode_quarter};
 use std::collections::BTreeMap;
 use std::fs;
 use tempfile::tempdir;
@@ -30,10 +30,9 @@ fn make_l2_fixture() -> (AnchorManifest, [u8; 32], Vec<GenesisTicket>) {
         SigningKey::from_bytes(&[83; 32]),
     ];
     let creator_mig = SigningKey::from_bytes(&[84; 32]);
-    let g_mig = SigningKey::from_bytes(&[85; 32]);
+    let _g_mig = SigningKey::from_bytes(&[85; 32]);
     let retain_q = encode_quarter(2035, 4).unwrap();
     let manifest = AnchorManifest {
-        revision: 1,
         threshold: 2,
         servers: vec![
             test_utils::signed_server_entry(
@@ -41,32 +40,25 @@ fn make_l2_fixture() -> (AnchorManifest, [u8; 32], Vec<GenesisTicket>) {
                 "https://s1.example/locks",
                 &keys[0],
                 keys[0].verifying_key().to_bytes(),
-                NominatedBy::Creator,
             ),
             test_utils::signed_server_entry(
                 "https://s2.example/sync.php",
                 "https://s2.example/locks",
                 &keys[1],
                 keys[1].verifying_key().to_bytes(),
-                NominatedBy::Cosigner(0),
             ),
             test_utils::signed_server_entry(
                 "https://s3.example/sync.php",
                 "https://s3.example/locks",
                 &keys[2],
                 keys[2].verifying_key().to_bytes(),
-                NominatedBy::Cosigner(0),
             ),
         ],
-        authority: AnchorAuthority {
-            creator_mig_pub: creator_mig.verifying_key().to_bytes(),
-            cosigner_mig_pubs: vec![g_mig.verifying_key().to_bytes()],
-        },
-        migration_chain: vec![],
+        creator_root_pub: creator_mig.verifying_key().to_bytes(),
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: retain_q,
     };
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let anchor_id = manifest.anchor_id().unwrap();
     let tickets = keys
         .iter()
         .map(|sk| {
