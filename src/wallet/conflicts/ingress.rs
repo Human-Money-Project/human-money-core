@@ -1181,6 +1181,7 @@ impl Wallet {
                 };
 
                 if equivocated_finality {
+                    let mut to_revoke = Vec::new();
                     for instance in self.voucher_store.vouchers.values() {
                         let v_test = instance.voucher.non_redeemable_test_voucher;
                         if qc_protected_lids.contains(&instance.local_instance_id)
@@ -1198,15 +1199,15 @@ impl Wallet {
                         {
                             let slot_hex =
                                 hex::encode(humoco_proto::derive_slot(&anchor_id, &ds_tag));
-                            if let Some(map) = self.profile.l2_finalized_hops.get_mut(&init.t_id) {
-                                map.remove(&slot_hex);
-                            }
+                            to_revoke.push((init.t_id.clone(), slot_hex));
                         }
                     }
+                    self.revoke_l2_finalized_hops(to_revoke);
                 }
 
                 if equivocated_finality || winner_tx_id.is_some() {
-                    for instance in self.voucher_store.vouchers.values_mut() {
+                    let mut targets: Vec<(String, String)> = Vec::new();
+                    for instance in self.voucher_store.vouchers.values() {
                         let v_test = instance.voucher.non_redeemable_test_voucher;
                         if let Some(tx) = instance
                             .voucher
@@ -1215,7 +1216,6 @@ impl Wallet {
                             .find(|tx| matches_local_tx_or_fork(tx, v_test))
                         {
                             let tx_tid = tx.t_id.clone();
-                            let prev_status = instance.status.clone();
                             let is_winner = !equivocated_finality
                                 && winner_tx_id.as_deref().is_some_and(|w| tx_tid == w);
                             let protected = !equivocated_finality
@@ -1224,47 +1224,18 @@ impl Wallet {
                             if !is_winner
                                 && !protected
                                 && (!existing_local_override || equivocated_finality)
-                                && (matches!(
-                                    prev_status,
-                                    VoucherStatus::Active
-                                        | VoucherStatus::Expired
-                                        | VoucherStatus::Endorsed { .. }
-                                        | VoucherStatus::PendingReconciliation { .. }
-                                        | VoucherStatus::Quarantined { .. }
-                                ) || (matches!(prev_status, VoucherStatus::Archived)
-                                    && is_terminal_settlement(&instance.voucher)))
                             {
-                                let transitioned = crate::wallet::transactions::conflicts::quarantine_instance_preserving_earliest_hop(
-                                    instance,
-                                    lose_reason.to_string(),
-                                    Some(&tx_tid),
-                                );
-                                if transitioned {
-                                    let bff_data = crate::models::wallet_event::EventBffData {
-                                        display_currency: super::super::format_bff_name(
-                                            instance
-                                                .voucher
-                                                .nominal_value
-                                                .abbreviation
-                                                .as_deref()
-                                                .unwrap_or(&instance.voucher.nominal_value.unit),
-                                            instance.voucher.non_redeemable_test_voucher,
-                                        ),
-                                        amount: instance.voucher.nominal_value.amount.clone(),
-                                        is_test_voucher: instance
-                                            .voucher
-                                            .non_redeemable_test_voucher,
-                                        counterparty_id: None,
-                                        counterparty_name: None,
-                                    };
-                                    quarantined_events.push((
-                                        instance.local_instance_id.clone(),
-                                        instance.voucher.voucher_id.clone(),
-                                        bff_data,
-                                    ));
-                                }
+                                targets.push((instance.local_instance_id.clone(), tx_tid));
                             }
                         }
+                    }
+                    for (lid, tx_tid) in targets {
+                        self.quarantine_voucher(
+                            &lid,
+                            lose_reason.to_string(),
+                            Some(&tx_tid),
+                            crate::wallet::transactions::conflicts::QuarantineScope::ConflictStatusGuard,
+                        );
                     }
                 }
             }
@@ -1311,11 +1282,7 @@ impl Wallet {
                     &mut quarantined_events,
                     existing_local_override,
                 );
-                for (init_t_id, slot_hex) in equivocated_slots {
-                    if let Some(map) = self.profile.l2_finalized_hops.get_mut(&init_t_id) {
-                        map.remove(&slot_hex);
-                    }
-                }
+                self.revoke_l2_finalized_hops(equivocated_slots);
             }
             VerificationOutcome::NoLocalContext => {}
         }
@@ -2221,13 +2188,6 @@ impl Wallet {
     }
 }
 
-fn is_terminal_settlement(voucher: &Voucher) -> bool {
-    voucher
-        .transactions
-        .iter()
-        .any(|tx| tx.t_type == "redeem" || tx.t_type == "claim")
-}
-
 /// Encapsulated offline conflict resolution via "Earliest Wins" heuristic.
 ///
 /// # V5 SST Protocol — Instant Quarantine via Self-Authenticating Fingerprints
@@ -2547,17 +2507,10 @@ pub(crate) fn resolve_conflict_offline_with_protected_mode(
                     if is_winner {
                         continue;
                     }
-                    let terminal_archived = matches!(instance.status, VoucherStatus::Archived)
-                        && is_terminal_settlement(&instance.voucher);
-                    if matches!(
-                        instance.status,
-                        VoucherStatus::Active
-                            | VoucherStatus::Expired
-                            | VoucherStatus::PendingReconciliation { .. }
-                            | VoucherStatus::Endorsed { .. }
-                            | VoucherStatus::Quarantined { .. }
-                    ) || terminal_archived
-                    {
+                    if crate::wallet::transactions::conflicts::is_quarantinable_status_for_conflict(
+                        &instance.status,
+                        &instance.voucher,
+                    ) {
                         let _ = crate::wallet::transactions::conflicts::quarantine_instance_preserving_earliest_hop(
                             instance,
                             lose_reason.to_string(),

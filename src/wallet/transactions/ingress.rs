@@ -612,9 +612,7 @@ impl Wallet {
             }
         }
         for (init_t_id, slot_hex) in staged.tainted_finalized_slots {
-            if let Some(map) = self.profile.l2_finalized_hops.get_mut(&init_t_id) {
-                map.remove(&slot_hex);
-            }
+            self.revoke_l2_finalized_hop(&init_t_id, &slot_hex);
             tainted_slots.insert((init_t_id, slot_hex));
         }
         for (init_t_id, (aid, qcs)) in staged.qcs {
@@ -649,9 +647,7 @@ impl Wallet {
                         &manifest,
                         &aid,
                     ) {
-                        if let Some(map) = self.profile.l2_finalized_hops.get_mut(&init_t_id) {
-                            map.remove(&slot_hex);
-                        }
+                        self.revoke_l2_finalized_hop(&init_t_id, &slot_hex);
                         tainted_slots.insert((init_t_id.clone(), slot_hex));
                         continue;
                     }

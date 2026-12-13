@@ -547,6 +547,60 @@ impl AppService {
     ) -> CheckoutReleaseVerdict {
         CheckoutReleaseVerdict::new(outcome, explicit_merchant_approval)
     }
+
+    /// Verifies a cryptographic `EquivocationProof` and revokes any affected Pool-2
+    /// `l2_finalized_hops` (server-wide across anchors referencing the offending `lock_pub` or
+    /// optional `extra_admin_pub`, fail-closed whenever no valid stored QC meets threshold).
+    ///
+    /// Commits only when at least one slot was revoked (`0` disk writes / seal bumps on no-op).
+    pub fn revoke_l2_finality_for_equivocation(
+        &mut self,
+        proof: &humoco_proto::EquivocationProof,
+        extra_admin_pub: Option<[u8; 32]>,
+        password: Option<&str>,
+    ) -> Result<usize, Error> {
+        self.require_access_mode(AccessMode::ReceiveOnly, password)?;
+        proof.verify().map_err(|e| {
+            Error::Validation(crate::error::ValidationError::SecurityViolation(e.into()))
+        })?;
+        let lock_pubs = [proof.receipt_a.lock_pub];
+        let admin_pubs: Vec<[u8; 32]> = extra_admin_pub.into_iter().collect();
+        self.with_transactional_mut(password, move |temp_wallet, _, _, _| {
+            let revoked =
+                temp_wallet.revoke_l2_finality_for_offending_servers(&lock_pubs, &admin_pubs);
+            if revoked > 0 {
+                TransactionOutcome::Commit(revoked)
+            } else {
+                TransactionOutcome::Abort(0)
+            }
+        })
+    }
+
+    /// Idempotently revokes Pool-2 `l2_finalized_hops` for a list of proven offending server
+    /// `lock_pub`s and `admin_pub`s (e.g. from `STORE_SERVER_OFFENDERS` on session start).
+    ///
+    /// Commits only when at least one slot was revoked (`0` disk writes / seal bumps on no-op).
+    pub fn revoke_l2_finality_for_offending_servers(
+        &mut self,
+        revoked_lock_pubs: &[[u8; 32]],
+        revoked_admin_pubs: &[[u8; 32]],
+        password: Option<&str>,
+    ) -> Result<usize, Error> {
+        self.require_access_mode(AccessMode::ReceiveOnly, password)?;
+        if revoked_lock_pubs.is_empty() && revoked_admin_pubs.is_empty() {
+            return Ok(0);
+        }
+        let locks = revoked_lock_pubs.to_vec();
+        let admins = revoked_admin_pubs.to_vec();
+        self.with_transactional_mut(password, move |temp_wallet, _, _, _| {
+            let revoked = temp_wallet.revoke_l2_finality_for_offending_servers(&locks, &admins);
+            if revoked > 0 {
+                TransactionOutcome::Commit(revoked)
+            } else {
+                TransactionOutcome::Abort(0)
+            }
+        })
+    }
 }
 
 #[cfg(test)]
@@ -731,5 +785,583 @@ mod tests {
             ),
             "oversized decrypted proof payload must fail InvalidTransaction before JSON parse, got: {size_err:?}"
         );
+    }
+
+    fn mk_test_receipt(
+        sk: &ed25519_dalek::SigningKey,
+        aid: &[u8; 32],
+        slot: [u8; 32],
+        child_lock: [u8; 32],
+        entry_hash: [u8; 32],
+        q: u16,
+        ws: u64,
+        nonce: [u8; 32],
+    ) -> humoco_proto::LockReceipt {
+        use ed25519_dalek::Signer;
+        let mut r = humoco_proto::LockReceipt {
+            kind: humoco_proto::LockReceiptKind::FirstWrite,
+            lock_pub: sk.verifying_key().to_bytes(),
+            bucket: humoco_proto::derive_bucket(aid, sk.verifying_key().as_bytes()),
+            slot,
+            child_lock,
+            entry_hash,
+            retain_until_quarter: q,
+            write_seq: ws,
+            bucket_head: [0x99; 32],
+            recipient_nonce: nonce,
+            sig: [0; 64],
+        };
+        r.sig = sk.sign(&r.digest()).to_bytes();
+        r
+    }
+
+    fn mk_test_manifest(
+        creator_sk: &ed25519_dalek::SigningKey,
+        servers: &[(&ed25519_dalek::SigningKey, u8)],
+        threshold: u8,
+        issued_at_ms: u64,
+        q: u16,
+    ) -> humoco_proto::AnchorManifest {
+        humoco_proto::AnchorManifest {
+            threshold,
+            servers: servers
+                .iter()
+                .map(|(sk, id)| {
+                    crate::test_utils::signed_server_entry(
+                        format!("https://s{id}.example/s"),
+                        format!("https://s{id}.example/l"),
+                        sk,
+                        sk.verifying_key().to_bytes(),
+                    )
+                })
+                .collect(),
+            creator_root_pub: creator_sk.verifying_key().to_bytes(),
+            issued_at_ms,
+            retain_until_quarter: q,
+        }
+    }
+
+    #[test]
+    fn f16_revoke_l2_finality_for_equivocation_revokes_server_wide_and_idempotent() {
+        use ed25519_dalek::SigningKey;
+        use humoco_proto::{EquivocationProof, QuorumCertificate, encode_quarter};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut bob, _) = crate::test_utils::setup_service_with_profile(
+            dir.path(),
+            &crate::test_utils::ACTORS.bob,
+            "Bob",
+            "pw",
+        );
+        let creator_sk = SigningKey::from_bytes(&[0x41; 32]);
+        let s1_sk = SigningKey::from_bytes(&[0x42; 32]);
+        let s1_alt_sk = SigningKey::from_bytes(&[0x45; 32]);
+        let s2_sk = SigningKey::from_bytes(&[0x43; 32]);
+        let s3_sk = SigningKey::from_bytes(&[0x44; 32]);
+        let q = encode_quarter(2035, 4).unwrap();
+        let m_a = mk_test_manifest(&creator_sk, &[(&s1_sk, 1)], 1, 1_760_000_000_000, q);
+        let m_b = mk_test_manifest(&creator_sk, &[(&s1_sk, 1)], 1, 1_760_000_001_000, q);
+        let m_admin = humoco_proto::AnchorManifest {
+            threshold: 1,
+            servers: vec![crate::test_utils::signed_server_entry(
+                "https://s1alt.example/s",
+                "https://s1alt.example/l",
+                &s1_sk,
+                s1_alt_sk.verifying_key().to_bytes(),
+            )],
+            creator_root_pub: creator_sk.verifying_key().to_bytes(),
+            issued_at_ms: 1_760_000_001_500,
+            retain_until_quarter: q,
+        };
+        let m_c = mk_test_manifest(
+            &creator_sk,
+            &[(&s1_sk, 1), (&s2_sk, 2), (&s3_sk, 3)],
+            2,
+            1_760_000_002_000,
+            q,
+        );
+        let m_clean = mk_test_manifest(&creator_sk, &[(&s3_sk, 3)], 1, 1_760_000_003_000, q);
+        let (aid_a, aid_b, aid_adm, aid_c, aid_clean) = (
+            m_a.anchor_id().unwrap(),
+            m_b.anchor_id().unwrap(),
+            m_admin.anchor_id().unwrap(),
+            m_c.anchor_id().unwrap(),
+            m_clean.anchor_id().unwrap(),
+        );
+        let (slot_a, slot_b, slot_adm, slot_c1, slot_c2, slot_c3, slot_clean) = (
+            [0x10; 32], [0x20; 32], [0x25; 32], [0x31; 32], [0x32; 32], [0x33; 32], [0x40; 32],
+        );
+        let (child, eh, nonce) = ([0xAA; 32], [0xBB; 32], [0x77; 32]);
+
+        {
+            let w = bob.get_wallet_mut().unwrap();
+            for (aid, m) in [
+                (aid_a, &m_a),
+                (aid_b, &m_b),
+                (aid_adm, &m_admin),
+                (aid_c, &m_c),
+                (aid_clean, &m_clean),
+            ] {
+                w.profile
+                    .l2_anchor_manifests
+                    .insert(hex::encode(aid), m.clone());
+            }
+            let fin = crate::models::profile::FinalizedHopEntry {
+                child_lock: hex::encode(child),
+                entry_hash: hex::encode(eh),
+            };
+            for (init_id, aid, slot, sk) in [
+                ("init_a", aid_a, slot_a, &s1_sk),
+                ("init_b", aid_b, slot_b, &s1_sk),
+                ("init_adm", aid_adm, slot_adm, &s1_alt_sk),
+                ("init_clean", aid_clean, slot_clean, &s3_sk),
+            ] {
+                w.profile.l2_quorum_certificates.insert(
+                    init_id.into(),
+                    vec![QuorumCertificate {
+                        slot,
+                        child_lock: child,
+                        receipts: vec![mk_test_receipt(sk, &aid, slot, child, eh, q, 1, nonce)],
+                    }],
+                );
+                w.profile.l2_finalized_hops.insert(
+                    init_id.into(),
+                    std::collections::BTreeMap::from([(hex::encode(slot), fin.clone())]),
+                );
+            }
+            w.profile.l2_quorum_certificates.insert(
+                "init_c".into(),
+                vec![
+                    QuorumCertificate {
+                        slot: slot_c1,
+                        child_lock: child,
+                        receipts: vec![
+                            mk_test_receipt(&s1_sk, &aid_c, slot_c1, child, eh, q, 1, nonce),
+                            mk_test_receipt(&s2_sk, &aid_c, slot_c1, child, eh, q, 1, nonce),
+                            mk_test_receipt(&s3_sk, &aid_c, slot_c1, child, eh, q, 1, nonce),
+                        ],
+                    },
+                    QuorumCertificate {
+                        slot: slot_c2,
+                        child_lock: child,
+                        receipts: vec![
+                            mk_test_receipt(&s1_sk, &aid_c, slot_c2, child, eh, q, 2, nonce),
+                            mk_test_receipt(&s2_sk, &aid_c, slot_c2, child, eh, q, 2, nonce),
+                        ],
+                    },
+                ],
+            );
+            w.profile.l2_finalized_hops.insert(
+                "init_c".into(),
+                std::collections::BTreeMap::from([
+                    (hex::encode(slot_c1), fin.clone()),
+                    (hex::encode(slot_c2), fin.clone()),
+                    (hex::encode(slot_c3), fin),
+                ]),
+            );
+        }
+        bob.flush_wallet_and_seal_for_test(Some("pw")).unwrap();
+
+        let proof = EquivocationProof {
+            receipt_a: mk_test_receipt(&s1_sk, &aid_a, slot_a, child, eh, q, 1, nonce),
+            receipt_b: mk_test_receipt(&s1_sk, &aid_a, slot_a, [0xCC; 32], [0xDD; 32], q, 1, nonce),
+        };
+        bob.enable_secondary_auth(
+            "pw",
+            "pin-secret",
+            crate::storage::SecondaryScope::ReceiveOnly,
+        )
+        .unwrap();
+        let prof_folder = bob.active_profile_folder_name().unwrap();
+        bob.logout();
+        bob.login_with_secondary(&prof_folder, "pin-secret", false, "test-id".into())
+            .unwrap();
+        bob.unlock_secondary_session("pin-secret", 60).unwrap();
+
+        let admin_pub = s1_sk.verifying_key().to_bytes();
+        assert_eq!(
+            bob.revoke_l2_finality_for_equivocation(&proof, Some(admin_pub), None)
+                .unwrap(),
+            5
+        );
+        bob.with_wallet(|w| {
+            assert!(!w.profile.l2_finalized_hops.contains_key("init_a"));
+            assert!(!w.profile.l2_finalized_hops.contains_key("init_b"));
+            assert!(
+                !w.profile.l2_finalized_hops.contains_key("init_adm"),
+                "shared admin_pub lock must revoke"
+            );
+            assert!(
+                w.profile.l2_finalized_hops.contains_key("init_clean"),
+                "unrelated anchor stays final"
+            );
+            let c_map = &w.profile.l2_finalized_hops["init_c"];
+            assert!(
+                c_map.contains_key(&hex::encode(slot_c1)),
+                "2/3 honest QC survives"
+            );
+            assert!(
+                !c_map.contains_key(&hex::encode(slot_c2)),
+                "1/2 remaining QC revokes"
+            );
+            assert!(
+                !c_map.contains_key(&hex::encode(slot_c3)),
+                "missing/pruned QC revokes"
+            );
+        })
+        .unwrap();
+
+        let seal_before = bob.get_current_seal().unwrap();
+        assert_eq!(
+            bob.revoke_l2_finality_for_equivocation(&proof, Some(admin_pub), None)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            bob.get_current_seal().unwrap(),
+            seal_before,
+            "idempotent call must not touch disk"
+        );
+    }
+
+    #[test]
+    fn f17_quarantine_rollback_emits_zero_phantom_events_and_self_heal_emits_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut alice, _) = crate::test_utils::setup_service_with_profile(
+            dir.path(),
+            &crate::test_utils::ACTORS.alice,
+            "Alice",
+            "pw",
+        );
+        let (std_def, std_hash) = crate::test_utils::create_custom_standard(
+            &crate::test_utils::REGULAR_TEST_STANDARD.0,
+            |_| {},
+        );
+        let v = crate::Voucher::create_with_key(
+            crate::NewVoucherData {
+                creator_profile: crate::models::profile::PublicProfile {
+                    id: Some(crate::test_utils::ACTORS.alice.identity.user_id.clone()),
+                    ..Default::default()
+                },
+                nominal_value: crate::models::voucher::ValueDefinition {
+                    unit: std_def.immutable.blueprint.unit.clone(),
+                    amount: "10.00".into(),
+                    ..Default::default()
+                },
+                validity_duration: Some("P1Y".into()),
+                non_redeemable_test_voucher: true,
+                ..Default::default()
+            },
+            &std_def,
+            &std_hash,
+            &crate::test_utils::ACTORS.alice.signing_key,
+        )
+        .unwrap();
+        let lid = crate::Wallet::calculate_local_instance_id(
+            &v,
+            &crate::test_utils::ACTORS.alice.identity.user_id,
+        )
+        .unwrap();
+        alice.get_wallet_mut().unwrap().add_voucher_instance(
+            lid.clone(),
+            v.clone(),
+            crate::wallet::instance::VoucherStatus::Active,
+        );
+        alice.flush_wallet_and_seal_for_test(Some("pw")).unwrap();
+
+        let lid_rb = lid.clone();
+        let rb_err = alice
+            .with_transactional_mut(Some("pw"), move |temp_wallet, _, _, _| {
+                assert!(temp_wallet.quarantine_voucher(
+                    &lid_rb,
+                    "simulated failure".into(),
+                    Some(&v.transactions[0].t_id),
+                    crate::wallet::transactions::conflicts::QuarantineScope::ConflictStatusGuard,
+                ));
+                TransactionOutcome::<(), Error>::Rollback(Error::InvalidPayload("abort".into()))
+            })
+            .unwrap_err();
+        assert!(matches!(rb_err, Error::InvalidPayload(_)));
+        assert!(
+            !alice
+                .get_event_history(0, 50, Some("pw"))
+                .unwrap()
+                .iter()
+                .any(|e| {
+                    matches!(
+                        e.event_type,
+                        crate::models::wallet_event::WalletEventType::VoucherQuarantined
+                    )
+                })
+        );
+
+        alice
+            .with_transactional_mut(Some("pw"), move |temp_wallet, identity, _, _| {
+                crate::app_service::transactions::quarantine_self_healing_instance(
+                    temp_wallet,
+                    identity,
+                    &lid,
+                    "self-heal test",
+                );
+                TransactionOutcome::Commit(())
+            })
+            .unwrap();
+        assert_eq!(
+            alice
+                .get_event_history(0, 50, Some("pw"))
+                .unwrap()
+                .iter()
+                .filter(|e| matches!(
+                    e.event_type,
+                    crate::models::wallet_event::WalletEventType::VoucherQuarantined
+                ))
+                .count(),
+            1
+        );
+    }
+
+    fn create_two_voucher_anchored_bundle(
+        manifest: &humoco_proto::AnchorManifest,
+        creator_sk: &ed25519_dalek::SigningKey,
+        bob_id: &str,
+        stds: &HashMap<String, String>,
+        std_def: &crate::models::voucher_standard_definition::VoucherStandardDefinition,
+        std_hash: &str,
+    ) -> (tempfile::TempDir, AppService, Vec<u8>) {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut alice, _) = crate::test_utils::setup_service_with_profile(
+            dir.path(),
+            &crate::test_utils::ACTORS.alice,
+            "Alice",
+            "pw",
+        );
+        let aid = manifest.anchor_id().unwrap();
+        let mut lids = Vec::new();
+        for _ in 0..2 {
+            let v = crate::Voucher::create_with_key(
+                crate::NewVoucherData {
+                    creator_profile: crate::models::profile::PublicProfile {
+                        id: Some(crate::test_utils::ACTORS.alice.identity.user_id.clone()),
+                        ..Default::default()
+                    },
+                    nominal_value: crate::models::voucher::ValueDefinition {
+                        unit: std_def.immutable.blueprint.unit.clone(),
+                        amount: "10.00".into(),
+                        ..Default::default()
+                    },
+                    validity_duration: Some("P2Y".into()),
+                    non_redeemable_test_voucher: true,
+                    layer2_anchor: Some(aid),
+                    ..Default::default()
+                },
+                std_def,
+                std_hash,
+                &crate::test_utils::ACTORS.alice.signing_key,
+            )
+            .unwrap();
+            let init_tid = v.transactions[0].t_id.clone();
+            let (gen_sk, _) = crate::services::crypto::derive_ephemeral_key_pair(
+                &crate::test_utils::ACTORS.alice.identity.signing_key,
+                &bs58::decode(&v.voucher_nonce).into_vec().unwrap(),
+                "genesis",
+            )
+            .unwrap();
+            let gen_proof =
+                crate::services::l2_causality::create_output_proof(&v, &gen_sk).unwrap();
+            let ds0 = crate::services::l2_gateway::derive_challenge_tag_bytes(&v.transactions[0])
+                .unwrap();
+            let root_sig = crate::services::l2_gateway::sign_root_mig_auth(
+                creator_sk,
+                &aid,
+                &humoco_proto::derive_slot(&aid, &ds0),
+                &crate::services::crypto::decode_bs58_fixed::<32>(
+                    v.transactions[0].sender_ephemeral_pub.as_deref().unwrap(),
+                    "gen",
+                )
+                .unwrap(),
+            );
+            let lid = crate::Wallet::calculate_local_instance_id(
+                &v,
+                &crate::test_utils::ACTORS.alice.identity.user_id,
+            )
+            .unwrap();
+            let w = alice.get_wallet_mut().unwrap();
+            w.profile
+                .l2_anchor_manifests
+                .insert(hex::encode(aid), manifest.clone());
+            w.profile
+                .l2_causal_outputs
+                .insert(init_tid.clone(), gen_proof);
+            w.profile
+                .l2_root_mig_sigs
+                .insert(init_tid, hex::encode(root_sig));
+            w.add_voucher_instance(
+                lid.clone(),
+                v,
+                crate::wallet::instance::VoucherStatus::Active,
+            );
+            lids.push(lid);
+        }
+        alice.flush_wallet_and_seal_for_test(Some("pw")).unwrap();
+        let bundle = alice
+            .create_transfer_bundle(
+                crate::wallet::MultiTransferRequest::new(
+                    bob_id.to_string(),
+                    lids.into_iter()
+                        .map(|lid| crate::wallet::SourceTransfer {
+                            local_instance_id: lid,
+                            amount_to_send: "10.00".into(),
+                        })
+                        .collect(),
+                ),
+                stds,
+                None,
+                Some("pw"),
+            )
+            .unwrap()
+            .bundle_bytes;
+        (dir, alice, bundle)
+    }
+
+    #[test]
+    fn f10a_receive_bundle_unions_extra_excluded_pubs_across_vouchers() {
+        use ed25519_dalek::SigningKey;
+        use humoco_proto::encode_quarter;
+
+        let dir_b = tempfile::tempdir().unwrap();
+        let (mut bob, _bob_id) = crate::test_utils::setup_service_with_profile(
+            dir_b.path(),
+            &crate::test_utils::ACTORS.bob,
+            "Bob",
+            "pw",
+        );
+        let creator_sk = SigningKey::from_bytes(&[0x51; 32]);
+        let s1_sk = SigningKey::from_bytes(&[0x52; 32]);
+        let s2_sk = SigningKey::from_bytes(&[0x53; 32]);
+        let s3_sk = SigningKey::from_bytes(&[0x54; 32]);
+        let q = encode_quarter(2035, 4).unwrap();
+        let manifest = mk_test_manifest(
+            &creator_sk,
+            &[(&s1_sk, 1), (&s2_sk, 2), (&s3_sk, 3)],
+            2,
+            1_760_000_000_000,
+            q,
+        );
+        let aid = manifest.anchor_id().unwrap();
+        let (std_def, std_hash) = crate::test_utils::create_custom_standard(
+            &crate::test_utils::REGULAR_TEST_STANDARD.0,
+            |_| {},
+        );
+        let stds = HashMap::from([(
+            std_def.immutable.identity.uuid.clone(),
+            toml::to_string(&std_def).unwrap(),
+        )]);
+        let (bob_uid, bob_identity) = bob
+            .with_wallet_and_identity(|w, id| (w.profile.user_id.clone(), id.clone()))
+            .unwrap();
+        let (_dir_a, _alice, bundle) = create_two_voucher_anchored_bundle(
+            &manifest,
+            &creator_sk,
+            &bob_uid,
+            &stds,
+            &std_def,
+            &std_hash,
+        );
+        let opened =
+            crate::services::bundle_processor::open_and_verify_bundle(&bob_identity, &bundle)
+                .unwrap();
+
+        let nonce = [0x61; 32];
+        let mk_receipts_for_v = |v: &crate::Voucher, signers: &[&SigningKey]| {
+            let init_sig = opened.root_mig_sig_for(&v.transactions[0].t_id);
+            let hops = crate::services::l2_gateway::compute_voucher_expected_hop_locks(
+                v,
+                &opened.causal_outputs,
+                init_sig,
+            )
+            .unwrap();
+            hops.into_iter()
+                .flat_map(|h| {
+                    signers.iter().map(move |sk| {
+                        mk_test_receipt(
+                            sk,
+                            &aid,
+                            h.slot,
+                            h.child_lock,
+                            h.expected_entry_hash,
+                            q,
+                            1,
+                            nonce,
+                        )
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let (v1, v2) = (&opened.vouchers[0], &opened.vouchers[1]);
+        let (v1_rs, v2_rs) = (
+            mk_receipts_for_v(v1, &[&s1_sk, &s2_sk]),
+            mk_receipts_for_v(v2, &[&s2_sk, &s3_sk]),
+        );
+        let base_trusted = vec![
+            s1_sk.verifying_key().to_bytes(),
+            s2_sk.verifying_key().to_bytes(),
+            s3_sk.verifying_key().to_bytes(),
+        ];
+        let excl_s1 = vec![s1_sk.verifying_key().to_bytes()];
+        let green = vec![
+            crate::ReceiveGreenCheckout {
+                voucher_init_t_id: &v1.transactions[0].t_id,
+                voucher_tip_t_id: &v1.transactions.last().unwrap().t_id,
+                manifest: &manifest,
+                expected_recipient_nonce: &nonce,
+                receipts: &v1_rs,
+                base_trusted_servers: &base_trusted,
+                independently_pinned_creator_keys: &base_trusted,
+                trusted_guarantor_ids: &[],
+                extra_excluded_pubs: &[],
+            },
+            crate::ReceiveGreenCheckout {
+                voucher_init_t_id: &v2.transactions[0].t_id,
+                voucher_tip_t_id: &v2.transactions.last().unwrap().t_id,
+                manifest: &manifest,
+                expected_recipient_nonce: &nonce,
+                receipts: &v2_rs,
+                base_trusted_servers: &base_trusted,
+                independently_pinned_creator_keys: &base_trusted,
+                trusted_guarantor_ids: &[],
+                extra_excluded_pubs: &excl_s1,
+            },
+        ];
+
+        bob.receive_bundle_with_companions(
+            &bundle,
+            &stds,
+            None,
+            Some("pw"),
+            false,
+            Some(&crate::ReceiveL2Evidence {
+                quorum_certificates: &[],
+                competing_entries: &[],
+                green_checkouts: &green,
+                outgoing_slot_states: &[],
+            }),
+            |_, _| Ok(Vec::new()),
+        )
+        .unwrap();
+
+        bob.with_wallet(|w| {
+            assert!(
+                !w.profile
+                    .l2_finalized_hops
+                    .contains_key(&v1.transactions[0].t_id)
+            );
+            assert!(
+                w.profile
+                    .l2_finalized_hops
+                    .contains_key(&v2.transactions[0].t_id)
+            );
+        })
+        .unwrap();
     }
 }

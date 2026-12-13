@@ -70,10 +70,39 @@ pub(crate) fn is_quarantinable_status_for_conflict(
             .any(|tx| tx.t_type == "redeem" || tx.t_type == "claim"))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QuarantineScope {
+    /// Standard conflict status guard: permits `Active`, `Expired`, `PendingReconciliation`,
+    /// `Endorsed`, `Quarantined`, and terminal `redeem`/`claim` `Archived` vouchers.
+    ConflictStatusGuard,
+    /// Additionally permits non-terminal `Archived` split siblings when `new_conflict_tx_id`
+    /// matches an actual transaction hop on the voucher.
+    IncludeArchivedIfHopPresent,
+}
+
+pub(crate) fn build_voucher_event_bff(
+    voucher: &Voucher,
+) -> crate::models::wallet_event::EventBffData {
+    crate::models::wallet_event::EventBffData {
+        display_currency: crate::wallet::format_bff_name(
+            voucher
+                .nominal_value
+                .abbreviation
+                .as_deref()
+                .unwrap_or(&voucher.nominal_value.unit),
+            voucher.non_redeemable_test_voucher,
+        ),
+        amount: voucher.nominal_value.amount.clone(),
+        is_test_voucher: voucher.non_redeemable_test_voucher,
+        counterparty_id: None,
+        counterparty_name: None,
+    }
+}
+
 /// Transitions `inst` into `VoucherStatus::Quarantined` while preserving the earliest conflicting
 /// hop's `conflict_tx_id` if already quarantined. Returns `true` iff `inst` transitioned from a
-/// non-Quarantined status to `Quarantined` (caller should emit `VoucherQuarantined`).
-pub(crate) fn quarantine_instance_preserving_earliest_hop(
+/// non-Quarantined status to `Quarantined`.
+pub(in crate::wallet) fn quarantine_instance_preserving_earliest_hop(
     inst: &mut VoucherInstance,
     reason: String,
     new_conflict_tx_id: Option<&str>,
@@ -112,21 +141,252 @@ pub(crate) fn quarantine_instance_preserving_earliest_hop(
 }
 
 impl Wallet {
-    /// Transitions voucher `local_id` into `Quarantined` preserving the earliest conflicting hop
-    /// when its status allows conflict quarantine (#8).
-    pub(crate) fn quarantine_voucher_preserving_earliest_hop(
+    /// Canonical quarantine gatekeeper: preserves the earliest conflicting hop (#8) and
+    /// unconditionally emits `WalletEventType::VoucherQuarantined` whenever transitioning from a
+    /// non-`Quarantined` status.
+    pub(crate) fn quarantine_voucher(
         &mut self,
         local_id: &str,
         reason: String,
         new_conflict_tx_id: Option<&str>,
+        scope: QuarantineScope,
     ) -> bool {
-        let Some(inst) = self.voucher_store.vouchers.get_mut(local_id) else {
+        let event_payload = {
+            let Some(inst) = self.voucher_store.vouchers.get_mut(local_id) else {
+                return false;
+            };
+            let allowed = is_quarantinable_status_for_conflict(&inst.status, &inst.voucher)
+                || (scope == QuarantineScope::IncludeArchivedIfHopPresent
+                    && matches!(inst.status, VoucherStatus::Archived)
+                    && new_conflict_tx_id.is_some_and(|tid| {
+                        inst.voucher.transactions.iter().any(|t| t.t_id == tid)
+                    }));
+            if !allowed {
+                return false;
+            }
+            if quarantine_instance_preserving_earliest_hop(inst, reason, new_conflict_tx_id) {
+                Some((
+                    inst.local_instance_id.clone(),
+                    inst.voucher.voucher_id.clone(),
+                    build_voucher_event_bff(&inst.voucher),
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some((lid, vid, bff)) = event_payload {
+            self.emit_event(
+                crate::models::wallet_event::WalletEventType::VoucherQuarantined,
+                &lid,
+                &vid,
+                bff,
+            );
+            return true;
+        }
+        false
+    }
+
+    /// Quarantines all non-archived local vouchers containing an unfinalized `hop_tid` hop.
+    pub(crate) fn quarantine_non_archived_hop_siblings(
+        &mut self,
+        hop_tid: &str,
+        reason: &str,
+        skip_local_id: Option<&str>,
+    ) {
+        let mut affected_ids: Vec<String> = self
+            .voucher_store
+            .vouchers
+            .values()
+            .filter(|inst| {
+                skip_local_id.is_none_or(|skip| skip != inst.local_instance_id)
+                    && !matches!(inst.status, VoucherStatus::Archived)
+                    && inst
+                        .voucher
+                        .transactions
+                        .iter()
+                        .position(|t| t.t_id == hop_tid)
+                        .is_some_and(|pos| !self.is_hop_locally_final(&inst.voucher, pos))
+            })
+            .map(|inst| inst.local_instance_id.clone())
+            .collect();
+        affected_ids.sort();
+        for lid in affected_ids {
+            self.quarantine_voucher(
+                &lid,
+                reason.to_string(),
+                Some(hop_tid),
+                QuarantineScope::ConflictStatusGuard,
+            );
+        }
+    }
+
+    /// Canonical `l2_finalized_hops` slot revocation helper (also prunes empty inner maps).
+    pub(crate) fn revoke_l2_finalized_hop(&mut self, init_t_id: &str, slot_hex: &str) -> bool {
+        let Some(map) = self.profile.l2_finalized_hops.get_mut(init_t_id) else {
             return false;
         };
-        if !is_quarantinable_status_for_conflict(&inst.status, &inst.voucher) {
-            return false;
+        let removed = map.remove(slot_hex).is_some();
+        if map.is_empty() {
+            self.profile.l2_finalized_hops.remove(init_t_id);
         }
-        quarantine_instance_preserving_earliest_hop(inst, reason, new_conflict_tx_id)
+        removed
+    }
+
+    /// Batch helper for revoking multiple `(init_t_id, slot_hex)` Pool-2 finalized entries.
+    pub(crate) fn revoke_l2_finalized_hops(
+        &mut self,
+        slots: impl IntoIterator<Item = (String, String)>,
+    ) -> usize {
+        let mut revoked = 0usize;
+        for (init_t_id, slot_hex) in slots {
+            if self.revoke_l2_finalized_hop(&init_t_id, &slot_hex) {
+                revoked += 1;
+            }
+        }
+        revoked
+    }
+
+    /// Server-wide, fail-closed revocation of Pool-2 `l2_finalized_hops` when any server `lock_pub`
+    /// or `admin_pub` is proven in `ServerOffenderList` (`F16`).
+    ///
+    /// Bucket isolation governs *evidence validity* (`EquivocationProof::verify`), whereas trust
+    /// revocation applies server-wide across all anchors referencing the offending `lock_pub` or
+    /// `admin_pub`. Prunes offending receipts from stored `l2_quorum_certificates` and revokes
+    /// finality on every slot where no valid `>= threshold` stored QC remains (including slots whose
+    /// older QC was pruned by `prune_qcs_to_cap`). Never quarantines honest vouchers.
+    pub(crate) fn revoke_l2_finality_for_offending_servers(
+        &mut self,
+        revoked_lock_pubs: &[[u8; 32]],
+        revoked_admin_pubs: &[[u8; 32]],
+    ) -> usize {
+        let revoked_locks: HashSet<[u8; 32]> = revoked_lock_pubs.iter().copied().collect();
+        let revoked_admins: HashSet<[u8; 32]> = revoked_admin_pubs.iter().copied().collect();
+        if (revoked_locks.is_empty() && revoked_admins.is_empty())
+            || self.profile.l2_finalized_hops.is_empty()
+        {
+            return 0;
+        }
+
+        // Map `anchor_id` -> manifest for every stored manifest touching an offending server.
+        let mut affected_manifests: HashMap<[u8; 32], humoco_proto::AnchorManifest> =
+            HashMap::new();
+        for manifest in self.profile.l2_anchor_manifests.values() {
+            if let Ok(aid) = manifest.anchor_id()
+                && manifest.servers.iter().any(|s| {
+                    revoked_locks.contains(&s.lock_pub) || revoked_admins.contains(&s.admin_pub)
+                })
+            {
+                affected_manifests.insert(aid, manifest.clone());
+            }
+        }
+
+        // Map `init_t_id` -> distinct `anchor_id`s from local vouchers.
+        let mut anchors_by_init_tid: HashMap<String, Vec<[u8; 32]>> = HashMap::new();
+        for inst in self.voucher_store.vouchers.values() {
+            if let Some(aid) = inst.voucher.layer2_anchor
+                && let Some(init) = inst.voucher.transactions.first()
+            {
+                let vec = anchors_by_init_tid.entry(init.t_id.clone()).or_default();
+                if !vec.contains(&aid) {
+                    vec.push(aid);
+                }
+            }
+        }
+
+        let init_t_ids: Vec<String> = self.profile.l2_finalized_hops.keys().cloned().collect();
+        let mut slots_to_revoke: Vec<(String, String)> = Vec::new();
+
+        for init_t_id in init_t_ids {
+            // Also infer affected anchors from stored QCs (for archived/pruned voucher edge cases).
+            let mut matched_anchors: Vec<([u8; 32], humoco_proto::AnchorManifest)> = Vec::new();
+            if let Some(aids) = anchors_by_init_tid.get(&init_t_id) {
+                for aid in aids {
+                    if let Some(m) = affected_manifests.get(aid) {
+                        matched_anchors.push((*aid, m.clone()));
+                    }
+                }
+            }
+            if let Some(qcs) = self.profile.l2_quorum_certificates.get(&init_t_id) {
+                for (aid, manifest) in &affected_manifests {
+                    if matched_anchors.iter().any(|(existing, _)| existing == aid) {
+                        continue;
+                    }
+                    let qc_hits_anchor = qcs.iter().any(|qc| {
+                        qc.receipts.iter().any(|r| {
+                            manifest.servers.iter().any(|s| s.lock_pub == r.lock_pub)
+                                && humoco_proto::derive_bucket(aid, &r.lock_pub) == r.bucket
+                        })
+                    });
+                    if qc_hits_anchor {
+                        matched_anchors.push((*aid, manifest.clone()));
+                    }
+                }
+            }
+
+            let qc_directly_signed_by_revoked = self
+                .profile
+                .l2_quorum_certificates
+                .get(&init_t_id)
+                .is_some_and(|qcs| {
+                    qcs.iter().any(|qc| {
+                        qc.receipts
+                            .iter()
+                            .any(|r| revoked_locks.contains(&r.lock_pub))
+                    })
+                });
+
+            if matched_anchors.is_empty() && !qc_directly_signed_by_revoked {
+                continue;
+            }
+
+            let mut effective_offending_locks = revoked_locks.clone();
+            for (_, manifest) in &matched_anchors {
+                for s in &manifest.servers {
+                    if revoked_locks.contains(&s.lock_pub) || revoked_admins.contains(&s.admin_pub)
+                    {
+                        effective_offending_locks.insert(s.lock_pub);
+                    }
+                }
+            }
+
+            // Strip offending servers from stored QCs and retain only QCs that still satisfy threshold.
+            if let Some(qcs) = self.profile.l2_quorum_certificates.get_mut(&init_t_id) {
+                for qc in qcs.iter_mut() {
+                    qc.receipts
+                        .retain(|r| !effective_offending_locks.contains(&r.lock_pub));
+                }
+                qcs.retain(|qc| {
+                    !matched_anchors.is_empty()
+                        && matched_anchors.iter().any(|(aid, manifest)| {
+                            qc.verify_against_manifest(manifest, aid).is_ok()
+                        })
+                });
+            }
+
+            let surviving_qcs = self.profile.l2_quorum_certificates.get(&init_t_id);
+            if let Some(fin_map) = self.profile.l2_finalized_hops.get(&init_t_id) {
+                for (slot_hex, fin_entry) in fin_map {
+                    let slot_ok = humoco_proto::types::decode_hex_fixed::<32>(slot_hex).ok();
+                    let child_ok =
+                        humoco_proto::types::decode_hex_fixed::<32>(&fin_entry.child_lock).ok();
+                    let eh_ok =
+                        humoco_proto::types::decode_hex_fixed::<32>(&fin_entry.entry_hash).ok();
+                    let still_has_honest_qc = match (slot_ok, child_ok, eh_ok, surviving_qcs) {
+                        (Some(slot), Some(child), Some(eh), Some(qcs)) => qcs.iter().any(|qc| {
+                            qc.slot == slot
+                                && qc.child_lock == child
+                                && qc.receipts.first().is_some_and(|r| r.entry_hash == eh)
+                        }),
+                        _ => false,
+                    };
+                    if !still_has_honest_qc {
+                        slots_to_revoke.push((init_t_id.clone(), slot_hex.clone()));
+                    }
+                }
+            }
+        }
+
+        self.revoke_l2_finalized_hops(slots_to_revoke)
     }
 }
 
@@ -223,11 +483,7 @@ impl Wallet {
                 &qc_protected_lids,
                 quarantined_events,
             );
-            for (init_t_id, slot_hex) in equivocated_slots {
-                if let Some(map) = self.profile.l2_finalized_hops.get_mut(&init_t_id) {
-                    map.remove(&slot_hex);
-                }
-            }
+            self.revoke_l2_finalized_hops(equivocated_slots);
 
             let own_user_id = self.profile.user_id.trim();
             let is_own_id = |candidate: &str| candidate.trim() == own_user_id;
@@ -268,11 +524,7 @@ impl Wallet {
                 &qc_protected_lids,
                 quarantined_events,
             );
-            for (init_t_id, slot_hex) in equivocated_slots {
-                if let Some(map) = self.profile.l2_finalized_hops.get_mut(&init_t_id) {
-                    map.remove(&slot_hex);
-                }
-            }
+            self.revoke_l2_finalized_hops(equivocated_slots);
             pair
         };
 
@@ -367,46 +619,15 @@ impl Wallet {
                 Some((lid.clone(), matched_tid))
             })
             .collect();
-        let mut quarantined_events = Vec::new();
         for (lid, matched_tid) in affected_targets {
-            if let Some(inst) = self.voucher_store.vouchers.get_mut(&lid) {
-                let transitioned = quarantine_instance_preserving_earliest_hop(
-                    inst,
-                    format!(
-                        "Upstream double-spend detected via Sync Lock entry at transaction {}",
-                        matched_tid
-                    ),
-                    Some(&matched_tid),
-                );
-                if transitioned {
-                    let bff_data = crate::models::wallet_event::EventBffData {
-                        display_currency: crate::wallet::format_bff_name(
-                            inst.voucher
-                                .nominal_value
-                                .abbreviation
-                                .as_deref()
-                                .unwrap_or(&inst.voucher.nominal_value.unit),
-                            inst.voucher.non_redeemable_test_voucher,
-                        ),
-                        amount: inst.voucher.nominal_value.amount.clone(),
-                        is_test_voucher: inst.voucher.non_redeemable_test_voucher,
-                        counterparty_id: None,
-                        counterparty_name: None,
-                    };
-                    quarantined_events.push((
-                        inst.local_instance_id.clone(),
-                        inst.voucher.voucher_id.clone(),
-                        bff_data,
-                    ));
-                }
-            }
-        }
-        for (lid, vid, bff_data) in quarantined_events {
-            self.emit_event(
-                crate::models::wallet_event::WalletEventType::VoucherQuarantined,
+            self.quarantine_voucher(
                 &lid,
-                &vid,
-                bff_data,
+                format!(
+                    "Upstream double-spend detected via Sync Lock entry at transaction {}",
+                    matched_tid
+                ),
+                Some(&matched_tid),
+                QuarantineScope::ConflictStatusGuard,
             );
         }
 
@@ -636,10 +857,11 @@ impl Wallet {
             }
         }
 
-        self.quarantine_voucher_preserving_earliest_hop(
+        self.quarantine_voucher(
             local_id,
             reason.clone(),
             Some(&earliest_tid),
+            QuarantineScope::ConflictStatusGuard,
         );
 
         for pid in proof_ids_to_upgrade {
@@ -864,44 +1086,12 @@ impl Wallet {
             })
             .collect();
         target_lids.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut emitted_events = Vec::new();
         for (lid, conflict_tid) in target_lids {
-            if let Some(inst_mut) = self.voucher_store.vouchers.get_mut(&lid) {
-                let transitioned = quarantine_instance_preserving_earliest_hop(
-                    inst_mut,
-                    reason_prefix.to_string(),
-                    Some(&conflict_tid),
-                );
-                if transitioned {
-                    let bff_data = crate::models::wallet_event::EventBffData {
-                        display_currency: crate::wallet::format_bff_name(
-                            inst_mut
-                                .voucher
-                                .nominal_value
-                                .abbreviation
-                                .as_deref()
-                                .unwrap_or(&inst_mut.voucher.nominal_value.unit),
-                            inst_mut.voucher.non_redeemable_test_voucher,
-                        ),
-                        amount: inst_mut.voucher.nominal_value.amount.clone(),
-                        is_test_voucher: inst_mut.voucher.non_redeemable_test_voucher,
-                        counterparty_id: None,
-                        counterparty_name: None,
-                    };
-                    emitted_events.push((
-                        inst_mut.local_instance_id.clone(),
-                        inst_mut.voucher.voucher_id.clone(),
-                        bff_data,
-                    ));
-                }
-            }
-        }
-        for (elid, evid, bff) in emitted_events {
-            self.emit_event(
-                crate::models::wallet_event::WalletEventType::VoucherQuarantined,
-                &elid,
-                &evid,
-                bff,
+            self.quarantine_voucher(
+                &lid,
+                reason_prefix.to_string(),
+                Some(&conflict_tid),
+                QuarantineScope::IncludeArchivedIfHopPresent,
             );
         }
     }

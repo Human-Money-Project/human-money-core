@@ -687,58 +687,27 @@ impl AppService {
                             // #19: Never overwrite locally Online-Green-finalized hop.
                             return;
                         }
-                        let effective_tid = if hop_pos_opt.is_some() {
-                            Some(hop_tid)
+                        let (effective_tid, scope) = if hop_pos_opt.is_some() {
+                            (
+                                Some(hop_tid),
+                                crate::wallet::transactions::conflicts::QuarantineScope::IncludeArchivedIfHopPresent,
+                            )
                         } else if allow_pre_spend_without_hop
                             && !matches!(
                                 inst.status,
                                 crate::wallet::instance::VoucherStatus::Archived
                             )
                         {
-                            None
+                            (
+                                None,
+                                crate::wallet::transactions::conflicts::QuarantineScope::ConflictStatusGuard,
+                            )
                         } else {
                             // Never stamp a nonexistent child `conflict_tx_id` onto an Archived
                             // pre-spend parent or unrelated sibling (#19).
                             return;
                         };
-                        let mut emitted_event = None;
-                        if let Some(inst_mut) = wallet.voucher_store.vouchers.get_mut(lid) {
-                            let transitioned = crate::wallet::transactions::conflicts::quarantine_instance_preserving_earliest_hop(
-                                inst_mut,
-                                reason,
-                                effective_tid,
-                            );
-                            if transitioned {
-                                let bff_data = crate::models::wallet_event::EventBffData {
-                                    display_currency: crate::wallet::format_bff_name(
-                                        inst_mut
-                                            .voucher
-                                            .nominal_value
-                                            .abbreviation
-                                            .as_deref()
-                                            .unwrap_or(&inst_mut.voucher.nominal_value.unit),
-                                        inst_mut.voucher.non_redeemable_test_voucher,
-                                    ),
-                                    amount: inst_mut.voucher.nominal_value.amount.clone(),
-                                    is_test_voucher: inst_mut.voucher.non_redeemable_test_voucher,
-                                    counterparty_id: None,
-                                    counterparty_name: None,
-                                };
-                                emitted_event = Some((
-                                    inst_mut.local_instance_id.clone(),
-                                    inst_mut.voucher.voucher_id.clone(),
-                                    bff_data,
-                                ));
-                            }
-                        }
-                        if let Some((elid, evid, bff)) = emitted_event {
-                            wallet.emit_event(
-                                crate::models::wallet_event::WalletEventType::VoucherQuarantined,
-                                &elid,
-                                &evid,
-                                bff,
-                            );
-                        }
+                        wallet.quarantine_voucher(lid, reason, effective_tid, scope);
                     };
 
                 // #12a: Always revoke any tainted Pool-2 finality BEFORE running either conflict
@@ -746,9 +715,8 @@ impl AppService {
                 // bypasses finality revocation and leaves split-change Active.
                 if let Some((conflict_slot, _, _, _)) = &proven_conflict
                     && let Some(ref init_t_id) = init_t_id_for_qc
-                    && let Some(fin_map) = wallet.profile.l2_finalized_hops.get_mut(init_t_id)
                 {
-                    fin_map.remove(&hex::encode(conflict_slot));
+                    wallet.revoke_l2_finalized_hop(init_t_id, &hex::encode(conflict_slot));
                 }
 
                 if !verified_conflicts.is_empty() {
@@ -795,15 +763,7 @@ impl AppService {
                             identity,
                         );
                     }
-                } else if let Some((conflict_slot, hop_tid, _, q_reason)) = proven_conflict {
-                    // #12a: Committee equivocation / proven quorum conflict revokes any tainted
-                    // Pool-2 finality on `conflict_slot` before quarantining local_id, change_id,
-                    // and any non-archived descendants sharing `hop_tid`.
-                    if let Some(ref init_t_id) = init_t_id_for_qc
-                        && let Some(fin_map) = wallet.profile.l2_finalized_hops.get_mut(init_t_id)
-                    {
-                        fin_map.remove(&hex::encode(conflict_slot));
-                    }
+                } else if let Some((_, hop_tid, _, q_reason)) = proven_conflict {
                     quarantine_for_conflict(wallet, local_id, &hop_tid, q_reason.clone(), true);
                     if let Some(inst) = &resolved_inst_opt
                         && inst.local_instance_id != local_id
@@ -825,19 +785,7 @@ impl AppService {
                             false,
                         );
                     }
-                    let affected_ids: Vec<String> = wallet
-                        .voucher_store
-                        .vouchers
-                        .values()
-                        .filter(|inst| {
-                            !matches!(inst.status, crate::wallet::instance::VoucherStatus::Archived)
-                                && inst.voucher.transactions.iter().any(|t| t.t_id == hop_tid)
-                        })
-                        .map(|inst| inst.local_instance_id.clone())
-                        .collect();
-                    for lid in affected_ids {
-                        quarantine_for_conflict(wallet, &lid, &hop_tid, q_reason.clone(), false);
-                    }
+                    wallet.quarantine_non_archived_hop_siblings(&hop_tid, &q_reason, None);
                 }
                 // #11: Never leave an unfinalized split-change voucher `Active` on a Conflicted
                 // intent when its status was neither Quarantined nor Archived.
