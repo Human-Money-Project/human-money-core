@@ -362,7 +362,7 @@ impl Wallet {
         rule: Option<&crate::wallet::coin_selection::StandardSelectionRules>,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Option<SpendabilityEvaluation> {
-        let now_str = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let now_str = now.to_rfc3339();
         if !matches!(inst.effective_status(Some(&now_str)), VoucherStatus::Active) {
             return None;
         }
@@ -481,7 +481,7 @@ impl Wallet {
         ) {
             return false;
         }
-        let now_str = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let now_str = now.to_rfc3339();
         let is_expired = matches!(inst.status, crate::wallet::instance::VoucherStatus::Expired)
             || inst.voucher.is_expired(Some(&now_str));
         if !is_expired || inst.voucher.is_past_courtesy_redeem_grace(Some(&now_str)) {
