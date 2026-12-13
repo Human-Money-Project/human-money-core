@@ -216,6 +216,11 @@ fn setup_pos_fixture(dir: &Path) -> TestPoSFixture {
         .create_detached_signature_response(
             &ACTORS.male_guarantor.identity,
             &voucher,
+            &human_money_core::VoucherStandardDefinition::from_toml(
+                &standards[&voucher.voucher_standard.uuid],
+            )
+            .unwrap()
+            .0,
             detached,
             None,
             human_money_core::ContainerConfig::Cleartext,

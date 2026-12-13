@@ -220,6 +220,11 @@ fn create_anchored_voucher_for_alice(
         .create_detached_signature_response(
             &ACTORS.male_guarantor.identity,
             &voucher,
+            &human_money_core::VoucherStandardDefinition::from_toml(
+                &standards[&voucher.voucher_standard.uuid],
+            )
+            .unwrap()
+            .0,
             detached,
             None,
             human_money_core::ContainerConfig::Cleartext,
@@ -1194,10 +1199,15 @@ fn plan03_detached_signature_carries_bound_tickets_and_resends_idempotently() {
     let opened_req = bob.open_voucher_signing_request(&req_bytes, None).unwrap();
 
     // Step 1: Offline co-signing with no ticket yet -> attaches cleanly
+    let std_toml_req = &standards[&opened_req.voucher.voucher_standard.uuid];
+    let std_def_req = human_money_core::VoucherStandardDefinition::from_toml(std_toml_req)
+        .unwrap()
+        .0;
     let sig1_bytes = bob
         .create_detached_signature_response_bundle(
             &opened_req.voucher,
             "guarantor",
+            std_toml_req,
             Some("Verified offline"),
             None,
             human_money_core::ContainerConfig::Cleartext,
@@ -1231,6 +1241,7 @@ fn plan03_detached_signature_carries_bound_tickets_and_resends_idempotently() {
         bob.create_detached_signature_response_bundle_with_tickets(
             &opened_req.voucher,
             "guarantor",
+            std_toml_req,
             Some("Verified offline"),
             None,
             vec![bad_unbound.clone()],
@@ -1245,6 +1256,7 @@ fn plan03_detached_signature_carries_bound_tickets_and_resends_idempotently() {
         bob.create_detached_signature_response_bundle_with_tickets(
             &opened_req.voucher,
             "guarantor",
+            std_toml_req,
             Some("Verified offline"),
             None,
             vec![bad_sig_bound.clone()],
@@ -1259,6 +1271,7 @@ fn plan03_detached_signature_carries_bound_tickets_and_resends_idempotently() {
         bob.create_detached_signature_response_bundle_with_tickets(
             &opened_req.voucher,
             "guarantor",
+            std_toml_req,
             Some("Verified offline"),
             None,
             vec![wrong_slot_tkt.clone()],
@@ -1278,6 +1291,7 @@ fn plan03_detached_signature_carries_bound_tickets_and_resends_idempotently() {
             .create_detached_signature_response(
                 bob_ident,
                 &opened_req.voucher,
+                &std_def_req,
                 human_money_core::models::signature::DetachedSignature::new(
                     human_money_core::VoucherSignature {
                         role: "guarantor".to_string(),
@@ -1297,6 +1311,7 @@ fn plan03_detached_signature_carries_bound_tickets_and_resends_idempotently() {
             .create_detached_signature_response(
                 bob_ident,
                 &opened_req.voucher,
+                &std_def_req,
                 human_money_core::models::signature::DetachedSignature::new(
                     human_money_core::VoucherSignature {
                         role: "guarantor".to_string(),
@@ -1384,6 +1399,7 @@ fn plan03_detached_signature_carries_bound_tickets_and_resends_idempotently() {
         .create_detached_signature_response_bundle_with_tickets(
             &opened_req.voucher,
             "guarantor",
+            std_toml_req,
             Some("Verified offline"),
             None,
             vec![mk_ticket(&rogue_sk, anchor_id, Some(root_slot))],
@@ -1405,6 +1421,7 @@ fn plan03_detached_signature_carries_bound_tickets_and_resends_idempotently() {
         .create_detached_signature_response_bundle_with_tickets(
             &opened_req.voucher,
             "guarantor",
+            std_toml_req,
             Some("Verified offline"),
             None,
             vec![bound_t2.clone()],

@@ -368,7 +368,7 @@ fn test_wipe_secondary_auth_slot_preserves_integrity_and_backups_exclude_seconda
     assert!(
         matches!(
             wiped_login_err,
-            Error::Crypto(ref msg) if msg.contains("Secondary login failed")
+            Error::Storage(human_money_core::StorageError::AuthenticationFailed)
         ),
         "login_with_secondary after wipe must fail closed, got: {wiped_login_err:?}"
     );

@@ -205,14 +205,17 @@ fn api_app_service_lifecycle_with_passphrase() {
             "Recovery with mnemonic only (when passphrase was used for creation) should fail.",
         );
     assert!(
-        matches!(recovery_err, human_money_core::Error::Crypto(_)),
-        "Expected Crypto recovery failure without passphrase, got: {recovery_err:?}"
+        matches!(
+            recovery_err,
+            human_money_core::Error::Storage(human_money_core::StorageError::AuthenticationFailed)
+        ),
+        "Expected AuthenticationFailed recovery failure without passphrase, got: {recovery_err:?}"
     );
     assert!(
         recovery_err
             .to_string()
             .to_lowercase()
-            .contains("recovery failed"),
+            .contains("authentication"),
         "Unexpected recovery error message: {recovery_err}"
     );
 
@@ -307,8 +310,13 @@ fn api_app_service_password_recovery() {
         )
         .expect_err("Recovery with wrong mnemonic must fail");
     assert!(
-        matches!(wrong_recovery_err, human_money_core::Error::Crypto(ref msg) if msg.contains("Recovery failed")),
-        "Expected Recovery failed Crypto error, got: {wrong_recovery_err:?}"
+        matches!(
+            wrong_recovery_err,
+            human_money_core::Error::Storage(
+                human_money_core::StorageError::KeyDerivationFailed { .. }
+            )
+        ),
+        "Expected KeyDerivationFailed storage error, got: {wrong_recovery_err:?}"
     );
     let still_locked_err = service
         .with_wallet(|w| w.get_user_id().to_string())
@@ -345,8 +353,11 @@ fn api_app_service_password_recovery() {
         )
         .expect_err("Login with old password should fail after recovery");
     assert!(
-        matches!(old_pw_err, human_money_core::Error::Crypto(ref msg) if msg.contains("Login failed")),
-        "Expected Login failed Crypto error for old password, got: {old_pw_err:?}"
+        matches!(
+            old_pw_err,
+            human_money_core::Error::Storage(human_money_core::StorageError::AuthenticationFailed)
+        ),
+        "Expected AuthenticationFailed storage error for old password, got: {old_pw_err:?}"
     );
     assert!(
         service
@@ -393,8 +404,11 @@ fn api_app_service_password_recovery_with_passphrase() {
         )
         .expect_err("Recovery without the correct passphrase should fail");
     assert!(
-        matches!(recovery_fail_err, human_money_core::Error::Crypto(ref msg) if msg.contains("Recovery failed")),
-        "Expected Recovery failed Crypto error without passphrase, got: {recovery_fail_err:?}"
+        matches!(
+            recovery_fail_err,
+            human_money_core::Error::Storage(human_money_core::StorageError::AuthenticationFailed)
+        ),
+        "Expected AuthenticationFailed storage error without passphrase, got: {recovery_fail_err:?}"
     );
 
     // 3. Recovery WITH correct passphrase (must succeed)

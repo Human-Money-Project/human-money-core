@@ -125,6 +125,7 @@ fn endorse_via_signing_workflow(
     let response = service_victim.create_detached_signature_response_bundle(
         voucher,
         "guarantor",
+        &human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML,
         None,
         None,
         ContainerConfig::TargetDid(attacker.user_id.clone(), PrivacyMode::TrialDecryption),
@@ -165,6 +166,7 @@ fn seed_poisoned_endorsed_after_frontdoor_reject(
         .create_detached_signature_response_bundle(
             voucher,
             "guarantor",
+            &human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML,
             None,
             None,
             ContainerConfig::TargetDid(attacker.user_id.clone(), PrivacyMode::TrialDecryption),

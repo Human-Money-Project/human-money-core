@@ -558,9 +558,11 @@ fn test_k9_lock_lifecycle_drop_same_profile_relogin_and_handover() {
     assert!(
         matches!(
             err_wrong_pw,
-            Err(Error::Crypto(ref msg)) if msg.contains("Authentication failed")
+            Err(Error::Storage(
+                human_money_core::StorageError::AuthenticationFailed
+            ))
         ),
-        "Wrong password during handover must fail with Authentication failed, got {err_wrong_pw:?}"
+        "Wrong password during handover must fail with AuthenticationFailed, got {err_wrong_pw:?}"
     );
     assert!(
         lock_a.exists(),

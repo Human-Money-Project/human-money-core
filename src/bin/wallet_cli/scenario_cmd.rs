@@ -524,12 +524,28 @@ fn execute_step(
 
             // 4. Signer reviews and creates detached signature response bundle
             let endorsement_role = role.as_deref().unwrap_or("guarantor");
+            let standards_map = match standard {
+                Some(ref s) => {
+                    let std_def = ctx.resolve_standard(s, &[])?;
+                    HashMap::from([(std_def.uuid, std_def.toml_content)])
+                }
+                None => ctx.load_standards_toml_map(&[])?,
+            };
             let response_bytes = {
                 let signer_actor = get_or_unlock_actor(actors, known_actors, ctx, &signer)?;
                 let bundle = signer_actor
                     .app
                     .open_voucher_signing_request(&request_bytes, None)?;
                 let voucher_to_sign = bundle.voucher;
+                let std_toml = standards_map
+                    .get(&voucher_to_sign.voucher_standard.uuid)
+                    .cloned()
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "No voucher standard found for UUID '{}'",
+                            voucher_to_sign.voucher_standard.uuid
+                        )
+                    })?;
                 let resp_config =
                     ContainerConfig::TargetDid(creator_user_id, PrivacyMode::TrialDecryption);
 
@@ -539,6 +555,7 @@ fn execute_step(
                 signer_actor.app.create_detached_signature_response_bundle(
                     &voucher_to_sign,
                     endorsement_role,
+                    &std_toml,
                     None,
                     Some(signer_details),
                     resp_config,
@@ -547,13 +564,7 @@ fn execute_step(
             };
 
             // 5. Creator attaches detached signature
-            let standards_map = match standard {
-                Some(s) => {
-                    let std_def = ctx.resolve_standard(&s, &[])?;
-                    HashMap::from([(std_def.uuid, std_def.toml_content)])
-                }
-                None => ctx.load_standards_toml_map(&[])?,
-            };
+            let _ = standard;
 
             let creator_actor = get_or_unlock_actor(actors, known_actors, ctx, &creator)?;
             let updated_id = creator_actor.app.process_and_attach_signature(

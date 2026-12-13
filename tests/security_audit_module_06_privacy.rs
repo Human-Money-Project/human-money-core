@@ -503,6 +503,7 @@ fn sa06_04_malformed_signing_request_must_not_panic_signer() {
     let result = guarantor_wallet.create_detached_signature_response(
         guarantor,
         &empty_voucher,
+        &REGULAR_TEST_STANDARD.0,
         signature_data,
         None,
         ContainerConfig::Cleartext,
@@ -1079,6 +1080,7 @@ fn sa06_09b_detached_signature_must_rebind_container_integrity_id() {
         .create_detached_signature_response(
             bob,
             &voucher_a,
+            &REGULAR_TEST_STANDARD.0,
             sig_metadata(),
             Some(bob_details.clone()),
             ContainerConfig::TargetDid(
@@ -1091,6 +1093,7 @@ fn sa06_09b_detached_signature_must_rebind_container_integrity_id() {
         .create_detached_signature_response(
             bob,
             &voucher_b,
+            &REGULAR_TEST_STANDARD.0,
             sig_metadata(),
             Some(bob_details),
             ContainerConfig::TargetDid(

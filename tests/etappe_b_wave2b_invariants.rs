@@ -1339,6 +1339,7 @@ fn b_18_consolidation_zone_oversized_filtered_and_l1_sig_time_le_valid_until() {
         .create_detached_signature_response(
             &ACTORS.guarantor2.identity,
             &v_sig,
+            std_def,
             sig_req_data,
             None,
             human_money_core::models::secure_container::ContainerConfig::TargetDid(
@@ -1525,7 +1526,13 @@ fn c_04_login_under_3y_forward_jump_preserves_seal_ts_and_heals_vouchers_when_cl
         &active_v.creation_date,
     );
     active_v.signatures.push(gsig);
+    let std_map = freetaler_map();
     let gsig_bytes = {
+        let std_def_ft = human_money_core::VoucherStandardDefinition::from_toml(
+            &std_map[&active_v.voucher_standard.uuid],
+        )
+        .unwrap()
+        .0;
         let gw = setup_in_memory_wallet(&ACTORS.male_guarantor.identity);
         let detached = human_money_core::models::signature::DetachedSignature::new(
             active_v.signatures.last().unwrap().clone(),
@@ -1533,13 +1540,13 @@ fn c_04_login_under_3y_forward_jump_preserves_seal_ts_and_heals_vouchers_when_cl
         gw.create_detached_signature_response(
             &ACTORS.male_guarantor.identity,
             &active_v,
+            &std_def_ft,
             detached,
             None,
             human_money_core::models::secure_container::ContainerConfig::Cleartext,
         )
         .unwrap()
     };
-    let std_map = freetaler_map();
     app.process_and_attach_signature(&gsig_bytes, &std_map, None, Some(pw))
         .unwrap();
     let initial_seal_ts = FileStorage::new(dir.path().join(&profile_info.folder_name))
@@ -1632,7 +1639,10 @@ fn c_05_corrupt_witness_corrupt_sibling_restore_and_corrupt_store_delete_profile
             "test-id".to_string(),
         )
         .expect_err("#5 security: wrong password must still fail closed");
-    assert!(matches!(wrong_pw_err, Error::Crypto(_)));
+    assert!(matches!(
+        wrong_pw_err,
+        Error::Storage(human_money_core::StorageError::AuthenticationFailed)
+    ));
     app.login(&profile_a.folder_name, pw, false, "test-id".to_string())
         .expect(
             "#5: corrupt witness_proofs.enc must reset on valid login instead of locking wallet",
@@ -1665,7 +1675,10 @@ fn c_05_corrupt_witness_corrupt_sibling_restore_and_corrupt_store_delete_profile
     let wrong_del = app
         .delete_profile(&profile_a.folder_name, "wrong-password")
         .expect_err("#5 security: delete_profile must fail closed on wrong password");
-    assert!(matches!(wrong_del, Error::Crypto(_)));
+    assert!(matches!(
+        wrong_del,
+        Error::Storage(human_money_core::StorageError::AuthenticationFailed)
+    ));
     app.delete_profile(&profile_a.folder_name, pw)
         .expect("#5 INVARIANT: delete_profile with valid password must succeed even with corrupt voucher_store.enc and seal.enc");
     assert!(!sib_dir.exists());

@@ -262,17 +262,23 @@ fn mint_standard_voucher(
         &v.creation_date,
     );
     let gwallet = setup_in_memory_wallet(&g.identity);
+    let ft_map = freetaler_map();
+    let ft_std =
+        human_money_core::VoucherStandardDefinition::from_toml(&ft_map[&v.voucher_standard.uuid])
+            .unwrap()
+            .0;
     let gbytes = gwallet
         .create_detached_signature_response(
             &g.identity,
             &v,
+            &ft_std,
             human_money_core::models::signature::DetachedSignature::new(gsig),
             None,
             human_money_core::ContainerConfig::Cleartext,
         )
         .unwrap();
     let lid = app
-        .process_and_attach_signature(&gbytes, &freetaler_map(), None, Some(pw))
+        .process_and_attach_signature(&gbytes, &ft_map, None, Some(pw))
         .unwrap();
     let updated = app
         .with_wallet(|w| w.voucher_store.vouchers[&lid].voucher.clone())

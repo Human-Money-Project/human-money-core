@@ -465,6 +465,73 @@ impl Wallet {
         })
     }
 
+    /// Returns `true` when `inst` is eligible for an explicit full-balance courtesy `redeem`
+    /// directly back to the creator under the same structural guards as `transfer.rs` (`F18`).
+    pub fn can_courtesy_redeem_voucher(
+        &self,
+        local_id: &str,
+        inst: &crate::wallet::instance::VoucherInstance,
+        identity: &crate::models::profile::UserIdentity,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> bool {
+        if !matches!(
+            inst.status,
+            crate::wallet::instance::VoucherStatus::Active
+                | crate::wallet::instance::VoucherStatus::Expired
+        ) {
+            return false;
+        }
+        let now_str = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let is_expired = matches!(inst.status, crate::wallet::instance::VoucherStatus::Expired)
+            || inst.voucher.is_expired(Some(&now_str));
+        if !is_expired || inst.voucher.is_past_courtesy_redeem_grace(Some(&now_str)) {
+            return false;
+        }
+        if inst.voucher.is_to_creator(&identity.user_id) {
+            return false;
+        }
+        if inst
+            .voucher
+            .transactions
+            .iter()
+            .any(|tx| tx.t_type == "redeem" || tx.t_type == "claim")
+        {
+            return false;
+        }
+        if inst.voucher.hop_depth() >= crate::models::voucher::MAX_PATH_DEPTH {
+            return false;
+        }
+        if self.assert_no_blocking_l2_intent(local_id).is_err()
+            || self.assert_no_upstream_conflict(&inst.voucher).is_err()
+            || self
+                .find_verified_own_spend_evidence(&inst.voucher, identity)
+                .ok()
+                .flatten()
+                .is_some()
+        {
+            return false;
+        }
+        let Some(last_tx) = inst.voucher.transactions.last() else {
+            return false;
+        };
+        let Ok(last_tx_dt) = crate::services::voucher_validation::parse_rfc3339_instant(
+            &last_tx.t_time,
+            "Transaction",
+            &last_tx.t_id,
+        ) else {
+            return false;
+        };
+        if last_tx_dt.with_timezone(&chrono::Utc) > now {
+            return false;
+        }
+        let Some(amount_str) = self.resolve_last_tx_spendable_amount(identity, &inst.voucher)
+        else {
+            return false;
+        };
+        crate::services::voucher_validation::parse_canonical_decimal_amount(&amount_str)
+            .is_ok_and(|amount| amount > Decimal::ZERO)
+    }
+
     /// Aggregates the spendable balances of all active vouchers, grouped by currency/unit.
     pub fn get_total_balance_by_currency(
         &self,
@@ -1855,5 +1922,94 @@ mod block_3d2_tests {
             "6-year forward clock drift (> 5Y) MUST skip cleanup_on_login to protect valid data"
         );
         svc_6y.logout();
+    }
+
+    #[test]
+    fn f18_can_courtesy_redeem_voucher_mirrors_transfer_guards() {
+        let alice = &crate::test_utils::ACTORS.alice.identity;
+        let bob = &crate::test_utils::ACTORS.bob.identity;
+        let mut bob_wallet = crate::test_utils::setup_in_memory_wallet(bob);
+        let (std_def, std_hash) = crate::test_utils::create_custom_standard(
+            &crate::test_utils::REGULAR_TEST_STANDARD.0,
+            |s| {
+                s.immutable.issuance.additional_signatures_range = vec![0, 5];
+                s.immutable.features.privacy_mode =
+                    crate::models::voucher_standard_definition::PrivacyMode::Public;
+            },
+        );
+        let alice_wallet = crate::test_utils::setup_in_memory_wallet(alice);
+        let mut voucher = crate::test_utils::create_voucher_for_manipulation(
+            crate::NewVoucherData {
+                creator_profile: crate::models::profile::PublicProfile {
+                    id: Some(alice.user_id.clone()),
+                    ..Default::default()
+                },
+                nominal_value: crate::models::voucher::ValueDefinition {
+                    amount: "20.00".into(),
+                    ..Default::default()
+                },
+                validity_duration: Some("P1Y".into()),
+                non_redeemable_test_voucher: true,
+                ..Default::default()
+            },
+            &std_def,
+            &std_hash,
+            &alice.signing_key,
+        );
+        let eph = crate::test_utils::derive_holder_key(&voucher, &alice.signing_key);
+        let (transferred_voucher, _) = crate::Voucher::create_transaction(
+            &voucher,
+            &std_def,
+            &alice.user_id,
+            &alice.signing_key,
+            eph,
+            &bob.user_id,
+            "20.00",
+            None,
+        )
+        .unwrap();
+        voucher = transferred_voucher;
+        let lid = crate::Wallet::calculate_local_instance_id(&voucher, &bob.user_id).unwrap();
+        let inst = crate::VoucherInstance {
+            voucher: voucher.clone(),
+            status: VoucherStatus::Active,
+            local_instance_id: lid.clone(),
+        };
+        bob_wallet
+            .voucher_store
+            .vouchers
+            .insert(lid.clone(), inst.clone());
+        let vu = chrono::DateTime::parse_from_rfc3339(&voucher.valid_until)
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+
+        // Before expiry: false (not expired yet).
+        assert!(!bob_wallet.can_courtesy_redeem_voucher(
+            &lid,
+            &inst,
+            bob,
+            vu - chrono::Duration::days(1),
+        ));
+        // After expiry within grace: true!
+        assert!(bob_wallet.can_courtesy_redeem_voucher(
+            &lid,
+            &inst,
+            bob,
+            vu + chrono::Duration::days(1),
+        ));
+        // Past courtesy grace (> 90d default / > MAX): false!
+        assert!(!bob_wallet.can_courtesy_redeem_voucher(
+            &lid,
+            &inst,
+            bob,
+            vu + chrono::Duration::days(400),
+        ));
+        // Creator self: false!
+        assert!(!alice_wallet.can_courtesy_redeem_voucher(
+            &lid,
+            &inst,
+            alice,
+            vu + chrono::Duration::days(1),
+        ));
     }
 }

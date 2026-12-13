@@ -131,6 +131,7 @@ fn create_detached_sig_for_voucher(
         .create_detached_signature_response_bundle(
             &req_bundle.voucher,
             "guarantor",
+            &human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML,
             None,
             Some(signer_details),
             ContainerConfig::TargetDid(id_creator.to_string(), PrivacyMode::TrialDecryption),
@@ -1004,6 +1005,7 @@ fn test_process_and_attach_signature_selects_exact_standard_and_rolls_back_misma
         .create_detached_signature_response_bundle(
             &voucher,
             "guarantor",
+            &minuto_toml,
             None,
             Some(g1_details),
             ContainerConfig::TargetDid(creator_id, PrivacyMode::TrialDecryption),

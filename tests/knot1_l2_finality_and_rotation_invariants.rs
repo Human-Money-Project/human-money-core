@@ -204,6 +204,11 @@ fn mint_anchored_voucher_with_guarantor(
         .create_detached_signature_response(
             &guarantor.identity,
             &voucher,
+            &human_money_core::VoucherStandardDefinition::from_toml(
+                &standards[&voucher.voucher_standard.uuid],
+            )
+            .unwrap()
+            .0,
             human_money_core::models::signature::DetachedSignature::new(gsig),
             None,
             human_money_core::ContainerConfig::Cleartext,

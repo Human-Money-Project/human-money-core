@@ -781,6 +781,7 @@ mod block_3d1_tests {
             .create_detached_signature_response(
                 guarantor,
                 &v_base,
+                std_def,
                 crate::models::signature::DetachedSignature::new(sig),
                 None,
                 cfg,

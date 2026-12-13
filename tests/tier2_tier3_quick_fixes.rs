@@ -131,6 +131,7 @@ fn attach_detached_sig(
     let resp = signer.create_detached_signature_response_bundle(
         &opened.voucher,
         role,
+        &standards[&opened.voucher.voucher_standard.uuid],
         None,
         Some(signer_details),
         ContainerConfig::TargetDid(creator_id, PrivacyMode::TrialDecryption),
@@ -1110,6 +1111,7 @@ fn fix_19b3_endorsement_overview_retains_quarantined_guarantees() {
         bob.create_detached_signature_response_bundle(
             &opened.voucher,
             "guarantor",
+            &minuto_toml,
             None,
             None,
             ContainerConfig::TargetDid(alice_id, PrivacyMode::TrialDecryption),

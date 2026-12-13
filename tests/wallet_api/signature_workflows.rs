@@ -130,6 +130,7 @@ fn api_wallet_full_signature_workflow() {
         .create_detached_signature_response(
             &bob.identity,
             &voucher_from_alice,
+            minuto_standard,
             DetachedSignature::new(guarantor_metadata),
             Some(bob_details),
             ContainerConfig::TargetDid(
@@ -228,6 +229,7 @@ fn api_wallet_signature_fail_tampered_container() {
         .create_detached_signature_response(
             &bob.identity,
             &voucher,
+            &MINUTO_STANDARD.0,
             DetachedSignature::new(guarantor_metadata),
             Some(bob_details),
             ContainerConfig::TargetDid(
@@ -310,6 +312,7 @@ fn api_wallet_signature_fail_mismatched_voucher_id() {
         .create_detached_signature_response(
             &bob.identity,
             &voucher_b,
+            minuto_standard,
             DetachedSignature::new(guarantor_metadata),
             Some(bob_details),
             ContainerConfig::TargetDid(
@@ -455,6 +458,7 @@ fn api_app_service_full_signature_workflow() {
         .create_detached_signature_response_bundle(
             &voucher_to_sign,
             "notary", // Role (based on `create_additional_signature_data`)
+            &freetaler_standard_toml,
             None,
             Some(guarantor_details),
             ContainerConfig::TargetDid(
@@ -554,6 +558,7 @@ fn api_wallet_signature_roundtrip_minuto_required() {
         .create_detached_signature_response(
             &bob.identity,
             &voucher_for_signing,
+            minuto_standard,
             signature_data_enum,
             Some(bob_details),
             ContainerConfig::TargetDid(
@@ -652,6 +657,7 @@ fn attach_guarantor_signature_via_service(
         .create_detached_signature_response_bundle(
             &request_bundle.voucher,
             "guarantor",
+            &minuto_map[&request_bundle.voucher.voucher_standard.uuid],
             None,
             Some(guarantor_details),
             ContainerConfig::TargetDid(creator_id, PrivacyMode::TrialDecryption),
@@ -859,6 +865,7 @@ fn api_wallet_signature_roundtrip_silver_optional() {
         .create_detached_signature_response(
             &bob.identity,
             &voucher_for_signing,
+            freetaler_standard,
             signature_data_enum,
             None, // signer_details
             ContainerConfig::TargetDid(
@@ -979,6 +986,7 @@ fn api_app_service_symmetric_signature_workflow() {
         .create_detached_signature_response_bundle(
             &voucher_to_sign,
             "notary",
+            &freetaler_standard_toml,
             None,
             Some(guarantor_details),
             ContainerConfig::Password(container_password.to_string()),
@@ -1054,6 +1062,7 @@ fn test_remove_signature_success_incomplete_state() {
         .create_detached_signature_response(
             &bob.identity,
             &voucher_for_signing,
+            minuto_standard,
             signature_data_enum,
             None,
             ContainerConfig::TargetDid(
@@ -1105,7 +1114,10 @@ fn test_remove_signature_fails_active_state() {
     let mut alice_wallet = setup_in_memory_wallet(&alice.identity);
     let bob_wallet = setup_in_memory_wallet(&bob.identity);
     let charlie_wallet = setup_in_memory_wallet(&charlie.identity);
-    let (minuto_standard, _) = (&MINUTO_STANDARD.0, &MINUTO_STANDARD.1);
+    let (minuto_standard_custom, _) = test_utils::create_custom_standard(&MINUTO_STANDARD.0, |s| {
+        s.immutable.issuance.additional_signatures_range = vec![2, 3];
+    });
+    let minuto_standard = &minuto_standard_custom;
 
     // Create a voucher
     let voucher_id = add_voucher_to_wallet(
@@ -1143,6 +1155,7 @@ fn test_remove_signature_fails_active_state() {
             .create_detached_signature_response(
                 signer,
                 &voucher_for_signing,
+                minuto_standard,
                 signature_data_enum,
                 None,
                 ContainerConfig::TargetDid(
@@ -1185,6 +1198,7 @@ fn test_remove_signature_fails_active_state() {
         .create_detached_signature_response(
             &surplus_signer.identity,
             &voucher_for_signing,
+            minuto_standard,
             signature_data_enum,
             None,
             ContainerConfig::TargetDid(
@@ -1254,7 +1268,10 @@ fn test_remove_signature_triggers_status_downgrade() {
     let mut alice_wallet = setup_in_memory_wallet(&alice.identity);
     let bob_wallet = setup_in_memory_wallet(&bob.identity);
     let charlie_wallet = setup_in_memory_wallet(&charlie.identity);
-    let (minuto_standard, _) = (&MINUTO_STANDARD.0, &MINUTO_STANDARD.1);
+    let (minuto_standard_custom, _) = test_utils::create_custom_standard(&MINUTO_STANDARD.0, |s| {
+        s.immutable.issuance.additional_signatures_range = vec![2, 3];
+    });
+    let minuto_standard = &minuto_standard_custom;
 
     // Create a voucher
     let voucher_id = add_voucher_to_wallet(
@@ -1296,6 +1313,7 @@ fn test_remove_signature_triggers_status_downgrade() {
             .create_detached_signature_response(
                 signer,
                 &voucher_for_signing,
+                minuto_standard,
                 signature_data_enum,
                 None,
                 ContainerConfig::TargetDid(
@@ -1766,6 +1784,7 @@ fn test_per_voucher_required_signatures_incomplete_to_active_lifecycle() {
             .create_detached_signature_response_bundle(
                 &opened.voucher,
                 "guarantor",
+                &open_std_toml,
                 None,
                 None,
                 ContainerConfig::TargetDid(creator_id.clone(), PrivacyMode::TrialDecryption),
@@ -2002,6 +2021,7 @@ fn test_selective_signer_details_embeds_only_chosen_fields_without_wallet_leak()
         .create_detached_signature_response_bundle(
             &voucher,
             "guarantor",
+            &minuto_toml,
             Some("Kenne Alice persoenlich"),
             Some(selective),
             ContainerConfig::TargetDid(creator_id, PrivacyMode::TrialDecryption),

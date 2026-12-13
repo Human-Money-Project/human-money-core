@@ -231,17 +231,24 @@ fn mint_anchored_voucher(
         &v.creation_date,
     );
     let gw = setup_in_memory_wallet(&g.identity);
+    let std_map_val = stds_map();
+    let std_def_val = human_money_core::VoucherStandardDefinition::from_toml(
+        &std_map_val[&v.voucher_standard.uuid],
+    )
+    .unwrap()
+    .0;
     let bytes = gw
         .create_detached_signature_response(
             &g.identity,
             &v,
+            &std_def_val,
             DetachedSignature::new(gsig),
             None,
             human_money_core::ContainerConfig::Cleartext,
         )
         .unwrap();
     let lid = app
-        .process_and_attach_signature(&bytes, &stds_map(), None, Some(pw))
+        .process_and_attach_signature(&bytes, &std_map_val, None, Some(pw))
         .unwrap();
     let stored = app
         .with_wallet(|w| w.voucher_store.vouchers[&lid].voucher.clone())
@@ -946,6 +953,11 @@ fn w4_03a_same_device_restore_merges_monotone_sibling_facts() {
         .create_detached_signature_response(
             &ACTORS.male_guarantor.identity,
             &v_raw,
+            &human_money_core::VoucherStandardDefinition::from_toml(
+                &stds[&v_raw.voucher_standard.uuid],
+            )
+            .unwrap()
+            .0,
             DetachedSignature::new(gsig),
             None,
             human_money_core::ContainerConfig::Cleartext,

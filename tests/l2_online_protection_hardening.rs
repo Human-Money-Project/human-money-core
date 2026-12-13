@@ -230,17 +230,24 @@ fn attach_test_guarantor_sig(
     );
     let detached = human_money_core::models::signature::DetachedSignature::new(gsig);
     let gwallet = test_utils::setup_in_memory_wallet(&ACTORS.male_guarantor.identity);
+    let ft_map = freetaler_map();
+    let ft_std = human_money_core::VoucherStandardDefinition::from_toml(
+        &ft_map[&voucher.voucher_standard.uuid],
+    )
+    .unwrap()
+    .0;
     let gsig_bytes = gwallet
         .create_detached_signature_response(
             &ACTORS.male_guarantor.identity,
             voucher,
+            &ft_std,
             detached,
             None,
             human_money_core::ContainerConfig::Cleartext,
         )
         .unwrap();
     creator
-        .process_and_attach_signature(&gsig_bytes, &freetaler_map(), None, Some(pw))
+        .process_and_attach_signature(&gsig_bytes, &ft_map, None, Some(pw))
         .unwrap();
 }
 

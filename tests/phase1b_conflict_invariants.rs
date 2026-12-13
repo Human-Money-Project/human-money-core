@@ -337,6 +337,11 @@ fn mint_and_transfer_l2_pair(
         .create_detached_signature_response(
             &ACTORS.male_guarantor.identity,
             &v0,
+            &human_money_core::VoucherStandardDefinition::from_toml(
+                &standards[&v0.voucher_standard.uuid],
+            )
+            .unwrap()
+            .0,
             detached,
             None,
             human_money_core::ContainerConfig::Cleartext,

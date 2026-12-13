@@ -1537,10 +1537,12 @@ impl AppService {
     ///
     /// # Errors
     /// Fails if the signer's wallet is locked or saving fails.
+    #[allow(clippy::too_many_arguments)]
     pub fn create_detached_signature_response_bundle(
         &mut self,
         voucher_to_sign: &Voucher,
         role: &str,
+        standard_toml_content: &str,
         statement: Option<&str>,
         signer_details: Option<PublicProfile>,
         config: ContainerConfig,
@@ -1549,6 +1551,7 @@ impl AppService {
         self.create_detached_signature_response_bundle_with_tickets(
             voucher_to_sign,
             role,
+            standard_toml_content,
             statement,
             signer_details,
             Vec::new(),
@@ -1565,6 +1568,7 @@ impl AppService {
         &mut self,
         voucher_to_sign: &Voucher,
         role: &str,
+        standard_toml_content: &str,
         statement: Option<&str>,
         signer_details: Option<PublicProfile>,
         genesis_tickets: Vec<humoco_proto::GenesisTicket>,
@@ -1572,11 +1576,13 @@ impl AppService {
         password: Option<&str>,
     ) -> Result<Vec<u8>, Error> {
         self.require_access_mode(AccessMode::Full, password)?;
+        let (verified_standard, _) = VoucherStandardDefinition::from_toml(standard_toml_content)?;
         self.with_transactional_mut(password, |temp_wallet, identity, _, _| {
             use crate::services::crypto::get_hash_from_slices;
-            if let Err(e) =
-                voucher_validation::verify_signing_request_voucher_integrity(voucher_to_sign)
-            {
+            if let Err(e) = voucher_validation::validate_voucher_draft_against_standard(
+                voucher_to_sign,
+                &verified_standard,
+            ) {
                 return TransactionOutcome::Rollback(e);
             }
             // #15: Reject co-signing already-expired drafts.
@@ -1662,6 +1668,7 @@ impl AppService {
                 .create_detached_signature_response_inner(
                     identity,
                     voucher_to_sign,
+                    &verified_standard,
                     signature_data,
                     signer_details,
                     config,
@@ -1846,8 +1853,7 @@ impl AppService {
         signer_details: Option<PublicProfile>,
     ) -> Result<voucher_validation::SignatureImpact, Error> {
         let (verified_standard, _) = VoucherStandardDefinition::from_toml(standard_toml_content)?;
-        voucher_validation::verify_signing_request_voucher_integrity(voucher)?;
-        voucher_validation::verify_standard_identity(voucher, &verified_standard)?;
+        voucher_validation::validate_voucher_draft_against_standard(voucher, &verified_standard)?;
 
         let user_id = self.with_wallet(|w| w.profile.user_id.clone())?;
         let normalized_details = signer_details.and_then(PublicProfile::normalize_for_signature);

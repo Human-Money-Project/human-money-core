@@ -2675,6 +2675,7 @@ mod open_points_and_removals {
             .create_detached_signature_response_bundle(
                 &foreign_v,
                 "guarantor",
+                &human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML,
                 None,
                 None,
                 ContainerConfig::TargetDid(
@@ -3450,7 +3451,7 @@ mod open_points_and_removals {
         assert!(
             matches!(
                 login_res,
-                Err(Error::Crypto(ref m)) if m.contains("Authentication failed")
+                Err(Error::Storage(StorageError::AuthenticationFailed))
             ),
             "P2-OP-06(2): Failed password recovery must not leave new password active, got {login_res:?}"
         );

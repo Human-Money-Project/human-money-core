@@ -679,6 +679,7 @@ fn setup_endorsed_victim_for_s04_f3(
         .create_detached_signature_response_bundle(
             &phantom,
             "guarantor",
+            &human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML,
             None,
             None,
             ContainerConfig::TargetDid(minter.user_id.clone(), PrivacyMode::TrialDecryption),

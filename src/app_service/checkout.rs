@@ -320,6 +320,7 @@ impl AppService {
 
                 let mut causal_indices = Vec::with_capacity(bundle.vouchers.len());
                 let mut manifests_by_anchor: HashMap<[u8; 32], AnchorManifest> = HashMap::new();
+                let mut missing_manifest = false;
                 for voucher in &bundle.vouchers {
                     // DESIGN INTENT (not a vulnerability): Like ingress, checkout hard-blocks KnownOffender
                     // sender/creator while leaving secondary guarantor reputation as a social WoT warning.
@@ -368,34 +369,29 @@ impl AppService {
                             }
                         }
                     }
-                    let merged = best_known
-                        .ok_or_else(|| invalid("bundle missing AnchorManifest sidecar"))?;
-                    if let Some(prev) = manifests_by_anchor.get(&anchor_id) {
-                        let combined = AnchorManifest::merge_verified_locators(
-                            &anchor_id,
-                            Some(prev),
-                            Some(&merged),
-                        )
-                        .map_err(|e| invalid(&format!("conflicting AnchorManifest: {e}")))?
-                        .unwrap_or(merged);
-                        manifests_by_anchor.insert(anchor_id, combined);
+                    if let Some(merged) = best_known {
+                        if let Some(prev) = manifests_by_anchor.get(&anchor_id) {
+                            let combined = AnchorManifest::merge_verified_locators(
+                                &anchor_id,
+                                Some(prev),
+                                Some(&merged),
+                            )
+                            .map_err(|e| invalid(&format!("conflicting AnchorManifest: {e}")))?
+                            .unwrap_or(merged);
+                            manifests_by_anchor.insert(anchor_id, combined);
+                        } else {
+                            manifests_by_anchor.insert(anchor_id, merged);
+                        }
                     } else {
-                        manifests_by_anchor.insert(anchor_id, merged);
+                        missing_manifest = true;
                     }
                     causal_indices.push(crate::services::l2_causality::VoucherCausalIndex::new(
                         voucher,
                     )?);
                 }
 
-                // Validate every QuorumCertificate in the bundle against at least one voucher's anchor manifest.
-                for qc in &bundle.quorum_certificates {
-                    if !manifests_by_anchor.iter().any(|(aid, manifest)| {
-                        qc.verify_against_manifest(manifest, aid).is_ok()
-                    }) {
-                        return Err(invalid("QuorumCertificate invalid for declared committee"));
-                    }
-                }
-                // Validate every CausalOutputProof in the bundle against at least one voucher.
+                // Validate every CausalOutputProof in the bundle against at least one voucher before
+                // asking callers for any missing AnchorManifest (`F13`).
                 for (t_id, proof) in &bundle.causal_outputs {
                     let mut validated = false;
                     for causal_index in &causal_indices {
@@ -406,6 +402,21 @@ impl AppService {
                     }
                     if !validated {
                         return Err(invalid("bundle contains unknown CausalOutputProof"));
+                    }
+                }
+
+                if missing_manifest {
+                    return Err(Error::Validation(
+                        crate::error::ValidationError::MissingAnchorManifest,
+                    ));
+                }
+
+                // Validate every QuorumCertificate in the bundle against at least one voucher's anchor manifest.
+                for qc in &bundle.quorum_certificates {
+                    if !manifests_by_anchor.iter().any(|(aid, manifest)| {
+                        qc.verify_against_manifest(manifest, aid).is_ok()
+                    }) {
+                        return Err(invalid("QuorumCertificate invalid for declared committee"));
                     }
                 }
 
@@ -1462,6 +1473,7 @@ mod tests {
             .create_detached_signature_response_bundle(
                 voucher,
                 "guarantor",
+                &fix.standards[&voucher.voucher_standard.uuid],
                 None,
                 Some(g_details),
                 crate::models::secure_container::ContainerConfig::TargetDid(
@@ -3195,6 +3207,121 @@ mod tests {
         assert!(
             remaining,
             "M3: clock drift must prevent begin_multi_checkout_purchase from pruning stored purchases"
+        );
+    }
+
+    #[test]
+    fn f13_multi_checkout_reports_known_offender_before_missing_manifest() {
+        let mut fix = checkout_fixture();
+        let bundle_bytes_0 = create_anchored_bundle(&mut fix);
+        let bundle_bytes_1 = create_anchored_bundle(&mut fix);
+
+        // Open both real distinct bundles on receiver, combine them so Voucher 0 has no local
+        // or sidecar manifest and Voucher 1 lists Charlie as creator.
+        fix.receiver
+            .with_transactional_mut(Some(fix.receiver_pw), |wallet, _, _, _| {
+                wallet.profile.l2_anchor_manifests.clear();
+                TransactionOutcome::Commit(())
+            })
+            .unwrap();
+        let mut opened = fix
+            .receiver
+            .with_unlocked_ref(|_, id, _| {
+                crate::services::bundle_processor::open_and_verify_bundle(id, &bundle_bytes_0)
+            })
+            .unwrap();
+        let opened_1 = fix
+            .receiver
+            .with_unlocked_ref(|_, id, _| {
+                crate::services::bundle_processor::open_and_verify_bundle(id, &bundle_bytes_1)
+            })
+            .unwrap();
+        let mut v1 = opened_1.vouchers[0].clone();
+        v1.creator_profile.id = Some(ACTORS.charlie.user_id.clone());
+        opened.vouchers.push(v1);
+        for (k, v) in opened_1.causal_outputs {
+            opened.causal_outputs.insert(k, v);
+        }
+        opened.anchor_manifests.clear();
+        opened.bundle_id = String::new();
+        opened.sender_signature = String::new();
+        opened.bundle_id = crate::services::crypto::get_hash(
+            crate::services::utils::to_canonical_json(&opened).unwrap(),
+        );
+        {
+            let sig = crate::services::crypto::sign_ed25519_domain(
+                &fix.sender.get_unlocked_for_test().1.signing_key,
+                crate::services::crypto::SIG_DOMAIN_BUNDLE,
+                opened.bundle_id.as_bytes(),
+            );
+            opened.sender_signature = bs58::encode(sig.to_bytes()).into_string();
+        }
+
+        let raw_json = serde_json::to_vec(&opened).unwrap();
+        let resealed = crate::models::secure_container::SecureContainer::seal(
+            &fix.sender.get_unlocked_for_test().1.clone(),
+            &crate::models::secure_container::ContainerConfig::TargetDid(
+                fix.receiver_id.clone(),
+                crate::models::secure_container::PrivacyMode::TrialDecryption,
+            ),
+            &raw_json,
+            crate::models::secure_container::PayloadType::TransactionBundle,
+        )
+        .unwrap();
+        let tampered_bytes = serde_json::to_vec(&resealed).unwrap();
+
+        let err_missing = fix
+            .receiver
+            .begin_multi_checkout_purchase(
+                "p-missing",
+                &tampered_bytes,
+                1_800_000_000_000,
+                Some(fix.receiver_pw),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err_missing,
+                Error::Validation(crate::error::ValidationError::MissingAnchorManifest)
+            ),
+            "clean missing-manifest bundle must yield MissingAnchorManifest, got: {err_missing:?}"
+        );
+
+        // Now mark Charlie (creator of Voucher 1) as KnownOffender while Alice (sender) stays clean:
+        // Voucher 0's missing manifest MUST NOT mask Voucher 1's KnownOffender!
+        let proof = crate::test_utils::make_conflicting_fingerprint_pair(
+            &ACTORS.charlie.identity.signing_key,
+            999,
+            1,
+            2,
+        );
+        let ds_proof = fix
+            .receiver
+            .with_wallet_and_identity(|w, id| {
+                w.verify_and_create_proof(id, &proof, None)
+                    .unwrap()
+                    .unwrap()
+            })
+            .unwrap();
+        fix.receiver
+            .import_proof(ds_proof, Some(fix.receiver_pw))
+            .unwrap();
+        let err_off = fix
+            .receiver
+            .begin_multi_checkout_purchase(
+                "p-off",
+                &tampered_bytes,
+                1_800_000_000_000,
+                Some(fix.receiver_pw),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err_off,
+                Error::KnownOffenderTransactionBlocked { ref id, .. }
+                    if id == &ACTORS.charlie.user_id
+            ),
+            "KnownOffender on Voucher 1 must preempt MissingAnchorManifest on Voucher 0, got: {err_off:?}"
         );
     }
 }

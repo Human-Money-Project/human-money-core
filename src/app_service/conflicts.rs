@@ -787,6 +787,7 @@ mod tests {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn mk_test_receipt(
         sk: &ed25519_dalek::SigningKey,
         aid: &[u8; 32],

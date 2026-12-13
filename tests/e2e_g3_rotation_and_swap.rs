@@ -197,6 +197,7 @@ fn attach_guarantor(
         .create_detached_signature_response_bundle(
             &opened_req.voucher,
             "guarantor",
+            &standards[&opened_req.voucher.voucher_standard.uuid],
             None,
             None,
             human_money_core::models::secure_container::ContainerConfig::TargetDid(

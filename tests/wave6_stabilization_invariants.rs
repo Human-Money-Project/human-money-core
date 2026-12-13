@@ -1326,7 +1326,12 @@ fn w6_13a_c_non_sealed_login_cleanup_preserves_seal_and_recovery_clears_secondar
     app.logout();
     let pin_after = app.login_with_secondary(&folder.folder_name, pin, false, "test-id".into());
     assert!(
-        matches!(pin_after, Err(Error::Crypto(ref m)) if m.contains("Secondary login failed")),
+        matches!(
+            pin_after,
+            Err(Error::Storage(
+                human_money_core::StorageError::AuthenticationFailed
+            ))
+        ),
         "#13c: PIN slot must be wiped after recovery commit: {pin_after:?}"
     );
     drop(time_2y);
@@ -1364,7 +1369,8 @@ fn w6_14b_expired_detached_signature_clamps_active_to_expired() {
     let sig_bundle = bob
         .create_detached_signature_response_bundle(
             &v,
-            "notary",
+            "guarantor",
+            &REGULAR_TEST_STANDARD_TOML,
             None,
             None,
             ContainerConfig::TargetDid(uid, Default::default()),

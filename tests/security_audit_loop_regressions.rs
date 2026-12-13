@@ -2234,6 +2234,7 @@ fn setup_guarantor_claim_bundle(
         .create_detached_signature_response_bundle(
             &v_init,
             "guarantor",
+            &standards[&v_init.voucher_standard.uuid],
             None,
             Some(charlie_details),
             ContainerConfig::TargetDid(alice_id, PrivacyMode::TrialDecryption),

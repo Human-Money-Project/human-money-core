@@ -34,11 +34,8 @@ fn s07_f1_corrupt_seal_fails_closed_on_login() {
 
     let res = svc.login(&prof.folder_name, PW, false, "test-id".to_string());
     assert!(
-        matches!(
-            res,
-            Err(Error::Crypto(ref msg)) if msg.contains("Data is corrupted or has an invalid format")
-        ),
-        "corrupt seal.enc must fail closed on login with wrapped format error, got: {res:?}"
+        matches!(res, Err(Error::Storage(StorageError::InvalidFormat(_)))),
+        "corrupt seal.enc must fail closed on login with typed format error, got: {res:?}"
     );
 }
 

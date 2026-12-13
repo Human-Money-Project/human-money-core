@@ -469,6 +469,10 @@ pub enum ValidationError {
         valid_until: String,
         tx_time: String,
     },
+
+    /// A voucher's Layer-2 `AnchorManifest` sidecar is missing from both the bundle and local store.
+    #[error("bundle missing AnchorManifest sidecar")]
+    MissingAnchorManifest,
 }
 
 impl From<GetPubkeyError> for ValidationError {

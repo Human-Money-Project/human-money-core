@@ -247,14 +247,19 @@ impl AppService {
     }
 
     /// Returns Core's conservative Law-4 cleanup timestamp (`min(now_utc, last_seal_timestamp)`)
-    /// in Unix seconds, or `None` if locked or if clock drift has been detected (`#4` systemic guard).
-    pub fn conservative_cleanup_now_secs(&mut self) -> Option<u64> {
+    /// as a UTC `DateTime`, or `None` if locked or if clock drift has been detected (`F19`).
+    pub fn conservative_cleanup_now_utc(&mut self) -> Option<chrono::DateTime<chrono::Utc>> {
         match &mut self.state {
-            AppState::Unlocked { wallet, .. } => wallet
-                .conservative_cleanup_now()
-                .map(|dt| dt.timestamp().max(0) as u64),
+            AppState::Unlocked { wallet, .. } => wallet.conservative_cleanup_now(),
             AppState::Locked => None,
         }
+    }
+
+    /// Returns Core's conservative Law-4 cleanup timestamp (`min(now_utc, last_seal_timestamp)`)
+    /// in Unix seconds, or `None` if locked or if clock drift has been detected (`#4` systemic guard).
+    pub fn conservative_cleanup_now_secs(&mut self) -> Option<u64> {
+        self.conservative_cleanup_now_utc()
+            .map(|dt| dt.timestamp().max(0) as u64)
     }
 
     /// Explicitly confirms a forward system-clock advance (e.g. wallet dormant >5 years or >90d
@@ -580,15 +585,10 @@ impl AppService {
         // Recover interrupted wallet transactions (including password-rotation journals)
         // BEFORE deriving the session key from on-disk `profile.enc`.
         storage.recover_wallet_transaction(&AuthMethod::Password(password))?;
-        let derived_pk = zeroize::Zeroizing::new(
-            storage
-                .derive_key_for_session(password)
-                .map_err(|e| Error::Crypto(format!("Login failed (check password): {}", e)))?,
-        );
+        let derived_pk = zeroize::Zeroizing::new(storage.derive_key_for_session(password)?);
         let auth = AuthMethod::SessionKey(*derived_pk);
 
-        let (mut wallet, identity) = Wallet::load(&storage, &auth, local_instance_id.clone())
-            .map_err(|e| Error::Crypto(format!("Login failed (check password): {}", e)))?;
+        let (mut wallet, identity) = Wallet::load(&storage, &auth, local_instance_id.clone())?;
 
         // --- WALLET SEAL: Load seal and verify RAW state hash & loaded wallet state ---
         let own_seal =
@@ -709,13 +709,8 @@ impl AppService {
         storage.recover_wallet_transaction(auth_method)?;
 
         // 1. Load the wallet with the recovery credential (opens the "second lock").
-        let (mut wallet, identity) = Wallet::load(&storage, auth_method, local_instance_id.clone())
-            .map_err(|e| {
-                Error::Crypto(format!(
-                    "Recovery failed (check mnemonic phrase and passphrase): {}",
-                    e
-                ))
-            })?;
+        let (mut wallet, identity) =
+            Wallet::load(&storage, auth_method, local_instance_id.clone())?;
 
         if let Some(exp) = expected_user_id
             && identity.user_id != exp
@@ -1192,16 +1187,12 @@ impl AppService {
 
         let mut storage = FileStorage::new(profile_path);
         let mut login_guard = crate::storage::WalletLockGuard::new(&storage)?;
-        let derived_sk = zeroize::Zeroizing::new(
-            storage
-                .derive_secondary_key_for_session(secondary_secret)
-                .map_err(|e| Error::Crypto(format!("Secondary login failed: {}", e)))?,
-        );
+        let derived_sk =
+            zeroize::Zeroizing::new(storage.derive_secondary_key_for_session(secondary_secret)?);
         let auth = AuthMethod::SecondarySessionKey(*derived_sk);
         storage.recover_wallet_transaction(&auth)?;
 
-        let (mut wallet, identity) = Wallet::load(&storage, &auth, local_instance_id.clone())
-            .map_err(|e| Error::Crypto(format!("Secondary login failed: {}", e)))?;
+        let (mut wallet, identity) = Wallet::load(&storage, &auth, local_instance_id.clone())?;
 
         let own_seal =
             Self::verify_seal_on_login_with_auth(&storage, &auth, &local_instance_id, &wallet)?;
@@ -1598,12 +1589,10 @@ impl AppService {
         storage.recover_wallet_transaction(&auth)?;
 
         // 1. Load and verify wallet & existing seal fail-closed BEFORE any mutations.
-        let (mut wallet, identity) = Wallet::load(&storage, &auth, local_instance_id.clone())
-            .map_err(|e| Error::Crypto(format!("Loading for handover failed: {}", e)))?;
+        let (mut wallet, identity) = Wallet::load(&storage, &auth, local_instance_id.clone())?;
 
         let old_record = storage
-            .load_seal(&auth)
-            .map_err(|e| Error::Crypto(format!("Loading seal for handover failed: {}", e)))?
+            .load_seal(&auth)?
             .ok_or(Error::RequiresSealRecovery)?;
         self.assert_no_newer_same_identity_sibling(folder_name, &identity, &old_record.seal)?;
         if old_record.is_locked() {
@@ -1785,12 +1774,7 @@ impl AppService {
 
         // 2. Verify password against encrypted profile container only (#5: allow deleting a
         // profile whose non-profile wallet files are corrupt while remaining fail-closed on auth).
-        let _ = storage.load_profile_user_id(&auth).map_err(|e| {
-            Error::Crypto(format!(
-                "Password verification failed (check password): {}",
-                e
-            ))
-        })?;
+        let _ = storage.load_profile_user_id(&auth)?;
 
         // 3. Remove profile from the index (profiles.json) atomically under the index lock.
         self.with_profiles_index_lock(|| {
@@ -2028,9 +2012,7 @@ impl AppService {
         let auth = AuthMethod::Password(password);
 
         // Decrypt only `profile.enc` to verify credentials and obtain the identity ID (#5).
-        storage
-            .load_profile_user_id(&auth)
-            .map_err(|e| Error::Crypto(format!("Password verification failed: {}", e)))
+        storage.load_profile_user_id(&auth).map_err(Into::into)
     }
 
     /// Loads the event history of the wallet (BFF query).
@@ -2380,8 +2362,11 @@ mod tests {
             .login_with_secondary(&folder, "sec-pin-wrong", true, device_id)
             .expect_err("wrong secondary credential must fail closed");
         assert!(
-            matches!(&err, Error::Crypto(msg) if msg.contains("Secondary login failed")),
-            "Expected Secondary login failed Crypto error, got: {err:?}"
+            matches!(
+                &err,
+                Error::Storage(crate::StorageError::AuthenticationFailed)
+            ),
+            "Expected typed AuthenticationFailed storage error, got: {err:?}"
         );
         assert!(matches!(app.state, AppState::Locked));
     }
@@ -2823,5 +2808,29 @@ mod tests {
             profiles.iter().any(|p| p.folder_name == bob_folder),
             "foreign profile must remain in profiles.json"
         );
+    }
+
+    #[test]
+    fn f19_conservative_cleanup_now_utc_clamps_to_seal_and_blocks_drift() {
+        let dir = tempdir().unwrap();
+        let pw = "pw-f19";
+        let t0 = crate::services::utils::now_utc();
+        let (mut app, folder) = setup_service_with_profile(dir.path(), &ACTORS.alice, "F19", pw);
+        let seal_ts = app.with_wallet(|w| w.last_seal_timestamp).unwrap().unwrap();
+        let cleanup_dt = app
+            .conservative_cleanup_now_utc()
+            .expect("unlocked clean wallet must yield conservative cleanup utc");
+        assert!(cleanup_dt >= seal_ts.min(t0));
+
+        app.with_transactional_mut(Some(pw), |w, _, _, _| {
+            w.clock_drift_detected = true;
+            crate::app_service::TransactionOutcome::Commit(())
+        })
+        .unwrap();
+        assert!(
+            app.conservative_cleanup_now_utc().is_none(),
+            "F19: clock drift must suppress conservative_cleanup_now_utc"
+        );
+        let _ = folder;
     }
 }

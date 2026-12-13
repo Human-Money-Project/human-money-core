@@ -74,6 +74,7 @@ fn attach_detached_sig(
         .create_detached_signature_response_bundle(
             voucher,
             role,
+            &standards_map[&voucher.voucher_standard.uuid],
             statement,
             Some(signer_details),
             ContainerConfig::TargetDid(creator_uid, PrivacyMode::TrialDecryption),
@@ -260,6 +261,7 @@ fn endorsed_archive_stores_own_signature_and_statement() {
     bob.create_detached_signature_response_bundle(
         &v,
         "guarantor",
+        &REGULAR_TEST_STANDARD_TOML,
         Some("  Ref-B-42 "),
         Some(bob_details),
         ContainerConfig::TargetDid(alice_uid, PrivacyMode::TrialDecryption),

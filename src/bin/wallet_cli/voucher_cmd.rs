@@ -256,6 +256,10 @@ pub enum SignCommand {
         /// Optional container decryption password for opening the request.
         #[arg(long)]
         container_password: Option<String>,
+
+        /// Extra standard files to load and verify alongside discovered standards.
+        #[arg(long)]
+        standard_file: Vec<PathBuf>,
     },
 
     /// Attach a received detached signature container to a local voucher.
@@ -845,6 +849,7 @@ pub fn handle_sign(ctx: &CliContext, cmd: SignCommand) -> Result<()> {
             include_details,
             cleartext,
             container_password,
+            standard_file,
         } => {
             let (mut app, profile_info, pwd) = ctx.unlock_profile(&profile)?;
             let req_bytes = fs::read(&input)
@@ -856,6 +861,8 @@ pub fn handle_sign(ctx: &CliContext, cmd: SignCommand) -> Result<()> {
                     format!("Failed to open signing request from '{}'", input.display())
                 })?;
             let voucher = bundle.voucher;
+            let loaded_std =
+                ctx.resolve_standard(&voucher.voucher_standard.uuid, &standard_file)?;
 
             let creator_did = voucher
                 .creator_profile
@@ -885,6 +892,7 @@ pub fn handle_sign(ctx: &CliContext, cmd: SignCommand) -> Result<()> {
                 .create_detached_signature_response_bundle(
                     &voucher,
                     &role,
+                    &loaded_std.toml_content,
                     statement.as_deref(),
                     signer_details,
                     config,
@@ -1421,6 +1429,7 @@ mod tests {
                 .create_detached_signature_response(
                     &human_money_core::test_utils::ACTORS.male_guarantor.identity,
                     &v,
+                    &human_money_core::test_utils::REGULAR_TEST_STANDARD.0,
                     human_money_core::models::signature::DetachedSignature::new(gsig),
                     None,
                     human_money_core::ContainerConfig::Cleartext,

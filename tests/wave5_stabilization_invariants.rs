@@ -204,6 +204,11 @@ fn mint_voucher_on_app_with(
         .create_detached_signature_response(
             &g.identity,
             &v,
+            &human_money_core::VoucherStandardDefinition::from_toml(
+                &stds[&v.voucher_standard.uuid],
+            )
+            .unwrap()
+            .0,
             DetachedSignature::new(gsig),
             None,
             ContainerConfig::Cleartext,

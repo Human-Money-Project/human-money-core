@@ -1509,6 +1509,7 @@ mod tests {
             .create_detached_signature_response_bundle(
                 &v_init,
                 "guarantor",
+                &standards[&v_init.voucher_standard.uuid],
                 None,
                 Some(guarantor_details),
                 crate::models::secure_container::ContainerConfig::TargetDid(

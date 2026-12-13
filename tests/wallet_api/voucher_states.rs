@@ -177,6 +177,7 @@ fn test_detached_signature_reception_in_process_bundle() {
         .create_detached_signature_response(
             guarantor1,
             &voucher,
+            standard,
             sig1_data,
             Some(human_money_core::models::profile::PublicProfile {
                 gender: Some("1".to_string()),
@@ -229,6 +230,7 @@ fn test_detached_signature_reception_in_process_bundle() {
         .create_detached_signature_response(
             guarantor2,
             &voucher_with_g1,
+            standard,
             sig2_data,
             Some(human_money_core::models::profile::PublicProfile {
                 gender: Some("2".to_string()),

@@ -14,19 +14,12 @@ pub use pipeline::{StandardRegistry, ValidationPipeline};
 pub use rules::*;
 pub use signatures::*;
 
-/// Validates the common structural and business-rule aspects of a voucher
-/// (Nominal, Hash, Anti-Spoofing, Date Logic, Validity Duration, Transaction
-/// Types, Rules, Signatures, Privacy Mode, Transactions).
-///
-/// This is the shared kernel extracted for deduplication between
-/// [`validate_voucher_against_standard`] and
-/// [`pipeline::ValidationPipeline::step1_standard_and_nominal`].
-/// It deliberately excludes standard-identity checks (UUID/hash binding),
-/// which are handled separately by the caller (different verification contexts).
-pub fn validate_voucher_structure(
-    voucher: &Voucher,
+/// Validates the structural, cryptographic, and standard-parameter invariants of a voucher
+/// before activation-time custom rules and minimum signature counts are checked.
+pub fn validate_voucher_structure_pre_activation<'a>(
+    voucher: &'a Voucher,
     standard: &VoucherStandardDefinition,
-) -> Result<(), VoucherCoreError> {
+) -> Result<(u32, std::collections::HashMap<&'a str, usize>), VoucherCoreError> {
     identity::verify_nominal_value(voucher, standard)?;
     identity::verify_standard_name(voucher, standard)?;
     identity::verify_voucher_hash(voucher)?;
@@ -61,8 +54,24 @@ pub fn validate_voucher_structure(
     let privacy_mode = &standard.immutable.features.privacy_mode;
     chain::validate_privacy_mode(voucher, privacy_mode)?;
     chain::verify_transactions(voucher, standard)?;
+    signatures::verify_attached_signatures_and_bounds(voucher, standard)
+}
+
+/// Validates the common structural and business-rule aspects of a voucher
+/// (Nominal, Hash, Anti-Spoofing, Date Logic, Validity Duration, Transaction
+/// Types, Rules, Signatures, Privacy Mode, Transactions).
+///
+/// This is the shared kernel extracted for deduplication between
+/// [`validate_voucher_against_standard`] and
+/// [`pipeline::ValidationPipeline::step1_standard_and_nominal`].
+/// It deliberately excludes standard-identity checks (UUID/hash binding),
+/// which are handled separately by the caller (different verification contexts).
+pub fn validate_voucher_structure(
+    voucher: &Voucher,
+    standard: &VoucherStandardDefinition,
+) -> Result<(), VoucherCoreError> {
     let (additional_sig_count, role_counts) =
-        signatures::verify_attached_signatures_and_bounds(voucher, standard)?;
+        validate_voucher_structure_pre_activation(voucher, standard)?;
 
     let failing_rules = rules::get_failing_custom_rules(voucher, standard)?;
     if !failing_rules.is_empty() {
@@ -76,6 +85,23 @@ pub fn validate_voucher_structure(
         &role_counts,
     )?;
     Ok(())
+}
+
+/// Validates an uncirculated voucher draft against its `VoucherStandardDefinition`
+/// prior to guarantor/co-signer endorsement (`F03`).
+pub fn validate_voucher_draft_against_standard(
+    voucher: &Voucher,
+    standard: &VoucherStandardDefinition,
+) -> Result<(), VoucherCoreError> {
+    if voucher.transactions.is_empty() {
+        return Err(ValidationError::VoucherHasNoTransactions.into());
+    }
+    if voucher.transactions.len() != 1 {
+        return Err(VoucherCoreError::VoucherAlreadyInCirculation);
+    }
+    identity::verify_standard_identity(voucher, standard)?;
+    let _ = validate_voucher_structure_pre_activation(voucher, standard)?;
+    signatures::verify_draft_freshness(voucher)
 }
 
 /// Main function for validating a voucher against its standard.

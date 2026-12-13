@@ -436,7 +436,7 @@ fn test_recovery_rejects_mismatched_expected_user_id() {
     assert!(
         matches!(
             err2,
-            Error::Crypto(ref msg) if msg.contains("Invalid password or recovery identity")
+            Error::Storage(human_money_core::StorageError::AuthenticationFailed)
         ),
         "mismatched mnemonic must fail recovery authentication, got: {err2:?}"
     );

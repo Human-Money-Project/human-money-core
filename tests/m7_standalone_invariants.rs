@@ -504,6 +504,7 @@ fn m7c_guarantor_claim_stages_l2_intent_under_input_local_instance_id() {
         .create_detached_signature_response_bundle(
             &cur_v,
             "guarantor",
+            &stds[&cur_v.voucher_standard.uuid],
             None,
             Some(PublicProfile {
                 first_name: Some("Guarantor".into()),

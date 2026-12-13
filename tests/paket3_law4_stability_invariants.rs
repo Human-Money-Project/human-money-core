@@ -199,6 +199,7 @@ fn setup_active_guarantor_fixture() -> GuarantorFixture {
         .create_detached_signature_response_bundle(
             &v,
             "guarantor",
+            &std_toml,
             None,
             None,
             ContainerConfig::TargetDid(alice_id.clone(), PrivacyMode::TrialDecryption),
@@ -550,6 +551,7 @@ fn law4_08_detached_signature_rejects_future_and_post_expiry_timestamps() {
         .create_detached_signature_response_bundle(
             &v,
             "guarantor",
+            &std_toml,
             None,
             None,
             ContainerConfig::TargetDid(alice_id.clone(), PrivacyMode::TrialDecryption),
@@ -575,6 +577,7 @@ fn law4_08_detached_signature_rejects_future_and_post_expiry_timestamps() {
         .create_detached_signature_response_bundle(
             &v,
             "guarantor",
+            &std_toml,
             None,
             None,
             ContainerConfig::TargetDid(alice_id.clone(), PrivacyMode::TrialDecryption),
@@ -623,6 +626,7 @@ fn law4_08_detached_signature_rejects_future_and_post_expiry_timestamps() {
         .create_detached_signature_response_bundle(
             &v,
             "guarantor",
+            &std_toml,
             None,
             None,
             ContainerConfig::TargetDid(alice_id, PrivacyMode::TrialDecryption),
@@ -658,6 +662,7 @@ fn law4_08_background_policy_rejects_new_signature_on_active_while_manual_import
         .create_detached_signature_response_bundle(
             &active_v,
             "guarantor",
+            &fx.stds[&active_v.voucher_standard.uuid],
             None,
             None,
             ContainerConfig::TargetDid(fx.alice_id.clone(), PrivacyMode::TrialDecryption),
@@ -1203,8 +1208,11 @@ fn law4_17_password_change_and_reset_cryptographically_invalidate_quick_pin() {
             "restored .secondary_auth.json must fail cryptographically after change_password",
         );
     assert!(
-        matches!(err_change, Error::Crypto(_)),
-        "expected Error::Crypto after change_password, got: {err_change:?}"
+        matches!(
+            err_change,
+            Error::Storage(human_money_core::StorageError::AuthenticationFailed)
+        ),
+        "expected StorageError::AuthenticationFailed after change_password, got: {err_change:?}"
     );
 
     // 2. Re-enable Quick-PIN under `pw2`, steal new file, then run `reset_local_password_with_mnemonic`.
@@ -1234,8 +1242,11 @@ fn law4_17_password_change_and_reset_cryptographically_invalidate_quick_pin() {
             "restored .secondary_auth.json must fail cryptographically after reset_password",
         );
     assert!(
-        matches!(err_reset, Error::Crypto(_)),
-        "expected Error::Crypto after reset_password, got: {err_reset:?}"
+        matches!(
+            err_reset,
+            Error::Storage(human_money_core::StorageError::AuthenticationFailed)
+        ),
+        "expected StorageError::AuthenticationFailed after reset_password, got: {err_reset:?}"
     );
 }
 

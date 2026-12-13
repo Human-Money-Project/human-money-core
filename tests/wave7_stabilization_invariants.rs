@@ -246,7 +246,7 @@ fn w7_01b_blocks_guarantor_removal_on_anchored_voucher() {
 
     let (_m, _, aid, _) = mk_anchored_3(&mut alice, pw, b"w7-01b", 21, retain_q);
     let (anchored_v, anchored_lid) = mint_voucher(&mut alice, pw, Some(aid), "50");
-    let g_sig_anchored = create_guarantor_signature_with_time(
+    let g_sig_incomplete = create_guarantor_signature_with_time(
         &anchored_v,
         bob_id,
         "Bob",
@@ -254,13 +254,29 @@ fn w7_01b_blocks_guarantor_removal_on_anchored_voucher() {
         "1",
         &anchored_v.transactions[0].t_time,
     );
-    let g_id_2 = g_sig_anchored.signature_id.clone();
+    let g_id_incomplete = g_sig_incomplete.signature_id.clone();
+    let g_sig_active = create_guarantor_signature_with_time(
+        &anchored_v,
+        &ACTORS.charlie.identity,
+        "Charlie",
+        "guarantor",
+        "1",
+        &anchored_v.transactions[0].t_time,
+    );
+    let g_id_active = g_sig_active.signature_id.clone();
+
     let err = {
         let w = alice.get_wallet_mut().unwrap();
         let inst = w.voucher_store.vouchers.get_mut(&anchored_lid).unwrap();
         inst.status = VoucherStatus::Incomplete { reasons: vec![] };
-        inst.voucher.signatures.push(g_sig_anchored);
-        w.remove_signature(&alice_id, &anchored_lid, &g_id_2)
+        inst.voucher.signatures.push(g_sig_incomplete);
+        w.remove_signature(&alice_id, &anchored_lid, &g_id_incomplete)
+            .expect("F01: incomplete L2-anchored draft must still allow guarantor removal (#7)");
+
+        let inst = w.voucher_store.vouchers.get_mut(&anchored_lid).unwrap();
+        inst.status = VoucherStatus::Active;
+        inst.voucher.signatures.push(g_sig_active);
+        w.remove_signature(&alice_id, &anchored_lid, &g_id_active)
             .unwrap_err()
     };
     assert!(
@@ -268,7 +284,7 @@ fn w7_01b_blocks_guarantor_removal_on_anchored_voucher() {
             err,
             VoucherCoreError::Validation(ValidationError::SecurityViolation(_))
         ),
-        "#1b must forbid guarantor removal on L2-anchored voucher, got: {err:?}"
+        "#1b must forbid guarantor removal once L2-anchored voucher is Active, got: {err:?}"
     );
 }
 
@@ -632,7 +648,13 @@ fn w7_06_07_recovery_fails_closed_and_handover_rotates_salt_and_wipes_pin() {
             Some(&uid),
         )
         .unwrap_err();
-    assert!(matches!(rec_err, Error::Crypto(_)));
+    assert!(
+        matches!(
+            rec_err,
+            Error::Storage(human_money_core::StorageError::StateConflict(_))
+        ),
+        "corrupt vouchers.enc recovery must fail closed with StateConflict, got: {rec_err:?}"
+    );
     std::fs::write(prof_dir.join("vouchers.enc"), orig_vouchers).unwrap();
 
     app.handover_to_this_device(&folder, pw, "dev-handover".into())
@@ -650,7 +672,10 @@ fn w7_06_07_recovery_fails_closed_and_handover_rotates_salt_and_wipes_pin() {
     let pin_err = app
         .login_with_secondary(&folder, "654321", false, "dev-handover".into())
         .unwrap_err();
-    assert!(matches!(pin_err, Error::Crypto(_)));
+    assert!(matches!(
+        pin_err,
+        Error::Storage(human_money_core::StorageError::AuthenticationFailed)
+    ));
 
     // Replay pre-handover `.secondary_auth.json` against the rekeyed `profile.enc`: HKDF salt rotation
     // must still cryptographically reject the stolen/replayed Quick-PIN slot.
@@ -658,7 +683,10 @@ fn w7_06_07_recovery_fails_closed_and_handover_rotates_salt_and_wipes_pin() {
     let replay_err = app
         .login_with_secondary(&folder, "654321", false, "dev-handover".into())
         .unwrap_err();
-    assert!(matches!(replay_err, Error::Crypto(_)));
+    assert!(matches!(
+        replay_err,
+        Error::Storage(human_money_core::StorageError::AuthenticationFailed)
+    ));
 }
 
 // ---------------------------------------------------------------------------
@@ -909,6 +937,7 @@ fn w7_13_14_rejects_nonpositive_validity_and_auto_redeems_post_expiry_to_creator
     bob.create_detached_signature_response_bundle(
         &expired_req_v,
         "guarantor",
+        &stds[&expired_req_v.voucher_standard.uuid],
         None,
         None,
         human_money_core::models::secure_container::ContainerConfig::TargetDid(
@@ -929,6 +958,7 @@ fn w7_13_14_rejects_nonpositive_validity_and_auto_redeems_post_expiry_to_creator
         .create_detached_signature_response_bundle(
             &expired_req_v,
             "guarantor",
+            &stds[&expired_req_v.voucher_standard.uuid],
             None,
             None,
             human_money_core::models::secure_container::ContainerConfig::TargetDid(

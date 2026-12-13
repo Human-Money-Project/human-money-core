@@ -263,6 +263,11 @@ fn mint_anchored_active_voucher_on_app(
         .create_detached_signature_response(
             &ACTORS.male_guarantor.identity,
             &v,
+            &human_money_core::VoucherStandardDefinition::from_toml(
+                &stds[&v.voucher_standard.uuid],
+            )
+            .unwrap()
+            .0,
             detached,
             None,
             human_money_core::ContainerConfig::Cleartext,

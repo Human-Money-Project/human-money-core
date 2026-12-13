@@ -235,8 +235,13 @@ pub(crate) fn verify_signing_request_voucher_integrity(
         .into());
     }
 
-    // #13: Centralize signing-request expiry and far-future timestamp checks here once structural
-    // and cryptographic checks succeed.
+    verify_draft_freshness(voucher)?;
+
+    Ok(())
+}
+
+/// Checks signing-request expiry and far-future timestamp bounds (`#13`).
+pub(crate) fn verify_draft_freshness(voucher: &Voucher) -> Result<(), VoucherCoreError> {
     if voucher.is_expired(None) {
         return Err(VoucherCoreError::VoucherNotActive(
             crate::wallet::instance::VoucherStatus::Expired,
@@ -247,11 +252,13 @@ pub(crate) fn verify_signing_request_voucher_integrity(
         "Voucher",
         &voucher.voucher_id,
     )?;
-    crate::services::utils::verify_not_far_in_future(
-        &init_tx.t_time,
-        "Initial Transaction",
-        &init_tx.t_id,
-    )?;
+    if let Some(init_tx) = voucher.transactions.first() {
+        crate::services::utils::verify_not_far_in_future(
+            &init_tx.t_time,
+            "Initial Transaction",
+            &init_tx.t_id,
+        )?;
+    }
     for signature_obj in &voucher.signatures {
         crate::services::utils::verify_not_far_in_future(
             &signature_obj.signature_time,
@@ -259,7 +266,6 @@ pub(crate) fn verify_signing_request_voucher_integrity(
             &signature_obj.signature_id,
         )?;
     }
-
     Ok(())
 }
 

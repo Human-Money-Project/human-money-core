@@ -145,6 +145,7 @@ fn setup_minuto_held_by_bob(base: chrono::DateTime<Utc>, clock: &MockTimeGuard) 
             .create_detached_signature_response_bundle(
                 &v_draft,
                 "guarantor",
+                &stds[&v_draft.voucher_standard.uuid],
                 None,
                 Some(PublicProfile {
                     first_name: Some(name.into()),
@@ -582,6 +583,7 @@ fn w8_13c_offline_cosign_is_idempotent_and_rejects_already_attached_signer() {
         .create_detached_signature_response_bundle(
             &v_draft,
             "guarantor",
+            &stds[&v_draft.voucher_standard.uuid],
             None,
             g1_profile.clone(),
             ContainerConfig::TargetDid(alice_id.clone(), PrivacyMode::TrialDecryption),
@@ -592,6 +594,7 @@ fn w8_13c_offline_cosign_is_idempotent_and_rejects_already_attached_signer() {
         .create_detached_signature_response_bundle(
             &v_draft,
             "guarantor",
+            &stds[&v_draft.voucher_standard.uuid],
             None,
             g1_profile,
             ContainerConfig::TargetDid(alice_id, PrivacyMode::TrialDecryption),
@@ -624,6 +627,7 @@ fn w8_13c_offline_cosign_is_idempotent_and_rejects_already_attached_signer() {
         .create_detached_signature_response_bundle(
             &v_with_g1,
             "guarantor",
+            &stds[&v_with_g1.voucher_standard.uuid],
             None,
             None,
             ContainerConfig::Cleartext,
@@ -806,7 +810,10 @@ fn w8_06_secondary_auth_salt_rekey_invalidates_stolen_slot_and_preserves_full_se
     let err1 = app
         .login_with_secondary(&profile.folder_name, "111111", false, "test-id".into())
         .unwrap_err();
-    assert!(matches!(err1, Error::Crypto(_)));
+    assert!(matches!(
+        err1,
+        Error::Storage(human_money_core::StorageError::AuthenticationFailed)
+    ));
 
     // Positive baseline: slot 2 logs in as ReceiveOnly.
     std::fs::write(wallet_dir.join(".secondary_auth.json"), &stolen_slot_2).unwrap();
@@ -829,7 +836,10 @@ fn w8_06_secondary_auth_salt_rekey_invalidates_stolen_slot_and_preserves_full_se
     let err2 = app
         .login_with_secondary(&profile.folder_name, "222222", false, "test-id".into())
         .unwrap_err();
-    assert!(matches!(err2, Error::Crypto(_)));
+    assert!(matches!(
+        err2,
+        Error::Storage(human_money_core::StorageError::AuthenticationFailed)
+    ));
 }
 
 #[test]

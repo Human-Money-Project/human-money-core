@@ -139,6 +139,7 @@ impl Wallet {
         &self,
         identity: &UserIdentity,
         voucher_to_sign: &Voucher,
+        standard: &crate::models::voucher_standard_definition::VoucherStandardDefinition,
         signature_data: DetachedSignature,
         signer_details: Option<crate::models::profile::PublicProfile>,
         config: ContainerConfig,
@@ -146,6 +147,7 @@ impl Wallet {
         let (bytes, _) = self.create_detached_signature_response_inner(
             identity,
             voucher_to_sign,
+            standard,
             signature_data,
             signer_details,
             config,
@@ -194,10 +196,12 @@ impl Wallet {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn create_detached_signature_response_inner(
         &self,
         identity: &UserIdentity,
         voucher_to_sign: &Voucher,
+        standard: &crate::models::voucher_standard_definition::VoucherStandardDefinition,
         signature_data: DetachedSignature,
         signer_details: Option<crate::models::profile::PublicProfile>,
         config: ContainerConfig,
@@ -207,9 +211,51 @@ impl Wallet {
         if let Some(creator_id) = voucher_to_sign.creator_profile.id.as_deref() {
             self.assert_not_known_offender(creator_id)?;
         }
-        crate::services::voucher_validation::verify_signing_request_voucher_integrity(
+        crate::services::voucher_validation::validate_voucher_draft_against_standard(
             voucher_to_sign,
+            standard,
         )?;
+        if !standard
+            .immutable
+            .issuance
+            .allowed_signature_roles
+            .iter()
+            .any(|allowed| allowed == &signature_data.signature.role)
+        {
+            return Err(VoucherCoreError::Validation(
+                ValidationError::DisallowedSignatureRole {
+                    role: signature_data.signature.role.clone(),
+                },
+            ));
+        }
+        if existing_sig.is_none() {
+            let additional_sig_count = voucher_to_sign
+                .signatures
+                .iter()
+                .filter(|s| s.role != "creator")
+                .count();
+            let max_sigs = *standard
+                .immutable
+                .issuance
+                .additional_signatures_range
+                .get(1)
+                .unwrap_or(&0);
+            if additional_sig_count >= max_sigs as usize {
+                return Err(VoucherCoreError::Validation(
+                    ValidationError::CountOutOfBounds {
+                        field: "additional_signatures".to_string(),
+                        min: *standard
+                            .immutable
+                            .issuance
+                            .additional_signatures_range
+                            .first()
+                            .unwrap_or(&0),
+                        max: max_sigs,
+                        found: additional_sig_count + 1,
+                    },
+                ));
+            }
+        }
         if voucher_to_sign.is_to_creator(&identity.user_id) {
             return Err(ValidationError::DuplicateIdentityDetected {
                 signer_id: identity.user_id.clone(),
@@ -720,9 +766,11 @@ impl Wallet {
             return Err(VoucherCoreError::CannotRemoveCreatorSignature);
         }
         // #1b: L2 committee co-signer seats and L1 liability are anchored together in `layer2_anchor`.
-        // Allowing post-hoc guarantor stripping on an anchored voucher decouples L1 liability from
-        // the frozen L2 committee without invalidating `voucher_id`.
-        if instance.voucher.layer2_anchor.is_some()
+        // Removing a guarantor from an already activated (`Active`+) voucher decouples L1 liability from
+        // the frozen L2 committee without invalidating `voucher_id`, while uncirculated `Incomplete`
+        // drafts still permit guarantor swaps (#7 / F01).
+        if !matches!(instance.status, VoucherStatus::Incomplete { .. })
+            && instance.voucher.layer2_anchor.is_some()
             && crate::models::signature::KnownSignatureRole::parse(&signature_to_remove.role)
                 == Some(crate::models::signature::KnownSignatureRole::Guarantor)
         {
@@ -839,7 +887,14 @@ mod tests {
         let valid_ticket = sign_ticket(anchor_id, root_slot, 7);
         let detached = make_guarantor_detached(vec![valid_ticket]);
         let container_bytes = bob_wallet
-            .create_detached_signature_response(bob, &voucher, detached, None, cfg.clone())
+            .create_detached_signature_response(
+                bob,
+                &voucher,
+                &MINUTO_STANDARD.0,
+                detached,
+                None,
+                cfg.clone(),
+            )
             .unwrap();
         alice_wallet
             .process_and_attach_signature(alice, &container_bytes, None)
@@ -856,7 +911,14 @@ mod tests {
                 .collect(),
         );
         let err = bob_wallet
-            .create_detached_signature_response(bob, &voucher, too_many, None, cfg.clone())
+            .create_detached_signature_response(
+                bob,
+                &voucher,
+                &MINUTO_STANDARD.0,
+                too_many,
+                None,
+                cfg.clone(),
+            )
             .unwrap_err();
         assert!(
             matches!(
@@ -870,7 +932,14 @@ mod tests {
         let dup_ticket = sign_ticket(anchor_id, root_slot, 9);
         let dup = make_guarantor_detached(vec![dup_ticket.clone(), dup_ticket]);
         let err_dup = bob_wallet
-            .create_detached_signature_response(bob, &voucher, dup, None, cfg.clone())
+            .create_detached_signature_response(
+                bob,
+                &voucher,
+                &MINUTO_STANDARD.0,
+                dup,
+                None,
+                cfg.clone(),
+            )
             .unwrap_err();
         assert!(
             matches!(
@@ -919,7 +988,14 @@ mod tests {
 
         let detached = make_guarantor_detached(vec![sign_ticket(anchor_id, root_slot, 1)]);
         let container_bytes = bob_wallet
-            .create_detached_signature_response(bob, &voucher, detached, None, cfg)
+            .create_detached_signature_response(
+                bob,
+                &voucher,
+                &MINUTO_STANDARD.0,
+                detached,
+                None,
+                cfg,
+            )
             .unwrap();
 
         // Now mark Bob (detached signer) as a KnownOffender in Alice's wallet BEFORE attaching.
@@ -954,5 +1030,148 @@ mod tests {
             ),
             "KnownOffender detached signer must be rejected, got: {err:?} (expected proof {proof_id})"
         );
+    }
+
+    #[test]
+    fn f03_detached_signature_enforces_role_and_max_sigs_except_idempotent_resend() {
+        let dir = tempfile::tempdir().unwrap();
+        let pw = "pw-f03";
+        let (mut alice, _) =
+            crate::test_utils::setup_service_with_profile(dir.path(), &ACTORS.alice, "Alice", pw);
+        let (mut bob, _) =
+            crate::test_utils::setup_service_with_profile(dir.path(), &ACTORS.bob, "Bob", pw);
+        let (charlie, _) = crate::test_utils::setup_service_with_profile(
+            dir.path(),
+            &ACTORS.charlie,
+            "Charlie",
+            pw,
+        );
+        let alice_uid = alice.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+        let (capped_std, _capped_hash) =
+            crate::test_utils::create_custom_standard(&MINUTO_STANDARD.0, |s| {
+                s.immutable.issuance.allowed_signature_roles = vec!["guarantor".to_string()];
+                s.immutable.issuance.additional_signatures_range = vec![1, 1];
+            });
+        let capped_toml = toml::to_string(&capped_std).unwrap();
+        let draft = alice
+            .create_new_voucher(
+                &capped_toml,
+                NewVoucherData {
+                    creator_profile: crate::models::profile::PublicProfile {
+                        id: Some(alice_uid.clone()),
+                        first_name: Some("Alice".into()),
+                        ..Default::default()
+                    },
+                    nominal_value: ValueDefinition {
+                        unit: capped_std.immutable.blueprint.unit.clone(),
+                        amount: "60".into(),
+                        ..Default::default()
+                    },
+                    validity_duration: Some("P3Y".into()),
+                    non_redeemable_test_voucher: true,
+                    ..Default::default()
+                },
+                Some(pw),
+            )
+            .unwrap();
+
+        let role_err = bob
+            .create_detached_signature_response_bundle(
+                &draft,
+                "notary",
+                &capped_toml,
+                None,
+                None,
+                ContainerConfig::Cleartext,
+                Some(pw),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            role_err,
+            Error::Validation(ValidationError::DisallowedSignatureRole { ref role }) if role == "notary"
+        ));
+
+        let anchor_id = [0x44u8; 32];
+        let mut anchored_draft = alice
+            .create_new_voucher(
+                &capped_toml,
+                NewVoucherData {
+                    layer2_anchor: Some(anchor_id),
+                    validity_duration: Some("P3Y".into()),
+                    non_redeemable_test_voucher: true,
+                    creator_profile: crate::models::profile::PublicProfile {
+                        id: Some(alice_uid.clone()),
+                        first_name: Some("Alice".into()),
+                        ..Default::default()
+                    },
+                    nominal_value: ValueDefinition {
+                        unit: capped_std.immutable.blueprint.unit.clone(),
+                        amount: "60".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                Some(pw),
+            )
+            .unwrap();
+        let init_ds = crate::services::crypto::decode_bs58_fixed::<32>(
+            &anchored_draft.transactions[0].t_id,
+            "t_id",
+        )
+        .unwrap();
+        let root_slot = humoco_proto::derive_slot(&anchor_id, &init_ds);
+        let bob_bundle = bob
+            .create_detached_signature_response_bundle(
+                &anchored_draft,
+                "guarantor",
+                &capped_toml,
+                None,
+                None,
+                ContainerConfig::Cleartext,
+                Some(pw),
+            )
+            .unwrap();
+        let bob_sig: DetachedSignature = serde_json::from_slice(
+            &crate::models::secure_container::SecureContainer::from_json_bytes(&bob_bundle)
+                .unwrap()
+                .open(Some(&ACTORS.alice.identity), None)
+                .unwrap(),
+        )
+        .unwrap();
+        anchored_draft.signatures.push(bob_sig.signature);
+
+        let max_err = charlie
+            .get_unlocked_for_test()
+            .0
+            .create_detached_signature_response(
+                &ACTORS.charlie.identity,
+                &anchored_draft,
+                &capped_std,
+                make_guarantor_detached(vec![]),
+                None,
+                ContainerConfig::Cleartext,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            max_err,
+            Error::Validation(ValidationError::CountOutOfBounds {
+                ref field,
+                max: 1,
+                found: 2,
+                ..
+            }) if field == "additional_signatures"
+        ));
+
+        bob.create_detached_signature_response_bundle_with_tickets(
+            &anchored_draft,
+            "guarantor",
+            &capped_toml,
+            None,
+            None,
+            vec![sign_ticket(anchor_id, root_slot, 3)],
+            ContainerConfig::Cleartext,
+            Some(pw),
+        )
+        .expect("idempotent re-delivery by existing signer at max_sigs must still succeed");
     }
 }

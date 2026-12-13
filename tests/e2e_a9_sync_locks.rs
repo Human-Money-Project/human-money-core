@@ -438,6 +438,11 @@ async fn setup_committee_and_voucher(
             .create_detached_signature_response(
                 &ACTORS.male_guarantor.identity,
                 &voucher,
+                &human_money_core::VoucherStandardDefinition::from_toml(
+                    &standards[&voucher.voucher_standard.uuid],
+                )
+                .unwrap()
+                .0,
                 detached,
                 None,
                 human_money_core::ContainerConfig::Cleartext,
@@ -1345,6 +1350,11 @@ async fn a9_scenario_4_lying_server_equivocation_proof() {
         .create_detached_signature_response(
             &ACTORS.male_guarantor.identity,
             &v,
+            &human_money_core::VoucherStandardDefinition::from_toml(
+                &standards[&v.voucher_standard.uuid],
+            )
+            .unwrap()
+            .0,
             detached,
             None,
             human_money_core::ContainerConfig::Cleartext,
