@@ -1811,14 +1811,27 @@ impl AppService {
         })?;
 
         // 4. Physically delete directory while holding lock (Windows drops handle before dir removal).
+        Self::remove_profile_directory(&profile_path, wallet_lock)?;
+
+        if was_active {
+            self.state = AppState::Locked;
+        }
+
+        Ok(())
+    }
+
+    fn remove_profile_directory(
+        profile_path: &Path,
+        wallet_lock: WalletLockGuard,
+    ) -> Result<(), Error> {
         #[cfg(not(windows))]
         {
-            fs::remove_dir_all(&profile_path).map_err(Error::from)?;
+            fs::remove_dir_all(profile_path).map_err(Error::from)?;
             drop(wallet_lock);
         }
         #[cfg(windows)]
         {
-            for entry in fs::read_dir(&profile_path).map_err(Error::from)? {
+            for entry in fs::read_dir(profile_path).map_err(Error::from)? {
                 let entry = entry.map_err(Error::from)?;
                 if entry.file_name() == ".wallet.transaction.lock" {
                     continue;
@@ -1831,14 +1844,117 @@ impl AppService {
                 }
             }
             drop(wallet_lock);
-            fs::remove_dir_all(&profile_path).map_err(Error::from)?;
+            fs::remove_dir_all(profile_path).map_err(Error::from)?;
         }
-
-        if was_active {
-            self.state = AppState::Locked;
-        }
-
         Ok(())
+    }
+
+    /// Replaces `old_folder` in `profiles.json` with the currently active `Full` profile after
+    /// acquiring `WalletLockGuard` on `old_folder` and cryptographically verifying ownership via its
+    /// `WalletSeal` or `StorageIntegrityRecord` signature (`F24`). Adopts `old_folder`'s display
+    /// name when not taken by another profile and deletes `old_folder` from disk.
+    pub fn replace_profile_with_active(&self, old_folder: &str) -> Result<String, Error> {
+        Self::validate_profile_folder_name(old_folder)?;
+        let (identity, base_access_mode) = match &self.state {
+            AppState::Unlocked {
+                identity,
+                base_access_mode,
+                ..
+            } => (identity, *base_access_mode),
+            AppState::Locked => return Err(Error::WalletLocked),
+        };
+        if base_access_mode != AccessMode::Full {
+            return Err(Error::App(crate::error::AppError::InsufficientAccessMode {
+                required: AccessMode::Full.as_str().to_string(),
+                current: base_access_mode.as_str().to_string(),
+            }));
+        }
+        let new_folder = self.active_profile_folder_name()?;
+
+        if old_folder == new_folder {
+            let name = self
+                .list_profiles()?
+                .into_iter()
+                .find(|p| p.folder_name == new_folder)
+                .map(|p| p.profile_name)
+                .unwrap_or(new_folder);
+            return Ok(name);
+        }
+
+        let old_dir = self.base_storage_path.join(old_folder);
+        if !old_dir.exists() {
+            return Err(Error::ProfileNotFound(
+                "Profile directory not found.".to_string(),
+            ));
+        }
+
+        let old_storage = FileStorage::new(old_dir.clone());
+        let old_wallet_lock = WalletLockGuard::new(&old_storage)?;
+        let old_seal_opt = old_storage
+            .load_seal(&AuthMethod::RecoveryIdentity(identity))
+            .ok()
+            .flatten();
+        if old_seal_opt
+            .as_ref()
+            .is_some_and(|rec| rec.seal.payload.user_id != identity.user_id)
+        {
+            return Err(Error::ValidationFailed(format!(
+                "Refusing to replace folder '{}': sealed user_id belongs to a different profile.",
+                old_folder
+            )));
+        }
+        let seal_matches =
+            old_seal_opt.is_some_and(|rec| rec.seal.payload.user_id == identity.user_id);
+        let integrity_matches = old_storage
+            .load_integrity()
+            .ok()
+            .flatten()
+            .is_some_and(|ir| ir.verify_signature(&identity.user_id).unwrap_or(false));
+        if !(seal_matches || integrity_matches) {
+            return Err(Error::ValidationFailed(format!(
+                "Refusing to replace folder '{}': cryptographic ownership could not be verified.",
+                old_folder
+            )));
+        }
+
+        let final_name = self.with_profiles_index_lock(|| {
+            let mut profiles = self.list_profiles()?;
+            let clean_old_name = profiles
+                .iter()
+                .find(|p| p.folder_name == old_folder)
+                .map(|p| p.profile_name.clone());
+            let old_len = profiles.len();
+            profiles.retain(|p| p.folder_name != old_folder);
+            if profiles.len() == old_len {
+                return Err(Error::ProfileNotFound(
+                    "Profile not found in index.".to_string(),
+                ));
+            }
+            let mut final_name = profiles
+                .iter()
+                .find(|p| p.folder_name == new_folder)
+                .map(|p| p.profile_name.clone())
+                .unwrap_or_else(|| new_folder.clone());
+            if let Some(old_name) = clean_old_name {
+                let name_taken_by_other = profiles
+                    .iter()
+                    .any(|p| p.folder_name != new_folder && p.profile_name == old_name);
+                if !name_taken_by_other
+                    && let Some(new_entry) =
+                        profiles.iter_mut().find(|p| p.folder_name == new_folder)
+                {
+                    new_entry.profile_name = old_name.clone();
+                    final_name = old_name;
+                }
+            }
+            let updated_index = serde_json::to_string_pretty(&profiles)?;
+            FileStorage::new(self.base_storage_path.clone())
+                .write_atomic(PROFILES_INDEX_FILE, updated_index.as_bytes())?;
+            Ok(final_name)
+        })?;
+
+        Self::remove_profile_directory(&old_dir, old_wallet_lock)?;
+        Ok(final_name)
     }
 
     /// Renames a local profile display name in `profiles.json` without changing its
@@ -2617,6 +2733,95 @@ mod tests {
         assert_eq!(
             disk_witness_count, 1,
             "M1: non-sealed witness_proofs on disk must NOT be modified when lifecycle tx aborts before commit"
+        );
+    }
+
+    #[test]
+    fn replace_profile_with_active_replaces_same_identity_and_adopts_display_name() {
+        let dir = tempdir().unwrap();
+        let old_pw = "pw-replace-old";
+        let new_pw = "pw-replace-new";
+        let (mut old_app, _) =
+            setup_service_with_profile(dir.path(), &ACTORS.alice, "Alice Original", old_pw);
+        let old_folder = old_app.active_profile_folder_name().unwrap();
+        let backup = old_app
+            .create_differential_backup(
+                None,
+                crate::models::backup::BackupProtection::MnemonicOnly,
+                Some(old_pw),
+            )
+            .unwrap();
+        drop(old_app);
+
+        // Restore into a second folder for the same identity with a different local password.
+        let mut new_app = AppService::new(dir.path()).unwrap();
+        let outcome = new_app
+            .restore_backup(
+                &backup.encrypted_manifest_bytes,
+                &backup.put_blobs,
+                crate::models::backup::BackupRestoreCredentials::Mnemonic {
+                    phrase: &ACTORS.alice.mnemonic,
+                    passphrase: None,
+                    language: crate::MnemonicLanguage::English,
+                },
+                new_pw,
+                "device-replace-test".to_string(),
+            )
+            .unwrap();
+        let new_folder = outcome.folder_name;
+        assert_ne!(old_folder, new_folder);
+        assert!(dir.path().join(&old_folder).exists());
+
+        let adopted_name = new_app.replace_profile_with_active(&old_folder).unwrap();
+        assert_eq!(adopted_name, "Alice Original");
+        assert!(
+            !dir.path().join(&old_folder).exists(),
+            "old folder must be deleted from disk"
+        );
+        assert!(
+            dir.path().join(&new_folder).exists(),
+            "new folder must remain intact"
+        );
+        let profiles = new_app.list_profiles().unwrap();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].folder_name, new_folder);
+        assert_eq!(profiles[0].profile_name, "Alice Original");
+    }
+
+    #[test]
+    fn replace_profile_with_active_rejects_foreign_profile_even_without_metadata() {
+        let dir = tempdir().unwrap();
+        let alice_pw = "pw-alice";
+        let bob_pw = "pw-bob";
+        let (alice_app, _) =
+            setup_service_with_profile(dir.path(), &ACTORS.alice, "Alice Primary", alice_pw);
+
+        let (bob_app, _) =
+            setup_service_with_profile(dir.path(), &ACTORS.bob, "Bob Foreign", bob_pw);
+        let bob_folder = bob_app.active_profile_folder_name().unwrap();
+        drop(bob_app);
+
+        // Remove plaintext metadata so only cryptographic seal / integrity protects Bob's folder.
+        let meta_path = dir.path().join(&bob_folder).join("profile_metadata.json");
+        if meta_path.exists() {
+            fs::remove_file(&meta_path).unwrap();
+        }
+
+        let err = alice_app
+            .replace_profile_with_active(&bob_folder)
+            .expect_err("foreign profile folder must be rejected");
+        assert!(
+            matches!(err, Error::ValidationFailed(_)),
+            "expected ValidationFailed, got {err:?}"
+        );
+        assert!(
+            dir.path().join(&bob_folder).exists(),
+            "foreign folder must not be deleted"
+        );
+        let profiles = alice_app.list_profiles().unwrap();
+        assert!(
+            profiles.iter().any(|p| p.folder_name == bob_folder),
+            "foreign profile must remain in profiles.json"
         );
     }
 }
