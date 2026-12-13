@@ -32,6 +32,8 @@ pub const BUILTIN_FREETALER_V1_TOML: &str =
     include_str!("../../voucher_standards/freetaler_v1/standard.toml");
 /// Current canonical schema version for `standard.toml` (`VoucherStandardDefinition`).
 pub const CURRENT_STANDARD_SCHEMA_VERSION: u32 = 1;
+/// Maximum allowed `standard.toml` byte size (1 MiB) before TOML deserialization.
+pub const MAX_STANDARD_TOML_BYTES: usize = 1024 * 1024;
 
 fn is_valid_bcp47_short_tag(tag: &str) -> bool {
     let bytes = tag.as_bytes();
@@ -349,6 +351,15 @@ impl VoucherStandardDefinition {
         toml_str: &str,
         pinned_issuer_id: Option<&str>,
     ) -> Result<(Self, String), VoucherCoreError> {
+        if toml_str.len() > MAX_STANDARD_TOML_BYTES {
+            return Err(VoucherCoreError::Standard(
+                StandardDefinitionError::InvalidFormat(format!(
+                    "standard TOML exceeds maximum size ({} > {} bytes)",
+                    toml_str.len(),
+                    MAX_STANDARD_TOML_BYTES
+                )),
+            ));
+        }
         let standard: VoucherStandardDefinition = match toml::from_str(toml_str) {
             Ok(std) => std,
             Err(orig_err) => {
@@ -809,5 +820,56 @@ impl VoucherStandardDefinition {
             .custom_rules
             .get(rule_id)
             .map(|r| r.message.as_str())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_from_toml_enforces_max_standard_toml_bytes() {
+        // Positive baseline: built-in Minuto standard parses cleanly.
+        let (baseline, baseline_hash) =
+            VoucherStandardDefinition::from_toml(BUILTIN_MINUTO_V1_TOML)
+                .expect("builtin standard TOML must parse");
+        assert!(!baseline_hash.is_empty());
+
+        // Exact boundary: pad with trailing spaces/comments up to MAX_STANDARD_TOML_BYTES.
+        let mut exact_toml = BUILTIN_MINUTO_V1_TOML.to_string();
+        assert!(exact_toml.len() < MAX_STANDARD_TOML_BYTES);
+        exact_toml.push_str(&" ".repeat(MAX_STANDARD_TOML_BYTES - exact_toml.len()));
+        assert_eq!(exact_toml.len(), MAX_STANDARD_TOML_BYTES);
+        let (exact_std, exact_hash) = VoucherStandardDefinition::from_toml(&exact_toml)
+            .expect("standard TOML at exact MAX_STANDARD_TOML_BYTES boundary must parse");
+        assert_eq!(
+            exact_std.immutable.identity.uuid,
+            baseline.immutable.identity.uuid
+        );
+        assert_eq!(exact_hash, baseline_hash);
+
+        // Exceeding MAX_STANDARD_TOML_BYTES by 1 byte must fail before TOML parsing.
+        let mut oversized = exact_toml;
+        oversized.push(' ');
+        assert_eq!(oversized.len(), MAX_STANDARD_TOML_BYTES + 1);
+        for res in [
+            VoucherStandardDefinition::from_toml(&oversized),
+            VoucherStandardDefinition::from_toml_with_issuer_pin(
+                &oversized,
+                Some(&baseline.immutable.identity.issuer_id),
+            ),
+        ] {
+            let err = res.expect_err("oversized standard TOML must be rejected");
+            assert!(
+                matches!(
+                    err,
+                    VoucherCoreError::Standard(StandardDefinitionError::InvalidFormat(ref msg))
+                        if msg.contains("exceeds maximum size")
+                            && msg.contains(&(MAX_STANDARD_TOML_BYTES + 1).to_string())
+                ),
+                "expected StandardDefinitionError::InvalidFormat size error, got: {:?}",
+                err
+            );
+        }
     }
 }

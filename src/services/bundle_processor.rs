@@ -388,10 +388,8 @@ fn bundle_contains_anonymous_chain(bundle: &TransactionBundle) -> bool {
 /// Maximum allowed decrypted `TransactionBundle` JSON payload size (2 MiB).
 pub const MAX_DECRYPTED_BUNDLE_BYTES: usize = 2 * 1024 * 1024;
 
-/// Maximum allowed `SecureContainer` size (3 MiB) to prevent OOM on
-/// unauthenticated `from_slice` before integrity verification while accommodating
-/// Base64url expansion of `MAX_DECRYPTED_BUNDLE_BYTES`.
-pub const MAX_CONTAINER_BYTES: usize = 3 * 1024 * 1024;
+/// Maximum allowed `SecureContainer` size (3 MiB), re-exported from [`crate::models::secure_container`].
+pub use crate::models::secure_container::MAX_CONTAINER_BYTES;
 
 /// Returns `true` iff live offline gossip (`forwarded_fingerprints` / `quarantine_pairs`) may travel
 /// in this bundle: non-empty voucher list with zero test vouchers (`#9`).
@@ -403,17 +401,6 @@ pub fn open_and_verify_bundle(
     identity: &UserIdentity,
     container_bytes: &[u8],
 ) -> Result<TransactionBundle, VoucherCoreError> {
-    // SECURITY (AUDIT-00-WILDCARD-24): Reject oversized containers before
-    // deserialization to prevent OOM DoS via unauthenticated from_slice.
-    if container_bytes.len() > MAX_CONTAINER_BYTES {
-        return Err(VoucherCoreError::Validation(
-            crate::error::ValidationError::InvalidTransaction(format!(
-                "Container exceeds maximum size ({} > {} bytes)",
-                container_bytes.len(),
-                MAX_CONTAINER_BYTES
-            )),
-        ));
-    }
     let container = SecureContainer::from_json_bytes(container_bytes)?;
 
     if container.c != PayloadType::TransactionBundle {

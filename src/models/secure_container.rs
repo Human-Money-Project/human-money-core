@@ -24,6 +24,10 @@ use zeroize::Zeroize;
 pub const MAX_RECIPIENTS: usize = 256;
 /// Maximum total recipients in the JWE envelope (256 target recipients + 1 sender double-key-wrapping slot).
 pub const MAX_RECIPIENT_SLOTS: usize = MAX_RECIPIENTS + 1;
+/// Maximum allowed `SecureContainer` size (3 MiB) to prevent OOM on
+/// unauthenticated `from_slice` before integrity verification while accommodating
+/// Base64url expansion of `MAX_DECRYPTED_BUNDLE_BYTES`.
+pub const MAX_CONTAINER_BYTES: usize = 3 * 1024 * 1024;
 /// Current canonical schema version for `SecureContainer` envelopes.
 pub const CURRENT_CONTAINER_SCHEMA_VERSION: u32 = 1;
 
@@ -238,6 +242,15 @@ pub struct SecureContainer {
 impl SecureContainer {
     /// Deserializes a `SecureContainer` from JSON bytes with explicit schema version checking.
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, VoucherCoreError> {
+        if bytes.len() > MAX_CONTAINER_BYTES {
+            return Err(VoucherCoreError::Validation(
+                crate::error::ValidationError::InvalidTransaction(format!(
+                    "Container exceeds maximum size ({} > {} bytes)",
+                    bytes.len(),
+                    MAX_CONTAINER_BYTES
+                )),
+            ));
+        }
         crate::services::utils::deserialize_versioned_json(
             bytes,
             "secure_container",
@@ -1144,5 +1157,61 @@ mod tests {
             container_256.open(Some(&unauth), None),
             Err(VoucherCoreError::NotAnIntendedRecipient)
         ));
+    }
+
+    #[test]
+    fn test_from_json_bytes_enforces_max_container_bytes() {
+        use crate::error::ValidationError;
+        use crate::services::crypto::{create_user_id, generate_ed25519_keypair_for_tests};
+
+        let (sender_pub, sender_sk) =
+            generate_ed25519_keypair_for_tests(Some("max_container_bytes_sender"));
+        let sender_did = create_user_id(&sender_pub).unwrap();
+        let sender = UserIdentity {
+            user_id: sender_did,
+            signing_key: sender_sk,
+            public_key: sender_pub,
+            mnemonic_entropy: None,
+            mnemonic_language: None,
+            has_bip39_passphrase: false,
+        };
+
+        let container = SecureContainer::seal(
+            &sender,
+            &ContainerConfig::Cleartext,
+            b"{}",
+            PayloadType::TrustAssertion,
+        )
+        .expect("baseline seal must succeed");
+        let mut valid_bytes = serde_json::to_vec(&container).expect("serialize container");
+        assert!(valid_bytes.len() < MAX_CONTAINER_BYTES);
+
+        // Positive baseline: valid container <= MAX_CONTAINER_BYTES parses cleanly.
+        let parsed = SecureContainer::from_json_bytes(&valid_bytes)
+            .expect("valid container below limit must parse");
+        assert_eq!(parsed.i, container.i);
+
+        // Exact boundary: padding JSON with trailing whitespace up to MAX_CONTAINER_BYTES must succeed.
+        valid_bytes.resize(MAX_CONTAINER_BYTES, b' ');
+        let parsed_exact = SecureContainer::from_json_bytes(&valid_bytes)
+            .expect("container at exact MAX_CONTAINER_BYTES boundary must parse");
+        assert_eq!(parsed_exact.i, container.i);
+
+        // Exceeding MAX_CONTAINER_BYTES by 1 byte must fail before JSON deserialization.
+        let mut oversized = valid_bytes;
+        oversized.push(b' ');
+        assert_eq!(oversized.len(), MAX_CONTAINER_BYTES + 1);
+        let err = SecureContainer::from_json_bytes(&oversized)
+            .expect_err("oversized container must be rejected");
+        assert!(
+            matches!(
+                err,
+                VoucherCoreError::Validation(ValidationError::InvalidTransaction(ref msg))
+                    if msg.contains("Container exceeds maximum size")
+                        && msg.contains(&(MAX_CONTAINER_BYTES + 1).to_string())
+            ),
+            "expected InvalidTransaction size error, got: {:?}",
+            err
+        );
     }
 }

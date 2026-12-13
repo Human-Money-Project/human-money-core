@@ -200,8 +200,7 @@ fn test_evaluate_bundle_checkout_retention_and_lucke03_creator_isolation() {
 
     let init = &voucher.transactions[0];
     let del_ms =
-        crate::services::utils::parse_timestamp_ms(init.deletable_at.as_deref().unwrap())
-            .unwrap();
+        crate::services::utils::parse_timestamp_ms(init.deletable_at.as_deref().unwrap()).unwrap();
     assert!(quarter_of_timestamp_ms(del_ms).unwrap() <= retain_q);
 
     let slot = derive_slot(
@@ -581,7 +580,7 @@ fn sign_custom_receipt(
 
 #[test]
 fn test_build_per_server_chunked_batch_requests_filters_cross_anchor_and_preserves_collected_head()
- {
+{
     let creator_sk = SigningKey::from_bytes(&[0x11; 32]);
     let g_sk = SigningKey::from_bytes(&[0x22; 32]);
     let s1_sk = SigningKey::from_bytes(&[0x31; 32]);
@@ -1037,8 +1036,7 @@ fn test_all_batch_builders_filter_invalid_known_head_receipt_symmetrically() {
 }
 
 #[test]
-fn test_build_per_server_chunked_batch_requests_ignores_invalid_collected_first_write_receipts()
-{
+fn test_build_per_server_chunked_batch_requests_ignores_invalid_collected_first_write_receipts() {
     let creator_sk = SigningKey::from_bytes(&[0x11; 32]);
     let g_sk = SigningKey::from_bytes(&[0x22; 32]);
     let s1_sk = SigningKey::from_bytes(&[0x31; 32]);
@@ -1292,8 +1290,7 @@ fn test_evaluate_bundle_checkout_quarantines_any_wrong_entry_hash_including_untr
     )
     .unwrap();
     attach_guarantor_sig(&mut voucher);
-    let child_lock =
-        crypto::decode_bs58_fixed::<32>(&voucher.transactions[0].t_id, "id").unwrap();
+    let child_lock = crypto::decode_bs58_fixed::<32>(&voucher.transactions[0].t_id, "id").unwrap();
     let slot = derive_slot(&anchor_id, &child_lock);
     let eh = [0x77; 32];
     let nonce = [0x42; 32];
@@ -1453,13 +1450,11 @@ fn build_two_hop_ancestor_checkout_fixture() -> (
     .unwrap()
     .0;
     attach_guarantor_sig(&mut voucher);
-    let hop0_child =
-        crypto::decode_bs58_fixed::<32>(&voucher.transactions[0].t_id, "id0").unwrap();
+    let hop0_child = crypto::decode_bs58_fixed::<32>(&voucher.transactions[0].t_id, "id0").unwrap();
     let slot0 = derive_slot(&anchor_id, &hop0_child);
     let hop1_ds = derive_challenge_tag_bytes(&voucher.transactions[1]).unwrap();
     let slot1 = derive_slot(&anchor_id, &hop1_ds);
-    let hop1_child =
-        crypto::decode_bs58_fixed::<32>(&voucher.transactions[1].t_id, "id1").unwrap();
+    let hop1_child = crypto::decode_bs58_fixed::<32>(&voucher.transactions[1].t_id, "id1").unwrap();
     let expected_hops = vec![
         ExpectedHopLock {
             slot: slot0,
@@ -1495,8 +1490,7 @@ fn test_law2_ancestor_minority_conflict_heals_only_on_full_green_rule() {
     ];
     // LÜCKE-03: creator-only server s3 is excluded from foreign merchant `base_trusted_keys`
     // unless independently pinned.
-    let trusted_non_creator =
-        vec![s1.verifying_key().to_bytes(), s2.verifying_key().to_bytes()];
+    let trusted_non_creator = vec![s1.verifying_key().to_bytes(), s2.verifying_key().to_bytes()];
     let trusted_g = vec![ACTORS.guarantor1.identity.user_id.clone()];
     let pol_all = CheckoutTrustPolicy {
         merchant_id: &ACTORS.bob.identity.user_id,
@@ -1637,8 +1631,7 @@ fn test_law2_target_conflict_self_contradiction_and_zero_nonce_quarantine() {
     ];
     // LÜCKE-03: creator-only server s3 is excluded from foreign merchant `base_trusted_keys`
     // unless independently pinned.
-    let trusted_non_creator =
-        vec![s1.verifying_key().to_bytes(), s2.verifying_key().to_bytes()];
+    let trusted_non_creator = vec![s1.verifying_key().to_bytes(), s2.verifying_key().to_bytes()];
     let trusted_g = vec![ACTORS.guarantor1.identity.user_id.clone()];
     let pol_all = CheckoutTrustPolicy {
         merchant_id: &ACTORS.bob.identity.user_id,
@@ -2018,9 +2011,7 @@ fn test_2b_l2_anchored_init_deletable_at_before_valid_until_rejected() {
     assert!(
         matches!(
             err,
-            VoucherCoreError::Validation(
-                crate::error::ValidationError::InvalidDateLogic { .. }
-            )
+            VoucherCoreError::Validation(crate::error::ValidationError::InvalidDateLogic { .. })
         ),
         "#2b: L2-anchored voucher init.deletable_at < valid_until must fail with InvalidDateLogic, got: {err:?}"
     );
@@ -2143,8 +2134,7 @@ fn e1_compute_l2_deadline_ms_caps_creator_redeem_at_180d_even_when_manifest_rete
     )
     .unwrap();
 
-    let expected_grace_ms = crate::services::utils::parse_timestamp_ms(&v2.valid_until)
-        .unwrap()
+    let expected_grace_ms = crate::services::utils::parse_timestamp_ms(&v2.valid_until).unwrap()
         + (crate::models::voucher::COURTESY_REDEEM_GRACE_DAYS as u64) * 86_400_000;
     let deadline_ms = compute_l2_deadline_ms(&v2, &alice.user_id, Some(&manifest)).unwrap();
     assert_eq!(
@@ -2202,8 +2192,7 @@ fn issue1_byzantine_fixture() -> (
     )
     .unwrap();
     attach_guarantor_sig(&mut voucher);
-    let child_lock =
-        crypto::decode_bs58_fixed::<32>(&voucher.transactions[0].t_id, "id").unwrap();
+    let child_lock = crypto::decode_bs58_fixed::<32>(&voucher.transactions[0].t_id, "id").unwrap();
     let slot = derive_slot(
         &anchor_id,
         &derive_challenge_tag_bytes(&voucher.transactions[0]).unwrap(),
@@ -2398,12 +2387,9 @@ fn c2_local_hop_matches_l2_entry_rejects_tampered_receiver_hash_cached_and_uncac
     let mut v0 = voucher.clone();
     v0.transactions.truncate(1);
     let nonce = bs58::decode(&v0.voucher_nonce).into_vec().unwrap();
-    let (gen_key, _) = crypto::derive_ephemeral_key_pair(
-        &ACTORS.alice.identity.signing_key,
-        &nonce,
-        "genesis",
-    )
-    .unwrap();
+    let (gen_key, _) =
+        crypto::derive_ephemeral_key_pair(&ACTORS.alice.identity.signing_key, &nonce, "genesis")
+            .unwrap();
     let c0 = crate::services::l2_causality::create_output_proof(&v0, &gen_key).unwrap();
     let mut c0_map = BTreeMap::new();
     c0_map.insert(v0.transactions[0].t_id.clone(), c0);
@@ -2619,12 +2605,10 @@ fn c3_merge_quorum_certificates_strips_equivocator_from_existing_target_commutat
         .unwrap()
     );
     let changed3 =
-        merge_quorum_certificates(&mut target3, &[r1_b], &manifest, &anchor_id, None, 16)
-            .unwrap();
+        merge_quorum_certificates(&mut target3, &[r1_b], &manifest, &anchor_id, None, 16).unwrap();
     assert!(changed3);
     assert_eq!(target3.len(), 1);
-    let remaining_pubs: Vec<LockPubKey> =
-        target3[0].receipts.iter().map(|r| r.lock_pub).collect();
+    let remaining_pubs: Vec<LockPubKey> = target3[0].receipts.iter().map(|r| r.lock_pub).collect();
     assert_eq!(
         remaining_pubs,
         vec![s2.verifying_key().to_bytes(), s3.verifying_key().to_bytes()],
@@ -2856,9 +2840,7 @@ fn test_verify_incoming_manifest_not_future_exact_boundaries() {
     };
 
     // Positive baseline: past/current timestamp and exact inclusive limit `now + grace` must pass.
-    assert!(
-        verify_incoming_manifest_not_future(&mk_manifest(now_secs * 1_000, now_secs,)).is_ok()
-    );
+    assert!(verify_incoming_manifest_not_future(&mk_manifest(now_secs * 1_000, now_secs,)).is_ok());
     assert!(
         verify_incoming_manifest_not_future(&mk_manifest(
             exact_limit_secs * 1_000,
@@ -2868,11 +2850,9 @@ fn test_verify_incoming_manifest_not_future_exact_boundaries() {
     );
 
     // Past grace (+1ms) on `issued_at_ms` must fail with exact SecurityViolation message.
-    let future_issued_err = verify_incoming_manifest_not_future(&mk_manifest(
-        exact_limit_secs * 1_000 + 1,
-        now_secs,
-    ))
-    .unwrap_err();
+    let future_issued_err =
+        verify_incoming_manifest_not_future(&mk_manifest(exact_limit_secs * 1_000 + 1, now_secs))
+            .unwrap_err();
     assert!(
         matches!(
             future_issued_err,
@@ -2885,11 +2865,9 @@ fn test_verify_incoming_manifest_not_future_exact_boundaries() {
     );
 
     // Past grace (+1s) on `server.locator_issued_at` must fail with exact SecurityViolation message.
-    let future_loc_err = verify_incoming_manifest_not_future(&mk_manifest(
-        now_secs * 1_000,
-        exact_limit_secs + 1,
-    ))
-    .unwrap_err();
+    let future_loc_err =
+        verify_incoming_manifest_not_future(&mk_manifest(now_secs * 1_000, exact_limit_secs + 1))
+            .unwrap_err();
     assert!(
         matches!(
             future_loc_err,

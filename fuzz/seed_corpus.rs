@@ -439,7 +439,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         manifest: Some(anchor_manifest),
         genesis_ticket: Some(ticket),
         known_head_receipt: None,
-        quorum_certificates: vec![qc],
     };
     fs::write(c5_dir.join("seed_sync_lock_req.json"), serde_json::to_vec_pretty(&req)?)?;
 

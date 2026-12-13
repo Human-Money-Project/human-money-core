@@ -925,15 +925,6 @@ impl AppService {
         container_bytes: &[u8],
         password: Option<&str>,
     ) -> Result<VoucherStandardDefinition, Error> {
-        if container_bytes.len() > crate::services::bundle_processor::MAX_CONTAINER_BYTES {
-            return Err(Error::Validation(
-                crate::error::ValidationError::InvalidTransaction(format!(
-                    "Container exceeds maximum size ({} > {} bytes)",
-                    container_bytes.len(),
-                    crate::services::bundle_processor::MAX_CONTAINER_BYTES
-                )),
-            ));
-        }
         let toml_str = match SecureContainer::from_json_bytes(container_bytes) {
             Ok(container) => {
                 if container.c != PayloadType::VoucherStandardDefinition {
@@ -957,7 +948,9 @@ impl AppService {
                     })
                 })?
             }
-            Err(e @ Error::UnsupportedFutureFormat { .. }) | Err(e @ Error::InvalidPayload(_)) => {
+            Err(e @ Error::UnsupportedFutureFormat { .. })
+            | Err(e @ Error::InvalidPayload(_))
+            | Err(e @ Error::Validation(_)) => {
                 return Err(e);
             }
             Err(_) => String::from_utf8(container_bytes.to_vec()).map_err(|e| {
@@ -994,15 +987,6 @@ impl AppService {
                 ),
             ));
         }
-        if container_bytes.len() > crate::services::bundle_processor::MAX_CONTAINER_BYTES {
-            return Err(Error::Validation(
-                crate::error::ValidationError::InvalidTransaction(format!(
-                    "Container exceeds maximum size ({} > {} bytes)",
-                    container_bytes.len(),
-                    crate::services::bundle_processor::MAX_CONTAINER_BYTES
-                )),
-            ));
-        }
         let toml_str = match SecureContainer::from_json_bytes(container_bytes) {
             Ok(container) => {
                 if container.c != PayloadType::VoucherStandardDefinition {
@@ -1026,7 +1010,9 @@ impl AppService {
                     })
                 })?
             }
-            Err(e @ Error::UnsupportedFutureFormat { .. }) | Err(e @ Error::InvalidPayload(_)) => {
+            Err(e @ Error::UnsupportedFutureFormat { .. })
+            | Err(e @ Error::InvalidPayload(_))
+            | Err(e @ Error::Validation(_)) => {
                 return Err(e);
             }
             Err(_) => String::from_utf8(container_bytes.to_vec()).map_err(|e| {
