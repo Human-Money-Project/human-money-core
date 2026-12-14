@@ -23,13 +23,12 @@ use human_money_core::error::{ValidationError, VoucherCoreError};
 use human_money_core::models::conflict::ProofOfDoubleSpend;
 use human_money_core::models::layer2_api::{
     AnchorManifest, GenesisTicket, L2ProcessingOutcome, LockEntry, LockPubKey, LockReceipt,
-    LockReceiptKind, QuorumCertificate, ReceiveGreenCheckout, ReceiveL2Evidence, ServerEntry,
+    LockReceiptKind, ReceiveGreenCheckout, ReceiveL2Evidence, ServerEntry,
 };
 use human_money_core::models::profile::PublicProfile;
 use human_money_core::models::voucher::{NewVoucherData, ValueDefinition, Voucher};
 use human_money_core::services::bundle_processor::{
-    MAX_QUORUM_CERTIFICATES_PER_VOUCHER, create_and_encrypt_bundle_with_sync_locks,
-    open_and_verify_bundle,
+    create_and_encrypt_bundle_with_sync_locks, open_and_verify_bundle,
 };
 use human_money_core::services::conflict_manager::{
     create_fingerprint_for_transaction, create_proof_of_double_spend, resign_proof_of_double_spend,
@@ -41,7 +40,7 @@ use human_money_core::services::crypto::{
 use human_money_core::services::l2_causality::create_output_proof;
 use human_money_core::services::l2_gateway::{
     CheckoutTrustPolicy, ExpectedHopLock, build_hop_lock_entry, evaluate_voucher_chain_checkout,
-    merge_quorum_certificates, sign_root_mig_auth,
+    sign_root_mig_auth,
 };
 use human_money_core::services::utils::{current_unix_timestamp_ms, set_mock_time};
 use human_money_core::test_utils::{
@@ -125,22 +124,17 @@ fn build_anchored_committee(
     creator_mig_pub: [u8; 32],
     _cosigner_mig_pub: Option<[u8; 32]>,
     server_specs: &[(u8, &SigningKey)],
-    threshold: u8,
+    _threshold: u8,
     retain_q: u16,
 ) -> (AnchorManifest, Vec<GenesisTicket>, [u8; 32]) {
-    let servers = server_specs
-        .iter()
-        .map(|&(idx, sk)| mk_server(idx, sk))
-        .collect();
     let manifest = AnchorManifest {
-        threshold,
-        servers,
+        server: mk_server(server_specs[0].0, server_specs[0].1),
         creator_root_pub: creator_mig_pub,
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: retain_q,
     };
     let anchor_id = manifest.anchor_id().unwrap();
-    let tickets = server_specs
+    let tickets = server_specs[..1]
         .iter()
         .map(|(_, sk)| {
             let mut t = GenesisTicket {
@@ -275,7 +269,7 @@ fn build_tx_and_bundle_with_causal(
     cmig: &SigningKey,
     manifest: &AnchorManifest,
     tickets: &[GenesisTicket],
-    attached_qcs: Vec<QuorumCertificate>,
+    attached_receipts: Vec<LockReceipt>,
 ) -> (Voucher, Vec<u8>, BTreeMap<String, CausalOutputProof>) {
     assert!(
         !base.transactions.is_empty(),
@@ -331,7 +325,7 @@ fn build_tx_and_bundle_with_causal(
         BTreeMap::from([(hex::encode(anchor_id), manifest.clone())]),
         tickets.to_vec(),
         root_mig_sigs,
-        attached_qcs,
+        attached_receipts,
         None,
         None,
     )
@@ -349,7 +343,7 @@ fn build_tx_and_bundle(
     cmig: &SigningKey,
     manifest: &AnchorManifest,
     tickets: &[GenesisTicket],
-    attached_qcs: Vec<QuorumCertificate>,
+    attached_receipts: Vec<LockReceipt>,
 ) -> (Voucher, Vec<u8>) {
     assert_eq!(base.transactions.len(), 1, "expected depth-0 base voucher");
     let (spent, bundle, _) = build_tx_and_bundle_with_causal(
@@ -361,7 +355,7 @@ fn build_tx_and_bundle(
         cmig,
         manifest,
         tickets,
-        attached_qcs,
+        attached_receipts,
     );
     (spent, bundle)
 }
@@ -578,7 +572,7 @@ fn k1_01_descendant_hop2_finality_does_not_suppress_ancestor_hop1_proof() {
         );
 
         let all_hops = sign_all_slot_receipts(
-            &[&sks[1], &sks[2]],
+            &[&sks[0]],
             &anchor_id,
             retain_q,
             1,
@@ -682,20 +676,16 @@ fn k1_02a_foreign_1of1_bundle_qc_stays_in_pool1_never_pool2_and_fraud_quarantine
             .causal_outputs;
         let entry_b = build_hop_lock_entry(&v_b, 1, &causal, None, 0).unwrap();
         let init_tid = v_b.transactions[0].t_id.clone();
-        let qc_for_vb = QuorumCertificate {
-            slot: entry_b.slot,
-            child_lock: entry_b.child_lock,
-            receipts: vec![sign_slot_receipt(
-                &evil_sk,
-                &anchor_id,
-                retain_q,
-                1,
-                entry_b.slot,
-                entry_b.child_lock,
-                entry_b.entry_hash().unwrap(),
-                [0x55; 32],
-            )],
-        };
+        let receipt_for_vb = sign_slot_receipt(
+            &evil_sk,
+            &anchor_id,
+            retain_q,
+            1,
+            entry_b.slot,
+            entry_b.child_lock,
+            entry_b.entry_hash().unwrap(),
+            [0x55; 32],
+        );
         let (b_evil_qc, _) = create_and_encrypt_bundle_with_sync_locks(
             &alice_id,
             vec![v_b.clone()],
@@ -708,7 +698,7 @@ fn k1_02a_foreign_1of1_bundle_qc_stays_in_pool1_never_pool2_and_fraud_quarantine
             BTreeMap::from([(hex::encode(anchor_id), manifest)]),
             tickets,
             BTreeMap::new(),
-            vec![qc_for_vb],
+            vec![receipt_for_vb],
             None,
             None,
         )
@@ -740,91 +730,6 @@ fn k1_02a_foreign_1of1_bundle_qc_stays_in_pool1_never_pool2_and_fraud_quarantine
             );
         })
         .unwrap();
-    });
-}
-
-#[test]
-fn k1_02a_merge_quorum_certificates_rejects_equivocation_and_allows_honest_minority() {
-    StrictEnvGuard::run(|| {
-        let sks = [
-            SigningKey::from_bytes(&[31; 32]),
-            SigningKey::from_bytes(&[32; 32]),
-            SigningKey::from_bytes(&[33; 32]),
-        ];
-        let cmig = SigningKey::from_bytes(&[34; 32]);
-        let retain_q = encode_quarter(2035, 4).unwrap();
-        let (manifest, _, anchor_id) = build_anchored_committee(
-            cmig.verifying_key().to_bytes(),
-            None,
-            &[(1, &sks[0]), (2, &sks[1]), (3, &sks[2])],
-            2,
-            retain_q,
-        );
-        let slot = [0xAA; 32];
-        let child_a = [0x01; 32];
-        let eh_a = [0x11; 32];
-        let child_b = [0x02; 32];
-        let eh_b = [0x22; 32];
-        let mut existing = vec![QuorumCertificate {
-            slot,
-            child_lock: child_a,
-            receipts: vec![
-                sign_slot_receipt(
-                    &sks[0], &anchor_id, retain_q, 1, slot, child_a, eh_a, [0x91; 32],
-                ),
-                sign_slot_receipt(
-                    &sks[1], &anchor_id, retain_q, 1, slot, child_a, eh_a, [0x91; 32],
-                ),
-            ],
-        }];
-
-        let honest_minority = sign_slot_receipt(
-            &sks[2], &anchor_id, retain_q, 1, slot, child_b, eh_b, [0x92; 32],
-        );
-        assert!(
-            merge_quorum_certificates(
-                &mut existing,
-                &[honest_minority],
-                &manifest,
-                &anchor_id,
-                None,
-                MAX_QUORUM_CERTIFICATES_PER_VOUCHER
-            )
-            .is_ok()
-        );
-
-        let equiv_s0 = sign_slot_receipt(
-            &sks[0], &anchor_id, retain_q, 1, slot, child_b, eh_b, [0x93; 32],
-        );
-        // #1c: Equivocating server sks[0] is excluded rather than poisoning merge_quorum_certificates;
-        // detect_all_equivocations still exposes the cryptographic equivocation proof.
-        let mut combined = existing[0].receipts.clone();
-        combined.push(equiv_s0.clone());
-        let equivocators =
-            human_money_core::services::l2_gateway::detect_all_equivocations(&combined);
-        assert_eq!(equivocators.len(), 1);
-        assert!(equivocators.contains(&sks[0].verifying_key().to_bytes()));
-        let proof = human_money_core::services::l2_gateway::detect_equivocation(&combined)
-            .expect("equivocation proof must still be extracted");
-        assert_eq!(proof.verify().unwrap(), sks[0].verifying_key().to_bytes());
-        let res = merge_quorum_certificates(
-            &mut existing,
-            &[equiv_s0],
-            &manifest,
-            &anchor_id,
-            None,
-            MAX_QUORUM_CERTIFICATES_PER_VOUCHER,
-        )
-        .expect("#1c: single equivocating server must be excluded instead of hard-failing merge");
-        let _ = res;
-        assert!(
-            existing
-                .iter()
-                .flat_map(|qc| qc.receipts.iter())
-                .all(|r| !(r.lock_pub == sks[0].verifying_key().to_bytes()
-                    && r.child_lock == child_b)),
-            "#1c: equivocating server's competing claim must not be merged into existing QCs"
-        );
     });
 }
 
@@ -905,7 +810,7 @@ fn k1_02b_import_proof_keeps_green_b_active_and_quarantines_offline_earlier_a() 
         let gids = [ACTORS.male_guarantor.identity.user_id.clone()];
         let trusted: Vec<LockPubKey> = sks.iter().map(|k| k.verifying_key().to_bytes()).collect();
         let receipts = sign_all_slot_receipts(
-            &[&sks[1], &sks[2]],
+            &[&sks[0]],
             &anchor_id,
             retain_q,
             1,
@@ -1024,7 +929,7 @@ fn k1_02b_ingress_keeps_green_b_active_and_quarantines_offline_earlier_a() {
         let gids = [ACTORS.male_guarantor.identity.user_id.clone()];
         let trusted: Vec<LockPubKey> = sks.iter().map(|k| k.verifying_key().to_bytes()).collect();
         let receipts = sign_all_slot_receipts(
-            &[&sks[1], &sks[2]],
+            &[&sks[0]],
             &anchor_id,
             retain_q,
             1,
@@ -1129,7 +1034,7 @@ fn k1_02a_equivocating_sidecar_qc_purges_pool2_finality_on_slot() {
         let gids = [ACTORS.male_guarantor.identity.user_id.clone()];
         let trusted: Vec<LockPubKey> = sks.iter().map(|k| k.verifying_key().to_bytes()).collect();
         let receipts_a = sign_all_slot_receipts(
-            &[&sks[1], &sks[2]],
+            &[&sks[0]],
             &anchor_id,
             retain_q,
             1,
@@ -1164,25 +1069,16 @@ fn k1_02a_equivocating_sidecar_qc_purges_pool2_finality_on_slot() {
             .unwrap()
             .causal_outputs;
         let entry_b = build_hop_lock_entry(&v_b, 1, &causal_b, None, 0).unwrap();
-        let qc_b = QuorumCertificate {
-            slot: entry_b.slot,
-            child_lock: entry_b.child_lock,
-            receipts: sks[1..3]
-                .iter()
-                .map(|sk| {
-                    sign_slot_receipt(
-                        sk,
-                        &anchor_id,
-                        retain_q,
-                        1,
-                        entry_b.slot,
-                        entry_b.child_lock,
-                        entry_b.entry_hash().unwrap(),
-                        [0xEE; 32],
-                    )
-                })
-                .collect(),
-        };
+        let eq_receipt_b = sign_slot_receipt(
+            &sks[0],
+            &anchor_id,
+            retain_q,
+            1,
+            entry_b.slot,
+            entry_b.child_lock,
+            entry_b.entry_hash().unwrap(),
+            [0xEE; 32],
+        );
         let init_tid = v_a.transactions[0].t_id.clone();
         let rms_hex = hex::encode(compute_root_mig_sig(&v0, &cmig));
         let (b_b_eq, _) = create_and_encrypt_bundle_with_sync_locks(
@@ -1197,7 +1093,7 @@ fn k1_02a_equivocating_sidecar_qc_purges_pool2_finality_on_slot() {
             BTreeMap::from([(hex::encode(anchor_id), manifest)]),
             tickets,
             BTreeMap::from([(init_tid.clone(), rms_hex)]),
-            vec![qc_b],
+            vec![eq_receipt_b],
             None,
             None,
         )
@@ -1500,7 +1396,7 @@ fn k1_09_receive_bundle_with_green_checkout_sets_pool2_before_conflict_check() {
             .iter()
             .flat_map(|e| {
                 let eh = e.entry_hash().unwrap();
-                sks[1..3].iter().map(move |sk| {
+                sks[0..1].iter().map(move |sk| {
                     sign_slot_receipt(sk, &anchor_id, retain_q, 1, e.slot, e.child_lock, eh, nonce)
                 })
             })

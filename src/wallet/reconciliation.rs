@@ -22,15 +22,15 @@ use humoco_proto::{
     retention::format_quarter,
 };
 
-/// Static Sync Lock read target computed offline for one voucher slot across its committee.
+/// Static Sync Lock read target computed offline for one voucher slot (`N = 1`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VoucherLockReadTarget {
     pub anchor_id: [u8; 32],
     pub ds_tag: [u8; 32],
     pub slot: [u8; 32],
-    pub threshold: u16,
-    /// Per-server static read paths relative to `read_url`: `<YYYY-QN>/<bucket_hex>/<file_S_hex>.lock`.
-    pub server_paths: Vec<(humoco_proto::ServerEntry, String)>,
+    pub server: humoco_proto::ServerEntry,
+    /// Static read path relative to `read_url`: `<YYYY-QN>/<bucket_hex>/<file_S_hex>.lock`.
+    pub rel_path: String,
 }
 
 impl Wallet {
@@ -80,32 +80,26 @@ impl Wallet {
             VoucherCoreError::Validation(crate::error::ValidationError::SecurityViolation(e.into()))
         })?;
 
-        let server_paths = manifest_ref
-            .servers
-            .iter()
-            .map(|srv| {
-                let bucket = derive_bucket(&anchor_id, &srv.lock_pub);
-                let file_id = derive_slot_file_id(&slot, &srv.lock_pub);
-                let rel_path = format!(
-                    "{quarter_dir}/{}/{}.lock",
-                    hex::encode(bucket),
-                    hex::encode(file_id)
-                );
-                (srv.clone(), rel_path)
-            })
-            .collect();
+        let srv = &manifest_ref.server;
+        let bucket = derive_bucket(&anchor_id, &srv.lock_pub);
+        let file_id = derive_slot_file_id(&slot, &srv.lock_pub);
+        let rel_path = format!(
+            "{quarter_dir}/{}/{}.lock",
+            hex::encode(bucket),
+            hex::encode(file_id)
+        );
 
         Ok(VoucherLockReadTarget {
             anchor_id,
             ds_tag,
             slot,
-            threshold: u16::from(manifest_ref.threshold),
-            server_paths,
+            server: srv.clone(),
+            rel_path,
         })
     }
 
-    /// Computes deterministic static `<YYYY-QN>/<bucket>/<file_S>.lock` targets for the voucher's
-    /// next outgoing spend slot across every server in `manifest`.
+    /// Computes deterministic static `<YYYY-QN>/<bucket>/<file_S>.lock` target for the voucher's
+    /// next outgoing spend slot on `manifest.server`.
     pub fn build_voucher_read_targets(
         &self,
         identity: &UserIdentity,
@@ -185,10 +179,7 @@ impl Wallet {
     pub(crate) fn verify_confirmed_empty_slot(
         &self,
         voucher: &crate::models::voucher::Voucher,
-        coverage: (usize, usize, u16),
         anchor_manifest: Option<&AnchorManifest>,
-        allow_historical_committee: bool,
-        require_full_committee: bool,
     ) -> Result<(), String> {
         if self.is_clock_drift_detected() {
             return Err(
@@ -196,36 +187,15 @@ impl Wallet {
                     .to_string(),
             );
         }
-        self.verify_confirmed_empty_slot_at(
-            voucher,
-            coverage,
-            anchor_manifest,
-            allow_historical_committee,
-            require_full_committee,
-            self.monotonic_guard_now_ms(),
-        )
+        self.verify_confirmed_empty_slot_at(voucher, anchor_manifest, self.monotonic_guard_now_ms())
     }
 
     pub(crate) fn verify_confirmed_empty_slot_at(
         &self,
         voucher: &crate::models::voucher::Voucher,
-        coverage: (usize, usize, u16),
         anchor_manifest: Option<&AnchorManifest>,
-        allow_historical_committee: bool,
-        require_full_committee: bool,
         now_ms: u64,
     ) -> Result<(), String> {
-        let (responded_404, total_servers, threshold) = coverage;
-        if require_full_committee {
-            ObservedSlotState::verify_full_committee_404_coverage(
-                responded_404,
-                total_servers,
-                threshold,
-            )?;
-        } else {
-            ObservedSlotState::verify_quorum_404_coverage(responded_404, total_servers, threshold)?;
-        }
-
         if voucher.layer2_anchor.is_none() {
             return Err("offline N=0 voucher cannot verify L2 empty slot".to_string());
         }
@@ -254,15 +224,6 @@ impl Wallet {
             ));
         }
 
-        let _ = allow_historical_committee;
-        if total_servers != manifest.servers.len() || threshold != u16::from(manifest.threshold) {
-            return Err(format!(
-                "ConfirmedEmpty geometry ({total_servers}, threshold {threshold}) does not match AnchorManifest ({}, threshold {})",
-                manifest.servers.len(),
-                manifest.threshold
-            ));
-        }
-
         Ok(())
     }
 
@@ -282,11 +243,7 @@ impl Wallet {
         };
 
         match observed_slot {
-            ObservedSlotState::ConfirmedEmpty {
-                responded_404,
-                total_servers,
-                threshold,
-            } => {
+            ObservedSlotState::ConfirmedEmpty => {
                 if let Some((_, fp)) =
                     self.find_verified_own_spend_fingerprint(&instance.voucher, identity)?
                 {
@@ -298,13 +255,9 @@ impl Wallet {
                     return Ok(VoucherReconciliationResult::AlreadySpent { successor_t_id });
                 }
                 if matches!(instance.status, VoucherStatus::Quarantined { .. }) {
-                    let require_full_committee = true;
                     return match self.verify_confirmed_empty_slot(
                         &instance.voucher,
-                        (responded_404, total_servers, threshold),
                         anchor_manifest,
-                        false,
-                        require_full_committee,
                     ) {
                         Ok(())
                             if self.can_heal_offline_quarantined_voucher(identity, &instance) =>
@@ -338,14 +291,7 @@ impl Wallet {
                         reason: "Unfinalized own split-change hop must be verified on L2 before unlocking restored change voucher".to_string(),
                     });
                 }
-                let require_full_committee = pending_restore.is_some();
-                match self.verify_confirmed_empty_slot(
-                    &instance.voucher,
-                    (responded_404, total_servers, threshold),
-                    anchor_manifest,
-                    false,
-                    require_full_committee,
-                ) {
+                match self.verify_confirmed_empty_slot(&instance.voucher, anchor_manifest) {
                     Ok(()) => {
                         if let Some(restore_status) = pending_restore {
                             if let Some(reason) = self.quarantine_on_upstream_conflict(
@@ -363,7 +309,7 @@ impl Wallet {
                     Err(reason) => Ok(VoucherReconciliationResult::Inconclusive { reason }),
                 }
             }
-            ObservedSlotState::Entry(entry) | ObservedSlotState::ConfirmedEntry { entry, .. } => {
+            ObservedSlotState::Entry(entry) => {
                 let (lock_t_id_str, fp) = self.verify_outgoing_slot_entry_with_fingerprint(
                     identity,
                     &instance.voucher,
@@ -518,30 +464,14 @@ impl Wallet {
             (k.to_string(), v.clone())
         };
 
-        let (entry, confirmed_coverage) = match observed_slot {
-            ObservedSlotState::ConfirmedEmpty {
-                responded_404,
-                total_servers,
-                threshold,
-            } => {
-                return match self.verify_confirmed_empty_slot(
-                    &instance.voucher,
-                    (responded_404, total_servers, threshold),
-                    anchor_manifest,
-                    false,
-                    false,
-                ) {
+        let entry = match observed_slot {
+            ObservedSlotState::ConfirmedEmpty => {
+                return match self.verify_confirmed_empty_slot(&instance.voucher, anchor_manifest) {
                     Ok(()) => Ok(VoucherReconciliationResult::UnspentSafe),
                     Err(reason) => Ok(VoucherReconciliationResult::Inconclusive { reason }),
                 };
             }
-            ObservedSlotState::Entry(e) => (e, None),
-            ObservedSlotState::ConfirmedEntry {
-                entry,
-                responded_matching,
-                total_servers,
-                threshold,
-            } => (entry, Some((responded_matching, total_servers, threshold))),
+            ObservedSlotState::Entry(e) => e,
         };
         let anchor_id = instance.voucher.layer2_anchor.ok_or_else(|| {
             VoucherCoreError::Validation(crate::error::ValidationError::SecurityViolation(
@@ -710,17 +640,6 @@ impl Wallet {
                     .entry(init_t_id)
                     .or_insert_with(|| hex::encode(rms));
             }
-            if let Some((responded_matching, total_servers, threshold)) = confirmed_coverage
-                && let Err(reason) = self.verify_confirmed_empty_slot(
-                    &instance.voucher,
-                    (responded_matching, total_servers, threshold),
-                    anchor_manifest,
-                    false,
-                    true,
-                )
-            {
-                return Ok(VoucherReconciliationResult::Inconclusive { reason });
-            }
             Ok(VoucherReconciliationResult::UnspentSafe)
         }
     }
@@ -851,10 +770,8 @@ impl Wallet {
             init_mig_sig,
         )?;
         let mut eval_receipts = receipts.to_vec();
-        if let Some(qcs) = self.profile.l2_quorum_certificates.get(init_t_id) {
-            for qc in qcs {
-                eval_receipts.extend(qc.receipts.clone());
-            }
+        if let Some(stored_receipts) = self.profile.l2_lock_receipts.get(init_t_id) {
+            eval_receipts.extend(stored_receipts.iter().cloned());
         }
         let excluded_set: std::collections::HashSet<humoco_proto::LockPubKey> =
             extra_excluded_pubs.iter().copied().collect();
@@ -871,18 +788,14 @@ impl Wallet {
         );
         match &outcome {
             crate::models::layer2_api::L2ProcessingOutcome::Confirmed {
-                quorum_certificates,
+                receipts: confirmed_receipts,
             } => {
                 self.propagate_l2_anchor_manifest(anchor_id, resolved_manifest.clone())?;
-                let confirmed_receipts: Vec<humoco_proto::LockReceipt> = quorum_certificates
-                    .iter()
-                    .flat_map(|qc| qc.receipts.iter().cloned())
-                    .collect();
                 let slots: std::collections::HashSet<[u8; 32]> =
                     expected_hops.iter().map(|h| h.slot).collect();
                 self.merge_and_prune_l2_receipts(
                     init_t_id,
-                    &confirmed_receipts,
+                    confirmed_receipts,
                     &resolved_manifest,
                     &anchor_id,
                     Some(&slots),
@@ -1003,8 +916,7 @@ mod block_3e_tests {
     use crate::wallet::instance::VoucherStatus;
     use ed25519_dalek::{Signer, SigningKey};
     use humoco_proto::{
-        AnchorManifest, LockEntry, LockReceipt, LockReceiptKind, QuorumCertificate, derive_slot,
-        encode_quarter,
+        AnchorManifest, LockEntry, LockReceipt, LockReceiptKind, derive_slot, encode_quarter,
     };
 
     #[test]
@@ -1014,32 +926,15 @@ mod block_3e_tests {
         let mut wallet = setup_in_memory_wallet(bob);
         let creator_sk = SigningKey::from_bytes(&[0x81; 32]);
         let s1_sk = SigningKey::from_bytes(&[0x82; 32]);
-        let s2_sk = SigningKey::from_bytes(&[0x83; 32]);
-        let s3_sk = SigningKey::from_bytes(&[0x84; 32]);
         // Retention expired in 2020 Q1 (+30d << now).
         let old_q = encode_quarter(2020, 1).unwrap();
         let manifest = AnchorManifest {
-            threshold: 2,
-            servers: vec![
-                signed_server_entry(
-                    "https://s1.e/s",
-                    "https://s1.e/l",
-                    &s1_sk,
-                    s1_sk.verifying_key().to_bytes(),
-                ),
-                signed_server_entry(
-                    "https://s2.e/s",
-                    "https://s2.e/l",
-                    &s2_sk,
-                    s2_sk.verifying_key().to_bytes(),
-                ),
-                signed_server_entry(
-                    "https://s3.e/s",
-                    "https://s3.e/l",
-                    &s3_sk,
-                    s3_sk.verifying_key().to_bytes(),
-                ),
-            ],
+            server: signed_server_entry(
+                "https://s1.e/s",
+                "https://s1.e/l",
+                &s1_sk,
+                s1_sk.verifying_key().to_bytes(),
+            ),
             creator_root_pub: creator_sk.verifying_key().to_bytes(),
             issued_at_ms: 1_577_836_800_000,
             retain_until_quarter: old_q,
@@ -1091,11 +986,7 @@ mod block_3e_tests {
             .reconcile_voucher_state(
                 bob,
                 &lid,
-                ObservedSlotState::ConfirmedEmpty {
-                    responded_404: 3,
-                    total_servers: 3,
-                    threshold: 2,
-                },
+                ObservedSlotState::ConfirmedEmpty,
                 Some(&manifest),
                 0,
             )
@@ -1106,39 +997,22 @@ mod block_3e_tests {
         );
     }
 
-    #[test]
-    fn test_14a_reconcile_hop_entry_skips_quarantine_when_hop_is_l2_qc_confirmed() {
+    fn setup_test14a_fixture(
+        bob: &crate::models::profile::UserIdentity,
+    ) -> (crate::wallet::Wallet, AnchorManifest, LockEntry, String) {
         let alice = &ACTORS.alice.identity;
-        let bob = &ACTORS.bob.identity;
         let charlie = &ACTORS.charlie.identity;
         let mut wallet = setup_in_memory_wallet(bob);
         let creator_sk = SigningKey::from_bytes(&[0x91; 32]);
         let s1_sk = SigningKey::from_bytes(&[0x92; 32]);
-        let s2_sk = SigningKey::from_bytes(&[0x93; 32]);
-        let s3_sk = SigningKey::from_bytes(&[0x94; 32]);
         let future_q = encode_quarter(2035, 4).unwrap();
         let manifest = AnchorManifest {
-            threshold: 2,
-            servers: vec![
-                signed_server_entry(
-                    "https://s1.e/s",
-                    "https://s1.e/l",
-                    &s1_sk,
-                    s1_sk.verifying_key().to_bytes(),
-                ),
-                signed_server_entry(
-                    "https://s2.e/s",
-                    "https://s2.e/l",
-                    &s2_sk,
-                    s2_sk.verifying_key().to_bytes(),
-                ),
-                signed_server_entry(
-                    "https://s3.e/s",
-                    "https://s3.e/l",
-                    &s3_sk,
-                    s3_sk.verifying_key().to_bytes(),
-                ),
-            ],
+            server: signed_server_entry(
+                "https://s1.e/s",
+                "https://s1.e/l",
+                &s1_sk,
+                s1_sk.verifying_key().to_bytes(),
+            ),
             creator_root_pub: creator_sk.verifying_key().to_bytes(),
             issued_at_ms: 1_760_000_000_000,
             retain_until_quarter: future_q,
@@ -1198,39 +1072,30 @@ mod block_3e_tests {
             .l2_anchor_manifests
             .insert(hex::encode(aid), manifest.clone());
 
-        // Store active QC confirming hop 1 of v_win!
         let ds1 = derive_challenge_tag_bytes(&v_win.transactions[1]).unwrap();
         let slot1 = derive_slot(&aid, &ds1);
         let child1 =
             crate::services::crypto::decode_bs58_fixed::<32>(&v_win.transactions[1].t_id, "t_id")
                 .unwrap();
         let bucket_1 = humoco_proto::derive_bucket(&aid, s1_sk.verifying_key().as_bytes());
-        let bucket_2 = humoco_proto::derive_bucket(&aid, s2_sk.verifying_key().as_bytes());
-        let mk_r = |sk: &SigningKey, b: [u8; 32]| {
-            let mut r = LockReceipt {
-                kind: LockReceiptKind::FirstWrite,
-                lock_pub: sk.verifying_key().to_bytes(),
-                bucket: b,
-                slot: slot1,
-                child_lock: child1,
-                entry_hash: [0x22; 32],
-                retain_until_quarter: future_q,
-                write_seq: 1,
-                bucket_head: [0x33; 32],
-                recipient_nonce: [0x44; 32],
-                sig: [0; 64],
-            };
-            r.sig = sk.sign(&r.digest()).to_bytes();
-            r
+        let mut r1 = LockReceipt {
+            kind: LockReceiptKind::FirstWrite,
+            lock_pub: s1_sk.verifying_key().to_bytes(),
+            bucket: bucket_1,
+            slot: slot1,
+            child_lock: child1,
+            entry_hash: [0x22; 32],
+            retain_until_quarter: future_q,
+            write_seq: 1,
+            bucket_head: [0x33; 32],
+            recipient_nonce: [0x44; 32],
+            sig: [0; 64],
         };
-        wallet.profile.l2_quorum_certificates.insert(
-            init_tid.clone(),
-            vec![QuorumCertificate {
-                slot: slot1,
-                child_lock: child1,
-                receipts: vec![mk_r(&s1_sk, bucket_1), mk_r(&s2_sk, bucket_2)],
-            }],
-        );
+        r1.sig = s1_sk.sign(&r1.digest()).to_bytes();
+        wallet
+            .profile
+            .l2_lock_receipts
+            .insert(init_tid.clone(), vec![r1]);
         let win_proof = crate::services::l2_causality::create_output_proof(&v_win, &hk).unwrap();
         wallet
             .profile
@@ -1257,7 +1122,6 @@ mod block_3e_tests {
             )
             .unwrap();
 
-        // Reconcile hop 1 against the competing loser LockEntry (created with valid causal output proof).
         let loser_proof =
             crate::services::l2_causality::create_output_proof(&v_loser, &hk).unwrap();
         let mut outs = std::collections::BTreeMap::new();
@@ -1267,6 +1131,13 @@ mod block_3e_tests {
         );
         let comp_entry: LockEntry =
             crate::services::l2_gateway::build_hop_lock_entry(&v_loser, 1, &outs, None, 0).unwrap();
+        (wallet, manifest, comp_entry, lid)
+    }
+
+    #[test]
+    fn test_14a_reconcile_hop_entry_skips_quarantine_when_hop_is_l2_confirmed() {
+        let bob = &ACTORS.bob.identity;
+        let (mut wallet, manifest, comp_entry, lid) = setup_test14a_fixture(bob);
 
         let rec_res = wallet
             .reconcile_voucher_hop_entry(
@@ -1315,40 +1186,32 @@ mod block_3e_tests {
             SigningKey::from_bytes(&[0x43; 32]),
         ];
         let q = encode_quarter(2032, 1).unwrap();
-        let mk_srvs = |pfx: &str, issued_at: u64| {
-            s_keys
-                .iter()
-                .enumerate()
-                .map(|(i, sk)| {
-                    let mut entry = signed_server_entry(
-                        format!("https://{pfx}-s{i}.example/sync.php"),
-                        format!("https://{pfx}-s{i}.example/data"),
-                        sk,
-                        sk.verifying_key().to_bytes(),
-                    );
-                    entry.locator_issued_at = issued_at;
-                    let msg = format_lock_delegate_message(
-                        &entry.admin_pub,
-                        &entry.lock_pub,
-                        &entry.write_url,
-                        &entry.read_url,
-                        entry.locator_issued_at,
-                    );
-                    entry.locator_sig = sk.sign(msg.as_bytes()).to_bytes();
-                    entry
-                })
-                .collect()
+        let mk_srv = |pfx: &str, issued_at: u64| {
+            let mut entry = signed_server_entry(
+                format!("https://{pfx}-s0.example/sync.php"),
+                format!("https://{pfx}-s0.example/data"),
+                &s_keys[0],
+                s_keys[0].verifying_key().to_bytes(),
+            );
+            entry.locator_issued_at = issued_at;
+            let msg = format_lock_delegate_message(
+                &entry.admin_pub,
+                &entry.lock_pub,
+                &entry.write_url,
+                &entry.read_url,
+                entry.locator_issued_at,
+            );
+            entry.locator_sig = s_keys[0].sign(msg.as_bytes()).to_bytes();
+            entry
         };
         let old_manifest = AnchorManifest {
-            threshold: 2,
-            servers: mk_srvs("old", 1_794_916_800),
+            server: mk_srv("old", 1_794_916_800),
             creator_root_pub: c_sk.verifying_key().to_bytes(),
             issued_at_ms: 1_760_000_000_000,
             retain_until_quarter: q,
         };
         let relocated_manifest = AnchorManifest {
-            threshold: 2,
-            servers: mk_srvs("new", 1_794_916_900),
+            server: mk_srv("new", 1_794_916_900),
             creator_root_pub: c_sk.verifying_key().to_bytes(),
             issued_at_ms: 1_760_000_000_000,
             retain_until_quarter: q,
@@ -1403,12 +1266,7 @@ mod block_3e_tests {
         let targets = wallet
             .build_voucher_read_targets_for_voucher(bob, &v_bob, Some(&old_manifest))
             .unwrap();
-        assert!(
-            targets
-                .server_paths
-                .iter()
-                .all(|(srv, _)| srv.read_url.starts_with("https://new-"))
-        );
+        assert!(targets.server.read_url.starts_with("https://new-"));
 
         let mut forged = relocated_manifest;
         forged.issued_at_ms += 1;
@@ -1435,27 +1293,12 @@ mod block_3e_tests {
             SigningKey::from_bytes(&[73; 32]),
         ];
         let rev1 = AnchorManifest {
-            threshold: 2,
-            servers: vec![
-                signed_server_entry(
-                    "https://r1-s0.example",
-                    "https://r1-s0.example",
-                    &s_keys[0],
-                    s_keys[0].verifying_key().to_bytes(),
-                ),
-                signed_server_entry(
-                    "https://r1-s1.example",
-                    "https://r1-s1.example",
-                    &s_keys[1],
-                    s_keys[1].verifying_key().to_bytes(),
-                ),
-                signed_server_entry(
-                    "https://r1-s2.example",
-                    "https://r1-s2.example",
-                    &s_keys[2],
-                    s_keys[2].verifying_key().to_bytes(),
-                ),
-            ],
+            server: signed_server_entry(
+                "https://r1-s0.example",
+                "https://r1-s0.example",
+                &s_keys[0],
+                s_keys[0].verifying_key().to_bytes(),
+            ),
             creator_root_pub: alice.signing_key.verifying_key().to_bytes(),
             issued_at_ms: 1_760_000_000_000,
             retain_until_quarter: q,
@@ -1696,31 +1539,14 @@ mod block_3e_tests {
         let mut wallet = setup_in_memory_wallet(bob);
         let creator_sk = SigningKey::from_bytes(&[0x71; 32]);
         let s1_sk = SigningKey::from_bytes(&[0x72; 32]);
-        let s2_sk = SigningKey::from_bytes(&[0x73; 32]);
-        let s3_sk = SigningKey::from_bytes(&[0x74; 32]);
         let future_q = encode_quarter(2035, 4).unwrap();
         let manifest = AnchorManifest {
-            threshold: 2,
-            servers: vec![
-                signed_server_entry(
-                    "https://s1.e/s",
-                    "https://s1.e/l",
-                    &s1_sk,
-                    s1_sk.verifying_key().to_bytes(),
-                ),
-                signed_server_entry(
-                    "https://s2.e/s",
-                    "https://s2.e/l",
-                    &s2_sk,
-                    s2_sk.verifying_key().to_bytes(),
-                ),
-                signed_server_entry(
-                    "https://s3.e/s",
-                    "https://s3.e/l",
-                    &s3_sk,
-                    s3_sk.verifying_key().to_bytes(),
-                ),
-            ],
+            server: signed_server_entry(
+                "https://s1.e/s",
+                "https://s1.e/l",
+                &s1_sk,
+                s1_sk.verifying_key().to_bytes(),
+            ),
             creator_root_pub: creator_sk.verifying_key().to_bytes(),
             issued_at_ms: 1_760_000_000_000,
             retain_until_quarter: future_q,
@@ -1756,15 +1582,12 @@ mod block_3e_tests {
             r.sig = sk.sign(&r.digest()).to_bytes();
             r
         };
-        let conflict_receipts = vec![mk_r(&s1_sk), mk_r(&s2_sk)];
+        let conflict_receipts = vec![mk_r(&s1_sk)];
+        let pinned = [s1_sk.verifying_key().to_bytes()];
         let policy = crate::services::l2_gateway::CheckoutTrustPolicy {
             merchant_id: &bob.user_id,
-            base_trusted_keys: &[
-                s1_sk.verifying_key().to_bytes(),
-                s2_sk.verifying_key().to_bytes(),
-                s3_sk.verifying_key().to_bytes(),
-            ],
-            independently_pinned_creator_keys: &[],
+            base_trusted_keys: &pinned,
+            independently_pinned_creator_keys: &pinned,
             trusted_guarantor_ids: &[],
         };
 
@@ -1811,11 +1634,7 @@ mod block_3e_tests {
             .reconcile_voucher_state(
                 charlie,
                 "lid-main",
-                ObservedSlotState::ConfirmedEmpty {
-                    responded_404: 3,
-                    total_servers: 3,
-                    threshold: 2,
-                },
+                ObservedSlotState::ConfirmedEmpty,
                 Some(&manifest),
                 0,
             )

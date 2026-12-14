@@ -24,23 +24,17 @@ fn sample_manifest_with_keys(
     creator_sk: &SigningKey,
     _g_sk: &SigningKey,
     server_sks: &[SigningKey],
-    threshold: u8,
+    _threshold: u8,
     retain_q: u16,
 ) -> AnchorManifest {
+    let sk = &server_sks[0];
     AnchorManifest {
-        threshold,
-        servers: server_sks
-            .iter()
-            .enumerate()
-            .map(|(i, sk)| {
-                crate::test_utils::signed_server_entry(
-                    format!("https://s{i}.example/sync.php"),
-                    format!("https://s{i}.example/locks"),
-                    sk,
-                    sk.verifying_key().to_bytes(),
-                )
-            })
-            .collect(),
+        server: crate::test_utils::signed_server_entry(
+            "https://s0.example/sync.php",
+            "https://s0.example/locks",
+            sk,
+            sk.verifying_key().to_bytes(),
+        ),
         creator_root_pub: creator_sk.verifying_key().to_bytes(),
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: retain_q,
@@ -211,9 +205,15 @@ fn test_evaluate_bundle_checkout_retention_and_lucke03_creator_isolation() {
     let nonce = [0x42; 32];
     let eh = [0x77; 32];
 
-    // s1 (Creator-nominated) + s2 (Guarantor-nominated):
-    // Under LÜCKE-03, foreign merchant (Bob) trusting s1+s2 via contact cards does NOT auto-trust s1!
-    // With only s2 trusted (1 < needed_trusted = 2 for 2/3), checkout MUST yield Yellow!
+    // LÜCKE-03: creator-only server s1 is excluded from foreign merchant `base_trusted_keys`
+    // unless independently pinned (or voucher carries a trusted guarantor signature) -> Yellow!
+    let base_trusted = vec![s1.verifying_key().to_bytes()];
+    let trusted_g = vec![ACTORS.guarantor1.identity.user_id.clone()];
+    let expected_hops = vec![ExpectedHopLock {
+        slot,
+        child_lock,
+        expected_entry_hash: eh,
+    }];
     let r1 = sign_receipt(
         &s1,
         LockReceiptKind::FirstWrite,
@@ -222,57 +222,48 @@ fn test_evaluate_bundle_checkout_retention_and_lucke03_creator_isolation() {
         retain_q,
         nonce,
     );
-    let r2 = sign_receipt(
-        &s2,
-        LockReceiptKind::FirstWrite,
-        &anchor_id,
-        (slot, child_lock, eh),
-        retain_q,
-        nonce,
-    );
-    let r3 = sign_receipt(
-        &s3,
-        LockReceiptKind::FirstWrite,
-        &anchor_id,
-        (slot, child_lock, eh),
-        retain_q,
-        nonce,
-    );
-
-    // LÜCKE-03: creator-only server s1 is excluded from foreign merchant `base_trusted_keys`
-    // (unless independently pinned). Thus r1 + r2 only has 1 trusted receipt (s2) -> Yellow!
-    let base_trusted = vec![s2.verifying_key().to_bytes(), s3.verifying_key().to_bytes()];
-    let trusted_g = vec![ACTORS.guarantor1.identity.user_id.clone()];
-    let expected_hops = vec![ExpectedHopLock {
-        slot,
-        child_lock,
-        expected_entry_hash: eh,
-    }];
+    let _ = (&s2, &s3);
     let out_yellow = evaluate_voucher_chain_checkout(
         &voucher,
         &manifest,
         &expected_hops,
         None,
         &nonce,
-        &[r1.clone(), r2.clone()],
+        std::slice::from_ref(&r1),
         &[],
         CheckoutTrustPolicy {
             merchant_id: &ACTORS.bob.identity.user_id,
             base_trusted_keys: &base_trusted,
             independently_pinned_creator_keys: &[],
-            trusted_guarantor_ids: &trusted_g,
+            trusted_guarantor_ids: &[],
         },
     );
     assert!(matches!(out_yellow, L2ProcessingOutcome::Yellow { .. }));
 
-    // Independently pinning s1 OR receiving s2+s3 (both Guarantor) yields Green!
+    // Independently pinning s1 OR trusting the voucher's guarantor yields Confirmed!
     let out_green = evaluate_voucher_chain_checkout(
         &voucher,
         &manifest,
         &expected_hops,
         None,
         &nonce,
-        &[r2, r3],
+        std::slice::from_ref(&r1),
+        &[],
+        CheckoutTrustPolicy {
+            merchant_id: &ACTORS.bob.identity.user_id,
+            base_trusted_keys: &base_trusted,
+            independently_pinned_creator_keys: &base_trusted,
+            trusted_guarantor_ids: &[],
+        },
+    );
+    assert!(matches!(out_green, L2ProcessingOutcome::Confirmed { .. }));
+    let out_green_guarantor = evaluate_voucher_chain_checkout(
+        &voucher,
+        &manifest,
+        &expected_hops,
+        None,
+        &nonce,
+        &[r1],
         &[],
         CheckoutTrustPolicy {
             merchant_id: &ACTORS.bob.identity.user_id,
@@ -281,7 +272,10 @@ fn test_evaluate_bundle_checkout_retention_and_lucke03_creator_isolation() {
             trusted_guarantor_ids: &trusted_g,
         },
     );
-    assert!(matches!(out_green, L2ProcessingOutcome::Confirmed { .. }));
+    assert!(matches!(
+        out_green_guarantor,
+        L2ProcessingOutcome::Confirmed { .. }
+    ));
 }
 
 #[test]
@@ -579,24 +573,21 @@ fn sign_custom_receipt(
 }
 
 #[test]
-fn test_build_per_server_chunked_batch_requests_filters_cross_anchor_and_preserves_collected_head()
-{
+fn test_build_chunked_batch_requests_filters_cross_anchor_and_preserves_collected_head() {
     let creator_sk = SigningKey::from_bytes(&[0x11; 32]);
     let g_sk = SigningKey::from_bytes(&[0x22; 32]);
     let s1_sk = SigningKey::from_bytes(&[0x31; 32]);
-    let s2_sk = SigningKey::from_bytes(&[0x32; 32]);
     let retain_q = encode_quarter(2035, 4).unwrap();
     let m_a = sample_manifest_with_keys(
         &creator_sk,
         &g_sk,
-        &[s1_sk.clone(), s2_sk.clone()],
-        2,
+        std::slice::from_ref(&s1_sk),
+        1,
         retain_q,
     );
     let anchor_a = m_a.anchor_id().unwrap();
     let anchor_b = [0xEE; 32];
     let s1_pub = s1_sk.verifying_key().to_bytes();
-    let s2_pub = s2_sk.verifying_key().to_bytes();
 
     let entry_0 = dummy_lock_entry(&anchor_a, 0x01);
     let entry_1 = dummy_lock_entry(&anchor_a, 0x02);
@@ -617,16 +608,6 @@ fn test_build_per_server_chunked_batch_requests_filters_cross_anchor_and_preserv
         99,
         nonce,
     );
-    let r_s2_a_7 = sign_custom_receipt(
-        &s2_sk,
-        LockReceiptKind::FirstWrite,
-        s2_pub,
-        derive_bucket(&anchor_a, &s2_pub),
-        slot_tuple_0,
-        retain_q,
-        7,
-        nonce,
-    );
     let r_s1_a_5 = sign_custom_receipt(
         &s1_sk,
         LockReceiptKind::FirstWrite,
@@ -638,60 +619,37 @@ fn test_build_per_server_chunked_batch_requests_filters_cross_anchor_and_preserv
         nonce,
     );
 
-    let mut known_heads = HashMap::new();
-    known_heads.insert(s1_pub, r_cross_b_99);
-    known_heads.insert(s2_pub, r_s2_a_7.clone());
-
-    // 1. With no collected receipts, cross-anchor known_head for S1 must become None, while S2 stays.
-    let waves = build_per_server_chunked_batch_requests(
+    // 1. With no collected receipts, cross-anchor known_head for S1 must become None.
+    let waves = build_chunked_batch_requests(
         &anchor_a,
         &m_a,
         &[],
         &[entry_0.clone(), entry_1.clone()],
         &nonce,
-        &known_heads,
+        Some(&r_cross_b_99),
         &[],
         &[],
         false,
         0,
     )
     .unwrap();
-    let s1_req = waves[0]
-        .iter()
-        .find(|(s, _)| s.lock_pub == s1_pub)
-        .unwrap()
-        .1
-        .clone();
-    let s2_req = waves[0]
-        .iter()
-        .find(|(s, _)| s.lock_pub == s2_pub)
-        .unwrap()
-        .1
-        .clone();
-    assert_eq!(s1_req.known_head_receipt, None);
-    assert_eq!(s2_req.known_head_receipt, Some(r_s2_a_7));
+    assert_eq!(waves[0].1.known_head_receipt, None);
 
     // 2. Shadowing guard: higher-seq cross-anchor S1 head must NOT discard valid same-anchor collected head (seq 5).
-    let waves2 = build_per_server_chunked_batch_requests(
+    let waves2 = build_chunked_batch_requests(
         &anchor_a,
         &m_a,
         &[],
         &[entry_0.clone(), entry_1.clone()],
         &nonce,
-        &known_heads,
+        Some(&r_cross_b_99),
         &[],
         std::slice::from_ref(&r_s1_a_5),
         false,
         0,
     )
     .unwrap();
-    let s1_req2 = waves2[0]
-        .iter()
-        .find(|(s, _)| s.lock_pub == s1_pub)
-        .unwrap()
-        .1
-        .clone();
-    assert_eq!(s1_req2.known_head_receipt, Some(r_s1_a_5.clone()));
+    assert_eq!(waves2[0].1.known_head_receipt, Some(r_s1_a_5.clone()));
 
     // 3. Valid caller known_head vs collected head: picks whichever has higher write_seq.
     let r_s1_a_9 = sign_custom_receipt(
@@ -704,27 +662,20 @@ fn test_build_per_server_chunked_batch_requests_filters_cross_anchor_and_preserv
         9,
         nonce,
     );
-    known_heads.insert(s1_pub, r_s1_a_9.clone());
-    let waves3 = build_per_server_chunked_batch_requests(
+    let waves3 = build_chunked_batch_requests(
         &anchor_a,
         &m_a,
         &[],
         &[entry_0.clone(), entry_1.clone()],
         &nonce,
-        &known_heads,
+        Some(&r_s1_a_9),
         &[],
         std::slice::from_ref(&r_s1_a_5),
         false,
         0,
     )
     .unwrap();
-    let s1_req3 = waves3[0]
-        .iter()
-        .find(|(s, _)| s.lock_pub == s1_pub)
-        .unwrap()
-        .1
-        .clone();
-    assert_eq!(s1_req3.known_head_receipt, Some(r_s1_a_9));
+    assert_eq!(waves3[0].1.known_head_receipt, Some(r_s1_a_9));
 
     let r_s1_a_3 = sign_custom_receipt(
         &s1_sk,
@@ -736,27 +687,20 @@ fn test_build_per_server_chunked_batch_requests_filters_cross_anchor_and_preserv
         3,
         nonce,
     );
-    known_heads.insert(s1_pub, r_s1_a_3);
-    let waves4 = build_per_server_chunked_batch_requests(
+    let waves4 = build_chunked_batch_requests(
         &anchor_a,
         &m_a,
         &[],
         &[entry_0, entry_1],
         &nonce,
-        &known_heads,
+        Some(&r_s1_a_3),
         &[],
         std::slice::from_ref(&r_s1_a_5),
         false,
         0,
     )
     .unwrap();
-    let s1_req4 = waves4[0]
-        .iter()
-        .find(|(s, _)| s.lock_pub == s1_pub)
-        .unwrap()
-        .1
-        .clone();
-    assert_eq!(s1_req4.known_head_receipt, Some(r_s1_a_5));
+    assert_eq!(waves4[0].1.known_head_receipt, Some(r_s1_a_5));
 }
 
 #[test]
@@ -782,22 +726,20 @@ fn test_known_head_receipt_field_validation_matrix_matches_sync_lock_servers() {
     let nonce = [0x77; 32];
 
     let run_with_head = |r: LockReceipt| {
-        let mut m = HashMap::new();
-        m.insert(s1_pub, r);
-        let waves = build_per_server_chunked_batch_requests(
+        let waves = build_chunked_batch_requests(
             &anchor_id,
             &manifest,
             &[],
             std::slice::from_ref(&entry),
             &nonce,
-            &m,
+            Some(&r),
             &[],
             &[],
             false,
             0,
         )
         .unwrap();
-        waves[0][0].1.known_head_receipt.clone()
+        waves[0].1.known_head_receipt.clone()
     };
 
     // Accepted cases (including positive controls & S09-F2 / rotation parity)
@@ -945,18 +887,16 @@ fn test_all_batch_builders_filter_invalid_known_head_receipt_symmetrically() {
     let creator_sk = SigningKey::from_bytes(&[0x11; 32]);
     let g_sk = SigningKey::from_bytes(&[0x22; 32]);
     let s1_sk = SigningKey::from_bytes(&[0x31; 32]);
-    let s2_sk = SigningKey::from_bytes(&[0x32; 32]);
     let retain_q = encode_quarter(2035, 4).unwrap();
     let manifest = sample_manifest_with_keys(
         &creator_sk,
         &g_sk,
-        &[s1_sk.clone(), s2_sk.clone()],
-        2,
+        std::slice::from_ref(&s1_sk),
+        1,
         retain_q,
     );
     let anchor_a = manifest.anchor_id().unwrap();
     let s1_pub = s1_sk.verifying_key().to_bytes();
-    let s2_pub = s2_sk.verifying_key().to_bytes();
     let entry = dummy_lock_entry(&anchor_a, 0x04);
     let slot_tuple = (entry.slot, entry.child_lock, entry.entry_hash().unwrap());
     let nonce = [0x55; 32];
@@ -971,11 +911,11 @@ fn test_all_batch_builders_filter_invalid_known_head_receipt_symmetrically() {
         3,
         nonce,
     );
-    let good_s2 = sign_custom_receipt(
-        &s2_sk,
+    let good_s1 = sign_custom_receipt(
+        &s1_sk,
         LockReceiptKind::FirstWrite,
-        s2_pub,
-        derive_bucket(&anchor_a, &s2_pub),
+        s1_pub,
+        derive_bucket(&anchor_a, &s1_pub),
         slot_tuple,
         retain_q,
         3,
@@ -985,7 +925,7 @@ fn test_all_batch_builders_filter_invalid_known_head_receipt_symmetrically() {
     let r1 = build_server_batch_request(
         &anchor_a,
         &manifest,
-        &manifest.servers[0],
+        &manifest.server,
         &[],
         std::slice::from_ref(&entry),
         &nonce,
@@ -997,42 +937,44 @@ fn test_all_batch_builders_filter_invalid_known_head_receipt_symmetrically() {
     let r2 = build_server_batch_request(
         &anchor_a,
         &manifest,
-        &manifest.servers[1],
+        &manifest.server,
         &[],
         std::slice::from_ref(&entry),
         &nonce,
-        Some(good_s2.clone()),
+        Some(good_s1.clone()),
     )
     .unwrap();
-    assert_eq!(r2.known_head_receipt, Some(good_s2.clone()));
+    assert_eq!(r2.known_head_receipt, Some(good_s1.clone()));
 
-    let mut map = HashMap::new();
-    map.insert(s1_pub, bad_s1);
-    map.insert(s2_pub, good_s2.clone());
-
-    let comm = build_committee_batch_requests(
+    let chunked_bad = build_chunked_batch_requests(
         &anchor_a,
         &manifest,
         &[],
         std::slice::from_ref(&entry),
         &nonce,
-        &map,
+        Some(&bad_s1),
+        &[],
+        &[],
+        false,
+        0,
     )
     .unwrap();
-    assert_eq!(comm[0].1.known_head_receipt, None);
-    assert_eq!(comm[1].1.known_head_receipt, Some(good_s2.clone()));
+    assert_eq!(chunked_bad[0].1.known_head_receipt, None);
 
-    let chunked = build_chunked_committee_batch_requests(
+    let chunked_ok = build_chunked_batch_requests(
         &anchor_a,
         &manifest,
         &[],
         std::slice::from_ref(&entry),
         &nonce,
-        &map,
+        Some(&good_s1),
+        &[],
+        &[],
+        false,
+        0,
     )
     .unwrap();
-    assert_eq!(chunked[0][0].1.known_head_receipt, None);
-    assert_eq!(chunked[0][1].1.known_head_receipt, Some(good_s2));
+    assert_eq!(chunked_ok[0].1.known_head_receipt, Some(good_s1));
 }
 
 #[test]
@@ -1095,13 +1037,13 @@ fn test_build_per_server_chunked_batch_requests_ignores_invalid_collected_first_
         9,
         nonce,
     );
-    let waves_bad = build_per_server_chunked_batch_requests(
+    let waves_bad = build_chunked_batch_requests(
         &anchor_id,
         &manifest,
         &[],
         std::slice::from_ref(&entry),
         &nonce,
-        &HashMap::new(),
+        None,
         &[],
         &[
             bad_seq0,
@@ -1114,9 +1056,9 @@ fn test_build_per_server_chunked_batch_requests_ignores_invalid_collected_first_
     )
     .unwrap();
     assert_eq!(waves_bad.len(), 1);
-    assert_eq!(waves_bad[0][0].1.known_head_receipt, None);
+    assert_eq!(waves_bad[0].1.known_head_receipt, None);
 
-    // Positive control: valid FirstWrite on target slot skips server when only_missing_servers = true.
+    // Positive control: valid FirstWrite on target slot skips server when skip_if_target_confirmed = true.
     let valid = sign_custom_receipt(
         &s1_sk,
         LockReceiptKind::FirstWrite,
@@ -1127,13 +1069,13 @@ fn test_build_per_server_chunked_batch_requests_ignores_invalid_collected_first_
         1,
         nonce,
     );
-    let waves_ok = build_per_server_chunked_batch_requests(
+    let waves_ok = build_chunked_batch_requests(
         &anchor_id,
         &manifest,
         &[],
         std::slice::from_ref(&entry),
         &nonce,
-        &HashMap::new(),
+        None,
         &[],
         &[valid],
         true,
@@ -1179,18 +1121,11 @@ fn test_evaluate_bundle_checkout_quarantines_conflict_seen_with_write_seq_zero()
     let slot = derive_slot(&anchor_id, &child_lock);
     let eh = [0x77; 32];
     let nonce = [0x42; 32];
-    let trusted = vec![s1.verifying_key().to_bytes(), s2.verifying_key().to_bytes()];
+    let trusted = vec![s1.verifying_key().to_bytes()];
+    let _ = s2;
 
     let r1 = sign_receipt(
         &s1,
-        LockReceiptKind::FirstWrite,
-        &anchor_id,
-        (slot, child_lock, eh),
-        retain_q,
-        nonce,
-    );
-    let r2 = sign_receipt(
-        &s2,
         LockReceiptKind::FirstWrite,
         &anchor_id,
         (slot, child_lock, eh),
@@ -1210,12 +1145,12 @@ fn test_evaluate_bundle_checkout_quarantines_conflict_seen_with_write_seq_zero()
             &expected_hops,
             None,
             &nonce,
-            &[r1.clone(), r2],
+            std::slice::from_ref(&r1),
             &[],
             CheckoutTrustPolicy {
                 merchant_id: &ACTORS.bob.identity.user_id,
                 base_trusted_keys: &trusted,
-                independently_pinned_creator_keys: &[],
+                independently_pinned_creator_keys: &trusted,
                 trusted_guarantor_ids: &trusted_g,
             },
         ),
@@ -1223,10 +1158,10 @@ fn test_evaluate_bundle_checkout_quarantines_conflict_seen_with_write_seq_zero()
     ));
 
     let c_seq0 = sign_custom_receipt(
-        &s2,
+        &s1,
         LockReceiptKind::ConflictSeen,
-        s2.verifying_key().to_bytes(),
-        derive_bucket(&anchor_id, s2.verifying_key().as_bytes()),
+        s1.verifying_key().to_bytes(),
+        derive_bucket(&anchor_id, s1.verifying_key().as_bytes()),
         (slot, [0x99; 32], eh),
         retain_q,
         0,
@@ -1243,7 +1178,7 @@ fn test_evaluate_bundle_checkout_quarantines_conflict_seen_with_write_seq_zero()
         CheckoutTrustPolicy {
             merchant_id: &ACTORS.bob.identity.user_id,
             base_trusted_keys: &trusted,
-            independently_pinned_creator_keys: &[],
+            independently_pinned_creator_keys: &trusted,
             trusted_guarantor_ids: &trusted_g,
         },
     );
@@ -1294,18 +1229,10 @@ fn test_evaluate_bundle_checkout_quarantines_any_wrong_entry_hash_including_untr
     let slot = derive_slot(&anchor_id, &child_lock);
     let eh = [0x77; 32];
     let nonce = [0x42; 32];
-    // Trust only s1 + s2; s3 is untrusted creator server!
-    let trusted = vec![s1.verifying_key().to_bytes(), s2.verifying_key().to_bytes()];
+    let trusted = vec![s1.verifying_key().to_bytes()];
+    let _ = (&s2, &s3);
     let r1 = sign_receipt(
         &s1,
-        LockReceiptKind::FirstWrite,
-        &anchor_id,
-        (slot, child_lock, eh),
-        retain_q,
-        nonce,
-    );
-    let r2 = sign_receipt(
-        &s2,
         LockReceiptKind::FirstWrite,
         &anchor_id,
         (slot, child_lock, eh),
@@ -1325,20 +1252,20 @@ fn test_evaluate_bundle_checkout_quarantines_any_wrong_entry_hash_including_untr
             &expected_hops,
             None,
             &nonce,
-            &[r1.clone(), r2.clone()],
+            &[r1],
             &[],
             CheckoutTrustPolicy {
                 merchant_id: &ACTORS.bob.identity.user_id,
                 base_trusted_keys: &trusted,
-                independently_pinned_creator_keys: &[],
+                independently_pinned_creator_keys: &trusted,
                 trusted_guarantor_ids: &trusted_g,
             },
         ),
         L2ProcessingOutcome::Confirmed { .. }
     ));
 
-    let r3_wrong_eh = sign_receipt(
-        &s3,
+    let r1_wrong_eh = sign_receipt(
+        &s1,
         LockReceiptKind::FirstWrite,
         &anchor_id,
         (slot, child_lock, [0x99; 32]),
@@ -1351,36 +1278,31 @@ fn test_evaluate_bundle_checkout_quarantines_any_wrong_entry_hash_including_untr
         &expected_hops,
         None,
         &nonce,
-        &[r1.clone(), r2.clone(), r3_wrong_eh.clone()],
+        std::slice::from_ref(&r1_wrong_eh),
         &[],
         CheckoutTrustPolicy {
             merchant_id: &ACTORS.bob.identity.user_id,
-            base_trusted_keys: &trusted,
+            base_trusted_keys: &[],
             independently_pinned_creator_keys: &[],
             trusted_guarantor_ids: &trusted_g,
         },
     );
     assert!(
-        matches!(out_untrusted_bare, L2ProcessingOutcome::Confirmed { .. }),
-        "#1: untrusted server wrong entry_hash without competing_entry must yield Confirmed against 2/3 trusted quorum, got: {out_untrusted_bare:?}"
+        matches!(out_untrusted_bare, L2ProcessingOutcome::Yellow { .. }),
+        "#1: untrusted N=1 server wrong entry_hash without competing_entry must yield Yellow (never Confirmed or Quarantined), got: {out_untrusted_bare:?}"
     );
-    let trusted_all = vec![
-        s1.verifying_key().to_bytes(),
-        s2.verifying_key().to_bytes(),
-        s3.verifying_key().to_bytes(),
-    ];
     let out_trusted_wrong_eh = evaluate_voucher_chain_checkout(
         &voucher,
         &manifest,
         &expected_hops,
         None,
         &nonce,
-        &[r1, r2, r3_wrong_eh],
+        &[r1_wrong_eh],
         &[],
         CheckoutTrustPolicy {
             merchant_id: &ACTORS.bob.identity.user_id,
-            base_trusted_keys: &trusted_all,
-            independently_pinned_creator_keys: &trusted_all,
+            base_trusted_keys: &trusted,
+            independently_pinned_creator_keys: &trusted,
             trusted_guarantor_ids: &trusted_g,
         },
     );
@@ -1478,166 +1400,24 @@ fn build_two_hop_ancestor_checkout_fixture() -> (
 }
 
 #[test]
-fn test_law2_ancestor_minority_conflict_heals_only_on_full_green_rule() {
-    let (voucher, manifest, anchor_id, retain_q, expected_hops, [s1, s2, s3]) =
+fn test_law2_ancestor_full_chain_green_and_untrusted_conflict_yellow() {
+    let (voucher, manifest, anchor_id, retain_q, expected_hops, [s1, _s2, _s3]) =
         build_two_hop_ancestor_checkout_fixture();
     let nonce_tgt = [0x42; 32];
     let nonce_anc = [0x51; 32];
-    let trusted_all = vec![
-        s1.verifying_key().to_bytes(),
-        s2.verifying_key().to_bytes(),
-        s3.verifying_key().to_bytes(),
-    ];
-    // LÜCKE-03: creator-only server s3 is excluded from foreign merchant `base_trusted_keys`
-    // unless independently pinned.
-    let trusted_non_creator = vec![s1.verifying_key().to_bytes(), s2.verifying_key().to_bytes()];
+    let s1_key = [s1.verifying_key().to_bytes()];
     let trusted_g = vec![ACTORS.guarantor1.identity.user_id.clone()];
-    let pol_all = CheckoutTrustPolicy {
-        merchant_id: &ACTORS.bob.identity.user_id,
-        base_trusted_keys: &trusted_non_creator,
-        independently_pinned_creator_keys: &[],
-        trusted_guarantor_ids: &trusted_g,
-    };
-    let (h0, h1) = (&expected_hops[0], &expected_hops[1]);
-    let r1_t = sign_receipt(
-        &s1,
-        LockReceiptKind::FirstWrite,
-        &anchor_id,
-        (h1.slot, h1.child_lock, h1.expected_entry_hash),
-        retain_q,
-        nonce_tgt,
-    );
-    let r2_t = sign_receipt(
-        &s2,
-        LockReceiptKind::FirstWrite,
-        &anchor_id,
-        (h1.slot, h1.child_lock, h1.expected_entry_hash),
-        retain_q,
-        nonce_tgt,
-    );
-    let qc_a1 = sign_receipt(
-        &s1,
-        LockReceiptKind::FirstWrite,
-        &anchor_id,
-        (h0.slot, h0.child_lock, h0.expected_entry_hash),
-        retain_q,
-        nonce_anc,
-    );
-    let qc_a2 = sign_receipt(
-        &s2,
-        LockReceiptKind::FirstWrite,
-        &anchor_id,
-        (h0.slot, h0.child_lock, h0.expected_entry_hash),
-        retain_q,
-        nonce_anc,
-    );
-    let c3_anc = sign_receipt(
-        &s3,
-        LockReceiptKind::ConflictSeen,
-        &anchor_id,
-        (h0.slot, [0x99; 32], [0x98; 32]),
-        retain_q,
-        nonce_tgt,
-    );
-
-    // Positive control: minority s3 ConflictSeen on hop 0 healed by full Green s1+s2 on hop 0 & hop 1 -> Confirmed
-    let out_ok = evaluate_voucher_chain_checkout(
-        &voucher,
-        &manifest,
-        &expected_hops,
-        None,
-        &nonce_tgt,
-        &[
-            r1_t.clone(),
-            r2_t.clone(),
-            c3_anc.clone(),
-            qc_a1.clone(),
-            qc_a2.clone(),
-        ],
-        &[],
-        pol_all,
-    );
-    assert!(
-        matches!(out_ok, L2ProcessingOutcome::Confirmed { .. }),
-        "got: {out_ok:?}"
-    );
-
-    // Negative: unhealed ancestor conflict from trusted server -> Quarantined
-    // (untrusted bare s3 without quorum yields Yellow; pinned s3 or guarantor s2 yields Quarantined)
     let pol_pinned = CheckoutTrustPolicy {
         merchant_id: &ACTORS.bob.identity.user_id,
-        base_trusted_keys: &trusted_all,
-        independently_pinned_creator_keys: &trusted_all,
+        base_trusted_keys: &s1_key,
+        independently_pinned_creator_keys: &s1_key,
         trusted_guarantor_ids: &trusted_g,
     };
-    let out_unhealed = evaluate_voucher_chain_checkout(
-        &voucher,
-        &manifest,
-        &expected_hops,
-        None,
-        &nonce_tgt,
-        &[r1_t.clone(), r2_t.clone(), c3_anc.clone()],
-        &[],
-        pol_pinned,
-    );
-    assert!(
-        matches!(out_unhealed, L2ProcessingOutcome::Quarantined { .. }),
-        "got: {out_unhealed:?}"
-    );
-
-    // Negative: ancestor QC relies on unpinned creator server s3 (fails LÜCKE-03) -> Quarantined
-    let qc_a3 = sign_receipt(
-        &s3,
-        LockReceiptKind::FirstWrite,
-        &anchor_id,
-        (h0.slot, h0.child_lock, h0.expected_entry_hash),
-        retain_q,
-        nonce_anc,
-    );
-    let c2_anc = sign_receipt(
-        &s2,
-        LockReceiptKind::ConflictSeen,
-        &anchor_id,
-        (h0.slot, [0x99; 32], [0x98; 32]),
-        retain_q,
-        nonce_tgt,
-    );
-    let out_lucke03 = evaluate_voucher_chain_checkout(
-        &voucher,
-        &manifest,
-        &expected_hops,
-        None,
-        &nonce_tgt,
-        &[r1_t, r2_t, c2_anc, qc_a1, qc_a3],
-        &[],
-        pol_all,
-    );
-    assert!(
-        matches!(out_lucke03, L2ProcessingOutcome::Quarantined { .. }),
-        "got: {out_lucke03:?}"
-    );
-}
-
-#[test]
-fn test_law2_target_conflict_self_contradiction_and_zero_nonce_quarantine() {
-    let (voucher, manifest, anchor_id, retain_q, expected_hops, [s1, s2, s3]) =
-        build_two_hop_ancestor_checkout_fixture();
-    let nonce_tgt = [0x42; 32];
-    let nonce_anc = [0x51; 32];
-    let trusted_all = vec![
-        s1.verifying_key().to_bytes(),
-        s2.verifying_key().to_bytes(),
-        s3.verifying_key().to_bytes(),
-    ];
-    // LÜCKE-03: creator-only server s3 is excluded from foreign merchant `base_trusted_keys`
-    // unless independently pinned.
-    let trusted_non_creator = vec![s1.verifying_key().to_bytes(), s2.verifying_key().to_bytes()];
-    let trusted_g = vec![ACTORS.guarantor1.identity.user_id.clone()];
-    let pol_all = CheckoutTrustPolicy {
+    let pol_unpinned = CheckoutTrustPolicy {
         merchant_id: &ACTORS.bob.identity.user_id,
-        base_trusted_keys: &trusted_non_creator,
+        base_trusted_keys: &s1_key,
         independently_pinned_creator_keys: &[],
-        trusted_guarantor_ids: &trusted_g,
+        trusted_guarantor_ids: &[],
     };
     let (h0, h1) = (&expected_hops[0], &expected_hops[1]);
     let r1_t = sign_receipt(
@@ -1648,23 +1428,7 @@ fn test_law2_target_conflict_self_contradiction_and_zero_nonce_quarantine() {
         retain_q,
         nonce_tgt,
     );
-    let r2_t = sign_receipt(
-        &s2,
-        LockReceiptKind::FirstWrite,
-        &anchor_id,
-        (h1.slot, h1.child_lock, h1.expected_entry_hash),
-        retain_q,
-        nonce_tgt,
-    );
-    let r3_t = sign_receipt(
-        &s3,
-        LockReceiptKind::FirstWrite,
-        &anchor_id,
-        (h1.slot, h1.child_lock, h1.expected_entry_hash),
-        retain_q,
-        nonce_tgt,
-    );
-    let qc_a1 = sign_receipt(
+    let r1_a = sign_receipt(
         &s1,
         LockReceiptKind::FirstWrite,
         &anchor_id,
@@ -1672,25 +1436,6 @@ fn test_law2_target_conflict_self_contradiction_and_zero_nonce_quarantine() {
         retain_q,
         nonce_anc,
     );
-    let qc_a2 = sign_receipt(
-        &s2,
-        LockReceiptKind::FirstWrite,
-        &anchor_id,
-        (h0.slot, h0.child_lock, h0.expected_entry_hash),
-        retain_q,
-        nonce_anc,
-    );
-    let qc_a3 = sign_receipt(
-        &s3,
-        LockReceiptKind::FirstWrite,
-        &anchor_id,
-        (h0.slot, h0.child_lock, h0.expected_entry_hash),
-        retain_q,
-        nonce_anc,
-    );
-
-    // Honest s1 on hop 0 reporting FirstWrite(expected) + ConflictSeen(competing) removes s1 from matching_pubs:
-    // without s3 -> Quarantined (s1 trusted conflict + h0 fails green); with honest quorum s2+s3 -> heals h0 to Confirmed!
     let c1_anc = sign_receipt(
         &s1,
         LockReceiptKind::ConflictSeen,
@@ -1699,60 +1444,99 @@ fn test_law2_target_conflict_self_contradiction_and_zero_nonce_quarantine() {
         retain_q,
         nonce_tgt,
     );
-    let out_unhealed_conflict = evaluate_voucher_chain_checkout(
-        &voucher,
-        &manifest,
-        &expected_hops,
-        None,
-        &nonce_tgt,
-        &[
-            r1_t.clone(),
-            r2_t.clone(),
-            c1_anc.clone(),
-            qc_a1.clone(),
-            qc_a2.clone(),
-        ],
-        &[],
-        pol_all,
-    );
-    assert!(
-        matches!(
-            out_unhealed_conflict,
-            L2ProcessingOutcome::Quarantined { .. }
+
+    // Positive control: full 0..=1 FirstWrite receipts from pinned S1 -> Confirmed.
+    assert!(matches!(
+        evaluate_voucher_chain_checkout(
+            &voucher,
+            &manifest,
+            &expected_hops,
+            None,
+            &nonce_tgt,
+            &[r1_t.clone(), r1_a.clone()],
+            &[],
+            pol_pinned,
         ),
-        "got: {out_unhealed_conflict:?}"
-    );
+        L2ProcessingOutcome::Confirmed { .. }
+    ));
+
+    // Missing ancestor hop 0 -> Yellow (Law 2 B2 requires full chain 0..=k).
+    assert!(matches!(
+        evaluate_voucher_chain_checkout(
+            &voucher,
+            &manifest,
+            &expected_hops,
+            None,
+            &nonce_tgt,
+            std::slice::from_ref(&r1_t),
+            &[],
+            pol_pinned,
+        ),
+        L2ProcessingOutcome::Yellow { .. }
+    ));
+
+    // Ancestor ConflictSeen from trusted S1 -> Quarantined; from unpinned creator S1 -> Yellow.
+    assert!(matches!(
+        evaluate_voucher_chain_checkout(
+            &voucher,
+            &manifest,
+            &expected_hops,
+            None,
+            &nonce_tgt,
+            &[r1_t.clone(), c1_anc.clone()],
+            &[],
+            pol_pinned,
+        ),
+        L2ProcessingOutcome::Quarantined { .. }
+    ));
+    assert!(matches!(
+        evaluate_voucher_chain_checkout(
+            &voucher,
+            &manifest,
+            &expected_hops,
+            None,
+            &nonce_tgt,
+            &[r1_t, c1_anc],
+            &[],
+            pol_unpinned,
+        ),
+        L2ProcessingOutcome::Yellow { .. }
+    ));
+}
+
+#[test]
+fn test_law2_target_conflict_self_contradiction_and_zero_nonce_quarantine() {
+    let (voucher, manifest, anchor_id, retain_q, expected_hops, [s1, _s2, _s3]) =
+        build_two_hop_ancestor_checkout_fixture();
+    let nonce_tgt = [0x42; 32];
+    let nonce_anc = [0x51; 32];
+    let s1_key = [s1.verifying_key().to_bytes()];
+    let trusted_g = vec![ACTORS.guarantor1.identity.user_id.clone()];
     let pol_pinned = CheckoutTrustPolicy {
         merchant_id: &ACTORS.bob.identity.user_id,
-        base_trusted_keys: &trusted_all,
-        independently_pinned_creator_keys: &trusted_all,
+        base_trusted_keys: &s1_key,
+        independently_pinned_creator_keys: &s1_key,
         trusted_guarantor_ids: &trusted_g,
     };
-    let out_ancestor_healed = evaluate_voucher_chain_checkout(
-        &voucher,
-        &manifest,
-        &expected_hops,
-        None,
-        &nonce_tgt,
-        &[
-            r1_t.clone(),
-            r2_t.clone(),
-            r3_t.clone(),
-            c1_anc,
-            qc_a1.clone(),
-            qc_a2.clone(),
-            qc_a3.clone(),
-        ],
-        &[],
-        pol_pinned,
+    let (h0, h1) = (&expected_hops[0], &expected_hops[1]);
+    let r1_t = sign_receipt(
+        &s1,
+        LockReceiptKind::FirstWrite,
+        &anchor_id,
+        (h1.slot, h1.child_lock, h1.expected_entry_hash),
+        retain_q,
+        nonce_tgt,
     );
-    assert!(
-        matches!(out_ancestor_healed, L2ProcessingOutcome::Confirmed { .. }),
-        "got: {out_ancestor_healed:?}"
+    let qc_a1 = sign_receipt(
+        &s1,
+        LockReceiptKind::FirstWrite,
+        &anchor_id,
+        (h0.slot, h0.child_lock, h0.expected_entry_hash),
+        retain_q,
+        nonce_anc,
     );
 
-    // C1: True FirstWrite equivocation on s1 (same slot, distinct branches) excludes ONLY s1 ->
-    // Yellow when s2 alone confirms, Confirmed when s2+s3 confirm!
+    // Server self-equivocation on h0 (two distinct FirstWrite claims by N=1 server) -> Yellow.
     let eq1_h0 = sign_receipt(
         &s1,
         LockReceiptKind::FirstWrite,
@@ -1761,51 +1545,21 @@ fn test_law2_target_conflict_self_contradiction_and_zero_nonce_quarantine() {
         retain_q,
         nonce_tgt,
     );
-    let out_equiv_yellow = evaluate_voucher_chain_checkout(
-        &voucher,
-        &manifest,
-        &expected_hops,
-        None,
-        &nonce_tgt,
-        &[
-            r1_t.clone(),
-            r2_t.clone(),
-            eq1_h0.clone(),
-            qc_a1.clone(),
-            qc_a2.clone(),
-        ],
-        &[],
-        pol_pinned,
-    );
-    assert!(
-        matches!(out_equiv_yellow, L2ProcessingOutcome::Yellow { .. }),
-        "got: {out_equiv_yellow:?}"
-    );
-    let out_equiv_confirmed = evaluate_voucher_chain_checkout(
-        &voucher,
-        &manifest,
-        &expected_hops,
-        None,
-        &nonce_tgt,
-        &[
-            r1_t.clone(),
-            r2_t.clone(),
-            r3_t.clone(),
-            eq1_h0,
-            qc_a1.clone(),
-            qc_a2.clone(),
-            qc_a3.clone(),
-        ],
-        &[],
-        pol_pinned,
-    );
-    assert!(
-        matches!(out_equiv_confirmed, L2ProcessingOutcome::Confirmed { .. }),
-        "got: {out_equiv_confirmed:?}"
-    );
+    assert!(matches!(
+        evaluate_voucher_chain_checkout(
+            &voucher,
+            &manifest,
+            &expected_hops,
+            None,
+            &nonce_tgt,
+            &[r1_t.clone(), qc_a1.clone(), eq1_h0],
+            &[],
+            pol_pinned,
+        ),
+        L2ProcessingOutcome::Yellow { .. }
+    ));
 
-    // C1 CRITICAL REGRESSION: Honest trusted s1 returning FirstWrite(B) + ConflictSeen(B) on target
-    // h1 MUST NOT be excluded as self-contradicting -> Quarantined (never Confirmed)!
+    // Trusted FirstWrite(B) + ConflictSeen(B) on target h1 -> Quarantined.
     let fw1_b = sign_receipt(
         &s1,
         LockReceiptKind::FirstWrite,
@@ -1822,92 +1576,42 @@ fn test_law2_target_conflict_self_contradiction_and_zero_nonce_quarantine() {
         retain_q,
         nonce_tgt,
     );
-    let out_honest_fw_cs = evaluate_voucher_chain_checkout(
-        &voucher,
-        &manifest,
-        &expected_hops,
-        None,
-        &nonce_tgt,
-        &[
-            r2_t.clone(),
-            r3_t.clone(),
-            fw1_b,
-            cs1_b,
-            qc_a1.clone(),
-            qc_a2.clone(),
-            qc_a3,
-        ],
-        &[],
-        pol_pinned,
-    );
-    assert!(
-        matches!(out_honest_fw_cs, L2ProcessingOutcome::Quarantined { .. }),
-        "C1 CRITICAL: honest trusted FirstWrite(B)+ConflictSeen(B) must Quarantine, got: {out_honest_fw_cs:?}"
-    );
+    assert!(matches!(
+        evaluate_voucher_chain_checkout(
+            &voucher,
+            &manifest,
+            &expected_hops,
+            None,
+            &nonce_tgt,
+            &[qc_a1, fw1_b, cs1_b],
+            &[],
+            pol_pinned,
+        ),
+        L2ProcessingOutcome::Quarantined { .. }
+    ));
 
-    // Target-slot ConflictSeen from trusted server is NEVER healed -> Quarantined
-    let c3_tgt = sign_receipt(
-        &s3,
-        LockReceiptKind::ConflictSeen,
-        &anchor_id,
-        (h1.slot, [0x99; 32], [0x98; 32]),
-        retain_q,
-        nonce_tgt,
-    );
-    let out_tgt = evaluate_voucher_chain_checkout(
-        &voucher,
-        &manifest,
-        &expected_hops,
-        None,
-        &nonce_tgt,
-        &[r1_t.clone(), r2_t.clone(), c3_tgt, qc_a1, qc_a2],
-        &[],
-        pol_pinned,
-    );
-    assert!(
-        matches!(out_tgt, L2ProcessingOutcome::Quarantined { .. }),
-        "got: {out_tgt:?}"
-    );
-
-    // Ancestor FirstWrite with zero recipient_nonce cannot heal trusted conflict -> Quarantined
-    let c3_anc = sign_receipt(
-        &s3,
-        LockReceiptKind::ConflictSeen,
-        &anchor_id,
-        (h0.slot, [0x99; 32], [0x98; 32]),
-        retain_q,
-        nonce_tgt,
-    );
-    let qc_a1_zero = sign_receipt(
+    // Zero recipient_nonce on target cannot turn Confirmed (yields Yellow).
+    let zero_tgt = sign_receipt(
         &s1,
         LockReceiptKind::FirstWrite,
         &anchor_id,
-        (h0.slot, h0.child_lock, h0.expected_entry_hash),
+        (h1.slot, h1.child_lock, h1.expected_entry_hash),
         retain_q,
         [0u8; 32],
     );
-    let qc_a2_zero = sign_receipt(
-        &s2,
-        LockReceiptKind::FirstWrite,
-        &anchor_id,
-        (h0.slot, h0.child_lock, h0.expected_entry_hash),
-        retain_q,
-        [0u8; 32],
-    );
-    let out_zero = evaluate_voucher_chain_checkout(
-        &voucher,
-        &manifest,
-        &expected_hops,
-        None,
-        &nonce_tgt,
-        &[r1_t, r2_t, c3_anc, qc_a1_zero, qc_a2_zero],
-        &[],
-        pol_pinned,
-    );
-    assert!(
-        matches!(out_zero, L2ProcessingOutcome::Quarantined { .. }),
-        "got: {out_zero:?}"
-    );
+    assert!(matches!(
+        evaluate_voucher_chain_checkout(
+            &voucher,
+            &manifest,
+            &expected_hops,
+            None,
+            &nonce_tgt,
+            &[zero_tgt, r1_t],
+            &[],
+            pol_pinned,
+        ),
+        L2ProcessingOutcome::Yellow { .. }
+    ));
 }
 
 #[test]
@@ -1954,7 +1658,7 @@ fn test_s3_10_zero_guarantor_cosigner_servers_isolated_like_creator_under_lucke_
     voucher.signatures.retain(|s| s.role != "guarantor");
 
     let cos_pub = s_cos_sk.verifying_key().to_bytes();
-    let trusted = effective_trusted_servers_for_voucher(
+    let trusted = is_single_server_trusted_for_voucher(
         &voucher,
         &manifest,
         CheckoutTrustPolicy {
@@ -1965,8 +1669,8 @@ fn test_s3_10_zero_guarantor_cosigner_servers_isolated_like_creator_under_lucke_
         },
     );
     assert!(
-        trusted.is_empty(),
-        "S3-10: Cosigner-nominated servers on a 0-guarantor voucher MUST be isolated like Creator servers under LÜCKE-03, got: {trusted:?}"
+        !trusted,
+        "S3-10: Unpinned servers on a 0-guarantor voucher MUST be isolated under LÜCKE-03, got: {trusted}"
     );
 }
 
@@ -2248,12 +1952,12 @@ fn issue1_byzantine_fixture() -> (
 }
 
 #[test]
-fn issue1a_wrong_quarter_untrusted_server_excluded_green() {
-    let (_s1, _s2, s3, manifest, anchor_id, voucher, expected_hops, _q, r1, r2, pol) =
+fn issue1a_wrong_quarter_yields_yellow_without_false_quarantine() {
+    let (s1, _s2, _s3, manifest, anchor_id, voucher, expected_hops, _q, _r1, _r2, pol) =
         issue1_byzantine_fixture();
     let h0 = &expected_hops[0];
-    let r3_wrong_q = sign_receipt(
-        &s3,
+    let r1_wrong_q = sign_receipt(
+        &s1,
         LockReceiptKind::FirstWrite,
         &anchor_id,
         (h0.slot, h0.child_lock, h0.expected_entry_hash),
@@ -2267,27 +1971,33 @@ fn issue1a_wrong_quarter_untrusted_server_excluded_green() {
             &expected_hops,
             None,
             &[0x44; 32],
-            &[r1, r2, r3_wrong_q],
+            &[r1_wrong_q],
             &[],
             pol
         ),
-        L2ProcessingOutcome::Confirmed { .. }
+        L2ProcessingOutcome::Yellow { .. }
     ));
 }
 
 #[test]
-fn issue1b_untrusted_bare_or_forged_conflict_does_not_dos_trusted_green() {
-    let (_s1, _s2, s3, manifest, anchor_id, voucher, expected_hops, retain_q, r1, r2, pol) =
+fn issue1b_untrusted_bare_or_forged_conflict_does_not_dos_or_quarantine() {
+    let (s1, _s2, _s3, manifest, anchor_id, voucher, expected_hops, retain_q, r1, _r2, pol) =
         issue1_byzantine_fixture();
     let h0 = &expected_hops[0];
-    let c3_bare = sign_receipt(
-        &s3,
+    let c1_bare = sign_receipt(
+        &s1,
         LockReceiptKind::ConflictSeen,
         &anchor_id,
         (h0.slot, [0x99; 32], [0x98; 32]),
         retain_q,
         [0x44; 32],
     );
+    let pol_untrusted = CheckoutTrustPolicy {
+        merchant_id: &ACTORS.bob.identity.user_id,
+        base_trusted_keys: &[],
+        independently_pinned_creator_keys: &[],
+        trusted_guarantor_ids: &[],
+    };
     assert!(matches!(
         evaluate_voucher_chain_checkout(
             &voucher,
@@ -2295,22 +2005,9 @@ fn issue1b_untrusted_bare_or_forged_conflict_does_not_dos_trusted_green() {
             &expected_hops,
             None,
             &[0x44; 32],
-            &[r1.clone(), r2.clone(), c3_bare.clone()],
+            &[c1_bare],
             &[],
-            pol
-        ),
-        L2ProcessingOutcome::Confirmed { .. }
-    ));
-    assert!(matches!(
-        evaluate_voucher_chain_checkout(
-            &voucher,
-            &manifest,
-            &expected_hops,
-            None,
-            &[0x44; 32],
-            &[r1.clone(), c3_bare.clone()],
-            &[],
-            pol
+            pol_untrusted
         ),
         L2ProcessingOutcome::Yellow { .. }
     ));
@@ -2335,7 +2032,7 @@ fn issue1b_untrusted_bare_or_forged_conflict_does_not_dos_trusted_green() {
             &expected_hops,
             None,
             &[0x44; 32],
-            &[r1, r2, c3_bare],
+            &[r1],
             &[forged_comp],
             pol
         ),
@@ -2344,20 +2041,12 @@ fn issue1b_untrusted_bare_or_forged_conflict_does_not_dos_trusted_green() {
 }
 
 #[test]
-fn issue1c_self_equivocator_excluded_green() {
-    let (_s1, _s2, s3, manifest, anchor_id, voucher, expected_hops, retain_q, r1, r2, pol) =
+fn issue1c_self_equivocator_excluded_yields_yellow() {
+    let (s1, _s2, _s3, manifest, anchor_id, voucher, expected_hops, retain_q, r1, _r2, pol) =
         issue1_byzantine_fixture();
     let h0 = &expected_hops[0];
-    let eq3_a = sign_receipt(
-        &s3,
-        LockReceiptKind::FirstWrite,
-        &anchor_id,
-        (h0.slot, h0.child_lock, h0.expected_entry_hash),
-        retain_q,
-        [0x44; 32],
-    );
-    let eq3_b = sign_receipt(
-        &s3,
+    let eq1_b = sign_receipt(
+        &s1,
         LockReceiptKind::FirstWrite,
         &anchor_id,
         (h0.slot, [0x97; 32], [0x96; 32]),
@@ -2371,11 +2060,11 @@ fn issue1c_self_equivocator_excluded_green() {
             &expected_hops,
             None,
             &[0x44; 32],
-            &[r1, r2, eq3_a, eq3_b],
+            &[r1, eq1_b],
             &[],
             pol
         ),
-        L2ProcessingOutcome::Confirmed { .. }
+        L2ProcessingOutcome::Yellow { .. }
     ));
 }
 
@@ -2514,8 +2203,8 @@ fn c2_local_hop_matches_l2_entry_rejects_tampered_receiver_hash_cached_and_uncac
 }
 
 #[test]
-fn c3_merge_quorum_certificates_strips_equivocator_from_existing_target_commutatively() {
-    let (_voucher, manifest, anchor_id, retain_q, expected_hops, [s1, s2, s3]) =
+fn c3_merge_lock_receipts_rejects_equivocation_without_mutating_target() {
+    let (_voucher, manifest, anchor_id, retain_q, expected_hops, [s1, _s2, _s3]) =
         build_two_hop_ancestor_checkout_fixture();
     let slot = expected_hops[0].slot;
     let child_a = expected_hops[0].child_lock;
@@ -2532,22 +2221,6 @@ fn c3_merge_quorum_certificates_strips_equivocator_from_existing_target_commutat
         retain_q,
         nonce,
     );
-    let r2_a = sign_receipt(
-        &s2,
-        LockReceiptKind::FirstWrite,
-        &anchor_id,
-        (slot, child_a, eh_a),
-        retain_q,
-        nonce,
-    );
-    let r3_a = sign_receipt(
-        &s3,
-        LockReceiptKind::FirstWrite,
-        &anchor_id,
-        (slot, child_a, eh_a),
-        retain_q,
-        nonce,
-    );
     let r1_b = sign_receipt(
         &s1,
         LockReceiptKind::FirstWrite,
@@ -2557,12 +2230,11 @@ fn c3_merge_quorum_certificates_strips_equivocator_from_existing_target_commutat
         nonce,
     );
 
-    // Subcase 1: Merge [r1_a, r2_a] first -> target holds 1 QC.
-    let mut target: Vec<QuorumCertificate> = Vec::new();
+    let mut target: Vec<LockReceipt> = Vec::new();
     assert!(
-        merge_quorum_certificates(
+        merge_lock_receipts(
             &mut target,
-            &[r1_a.clone(), r2_a.clone()],
+            std::slice::from_ref(&r1_a),
             &manifest,
             &anchor_id,
             None,
@@ -2572,8 +2244,8 @@ fn c3_merge_quorum_certificates_strips_equivocator_from_existing_target_commutat
     );
     assert_eq!(target.len(), 1);
 
-    // Now merge s1's equivocating [r1_b]: must strip s1 from existing target QC and drop sub-quorum target!
-    let changed = merge_quorum_certificates(
+    // Merging s1's conflicting FirstWrite on the same slot fails with SecurityViolation and leaves `target` unchanged.
+    let err = merge_lock_receipts(
         &mut target,
         std::slice::from_ref(&r1_b),
         &manifest,
@@ -2581,39 +2253,12 @@ fn c3_merge_quorum_certificates_strips_equivocator_from_existing_target_commutat
         None,
         16,
     )
-    .unwrap();
-    assert!(
-        changed,
-        "C3: removing equivocating server from existing target QC must report changed = true"
-    );
-    assert!(
-        target.is_empty(),
-        "C3: target QC dropping below threshold after equivocator removal must be evicted"
-    );
-
-    // Subcase 2: 3-of-3 receipts -> stripping equivocator s1 retains [s2, s3] above threshold 2.
-    let mut target3: Vec<QuorumCertificate> = Vec::new();
-    assert!(
-        merge_quorum_certificates(
-            &mut target3,
-            &[r1_a, r2_a, r3_a],
-            &manifest,
-            &anchor_id,
-            None,
-            16
-        )
-        .unwrap()
-    );
-    let changed3 =
-        merge_quorum_certificates(&mut target3, &[r1_b], &manifest, &anchor_id, None, 16).unwrap();
-    assert!(changed3);
-    assert_eq!(target3.len(), 1);
-    let remaining_pubs: Vec<LockPubKey> = target3[0].receipts.iter().map(|r| r.lock_pub).collect();
-    assert_eq!(
-        remaining_pubs,
-        vec![s2.verifying_key().to_bytes(), s3.verifying_key().to_bytes()],
-        "C3: must strip exact equivocator s1 while keeping honest [s2, s3]"
-    );
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        VoucherCoreError::Validation(ValidationError::SecurityViolation(_))
+    ));
+    assert_eq!(target, vec![r1_a]);
 }
 #[test]
 fn test_n1_neutral_regional_server_checkout_green_and_untrusted_creator_yellow() {
@@ -2753,15 +2398,13 @@ fn test_pubkey_domain_relocation_merges_newer_locator_and_rejects_forged_sig() {
     };
 
     let m_v1 = AnchorManifest {
-        threshold: 1,
-        servers: vec![mk_entry("https://old.verein.org", 1_794_916_800, &admin_sk)],
+        server: mk_entry("https://old.verein.org", 1_794_916_800, &admin_sk),
         creator_root_pub: creator_sk.verifying_key().to_bytes(),
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: retain_q,
     };
     let m_v2 = AnchorManifest {
-        threshold: 1,
-        servers: vec![mk_entry("https://new.verein.org", 1_794_917_000, &admin_sk)],
+        server: mk_entry("https://new.verein.org", 1_794_917_000, &admin_sk),
         creator_root_pub: creator_sk.verifying_key().to_bytes(),
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: retain_q,
@@ -2772,16 +2415,12 @@ fn test_pubkey_domain_relocation_merges_newer_locator_and_rejects_forged_sig() {
     let merged = AnchorManifest::merge_verified_locators(&aid, Some(&m_v1), Some(&m_v2))
         .unwrap()
         .unwrap();
-    assert_eq!(
-        merged.servers[0].write_url,
-        "https://new.verein.org/sync.php"
-    );
+    assert_eq!(merged.server.write_url, "https://new.verein.org/sync.php");
 
     // Negative control: forged locator_sig signed by wrong key must fail verify_anchor_id.
     let wrong_sk = SigningKey::from_bytes(&[0x64; 32]);
     let m_forged = AnchorManifest {
-        threshold: 1,
-        servers: vec![mk_entry("https://evil.example", 1_794_918_000, &wrong_sk)],
+        server: mk_entry("https://evil.example", 1_794_918_000, &wrong_sk),
         creator_root_pub: creator_sk.verifying_key().to_bytes(),
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: retain_q,
@@ -2831,8 +2470,7 @@ fn test_verify_incoming_manifest_not_future_exact_boundaries() {
         );
         e.locator_sig = admin_sk.sign(msg.as_bytes()).to_bytes();
         AnchorManifest {
-            threshold: 1,
-            servers: vec![e],
+            server: e,
             creator_root_pub: creator_sk.verifying_key().to_bytes(),
             issued_at_ms,
             retain_until_quarter: retain_q,

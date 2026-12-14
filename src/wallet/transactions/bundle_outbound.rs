@@ -71,8 +71,8 @@ impl Wallet {
         let mut anchor_manifests = std::collections::BTreeMap::new();
         let mut genesis_tickets = Vec::new();
         let mut root_mig_sigs = std::collections::BTreeMap::new();
-        let mut quorum_certificates = Vec::new();
-        let mut seen_qcs = std::collections::HashSet::new();
+        let mut lock_receipts = Vec::new();
+        let mut seen_receipts = std::collections::HashSet::new();
         let mut slots_by_anchor: std::collections::BTreeMap<[u8; 32], Vec<[u8; 32]>> =
             std::collections::BTreeMap::new();
         for v in &vouchers {
@@ -90,7 +90,7 @@ impl Wallet {
                     {
                         root_mig_sigs.insert(init.t_id.clone(), sig_hex.clone());
                     }
-                    if let Some(qcs) = self.profile.l2_quorum_certificates.get(&init.t_id) {
+                    if let Some(receipts) = self.profile.l2_lock_receipts.get(&init.t_id) {
                         let voucher_slots: std::collections::HashSet<[u8; 32]> = v
                             .transactions
                             .iter()
@@ -101,20 +101,20 @@ impl Wallet {
                             })
                             .collect();
                         if let Some(manifest) = self.profile.l2_anchor_manifests.get(&anchor_hex) {
-                            let _ = crate::services::l2_gateway::merge_existing_quorum_certificates(
-                                &mut quorum_certificates,
-                                qcs,
+                            let _ = crate::services::l2_gateway::merge_lock_receipts(
+                                &mut lock_receipts,
+                                receipts,
                                 manifest,
                                 &aid,
                                 Some(&voucher_slots),
                                 usize::MAX,
                             );
                         } else {
-                            for qc in qcs {
-                                if voucher_slots.contains(&qc.slot)
-                                    && seen_qcs.insert((qc.slot, qc.child_lock))
+                            for r in receipts {
+                                if voucher_slots.contains(&r.slot)
+                                    && seen_receipts.insert((r.slot, r.child_lock, r.entry_hash))
                                 {
-                                    quorum_certificates.push(qc.clone());
+                                    lock_receipts.push(r.clone());
                                 }
                             }
                         }
@@ -150,7 +150,7 @@ impl Wallet {
                 anchor_manifests,
                 genesis_tickets,
                 root_mig_sigs,
-                quorum_certificates,
+                lock_receipts,
                 wot_sync_json,
                 contact_card_json,
             )?;

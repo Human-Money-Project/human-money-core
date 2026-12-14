@@ -595,13 +595,12 @@ fn setup_l2_anchored_alice(
     let now_secs = current_unix_timestamp_ms() / 1000;
     let retain_q = encode_quarter(2035, 4).unwrap();
     let manifest = AnchorManifest {
-        threshold: 1,
-        servers: vec![test_utils::signed_server_entry(
+        server: test_utils::signed_server_entry(
             "https://l2.invalid/sync.php",
             "https://l2.invalid/humoco_sync_data",
             &admin_sk,
             lock_sk.verifying_key().to_bytes(),
-        )],
+        ),
         creator_root_pub: creator_mig_pub,
         issued_at_ms: now_secs * 1000,
         retain_until_quarter: retain_q,

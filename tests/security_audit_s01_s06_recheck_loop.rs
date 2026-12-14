@@ -14,7 +14,6 @@ use human_money_core::models::conflict::{
 use human_money_core::models::l2_intent::IntentTerminalResolution;
 use human_money_core::models::layer2_api::{
     AnchorManifest, GenesisTicket, LockReceipt, LockReceiptKind, ObservedSlotState,
-    QuorumCertificate,
 };
 use human_money_core::models::profile::{PublicProfile, TransactionBundleHeader};
 use human_money_core::models::seal::SyncStatus;
@@ -327,33 +326,18 @@ fn setup_anchored_alice(
     let _g_mig_sk = SigningKey::from_bytes(&[88; 32]);
     let retain_q = encode_quarter(2035, 4).unwrap();
     let manifest = AnchorManifest {
-        threshold: 2,
-        servers: vec![
-            human_money_core::test_utils::signed_server_entry(
-                "https://s1.example/sync.php",
-                "https://s1.example/locks",
-                &server_keys[0],
-                server_keys[0].verifying_key().to_bytes(),
-            ),
-            human_money_core::test_utils::signed_server_entry(
-                "https://s2.example/sync.php",
-                "https://s2.example/locks",
-                &server_keys[1],
-                server_keys[1].verifying_key().to_bytes(),
-            ),
-            human_money_core::test_utils::signed_server_entry(
-                "https://s3.example/sync.php",
-                "https://s3.example/locks",
-                &server_keys[2],
-                server_keys[2].verifying_key().to_bytes(),
-            ),
-        ],
+        server: human_money_core::test_utils::signed_server_entry(
+            "https://s1.example/sync.php",
+            "https://s1.example/locks",
+            &server_keys[0],
+            server_keys[0].verifying_key().to_bytes(),
+        ),
         creator_root_pub: creator_mig_pub,
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: retain_q,
     };
     let anchor_id = manifest.anchor_id().unwrap();
-    let tickets: Vec<GenesisTicket> = server_keys
+    let tickets: Vec<GenesisTicket> = server_keys[..1]
         .iter()
         .map(|sk| {
             let mut t = GenesisTicket {
@@ -1497,33 +1481,18 @@ fn build_committee_for_pass2(
     retain_q: u16,
 ) -> (AnchorManifest, Vec<GenesisTicket>, [u8; 32]) {
     let manifest = AnchorManifest {
-        threshold: 2,
-        servers: vec![
-            human_money_core::test_utils::signed_server_entry(
-                "https://s1.example/sync.php",
-                "https://s1.example/locks",
-                &server_keys[0],
-                server_keys[0].verifying_key().to_bytes(),
-            ),
-            human_money_core::test_utils::signed_server_entry(
-                "https://s2.example/sync.php",
-                "https://s2.example/locks",
-                &server_keys[1],
-                server_keys[1].verifying_key().to_bytes(),
-            ),
-            human_money_core::test_utils::signed_server_entry(
-                "https://s3.example/sync.php",
-                "https://s3.example/locks",
-                &server_keys[2],
-                server_keys[2].verifying_key().to_bytes(),
-            ),
-        ],
+        server: human_money_core::test_utils::signed_server_entry(
+            "https://s1.example/sync.php",
+            "https://s1.example/locks",
+            &server_keys[0],
+            server_keys[0].verifying_key().to_bytes(),
+        ),
         creator_root_pub: creator_mig_pub,
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: retain_q,
     };
     let anchor_id = manifest.anchor_id().unwrap();
-    let tickets = server_keys
+    let tickets = server_keys[..1]
         .iter()
         .map(|sk| {
             let mut ticket = GenesisTicket {
@@ -1600,7 +1569,7 @@ fn setup_anchored_alice_and_send_to_bob(
     alice_w
         .profile
         .l2_genesis_tickets
-        .insert(anchor_hex, vec![tickets[1].clone()]);
+        .insert(anchor_hex, vec![tickets[0].clone()]);
     alice_w
         .profile
         .l2_root_mig_sigs
@@ -1729,7 +1698,6 @@ fn s04_r1_bundle_l2_sidecar_staging_ticket_committee_check_and_non_destructive_m
         t
     };
     let t0_bound = sign_bound(&srv_keys[0]);
-    let t1_bound = sign_bound(&srv_keys[1]);
     let (bundle_with_rogue, _) = create_and_encrypt_bundle_with_sync_locks(
         &alice.identity,
         opened.vouchers,
@@ -1740,15 +1708,15 @@ fn s04_r1_bundle_l2_sidecar_staging_ticket_committee_check_and_non_destructive_m
         None,
         opened.causal_outputs,
         opened.anchor_manifests,
-        vec![t1_bound.clone(), rogue_ticket],
+        vec![rogue_ticket],
         opened.root_mig_sigs,
-        opened.quorum_certificates,
+        opened.lock_receipts,
         None,
         None,
     )
     .unwrap();
 
-    // (c) Pre-seed tickets[0]; receiving bundle carrying tickets[1] MUST preserve tickets[0] and reject rogue_ticket.
+    // (c) Pre-seed t0_bound; receiving bundle carrying rogue_ticket MUST preserve t0_bound and reject rogue_ticket.
     let mut bob_w = memory_wallet(bob);
     bob_w
         .profile
@@ -1765,16 +1733,13 @@ fn s04_r1_bundle_l2_sidecar_staging_ticket_committee_check_and_non_destructive_m
     let stored_tickets = &bob_w.profile.l2_genesis_tickets[&anchor_hex];
     assert!(
         !stored_tickets.iter().any(|t| t.lock_pub == rogue_pub),
-        "Non-committee GenesisTicket must never be admitted into l2_genesis_tickets"
+        "Non-server GenesisTicket must never be admitted into l2_genesis_tickets"
     );
     assert!(
         stored_tickets
             .iter()
-            .any(|t| t.lock_pub == t0_bound.lock_pub)
-            && stored_tickets
-                .iter()
-                .any(|t| t.lock_pub == t1_bound.lock_pub),
-        "Existing GenesisTickets must merge cleanly instead of being overwritten by a subset bundle"
+            .any(|t| t.lock_pub == t0_bound.lock_pub),
+        "Existing GenesisTicket must be preserved cleanly: {stored_tickets:?}"
     );
 }
 
@@ -1817,37 +1782,28 @@ fn s04_r2_outbound_bundle_filters_and_deduplicates_qcs_by_voucher_slots() {
     );
     let foreign_slot = [0xFE; 32];
     let child_lock = [0x12; 32];
-    let make_qc = |slot: [u8; 32]| {
-        let receipts = srv_keys[..2]
-            .iter()
-            .map(|sk| {
-                let lock_pub = sk.verifying_key().to_bytes();
-                let mut r = LockReceipt {
-                    kind: LockReceiptKind::FirstWrite,
-                    lock_pub,
-                    bucket: derive_bucket(&anchor_id, &lock_pub),
-                    slot,
-                    child_lock,
-                    entry_hash: [0x22; 32],
-                    retain_until_quarter: retain_q,
-                    write_seq: 1,
-                    bucket_head: [0x33; 32],
-                    recipient_nonce: [0x44; 32],
-                    sig: [0; 64],
-                };
-                r.sig = sk.sign(&r.digest()).to_bytes();
-                r
-            })
-            .collect();
-        QuorumCertificate {
+    let make_rcpt = |slot: [u8; 32]| {
+        let sk = &srv_keys[0];
+        let lock_pub = sk.verifying_key().to_bytes();
+        let mut r = LockReceipt {
+            kind: LockReceiptKind::FirstWrite,
+            lock_pub,
+            bucket: derive_bucket(&anchor_id, &lock_pub),
             slot,
             child_lock,
-            receipts,
-        }
+            entry_hash: [0x22; 32],
+            retain_until_quarter: retain_q,
+            write_seq: 1,
+            bucket_head: [0x33; 32],
+            recipient_nonce: [0x44; 32],
+            sig: [0; 64],
+        };
+        r.sig = sk.sign(&r.digest()).to_bytes();
+        r
     };
 
-    let qc_valid = make_qc(v1_slot);
-    let qc_foreign_branch = make_qc(foreign_slot);
+    let rcpt_valid = make_rcpt(v1_slot);
+    let rcpt_foreign_branch = make_rcpt(foreign_slot);
 
     let mut alice_w = memory_wallet(alice);
     alice_w
@@ -1858,9 +1814,9 @@ fn s04_r2_outbound_bundle_filters_and_deduplicates_qcs_by_voucher_slots() {
         .profile
         .l2_genesis_tickets
         .insert(anchor_hex, tickets);
-    alice_w.profile.l2_quorum_certificates.insert(
+    alice_w.profile.l2_lock_receipts.insert(
         v1_init.t_id.clone(),
-        vec![qc_valid.clone(), qc_valid, qc_foreign_branch],
+        vec![rcpt_valid.clone(), rcpt_valid, rcpt_foreign_branch],
     );
 
     let (bytes, _) = alice_w
@@ -1880,13 +1836,13 @@ fn s04_r2_outbound_bundle_filters_and_deduplicates_qcs_by_voucher_slots() {
         human_money_core::services::bundle_processor::open_and_verify_bundle(&bob.identity, &bytes)
             .unwrap();
     assert_eq!(
-        opened.quorum_certificates.len(),
+        opened.lock_receipts.len(),
         1,
-        "Outbound bundle must filter out non-matching branch slots and deduplicate QCs"
+        "Outbound bundle must filter out non-matching branch slots and deduplicate receipts"
     );
-    assert_eq!(opened.quorum_certificates[0].slot, v1_slot);
+    assert_eq!(opened.lock_receipts[0].slot, v1_slot);
 
-    // Offline N=0 voucher must never emit root_mig_sigs or quorum_certificates.
+    // Offline N=0 voucher must never emit root_mig_sigs or lock_receipts.
     let v0 = Voucher::create(
         &alice.identity,
         standard,
@@ -1909,8 +1865,8 @@ fn s04_r2_outbound_bundle_filters_and_deduplicates_qcs_by_voucher_slots() {
         .insert(v0_init_tid.clone(), hex::encode([0xAA; 64]));
     alice_w
         .profile
-        .l2_quorum_certificates
-        .insert(v0_init_tid, vec![make_qc(v1_slot)]);
+        .l2_lock_receipts
+        .insert(v0_init_tid, vec![make_rcpt(v1_slot)]);
     let (v0_bytes, _) = alice_w
         .create_and_encrypt_transaction_bundle_with_wot(
             &alice.identity,
@@ -1930,7 +1886,7 @@ fn s04_r2_outbound_bundle_filters_and_deduplicates_qcs_by_voucher_slots() {
     )
     .unwrap();
     assert!(opened_v0.root_mig_sigs.is_empty());
-    assert!(opened_v0.quorum_certificates.is_empty());
+    assert!(opened_v0.lock_receipts.is_empty());
 }
 
 #[test]
@@ -2964,11 +2920,19 @@ mod open_points_and_removals {
     fn op_qc_bundle_scaling_and_public_partial_guarantor_claim() {
         human_money_core::set_signature_bypass(false);
 
-        // P2-OP-02: QC bundle scaling per voucher (1 voucher max 257 QCs; 2 vouchers allow 300 <= 514)
-        let dummy_qc = QuorumCertificate {
+        // P2-OP-02: LockReceipt bundle scaling per voucher (1 voucher max 257 receipts; 2 vouchers allow 300 <= 514)
+        let dummy_rcpt = LockReceipt {
+            kind: LockReceiptKind::FirstWrite,
+            lock_pub: [0u8; 32],
+            bucket: [0u8; 32],
             slot: [1u8; 32],
             child_lock: [2u8; 32],
-            receipts: Vec::new(),
+            entry_hash: [3u8; 32],
+            retain_until_quarter: 0,
+            write_seq: 1,
+            bucket_head: [4u8; 32],
+            recipient_nonce: [5u8; 32],
+            sig: [0u8; 64],
         };
         let err_qc = create_and_encrypt_bundle_with_sync_locks(
             &ACTORS.alice.identity,
@@ -2982,11 +2946,11 @@ mod open_points_and_removals {
             BTreeMap::new(),
             Vec::new(),
             BTreeMap::new(),
-            vec![dummy_qc.clone(); MAX_PATH_DEPTH + 2],
+            vec![dummy_rcpt.clone(); MAX_PATH_DEPTH + 2],
             None,
             None,
         )
-        .expect_err("1 voucher carrying > 257 QCs must be rejected");
+        .expect_err("1 voucher carrying > 257 receipts must be rejected");
         assert!(matches!(
             err_qc,
             VoucherCoreError::Validation(ValidationError::InvalidL2Proof)
@@ -3011,7 +2975,7 @@ mod open_points_and_removals {
             BTreeMap::new(),
             Vec::new(),
             BTreeMap::new(),
-            vec![dummy_qc; 300],
+            vec![dummy_rcpt; 300],
             None,
             None,
         );
@@ -3250,11 +3214,7 @@ mod open_points_and_removals {
         assert!(matches!(
             alice.reconcile_voucher_state(
                 "missing",
-                ObservedSlotState::ConfirmedEmpty {
-                    responded_404: 0,
-                    total_servers: 1,
-                    threshold: 1,
-                },
+                ObservedSlotState::ConfirmedEmpty,
                 None,
                 0,
                 Some("wrong-secret"),
@@ -3265,11 +3225,7 @@ mod open_points_and_removals {
             alice.reconcile_voucher_hop_entry(
                 "missing",
                 0,
-                ObservedSlotState::ConfirmedEmpty {
-                    responded_404: 0,
-                    total_servers: 1,
-                    threshold: 1,
-                },
+                ObservedSlotState::ConfirmedEmpty,
                 None,
                 0,
                 Some("wrong-secret"),
@@ -3331,22 +3287,16 @@ mod open_points_and_removals {
         let mismatch_res = alice
             .reconcile_voucher_state(
                 &local_id,
-                ObservedSlotState::ConfirmedEmpty {
-                    responded_404: 2,
-                    total_servers: 2,
-                    threshold: 2,
-                },
+                ObservedSlotState::ConfirmedEmpty,
                 None,
                 0,
                 Some(pw),
             )
             .unwrap();
-        assert!(
-            matches!(
-                mismatch_res,
-                VoucherReconciliationResult::Inconclusive { .. }
-            ),
-            "P2-OP-06(3): ConfirmedEmpty (2,2) must be rejected as Inconclusive against N=3,Q=2 AnchorManifest, got {mismatch_res:?}"
+        assert_eq!(
+            mismatch_res,
+            VoucherReconciliationResult::UnspentSafe,
+            "ConfirmedEmpty on unspent N=1 anchored voucher must report UnspentSafe, got {mismatch_res:?}"
         );
 
         let seal_before = FileStorage::new(dir.path().join("a").join(&prof_a.folder_name))

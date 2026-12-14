@@ -2,8 +2,15 @@
 //!
 //! Stateless business logic for HuMoCo Layer-2 Sync Locks (`humoco-sync` Lock Channel).
 //!
+//! ## Phase 1 Paradigm (`N = 1` Cooperative Single-Server Protection)
+//! - Phase 1 (`humoco-sync`) deliberately uses **one fixed cooperative protection server (`N = 1`)**
+//!   per voucher (e.g. a club, regional exchange, or host chosen at issuance). Do NOT introduce BFT
+//!   committees or multi-server quorum math here: multi-server fault tolerance for larger amounts or
+//!   trade among strangers belongs exclusively in Phase 2 (`human-money-node` HMNN v2).
+//! - Protection relies on deterministic exposure (`EquivocationProof` + L1 SST V5) rather than BFT distrust.
+//!
 //! ## Protocol Architecture (`SPEC.md` §6.3–6.6):
-//! - **Voucher-Pinned Committees:** Each anchored voucher carries an immutable `anchor_id`
+//! - **Voucher-Pinned Server:** Each anchored voucher carries an immutable `anchor_id`
 //!   (`voucher.layer2_anchor`) matching `AnchorManifest::rev1_anchor_id()`.
 //! - **Pro-Hop AEAD (`XChaCha20-Poly1305`):** Sensitive per-hop metadata (`l2_voucher_id`,
 //!   SST V5 proof `(commitment_c, trap_p, sigma_c, sigma_z_x, sigma_z_h)`, `privacy_guard_hash`,
@@ -34,13 +41,13 @@ use chacha20poly1305::{
 use ed25519_dalek::{Signer, SigningKey};
 use humoco_proto::{
     AnchorManifest, CausalOutputProof, EquivocationProof, GenesisTicket, LockEntry, LockPubKey,
-    LockReceipt, LockReceiptKind, QuorumCertificate, ServerEntry, compute_root_mig_auth_digest,
+    LockReceipt, LockReceiptKind, ServerEntry, compute_root_mig_auth_digest,
     derive_anchor_root_seed, derive_bucket, derive_hop_aead_aad, derive_hop_aead_key,
     derive_hop_aead_nonce, derive_slot, required_lock_pow_bits, retention_covers, solve_lock_pow,
     verify_lock_pow, verify_root_mig_auth,
 };
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 /// Domain-separation tag for the V5 transaction-authentication digest (`HMC_TX_AUTH_V5`).
 pub use humoco_proto::crypto::{
@@ -74,12 +81,10 @@ fn verify_incoming_manifest_not_future(manifest: &AnchorManifest) -> Result<(), 
             "incoming AnchorManifest issued_at_ms is too far in the future",
         ));
     }
-    for srv in &manifest.servers {
-        if srv.locator_issued_at > max_allowed_secs_u64 {
-            return Err(invalid_l2(
-                "incoming AnchorManifest server locator_issued_at is too far in the future",
-            ));
-        }
+    if manifest.server.locator_issued_at > max_allowed_secs_u64 {
+        return Err(invalid_l2(
+            "incoming AnchorManifest server locator_issued_at is too far in the future",
+        ));
     }
     Ok(())
 }
@@ -124,4 +129,3 @@ pub use payload::*;
 pub use verify::*;
 
 use checkout::{build_hop_expected_child_map, filter_verified_receipts};
-use verify::effective_trusted_servers_for_entries;

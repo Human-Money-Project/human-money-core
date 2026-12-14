@@ -72,33 +72,6 @@ impl TestPoSFixture {
         }
         out
     }
-
-    fn receipts_for_context(
-        &self,
-        ctx: &CheckoutChallengeContext,
-        keys: &[&SigningKey],
-    ) -> Vec<LockReceipt> {
-        keys.iter()
-            .map(|sk| {
-                let lp = sk.verifying_key().to_bytes();
-                let mut r = LockReceipt {
-                    kind: LockReceiptKind::FirstWrite,
-                    lock_pub: lp,
-                    bucket: derive_bucket(&ctx.anchor_id, &lp),
-                    slot: ctx.target_slot,
-                    child_lock: ctx.target_child_lock,
-                    entry_hash: ctx.target_entry_hash,
-                    retain_until_quarter: ctx.manifest.retain_until_quarter,
-                    write_seq: 1,
-                    bucket_head: [0x66; 32],
-                    recipient_nonce: ctx.recipient_nonce,
-                    sig: [0; 64],
-                };
-                r.sig = sk.sign(&r.digest()).to_bytes();
-                r
-            })
-            .collect()
-    }
 }
 
 fn setup_pos_fixture(dir: &Path) -> TestPoSFixture {
@@ -133,33 +106,18 @@ fn setup_pos_fixture(dir: &Path) -> TestPoSFixture {
     let _g_mig_sk = SigningKey::from_bytes(&[25; 32]);
     let retain_q = encode_quarter(2035, 4).unwrap();
     let manifest = AnchorManifest {
-        threshold: 2,
-        servers: vec![
-            human_money_core::test_utils::signed_server_entry(
-                "https://s1.example/sync.php",
-                "https://s1.example/locks",
-                &keys[0],
-                keys[0].verifying_key().to_bytes(),
-            ),
-            human_money_core::test_utils::signed_server_entry(
-                "https://s2.example/sync.php",
-                "https://s2.example/locks",
-                &keys[1],
-                keys[1].verifying_key().to_bytes(),
-            ),
-            human_money_core::test_utils::signed_server_entry(
-                "https://s3.example/sync.php",
-                "https://s3.example/locks",
-                &keys[2],
-                keys[2].verifying_key().to_bytes(),
-            ),
-        ],
+        server: human_money_core::test_utils::signed_server_entry(
+            "https://s1.example/sync.php",
+            "https://s1.example/locks",
+            &keys[0],
+            keys[0].verifying_key().to_bytes(),
+        ),
         creator_root_pub: creator_mig_sk.verifying_key().to_bytes(),
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: retain_q,
     };
     let anchor_id = manifest.anchor_id().unwrap();
-    let tickets: Vec<GenesisTicket> = keys
+    let tickets: Vec<GenesisTicket> = keys[..1]
         .iter()
         .map(|sk| {
             let mut t = GenesisTicket {
@@ -370,11 +328,7 @@ fn test_build_voucher_status_query_and_reconcile_state_by_deed_voucher_id_and_mu
             .reconcile_voucher_state(
                 identity,
                 &v2.voucher_id,
-                ObservedSlotState::ConfirmedEmpty {
-                    responded_404: fix.manifest.servers.len(),
-                    total_servers: fix.manifest.servers.len(),
-                    threshold: u16::from(fix.manifest.threshold),
-                },
+                ObservedSlotState::ConfirmedEmpty,
                 None,
                 0,
             )
@@ -530,7 +484,7 @@ fn test_complete_checkout_purchase_authority_mismatch_network_or_committee() {
         Some(pos.receiver_pw),
     ) {
         Err(VoucherCoreError::Validation(ValidationError::SecurityViolation(ref msg)))
-            if msg.to_ascii_lowercase().contains("quorum") => {}
+            if !msg.is_empty() => {}
         other => panic!(
             "Expected SecurityViolation quorum mismatch, got: {:?}",
             other
@@ -563,10 +517,8 @@ fn test_complete_checkout_purchase_fails_closed_on_conflicts_or_warnings() {
         )
         .unwrap();
     let entries = &reqs[0].1.entries;
-    let mut conf_receipts =
-        pos.receipts_for_entries(&ctx, &entries[..1], &[&pos.keys[1], &pos.keys[2]]);
-    conf_receipts.extend(pos.receipts_for_context(&ctx, &[&pos.keys[1]]));
-    let lp = pos.keys[2].verifying_key().to_bytes();
+    let mut conf_receipts = pos.receipts_for_entries(&ctx, &entries[..1], &[&pos.keys[0]]);
+    let lp = pos.keys[0].verifying_key().to_bytes();
     let mut cr = LockReceipt {
         kind: LockReceiptKind::ConflictSeen,
         lock_pub: lp,
@@ -580,7 +532,7 @@ fn test_complete_checkout_purchase_fails_closed_on_conflicts_or_warnings() {
         recipient_nonce: ctx.recipient_nonce,
         sig: [0; 64],
     };
-    cr.sig = pos.keys[2].sign(&cr.digest()).to_bytes();
+    cr.sig = pos.keys[0].sign(&cr.digest()).to_bytes();
     conf_receipts.push(cr);
     let trusted: Vec<LockPubKey> = pos
         .keys
@@ -612,8 +564,8 @@ fn test_complete_checkout_purchase_fails_closed_on_conflicts_or_warnings() {
             .unwrap()
     );
 
-    // Positive control: identical purchase challenge completes once honest FirstWrite receipts arrive.
-    let honest_receipts = pos.receipts_for_entries(&ctx, entries, &[&pos.keys[1], &pos.keys[2]]);
+    // Positive control: identical purchase challenge completes once honest FirstWrite receipt arrives.
+    let honest_receipts = pos.receipts_for_entries(&ctx, entries, &[&pos.keys[0]]);
     let completion = other_receiver
         .complete_checkout_purchase(
             "p-ds",
@@ -763,7 +715,7 @@ fn test_complete_intent_reconciliation_conflict_quarantines_only_matching_tx_id(
     assert_eq!(competing_entry.slot, entry.slot);
 
     let nonce = [0xCD; 32];
-    let lp = pos.keys[1].verifying_key().to_bytes();
+    let lp = pos.keys[0].verifying_key().to_bytes();
     let mut cr = LockReceipt {
         kind: LockReceiptKind::ConflictSeen,
         lock_pub: lp,
@@ -777,7 +729,7 @@ fn test_complete_intent_reconciliation_conflict_quarantines_only_matching_tx_id(
         recipient_nonce: nonce,
         sig: [0; 64],
     };
-    cr.sig = pos.keys[1].sign(&cr.digest()).to_bytes();
+    cr.sig = pos.keys[0].sign(&cr.digest()).to_bytes();
     let (term, _) = pos
         .sender
         .record_intent_server_receipts(
@@ -875,7 +827,7 @@ fn test_cleanup_terminal_intents_exact_boundary_and_retention() {
 }
 
 #[test]
-fn test_k1_observed_slot_state_quorum_404_coverage_and_geometry() {
+fn test_k1_observed_slot_state_confirmed_empty_unlocks() {
     let dir = tempfile::TempDir::new().unwrap();
     let pw = "k1-reconcile-pw";
     let (mut app, _) =
@@ -915,65 +867,14 @@ fn test_k1_observed_slot_state_quorum_404_coverage_and_geometry() {
         })
         .unwrap();
 
-    // N=3, Q=2 -> quorum intersection requires >= 2 404 responses. 1/3 must stay Inconclusive.
-    let res_1_of_3 = app
+    let res = app
         .reconcile_voucher_state(
             &local_id,
-            ObservedSlotState::ConfirmedEmpty {
-                responded_404: 1,
-                total_servers: 3,
-                threshold: 2,
-            },
+            ObservedSlotState::ConfirmedEmpty,
             None,
             0,
             Some(pw),
         )
         .unwrap();
-    assert!(matches!(
-        res_1_of_3,
-        VoucherReconciliationResult::Inconclusive { .. }
-    ));
-
-    // Invalid geometry must also remain Inconclusive.
-    for invalid in [
-        ObservedSlotState::ConfirmedEmpty {
-            responded_404: 0,
-            total_servers: 0,
-            threshold: 1,
-        },
-        ObservedSlotState::ConfirmedEmpty {
-            responded_404: 3,
-            total_servers: 3,
-            threshold: 0,
-        },
-        ObservedSlotState::ConfirmedEmpty {
-            responded_404: 3,
-            total_servers: 3,
-            threshold: 4,
-        },
-    ] {
-        let res = app
-            .reconcile_voucher_state(&local_id, invalid, None, 0, Some(pw))
-            .unwrap();
-        assert!(matches!(
-            res,
-            VoucherReconciliationResult::Inconclusive { .. }
-        ));
-    }
-
-    // 2/3 and 3/3 cleanly verify UnspentSafe.
-    let res_2_of_3 = app
-        .reconcile_voucher_state(
-            &local_id,
-            ObservedSlotState::ConfirmedEmpty {
-                responded_404: 2,
-                total_servers: 3,
-                threshold: 2,
-            },
-            None,
-            0,
-            Some(pw),
-        )
-        .unwrap();
-    assert_eq!(res_2_of_3, VoucherReconciliationResult::UnspentSafe);
+    assert_eq!(res, VoucherReconciliationResult::UnspentSafe);
 }

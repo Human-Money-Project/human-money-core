@@ -8,7 +8,7 @@ use human_money_core::models::layer2_api::{SyncLockBatchRequest, SyncLockBatchRe
 use human_money_core::services::l2_gateway;
 use humoco_proto::causal::CausalOutputProof;
 use humoco_proto::{
-    AnchorManifest, EquivocationProof, GenesisTicket, LockEntry, LockReceipt, QuorumCertificate,
+    AnchorManifest, EquivocationProof, GenesisTicket, LockEntry, LockReceipt,
 };
 use libfuzzer_sys::fuzz_target;
 use std::collections::HashMap;
@@ -113,7 +113,7 @@ fuzz_target!(|data: &[u8]| {
         );
     }
 
-    // 2. Sync Lock JSON envelopes & committee manifests
+    // 2. Sync Lock JSON envelopes & manifests
     if let Ok(manifest) = serde_json::from_slice::<AnchorManifest>(data) {
         let _ = manifest.validate();
         let _ = manifest.anchor_id();
@@ -124,9 +124,6 @@ fuzz_target!(|data: &[u8]| {
     if let Ok(receipt) = serde_json::from_slice::<LockReceipt>(data) {
         let _ = receipt.verify_signature();
         let _ = l2_gateway::detect_equivocation(&[receipt]);
-    }
-    if let Ok(qc) = serde_json::from_slice::<QuorumCertificate>(data) {
-        let _ = l2_gateway::detect_equivocation(&qc.receipts);
     }
     if let Ok(eq) = serde_json::from_slice::<EquivocationProof>(data) {
         let _ = eq.verify();

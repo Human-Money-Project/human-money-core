@@ -540,21 +540,17 @@ impl Wallet {
             })?;
             let anchor_hex = hex::encode(anchor_id);
             let manifest_opt = self.profile.l2_anchor_manifests.get(&anchor_hex);
-            let committee_opt = manifest_opt.and_then(|m| m.committee().ok());
 
             for ticket in &incoming_tickets {
-                if manifest_opt.is_some() {
-                    let in_committee = committee_opt
-                        .as_ref()
-                        .is_some_and(|c| c.members.contains(&ticket.lock_pub));
-                    if !in_committee {
-                        return Err(VoucherCoreError::Validation(
-                            ValidationError::SecurityViolation(
-                                "DetachedSignature GenesisTicket lock_pub is not in voucher committee"
-                                    .into(),
-                            ),
-                        ));
-                    }
+                if let Some(manifest) = manifest_opt
+                    && manifest.server.lock_pub != ticket.lock_pub
+                {
+                    return Err(VoucherCoreError::Validation(
+                        ValidationError::SecurityViolation(
+                            "DetachedSignature GenesisTicket lock_pub does not match pinned Sync Lock server"
+                                .into(),
+                        ),
+                    ));
                 }
             }
             if let Some(manifest) = manifest_opt

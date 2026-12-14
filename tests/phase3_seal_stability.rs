@@ -262,13 +262,12 @@ fn p3_9c_delete_incomplete_voucher_leaves_no_orphan_init_fp() {
     let s1 = ed25519_dalek::SigningKey::from_bytes(&[0x41; 32]);
     let cmig = ed25519_dalek::SigningKey::from_bytes(&[0x42; 32]);
     let manifest = humoco_proto::AnchorManifest {
-        threshold: 1,
-        servers: vec![human_money_core::test_utils::signed_server_entry(
+        server: human_money_core::test_utils::signed_server_entry(
             "https://s1.example/sync.php",
             "https://s1.example/locks",
             &s1,
             s1.verifying_key().to_bytes(),
-        )],
+        ),
         creator_root_pub: cmig.verifying_key().to_bytes(),
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: humoco_proto::encode_quarter(2035, 4).unwrap(),

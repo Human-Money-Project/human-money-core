@@ -6,8 +6,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use hkdf::Hkdf;
 use human_money_core::error::{AppError, ValidationError, VoucherCoreError};
 use human_money_core::models::layer2_api::{
-    AnchorManifest, GenesisTicket, LockReceipt, LockReceiptKind, QuorumCertificate,
-    ReceiveL2Evidence,
+    AnchorManifest, GenesisTicket, LockReceipt, LockReceiptKind, ReceiveL2Evidence,
 };
 use human_money_core::models::profile::{PublicProfile, UserIdentity};
 use human_money_core::models::secure_container::{
@@ -416,14 +415,22 @@ fn s05_f5_receive_bundle_access_mode_detached_sig_gating_and_fail_closed_seal() 
         "expected InvalidPayloadType, got {err:?}"
     );
 
-    let dummy_qc = QuorumCertificate {
+    let dummy_receipt = LockReceipt {
+        kind: LockReceiptKind::FirstWrite,
+        lock_pub: [0u8; 32],
+        bucket: [0u8; 32],
         slot: [1u8; 32],
         child_lock: [2u8; 32],
-        receipts: Vec::new(),
+        entry_hash: [3u8; 32],
+        retain_until_quarter: 0,
+        write_seq: 1,
+        bucket_head: [4u8; 32],
+        recipient_nonce: [5u8; 32],
+        sig: [0u8; 64],
     };
-    let qcs_slice = [(voucher.transactions[0].t_id.clone(), vec![dummy_qc])];
+    let receipts_slice = [(voucher.transactions[0].t_id.clone(), vec![dummy_receipt])];
     let bad_ev = ReceiveL2Evidence {
-        quorum_certificates: &qcs_slice,
+        lock_receipts: &receipts_slice,
         competing_entries: &[],
         outgoing_slot_states: &[],
         ..Default::default()
@@ -562,41 +569,32 @@ fn make_test_manifest_and_tickets(
     retain_q: u16,
     host_suffix: &str,
 ) -> (AnchorManifest, [u8; 32], Vec<GenesisTicket>) {
-    let servers = server_keys
-        .iter()
-        .enumerate()
-        .map(|(i, sk)| {
-            human_money_core::test_utils::signed_server_entry(
-                format!("https://s{i}.{host_suffix}/sync.php"),
-                format!("https://s{i}.{host_suffix}/locks"),
-                sk,
-                sk.verifying_key().to_bytes(),
-            )
-        })
-        .collect();
+    let server = human_money_core::test_utils::signed_server_entry(
+        format!("https://s0.{host_suffix}/sync.php"),
+        format!("https://s0.{host_suffix}/locks"),
+        &server_keys[0],
+        server_keys[0].verifying_key().to_bytes(),
+    );
     let manifest = AnchorManifest {
-        threshold: 2,
-        servers,
+        server,
         creator_root_pub: creator_mig_pub,
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: retain_q,
     };
     let anchor_id = manifest.anchor_id().unwrap();
-    let tickets = server_keys
-        .iter()
-        .map(|sk| {
-            let mut t = GenesisTicket {
-                anchor_id,
-                retain_until_quarter: retain_q,
-                issued_at: 1_760_000_000,
-                lock_pub: sk.verifying_key().to_bytes(),
-                bound_root_slot: None,
-                sig: [0u8; 64],
-            };
-            t.sig = sk.sign(&t.digest()).to_bytes();
-            t
-        })
-        .collect();
+    let tickets = vec![{
+        let sk = &server_keys[0];
+        let mut t = GenesisTicket {
+            anchor_id,
+            retain_until_quarter: retain_q,
+            issued_at: 1_760_000_000,
+            lock_pub: sk.verifying_key().to_bytes(),
+            bound_root_slot: None,
+            sig: [0u8; 64],
+        };
+        t.sig = sk.sign(&t.digest()).to_bytes();
+        t
+    }];
     (manifest, anchor_id, tickets)
 }
 
@@ -635,27 +633,23 @@ fn s05_f7_l2_qc_verification_and_anchor_manifest_locator_integrity() {
         .register_l2_anchor_template(manifest.clone(), tickets, Some(pw))
         .unwrap();
 
-    // 1. Forged QC must be rejected by record_l2_quorum_certificates
-    let bogus_qc = QuorumCertificate {
+    // 1. Forged LockReceipt must be rejected by record_l2_lock_receipts
+    let bogus_receipt = LockReceipt {
+        kind: LockReceiptKind::FirstWrite,
+        lock_pub: server_keys[0].verifying_key().to_bytes(),
+        bucket: derive_bucket(&anchor_id, &server_keys[0].verifying_key().to_bytes()),
         slot: [0x11; 32],
         child_lock: [0x22; 32],
-        receipts: vec![LockReceipt {
-            kind: LockReceiptKind::FirstWrite,
-            lock_pub: server_keys[0].verifying_key().to_bytes(),
-            bucket: derive_bucket(&anchor_id, &server_keys[0].verifying_key().to_bytes()),
-            slot: [0x11; 32],
-            child_lock: [0x22; 32],
-            entry_hash: [0x33; 32],
-            retain_until_quarter: retain_q,
-            write_seq: 1,
-            bucket_head: [0x44; 32],
-            recipient_nonce: [0x55; 32],
-            sig: [0x99; 64], // invalid sig!
-        }],
+        entry_hash: [0x33; 32],
+        retain_until_quarter: retain_q,
+        write_seq: 1,
+        bucket_head: [0x44; 32],
+        recipient_nonce: [0x55; 32],
+        sig: [0x99; 64], // invalid sig!
     };
     let err = alice
-        .record_l2_quorum_certificates("some-init-t-id", vec![bogus_qc], Some(pw))
-        .expect_err("forged QC must be rejected");
+        .record_l2_lock_receipts("some-init-t-id", vec![bogus_receipt], Some(pw))
+        .expect_err("forged receipt must be rejected");
     assert!(
         matches!(err, Error::Validation(ValidationError::InvalidL2Proof)),
         "expected InvalidL2Proof, got {err:?}"
@@ -672,18 +666,18 @@ fn s05_f7_l2_qc_verification_and_anchor_manifest_locator_integrity() {
 
     let mut relocated = manifest.clone();
     let new_write = "https://s0.relocated.example/sync.php".to_string();
-    let new_read = relocated.servers[0].read_url.clone();
-    let new_ts = relocated.servers[0].locator_issued_at + 100;
+    let new_read = relocated.server.read_url.clone();
+    let new_ts = relocated.server.locator_issued_at + 100;
     let msg = humoco_proto::format_lock_delegate_message(
-        &relocated.servers[0].admin_pub,
-        &relocated.servers[0].lock_pub,
+        &relocated.server.admin_pub,
+        &relocated.server.lock_pub,
         &new_write,
         &new_read,
         new_ts,
     );
-    relocated.servers[0].write_url = new_write;
-    relocated.servers[0].locator_issued_at = new_ts;
-    relocated.servers[0].locator_sig = server_keys[0].sign(msg.as_bytes()).to_bytes();
+    relocated.server.write_url = new_write;
+    relocated.server.locator_issued_at = new_ts;
+    relocated.server.locator_sig = server_keys[0].sign(msg.as_bytes()).to_bytes();
 
     assert_eq!(
         alice
@@ -699,8 +693,8 @@ fn s05_f7_l2_qc_verification_and_anchor_manifest_locator_integrity() {
     );
 
     let mut forged = manifest.clone();
-    forged.servers[0].write_url = "https://evil.example/sync.php".to_string();
-    forged.servers[0].locator_issued_at += 200;
+    forged.server.write_url = "https://evil.example/sync.php".to_string();
+    forged.server.locator_issued_at += 200;
     let err = alice
         .update_l2_anchor_manifest(forged, Some(pw))
         .expect_err("forged locator update must be rejected");
@@ -730,41 +724,32 @@ fn s05_q1_access_mode_gates_and_root_mig_sig_verification() {
     ];
     let mig_sk = SigningKey::from_bytes(&[84; 32]);
     let retain_q = encode_quarter(2035, 4).unwrap();
-    let servers = srv_keys
-        .iter()
-        .enumerate()
-        .map(|(i, sk)| {
-            human_money_core::test_utils::signed_server_entry(
-                format!("https://s{i}.example/sync.php"),
-                format!("https://s{i}.example/locks"),
-                sk,
-                sk.verifying_key().to_bytes(),
-            )
-        })
-        .collect();
+    let server = human_money_core::test_utils::signed_server_entry(
+        "https://s0.example/sync.php",
+        "https://s0.example/locks",
+        &srv_keys[0],
+        srv_keys[0].verifying_key().to_bytes(),
+    );
     let manifest = AnchorManifest {
-        threshold: 2,
-        servers,
+        server,
         creator_root_pub: mig_sk.verifying_key().to_bytes(),
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: retain_q,
     };
     let anchor_id = manifest.anchor_id().unwrap();
-    let tickets: Vec<GenesisTicket> = srv_keys
-        .iter()
-        .map(|sk| {
-            let mut t = GenesisTicket {
-                anchor_id,
-                retain_until_quarter: retain_q,
-                issued_at: 1_760_000_000,
-                lock_pub: sk.verifying_key().to_bytes(),
-                bound_root_slot: None,
-                sig: [0; 64],
-            };
-            t.sig = sk.sign(&t.digest()).to_bytes();
-            t
-        })
-        .collect();
+    let tickets: Vec<GenesisTicket> = vec![{
+        let sk = &srv_keys[0];
+        let mut t = GenesisTicket {
+            anchor_id,
+            retain_until_quarter: retain_q,
+            issued_at: 1_760_000_000,
+            lock_pub: sk.verifying_key().to_bytes(),
+            bound_root_slot: None,
+            sig: [0; 64],
+        };
+        t.sig = sk.sign(&t.digest()).to_bytes();
+        t
+    }];
 
     alice
         .register_l2_anchor_template(manifest, tickets, Some(pw))

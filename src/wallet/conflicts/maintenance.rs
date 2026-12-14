@@ -311,11 +311,11 @@ impl Wallet {
             .retain(|init_tid, _| live_init_t_ids.contains(init_tid));
         archived_removed += before_sigs - self.profile.l2_root_mig_sigs.len();
 
-        let before_qcs = self.profile.l2_quorum_certificates.len();
+        let before_receipts = self.profile.l2_lock_receipts.len();
         self.profile
-            .l2_quorum_certificates
+            .l2_lock_receipts
             .retain(|init_tid, _| live_init_t_ids.contains(init_tid));
-        archived_removed += before_qcs - self.profile.l2_quorum_certificates.len();
+        archived_removed += before_receipts - self.profile.l2_lock_receipts.len();
 
         let before_causal = self.profile.l2_causal_outputs.len();
         self.profile

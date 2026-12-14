@@ -107,18 +107,13 @@ fn setup_anchored_app(root: &std::path::Path, seed: u8) -> AnchoredAppFixture {
     let cmig = SigningKey::from_bytes(&[seed + 30; 32]);
     let retain_q = encode_quarter(2035, 4).unwrap();
     let manifest = AnchorManifest {
-        threshold: 2,
-        servers: vec![
-            make_signed_server(&keys[0], 0),
-            make_signed_server(&keys[1], 1),
-            make_signed_server(&keys[2], 2),
-        ],
+        server: make_signed_server(&keys[0], 0),
         creator_root_pub: cmig.verifying_key().to_bytes(),
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: retain_q,
     };
     let anchor_id = manifest.anchor_id().unwrap();
-    let tickets: Vec<GenesisTicket> = keys
+    let tickets: Vec<GenesisTicket> = keys[..1]
         .iter()
         .map(|sk| {
             let mut t = GenesisTicket {
@@ -369,11 +364,7 @@ fn b_05_recovery_blocks_unlock_of_unfinalized_own_split_change_until_parent_hop_
         .reconcile_voucher_state(
             &ACTORS.bob.identity,
             &bob_lid,
-            ObservedSlotState::ConfirmedEmpty {
-                responded_404: 3,
-                total_servers: 3,
-                threshold: 2,
-            },
+            ObservedSlotState::ConfirmedEmpty,
             None,
             0,
         )
@@ -397,11 +388,7 @@ fn b_05_recovery_blocks_unlock_of_unfinalized_own_split_change_until_parent_hop_
         .reconcile_voucher_state(
             &ACTORS.alice.identity,
             &change_lid,
-            ObservedSlotState::ConfirmedEmpty {
-                responded_404: 3,
-                total_servers: 3,
-                threshold: 2,
-            },
+            ObservedSlotState::ConfirmedEmpty,
             None,
             0,
         )
@@ -416,107 +403,6 @@ fn b_05_recovery_blocks_unlock_of_unfinalized_own_split_change_until_parent_hop_
             VoucherStatus::PendingReconciliation { .. }
         ),
         "#5: split change status must remain PendingReconciliation until parent split hop is verified"
-    );
-}
-
-#[test]
-fn b_06a_intent_confirms_at_threshold_quorum_despite_dead_minority_server() {
-    let dir = TempDir::new().unwrap();
-    let (mut app, _folder, keys, cmig, manifest, anchor_id, stds) =
-        setup_anchored_app(dir.path(), 30);
-    let alice_did = app.with_wallet(|w| w.get_user_id().to_string()).unwrap();
-    let toml_str = stds.values().next().unwrap().clone();
-
-    let v0 = app
-        .create_new_voucher(
-            &toml_str,
-            NewVoucherData {
-                creator_profile: PublicProfile {
-                    id: Some(alice_did.clone()),
-                    ..Default::default()
-                },
-                nominal_value: ValueDefinition {
-                    amount: "50.00".into(),
-                    ..Default::default()
-                },
-                validity_duration: Some("P2Y".into()),
-                layer2_anchor: Some(anchor_id),
-                non_redeemable_test_voucher: true,
-                ..Default::default()
-            },
-            Some("pw"),
-        )
-        .unwrap();
-    let init = &v0.transactions[0];
-    let root_slot = derive_slot(
-        &anchor_id,
-        &human_money_core::services::crypto::decode_bs58_fixed::<32>(&init.t_id, "id").unwrap(),
-    );
-    let gen_pub = human_money_core::services::crypto::decode_bs58_fixed::<32>(
-        init.sender_ephemeral_pub.as_deref().unwrap(),
-        "gp",
-    )
-    .unwrap();
-    app.register_l2_root_mig_sig(
-        &init.t_id,
-        sign_root_mig_auth(&cmig, &anchor_id, &root_slot, &gen_pub),
-        Some("pw"),
-    )
-    .unwrap();
-    let lid = Wallet::calculate_local_instance_id(&v0, &alice_did).unwrap();
-
-    app.create_transfer_bundle_with_l2_intents(
-        MultiTransferRequest::new(
-            ACTORS.bob.user_id.clone(),
-            vec![SourceTransfer {
-                local_instance_id: lid.clone(),
-                amount_to_send: "20.00".into(),
-            }],
-        ),
-        &stds,
-        None,
-        Some("pw"),
-        0,
-    )
-    .unwrap();
-    let intent = app.pending_l2_send_intent(&lid).unwrap();
-    let nonce = [0x61; 32];
-    let mut receipts = Vec::new();
-    for entry in &intent.entries {
-        let eh = entry.entry_hash().unwrap();
-        for sk in &keys[1..] {
-            let lp = sk.verifying_key().to_bytes();
-            let mut r = LockReceipt {
-                kind: LockReceiptKind::FirstWrite,
-                lock_pub: lp,
-                bucket: derive_bucket(&anchor_id, &lp),
-                slot: entry.slot,
-                child_lock: entry.child_lock,
-                entry_hash: eh,
-                retain_until_quarter: manifest.retain_until_quarter,
-                write_seq: 1,
-                bucket_head: [0x22; 32],
-                recipient_nonce: nonce,
-                sig: [0; 64],
-            };
-            r.sig = sk.sign(&r.digest()).to_bytes();
-            receipts.push(r);
-        }
-    }
-
-    let (term, _) = app
-        .record_intent_server_receipts(
-            &lid,
-            &nonce,
-            &receipts,
-            &[],
-            current_unix_timestamp_ms(),
-            Some("pw"),
-        )
-        .unwrap();
-    assert!(
-        matches!(term, Some(IntentTerminalResolution::Confirmed { .. })),
-        "#6: 2-of-3 quorum must resolve intent Confirmed even with server[0] permanently dead, got {term:?}"
     );
 }
 
@@ -617,8 +503,8 @@ fn b_06b_abandon_dead_quorum_unblocks_change() {
     app.login_with_secondary(&folder, "sec-recv", false, "test-id".to_string())
         .unwrap();
     let ro_err = app
-        .abandon_dead_quorum_l2_intent(&lid, 999_000, Some("sec-recv"))
-        .expect_err("ReceiveOnly mode must forbid abandon_dead_quorum_l2_intent");
+        .abandon_unreachable_l2_intent(&lid, 999_000, Some("sec-recv"))
+        .expect_err("ReceiveOnly mode must forbid abandon_unreachable_l2_intent");
     assert!(matches!(
         ro_err,
         Error::App(AppError::InsufficientAccessMode { .. })
@@ -630,8 +516,8 @@ fn b_06b_abandon_dead_quorum_unblocks_change() {
     // Abandoning the unreachable dead-quorum intent marks it AbandonedByUser and unblocks change.
     let now_ms = current_unix_timestamp_ms();
     let res = app
-        .abandon_dead_quorum_l2_intent(&lid, now_ms, Some("pw"))
-        .expect("#6b: abandon_dead_quorum_l2_intent must resolve dead-quorum intent");
+        .abandon_unreachable_l2_intent(&lid, now_ms, Some("pw"))
+        .expect("#6b: abandon_unreachable_l2_intent must resolve unreachable intent");
     assert_eq!(
         res,
         IntentTerminalResolution::AbandonedByUser {
@@ -770,8 +656,8 @@ fn b_06c_abandon_dead_quorum_refuses_conflicted_intent() {
         "test setup must resolve intent as Conflicted, got {term_conf:?}"
     );
     let conf_err = app2
-        .abandon_dead_quorum_l2_intent(&lid2, now_ms, Some("pw"))
-        .expect_err("#6b: conflicted intent MUST refuse abandon_dead_quorum_l2_intent");
+        .abandon_unreachable_l2_intent(&lid2, now_ms, Some("pw"))
+        .expect_err("#6b: conflicted intent MUST refuse abandon_unreachable_l2_intent");
     assert!(matches!(
         conf_err,
         Error::Validation(ValidationError::SecurityViolation(_))

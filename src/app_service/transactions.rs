@@ -21,15 +21,15 @@ use crate::storage::AccessMode;
 use crate::wallet::{CreateBundleResult, MultiTransferRequest, ProcessBundleResult};
 use std::collections::HashMap;
 
-fn verify_and_insert_qcs(
+fn verify_and_insert_lock_receipts(
     wallet: &mut crate::wallet::Wallet,
     init_t_id: &str,
-    qcs: &[humoco_proto::QuorumCertificate],
+    receipts: &[humoco_proto::LockReceipt],
 ) -> Result<(), Error> {
-    if qcs.is_empty() {
+    if receipts.is_empty() {
         return Ok(());
     }
-    if qcs.len() > crate::services::bundle_processor::MAX_QUORUM_CERTIFICATES_PER_VOUCHER {
+    if receipts.len() > crate::services::bundle_processor::MAX_LOCK_RECEIPTS_PER_VOUCHER {
         return Err(Error::Validation(ValidationError::InvalidL2Proof));
     }
 
@@ -70,28 +70,33 @@ fn verify_and_insert_qcs(
         return Err(Error::Validation(ValidationError::InvalidL2Proof));
     }
 
-    type QcTargetGroup<'a> = (
+    type ReceiptTargetGroup<'a> = (
         &'a ([u8; 32], humoco_proto::AnchorManifest),
-        Vec<humoco_proto::QuorumCertificate>,
+        Vec<humoco_proto::LockReceipt>,
     );
-    let mut matched_by_target: Vec<QcTargetGroup<'_>> = Vec::new();
-    for qc in qcs {
-        let Some(target) = valid_targets
-            .iter()
-            .find(|(aid, m)| qc.verify_against_manifest(m, aid).is_ok())
-        else {
+    let mut matched_by_target: Vec<ReceiptTargetGroup<'_>> = Vec::new();
+    for r in receipts {
+        let Some(target) = valid_targets.iter().find(|(aid, m)| {
+            r.kind == humoco_proto::LockReceiptKind::FirstWrite
+                && r.lock_pub == m.server.lock_pub
+                && r.bucket == humoco_proto::derive_bucket(aid, &r.lock_pub)
+                && r.retain_until_quarter == m.retain_until_quarter
+                && r.write_seq > 0
+                && r.recipient_nonce != [0u8; 32]
+                && r.verify_signature()
+        }) else {
             return Err(Error::Validation(ValidationError::InvalidL2Proof));
         };
         if let Some((_, list)) = matched_by_target.iter_mut().find(|(t, _)| t.0 == target.0) {
-            list.push(qc.clone());
+            list.push(r.clone());
         } else {
-            matched_by_target.push((target, vec![qc.clone()]));
+            matched_by_target.push((target, vec![r.clone()]));
         }
     }
 
-    for ((aid, manifest), target_qcs) in matched_by_target {
-        if !target_qcs.is_empty() {
-            wallet.merge_and_prune_l2_qcs(init_t_id, &target_qcs, manifest, aid)?;
+    for ((aid, manifest), target_receipts) in matched_by_target {
+        if !target_receipts.is_empty() {
+            wallet.merge_and_prune_l2_receipts(init_t_id, &target_receipts, manifest, aid, None)?;
         }
     }
     Ok(())
@@ -188,11 +193,7 @@ pub(super) fn apply_pre_epoch_outgoing_slot_guard(
         if instance.voucher.layer2_anchor.is_some() {
             // Check ALL observations for this voucher first so ConfirmedEmpty cannot mask an Entry!
             for obs in &matching_obs {
-                if let crate::models::layer2_api::ObservedSlotState::Entry(entry)
-                | crate::models::layer2_api::ObservedSlotState::ConfirmedEntry {
-                    entry, ..
-                } = obs
-                {
+                if let crate::models::layer2_api::ObservedSlotState::Entry(entry) = obs {
                     let successor_t_id = wallet.verify_outgoing_slot_entry(
                         identity,
                         &instance.voucher,
@@ -215,19 +216,10 @@ pub(super) fn apply_pre_epoch_outgoing_slot_guard(
                 let verified_empty = matching_obs.iter().any(|obs| {
                     matches!(
                         obs,
-                        crate::models::layer2_api::ObservedSlotState::ConfirmedEmpty {
-                            responded_404,
-                            total_servers,
-                            threshold,
-                        } if wallet
-                            .verify_confirmed_empty_slot(
-                                &instance.voucher,
-                                (*responded_404, *total_servers, *threshold),
-                                None,
-                                false,
-                                true,
-                            )
-                            .is_ok()
+                        crate::models::layer2_api::ObservedSlotState::ConfirmedEmpty
+                            if wallet
+                                .verify_confirmed_empty_slot(&instance.voucher, None)
+                                .is_ok()
                     )
                 });
                 if !verified_empty {
@@ -417,10 +409,7 @@ impl AppService {
             if !ticket.verify()
                 || ticket.anchor_id != anchor_id
                 || ticket.retain_until_quarter != manifest.retain_until_quarter
-                || !manifest
-                    .servers
-                    .iter()
-                    .any(|srv| srv.lock_pub == ticket.lock_pub)
+                || manifest.server.lock_pub != ticket.lock_pub
                 || !seen_ticket_keys.insert((
                     ticket.anchor_id,
                     ticket.lock_pub,
@@ -510,15 +499,10 @@ impl AppService {
                     ),
                 ));
             }
-            let Ok(committee) = manifest.committee() else {
-                return TransactionOutcome::Rollback(Error::Validation(
-                    ValidationError::InvalidL2Proof,
-                ));
-            };
             for t in &tickets {
                 if t.anchor_id != anchor_id
                     || t.retain_until_quarter != manifest.retain_until_quarter
-                    || !committee.contains(&t.lock_pub)
+                    || manifest.server.lock_pub != t.lock_pub
                     || !t.verify()
                 {
                     return TransactionOutcome::Rollback(Error::Validation(
@@ -649,26 +633,25 @@ impl AppService {
         })
     }
 
-    /// Stores verified Sync Lock `QuorumCertificate`s for a voucher (`init.t_id`).
-    pub fn record_l2_quorum_certificates(
+    /// Stores verified Sync Lock `LockReceipt`s for a voucher (`init.t_id`).
+    pub fn record_l2_lock_receipts(
         &mut self,
         init_t_id: &str,
-        quorum_certificates: Vec<humoco_proto::QuorumCertificate>,
+        lock_receipts: Vec<humoco_proto::LockReceipt>,
         password: Option<&str>,
     ) -> Result<(), Error> {
         self.require_access_mode(AccessMode::ReceiveOnly, password)?;
         let key = init_t_id.to_string();
-        self.with_transactional_mut(
-            password,
-            move |wallet, _, _, _| match verify_and_insert_qcs(wallet, &key, &quorum_certificates) {
+        self.with_transactional_mut(password, move |wallet, _, _, _| {
+            match verify_and_insert_lock_receipts(wallet, &key, &lock_receipts) {
                 Ok(()) => TransactionOutcome::Commit(()),
                 Err(e) => TransactionOutcome::Rollback(e),
-            },
-        )
+            }
+        })
     }
 
-    /// Merges newly observed `LockReceipt`s into `QuorumCertificate`s for `init_t_id`
-    /// (completing partial quorums and pruning archived split entries under the storage cap).
+    /// Merges newly observed `LockReceipt`s for `init_t_id`
+    /// (pruning archived split entries under the storage cap).
     /// Returns `Ok(true)` if wallet state was updated and persisted.
     pub fn merge_l2_receipts_for_voucher(
         &mut self,
@@ -1102,7 +1085,7 @@ impl AppService {
                 Ok(None) => (None, 0),
                 Err(e) => return TransactionOutcome::Rollback(e.into()),
             };
-            let mut extra_qcs: Vec<humoco_proto::QuorumCertificate> = Vec::new();
+            let mut extra_receipts: Vec<humoco_proto::LockReceipt> = Vec::new();
             let mut extra_finalized: std::collections::BTreeMap<
                 String,
                 std::collections::BTreeMap<String, crate::models::profile::FinalizedHopEntry>,
@@ -1111,10 +1094,10 @@ impl AppService {
             if let Some(ev) = l2_evidence
                 && (!ev.green_checkouts.is_empty()
                     || !ev.competing_entries.is_empty()
-                    || !ev.quorum_certificates.is_empty())
+                    || !ev.lock_receipts.is_empty())
             {
-                for (_, qcs) in ev.quorum_certificates {
-                    extra_qcs.extend(qcs.iter().cloned());
+                for (_, rs) in ev.lock_receipts {
+                    extra_receipts.extend(rs.iter().cloned());
                 }
                 let competing_entries: Vec<humoco_proto::LockEntry> =
                     ev.competing_entries.iter().map(|(e, _)| e.clone()).collect();
@@ -1167,9 +1150,7 @@ impl AppService {
                                     raw_receipts_by_anchor.entry(anchor_id).or_default();
                                 anchor_rs.extend(gc.receipts.iter().cloned());
                                 anchor_rs.extend(sc.all_slot_receipts);
-                                for qc in sc.quorum_certificates {
-                                    anchor_rs.extend(qc.receipts);
-                                }
+                                anchor_rs.extend(sc.lock_receipts);
                             }
                         }
                     }
@@ -1239,11 +1220,11 @@ impl AppService {
                                 &opened,
                                 Some(&temp_wallet.profile),
                             );
-                        if sidecars.dual_qc_conflict_detected {
+                        if sidecars.equivocation_detected {
                             return TransactionOutcome::Rollback(
                                 Error::Validation(
                                     crate::error::ValidationError::SecurityViolation(
-                                        "conflicting L2 quorum certificates detected in voucher sidecars".into(),
+                                        "conflicting L2 lock receipts detected in voucher sidecars".into(),
                                     ),
                                 ),
                             );
@@ -1258,9 +1239,7 @@ impl AppService {
                         };
                         let mut eval_receipts = gc.receipts.to_vec();
                         eval_receipts.extend(sidecars.all_slot_receipts);
-                        for qc in sidecars.quorum_certificates {
-                            eval_receipts.extend(qc.receipts);
-                        }
+                        eval_receipts.extend(sidecars.lock_receipts);
                         let policy = crate::services::l2_gateway::CheckoutTrustPolicy {
                             merchant_id: &identity.user_id,
                             base_trusted_keys: gc.base_trusted_servers,
@@ -1282,9 +1261,9 @@ impl AppService {
                             (!all_bundle_excluded.is_empty()).then_some(&all_bundle_excluded),
                         ) {
                             crate::models::layer2_api::L2ProcessingOutcome::Confirmed {
-                                quorum_certificates,
+                                receipts,
                             } => {
-                                extra_qcs.extend(quorum_certificates);
+                                extra_receipts.extend(receipts);
                                 let hop_map =
                                     crate::services::l2_gateway::expected_hops_to_finalized_map(
                                         &expected_hops,
@@ -1327,7 +1306,7 @@ impl AppService {
                 epoch_start_time.as_deref(),
                 epoch,
                 force_accept_tolerance_bundle,
-                &extra_qcs,
+                &extra_receipts,
                 (!extra_finalized.is_empty()).then_some(&extra_finalized),
                 competing_for_ingress,
             ) {
@@ -1337,8 +1316,8 @@ impl AppService {
             let _ = opened_opt;
 
             if let Some(ev) = l2_evidence {
-                for (init_t_id, qcs) in ev.quorum_certificates {
-                    if let Err(e) = verify_and_insert_qcs(temp_wallet, init_t_id, qcs) {
+                for (init_t_id, receipts) in ev.lock_receipts {
+                    if let Err(e) = verify_and_insert_lock_receipts(temp_wallet, init_t_id, receipts) {
                         return TransactionOutcome::Rollback(e);
                     }
                 }

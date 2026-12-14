@@ -211,8 +211,11 @@ pub fn build_server_batch_request(
     }
     if entries.len() > MAX_SYNC_LOCK_ENTRIES_PER_REQUEST {
         return Err(invalid_l2(
-            "lock batch exceeds MAX_SYNC_LOCK_ENTRIES_PER_REQUEST (64); chunk via build_chunked_committee_batch_requests",
+            "lock batch exceeds MAX_SYNC_LOCK_ENTRIES_PER_REQUEST (64); chunk via build_chunked_batch_requests",
         ));
+    }
+    if server.lock_pub != manifest.server.lock_pub {
+        return Err(invalid_l2("server does not match manifest.server.lock_pub"));
     }
     manifest.verify_anchor_id(anchor_id).map_err(invalid_l2)?;
     if *recipient_nonce == [0u8; 32] {
@@ -235,95 +238,14 @@ pub fn build_server_batch_request(
     ))
 }
 
-/// Prepares per-server `SyncLockBatchRequest` payloads for all committee members in `manifest`.
-pub fn build_committee_batch_requests(
-    anchor_id: &[u8; 32],
-    manifest: &AnchorManifest,
-    genesis_tickets: &[GenesisTicket],
-    entries: &[LockEntry],
-    recipient_nonce: &[u8; 32],
-    known_head_receipts: &HashMap<LockPubKey, LockReceipt>,
-) -> Result<Vec<(ServerEntry, SyncLockBatchRequest)>, VoucherCoreError> {
-    if entries.is_empty() {
-        return Err(invalid_l2("lock batch must contain at least one LockEntry"));
-    }
-    if entries.len() > MAX_SYNC_LOCK_ENTRIES_PER_REQUEST {
-        return Err(invalid_l2(
-            "lock batch exceeds MAX_SYNC_LOCK_ENTRIES_PER_REQUEST (64); chunk via build_chunked_committee_batch_requests",
-        ));
-    }
-    manifest.verify_anchor_id(anchor_id).map_err(invalid_l2)?;
-    if *recipient_nonce == [0u8; 32] {
-        return Err(invalid_l2("recipient_nonce must be non-zero"));
-    }
-    let root_slot = entries.first().filter(|e| e.depth == 0).map(|e| e.slot);
-    let hex_entries: Vec<String> = entries
-        .iter()
-        .map(|e| e.to_wire_hex().map_err(invalid_l2))
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let mut out = Vec::with_capacity(manifest.servers.len());
-    for server in &manifest.servers {
-        let known_head = known_head_receipts.get(&server.lock_pub).cloned();
-        let req = build_server_batch_request_inner(
-            anchor_id,
-            manifest,
-            server,
-            genesis_tickets,
-            root_slot,
-            hex_entries.clone(),
-            recipient_nonce,
-            known_head,
-        );
-        out.push((server.clone(), req));
-    }
-    Ok(out)
-}
-
-/// Splits arbitrarily deep offline chains (up to `MAX_PATH_DEPTH + 1 = 257`) into sequential
-/// waves of `<= 64` entries per `POST /sync.php?lock` packet (`SPEC.md` §6.6).
-pub fn build_chunked_committee_batch_requests(
-    anchor_id: &[u8; 32],
-    manifest: &AnchorManifest,
-    genesis_tickets: &[GenesisTicket],
-    entries: &[LockEntry],
-    recipient_nonce: &[u8; 32],
-    known_head_receipts: &HashMap<LockPubKey, LockReceipt>,
-) -> Result<Vec<Vec<(ServerEntry, SyncLockBatchRequest)>>, VoucherCoreError> {
-    if entries.is_empty() {
-        return Err(invalid_l2("lock batch must contain at least one LockEntry"));
-    }
-    let mut waves = Vec::new();
-    let empty_heads = HashMap::new();
-    for (wave_idx, chunk) in entries
-        .chunks(MAX_SYNC_LOCK_ENTRIES_PER_REQUEST)
-        .enumerate()
-    {
-        let heads = if wave_idx == 0 {
-            known_head_receipts
-        } else {
-            &empty_heads
-        };
-        waves.push(build_committee_batch_requests(
-            anchor_id,
-            manifest,
-            genesis_tickets,
-            chunk,
-            recipient_nonce,
-            heads,
-        )?);
-    }
-    Ok(waves)
-}
-
 /// Validated, deduplicated Layer-2 sidecars for a single voucher resolved across local wallet
 /// profile caches and an untrusted incoming `TransactionBundle`.
 pub struct VerifiedVoucherL2Sidecars {
     pub init_mig_sig: Option<[u8; 64]>,
     pub causal_outputs: BTreeMap<String, CausalOutputProof>,
-    pub quorum_certificates: Vec<QuorumCertificate>,
+    pub lock_receipts: Vec<LockReceipt>,
     pub genesis_tickets: Vec<GenesisTicket>,
-    pub dual_qc_conflict_detected: bool,
+    pub equivocation_detected: bool,
     pub all_slot_receipts: Vec<LockReceipt>,
 }
 
@@ -428,47 +350,47 @@ pub fn merge_verified_voucher_l2_sidecars(
                 .map(|ds| derive_slot(anchor_id, &ds))
         })
         .collect();
-    let max_certs = crate::services::bundle_processor::MAX_QUORUM_CERTIFICATES_PER_VOUCHER;
-    let mut quorum_certificates = Vec::new();
+    let max_receipts = crate::services::bundle_processor::MAX_LOCK_RECEIPTS_PER_VOUCHER;
+    let mut lock_receipts = Vec::new();
     let mut all_slot_receipts: Vec<LockReceipt> = Vec::new();
-    let mut dual_qc_conflict_detected = false;
-    let profile_qcs_opt =
-        profile.and_then(|p| init_tid.and_then(|id| p.l2_quorum_certificates.get(id)));
-    if let Some(profile_qcs) = profile_qcs_opt {
-        for qc in profile_qcs {
-            if voucher_slots.contains(&qc.slot) {
-                all_slot_receipts.extend(qc.receipts.iter().cloned());
+    let mut equivocation_detected = false;
+    let profile_receipts_opt =
+        profile.and_then(|p| init_tid.and_then(|id| p.l2_lock_receipts.get(id)));
+    if let Some(profile_receipts) = profile_receipts_opt {
+        for r in profile_receipts {
+            if voucher_slots.contains(&r.slot) {
+                all_slot_receipts.push(r.clone());
             }
         }
-        if merge_existing_quorum_certificates(
-            &mut quorum_certificates,
-            profile_qcs,
+        if merge_lock_receipts(
+            &mut lock_receipts,
+            profile_receipts,
             manifest,
             anchor_id,
             Some(&voucher_slots),
-            max_certs,
+            max_receipts,
         )
         .is_err()
         {
-            dual_qc_conflict_detected = true;
+            equivocation_detected = true;
         }
     }
-    for qc in &bundle.quorum_certificates {
-        if voucher_slots.contains(&qc.slot) {
-            all_slot_receipts.extend(qc.receipts.iter().cloned());
+    for r in &bundle.lock_receipts {
+        if voucher_slots.contains(&r.slot) {
+            all_slot_receipts.push(r.clone());
         }
     }
-    if merge_existing_quorum_certificates(
-        &mut quorum_certificates,
-        &bundle.quorum_certificates,
+    if merge_lock_receipts(
+        &mut lock_receipts,
+        &bundle.lock_receipts,
         manifest,
         anchor_id,
         Some(&voucher_slots),
-        max_certs,
+        max_receipts,
     )
     .is_err()
     {
-        dual_qc_conflict_detected = true;
+        equivocation_detected = true;
     }
     let verified_slot_receipts: Vec<LockReceipt> =
         if let Ok((_, hop_expected_child)) = build_hop_expected_child_map(voucher, anchor_id) {
@@ -480,11 +402,11 @@ pub fn merge_verified_voucher_l2_sidecars(
                 })
                 .collect()
         } else {
-            dual_qc_conflict_detected = true;
+            equivocation_detected = true;
             Vec::new()
         };
-    if find_quorum_conflict_slot(&verified_slot_receipts, manifest).is_some() {
-        dual_qc_conflict_detected = true;
+    if !detect_equivocations_for_anchor(anchor_id, &verified_slot_receipts).is_empty() {
+        equivocation_detected = true;
     }
 
     let valid_tickets: Vec<GenesisTicket> = {
@@ -500,73 +422,65 @@ pub fn merge_verified_voucher_l2_sidecars(
     VerifiedVoucherL2Sidecars {
         init_mig_sig,
         causal_outputs,
-        quorum_certificates,
+        lock_receipts,
         genesis_tickets,
-        dual_qc_conflict_detected,
+        equivocation_detected,
         all_slot_receipts: verified_slot_receipts,
     }
 }
 
-/// Collects verified `QuorumCertificate`s for `intent` across cached `profile_qcs_map` entries
-/// and synthesizes missing QCs from `intent.collected_receipts` (used for prefix skipping).
-pub fn collect_verified_intent_heal_qcs(
+/// Collects verified `LockReceipt`s for `intent` across cached `profile_receipts_map` entries
+/// and `intent.collected_receipts` (used for prefix skipping `0..start`).
+pub fn collect_verified_intent_heal_receipts(
     intent: &crate::models::l2_intent::L2SendIntent,
-    profile_qcs_map: &BTreeMap<String, Vec<QuorumCertificate>>,
-) -> Vec<QuorumCertificate> {
-    let mut heal_qcs: Vec<QuorumCertificate> = Vec::new();
-    let mut seen_qcs: std::collections::HashSet<([u8; 32], [u8; 32])> =
-        std::collections::HashSet::new();
-    let intent_slots: std::collections::HashSet<[u8; 32]> =
-        intent.entries.iter().map(|e| e.slot).collect();
-    if intent.manifest.verify_anchor_id(&intent.anchor_id).is_ok() {
-        let mut push_if_valid = |qc: QuorumCertificate| {
-            if seen_qcs.contains(&(qc.slot, qc.child_lock)) {
-                return;
-            }
-            if qc
-                .verify_against_manifest(&intent.manifest, &intent.anchor_id)
-                .is_ok()
-            {
-                seen_qcs.insert((qc.slot, qc.child_lock));
-                heal_qcs.push(qc);
-            }
-        };
-        for qcs in profile_qcs_map.values() {
-            for qc in qcs {
-                if intent_slots.contains(&qc.slot)
-                    || intent.entries.iter().any(|e| e.parent_slot == qc.slot)
-                {
-                    push_if_valid(qc.clone());
-                }
-            }
-        }
-        let _ = merge_quorum_certificates(
-            &mut heal_qcs,
-            &intent.collected_receipts,
+    profile_receipts_map: &BTreeMap<String, Vec<LockReceipt>>,
+) -> Vec<LockReceipt> {
+    let mut heal_receipts: Vec<LockReceipt> = Vec::new();
+    if intent.manifest.verify_anchor_id(&intent.anchor_id).is_err() {
+        return heal_receipts;
+    }
+    let mut relevant_slots: std::collections::HashSet<[u8; 32]> =
+        std::collections::HashSet::with_capacity(intent.entries.len() * 2);
+    for e in &intent.entries {
+        relevant_slots.insert(e.slot);
+        relevant_slots.insert(e.parent_slot);
+    }
+    for receipts in profile_receipts_map.values() {
+        let _ = merge_lock_receipts(
+            &mut heal_receipts,
+            receipts,
             &intent.manifest,
             &intent.anchor_id,
-            None,
-            crate::services::bundle_processor::MAX_QUORUM_CERTIFICATES_PER_VOUCHER,
+            Some(&relevant_slots),
+            crate::services::bundle_processor::MAX_LOCK_RECEIPTS_PER_VOUCHER * 2,
         );
     }
-    heal_qcs
+    let _ = merge_lock_receipts(
+        &mut heal_receipts,
+        &intent.collected_receipts,
+        &intent.manifest,
+        &intent.anchor_id,
+        None,
+        crate::services::bundle_processor::MAX_LOCK_RECEIPTS_PER_VOUCHER * 2,
+    );
+    heal_receipts
 }
 
-/// Builds per-server chunked (`<= 64`-entry) `SyncLockBatchRequest` waves: advances `start`
-/// strictly over any contiguous prefix from hop `0` already confirmed on each server.
+/// Builds sequential `<= 64`-entry `SyncLockBatchRequest` waves for the single pinned server
+/// (`manifest.server`), advancing `start` across any contiguous prefix from hop `0` already confirmed.
 #[allow(clippy::too_many_arguments)]
-pub fn build_per_server_chunked_batch_requests(
+pub fn build_chunked_batch_requests(
     anchor_id: &[u8; 32],
     manifest: &AnchorManifest,
     genesis_tickets: &[GenesisTicket],
     entries: &[LockEntry],
     recipient_nonce: &[u8; 32],
-    known_head_receipts: &HashMap<LockPubKey, LockReceipt>,
-    heal_qcs: &[QuorumCertificate],
+    known_head_receipt: Option<&LockReceipt>,
+    known_receipts: &[LockReceipt],
     collected_receipts: &[LockReceipt],
-    only_missing_servers: bool,
+    skip_if_target_confirmed: bool,
     min_pow_base_bits: u32,
-) -> Result<Vec<Vec<(ServerEntry, SyncLockBatchRequest)>>, VoucherCoreError> {
+) -> Result<Vec<(ServerEntry, SyncLockBatchRequest)>, VoucherCoreError> {
     if entries.is_empty() {
         return Err(invalid_l2("lock batch must contain at least one LockEntry"));
     }
@@ -575,107 +489,80 @@ pub fn build_per_server_chunked_batch_requests(
     }
     manifest.verify_anchor_id(anchor_id).map_err(invalid_l2)?;
 
+    let srv = &manifest.server;
+    let srv_bucket = derive_bucket(anchor_id, &srv.lock_pub);
     let target_idx = entries.len() - 1;
     let target_slot = entries[target_idx].slot;
     let target_child = entries[target_idx].child_lock;
+    let target_eh = entries[target_idx].entry_hash().map_err(invalid_l2)?;
 
-    let valid_qcs: Vec<QuorumCertificate> = heal_qcs
-        .iter()
-        .filter(|qc| qc.verify_against_manifest(manifest, anchor_id).is_ok())
-        .cloned()
-        .collect();
-
-    let is_valid_first_write = |r: &LockReceipt, srv_pub: &LockPubKey, srv_bucket: &[u8; 32]| {
+    let is_valid_first_write = |r: &LockReceipt| {
         r.kind == LockReceiptKind::FirstWrite
-            && is_valid_known_head_receipt(r, srv_pub, srv_bucket, manifest.retain_until_quarter)
-    };
-
-    struct ServerBatchPlan<'a> {
-        srv: &'a ServerEntry,
-        start: usize,
-        best_head: Option<LockReceipt>,
-    }
-
-    let mut plans: Vec<ServerBatchPlan<'_>> = Vec::with_capacity(manifest.servers.len());
-    for srv in &manifest.servers {
-        let srv_bucket = derive_bucket(anchor_id, &srv.lock_pub);
-        let target_eh = entries[target_idx].entry_hash().map_err(invalid_l2)?;
-        let done_on_target = collected_receipts.iter().any(|r| {
-            r.slot == target_slot
-                && r.child_lock == target_child
-                && r.entry_hash == target_eh
-                && is_valid_first_write(r, &srv.lock_pub, &srv_bucket)
-        });
-        if only_missing_servers && done_on_target {
-            continue;
-        }
-
-        // Law 2: Only advance `start` across a CONTIGUOUS prefix from hop 0 where EVERY skipped
-        // hop `0..start` already has a verified exact-`entry_hash` receipt for `srv`.
-        let mut start = 0usize;
-        for entry in &entries[..target_idx] {
-            let Ok(expected_eh) = entry.entry_hash() else {
-                break;
-            };
-            let qc_proven = valid_qcs.iter().any(|qc| {
-                qc.slot == entry.slot
-                    && qc.child_lock == entry.child_lock
-                    && qc
-                        .receipts
-                        .iter()
-                        .any(|r| r.lock_pub == srv.lock_pub && r.entry_hash == expected_eh)
-            });
-            let receipt_proven = collected_receipts.iter().any(|r| {
-                r.slot == entry.slot
-                    && r.child_lock == entry.child_lock
-                    && r.entry_hash == expected_eh
-                    && is_valid_first_write(r, &srv.lock_pub, &srv_bucket)
-            });
-            if qc_proven || receipt_proven {
-                start += 1;
-            } else {
-                break;
-            }
-        }
-
-        let best_collected_head = collected_receipts
-            .iter()
-            .filter(|r| is_valid_first_write(r, &srv.lock_pub, &srv_bucket))
-            .max_by_key(|r| r.write_seq)
-            .cloned();
-        let caller_known_head = known_head_receipts.get(&srv.lock_pub).filter(|r| {
-            is_valid_known_head_receipt(
+            && is_valid_known_head_receipt(
                 r,
                 &srv.lock_pub,
                 &srv_bucket,
                 manifest.retain_until_quarter,
             )
-        });
-        let best_head = match (caller_known_head, best_collected_head) {
-            (Some(a), Some(b)) => Some(if a.write_seq >= b.write_seq {
-                a.clone()
-            } else {
-                b
-            }),
-            (Some(a), None) => Some(a.clone()),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
-        plans.push(ServerBatchPlan {
-            srv,
-            start,
-            best_head,
-        });
-    }
+    };
 
-    if plans.is_empty() {
+    if skip_if_target_confirmed
+        && collected_receipts.iter().any(|r| {
+            r.slot == target_slot
+                && r.child_lock == target_child
+                && r.entry_hash == target_eh
+                && is_valid_first_write(r)
+        })
+    {
         return Ok(Vec::new());
     }
 
-    let min_start = plans.iter().map(|p| p.start).min().unwrap_or(0);
+    // Law 2: Only advance `start` across a CONTIGUOUS prefix from hop 0 where EVERY skipped
+    // hop `0..start` already has a verified exact-`entry_hash` receipt for `manifest.server`.
+    let mut start = 0usize;
+    for entry in &entries[..target_idx] {
+        let Ok(expected_eh) = entry.entry_hash() else {
+            break;
+        };
+        let matching_known = known_receipts
+            .iter()
+            .chain(collected_receipts.iter())
+            .any(|r| {
+                r.slot == entry.slot
+                    && r.child_lock == entry.child_lock
+                    && r.entry_hash == expected_eh
+                    && is_valid_first_write(r)
+            });
+        if matching_known {
+            start += 1;
+        } else {
+            break;
+        }
+    }
+
+    let best_collected_head = collected_receipts
+        .iter()
+        .chain(known_receipts.iter())
+        .filter(|r| is_valid_first_write(r))
+        .max_by_key(|r| r.write_seq)
+        .cloned();
+    let caller_known_head = known_head_receipt.filter(|r| {
+        is_valid_known_head_receipt(r, &srv.lock_pub, &srv_bucket, manifest.retain_until_quarter)
+    });
+    let best_head = match (caller_known_head, best_collected_head) {
+        (Some(a), Some(b)) => Some(if a.write_seq >= b.write_seq {
+            a.clone()
+        } else {
+            b
+        }),
+        (Some(a), None) => Some(a.clone()),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+
     let mut upgraded_entries: Option<Vec<LockEntry>> = None;
     if min_pow_base_bits > 0 {
-        for (idx, entry) in entries.iter().enumerate().skip(min_start) {
+        for (idx, entry) in entries.iter().enumerate().skip(start) {
             let req_bits = required_lock_pow_bits(min_pow_base_bits, entry.depth);
             if !verify_lock_pow(
                 &entry.slot,
@@ -701,43 +588,25 @@ pub fn build_per_server_chunked_batch_requests(
     }
     let entries_ref: &[LockEntry] = upgraded_entries.as_deref().unwrap_or(entries);
 
-    let mut per_server_waves: Vec<Vec<(ServerEntry, SyncLockBatchRequest)>> = Vec::new();
-    for plan in plans {
-        let mut srv_waves = Vec::new();
-        for (wave_idx, chunk) in entries_ref[plan.start..]
-            .chunks(MAX_SYNC_LOCK_ENTRIES_PER_REQUEST)
-            .enumerate()
-        {
-            let req = build_server_batch_request(
-                anchor_id,
-                manifest,
-                plan.srv,
-                genesis_tickets,
-                chunk,
-                recipient_nonce,
-                if wave_idx == 0 {
-                    plan.best_head.clone()
-                } else {
-                    None
-                },
-            )?;
-            srv_waves.push((plan.srv.clone(), req));
-        }
-        per_server_waves.push(srv_waves);
+    let mut waves = Vec::new();
+    for (wave_idx, chunk) in entries_ref[start..]
+        .chunks(MAX_SYNC_LOCK_ENTRIES_PER_REQUEST)
+        .enumerate()
+    {
+        let req = build_server_batch_request(
+            anchor_id,
+            manifest,
+            srv,
+            genesis_tickets,
+            chunk,
+            recipient_nonce,
+            if wave_idx == 0 {
+                best_head.clone()
+            } else {
+                None
+            },
+        )?;
+        waves.push((srv.clone(), req));
     }
-
-    let max_waves = per_server_waves.iter().map(Vec::len).max().unwrap_or(0);
-    let mut grouped = Vec::with_capacity(max_waves);
-    for wave_idx in 0..max_waves {
-        let mut wave_reqs = Vec::new();
-        for srv_waves in &per_server_waves {
-            if let Some(pair) = srv_waves.get(wave_idx) {
-                wave_reqs.push(pair.clone());
-            }
-        }
-        if !wave_reqs.is_empty() {
-            grouped.push(wave_reqs);
-        }
-    }
-    Ok(grouped)
+    Ok(waves)
 }

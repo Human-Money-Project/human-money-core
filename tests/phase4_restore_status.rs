@@ -37,33 +37,18 @@ fn make_l2_fixture() -> (AnchorManifest, [u8; 32], Vec<GenesisTicket>) {
     let _g_mig = SigningKey::from_bytes(&[95; 32]);
     let retain_q = encode_quarter(2035, 4).unwrap();
     let manifest = AnchorManifest {
-        threshold: 2,
-        servers: vec![
-            test_utils::signed_server_entry(
-                "https://s1.example/sync.php",
-                "https://s1.example/locks",
-                &keys[0],
-                keys[0].verifying_key().to_bytes(),
-            ),
-            test_utils::signed_server_entry(
-                "https://s2.example/sync.php",
-                "https://s2.example/locks",
-                &keys[1],
-                keys[1].verifying_key().to_bytes(),
-            ),
-            test_utils::signed_server_entry(
-                "https://s3.example/sync.php",
-                "https://s3.example/locks",
-                &keys[2],
-                keys[2].verifying_key().to_bytes(),
-            ),
-        ],
+        server: test_utils::signed_server_entry(
+            "https://s1.example/sync.php",
+            "https://s1.example/locks",
+            &keys[0],
+            keys[0].verifying_key().to_bytes(),
+        ),
         creator_root_pub: creator_mig.verifying_key().to_bytes(),
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: retain_q,
     };
     let anchor_id = manifest.anchor_id().unwrap();
-    let tickets = keys
+    let tickets = keys[..1]
         .iter()
         .map(|sk| {
             let mut t = GenesisTicket {
@@ -342,11 +327,7 @@ fn p4_10c_restore_locks_expired_and_incomplete_and_unlock_preserves_status() {
             .dst
             .reconcile_voucher_state(
                 lid,
-                ObservedSlotState::ConfirmedEmpty {
-                    responded_404: 3,
-                    total_servers: 3,
-                    threshold: 2,
-                },
+                ObservedSlotState::ConfirmedEmpty,
                 Some(&f.manifest),
                 0,
                 Some(PW),
@@ -617,13 +598,12 @@ fn p4_10c_restore_backup_includes_preexisting_pending_anchored_voucher_ids() {
     .unwrap();
     let sk_srv = ed25519_dalek::SigningKey::from_bytes(&[71u8; 32]);
     let manifest = AnchorManifest {
-        threshold: 1,
-        servers: vec![signed_server_entry(
+        server: signed_server_entry(
             "https://s0.example/sync.php",
             "https://s0.example/locks",
             &sk_srv,
             sk_srv.verifying_key().to_bytes(),
-        )],
+        ),
         creator_root_pub: sk_srv.verifying_key().to_bytes(),
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: encode_quarter(2035, 4).unwrap(),

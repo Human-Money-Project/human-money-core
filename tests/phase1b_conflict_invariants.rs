@@ -200,33 +200,18 @@ fn build_l2_committee_env(
     let _gmig = SigningKey::from_bytes(&[65; 32]);
     let retain_q = encode_quarter(2035, 4).unwrap();
     let manifest = AnchorManifest {
-        threshold: 2,
-        servers: vec![
-            test_utils::signed_server_entry(
-                "https://s1.example/sync.php",
-                "https://s1.example/locks",
-                &keys[0],
-                keys[0].verifying_key().to_bytes(),
-            ),
-            test_utils::signed_server_entry(
-                "https://s2.example/sync.php",
-                "https://s2.example/locks",
-                &keys[1],
-                keys[1].verifying_key().to_bytes(),
-            ),
-            test_utils::signed_server_entry(
-                "https://s3.example/sync.php",
-                "https://s3.example/locks",
-                &keys[2],
-                keys[2].verifying_key().to_bytes(),
-            ),
-        ],
+        server: test_utils::signed_server_entry(
+            "https://s1.example/sync.php",
+            "https://s1.example/locks",
+            &keys[0],
+            keys[0].verifying_key().to_bytes(),
+        ),
         creator_root_pub: cmig.verifying_key().to_bytes(),
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: retain_q,
     };
     let anchor_id = manifest.anchor_id().unwrap();
-    let tickets: Vec<GenesisTicket> = keys
+    let tickets: Vec<GenesisTicket> = keys[..1]
         .iter()
         .map(|sk| {
             let mut t = GenesisTicket {
@@ -265,7 +250,7 @@ fn sign_checkout_receipts(
     for entry_hex in entries {
         let entry = human_money_core::humoco_proto::LockEntry::from_wire_hex(entry_hex).unwrap();
         let entry_hash = entry.entry_hash().unwrap();
-        for sk in &keys[1..3] {
+        for sk in &keys[..1] {
             let lp = sk.verifying_key().to_bytes();
             let mut r = LockReceipt {
                 kind: LockReceiptKind::FirstWrite,

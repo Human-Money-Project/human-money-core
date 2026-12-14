@@ -66,7 +66,7 @@ impl Wallet {
     }
 
     /// Rejects operations on vouchers blocked by an unresolved or conflicted durable Sync Lock intent,
-    /// including split change branches created before their parent intent reached target-slot quorum.
+    /// including split change branches created before their parent intent completed.
     pub fn assert_no_blocking_l2_intent(&self, local_instance_id: &str) -> Result<(), Error> {
         if let Some(intent) = self.profile.l2_send_intents.get(local_instance_id)
             && (intent.terminal_resolution.is_none()
@@ -79,10 +79,11 @@ impl Wallet {
         }
         if self.profile.l2_send_intents.values().any(|intent| {
             intent.created_change_local_id.as_deref() == Some(local_instance_id)
-                && (matches!(
-                    intent.terminal_resolution,
-                    Some(crate::models::l2_intent::IntentTerminalResolution::Conflicted { .. })
-                ) || (intent.terminal_resolution.is_none() && !intent.has_target_slot_quorum()))
+                && (intent.terminal_resolution.is_none()
+                    || matches!(
+                        intent.terminal_resolution,
+                        Some(crate::models::l2_intent::IntentTerminalResolution::Conflicted { .. })
+                    ))
         }) {
             return Err(invalid(
                 "Split change voucher is blocked by unresolved or conflicted parent intent",
@@ -158,7 +159,7 @@ impl Wallet {
             pow_base_bits,
         )?;
         let transaction_bytes = serde_json::to_vec(transaction)?;
-        if entries.len() > crate::services::bundle_processor::MAX_QUORUM_CERTIFICATES_PER_VOUCHER
+        if entries.len() > crate::services::bundle_processor::MAX_LOCK_RECEIPTS_PER_VOUCHER
             || transaction_bytes.len() > 131_072
         {
             return Err(invalid("pending intent byte budget exhausted"));
@@ -398,28 +399,28 @@ impl Wallet {
         (frontier_slots, non_archived_slots)
     }
 
-    /// Prunes stored `QuorumCertificate`s down to `cap` oldest-first while ensuring active
+    /// Prunes stored `LockReceipt`s down to `cap` oldest-first while ensuring active
     /// `frontier_slots` strictly outrank superseded incoming intermediate hops:
     /// 1) archived and not incoming, 2) non-frontier and not incoming,
     /// 3) non-frontier (even if incoming, e.g. superseded ancestor hops),
     /// 4) remaining entries not in `incoming_keys`, 5) oldest tail overflow.
-    fn prune_qcs_to_cap(
-        qcs: &mut Vec<humoco_proto::QuorumCertificate>,
+    fn prune_receipts_to_cap(
+        receipts: &mut Vec<humoco_proto::LockReceipt>,
         incoming_keys: &std::collections::HashSet<([u8; 32], [u8; 32])>,
         frontier_slots: &std::collections::HashSet<[u8; 32]>,
         non_archived_slots: &std::collections::HashSet<[u8; 32]>,
         cap: usize,
     ) -> bool {
-        if qcs.len() <= cap {
+        if receipts.len() <= cap {
             return false;
         }
-        let mut evict_where = |predicate: &dyn Fn(&humoco_proto::QuorumCertificate) -> bool| {
-            let mut excess = qcs.len().saturating_sub(cap);
+        let mut evict_where = |predicate: &dyn Fn(&humoco_proto::LockReceipt) -> bool| {
+            let mut excess = receipts.len().saturating_sub(cap);
             if excess == 0 {
                 return;
             }
-            qcs.retain(|qc| {
-                if excess > 0 && predicate(qc) {
+            receipts.retain(|r| {
+                if excess > 0 && predicate(r) {
                     excess -= 1;
                     false
                 } else {
@@ -428,64 +429,25 @@ impl Wallet {
             });
         };
 
-        evict_where(&|qc| {
-            !non_archived_slots.contains(&qc.slot)
-                && !incoming_keys.contains(&(qc.slot, qc.child_lock))
+        evict_where(&|r| {
+            !non_archived_slots.contains(&r.slot)
+                && !incoming_keys.contains(&(r.slot, r.child_lock))
         });
-        evict_where(&|qc| {
-            !frontier_slots.contains(&qc.slot) && !incoming_keys.contains(&(qc.slot, qc.child_lock))
+        evict_where(&|r| {
+            !frontier_slots.contains(&r.slot) && !incoming_keys.contains(&(r.slot, r.child_lock))
         });
-        evict_where(&|qc| !frontier_slots.contains(&qc.slot));
-        evict_where(&|qc| !incoming_keys.contains(&(qc.slot, qc.child_lock)));
+        evict_where(&|r| !frontier_slots.contains(&r.slot));
+        evict_where(&|r| !incoming_keys.contains(&(r.slot, r.child_lock)));
 
-        if qcs.len() > cap {
-            let overflow = qcs.len() - cap;
-            qcs.drain(..overflow);
+        if receipts.len() > cap {
+            let overflow = receipts.len() - cap;
+            receipts.drain(..overflow);
         }
         true
     }
 
-    /// Merges verified `QuorumCertificate`s for `init_t_id` and prunes superseded archived split
-    /// certificates so local profile storage stays within `MAX_QUORUM_CERTIFICATES_PER_VOUCHER`.
-    pub(crate) fn merge_and_prune_l2_qcs(
-        &mut self,
-        init_t_id: &str,
-        incoming_qcs: &[humoco_proto::QuorumCertificate],
-        manifest: &humoco_proto::AnchorManifest,
-        anchor_id: &[u8; 32],
-    ) -> Result<bool, crate::error::VoucherCoreError> {
-        let (frontier_slots, non_archived_slots) =
-            self.collect_protected_l2_qc_slots(init_t_id, anchor_id);
-        let incoming_keys: std::collections::HashSet<([u8; 32], [u8; 32])> = incoming_qcs
-            .iter()
-            .filter(|qc| qc.verify_against_manifest(manifest, anchor_id).is_ok())
-            .map(|qc| (qc.slot, qc.child_lock))
-            .collect();
-        let entry = self
-            .profile
-            .l2_quorum_certificates
-            .entry(init_t_id.to_string())
-            .or_default();
-        let changed = l2_gateway::merge_existing_quorum_certificates(
-            entry,
-            incoming_qcs,
-            manifest,
-            anchor_id,
-            None,
-            usize::MAX,
-        )?;
-        let pruned = Self::prune_qcs_to_cap(
-            entry,
-            &incoming_keys,
-            &frontier_slots,
-            &non_archived_slots,
-            crate::services::bundle_processor::MAX_QUORUM_CERTIFICATES_PER_VOUCHER,
-        );
-        Ok(changed || pruned)
-    }
-
-    /// Merges verified `LockReceipt`s into `QuorumCertificate`s for `init_t_id` and prunes
-    /// superseded archived split certificates under `MAX_QUORUM_CERTIFICATES_PER_VOUCHER`.
+    /// Merges verified `LockReceipt`s for `init_t_id` and prunes superseded archived split
+    /// receipts so local profile storage stays within `MAX_LOCK_RECEIPTS_PER_VOUCHER`.
     pub(crate) fn merge_and_prune_l2_receipts(
         &mut self,
         init_t_id: &str,
@@ -498,14 +460,14 @@ impl Wallet {
             self.collect_protected_l2_qc_slots(init_t_id, anchor_id);
         let entry = self
             .profile
-            .l2_quorum_certificates
+            .l2_lock_receipts
             .entry(init_t_id.to_string())
             .or_default();
-        let before: std::collections::HashMap<([u8; 32], [u8; 32]), usize> = entry
+        let before: std::collections::HashSet<([u8; 32], [u8; 32], [u8; 32])> = entry
             .iter()
-            .map(|qc| ((qc.slot, qc.child_lock), qc.receipts.len()))
+            .map(|r| (r.slot, r.child_lock, r.entry_hash))
             .collect();
-        let changed = l2_gateway::merge_quorum_certificates(
+        let changed = l2_gateway::merge_lock_receipts(
             entry,
             incoming_receipts,
             manifest,
@@ -515,15 +477,15 @@ impl Wallet {
         )?;
         let incoming_keys: std::collections::HashSet<([u8; 32], [u8; 32])> = entry
             .iter()
-            .filter(|qc| before.get(&(qc.slot, qc.child_lock)) != Some(&qc.receipts.len()))
-            .map(|qc| (qc.slot, qc.child_lock))
+            .filter(|r| !before.contains(&(r.slot, r.child_lock, r.entry_hash)))
+            .map(|r| (r.slot, r.child_lock))
             .collect();
-        let pruned = Self::prune_qcs_to_cap(
+        let pruned = Self::prune_receipts_to_cap(
             entry,
             &incoming_keys,
             &frontier_slots,
             &non_archived_slots,
-            crate::services::bundle_processor::MAX_QUORUM_CERTIFICATES_PER_VOUCHER,
+            crate::services::bundle_processor::MAX_LOCK_RECEIPTS_PER_VOUCHER,
         );
         Ok(changed || pruned)
     }
@@ -548,7 +510,7 @@ impl Wallet {
             changed = true;
         }
 
-        let _eff_committee = effective_manifest.committee().map_err(invalid)?;
+        let _ = 0; // Single server validated via admit_external_manifest.
 
         for purchase in self.profile.l2_checkout_purchases.values_mut() {
             if !purchase.completed {

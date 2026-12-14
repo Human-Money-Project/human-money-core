@@ -26,26 +26,16 @@ fn freetaler_toml() -> String {
 
 fn make_manifest(seed_base: u8, url_tag: &str) -> (AnchorManifest, [u8; 32], String) {
     let s1_sk = SigningKey::from_bytes(&[seed_base; 32]);
-    let s2_sk = SigningKey::from_bytes(&[seed_base + 1; 32]);
     let creator_mig_sk = SigningKey::from_bytes(&[seed_base + 2; 32]);
     let _guar_mig_sk = SigningKey::from_bytes(&[seed_base + 3; 32]);
     let creator_mig_pub = creator_mig_sk.verifying_key().to_bytes();
     let manifest = AnchorManifest {
-        threshold: 2,
-        servers: vec![
-            human_money_core::test_utils::signed_server_entry(
-                format!("https://{}-a.example/sync.php", url_tag),
-                format!("https://{}-a.example/d", url_tag),
-                &s1_sk,
-                s1_sk.verifying_key().to_bytes(),
-            ),
-            human_money_core::test_utils::signed_server_entry(
-                format!("https://{}-b.example/sync.php", url_tag),
-                format!("https://{}-b.example/d", url_tag),
-                &s2_sk,
-                s2_sk.verifying_key().to_bytes(),
-            ),
-        ],
+        server: human_money_core::test_utils::signed_server_entry(
+            format!("https://{}-a.example/sync.php", url_tag),
+            format!("https://{}-a.example/d", url_tag),
+            &s1_sk,
+            s1_sk.verifying_key().to_bytes(),
+        ),
         creator_root_pub: creator_mig_pub,
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: encode_quarter(2035, 4).unwrap(),

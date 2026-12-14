@@ -138,9 +138,9 @@ pub struct TransactionBundle {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub root_mig_sigs: std::collections::BTreeMap<String, String>,
 
-    /// Verified hop `QuorumCertificate`s carried along offline/online transfers (`0..m`).
+    /// Verified hop `LockReceipt`s carried along offline/online transfers (`0..m`).
     #[serde(default)]
-    pub quorum_certificates: Vec<humoco_proto::QuorumCertificate>,
+    pub lock_receipts: Vec<humoco_proto::LockReceipt>,
 
     /// Optional profile name of the sender.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -173,7 +173,7 @@ impl Default for TransactionBundle {
             anchor_manifests: std::collections::BTreeMap::new(),
             genesis_tickets: Vec::new(),
             root_mig_sigs: std::collections::BTreeMap::new(),
-            quorum_certificates: Vec::new(),
+            lock_receipts: Vec::new(),
             sender_profile_name: None,
             wot_sync_json: None,
             contact_card_json: None,
@@ -499,12 +499,11 @@ pub struct UserProfile {
     pub l2_genesis_tickets: std::collections::BTreeMap<String, Vec<humoco_proto::GenesisTicket>>,
     /// Creator offline root migration signatures (`128-hex`) keyed by `init.t_id`.
     pub l2_root_mig_sigs: std::collections::BTreeMap<String, String>,
-    /// Verified Sync Lock `QuorumCertificate`s collected per voucher keyed by `init.t_id`.
-    pub l2_quorum_certificates:
-        std::collections::BTreeMap<String, Vec<humoco_proto::QuorumCertificate>>,
+    /// Verified Sync Lock `LockReceipt`s collected per voucher keyed by `init.t_id`.
+    pub l2_lock_receipts: std::collections::BTreeMap<String, Vec<humoco_proto::LockReceipt>>,
     /// Locally Green-checkout-verified L2 finalized hops keyed by `init.t_id` -> (`slot_hex` -> `FinalizedHopEntry`).
     /// Strict Pool-2 finality store: populated ONLY after `evaluate_voucher_chain_checkout` returns `Confirmed`
-    /// under the local wallet's trust policy (NEVER from transported bundle sidecars or `l2_quorum_certificates`).
+    /// under the local wallet's trust policy (NEVER from transported bundle sidecars or `l2_lock_receipts`).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub l2_finalized_hops:
         std::collections::BTreeMap<String, std::collections::BTreeMap<String, FinalizedHopEntry>>,
@@ -597,8 +596,14 @@ mod tests {
             recipient_nonce: [4u8; 32],
             init_deletable_at_ms: l2_deadline_ms,
             manifest: AnchorManifest {
-                threshold: 1,
-                servers: vec![],
+                server: humoco_proto::ServerEntry {
+                    write_url: "https://sync.example/sync.php".into(),
+                    read_url: "https://sync.example/data".into(),
+                    admin_pub: [0u8; 32],
+                    lock_pub: [0u8; 32],
+                    locator_issued_at: 0,
+                    locator_sig: [0u8; 64],
+                },
                 creator_root_pub: [0u8; 32],
                 issued_at_ms: 0,
                 retain_until_quarter: 0,

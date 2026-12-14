@@ -92,53 +92,32 @@ fn setup_phase2_env(root: &std::path::Path) -> Phase2Env {
     let cmig = SigningKey::from_bytes(&[75; 32]);
     let retain_q = encode_quarter(2035, 4).unwrap();
     let rev1 = AnchorManifest {
-        threshold: 2,
-        servers: vec![
-            signed_server_entry(
-                "https://s1.example/sync.php",
-                "https://s1.example/locks",
-                &keys[0],
-                keys[0].verifying_key().to_bytes(),
-            ),
-            signed_server_entry(
-                "https://s2.example/sync.php",
-                "https://s2.example/locks",
-                &keys[1],
-                keys[1].verifying_key().to_bytes(),
-            ),
-            signed_server_entry(
-                "https://s3.example/sync.php",
-                "https://s3.example/locks",
-                &keys[2],
-                keys[2].verifying_key().to_bytes(),
-            ),
-        ],
+        server: signed_server_entry(
+            "https://s1.example/sync.php",
+            "https://s1.example/locks",
+            &keys[0],
+            keys[0].verifying_key().to_bytes(),
+        ),
         creator_root_pub: cmig.verifying_key().to_bytes(),
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: retain_q,
     };
     let anchor_id = rev1.anchor_id().unwrap();
     let mut relocated = rev1.clone();
-    relocated.servers[0] = relocate_server_entry(&rev1.servers[0], &keys[0], "s1-relocated");
-    let tickets: Vec<GenesisTicket> = keys
-        .iter()
-        .map(|sk| {
-            let mut t = GenesisTicket {
-                anchor_id,
-                retain_until_quarter: retain_q,
-                issued_at: 1_760_000_000,
-                lock_pub: sk.verifying_key().to_bytes(),
-                bound_root_slot: None,
-                sig: [0; 64],
-            };
-            t.sig = sk.sign(&t.digest()).to_bytes();
-            t
-        })
-        .collect();
+    relocated.server = relocate_server_entry(&rev1.server, &keys[0], "s1-relocated");
+    let mut t0 = GenesisTicket {
+        anchor_id,
+        retain_until_quarter: retain_q,
+        issued_at: 1_760_000_000,
+        lock_pub: keys[0].verifying_key().to_bytes(),
+        bound_root_slot: None,
+        sig: [0; 64],
+    };
+    t0.sig = keys[0].sign(&t0.digest()).to_bytes();
     alice
-        .register_l2_anchor_template(rev1.clone(), tickets[..3].to_vec(), Some(pw))
+        .register_l2_anchor_template(rev1.clone(), vec![t0.clone()], Some(pw))
         .unwrap();
-    bob.register_l2_anchor_template(rev1.clone(), tickets[..3].to_vec(), Some(pw))
+    bob.register_l2_anchor_template(rev1.clone(), vec![t0], Some(pw))
         .unwrap();
 
     let std_toml = std::fs::read_to_string(format!(
@@ -223,17 +202,17 @@ fn setup_phase2_env(root: &std::path::Path) -> Phase2Env {
         .unwrap();
     let _ = res1;
 
-    // Record 1 Rev-1 receipt on Alice's send intent from keys[0] (replaced in Rev 2!)
+    // Record 1 Rev-1 ancestor receipt (hop 0 only) on Alice's send intent so intent remains unresolved!
     let intent = alice.pending_l2_send_intent(&v1_lid).unwrap();
-    let target = intent.entries.last().unwrap();
+    let hop0 = &intent.entries[0];
     let lp0 = keys[0].verifying_key().to_bytes();
     let mut r1 = LockReceipt {
         kind: LockReceiptKind::FirstWrite,
         lock_pub: lp0,
         bucket: derive_bucket(&anchor_id, &lp0),
-        slot: target.slot,
-        child_lock: target.child_lock,
-        entry_hash: target.entry_hash().unwrap(),
+        slot: hop0.slot,
+        child_lock: hop0.child_lock,
+        entry_hash: hop0.entry_hash().unwrap(),
         retain_until_quarter: rev1.retain_until_quarter,
         write_seq: 1,
         bucket_head: [0x11; 32],
@@ -428,12 +407,12 @@ fn test_receive_bundle_with_relocated_manifest_updates_pending_send_intents_and_
         env.alice
             .with_wallet(|w| {
                 assert_eq!(
-                    w.profile.l2_anchor_manifests[&anchor_hex].servers[0].write_url,
+                    w.profile.l2_anchor_manifests[&anchor_hex].server.write_url,
                     "https://s1-relocated.example/sync.php"
                 );
                 let intent = &w.profile.l2_send_intents[&env.alice_lid];
                 assert_eq!(
-                    intent.manifest.servers[0].write_url, "https://s1-relocated.example/sync.php",
+                    intent.manifest.server.write_url, "https://s1-relocated.example/sync.php",
                     "#13b: receive_bundle must propagate newer locator to pending send intent"
                 );
                 assert_eq!(
@@ -444,7 +423,7 @@ fn test_receive_bundle_with_relocated_manifest_updates_pending_send_intents_and_
                 assert_eq!(
                     w.profile.l2_checkout_purchases["chk-1"].contexts[0]
                         .manifest
-                        .servers[0]
+                        .server
                         .write_url,
                     "https://s1-relocated.example/sync.php"
                 );
@@ -466,7 +445,7 @@ fn test_prepare_checkout_challenge_with_relocated_manifest_updates_pending_send_
             .with_wallet(|w| {
                 let intent = &w.profile.l2_send_intents[&env.alice_lid];
                 assert_eq!(
-                    intent.manifest.servers[0].write_url,
+                    intent.manifest.server.write_url,
                     "https://s1-relocated.example/sync.php",
                     "#13b: begin_checkout_purchase must propagate relocated locator to lagging send intents"
                 );
@@ -500,7 +479,7 @@ fn test_update_l2_anchor_manifest_heals_lagging_intent_even_when_cache_already_r
             .with_wallet(|w| {
                 let intent = &w.profile.l2_send_intents[&env.alice_lid];
                 assert_eq!(
-                    intent.manifest.servers[0].write_url,
+                    intent.manifest.server.write_url,
                     "https://s1-relocated.example/sync.php",
                     "#13b: update_l2_anchor_manifest must heal lagging intent instead of early-abort"
                 );
@@ -516,7 +495,7 @@ fn test_same_revision_locator_update_preserves_intent_collected_receipts() {
         let dir = TempDir::new().unwrap();
         let mut env = setup_phase2_env(dir.path());
         let mut moved_rev1 = env.rev1.clone();
-        moved_rev1.servers[0] = relocate_server_entry(&env.rev1.servers[0], &env.keys[0], "s1-new");
+        moved_rev1.server = relocate_server_entry(&env.rev1.server, &env.keys[0], "s1-new");
 
         env.alice
             .update_l2_anchor_manifest(moved_rev1, Some("pw"))
@@ -525,7 +504,7 @@ fn test_same_revision_locator_update_preserves_intent_collected_receipts() {
             .with_wallet(|w| {
                 let intent = &w.profile.l2_send_intents[&env.alice_lid];
                 assert_eq!(
-                    intent.manifest.servers[0].write_url,
+                    intent.manifest.server.write_url,
                     "https://s1-new.example/sync.php"
                 );
                 assert_eq!(
@@ -544,18 +523,16 @@ fn test_select_best_verified_manifest_merges_parallel_same_rev_locators_and_reje
         let dir = TempDir::new().unwrap();
         let mut env = setup_phase2_env(dir.path());
         let anchor_hex = hex::encode(env.anchor_id);
-        // Wallet has Rev 1 with S2 relocated
+        // Wallet has Rev 1 with S1 at t0 + 100
         let mut wallet_rev1 = env.rev1.clone();
-        wallet_rev1.servers[1] =
-            relocate_server_entry(&env.rev1.servers[1], &env.keys[1], "s2-wallet");
+        wallet_rev1.server = relocate_server_entry(&env.rev1.server, &env.keys[0], "s1-wallet");
         env.alice
-            .update_l2_anchor_manifest(wallet_rev1, Some("pw"))
+            .update_l2_anchor_manifest(wallet_rev1.clone(), Some("pw"))
             .unwrap();
 
-        // Bundle has Rev 1 with S1 relocated
+        // Bundle has newer Rev 1 locator for S1 (t0 + 200)
         let mut bundle_rev1 = env.rev1.clone();
-        bundle_rev1.servers[0] =
-            relocate_server_entry(&env.rev1.servers[0], &env.keys[0], "s1-bundle");
+        bundle_rev1.server = relocate_server_entry(&wallet_rev1.server, &env.keys[0], "s1-bundle");
         let bob_voucher = env
             .bob
             .with_wallet(|w| {
@@ -596,27 +573,15 @@ fn test_select_best_verified_manifest_merges_parallel_same_rev_locators_and_reje
             .unwrap();
         assert_eq!(targets.len(), 1);
         assert!(
-            targets[0]
-                .1
-                .server_paths
-                .iter()
-                .any(|(s, _)| s.write_url.contains("s1-bundle")),
+            targets[0].1.server.write_url.contains("s1-bundle"),
             "#18e-2: merged manifest must keep newer S1 bundle locator"
-        );
-        assert!(
-            targets[0]
-                .1
-                .server_paths
-                .iter()
-                .any(|(s, _)| s.write_url.contains("s2-wallet")),
-            "#18e-2: merged manifest must keep newer S2 wallet locator"
         );
 
         // Conflicting same-rev manifest (same locator timestamp, forged locator sig) -> must fail closed!
         let mut bad_rev1 = env.rev1.clone();
-        bad_rev1.servers[0].write_url = "https://forged.example/sync.php".into();
+        bad_rev1.server.write_url = "https://forged.example/sync.php".into();
         let bad_key = SigningKey::from_bytes(&[99; 32]);
-        bad_rev1.servers[0].locator_sig = bad_key.sign(b"wrong").to_bytes();
+        bad_rev1.server.locator_sig = bad_key.sign(b"wrong").to_bytes();
         let (bad_bundle, _) = human_money_core::services::bundle_processor::create_and_encrypt_bundle_with_sync_locks(
             &ACTORS.bob.identity,
             vec![bob_voucher],
@@ -651,8 +616,7 @@ fn test_register_l2_anchor_manifest_accepts_same_rev_locator_update() {
         let dir = TempDir::new().unwrap();
         let mut env = setup_phase2_env(dir.path());
         let mut moved_rev1 = env.rev1.clone();
-        moved_rev1.servers[0] =
-            relocate_server_entry(&env.rev1.servers[0], &env.keys[0], "s1-reg-moved");
+        moved_rev1.server = relocate_server_entry(&env.rev1.server, &env.keys[0], "s1-reg-moved");
 
         env.alice
             .register_l2_anchor_template(moved_rev1, vec![], Some("pw"))
@@ -660,7 +624,9 @@ fn test_register_l2_anchor_manifest_accepts_same_rev_locator_update() {
         env.alice
             .with_wallet(|w| {
                 assert_eq!(
-                    w.profile.l2_anchor_manifests[&hex::encode(env.anchor_id)].servers[0].write_url,
+                    w.profile.l2_anchor_manifests[&hex::encode(env.anchor_id)]
+                        .server
+                        .write_url,
                     "https://s1-reg-moved.example/sync.php"
                 );
             })
@@ -684,7 +650,7 @@ fn test_prepare_checkout_challenge_existing_purchase_rejects_forged_cached_manif
             .unwrap();
 
         let mut forged = env.relocated.clone();
-        forged.servers[0].write_url = "https://forged.example/sync.php".into();
+        forged.server.write_url = "https://forged.example/sync.php".into();
         let anchor_hex = hex::encode(env.anchor_id);
         env.alice
             .get_wallet_mut()

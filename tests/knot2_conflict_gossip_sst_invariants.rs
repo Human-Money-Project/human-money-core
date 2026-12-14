@@ -864,43 +864,28 @@ fn k2_13b_record_intent_server_receipts_processes_multiple_competing_entries() {
         let retain_q = encode_quarter(2035, 4).unwrap();
         let manifest = AnchorManifest {
             creator_root_pub: cmig.verifying_key().to_bytes(),
-            servers: vec![
-                signed_server_entry(
-                    "https://s0.example/s",
-                    "https://s0.example/l",
-                    &sks[0],
-                    sks[0].verifying_key().to_bytes(),
-                ),
-                signed_server_entry(
-                    "https://s1.example/s",
-                    "https://s1.example/l",
-                    &sks[1],
-                    sks[1].verifying_key().to_bytes(),
-                ),
-            ],
+            server: signed_server_entry(
+                "https://s0.example/s",
+                "https://s0.example/l",
+                &sks[0],
+                sks[0].verifying_key().to_bytes(),
+            ),
             issued_at_ms: 1_760_000_000_000,
-            threshold: 2,
             retain_until_quarter: retain_q,
         };
         let anchor_id = manifest.anchor_id().unwrap();
-        let tickets: Vec<GenesisTicket> = sks
-            .iter()
-            .map(|sk| {
-                let mut t = GenesisTicket {
-                    anchor_id,
-                    retain_until_quarter: retain_q,
-                    issued_at: 1_760_000_000,
-                    lock_pub: sk.verifying_key().to_bytes(),
-                    bound_root_slot: None,
-                    sig: [0; 64],
-                };
-                t.sig = sk.sign(&t.digest()).to_bytes();
-                t
-            })
-            .collect();
+        let mut ticket = GenesisTicket {
+            anchor_id,
+            retain_until_quarter: retain_q,
+            issued_at: 1_760_000_000,
+            lock_pub: sks[0].verifying_key().to_bytes(),
+            bound_root_slot: None,
+            sig: [0; 64],
+        };
+        ticket.sig = sks[0].sign(&ticket.digest()).to_bytes();
         app.register_l2_anchor_template_with_nonce(
             manifest.clone(),
-            tickets,
+            vec![ticket],
             Some(anchor_nonce),
             Some(pw),
         )
@@ -972,7 +957,7 @@ fn k2_13b_record_intent_server_receipts_processes_multiple_competing_entries() {
             .record_intent_server_receipts(
                 &lid,
                 &nonce,
-                &[mk_cs(&sks[0], &comp1), mk_cs(&sks[1], &comp2)],
+                &[mk_cs(&sks[0], &comp1), mk_cs(&sks[0], &comp2)],
                 &[comp1, comp2],
                 current_unix_timestamp_ms(),
                 Some(pw),

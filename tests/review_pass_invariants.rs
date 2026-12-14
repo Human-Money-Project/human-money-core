@@ -13,8 +13,7 @@ use human_money_core::models::conflict::{
 };
 use human_money_core::models::l2_intent::IntentTerminalResolution;
 use human_money_core::models::layer2_api::{
-    AnchorManifest, GenesisTicket, LockPubKey, LockReceipt, LockReceiptKind, QuorumCertificate,
-    ServerEntry,
+    AnchorManifest, GenesisTicket, LockPubKey, LockReceipt, LockReceiptKind, ServerEntry,
 };
 use human_money_core::models::profile::{PublicProfile, UserIdentity};
 use human_money_core::models::voucher::{NewVoucherData, Transaction, ValueDefinition, Voucher};
@@ -135,7 +134,7 @@ fn sign_receipt(
 fn build_committee_with_sks(
     seed_base: u8,
     server_count: usize,
-    threshold: u8,
+    _threshold: u8,
 ) -> (
     Vec<SigningKey>,
     SigningKey,
@@ -144,26 +143,20 @@ fn build_committee_with_sks(
     Vec<GenesisTicket>,
     [u8; 32],
 ) {
-    let sks: Vec<SigningKey> = (0..server_count)
+    let sks: Vec<SigningKey> = (0..server_count.max(1))
         .map(|i| SigningKey::from_bytes(&[seed_base + i as u8; 32]))
         .collect();
     let cmig = SigningKey::from_bytes(&[seed_base + 10; 32]);
     let gmig = SigningKey::from_bytes(&[seed_base + 11; 32]);
     let retain_q = encode_quarter(2035, 4).unwrap();
-    let servers = sks
-        .iter()
-        .enumerate()
-        .map(|(i, sk)| mk_server((i + 1) as u8, sk))
-        .collect();
     let manifest = AnchorManifest {
-        threshold,
-        servers,
+        server: mk_server(1, &sks[0]),
         creator_root_pub: cmig.verifying_key().to_bytes(),
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: retain_q,
     };
     let anchor_id = manifest.anchor_id().unwrap();
-    let tickets = sks
+    let tickets = sks[..1]
         .iter()
         .map(|sk| {
             let mut t = GenesisTicket {
@@ -268,7 +261,7 @@ fn build_tx_and_bundle_with_causal(
     cmig: &SigningKey,
     manifest: &AnchorManifest,
     tickets: &[GenesisTicket],
-    attached_qcs: Vec<QuorumCertificate>,
+    attached_receipts: Vec<LockReceipt>,
 ) -> (Voucher, Vec<u8>, BTreeMap<String, CausalOutputProof>) {
     let nonce_bytes = bs58::decode(&base.voucher_nonce).into_vec().unwrap();
     let eph_for_tx = if base.transactions.len() == 1 {
@@ -329,7 +322,7 @@ fn build_tx_and_bundle_with_causal(
         BTreeMap::from([(hex::encode(anchor_id), manifest.clone())]),
         tickets.to_vec(),
         root_mig_sigs,
-        attached_qcs,
+        attached_receipts,
         None,
         None,
     )
@@ -477,7 +470,7 @@ fn mint_and_sign_off_test_or_live(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn mk_qc_for_hash(
+fn mk_receipts_for_hash(
     sks: &[&SigningKey],
     anchor_id: &[u8; 32],
     retain_q: u16,
@@ -486,27 +479,22 @@ fn mk_qc_for_hash(
     child_lock: [u8; 32],
     entry_hash: [u8; 32],
     nonce: [u8; 32],
-) -> QuorumCertificate {
-    QuorumCertificate {
-        slot,
-        child_lock,
-        receipts: sks
-            .iter()
-            .map(|sk| {
-                sign_receipt(
-                    LockReceiptKind::FirstWrite,
-                    sk,
-                    anchor_id,
-                    retain_q,
-                    rev,
-                    slot,
-                    child_lock,
-                    entry_hash,
-                    nonce,
-                )
-            })
-            .collect(),
-    }
+) -> Vec<LockReceipt> {
+    sks.iter()
+        .map(|sk| {
+            sign_receipt(
+                LockReceiptKind::FirstWrite,
+                sk,
+                anchor_id,
+                retain_q,
+                rev,
+                slot,
+                child_lock,
+                entry_hash,
+                nonce,
+            )
+        })
+        .collect()
 }
 
 fn build_signed_proof(
@@ -597,8 +585,8 @@ fn f1_equivocating_bundle_qc_against_profile_qc_quarantines_checkout_and_blocks_
             vec![],
         );
         let e1 = build_hop_lock_entry(&v1, 1, &causal1, None, 0).unwrap();
-        let qc1_good = mk_qc_for_hash(
-            &[&sks[0], &sks[1]],
+        let qc1_good = mk_receipts_for_hash(
+            &[&sks[0]],
             &anchor_id,
             retain_q,
             1,
@@ -607,8 +595,8 @@ fn f1_equivocating_bundle_qc_against_profile_qc_quarantines_checkout_and_blocks_
             e1.entry_hash().unwrap(),
             [0x11; 32],
         );
-        let qc1_evil = mk_qc_for_hash(
-            &[&sks[0], &sks[1]],
+        let qc1_evil = mk_receipts_for_hash(
+            &[&sks[0]],
             &anchor_id,
             retain_q,
             1,
@@ -620,18 +608,10 @@ fn f1_equivocating_bundle_qc_against_profile_qc_quarantines_checkout_and_blocks_
 
         bob.register_l2_anchor_template(manifest.clone(), tickets.clone(), Some(pw))
             .unwrap();
-        bob.record_l2_quorum_certificates(&v0.transactions[0].t_id, vec![qc1_good], Some(pw))
+        bob.record_l2_lock_receipts(&v0.transactions[0].t_id, qc1_good, Some(pw))
             .unwrap();
         let (_, bundle_evil, _) = build_tx_and_bundle_with_causal(
-            &mid_real,
-            &v1,
-            &causal1,
-            &bob_id,
-            "100.00",
-            &cmig,
-            &manifest,
-            &tickets,
-            vec![qc1_evil],
+            &mid_real, &v1, &causal1, &bob_id, "100.00", &cmig, &manifest, &tickets, qc1_evil,
         );
 
         let (ctx, _) = bob
@@ -725,8 +705,8 @@ fn f4_l2_intent_receipts_never_suppress_ancestor_conflict_via_unverified_pool1_q
         .unwrap();
         let v1_ab = opened.vouchers[0].clone();
         let e1_ab = build_hop_lock_entry(&v1_ab, 1, &opened.causal_outputs, None, 0).unwrap();
-        let qc1_ab = mk_qc_for_hash(
-            &[&sks[0], &sks[1]],
+        let qc1_ab = mk_receipts_for_hash(
+            &[&sks[0]],
             &anchor_id,
             retain_q,
             1,
@@ -740,7 +720,7 @@ fn f4_l2_intent_receipts_never_suppress_ancestor_conflict_via_unverified_pool1_q
             .unwrap()
             .involved_vouchers[0]
             .clone();
-        bob.record_l2_quorum_certificates(&v0.transactions[0].t_id, vec![qc1_ab], Some(pw))
+        bob.record_l2_lock_receipts(&v0.transactions[0].t_id, qc1_ab, Some(pw))
             .unwrap();
         bob.with_wallet(|w| {
             assert!(

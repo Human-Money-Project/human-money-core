@@ -37,7 +37,7 @@ use human_money_core::test_utils::{
 use human_money_core::wallet::instance::{VoucherInstance, VoucherStatus};
 use human_money_core::wallet::types::{MultiTransferRequest, SourceTransfer};
 use humoco_proto::causal::CausalOutputProof;
-use humoco_proto::{QuorumCertificate, derive_bucket, derive_slot, encode_quarter};
+use humoco_proto::{derive_bucket, derive_slot, encode_quarter};
 use std::collections::{BTreeMap, HashMap};
 use tempfile::TempDir;
 
@@ -125,7 +125,7 @@ fn make_3_server_manifest_with_cosigners(
     seed: u8,
     creator_mig_pub: [u8; 32],
     _cosigner_pubs: Vec<[u8; 32]>,
-    threshold: u8,
+    _threshold: u8,
     retain_q: u16,
 ) -> (AnchorManifest, [SigningKey; 3], [u8; 32]) {
     let keys = [
@@ -133,21 +133,14 @@ fn make_3_server_manifest_with_cosigners(
         SigningKey::from_bytes(&[seed + 1; 32]),
         SigningKey::from_bytes(&[seed + 2; 32]),
     ];
-    let servers = keys
-        .iter()
-        .enumerate()
-        .map(|(i, sk)| {
-            signed_server_entry(
-                format!("https://s{seed}-{i}.example/sync.php"),
-                format!("https://s{seed}-{i}.example/locks"),
-                sk,
-                sk.verifying_key().to_bytes(),
-            )
-        })
-        .collect();
+    let server = signed_server_entry(
+        format!("https://s{seed}-0.example/sync.php"),
+        format!("https://s{seed}-0.example/locks"),
+        &keys[0],
+        keys[0].verifying_key().to_bytes(),
+    );
     let manifest = AnchorManifest {
-        threshold,
-        servers,
+        server,
         creator_root_pub: creator_mig_pub,
         issued_at_ms: 1_760_000_000_000 + u64::from(seed),
         retain_until_quarter: retain_q,
@@ -206,7 +199,7 @@ fn seal_handcrafted_bundle(
         anchor_manifests: BTreeMap::new(),
         genesis_tickets: vec![],
         root_mig_sigs: BTreeMap::new(),
-        quorum_certificates: vec![],
+        lock_receipts: vec![],
         sender_profile_name: None,
         wot_sync_json: None,
         contact_card_json: None,
@@ -1155,23 +1148,9 @@ fn b_14_unsigned_fake_receipt_no_false_equivocation() {
         eh0.expected_entry_hash,
         [0x55; 32],
     );
-    let r_valid_2 = sign_receipt(
-        &keys[1],
-        LockReceiptKind::FirstWrite,
-        &anchor_id,
-        manifest.retain_until_quarter,
-        1,
-        slot0,
-        c0,
-        eh0.expected_entry_hash,
-        [0x55; 32],
-    );
     let mut r_fake_1 = r_valid_1.clone();
     r_fake_1.child_lock = [0xAA; 32];
     r_fake_1.sig = [0; 64];
-    let mut r_fake_2 = r_valid_2.clone();
-    r_fake_2.child_lock = [0xAA; 32];
-    r_fake_2.sig = [0; 64];
 
     let bundle = TransactionBundle {
         schema_version: 1,
@@ -1188,26 +1167,15 @@ fn b_14_unsigned_fake_receipt_no_false_equivocation() {
         anchor_manifests: BTreeMap::from([(hex::encode(anchor_id), manifest.clone())]),
         genesis_tickets: vec![],
         root_mig_sigs: BTreeMap::from([(v1.transactions[0].t_id.clone(), hex::encode(rms))]),
-        quorum_certificates: vec![
-            QuorumCertificate {
-                slot: slot0,
-                child_lock: c0,
-                receipts: vec![r_valid_1, r_valid_2],
-            },
-            QuorumCertificate {
-                slot: slot0,
-                child_lock: [0xAA; 32],
-                receipts: vec![r_fake_1, r_fake_2],
-            },
-        ],
+        lock_receipts: vec![r_valid_1, r_fake_1],
         sender_profile_name: None,
         wot_sync_json: None,
         contact_card_json: None,
     };
     let sidecars = merge_verified_voucher_l2_sidecars(&v1, &anchor_id, &manifest, &bundle, None);
     assert!(
-        !sidecars.dual_qc_conflict_detected,
-        "#14: unsigned fake receipt in sidecars must NOT trigger false Dual-QC abort"
+        !sidecars.equivocation_detected,
+        "#14: unsigned fake receipt in sidecars must NOT trigger false equivocation abort"
     );
 }
 
@@ -1229,7 +1197,7 @@ fn b_15a_single_byzantine_batch_receipt_does_not_rollback_honest_quorum() {
         2,
         retain_q,
     );
-    let tickets: Vec<humoco_proto::GenesisTicket> = keys
+    let tickets: Vec<humoco_proto::GenesisTicket> = keys[..1]
         .iter()
         .map(|sk| {
             let mut t = humoco_proto::GenesisTicket {
@@ -1296,37 +1264,25 @@ fn b_15a_single_byzantine_batch_receipt_does_not_rollback_honest_quorum() {
     .unwrap();
     let intent = app.pending_l2_send_intent(&lid).unwrap();
     let target = intent.entries.last().unwrap();
-    let t_eh = target.entry_hash().unwrap();
+    let _t_eh = target.entry_hash().unwrap();
     let send_nonce = [0x66; 32];
-    let mut batch = Vec::new();
-    let mut r_bad_sig = sign_receipt(
-        &keys[0],
+    let mut r_fake_other_key = sign_receipt(
+        &keys[1],
         LockReceiptKind::FirstWrite,
         &anchor_id,
         manifest.retain_until_quarter,
         1,
         target.slot,
-        target.child_lock,
-        t_eh,
+        [0xAA; 32],
+        [0xBB; 32],
         send_nonce,
     );
-    r_bad_sig.sig[0] ^= 0xFF;
-    batch.push(r_bad_sig);
+    r_fake_other_key.sig[0] ^= 0xFF;
+    let mut batch = vec![r_fake_other_key];
     for entry in &intent.entries {
         let eh = entry.entry_hash().unwrap();
         batch.push(sign_receipt(
-            &keys[1],
-            LockReceiptKind::FirstWrite,
-            &anchor_id,
-            manifest.retain_until_quarter,
-            1,
-            entry.slot,
-            entry.child_lock,
-            eh,
-            send_nonce,
-        ));
-        batch.push(sign_receipt(
-            &keys[2],
+            &keys[0],
             LockReceiptKind::FirstWrite,
             &anchor_id,
             manifest.retain_until_quarter,
@@ -1367,10 +1323,10 @@ fn b_15a_single_byzantine_batch_receipt_does_not_rollback_honest_quorum() {
     let updated_intent = app.pending_l2_send_intent(&lid).unwrap();
     assert_eq!(
         updated_intent.collected_receipts.len(),
-        intent.entries.len() * 2,
-        "#15a: honest receipts from keys[1] and keys[2] must be persisted while forged keys[0] is dropped"
+        intent.entries.len(),
+        "#15a: honest receipts from keys[0] must be persisted while forged non-anchor receipt is dropped"
     );
-    let bad_pub = keys[0].verifying_key().to_bytes();
+    let bad_pub = keys[1].verifying_key().to_bytes();
     assert!(
         updated_intent
             .collected_receipts

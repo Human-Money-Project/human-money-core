@@ -74,27 +74,12 @@ fn mk_committee_3(
         SigningKey::from_bytes(&[seed.wrapping_add(2); 32]),
     ];
     let m = AnchorManifest {
-        threshold: 2,
-        servers: vec![
-            signed_server_entry(
-                format!("https://s{seed}a.example/sync.php"),
-                format!("https://s{seed}a.example/locks"),
-                &keys[0],
-                keys[0].verifying_key().to_bytes(),
-            ),
-            signed_server_entry(
-                format!("https://s{seed}b.example/sync.php"),
-                format!("https://s{seed}b.example/locks"),
-                &keys[1],
-                keys[1].verifying_key().to_bytes(),
-            ),
-            signed_server_entry(
-                format!("https://s{seed}c.example/sync.php"),
-                format!("https://s{seed}c.example/locks"),
-                &keys[2],
-                keys[2].verifying_key().to_bytes(),
-            ),
-        ],
+        server: signed_server_entry(
+            format!("https://s{seed}a.example/sync.php"),
+            format!("https://s{seed}a.example/locks"),
+            &keys[0],
+            keys[0].verifying_key().to_bytes(),
+        ),
         creator_root_pub: creator_mig_pub,
         issued_at_ms: 1_760_000_000_000 + u64::from(seed),
         retain_until_quarter: retain_q,
@@ -183,12 +168,7 @@ fn setup_anchored_on_app(
         gmig.verifying_key().to_bytes(),
         retain_q,
     );
-    let tickets = mk_tickets(
-        aid,
-        retain_q,
-        1_760_000_000,
-        &[&keys[0], &keys[1], &keys[2]],
-    );
+    let tickets = mk_tickets(aid, retain_q, 1_760_000_000, &[&keys[0]]);
     app.register_l2_anchor_template_with_nonce(m.clone(), tickets.clone(), Some(nonce), Some(pw))
         .unwrap();
     (m, tickets, keys, aid, cmig)
@@ -743,12 +723,7 @@ fn w4_01b_unsigned_reconcile_skips_foreign_hop_but_finalizes_own_split_change() 
         .reconcile_voucher_hop_entry(
             &bob_lid,
             1,
-            ObservedSlotState::ConfirmedEntry {
-                entry: &foreign_entry,
-                responded_matching: 3,
-                total_servers: 3,
-                threshold: 2,
-            },
+            ObservedSlotState::Entry(&foreign_entry),
             Some(&manifest),
             0,
             Some(pw),
@@ -791,12 +766,7 @@ fn w4_01b_unsigned_reconcile_skips_foreign_hop_but_finalizes_own_split_change() 
         .reconcile_voucher_hop_entry(
             &split_change_lid,
             1,
-            ObservedSlotState::ConfirmedEntry {
-                entry: &own_entry,
-                responded_matching: 3,
-                total_servers: 3,
-                threshold: 2,
-            },
+            ObservedSlotState::Entry(&own_entry),
             Some(&manifest),
             0,
             Some("pw-r"),
@@ -1238,15 +1208,15 @@ fn w4_06_rejects_future_incoming_manifest_while_cached_survives_backward_clock()
 
     let far_future_secs = u64::try_from(now_utc().timestamp()).unwrap() + 10_800;
     let mut future_manifest = rev1.clone();
-    future_manifest.servers[0].locator_issued_at = far_future_secs;
+    future_manifest.server.locator_issued_at = far_future_secs;
     let fut_msg = format_lock_delegate_message(
-        &future_manifest.servers[0].admin_pub,
-        &future_manifest.servers[0].lock_pub,
-        &future_manifest.servers[0].write_url,
-        &future_manifest.servers[0].read_url,
+        &future_manifest.server.admin_pub,
+        &future_manifest.server.lock_pub,
+        &future_manifest.server.write_url,
+        &future_manifest.server.read_url,
         far_future_secs,
     );
-    future_manifest.servers[0].locator_sig = keys[0].sign(fut_msg.as_bytes()).to_bytes();
+    future_manifest.server.locator_sig = keys[0].sign(fut_msg.as_bytes()).to_bytes();
 
     let err = app
         .confirm_voucher_chain_l2(
@@ -1278,15 +1248,15 @@ fn w4_06_rejects_future_incoming_manifest_while_cached_survives_backward_clock()
 
     let now_s = u64::try_from(Utc::now().timestamp()).unwrap();
     let mut relocated_now = rev1.clone();
-    relocated_now.servers[0].locator_issued_at = now_s;
+    relocated_now.server.locator_issued_at = now_s;
     let now_msg = format_lock_delegate_message(
-        &relocated_now.servers[0].admin_pub,
-        &relocated_now.servers[0].lock_pub,
-        &relocated_now.servers[0].write_url,
-        &relocated_now.servers[0].read_url,
+        &relocated_now.server.admin_pub,
+        &relocated_now.server.lock_pub,
+        &relocated_now.server.write_url,
+        &relocated_now.server.read_url,
         now_s,
     );
-    relocated_now.servers[0].locator_sig = keys[0].sign(now_msg.as_bytes()).to_bytes();
+    relocated_now.server.locator_sig = keys[0].sign(now_msg.as_bytes()).to_bytes();
     app.update_l2_anchor_manifest(relocated_now, Some(pw))
         .unwrap();
     app.get_wallet_mut()
@@ -1319,11 +1289,7 @@ fn w4_07a_offline_quarantined_healing_requires_full_chain_and_nn_empty() {
         .bob_app
         .reconcile_voucher_state(
             &fx.bob_lid,
-            ObservedSlotState::ConfirmedEmpty {
-                responded_404: 3,
-                total_servers: 3,
-                threshold: 2,
-            },
+            ObservedSlotState::ConfirmedEmpty,
             Some(&fx.manifest),
             0,
             Some(pw),
@@ -1337,35 +1303,11 @@ fn w4_07a_offline_quarantined_healing_requires_full_chain_and_nn_empty() {
 
     confirm_bob_quarantined_chain(&mut fx, pw);
 
-    let partial_res = fx
-        .bob_app
-        .reconcile_voucher_state(
-            &fx.bob_lid,
-            ObservedSlotState::ConfirmedEmpty {
-                responded_404: 2,
-                total_servers: 3,
-                threshold: 2,
-            },
-            Some(&fx.manifest),
-            0,
-            Some(pw),
-        )
-        .unwrap();
-    assert!(matches!(
-        partial_res,
-        VoucherReconciliationResult::Inconclusive { ref reason }
-            if reason.contains("not all") || reason.contains("404")
-    ));
-
     let healed = fx
         .bob_app
         .reconcile_voucher_state(
             &fx.bob_lid,
-            ObservedSlotState::ConfirmedEmpty {
-                responded_404: 3,
-                total_servers: 3,
-                threshold: 2,
-            },
+            ObservedSlotState::ConfirmedEmpty,
             Some(&fx.manifest),
             0,
             Some(pw),
@@ -1398,11 +1340,7 @@ fn w4_07a_offline_quarantined_healing_requires_full_chain_and_nn_empty() {
         .bob_app
         .reconcile_voucher_state(
             &fx.bob_lid,
-            ObservedSlotState::ConfirmedEmpty {
-                responded_404: 3,
-                total_servers: 3,
-                threshold: 2,
-            },
+            ObservedSlotState::ConfirmedEmpty,
             Some(&fx.manifest),
             0,
             Some(pw),
@@ -1457,11 +1395,7 @@ fn w4_07b_quarantine_healing_negative_guards_block_terminal_and_untrusted_cases(
             .bob_app
             .reconcile_voucher_state(
                 &fx.bob_lid,
-                ObservedSlotState::ConfirmedEmpty {
-                    responded_404: 3,
-                    total_servers: 3,
-                    threshold: 2,
-                },
+                ObservedSlotState::ConfirmedEmpty,
                 Some(&fx.manifest),
                 0,
                 Some(pw),
@@ -1500,11 +1434,7 @@ fn w4_07b_quarantine_healing_negative_guards_block_terminal_and_untrusted_cases(
         fx.bob_app
             .reconcile_voucher_state(
                 &fx.bob_lid,
-                ObservedSlotState::ConfirmedEmpty {
-                    responded_404: 3,
-                    total_servers: 3,
-                    threshold: 2,
-                },
+                ObservedSlotState::ConfirmedEmpty,
                 Some(&fx.manifest),
                 0,
                 Some(pw),
@@ -1552,11 +1482,7 @@ fn w4_07b_quarantine_healing_negative_guards_block_terminal_and_untrusted_cases(
         .bob_app
         .reconcile_voucher_state(
             &fx.bob_lid,
-            ObservedSlotState::ConfirmedEmpty {
-                responded_404: 3,
-                total_servers: 3,
-                threshold: 2,
-            },
+            ObservedSlotState::ConfirmedEmpty,
             Some(&fx.manifest),
             0,
             Some(pw),
@@ -1603,11 +1529,7 @@ fn w4_07c_quarantine_healing_preserves_endorsed_status() {
         .bob_app
         .reconcile_voucher_state(
             &fx.bob_lid,
-            ObservedSlotState::ConfirmedEmpty {
-                responded_404: 3,
-                total_servers: 3,
-                threshold: 2,
-            },
+            ObservedSlotState::ConfirmedEmpty,
             Some(&fx.manifest),
             0,
             Some(pw),
@@ -1672,11 +1594,7 @@ fn w4_07d_quarantine_healing_rejects_single_tx_init_voucher() {
     let res = alice_app
         .reconcile_voucher_state(
             &v0_lid,
-            ObservedSlotState::ConfirmedEmpty {
-                responded_404: 3,
-                total_servers: 3,
-                threshold: 2,
-            },
+            ObservedSlotState::ConfirmedEmpty,
             Some(&manifest),
             0,
             Some(pw),

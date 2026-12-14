@@ -1852,7 +1852,7 @@ mod block_3f_tests {
             anchor_manifests: std::collections::BTreeMap::new(),
             genesis_tickets: vec![],
             causal_outputs: std::collections::BTreeMap::new(),
-            quorum_certificates: vec![],
+            lock_receipts: vec![],
             root_mig_sigs: std::collections::BTreeMap::new(),
             sender_profile_name: None,
             wot_sync_json: None,

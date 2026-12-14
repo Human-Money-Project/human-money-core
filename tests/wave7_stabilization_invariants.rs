@@ -106,11 +106,10 @@ fn mk_anchored_3(
         .unwrap();
     let cmig = SigningKey::from_bytes(&mig_seed);
     let (sk0, s0) = mk_server(seed);
-    let (sk1, s1) = mk_server(seed.wrapping_add(1));
-    let (sk2, s2) = mk_server(seed.wrapping_add(2));
+    let (sk1, _s1) = mk_server(seed.wrapping_add(1));
+    let (sk2, _s2) = mk_server(seed.wrapping_add(2));
     let manifest = AnchorManifest {
-        threshold: 2,
-        servers: vec![s0, s1, s2],
+        server: s0,
         creator_root_pub: cmig.verifying_key().to_bytes(),
         issued_at_ms: 1_760_000_000_000 + u64::from(seed),
         retain_until_quarter: retain_q,
@@ -119,7 +118,7 @@ fn mk_anchored_3(
     let issued_at = u64::try_from(now_utc().timestamp())
         .unwrap()
         .saturating_sub(3_600);
-    let tickets = [&sk0, &sk1, &sk2]
+    let tickets = [&sk0]
         .iter()
         .map(|sk| {
             let mut t = GenesisTicket {

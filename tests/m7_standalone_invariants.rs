@@ -414,8 +414,7 @@ fn register_single_server_anchor(
         })
         .unwrap();
     let manifest = AnchorManifest {
-        threshold: 1,
-        servers: vec![signed_server(&srv_sk, url)],
+        server: signed_server(&srv_sk, url),
         creator_root_pub: creator_mig_pub,
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: encode_quarter(2035, 4).unwrap(),

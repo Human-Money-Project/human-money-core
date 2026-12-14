@@ -33,33 +33,18 @@ fn make_l2_fixture() -> (AnchorManifest, [u8; 32], Vec<GenesisTicket>) {
     let _g_mig = SigningKey::from_bytes(&[85; 32]);
     let retain_q = encode_quarter(2035, 4).unwrap();
     let manifest = AnchorManifest {
-        threshold: 2,
-        servers: vec![
-            test_utils::signed_server_entry(
-                "https://s1.example/sync.php",
-                "https://s1.example/locks",
-                &keys[0],
-                keys[0].verifying_key().to_bytes(),
-            ),
-            test_utils::signed_server_entry(
-                "https://s2.example/sync.php",
-                "https://s2.example/locks",
-                &keys[1],
-                keys[1].verifying_key().to_bytes(),
-            ),
-            test_utils::signed_server_entry(
-                "https://s3.example/sync.php",
-                "https://s3.example/locks",
-                &keys[2],
-                keys[2].verifying_key().to_bytes(),
-            ),
-        ],
+        server: test_utils::signed_server_entry(
+            "https://s1.example/sync.php",
+            "https://s1.example/locks",
+            &keys[0],
+            keys[0].verifying_key().to_bytes(),
+        ),
         creator_root_pub: creator_mig.verifying_key().to_bytes(),
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: retain_q,
     };
     let anchor_id = manifest.anchor_id().unwrap();
-    let tickets = keys
+    let tickets = keys[..1]
         .iter()
         .map(|sk| {
             let mut t = GenesisTicket {
@@ -262,11 +247,7 @@ fn p3_17a1_reconcile_voucher_state_and_hop_reject_tampered_local_state() {
         .reconcile_voucher_hop_entry(
             &local_id,
             0,
-            ObservedSlotState::ConfirmedEmpty {
-                responded_404: 3,
-                total_servers: 3,
-                threshold: 2,
-            },
+            ObservedSlotState::ConfirmedEmpty,
             Some(&manifest),
             0,
             Some(PW),
@@ -294,11 +275,7 @@ fn p3_17a1_reconcile_voucher_state_and_hop_reject_tampered_local_state() {
         .reconcile_voucher_hop_entry(
             &local_id,
             0,
-            ObservedSlotState::ConfirmedEmpty {
-                responded_404: 3,
-                total_servers: 3,
-                threshold: 2,
-            },
+            ObservedSlotState::ConfirmedEmpty,
             Some(&manifest),
             0,
             Some(PW),

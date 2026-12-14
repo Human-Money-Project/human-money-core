@@ -213,29 +213,32 @@ pub(super) fn filter_verified_receipts(
     anchor_id: &[u8; 32],
     hop_expected_child: &std::collections::HashMap<[u8; 32], [u8; 32]>,
 ) -> Vec<LockReceipt> {
-    let Ok(committee) = manifest.committee() else {
-        return Vec::new();
-    };
+    let expected_pub = manifest.server.lock_pub;
+    let expected_bucket = derive_bucket(anchor_id, &expected_pub);
     receipts
         .iter()
         .filter(|r| {
-            hop_expected_child.contains_key(&r.slot)
-                && r.bucket == derive_bucket(anchor_id, &r.lock_pub)
+            r.lock_pub == expected_pub
+                && r.bucket == expected_bucket
+                && hop_expected_child.contains_key(&r.slot)
                 && (r.kind != LockReceiptKind::FirstWrite || r.write_seq > 0)
-                && committee.contains(&r.lock_pub)
                 && r.verify_signature()
         })
         .cloned()
         .collect()
 }
 
-/// Single canonical Law-2 chain checkout verifier (`CORE_STABILITY_SPEC.md` §2.2, #1, #2a, B2).
+/// Single canonical Law-2 chain checkout verifier (`N = 1`, `CORE_STABILITY_SPEC.md` §2.2, #1, #2a, B2).
 ///
-/// Checks EVERY unfinalized hop `0..=k` of `voucher` (any hop not already matching an exact
-/// `(slot, child_lock, expected_entry_hash)` entry in `already_finalized_hops`) under the SAME
-/// full Green-Rule (`#FirstWrite >= Q`, `#trusted >= N - Q + 1`, exact deterministic
-/// `expected_entry_hash`, `0` Dual-QC, `retention_covers`, plus per-server Byzantine exclusion)
-/// strictly against the active manifest revision (`manifest.revision`).
+/// Mirrors [`humoco_proto::verify::evaluate_checkout`] across EVERY hop `0..=k`:
+/// 1. Invalid manifest, missing retention, same-anchor self-equivocation, `already_finalized_hops`
+///    mismatch, or a verified competing `LockEntry` yields `Quarantined` regardless of server trust.
+/// 2. Untrusted or excluded server (without any proof above) yields `Yellow` — never `Confirmed` and
+///    never uncorroborated `Quarantined` from a bare `ConflictSeen` or mismatched claim.
+/// 3. Trusted, non-excluded server: any matching-quarter `ConflictSeen` or mismatched `FirstWrite`
+///    yields `Quarantined`; wrong `retain_until_quarter` yields `Yellow`; otherwise all hops `0..=k`
+///    having a matching `FirstWrite` (and matching `expected_recipient_nonce` on target hop `k`) yields
+///    `L2ProcessingOutcome::Confirmed { receipts }`.
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_voucher_chain_checkout(
     voucher: &Voucher,
@@ -312,14 +315,6 @@ pub(crate) fn evaluate_voucher_chain_checkout_with_nonce(
             None,
         );
     }
-    let Ok(committee) = manifest.committee() else {
-        return (
-            L2ProcessingOutcome::Quarantined {
-                reason: "invalid AnchorManifest committee".to_string(),
-            },
-            None,
-        );
-    };
     let Some(init_del_str) = voucher
         .transactions
         .first()
@@ -376,6 +371,11 @@ pub(crate) fn evaluate_voucher_chain_checkout_with_nonce(
 
     let verified_receipts =
         filter_verified_receipts(receipts, manifest, &anchor_id, &hop_expected_child);
+
+    // 1. Trust-independent proofs: Pool-2 mismatches and verified competing 701B LockEntry
+    //    conflicts always quarantine regardless of server trust. Server self-equivocation
+    //    excludes the lying server (yielding Yellow rather than falsely quarantining honest vouchers).
+    let self_equiv_pubs = detect_equivocations_for_anchor(&anchor_id, receipts);
     let empty_excluded = std::collections::HashSet::new();
     if let Some((conflict_hop_idx, _, reason)) = detect_proven_chain_conflict(
         expected_hops,
@@ -383,6 +383,7 @@ pub(crate) fn evaluate_voucher_chain_checkout_with_nonce(
         init_del_ms,
         &verified_receipts,
         already_finalized_hops,
+        false,
         &empty_excluded,
         false,
     ) {
@@ -392,48 +393,7 @@ pub(crate) fn evaluate_voucher_chain_checkout_with_nonce(
         );
     }
 
-    // Per-server Byzantine exclusion: exclude ONLY servers that signed wrong
-    // retain_until_quarter or true FirstWrite equivocations (`detect_all_equivocations`).
-    let mut excluded_pubs = detect_equivocations_for_anchor(&anchor_id, receipts);
-    if let Some(extra) = extra_excluded_pubs {
-        excluded_pubs.extend(extra.iter().copied());
-    }
-    for r in &verified_receipts {
-        if r.retain_until_quarter != manifest.retain_until_quarter
-            || !retention_covers(init_del_ms, r.retain_until_quarter)
-        {
-            excluded_pubs.insert(r.lock_pub);
-        }
-    }
-
-    let trusted = effective_trusted_servers_for_entries(voucher, &manifest.servers, policy);
-    let trusted_set: std::collections::HashSet<LockPubKey> = trusted.iter().copied().collect();
-    let needed_trusted = committee.needed_trusted();
-    let threshold = usize::from(committee.threshold);
-
-    let mut yellow_reason: Option<String> = None;
-    let target_idx = expected_hops.len() - 1;
-    let mut confirmed_hop_qcs: Vec<QuorumCertificate> = Vec::new();
-
     for (idx, hop) in expected_hops.iter().enumerate() {
-        let is_target = idx == target_idx;
-        let slot_hex = hex::encode(hop.slot);
-        let expected_finalized = crate::models::profile::FinalizedHopEntry {
-            child_lock: hex::encode(hop.child_lock),
-            entry_hash: hex::encode(hop.expected_entry_hash),
-        };
-        if let Some(existing) = already_finalized_hops.and_then(|m| m.get(&slot_hex))
-            && *existing != expected_finalized
-        {
-            return (
-                L2ProcessingOutcome::Quarantined {
-                    reason: "hop mismatches locally Green-finalized entry_hash or child_lock"
-                        .to_string(),
-                },
-                Some(idx),
-            );
-        }
-
         let hop_ds_tag = voucher
             .transactions
             .get(idx)
@@ -453,122 +413,116 @@ pub(crate) fn evaluate_voucher_chain_checkout_with_nonce(
                     .is_ok()
             })
         });
+        if has_verified_competing_entry {
+            return (
+                L2ProcessingOutcome::Quarantined {
+                    reason: "Verified competing LockEntry conflict detected on voucher slot"
+                        .to_string(),
+                },
+                Some(idx),
+            );
+        }
+    }
 
-        let mut matching_receipts: Vec<LockReceipt> = Vec::new();
-        let mut matching_pubs: std::collections::HashSet<LockPubKey> =
-            std::collections::HashSet::new();
-        let mut conflicting_pubs: std::collections::HashSet<LockPubKey> =
-            std::collections::HashSet::new();
+    // 2. Trust gate (LÜCKE-03 + M1 + caller exclusion of revoked/offender/equivocating keys):
+    //    Untrusted/excluded servers without verified competing entries or Pool-2 mismatches
+    //    never turn bare ConflictSeen into Red/Quarantined and never turn Confirmed/Green.
+    let server_excluded = !self_equiv_pubs.is_empty()
+        || extra_excluded_pubs.is_some_and(|extra| extra.contains(&manifest.server.lock_pub));
+    if server_excluded || !is_single_server_trusted_for_voucher(voucher, manifest, policy) {
+        return (
+            L2ProcessingOutcome::Yellow {
+                reason: "Pinned Sync Lock server is not locally trusted or is excluded".to_string(),
+            },
+            None,
+        );
+    }
+
+    // 3. Trusted server evaluation across all hops 0..=k.
+    let target_idx = expected_hops.len() - 1;
+    let mut wrong_quarter_seen = false;
+    let mut confirmed_receipts: Vec<LockReceipt> = Vec::with_capacity(expected_hops.len());
+    let mut missing_hop_reason: Option<String> = None;
+
+    for (idx, hop) in expected_hops.iter().enumerate() {
+        let is_target = idx == target_idx;
+        let mut hop_receipt: Option<LockReceipt> = None;
 
         for r in &verified_receipts {
-            if r.slot != hop.slot || excluded_pubs.contains(&r.lock_pub) {
+            if r.slot != hop.slot {
+                continue;
+            }
+            if r.retain_until_quarter != manifest.retain_until_quarter
+                || !retention_covers(init_del_ms, r.retain_until_quarter)
+            {
+                wrong_quarter_seen = true;
                 continue;
             }
             if r.kind == LockReceiptKind::ConflictSeen
                 || r.child_lock != hop.child_lock
                 || r.entry_hash != hop.expected_entry_hash
             {
-                conflicting_pubs.insert(r.lock_pub);
+                return (
+                    L2ProcessingOutcome::Quarantined {
+                        reason:
+                            "ConflictSeen or competing FirstWrite from trusted Sync Lock server"
+                                .to_string(),
+                    },
+                    Some(idx),
+                );
+            }
+            if r.recipient_nonce == [0u8; 32] {
                 continue;
             }
             let nonce_ok = if is_target {
                 match expected_recipient_nonce {
                     Some(exp_nonce) => r.recipient_nonce == *exp_nonce,
-                    None => r.recipient_nonce != [0u8; 32],
+                    None => true,
                 }
             } else {
-                r.recipient_nonce != [0u8; 32]
+                true
             };
-            if nonce_ok && matching_pubs.insert(r.lock_pub) {
-                matching_receipts.push(r.clone());
-            }
-        }
-        matching_receipts.retain(|r| !conflicting_pubs.contains(&r.lock_pub));
-        matching_pubs.retain(|pk| !conflicting_pubs.contains(pk));
-
-        let trusted_matching = matching_pubs
-            .iter()
-            .filter(|pk| trusted_set.contains(*pk))
-            .count();
-        let hop_passes_green =
-            matching_pubs.len() >= threshold && trusted_matching >= needed_trusted;
-        let has_trusted_or_quorum_conflict = conflicting_pubs.len() >= threshold
-            || conflicting_pubs.iter().any(|pk| trusted_set.contains(pk));
-
-        if is_target {
-            if has_verified_competing_entry || has_trusted_or_quorum_conflict {
-                return (
-                    L2ProcessingOutcome::Quarantined {
-                        reason:
-                            "ConflictSeen, equivocation, wrong child_lock, or retention violation"
-                                .to_string(),
-                    },
-                    Some(idx),
-                );
-            }
-            if !hop_passes_green {
-                yellow_reason.get_or_insert_with(|| {
-                    format!(
-                        "Quorum ({}/{}) or trusted server requirement ({}) not met",
-                        committee.threshold,
-                        committee.members.len(),
-                        needed_trusted
-                    )
-                });
-                continue;
-            }
-        } else {
-            if !hop_passes_green && (has_verified_competing_entry || has_trusted_or_quorum_conflict)
-            {
-                return (
-                    L2ProcessingOutcome::Quarantined {
-                        reason:
-                            "ConflictSeen, equivocation, wrong child_lock, or retention violation"
-                                .to_string(),
-                    },
-                    Some(idx),
-                );
-            }
-            if !hop_passes_green {
-                yellow_reason.get_or_insert_with(|| {
-                    format!(
-                        "Ancestor hop {idx} quorum ({}/{}) or trusted server requirement ({}) not met",
-                        committee.threshold,
-                        committee.members.len(),
-                        needed_trusted
-                    )
-                });
-                continue;
+            if nonce_ok {
+                let replace = hop_receipt
+                    .as_ref()
+                    .is_none_or(|prev| r.write_seq > prev.write_seq);
+                if replace {
+                    hop_receipt = Some(r.clone());
+                }
             }
         }
 
-        let qc = QuorumCertificate {
-            slot: hop.slot,
-            child_lock: hop.child_lock,
-            receipts: matching_receipts,
-        };
-        if let Err(err) = qc.verify_against_manifest(manifest, &anchor_id) {
-            return (
-                L2ProcessingOutcome::Quarantined {
-                    reason: format!("QuorumCertificate verification failed: {err}"),
-                },
-                Some(idx),
-            );
+        if let Some(r) = hop_receipt {
+            confirmed_receipts.push(r);
+        } else if missing_hop_reason.is_none() {
+            missing_hop_reason = Some(if is_target {
+                "Target slot confirmation from pinned Sync Lock server missing or recipient_nonce mismatch"
+                    .to_string()
+            } else {
+                format!("Ancestor hop {idx} confirmation from pinned Sync Lock server missing")
+            });
         }
-        confirmed_hop_qcs.push(qc);
     }
 
-    if let Some(reason) = yellow_reason {
+    if wrong_quarter_seen {
+        return (
+            L2ProcessingOutcome::Yellow {
+                reason: "Sync Lock receipt retain_until_quarter does not match manifest/retention"
+                    .to_string(),
+            },
+            None,
+        );
+    }
+    if let Some(reason) = missing_hop_reason {
         return (L2ProcessingOutcome::Yellow { reason }, None);
     }
 
-    // Place target hop QC first (canonical tip priority) and cap to MAX_QUORUM_CERTIFICATES_PER_VOUCHER.
-    confirmed_hop_qcs.reverse();
-    confirmed_hop_qcs
-        .truncate(crate::services::bundle_processor::MAX_QUORUM_CERTIFICATES_PER_VOUCHER);
+    // Place target hop receipt first (canonical tip priority) and cap to MAX_LOCK_RECEIPTS_PER_VOUCHER.
+    confirmed_receipts.reverse();
+    confirmed_receipts.truncate(crate::services::bundle_processor::MAX_LOCK_RECEIPTS_PER_VOUCHER);
     (
         L2ProcessingOutcome::Confirmed {
-            quorum_certificates: confirmed_hop_qcs,
+            receipts: confirmed_receipts,
         },
         None,
     )

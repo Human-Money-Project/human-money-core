@@ -1981,8 +1981,14 @@ mod tests {
                     local_instance_id: "lid-old".to_string(),
                     anchor_id: [0x11; 32],
                     manifest: humoco_proto::AnchorManifest {
-                        threshold: 1,
-                        servers: vec![],
+                        server: humoco_proto::ServerEntry {
+                            write_url: "https://s0.example/sync.php".into(),
+                            read_url: "https://s0.example/d".into(),
+                            admin_pub: [0u8; 32],
+                            lock_pub: dummy_sk.verifying_key().to_bytes(),
+                            locator_issued_at: 0,
+                            locator_sig: [0u8; 64],
+                        },
                         creator_root_pub: dummy_sk.verifying_key().to_bytes(),
                         issued_at_ms: 1_760_000_000_000,
                         retain_until_quarter: humoco_proto::encode_quarter(2030, 1).unwrap(),
@@ -2169,13 +2175,12 @@ mod tests {
         let creator_sk = SigningKey::from_bytes(&[0x51; 32]);
         let s1_sk = SigningKey::from_bytes(&[0x52; 32]);
         let manifest = AnchorManifest {
-            threshold: 1,
-            servers: vec![crate::test_utils::signed_server_entry(
+            server: crate::test_utils::signed_server_entry(
                 "https://s1.example/sync.php",
                 "https://s1.example/d",
                 &s1_sk,
                 s1_sk.verifying_key().to_bytes(),
-            )],
+            ),
             creator_root_pub: creator_sk.verifying_key().to_bytes(),
             issued_at_ms: 1_760_000_000_000,
             retain_until_quarter: humoco_proto::encode_quarter(2028, 4).unwrap(),
@@ -2275,11 +2280,7 @@ mod tests {
                     .reconcile_voucher_state(
                         id,
                         &lid,
-                        ObservedSlotState::ConfirmedEmpty {
-                            responded_404: 3,
-                            total_servers: 3,
-                            threshold: 2,
-                        },
+                        ObservedSlotState::ConfirmedEmpty,
                         Some(&manifest),
                         0,
                     )

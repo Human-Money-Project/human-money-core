@@ -247,7 +247,7 @@ fn create_hacked_bundle_and_container(
         anchor_manifests: Default::default(),
         genesis_tickets: Vec::new(),
         root_mig_sigs: Default::default(),
-        quorum_certificates: Vec::new(),
+        lock_receipts: Vec::new(),
     };
     let bundle_json_for_id = to_canonical_json(&bundle).unwrap();
     bundle.bundle_id = get_hash(bundle_json_for_id);

@@ -276,6 +276,10 @@ pub struct ProcessBundleResult {
     /// This field is an opaque transport payload, not interpreted by `human-money-core`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contact_card_json: Option<String>,
+    /// Verified server self-equivocation proofs (`EquivocationProof`, Pool-1 receipts colliding on
+    /// `(bucket, slot)` against locally stored or sibling incoming receipts) discovered during ingress.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detected_equivocation_proofs: Vec<humoco_proto::EquivocationProof>,
 }
 
 /// The result of a double-spend check (keyed strictly by indivisible `ForkKey` — Law 1).

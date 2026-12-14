@@ -282,8 +282,7 @@ fn w8_04_guarantor_claim_72h_auto_grace_180d_ceiling_and_l2_deadline() {
     let (_, s0) = mk_server(61);
     let cmig_04 = SigningKey::from_bytes(&[0x61; 32]);
     let manifest = AnchorManifest {
-        threshold: 1,
-        servers: vec![s0],
+        server: s0,
         creator_root_pub: cmig_04.verifying_key().to_bytes(),
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: retain_q,

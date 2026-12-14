@@ -1697,8 +1697,7 @@ fn setup_time_firewall_l2_fixture() -> TimeFirewallL2Fixture {
     );
     srv_entry.locator_sig = srv_sk.sign(loc_msg.as_bytes()).to_bytes();
     let manifest = AnchorManifest {
-        threshold: 1,
-        servers: vec![srv_entry],
+        server: srv_entry,
         creator_root_pub: creator_mig.verifying_key().to_bytes(),
         issued_at_ms: issued_secs.saturating_mul(1_000),
         retain_until_quarter: retain_q,

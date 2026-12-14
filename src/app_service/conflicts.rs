@@ -290,8 +290,8 @@ impl AppService {
 
     // --- Sync Lock Facade (CORE-020) ---
 
-    /// Generates serialized `SyncLockBatchRequest` payloads (`Vec<(ServerEntry, SyncLockBatchRequest)>`)
-    /// for all committee members of an anchored voucher.
+    /// Generates serialized `SyncLockBatchRequest` payload (`Vec<(ServerEntry, SyncLockBatchRequest)>`)
+    /// for the voucher's pinned Sync Lock server.
     pub fn generate_l2_batch_requests(
         &self,
         local_instance_id: &str,
@@ -313,11 +313,10 @@ impl AppService {
                 ),
             ));
         }
-        let reqs = waves.into_iter().next().unwrap_or_default();
-        serde_json::to_vec(&reqs).map_err(Error::from)
+        serde_json::to_vec(&waves).map_err(Error::from)
     }
 
-    /// Generates chunked (`<= 64`-entry) serialized `Vec<Vec<(ServerEntry, SyncLockBatchRequest)>>`
+    /// Generates chunked (`<= 64`-entry) `Vec<(ServerEntry, SyncLockBatchRequest)>`
     /// waves covering all unconfirmed hops for arbitrarily deep chains.
     pub fn generate_l2_batch_request_chunks(
         &self,
@@ -326,12 +325,10 @@ impl AppService {
         pow_base_bits: u32,
         known_head_receipts: &HashMap<LockPubKey, LockReceipt>,
     ) -> Result<
-        Vec<
-            Vec<(
-                humoco_proto::ServerEntry,
-                crate::models::layer2_api::SyncLockBatchRequest,
-            )>,
-        >,
+        Vec<(
+            humoco_proto::ServerEntry,
+            crate::models::layer2_api::SyncLockBatchRequest,
+        )>,
         Error,
     > {
         let (wallet, _identity) = match &self.state {
@@ -345,7 +342,7 @@ impl AppService {
             .ok_or_else(|| Error::VoucherNotFound(local_instance_id.to_string()))?;
         let anchor_id = instance.voucher.layer2_anchor.ok_or_else(|| {
             Error::Validation(crate::error::ValidationError::SecurityViolation(
-                "offline voucher (N=0) has no Sync Lock committee".into(),
+                "offline voucher (N=0) has no Sync Lock server".into(),
             ))
         })?;
         let anchor_hex = hex::encode(anchor_id);
@@ -375,9 +372,9 @@ impl AppService {
             .transactions
             .first()
             .ok_or_else(|| Error::App(crate::error::AppError::NoTransactionsFoundInVoucher))?;
-        let qcs = wallet
+        let known_receipts = wallet
             .profile
-            .l2_quorum_certificates
+            .l2_lock_receipts
             .get(&root.t_id)
             .map(|v| v.as_slice())
             .unwrap_or(&[]);
@@ -395,14 +392,15 @@ impl AppService {
             root_mig_sig,
             pow_base_bits,
         )?;
-        l2_gateway::build_per_server_chunked_batch_requests(
+        let known_head = known_head_receipts.get(&manifest.server.lock_pub);
+        l2_gateway::build_chunked_batch_requests(
             &anchor_id,
             manifest,
             &tickets,
             &entries,
             recipient_nonce,
-            known_head_receipts,
-            qcs,
+            known_head,
+            known_receipts,
             &[],
             false,
             0,
@@ -419,11 +417,11 @@ impl AppService {
             _ => return Err(Error::WalletLocked),
         };
         let target = wallet.build_voucher_read_targets(identity, local_instance_id, None)?;
-        Ok(target
-            .server_paths
-            .into_iter()
-            .map(|(srv, rel)| format!("{}/{}", srv.read_url.trim_end_matches('/'), rel))
-            .collect())
+        Ok(vec![format!(
+            "{}/{}",
+            target.server.read_url.trim_end_matches('/'),
+            target.rel_path
+        )])
     }
 
     /// Reconciles an individual voucher's status against an observed Sync Lock slot state
@@ -612,7 +610,7 @@ mod tests {
     fn z01_confirmed_observation_requires_durable_binding_for_auto_release() {
         let obs = CheckoutReleaseVerdict::new(
             L2ProcessingOutcome::Confirmed {
-                quorum_certificates: Vec::new(),
+                receipts: Vec::new(),
             },
             true,
         );
@@ -657,12 +655,8 @@ mod tests {
             )
         );
 
-        let confirmed = CheckoutReleaseVerdict::new(
-            L2ProcessingOutcome::Confirmed {
-                quorum_certificates: vec![],
-            },
-            true,
-        );
+        let confirmed =
+            CheckoutReleaseVerdict::new(L2ProcessingOutcome::Confirmed { receipts: vec![] }, true);
         assert!(!confirmed.can_release_goods_automatically);
         assert!(confirmed.requires_merchant_approval);
         assert!(!confirmed.is_goods_release_authorized);
@@ -818,24 +812,17 @@ mod tests {
 
     fn mk_test_manifest(
         creator_sk: &ed25519_dalek::SigningKey,
-        servers: &[(&ed25519_dalek::SigningKey, u8)],
-        threshold: u8,
+        server: (&ed25519_dalek::SigningKey, u8),
         issued_at_ms: u64,
         q: u16,
     ) -> humoco_proto::AnchorManifest {
         humoco_proto::AnchorManifest {
-            threshold,
-            servers: servers
-                .iter()
-                .map(|(sk, id)| {
-                    crate::test_utils::signed_server_entry(
-                        format!("https://s{id}.example/s"),
-                        format!("https://s{id}.example/l"),
-                        sk,
-                        sk.verifying_key().to_bytes(),
-                    )
-                })
-                .collect(),
+            server: crate::test_utils::signed_server_entry(
+                format!("https://s{}.example/s", server.1),
+                format!("https://s{}.example/l", server.1),
+                server.0,
+                server.0.verifying_key().to_bytes(),
+            ),
             creator_root_pub: creator_sk.verifying_key().to_bytes(),
             issued_at_ms,
             retain_until_quarter: q,
@@ -845,7 +832,7 @@ mod tests {
     #[test]
     fn f16_revoke_l2_finality_for_equivocation_revokes_server_wide_and_idempotent() {
         use ed25519_dalek::SigningKey;
-        use humoco_proto::{EquivocationProof, QuorumCertificate, encode_quarter};
+        use humoco_proto::{EquivocationProof, encode_quarter};
 
         let dir = tempfile::tempdir().unwrap();
         let (mut bob, _) = crate::test_utils::setup_service_with_profile(
@@ -857,41 +844,30 @@ mod tests {
         let creator_sk = SigningKey::from_bytes(&[0x41; 32]);
         let s1_sk = SigningKey::from_bytes(&[0x42; 32]);
         let s1_alt_sk = SigningKey::from_bytes(&[0x45; 32]);
-        let s2_sk = SigningKey::from_bytes(&[0x43; 32]);
         let s3_sk = SigningKey::from_bytes(&[0x44; 32]);
         let q = encode_quarter(2035, 4).unwrap();
-        let m_a = mk_test_manifest(&creator_sk, &[(&s1_sk, 1)], 1, 1_760_000_000_000, q);
-        let m_b = mk_test_manifest(&creator_sk, &[(&s1_sk, 1)], 1, 1_760_000_001_000, q);
+        let m_a = mk_test_manifest(&creator_sk, (&s1_sk, 1), 1_760_000_000_000, q);
+        let m_b = mk_test_manifest(&creator_sk, (&s1_sk, 1), 1_760_000_001_000, q);
         let m_admin = humoco_proto::AnchorManifest {
-            threshold: 1,
-            servers: vec![crate::test_utils::signed_server_entry(
+            server: crate::test_utils::signed_server_entry(
                 "https://s1alt.example/s",
                 "https://s1alt.example/l",
                 &s1_sk,
                 s1_alt_sk.verifying_key().to_bytes(),
-            )],
+            ),
             creator_root_pub: creator_sk.verifying_key().to_bytes(),
             issued_at_ms: 1_760_000_001_500,
             retain_until_quarter: q,
         };
-        let m_c = mk_test_manifest(
-            &creator_sk,
-            &[(&s1_sk, 1), (&s2_sk, 2), (&s3_sk, 3)],
-            2,
-            1_760_000_002_000,
-            q,
-        );
-        let m_clean = mk_test_manifest(&creator_sk, &[(&s3_sk, 3)], 1, 1_760_000_003_000, q);
-        let (aid_a, aid_b, aid_adm, aid_c, aid_clean) = (
+        let m_clean = mk_test_manifest(&creator_sk, (&s3_sk, 3), 1_760_000_003_000, q);
+        let (aid_a, aid_b, aid_adm, aid_clean) = (
             m_a.anchor_id().unwrap(),
             m_b.anchor_id().unwrap(),
             m_admin.anchor_id().unwrap(),
-            m_c.anchor_id().unwrap(),
             m_clean.anchor_id().unwrap(),
         );
-        let (slot_a, slot_b, slot_adm, slot_c1, slot_c2, slot_c3, slot_clean) = (
-            [0x10; 32], [0x20; 32], [0x25; 32], [0x31; 32], [0x32; 32], [0x33; 32], [0x40; 32],
-        );
+        let (slot_a, slot_b, slot_adm, slot_clean) =
+            ([0x10; 32], [0x20; 32], [0x25; 32], [0x40; 32]);
         let (child, eh, nonce) = ([0xAA; 32], [0xBB; 32], [0x77; 32]);
 
         {
@@ -900,7 +876,6 @@ mod tests {
                 (aid_a, &m_a),
                 (aid_b, &m_b),
                 (aid_adm, &m_admin),
-                (aid_c, &m_c),
                 (aid_clean, &m_clean),
             ] {
                 w.profile
@@ -917,49 +892,15 @@ mod tests {
                 ("init_adm", aid_adm, slot_adm, &s1_alt_sk),
                 ("init_clean", aid_clean, slot_clean, &s3_sk),
             ] {
-                w.profile.l2_quorum_certificates.insert(
+                w.profile.l2_lock_receipts.insert(
                     init_id.into(),
-                    vec![QuorumCertificate {
-                        slot,
-                        child_lock: child,
-                        receipts: vec![mk_test_receipt(sk, &aid, slot, child, eh, q, 1, nonce)],
-                    }],
+                    vec![mk_test_receipt(sk, &aid, slot, child, eh, q, 1, nonce)],
                 );
                 w.profile.l2_finalized_hops.insert(
                     init_id.into(),
                     std::collections::BTreeMap::from([(hex::encode(slot), fin.clone())]),
                 );
             }
-            w.profile.l2_quorum_certificates.insert(
-                "init_c".into(),
-                vec![
-                    QuorumCertificate {
-                        slot: slot_c1,
-                        child_lock: child,
-                        receipts: vec![
-                            mk_test_receipt(&s1_sk, &aid_c, slot_c1, child, eh, q, 1, nonce),
-                            mk_test_receipt(&s2_sk, &aid_c, slot_c1, child, eh, q, 1, nonce),
-                            mk_test_receipt(&s3_sk, &aid_c, slot_c1, child, eh, q, 1, nonce),
-                        ],
-                    },
-                    QuorumCertificate {
-                        slot: slot_c2,
-                        child_lock: child,
-                        receipts: vec![
-                            mk_test_receipt(&s1_sk, &aid_c, slot_c2, child, eh, q, 2, nonce),
-                            mk_test_receipt(&s2_sk, &aid_c, slot_c2, child, eh, q, 2, nonce),
-                        ],
-                    },
-                ],
-            );
-            w.profile.l2_finalized_hops.insert(
-                "init_c".into(),
-                std::collections::BTreeMap::from([
-                    (hex::encode(slot_c1), fin.clone()),
-                    (hex::encode(slot_c2), fin.clone()),
-                    (hex::encode(slot_c3), fin),
-                ]),
-            );
         }
         bob.flush_wallet_and_seal_for_test(Some("pw")).unwrap();
 
@@ -983,7 +924,7 @@ mod tests {
         assert_eq!(
             bob.revoke_l2_finality_for_equivocation(&proof, Some(admin_pub), None)
                 .unwrap(),
-            5
+            3
         );
         bob.with_wallet(|w| {
             assert!(!w.profile.l2_finalized_hops.contains_key("init_a"));
@@ -995,19 +936,6 @@ mod tests {
             assert!(
                 w.profile.l2_finalized_hops.contains_key("init_clean"),
                 "unrelated anchor stays final"
-            );
-            let c_map = &w.profile.l2_finalized_hops["init_c"];
-            assert!(
-                c_map.contains_key(&hex::encode(slot_c1)),
-                "2/3 honest QC survives"
-            );
-            assert!(
-                !c_map.contains_key(&hex::encode(slot_c2)),
-                "1/2 remaining QC revokes"
-            );
-            assert!(
-                !c_map.contains_key(&hex::encode(slot_c3)),
-                "missing/pruned QC revokes"
             );
         })
         .unwrap();
@@ -1239,16 +1167,11 @@ mod tests {
         let creator_sk = SigningKey::from_bytes(&[0x51; 32]);
         let s1_sk = SigningKey::from_bytes(&[0x52; 32]);
         let s2_sk = SigningKey::from_bytes(&[0x53; 32]);
-        let s3_sk = SigningKey::from_bytes(&[0x54; 32]);
         let q = encode_quarter(2035, 4).unwrap();
-        let manifest = mk_test_manifest(
-            &creator_sk,
-            &[(&s1_sk, 1), (&s2_sk, 2), (&s3_sk, 3)],
-            2,
-            1_760_000_000_000,
-            q,
-        );
-        let aid = manifest.anchor_id().unwrap();
+        let manifest_1 = mk_test_manifest(&creator_sk, (&s1_sk, 1), 1_760_000_000_000, q);
+        let manifest_2 = mk_test_manifest(&creator_sk, (&s2_sk, 2), 1_760_000_000_000, q);
+        let aid_1 = manifest_1.anchor_id().unwrap();
+        let aid_2 = manifest_2.anchor_id().unwrap();
         let (std_def, std_hash) = crate::test_utils::create_custom_standard(
             &crate::test_utils::REGULAR_TEST_STANDARD.0,
             |_| {},
@@ -1261,7 +1184,7 @@ mod tests {
             .with_wallet_and_identity(|w, id| (w.profile.user_id.clone(), id.clone()))
             .unwrap();
         let (_dir_a, _alice, bundle) = create_two_voucher_anchored_bundle(
-            [&manifest, &manifest],
+            [&manifest_1, &manifest_2],
             &creator_sk,
             &bob_uid,
             &stds,
@@ -1273,7 +1196,7 @@ mod tests {
                 .unwrap();
 
         let nonce = [0x61; 32];
-        let mk_receipts_for_v = |v: &crate::Voucher, signers: &[&SigningKey]| {
+        let mk_receipts_for_v = |v: &crate::Voucher, aid: &[u8; 32], sk: &SigningKey| {
             let init_sig = opened.root_mig_sig_for(&v.transactions[0].t_id);
             let hops = crate::services::l2_gateway::compute_voucher_expected_hop_locks(
                 v,
@@ -1282,39 +1205,36 @@ mod tests {
             )
             .unwrap();
             hops.into_iter()
-                .flat_map(|h| {
-                    signers.iter().map(move |sk| {
-                        mk_test_receipt(
-                            sk,
-                            &aid,
-                            h.slot,
-                            h.child_lock,
-                            h.expected_entry_hash,
-                            q,
-                            1,
-                            nonce,
-                        )
-                    })
+                .map(|h| {
+                    mk_test_receipt(
+                        sk,
+                        aid,
+                        h.slot,
+                        h.child_lock,
+                        h.expected_entry_hash,
+                        q,
+                        1,
+                        nonce,
+                    )
                 })
                 .collect::<Vec<_>>()
         };
 
         let (v1, v2) = (&opened.vouchers[0], &opened.vouchers[1]);
         let (v1_rs, v2_rs) = (
-            mk_receipts_for_v(v1, &[&s1_sk, &s2_sk]),
-            mk_receipts_for_v(v2, &[&s2_sk, &s3_sk]),
+            mk_receipts_for_v(v1, &aid_1, &s1_sk),
+            mk_receipts_for_v(v2, &aid_2, &s2_sk),
         );
         let base_trusted = vec![
             s1_sk.verifying_key().to_bytes(),
             s2_sk.verifying_key().to_bytes(),
-            s3_sk.verifying_key().to_bytes(),
         ];
         let excl_s1 = vec![s1_sk.verifying_key().to_bytes()];
         let green = vec![
             crate::ReceiveGreenCheckout {
                 voucher_init_t_id: &v1.transactions[0].t_id,
                 voucher_tip_t_id: &v1.transactions.last().unwrap().t_id,
-                manifest: &manifest,
+                manifest: &manifest_1,
                 expected_recipient_nonce: &nonce,
                 receipts: &v1_rs,
                 base_trusted_servers: &base_trusted,
@@ -1325,7 +1245,7 @@ mod tests {
             crate::ReceiveGreenCheckout {
                 voucher_init_t_id: &v2.transactions[0].t_id,
                 voucher_tip_t_id: &v2.transactions.last().unwrap().t_id,
-                manifest: &manifest,
+                manifest: &manifest_2,
                 expected_recipient_nonce: &nonce,
                 receipts: &v2_rs,
                 base_trusted_servers: &base_trusted,
@@ -1342,7 +1262,7 @@ mod tests {
             Some("pw"),
             false,
             Some(&crate::ReceiveL2Evidence {
-                quorum_certificates: &[],
+                lock_receipts: &[],
                 competing_entries: &[],
                 green_checkouts: &green,
                 outgoing_slot_states: &[],
@@ -1391,8 +1311,8 @@ mod tests {
         let s1_sk = SigningKey::from_bytes(&[0x72; 32]);
         let s1_pk = s1_sk.verifying_key().to_bytes();
         let q = encode_quarter(2035, 4).unwrap();
-        let manifest_a = mk_test_manifest(&creator_sk, &[(&s1_sk, 1)], 1, 1_760_000_000_000, q);
-        let manifest_b = mk_test_manifest(&creator_sk, &[(&s1_sk, 1)], 1, 1_760_000_001_000, q);
+        let manifest_a = mk_test_manifest(&creator_sk, (&s1_sk, 1), 1_760_000_000_000, q);
+        let manifest_b = mk_test_manifest(&creator_sk, (&s1_sk, 1), 1_760_000_001_000, q);
         let aid_a = manifest_a.anchor_id().unwrap();
         let aid_b = manifest_b.anchor_id().unwrap();
         assert_ne!(aid_a, aid_b);
@@ -1524,7 +1444,7 @@ mod tests {
             Some("pw"),
             false,
             Some(&crate::ReceiveL2Evidence {
-                quorum_certificates: &[],
+                lock_receipts: &[],
                 competing_entries: &[],
                 green_checkouts: &green,
                 outgoing_slot_states: &[],

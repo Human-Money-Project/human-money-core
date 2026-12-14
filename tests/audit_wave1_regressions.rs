@@ -51,33 +51,18 @@ fn make_l2_fixture() -> (
     let _g_mig = SigningKey::from_bytes(&[75; 32]);
     let retain_q = encode_quarter(2035, 4).unwrap();
     let manifest = AnchorManifest {
-        threshold: 2,
-        servers: vec![
-            human_money_core::test_utils::signed_server_entry(
-                "https://s1.example/sync.php",
-                "https://s1.example/locks",
-                &keys[0],
-                keys[0].verifying_key().to_bytes(),
-            ),
-            human_money_core::test_utils::signed_server_entry(
-                "https://s2.example/sync.php",
-                "https://s2.example/locks",
-                &keys[1],
-                keys[1].verifying_key().to_bytes(),
-            ),
-            human_money_core::test_utils::signed_server_entry(
-                "https://s3.example/sync.php",
-                "https://s3.example/locks",
-                &keys[2],
-                keys[2].verifying_key().to_bytes(),
-            ),
-        ],
+        server: human_money_core::test_utils::signed_server_entry(
+            "https://s1.example/sync.php",
+            "https://s1.example/locks",
+            &keys[0],
+            keys[0].verifying_key().to_bytes(),
+        ),
         creator_root_pub: creator_mig.verifying_key().to_bytes(),
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: retain_q,
     };
     let anchor_id = manifest.anchor_id().unwrap();
-    let tickets = keys
+    let tickets = keys[..1]
         .iter()
         .map(|sk| {
             let mut t = GenesisTicket {
@@ -667,7 +652,7 @@ fn test_h7_register_l2_anchor_template_rejects_foreign_and_duplicate_tickets() {
         sig: [0; 64],
     };
     dup_ticket.sig = keys[0].sign(&dup_ticket.digest()).to_bytes();
-    tickets[1] = dup_ticket;
+    tickets.push(dup_ticket);
     let err_dup = app.register_l2_anchor_template_with_nonce(manifest, tickets, None, Some(PW));
     assert!(
         matches!(
@@ -945,7 +930,7 @@ fn test_h12_complete_checkout_with_companions_honors_force_accept_tolerance_bund
     for entry_hex in &reqs[0].1.entries {
         let entry = human_money_core::humoco_proto::LockEntry::from_wire_hex(entry_hex).unwrap();
         let entry_hash = entry.entry_hash().unwrap();
-        for sk in &server_keys[1..3] {
+        for sk in &server_keys[0..1] {
             let lp = sk.verifying_key().to_bytes();
             let mut r = LockReceipt {
                 kind: LockReceiptKind::FirstWrite,
@@ -990,11 +975,7 @@ fn test_h12_complete_checkout_with_companions_honors_force_accept_tolerance_bund
         .unwrap();
     let outgoing_obs = [(
         outgoing_target[0].0.clone(),
-        human_money_core::ObservedSlotState::ConfirmedEmpty {
-            responded_404: 3,
-            total_servers: 3,
-            threshold: 2,
-        },
+        human_money_core::ObservedSlotState::ConfirmedEmpty,
     )];
     let completion = restored
         .complete_checkout_purchase_with_companions(

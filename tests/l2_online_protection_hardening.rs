@@ -8,12 +8,12 @@ use human_money_core::error::{ValidationError, VoucherCoreError};
 use human_money_core::models::l2_intent::IntentTerminalResolution;
 use human_money_core::models::layer2_api::{
     AnchorManifest, GenesisTicket, L2ProcessingOutcome, LockPubKey, LockReceipt, LockReceiptKind,
-    QuorumCertificate, ServerEntry, SyncLockBatchRequest,
+    ServerEntry, SyncLockBatchRequest,
 };
 use human_money_core::models::profile::PublicProfile;
 use human_money_core::models::voucher::{NewVoucherData, ValueDefinition};
 use human_money_core::services::bundle_processor::{
-    MAX_QUORUM_CERTIFICATES_PER_VOUCHER, create_and_encrypt_bundle_with_causal_outputs,
+    MAX_LOCK_RECEIPTS_PER_VOUCHER, create_and_encrypt_bundle_with_causal_outputs,
     open_and_verify_bundle,
 };
 use human_money_core::services::crypto::{
@@ -23,7 +23,7 @@ use human_money_core::services::l2_causality;
 use human_money_core::services::l2_gateway::{
     CheckoutTrustPolicy, ExpectedHopLock, build_hop_lock_entry, derive_challenge_tag_bytes,
     evaluate_voucher_chain_checkout, is_creator_redeem_for_recipient, is_past_l2_retention_ms,
-    l2_retention_deadline_ms, merge_quorum_certificates, sign_root_mig_auth,
+    l2_retention_deadline_ms, merge_lock_receipts, sign_root_mig_auth,
 };
 use human_money_core::services::utils::{current_unix_timestamp_ms, parse_timestamp_ms};
 use human_money_core::test_utils::{self, ACTORS, REGULAR_TEST_STANDARD};
@@ -80,43 +80,34 @@ fn build_committee(
     creator_mig_pub: [u8; 32],
     _cosigner_mig_pub: Option<[u8; 32]>,
     server_keys: &[SigningKey],
-    threshold: u8,
+    _threshold: u8,
     retain_until_quarter: u16,
 ) -> (AnchorManifest, Vec<GenesisTicket>, [u8; 32]) {
+    let sk = &server_keys[0];
     let manifest = AnchorManifest {
-        threshold,
-        servers: server_keys
-            .iter()
-            .enumerate()
-            .map(|(i, sk)| {
-                test_utils::signed_server_entry(
-                    format!("https://s{i}.example/sync.php"),
-                    format!("https://s{i}.example/locks"),
-                    sk,
-                    sk.verifying_key().to_bytes(),
-                )
-            })
-            .collect(),
+        server: test_utils::signed_server_entry(
+            "https://s0.example/sync.php",
+            "https://s0.example/locks",
+            sk,
+            sk.verifying_key().to_bytes(),
+        ),
         creator_root_pub: creator_mig_pub,
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter,
     };
     let anchor_id = manifest.anchor_id().unwrap();
-    let tickets = server_keys
-        .iter()
-        .map(|sk| {
-            let mut ticket = GenesisTicket {
-                anchor_id,
-                retain_until_quarter,
-                issued_at: 1_760_000_000,
-                lock_pub: sk.verifying_key().to_bytes(),
-                bound_root_slot: None,
-                sig: [0; 64],
-            };
-            ticket.sig = sk.sign(&ticket.digest()).to_bytes();
-            ticket
-        })
-        .collect();
+    let tickets = vec![{
+        let mut ticket = GenesisTicket {
+            anchor_id,
+            retain_until_quarter,
+            issued_at: 1_760_000_000,
+            lock_pub: sk.verifying_key().to_bytes(),
+            bound_root_slot: None,
+            sig: [0; 64],
+        };
+        ticket.sig = sk.sign(&ticket.digest()).to_bytes();
+        ticket
+    }];
     (manifest, tickets, anchor_id)
 }
 
@@ -322,7 +313,7 @@ fn merge_quorum_certificates_combines_late_server_receipts_and_multi_hop_eval() 
     let eh0 = e0.entry_hash().unwrap();
     let eh1 = e1.entry_hash().unwrap();
 
-    // 1. S1 + S2 receipts arrive first -> merges 2-receipt QCs for both hops into profile
+    // 1. S1 receipts arrive -> confirms intent & persists 2 hop receipts in profile
     let nonce1 = [0xAA; 32];
     let batch1 = vec![
         sign_receipt(
@@ -345,26 +336,6 @@ fn merge_quorum_certificates_combines_late_server_receipts_and_multi_hop_eval() 
             1,
             nonce1,
         ),
-        sign_receipt(
-            &keys[1],
-            &anchor_id,
-            e0.slot,
-            e0.child_lock,
-            eh0,
-            retain_q,
-            1,
-            nonce1,
-        ),
-        sign_receipt(
-            &keys[1],
-            &anchor_id,
-            e1.slot,
-            e1.child_lock,
-            eh1,
-            retain_q,
-            1,
-            nonce1,
-        ),
     ];
     let (term1, _) = creator
         .record_intent_server_receipts(&local_id, &nonce1, &batch1, &[], now_ms, Some(pw))
@@ -374,72 +345,28 @@ fn merge_quorum_certificates_combines_late_server_receipts_and_multi_hop_eval() 
         Some(IntentTerminalResolution::Confirmed { .. })
     ));
 
-    let qcs_after_2 = creator
-        .with_wallet(|w| w.profile.l2_quorum_certificates.get(&init_t_id).cloned())
+    let stored_after_1 = creator
+        .with_wallet(|w| w.profile.l2_lock_receipts.get(&init_t_id).cloned())
         .unwrap()
         .unwrap();
-    assert_eq!(qcs_after_2.len(), 2);
-    assert_eq!(qcs_after_2[0].receipts.len(), 2);
-    assert_eq!(qcs_after_2[1].receipts.len(), 2);
+    assert_eq!(stored_after_1.len(), 2);
 
-    // 2. Late S3 receipt arrives later -> must merge into existing QCs (3 receipts each, NOT skipped!)
-    let nonce2 = [0xBB; 32];
-    let batch2 = vec![
-        sign_receipt(
-            &keys[2],
-            &anchor_id,
-            e0.slot,
-            e0.child_lock,
-            eh0,
-            retain_q,
-            1,
-            nonce2,
-        ),
-        sign_receipt(
-            &keys[2],
-            &anchor_id,
-            e1.slot,
-            e1.child_lock,
-            eh1,
-            retain_q,
-            1,
-            nonce2,
-        ),
-    ];
-    let (term2, _) = creator
-        .record_intent_server_receipts(&local_id, &nonce2, &batch2, &[], now_ms + 100, Some(pw))
-        .unwrap();
+    // 2. Direct merge_lock_receipts test + evaluate_voucher_chain_checkout multi-hop synthesis
+    let mut direct_receipts = Vec::new();
     assert!(
-        matches!(
-            term2,
-            Some(human_money_core::models::l2_intent::IntentTerminalResolution::Confirmed { .. })
-        ),
-        "3/3 active-revision receipts must confirm intent, got {term2:?}"
-    );
-
-    let qcs_after_3 = creator
-        .with_wallet(|w| w.profile.l2_quorum_certificates.get(&init_t_id).cloned())
+        merge_lock_receipts(
+            &mut direct_receipts,
+            &batch1,
+            &manifest,
+            &anchor_id,
+            None,
+            16
+        )
         .unwrap()
-        .unwrap();
-    assert_eq!(qcs_after_3.len(), 2);
-    assert_eq!(qcs_after_3[0].receipts.len(), 3);
-    assert_eq!(qcs_after_3[1].receipts.len(), 3);
-
-    // 3. Direct merge_quorum_certificates test + evaluate_bundle_checkout multi-hop QC synthesis
-    let mut direct_qcs = Vec::new();
-    assert!(
-        merge_quorum_certificates(&mut direct_qcs, &batch1, &manifest, &anchor_id, None, 16)
-            .unwrap()
     );
-    assert_eq!(direct_qcs.len(), 2);
-    assert!(
-        merge_quorum_certificates(&mut direct_qcs, &batch2, &manifest, &anchor_id, None, 16)
-            .unwrap()
-    );
-    assert_eq!(direct_qcs[0].receipts.len(), 3);
-    assert_eq!(direct_qcs[1].receipts.len(), 3);
+    assert_eq!(direct_receipts.len(), 2);
 
-    let trusted: Vec<LockPubKey> = keys.iter().map(|k| k.verifying_key().to_bytes()).collect();
+    let trusted: Vec<LockPubKey> = vec![keys[0].verifying_key().to_bytes()];
     let bob_identity = real_identity(&ACTORS.bob);
     let v_spent = open_and_verify_bundle(&bob_identity, &tx_res.bundle_bytes)
         .unwrap()
@@ -477,13 +404,11 @@ fn merge_quorum_certificates_combines_late_server_receipts_and_multi_hop_eval() 
         },
     );
     match eval {
-        L2ProcessingOutcome::Confirmed {
-            quorum_certificates,
-        } => {
+        L2ProcessingOutcome::Confirmed { receipts } => {
             assert_eq!(
-                quorum_certificates.len(),
+                receipts.len(),
                 2,
-                "evaluate_bundle_checkout must synthesize QCs for both target and ancestor hops"
+                "evaluate_bundle_checkout must synthesize receipts for both target and ancestor hops"
             );
         }
         other => panic!("Expected Confirmed multi-hop outcome, got {other:?}"),
@@ -942,45 +867,36 @@ fn batch_start_clamp_when_all_hops_confirmed_keeps_target_slot_in_stage_and_conf
         })
         .unwrap();
     let bob_qcs = bob
-        .with_wallet(|w| w.profile.l2_quorum_certificates.get(&init_t_id).cloned())
+        .with_wallet(|w| w.profile.l2_lock_receipts.get(&init_t_id).cloned())
         .unwrap()
         .unwrap();
     assert_eq!(bob_qcs.len(), 2);
 
     // 1. generate_l2_batch_requests & generate_l2_batch_request_chunks MUST clamp to target hop (non-empty) when all hops are confirmed
-    let mut head_receipts = HashMap::new();
-    for (idx, sk) in keys.iter().enumerate() {
-        let mut r = sign_receipt(
-            sk, &anchor_id, [1; 32], [2; 32], [3; 32], retain_q, 1, [9; 32],
-        );
-        r.write_seq = (idx + 1) as u64;
-        head_receipts.insert(sk.verifying_key().to_bytes(), r);
-    }
+    let mut r_head = sign_receipt(
+        &keys[0], &anchor_id, [1; 32], [2; 32], [3; 32], retain_q, 1, [9; 32],
+    );
+    r_head.write_seq = 1;
+    let head_receipts = HashMap::from([(keys[0].verifying_key().to_bytes(), r_head.clone())]);
     let single_req_bytes = bob
         .generate_l2_batch_requests(&bob_local, &[0x55; 32], 0, &head_receipts)
         .unwrap();
     let single_reqs: Vec<(ServerEntry, SyncLockBatchRequest)> =
         serde_json::from_slice(&single_req_bytes).unwrap();
-    assert_eq!(single_reqs.len(), 3);
-    assert!(
-        single_reqs[..2]
-            .iter()
-            .all(|(_, req)| req.entries.len() == 1),
-        "Q-confirmed servers must skip confirmed ancestor hops and send 1 target entry"
-    );
+    assert_eq!(single_reqs.len(), 1);
     assert_eq!(
-        single_reqs[2].1.entries.len(),
-        2,
-        "lagging N-Q server without ancestor QCs must receive full 0..=1 catchup"
+        single_reqs[0].1.entries.len(),
+        1,
+        "confirmed server must skip confirmed ancestor hops and send 1 target entry"
     );
     let chunked_reqs = bob
         .generate_l2_batch_request_chunks(&bob_local, &[0x55; 32], 0, &head_receipts)
         .unwrap();
     assert_eq!(chunked_reqs.len(), 1);
-    assert_eq!(chunked_reqs[0].len(), 3);
+    assert_eq!(chunked_reqs[0].1.entries.len(), 1);
 
     // 2. stage_l2_send_intent via create_transfer_bundle_with_l2_intents: stores self-contained hop 0..=k
-    //    and build_intent_committee_request_chunks skips ancestors per server using QCs!
+    //    and build_intent_lock_request_chunks skips confirmed ancestors!
     let _ = bob
         .create_transfer_bundle_with_l2_intents(
             MultiTransferRequest {
@@ -1005,19 +921,13 @@ fn batch_start_clamp_when_all_hops_confirmed_keeps_target_slot_in_stage_and_conf
     assert_eq!(
         carol_intent.entries.len(),
         3,
-        "L2SendIntent must store self-contained hops 0..=2 for lagging N-Q committee servers"
+        "L2SendIntent must store self-contained hops 0..=2"
     );
     let intent_chunks = bob
-        .build_intent_committee_request_chunks(&bob_local, &[0x66; 32], &head_receipts, true, 0)
+        .build_intent_lock_request_chunks(&bob_local, &[0x66; 32], Some(&r_head), true, 0)
         .unwrap();
     assert_eq!(intent_chunks.len(), 1);
-    assert_eq!(intent_chunks[0][0].1.entries.len(), 1);
-    assert_eq!(intent_chunks[0][1].1.entries.len(), 1);
-    assert_eq!(
-        intent_chunks[0][2].1.entries.len(),
-        3,
-        "lagging server keys[2] must automatically receive hops 0..=2 catchup"
-    );
+    assert_eq!(intent_chunks[0].1.entries.len(), 1);
 }
 
 #[test]
@@ -1105,7 +1015,7 @@ fn cached_manifest_stages_sidecars_and_rejects_missing_manifest_sidecars() {
             stripped_bundle.anchor_manifests,
             stripped_bundle.genesis_tickets,
             stripped_bundle.root_mig_sigs,
-            stripped_bundle.quorum_certificates,
+            stripped_bundle.lock_receipts,
             None,
             None,
         )
@@ -1271,27 +1181,23 @@ fn split_qc_cap_prunes_archived_splits_preserves_active_frontiers_and_never_roll
             (entry.slot, entry.child_lock, entry.entry_hash().unwrap())
         })
         .unwrap();
-    let mk_qc = |slot: [u8; 32], child: [u8; 32], eh: [u8; 32]| QuorumCertificate {
-        slot,
-        child_lock: child,
-        receipts: vec![sign_receipt(
-            &sk1, &anchor_id, slot, child, eh, retain_q, 1, [0x21; 32],
-        )],
+    let mk_rcpt = |slot: [u8; 32], child: [u8; 32], eh: [u8; 32]| {
+        sign_receipt(&sk1, &anchor_id, slot, child, eh, retain_q, 1, [0x21; 32])
     };
-    let mut seed_qcs = Vec::with_capacity(MAX_QUORUM_CERTIFICATES_PER_VOUCHER);
-    seed_qcs.push(mk_qc(
+    let mut seed_rcpts = Vec::with_capacity(MAX_LOCK_RECEIPTS_PER_VOUCHER);
+    seed_rcpts.push(mk_rcpt(
         active_change_slot,
         active_change_child,
         active_change_eh,
     ));
-    for i in 0u16..(MAX_QUORUM_CERTIFICATES_PER_VOUCHER as u16 - 1) {
+    for i in 0u16..(MAX_LOCK_RECEIPTS_PER_VOUCHER as u16 - 1) {
         let mut s = [0u8; 32];
         s[0..2].copy_from_slice(&i.to_le_bytes());
         s[2] = 0x77;
-        seed_qcs.push(mk_qc(s, [0xBB; 32], [0x51; 32]));
+        seed_rcpts.push(mk_rcpt(s, [0xBB; 32], [0x51; 32]));
     }
     alice
-        .record_l2_quorum_certificates(&init_t_id, seed_qcs, Some(pw))
+        .record_l2_lock_receipts(&init_t_id, seed_rcpts, Some(pw))
         .unwrap();
 
     // Checkout of Bob's returned split (hop #258+) must commit Green cleanly and prune archived splits!
@@ -1347,24 +1253,24 @@ fn split_qc_cap_prunes_archived_splits_preserves_active_frontiers_and_never_roll
     let stored = alice
         .with_wallet(|w| {
             w.profile
-                .l2_quorum_certificates
+                .l2_lock_receipts
                 .get(&init_t_id)
                 .cloned()
                 .unwrap_or_default()
         })
         .unwrap();
-    assert_eq!(stored.len(), MAX_QUORUM_CERTIFICATES_PER_VOUCHER);
+    assert_eq!(stored.len(), MAX_LOCK_RECEIPTS_PER_VOUCHER);
     assert!(
-        stored.iter().any(|qc| qc.slot == incoming_slot),
-        "new checkout QC must stay"
+        stored.iter().any(|r| r.slot == incoming_slot),
+        "new checkout receipt must stay"
     );
     assert!(
-        stored.iter().any(|qc| qc.slot == active_change_slot),
-        "active split frontier QC must stay"
+        stored.iter().any(|r| r.slot == active_change_slot),
+        "active split frontier receipt must stay"
     );
     assert!(
-        stored.iter().any(|qc| qc.slot == extra_slot),
-        "newly merged catchup QC must stay"
+        stored.iter().any(|r| r.slot == extra_slot),
+        "newly merged catchup receipt must stay"
     );
 }
 
@@ -1415,33 +1321,28 @@ fn qc_prune_prioritizes_active_frontiers_rejects_foreign_anchor_and_ignores_inva
         &derive_challenge_tag_bytes(&voucher.transactions[0]).unwrap(),
     );
     let active_child = decode_bs58_fixed::<32>(&voucher.transactions[0].t_id, "t_id").unwrap();
-    let mk_qc =
-        |sk: &SigningKey, aid: &[u8; 32], slot: [u8; 32], child: [u8; 32]| QuorumCertificate {
-            slot,
-            child_lock: child,
-            receipts: vec![sign_receipt(
-                sk, aid, slot, child, [0x61; 32], retain_q, 1, [0x31; 32],
-            )],
-        };
+    let mk_rcpt = |sk: &SigningKey, aid: &[u8; 32], slot: [u8; 32], child: [u8; 32]| {
+        sign_receipt(sk, aid, slot, child, [0x61; 32], retain_q, 1, [0x31; 32])
+    };
 
-    // 1. Valid active frontier QC for hop 0.
-    let valid_root_qc = mk_qc(&sk1, &anchor_a, active_root_slot, active_child);
+    // 1. Valid active frontier receipt for hop 0.
+    let valid_root_rcpt = mk_rcpt(&sk1, &anchor_a, active_root_slot, active_child);
     let _ = &manifest_a;
 
-    // 2. record_l2_quorum_certificates with full 257-entry incoming batch must keep active frontier
+    // 2. record_l2_lock_receipts with full 257-entry incoming batch must keep active frontier
     //    and evict superseded non-frontier incoming entries instead!
-    let mut incoming_257 = Vec::with_capacity(MAX_QUORUM_CERTIFICATES_PER_VOUCHER);
-    for i in 0u16..(MAX_QUORUM_CERTIFICATES_PER_VOUCHER as u16) {
+    let mut incoming_257 = Vec::with_capacity(MAX_LOCK_RECEIPTS_PER_VOUCHER);
+    for i in 0u16..(MAX_LOCK_RECEIPTS_PER_VOUCHER as u16) {
         let mut s = [0u8; 32];
         s[0..2].copy_from_slice(&i.to_le_bytes());
         s[2] = 0x88;
-        incoming_257.push(mk_qc(&sk1, &anchor_a, s, [0xAC; 32]));
+        incoming_257.push(mk_rcpt(&sk1, &anchor_a, s, [0xAC; 32]));
     }
     alice
-        .record_l2_quorum_certificates(&init_t_id, vec![valid_root_qc], Some(pw))
+        .record_l2_lock_receipts(&init_t_id, vec![valid_root_rcpt], Some(pw))
         .unwrap();
     alice
-        .record_l2_quorum_certificates(&init_t_id, incoming_257, Some(pw))
+        .record_l2_lock_receipts(&init_t_id, incoming_257, Some(pw))
         .unwrap();
 
     // 3. Invalid receipt passed to merge_l2_receipts_for_voucher must not evict active frontier or mutate.
@@ -1475,16 +1376,16 @@ fn qc_prune_prioritizes_active_frontiers_rejects_foreign_anchor_and_ignores_inva
     let stored = alice
         .with_wallet(|w| {
             w.profile
-                .l2_quorum_certificates
+                .l2_lock_receipts
                 .get(&init_t_id)
                 .cloned()
                 .unwrap_or_default()
         })
         .unwrap();
-    assert_eq!(stored.len(), MAX_QUORUM_CERTIFICATES_PER_VOUCHER);
+    assert_eq!(stored.len(), MAX_LOCK_RECEIPTS_PER_VOUCHER);
     assert!(
-        stored.iter().any(|qc| qc.slot == active_root_slot),
-        "active frontier QC must never be evicted by superseded non-frontier incoming batch"
+        stored.iter().any(|r| r.slot == active_root_slot),
+        "active frontier receipt must never be evicted by superseded non-frontier incoming batch"
     );
 }
 
@@ -1578,7 +1479,7 @@ fn offline_n0_bundle_rejects_l2_sidecars_and_accepts_clean_bundle() {
             poisoned.anchor_manifests,
             poisoned.genesis_tickets,
             poisoned.root_mig_sigs,
-            poisoned.quorum_certificates,
+            poisoned.lock_receipts,
             None,
             None,
         )
@@ -1637,49 +1538,31 @@ fn merge_verified_voucher_l2_sidecars_blocks_unverified_bundle_shadowing_and_ser
     let init_t_id = voucher.transactions[0].t_id.clone();
     let ds_tag = derive_challenge_tag_bytes(&voucher.transactions[0]).unwrap();
     let voucher_root_slot = derive_slot(&anchor_id, &ds_tag);
-    let valid_qc = QuorumCertificate {
-        slot: voucher_root_slot,
-        child_lock: decode_bs58_fixed::<32>(&init_t_id, "t_id").unwrap(),
-        receipts: keys[..2]
-            .iter()
-            .map(|sk| {
-                sign_receipt(
-                    sk,
-                    &anchor_id,
-                    voucher_root_slot,
-                    decode_bs58_fixed::<32>(&init_t_id, "t_id").unwrap(),
-                    [0x77; 32],
-                    retain_q,
-                    1,
-                    [0x19; 32],
-                )
-            })
-            .collect(),
-    };
+    let valid_rcpt = sign_receipt(
+        &keys[0],
+        &anchor_id,
+        voucher_root_slot,
+        decode_bs58_fixed::<32>(&init_t_id, "t_id").unwrap(),
+        [0x77; 32],
+        retain_q,
+        1,
+        [0x19; 32],
+    );
     alice
-        .record_l2_quorum_certificates(&init_t_id, vec![valid_qc], Some(pw))
+        .record_l2_lock_receipts(&init_t_id, vec![valid_rcpt], Some(pw))
         .unwrap();
 
-    // Poisoned bundle: bogus root_mig_sig + wrong-quarter GenesisTicket + 257 unrelated-slot QCs
+    // Poisoned bundle: bogus root_mig_sig + wrong-quarter GenesisTicket + 257 unrelated-slot receipts
     let mut bad_ticket = tickets[0].clone();
     bad_ticket.retain_until_quarter = encode_quarter(2021, 1).unwrap();
-    let unrelated_257: Vec<QuorumCertificate> = (0..MAX_QUORUM_CERTIFICATES_PER_VOUCHER)
+    let unrelated_257: Vec<LockReceipt> = (0..MAX_LOCK_RECEIPTS_PER_VOUCHER)
         .map(|i| {
             let mut slot = [((i + 1) & 0xFF) as u8; 32];
             slot[1] = (i >> 8) as u8;
             let child = [0x99; 32];
-            QuorumCertificate {
-                slot,
-                child_lock: child,
-                receipts: keys[..2]
-                    .iter()
-                    .map(|sk| {
-                        sign_receipt(
-                            sk, &anchor_id, slot, child, [0x55; 32], retain_q, 1, [0x21; 32],
-                        )
-                    })
-                    .collect(),
-            }
+            sign_receipt(
+                &keys[0], &anchor_id, slot, child, [0x55; 32], retain_q, 1, [0x21; 32],
+            )
         })
         .collect();
     let poisoned_bundle = human_money_core::models::profile::TransactionBundle {
@@ -1700,7 +1583,7 @@ fn merge_verified_voucher_l2_sidecars_blocks_unverified_bundle_shadowing_and_ser
         anchor_manifests: BTreeMap::from([(hex::encode(anchor_id), manifest.clone())]),
         genesis_tickets: vec![bad_ticket],
         root_mig_sigs: BTreeMap::from([(init_t_id.clone(), hex::encode([0u8; 64]))]),
-        quorum_certificates: unrelated_257,
+        lock_receipts: unrelated_257,
     };
 
     let sidecars = alice
@@ -1718,7 +1601,7 @@ fn merge_verified_voucher_l2_sidecars_blocks_unverified_bundle_shadowing_and_ser
         sidecars.init_mig_sig.is_some() && sidecars.init_mig_sig != Some([0u8; 64]),
         "forged bundle root_mig_sig must never shadow verified profile sig"
     );
-    assert_eq!(sidecars.genesis_tickets.len(), 3);
+    assert_eq!(sidecars.genesis_tickets.len(), 1);
     assert!(
         sidecars
             .genesis_tickets
@@ -1727,16 +1610,16 @@ fn merge_verified_voucher_l2_sidecars_blocks_unverified_bundle_shadowing_and_ser
         "bad bundle GenesisTicket must not shadow verified profile tickets"
     );
     assert_eq!(
-        sidecars.quorum_certificates.len(),
+        sidecars.lock_receipts.len(),
         1,
-        "Some(&voucher_slots) must exclude unrelated series QCs from merged output"
+        "Some(&voucher_slots) must exclude unrelated series receipts from merged output"
     );
     assert!(
         sidecars
-            .quorum_certificates
+            .lock_receipts
             .iter()
-            .any(|qc| qc.slot == voucher_root_slot),
-        "unrelated series QCs must not evict voucher QC under capacity limit"
+            .any(|r| r.slot == voucher_root_slot),
+        "unrelated series receipts must not evict voucher receipt under capacity limit"
     );
 }
 
@@ -1797,13 +1680,13 @@ fn build_per_server_chunked_batch_requests_upgrades_pow_lazily_preserving_entry_
         .map(|e| e.entry_hash().unwrap())
         .collect();
 
-    let waves = human_money_core::services::l2_gateway::build_per_server_chunked_batch_requests(
+    let waves = human_money_core::services::l2_gateway::build_chunked_batch_requests(
         &anchor_id,
         &manifest,
         &tickets,
         &intent.entries,
         &[0x44; 32],
-        &HashMap::new(),
+        None,
         &[],
         &[],
         true,
@@ -1811,7 +1694,7 @@ fn build_per_server_chunked_batch_requests_upgrades_pow_lazily_preserving_entry_
     )
     .unwrap();
     assert_eq!(waves.len(), 1);
-    for (_, req) in &waves[0] {
+    for (_, req) in &waves {
         for (i, hex_wire) in req.entries.iter().enumerate() {
             let entry =
                 humoco_proto::LockEntry::from_wire_bytes(&hex::decode(hex_wire).unwrap()).unwrap();
@@ -1829,35 +1712,29 @@ fn build_per_server_chunked_batch_requests_upgrades_pow_lazily_preserving_entry_
 
     let last = intent.entries.last().unwrap();
     let last_eh = last.entry_hash().unwrap();
-    let done_receipts: Vec<LockReceipt> = keys
-        .iter()
-        .map(|sk| {
-            sign_receipt(
-                sk,
-                &anchor_id,
-                last.slot,
-                last.child_lock,
-                last_eh,
-                retain_q,
-                1,
-                [0x44; 32],
-            )
-        })
-        .collect();
-    let empty_waves =
-        human_money_core::services::l2_gateway::build_per_server_chunked_batch_requests(
-            &anchor_id,
-            &manifest,
-            &tickets,
-            &intent.entries,
-            &[0x44; 32],
-            &HashMap::new(),
-            &[],
-            &done_receipts,
-            true,
-            16,
-        )
-        .unwrap();
+    let done_receipt = sign_receipt(
+        &keys[0],
+        &anchor_id,
+        last.slot,
+        last.child_lock,
+        last_eh,
+        retain_q,
+        1,
+        [0x44; 32],
+    );
+    let empty_waves = human_money_core::services::l2_gateway::build_chunked_batch_requests(
+        &anchor_id,
+        &manifest,
+        &tickets,
+        &intent.entries,
+        &[0x44; 32],
+        None,
+        &[],
+        &[done_receipt],
+        true,
+        16,
+    )
+    .unwrap();
     assert!(
         empty_waves.is_empty(),
         "done_on_target across all servers must return empty waves without PoW work"
@@ -1943,10 +1820,9 @@ fn cosigned_ingress_and_sidecar_merge_reject_wrong_slot_and_unbound_tickets_with
     let alice_id_obj = alice.with_wallet_and_identity(|_, id| id.clone()).unwrap();
     let bob_id_obj = bob.with_wallet_and_identity(|_, id| id.clone()).unwrap();
     let opened = open_and_verify_bundle(&bob_id_obj, &tx_ab.bundle_bytes).unwrap();
-    let bad_unbound_sk1 = mk_tkt(&sk1, None, 1_760_000_000);
-    let bad_wrong_slot_sk2 = mk_tkt(&sk2, Some([0x99; 32]), 1_760_000_000);
+    let bad_wrong_slot_sk1 = mk_tkt(&sk1, Some([0x99; 32]), 1_760_000_000);
     let valid_bound_sk1 = mk_tkt(&sk1, Some(root_slot), 1_760_000_010);
-    let (poisoned_bytes, _) =
+    let (bad_slot_bytes, _) =
         human_money_core::services::bundle_processor::create_and_encrypt_bundle_with_sync_locks(
             &alice_id_obj,
             opened.vouchers.clone(),
@@ -1957,16 +1833,57 @@ fn cosigned_ingress_and_sidecar_merge_reject_wrong_slot_and_unbound_tickets_with
             None,
             opened.causal_outputs.clone(),
             opened.anchor_manifests.clone(),
-            vec![bad_unbound_sk1, bad_wrong_slot_sk2, valid_bound_sk1.clone()],
+            vec![bad_wrong_slot_sk1],
             opened.root_mig_sigs.clone(),
-            opened.quorum_certificates.clone(),
+            opened.lock_receipts.clone(),
+            None,
+            None,
+        )
+        .unwrap();
+    let (valid_bytes, _) =
+        human_money_core::services::bundle_processor::create_and_encrypt_bundle_with_sync_locks(
+            &alice_id_obj,
+            opened.vouchers,
+            &bob_id,
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+            opened.causal_outputs,
+            opened.anchor_manifests,
+            vec![valid_bound_sk1.clone()],
+            opened.root_mig_sigs,
+            opened.lock_receipts,
             None,
             None,
         )
         .unwrap();
 
+    let (mut bob_bad, _) = test_utils::setup_service_with_profile(
+        &dir.path().join("bob_bad"),
+        &ACTORS.bob,
+        "BobBad",
+        pw,
+    );
+    bob_bad
+        .receive_bundle(&bad_slot_bytes, &freetaler_map(), None, Some(pw), false)
+        .unwrap();
+    bob_bad
+        .with_wallet(|w| {
+            let stored = w
+                .profile
+                .l2_genesis_tickets
+                .get(&hex::encode(anchor_id))
+                .cloned()
+                .unwrap_or_default();
+            assert!(
+                !stored.iter().any(|t| t.bound_root_slot == Some([0x99; 32])),
+                "ingress must reject wrong-slot ticket: {stored:?}"
+            );
+        })
+        .unwrap();
     let rec = bob
-        .receive_bundle(&poisoned_bytes, &freetaler_map(), None, Some(pw), false)
+        .receive_bundle(&valid_bytes, &freetaler_map(), None, Some(pw), false)
         .unwrap();
     let bob_lid = rec.involved_vouchers[0].clone();
     let anchor_hex = hex::encode(anchor_id);
@@ -2116,10 +2033,9 @@ fn creator_only_series_accepts_none_and_matching_slot_but_rejects_wrong_slot_and
     let alice_obj = alice.with_wallet_and_identity(|_, id| id.clone()).unwrap();
     let bob_obj = bob.with_wallet_and_identity(|_, id| id.clone()).unwrap();
     let opened_ab = open_and_verify_bundle(&bob_obj, &tx_ab.bundle_bytes).unwrap();
-    let t_sk1_r1 = mk_tkt(&sk1, Some(root1), 1_760_000_001);
     let t_sk1_none = mk_tkt(&sk1, None, 1_760_000_002);
-    let t_sk2_wrong = mk_tkt(&sk2, Some([0xAB; 32]), 1_760_000_003);
-    let t_sk2_r2 = mk_tkt(&sk2, Some(root2), 1_760_000_004);
+    let t_sk1_wrong = mk_tkt(&sk1, Some([0xAB; 32]), 1_760_000_003);
+    let _ = (&root1, &root2, &sk2);
     let (with_tkts_bytes, _) =
         human_money_core::services::bundle_processor::create_and_encrypt_bundle_with_sync_locks(
             &alice_obj,
@@ -2131,9 +2047,9 @@ fn creator_only_series_accepts_none_and_matching_slot_but_rejects_wrong_slot_and
             None,
             opened_ab.causal_outputs,
             opened_ab.anchor_manifests,
-            vec![t_sk1_r1, t_sk1_none, t_sk2_wrong, t_sk2_r2],
+            vec![t_sk1_none, t_sk1_wrong],
             opened_ab.root_mig_sigs,
-            opened_ab.quorum_certificates,
+            opened_ab.lock_receipts,
             None,
             None,
         )
@@ -2183,7 +2099,7 @@ fn creator_only_series_accepts_none_and_matching_slot_but_rejects_wrong_slot_and
         .unwrap();
     let opened = open_and_verify_bundle(&charlie_obj, &tx_bc.bundle_bytes).unwrap();
     assert!(
-        opened.genesis_tickets.len() <= manifest.servers.len(),
+        opened.genesis_tickets.len() <= 1,
         "outbound bundle must emit at most 1 ticket per active server: {:?}",
         opened.genesis_tickets
     );
@@ -2263,37 +2179,30 @@ fn begin_checkout_accepts_pruned_qc_confirmed_ancestor_causal_output_and_wallet_
         )
         .unwrap();
     let intent_a = alice.pending_l2_send_intent(&lid_a).unwrap();
-    let qcs_a: Vec<QuorumCertificate> = intent_a
+    let rcpts_a: Vec<LockReceipt> = intent_a
         .entries
         .iter()
-        .map(|e| QuorumCertificate {
-            slot: e.slot,
-            child_lock: e.child_lock,
-            receipts: keys[..2]
-                .iter()
-                .map(|sk| {
-                    sign_receipt(
-                        sk,
-                        &anchor_id,
-                        e.slot,
-                        e.child_lock,
-                        e.entry_hash().unwrap(),
-                        retain_q,
-                        1,
-                        [0x71; 32],
-                    )
-                })
-                .collect(),
+        .map(|e| {
+            sign_receipt(
+                &keys[0],
+                &anchor_id,
+                e.slot,
+                e.child_lock,
+                e.entry_hash().unwrap(),
+                retain_q,
+                1,
+                [0x71; 32],
+            )
         })
         .collect();
     alice
-        .record_l2_quorum_certificates(&init_t_id, qcs_a.clone(), Some(pw))
+        .record_l2_lock_receipts(&init_t_id, rcpts_a.clone(), Some(pw))
         .unwrap();
     let rec_b = bob
         .receive_bundle(&tx_ab.bundle_bytes, &freetaler_map(), None, Some(pw), false)
         .unwrap();
     let lid_b = rec_b.involved_vouchers[0].clone();
-    bob.record_l2_quorum_certificates(&init_t_id, qcs_a, Some(pw))
+    bob.record_l2_lock_receipts(&init_t_id, rcpts_a, Some(pw))
         .unwrap();
 
     let tx_bc = bob
@@ -2336,7 +2245,7 @@ fn begin_checkout_accepts_pruned_qc_confirmed_ancestor_causal_output_and_wallet_
             opened.anchor_manifests.clone(),
             opened.genesis_tickets.clone(),
             opened.root_mig_sigs.clone(),
-            opened.quorum_certificates.clone(),
+            opened.lock_receipts.clone(),
             None,
             None,
         )
@@ -2564,27 +2473,18 @@ fn begin_checkout_rejects_missing_unconfirmed_hop_or_missing_terminal_hop_even_w
     let opened = open_and_verify_bundle(&bob_obj, &tx_ab.bundle_bytes).unwrap();
     let v = &opened.vouchers[0];
     let e_term = build_hop_lock_entry(v, 1, &opened.causal_outputs, None, 0).unwrap();
-    let qc_term = QuorumCertificate {
-        slot: e_term.slot,
-        child_lock: e_term.child_lock,
-        receipts: keys
-            .iter()
-            .map(|sk| {
-                sign_receipt(
-                    sk,
-                    &anchor_id,
-                    e_term.slot,
-                    e_term.child_lock,
-                    e_term.entry_hash().unwrap(),
-                    retain_q,
-                    1,
-                    [0x72; 32],
-                )
-            })
-            .collect(),
-    };
+    let rcpt_term = sign_receipt(
+        &keys[0],
+        &anchor_id,
+        e_term.slot,
+        e_term.child_lock,
+        e_term.entry_hash().unwrap(),
+        retain_q,
+        1,
+        [0x72; 32],
+    );
 
-    // Even when a terminal QC exists in bundle, missing terminal CausalOutputProof MUST still fail!
+    // Even when a terminal LockReceipt exists in bundle, missing terminal CausalOutputProof MUST still fail!
     let only_hop0 = BTreeMap::from([(
         v.transactions[0].t_id.clone(),
         opened.causal_outputs[&v.transactions[0].t_id].clone(),
@@ -2602,7 +2502,7 @@ fn begin_checkout_rejects_missing_unconfirmed_hop_or_missing_terminal_hop_even_w
             opened.anchor_manifests.clone(),
             opened.genesis_tickets.clone(),
             opened.root_mig_sigs.clone(),
-            vec![qc_term],
+            vec![rcpt_term],
             None,
             None,
         )
@@ -2672,27 +2572,18 @@ fn begin_checkout_rejects_forged_bundle_causal_output_even_when_ancestor_is_qc_c
         .get(&init_t_id)
         .and_then(|s| humoco_proto::types::decode_hex_fixed::<64>(s).ok());
     let e0 = build_hop_lock_entry(v, 0, &opened.causal_outputs, rms, 0).unwrap();
-    let qc0 = QuorumCertificate {
-        slot: e0.slot,
-        child_lock: e0.child_lock,
-        receipts: keys
-            .iter()
-            .map(|sk| {
-                sign_receipt(
-                    sk,
-                    &anchor_id,
-                    e0.slot,
-                    e0.child_lock,
-                    e0.entry_hash().unwrap(),
-                    retain_q,
-                    1,
-                    [0x73; 32],
-                )
-            })
-            .collect(),
-    };
+    let rcpt0 = sign_receipt(
+        &keys[0],
+        &anchor_id,
+        e0.slot,
+        e0.child_lock,
+        e0.entry_hash().unwrap(),
+        retain_q,
+        1,
+        [0x73; 32],
+    );
     let mut forged_co = opened.causal_outputs.clone();
-    // Corrupt hop0 proof on QC-confirmed hop0!
+    // Corrupt hop0 proof on receipt-confirmed hop0!
     forged_co.get_mut(&init_t_id).unwrap().depth ^= 1;
     let (forged_bytes, _) =
         human_money_core::services::bundle_processor::create_and_encrypt_bundle_with_sync_locks(
@@ -2707,7 +2598,7 @@ fn begin_checkout_rejects_forged_bundle_causal_output_even_when_ancestor_is_qc_c
             opened.anchor_manifests.clone(),
             opened.genesis_tickets.clone(),
             opened.root_mig_sigs.clone(),
-            vec![qc0.clone()],
+            vec![rcpt0.clone()],
             None,
             None,
         )
@@ -2739,7 +2630,7 @@ fn begin_checkout_rejects_forged_bundle_causal_output_even_when_ancestor_is_qc_c
             opened.anchor_manifests.clone(),
             opened.genesis_tickets.clone(),
             opened.root_mig_sigs.clone(),
-            vec![qc0],
+            vec![rcpt0.clone()],
             None,
             None,
         )

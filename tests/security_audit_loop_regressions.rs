@@ -86,33 +86,18 @@ fn make_test_committee_manifest(
     let _gmig = SigningKey::from_bytes(&[gmig_seed; 32]);
     let retain_q = encode_quarter(2035, 4).unwrap();
     let manifest = AnchorManifest {
-        threshold: 2,
-        servers: vec![
-            human_money_core::test_utils::signed_server_entry(
-                "https://s1.example/sync.php",
-                "https://s1.example/locks",
-                &keys[0],
-                keys[0].verifying_key().to_bytes(),
-            ),
-            human_money_core::test_utils::signed_server_entry(
-                "https://s2.example/sync.php",
-                "https://s2.example/locks",
-                &keys[1],
-                keys[1].verifying_key().to_bytes(),
-            ),
-            human_money_core::test_utils::signed_server_entry(
-                "https://s3.example/sync.php",
-                "https://s3.example/locks",
-                &keys[2],
-                keys[2].verifying_key().to_bytes(),
-            ),
-        ],
+        server: human_money_core::test_utils::signed_server_entry(
+            "https://s1.example/sync.php",
+            "https://s1.example/locks",
+            &keys[0],
+            keys[0].verifying_key().to_bytes(),
+        ),
         creator_root_pub: cmig.verifying_key().to_bytes(),
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: retain_q,
     };
     let anchor_id = manifest.anchor_id().unwrap();
-    let tickets: Vec<GenesisTicket> = keys
+    let tickets: Vec<GenesisTicket> = keys[..1]
         .iter()
         .map(|sk| {
             let mut t = GenesisTicket {
@@ -170,7 +155,7 @@ fn sign_first_write_receipts_for_entries(
     let mut receipts = Vec::new();
     for (idx, entry) in entries.iter().enumerate() {
         let eh = entry.entry_hash().unwrap();
-        for sk in keys {
+        for sk in &keys[..1] {
             let lock_pub = sk.verifying_key().to_bytes();
             let mut r = LockReceipt {
                 kind: LockReceiptKind::FirstWrite,
@@ -846,8 +831,7 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
         r
     };
     let h0_r0 = mk_hop0_r(0);
-    let h0_r1 = mk_hop0_r(1);
-    let h0_r2 = mk_hop0_r(2);
+    let _ = (&r1, &mk_hop0_r(1));
     let guarantor_ids = [ACTORS.male_guarantor.identity.user_id.clone()];
     // Positive baseline: valid receipts across hop 0 & hop 1 confirm.
     let base_ok = evaluate_voucher_chain_checkout(
@@ -856,20 +840,7 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
         &expected_hops,
         None,
         &ctx.recipient_nonce,
-        &[
-            h0_r1.clone(),
-            h0_r2.clone(),
-            r1.clone(),
-            pos.sign_receipt(
-                2,
-                &ctx,
-                LockReceiptKind::FirstWrite,
-                ctx.target_child_lock,
-                pos.manifest.retain_until_quarter,
-                ctx.recipient_nonce,
-                1,
-            ),
-        ],
+        &[h0_r0.clone(), r0.clone()],
         &[],
         CheckoutTrustPolicy {
             merchant_id: &rec_id,
@@ -889,8 +860,8 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
 
     // #1b: Cross-nonce ConflictSeen from an UNTRUSTED server (`independently_pinned_creator_keys: &[]`)
     // without a causal competing entry must NOT falsely Quarantine; from a TRUSTED server it Quarantines.
-    let conflict_r2 = pos.sign_receipt(
-        2,
+    let conflict_r0 = pos.sign_receipt(
+        0,
         &ctx,
         LockReceiptKind::ConflictSeen,
         ctx.target_child_lock,
@@ -904,19 +875,13 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
         &expected_hops,
         None,
         &ctx.recipient_nonce,
-        &[
-            h0_r1.clone(),
-            h0_r2.clone(),
-            r0.clone(),
-            r1.clone(),
-            conflict_r2.clone(),
-        ],
+        &[h0_r0.clone(), r0.clone(), conflict_r0.clone()],
         &[],
         CheckoutTrustPolicy {
             merchant_id: &rec_id,
             base_trusted_keys: &pos.trusted_all(),
             independently_pinned_creator_keys: &[],
-            trusted_guarantor_ids: &guarantor_ids,
+            trusted_guarantor_ids: &[],
         },
     );
     assert!(
@@ -929,21 +894,15 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
         &expected_hops,
         None,
         &ctx.recipient_nonce,
-        &[
-            h0_r1.clone(),
-            h0_r2.clone(),
-            r0.clone(),
-            r1.clone(),
-            conflict_r2,
-        ],
+        &[h0_r0.clone(), r0.clone(), conflict_r0],
         &[],
         pinned_trusted_policy,
     );
     assert!(matches!(out1, L2ProcessingOutcome::Quarantined { .. }));
 
     // Trusted cross-nonce wrong child_lock must Quarantine.
-    let wrong_child_r2 = pos.sign_receipt(
-        2,
+    let wrong_child_r0 = pos.sign_receipt(
+        0,
         &ctx,
         LockReceiptKind::FirstWrite,
         [0x99; 32],
@@ -957,22 +916,15 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
         &expected_hops,
         None,
         &ctx.recipient_nonce,
-        &[
-            h0_r1.clone(),
-            h0_r2.clone(),
-            r0.clone(),
-            r1.clone(),
-            wrong_child_r2,
-        ],
+        &[h0_r0.clone(), wrong_child_r0],
         &[],
         pinned_trusted_policy,
     );
     assert!(matches!(out2, L2ProcessingOutcome::Quarantined { .. }));
 
-    // #1a: Single-server retention mismatch (`retain_until_quarter - 1`) is excluded per-server
-    // so honest quorum (r0, r1) still confirms Confirmed.
-    let bad_ret_r2 = pos.sign_receipt(
-        2,
+    // #1a: Single-server retention mismatch (`retain_until_quarter - 1`) is ignored cleanly -> Yellow.
+    let bad_ret_r0 = pos.sign_receipt(
+        0,
         &ctx,
         LockReceiptKind::FirstWrite,
         ctx.target_child_lock,
@@ -986,26 +938,18 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
         &expected_hops,
         None,
         &ctx.recipient_nonce,
-        &[
-            h0_r0.clone(),
-            h0_r1.clone(),
-            h0_r2.clone(),
-            r0.clone(),
-            r1.clone(),
-            bad_ret_r2,
-        ],
+        &[h0_r0.clone(), bad_ret_r0],
         &[],
         pinned_trusted_policy,
     );
     assert!(
-        matches!(out3, L2ProcessingOutcome::Confirmed { .. }),
-        "#1a: single bad-retention server must be excluded leaving honest quorum Confirmed: {out3:?}"
+        matches!(out3, L2ProcessingOutcome::Yellow { .. }),
+        "#1a: wrong retention receipt cannot confirm Confirmed: {out3:?}"
     );
 
-    // #1c: Cross-nonce server equivocation by key 1 (divergent entry_hash) excludes ONLY key 1
-    // instead of poisoning honest checkouts: with (r0) alone -> Yellow, with (r0, r2) -> Confirmed.
-    let mut eq_r1 = pos.sign_receipt(
-        1,
+    // #1c: Cross-nonce server equivocation by anchor server (divergent entry_hash) excludes server -> Yellow (never Quarantined!).
+    let mut eq_r0 = pos.sign_receipt(
+        0,
         &ctx,
         LockReceiptKind::FirstWrite,
         ctx.target_child_lock,
@@ -1013,51 +957,21 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
         wrong_nonce,
         2,
     );
-    eq_r1.entry_hash = [0xAA; 32];
-    eq_r1.sig = pos.keys[1].sign(&eq_r1.digest()).to_bytes();
+    eq_r0.entry_hash = [0xAA; 32];
+    eq_r0.sig = pos.keys[0].sign(&eq_r0.digest()).to_bytes();
     let out4 = evaluate_voucher_chain_checkout(
         received_v,
         &pos.manifest,
         &expected_hops,
         None,
         &ctx.recipient_nonce,
-        &[
-            h0_r0.clone(),
-            h0_r1.clone(),
-            h0_r2.clone(),
-            r0.clone(),
-            r1.clone(),
-            eq_r1.clone(),
-        ],
+        &[h0_r0, r0, eq_r0],
         &[],
         pinned_trusted_policy,
     );
     assert!(
         matches!(out4, L2ProcessingOutcome::Yellow { .. }),
-        "#1c: excluding single equivocator key 1 with only r0 remaining must yield Yellow: {out4:?}"
-    );
-    let r2_ok = pos.sign_receipt(
-        2,
-        &ctx,
-        LockReceiptKind::FirstWrite,
-        ctx.target_child_lock,
-        pos.manifest.retain_until_quarter,
-        ctx.recipient_nonce,
-        1,
-    );
-    let out4_confirmed = evaluate_voucher_chain_checkout(
-        received_v,
-        &pos.manifest,
-        &expected_hops,
-        None,
-        &ctx.recipient_nonce,
-        &[h0_r0, h0_r1, h0_r2, r0, r1, eq_r1, r2_ok],
-        &[],
-        pinned_trusted_policy,
-    );
-    assert!(
-        matches!(out4_confirmed, L2ProcessingOutcome::Confirmed { .. }),
-        "#1c: excluding single equivocator key 1 allows honest r0+r2 to confirm Confirmed: {out4_confirmed:?}"
+        "#1c: excluding equivocator server yields Yellow without false quarantine: {out4:?}"
     );
 }
 
@@ -1941,7 +1855,7 @@ fn audit_p10_reputation_provider_surfaces_new_offense_despite_local_resolved_ove
 fn audit_p1_l2_chunking_handles_over_64_offline_hops_within_256_depth() {
     use human_money_core::models::l2_intent::L2SendIntent;
     use human_money_core::services::l2_gateway::{
-        build_chunked_committee_batch_requests, build_committee_batch_requests,
+        build_chunked_batch_requests, build_server_batch_request,
     };
     use human_money_core::storage::{AuthMethod, FileStorage, seal_service::SealService};
     use human_money_core::wallet::Wallet;
@@ -1954,13 +1868,14 @@ fn audit_p1_l2_chunking_handles_over_64_offline_hops_within_256_depth() {
     let entries = build_sequential_dummy_lock_entries(&anchor_id, 70);
 
     let nonce = [0x99; 32];
-    let err_over_cap = build_committee_batch_requests(
+    let err_over_cap = build_server_batch_request(
         &anchor_id,
         &manifest,
+        &manifest.server,
         &[],
         &entries,
         &nonce,
-        &HashMap::new(),
+        None,
     )
     .unwrap_err();
     assert!(
@@ -1971,18 +1886,22 @@ fn audit_p1_l2_chunking_handles_over_64_offline_hops_within_256_depth() {
         ),
         "Single packet > 64 entries must reject with SecurityViolation, got: {err_over_cap:?}"
     );
-    let waves = build_chunked_committee_batch_requests(
+    let waves = build_chunked_batch_requests(
         &anchor_id,
         &manifest,
         &[],
         &entries,
         &nonce,
-        &HashMap::new(),
+        None,
+        &[],
+        &[],
+        true,
+        0,
     )
     .unwrap();
     assert_eq!(waves.len(), 2);
-    assert_eq!(waves[0][0].1.entries.len(), 64);
-    assert_eq!(waves[1][0].1.entries.len(), 6);
+    assert_eq!(waves[0].1.entries.len(), 64);
+    assert_eq!(waves[1].1.entries.len(), 6);
 
     // Stage the 70-entry intent in wallet storage and verify sequential wave progression via AppService.
     app.logout();
@@ -2018,21 +1937,20 @@ fn audit_p1_l2_chunking_handles_over_64_offline_hops_within_256_depth() {
         .unwrap();
 
     let all_chunks = app
-        .build_intent_committee_request_chunks("deep-intent", &nonce, &HashMap::new(), true, 0)
+        .build_intent_lock_request_chunks("deep-intent", &nonce, None, true, 0)
         .unwrap();
     assert_eq!(all_chunks.len(), 2);
-    assert_eq!(all_chunks[0].len(), 3);
-    assert_eq!(all_chunks[0][0].1.entries.len(), 64);
-    assert_eq!(all_chunks[1][0].1.entries.len(), 6);
+    assert_eq!(all_chunks[0].1.entries.len(), 64);
+    assert_eq!(all_chunks[1].1.entries.len(), 6);
 
     // Execute Wave 1 (entries 0..64): receipt collection must keep intent non-terminal.
     let wave1 = app
-        .build_intent_committee_request_chunks("deep-intent", &nonce, &HashMap::new(), true, 0)
+        .build_intent_lock_request_chunks("deep-intent", &nonce, None, true, 0)
         .unwrap()
         .into_iter()
         .next()
         .unwrap();
-    assert_eq!(wave1[0].1.entries.len(), 64);
+    assert_eq!(wave1.1.entries.len(), 64);
     let wave1_receipts = sign_first_write_receipts_for_entries(
         &anchor_id,
         &keys,
@@ -2057,14 +1975,14 @@ fn audit_p1_l2_chunking_handles_over_64_offline_hops_within_256_depth() {
 
     // Execute Wave 2 (remaining entries 64..70): confirms target slot 69.
     let wave2 = app
-        .build_intent_committee_request_chunks("deep-intent", &nonce, &HashMap::new(), true, 0)
+        .build_intent_lock_request_chunks("deep-intent", &nonce, None, true, 0)
         .unwrap()
         .into_iter()
         .next()
         .unwrap();
-    assert_eq!(wave2[0].1.entries.len(), 6);
+    assert_eq!(wave2.1.entries.len(), 6);
     assert_eq!(
-        wave2[0].1.known_head_receipt.as_ref().map(|r| r.write_seq),
+        wave2.1.known_head_receipt.as_ref().map(|r| r.write_seq),
         Some(64)
     );
     let wave2_receipts = sign_first_write_receipts_for_entries(
@@ -2330,7 +2248,7 @@ fn audit_p9_checkout_accepts_archived_guarantor_claim() {
     let mut receipts = Vec::new();
     for entry in &decoded_entries {
         let eh = entry.entry_hash().unwrap();
-        for (idx, sk) in keys.iter().enumerate() {
+        for sk in &keys[..1] {
             let lock_pub = sk.verifying_key().to_bytes();
             let mut r = LockReceipt {
                 kind: LockReceiptKind::FirstWrite,
@@ -2340,7 +2258,7 @@ fn audit_p9_checkout_accepts_archived_guarantor_claim() {
                 child_lock: entry.child_lock,
                 entry_hash: eh,
                 retain_until_quarter: manifest.retain_until_quarter,
-                write_seq: (idx + 1) as u64,
+                write_seq: 1,
                 bucket_head: [0x5A; 32],
                 recipient_nonce: ctx.recipient_nonce,
                 sig: [0; 64],

@@ -19,16 +19,15 @@ pub const MAX_SIGNATURE_STATEMENT_CHARS: usize = 200;
 /// Maximum permitted UTF-8 byte length for an optional `VoucherSignature.statement`.
 pub const MAX_SIGNATURE_STATEMENT_BYTES: usize = 256;
 
-/// Checks bounded committee cardinality, unique server `lock_pub` keys, and individual ticket signatures.
+/// Checks bounded ticket count (`<= 1` for `N = 1`), unique server `lock_pub` keys, and individual ticket signatures.
 pub(crate) fn validate_ticket_committee_bounds(
     tickets: &[humoco_proto::GenesisTicket],
 ) -> Result<(), VoucherCoreError> {
-    if tickets.len() > humoco_proto::MAX_COMMITTEE_SIZE {
+    if tickets.len() > 1 {
         return Err(VoucherCoreError::Validation(
             ValidationError::SecurityViolation(format!(
-                "DetachedSignature carries too many GenesisTickets ({} > {})",
+                "DetachedSignature carries too many GenesisTickets ({} > 1)",
                 tickets.len(),
-                humoco_proto::MAX_COMMITTEE_SIZE
             )),
         ));
     }

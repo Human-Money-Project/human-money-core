@@ -12,7 +12,7 @@ use human_money_core::models::conflict::TrustStatus;
 use human_money_core::models::l2_intent::IntentTerminalResolution;
 use human_money_core::models::layer2_api::{
     AnchorManifest, GenesisTicket, L2ProcessingOutcome, LockEntry, LockPubKey, LockReceipt,
-    LockReceiptKind, ObservedSlotState, QuorumCertificate, VoucherReconciliationResult,
+    LockReceiptKind, ObservedSlotState, VoucherReconciliationResult,
 };
 use human_money_core::models::profile::PublicProfile;
 use human_money_core::models::voucher::{NewVoucherData, ValueDefinition, Voucher};
@@ -34,33 +34,18 @@ fn build_test_committee(
     retain_until_quarter: u16,
 ) -> (AnchorManifest, Vec<GenesisTicket>, [u8; 32]) {
     let manifest = AnchorManifest {
-        threshold: 2,
-        servers: vec![
-            human_money_core::test_utils::signed_server_entry(
-                "https://s1.example/sync.php",
-                "https://s1.example/locks",
-                &server_keys[0],
-                server_keys[0].verifying_key().to_bytes(),
-            ),
-            human_money_core::test_utils::signed_server_entry(
-                "https://s2.example/sync.php",
-                "https://s2.example/locks",
-                &server_keys[1],
-                server_keys[1].verifying_key().to_bytes(),
-            ),
-            human_money_core::test_utils::signed_server_entry(
-                "https://s3.example/sync.php",
-                "https://s3.example/locks",
-                &server_keys[2],
-                server_keys[2].verifying_key().to_bytes(),
-            ),
-        ],
+        server: human_money_core::test_utils::signed_server_entry(
+            "https://s1.example/sync.php",
+            "https://s1.example/locks",
+            &server_keys[0],
+            server_keys[0].verifying_key().to_bytes(),
+        ),
         creator_root_pub: creator_mig_pub,
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter,
     };
     let anchor_id = manifest.anchor_id().unwrap();
-    let tickets = server_keys
+    let tickets = server_keys[..1]
         .iter()
         .map(|sk| {
             let mut ticket = GenesisTicket {
@@ -115,32 +100,22 @@ fn sign_lock_receipt(
     r
 }
 
-fn make_qc_for_entry(
+fn make_receipt_for_entry(
     entry: &LockEntry,
     anchor_id: &[u8; 32],
     retain_q: u16,
-    server_keys: &[&SigningKey],
-) -> QuorumCertificate {
+    sk: &SigningKey,
+) -> LockReceipt {
     let entry_hash = entry.entry_hash().unwrap();
     let nonce = [0x51; 32];
-    let receipts = server_keys
-        .iter()
-        .map(|sk| {
-            sign_lock_receipt(
-                sk,
-                LockReceiptKind::FirstWrite,
-                anchor_id,
-                (entry.slot, entry.child_lock, entry_hash),
-                retain_q,
-                nonce,
-            )
-        })
-        .collect();
-    QuorumCertificate {
-        slot: entry.slot,
-        child_lock: entry.child_lock,
-        receipts,
-    }
+    sign_lock_receipt(
+        sk,
+        LockReceiptKind::FirstWrite,
+        anchor_id,
+        (entry.slot, entry.child_lock, entry_hash),
+        retain_q,
+        nonce,
+    )
 }
 
 fn create_alice_creator_mig_pub(nonce: &[u8]) -> [u8; 32] {
@@ -385,7 +360,7 @@ fn test_lucke04d_two_device_stale_backup_reconciliation_and_sst_v4_detection() {
         "/{}.lock",
         hex::encode(humoco_proto::derive_slot_file_id(
             &charlie_spend_entry.slot,
-            &manifest.servers[0].lock_pub
+            &manifest.server.lock_pub
         ))
     );
     assert!(
@@ -536,25 +511,15 @@ fn test_leap_lock_0_to_k_and_m_to_k_with_bundle_sidecars() {
         })
         .unwrap();
 
-    // Now Alice confirms hops 0 & 1 (`m = 2`) and passes QCs via Bob's store before Bob forwards to Charlie.
+    // Now Alice confirms hops 0 & 1 (`m = 2`) and passes LockReceipts via Bob's store before Bob forwards to Charlie.
     let intent_a = alice.pending_l2_send_intent(&local_a).unwrap();
     assert_eq!(intent_a.entries.len(), 2);
-    let qc0 = make_qc_for_entry(
-        &intent_a.entries[0],
-        &anchor_id,
-        retain_q,
-        &[&server_keys[1], &server_keys[2]],
-    );
-    let qc1 = make_qc_for_entry(
-        &intent_a.entries[1],
-        &anchor_id,
-        retain_q,
-        &[&server_keys[1], &server_keys[2]],
-    );
-    bob.record_l2_quorum_certificates(&init_t_id, vec![qc0.clone(), qc1.clone()], Some(pw_b))
+    let r0 = make_receipt_for_entry(&intent_a.entries[0], &anchor_id, retain_q, &server_keys[0]);
+    let r1 = make_receipt_for_entry(&intent_a.entries[1], &anchor_id, retain_q, &server_keys[0]);
+    bob.record_l2_lock_receipts(&init_t_id, vec![r0.clone(), r1.clone()], Some(pw_b))
         .unwrap();
 
-    // Hop 2: Bob forwards offline to Charlie (`create_transfer_bundle` carries manifest + QCs).
+    // Hop 2: Bob forwards offline to Charlie (`create_transfer_bundle` carries manifest + LockReceipts).
     let bundle_bc = transfer_single(&mut bob, pw_b, &local_b, &charlie_did, "100.00", &standards);
 
     let (_, reqs_m_to_k) = charlie
@@ -567,28 +532,22 @@ fn test_leap_lock_0_to_k_and_m_to_k_with_bundle_sidecars() {
             Some(pw_c),
         )
         .unwrap();
-    assert_eq!(reqs_m_to_k.len(), 3);
-    assert_eq!(
-        reqs_m_to_k[0].1.entries.len(),
-        3,
-        "lagging server_keys[0] absent from qc0/qc1 must receive full 0..=2 catchup"
-    );
-    let q_confirmed_entries: Vec<LockEntry> = reqs_m_to_k[1]
+    assert_eq!(reqs_m_to_k.len(), 1);
+    let confirmed_entries: Vec<LockEntry> = reqs_m_to_k[0]
         .1
         .entries
         .iter()
         .map(|h| LockEntry::from_wire_hex(h).unwrap())
         .collect();
     assert_eq!(
-        q_confirmed_entries.len(),
+        confirmed_entries.len(),
         1,
-        "QC-covered Q-server m..=k batch must skip hops 0 and 1"
+        "LockReceipt-covered server m..=k batch must skip confirmed hops 0 and 1"
     );
-    assert_eq!(q_confirmed_entries[0].depth, 2);
-    assert!(q_confirmed_entries[0].root_mig_sig.is_none());
-    assert_eq!(reqs_m_to_k[2].1.entries.len(), 1);
+    assert_eq!(confirmed_entries[0].depth, 2);
+    assert!(confirmed_entries[0].root_mig_sig.is_none());
 
-    // Receive bundle at Charlie and verify transferred Voucher preserves all 3 hops + both QCs.
+    // Receive bundle at Charlie and verify transferred Voucher preserves all 3 hops + both receipts.
     charlie
         .receive_bundle(&bundle_bc, &standards, None, Some(pw_c), false)
         .unwrap();
@@ -603,7 +562,7 @@ fn test_leap_lock_0_to_k_and_m_to_k_with_bundle_sidecars() {
         })
         .unwrap();
     assert_eq!(charlie_v.transactions.len(), 3);
-    let _ = (qc0, qc1);
+    let _ = (r0, r1);
 }
 
 #[test]
@@ -777,36 +736,19 @@ fn test_retention_covers_blocks_short_manifest_or_short_receipt() {
             Some(pw_b),
         )
         .unwrap();
-    let bad_receipts = vec![
-        sign_lock_receipt(
-            &server_keys[1],
-            LockReceiptKind::FirstWrite,
-            &ctx.anchor_id,
-            (
-                ctx.target_slot,
-                ctx.target_child_lock,
-                ctx.target_entry_hash,
-            ),
-            short_q,
-            ctx.recipient_nonce,
+    let bad_receipts = vec![sign_lock_receipt(
+        &server_keys[0],
+        LockReceiptKind::FirstWrite,
+        &ctx.anchor_id,
+        (
+            ctx.target_slot,
+            ctx.target_child_lock,
+            ctx.target_entry_hash,
         ),
-        sign_lock_receipt(
-            &server_keys[2],
-            LockReceiptKind::FirstWrite,
-            &ctx.anchor_id,
-            (
-                ctx.target_slot,
-                ctx.target_child_lock,
-                ctx.target_entry_hash,
-            ),
-            valid_q,
-            ctx.recipient_nonce,
-        ),
-    ];
-    let trusted: Vec<LockPubKey> = server_keys
-        .iter()
-        .map(|k| k.verifying_key().to_bytes())
-        .collect();
+        short_q,
+        ctx.recipient_nonce,
+    )];
+    let trusted: Vec<LockPubKey> = vec![server_keys[0].verifying_key().to_bytes()];
     let guarantor_ids = [ACTORS.male_guarantor.identity.user_id.clone()];
     match bob.complete_checkout_purchase(
         "short-receipt",
@@ -821,7 +763,7 @@ fn test_retention_covers_blocks_short_manifest_or_short_receipt() {
         Some(pw_b),
     ) {
         Err(VoucherCoreError::Validation(ValidationError::SecurityViolation(ref msg)))
-            if msg.contains("quorum") || msg.contains("retention violation") => {}
+            if msg.contains("retention violation") || msg.contains("Sync Lock") => {}
         other => panic!(
             "Expected SecurityViolation for receipt claiming short retain_until_quarter, got: {:?}",
             other
@@ -833,16 +775,14 @@ fn test_retention_covers_blocks_short_manifest_or_short_receipt() {
     for entry_hex in &reqs[0].1.entries {
         let entry = LockEntry::from_wire_hex(entry_hex).unwrap();
         let entry_eh = entry.entry_hash().unwrap();
-        for sk in [&server_keys[1], &server_keys[2]] {
-            good_receipts.push(sign_lock_receipt(
-                sk,
-                LockReceiptKind::FirstWrite,
-                &ctx.anchor_id,
-                (entry.slot, entry.child_lock, entry_eh),
-                valid_q,
-                ctx.recipient_nonce,
-            ));
-        }
+        good_receipts.push(sign_lock_receipt(
+            &server_keys[0],
+            LockReceiptKind::FirstWrite,
+            &ctx.anchor_id,
+            (entry.slot, entry.child_lock, entry_eh),
+            valid_q,
+            ctx.recipient_nonce,
+        ));
     }
     let completion = bob
         .complete_checkout_purchase(
@@ -898,34 +838,28 @@ fn test_lucke03_creator_nominated_server_isolation_and_self_redemption() {
         retain_q,
         nonce,
     );
-    let base_trusted: Vec<LockPubKey> = server_keys
-        .iter()
-        .map(|k| k.verifying_key().to_bytes())
-        .collect();
-    // LÜCKE-03: creator-only server s0 is excluded from foreign merchant `base_trusted_keys`
-    // unless independently pinned.
-    let foreign_base_trusted = &base_trusted[1..];
-
+    let base_trusted: Vec<LockPubKey> = vec![server_keys[0].verifying_key().to_bytes()];
     let guarantor_ids = [ACTORS.male_guarantor.identity.user_id.clone()];
     let expected_hops = vec![ExpectedHopLock {
         slot,
         child_lock,
         expected_entry_hash: [0x77; 32],
     }];
-    // Foreign merchant (`Bob != alice_did`) with `[s0 (Creator), s1 (Guarantor)]`: Yellow unless s0 is pinned.
+    // LÜCKE-03: Foreign merchant without trusted guarantor or independent pin gets Yellow on creator server s0!
+    let _ = &r1;
     let bob_eval = evaluate_voucher_chain_checkout(
         &voucher,
         &manifest,
         &expected_hops,
         None,
         &nonce,
-        &[r0.clone(), r1.clone()],
+        std::slice::from_ref(&r0),
         &[],
         CheckoutTrustPolicy {
             merchant_id: &ACTORS.bob.identity.user_id,
-            base_trusted_keys: foreign_base_trusted,
+            base_trusted_keys: &base_trusted,
             independently_pinned_creator_keys: &[],
-            trusted_guarantor_ids: &guarantor_ids,
+            trusted_guarantor_ids: &[],
         },
     );
     assert!(matches!(bob_eval, L2ProcessingOutcome::Yellow { .. }));
@@ -936,13 +870,13 @@ fn test_lucke03_creator_nominated_server_isolation_and_self_redemption() {
         &expected_hops,
         None,
         &nonce,
-        &[r0.clone(), r1.clone()],
+        std::slice::from_ref(&r0),
         &[],
         CheckoutTrustPolicy {
             merchant_id: &ACTORS.bob.identity.user_id,
-            base_trusted_keys: foreign_base_trusted,
+            base_trusted_keys: &base_trusted,
             independently_pinned_creator_keys: &[server_keys[0].verifying_key().to_bytes()],
-            trusted_guarantor_ids: &guarantor_ids,
+            trusted_guarantor_ids: &[],
         },
     );
     assert!(matches!(bob_pinned, L2ProcessingOutcome::Confirmed { .. }));
@@ -954,7 +888,7 @@ fn test_lucke03_creator_nominated_server_isolation_and_self_redemption() {
         &expected_hops,
         None,
         &nonce,
-        &[r0, r1],
+        &[r0],
         &[],
         CheckoutTrustPolicy {
             merchant_id: &alice_did,
@@ -970,7 +904,7 @@ fn test_lucke03_creator_nominated_server_isolation_and_self_redemption() {
 }
 
 #[test]
-fn test_mandatory_1_to_n_completion_requires_all_committee_servers() {
+fn test_single_server_intent_completion_and_skip_when_confirmed() {
     human_money_core::set_signature_bypass(false);
     let dir = TempDir::new().unwrap();
     let pw_a = "pw-int-a";
@@ -998,9 +932,9 @@ fn test_mandatory_1_to_n_completion_requires_all_committee_servers() {
     let nonce1 = [0x11; 32];
 
     let reqs_all = alice
-        .build_intent_committee_requests(&local_a, &nonce1, &HashMap::new(), true)
+        .build_intent_lock_requests(&local_a, &nonce1, None, true)
         .unwrap();
-    assert_eq!(reqs_all.len(), 3);
+    assert_eq!(reqs_all.len(), 1);
 
     let r0 = sign_lock_receipt(
         &server_keys[0],
@@ -1010,32 +944,8 @@ fn test_mandatory_1_to_n_completion_requires_all_committee_servers() {
         retain_q,
         nonce1,
     );
-    let (res_partial, eq_partial) = alice
-        .record_intent_server_receipts(&local_a, &nonce1, &[r0], &[], now_ms, Some(pw_a))
-        .unwrap();
-    assert!(
-        res_partial.is_none(),
-        "1/3 receipts (< Q=2) must NOT resolve intent before threshold quorum"
-    );
-    assert!(eq_partial.is_empty());
-    assert_eq!(alice.unresolved_l2_send_intents().unwrap().len(), 1);
-
-    let nonce2 = [0x22; 32];
-    let reqs_missing = alice
-        .build_intent_committee_requests(&local_a, &nonce2, &HashMap::new(), true)
-        .unwrap();
-    assert_eq!(reqs_missing.len(), 2);
-
-    let r1 = sign_lock_receipt(
-        &server_keys[1],
-        LockReceiptKind::FirstWrite,
-        &anchor_id,
-        (target.slot, target.child_lock, eh),
-        retain_q,
-        nonce2,
-    );
     let (res_quorum, eq_quorum) = alice
-        .record_intent_server_receipts(&local_a, &nonce2, &[r1], &[], now_ms + 50, Some(pw_a))
+        .record_intent_server_receipts(&local_a, &nonce1, &[r0], &[], now_ms, Some(pw_a))
         .unwrap();
     assert!(matches!(
         res_quorum,
@@ -1044,13 +954,20 @@ fn test_mandatory_1_to_n_completion_requires_all_committee_servers() {
     assert!(eq_quorum.is_empty());
     assert!(alice.unresolved_l2_send_intents().unwrap().is_empty());
 
-    let reqs_after_quorum = alice
-        .build_intent_committee_requests(&local_a, &nonce2, &HashMap::new(), true)
+    let nonce2 = [0x22; 32];
+    assert!(
+        alice
+            .build_intent_lock_requests(&local_a, &nonce2, None, true)
+            .unwrap()
+            .is_empty()
+    );
+    let reqs_forced = alice
+        .build_intent_lock_requests(&local_a, &nonce2, None, false)
         .unwrap();
-    assert_eq!(reqs_after_quorum.len(), 1);
+    assert_eq!(reqs_forced.len(), 1);
     assert_eq!(
-        reqs_after_quorum[0].0.lock_pub,
-        server_keys[2].verifying_key().to_bytes()
+        reqs_forced[0].0.lock_pub,
+        server_keys[0].verifying_key().to_bytes()
     );
 }
 
@@ -1412,11 +1329,11 @@ fn plan03_detached_signature_carries_bound_tickets_and_resends_idempotently() {
             .process_and_attach_signature(&rogue_bytes, &standards, None, Some(pw_a))
             .unwrap_err(),
         VoucherCoreError::Validation(ValidationError::SecurityViolation(ref msg))
-            if msg == "DetachedSignature GenesisTicket lock_pub is not in voucher committee"
+            if msg == "DetachedSignature GenesisTicket lock_pub does not match pinned Sync Lock server"
     ));
 
     // Step 2: Later online resend WITH bound ticket reuses exact signature_id & merges idempotently!
-    let bound_t2 = mk_ticket(&s2, anchor_id, Some(root_slot));
+    let bound_t2 = mk_ticket(&s1, anchor_id, Some(root_slot));
     let resend_bytes = bob
         .create_detached_signature_response_bundle_with_tickets(
             &opened_req.voucher,

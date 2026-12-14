@@ -24,7 +24,9 @@ use human_money_core::services::l2_gateway::{
     CheckoutTrustPolicy, ExpectedHopLock, build_hop_lock_entry, detect_equivocations_for_anchor,
     evaluate_voucher_chain_checkout_with_excluded, l2_retention_deadline_ms,
 };
-use human_money_core::services::utils::{now_utc, parse_timestamp_ms, set_mock_time};
+use human_money_core::services::utils::{
+    current_unix_timestamp_ms, now_utc, parse_timestamp_ms, set_mock_time,
+};
 use human_money_core::services::voucher_validation::validate_voucher_against_standard;
 use human_money_core::test_utils::{
     self, ACTORS, REGULAR_TEST_STANDARD, REGULAR_TEST_STANDARD_TOML, create_custom_standard,
@@ -87,16 +89,14 @@ fn mk_server(seed: u8) -> (SigningKey, ServerEntry) {
 
 fn mk_manifest_and_tickets(
     cmig: &SigningKey,
-    sks: &[&SigningKey],
-    servers: Vec<ServerEntry>,
-    threshold: u8,
+    sk: &SigningKey,
+    server: ServerEntry,
     retain_q: u16,
     seed: u8,
 ) -> (AnchorManifest, Vec<GenesisTicket>, [u8; 32]) {
     let manifest = AnchorManifest {
         creator_root_pub: cmig.verifying_key().to_bytes(),
-        threshold,
-        servers,
+        server,
         issued_at_ms: (1_760_000_000 + u64::from(seed)) * 1_000,
         retain_until_quarter: retain_q,
     };
@@ -104,22 +104,16 @@ fn mk_manifest_and_tickets(
     let issued_at = u64::try_from(now_utc().timestamp())
         .unwrap()
         .saturating_sub(3_600);
-    let tickets = sks
-        .iter()
-        .map(|sk| {
-            let mut t = GenesisTicket {
-                anchor_id: aid,
-                retain_until_quarter: retain_q,
-                issued_at,
-                lock_pub: sk.verifying_key().to_bytes(),
-                bound_root_slot: None,
-                sig: [0; 64],
-            };
-            t.sig = sk.sign(&t.digest()).to_bytes();
-            t
-        })
-        .collect();
-    (manifest, tickets, aid)
+    let mut t = GenesisTicket {
+        anchor_id: aid,
+        retain_until_quarter: retain_q,
+        issued_at,
+        lock_pub: sk.verifying_key().to_bytes(),
+        bound_root_slot: None,
+        sig: [0; 64],
+    };
+    t.sig = sk.sign(&t.digest()).to_bytes();
+    (manifest, vec![t], aid)
 }
 
 fn setup_anchored_app(
@@ -137,16 +131,9 @@ fn setup_anchored_app(
         .unwrap();
     let cmig = SigningKey::from_bytes(&mig_seed);
     let (sk0, s0) = mk_server(seed);
-    let (sk1, s1) = mk_server(seed.wrapping_add(1));
-    let (sk2, s2) = mk_server(seed.wrapping_add(2));
-    let (manifest, tickets, aid) = mk_manifest_and_tickets(
-        &cmig,
-        &[&sk0, &sk1, &sk2],
-        vec![s0, s1, s2],
-        2,
-        retain_q,
-        seed,
-    );
+    let (sk1, _s1) = mk_server(seed.wrapping_add(1));
+    let (sk2, _s2) = mk_server(seed.wrapping_add(2));
+    let (manifest, tickets, aid) = mk_manifest_and_tickets(&cmig, &sk0, s0, retain_q, seed);
     app.register_l2_anchor_template_with_nonce(manifest.clone(), tickets, Some(nonce), Some(pw))
         .unwrap();
     (manifest, [sk0, sk1, sk2], aid, cmig)
@@ -322,7 +309,7 @@ fn w6_01_trusted_conflict_seen_blocks_pool2() {
     let pw = "pw-w6-01";
     let rq = encode_quarter(2035, 2).unwrap();
     let (mut alice, _) = setup_service_with_profile(dir.path(), &ACTORS.alice, "Alice", pw);
-    let (_, [sk0, sk1, sk2], aid, _) = setup_anchored_app(&mut alice, pw, b"w6-01", 11, rq);
+    let (_, [sk0, sk1, _sk2], aid, _) = setup_anchored_app(&mut alice, pw, b"w6-01", 11, rq);
     let (_, v_lid) = mint_regular_voucher(&mut alice, pw, Some(aid), "100.00");
     let bundle_bytes = transfer_between_apps(
         &mut alice,
@@ -364,7 +351,7 @@ fn w6_01_trusted_conflict_seen_blocks_pool2() {
     }
     let target = intent.entries.last().unwrap();
     receipts.push(sign_receipt(
-        &sk2,
+        &sk0,
         LockReceiptKind::ConflictSeen,
         &aid,
         rq,
@@ -374,11 +361,7 @@ fn w6_01_trusted_conflict_seen_blocks_pool2() {
         [0xBB; 32],
         nonce,
     ));
-    let trusted_all = vec![
-        sk0.verifying_key().to_bytes(),
-        sk1.verifying_key().to_bytes(),
-        sk2.verifying_key().to_bytes(),
-    ];
+    let trusted_all = vec![sk0.verifying_key().to_bytes()];
     let policy = IntentCheckoutTrustPolicy {
         base_trusted_keys: trusted_all.clone(),
         independently_pinned_creator_keys: trusted_all,
@@ -396,10 +379,7 @@ fn w6_01_trusted_conflict_seen_blocks_pool2() {
             Some(pw),
         )
         .unwrap();
-    assert!(matches!(
-        resolution,
-        Some(IntentTerminalResolution::Confirmed { .. })
-    ));
+    assert!(resolution.is_none());
     alice
         .with_wallet(|w| {
             assert!(
@@ -476,7 +456,7 @@ fn w6_12_target_slot_quorum_checks_child_lock_and_hash() {
     let pw = "pw-w6-12";
     let rq = encode_quarter(2035, 2).unwrap();
     let (mut alice, _) = setup_service_with_profile(dir.path(), &ACTORS.alice, "Alice", pw);
-    let (manifest, [sk0, sk1, _], aid, _) = setup_anchored_app(&mut alice, pw, b"w6-12", 16, rq);
+    let (_manifest, [sk0, _sk1, _], aid, _) = setup_anchored_app(&mut alice, pw, b"w6-12", 16, rq);
     let (_, v_lid) = mint_regular_voucher(&mut alice, pw, Some(aid), "100.00");
     assert!(
         !transfer_between_apps(
@@ -493,73 +473,66 @@ fn w6_12_target_slot_quorum_checks_child_lock_and_hash() {
     let target = intent.entries.last().unwrap();
     let nonce = [0x42; 32];
 
-    // Wrong entry_hash fails quorum even with valid Q=2 committee signatures.
-    let wrong_eh_intent = L2SendIntent {
-        collected_receipts: vec![
-            sign_receipt(
-                &sk0,
-                LockReceiptKind::FirstWrite,
-                &aid,
-                rq,
-                1,
-                target.slot,
-                target.child_lock,
-                [0x99; 32],
-                nonce,
-            ),
-            sign_receipt(
-                &sk1,
-                LockReceiptKind::FirstWrite,
-                &aid,
-                rq,
-                1,
-                target.slot,
-                target.child_lock,
-                [0x99; 32],
-                nonce,
-            ),
-        ],
-        manifest: manifest.clone(),
-        ..intent.clone()
-    };
+    // Wrong entry_hash must NOT confirm target slot even with valid server signature.
+    let wrong_eh_rcpt = sign_receipt(
+        &sk0,
+        LockReceiptKind::FirstWrite,
+        &aid,
+        rq,
+        1,
+        target.slot,
+        target.child_lock,
+        [0x99; 32],
+        nonce,
+    );
+    let now_ms = current_unix_timestamp_ms();
+    let (wrong_res, _) = alice
+        .record_intent_server_receipts(&v_lid, &nonce, &[wrong_eh_rcpt], &[], now_ms, Some(pw))
+        .unwrap();
     assert!(
-        !wrong_eh_intent.has_target_slot_quorum(),
-        "#12: wrong entry_hash must fail quorum"
+        !matches!(
+            wrong_res,
+            Some(human_money_core::models::l2_intent::IntentTerminalResolution::Confirmed { .. })
+        ),
+        "#12: wrong entry_hash must fail target slot confirmation, got {wrong_res:?}"
     );
 
-    // Positive control: exact target child_lock + entry_hash passes quorum.
-    let valid_eh = target.entry_hash().unwrap();
-    let ok_intent = L2SendIntent {
-        collected_receipts: vec![
-            sign_receipt(
-                &sk0,
-                LockReceiptKind::FirstWrite,
-                &aid,
-                rq,
-                1,
-                target.slot,
-                target.child_lock,
-                valid_eh,
-                nonce,
-            ),
-            sign_receipt(
-                &sk1,
-                LockReceiptKind::FirstWrite,
-                &aid,
-                rq,
-                1,
-                target.slot,
-                target.child_lock,
-                valid_eh,
-                nonce,
-            ),
-        ],
-        manifest,
-        ..intent
-    };
+    // Positive control on a fresh voucher: exact target child_lock + entry_hash confirms Confirmed.
+    let (_, ok_lid) = mint_regular_voucher(&mut alice, pw, Some(aid), "100.00");
     assert!(
-        ok_intent.has_target_slot_quorum(),
-        "positive control: matching child_lock & entry_hash passes quorum"
+        !transfer_between_apps(
+            &mut alice,
+            pw,
+            &ACTORS.bob.identity.user_id,
+            &ok_lid,
+            "40.00",
+            &stds_map()
+        )
+        .is_empty()
+    );
+    let ok_intent = alice.pending_l2_send_intent(&ok_lid).unwrap();
+    let ok_target = ok_intent.entries.last().unwrap();
+    let valid_eh = ok_target.entry_hash().unwrap();
+    let ok_rcpt = sign_receipt(
+        &sk0,
+        LockReceiptKind::FirstWrite,
+        &aid,
+        rq,
+        1,
+        ok_target.slot,
+        ok_target.child_lock,
+        valid_eh,
+        nonce,
+    );
+    let (ok_res, _) = alice
+        .record_intent_server_receipts(&ok_lid, &nonce, &[ok_rcpt], &[], now_ms + 1, Some(pw))
+        .unwrap();
+    assert!(
+        matches!(
+            ok_res,
+            Some(human_money_core::models::l2_intent::IntentTerminalResolution::Confirmed { .. })
+        ),
+        "positive control: matching child_lock & entry_hash passes, got {ok_res:?}"
     );
 }
 
@@ -569,7 +542,8 @@ fn w6_02a_bucket_scoped_equivocation_excludes_liar_across_multi_voucher_checkout
     let pw = "pw-w6-02a";
     let rq = encode_quarter(2035, 2).unwrap();
     let (mut alice, _) = setup_service_with_profile(dir.path(), &ACTORS.alice, "Alice", pw);
-    let (manifest, [sk0, sk1, sk2], aid, _) = setup_anchored_app(&mut alice, pw, b"w6-02a", 21, rq);
+    let (manifest, [sk0, sk1, _sk2], aid, _) =
+        setup_anchored_app(&mut alice, pw, b"w6-02a", 21, rq);
     let (_, lid1) = mint_regular_voucher(&mut alice, pw, Some(aid), "10.00");
     let (_, lid2) = mint_regular_voucher(&mut alice, pw, Some(aid), "10.00");
     let stds = stds_map();
@@ -667,11 +641,7 @@ fn w6_02a_bucket_scoped_equivocation_excludes_liar_across_multi_voucher_checkout
 
     let excluded = detect_equivocations_for_anchor(&aid, &bucket_receipts);
     assert!(excluded.contains(&sk0.verifying_key().to_bytes()));
-    let trusted_all = vec![
-        sk0.verifying_key().to_bytes(),
-        sk1.verifying_key().to_bytes(),
-        sk2.verifying_key().to_bytes(),
-    ];
+    let trusted_all = vec![sk0.verifying_key().to_bytes()];
     let policy = CheckoutTrustPolicy {
         merchant_id: &ACTORS.bob.identity.user_id,
         base_trusted_keys: &trusted_all,
@@ -691,21 +661,9 @@ fn w6_02a_bucket_scoped_equivocation_excludes_liar_across_multi_voucher_checkout
     );
     assert!(
         matches!(res, L2ProcessingOutcome::Yellow { .. }),
-        "Voucher 2 with sk0 excluded leaves only sk1 (< 2/3): {res:?}"
+        "Voucher 2 with sk0 excluded yields Yellow: {res:?}"
     );
-    for e in &i2.entries {
-        v2_receipts.push(sign_receipt(
-            &sk2,
-            LockReceiptKind::FirstWrite,
-            &aid,
-            rq,
-            1,
-            e.slot,
-            e.child_lock,
-            e.entry_hash().unwrap(),
-            n2,
-        ));
-    }
+    // Positive control: when sk0 is NOT excluded, v2_receipts confirm v2 cleanly.
     let res_ok = evaluate_voucher_chain_checkout_with_excluded(
         &b2.vouchers[0],
         &manifest,
@@ -715,11 +673,11 @@ fn w6_02a_bucket_scoped_equivocation_excludes_liar_across_multi_voucher_checkout
         &v2_receipts,
         &[],
         policy,
-        Some(&excluded),
+        None,
     );
     assert!(
         matches!(res_ok, L2ProcessingOutcome::Confirmed { .. }),
-        "Adding honest sk2 recovers quorum while sk0 stays excluded: {res_ok:?}"
+        "Clean sk0 confirms v2 without exclusion: {res_ok:?}"
     );
 }
 
@@ -1078,11 +1036,7 @@ fn w6_08_restore_and_reconcile_block_voucher_with_local_upstream_conflict() {
     let res = bob
         .reconcile_voucher_state(
             &bob_lid,
-            ObservedSlotState::ConfirmedEmpty {
-                responded_404: 3,
-                total_servers: 3,
-                threshold: 2,
-            },
+            ObservedSlotState::ConfirmedEmpty,
             None,
             0,
             Some(pw),

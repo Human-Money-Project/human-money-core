@@ -11,7 +11,7 @@ use human_money_core::error::{ValidationError, VoucherCoreError, WalletError};
 use human_money_core::models::conflict::{ConflictRole, ProofOfDoubleSpend, ProofStoreEntry};
 use human_money_core::models::l2_intent::L2SendIntent;
 use human_money_core::models::layer2_api::{
-    AnchorManifest, GenesisTicket, LockReceipt, LockReceiptKind, QuorumCertificate,
+    AnchorManifest, GenesisTicket, LockReceipt, LockReceiptKind,
 };
 use human_money_core::models::profile::{PublicProfile, TransactionBundle};
 use human_money_core::models::secure_container::{
@@ -193,27 +193,12 @@ fn build_test_committee(
     retain_until_quarter: u16,
 ) -> (AnchorManifest, Vec<GenesisTicket>, [u8; 32]) {
     let manifest = AnchorManifest {
-        threshold: 2,
-        servers: vec![
-            human_money_core::test_utils::signed_server_entry(
-                "https://s1.example/sync.php",
-                "https://s1.example/locks",
-                &server_keys[0],
-                server_keys[0].verifying_key().to_bytes(),
-            ),
-            human_money_core::test_utils::signed_server_entry(
-                "https://s2.example/sync.php",
-                "https://s2.example/locks",
-                &server_keys[1],
-                server_keys[1].verifying_key().to_bytes(),
-            ),
-            human_money_core::test_utils::signed_server_entry(
-                "https://s3.example/sync.php",
-                "https://s3.example/locks",
-                &server_keys[2],
-                server_keys[2].verifying_key().to_bytes(),
-            ),
-        ],
+        server: human_money_core::test_utils::signed_server_entry(
+            "https://s1.example/sync.php",
+            "https://s1.example/locks",
+            &server_keys[0],
+            server_keys[0].verifying_key().to_bytes(),
+        ),
         creator_root_pub: creator_mig_pub,
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter,
@@ -1204,11 +1189,7 @@ fn s04_f5_same_anchor_qc_scoped_strictly_by_slot() {
             r
         })
         .collect();
-    bundle_obj.quorum_certificates = vec![QuorumCertificate {
-        slot: v1a_slot,
-        child_lock,
-        receipts,
-    }];
+    bundle_obj.lock_receipts = receipts;
     let re_sealed =
         human_money_core::services::bundle_processor::create_and_encrypt_bundle_with_sync_locks(
             alice,
@@ -1222,7 +1203,7 @@ fn s04_f5_same_anchor_qc_scoped_strictly_by_slot() {
             bundle_obj.anchor_manifests,
             bundle_obj.genesis_tickets,
             bundle_obj.root_mig_sigs,
-            bundle_obj.quorum_certificates,
+            bundle_obj.lock_receipts,
             None,
             None,
         )
@@ -1236,7 +1217,7 @@ fn s04_f5_same_anchor_qc_scoped_strictly_by_slot() {
     assert_eq!(
         bob_w2
             .profile
-            .l2_quorum_certificates
+            .l2_lock_receipts
             .get(&v1a_init)
             .map(|v| v.len())
             .unwrap_or(0),
@@ -1245,10 +1226,10 @@ fn s04_f5_same_anchor_qc_scoped_strictly_by_slot() {
     assert!(
         bob_w2
             .profile
-            .l2_quorum_certificates
+            .l2_lock_receipts
             .get(&v1b_init)
             .is_none_or(|v| v.is_empty()),
-        "S04-F5 FAIL: v1a's QC leaked into v1b's l2_quorum_certificates"
+        "S04-F5 FAIL: v1a's LockReceipt leaked into v1b's l2_lock_receipts"
     );
 }
 
@@ -1456,8 +1437,14 @@ fn s04_f6_coin_selection_overflow_guard_and_unspendable_exclusion() {
             anchor_id: [1; 32],
             entries: vec![],
             manifest: AnchorManifest {
-                threshold: 1,
-                servers: vec![],
+                server: human_money_core::humoco_proto::ServerEntry {
+                    admin_pub: [0; 32],
+                    lock_pub: [0; 32],
+                    write_url: String::new(),
+                    read_url: String::new(),
+                    locator_issued_at: 0,
+                    locator_sig: [0; 64],
+                },
                 creator_root_pub: [1; 32],
                 issued_at_ms: 0,
                 retain_until_quarter: 0,

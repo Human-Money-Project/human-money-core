@@ -247,13 +247,12 @@ impl Wallet {
     }
 
     /// Server-wide, fail-closed revocation of Pool-2 `l2_finalized_hops` when any server `lock_pub`
-    /// or `admin_pub` is proven in `ServerOffenderList` (`F16`).
+    /// Revokes Pool-2 finality (`l2_finalized_hops`) and prunes stored receipts in `l2_lock_receipts`
+    /// for all vouchers referencing an offending server's `lock_pub` or `admin_pub` (`N = 1`, `F16`).
     ///
     /// Bucket isolation governs *evidence validity* (`EquivocationProof::verify`), whereas trust
     /// revocation applies server-wide across all anchors referencing the offending `lock_pub` or
-    /// `admin_pub`. Prunes offending receipts from stored `l2_quorum_certificates` and revokes
-    /// finality on every slot where no valid `>= threshold` stored QC remains (including slots whose
-    /// older QC was pruned by `prune_qcs_to_cap`). Never quarantines honest vouchers.
+    /// `admin_pub`. Never quarantines honest vouchers.
     pub(crate) fn revoke_l2_finality_for_offending_servers(
         &mut self,
         revoked_lock_pubs: &[[u8; 32]],
@@ -267,16 +266,14 @@ impl Wallet {
             return 0;
         }
 
-        // Map `anchor_id` -> manifest for every stored manifest touching an offending server.
-        let mut affected_manifests: HashMap<[u8; 32], humoco_proto::AnchorManifest> =
-            HashMap::new();
+        // Map `anchor_id` -> `server.lock_pub` for every stored manifest touching an offending server.
+        let mut affected_anchors: HashMap<[u8; 32], humoco_proto::LockPubKey> = HashMap::new();
         for manifest in self.profile.l2_anchor_manifests.values() {
             if let Ok(aid) = manifest.anchor_id()
-                && manifest.servers.iter().any(|s| {
-                    revoked_locks.contains(&s.lock_pub) || revoked_admins.contains(&s.admin_pub)
-                })
+                && (revoked_locks.contains(&manifest.server.lock_pub)
+                    || revoked_admins.contains(&manifest.server.admin_pub))
             {
-                affected_manifests.insert(aid, manifest.clone());
+                affected_anchors.insert(aid, manifest.server.lock_pub);
             }
         }
 
@@ -297,91 +294,41 @@ impl Wallet {
         let mut slots_to_revoke: Vec<(String, String)> = Vec::new();
 
         for init_t_id in init_t_ids {
-            // Also infer affected anchors from stored QCs (for archived/pruned voucher edge cases).
-            let mut matched_anchors: Vec<([u8; 32], humoco_proto::AnchorManifest)> = Vec::new();
-            if let Some(aids) = anchors_by_init_tid.get(&init_t_id) {
-                for aid in aids {
-                    if let Some(m) = affected_manifests.get(aid) {
-                        matched_anchors.push((*aid, m.clone()));
-                    }
-                }
-            }
-            if let Some(qcs) = self.profile.l2_quorum_certificates.get(&init_t_id) {
-                for (aid, manifest) in &affected_manifests {
-                    if matched_anchors.iter().any(|(existing, _)| existing == aid) {
-                        continue;
-                    }
-                    let qc_hits_anchor = qcs.iter().any(|qc| {
-                        qc.receipts.iter().any(|r| {
-                            manifest.servers.iter().any(|s| s.lock_pub == r.lock_pub)
-                                && humoco_proto::derive_bucket(aid, &r.lock_pub) == r.bucket
-                        })
-                    });
-                    if qc_hits_anchor {
-                        matched_anchors.push((*aid, manifest.clone()));
-                    }
-                }
-            }
-
-            let qc_directly_signed_by_revoked = self
-                .profile
-                .l2_quorum_certificates
+            let matches_affected_anchor = anchors_by_init_tid
                 .get(&init_t_id)
-                .is_some_and(|qcs| {
-                    qcs.iter().any(|qc| {
-                        qc.receipts
-                            .iter()
-                            .any(|r| revoked_locks.contains(&r.lock_pub))
+                .is_some_and(|aids| aids.iter().any(|aid| affected_anchors.contains_key(aid)));
+            let receipts_touch_offending = self
+                .profile
+                .l2_lock_receipts
+                .get(&init_t_id)
+                .is_some_and(|rs| {
+                    rs.iter().any(|r| {
+                        revoked_locks.contains(&r.lock_pub)
+                            || affected_anchors.iter().any(|(aid, lock_pub)| {
+                                *lock_pub == r.lock_pub
+                                    && humoco_proto::derive_bucket(aid, &r.lock_pub) == r.bucket
+                            })
                     })
                 });
 
-            if matched_anchors.is_empty() && !qc_directly_signed_by_revoked {
+            if !matches_affected_anchor && !receipts_touch_offending {
                 continue;
             }
 
-            let mut effective_offending_locks = revoked_locks.clone();
-            for (_, manifest) in &matched_anchors {
-                for s in &manifest.servers {
-                    if revoked_locks.contains(&s.lock_pub) || revoked_admins.contains(&s.admin_pub)
-                    {
-                        effective_offending_locks.insert(s.lock_pub);
-                    }
-                }
-            }
-
-            // Strip offending servers from stored QCs and retain only QCs that still satisfy threshold.
-            if let Some(qcs) = self.profile.l2_quorum_certificates.get_mut(&init_t_id) {
-                for qc in qcs.iter_mut() {
-                    qc.receipts
-                        .retain(|r| !effective_offending_locks.contains(&r.lock_pub));
-                }
-                qcs.retain(|qc| {
-                    !matched_anchors.is_empty()
-                        && matched_anchors.iter().any(|(aid, manifest)| {
-                            qc.verify_against_manifest(manifest, aid).is_ok()
-                        })
+            // N = 1: the voucher's single Sync Lock server is offending; prune offending receipts
+            // and revoke all locally finalized Pool-2 slots for this voucher.
+            if let Some(rs) = self.profile.l2_lock_receipts.get_mut(&init_t_id) {
+                rs.retain(|r| {
+                    !revoked_locks.contains(&r.lock_pub)
+                        && !affected_anchors
+                            .keys()
+                            .any(|aid| humoco_proto::derive_bucket(aid, &r.lock_pub) == r.bucket)
                 });
             }
 
-            let surviving_qcs = self.profile.l2_quorum_certificates.get(&init_t_id);
             if let Some(fin_map) = self.profile.l2_finalized_hops.get(&init_t_id) {
-                for (slot_hex, fin_entry) in fin_map {
-                    let slot_ok = humoco_proto::types::decode_hex_fixed::<32>(slot_hex).ok();
-                    let child_ok =
-                        humoco_proto::types::decode_hex_fixed::<32>(&fin_entry.child_lock).ok();
-                    let eh_ok =
-                        humoco_proto::types::decode_hex_fixed::<32>(&fin_entry.entry_hash).ok();
-                    let still_has_honest_qc = match (slot_ok, child_ok, eh_ok, surviving_qcs) {
-                        (Some(slot), Some(child), Some(eh), Some(qcs)) => qcs.iter().any(|qc| {
-                            qc.slot == slot
-                                && qc.child_lock == child
-                                && qc.receipts.first().is_some_and(|r| r.entry_hash == eh)
-                        }),
-                        _ => false,
-                    };
-                    if !still_has_honest_qc {
-                        slots_to_revoke.push((init_t_id.clone(), slot_hex.clone()));
-                    }
+                for slot_hex in fin_map.keys() {
+                    slots_to_revoke.push((init_t_id.clone(), slot_hex.clone()));
                 }
             }
         }
@@ -1846,9 +1793,8 @@ mod review_pass_unit_tests {
         );
         let rq = humoco_proto::encode_quarter(2035, 2).unwrap();
         let manifest = humoco_proto::AnchorManifest {
+            server: entry_s,
             creator_root_pub: anchor_sk.verifying_key().to_bytes(),
-            threshold: 1,
-            servers: vec![entry_s],
             issued_at_ms: 1_760_000_000_000,
             retain_until_quarter: rq,
         };

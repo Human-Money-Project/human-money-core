@@ -25,10 +25,10 @@ pub const MAX_FORWARDED_FINGERPRINTS_PER_BUNDLE: usize =
 /// Hard per-bundle cap for proven Live conflict pairs (Law 1).
 pub const MAX_QUARANTINE_PAIRS_PER_BUNDLE: usize =
     crate::models::conflict::MAX_PROVEN_PAIRS_PER_BUNDLE;
-pub const MAX_GENESIS_TICKETS_PER_BUNDLE: usize = humoco_proto::MAX_COMMITTEE_SIZE;
-pub const MAX_QUORUM_CERTIFICATES_PER_VOUCHER: usize = crate::models::voucher::MAX_PATH_DEPTH + 1;
-pub const MAX_QUORUM_CERTIFICATES_PER_BUNDLE: usize =
-    MAX_VOUCHERS_PER_BUNDLE * MAX_QUORUM_CERTIFICATES_PER_VOUCHER;
+pub const MAX_GENESIS_TICKETS_PER_BUNDLE: usize = 1;
+pub const MAX_LOCK_RECEIPTS_PER_VOUCHER: usize = crate::models::voucher::MAX_PATH_DEPTH + 1;
+pub const MAX_LOCK_RECEIPTS_PER_BUNDLE: usize =
+    MAX_VOUCHERS_PER_BUNDLE * MAX_LOCK_RECEIPTS_PER_VOUCHER;
 pub const MAX_WOT_SYNC_BYTES: usize = 65_536; // 64 KiB
 pub const MAX_CONTACT_CARD_JSON_BYTES: usize = 8192; // 8 KiB
 
@@ -156,7 +156,7 @@ pub fn create_and_encrypt_bundle_with_sync_locks(
     anchor_manifests: std::collections::BTreeMap<String, humoco_proto::AnchorManifest>,
     genesis_tickets: Vec<humoco_proto::GenesisTicket>,
     root_mig_sigs: std::collections::BTreeMap<String, String>,
-    quorum_certificates: Vec<humoco_proto::QuorumCertificate>,
+    lock_receipts: Vec<humoco_proto::LockReceipt>,
     wot_sync_json: Option<String>,
     contact_card_json: Option<String>,
 ) -> Result<(Vec<u8>, TransactionBundle), VoucherCoreError> {
@@ -202,7 +202,7 @@ pub fn create_and_encrypt_bundle_with_sync_locks(
     if anchor_manifests.len() > MAX_VOUCHERS_PER_BUNDLE
         || root_mig_sigs.len() > MAX_VOUCHERS_PER_BUNDLE
         || genesis_tickets.len() > vouchers.len().max(1) * MAX_GENESIS_TICKETS_PER_BUNDLE
-        || quorum_certificates.len() > vouchers.len().max(1) * MAX_QUORUM_CERTIFICATES_PER_VOUCHER
+        || lock_receipts.len() > vouchers.len().max(1) * MAX_LOCK_RECEIPTS_PER_VOUCHER
     {
         return Err(VoucherCoreError::Validation(
             ValidationError::InvalidL2Proof,
@@ -252,7 +252,7 @@ pub fn create_and_encrypt_bundle_with_sync_locks(
         anchor_manifests,
         genesis_tickets,
         root_mig_sigs,
-        quorum_certificates,
+        lock_receipts,
         wot_sync_json,
         contact_card_json,
     };
@@ -468,8 +468,7 @@ pub fn open_and_verify_bundle(
         || bundle.root_mig_sigs.len() > MAX_VOUCHERS_PER_BUNDLE
         || bundle.genesis_tickets.len()
             > bundle.vouchers.len().max(1) * MAX_GENESIS_TICKETS_PER_BUNDLE
-        || bundle.quorum_certificates.len()
-            > bundle.vouchers.len().max(1) * MAX_QUORUM_CERTIFICATES_PER_VOUCHER
+        || bundle.lock_receipts.len() > bundle.vouchers.len().max(1) * MAX_LOCK_RECEIPTS_PER_VOUCHER
     {
         return Err(VoucherCoreError::Validation(
             ValidationError::InvalidL2Proof,
@@ -658,7 +657,7 @@ mod tests {
             anchor_manifests: Default::default(),
             genesis_tickets: vec![],
             root_mig_sigs: Default::default(),
-            quorum_certificates: vec![],
+            lock_receipts: vec![],
         };
 
         let signature = sign_ed25519_domain(
@@ -878,7 +877,7 @@ mod tests {
             anchor_manifests: Default::default(),
             genesis_tickets: vec![],
             root_mig_sigs: Default::default(),
-            quorum_certificates: vec![],
+            lock_receipts: vec![],
         };
         bundle.bundle_id = get_hash(to_canonical_json(&bundle).unwrap());
         let sig = sign_ed25519_domain(
@@ -1076,7 +1075,7 @@ mod tests {
             anchor_manifests: Default::default(),
             genesis_tickets: vec![],
             root_mig_sigs: Default::default(),
-            quorum_certificates: vec![],
+            lock_receipts: vec![],
         };
         bundle.bundle_id = get_hash(to_canonical_json(&bundle).unwrap());
         let sig = sign_ed25519_domain(
@@ -1191,7 +1190,7 @@ mod tests {
             anchor_manifests: Default::default(),
             genesis_tickets: vec![],
             root_mig_sigs: Default::default(),
-            quorum_certificates: vec![],
+            lock_receipts: vec![],
         };
         bundle.bundle_id = get_hash(to_canonical_json(&bundle).unwrap());
         let sig = sign_ed25519_domain(
@@ -1321,7 +1320,7 @@ mod tests {
             anchor_manifests: std::collections::BTreeMap::new(),
             genesis_tickets: vec![],
             root_mig_sigs: std::collections::BTreeMap::new(),
-            quorum_certificates: vec![],
+            lock_receipts: vec![],
         };
         let mut signed = bundle;
         signed.bundle_id = get_hash(to_canonical_json(&signed).unwrap());
@@ -1413,7 +1412,7 @@ mod tests {
             anchor_manifests: std::collections::BTreeMap::new(),
             genesis_tickets: vec![],
             root_mig_sigs: std::collections::BTreeMap::new(),
-            quorum_certificates: vec![],
+            lock_receipts: vec![],
         };
         signed.bundle_id = get_hash(to_canonical_json(&signed).unwrap());
         let sig = sign_ed25519_domain(

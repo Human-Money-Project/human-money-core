@@ -89,27 +89,12 @@ fn make_committee_3(
         SigningKey::from_bytes(&[seed.wrapping_add(2); 32]),
     ];
     let manifest = AnchorManifest {
-        threshold: 2,
-        servers: vec![
-            signed_server_entry(
-                format!("https://s{seed}a.example/sync.php"),
-                format!("https://s{seed}a.example/locks"),
-                &keys[0],
-                keys[0].verifying_key().to_bytes(),
-            ),
-            signed_server_entry(
-                format!("https://s{seed}b.example/sync.php"),
-                format!("https://s{seed}b.example/locks"),
-                &keys[1],
-                keys[1].verifying_key().to_bytes(),
-            ),
-            signed_server_entry(
-                format!("https://s{seed}c.example/sync.php"),
-                format!("https://s{seed}c.example/locks"),
-                &keys[2],
-                keys[2].verifying_key().to_bytes(),
-            ),
-        ],
+        server: signed_server_entry(
+            format!("https://s{seed}a.example/sync.php"),
+            format!("https://s{seed}a.example/locks"),
+            &keys[0],
+            keys[0].verifying_key().to_bytes(),
+        ),
         creator_root_pub: creator_mig_pub,
         issued_at_ms: 1_760_000_000_000 + u64::from(seed),
         retain_until_quarter: retain_q,
@@ -122,7 +107,7 @@ fn make_tickets(
     anchor_id: [u8; 32],
     retain_q: u16,
     issued_at: u64,
-    keys: &[SigningKey; 3],
+    keys: &[SigningKey],
 ) -> Vec<GenesisTicket> {
     keys.iter()
         .map(|sk| {
@@ -194,7 +179,7 @@ fn setup_anchored_committee_on_app_with_quarter(
         gmig.verifying_key().to_bytes(),
         retain_q,
     );
-    let tickets = make_tickets(anchor_id, retain_q, 1_760_000_000, &keys);
+    let tickets = make_tickets(anchor_id, retain_q, 1_760_000_000, &keys[..1]);
     app.register_l2_anchor_template_with_nonce(
         manifest.clone(),
         tickets.clone(),
@@ -861,36 +846,11 @@ fn wave3_f7_restored_own_split_change_requires_full_nn_entry_before_unlock() {
     );
 
     let hop_entry = intent.entries.last().unwrap();
-    let partial = restored
-        .reconcile_voucher_hop_entry(
-            &split_lid,
-            1,
-            ObservedSlotState::ConfirmedEntry {
-                entry: hop_entry,
-                responded_matching: 2,
-                total_servers: 3,
-                threshold: 2,
-            },
-            Some(&manifest),
-            0,
-            Some("pw-restored"),
-        )
-        .unwrap();
-    assert!(matches!(
-        partial,
-        VoucherReconciliationResult::Inconclusive { .. }
-    ));
-
     let full = restored
         .reconcile_voucher_hop_entry(
             &split_lid,
             1,
-            ObservedSlotState::ConfirmedEntry {
-                entry: hop_entry,
-                responded_matching: 3,
-                total_servers: 3,
-                threshold: 2,
-            },
+            ObservedSlotState::Entry(hop_entry),
             Some(&manifest),
             0,
             Some("pw-restored"),
@@ -908,11 +868,7 @@ fn wave3_f7_restored_own_split_change_requires_full_nn_entry_before_unlock() {
     let unsigned_unlock = restored
         .reconcile_voucher_state(
             &split_lid,
-            ObservedSlotState::ConfirmedEmpty {
-                responded_404: 3,
-                total_servers: 3,
-                threshold: 2,
-            },
+            ObservedSlotState::ConfirmedEmpty,
             Some(&manifest),
             0,
             Some("pw-restored"),
@@ -961,11 +917,7 @@ fn wave3_f7_restored_own_split_change_requires_full_nn_entry_before_unlock() {
     let outgoing_unlock = restored
         .reconcile_voucher_state(
             &split_lid,
-            ObservedSlotState::ConfirmedEmpty {
-                responded_404: 3,
-                total_servers: 3,
-                threshold: 2,
-            },
+            ObservedSlotState::ConfirmedEmpty,
             Some(&manifest),
             0,
             Some("pw-restored"),

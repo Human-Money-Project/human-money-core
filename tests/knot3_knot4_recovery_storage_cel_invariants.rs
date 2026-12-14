@@ -155,14 +155,13 @@ fn mk_test_manifest(
     };
     let manifest = AnchorManifest {
         creator_root_pub: cmig.verifying_key().to_bytes(),
-        servers: vec![signed_server_entry(
+        server: signed_server_entry(
             format!("https://s-{seed}.example/s"),
             format!("https://s-{seed}.example/l"),
             lock_sk,
             lock_sk.verifying_key().to_bytes(),
-        )],
+        ),
         issued_at_ms: 1_760_000_000_000 + u64::from(seed),
-        threshold: 1,
         retain_until_quarter: retain_q,
     };
     let aid = manifest.anchor_id().unwrap();

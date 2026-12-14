@@ -14,35 +14,26 @@ use human_money_core::services::bundle_processor::{
 use human_money_core::services::conflict_manager::{
     create_proof_of_double_spend, verify_proof_structure,
 };
-use human_money_core::services::l2_gateway::merge_existing_quorum_certificates;
+use human_money_core::services::l2_gateway::merge_lock_receipts;
 use human_money_core::test_utils::{
     ACTORS, REGULAR_TEST_STANDARD, derive_holder_key, make_signed_fingerprint,
     setup_in_memory_wallet, setup_service_with_profile, signed_server_entry,
 };
 use humoco_proto::{
-    AnchorManifest, LockReceipt, LockReceiptKind, ServerEntry, derive_bucket, derive_slot,
-    encode_quarter,
+    AnchorManifest, LockReceipt, LockReceiptKind, derive_bucket, derive_slot, encode_quarter,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use tempfile::TempDir;
 
 fn make_signed_test_manifest(keys: &[SigningKey; 3]) -> (AnchorManifest, [u8; 32]) {
     let cmig = SigningKey::from_bytes(&[91; 32]);
-    let servers: Vec<ServerEntry> = keys
-        .iter()
-        .enumerate()
-        .map(|(idx, sk)| {
-            signed_server_entry(
-                format!("https://s{idx}.example/sync.php"),
-                format!("https://s{idx}.example/locks"),
-                sk,
-                sk.verifying_key().to_bytes(),
-            )
-        })
-        .collect();
     let manifest = AnchorManifest {
-        threshold: 2,
-        servers,
+        server: signed_server_entry(
+            "https://s0.example/sync.php",
+            "https://s0.example/locks",
+            &keys[0],
+            keys[0].verifying_key().to_bytes(),
+        ),
         creator_root_pub: cmig.verifying_key().to_bytes(),
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: encode_quarter(2035, 4).unwrap(),
@@ -657,14 +648,9 @@ fn phase5b_18d_qc_merge_rejects_tampered_sig_and_merges_valid_once() {
         r
     };
     let mut target = Vec::new();
-    let bad_qc = humoco_proto::QuorumCertificate {
-        slot,
-        child_lock,
-        receipts: vec![mk(&keys[0], true), mk(&keys[1], false)],
-    };
-    let changed_bad = merge_existing_quorum_certificates(
+    let changed_bad = merge_lock_receipts(
         &mut target,
-        &[bad_qc],
+        &[mk(&keys[0], true)],
         &manifest,
         &anchor_id,
         Some(&HashSet::from([slot])),
@@ -673,17 +659,12 @@ fn phase5b_18d_qc_merge_rejects_tampered_sig_and_merges_valid_once() {
     .unwrap();
     assert!(
         !changed_bad && target.is_empty(),
-        "tampered sig QC must be rejected"
+        "tampered sig LockReceipt must be rejected"
     );
 
-    let good_qc = humoco_proto::QuorumCertificate {
-        slot,
-        child_lock,
-        receipts: vec![mk(&keys[0], false), mk(&keys[1], false)],
-    };
-    let changed_good = merge_existing_quorum_certificates(
+    let changed_good = merge_lock_receipts(
         &mut target,
-        &[good_qc],
+        &[mk(&keys[0], false)],
         &manifest,
         &anchor_id,
         Some(&HashSet::from([slot])),

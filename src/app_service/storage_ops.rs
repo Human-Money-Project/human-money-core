@@ -2849,11 +2849,7 @@ signature = "placeholder"
                     .reconcile_voucher_state(
                         id,
                         &local_id,
-                        crate::ObservedSlotState::ConfirmedEmpty {
-                            responded_404: 3,
-                            total_servers: 3,
-                            threshold: 2,
-                        },
+                        crate::ObservedSlotState::ConfirmedEmpty,
                         None,
                         0,
                     )

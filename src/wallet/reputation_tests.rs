@@ -1409,26 +1409,15 @@ mod tests {
         let charlie = &ACTORS.charlie.identity;
         let (std_def, std_hash) = (&REGULAR_TEST_STANDARD.0, &REGULAR_TEST_STANDARD.1);
 
-        let srv_keys = [
-            SigningKey::from_bytes(&[71; 32]),
-            SigningKey::from_bytes(&[72; 32]),
-            SigningKey::from_bytes(&[73; 32]),
-        ];
+        let srv_key = SigningKey::from_bytes(&[71; 32]);
         let retain_q = encode_quarter(2035, 4).unwrap();
         let manifest = AnchorManifest {
-            threshold: 2,
-            servers: srv_keys
-                .iter()
-                .enumerate()
-                .map(|(i, sk)| {
-                    crate::test_utils::signed_server_entry(
-                        format!("https://s{i}.example/sync.php"),
-                        format!("https://s{i}.example/locks"),
-                        sk,
-                        sk.verifying_key().to_bytes(),
-                    )
-                })
-                .collect(),
+            server: crate::test_utils::signed_server_entry(
+                "https://s0.example/sync.php",
+                "https://s0.example/locks",
+                &srv_key,
+                srv_key.verifying_key().to_bytes(),
+            ),
             creator_root_pub: SigningKey::from_bytes(&[74; 32]).verifying_key().to_bytes(),
             issued_at_ms: 1_760_000_000_000,
             retain_until_quarter: retain_q,
@@ -1438,11 +1427,11 @@ mod tests {
             anchor_id,
             retain_until_quarter: retain_q,
             issued_at: 1_760_000_000,
-            lock_pub: srv_keys[0].verifying_key().to_bytes(),
+            lock_pub: srv_key.verifying_key().to_bytes(),
             bound_root_slot: None,
             sig: [0; 64],
         };
-        ticket.sig = srv_keys[0].sign(&ticket.digest()).to_bytes();
+        ticket.sig = srv_key.sign(&ticket.digest()).to_bytes();
 
         let v = Voucher::create(
             alice,

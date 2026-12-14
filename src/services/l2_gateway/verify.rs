@@ -587,11 +587,11 @@ pub fn is_server_trusted_for_checkout(
     }
 }
 
-pub(super) fn effective_trusted_servers_for_entries(
+pub fn is_single_server_trusted_for_voucher(
     voucher: &Voucher,
-    servers: &[ServerEntry],
+    manifest: &AnchorManifest,
     policy: CheckoutTrustPolicy<'_>,
-) -> Vec<LockPubKey> {
+) -> bool {
     let creator_id = voucher.creator_profile.id.as_deref();
     let has_trusted_guarantor = voucher.signatures.iter().any(|s| {
         crate::models::signature::KnownSignatureRole::parse(&s.role)
@@ -601,30 +601,14 @@ pub(super) fn effective_trusted_servers_for_entries(
                 .iter()
                 .any(|id| id == &s.signer_id)
     });
-    servers
-        .iter()
-        .filter(|s| {
-            is_server_trusted_for_checkout(
-                s,
-                creator_id,
-                policy.merchant_id,
-                policy.base_trusted_keys,
-                policy.independently_pinned_creator_keys,
-                has_trusted_guarantor,
-            )
-        })
-        .map(|s| s.lock_pub)
-        .collect()
-}
-
-/// Filters caller-supplied trusted server keys according to `LÜCKE-03` stranger-merchant
-/// isolation and `M1` guarantor trust.
-pub fn effective_trusted_servers_for_voucher(
-    voucher: &Voucher,
-    manifest: &AnchorManifest,
-    policy: CheckoutTrustPolicy<'_>,
-) -> Vec<LockPubKey> {
-    effective_trusted_servers_for_entries(voucher, &manifest.servers, policy)
+    is_server_trusted_for_checkout(
+        &manifest.server,
+        creator_id,
+        policy.merchant_id,
+        policy.base_trusted_keys,
+        policy.independently_pinned_creator_keys,
+        has_trusted_guarantor,
+    )
 }
 
 /// Derives the root-slot identifier `[u8; 32]` from a voucher's `init` transaction and `anchor_id`.
@@ -634,38 +618,34 @@ pub fn voucher_root_slot(voucher: &Voucher, anchor_id: &[u8; 32]) -> Option<[u8;
     Some(derive_slot(anchor_id, &ds))
 }
 
-/// Validates a `GenesisTicket` against a static `AnchorManifest` and set of allowed root slots.
+/// Validates a `GenesisTicket` against a static `N = 1` `AnchorManifest` and set of allowed root slots.
 pub fn is_valid_genesis_ticket_for_manifest_and_slots(
     ticket: &GenesisTicket,
     anchor_id: &[u8; 32],
     manifest: &AnchorManifest,
     allowed_root_slots: &[[u8; 32]],
 ) -> bool {
-    let is_active_member = manifest
-        .servers
-        .iter()
-        .any(|s| s.lock_pub == ticket.lock_pub);
     let slot_ok = match ticket.bound_root_slot {
         Some(slot) => allowed_root_slots.contains(&slot),
         None => true,
     };
-    is_active_member
+    manifest.server.lock_pub == ticket.lock_pub
         && slot_ok
         && ticket.anchor_id == *anchor_id
         && ticket.retain_until_quarter == manifest.retain_until_quarter
         && ticket.verify()
 }
 
-/// Selects valid `GenesisTicket`s for `manifest.servers` keyed by `(lock_pub, bound_root_slot)`:
+/// Selects valid `GenesisTicket`s for `manifest.server` keyed by `bound_root_slot`:
 /// prefers an unbound (`None`) series ticket when present, otherwise retains the newest valid
-/// bound ticket for every `(server.lock_pub, Some(root_slot))` matching `allowed_root_slots`.
+/// bound ticket for every `Some(root_slot)` matching `allowed_root_slots`.
 pub fn select_outbound_tickets_for_manifest_and_slots(
     tickets: &[GenesisTicket],
     anchor_id: &[u8; 32],
     manifest: &AnchorManifest,
     allowed_root_slots: &[[u8; 32]],
 ) -> Vec<GenesisTicket> {
-    let mut best_by_key: std::collections::HashMap<(LockPubKey, Option<[u8; 32]>), GenesisTicket> =
+    let mut best_by_slot: std::collections::HashMap<Option<[u8; 32]>, GenesisTicket> =
         std::collections::HashMap::new();
     for ticket in tickets {
         if !is_valid_genesis_ticket_for_manifest_and_slots(
@@ -676,7 +656,7 @@ pub fn select_outbound_tickets_for_manifest_and_slots(
         ) {
             continue;
         }
-        match best_by_key.entry((ticket.lock_pub, ticket.bound_root_slot)) {
+        match best_by_slot.entry(ticket.bound_root_slot) {
             std::collections::hash_map::Entry::Vacant(e) => {
                 e.insert(ticket.clone());
             }
@@ -687,6 +667,9 @@ pub fn select_outbound_tickets_for_manifest_and_slots(
             }
         }
     }
+    if let Some(unbound) = best_by_slot.remove(&None) {
+        return vec![unbound];
+    }
     let mut unique_slots: Vec<[u8; 32]> = Vec::with_capacity(allowed_root_slots.len());
     for slot in allowed_root_slots {
         if !unique_slots.contains(slot) {
@@ -694,21 +677,15 @@ pub fn select_outbound_tickets_for_manifest_and_slots(
         }
     }
     let mut selected = Vec::new();
-    for srv in &manifest.servers {
-        if let Some(unbound) = best_by_key.remove(&(srv.lock_pub, None)) {
-            selected.push(unbound);
-            continue;
-        }
-        for slot in &unique_slots {
-            if let Some(bound) = best_by_key.remove(&(srv.lock_pub, Some(*slot))) {
-                selected.push(bound);
-            }
+    for slot in unique_slots {
+        if let Some(bound) = best_by_slot.remove(&Some(slot)) {
+            selected.push(bound);
         }
     }
     selected
 }
 
-/// Filters `GenesisTicket`s down to at most one valid ticket per active server matching `voucher`.
+/// Filters `GenesisTicket`s down to at most one valid ticket for `manifest.server` matching `voucher`.
 pub fn filter_valid_genesis_tickets_for_voucher(
     tickets: &[GenesisTicket],
     voucher: &Voucher,
@@ -721,45 +698,10 @@ pub fn filter_valid_genesis_tickets_for_voucher(
     select_outbound_tickets_for_manifest_and_slots(tickets, anchor_id, manifest, &[root_slot])
 }
 
-/// Scans verified receipts for any `slot` that achieved quorum for two distinct
-/// `(child_lock, entry_hash)` pairs under `manifest`'s static committee.
-pub(crate) fn find_quorum_conflict_slot(
-    verified_receipts: &[LockReceipt],
-    manifest: &AnchorManifest,
-) -> Option<[u8; 32]> {
-    let committee = manifest.committee().ok()?;
-    let threshold = usize::from(committee.threshold);
-    type BranchKey = ([u8; 32], [u8; 32]);
-    type BranchPubsMap =
-        std::collections::HashMap<BranchKey, std::collections::HashSet<LockPubKey>>;
-    let mut by_slot_branch: std::collections::BTreeMap<[u8; 32], BranchPubsMap> =
-        std::collections::BTreeMap::new();
-    for r in verified_receipts {
-        if r.kind != LockReceiptKind::FirstWrite
-            || r.write_seq == 0
-            || r.recipient_nonce == [0u8; 32]
-            || r.retain_until_quarter != manifest.retain_until_quarter
-            || !committee.contains(&r.lock_pub)
-        {
-            continue;
-        }
-        by_slot_branch
-            .entry(r.slot)
-            .or_default()
-            .entry((r.child_lock, r.entry_hash))
-            .or_default()
-            .insert(r.lock_pub);
-    }
-    by_slot_branch.into_iter().find_map(|(slot, branches)| {
-        let quorum_branches = branches
-            .values()
-            .filter(|pubs| pubs.len() >= threshold)
-            .count();
-        (quorum_branches > 1).then_some(slot)
-    })
-}
-
-/// Trust-independent proven conflict detector shared by checkout and intent receipt recording.
+/// Trust-aware proven conflict detector shared by checkout and intent receipt recording (`N = 1`).
+/// - Self-equivocation and local Pool-2 (`already_finalized_hops`) mismatches trigger regardless of trust.
+/// - Mismatched `FirstWrite` and (only when `include_conflict_seen == true`) `ConflictSeen`
+///   trigger only when `server_trusted && !excluded_pubs.contains(&manifest.server.lock_pub)`.
 /// Returns `Some((hop_idx, observed_child_lock, reason))`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn detect_proven_chain_conflict(
@@ -768,72 +710,17 @@ pub(crate) fn detect_proven_chain_conflict(
     init_del_ms: u64,
     verified_receipts: &[LockReceipt],
     already_finalized_hops: Option<&BTreeMap<String, crate::models::profile::FinalizedHopEntry>>,
+    server_trusted: bool,
     excluded_pubs: &std::collections::HashSet<LockPubKey>,
-    include_conflict_quorum: bool,
+    include_conflict_seen: bool,
 ) -> Option<(usize, [u8; 32], String)> {
-    let expected_slots: std::collections::HashSet<[u8; 32]> =
-        expected_hops.iter().map(|h| h.slot).collect();
-    let chain_receipts: Vec<LockReceipt> = verified_receipts
-        .iter()
-        .filter(|r| expected_slots.contains(&r.slot))
-        .cloned()
-        .collect();
+    let server_pub = manifest.server.lock_pub;
+    let server_excluded = excluded_pubs.contains(&server_pub);
 
-    if let Some(conflict_slot) = find_quorum_conflict_slot(&chain_receipts, manifest)
-        && let Some(hop_idx) = expected_hops.iter().position(|h| h.slot == conflict_slot)
-    {
-        let observed_child = chain_receipts
-            .iter()
-            .find(|r| {
-                r.kind == LockReceiptKind::FirstWrite
-                    && r.slot == conflict_slot
-                    && (r.child_lock != expected_hops[hop_idx].child_lock
-                        || r.entry_hash != expected_hops[hop_idx].expected_entry_hash)
-            })
-            .map(|r| r.child_lock)
-            .unwrap_or(expected_hops[hop_idx].child_lock);
-        return Some((
-            hop_idx,
-            observed_child,
-            "competing quorum detected on voucher slot during checkout".to_string(),
-        ));
-    }
-
-    if let Ok(committee) = manifest.committee() {
-        let threshold = usize::from(committee.threshold);
-        for (hop_idx, hop) in expected_hops.iter().enumerate() {
-            let mut by_branch: std::collections::HashMap<
-                ([u8; 32], [u8; 32]),
-                std::collections::HashSet<LockPubKey>,
-            > = std::collections::HashMap::new();
-            for r in &chain_receipts {
-                if r.kind == LockReceiptKind::FirstWrite
-                    && r.slot == hop.slot
-                    && r.recipient_nonce != [0u8; 32]
-                    && r.retain_until_quarter == manifest.retain_until_quarter
-                    && retention_covers(init_del_ms, r.retain_until_quarter)
-                    && committee.contains(&r.lock_pub)
-                {
-                    by_branch
-                        .entry((r.child_lock, r.entry_hash))
-                        .or_default()
-                        .insert(r.lock_pub);
-                }
-            }
-            for ((child_lock, entry_hash), pubs) in by_branch {
-                if pubs.len() >= threshold
-                    && (child_lock != hop.child_lock || entry_hash != hop.expected_entry_hash)
-                {
-                    return Some((
-                        hop_idx,
-                        child_lock,
-                        "competing quorum detected on voucher slot".to_string(),
-                    ));
-                }
-            }
-        }
-    }
-
+    // Trust-independent: mismatch against locally Green-finalized Pool-2 hops.
+    // (Same-anchor server self-equivocation is handled explicitly at PoS checkout
+    // via `detect_equivocations_for_anchor` so honest sender intent completion
+    // can exclude a lying server without quarantining the sender's split change.)
     for (hop_idx, hop) in expected_hops.iter().enumerate() {
         let slot_hex = hex::encode(hop.slot);
         let expected_finalized = crate::models::profile::FinalizedHopEntry {
@@ -853,35 +740,35 @@ pub(crate) fn detect_proven_chain_conflict(
         }
     }
 
-    if include_conflict_quorum && let Ok(committee) = manifest.committee() {
-        let threshold = usize::from(committee.threshold);
-        for (hop_idx, hop) in expected_hops.iter().enumerate() {
-            let mut conflict_pubs: std::collections::HashSet<LockPubKey> =
-                std::collections::HashSet::new();
-            let mut observed_child = hop.child_lock;
-            for r in verified_receipts {
-                if r.slot != hop.slot
-                    || excluded_pubs.contains(&r.lock_pub)
-                    || !committee.contains(&r.lock_pub)
-                    || r.retain_until_quarter != manifest.retain_until_quarter
-                    || !retention_covers(init_del_ms, r.retain_until_quarter)
-                {
-                    continue;
-                }
-                if r.kind == LockReceiptKind::ConflictSeen
-                    || r.child_lock != hop.child_lock
-                    || r.entry_hash != hop.expected_entry_hash
-                {
-                    if conflict_pubs.insert(r.lock_pub) {
-                        observed_child = r.child_lock;
-                    }
-                }
+    // 3. Trusted, non-excluded server conflict claims.
+    if !server_trusted || server_excluded {
+        return None;
+    }
+
+    for (hop_idx, hop) in expected_hops.iter().enumerate() {
+        for r in verified_receipts {
+            if r.lock_pub != server_pub
+                || r.slot != hop.slot
+                || r.retain_until_quarter != manifest.retain_until_quarter
+                || !retention_covers(init_del_ms, r.retain_until_quarter)
+                || !r.verify_signature()
+            {
+                continue;
             }
-            if conflict_pubs.len() >= threshold {
+            if r.kind == LockReceiptKind::FirstWrite
+                && (r.child_lock != hop.child_lock || r.entry_hash != hop.expected_entry_hash)
+            {
                 return Some((
                     hop_idx,
-                    observed_child,
-                    "quorum of conflict receipts detected on voucher slot".to_string(),
+                    r.child_lock,
+                    "competing FirstWrite receipt from trusted Sync Lock server".to_string(),
+                ));
+            }
+            if include_conflict_seen && r.kind == LockReceiptKind::ConflictSeen {
+                return Some((
+                    hop_idx,
+                    r.child_lock,
+                    "ConflictSeen reported by trusted Sync Lock server".to_string(),
                 ));
             }
         }

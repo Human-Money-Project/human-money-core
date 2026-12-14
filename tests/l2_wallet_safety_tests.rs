@@ -36,27 +36,12 @@ fn make_manifest() -> (
     let creator_mig = SigningKey::from_bytes(&[10; 32]);
     let _g_mig = SigningKey::from_bytes(&[11; 32]);
     let manifest = AnchorManifest {
-        threshold: 2,
-        servers: vec![
-            human_money_core::test_utils::signed_server_entry(
-                "https://s1.example/sync.php",
-                "https://s1.example/locks",
-                &s1,
-                s1.verifying_key().to_bytes(),
-            ),
-            human_money_core::test_utils::signed_server_entry(
-                "https://s2.example/sync.php",
-                "https://s2.example/locks",
-                &s2,
-                s2.verifying_key().to_bytes(),
-            ),
-            human_money_core::test_utils::signed_server_entry(
-                "https://s3.example/sync.php",
-                "https://s3.example/locks",
-                &s3,
-                s3.verifying_key().to_bytes(),
-            ),
-        ],
+        server: human_money_core::test_utils::signed_server_entry(
+            "https://s1.example/sync.php",
+            "https://s1.example/locks",
+            &s1,
+            s1.verifying_key().to_bytes(),
+        ),
         creator_root_pub: creator_mig.verifying_key().to_bytes(),
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: encode_quarter(2035, 4).unwrap(),
@@ -163,30 +148,26 @@ fn test_gateway_retry_preserves_identical_payload_and_handles_200_and_201() {
     ];
     let mut receipts = Vec::new();
     for hop in &expected_hops {
-        for sk in [&s1, &s2] {
-            let lp = sk.verifying_key().to_bytes();
-            let mut r = LockReceipt {
-                kind: LockReceiptKind::FirstWrite,
-                lock_pub: lp,
-                bucket: derive_bucket(&anchor_id, &lp),
-                slot: hop.slot,
-                child_lock: hop.child_lock,
-                entry_hash: hop.expected_entry_hash,
-                retain_until_quarter: manifest.retain_until_quarter,
-                write_seq: 1,
-                bucket_head: [0x11; 32],
-                recipient_nonce: nonce,
-                sig: [0; 64],
-            };
-            r.sig = sk.sign(&r.digest()).to_bytes();
-            receipts.push(r);
-        }
+        let sk = &s1;
+        let lp = sk.verifying_key().to_bytes();
+        let mut r = LockReceipt {
+            kind: LockReceiptKind::FirstWrite,
+            lock_pub: lp,
+            bucket: derive_bucket(&anchor_id, &lp),
+            slot: hop.slot,
+            child_lock: hop.child_lock,
+            entry_hash: hop.expected_entry_hash,
+            retain_until_quarter: manifest.retain_until_quarter,
+            write_seq: 1,
+            bucket_head: [0x11; 32],
+            recipient_nonce: nonce,
+            sig: [0; 64],
+        };
+        r.sig = sk.sign(&r.digest()).to_bytes();
+        receipts.push(r);
     }
-    let trusted = vec![
-        s1.verifying_key().to_bytes(),
-        s2.verifying_key().to_bytes(),
-        s3.verifying_key().to_bytes(),
-    ];
+    let trusted = vec![s1.verifying_key().to_bytes()];
+    let _ = (&s2, &s3);
     let guarantor_ids = [ACTORS.male_guarantor.identity.user_id.clone()];
     let verdict = evaluate_voucher_chain_checkout(
         &spent,
@@ -204,17 +185,20 @@ fn test_gateway_retry_preserves_identical_payload_and_handles_200_and_201() {
         },
     );
     match verdict {
-        L2ProcessingOutcome::Confirmed {
-            quorum_certificates,
-        } => {
-            assert_eq!(quorum_certificates.len(), 2);
-            assert_eq!(quorum_certificates[0].slot, entry1.slot);
-            assert_eq!(quorum_certificates[0].child_lock, entry1.child_lock);
-            assert_eq!(quorum_certificates[0].receipts.len(), 2);
-            assert_eq!(quorum_certificates[1].slot, hop0_slot);
-            assert_eq!(quorum_certificates[1].child_lock, hop0_child);
+        L2ProcessingOutcome::Confirmed { receipts } => {
+            assert_eq!(receipts.len(), 2);
+            assert!(
+                receipts
+                    .iter()
+                    .any(|r| r.slot == entry1.slot && r.child_lock == entry1.child_lock)
+            );
+            assert!(
+                receipts
+                    .iter()
+                    .any(|r| r.slot == hop0_slot && r.child_lock == hop0_child)
+            );
         }
-        other => panic!("Expected Confirmed outcome with 2-hop QCs, got: {other:?}"),
+        other => panic!("Expected Confirmed outcome with 2 hop receipts, got: {other:?}"),
     }
 }
 
@@ -286,7 +270,7 @@ fn test_wallet_backup_restore_reconciles_already_spent_voucher_via_status_query(
     let target = wallet
         .build_voucher_read_targets(&identity, &local_id, Some(&manifest))
         .expect("Build Sync Lock static read targets");
-    assert_eq!(target.server_paths.len(), 3);
+    assert!(!target.rel_path.is_empty());
 
     // Remote spend occurred after backup snapshot
     let mut remote_wallet = wallet.clone();
@@ -484,7 +468,7 @@ fn test_incoming_bundle_same_revision_does_not_overwrite_cached_manifest() {
 
     // 1) Unsigned URL tamper fails manifest validation cleanly (#7b)
     let mut unsigned_tamper = manifest.clone();
-    unsigned_tamper.servers[0].read_url = "https://evil-404.example/locks".into();
+    unsigned_tamper.server.read_url = "https://evil-404.example/locks".into();
     assert_eq!(
         unsigned_tamper.anchor_id(),
         Err("invalid server locator_sig delegation signature")
@@ -492,18 +476,18 @@ fn test_incoming_bundle_same_revision_does_not_overwrite_cached_manifest() {
 
     // 2) Signed older relocation at same revision must NOT downgrade Bob's fresher cached manifest URLs
     let mut stale_signed_manifest = manifest.clone();
-    let older_ia = manifest.servers[0].locator_issued_at - 10;
+    let older_ia = manifest.server.locator_issued_at - 10;
     let s1_lp = s1.verifying_key().to_bytes();
     let stale_msg = humoco_proto::format_lock_delegate_message(
         &s1_lp,
         &s1_lp,
-        &stale_signed_manifest.servers[0].write_url,
+        &stale_signed_manifest.server.write_url,
         "https://stale-older.example/locks",
         older_ia,
     );
-    stale_signed_manifest.servers[0].read_url = "https://stale-older.example/locks".into();
-    stale_signed_manifest.servers[0].locator_issued_at = older_ia;
-    stale_signed_manifest.servers[0].locator_sig =
+    stale_signed_manifest.server.read_url = "https://stale-older.example/locks".into();
+    stale_signed_manifest.server.locator_issued_at = older_ia;
+    stale_signed_manifest.server.locator_sig =
         ed25519_dalek::Signer::sign(&s1, stale_msg.as_bytes()).to_bytes();
     assert_eq!(stale_signed_manifest.anchor_id().unwrap(), anchor_id);
     alice_wallet
@@ -544,7 +528,9 @@ fn test_incoming_bundle_same_revision_does_not_overwrite_cached_manifest() {
         .unwrap();
 
     assert_eq!(
-        bob_wallet.profile.l2_anchor_manifests[&anchor_hex].servers[0].read_url,
+        bob_wallet.profile.l2_anchor_manifests[&anchor_hex]
+            .server
+            .read_url,
         "https://s1.example/locks",
         "incoming bundle at same revision must never overwrite cached manifest URLs"
     );

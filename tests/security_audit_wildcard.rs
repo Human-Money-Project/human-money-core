@@ -464,31 +464,37 @@ fn audit_00_wildcard_07_state_merge_must_not_preserve_attacker_l2_anchor_over_ho
 // =============================================================================
 
 #[test]
-fn audit_00_wildcard_32_multi_node_quorum_must_not_collapse_syncd_and_leap() {
+fn audit_00_wildcard_32_single_server_checkout_verdicts_distinct() {
     use ed25519_dalek::{Signer, SigningKey};
     use humoco_proto::{
-        CheckoutVerdict, LockCommittee, LockReceipt, LockReceiptKind, derive_bucket,
+        AnchorManifest, CheckoutVerdict, LockReceipt, LockReceiptKind, derive_bucket,
         evaluate_checkout,
     };
 
-    let sks: Vec<SigningKey> = (1..=5).map(|i| SigningKey::from_bytes(&[i; 32])).collect();
-    let members: Vec<[u8; 32]> = sks.iter().map(|s| s.verifying_key().to_bytes()).collect();
-    let committee = LockCommittee {
-        members: members.clone(),
-        threshold: 3, // N=5, Q=3 => needed_trusted = 5 - 3 + 1 = 3
+    let sk = SigningKey::from_bytes(&[1; 32]);
+    let lock_pub = sk.verifying_key().to_bytes();
+    let manifest = AnchorManifest {
+        server: human_money_core::test_utils::signed_server_entry(
+            "https://s1.example/sync.php",
+            "https://s1.example/locks",
+            &sk,
+            lock_pub,
+        ),
+        creator_root_pub: SigningKey::from_bytes(&[9; 32]).verifying_key().to_bytes(),
+        issued_at_ms: 1_760_000_000_000,
+        retain_until_quarter: 8159,
     };
-    let anchor_id = [0x11; 32];
+    let anchor_id = manifest.anchor_id().unwrap();
     let slot = [0x22; 32];
     let child_a = [0x33; 32];
     let child_b = [0x44; 32];
     let nonce = [0x55; 32];
 
-    let sign = |sk: &SigningKey, child: [u8; 32]| {
-        let lp = sk.verifying_key().to_bytes();
+    let sign = |child: [u8; 32]| {
         let mut r = LockReceipt {
             kind: LockReceiptKind::FirstWrite,
-            lock_pub: lp,
-            bucket: derive_bucket(&anchor_id, &lp),
+            lock_pub,
+            bucket: derive_bucket(&anchor_id, &lock_pub),
             slot,
             child_lock: child,
             entry_hash: [0x77; 32],
@@ -502,21 +508,49 @@ fn audit_00_wildcard_32_multi_node_quorum_must_not_collapse_syncd_and_leap() {
         r
     };
 
-    // 2 receipts for child_a + 1 for child_b -> MUST be Red (conflict), never Green!
-    let mixed = vec![
-        sign(&sks[0], child_a),
-        sign(&sks[1], child_a),
-        sign(&sks[2], child_b),
-    ];
     let eh = [0x77; 32];
-    let verdict = evaluate_checkout(&committee, &slot, &child_a, &eh, &mixed, &members);
-    assert_eq!(verdict, CheckoutVerdict::Red);
-
-    // Only 2/5 receipts for child_a (threshold = 3) -> MUST be Yellow, never Green!
-    let partial = vec![sign(&sks[0], child_a), sign(&sks[1], child_a)];
+    let init_deletable_at_ms = 1_760_000_000_000;
     assert_eq!(
-        evaluate_checkout(&committee, &slot, &child_a, &eh, &partial, &members),
+        evaluate_checkout(
+            &lock_pub,
+            &anchor_id,
+            &slot,
+            &child_a,
+            &eh,
+            init_deletable_at_ms,
+            manifest.retain_until_quarter,
+            &[sign(child_b)],
+            true,
+        ),
+        CheckoutVerdict::Red
+    );
+    assert_eq!(
+        evaluate_checkout(
+            &lock_pub,
+            &anchor_id,
+            &slot,
+            &child_a,
+            &eh,
+            init_deletable_at_ms,
+            manifest.retain_until_quarter,
+            &[],
+            true,
+        ),
         CheckoutVerdict::Yellow
+    );
+    assert_eq!(
+        evaluate_checkout(
+            &lock_pub,
+            &anchor_id,
+            &slot,
+            &child_a,
+            &eh,
+            init_deletable_at_ms,
+            manifest.retain_until_quarter,
+            &[sign(child_a)],
+            true,
+        ),
+        CheckoutVerdict::Green
     );
 }
 
@@ -1485,13 +1519,12 @@ fn audit_00_wildcard_43_l2_ephemeral_must_be_random() {
     let s1 = s1_sk.verifying_key().to_bytes();
     let creator_mig_sk = SigningKey::from_bytes(&[22; 32]);
     let manifest = AnchorManifest {
-        threshold: 1,
-        servers: vec![human_money_core::test_utils::signed_server_entry(
+        server: human_money_core::test_utils::signed_server_entry(
             "https://s1.example/sync.php",
             "https://s1.example/locks",
             &s1_sk,
             s1,
-        )],
+        ),
         creator_root_pub: creator_mig_sk.verifying_key().to_bytes(),
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: encode_quarter(2035, 4).unwrap(),

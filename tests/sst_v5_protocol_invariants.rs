@@ -226,13 +226,12 @@ fn setup_l2_committee_for_alice(
     let retain_q = encode_quarter(2035, 4).unwrap();
 
     let manifest = AnchorManifest {
-        threshold: 1,
-        servers: vec![human_money_core::test_utils::signed_server_entry(
+        server: human_money_core::test_utils::signed_server_entry(
             "https://l2.invalid/sync.php",
             "https://l2.invalid/humoco_sync_data",
             &admin_sk,
             lock_sk.verifying_key().to_bytes(),
-        )],
+        ),
         creator_root_pub: creator_mig_pub,
         issued_at_ms: now_secs * 1000,
         retain_until_quarter: retain_q,
@@ -808,10 +807,10 @@ fn test_v5_honest_l2_send_removes_spent_input_produces_byte_identical_entries_an
     }
     let nonce_a = [0x11u8; 32];
     let reqs_1 = alice_svc
-        .build_intent_committee_requests(&local_id, &nonce_a, &HashMap::new(), false)
+        .build_intent_lock_requests(&local_id, &nonce_a, None, false)
         .expect("reqs_1");
     let reqs_2 = alice_svc
-        .build_intent_committee_requests(&local_id, &nonce_a, &HashMap::new(), false)
+        .build_intent_lock_requests(&local_id, &nonce_a, None, false)
         .expect("reqs_2");
     assert_eq!(reqs_1.len(), reqs_2.len());
     assert_eq!(

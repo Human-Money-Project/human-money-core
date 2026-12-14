@@ -666,33 +666,18 @@ mod s07_s13_open_points_regressions {
         let layer2_anchor = if with_anchor {
             let retain_q = encode_quarter(2035, 4).unwrap();
             let manifest = AnchorManifest {
-                threshold: 2,
-                servers: vec![
-                    human_money_core::test_utils::signed_server_entry(
-                        "https://s1.example/sync.php",
-                        "https://s1.example/locks",
-                        &keys[0],
-                        keys[0].verifying_key().to_bytes(),
-                    ),
-                    human_money_core::test_utils::signed_server_entry(
-                        "https://s2.example/sync.php",
-                        "https://s2.example/locks",
-                        &keys[1],
-                        keys[1].verifying_key().to_bytes(),
-                    ),
-                    human_money_core::test_utils::signed_server_entry(
-                        "https://s3.example/sync.php",
-                        "https://s3.example/locks",
-                        &keys[2],
-                        keys[2].verifying_key().to_bytes(),
-                    ),
-                ],
+                server: human_money_core::test_utils::signed_server_entry(
+                    "https://s1.example/sync.php",
+                    "https://s1.example/locks",
+                    &keys[0],
+                    keys[0].verifying_key().to_bytes(),
+                ),
                 creator_root_pub: cmig.verifying_key().to_bytes(),
                 issued_at_ms: 1_760_000_000_000,
                 retain_until_quarter: retain_q,
             };
             let anchor_id = manifest.anchor_id().unwrap();
-            let tickets: Vec<GenesisTicket> = keys
+            let tickets: Vec<GenesisTicket> = keys[..1]
                 .iter()
                 .map(|sk| {
                     let mut t = GenesisTicket {
@@ -1076,8 +1061,14 @@ mod s07_s13_open_points_regressions {
                     anchor_id: [1u8; 32],
                     entries: vec![],
                     manifest: AnchorManifest {
-                        threshold: 1,
-                        servers: vec![],
+                        server: human_money_core::humoco_proto::ServerEntry {
+                            admin_pub: [0u8; 32],
+                            lock_pub: [0u8; 32],
+                            write_url: "https://dummy.invalid/sync.php".into(),
+                            read_url: "https://dummy.invalid/locks".into(),
+                            locator_issued_at: 0,
+                            locator_sig: [0u8; 64],
+                        },
                         creator_root_pub: [0u8; 32],
                         issued_at_ms: 0,
                         retain_until_quarter: 0,

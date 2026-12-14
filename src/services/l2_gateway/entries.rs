@@ -192,88 +192,73 @@ pub fn build_voucher_lock_batch(
     Ok(entries)
 }
 
-/// Validates and merges distinct `FirstWrite` server receipts into `target` `QuorumCertificate`s
-/// per `(slot, child_lock, manifest_revision)` up to `committee.members.len()`.
-/// Promotes any group reaching `>= committee.threshold` into a verified `QuorumCertificate`
-/// (capped at `max_certs`).
-pub fn merge_quorum_certificates(
-    target: &mut Vec<QuorumCertificate>,
+/// Validates and merges distinct `FirstWrite` receipts from `manifest.server` into `target`
+/// (one verified `FirstWrite` receipt per `slot`, capped at `max_receipts`).
+/// Fails with `SecurityViolation` without mutating `target` on conflicting receipts (server equivocation).
+pub fn merge_lock_receipts(
+    target: &mut Vec<LockReceipt>,
     incoming_receipts: &[LockReceipt],
     manifest: &AnchorManifest,
     anchor_id: &[u8; 32],
     allowed_slots: Option<&std::collections::HashSet<[u8; 32]>>,
-    max_certs: usize,
+    max_receipts: usize,
 ) -> Result<bool, VoucherCoreError> {
-    merge_quorum_certificates_inner(
+    merge_lock_receipts_inner(
         target,
         incoming_receipts,
         manifest,
         anchor_id,
         allowed_slots,
-        max_certs,
+        max_receipts,
         true,
     )
 }
 
-/// Merges receipts already verified as part of `QuorumCertificate::verify_for_manifest`,
-/// avoiding redundant Ed25519 verifications across callers.
-pub(crate) fn merge_preverified_quorum_certificates(
-    target: &mut Vec<QuorumCertificate>,
-    incoming_qcs: &[QuorumCertificate],
-    manifest: &AnchorManifest,
-    anchor_id: &[u8; 32],
-    allowed_slots: Option<&std::collections::HashSet<[u8; 32]>>,
-    max_certs: usize,
-) -> Result<bool, VoucherCoreError> {
-    let mut receipts_to_merge: Vec<LockReceipt> = Vec::new();
-    for qc in incoming_qcs {
-        if let Some(slots) = allowed_slots
-            && !slots.contains(&qc.slot)
-        {
-            continue;
-        }
-        receipts_to_merge.extend(qc.receipts.iter().cloned());
-    }
-    if receipts_to_merge.is_empty() {
-        return Ok(false);
-    }
-    merge_quorum_certificates_inner(
-        target,
-        &receipts_to_merge,
-        manifest,
-        anchor_id,
-        allowed_slots,
-        max_certs,
-        false,
-    )
-}
-
-fn merge_quorum_certificates_inner(
-    target: &mut Vec<QuorumCertificate>,
+/// Validates receipts against `manifest` (verifying signatures and bucket binding) and merges
+/// matching `FirstWrite` receipts cleanly into `target`.
+pub(crate) fn merge_preverified_lock_receipts(
+    target: &mut Vec<LockReceipt>,
     incoming_receipts: &[LockReceipt],
     manifest: &AnchorManifest,
     anchor_id: &[u8; 32],
     allowed_slots: Option<&std::collections::HashSet<[u8; 32]>>,
-    max_certs: usize,
+    max_receipts: usize,
+) -> Result<bool, VoucherCoreError> {
+    merge_lock_receipts_inner(
+        target,
+        incoming_receipts,
+        manifest,
+        anchor_id,
+        allowed_slots,
+        max_receipts,
+        false,
+    )
+}
+
+fn merge_lock_receipts_inner(
+    target: &mut Vec<LockReceipt>,
+    incoming_receipts: &[LockReceipt],
+    manifest: &AnchorManifest,
+    anchor_id: &[u8; 32],
+    allowed_slots: Option<&std::collections::HashSet<[u8; 32]>>,
+    max_receipts: usize,
     verify_receipt_sigs: bool,
 ) -> Result<bool, VoucherCoreError> {
     manifest.verify_anchor_id(anchor_id).map_err(invalid_l2)?;
     if humoco_proto::decode_quarter(manifest.retain_until_quarter).is_err() {
         return Err(invalid_l2("invalid retain_until_quarter in AnchorManifest"));
     }
-    let committee = manifest.committee().map_err(invalid_l2)?;
-    committee.validate().map_err(invalid_l2)?;
-    let threshold = usize::from(committee.threshold);
-    let mut changed = false;
+    let expected_lock_pub = manifest.server.lock_pub;
+    let expected_bucket = derive_bucket(anchor_id, &expected_lock_pub);
 
-    type QcMergeGroupKey = ([u8; 32], [u8; 32], [u8; 32]);
-    let mut grouped: BTreeMap<QcMergeGroupKey, Vec<LockReceipt>> = BTreeMap::new();
+    let mut candidate_by_slot: BTreeMap<[u8; 32], LockReceipt> = BTreeMap::new();
     for r in incoming_receipts {
         if r.kind != LockReceiptKind::FirstWrite
             || r.write_seq == 0
             || r.recipient_nonce == [0u8; 32]
             || r.retain_until_quarter != manifest.retain_until_quarter
-            || r.bucket != derive_bucket(anchor_id, &r.lock_pub)
+            || r.lock_pub != expected_lock_pub
+            || r.bucket != expected_bucket
         {
             continue;
         }
@@ -282,171 +267,58 @@ fn merge_quorum_certificates_inner(
         {
             continue;
         }
-        grouped
-            .entry((r.slot, r.child_lock, r.entry_hash))
-            .or_default()
-            .push(r.clone());
-    }
-
-    // Per-server equivocation exclusion: exclude any server that signed conflicting FirstWrite
-    // claims on the same slot rather than aborting the whole QC, while still failing BEFORE
-    // mutating `target` if competing quorums (`quorum_groups > 1`) exist.
-    let mut receipts_by_slot: BTreeMap<[u8; 32], Vec<LockReceipt>> = BTreeMap::new();
-    let mut verified_groups: Vec<(QcMergeGroupKey, Vec<LockReceipt>)> =
-        Vec::with_capacity(grouped.len());
-    for ((slot, child_lock, entry_hash), rs) in grouped {
-        let mut valid_rs: Vec<LockReceipt> = Vec::new();
-        let mut seen_pubs = std::collections::HashSet::new();
-        for r in rs {
-            if !committee.contains(&r.lock_pub) || (verify_receipt_sigs && !r.verify_signature()) {
-                continue;
-            }
-            if !seen_pubs.insert(r.lock_pub) {
-                continue;
-            }
-            valid_rs.push(r);
-        }
-        if valid_rs.is_empty() {
+        if verify_receipt_sigs && !r.verify_signature() {
             continue;
         }
-        receipts_by_slot
-            .entry(slot)
-            .or_default()
-            .extend(valid_rs.iter().cloned());
-        verified_groups.push(((slot, child_lock, entry_hash), valid_rs));
-    }
-    let mut excluded_by_slot: std::collections::HashSet<([u8; 32], LockPubKey)> =
-        std::collections::HashSet::new();
-    for (slot, mut combined) in receipts_by_slot {
-        for existing_qc in target.iter() {
-            if existing_qc.slot == slot {
-                combined.extend(existing_qc.receipts.iter().cloned());
+        if let Some(prev) = candidate_by_slot.get(&r.slot) {
+            if prev.child_lock != r.child_lock || prev.entry_hash != r.entry_hash {
+                return Err(VoucherCoreError::Validation(
+                    crate::error::ValidationError::SecurityViolation(format!(
+                        "Conflicting L2 lock receipts (server equivocation) on slot {}",
+                        hex::encode(r.slot),
+                    )),
+                ));
             }
+            continue;
         }
-        for eq_pub in detect_all_equivocations(&combined) {
-            excluded_by_slot.insert((slot, eq_pub));
-        }
-        let mut by_branch: std::collections::HashMap<
-            ([u8; 32], [u8; 32]),
-            std::collections::HashSet<LockPubKey>,
-        > = std::collections::HashMap::new();
-        for r in &combined {
-            by_branch
-                .entry((r.child_lock, r.entry_hash))
-                .or_default()
-                .insert(r.lock_pub);
-        }
-        let quorum_groups = by_branch
-            .values()
-            .filter(|pubs| pubs.len() >= threshold)
-            .count();
-        if quorum_groups > 1 {
+        candidate_by_slot.insert(r.slot, r.clone());
+    }
+
+    if candidate_by_slot.is_empty() {
+        return Ok(false);
+    }
+
+    // Check against already-stored receipts BEFORE mutating `target`.
+    for (slot, candidate) in &candidate_by_slot {
+        if let Some(existing) = target
+            .iter()
+            .find(|r| r.slot == *slot && r.lock_pub == expected_lock_pub)
+            && (existing.child_lock != candidate.child_lock
+                || existing.entry_hash != candidate.entry_hash)
+        {
             return Err(VoucherCoreError::Validation(
                 crate::error::ValidationError::SecurityViolation(format!(
-                    "Conflicting L2 quorum certificates on slot {}",
+                    "Conflicting L2 lock receipt (server equivocation) on slot {}",
                     hex::encode(slot),
                 )),
             ));
         }
     }
-    for ((slot, _, _), rs) in &mut verified_groups {
-        rs.retain(|r| !excluded_by_slot.contains(&(*slot, r.lock_pub)));
-    }
-    verified_groups.retain(|(_, rs)| !rs.is_empty());
 
-    // Strip excluded equivocating server receipts symmetrically from existing `target` QCs.
-    if !excluded_by_slot.is_empty() {
-        for existing_qc in target.iter_mut() {
-            let before_len = existing_qc.receipts.len();
-            existing_qc
-                .receipts
-                .retain(|r| !excluded_by_slot.contains(&(existing_qc.slot, r.lock_pub)));
-            if existing_qc.receipts.len() != before_len {
-                changed = true;
-            }
-        }
-        target.retain(|qc| qc.receipts.len() >= threshold);
-    }
-
-    for ((slot, child_lock, entry_hash), valid_rs) in verified_groups {
-        if let Some(existing_idx) = target
+    let mut changed = false;
+    for (slot, candidate) in candidate_by_slot {
+        if target
             .iter()
-            .position(|qc| qc.slot == slot && qc.child_lock == child_lock)
+            .any(|r| r.slot == slot && r.lock_pub == expected_lock_pub)
         {
-            let existing_eh = target[existing_idx].receipts.first().map(|r| r.entry_hash);
-            if existing_eh == Some(entry_hash) {
-                let mut existing_pubs: std::collections::HashSet<LockPubKey> = target[existing_idx]
-                    .receipts
-                    .iter()
-                    .map(|r| r.lock_pub)
-                    .collect();
-                for r in valid_rs {
-                    if target[existing_idx].receipts.len() >= committee.members.len() {
-                        break;
-                    }
-                    if existing_pubs.insert(r.lock_pub) {
-                        target[existing_idx].receipts.push(r);
-                        changed = true;
-                    }
-                }
-            } else if valid_rs.len() >= threshold {
-                return Err(VoucherCoreError::Validation(
-                    crate::error::ValidationError::SecurityViolation(format!(
-                        "Conflicting L2 entry_hash quorum on slot {}",
-                        hex::encode(slot),
-                    )),
-                ));
-            } else {
-                log::warn!(
-                    "merge_quorum_certificates: ignoring sub-quorum receipt with mismatched entry_hash on slot {:?}",
-                    hex::encode(slot),
-                );
-            }
-        } else if valid_rs.len() >= threshold && target.len() < max_certs {
-            target.push(QuorumCertificate {
-                slot,
-                child_lock,
-                receipts: valid_rs,
-            });
-            changed = true;
+            continue;
         }
+        if target.len() >= max_receipts {
+            break;
+        }
+        target.push(candidate);
+        changed = true;
     }
 
     Ok(changed)
-}
-
-/// Validates verified `QuorumCertificate`s against `manifest` and merges their `FirstWrite`
-/// receipts cleanly into `target` (never dropping extra server receipts for an existing slot).
-pub fn merge_existing_quorum_certificates(
-    target: &mut Vec<QuorumCertificate>,
-    incoming_qcs: &[QuorumCertificate],
-    manifest: &AnchorManifest,
-    anchor_id: &[u8; 32],
-    allowed_slots: Option<&std::collections::HashSet<[u8; 32]>>,
-    max_certs: usize,
-) -> Result<bool, VoucherCoreError> {
-    let mut receipts_to_merge: Vec<LockReceipt> = Vec::new();
-    for qc in incoming_qcs {
-        if let Some(slots) = allowed_slots
-            && !slots.contains(&qc.slot)
-        {
-            continue;
-        }
-        if qc.verify_against_manifest(manifest, anchor_id).is_err() {
-            continue;
-        }
-        receipts_to_merge.extend(qc.receipts.iter().cloned());
-    }
-    if receipts_to_merge.is_empty() {
-        return Ok(false);
-    }
-    merge_quorum_certificates_inner(
-        target,
-        &receipts_to_merge,
-        manifest,
-        anchor_id,
-        allowed_slots,
-        max_certs,
-        false,
-    )
 }

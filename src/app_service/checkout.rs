@@ -16,14 +16,14 @@ use std::collections::HashMap;
 const MAX_ACTIVE_CHECKOUT_PURCHASES: usize = 256;
 const CHECKOUT_CHALLENGE_TTL_MS: u64 = 30_000;
 
-/// Single wave of per-server `SyncLockBatchRequest` payloads (each bounded to `<= 64` entries).
-pub type CheckoutRequestWave = Vec<(ServerEntry, SyncLockBatchRequest)>;
+/// Single wave of `SyncLockBatchRequest` payload for the pinned Sync Lock server (bounded to `<= 64` entries).
+pub type CheckoutRequestWave = (ServerEntry, SyncLockBatchRequest);
 
 struct PreparedCheckoutEntries {
     context: CheckoutChallengeContext,
     genesis_tickets: Vec<humoco_proto::GenesisTicket>,
     entries: Vec<humoco_proto::LockEntry>,
-    merged_qcs: Vec<humoco_proto::QuorumCertificate>,
+    merged_receipts: Vec<humoco_proto::LockReceipt>,
 }
 
 /// Authoritative recipient-owned Sync Lock challenge context (`CORE-020`).
@@ -116,7 +116,7 @@ fn completed_checkout_completion(purchase_id: &str) -> CheckoutCompletion {
         newly_committed: false,
         verdict: CheckoutReleaseVerdict::new(
             L2ProcessingOutcome::Confirmed {
-                quorum_certificates: Vec::new(),
+                receipts: Vec::new(),
             },
             false,
         )
@@ -411,12 +411,18 @@ impl AppService {
                     ));
                 }
 
-                // Validate every QuorumCertificate in the bundle against at least one voucher's anchor manifest.
-                for qc in &bundle.quorum_certificates {
+                // Validate every LockReceipt in the bundle against at least one voucher's anchor manifest.
+                for r in &bundle.lock_receipts {
                     if !manifests_by_anchor.iter().any(|(aid, manifest)| {
-                        qc.verify_against_manifest(manifest, aid).is_ok()
+                        r.kind == humoco_proto::LockReceiptKind::FirstWrite
+                            && r.lock_pub == manifest.server.lock_pub
+                            && r.bucket == humoco_proto::derive_bucket(aid, &r.lock_pub)
+                            && r.retain_until_quarter == manifest.retain_until_quarter
+                            && r.write_seq > 0
+                            && r.recipient_nonce != [0u8; 32]
+                            && r.verify_signature()
                     }) {
-                        return Err(invalid("QuorumCertificate invalid for declared committee"));
+                        return Err(invalid("LockReceipt invalid for declared Sync Lock server"));
                     }
                 }
 
@@ -615,14 +621,14 @@ impl AppService {
                 context,
                 genesis_tickets: sidecars.genesis_tickets,
                 entries,
-                merged_qcs: sidecars.quorum_certificates,
+                merged_receipts: sidecars.lock_receipts,
             });
         }
         Ok(out)
     }
 
-    /// Prepares per-server `SyncLockBatchRequest` payloads (starting at hop 0 for lagging servers
-    /// or `m` when confirmed via verified ancestor QCs) bound to `CheckoutChallengeContext`.
+    /// Prepares `SyncLockBatchRequest` payloads (starting at hop 0 or earliest unconfirmed hop)
+    /// bound to `CheckoutChallengeContext`.
     pub fn prepare_checkout_requests(
         &mut self,
         purchase_id: &str,
@@ -651,10 +657,10 @@ impl AppService {
                 "lock batch exceeds MAX_SYNC_LOCK_ENTRIES_PER_REQUEST (64); chunk via prepare_checkout_request_chunks",
             ));
         }
-        Ok((context, waves.into_iter().next().unwrap_or_default()))
+        Ok((context, waves))
     }
 
-    /// Prepares sequential `<= 64`-entry `SyncLockBatchRequest` waves per server for deep offline
+    /// Prepares sequential `<= 64`-entry `SyncLockBatchRequest` waves for deep offline
     /// chains exceeding one single HTTP batch packet (`SPEC.md` §6.6).
     pub fn prepare_checkout_request_chunks(
         &mut self,
@@ -678,14 +684,15 @@ impl AppService {
             ));
         }
         let prepared = prepared_list.into_iter().next().expect("len checked == 1");
-        let waves = l2_gateway::build_per_server_chunked_batch_requests(
+        let known_head = known_head_receipts.get(&prepared.context.manifest.server.lock_pub);
+        let waves = l2_gateway::build_chunked_batch_requests(
             &prepared.context.anchor_id,
             &prepared.context.manifest,
             &prepared.genesis_tickets,
             &prepared.entries,
             &prepared.context.recipient_nonce,
-            known_head_receipts,
-            &prepared.merged_qcs,
+            known_head,
+            &prepared.merged_receipts,
             &[],
             false,
             0,
@@ -717,14 +724,15 @@ impl AppService {
             let known_heads = known_head_receipts_by_anchor
                 .get(&prepared.context.anchor_id)
                 .unwrap_or(&empty_heads);
-            let waves = l2_gateway::build_per_server_chunked_batch_requests(
+            let known_head = known_heads.get(&prepared.context.manifest.server.lock_pub);
+            let waves = l2_gateway::build_chunked_batch_requests(
                 &prepared.context.anchor_id,
                 &prepared.context.manifest,
                 &prepared.genesis_tickets,
                 &prepared.entries,
                 &prepared.context.recipient_nonce,
-                known_heads,
-                &prepared.merged_qcs,
+                known_head,
+                &prepared.merged_receipts,
                 &[],
                 false,
                 0,
@@ -942,7 +950,7 @@ impl AppService {
                     return TransactionOutcome::Abort((
                         false,
                         L2ProcessingOutcome::Confirmed {
-                            quorum_certificates: Vec::new(),
+                            receipts: Vec::new(),
                         },
                     ));
                 }
@@ -950,8 +958,8 @@ impl AppService {
                     return TransactionOutcome::Rollback(invalid("purchase challenge expired"));
                 }
 
-                let mut all_new_qcs = Vec::new();
-                let mut new_qcs_by_tip: HashMap<String, Vec<humoco_proto::QuorumCertificate>> =
+                let mut all_new_receipts = Vec::new();
+                let mut new_receipts_by_tip: HashMap<String, Vec<humoco_proto::LockReceipt>> =
                     HashMap::with_capacity(purchase.contexts.len());
                 let mut extra_finalized: std::collections::BTreeMap<
                     String,
@@ -987,9 +995,7 @@ impl AppService {
                             Some(&wallet.profile),
                         );
                         anchor_receipts.extend(sc.all_slot_receipts);
-                        for qc in sc.quorum_certificates {
-                            anchor_receipts.extend(qc.receipts);
-                        }
+                        anchor_receipts.extend(sc.lock_receipts);
                     }
                 }
                 let excluded_by_anchor: HashMap<[u8; 32], std::collections::HashSet<humoco_proto::LockPubKey>> =
@@ -1034,9 +1040,9 @@ impl AppService {
                         &bundle,
                         Some(&wallet.profile),
                     );
-                    if sidecars.dual_qc_conflict_detected {
+                    if sidecars.equivocation_detected {
                         return TransactionOutcome::Rollback(invalid(
-                            "conflicting L2 quorum certificates detected in voucher sidecars",
+                            "conflicting L2 lock receipts detected in voucher sidecars",
                         ));
                     }
                     let expected_hops = match l2_gateway::compute_voucher_expected_hop_locks(
@@ -1064,9 +1070,7 @@ impl AppService {
                         .cloned()
                         .collect();
                     eval_receipts.extend(sidecars.all_slot_receipts);
-                    for qc in sidecars.quorum_certificates {
-                        eval_receipts.extend(qc.receipts);
-                    }
+                    eval_receipts.extend(sidecars.lock_receipts);
 
                     let init_t_id = voucher_for_eval
                         .transactions
@@ -1093,10 +1097,8 @@ impl AppService {
                         policy,
                         excluded_by_anchor.get(&ctx.anchor_id),
                     );
-                    let new_qcs = match eval_outcome {
-                        L2ProcessingOutcome::Confirmed {
-                            quorum_certificates,
-                        } => quorum_certificates,
+                    let new_receipts = match eval_outcome {
+                        L2ProcessingOutcome::Confirmed { receipts } => receipts,
                         L2ProcessingOutcome::Yellow { reason }
                         | L2ProcessingOutcome::Quarantined { reason } => {
                             return TransactionOutcome::Rollback(invalid(&reason));
@@ -1107,8 +1109,8 @@ impl AppService {
                             ));
                         }
                     };
-                    all_new_qcs.extend(new_qcs.clone());
-                    new_qcs_by_tip.insert(tip_tid, new_qcs);
+                    all_new_receipts.extend(new_receipts.clone());
+                    new_receipts_by_tip.insert(tip_tid, new_receipts);
                     if let Some(init_t_id) = init_t_id {
                         let hop_map = l2_gateway::expected_hops_to_finalized_map(&expected_hops);
                         if !hop_map.is_empty() {
@@ -1135,7 +1137,7 @@ impl AppService {
                     epoch_start_time.as_deref(),
                     epoch,
                     force_accept_tolerance_bundle,
-                    &all_new_qcs,
+                    &all_new_receipts,
                     (!extra_finalized.is_empty()).then_some(&extra_finalized),
                     &[],
                 ) {
@@ -1191,13 +1193,13 @@ impl AppService {
                     return TransactionOutcome::Rollback(e);
                 }
 
-                type QcMergeItem = (
+                type ReceiptMergeItem = (
                     String,
                     AnchorManifest,
                     [u8; 32],
-                    Vec<humoco_proto::QuorumCertificate>,
+                    Vec<humoco_proto::LockReceipt>,
                 );
-                let mut qc_merges: Vec<QcMergeItem> = Vec::new();
+                let mut receipt_merges: Vec<ReceiptMergeItem> = Vec::new();
                 for imported_id in &outcome.involved_vouchers {
                     let Some(voucher_instance) = wallet.voucher_store.vouchers.get(imported_id)
                     else {
@@ -1228,22 +1230,23 @@ impl AppService {
                         && let Some(tip_tid) = tip_tid_opt
                         && let Some(ctx) = context_by_tip.get(tip_tid)
                     {
-                        let voucher_qcs =
-                            new_qcs_by_tip.get(tip_tid).cloned().unwrap_or_default();
-                        qc_merges.push((
+                        let voucher_receipts =
+                            new_receipts_by_tip.get(tip_tid).cloned().unwrap_or_default();
+                        receipt_merges.push((
                             init_tx.t_id.clone(),
                             ctx.manifest.clone(),
                             ctx.anchor_id,
-                            voucher_qcs,
+                            voucher_receipts,
                         ));
                     }
                 }
-                for (init_t_id, manifest, anchor_id, voucher_qcs) in qc_merges {
-                    if let Err(err) = wallet.merge_and_prune_l2_qcs(
+                for (init_t_id, manifest, anchor_id, voucher_receipts) in receipt_merges {
+                    if let Err(err) = wallet.merge_and_prune_l2_receipts(
                         &init_t_id,
-                        &voucher_qcs,
+                        &voucher_receipts,
                         &manifest,
                         &anchor_id,
+                        None,
                     ) {
                         return TransactionOutcome::Rollback(err);
                     }
@@ -1259,7 +1262,7 @@ impl AppService {
                 }
 
                 let final_outcome = L2ProcessingOutcome::Confirmed {
-                    quorum_certificates: all_new_qcs,
+                    receipts: all_new_receipts,
                 };
                 match build_companions(&outcome, wallet) {
                     Ok(companions) if companions.is_empty() => {
@@ -1389,50 +1392,29 @@ mod tests {
             SigningKey::from_bytes(&[33; 32]),
         ];
         let creator_mig_sk = SigningKey::from_bytes(&[41; 32]);
-        let _g_mig_sk = SigningKey::from_bytes(&[42; 32]);
         let retain_q = encode_quarter(2035, 4).unwrap();
         let manifest = AnchorManifest {
-            threshold: 2,
-            servers: vec![
-                crate::test_utils::signed_server_entry(
-                    "https://s1.example/sync.php",
-                    "https://s1.example/locks",
-                    &server_keys[0],
-                    server_keys[0].verifying_key().to_bytes(),
-                ),
-                crate::test_utils::signed_server_entry(
-                    "https://s2.example/sync.php",
-                    "https://s2.example/locks",
-                    &server_keys[1],
-                    server_keys[1].verifying_key().to_bytes(),
-                ),
-                crate::test_utils::signed_server_entry(
-                    "https://s3.example/sync.php",
-                    "https://s3.example/locks",
-                    &server_keys[2],
-                    server_keys[2].verifying_key().to_bytes(),
-                ),
-            ],
+            server: crate::test_utils::signed_server_entry(
+                "https://s1.example/sync.php",
+                "https://s1.example/locks",
+                &server_keys[0],
+                server_keys[0].verifying_key().to_bytes(),
+            ),
             creator_root_pub: creator_mig_sk.verifying_key().to_bytes(),
             issued_at_ms: 1_760_000_000_000,
             retain_until_quarter: retain_q,
         };
         let anchor_id = manifest.anchor_id().unwrap();
-        let tickets: Vec<GenesisTicket> = server_keys
-            .iter()
-            .map(|sk| {
-                let mut t = GenesisTicket {
-                    anchor_id,
-                    retain_until_quarter: retain_q,
-                    issued_at: 1_760_000_000,
-                    lock_pub: sk.verifying_key().to_bytes(),
-                    bound_root_slot: None,
-                    sig: [0; 64],
-                };
-                t.sig = sk.sign(&t.digest()).to_bytes();
-                t
-            })
-            .collect();
+        let mut t = GenesisTicket {
+            anchor_id,
+            retain_until_quarter: retain_q,
+            issued_at: 1_760_000_000,
+            lock_pub: server_keys[0].verifying_key().to_bytes(),
+            bound_root_slot: None,
+            sig: [0; 64],
+        };
+        t.sig = server_keys[0].sign(&t.digest()).to_bytes();
+        let tickets = vec![t];
 
         sender
             .register_l2_anchor_template(manifest.clone(), tickets.clone(), Some(sender_pw))
@@ -1588,51 +1570,46 @@ mod tests {
             })
             .unwrap();
         let mut out = Vec::new();
+        let sk = &fix.server_keys[0];
+        let lock_pub = sk.verifying_key().to_bytes();
         for hop in &expected_hops {
-            for sk in &fix.server_keys[1..3] {
-                let lock_pub = sk.verifying_key().to_bytes();
-                let mut r = LockReceipt {
-                    kind: LockReceiptKind::FirstWrite,
-                    lock_pub,
-                    bucket: humoco_proto::derive_bucket(&ctx.anchor_id, &lock_pub),
-                    slot: hop.slot,
-                    child_lock: hop.child_lock,
-                    entry_hash: hop.expected_entry_hash,
-                    retain_until_quarter: ctx.manifest.retain_until_quarter,
-                    write_seq: 1,
-                    bucket_head: [0x66; 32],
-                    recipient_nonce: ctx.recipient_nonce,
-                    sig: [0; 64],
-                };
-                r.sig = sk.sign(&r.digest()).to_bytes();
-                out.push(r);
-            }
+            let mut r = LockReceipt {
+                kind: LockReceiptKind::FirstWrite,
+                lock_pub,
+                bucket: humoco_proto::derive_bucket(&ctx.anchor_id, &lock_pub),
+                slot: hop.slot,
+                child_lock: hop.child_lock,
+                entry_hash: hop.expected_entry_hash,
+                retain_until_quarter: ctx.manifest.retain_until_quarter,
+                write_seq: 1,
+                bucket_head: [0x66; 32],
+                recipient_nonce: ctx.recipient_nonce,
+                sig: [0; 64],
+            };
+            r.sig = sk.sign(&r.digest()).to_bytes();
+            out.push(r);
         }
         out
     }
 
     fn sign_receipts(fix: &CheckoutFixture, ctx: &CheckoutChallengeContext) -> Vec<LockReceipt> {
-        fix.server_keys[1..3]
-            .iter()
-            .map(|sk| {
-                let lock_pub = sk.verifying_key().to_bytes();
-                let mut r = LockReceipt {
-                    kind: LockReceiptKind::FirstWrite,
-                    lock_pub,
-                    bucket: humoco_proto::derive_bucket(&ctx.anchor_id, &lock_pub),
-                    slot: ctx.target_slot,
-                    child_lock: ctx.target_child_lock,
-                    entry_hash: ctx.target_entry_hash,
-                    retain_until_quarter: ctx.manifest.retain_until_quarter,
-                    write_seq: 1,
-                    bucket_head: [0x66; 32],
-                    recipient_nonce: ctx.recipient_nonce,
-                    sig: [0; 64],
-                };
-                r.sig = sk.sign(&r.digest()).to_bytes();
-                r
-            })
-            .collect()
+        let sk = &fix.server_keys[0];
+        let lock_pub = sk.verifying_key().to_bytes();
+        let mut r = LockReceipt {
+            kind: LockReceiptKind::FirstWrite,
+            lock_pub,
+            bucket: humoco_proto::derive_bucket(&ctx.anchor_id, &lock_pub),
+            slot: ctx.target_slot,
+            child_lock: ctx.target_child_lock,
+            entry_hash: ctx.target_entry_hash,
+            retain_until_quarter: ctx.manifest.retain_until_quarter,
+            write_seq: 1,
+            bucket_head: [0x66; 32],
+            recipient_nonce: ctx.recipient_nonce,
+            sig: [0; 64],
+        };
+        r.sig = sk.sign(&r.digest()).to_bytes();
+        vec![r]
     }
 
     #[test]
@@ -1640,13 +1617,9 @@ mod tests {
         let mut fix = checkout_fixture();
         let bundle = create_anchored_bundle(&mut fix);
         let now_ms = crate::services::utils::current_unix_timestamp_ms();
-        let all_trusted: Vec<LockPubKey> = fix
-            .server_keys
-            .iter()
-            .map(|k| k.verifying_key().to_bytes())
-            .collect();
+        let all_trusted = vec![fix.server_keys[0].verifying_key().to_bytes()];
 
-        // Creator-nominated s0 + Guarantor s1: for foreign merchant Bob, s0 is excluded under LÜCKE-03 -> fails Yellow!
+        // Unpinned creator server without a trusted guarantor fails Yellow under LÜCKE-03 / M1.
         let (ctx, batch_reqs) = fix
             .receiver
             .prepare_checkout_requests(
@@ -1658,50 +1631,29 @@ mod tests {
                 Some(fix.receiver_pw),
             )
             .unwrap();
-        assert_eq!(batch_reqs.len(), 3);
-        let s0_and_s1: Vec<LockReceipt> = fix.server_keys[0..2]
-            .iter()
-            .map(|sk| {
-                let lock_pub = sk.verifying_key().to_bytes();
-                let mut r = LockReceipt {
-                    kind: LockReceiptKind::FirstWrite,
-                    lock_pub,
-                    bucket: humoco_proto::derive_bucket(&ctx.anchor_id, &lock_pub),
-                    slot: ctx.target_slot,
-                    child_lock: ctx.target_child_lock,
-                    entry_hash: ctx.target_entry_hash,
-                    retain_until_quarter: ctx.manifest.retain_until_quarter,
-                    write_seq: 1,
-                    bucket_head: [0x66; 32],
-                    recipient_nonce: ctx.recipient_nonce,
-                    sig: [0; 64],
-                };
-                r.sig = sk.sign(&r.digest()).to_bytes();
-                r
-            })
-            .collect();
+        assert_eq!(batch_reqs.len(), 1);
+        let valid_receipts = sign_chain_receipts_for_app(&fix, &fix.receiver, &bundle, 0, &ctx);
         match fix.receiver.complete_checkout_purchase(
             "purchase-0",
             &bundle,
-            &s0_and_s1,
+            &valid_receipts,
             &[],
             &all_trusted,
             &[],
-            std::slice::from_ref(&fix.guarantor_id),
+            &[],
             &fix.standards,
             now_ms + 100,
             Some(fix.receiver_pw),
         ) {
             Err(Error::Validation(crate::error::ValidationError::SecurityViolation(ref msg)))
-                if msg.contains("trusted server") => {}
+                if msg.contains("trusted") => {}
             other => panic!(
                 "Expected SecurityViolation trusted server check, got: {:?}",
                 other
             ),
         }
 
-        // s1 + s2 (both Guarantor-nominated) across all hops 0..=k -> Green, atomically commits & lifts Z01!
-        let valid_receipts = sign_chain_receipts_for_app(&fix, &fix.receiver, &bundle, 0, &ctx);
+        // With trusted guarantor across all hops 0..=k -> Green, atomically commits & lifts Z01!
         let comp = fix
             .receiver
             .complete_checkout_purchase(
@@ -2065,7 +2017,7 @@ mod tests {
         bogus_entry.slot = [0xAA; 32];
         let bogus_competing = [(bogus_entry, 0)];
         let bogus_ev = crate::models::layer2_api::ReceiveL2Evidence {
-            quorum_certificates: &[],
+            lock_receipts: &[],
             competing_entries: &bogus_competing,
             outgoing_slot_states: &[],
             ..Default::default()
@@ -2108,7 +2060,7 @@ mod tests {
         // 2. Receive with competing L2 evidence commits Quarantined + Proof + Companion atomically (never Active).
         let competing = [(competing_entry, 0)];
         let ev = crate::models::layer2_api::ReceiveL2Evidence {
-            quorum_certificates: &[],
+            lock_receipts: &[],
             competing_entries: &competing,
             outgoing_slot_states: &[],
             ..Default::default()
@@ -2151,8 +2103,41 @@ mod tests {
         );
     }
 
+    fn setup_recorded_receipts_for_bind_test(
+        fix: &mut CheckoutFixture,
+        entries: &[LockEntry],
+        init_t_id: &str,
+    ) {
+        let sk = &fix.server_keys[0];
+        let lp = sk.verifying_key().to_bytes();
+        let receipts_sender: Vec<LockReceipt> = entries
+            .iter()
+            .map(|e| {
+                let eh = e.entry_hash().unwrap();
+                let mut r = LockReceipt {
+                    kind: LockReceiptKind::FirstWrite,
+                    lock_pub: lp,
+                    bucket: humoco_proto::derive_bucket(&fix.anchor_id, &lp),
+                    slot: e.slot,
+                    child_lock: e.child_lock,
+                    entry_hash: eh,
+                    retain_until_quarter: fix.manifest.retain_until_quarter,
+                    write_seq: 1,
+                    bucket_head: [0x11; 32],
+                    recipient_nonce: [0x21; 32],
+                    sig: [0; 64],
+                };
+                r.sig = sk.sign(&r.digest()).to_bytes();
+                r
+            })
+            .collect();
+        fix.sender
+            .record_l2_lock_receipts(init_t_id, receipts_sender, Some(fix.sender_pw))
+            .unwrap();
+    }
+
     #[test]
-    fn complete_checkout_purchase_binds_target_entry_hash_and_heals_ancestor_via_bundle_qc() {
+    fn complete_checkout_purchase_binds_target_entry_hash_and_rejects_mismatch() {
         let mut fix = checkout_fixture();
         let tx_res1 = create_anchored_bundle(&mut fix);
         let intent = fix
@@ -2161,8 +2146,6 @@ mod tests {
             .unwrap()
             .pop()
             .unwrap();
-        let e0 = intent.entries[0].clone();
-        let e1 = intent.entries[1].clone();
         let init_t_id = fix
             .sender
             .with_wallet(|w| {
@@ -2177,39 +2160,7 @@ mod tests {
                     .clone()
             })
             .unwrap();
-        let mut qcs_sender = Vec::new();
-        for e in [&e0, &e1] {
-            let eh = e.entry_hash().unwrap();
-            let rs: Vec<LockReceipt> = fix.server_keys[1..3]
-                .iter()
-                .map(|sk| {
-                    let lp = sk.verifying_key().to_bytes();
-                    let mut r = LockReceipt {
-                        kind: LockReceiptKind::FirstWrite,
-                        lock_pub: lp,
-                        bucket: humoco_proto::derive_bucket(&fix.anchor_id, &lp),
-                        slot: e.slot,
-                        child_lock: e.child_lock,
-                        entry_hash: eh,
-                        retain_until_quarter: fix.manifest.retain_until_quarter,
-                        write_seq: 1,
-                        bucket_head: [0x11; 32],
-                        recipient_nonce: [0x21; 32],
-                        sig: [0; 64],
-                    };
-                    r.sig = sk.sign(&r.digest()).to_bytes();
-                    r
-                })
-                .collect();
-            qcs_sender.push(humoco_proto::QuorumCertificate {
-                slot: e.slot,
-                child_lock: e.child_lock,
-                receipts: rs,
-            });
-        }
-        fix.sender
-            .record_l2_quorum_certificates(&init_t_id, qcs_sender, Some(fix.sender_pw))
-            .unwrap();
+        setup_recorded_receipts_for_bind_test(&mut fix, &intent.entries[..2], &init_t_id);
 
         let rec1 = fix
             .receiver
@@ -2260,14 +2211,10 @@ mod tests {
             "target_entry_hash must be PoW-invariant"
         );
 
-        let all_trusted: Vec<LockPubKey> = fix
-            .server_keys
-            .iter()
-            .map(|k| k.verifying_key().to_bytes())
-            .collect();
+        let all_trusted = vec![fix.server_keys[0].verifying_key().to_bytes()];
         let mut wrong_eh = sign_receipts(&fix, &ctx_pow0);
         wrong_eh[0].entry_hash = [0x99; 32];
-        wrong_eh[0].sig = fix.server_keys[1].sign(&wrong_eh[0].digest()).to_bytes();
+        wrong_eh[0].sig = fix.server_keys[0].sign(&wrong_eh[0].digest()).to_bytes();
         assert!(matches!(
             fix.sender.complete_checkout_purchase(
                 "p-bind-0",
@@ -2286,32 +2233,14 @@ mod tests {
             ))
         ));
 
-        // Add minority server (s0) ancestor ConflictSeen on e1.slot alongside valid s1+s2 Green receipts
-        // across the chain; heals via active-revision Green QC on e1!
-        let mut with_healed_conflict = sign_receipts(&fix, &ctx_pow0);
-        let sk0 = &fix.server_keys[0];
-        let lp0 = sk0.verifying_key().to_bytes();
-        let mut anc_c = LockReceipt {
-            kind: LockReceiptKind::ConflictSeen,
-            lock_pub: lp0,
-            bucket: humoco_proto::derive_bucket(&fix.anchor_id, &lp0),
-            slot: e1.slot,
-            child_lock: [0xFE; 32],
-            entry_hash: [0xFD; 32],
-            retain_until_quarter: fix.manifest.retain_until_quarter,
-            write_seq: 2,
-            bucket_head: [0x77; 32],
-            recipient_nonce: ctx_pow0.recipient_nonce,
-            sig: [0; 64],
-        };
-        anc_c.sig = sk0.sign(&anc_c.digest()).to_bytes();
-        with_healed_conflict.push(anc_c);
+        let full_chain_receipts =
+            sign_chain_receipts_for_app(&fix, &fix.sender, &tx_res2.bundle_bytes, 0, &ctx_pow0);
         let comp = fix
             .sender
             .complete_checkout_purchase(
                 "p-bind-0",
                 &tx_res2.bundle_bytes,
-                &with_healed_conflict,
+                &full_chain_receipts,
                 &[],
                 &all_trusted,
                 &[],
@@ -2320,7 +2249,7 @@ mod tests {
                 now_ms + 60,
                 Some(fix.sender_pw),
             )
-            .expect("healed ancestor ConflictSeen backed by bundle QC must succeed");
+            .expect("full-chain valid N=1 receipts must commit cleanly");
         assert!(comp.newly_committed);
     }
 
@@ -2773,18 +2702,18 @@ mod tests {
                             derive_slot(&anchor_id, &ds)
                         })
                         .collect();
-                    let stored_qcs = w
+                    let stored_receipts = w
                         .profile
-                        .l2_quorum_certificates
+                        .l2_lock_receipts
                         .get(init_t_id)
-                        .expect("stored QCs for voucher");
+                        .expect("stored lock receipts for voucher");
                     let stored_slots: std::collections::BTreeSet<[u8; 32]> =
-                        stored_qcs.iter().map(|qc| qc.slot).collect();
+                        stored_receipts.iter().map(|r| r.slot).collect();
                     assert_eq!(
                         stored_slots, expected_slots,
-                        "voucher {init_t_id} must store only its own slot QCs without sibling cross-pollination"
+                        "voucher {init_t_id} must store only its own slot receipts without sibling cross-pollination"
                     );
-                    assert_eq!(stored_qcs.len(), expected_slots.len());
+                    assert_eq!(stored_receipts.len(), expected_slots.len());
                 }
             })
             .unwrap();
@@ -2905,7 +2834,7 @@ mod tests {
             .bundle_bytes;
         // Unlock the sender's remaining 50.00 split change cleanly so a second real transfer sharing `init` can be sent.
         fix.sender
-            .abandon_dead_quorum_l2_intent(
+            .abandon_unreachable_l2_intent(
                 &local_id,
                 crate::services::utils::current_unix_timestamp_ms(),
                 Some(fix.sender_pw),

@@ -70,15 +70,14 @@ fn mk_manifest(
     seed: u8,
     cmig: &SigningKey,
     servers: Vec<ServerEntry>,
-    threshold: u8,
+    _threshold: u8,
     retain_q: u16,
 ) -> (AnchorManifest, [u8; 32]) {
     let base_secs = u64::try_from(now_utc().timestamp())
         .unwrap()
         .saturating_sub(3600);
     let m = AnchorManifest {
-        threshold,
-        servers,
+        server: servers.into_iter().next().unwrap(),
         creator_root_pub: cmig.verifying_key().to_bytes(),
         issued_at_ms: (base_secs + u64::from(seed)) * 1_000,
         retain_until_quarter: retain_q,
@@ -156,7 +155,7 @@ fn setup_app_anchored(
     let (sk1, s1) = mk_server(seed.wrapping_add(1));
     let (sk2, s2) = mk_server(seed.wrapping_add(2));
     let (m, aid) = mk_manifest(seed, &cmig, vec![s0, s1, s2], 2, retain_q);
-    let tix = mk_tickets(aid, retain_q, &[&sk0, &sk1, &sk2]);
+    let tix = mk_tickets(aid, retain_q, &[&sk0]);
     app.register_l2_anchor_template_with_nonce(m.clone(), tix, Some(nonce), Some(pw))
         .unwrap();
     (m, [sk0, sk1, sk2], aid, cmig)
@@ -488,11 +487,7 @@ fn w5_03_05a_foreign_gossip_own_spend_promotes_and_survives_cache_wipe() {
     let rec = restored
         .reconcile_voucher_state(
             &v0_lid,
-            ObservedSlotState::ConfirmedEmpty {
-                responded_404: 3,
-                total_servers: 3,
-                threshold: 2,
-            },
+            ObservedSlotState::ConfirmedEmpty,
             Some(&manifest),
             0,
             Some("pw-r"),
@@ -701,12 +696,7 @@ fn w5_04_uncached_reconcile_and_causal_conflict_catch_b1_recipient_hijack() {
         .reconcile_voucher_hop_entry(
             &bob_lid,
             1,
-            ObservedSlotState::ConfirmedEntry {
-                entry: &genuine,
-                responded_matching: 3,
-                total_servers: 3,
-                threshold: 2,
-            },
+            ObservedSlotState::Entry(&genuine),
             Some(&manifest),
             0,
             Some(pw),
@@ -718,12 +708,7 @@ fn w5_04_uncached_reconcile_and_causal_conflict_catch_b1_recipient_hijack() {
         .reconcile_voucher_hop_entry(
             &bob_lid,
             1,
-            ObservedSlotState::ConfirmedEntry {
-                entry: &hijack,
-                responded_matching: 3,
-                total_servers: 3,
-                threshold: 2,
-            },
+            ObservedSlotState::Entry(&hijack),
             Some(&manifest),
             0,
             Some(pw),
@@ -1003,42 +988,20 @@ fn w5_08_mismatched_first_write_retained_across_waves_exposes_equivocation() {
         teh,
         n2,
     );
-    let r1_real = sign_rcpt(
-        &keys[1],
-        LockReceiptKind::FirstWrite,
-        &aid,
-        rq,
-        1,
-        te.slot,
-        te.child_lock,
-        teh,
-        n2,
-    );
-    let r2_real = sign_rcpt(
-        &keys[2],
-        LockReceiptKind::FirstWrite,
-        &aid,
-        rq,
-        1,
-        te.slot,
-        te.child_lock,
-        teh,
-        n2,
-    );
     let (term2, eq2) = app
         .record_intent_server_receipts(
             &intent.local_instance_id,
             &n2,
-            &[r0_real, r1_real, r2_real],
+            &[r0_real],
             &[],
             1_760_000_001_000,
             Some(pw),
         )
         .unwrap();
-    assert!(matches!(
-        term2,
-        Some(IntentTerminalResolution::Confirmed { .. })
-    ));
+    assert!(
+        term2.is_none(),
+        "N=1 equivocating server is excluded and must not confirm, got {term2:?}"
+    );
     assert_eq!(
         eq2.len(),
         1,
@@ -1196,8 +1159,7 @@ fn w5_10_12_manifest_gatekeeper_rejects_future_and_foreign_manifests() {
     let rq = encode_quarter(2035, 1).unwrap();
     let fut_ms = u64::try_from((now_utc() + Duration::hours(3)).timestamp()).unwrap() * 1_000;
     let fut_m = AnchorManifest {
-        threshold: 1,
-        servers: vec![e0.clone()],
+        server: e0.clone(),
         creator_root_pub: cmig.verifying_key().to_bytes(),
         issued_at_ms: fut_ms,
         retain_until_quarter: rq,
@@ -1307,11 +1269,7 @@ fn w5_11_verify_confirmed_empty_slot_fails_closed_on_clock_drift_and_purge_cutof
     let ok = app
         .reconcile_voucher_state(
             &v0_lid,
-            ObservedSlotState::ConfirmedEmpty {
-                responded_404: 3,
-                total_servers: 3,
-                threshold: 2,
-            },
+            ObservedSlotState::ConfirmedEmpty,
             Some(&manifest),
             0,
             Some(pw),
@@ -1330,11 +1288,7 @@ fn w5_11_verify_confirmed_empty_slot_fails_closed_on_clock_drift_and_purge_cutof
     let err_purge = app
         .reconcile_voucher_state(
             &v0_lid,
-            ObservedSlotState::ConfirmedEmpty {
-                responded_404: 3,
-                total_servers: 3,
-                threshold: 2,
-            },
+            ObservedSlotState::ConfirmedEmpty,
             Some(&manifest),
             0,
             Some(pw),
@@ -1350,11 +1304,7 @@ fn w5_11_verify_confirmed_empty_slot_fails_closed_on_clock_drift_and_purge_cutof
     let err_drift = app
         .reconcile_voucher_state(
             &v0_lid,
-            ObservedSlotState::ConfirmedEmpty {
-                responded_404: 3,
-                total_servers: 3,
-                threshold: 2,
-            },
+            ObservedSlotState::ConfirmedEmpty,
             Some(&manifest),
             0,
             Some(pw),

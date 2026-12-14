@@ -18,8 +18,7 @@ use human_money_core::{MnemonicLanguage, ProfileCreationOrigin};
 use humoco_proto::crypto::{derive_bucket, format_lock_delegate_message};
 use humoco_proto::retention::encode_quarter;
 use humoco_proto::{
-    AnchorManifest, EquivocationProof, GenesisTicket, LockReceipt, LockReceiptKind,
-    QuorumCertificate, ServerEntry,
+    AnchorManifest, EquivocationProof, GenesisTicket, LockReceipt, LockReceiptKind, ServerEntry,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -307,16 +306,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     drop(app);
     drop(scratch);
 
-    // Sync-Lock committee & L2 voucher artifacts
+    // Sync-Lock N=1 & L2 voucher artifacts
     let (s1, sk1) = sample_server(1);
-    let (s2, sk2) = sample_server(2);
-    let (s3, _sk3) = sample_server(3);
     let anchor_nonce = b"fuzz-seed-anchor-nonce";
     let creator_mig_sk = l2_gateway::derive_anchor_root_signing_key(alice, anchor_nonce)?;
     let retain_until_quarter = encode_quarter(2031, 4).expect("valid quarter");
     let anchor_manifest = AnchorManifest {
-        threshold: 2,
-        servers: vec![s1.clone(), s2.clone(), s3],
+        server: s1.clone(),
         creator_root_pub: creator_mig_sk.verifying_key().to_bytes(),
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter,
@@ -369,7 +365,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let entry_hash = lock_entry.entry_hash().expect("valid entry_hash");
 
     let bucket1 = derive_bucket(&anchor_id, &s1.lock_pub);
-    let bucket2 = derive_bucket(&anchor_id, &s2.lock_pub);
     let recipient_nonce = [0x33u8; 32];
 
     let mut ticket = GenesisTicket {
@@ -393,24 +388,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         retain_until_quarter,
         recipient_nonce,
     );
-    let receipt2 = sign_receipt(
-        &sk2,
-        LockReceiptKind::FirstWrite,
-        bucket2,
-        lock_entry.slot,
-        lock_entry.child_lock,
-        entry_hash,
-        retain_until_quarter,
-        recipient_nonce,
-    );
     fs::write(c5_dir.join("seed_lock_receipt.json"), serde_json::to_vec_pretty(&receipt1)?)?;
-
-    let qc = QuorumCertificate {
-        slot: lock_entry.slot,
-        child_lock: lock_entry.child_lock,
-        receipts: vec![receipt1.clone(), receipt2.clone()],
-    };
-    fs::write(c5_dir.join("seed_quorum_cert.json"), serde_json::to_vec_pretty(&qc)?)?;
 
     let conflicting_receipt1 = sign_receipt(
         &sk1,

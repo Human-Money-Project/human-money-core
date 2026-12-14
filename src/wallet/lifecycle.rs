@@ -111,7 +111,7 @@ impl Wallet {
             l2_anchor_nonces: std::collections::BTreeMap::new(),
             l2_genesis_tickets: std::collections::BTreeMap::new(),
             l2_root_mig_sigs: std::collections::BTreeMap::new(),
-            l2_quorum_certificates: std::collections::BTreeMap::new(),
+            l2_lock_receipts: std::collections::BTreeMap::new(),
             l2_finalized_hops: std::collections::BTreeMap::new(),
         };
 

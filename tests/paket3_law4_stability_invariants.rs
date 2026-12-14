@@ -107,7 +107,7 @@ fn setup_active_guarantor_fixture() -> GuarantorFixture {
     let stds = HashMap::from([(std_def.immutable.identity.uuid.clone(), std_toml.clone())]);
     let alice_id = alice.with_wallet(|w| w.get_user_id().to_string()).unwrap();
 
-    let srv_creator = SigningKey::from_bytes(&[91u8; 32]);
+    let _srv_creator = SigningKey::from_bytes(&[91u8; 32]);
     let srv_g1 = SigningKey::from_bytes(&[92u8; 32]);
     let anchor_nonce = [93u8; 32];
     let creator_mig_pub = alice
@@ -133,33 +133,15 @@ fn setup_active_guarantor_fixture() -> GuarantorFixture {
         })
         .unwrap();
     let manifest = AnchorManifest {
-        threshold: 2,
-        servers: vec![
-            signed_server(&srv_creator, "https://creator.l4"),
-            signed_server(&srv_g1, "https://g1.l4"),
-        ],
+        server: signed_server(&srv_g1, "https://g1.l4"),
         creator_root_pub: creator_mig_pub,
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: encode_quarter(2035, 4).unwrap(),
     };
     let aid = manifest.anchor_id().unwrap();
-    let mut ticket_creator = GenesisTicket {
-        anchor_id: aid,
-        retain_until_quarter: manifest.retain_until_quarter,
-        issued_at: 1_760_000_000,
-        lock_pub: srv_creator.verifying_key().to_bytes(),
-        sig: [0u8; 64],
-        bound_root_slot: None,
-    };
-    ticket_creator.sig = srv_creator.sign(&ticket_creator.digest()).to_bytes();
 
     alice
-        .register_l2_anchor_template_with_nonce(
-            manifest,
-            vec![ticket_creator],
-            Some(&anchor_nonce),
-            Some(pw),
-        )
+        .register_l2_anchor_template_with_nonce(manifest, vec![], Some(&anchor_nonce), Some(pw))
         .unwrap();
 
     let v = alice
@@ -766,7 +748,7 @@ fn law4_08_background_policy_allows_late_genesis_ticket_for_already_attached_sig
         })
         .unwrap();
     assert_eq!(
-        ticket_count, 2,
+        ticket_count, 1,
         "late GenesisTicket from G1 must be persisted"
     );
 }
