@@ -1122,7 +1122,7 @@ mod tests {
     }
 
     fn create_two_voucher_anchored_bundle(
-        manifest: &humoco_proto::AnchorManifest,
+        manifests: [&humoco_proto::AnchorManifest; 2],
         creator_sk: &ed25519_dalek::SigningKey,
         bob_id: &str,
         stds: &HashMap<String, String>,
@@ -1136,9 +1136,9 @@ mod tests {
             "Alice",
             "pw",
         );
-        let aid = manifest.anchor_id().unwrap();
         let mut lids = Vec::new();
-        for _ in 0..2 {
+        for manifest in manifests {
+            let aid = manifest.anchor_id().unwrap();
             let v = crate::Voucher::create_with_key(
                 crate::NewVoucherData {
                     creator_profile: crate::models::profile::PublicProfile {
@@ -1261,7 +1261,7 @@ mod tests {
             .with_wallet_and_identity(|w, id| (w.profile.user_id.clone(), id.clone()))
             .unwrap();
         let (_dir_a, _alice, bundle) = create_two_voucher_anchored_bundle(
-            &manifest,
+            [&manifest, &manifest],
             &creator_sk,
             &bob_uid,
             &stds,
@@ -1364,5 +1364,188 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    struct F2Fixture {
+        _dir_a: tempfile::TempDir,
+        manifest_a: humoco_proto::AnchorManifest,
+        manifest_b: humoco_proto::AnchorManifest,
+        stds: HashMap<String, String>,
+        bundle: Vec<u8>,
+        v1_init_tid: String,
+        v1_tip_tid: String,
+        v2_init_tid: String,
+        v2_tip_tid: String,
+        v1_rs_clean: Vec<humoco_proto::LockReceipt>,
+        v1_rs_equiv: Vec<humoco_proto::LockReceipt>,
+        v2_rs: Vec<humoco_proto::LockReceipt>,
+        s1_pk: [u8; 32],
+        nonce: [u8; 32],
+    }
+
+    fn build_f2_two_anchor_fixture() -> F2Fixture {
+        use ed25519_dalek::SigningKey;
+        use humoco_proto::encode_quarter;
+
+        let creator_sk = SigningKey::from_bytes(&[0x71; 32]);
+        let s1_sk = SigningKey::from_bytes(&[0x72; 32]);
+        let s1_pk = s1_sk.verifying_key().to_bytes();
+        let q = encode_quarter(2035, 4).unwrap();
+        let manifest_a = mk_test_manifest(&creator_sk, &[(&s1_sk, 1)], 1, 1_760_000_000_000, q);
+        let manifest_b = mk_test_manifest(&creator_sk, &[(&s1_sk, 1)], 1, 1_760_000_001_000, q);
+        let aid_a = manifest_a.anchor_id().unwrap();
+        let aid_b = manifest_b.anchor_id().unwrap();
+        assert_ne!(aid_a, aid_b);
+
+        let (std_def, std_hash) = crate::test_utils::create_custom_standard(
+            &crate::test_utils::REGULAR_TEST_STANDARD.0,
+            |_| {},
+        );
+        let stds = HashMap::from([(
+            std_def.immutable.identity.uuid.clone(),
+            toml::to_string(&std_def).unwrap(),
+        )]);
+        let dir_bob_id = tempfile::tempdir().unwrap();
+        let (bob_id_svc, _) = crate::test_utils::setup_service_with_profile(
+            dir_bob_id.path(),
+            &crate::test_utils::ACTORS.bob,
+            "BobF2",
+            "pw",
+        );
+        let (bob_uid, bob_identity) = bob_id_svc
+            .with_wallet_and_identity(|w, id| (w.profile.user_id.clone(), id.clone()))
+            .unwrap();
+        drop(bob_id_svc);
+        drop(dir_bob_id);
+        let (dir_a, _alice, bundle) = create_two_voucher_anchored_bundle(
+            [&manifest_a, &manifest_b],
+            &creator_sk,
+            &bob_uid,
+            &stds,
+            &std_def,
+            &std_hash,
+        );
+        let opened =
+            crate::services::bundle_processor::open_and_verify_bundle(&bob_identity, &bundle)
+                .unwrap();
+
+        let nonce = [0x81; 32];
+        let mk_v_receipts = |v: &crate::Voucher, aid: &[u8; 32]| {
+            let init_sig = opened.root_mig_sig_for(&v.transactions[0].t_id);
+            crate::services::l2_gateway::compute_voucher_expected_hop_locks(
+                v,
+                &opened.causal_outputs,
+                init_sig,
+            )
+            .unwrap()
+            .into_iter()
+            .enumerate()
+            .map(|(i, h)| {
+                mk_test_receipt(
+                    &s1_sk,
+                    aid,
+                    h.slot,
+                    h.child_lock,
+                    h.expected_entry_hash,
+                    q,
+                    (i + 1) as u64,
+                    nonce,
+                )
+            })
+            .collect::<Vec<_>>()
+        };
+
+        let (v1, v2) = (&opened.vouchers[0], &opened.vouchers[1]);
+        let v1_rs_clean = mk_v_receipts(v1, &aid_a);
+        let mut v1_rs_equiv = v1_rs_clean.clone();
+        // Conflicting receipts signed by S1 on another slot in anchor_A's bucket.
+        v1_rs_equiv.push(mk_test_receipt(
+            &s1_sk, &aid_a, [0xDD; 32], [0xE1; 32], [0xE1; 32], q, 90, nonce,
+        ));
+        v1_rs_equiv.push(mk_test_receipt(
+            &s1_sk, &aid_a, [0xDD; 32], [0xE2; 32], [0xE2; 32], q, 91, nonce,
+        ));
+        let v2_rs = mk_v_receipts(v2, &aid_b);
+        F2Fixture {
+            _dir_a: dir_a,
+            manifest_a,
+            manifest_b,
+            stds,
+            bundle,
+            v1_init_tid: v1.transactions[0].t_id.clone(),
+            v1_tip_tid: v1.transactions.last().unwrap().t_id.clone(),
+            v2_init_tid: v2.transactions[0].t_id.clone(),
+            v2_tip_tid: v2.transactions.last().unwrap().t_id.clone(),
+            v1_rs_clean,
+            v1_rs_equiv,
+            v2_rs,
+            s1_pk,
+            nonce,
+        }
+    }
+
+    fn receive_f2_fixture(fx: &F2Fixture, v1_receipts: &[humoco_proto::LockReceipt]) -> bool {
+        let dir_b = tempfile::tempdir().unwrap();
+        let (mut bob, _) = crate::test_utils::setup_service_with_profile(
+            dir_b.path(),
+            &crate::test_utils::ACTORS.bob,
+            "BobF2",
+            "pw",
+        );
+        let base_trusted = vec![fx.s1_pk];
+        let green = vec![
+            crate::ReceiveGreenCheckout {
+                voucher_init_t_id: &fx.v1_init_tid,
+                voucher_tip_t_id: &fx.v1_tip_tid,
+                manifest: &fx.manifest_a,
+                expected_recipient_nonce: &fx.nonce,
+                receipts: v1_receipts,
+                base_trusted_servers: &base_trusted,
+                independently_pinned_creator_keys: &base_trusted,
+                trusted_guarantor_ids: &[],
+                extra_excluded_pubs: &[],
+            },
+            crate::ReceiveGreenCheckout {
+                voucher_init_t_id: &fx.v2_init_tid,
+                voucher_tip_t_id: &fx.v2_tip_tid,
+                manifest: &fx.manifest_b,
+                expected_recipient_nonce: &fx.nonce,
+                receipts: &fx.v2_rs,
+                base_trusted_servers: &base_trusted,
+                independently_pinned_creator_keys: &base_trusted,
+                trusted_guarantor_ids: &[],
+                extra_excluded_pubs: &[],
+            },
+        ];
+        bob.receive_bundle_with_companions(
+            &fx.bundle,
+            &fx.stds,
+            None,
+            Some("pw"),
+            false,
+            Some(&crate::ReceiveL2Evidence {
+                quorum_certificates: &[],
+                competing_entries: &[],
+                green_checkouts: &green,
+                outgoing_slot_states: &[],
+            }),
+            |_, _| Ok(Vec::new()),
+        )
+        .unwrap();
+        bob.with_wallet(|w| w.profile.l2_finalized_hops.contains_key(&fx.v2_init_tid))
+            .unwrap()
+    }
+
+    #[test]
+    fn review_f2_in_bundle_equivocation_on_anchor_a_blocks_green_promotion_on_anchor_b() {
+        let fx = build_f2_two_anchor_fixture();
+        assert!(
+            receive_f2_fixture(&fx, &fx.v1_rs_clean),
+            "positive control: clean S1 must promote Pool-2 finality on anchor_B"
+        );
+        assert!(
+            !receive_f2_fixture(&fx, &fx.v1_rs_equiv),
+            "Finding 2: in-bundle equivocation on anchor_A must block S1 Pool-2 promotion on anchor_B"
+        );
     }
 }

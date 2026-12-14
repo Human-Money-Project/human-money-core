@@ -1173,31 +1173,16 @@ impl AppService {
                             }
                         }
                     }
-                    let mut excluded_by_anchor: std::collections::HashMap<
-                        [u8; 32],
-                        std::collections::HashSet<humoco_proto::LockPubKey>,
+                    let mut all_bundle_excluded: std::collections::HashSet<
+                        humoco_proto::LockPubKey,
                     > = raw_receipts_by_anchor
                         .iter()
-                        .map(|(aid, rs)| {
-                            (
-                                *aid,
-                                crate::services::l2_gateway::detect_equivocations_for_anchor(aid, rs),
-                            )
+                        .flat_map(|(aid, rs)| {
+                            crate::services::l2_gateway::detect_equivocations_for_anchor(aid, rs)
                         })
                         .collect();
-                    let mut all_bundle_extra_excluded: std::collections::HashSet<
-                        humoco_proto::LockPubKey,
-                    > = std::collections::HashSet::new();
                     for gc in ev.green_checkouts {
-                        all_bundle_extra_excluded.extend(gc.extra_excluded_pubs.iter().copied());
-                    }
-                    if !all_bundle_extra_excluded.is_empty() {
-                        for aid in excluded_by_anchor.keys().copied().collect::<Vec<_>>() {
-                            excluded_by_anchor
-                                .entry(aid)
-                                .or_default()
-                                .extend(all_bundle_extra_excluded.iter().copied());
-                        }
+                        all_bundle_excluded.extend(gc.extra_excluded_pubs.iter().copied());
                     }
 
                     for gc in ev.green_checkouts {
@@ -1282,9 +1267,6 @@ impl AppService {
                             independently_pinned_creator_keys: gc.independently_pinned_creator_keys,
                             trusted_guarantor_ids: gc.trusted_guarantor_ids,
                         };
-                        let mut excluded_for_gc =
-                            excluded_by_anchor.get(&anchor_id).cloned().unwrap_or_default();
-                        excluded_for_gc.extend(all_bundle_extra_excluded.iter().copied());
                         match crate::services::l2_gateway::evaluate_voucher_chain_checkout_with_excluded(
                             voucher,
                             &resolved_manifest,
@@ -1297,7 +1279,7 @@ impl AppService {
                             &eval_receipts,
                             &competing_entries,
                             policy,
-                            (!excluded_for_gc.is_empty()).then_some(&excluded_for_gc),
+                            (!all_bundle_excluded.is_empty()).then_some(&all_bundle_excluded),
                         ) {
                             crate::models::layer2_api::L2ProcessingOutcome::Confirmed {
                                 quorum_certificates,
