@@ -1378,7 +1378,9 @@ fn wave3_f11_issuer_recirculation_at_consolidation_depth_is_forbidden() {
     let mut mock_now = chrono::Utc::now() - chrono::Duration::seconds(300);
     let bump_time = |dt: &mut chrono::DateTime<chrono::Utc>| {
         *dt += chrono::Duration::seconds(1);
-        set_mock_time(Some(dt.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)));
+        set_mock_time(Some(
+            dt.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+        ));
     };
     set_mock_time(Some(
         mock_now.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),

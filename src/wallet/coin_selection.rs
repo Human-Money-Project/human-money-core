@@ -901,7 +901,8 @@ fn compute_midpoint_split_bonus(
         Some(num) => num / voucher_amount,
         None => (smaller_part / voucher_amount) * scale,
     };
-    let rounded = scaled.round_dp_with_strategy(0, rust_decimal::RoundingStrategy::MidpointAwayFromZero);
+    let rounded =
+        scaled.round_dp_with_strategy(0, rust_decimal::RoundingStrategy::MidpointAwayFromZero);
     i64::try_from(rounded)
         .unwrap_or(0)
         .clamp(0, MIDPOINT_SPLIT_MAX_BONUS)
@@ -943,8 +944,7 @@ fn select_best_split_candidate<'a>(
     let valid: Vec<(&RankedVoucher, Decimal)> = candidates
         .iter()
         .filter_map(|cand| {
-            valid_split_remainder(cand, remaining, can_split, standard_rules)
-                .map(|rem| (cand, rem))
+            valid_split_remainder(cand, remaining, can_split, standard_rules).map(|rem| (cand, rem))
         })
         .collect();
     let best_base_score = valid.iter().map(|(c, _)| c.score).max()?;
@@ -3083,9 +3083,18 @@ mod tests {
         let mut wallet = setup_in_memory_wallet(alice);
 
         // Exact boundary verification for midpoint bonus formula.
-        assert_eq!(compute_midpoint_split_bonus(dec!(50), dec!(50), dec!(100)), 300);
-        assert_eq!(compute_midpoint_split_bonus(dec!(40), dec!(60), dec!(100)), 240);
-        assert_eq!(compute_midpoint_split_bonus(dec!(10), dec!(90), dec!(100)), 60);
+        assert_eq!(
+            compute_midpoint_split_bonus(dec!(50), dec!(50), dec!(100)),
+            300
+        );
+        assert_eq!(
+            compute_midpoint_split_bonus(dec!(40), dec!(60), dec!(100)),
+            240
+        );
+        assert_eq!(
+            compute_midpoint_split_bonus(dec!(10), dec!(90), dec!(100)),
+            60
+        );
 
         // Depleted 100er with 4 prior splits: +300 midpoint - 4 * 80 = -20 vs fresh 300er: +100 - 0 = +100.
         let mut depleted_100 = make_test_voucher("v-dep-100", "std-mid-4", "100.00", None);
@@ -3128,8 +3137,14 @@ mod tests {
 
     #[test]
     fn test_compute_midpoint_split_bonus_zero_and_max_boundaries() {
-        assert_eq!(compute_midpoint_split_bonus(dec!(0), dec!(50), dec!(100)), 0);
-        assert_eq!(compute_midpoint_split_bonus(dec!(50), dec!(0), dec!(100)), 0);
+        assert_eq!(
+            compute_midpoint_split_bonus(dec!(0), dec!(50), dec!(100)),
+            0
+        );
+        assert_eq!(
+            compute_midpoint_split_bonus(dec!(50), dec!(0), dec!(100)),
+            0
+        );
         assert_eq!(compute_midpoint_split_bonus(dec!(50), dec!(50), dec!(0)), 0);
 
         // Overflow-safe fallback branch when smaller_part * 600 exceeds Decimal::MAX (0.25 -> 150, not clamped 300).
@@ -3221,25 +3236,14 @@ mod tests {
 
         let splits = |lid: &str| if lid == "top-500" { 20 } else { 0 };
         let on_boundary_pool = [top_depleted.clone(), exact_boundary];
-        let chosen_on_boundary = select_best_split_candidate(
-            &on_boundary_pool,
-            dec!(50),
-            &|_| true,
-            &splits,
-            None,
-        )
-        .unwrap();
+        let chosen_on_boundary =
+            select_best_split_candidate(&on_boundary_pool, dec!(50), &|_| true, &splits, None)
+                .unwrap();
         assert_eq!(chosen_on_boundary.local_instance_id, "boundary-100");
 
         let outside_pool = [top_depleted, just_outside];
-        let chosen_outside = select_best_split_candidate(
-            &outside_pool,
-            dec!(50),
-            &|_| true,
-            &splits,
-            None,
-        )
-        .unwrap();
+        let chosen_outside =
+            select_best_split_candidate(&outside_pool, dec!(50), &|_| true, &splits, None).unwrap();
         assert_eq!(chosen_outside.local_instance_id, "top-500");
 
         // 2. Exact effective_score tie preserves input order ("first-100" before "second-100").
@@ -3253,7 +3257,7 @@ mod tests {
 
     #[test]
     fn test_coin_selection_skips_6_split_voucher_for_splitting_and_uses_whole_for_exact_or_combined()
-    {
+     {
         use crate::test_utils::{ACTORS, setup_in_memory_wallet};
 
         let alice = &ACTORS.alice.identity;
@@ -3296,7 +3300,9 @@ mod tests {
         assert!(
             matches!(
                 err_split,
-                crate::error::VoucherCoreError::Wallet(crate::error::WalletError::InvalidAmount { .. })
+                crate::error::VoucherCoreError::Wallet(
+                    crate::error::WalletError::InvalidAmount { .. }
+                )
             ),
             "Oversized 6-split voucher must be skipped for splitting, got: {err_split:?}"
         );
@@ -3387,7 +3393,8 @@ mod tests {
         let charlie = &ACTORS.charlie.identity;
         let mut wallet = setup_in_memory_wallet(bob);
 
-        let mut v40 = make_test_voucher("noncreator-40", "std-nc-40", "100.00", Some(&alice.user_id));
+        let mut v40 =
+            make_test_voucher("noncreator-40", "std-nc-40", "100.00", Some(&alice.user_id));
         v40.transactions.clear();
         for i in 0..40 {
             let mut tx = crate::Transaction::default();
@@ -3467,7 +3474,9 @@ mod tests {
         assert!(
             matches!(
                 err_128,
-                crate::error::VoucherCoreError::Wallet(crate::error::WalletError::InvalidAmount { .. })
+                crate::error::VoucherCoreError::Wallet(
+                    crate::error::WalletError::InvalidAmount { .. }
+                )
             ),
             "Voucher at len == 128 must not be splittable, got: {err_128:?}"
         );

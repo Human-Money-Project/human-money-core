@@ -1065,13 +1065,18 @@ mod block_3d1_tests {
                 req_40,
                 L2TransferMode::Offline,
             )
-            .expect("Partial creator return at len=40 (< 128) must succeed via 2-hop self-split+redeem");
+            .expect(
+                "Partial creator return at len=40 (< 128) must succeed via 2-hop self-split+redeem",
+            );
         let opened = crate::services::bundle_processor::open_and_verify_bundle(
             alice,
             &bundle_res.bundle_bytes,
         )
         .unwrap();
-        assert_eq!(opened.vouchers[0].transactions.last().unwrap().t_type, "redeem");
+        assert_eq!(
+            opened.vouchers[0].transactions.last().unwrap().t_type,
+            "redeem"
+        );
         validate_voucher_against_standard(&opened.vouchers[0], std_def).unwrap();
 
         // Negative boundary: build a chain with 6 splits and len == 40; partial return must fail with SplitLimitExceeded(7, 6) without mutating wallet.
@@ -1098,7 +1103,11 @@ mod block_3d1_tests {
         let mut cur_id = alice;
         let mut cur_balance = rust_decimal::Decimal::from(100);
         for hop in 1..=39 {
-            let next_id = if hop == 39 || hop % 2 == 1 { bob } else { charlie };
+            let next_id = if hop == 39 || hop % 2 == 1 {
+                bob
+            } else {
+                charlie
+            };
             let send_amt = if hop <= crate::models::voucher::MAX_SPLITS_PER_PATH {
                 cur_balance -= rust_decimal::Decimal::from(5);
                 format!("{}.00", cur_balance)
@@ -1123,10 +1132,14 @@ mod block_3d1_tests {
             v_exhausted = next_v;
         }
         assert_eq!(v_exhausted.transactions.len(), 40);
-        assert_eq!(v_exhausted.split_count(), crate::models::voucher::MAX_SPLITS_PER_PATH);
+        assert_eq!(
+            v_exhausted.split_count(),
+            crate::models::voucher::MAX_SPLITS_PER_PATH
+        );
 
         let mut bob_wallet_ex = setup_in_memory_wallet(bob);
-        let lid_ex = crate::Wallet::calculate_local_instance_id(&v_exhausted, &bob.user_id).unwrap();
+        let lid_ex =
+            crate::Wallet::calculate_local_instance_id(&v_exhausted, &bob.user_id).unwrap();
         bob_wallet_ex.voucher_store.vouchers.insert(
             lid_ex.clone(),
             VoucherInstance {
@@ -1153,7 +1166,10 @@ mod block_3d1_tests {
         assert!(
             matches!(
                 err_ex,
-                VoucherCoreError::Validation(ValidationError::SplitLimitExceeded { splits: 7, max: 6 })
+                VoucherCoreError::Validation(ValidationError::SplitLimitExceeded {
+                    splits: 7,
+                    max: 6
+                })
             ),
             "Partial creator return on 6-split voucher must fail with SplitLimitExceeded(7, 6), got: {err_ex:?}"
         );
@@ -1165,7 +1181,7 @@ mod block_3d1_tests {
 
     #[test]
     fn test_partial_non_creator_transfer_at_40_splits_directly_and_creator_partial_at_128_requires_redeem()
-    {
+     {
         let alice = &ACTORS.alice.identity;
         let bob = &ACTORS.bob.identity;
         let charlie = &ACTORS.charlie.identity;
@@ -1205,7 +1221,10 @@ mod block_3d1_tests {
             &bundle_res.bundle_bytes,
         )
         .unwrap();
-        assert_eq!(opened.vouchers[0].transactions.last().unwrap().t_type, "split");
+        assert_eq!(
+            opened.vouchers[0].transactions.last().unwrap().t_type,
+            "split"
+        );
         assert_eq!(opened.vouchers[0].transactions.len(), 41);
         validate_voucher_against_standard(&opened.vouchers[0], std_def).unwrap();
 

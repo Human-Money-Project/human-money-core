@@ -727,7 +727,9 @@ impl Drop for MockTimeGuard {
 
 fn bump_mock_time(dt: &mut chrono::DateTime<Utc>) {
     *dt += Duration::seconds(1);
-    set_mock_time(Some(dt.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)));
+    set_mock_time(Some(
+        dt.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+    ));
 }
 
 fn build_real_chain_for_depth(
@@ -824,10 +826,8 @@ fn test_normal_holder_can_split_between_creator_and_split_consolidation_threshol
         vouchers: vec![v_split_33],
         ..Default::default()
     };
-    ValidationPipeline::validate_incoming_bundle(
-        &bundle_33, next_33, &registry, None, 0, false,
-    )
-    .expect("ValidationPipeline must accept normal split at depth 33");
+    ValidationPipeline::validate_incoming_bundle(&bundle_33, next_33, &registry, None, 0, false)
+        .expect("ValidationPipeline must accept normal split at depth 33");
 
     // Depth 126 (transactions.len() == 127): split at index 127 (< SPLIT_CONSOLIDATION_DEPTH_THRESHOLD = 128) succeeds.
     let (v_126, holder_126, key_126, _, _) = build_real_chain_for_depth(126, &mut mock_now);
@@ -856,10 +856,8 @@ fn test_normal_holder_can_split_between_creator_and_split_consolidation_threshol
         vouchers: vec![v_split_127],
         ..Default::default()
     };
-    ValidationPipeline::validate_incoming_bundle(
-        &bundle_127, next_127, &registry, None, 0, false,
-    )
-    .expect("ValidationPipeline must accept normal split at depth 127");
+    ValidationPipeline::validate_incoming_bundle(&bundle_127, next_127, &registry, None, 0, false)
+        .expect("ValidationPipeline must accept normal split at depth 127");
 }
 
 fn build_real_6_split_chain(
@@ -940,7 +938,9 @@ fn build_real_6_split_chain(
                 &send_str,
                 None,
             )
-            .unwrap_or_else(|e| panic!("Split #{split_num} of {MAX_SPLITS_PER_PATH} failed: {e:?}"));
+            .unwrap_or_else(|e| {
+                panic!("Split #{split_num} of {MAX_SPLITS_PER_PATH} failed: {e:?}")
+            });
         assert_eq!(next_v.split_count(), split_num);
         assert_eq!(next_v.transactions.last().unwrap().t_type, "split");
         validate_voucher_against_standard(&next_v, std_def).unwrap();
@@ -950,8 +950,10 @@ fn build_real_6_split_chain(
             vouchers: vec![next_v.clone()],
             ..Default::default()
         };
-        ValidationPipeline::validate_incoming_bundle(&bundle, next_actor, &registry, None, 0, false)
-            .unwrap();
+        ValidationPipeline::validate_incoming_bundle(
+            &bundle, next_actor, &registry, None, 0, false,
+        )
+        .unwrap();
 
         let seed = decode_bs58_fixed::<32>(&secrets.recipient_seed, "recipient_seed").unwrap();
         cur_key = derive_owned_ephemeral_key(&next_actor.signing_key, &seed).unwrap();
@@ -1151,15 +1153,8 @@ fn test_6_split_chain_still_allows_whole_transfers_and_terminal_redeem() {
         vouchers: vec![redeemed],
         ..Default::default()
     };
-    ValidationPipeline::validate_incoming_bundle(
-        &redeem_bundle,
-        alice,
-        &registry,
-        None,
-        0,
-        false,
-    )
-    .expect("ValidationPipeline must accept redeem on 6-split chain");
+    ValidationPipeline::validate_incoming_bundle(&redeem_bundle, alice, &registry, None, 0, false)
+        .expect("ValidationPipeline must accept redeem on 6-split chain");
 }
 
 #[test]
@@ -1186,8 +1181,13 @@ fn test_creator_return_boundary_at_depth_32_allows_31_and_forces_redeem_from_32(
             "100.00",
             None,
         )
-        .expect("Transfer to creator entering len=31 (< CONSOLIDATION_ZONE_THRESHOLD=32) must succeed");
-    assert_eq!(v_returned_31.transactions.last().unwrap().t_type, "transfer");
+        .expect(
+            "Transfer to creator entering len=31 (< CONSOLIDATION_ZONE_THRESHOLD=32) must succeed",
+        );
+    assert_eq!(
+        v_returned_31.transactions.last().unwrap().t_type,
+        "transfer"
+    );
     let bundle_31 = TransactionBundle {
         sender_id: holder_30.user_id.clone(),
         recipient_id: alice.user_id.clone(),

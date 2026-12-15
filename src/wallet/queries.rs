@@ -2133,7 +2133,10 @@ mod block_3d2_tests {
             v_bob.transactions.insert(1, pad);
         }
         assert!(v_bob.transactions.len() >= crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD);
-        assert_eq!(v_bob.split_count(), crate::models::voucher::MAX_SPLITS_PER_PATH);
+        assert_eq!(
+            v_bob.split_count(),
+            crate::models::voucher::MAX_SPLITS_PER_PATH
+        );
         let mut bob_wallet = crate::test_utils::setup_in_memory_wallet(bob);
         let b_lid = "bob-32-6splits".to_string();
         let b_inst = crate::VoucherInstance {
