@@ -11,7 +11,7 @@ Canonical overview of domain models, cryptography, persistence, and Layer-2/WoT 
 
 - **`app_service/`:** High-level client facade (`AppService`, lifecycle, transactions, checkout, L2 intents, conflicts, backup/storage ops).
 - **`wallet/`:** Wallet instance management, coin selection (`s_wot` gravitational scoring), reconciliation, conflict gossip/ingress/proofs, routing memory, event sourcing.
-- **`services/`:** Pure stateless logic — `crypto` (Ed25519/X25519/ChaCha20Poly1305/SHA3-256/Argon2id/HKDF), `trap_manager` (SST V5), `conflict_manager`, `l2_gateway`, `l2_causality`, `l2_rotation`, `trust_provider`, `dynamic_policy_engine` (CEL), `bundle_processor`, `jws_profile_service`, `voucher_validation`, `latency_router`, `geo`, `mnemonic`.
+- **`services/`:** Pure stateless logic — `crypto` (Ed25519/X25519/ChaCha20Poly1305/SHA3-256/Argon2id/HKDF), `trap_manager` (SST V5), `conflict_manager`, `l2_gateway/`, `l2_causality`, `trust_provider`, `dynamic_policy_engine` (CEL), `bundle_processor`, `voucher_validation`, `geo`, `mnemonic`.
 - **`models/`:** Canonical `snake_case` domain models (`voucher`, `voucher_standard_definition`, `layer2_api`, `conflict`, `profile`, `seal`, `secure_container`, `signature`, `storage_integrity`, `backup`, `wallet_event`, `l2_intent`).
 - **`storage/`:** Concrete encrypted-file persistence **`FileStorage`** (no `Storage` trait; target-gated `cfg(not(target_arch = "wasm32"))`) with `AccessMode::{Full, DailyPay, ReceiveOnly}`, `WalletSeal` rollback protection, SHA3-256 storage integrity, and `.wallet.lock`.
 - **`archive/`:** `FileVoucherArchive` for long-term voucher history.
@@ -22,9 +22,9 @@ Canonical overview of domain models, cryptography, persistence, and Layer-2/WoT 
 - **Voucher Container (`Voucher`):**
   - `voucher_standard`: `{ name, uuid, standard_definition_hash }` (no embedded `template` block).
   - `voucher_id`, `voucher_nonce`, `creation_date`, `valid_until`, `non_redeemable_test_voucher`.
-  - `layer2_anchor`: `Option<[u8; 32]>` (lowercase hex; opaque 32B commitment to Rev-1 `AnchorManifest`, `None` for offline-only `N = 0` vouchers — covered by `voucher_id` & guarantor signatures, never interpreted by L1).
+  - `layer2_anchor`: `Option<[u8; 32]>` (lowercase hex; opaque 32B commitment to `AnchorManifest` or future `HmnnAnchorParams`, `None` for offline-only `N = 0` vouchers — covered by `voucher_id` & guarantor signatures, never interpreted by L1).
   - `nominal_value` (`ValueDefinition`), optional `collateral` (`Collateral`), `creator` (`PublicProfile`), `transactions`, `signatures` (`VoucherSignature`).
-  - Depth limits (`CORE-026`): `CONSOLIDATION_ZONE_THRESHOLD = 128`, `MAX_PATH_DEPTH = 256`.
+  - Depth & split limits (`CORE-026`, `aed0876`): `CONSOLIDATION_ZONE_THRESHOLD = 32`, `MAX_SPLITS_PER_PATH = 6`, `MAX_PATH_DEPTH = 256`.
 - **Transaction (`Transaction`):**
   - `t_id`, `t_type` (`"init"`, `""` full transfer, `"split"`, `"redeem"`, `"claim"`), `t_time`, `prev_hash`.
   - `receiver_ephemeral_pub_hash`, optional `sender_id`, `sender_identity_signature`, `recipient_id` (`did:key` or `"anonymous"`), `amount`, `sender_remaining_amount` (`"split"`).
@@ -38,9 +38,9 @@ Canonical overview of domain models, cryptography, persistence, and Layer-2/WoT 
   - Spend transactions attach a Pedersen-VRF Sigma proof `(commitment_c, trap_p, sigma_c, sigma_z_x, sigma_z_h)` alongside Schnorr shards `(trap_r, trap_s)` and sign the length-prefixed `HMC_TX_AUTH_V5` digest (`"none"` / `TRAP_NONE_PLACEHOLDER` on `init`, plus `privacy_guard_hash` and `deletable_at` binding).
   - `ds_tag = get_hash_from_slices(&[prev_hash, sender_ephemeral_pub])` detects double-spends in $O(1)$.
   - Single shards preserve hiding; two conflicting shards linearly reconstruct the offender's long-term key and verify autonomously against Pedersen-VRF commitments for definitive `did:key` attribution (`VictimWitnessDisclosure` / `ephemeral:<E>` gossip fallback removed from consensus reliance).
-- **Layer 2 (`humoco-proto` + `humoco-sync` Sync-Locks):**
-  - Voucher-pinned `LockCommittee` (`1..=5`), 701B `LockEntry` (`361B` pro-hop AEAD) + `CausalOutputProof` (`HMLK` v1), Leap-Lock batches, Green-Rule `CheckoutReleaseVerdict`, fail-closed Z01/Z08 `DurablePurchaseBinding`, quarterly `retention_covers`, `l2_rotation` (`MigrationCert`, cosigner 30d takeover, regular `Tx_claim`).
-  - `human-money-node` is frozen (`NODE-004`) as an optional future upgrade path via `Voucher.layer2_anchor` (`ADR-001`).
+- **Layer 2 (`humoco-proto` + `humoco-sync` Launch Sync-Locks & Phase-2 `human-money-node`):**
+  - Launch v1.0 uses strictly `N = 1` single-server `AnchorManifest` (`server: ServerEntry`, zero committees/quorums/rotation), 701B `LockEntry` (`361B` pro-hop AEAD) + B1 `CausalOutputProof` (`HMLK` v1), 257B `LockReceipt`, full-chain `0..=k` Green-Rule `CheckoutReleaseVerdict`, fail-closed Z01/Z08 `DurablePurchaseBinding`, quarterly `retention_covers`, and key-based domain relocation (`HUMOCO-LOCK-DELEGATE-V1`).
+  - `human-money-node` (`2.0.0-alpha.1`, `NODE-005`) is active Phase-2 development on `humoco-proto::hmnn` (`PROTO-012`), coexisting permanently alongside `humoco-sync` via opaque `Voucher.layer2_anchor` (`ADR-001`).
 
 ## 4. Identity, Storage, WoT & Event Sourcing
 

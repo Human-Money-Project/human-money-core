@@ -3,10 +3,16 @@ project: human-money-core
 version: "0.8.0"
 phase: "active-development"
 health: "green"
-last_updated: "2026-12-14"
+last_updated: "2026-12-15"
 blocks: []
 blocked_by: []
 priority_tasks:
+  - id: "CORE-034"
+    title: "Split Path Cap (`MAX_SPLITS_PER_PATH = 6`), Consolidation Threshold (`32`), & Midpoint Split Selection (`aed0876`)"
+    status: "completed"
+    priority: "high"
+    depends_on: ["CORE-033"]
+    description: "Enforced `MAX_SPLITS_PER_PATH = 6` aligned with HMNN v2+ `branch_allowance` math, lowered creator `CONSOLIDATION_ZONE_THRESHOLD` to `32`, and added midpoint split selection (`aed0876` + `09acc78` fmt/Cargo.lock sync)."
   - id: "CORE-033"
     title: "Pre-v1.0 KISS Simplification to Strict N = 1 Sync-Lock Anchor (`zero-compat`)"
     status: "completed"

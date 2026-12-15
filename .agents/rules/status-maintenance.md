@@ -18,7 +18,7 @@ YAML frontmatter (`project`, `version`, `phase`, `health`, `last_updated`, `bloc
 - `SYNC-NNN` → `humoco-sync`
 - `WOT-NNN` → `humoco-web-of-trust`
 - `APP-NNN` → `human-money-app`
-- `NODE-NNN` → `human-money-node` *(frozen via `NODE-004`)*
+- `NODE-NNN` → `human-money-node`
 
 ## Rules
 - Update `last_updated` (`YYYY-MM-DD`) on every change and keep body consistent with frontmatter.
