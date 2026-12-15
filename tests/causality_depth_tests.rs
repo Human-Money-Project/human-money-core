@@ -3,16 +3,19 @@
 
 use chrono::{Duration, Utc};
 use ed25519_dalek::SigningKey;
-use human_money_core::error::ValidationError;
-use human_money_core::models::profile::PublicProfile;
+use human_money_core::error::{ValidationError, VoucherCoreError};
+use human_money_core::models::profile::{PublicProfile, TransactionBundle};
 use human_money_core::models::voucher::{
-    CONSOLIDATION_ZONE_THRESHOLD, MAX_PATH_DEPTH, Transaction, ValueDefinition, Voucher,
-    VoucherStandard,
+    CONSOLIDATION_ZONE_THRESHOLD, MAX_PATH_DEPTH, MAX_SPLITS_PER_PATH, NewVoucherData,
+    SPLIT_CONSOLIDATION_DEPTH_THRESHOLD, Transaction, ValueDefinition, Voucher, VoucherStandard,
 };
 use human_money_core::models::voucher_standard_definition::VoucherStandardDefinition;
-use human_money_core::services::crypto::get_hash;
-use human_money_core::services::utils::to_canonical_json;
-use human_money_core::test_utils::{ACTORS, REGULAR_TEST_STANDARD};
+use human_money_core::services::crypto::{decode_bs58_fixed, derive_owned_ephemeral_key, get_hash};
+use human_money_core::services::utils::{set_mock_time, to_canonical_json};
+use human_money_core::services::voucher_validation::{
+    StandardRegistry, ValidationPipeline, validate_voucher_against_standard,
+};
+use human_money_core::test_utils::{ACTORS, REGULAR_TEST_STANDARD, derive_holder_key};
 
 #[must_use]
 struct BypassGuard;
@@ -310,7 +313,9 @@ fn verify(
 #[test]
 fn test_constants_and_hop_depth() {
     assert_eq!(MAX_PATH_DEPTH, 256);
-    assert_eq!(CONSOLIDATION_ZONE_THRESHOLD, 128);
+    assert_eq!(CONSOLIDATION_ZONE_THRESHOLD, 32);
+    assert_eq!(SPLIT_CONSOLIDATION_DEPTH_THRESHOLD, 128);
+    assert_eq!(MAX_SPLITS_PER_PATH, 6);
     let mut v = Voucher::default();
     assert_eq!(v.hop_depth(), 0);
     v.transactions.push(Transaction::default());
@@ -413,7 +418,7 @@ fn test_consolidation_split_forbidden() {
             },
         )) => {
             assert_eq!(depth, 128);
-            assert_eq!(max_split_depth, CONSOLIDATION_ZONE_THRESHOLD);
+            assert_eq!(max_split_depth, SPLIT_CONSOLIDATION_DEPTH_THRESHOLD);
         }
         _ => panic!(
             "expected SplitForbiddenInConsolidationZone at 128, got {:?}",
@@ -464,36 +469,36 @@ fn test_issuer_recirculation_forbidden() {
     let (std, hash) = get_standard_with_min(None);
     let creator_id = ACTORS.alice.identity.user_id.clone();
 
-    let mut voucher_127 = build_voucher(127, std.clone(), hash.clone());
+    let mut voucher_31 = build_voucher(31, std.clone(), hash.clone());
     {
-        let last = voucher_127.transactions.last_mut().unwrap();
+        let last = voucher_31.transactions.last_mut().unwrap();
         last.sender_id = Some(creator_id.clone());
     }
-    refresh_mutated_tip(&mut voucher_127);
-    let res_127 = verify(&voucher_127, &std);
+    refresh_mutated_tip(&mut voucher_31);
+    let res_31 = verify(&voucher_31, &std);
     assert!(
-        res_127.is_ok(),
-        "issuer at 127 should be allowed, got {:?}",
-        res_127
+        res_31.is_ok(),
+        "issuer at 31 should be allowed, got {:?}",
+        res_31
     );
 
-    let mut voucher_128 = build_voucher(128, std.clone(), hash.clone());
+    let mut voucher_32 = build_voucher(32, std.clone(), hash.clone());
     {
-        let last = voucher_128.transactions.last_mut().unwrap();
+        let last = voucher_32.transactions.last_mut().unwrap();
         last.sender_id = Some(creator_id.clone());
     }
-    refresh_mutated_tip(&mut voucher_128);
-    let res_128 = verify(&voucher_128, &std);
-    match res_128 {
+    refresh_mutated_tip(&mut voucher_32);
+    let res_32 = verify(&voucher_32, &std);
+    match res_32 {
         Err(human_money_core::VoucherCoreError::Validation(
             ValidationError::IssuerRecirculationForbidden { depth, threshold },
         )) => {
-            assert_eq!(depth, 128);
+            assert_eq!(depth, 32);
             assert_eq!(threshold, CONSOLIDATION_ZONE_THRESHOLD);
         }
         _ => panic!(
-            "expected IssuerRecirculationForbidden at 128, got {:?}",
-            res_128
+            "expected IssuerRecirculationForbidden at 32, got {:?}",
+            res_32
         ),
     }
 
@@ -711,4 +716,534 @@ fn test_immutable_features_min_transfer_serialization() {
         parsed_toml.immutable.features.min_transfer_amount,
         Some("10.00".to_string())
     );
+}
+
+struct MockTimeGuard;
+impl Drop for MockTimeGuard {
+    fn drop(&mut self) {
+        set_mock_time(None);
+    }
+}
+
+fn bump_mock_time(dt: &mut chrono::DateTime<Utc>) {
+    *dt += Duration::seconds(1);
+    set_mock_time(Some(dt.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)));
+}
+
+fn build_real_chain_for_depth(
+    target_depth: usize,
+    mock_now: &mut chrono::DateTime<Utc>,
+) -> (
+    Voucher,
+    &'static human_money_core::UserIdentity,
+    human_money_core::services::crypto::EphemeralKey,
+    VoucherStandardDefinition,
+    StandardRegistry,
+) {
+    let alice = &ACTORS.alice.identity;
+    let bob = &ACTORS.bob.identity;
+    let charlie = &ACTORS.charlie.identity;
+    let (std_def, std_hash) = (&REGULAR_TEST_STANDARD.0, &REGULAR_TEST_STANDARD.1);
+    let mut registry = StandardRegistry::new();
+    registry
+        .insert(std_def.immutable.identity.uuid.clone(), std_def.clone())
+        .unwrap();
+
+    bump_mock_time(mock_now);
+    let mut v = Voucher::create(
+        alice,
+        std_def,
+        std_hash,
+        NewVoucherData {
+            validity_duration: Some("P5Y".into()),
+            nominal_value: ValueDefinition {
+                amount: "100.00".into(),
+                unit: std_def.immutable.blueprint.unit.clone(),
+                abbreviation: std_def.immutable.blueprint.abbreviation.clone(),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut cur_key = derive_holder_key(&v, &alice.signing_key);
+    let mut cur_actor = alice;
+    for hop in 1..=target_depth {
+        bump_mock_time(mock_now);
+        let next_actor = if hop % 2 == 1 { bob } else { charlie };
+        let (next_v, secrets) = v
+            .create_transaction(
+                std_def,
+                &cur_actor.user_id,
+                &cur_actor.signing_key,
+                cur_key,
+                &next_actor.user_id,
+                "100.00",
+                None,
+            )
+            .unwrap();
+        let seed = decode_bs58_fixed::<32>(&secrets.recipient_seed, "recipient_seed").unwrap();
+        cur_key = derive_owned_ephemeral_key(&next_actor.signing_key, &seed).unwrap();
+        cur_actor = next_actor;
+        v = next_v;
+    }
+    (v, cur_actor, cur_key, std_def.clone(), registry)
+}
+
+#[test]
+fn test_normal_holder_can_split_between_creator_and_split_consolidation_thresholds() {
+    human_money_core::set_signature_bypass(false);
+    let _time_guard = MockTimeGuard;
+    let mut mock_now = Utc::now() - Duration::seconds(600);
+
+    // Depth 32 (transactions.len() == 33 >= CONSOLIDATION_ZONE_THRESHOLD = 32): normal user CAN split.
+    let (v_32, holder_32, key_32, std_def, registry) =
+        build_real_chain_for_depth(32, &mut mock_now);
+    assert_eq!(v_32.transactions.len(), 33);
+    let next_33 = if holder_32.user_id == ACTORS.bob.identity.user_id {
+        &ACTORS.charlie.identity
+    } else {
+        &ACTORS.bob.identity
+    };
+    bump_mock_time(&mut mock_now);
+    let (v_split_33, _) = v_32
+        .create_transaction(
+            &std_def,
+            &holder_32.user_id,
+            &holder_32.signing_key,
+            key_32,
+            &next_33.user_id,
+            "10.00",
+            None,
+        )
+        .expect("Normal holder split at depth 33 (>= 32, < 128) must succeed");
+    assert_eq!(v_split_33.transactions.last().unwrap().t_type, "split");
+    let bundle_33 = TransactionBundle {
+        sender_id: holder_32.user_id.clone(),
+        recipient_id: next_33.user_id.clone(),
+        vouchers: vec![v_split_33],
+        ..Default::default()
+    };
+    ValidationPipeline::validate_incoming_bundle(
+        &bundle_33, next_33, &registry, None, 0, false,
+    )
+    .expect("ValidationPipeline must accept normal split at depth 33");
+
+    // Depth 126 (transactions.len() == 127): split at index 127 (< SPLIT_CONSOLIDATION_DEPTH_THRESHOLD = 128) succeeds.
+    let (v_126, holder_126, key_126, _, _) = build_real_chain_for_depth(126, &mut mock_now);
+    assert_eq!(v_126.transactions.len(), 127);
+    let next_127 = if holder_126.user_id == ACTORS.bob.identity.user_id {
+        &ACTORS.charlie.identity
+    } else {
+        &ACTORS.bob.identity
+    };
+    bump_mock_time(&mut mock_now);
+    let (v_split_127, _) = v_126
+        .create_transaction(
+            &std_def,
+            &holder_126.user_id,
+            &holder_126.signing_key,
+            key_126,
+            &next_127.user_id,
+            "25.00",
+            None,
+        )
+        .expect("Normal holder split at depth 127 (< 128) must succeed");
+    assert_eq!(v_split_127.transactions.last().unwrap().t_type, "split");
+    let bundle_127 = TransactionBundle {
+        sender_id: holder_126.user_id.clone(),
+        recipient_id: next_127.user_id.clone(),
+        vouchers: vec![v_split_127],
+        ..Default::default()
+    };
+    ValidationPipeline::validate_incoming_bundle(
+        &bundle_127, next_127, &registry, None, 0, false,
+    )
+    .expect("ValidationPipeline must accept normal split at depth 127");
+}
+
+fn build_real_6_split_chain(
+    mock_now: &mut chrono::DateTime<Utc>,
+) -> (
+    Voucher,
+    &'static human_money_core::UserIdentity,
+    human_money_core::services::crypto::EphemeralKey,
+    rust_decimal::Decimal,
+    VoucherStandardDefinition,
+    String,
+    StandardRegistry,
+) {
+    let alice = &ACTORS.alice.identity;
+    let bob = &ACTORS.bob.identity;
+    let charlie = &ACTORS.charlie.identity;
+    let (std_def, std_hash) = (&REGULAR_TEST_STANDARD.0, &REGULAR_TEST_STANDARD.1);
+    let mut registry = StandardRegistry::new();
+    registry
+        .insert(std_def.immutable.identity.uuid.clone(), std_def.clone())
+        .unwrap();
+
+    bump_mock_time(mock_now);
+    let mut v = Voucher::create(
+        alice,
+        std_def,
+        std_hash,
+        NewVoucherData {
+            validity_duration: Some("P5Y".into()),
+            nominal_value: ValueDefinition {
+                amount: "100.00".into(),
+                unit: std_def.immutable.blueprint.unit.clone(),
+                abbreviation: std_def.immutable.blueprint.abbreviation.clone(),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let init_key = derive_holder_key(&v, &alice.signing_key);
+    bump_mock_time(mock_now);
+    let (v1, s1) = v
+        .create_transaction(
+            std_def,
+            &alice.user_id,
+            &alice.signing_key,
+            init_key,
+            &bob.user_id,
+            "100.00",
+            None,
+        )
+        .unwrap();
+    v = v1;
+    let mut cur_actor = bob;
+    let mut cur_key = derive_owned_ephemeral_key(
+        &bob.signing_key,
+        &decode_bs58_fixed::<32>(&s1.recipient_seed, "recipient_seed").unwrap(),
+    )
+    .unwrap();
+    let mut cur_balance = rust_decimal::Decimal::from(100);
+
+    for split_num in 1..=MAX_SPLITS_PER_PATH {
+        bump_mock_time(mock_now);
+        let next_actor = if cur_actor.user_id == bob.user_id {
+            charlie
+        } else {
+            bob
+        };
+        cur_balance -= rust_decimal::Decimal::from(10);
+        let send_str = format!("{}.00", cur_balance);
+        let (next_v, secrets) = v
+            .create_transaction(
+                std_def,
+                &cur_actor.user_id,
+                &cur_actor.signing_key,
+                cur_key,
+                &next_actor.user_id,
+                &send_str,
+                None,
+            )
+            .unwrap_or_else(|e| panic!("Split #{split_num} of {MAX_SPLITS_PER_PATH} failed: {e:?}"));
+        assert_eq!(next_v.split_count(), split_num);
+        assert_eq!(next_v.transactions.last().unwrap().t_type, "split");
+        validate_voucher_against_standard(&next_v, std_def).unwrap();
+        let bundle = TransactionBundle {
+            sender_id: cur_actor.user_id.clone(),
+            recipient_id: next_actor.user_id.clone(),
+            vouchers: vec![next_v.clone()],
+            ..Default::default()
+        };
+        ValidationPipeline::validate_incoming_bundle(&bundle, next_actor, &registry, None, 0, false)
+            .unwrap();
+
+        let seed = decode_bs58_fixed::<32>(&secrets.recipient_seed, "recipient_seed").unwrap();
+        cur_key = derive_owned_ephemeral_key(&next_actor.signing_key, &seed).unwrap();
+        cur_actor = next_actor;
+        v = next_v;
+    }
+    assert_eq!(v.split_count(), MAX_SPLITS_PER_PATH);
+    assert!(!v.can_append_split());
+    (
+        v,
+        cur_actor,
+        cur_key,
+        cur_balance,
+        std_def.clone(),
+        std_hash.clone(),
+        registry,
+    )
+}
+
+#[test]
+fn test_max_splits_per_path_allows_6_and_rejects_7th_split() {
+    human_money_core::set_signature_bypass(false);
+    let _time_guard = MockTimeGuard;
+    let mut mock_now = Utc::now() - Duration::seconds(600);
+
+    let bob = &ACTORS.bob.identity;
+    let charlie = &ACTORS.charlie.identity;
+    let (v, cur_actor, cur_key, _, std_def, _, _) = build_real_6_split_chain(&mut mock_now);
+
+    // Split #7 MUST fail with exact SplitLimitExceeded { splits: 7, max: 6 }.
+    let next_for_7th = if cur_actor.user_id == bob.user_id {
+        charlie
+    } else {
+        bob
+    };
+    bump_mock_time(&mut mock_now);
+    let err_7th = v
+        .create_transaction(
+            &std_def,
+            &cur_actor.user_id,
+            &cur_actor.signing_key,
+            cur_key.clone(),
+            &next_for_7th.user_id,
+            "5.00",
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            err_7th,
+            VoucherCoreError::Validation(ValidationError::SplitLimitExceeded { splits: 7, max: 6 })
+        ),
+        "Split #7 must fail with SplitLimitExceeded(7, 6), got: {err_7th:?}"
+    );
+
+    // Forged 7th split appended onto the real 6-split chain must fail BOTH verify_transactions
+    // and ValidationPipeline::validate_incoming_bundle with SplitLimitExceeded(7, 6).
+    bump_mock_time(&mut mock_now);
+    let (mut forged, _) = v
+        .create_transaction(
+            &std_def,
+            &cur_actor.user_id,
+            &cur_actor.signing_key,
+            cur_key.clone(),
+            &next_for_7th.user_id,
+            "40.00",
+            None,
+        )
+        .unwrap();
+    #[allow(unused_variables)]
+    let bypass_guard = enable_bypass();
+    {
+        let last = forged.transactions.last_mut().unwrap();
+        last.t_type = "split".to_string();
+        last.amount = "35.00".to_string();
+        last.sender_remaining_amount = Some("5.00".to_string());
+        let change_key = key_for_index(7007);
+        last.change_ephemeral_pub_hash = Some(get_hash(change_key.verifying_key().to_bytes()));
+        last.change_commitment_hash = Some(get_hash(b"forged-split-7"));
+        recompute_tid(last);
+        let ds_tag = human_money_core::services::crypto::get_ds_tag(
+            &last.prev_hash,
+            last.sender_ephemeral_pub.as_deref().unwrap(),
+        )
+        .unwrap();
+        let guard_hash = human_money_core::services::l2_gateway::privacy_guard_commitment(
+            last.privacy_guard.as_deref(),
+        );
+        last.trap_data = Some(
+            human_money_core::services::trap_manager::generate_sst_v5_proof(
+                &cur_actor.signing_key,
+                &cur_key.blinding_scalar().unwrap(),
+                &cur_key.public_point().unwrap(),
+                &cur_key.commitment_point().unwrap(),
+                &ds_tag,
+                &last.t_id,
+                &guard_hash,
+            )
+            .unwrap(),
+        );
+    }
+    let forged_err = verify(&forged, &std_def).unwrap_err();
+    assert!(
+        matches!(
+            forged_err,
+            VoucherCoreError::Validation(ValidationError::SplitLimitExceeded { splits: 7, max: 6 })
+        ),
+        "Forged 7-split chain must fail verify_transactions with SplitLimitExceeded(7, 6), got: {forged_err:?}"
+    );
+    let mut registry = StandardRegistry::new();
+    registry
+        .insert(std_def.immutable.identity.uuid.clone(), std_def.clone())
+        .unwrap();
+    let forged_bundle = TransactionBundle {
+        sender_id: cur_actor.user_id.clone(),
+        recipient_id: next_for_7th.user_id.clone(),
+        vouchers: vec![forged],
+        ..Default::default()
+    };
+    let pipeline_err = ValidationPipeline::validate_incoming_bundle(
+        &forged_bundle,
+        next_for_7th,
+        &registry,
+        None,
+        0,
+        false,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            pipeline_err,
+            VoucherCoreError::Validation(ValidationError::SplitLimitExceeded { splits: 7, max: 6 })
+        ),
+        "ValidationPipeline must reject forged 7-split chain with SplitLimitExceeded(7, 6), got: {pipeline_err:?}"
+    );
+}
+
+#[test]
+fn test_6_split_chain_still_allows_whole_transfers_and_terminal_redeem() {
+    human_money_core::set_signature_bypass(false);
+    let _time_guard = MockTimeGuard;
+    let mut mock_now = Utc::now() - Duration::seconds(600);
+
+    let alice = &ACTORS.alice.identity;
+    let bob = &ACTORS.bob.identity;
+    let charlie = &ACTORS.charlie.identity;
+    let (mut v, mut cur_actor, mut cur_key, cur_balance, std_def, _, registry) =
+        build_real_6_split_chain(&mut mock_now);
+
+    // Whole transfer on the 6-split chain MUST still succeed past depth 32.
+    let cur_amount_str = format!("{}.00", cur_balance);
+    while v.hop_depth() < 40 {
+        bump_mock_time(&mut mock_now);
+        let next_actor = if cur_actor.user_id == bob.user_id {
+            charlie
+        } else {
+            bob
+        };
+        let (next_v, secrets) = v
+            .create_transaction(
+                &std_def,
+                &cur_actor.user_id,
+                &cur_actor.signing_key,
+                cur_key,
+                &next_actor.user_id,
+                &cur_amount_str,
+                None,
+            )
+            .unwrap();
+        assert_eq!(next_v.transactions.last().unwrap().t_type, "transfer");
+        let seed = decode_bs58_fixed::<32>(&secrets.recipient_seed, "recipient_seed").unwrap();
+        cur_key = derive_owned_ephemeral_key(&next_actor.signing_key, &seed).unwrap();
+        cur_actor = next_actor;
+        v = next_v;
+    }
+    assert_eq!(v.split_count(), 6);
+    assert_eq!(v.hop_depth(), 40);
+    validate_voucher_against_standard(&v, &std_def).unwrap();
+
+    // Terminal redeem back to creator also succeeds on a 6-split chain.
+    bump_mock_time(&mut mock_now);
+    let (redeemed, _) = v
+        .create_transaction(
+            &std_def,
+            &cur_actor.user_id,
+            &cur_actor.signing_key,
+            cur_key,
+            &alice.user_id,
+            &cur_amount_str,
+            None,
+        )
+        .expect("Redeem on a 6-split chain must succeed");
+    assert_eq!(redeemed.transactions.last().unwrap().t_type, "redeem");
+    let redeem_bundle = TransactionBundle {
+        sender_id: cur_actor.user_id.clone(),
+        recipient_id: alice.user_id.clone(),
+        vouchers: vec![redeemed],
+        ..Default::default()
+    };
+    ValidationPipeline::validate_incoming_bundle(
+        &redeem_bundle,
+        alice,
+        &registry,
+        None,
+        0,
+        false,
+    )
+    .expect("ValidationPipeline must accept redeem on 6-split chain");
+}
+
+#[test]
+fn test_creator_return_boundary_at_depth_32_allows_31_and_forces_redeem_from_32() {
+    human_money_core::set_signature_bypass(false);
+    let _time_guard = MockTimeGuard;
+    let mut mock_now = Utc::now() - Duration::seconds(600);
+
+    let alice = &ACTORS.alice.identity;
+
+    // Positive boundary: at transactions.len() == 30 (hop_depth == 29), next tx is index 30 (len == 31 < 32),
+    // so explicit transfer to creator MUST succeed.
+    let (v_30, holder_30, key_30, std_def, registry) =
+        build_real_chain_for_depth(29, &mut mock_now);
+    assert_eq!(v_30.transactions.len(), 30);
+    bump_mock_time(&mut mock_now);
+    let (v_returned_31, _) = v_30
+        .create_transfer_transaction(
+            &std_def,
+            &holder_30.user_id,
+            &holder_30.signing_key,
+            key_30,
+            &alice.user_id,
+            "100.00",
+            None,
+        )
+        .expect("Transfer to creator entering len=31 (< CONSOLIDATION_ZONE_THRESHOLD=32) must succeed");
+    assert_eq!(v_returned_31.transactions.last().unwrap().t_type, "transfer");
+    let bundle_31 = TransactionBundle {
+        sender_id: holder_30.user_id.clone(),
+        recipient_id: alice.user_id.clone(),
+        vouchers: vec![v_returned_31],
+        ..Default::default()
+    };
+    ValidationPipeline::validate_incoming_bundle(&bundle_31, alice, &registry, None, 0, false)
+        .expect("ValidationPipeline must accept creator transfer at len=31");
+
+    // Exact consolidation boundary: at transactions.len() == 31 (hop_depth == 30), next tx is index 31 (len == 32),
+    // so explicit transfer to creator MUST fail with RedeemRequiredInConsolidationZone { depth: 31, threshold: 32 }.
+    let (v_31, holder_31, key_31, _, _) = build_real_chain_for_depth(30, &mut mock_now);
+    assert_eq!(v_31.transactions.len(), 31);
+    bump_mock_time(&mut mock_now);
+    let err_32 = v_31
+        .create_transfer_transaction(
+            &std_def,
+            &holder_31.user_id,
+            &holder_31.signing_key,
+            key_31.clone(),
+            &alice.user_id,
+            "100.00",
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            err_32,
+            VoucherCoreError::Validation(ValidationError::RedeemRequiredInConsolidationZone {
+                depth: 31,
+                threshold: 32
+            })
+        ),
+        "Explicit transfer to creator at len=31 (entering 32) must require redeem, got: {err_32:?}"
+    );
+
+    // Default full send to creator at len == 31 auto-selects "redeem" and validates cleanly.
+    bump_mock_time(&mut mock_now);
+    let (redeemed_32, _) = v_31
+        .create_transaction(
+            &std_def,
+            &holder_31.user_id,
+            &holder_31.signing_key,
+            key_31,
+            &alice.user_id,
+            "100.00",
+            None,
+        )
+        .expect("Default full return to creator at len=31 must auto-select redeem");
+    assert_eq!(redeemed_32.transactions.last().unwrap().t_type, "redeem");
+    let bundle_32 = TransactionBundle {
+        sender_id: holder_31.user_id.clone(),
+        recipient_id: alice.user_id.clone(),
+        vouchers: vec![redeemed_32],
+        ..Default::default()
+    };
+    ValidationPipeline::validate_incoming_bundle(&bundle_32, alice, &registry, None, 0, false)
+        .expect("ValidationPipeline must accept auto-redeem at len=32");
 }

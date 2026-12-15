@@ -2012,4 +2012,144 @@ mod block_3d2_tests {
             vu + chrono::Duration::days(1),
         ));
     }
+
+    #[test]
+    fn test_evaluate_voucher_spendability_consolidation_32_boundary_and_6_split_voucher() {
+        let alice = &crate::test_utils::ACTORS.alice.identity;
+        let bob = &crate::test_utils::ACTORS.bob.identity;
+        let (std_def, std_hash) = crate::test_utils::create_custom_standard(
+            &crate::test_utils::REGULAR_TEST_STANDARD.0,
+            |s| {
+                s.immutable.features.privacy_mode =
+                    crate::models::voucher_standard_definition::PrivacyMode::Public;
+            },
+        );
+        let v_base = crate::test_utils::create_voucher_for_manipulation(
+            crate::NewVoucherData {
+                creator_profile: crate::models::profile::PublicProfile {
+                    id: Some(alice.user_id.clone()),
+                    ..Default::default()
+                },
+                nominal_value: crate::models::voucher::ValueDefinition {
+                    amount: "50.00".into(),
+                    ..Default::default()
+                },
+                validity_duration: Some("P2Y".into()),
+                non_redeemable_test_voucher: true,
+                ..Default::default()
+            },
+            &std_def,
+            &std_hash,
+            &alice.signing_key,
+        );
+        let eph = crate::test_utils::derive_holder_key(&v_base, &alice.signing_key);
+        let (v_transferred, s_bob) = crate::Voucher::create_transaction(
+            &v_base,
+            &std_def,
+            &alice.user_id,
+            &alice.signing_key,
+            eph,
+            &bob.user_id,
+            "50.00",
+            None,
+        )
+        .unwrap();
+        let bob_seed =
+            crate::services::crypto::decode_bs58_fixed::<32>(&s_bob.recipient_seed, "seed")
+                .unwrap();
+        let bob_eph =
+            crate::services::crypto::derive_owned_ephemeral_key(&bob.signing_key, &bob_seed)
+                .unwrap();
+        let (mut v_eigen, _) = crate::Voucher::create_transaction(
+            &v_transferred,
+            &std_def,
+            &bob.user_id,
+            &bob.signing_key,
+            bob_eph,
+            &alice.user_id,
+            "50.00",
+            None,
+        )
+        .unwrap();
+        // Set up creator's own voucher at len == 31 (< CONSOLIDATION_ZONE_THRESHOLD = 32) vs len == 32.
+        let last_tx = v_transferred.transactions.last().unwrap().clone();
+        while v_eigen.transactions.len() < crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD - 1
+        {
+            let mut pad = last_tx.clone();
+            pad.t_type = "transfer".to_string();
+            v_eigen.transactions.insert(1, pad);
+        }
+        assert_eq!(
+            v_eigen.transactions.len(),
+            crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD - 1
+        );
+
+        let now = chrono::Utc::now();
+        let mut alice_wallet = crate::test_utils::setup_in_memory_wallet(alice);
+        let a_lid = "eigen-31".to_string();
+        let a_inst_31 = crate::VoucherInstance {
+            voucher: v_eigen.clone(),
+            status: VoucherStatus::Active,
+            local_instance_id: a_lid.clone(),
+        };
+        alice_wallet
+            .voucher_store
+            .vouchers
+            .insert(a_lid.clone(), a_inst_31.clone());
+        let eval_31 = alice_wallet
+            .evaluate_voucher_spendability(&a_lid, &a_inst_31, alice, None, None, now)
+            .expect("Creator voucher at len=31 (< 32) must remain spendable");
+        assert!(eval_31.is_eigen);
+        assert!(!eval_31.in_firewall);
+
+        v_eigen.transactions.insert(1, last_tx.clone());
+        assert_eq!(
+            v_eigen.transactions.len(),
+            crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD
+        );
+        let a_inst_32 = crate::VoucherInstance {
+            voucher: v_eigen,
+            status: VoucherStatus::Active,
+            local_instance_id: a_lid.clone(),
+        };
+        assert!(
+            alice_wallet
+                .evaluate_voucher_spendability(&a_lid, &a_inst_32, alice, None, None, now)
+                .is_none(),
+            "Creator voucher at len=32 (>= CONSOLIDATION_ZONE_THRESHOLD) must be blocked by firewall"
+        );
+
+        // Non-creator voucher at len == 32 and with 6 splits MUST remain spendable for Bob.
+        let mut v_bob = v_transferred;
+        for idx in 0..crate::models::voucher::MAX_SPLITS_PER_PATH {
+            let mut stx = last_tx.clone();
+            stx.t_type = "split".to_string();
+            stx.t_id = format!("split-{idx}");
+            v_bob.transactions.insert(1, stx);
+        }
+        while v_bob.transactions.len() < crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD {
+            let mut pad = last_tx.clone();
+            pad.t_type = "transfer".to_string();
+            v_bob.transactions.insert(1, pad);
+        }
+        assert!(v_bob.transactions.len() >= crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD);
+        assert_eq!(v_bob.split_count(), crate::models::voucher::MAX_SPLITS_PER_PATH);
+        let mut bob_wallet = crate::test_utils::setup_in_memory_wallet(bob);
+        let b_lid = "bob-32-6splits".to_string();
+        let b_inst = crate::VoucherInstance {
+            voucher: v_bob,
+            status: VoucherStatus::Active,
+            local_instance_id: b_lid.clone(),
+        };
+        bob_wallet
+            .voucher_store
+            .vouchers
+            .insert(b_lid.clone(), b_inst.clone());
+        let eval_bob = bob_wallet
+            .evaluate_voucher_spendability(&b_lid, &b_inst, bob, None, None, now)
+            .expect("Non-creator voucher at len >= 32 with 6 splits must remain spendable");
+        assert!(!eval_bob.is_eigen);
+        assert!(eval_bob.in_firewall);
+        assert_eq!(eval_bob.amount, rust_decimal::Decimal::from(50));
+    }
 }

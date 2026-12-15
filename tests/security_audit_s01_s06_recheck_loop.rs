@@ -2478,7 +2478,8 @@ mod open_points_and_removals {
     use human_money_core::error::AppError;
     use human_money_core::models::layer2_api::VoucherReconciliationResult;
     use human_money_core::models::voucher::{
-        CONSOLIDATION_ZONE_THRESHOLD, MAX_PATH_DEPTH, Voucher,
+        CONSOLIDATION_ZONE_THRESHOLD, MAX_PATH_DEPTH, MAX_SPLITS_PER_PATH,
+        SPLIT_CONSOLIDATION_DEPTH_THRESHOLD, Voucher,
     };
     use human_money_core::models::voucher_standard_definition::PrivacyMode as StdPrivacyMode;
     use human_money_core::models::wallet_event::WalletEventType;
@@ -2845,7 +2846,9 @@ mod open_points_and_removals {
     fn op_chain_limits_128_256_cel_and_draft_standard_invariants() {
         human_money_core::set_signature_bypass(false);
 
-        assert_eq!(CONSOLIDATION_ZONE_THRESHOLD, 128);
+        assert_eq!(CONSOLIDATION_ZONE_THRESHOLD, 32);
+        assert_eq!(SPLIT_CONSOLIDATION_DEPTH_THRESHOLD, 128);
+        assert_eq!(MAX_SPLITS_PER_PATH, 6);
         assert_eq!(MAX_PATH_DEPTH, 256);
 
         let full_txs: Vec<serde_json::Value> = (0..=MAX_PATH_DEPTH)

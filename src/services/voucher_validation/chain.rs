@@ -439,6 +439,7 @@ pub fn verify_transactions(
 
     let mut valid_previous_outputs = vec![parse_canonical_decimal_amount(&init_tx.amount)?];
     let mut redeem_depth: Option<usize> = None;
+    let mut split_count: usize = 0;
 
     for (i, tx) in voucher.transactions.iter().enumerate().skip(1) {
         let prev_tx = &voucher.transactions[i - 1];
@@ -508,26 +509,36 @@ pub fn verify_transactions(
             }
         }
 
-        if i >= crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD {
-            if tx.t_type == "split" {
-                return Err(ValidationError::SplitForbiddenInConsolidationZone {
-                    depth: i,
-                    max_split_depth: crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD,
-                }
-                .into());
-            }
+        if i >= crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD
+            && tx
+                .sender_id
+                .as_deref()
+                .is_some_and(|sid| voucher.is_to_creator(sid))
+        {
             // DESIGN INTENT (not a vulnerability): Prior stealth-hop identities remain hidden (`None`)
             // to downstream verifiers (`#1b`): authenticity is enforced via per-hop SST V5 Sigma proofs
             // (`HMC_TX_AUTH_V5`), while immediate 1-hop sender identity is authenticated by the receiver
             // over the decrypted envelope/channel and logged locally for offline forensics.
-            if tx
-                .sender_id
-                .as_deref()
-                .is_some_and(|sid| voucher.is_to_creator(sid))
-            {
-                return Err(ValidationError::IssuerRecirculationForbidden {
+            return Err(ValidationError::IssuerRecirculationForbidden {
+                depth: i,
+                threshold: crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD,
+            }
+            .into());
+        }
+
+        if tx.t_type == "split" {
+            if i >= crate::models::voucher::SPLIT_CONSOLIDATION_DEPTH_THRESHOLD {
+                return Err(ValidationError::SplitForbiddenInConsolidationZone {
                     depth: i,
-                    threshold: crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD,
+                    max_split_depth: crate::models::voucher::SPLIT_CONSOLIDATION_DEPTH_THRESHOLD,
+                }
+                .into());
+            }
+            split_count += 1;
+            if split_count > crate::models::voucher::MAX_SPLITS_PER_PATH {
+                return Err(ValidationError::SplitLimitExceeded {
+                    splits: split_count,
+                    max: crate::models::voucher::MAX_SPLITS_PER_PATH,
                 }
                 .into());
             }

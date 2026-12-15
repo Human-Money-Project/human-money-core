@@ -60,7 +60,12 @@ pub struct TransactionSecrets {
 pub const ANONYMOUS_ID: &str = "anonymous";
 
 pub const MAX_PATH_DEPTH: usize = 256;
-pub const CONSOLIDATION_ZONE_THRESHOLD: usize = 128;
+/// Depth threshold from which returns to the creator enforce terminal `redeem` and forbid creator recirculation.
+pub const CONSOLIDATION_ZONE_THRESHOLD: usize = 32;
+/// Depth threshold from which splitting is forbidden for all holders.
+pub const SPLIT_CONSOLIDATION_DEPTH_THRESHOLD: usize = 128;
+/// Maximum number of `"split"` transactions permitted along a single voucher transaction path.
+pub const MAX_SPLITS_PER_PATH: usize = 6;
 /// Post-expiry grace period (in days) during which full-balance `redeem` back to the voucher
 /// creator remains accepted before expiring completely.
 pub const COURTESY_REDEEM_GRACE_DAYS: i64 = 180;
@@ -424,6 +429,22 @@ impl Default for Voucher {
 impl Voucher {
     pub fn hop_depth(&self) -> usize {
         self.transactions.len().saturating_sub(1)
+    }
+
+    /// Counts `"split"` transactions along the voucher's transaction chain.
+    pub fn split_count(&self) -> usize {
+        self.transactions
+            .iter()
+            .filter(|tx| tx.t_type == "split")
+            .count()
+    }
+
+    /// Returns `true` when appending another `"split"` transaction is within both the
+    /// general split depth ceiling (`SPLIT_CONSOLIDATION_DEPTH_THRESHOLD`) and the
+    /// per-path split limit (`MAX_SPLITS_PER_PATH`).
+    pub fn can_append_split(&self) -> bool {
+        self.transactions.len() < SPLIT_CONSOLIDATION_DEPTH_THRESHOLD
+            && self.split_count() < MAX_SPLITS_PER_PATH
     }
 
     /// Creates a new `Voucher` using the given identity.

@@ -178,7 +178,7 @@ impl Wallet {
         let needs_two_hop_self_split_redeem = !is_expired
             && voucher_to_spend.is_to_creator(validated_recipient.as_str())
             && voucher_to_spend.transactions.len()
-                < crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD
+                < crate::models::voucher::SPLIT_CONSOLIDATION_DEPTH_THRESHOLD
             && amount_dec > rust_decimal::Decimal::ZERO
             && amount_dec < spendable_balance
             && (in_time_firewall || enters_consolidation_on_next_tx);

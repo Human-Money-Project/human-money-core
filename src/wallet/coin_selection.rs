@@ -5,7 +5,7 @@
 //! Implements deterministic scoring and a 3-stage selection strategy:
 //! Stage 1: Exact-Match-First (single voucher exactly equals target)
 //! Stage 2: Subset-Sum (combination of vouchers exactly equals target, no split)
-//! Stage 3: Greedy-Split (ranked list, split last voucher if needed)
+//! Stage 3: Greedy-Split (ranked list, midpoint + split-reserve scoring within `TRUST_BAND_MARGIN`)
 //!
 //! Scoring components (deterministic, summed):
 //! - **Boomerang +10000**: voucher previously came from the current recipient (return flow).
@@ -30,6 +30,12 @@ pub const MAX_WOT_BONUS: i64 = 6_000;
 
 /// Maximum score gap from `ranked[0]` within which ExactMatch / SubsetExact may bypass a split.
 pub const TRUST_BAND_MARGIN: i64 = 1_500;
+
+/// Maximum midpoint bonus awarded when splitting a voucher close to 50/50 (`Stage 3`).
+const MIDPOINT_SPLIT_MAX_BONUS: i64 = 300;
+
+/// Score penalty per already consumed split on a voucher branch (`Stage 3`).
+const SPLIT_RESERVE_PENALTY_PER_SPLIT: i64 = 80;
 
 /// Maximum voluntary round-up window above `target` in basis points (`2500` = +25%).
 pub const ROUND_UP_MAX_BPS: u32 = 2_500;
@@ -382,8 +388,7 @@ fn rank_vouchers_internal(
         if target > Decimal::ZERO
             && eval.amount > target
             && (rule.is_some_and(|r| !r.allow_partial_transfers)
-                || inst.voucher.transactions.len()
-                    >= crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD)
+                || !inst.voucher.can_append_split())
         {
             continue;
         }
@@ -727,12 +732,27 @@ fn select_plan_for_pool(
     // Stage 3: Greedy-Split (Primary prioritized order)
     let max_per_bundle = crate::services::bundle_processor::MAX_VOUCHERS_PER_BUNDLE;
     let can_split = |lid: &str| {
-        wallet.voucher_store.vouchers.get(lid).is_some_and(|inst| {
-            inst.voucher.transactions.len() < crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD
-        })
+        wallet
+            .voucher_store
+            .vouchers
+            .get(lid)
+            .is_some_and(|inst| inst.voucher.can_append_split())
     };
-    let mut selected_opt =
-        run_greedy_split(pool, target, max_per_bundle, &can_split, standard_rules);
+    let path_split_count = |lid: &str| {
+        wallet
+            .voucher_store
+            .vouchers
+            .get(lid)
+            .map_or(0, |inst| inst.voucher.split_count())
+    };
+    let mut selected_opt = run_greedy_split(
+        pool,
+        target,
+        max_per_bundle,
+        &can_split,
+        &path_split_count,
+        standard_rules,
+    );
 
     // Fallback Cascade ONLY when primary Greedy-Split could not satisfy `target`
     if selected_opt.is_none() {
@@ -799,6 +819,7 @@ fn select_plan_for_pool(
             target,
             max_per_bundle,
             &can_split,
+            &path_split_count,
             standard_rules,
         )
         // Fallback C2: Largest-first Greedy-Split (both raw and non-splittable-first)
@@ -808,6 +829,7 @@ fn select_plan_for_pool(
                 target,
                 max_per_bundle,
                 &can_split,
+                &path_split_count,
                 standard_rules,
             )
         })
@@ -819,6 +841,7 @@ fn select_plan_for_pool(
                 target,
                 max_per_bundle,
                 &can_split,
+                &path_split_count,
                 standard_rules,
             )
         })
@@ -833,6 +856,7 @@ fn select_plan_for_pool(
                 target,
                 max_per_bundle,
                 &can_split,
+                &path_split_count,
                 standard_rules,
             )
         });
@@ -861,12 +885,95 @@ fn select_plan_for_pool(
     })
 }
 
+/// Computes the deterministic `0..=300` midpoint split bonus:
+/// `round(300 * 2 * min(remaining, sender_remainder) / voucher_amount)`.
+fn compute_midpoint_split_bonus(
+    remaining: Decimal,
+    sender_remainder: Decimal,
+    voucher_amount: Decimal,
+) -> i64 {
+    let smaller_part = remaining.min(sender_remainder);
+    if voucher_amount <= Decimal::ZERO || smaller_part <= Decimal::ZERO {
+        return 0;
+    }
+    let scale = Decimal::from(MIDPOINT_SPLIT_MAX_BONUS * 2);
+    let scaled = match smaller_part.checked_mul(scale) {
+        Some(num) => num / voucher_amount,
+        None => (smaller_part / voucher_amount) * scale,
+    };
+    let rounded = scaled.round_dp_with_strategy(0, rust_decimal::RoundingStrategy::MidpointAwayFromZero);
+    i64::try_from(rounded)
+        .unwrap_or(0)
+        .clamp(0, MIDPOINT_SPLIT_MAX_BONUS)
+}
+
+/// Validates whether `rv` can satisfy `remaining` via a split and returns `Some(sender_remainder)`.
+fn valid_split_remainder(
+    rv: &RankedVoucher,
+    remaining: Decimal,
+    can_split: &dyn Fn(&str) -> bool,
+    standard_rules: Option<&HashMap<String, StandardSelectionRules>>,
+) -> Option<Decimal> {
+    if rv.amount <= remaining {
+        return None;
+    }
+    let rule = standard_rules.and_then(|m| m.get(&rv.standard_uuid));
+    if !can_split(&rv.local_instance_id) || !rule.is_none_or(|r| r.allow_partial_transfers) {
+        return None;
+    }
+    let sender_remainder =
+        crate::services::voucher_validation::exact_sub_nonneg_decimal(rv.amount, remaining)?;
+    if let Some(min_amt) = rule.and_then(|r| r.min_transfer_amount)
+        && (remaining < min_amt || sender_remainder < min_amt)
+    {
+        return None;
+    }
+    Some(sender_remainder)
+}
+
+/// Selects the best split candidate within `TRUST_BAND_MARGIN` of the top valid split candidate,
+/// maximizing `base_score + midpoint_bonus - 80 * path_split_count` (preserving order on ties).
+fn select_best_split_candidate<'a>(
+    candidates: &'a [RankedVoucher],
+    remaining: Decimal,
+    can_split: &dyn Fn(&str) -> bool,
+    path_split_count: &dyn Fn(&str) -> usize,
+    standard_rules: Option<&HashMap<String, StandardSelectionRules>>,
+) -> Option<&'a RankedVoucher> {
+    let valid: Vec<(&RankedVoucher, Decimal)> = candidates
+        .iter()
+        .filter_map(|cand| {
+            valid_split_remainder(cand, remaining, can_split, standard_rules)
+                .map(|rem| (cand, rem))
+        })
+        .collect();
+    let best_base_score = valid.iter().map(|(c, _)| c.score).max()?;
+    let mut best_choice: Option<(&RankedVoucher, i64)> = None;
+    for (cand, sender_remainder) in valid {
+        if best_base_score.saturating_sub(cand.score) > TRUST_BAND_MARGIN {
+            continue;
+        }
+        let midpoint_bonus = compute_midpoint_split_bonus(remaining, sender_remainder, cand.amount);
+        let splits = i64::try_from(path_split_count(&cand.local_instance_id)).unwrap_or(i64::MAX);
+        let split_penalty = SPLIT_RESERVE_PENALTY_PER_SPLIT.saturating_mul(splits);
+        let effective_score = cand
+            .score
+            .saturating_add(midpoint_bonus)
+            .saturating_sub(split_penalty);
+        if best_choice.is_none_or(|(_, best_eff)| effective_score > best_eff) {
+            best_choice = Some((cand, effective_score));
+        }
+    }
+    best_choice.map(|(cand, _)| cand)
+}
+
 /// Pure Greedy-Split pass over an ordered slice of candidate vouchers.
 fn run_greedy_split(
     ordered: &[RankedVoucher],
     target: Decimal,
     max_per_bundle: usize,
     can_split: &dyn Fn(&str) -> bool,
+    path_split_count: &dyn Fn(&str) -> usize,
     standard_rules: Option<&HashMap<String, StandardSelectionRules>>,
 ) -> Option<Vec<RankedVoucher>> {
     let mut selected = Vec::new();
@@ -883,24 +990,24 @@ fn run_greedy_split(
         if rv.amount < remaining && selected.len() + 1 >= max_per_bundle {
             continue;
         }
-        let rule = standard_rules.and_then(|m| m.get(&rv.standard_uuid));
         if rv.amount > remaining {
-            if !can_split(&rv.local_instance_id) || !rule.is_none_or(|r| r.allow_partial_transfers)
-            {
+            if valid_split_remainder(rv, remaining, can_split, standard_rules).is_none() {
                 continue;
             }
-            if let Some(min_amt) = rule.and_then(|r| r.min_transfer_amount) {
-                let Some(sender_remainder) =
-                    crate::services::voucher_validation::exact_sub_nonneg_decimal(
-                        rv.amount, remaining,
-                    )
-                else {
-                    continue;
-                };
-                if remaining < min_amt || sender_remainder < min_amt {
-                    continue;
-                }
-            }
+            let chosen_ref = select_best_split_candidate(
+                &ordered[idx..],
+                remaining,
+                can_split,
+                path_split_count,
+                standard_rules,
+            )
+            .unwrap_or(rv);
+            let mut chosen = chosen_ref.clone();
+            chosen.reason = SelectionReason::Greedy;
+            acc = crate::services::voucher_validation::exact_add_nonneg_decimal(acc, chosen.amount)
+                .unwrap_or(Decimal::MAX);
+            selected.push(chosen);
+            break;
         } else if rv.amount < remaining {
             let Some(after) =
                 crate::services::voucher_validation::exact_sub_nonneg_decimal(remaining, rv.amount)
@@ -2811,10 +2918,10 @@ mod tests {
             crate::wallet::instance::VoucherStatus::Active,
         );
 
-        // Lower-score non-splittable voucher (128 transactions -> >= CONSOLIDATION_ZONE_THRESHOLD, later expiry)
+        // Lower-score non-splittable voucher (128 transactions -> >= SPLIT_CONSOLIDATION_DEPTH_THRESHOLD, later expiry)
         let mut non_split_80 = make_test_voucher("nonsplit-80", "std-s35", "80.00", None);
         non_split_80.valid_until = "2029-01-01T00:00:00Z".to_string();
-        for _ in 0..crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD {
+        for _ in 0..crate::models::voucher::SPLIT_CONSOLIDATION_DEPTH_THRESHOLD {
             let mut tx = crate::Transaction::default();
             tx.t_type = "transfer".to_string();
             tx.amount = "80.00".to_string();
@@ -2852,5 +2959,536 @@ mod tests {
             .map(|r| r.local_instance_id.as_str())
             .collect();
         assert_eq!(picked_ids, vec!["nonsplit-80", "split-80"]);
+    }
+
+    #[test]
+    fn test_midpoint_split_prefers_100_over_500_and_300_for_50() {
+        use crate::test_utils::{ACTORS, setup_in_memory_wallet};
+        let alice = &ACTORS.alice.identity;
+        let bob_id = ACTORS.bob.identity.user_id.clone();
+        let mut wallet = setup_in_memory_wallet(alice);
+
+        // Give 500 the lexicographically smallest ID so legacy Greedy-Split would have picked 500.
+        for (lid, amt) in [
+            ("a-500", "500.00"),
+            ("b-300", "300.00"),
+            ("c-100", "100.00"),
+        ] {
+            wallet.add_voucher_instance(
+                lid.to_string(),
+                make_test_voucher(lid, "std-mid-1", amt, None),
+                crate::wallet::instance::VoucherStatus::Active,
+            );
+        }
+
+        let plan = prepare_transfer_with_context(
+            &wallet,
+            alice,
+            dec!(50),
+            Some("std-mid-1"),
+            None,
+            &bob_id,
+            None,
+        )
+        .expect("midpoint split plan for 50 must succeed");
+        assert!(plan.needs_split);
+        assert_eq!(plan.plan_reason, SelectionReason::Greedy);
+        assert_eq!(plan.selected.len(), 1);
+        assert_eq!(plan.selected[0].local_instance_id, "c-100");
+        assert_eq!(plan.selected[0].amount, dec!(100));
+    }
+
+    #[test]
+    fn test_midpoint_split_prefers_500_over_1000_and_300_for_200() {
+        use crate::test_utils::{ACTORS, setup_in_memory_wallet};
+        let alice = &ACTORS.alice.identity;
+        let bob_id = ACTORS.bob.identity.user_id.clone();
+        let mut wallet = setup_in_memory_wallet(alice);
+
+        // Order IDs so 1000 and 300 precede 500 in tie-break order.
+        for (lid, amt) in [
+            ("a-1000", "1000.00"),
+            ("b-300", "300.00"),
+            ("c-500", "500.00"),
+        ] {
+            wallet.add_voucher_instance(
+                lid.to_string(),
+                make_test_voucher(lid, "std-mid-2", amt, None),
+                crate::wallet::instance::VoucherStatus::Active,
+            );
+        }
+
+        let plan = prepare_transfer_with_context(
+            &wallet,
+            alice,
+            dec!(200),
+            Some("std-mid-2"),
+            None,
+            &bob_id,
+            None,
+        )
+        .expect("midpoint split plan for 200 must succeed");
+        assert!(plan.needs_split);
+        assert_eq!(plan.plan_reason, SelectionReason::Greedy);
+        assert_eq!(plan.selected.len(), 1);
+        assert_eq!(plan.selected[0].local_instance_id, "c-500");
+        assert_eq!(plan.selected[0].amount, dec!(500));
+    }
+
+    #[test]
+    fn test_midpoint_split_respects_trust_band_margin() {
+        use crate::test_utils::{ACTORS, setup_in_memory_wallet};
+        let alice = &ACTORS.alice.identity;
+        let bob_id = ACTORS.bob.identity.user_id.clone();
+        let mut wallet = setup_in_memory_wallet(alice);
+
+        wallet.add_voucher_instance(
+            "trusted-500".to_string(),
+            make_test_voucher("v-trusted", "std-mid-3", "500.00", None),
+            crate::wallet::instance::VoucherStatus::Active,
+        );
+        wallet.add_voucher_instance(
+            "stranger-100".to_string(),
+            make_test_voucher("v-stranger", "std-mid-3", "100.00", None),
+            crate::wallet::instance::VoucherStatus::Active,
+        );
+
+        let mut bonuses = HashMap::new();
+        bonuses.insert("trusted-500".to_string(), 4_000);
+        bonuses.insert("stranger-100".to_string(), 0);
+
+        let plan = prepare_transfer_with_context(
+            &wallet,
+            alice,
+            dec!(50),
+            Some("std-mid-3"),
+            None,
+            &bob_id,
+            Some(&bonuses),
+        )
+        .expect("trusted split plan for 50 must succeed");
+        assert!(plan.needs_split);
+        assert_eq!(plan.selected.len(), 1);
+        assert_eq!(
+            plan.selected[0].local_instance_id, "trusted-500",
+            "stranger 100 outside TRUST_BAND_MARGIN must NOT overtake trusted 500"
+        );
+    }
+
+    #[test]
+    fn test_midpoint_split_prefers_fresher_split_reserve_over_depleted_branch() {
+        use crate::test_utils::{ACTORS, setup_in_memory_wallet};
+        let alice = &ACTORS.alice.identity;
+        let bob_id = ACTORS.bob.identity.user_id.clone();
+        let mut wallet = setup_in_memory_wallet(alice);
+
+        // Exact boundary verification for midpoint bonus formula.
+        assert_eq!(compute_midpoint_split_bonus(dec!(50), dec!(50), dec!(100)), 300);
+        assert_eq!(compute_midpoint_split_bonus(dec!(40), dec!(60), dec!(100)), 240);
+        assert_eq!(compute_midpoint_split_bonus(dec!(10), dec!(90), dec!(100)), 60);
+
+        // Depleted 100er with 4 prior splits: +300 midpoint - 4 * 80 = -20 vs fresh 300er: +100 - 0 = +100.
+        let mut depleted_100 = make_test_voucher("v-dep-100", "std-mid-4", "100.00", None);
+        let final_transfer = depleted_100.transactions.pop().unwrap();
+        for _ in 0..4 {
+            let mut split_tx = crate::Transaction::default();
+            split_tx.t_type = "split".to_string();
+            split_tx.t_time = "2024-01-01T00:00:00Z".to_string();
+            split_tx.amount = "100.00".to_string();
+            split_tx.sender_remaining_amount = Some("100.00".to_string());
+            depleted_100.transactions.push(split_tx);
+        }
+        depleted_100.transactions.push(final_transfer);
+
+        wallet.add_voucher_instance(
+            "a-depleted-100".to_string(),
+            depleted_100,
+            crate::wallet::instance::VoucherStatus::Active,
+        );
+        wallet.add_voucher_instance(
+            "b-fresh-300".to_string(),
+            make_test_voucher("v-fresh-300", "std-mid-4", "300.00", None),
+            crate::wallet::instance::VoucherStatus::Active,
+        );
+
+        let plan = prepare_transfer_with_context(
+            &wallet,
+            alice,
+            dec!(50),
+            Some("std-mid-4"),
+            None,
+            &bob_id,
+            None,
+        )
+        .expect("fresh split reserve plan for 50 must succeed");
+        assert!(plan.needs_split);
+        assert_eq!(plan.selected.len(), 1);
+        assert_eq!(plan.selected[0].local_instance_id, "b-fresh-300");
+    }
+
+    #[test]
+    fn test_compute_midpoint_split_bonus_zero_and_max_boundaries() {
+        assert_eq!(compute_midpoint_split_bonus(dec!(0), dec!(50), dec!(100)), 0);
+        assert_eq!(compute_midpoint_split_bonus(dec!(50), dec!(0), dec!(100)), 0);
+        assert_eq!(compute_midpoint_split_bonus(dec!(50), dec!(50), dec!(0)), 0);
+
+        // Overflow-safe fallback branch when smaller_part * 600 exceeds Decimal::MAX (0.25 -> 150, not clamped 300).
+        let quarter_max = Decimal::MAX / Decimal::from(4);
+        assert_eq!(
+            compute_midpoint_split_bonus(quarter_max, quarter_max, Decimal::MAX),
+            150
+        );
+    }
+
+    #[test]
+    fn test_valid_split_remainder_boundary_guards() {
+        let mk = |id: &str, amt: Decimal| RankedVoucher {
+            local_instance_id: id.to_string(),
+            score: 1_000,
+            breakdown: ScoreBreakdown::default(),
+            reason: SelectionReason::NotSelected,
+            amount: amt,
+            standard_uuid: "std-rule".to_string(),
+        };
+        let rv_20 = mk("v20", dec!(20));
+
+        // Disallow when can_split is false even if partial transfers are allowed.
+        let mut rules_allow = HashMap::new();
+        rules_allow.insert(
+            "std-rule".to_string(),
+            StandardSelectionRules {
+                allow_partial_transfers: true,
+                min_transfer_amount: Some(dec!(5)),
+                issuance_minimum_validity_duration: None,
+            },
+        );
+        assert_eq!(
+            valid_split_remainder(&rv_20, dec!(10), &|_| false, Some(&rules_allow)),
+            None
+        );
+
+        // Disallow when allow_partial_transfers is false even if can_split is true.
+        let mut rules_no_partial = HashMap::new();
+        rules_no_partial.insert(
+            "std-rule".to_string(),
+            StandardSelectionRules {
+                allow_partial_transfers: false,
+                min_transfer_amount: None,
+                issuance_minimum_validity_duration: None,
+            },
+        );
+        assert_eq!(
+            valid_split_remainder(&rv_20, dec!(10), &|_| true, Some(&rules_no_partial)),
+            None
+        );
+
+        // Exact min_transfer_amount boundaries (min = 5):
+        // remaining == 5 (remainder == 15) -> allowed; remaining == 4 -> rejected.
+        assert_eq!(
+            valid_split_remainder(&rv_20, dec!(5), &|_| true, Some(&rules_allow)),
+            Some(dec!(15))
+        );
+        assert_eq!(
+            valid_split_remainder(&rv_20, dec!(4), &|_| true, Some(&rules_allow)),
+            None
+        );
+        // sender_remainder == 5 (remaining == 15) -> allowed; sender_remainder == 4 -> rejected.
+        assert_eq!(
+            valid_split_remainder(&rv_20, dec!(15), &|_| true, Some(&rules_allow)),
+            Some(dec!(5))
+        );
+        assert_eq!(
+            valid_split_remainder(&rv_20, dec!(16), &|_| true, Some(&rules_allow)),
+            None
+        );
+    }
+
+    #[test]
+    fn test_select_best_split_candidate_trust_band_and_tie_break() {
+        let mk = |id: &str, score: i64, amt: Decimal| RankedVoucher {
+            local_instance_id: id.to_string(),
+            score,
+            breakdown: ScoreBreakdown::default(),
+            reason: SelectionReason::NotSelected,
+            amount: amt,
+            standard_uuid: "std-band".to_string(),
+        };
+
+        // 1. Exact TRUST_BAND_MARGIN boundary (gap == 1500 allowed, gap == 1501 excluded).
+        let top_depleted = mk("top-500", 2_000, dec!(500));
+        let exact_boundary = mk("boundary-100", 2_000 - TRUST_BAND_MARGIN, dec!(100));
+        let just_outside = mk("outside-100", 2_000 - TRUST_BAND_MARGIN - 1, dec!(100));
+
+        let splits = |lid: &str| if lid == "top-500" { 20 } else { 0 };
+        let on_boundary_pool = [top_depleted.clone(), exact_boundary];
+        let chosen_on_boundary = select_best_split_candidate(
+            &on_boundary_pool,
+            dec!(50),
+            &|_| true,
+            &splits,
+            None,
+        )
+        .unwrap();
+        assert_eq!(chosen_on_boundary.local_instance_id, "boundary-100");
+
+        let outside_pool = [top_depleted, just_outside];
+        let chosen_outside = select_best_split_candidate(
+            &outside_pool,
+            dec!(50),
+            &|_| true,
+            &splits,
+            None,
+        )
+        .unwrap();
+        assert_eq!(chosen_outside.local_instance_id, "top-500");
+
+        // 2. Exact effective_score tie preserves input order ("first-100" before "second-100").
+        let first = mk("first-100", 1_000, dec!(100));
+        let second = mk("second-100", 1_000, dec!(100));
+        let tie_pool = [first, second];
+        let tie_winner =
+            select_best_split_candidate(&tie_pool, dec!(50), &|_| true, &|_| 0, None).unwrap();
+        assert_eq!(tie_winner.local_instance_id, "first-100");
+    }
+
+    #[test]
+    fn test_coin_selection_skips_6_split_voucher_for_splitting_and_uses_whole_for_exact_or_combined()
+    {
+        use crate::test_utils::{ACTORS, setup_in_memory_wallet};
+
+        let alice = &ACTORS.alice.identity;
+        let bob_id = ACTORS.bob.identity.user_id.clone();
+
+        let make_6_split = |id: &str, std_uuid: &str, amt: &str| {
+            let mut v = make_test_voucher(id, std_uuid, amt, None);
+            let final_transfer = v.transactions.pop().unwrap();
+            for _ in 0..crate::models::voucher::MAX_SPLITS_PER_PATH {
+                let mut split_tx = crate::Transaction::default();
+                split_tx.t_type = "split".to_string();
+                split_tx.t_time = "2024-01-01T00:00:00Z".to_string();
+                split_tx.amount = amt.to_string();
+                split_tx.sender_remaining_amount = Some(amt.to_string());
+                v.transactions.push(split_tx);
+            }
+            v.transactions.push(final_transfer);
+            assert_eq!(v.split_count(), crate::models::voucher::MAX_SPLITS_PER_PATH);
+            assert!(!v.can_append_split());
+            v
+        };
+
+        // 1. Oversized 6-split voucher alone cannot satisfy a smaller split target.
+        let mut wallet_only_exhausted = setup_in_memory_wallet(alice);
+        wallet_only_exhausted.add_voucher_instance(
+            "exhausted-100".to_string(),
+            make_6_split("v-ex-100", "std-split-cap", "100.00"),
+            crate::wallet::instance::VoucherStatus::Active,
+        );
+        let err_split = prepare_transfer_with_context(
+            &wallet_only_exhausted,
+            alice,
+            dec!(50),
+            Some("std-split-cap"),
+            None,
+            &bob_id,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err_split,
+                crate::error::VoucherCoreError::Wallet(crate::error::WalletError::InvalidAmount { .. })
+            ),
+            "Oversized 6-split voucher must be skipped for splitting, got: {err_split:?}"
+        );
+
+        // 2. Same 6-split voucher IS selected whole for exact match (100.00).
+        let exact_plan = prepare_transfer_with_context(
+            &wallet_only_exhausted,
+            alice,
+            dec!(100),
+            Some("std-split-cap"),
+            None,
+            &bob_id,
+            None,
+        )
+        .expect("Exact-match 6-split voucher must remain selectable for whole transfer");
+        assert!(!exact_plan.needs_split);
+        assert_eq!(exact_plan.plan_reason, SelectionReason::ExactMatch);
+        assert_eq!(exact_plan.selected.len(), 1);
+        assert_eq!(exact_plan.selected[0].local_instance_id, "exhausted-100");
+
+        // 3. When both 6-split 100 and fresh 100 exist, splitting for 50 skips exhausted and picks fresh.
+        let mut wallet_pair = setup_in_memory_wallet(alice);
+        wallet_pair.add_voucher_instance(
+            "a-exhausted-100".to_string(),
+            make_6_split("v-ex-100b", "std-split-cap-2", "100.00"),
+            crate::wallet::instance::VoucherStatus::Active,
+        );
+        wallet_pair.add_voucher_instance(
+            "b-fresh-100".to_string(),
+            make_test_voucher("v-fr-100", "std-split-cap-2", "100.00", None),
+            crate::wallet::instance::VoucherStatus::Active,
+        );
+        let split_plan = prepare_transfer_with_context(
+            &wallet_pair,
+            alice,
+            dec!(50),
+            Some("std-split-cap-2"),
+            None,
+            &bob_id,
+            None,
+        )
+        .expect("Fresh voucher must be selected for splitting when 6-split voucher is present");
+        assert!(split_plan.needs_split);
+        assert_eq!(split_plan.selected.len(), 1);
+        assert_eq!(split_plan.selected[0].local_instance_id, "b-fresh-100");
+
+        // 4. Combined payment: 80 (6 splits) + 80 (0 splits) for target 100 uses 6-split whole and splits fresh.
+        let mut wallet_combo = setup_in_memory_wallet(alice);
+        let mut fresh_80 = make_test_voucher("v-fr-80", "std-split-cap-3", "80.00", None);
+        fresh_80.valid_until = "2027-01-01T00:00:00Z".to_string();
+        wallet_combo.add_voucher_instance(
+            "fresh-80".to_string(),
+            fresh_80,
+            crate::wallet::instance::VoucherStatus::Active,
+        );
+        let mut exhausted_80 = make_6_split("v-ex-80", "std-split-cap-3", "80.00");
+        exhausted_80.valid_until = "2029-01-01T00:00:00Z".to_string();
+        wallet_combo.add_voucher_instance(
+            "exhausted-80".to_string(),
+            exhausted_80,
+            crate::wallet::instance::VoucherStatus::Active,
+        );
+        let combo_plan = prepare_transfer_with_context(
+            &wallet_combo,
+            alice,
+            dec!(100),
+            Some("std-split-cap-3"),
+            None,
+            &bob_id,
+            None,
+        )
+        .expect("6-split voucher must be usable whole while fresh voucher supplies split change");
+        assert!(combo_plan.needs_split);
+        let picked_ids: Vec<&str> = combo_plan
+            .selected
+            .iter()
+            .map(|r| r.local_instance_id.as_str())
+            .collect();
+        assert_eq!(picked_ids, vec!["exhausted-80", "fresh-80"]);
+    }
+
+    #[test]
+    fn test_coin_selection_allows_splitting_non_creator_voucher_at_depth_40() {
+        use crate::test_utils::{ACTORS, setup_in_memory_wallet};
+
+        let alice = &ACTORS.alice.identity;
+        let bob = &ACTORS.bob.identity;
+        let charlie = &ACTORS.charlie.identity;
+        let mut wallet = setup_in_memory_wallet(bob);
+
+        let mut v40 = make_test_voucher("noncreator-40", "std-nc-40", "100.00", Some(&alice.user_id));
+        v40.transactions.clear();
+        for i in 0..40 {
+            let mut tx = crate::Transaction::default();
+            tx.t_type = if i == 0 { "init" } else { "transfer" }.to_string();
+            tx.amount = "100.00".to_string();
+            tx.t_time = "2025-01-01T00:00:00Z".to_string();
+            v40.transactions.push(tx);
+        }
+        bind_tx_to_owner(v40.transactions.last_mut().unwrap(), bob, &charlie.user_id);
+        assert!(v40.transactions.len() >= crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD);
+        assert!(v40.can_append_split());
+        wallet.add_voucher_instance(
+            "noncreator-40".to_string(),
+            v40,
+            crate::wallet::instance::VoucherStatus::Active,
+        );
+
+        let plan = prepare_transfer_with_context(
+            &wallet,
+            bob,
+            dec!(40),
+            Some("std-nc-40"),
+            None,
+            &charlie.user_id,
+            None,
+        )
+        .expect("Non-creator voucher at depth 40 (between 32 and 128) must remain splittable");
+        assert!(plan.needs_split);
+        assert_eq!(plan.selected.len(), 1);
+        assert_eq!(plan.selected[0].local_instance_id, "noncreator-40");
+    }
+
+    #[test]
+    fn test_can_append_split_exact_depth_127_vs_128_boundary() {
+        use crate::test_utils::{ACTORS, setup_in_memory_wallet};
+
+        let alice = &ACTORS.alice.identity;
+        let bob = &ACTORS.bob.identity;
+        let charlie = &ACTORS.charlie.identity;
+        let mut wallet = setup_in_memory_wallet(bob);
+
+        let make_at_len = |lid: &str, len: usize| {
+            let mut v = make_test_voucher(lid, "std-b128", "100.00", Some(&alice.user_id));
+            v.transactions.clear();
+            for i in 0..len {
+                let mut tx = crate::Transaction::default();
+                tx.t_type = if i == 0 { "init" } else { "transfer" }.to_string();
+                tx.amount = "100.00".to_string();
+                tx.t_time = "2025-01-01T00:00:00Z".to_string();
+                v.transactions.push(tx);
+            }
+            bind_tx_to_owner(v.transactions.last_mut().unwrap(), bob, &charlie.user_id);
+            v
+        };
+
+        let v127 = make_at_len("v-127", 127);
+        assert!(v127.can_append_split());
+        let v128 = make_at_len("v-128", 128);
+        assert!(!v128.can_append_split());
+
+        // At len == 128 (exact SPLIT_CONSOLIDATION_DEPTH_THRESHOLD), oversized 100.00 cannot be split for 40.00.
+        wallet.add_voucher_instance(
+            "v-128".to_string(),
+            v128,
+            crate::wallet::instance::VoucherStatus::Active,
+        );
+        let err_128 = prepare_transfer_with_context(
+            &wallet,
+            bob,
+            dec!(40),
+            Some("std-b128"),
+            None,
+            &charlie.user_id,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err_128,
+                crate::error::VoucherCoreError::Wallet(crate::error::WalletError::InvalidAmount { .. })
+            ),
+            "Voucher at len == 128 must not be splittable, got: {err_128:?}"
+        );
+
+        // At len == 127, oversized 100.00 IS still splittable for 40.00.
+        wallet.add_voucher_instance(
+            "v-127".to_string(),
+            v127,
+            crate::wallet::instance::VoucherStatus::Active,
+        );
+        let plan_127 = prepare_transfer_with_context(
+            &wallet,
+            bob,
+            dec!(40),
+            Some("std-b128"),
+            None,
+            &charlie.user_id,
+            None,
+        )
+        .expect("Voucher at len == 127 must still be splittable");
+        assert!(plan_127.needs_split);
+        assert_eq!(plan_127.selected[0].local_instance_id, "v-127");
     }
 }

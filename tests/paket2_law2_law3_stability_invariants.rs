@@ -368,6 +368,7 @@ fn build_n_hop_anchored_voucher(
     let (std_def, std_hash) = &*REGULAR_TEST_STANDARD;
     let alice = &ACTORS.alice.identity;
     let bob = &ACTORS.bob.identity;
+    let charlie = &ACTORS.charlie.identity;
     let cmig = SigningKey::from_bytes(&[seed; 32]);
     let gmig = SigningKey::from_bytes(&[seed + 1; 32]);
     let retain_q = encode_quarter(2035, 4).unwrap();
@@ -428,7 +429,7 @@ fn build_n_hop_anchored_voucher(
     let mut cur_holder_id = alice;
     let mut cur_key = derive_holder_key(&voucher, &alice.signing_key);
     for step in 0..transfers {
-        let next_holder = if step % 2 == 0 { bob } else { alice };
+        let next_holder = if step % 2 == 0 { bob } else { charlie };
         let (next_v, _) = Voucher::create_transaction(
             &voucher,
             std_def,

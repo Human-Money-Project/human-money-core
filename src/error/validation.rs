@@ -366,6 +366,9 @@ pub enum ValidationError {
         max_split_depth: usize,
     },
 
+    #[error("Split limit exceeded: path has {splits} splits, exceeding maximum allowed {max}.")]
+    SplitLimitExceeded { splits: usize, max: usize },
+
     #[error(
         "Issuer recirculation forbidden: issuer re-entry at depth {depth} exceeds threshold {threshold}."
     )]

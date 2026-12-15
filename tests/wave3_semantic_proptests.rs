@@ -39,7 +39,8 @@ use human_money_core::services::conflict_manager::{
     encrypt_transaction_timestamp, resign_proof_of_double_spend,
 };
 use human_money_core::services::crypto::{
-    EphemeralKey, decode_bs58_fixed, derive_deterministic_change_key, get_hash,
+    EphemeralKey, decode_bs58_fixed, derive_deterministic_change_key, derive_owned_ephemeral_key,
+    get_hash,
 };
 use human_money_core::services::l2_causality::create_output_proof;
 use human_money_core::services::l2_gateway::{
@@ -1373,6 +1374,16 @@ fn wave3_f11_issuer_recirculation_at_consolidation_depth_is_forbidden() {
     let bob = &ACTORS.bob.identity;
     let (std_def, std_hash) = &*REGULAR_TEST_STANDARD;
 
+    let _mock_time = MockTimeGuard;
+    let mut mock_now = chrono::Utc::now() - chrono::Duration::seconds(300);
+    let bump_time = |dt: &mut chrono::DateTime<chrono::Utc>| {
+        *dt += chrono::Duration::seconds(1);
+        set_mock_time(Some(dt.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)));
+    };
+    set_mock_time(Some(
+        mock_now.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+    ));
+
     let mut v = Voucher::create_with_key(
         NewVoucherData {
             creator_profile: PublicProfile {
@@ -1391,30 +1402,58 @@ fn wave3_f11_issuer_recirculation_at_consolidation_depth_is_forbidden() {
         &alice.signing_key,
     )
     .unwrap();
-    let alice_wallet = setup_in_memory_wallet(alice);
-    // Creator splits 0.01 to Bob 127 times, always keeping the split-change output as Alice.
-    for step in 0..(CONSOLIDATION_ZONE_THRESHOLD - 1) {
-        let k = if step == 0 {
-            derive_holder_key(&v, &alice.signing_key)
+    let charlie = &ACTORS.charlie.identity;
+    let mut cur_actor = alice;
+    let mut cur_key = derive_holder_key(&v, &alice.signing_key);
+    // Advance via full transfers back to Alice at len == CONSOLIDATION_ZONE_THRESHOLD - 1 (31),
+    // then perform 1 split by Alice so Alice keeps change output at transactions.len() == 32.
+    for step in 0..(CONSOLIDATION_ZONE_THRESHOLD - 2) {
+        bump_time(&mut mock_now);
+        let next_actor = if step == CONSOLIDATION_ZONE_THRESHOLD - 3 {
+            alice
+        } else if cur_actor.user_id == bob.user_id {
+            charlie
         } else {
-            alice_wallet.rederive_secret_seed(&v, alice).unwrap()
+            bob
         };
-        let (next, _) = v
+        let (next, secrets) = v
             .create_transaction(
                 std_def,
-                &alice.user_id,
-                &alice.signing_key,
-                k,
-                &bob.user_id,
-                "0.01",
+                &cur_actor.user_id,
+                &cur_actor.signing_key,
+                cur_key,
+                &next_actor.user_id,
+                "200.00",
                 None,
             )
-            .unwrap_or_else(|e| panic!("step {step} failed: {e:?}"));
+            .unwrap_or_else(|e| panic!("transfer step {step} failed: {e:?}"));
+        let seed = decode_bs58_fixed::<32>(&secrets.recipient_seed, "recipient_seed").unwrap();
+        cur_key = derive_owned_ephemeral_key(&next_actor.signing_key, &seed).unwrap();
+        cur_actor = next_actor;
         v = next;
     }
+    assert_eq!(cur_actor.user_id, alice.user_id);
+    assert_eq!(v.transactions.len(), CONSOLIDATION_ZONE_THRESHOLD - 1);
+
+    bump_time(&mut mock_now);
+    let (split_at_threshold, _) = v
+        .create_transaction(
+            std_def,
+            &alice.user_id,
+            &alice.signing_key,
+            cur_key,
+            &bob.user_id,
+            "10.00",
+            None,
+        )
+        .expect("Alice split at index CONSOLIDATION_ZONE_THRESHOLD - 1 must succeed");
+    v = split_at_threshold;
     assert_eq!(v.transactions.len(), CONSOLIDATION_ZONE_THRESHOLD);
 
-    let k_creator = alice_wallet.rederive_secret_seed(&v, alice).unwrap();
+    bump_time(&mut mock_now);
+    let k_creator = setup_in_memory_wallet(alice)
+        .rederive_secret_seed(&v, alice)
+        .unwrap();
     let res = v.create_transaction(
         std_def,
         &alice.user_id,
