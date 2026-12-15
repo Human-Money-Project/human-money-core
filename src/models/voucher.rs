@@ -103,7 +103,7 @@ pub struct ValueDefinition {
 /// For standards using `collateral_type = "personal_guarantee"` (e.g. Minuto), this object remains
 /// `None` by default, as the backing is natively represented via the cryptographic signatures
 /// of guarantors (`signatures`).
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Serialize, Debug, Clone, PartialEq, Eq, Default)]
 pub struct Collateral {
     /// The fields 'unit', 'amount', 'abbreviation', 'description'
     /// are embedded directly from ValueDefinition.
@@ -117,8 +117,43 @@ pub struct Collateral {
     pub redeem_condition: Option<String>,
 }
 
+impl<'de> Deserialize<'de> for Collateral {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RawCollateral {
+            unit: String,
+            amount: String,
+            #[serde(default)]
+            abbreviation: Option<String>,
+            #[serde(default)]
+            description: Option<String>,
+            #[serde(rename = "type", default)]
+            collateral_type: Option<String>,
+            #[serde(default)]
+            redeem_condition: Option<String>,
+        }
+
+        let raw = RawCollateral::deserialize(deserializer)?;
+        Ok(Self {
+            value: ValueDefinition {
+                unit: raw.unit,
+                amount: raw.amount,
+                abbreviation: raw.abbreviation,
+                description: raw.description,
+            },
+            collateral_type: raw.collateral_type,
+            redeem_condition: raw.redeem_condition,
+        })
+    }
+}
+
 /// Detailed address information.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
 pub struct Address {
     /// Street.
     pub street: String,

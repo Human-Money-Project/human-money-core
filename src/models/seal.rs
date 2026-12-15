@@ -26,6 +26,7 @@ pub const CURRENT_SEAL_VERSION: u32 = 1;
 /// Contains the signed payload (`SealPayload`) and the Ed25519 signature
 /// over the canonical JSON serialization of the payload.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct WalletSeal {
     /// The actual payload of the seal.
     pub payload: SealPayload,
@@ -646,6 +647,7 @@ impl WalletSeal {
 /// This structure is canonically serialized and then signed to
 /// cryptographically anchor the integrity of the wallet state.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct SealPayload {
     /// Schema version (currently 1). Allows future migration.
     pub version: u32,

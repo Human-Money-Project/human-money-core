@@ -489,11 +489,21 @@ fn rank_vouchers_internal(
 
         let s_eigen = if is_eigen { -2500 } else { 0 };
         let chain_len = inst.voucher.transactions.len().saturating_sub(1);
-        let s_chain = if is_eigen {
-            (chain_len.min(50) as i64) * 10
+        let splits = inst.voucher.split_count();
+        let split_exhaustion_bonus = if amount <= target && splits > 0 {
+            if splits >= crate::models::voucher::MAX_SPLITS_PER_PATH {
+                300
+            } else {
+                (splits as i64) * 40
+            }
         } else {
             0
         };
+        let s_chain = (if is_eigen {
+            (chain_len.min(50) as i64) * 10
+        } else {
+            0
+        }) + split_exhaustion_bonus;
         let s_fit = if amount == target {
             300
         } else if amount > target {

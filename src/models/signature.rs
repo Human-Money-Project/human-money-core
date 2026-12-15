@@ -255,6 +255,7 @@ pub(crate) fn validate_attached_signature_statement(
 /// inside the AEAD-encrypted and creator-signed `SecureContainer`, eliminating
 /// cleartext metadata leakage in the outer envelope.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct SigningRequestBundle {
     /// The voucher submitted to a guarantor or co-signer.
     pub voucher: Voucher,
@@ -356,6 +357,7 @@ impl SigningRequestBundle {
 /// (e.g. guarantor, notary, witness) returns a co-signature and optional single-voucher
 /// bound `GenesisTicket`s for co-signer-nominated Sync Lock servers.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct DetachedSignature {
     pub signature: VoucherSignature,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

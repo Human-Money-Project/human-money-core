@@ -369,3 +369,76 @@ fn public_spend_carries_and_verifies_sender_blinding_scalar() {
     validate_voucher_against_standard(&decoded, &REGULAR_TEST_STANDARD.0)
         .expect("round-tripped public spend with sender_blinding_scalar must validate");
 }
+
+#[test]
+fn class1_substructs_deny_unknown_fields() {
+    use human_money_core::models::profile::PublicProfile;
+    use human_money_core::models::seal::SealPayload;
+    use human_money_core::models::signature::DetachedSignature;
+    use human_money_core::models::voucher::{Address, Collateral, ValueDefinition};
+
+    fn assert_denies_extra<T>(val: serde_json::Value, label: &str)
+    where
+        T: serde::de::DeserializeOwned + std::fmt::Debug,
+    {
+        serde_json::from_value::<T>(val.clone())
+            .unwrap_or_else(|e| panic!("{label} baseline deserialize failed: {e}"));
+        let mut bad = val;
+        bad.as_object_mut()
+            .unwrap()
+            .insert("unknown_extra_field".to_string(), serde_json::json!(1));
+        let err = serde_json::from_value::<T>(bad).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("unknown field `unknown_extra_field`"),
+            "{label} must fail closed on unknown field, got: {err}"
+        );
+    }
+
+    assert_denies_extra::<PublicProfile>(
+        serde_json::to_value(PublicProfile {
+            first_name: Some("Alice".to_string()),
+            ..Default::default()
+        })
+        .unwrap(),
+        "PublicProfile",
+    );
+
+    assert_denies_extra::<Address>(serde_json::to_value(Address::default()).unwrap(), "Address");
+
+    let collateral = Collateral {
+        value: ValueDefinition {
+            unit: "EUR".to_string(),
+            amount: "10.00".to_string(),
+            abbreviation: Some("EUR".to_string()),
+            description: None,
+        },
+        collateral_type: Some("goods".to_string()),
+        redeem_condition: None,
+    };
+    let collateral_json = serde_json::to_value(&collateral).unwrap();
+    let roundtrip_collateral: Collateral = serde_json::from_value(collateral_json.clone()).unwrap();
+    assert_eq!(roundtrip_collateral, collateral);
+    assert_denies_extra::<Collateral>(collateral_json, "Collateral");
+
+    let seal: WalletSeal = serde_json::from_str(FROZEN_SEAL_V1_JSON).unwrap();
+    assert_denies_extra::<WalletSeal>(serde_json::to_value(&seal).unwrap(), "WalletSeal");
+    assert_denies_extra::<SealPayload>(serde_json::to_value(&seal.payload).unwrap(), "SealPayload");
+
+    let voucher = Voucher::from_json_str(FROZEN_VOUCHER_V1_JSON).unwrap();
+    let req = SigningRequestBundle {
+        voucher,
+        anchor_manifest: None,
+        anchor_delegations_json: None,
+    };
+    assert_denies_extra::<SigningRequestBundle>(
+        serde_json::to_value(&req).unwrap(),
+        "SigningRequestBundle",
+    );
+
+    let detached = DetachedSignature::new(human_money_core::VoucherSignature::default());
+    assert_denies_extra::<DetachedSignature>(
+        serde_json::to_value(&detached).unwrap(),
+        "DetachedSignature",
+    );
+}

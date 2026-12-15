@@ -301,6 +301,7 @@ impl BundleMetadataStore {
 /// A standardized public profile that can be reused in signatures and
 /// in the creator field.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
 pub struct PublicProfile {
     /// Protocol version string (e.g. "v1")
     #[serde(default, skip_serializing_if = "Option::is_none")]
