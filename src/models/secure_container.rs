@@ -66,7 +66,7 @@ impl PayloadType {
     /// These URIs are used in the JWE header as the `typ` field to indicate the type
     /// of content in a standard-compliant manner (DIDComm V2 compatibility).
     pub fn to_didcomm_uri(&self) -> String {
-        let base_url = "https://github.com/minutogit/human-money-core/tree/main/protocols";
+        let base_url = "https://github.com/Human-Money-Project/human-money-core/tree/main/protocols";
         match self {
             PayloadType::TransactionBundle => format!("{}/transfer/1.0/bundle.md", base_url),
             PayloadType::VoucherForSigning => format!("{}/signing/1.0/request.md", base_url),
@@ -816,7 +816,7 @@ mod tests {
 
     #[test]
     fn test_payload_type_to_didcomm_uri() {
-        let base = "https://github.com/minutogit/human-money-core/tree/main/protocols";
+        let base = "https://github.com/Human-Money-Project/human-money-core/tree/main/protocols";
         assert_eq!(
             PayloadType::TransactionBundle.to_didcomm_uri(),
             format!("{}/transfer/1.0/bundle.md", base)

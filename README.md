@@ -48,7 +48,7 @@ The library is structured into several key modules:
 Clone the repository:
 
 ```bash
-git clone https://github.com/minutogit/human-money-core.git
+git clone https://github.com/Human-Money-Project/human-money-core.git
 cd human-money-core
 ```
 
