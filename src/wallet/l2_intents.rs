@@ -65,8 +65,11 @@ impl Wallet {
         self.admit_external_manifest(&anchor_id, incoming, Some(voucher), reject_stale_incoming)
     }
 
-    /// Rejects operations on vouchers blocked by an unresolved or conflicted durable Sync Lock intent,
-    /// including split change branches created before their parent intent completed.
+    /// Rejects operations on vouchers blocked by an unresolved/conflicted durable Sync Lock intent.
+    ///
+    /// Split change created for an offline-pending parent intent remains spendable in dead zones
+    /// (`B4`) and is blocked only when the parent intent or parent voucher shows a conflict or
+    /// suspicious state.
     pub fn assert_no_blocking_l2_intent(&self, local_instance_id: &str) -> Result<(), Error> {
         if let Some(intent) = self.profile.l2_send_intents.get(local_instance_id)
             && (intent.terminal_resolution.is_none()
@@ -78,18 +81,49 @@ impl Wallet {
             return Err(invalid("Output has an unresolved durable L2 send intent"));
         }
         if self.profile.l2_send_intents.values().any(|intent| {
-            intent.created_change_local_id.as_deref() == Some(local_instance_id)
-                && (intent.terminal_resolution.is_none()
-                    || matches!(
-                        intent.terminal_resolution,
-                        Some(crate::models::l2_intent::IntentTerminalResolution::Conflicted { .. })
-                    ))
+            if intent.created_change_local_id.as_deref() != Some(local_instance_id) {
+                return false;
+            }
+            if matches!(
+                intent.terminal_resolution,
+                Some(crate::models::l2_intent::IntentTerminalResolution::Conflicted { .. })
+            ) {
+                return true;
+            }
+            if intent.terminal_resolution.is_none() {
+                if !intent.mismatched_first_write_receipts.is_empty()
+                    || !intent.conflict_seen_receipts.is_empty()
+                {
+                    return true;
+                }
+                if let Some(inst) = self
+                    .voucher_store
+                    .vouchers
+                    .get(&intent.local_instance_id)
+                    .or_else(|| self.voucher_store.vouchers.get(local_instance_id))
+                {
+                    return matches!(
+                        inst.status,
+                        crate::wallet::instance::VoucherStatus::Quarantined { .. }
+                    ) || self.assert_no_upstream_conflict(&inst.voucher).is_err();
+                }
+            }
+            false
         }) {
             return Err(invalid(
-                "Split change voucher is blocked by unresolved or conflicted parent intent",
+                "Split change voucher is blocked by conflicted or suspicious parent intent",
             ));
         }
         Ok(())
+    }
+
+    /// Returns `true` when `local_instance_id` is split change whose parent L2 send intent is
+    /// still waiting for online server confirmation (`B4` UI hint).
+    pub fn has_pending_parent_l2_intent(&self, local_instance_id: &str) -> bool {
+        self.profile.l2_send_intents.values().any(|intent| {
+            intent.created_change_local_id.as_deref() == Some(local_instance_id)
+                && intent.terminal_resolution.is_none()
+        })
     }
 
     /// Rejects interactions with identities flagged as `KnownOffender` in the local proof store.
@@ -514,7 +548,7 @@ impl Wallet {
 
         for purchase in self.profile.l2_checkout_purchases.values_mut() {
             if !purchase.completed {
-                for ctx in &mut purchase.contexts {
+                for ctx in purchase.contexts.iter_mut().flatten() {
                     if ctx.anchor_id == anchor_id {
                         match AnchorManifest::merge_verified_locators(
                             &anchor_id,

@@ -1839,12 +1839,13 @@ impl AppService {
     /// name when not taken by another profile and deletes `old_folder` from disk.
     pub fn replace_profile_with_active(&self, old_folder: &str) -> Result<String, Error> {
         Self::validate_profile_folder_name(old_folder)?;
-        let (identity, base_access_mode) = match &self.state {
+        let (storage, identity, base_access_mode) = match &self.state {
             AppState::Unlocked {
+                storage,
                 identity,
                 base_access_mode,
                 ..
-            } => (identity, *base_access_mode),
+            } => (storage, identity, *base_access_mode),
             AppState::Locked => return Err(Error::WalletLocked),
         };
         if base_access_mode != AccessMode::Full {
@@ -1853,6 +1854,10 @@ impl AppService {
                 current: base_access_mode.as_str().to_string(),
             }));
         }
+        let active_seal_opt = storage
+            .load_seal(&AuthMethod::RecoveryIdentity(identity))
+            .ok()
+            .flatten();
         let new_folder = self.active_profile_folder_name()?;
 
         if old_folder == new_folder {
@@ -1886,6 +1891,33 @@ impl AppService {
                 "Refusing to replace folder '{}': sealed user_id belongs to a different profile.",
                 old_folder
             )));
+        }
+        if let Some(active_rec) = &active_seal_opt
+            && let Some(reason) = &active_rec.lock_reason
+        {
+            return Err(reason.to_error());
+        }
+        if let Some(old_rec) = &old_seal_opt {
+            if let Some(active_rec) = &active_seal_opt
+                && old_rec.seal.payload.epoch > active_rec.seal.payload.epoch
+            {
+                return Err(Error::ValidationFailed(format!(
+                    "Refusing to replace folder '{}': old profile holds newer seal epoch {} than active profile epoch {}.",
+                    old_folder, old_rec.seal.payload.epoch, active_rec.seal.payload.epoch
+                )));
+            }
+            if let Some(reason) = &old_rec.lock_reason {
+                let allowed_superseded = matches!(
+                    reason,
+                    crate::models::seal::SealLockReason::SupersededByHandover { target_epoch, .. }
+                        if active_seal_opt
+                            .as_ref()
+                            .is_some_and(|a| a.seal.payload.epoch >= *target_epoch)
+                );
+                if !allowed_superseded {
+                    return Err(reason.to_error());
+                }
+            }
         }
         let seal_matches =
             old_seal_opt.is_some_and(|rec| rec.seal.payload.user_id == identity.user_id);

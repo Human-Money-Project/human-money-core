@@ -253,6 +253,7 @@ fn s06_f10_n0_voucher_rejects_anchor_metadata_on_create_and_open() {
     // Manually crafted signed SigningRequestBundle with anchor_manifest on N=0 MUST fail closed on open
     let alice_id = alice.with_wallet_and_identity(|_, id| id.clone()).unwrap();
     let bad_manifest_bundle = SigningRequestBundle {
+        schema_version: human_money_core::models::signature::CURRENT_SIGNING_REQUEST_SCHEMA_VERSION,
         voucher: n0_voucher.clone(),
         anchor_manifest: Some(manifest),
         anchor_delegations_json: None,
@@ -277,6 +278,7 @@ fn s06_f10_n0_voucher_rejects_anchor_metadata_on_create_and_open() {
 
     // Manually crafted signed SigningRequestBundle with anchor_delegations_json on N=0 MUST fail closed on open
     let bad_del_bundle = SigningRequestBundle {
+        schema_version: human_money_core::models::signature::CURRENT_SIGNING_REQUEST_SCHEMA_VERSION,
         voucher: n0_voucher,
         anchor_manifest: None,
         anchor_delegations_json: Some("[{\"lock_pub\":\"bb\"}]".to_string()),
@@ -346,6 +348,7 @@ fn s06_f10_fail_closed_on_tampering_and_manifest_mismatch() {
     // 2. Mismatched anchor_manifest for different anchor_id fails closed on open
     let alice_id = alice.with_wallet_and_identity(|_, id| id.clone()).unwrap();
     let mismatched_bundle = SigningRequestBundle {
+        schema_version: human_money_core::models::signature::CURRENT_SIGNING_REQUEST_SCHEMA_VERSION,
         voucher: voucher_a.clone(),
         anchor_manifest: Some(manifest_b.clone()),
         anchor_delegations_json: None,
@@ -449,6 +452,7 @@ fn s06_f10_fail_closed_on_oversize_legacy_and_outer_keys() {
         "Oversized whitespace anchor_delegations_json must fail closed on create, got: {err_oversized_ws_create:?}"
     );
     let oversized_bundle = SigningRequestBundle {
+        schema_version: human_money_core::models::signature::CURRENT_SIGNING_REQUEST_SCHEMA_VERSION,
         voucher: voucher_a.clone(),
         anchor_manifest: Some(manifest_a.clone()),
         anchor_delegations_json: Some(oversized),

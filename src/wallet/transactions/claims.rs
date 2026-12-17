@@ -107,7 +107,6 @@ impl Wallet {
             }
             .into());
         }
-        temp_wallet.assert_not_known_offender(guarantor_id)?;
 
         let voucher_to_spend = instance.voucher.clone();
         if !voucher_to_spend.is_guarantor_user_id(guarantor_id) {

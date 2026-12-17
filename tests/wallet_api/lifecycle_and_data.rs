@@ -44,6 +44,7 @@ mod tests {
             use_privacy_mode: None,
             wot_sync_json: None,
             contact_card_json: None,
+            allow_known_offender_recipient: false,
         }
     }
 

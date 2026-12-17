@@ -422,6 +422,8 @@ fn test_receive_bundle_with_relocated_manifest_updates_pending_send_intents_and_
                 );
                 assert_eq!(
                     w.profile.l2_checkout_purchases["chk-1"].contexts[0]
+                        .as_ref()
+                        .expect("anchored checkout context")
                         .manifest
                         .server
                         .write_url,

@@ -96,6 +96,7 @@ fn build_request(
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     }
 }
 
@@ -148,6 +149,7 @@ fn create_mock_proof_of_double_spend(
     resolutions: Option<Vec<ResolutionEndorsement>>,
 ) -> ProofOfDoubleSpend {
     ProofOfDoubleSpend {
+        schema_version: human_money_core::models::conflict::CURRENT_PROOF_SCHEMA_VERSION,
         fingerprints: Vec::new(),
         relay_evidence: None,
         proof_id: crypto::get_hash(offender_id),
@@ -864,6 +866,7 @@ fn test_balances_are_summable_behavior() {
                 use_privacy_mode: None,
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             &standards_map,
             None,
@@ -880,6 +883,7 @@ fn test_balances_are_summable_behavior() {
                 use_privacy_mode: None,
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             &standards_map,
             None,

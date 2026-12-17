@@ -66,7 +66,8 @@ impl PayloadType {
     /// These URIs are used in the JWE header as the `typ` field to indicate the type
     /// of content in a standard-compliant manner (DIDComm V2 compatibility).
     pub fn to_didcomm_uri(&self) -> String {
-        let base_url = "https://github.com/Human-Money-Project/human-money-core/tree/main/protocols";
+        let base_url =
+            "https://github.com/Human-Money-Project/human-money-core/tree/main/protocols";
         match self {
             PayloadType::TransactionBundle => format!("{}/transfer/1.0/bundle.md", base_url),
             PayloadType::VoucherForSigning => format!("{}/signing/1.0/request.md", base_url),
@@ -497,13 +498,16 @@ impl SecureContainer {
         let container_json_for_id = to_canonical_json(&container)?;
         container.i = get_hash(container_json_for_id);
 
-        // Sign the container_id
-        let signature = crypto::sign_ed25519_domain(
-            &sender_identity.signing_key,
-            crypto::SIG_DOMAIN_CONTAINER,
-            container.i.as_bytes(),
-        );
-        container.signature = encode_base64(&signature.to_bytes());
+        // Sign container_id only for non-TransactionBundle containers (`A2`: TransactionBundle
+        // outer envelopes leave `signature` empty so relays/servers cannot run an identity oracle).
+        if content_type != PayloadType::TransactionBundle {
+            let signature = crypto::sign_ed25519_domain(
+                &sender_identity.signing_key,
+                crypto::SIG_DOMAIN_CONTAINER,
+                container.i.as_bytes(),
+            );
+            container.signature = encode_base64(&signature.to_bytes());
+        }
 
         Ok(container)
     }

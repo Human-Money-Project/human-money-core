@@ -52,6 +52,38 @@ const ROUND_UP_MIN_STEP_BPS: u32 = 300;
 /// Maximum free vouchers combined in a single round-up search.
 const ROUND_UP_MAX_FREE_VOUCHERS: usize = 4;
 
+/// Conservative selection byte target leaving headroom below `MAX_DECRYPTED_BUNDLE_BYTES` (2 MiB).
+pub const MAX_SELECTION_BUNDLE_BYTES: usize = 1_750_000;
+const SELECTION_BUNDLE_OVERHEAD_BYTES: usize = 4_096;
+
+/// O(1) serialized byte estimate for one voucher + L2 sidecars during coin selection (`A9`).
+pub(crate) fn estimate_voucher_bundle_bytes(
+    inst: &crate::wallet::instance::VoucherInstance,
+) -> usize {
+    const BASE_VOUCHER_WIRE_BYTES: usize = 900;
+    const PER_TX_WIRE_BYTES: usize = 1_800;
+    const PER_SIG_WIRE_BYTES: usize = 700;
+    const PER_ANCHOR_SIDECAR_BYTES: usize = 4_500;
+    BASE_VOUCHER_WIRE_BYTES
+        .saturating_add(
+            inst.voucher
+                .transactions
+                .len()
+                .saturating_mul(PER_TX_WIRE_BYTES),
+        )
+        .saturating_add(
+            inst.voucher
+                .signatures
+                .len()
+                .saturating_mul(PER_SIG_WIRE_BYTES),
+        )
+        .saturating_add(if inst.voucher.layer2_anchor.is_some() {
+            PER_ANCHOR_SIDECAR_BYTES
+        } else {
+            0
+        })
+}
+
 /// Top ranked window inspected by `find_exact_subset` and round-up search.
 const ROUND_UP_SUBSET_TOP_K: usize = 20;
 
@@ -385,10 +417,14 @@ fn rank_vouchers_internal(
         ) else {
             continue;
         };
+        let max_round_up = target
+            .checked_mul(Decimal::from(10_000u32 + ROUND_UP_MAX_BPS))
+            .map(|v| v / Decimal::from(10_000u32));
         if target > Decimal::ZERO
             && eval.amount > target
             && (rule.is_some_and(|r| !r.allow_partial_transfers)
                 || !inst.voucher.can_append_split())
+            && max_round_up.is_none_or(|upper| eval.amount > upper)
         {
             continue;
         }
@@ -669,46 +705,125 @@ pub fn prepare_transfer_with_rules(
         });
     }
 
-    // Wave-8 #8: Prefer homogeneous L2-anchored vs offline pools so bundles do not mix anchored
-    // and offline vouchers (which downgrades Online-Green to MultiVoucherManualApproval), while
-    // preserving higher-priority offline pools (e.g. creator-return/boomerang > TRUST_BAND_MARGIN).
-    let (anchored, offline): (Vec<RankedVoucher>, Vec<RankedVoucher>) =
-        ranked.iter().cloned().partition(|rv| {
-            wallet
-                .voucher_store
-                .vouchers
-                .get(&rv.local_instance_id)
-                .is_some_and(|inst| inst.voucher.layer2_anchor.is_some())
-        });
-
-    if !anchored.is_empty() && !offline.is_empty() {
-        let (first_pool, second_pool) =
-            if anchored[0].score.saturating_add(TRUST_BAND_MARGIN) >= offline[0].score {
-                (&anchored, &offline)
-            } else {
-                (&offline, &anchored)
-            };
-        for pool in [
-            first_pool.as_slice(),
-            second_pool.as_slice(),
-            ranked.as_slice(),
-        ] {
-            if let Some(plan) = select_plan_for_pool(wallet, pool, target, standard_rules) {
-                return Ok(plan);
+    // Wave-8 #8 / B7 Tier-1: Prefer homogeneous L2 server pools OR pure offline pools first,
+    // then single L2 server + offline (`Tier 2`), before general fallback, so bundles do not
+    // unnecessary mix servers or downgrade Online-Green when avoidable.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+    enum PoolKey {
+        SyncServer(humoco_proto::LockPubKey),
+        AnchoredUnpinned([u8; 32]),
+        Offline,
+    }
+    let mut grouped: std::collections::BTreeMap<PoolKey, Vec<RankedVoucher>> =
+        std::collections::BTreeMap::new();
+    for rv in &ranked {
+        let key = match wallet
+            .voucher_store
+            .vouchers
+            .get(&rv.local_instance_id)
+            .and_then(|inst| inst.voucher.layer2_anchor)
+        {
+            None => PoolKey::Offline,
+            Some(aid) => {
+                let anchor_hex = hex::encode(aid);
+                if let Some(manifest) = wallet.profile.l2_anchor_manifests.get(&anchor_hex) {
+                    PoolKey::SyncServer(manifest.server.lock_pub)
+                } else {
+                    PoolKey::AnchoredUnpinned(aid)
+                }
             }
-        }
-        return Err(crate::error::VoucherCoreError::InsufficientFunds {
-            available: total_available,
-            needed: target,
-        });
+        };
+        grouped.entry(key).or_default().push(rv.clone());
     }
 
-    select_plan_for_pool(wallet, &ranked, target, standard_rules).ok_or(
-        crate::error::VoucherCoreError::InsufficientFunds {
-            available: total_available,
-            needed: target,
-        },
-    )
+    if grouped.len() > 1 {
+        let mut ordered_pools: Vec<(PoolKey, Vec<RankedVoucher>)> = grouped.into_iter().collect();
+        ordered_pools.sort_by(|(ka, pa), (kb, pb)| {
+            let eff_a = if matches!(ka, PoolKey::Offline) {
+                pa[0].score
+            } else {
+                pa[0].score.saturating_add(TRUST_BAND_MARGIN)
+            };
+            let eff_b = if matches!(kb, PoolKey::Offline) {
+                pb[0].score
+            } else {
+                pb[0].score.saturating_add(TRUST_BAND_MARGIN)
+            };
+            eff_b.cmp(&eff_a).then_with(|| ka.cmp(kb))
+        });
+
+        let mut capacity_reason: Option<String> = None;
+        for (_, pool) in &ordered_pools {
+            match select_plan_for_pool(wallet, pool, target, standard_rules) {
+                Ok(plan) => return Ok(plan),
+                Err(PoolFailure::BundleCapacityExceeded(reason)) => {
+                    capacity_reason.get_or_insert(reason);
+                }
+                Err(PoolFailure::InsufficientOrUnmatchable) => {}
+            }
+        }
+        if let Some(offline_pool) = ordered_pools
+            .iter()
+            .find(|(k, _)| matches!(k, PoolKey::Offline))
+            .map(|(_, p)| p)
+        {
+            for (k, online_pool) in &ordered_pools {
+                if matches!(k, PoolKey::Offline) {
+                    continue;
+                }
+                let mut tier2: Vec<RankedVoucher> = online_pool
+                    .iter()
+                    .chain(offline_pool.iter())
+                    .cloned()
+                    .collect();
+                tier2.sort_by(|a, b| {
+                    b.score
+                        .cmp(&a.score)
+                        .then_with(|| a.local_instance_id.cmp(&b.local_instance_id))
+                });
+                match select_plan_for_pool(wallet, &tier2, target, standard_rules) {
+                    Ok(plan) => return Ok(plan),
+                    Err(PoolFailure::BundleCapacityExceeded(reason)) => {
+                        capacity_reason.get_or_insert(reason);
+                    }
+                    Err(PoolFailure::InsufficientOrUnmatchable) => {}
+                }
+            }
+        }
+        match select_plan_for_pool(wallet, &ranked, target, standard_rules) {
+            Ok(plan) => return Ok(plan),
+            Err(PoolFailure::BundleCapacityExceeded(reason)) => {
+                return Err(crate::error::VoucherCoreError::BundleCapacityExceeded { reason });
+            }
+            Err(PoolFailure::InsufficientOrUnmatchable) => {
+                if let Some(reason) = capacity_reason {
+                    return Err(crate::error::VoucherCoreError::BundleCapacityExceeded { reason });
+                }
+                return Err(crate::error::VoucherCoreError::InsufficientFunds {
+                    available: total_available,
+                    needed: target,
+                });
+            }
+        }
+    }
+
+    match select_plan_for_pool(wallet, &ranked, target, standard_rules) {
+        Ok(plan) => Ok(plan),
+        Err(PoolFailure::BundleCapacityExceeded(reason)) => {
+            Err(crate::error::VoucherCoreError::BundleCapacityExceeded { reason })
+        }
+        Err(PoolFailure::InsufficientOrUnmatchable) => {
+            Err(crate::error::VoucherCoreError::InsufficientFunds {
+                available: total_available,
+                needed: target,
+            })
+        }
+    }
+}
+
+enum PoolFailure {
+    InsufficientOrUnmatchable,
+    BundleCapacityExceeded(String),
 }
 
 fn select_plan_for_pool(
@@ -716,7 +831,7 @@ fn select_plan_for_pool(
     pool: &[RankedVoucher],
     target: Decimal,
     standard_rules: Option<&HashMap<String, StandardSelectionRules>>,
-) -> Option<TransferPlan> {
+) -> Result<TransferPlan, PoolFailure> {
     let sat_add = |a: Decimal, b: Decimal| {
         crate::services::voucher_validation::exact_add_nonneg_decimal(a, b).unwrap_or(Decimal::MAX)
     };
@@ -724,23 +839,46 @@ fn select_plan_for_pool(
         .iter()
         .fold(Decimal::ZERO, |acc, r| sat_add(acc, r.amount));
     if pool_total < target {
-        return None;
+        return Err(PoolFailure::InsufficientOrUnmatchable);
     }
 
+    let est_bytes = |lid: &str| {
+        wallet
+            .voucher_store
+            .vouchers
+            .get(lid)
+            .map_or(1_024, estimate_voucher_bundle_bytes)
+    };
+    let max_per_bundle = crate::services::bundle_processor::MAX_VOUCHERS_PER_BUNDLE;
+    let subset_fits_bundle = |subset: &[RankedVoucher]| -> bool {
+        if subset.len() > max_per_bundle {
+            return false;
+        }
+        let sum_bytes = subset
+            .iter()
+            .fold(SELECTION_BUNDLE_OVERHEAD_BYTES, |acc, r| {
+                acc.saturating_add(est_bytes(&r.local_instance_id))
+            });
+        sum_bytes <= MAX_SELECTION_BUNDLE_BYTES
+    };
+
+    let mut capacity_blocked = false;
     let (exact_plan_opt, tried_full_subset) = select_exact_plan(pool, target);
     if let Some((selected, plan_reason)) = exact_plan_opt {
-        return Some(TransferPlan {
-            total_selected: target,
-            target,
-            needs_split: false,
-            plan_reason,
-            selected,
-            round_up_options: Vec::new(),
-        });
+        if subset_fits_bundle(&selected) {
+            return Ok(TransferPlan {
+                total_selected: target,
+                target,
+                needs_split: false,
+                plan_reason,
+                selected,
+                round_up_options: Vec::new(),
+            });
+        }
+        capacity_blocked = true;
     }
 
     // Stage 3: Greedy-Split (Primary prioritized order)
-    let max_per_bundle = crate::services::bundle_processor::MAX_VOUCHERS_PER_BUNDLE;
     let can_split = |lid: &str| {
         wallet
             .voucher_store
@@ -761,6 +899,8 @@ fn select_plan_for_pool(
         max_per_bundle,
         &can_split,
         &path_split_count,
+        &est_bytes,
+        &mut capacity_blocked,
         standard_rules,
     );
 
@@ -770,29 +910,36 @@ fn select_plan_for_pool(
         if let Some(exact) = pool.iter().find(|r| r.amount == target) {
             let mut chosen = exact.clone();
             chosen.reason = SelectionReason::ExactMatch;
-            return Some(TransferPlan {
-                total_selected: target,
-                target,
-                needs_split: false,
-                plan_reason: SelectionReason::ExactMatch,
-                selected: vec![chosen],
-                round_up_options: Vec::new(),
-            });
+            let single = vec![chosen];
+            if subset_fits_bundle(&single) {
+                return Ok(TransferPlan {
+                    total_selected: target,
+                    target,
+                    needs_split: false,
+                    plan_reason: SelectionReason::ExactMatch,
+                    selected: single,
+                    round_up_options: Vec::new(),
+                });
+            }
+            capacity_blocked = true;
         }
 
         // Fallback B1: Full-pool subset match if Stage 2 skipped it due to trusted_band_total >= target
         if !tried_full_subset && let Some(mut subset) = find_exact_subset(pool, target) {
-            for r in &mut subset {
-                r.reason = SelectionReason::SubsetExact;
+            if subset_fits_bundle(&subset) {
+                for r in &mut subset {
+                    r.reason = SelectionReason::SubsetExact;
+                }
+                return Ok(TransferPlan {
+                    total_selected: target,
+                    target,
+                    needs_split: false,
+                    plan_reason: SelectionReason::SubsetExact,
+                    selected: subset,
+                    round_up_options: Vec::new(),
+                });
             }
-            return Some(TransferPlan {
-                total_selected: target,
-                target,
-                needs_split: false,
-                plan_reason: SelectionReason::SubsetExact,
-                selected: subset,
-                round_up_options: Vec::new(),
-            });
+            capacity_blocked = true;
         }
 
         // Largest-first view (lazy: built only when primary path + Fallbacks A/B1 failed)
@@ -808,17 +955,20 @@ fn select_plan_for_pool(
         if pool.len() > 20
             && let Some(mut subset) = find_exact_subset(&by_amount_desc, target)
         {
-            for r in &mut subset {
-                r.reason = SelectionReason::SubsetExact;
+            if subset_fits_bundle(&subset) {
+                for r in &mut subset {
+                    r.reason = SelectionReason::SubsetExact;
+                }
+                return Ok(TransferPlan {
+                    total_selected: target,
+                    target,
+                    needs_split: false,
+                    plan_reason: SelectionReason::SubsetExact,
+                    selected: subset,
+                    round_up_options: Vec::new(),
+                });
             }
-            return Some(TransferPlan {
-                total_selected: target,
-                target,
-                needs_split: false,
-                plan_reason: SelectionReason::SubsetExact,
-                selected: subset,
-                round_up_options: Vec::new(),
-            });
+            capacity_blocked = true;
         }
 
         // Fallback C1: Non-splittable vouchers first (by ranked order) to avoid wasting splits early.
@@ -830,6 +980,8 @@ fn select_plan_for_pool(
             max_per_bundle,
             &can_split,
             &path_split_count,
+            &est_bytes,
+            &mut capacity_blocked,
             standard_rules,
         )
         // Fallback C2: Largest-first Greedy-Split (both raw and non-splittable-first)
@@ -840,6 +992,8 @@ fn select_plan_for_pool(
                 max_per_bundle,
                 &can_split,
                 &path_split_count,
+                &est_bytes,
+                &mut capacity_blocked,
                 standard_rules,
             )
         })
@@ -852,6 +1006,8 @@ fn select_plan_for_pool(
                 max_per_bundle,
                 &can_split,
                 &path_split_count,
+                &est_bytes,
+                &mut capacity_blocked,
                 standard_rules,
             )
         })
@@ -867,12 +1023,21 @@ fn select_plan_for_pool(
                 max_per_bundle,
                 &can_split,
                 &path_split_count,
+                &est_bytes,
+                &mut capacity_blocked,
                 standard_rules,
             )
         });
     }
 
-    let selected = selected_opt?;
+    let Some(selected) = selected_opt else {
+        if capacity_blocked {
+            return Err(PoolFailure::BundleCapacityExceeded(format!(
+                "Total balance ({pool_total}) covers target ({target}), but selected vouchers exceed single-bundle limits ({max_per_bundle} vouchers / {MAX_SELECTION_BUNDLE_BYTES} B); please split into smaller transfers."
+            )));
+        }
+        return Err(PoolFailure::InsufficientOrUnmatchable);
+    };
 
     // total_selected is sum of selected voucher amounts (before split)
     let total_selected: Decimal = selected
@@ -885,7 +1050,7 @@ fn select_plan_for_pool(
         Vec::new()
     };
 
-    Some(TransferPlan {
+    Ok(TransferPlan {
         selected,
         total_selected,
         target,
@@ -978,19 +1143,31 @@ fn select_best_split_candidate<'a>(
 }
 
 /// Pure Greedy-Split pass over an ordered slice of candidate vouchers.
+#[allow(clippy::too_many_arguments)]
 fn run_greedy_split(
     ordered: &[RankedVoucher],
     target: Decimal,
     max_per_bundle: usize,
     can_split: &dyn Fn(&str) -> bool,
     path_split_count: &dyn Fn(&str) -> usize,
+    est_bytes: &dyn Fn(&str) -> usize,
+    capacity_blocked: &mut bool,
     standard_rules: Option<&HashMap<String, StandardSelectionRules>>,
 ) -> Option<Vec<RankedVoucher>> {
     let mut selected = Vec::new();
     let mut acc = Decimal::ZERO;
+    let mut acc_bytes = SELECTION_BUNDLE_OVERHEAD_BYTES;
     for (idx, rv) in ordered.iter().enumerate() {
         if acc >= target || selected.len() >= max_per_bundle {
+            if acc < target {
+                *capacity_blocked = true;
+            }
             break;
+        }
+        let cand_bytes = est_bytes(&rv.local_instance_id);
+        if acc_bytes.saturating_add(cand_bytes) > MAX_SELECTION_BUNDLE_BYTES {
+            *capacity_blocked = true;
+            continue;
         }
         let Some(remaining) =
             crate::services::voucher_validation::exact_sub_nonneg_decimal(target, acc)
@@ -998,6 +1175,7 @@ fn run_greedy_split(
             break;
         };
         if rv.amount < remaining && selected.len() + 1 >= max_per_bundle {
+            *capacity_blocked = true;
             continue;
         }
         if rv.amount > remaining {
@@ -1012,6 +1190,11 @@ fn run_greedy_split(
                 standard_rules,
             )
             .unwrap_or(rv);
+            let chosen_bytes = est_bytes(&chosen_ref.local_instance_id);
+            if acc_bytes.saturating_add(chosen_bytes) > MAX_SELECTION_BUNDLE_BYTES {
+                *capacity_blocked = true;
+                continue;
+            }
             let mut chosen = chosen_ref.clone();
             chosen.reason = SelectionReason::Greedy;
             acc = crate::services::voucher_validation::exact_add_nonneg_decimal(acc, chosen.amount)
@@ -1049,6 +1232,7 @@ fn run_greedy_split(
         chosen.reason = SelectionReason::Greedy;
         acc = crate::services::voucher_validation::exact_add_nonneg_decimal(acc, chosen.amount)
             .unwrap_or(Decimal::MAX);
+        acc_bytes = acc_bytes.saturating_add(cand_bytes);
         selected.push(chosen);
         if covers_remaining {
             break;

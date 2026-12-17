@@ -13,6 +13,13 @@ use crate::services::conflict_manager::{
 use crate::wallet::ProofOfDoubleSpendSummary;
 use crate::wallet::format_bff_name;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EndorsementTarget {
+    Unchanged,
+    SealedProofStore,
+    VolatileWitnessStore,
+}
+
 impl Wallet {
     /// Returns all separated `witness_proof_store` entries that are NOT shadowed or overridden
     /// in `proof_store` (by `proof_id` or overlapping `ForkKey`) (#2, #9).
@@ -259,12 +266,24 @@ impl Wallet {
     where
         F: Fn(&str) -> bool,
     {
+        self.add_resolution_endorsement_classified(endorsement, is_trusted)
+            .map(|target| !matches!(target, EndorsementTarget::Unchanged))
+    }
+
+    pub(crate) fn add_resolution_endorsement_classified<F>(
+        &mut self,
+        endorsement: ResolutionEndorsement,
+        is_trusted: F,
+    ) -> Result<EndorsementTarget, VoucherCoreError>
+    where
+        F: Fn(&str) -> bool,
+    {
         // Verify content hash, field bounds, and endorser signature before looking up state.
         let endorser_pk = conflict_manager::verify_resolution_endorsement_integrity(&endorsement)?;
         let own_pk = crate::services::crypto::get_pubkey_from_user_id(&self.profile.user_id).ok();
 
         // Check authorization BEFORE mutating any store, and update witness proofs in-place
-        // without promoting them into Sealed `proof_store` (#18a).
+        // without promoting them into Sealed `proof_store` (#18a / Law 1).
         if let Some(entry) = self.proof_store.proofs.get(&endorsement.proof_id) {
             conflict_manager::verify_resolution_endorsement_authorization(
                 &entry.proof,
@@ -285,8 +304,10 @@ impl Wallet {
                 &is_trusted,
             ) {
                 EndorsementInsertOutcome::Added
-                | EndorsementInsertOutcome::ReplacedLowerPriority => Ok(true),
-                EndorsementInsertOutcome::DuplicateIgnored => Ok(false),
+                | EndorsementInsertOutcome::ReplacedLowerPriority => {
+                    Ok(EndorsementTarget::SealedProofStore)
+                }
+                EndorsementInsertOutcome::DuplicateIgnored => Ok(EndorsementTarget::Unchanged),
                 EndorsementInsertOutcome::CapacityFullIgnored => Err(VoucherCoreError::Wallet(
                     crate::error::WalletError::EndorsementError {
                         reason: "Resolution endorsement capacity reached for this proof"
@@ -322,15 +343,45 @@ impl Wallet {
             &is_trusted,
         ) {
             EndorsementInsertOutcome::Added | EndorsementInsertOutcome::ReplacedLowerPriority => {
-                Ok(true)
+                Ok(EndorsementTarget::VolatileWitnessStore)
             }
-            EndorsementInsertOutcome::DuplicateIgnored => Ok(false),
+            EndorsementInsertOutcome::DuplicateIgnored => Ok(EndorsementTarget::Unchanged),
             EndorsementInsertOutcome::CapacityFullIgnored => Err(VoucherCoreError::Wallet(
                 crate::error::WalletError::EndorsementError {
                     reason: "Resolution endorsement capacity reached for this proof".to_string(),
                 },
             )),
         }
+    }
+
+    pub(crate) fn promote_witness_proof_to_sealed(
+        &mut self,
+        proof_id: &str,
+        local_override: bool,
+        local_note: Option<String>,
+    ) -> bool {
+        let Some(idx) = self
+            .witness_proof_store
+            .entries
+            .iter()
+            .position(|e| e.proof_id == proof_id)
+        else {
+            return false;
+        };
+        let witness_proof = self
+            .witness_proof_store
+            .remove_by_proof_id(proof_id)
+            .unwrap_or_else(|| self.witness_proof_store.entries.remove(idx));
+        let fks = witness_proof.extract_fork_keys();
+        self.insert_proof_entry_with_cap(crate::models::conflict::ProofStoreEntry {
+            proof: witness_proof,
+            local_override,
+            local_note,
+            conflict_role: crate::models::conflict::ConflictRole::Witness,
+            origin: crate::models::conflict::ProofOrigin::Imported,
+        });
+        self.witness_proof_store.remove_matching(proof_id, &fks);
+        true
     }
 
     /// Sets the local override for a conflict.
@@ -344,28 +395,18 @@ impl Wallet {
         note: Option<String>,
     ) -> Result<(), VoucherCoreError> {
         if !self.proof_store.proofs.contains_key(proof_id) {
-            if let Some(idx) = self
+            if self
                 .witness_proof_store
                 .entries
                 .iter()
-                .position(|e| e.proof_id == proof_id)
+                .any(|e| e.proof_id == proof_id)
             {
                 if !value {
                     // #17c.4: Never promote a non-overridden foreign witness proof into the sealed
                     // `proof_store` when clearing/disabling `local_override`.
                     return Ok(());
                 }
-                let witness_proof = self
-                    .witness_proof_store
-                    .remove_by_proof_id(proof_id)
-                    .unwrap_or_else(|| self.witness_proof_store.entries.remove(idx));
-                self.insert_proof_entry_with_cap(crate::models::conflict::ProofStoreEntry {
-                    proof: witness_proof,
-                    local_override: true,
-                    local_note: note,
-                    conflict_role: crate::models::conflict::ConflictRole::Witness,
-                    origin: crate::models::conflict::ProofOrigin::Imported,
-                });
+                self.promote_witness_proof_to_sealed(proof_id, true, note);
                 return Ok(());
             }
         }

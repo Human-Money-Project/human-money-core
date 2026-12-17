@@ -15,6 +15,8 @@ pub mod reconciliation;
 pub(crate) mod transactions;
 pub mod types;
 
+pub(crate) use conflicts::EndorsementTarget;
+
 // in src/wallet/mod.rs
 // ...
 #[cfg(test)]

@@ -1818,6 +1818,7 @@ fn test_per_voucher_required_signatures_incomplete_to_active_lifecycle() {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
     assert!(matches!(
         svc_creator.create_transfer_bundle(transfer_req.clone(), &std_map, None, Some(password)),

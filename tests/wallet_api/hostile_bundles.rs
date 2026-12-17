@@ -363,6 +363,7 @@ fn test_rejection_of_self_received_bundle() {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
 
     let bundle_result = service_sender
@@ -478,6 +479,7 @@ fn test_rejection_of_identical_bundle_replay() {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
 
     let bundle_result = service_sender

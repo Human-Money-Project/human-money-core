@@ -1573,19 +1573,22 @@ pub fn verify_transaction_integrity_and_signature(
             };
             let encrypted_timestamp =
                 crate::services::conflict_manager::encrypt_transaction_timestamp(transaction)?;
-            let created_at_ms = crate::services::utils::parse_timestamp_ms(&transaction.t_time)?;
 
             let effective_deletable_at = if transaction.t_type == "init" {
                 transaction.deletable_at.as_deref()
             } else {
                 None
             };
+            let payload_binding = if transaction.t_type == "init" {
+                crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER.to_string()
+            } else {
+                crate::services::l2_gateway::calculate_voucher_hop_binding(
+                    layer2_voucher_id,
+                    &challenge_ds_tag,
+                )
+            };
             let payload_hash = crate::services::l2_gateway::calculate_l2_payload_hash_raw(
-                if transaction.t_type == "init" {
-                    crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER
-                } else {
-                    layer2_voucher_id
-                },
+                &payload_binding,
                 &challenge_ds_tag,
                 &t_id_32,
                 &ephem_pub_32,
@@ -1595,7 +1598,6 @@ pub fn verify_transaction_integrity_and_signature(
                 zx_str,
                 zh_str,
                 encrypted_timestamp,
-                created_at_ms,
                 effective_deletable_at,
                 &crate::services::l2_gateway::privacy_guard_commitment(
                     transaction.privacy_guard.as_deref(),
@@ -1679,9 +1681,8 @@ mod block_3f_tests {
         .unwrap();
         let trap = tx.trap_data.as_ref().unwrap();
         let enc_ts = crate::services::conflict_manager::encrypt_transaction_timestamp(tx).unwrap();
-        let created_ms = crate::services::utils::parse_timestamp_ms(&tx.t_time).unwrap();
         let payload_hash = crate::services::l2_gateway::calculate_l2_payload_hash_raw(
-            voucher_id,
+            &crate::services::l2_gateway::calculate_voucher_hop_binding(voucher_id, &ds_tag),
             &ds_tag,
             &t_id_32,
             &ephem_32,
@@ -1691,7 +1692,6 @@ mod block_3f_tests {
             &trap.sigma_z_x,
             &trap.sigma_z_h,
             enc_ts,
-            created_ms,
             None,
             &guard_hash,
             false,

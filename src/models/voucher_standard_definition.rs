@@ -529,6 +529,17 @@ impl VoucherStandardDefinition {
             ));
         }
 
+        if self.immutable.custom_rules.len()
+            > crate::services::dynamic_policy_engine::MAX_CUSTOM_RULES
+        {
+            return Err(VoucherCoreError::Standard(
+                StandardDefinitionError::InvalidFormat(format!(
+                    "custom_rules count ({}) exceeds max supported ({})",
+                    self.immutable.custom_rules.len(),
+                    crate::services::dynamic_policy_engine::MAX_CUSTOM_RULES
+                )),
+            ));
+        }
         // Fail-Fast validation for custom_rules CEL syntax on non-empty expressions
         for (rule_id, rule) in &self.immutable.custom_rules {
             if rule_id.trim().is_empty() {
@@ -629,7 +640,7 @@ impl VoucherStandardDefinition {
         }
 
         if !issuance.issuance_minimum_validity_duration.is_empty() {
-            crate::services::utils::add_iso8601_duration(
+            let min_firewall_dt = crate::services::utils::add_iso8601_duration(
                 epoch_ref,
                 &issuance.issuance_minimum_validity_duration,
             )
@@ -639,6 +650,21 @@ impl VoucherStandardDefinition {
                     e
                 )))
             })?;
+            if issuance.validity_duration_range.len() == 2
+                && let Ok(max_dt) = crate::services::utils::add_iso8601_duration(
+                    epoch_ref,
+                    &issuance.validity_duration_range[1],
+                )
+                && max_dt < min_firewall_dt
+            {
+                return Err(VoucherCoreError::Standard(
+                    StandardDefinitionError::InvalidFormat(format!(
+                        "issuance_minimum_validity_duration ('{}') exceeds validity_duration_range max ('{}')",
+                        issuance.issuance_minimum_validity_duration,
+                        issuance.validity_duration_range[1]
+                    )),
+                ));
+            }
         }
 
         if let Some(rounding) = &issuance.round_up_validity_to {

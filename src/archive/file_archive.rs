@@ -3,30 +3,23 @@
 //! An implementation of the `VoucherArchive` trait that stores each voucher state
 //! as an encrypted, integrity-checked record in a structured directory hierarchy.
 //!
-//! ## Encryption-at-rest design (remediation of HMSEC-SA05-01)
+//! ## Encryption-at-rest & Path Obfuscation design (HMSEC-SA05-01 / B6)
 //!
 //! Every archived state is written as a JSON *envelope* of the shape
 //!
 //! ```text
-//! {"format":"hmc-archive-v1","kdf":"pbkdf2-sha512"|"raw",
-//!  "kdf_salt":"<base64>"|null,"ciphertext":"<base64>"}
+//! {"format":"hmc-archive-v1","kdf":"raw","kdf_salt":null,"ciphertext":"<base64>"}
 //! ```
 //!
 //! where `ciphertext` is the ChaCha20-Poly1305 AEAD encryption of the canonical
-//! voucher JSON. Two key sources are supported:
-//!
-//! * **Password mode** ([`FileVoucherArchive::new_secure`]): the record key is
-//!   derived per record via PBKDF2-HMAC-SHA512 (100k rounds in release) from the
-//!   wallet password and a fresh random 16-byte salt stored alongside the
-//!   ciphertext. This mirrors the `ProfileStorageContainer` pattern of the
-//!   encrypted wallet store.
-//! * **Raw-key mode** ([`FileVoucherArchive::with_key`]): an already-derived
-//!   32-byte key is used directly (`"kdf":"raw"`), skipping repeated KDF work
-//!   when callers hold a session key.
+//! voucher JSON under an HKDF-SHA256 `record_key` derived from the caller's
+//! 32-byte master key. Directory and file names are obfuscated via truncated
+//! `HMAC-SHA3-256` (`<dir_hex>/<rec_hex>.enc`) under a separate HKDF `path_key`
+//! so zero cleartext `voucher_id` or `t_id` metadata leaks onto disk.
 //!
 //! Threat model: a local attacker with read access to the disk (stolen laptop,
 //! malware, cloud-synced backup folders) must not learn any voucher material
-//! (amounts, identities, signatures) from the archive files alone.
+//! (IDs, amounts, identities, signatures) from the archive files or paths.
 //!
 //! Legacy records written by unencrypted archive versions are NOT readable:
 //! unsealed records are strictly rejected as integrity violations so the
@@ -37,27 +30,29 @@
 //! An AEAD seal authenticates CONTENT, never CONTEXT. Two whole-record
 //! attacks therefore require additional binding:
 //!
-//! * **Location binding:** every decrypted record must carry the same
-//!   `voucher_id` as the directory it was loaded from; relocated/smuggled
-//!   envelopes are rejected as integrity violations before they can poison
-//!   attribution (including during global scans).
+//! * **Location binding:** every decrypted record must match both the expected
+//!   HMAC directory name (`dir:<voucher_id>`) and expected HMAC record stem
+//!   (`rec:<last_t_id>`); relocated/smuggled envelopes are rejected as
+//!   integrity violations before they can poison attribution.
 //! * **Per-voucher manifest:** each voucher directory contains a sealed
 //!   `archive_manifest.sealed` envelope listing the exact set of archived
-//!   record IDs. Readers verify set equality against the files actually on
-//!   disk, so deleting (or injecting) whole records is detected instead of
-//!   silently serving a rolled-back history. The manifest is sealed under the
-//!   same key source, making undetected manifest edits impossible.
+//!   record IDs and envelope SHA-3 hashes. Readers verify set equality against
+//!   the files actually on disk, so deleting (or injecting) whole records is
+//!   detected instead of silently serving a rolled-back history.
 use crate::models::voucher::Transaction;
 use crate::models::voucher::Voucher;
 use crate::models::voucher_standard_definition::VoucherStandardDefinition;
-use crate::services::crypto::symmetric::{
-    decrypt_data, decrypt_symmetric_password, encrypt_data, encrypt_symmetric_password,
-};
+use crate::services::crypto::symmetric::{decrypt_data, encrypt_data};
 use crate::services::utils::to_canonical_json;
 use crate::storage::StorageError;
 use crate::storage::file_storage::{MAX_STORAGE_FILE_BYTES, create_dir_all_restricted};
 use base64::{Engine as _, engine::general_purpose};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use hkdf::Hkdf;
+use hmac::{Hmac, Mac};
 use rand_core::{OsRng, RngCore};
+use sha2::Sha256;
+use sha3::Sha3_256;
 use std::ffi::OsString;
 use std::io::{self, Read};
 use std::{fs, path::Path, path::PathBuf};
@@ -65,13 +60,17 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Format identifier stored in every sealed archive envelope.
 const FORMAT_ID: &str = "hmc-archive-v1";
-/// KDF identifier for records keyed via PBKDF2-HMAC-SHA512 from a password.
-const KDF_PBKDF2_SHA512: &str = "pbkdf2-sha512";
-/// KDF identifier for records keyed with an already-derived raw 32-byte key.
+/// KDF identifier for records keyed with an HKDF-derived 32-byte key.
 const KDF_RAW: &str = "raw";
 /// File name of the sealed per-voucher manifest (extension deliberately not
-/// `.json` so record scanners never mistake it for a state record).
+/// `.enc` so record scanners never mistake it for a state record).
 const MANIFEST_FILE_NAME: &str = "archive_manifest.sealed";
+/// Record file extension for encrypted voucher states.
+const RECORD_FILE_EXT: &str = "enc";
+/// HKDF info label for AEAD record encryption key.
+const ARCHIVE_RECORD_HKDF_INFO: &[u8] = b"HMC_ARCHIVE_RECORD_KEY_V1";
+/// HKDF info label for HMAC path obfuscation key.
+const ARCHIVE_PATH_HKDF_INFO: &[u8] = b"HMC_ARCHIVE_PATH_KEY_V1";
 /// Manifest format v2 (AUDIT-W4-STO-001): entries carry the SHA-3 hash of
 /// each record's envelope bytes so whole-record content substitution is
 /// detectable.
@@ -232,124 +231,112 @@ struct ManifestEntry {
     sha3: String,
 }
 
-/// Key source used to protect the archive records.
+/// Derived subkeys used to protect archive records and obfuscate disk paths.
 #[derive(Zeroize, ZeroizeOnDrop)]
-enum ArchiveKeySource {
-    /// Records are keyed via PBKDF2-HMAC-SHA512 from this password and a
-    /// fresh random per-record salt (see `encrypt_symmetric_password`).
-    Password(String),
-    /// Records are keyed directly with this already-derived 32-byte key.
-    RawKey([u8; 32]),
+struct ArchiveKeys {
+    record_key: [u8; 32],
+    path_key: [u8; 32],
+    is_degenerate_zero: bool,
 }
 
-/// An implementation of the `VoucherArchive` trait based on the file system.
-///
-/// The directory layout is unchanged: `base_path/voucher_id/transaction_id.json`.
-/// However, each file does NOT contain the voucher itself; it contains a sealed
-/// envelope (see the module documentation) whose ciphertext is the
-/// ChaCha20-Poly1305 encryption of the canonical voucher JSON.
-///
-/// # Integrity invariant (remediation of HMSEC-SA05-02)
-///
-/// Manipulations MUST be detected deterministically BEFORE any domain object is
-/// deserialized. This is satisfied by the AEAD authentication tag of
-/// ChaCha20-Poly1305: the tag authenticates the entire plaintext (nonce +
-/// ciphertext are bound to the derived key), so any bit-level modification of
-/// the stored record causes decryption to fail. All readers surface such
-/// failures as [`StorageError::IntegrityViolation`] instead of silently
-/// skipping or returning tampered data. Only after successful authenticated
-/// decryption is the plaintext handed to `serde_json`.
+impl ArchiveKeys {
+    fn from_master_key(master_key: [u8; 32]) -> Self {
+        let is_degenerate_zero = master_key.iter().all(|&b| b == 0);
+        let hk = Hkdf::<Sha256>::new(None, &master_key);
+        let mut record_key = [0u8; 32];
+        let mut path_key = [0u8; 32];
+        hk.expand(ARCHIVE_RECORD_HKDF_INFO, &mut record_key)
+            .expect("32-byte HKDF expand cannot fail");
+        hk.expand(ARCHIVE_PATH_HKDF_INFO, &mut path_key)
+            .expect("32-byte HKDF expand cannot fail");
+        Self {
+            record_key,
+            path_key,
+            is_degenerate_zero,
+        }
+    }
+}
+
+/// File-system backed encrypted voucher archive storing obfuscated `<dir_hex>/<rec_hex>.enc`
+/// records with AEAD confidentiality and sealed per-voucher manifests.
 pub struct FileVoucherArchive {
     archive_directory: PathBuf,
-    key_source: ArchiveKeySource,
+    keys: ArchiveKeys,
 }
 
 impl FileVoucherArchive {
-    /// Creates a new encrypted `FileVoucherArchive` instance for a specific
-    /// base directory.
-    ///
-    /// Each record is encrypted with ChaCha20-Poly1305 under a key derived from
-    /// `password` via PBKDF2-HMAC-SHA512 and a fresh random per-record salt.
-    ///
-    /// # Arguments
-    /// * `path` - The base directory of the archive.
-    /// * `password` - The password from which the record keys are derived.
-    pub fn new_secure(path: impl Into<PathBuf>, password: &str) -> Self {
-        FileVoucherArchive {
-            archive_directory: path.into(),
-            key_source: ArchiveKeySource::Password(password.to_string()),
-        }
-    }
-
-    /// Creates a new encrypted `FileVoucherArchive` instance that skips the
-    /// per-record KDF and uses an already-derived 32-byte key directly.
-    ///
-    /// Use this variant when a session/file key was derived elsewhere (e.g.
-    /// from the wallet master key) to avoid redundant key derivation cost.
-    ///
-    /// # Arguments
-    /// * `path` - The base directory of the archive.
-    /// * `key` - The 32-byte key used to protect every record.
+    /// Creates a new encrypted `FileVoucherArchive` instance using an already-derived 32-byte
+    /// master key to derive separate AEAD record and HMAC path-obfuscation subkeys.
     pub fn with_key(path: impl Into<PathBuf>, key: [u8; 32]) -> Self {
         FileVoucherArchive {
             archive_directory: path.into(),
-            key_source: ArchiveKeySource::RawKey(key),
+            keys: ArchiveKeys::from_master_key(key),
         }
     }
 
+    fn obfuscated_component(&self, prefix: &str, raw_id: &str) -> String {
+        let mut mac = Hmac::<Sha3_256>::new_from_slice(&self.keys.path_key)
+            .expect("HMAC accepts any key length");
+        mac.update(prefix.as_bytes());
+        mac.update(raw_id.as_bytes());
+        hex::encode(&mac.finalize().into_bytes()[..16])
+    }
+
+    fn obfuscated_dir_name(&self, voucher_id: &str) -> String {
+        self.obfuscated_component("dir:", voucher_id)
+    }
+
+    fn obfuscated_record_id(&self, t_id: &str) -> String {
+        self.obfuscated_component("rec:", t_id)
+    }
+
+    /// Test-only helper returning the HMAC-obfuscated per-voucher archive directory (`B6`).
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn test_obfuscated_voucher_dir(&self, voucher_id: &str) -> PathBuf {
+        self.archive_directory
+            .join(self.obfuscated_dir_name(voucher_id))
+    }
+
+    /// Test-only helper returning the HMAC-obfuscated record file stem (`<rec_hex>`, `B6`).
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn test_obfuscated_record_stem(&self, t_id: &str) -> String {
+        self.obfuscated_record_id(t_id)
+    }
+
+    /// Test-only helper returning the HMAC-obfuscated record path (`<dir_hex>/<rec_hex>.enc`, `B6`).
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn test_obfuscated_record_path(&self, voucher_id: &str, t_id: &str) -> PathBuf {
+        self.test_obfuscated_voucher_dir(voucher_id).join(format!(
+            "{}.{}",
+            self.obfuscated_record_id(t_id),
+            RECORD_FILE_EXT
+        ))
+    }
+
     fn validate_key_source(&self) -> Result<(), StorageError> {
-        // Empty credential guard (HMSEC-SA05-10): an empty password yields a
-        // fully deterministic PBKDF2("") key that any offline scanner can
-        // reconstruct from the public envelope format; an all-zero raw key is
-        // equally degenerate. Both are rejected BEFORE any bytes touch disk.
-        match &self.key_source {
-            ArchiveKeySource::Password(password) if password.is_empty() => {
-                return Err(StorageError::EmptyPassword);
-            }
-            ArchiveKeySource::RawKey(key) if key.iter().all(|&b| b == 0) => {
-                return Err(StorageError::InvariantViolation {
-                    message: "Refusing to seal archive records under a degenerate all-zero key."
-                        .to_string(),
-                });
-            }
-            _ => {}
+        if self.keys.is_degenerate_zero {
+            return Err(StorageError::InvariantViolation {
+                message: "Refusing to seal archive records under a degenerate all-zero key."
+                    .to_string(),
+            });
         }
         Ok(())
     }
 
-    /// Encrypts `plaintext` (canonical voucher JSON) into a JSON envelope
-    /// value according to the configured key source.
+    /// Encrypts `plaintext` (canonical voucher JSON) into a sealed JSON envelope.
     fn seal_record(&self, plaintext: &[u8]) -> Result<serde_json::Value, StorageError> {
         self.validate_key_source()?;
-
-        match &self.key_source {
-            ArchiveKeySource::Password(password) => {
-                let (ciphertext, salt) =
-                    encrypt_symmetric_password(plaintext, password).map_err(|e| {
-                        StorageError::EncryptionFailed {
-                            reason: format!("Archive encryption failed: {}", e),
-                        }
-                    })?;
-                Ok(serde_json::json!({
-                    "format": FORMAT_ID,
-                    "kdf": KDF_PBKDF2_SHA512,
-                    "kdf_salt": general_purpose::STANDARD.encode(salt),
-                    "ciphertext": general_purpose::STANDARD.encode(ciphertext),
-                }))
+        let ciphertext = encrypt_data(&self.keys.record_key, plaintext).map_err(|e| {
+            StorageError::EncryptionFailed {
+                reason: format!("Archive encryption failed: {}", e),
             }
-            ArchiveKeySource::RawKey(key) => {
-                let ciphertext =
-                    encrypt_data(key, plaintext).map_err(|e| StorageError::EncryptionFailed {
-                        reason: format!("Archive encryption failed: {}", e),
-                    })?;
-                Ok(serde_json::json!({
-                    "format": FORMAT_ID,
-                    "kdf": KDF_RAW,
-                    "kdf_salt": serde_json::Value::Null,
-                    "ciphertext": general_purpose::STANDARD.encode(ciphertext),
-                }))
-            }
-        }
+        })?;
+        Ok(serde_json::json!({
+            "format": FORMAT_ID,
+            "kdf": KDF_RAW,
+            "kdf_salt": serde_json::Value::Null,
+            "ciphertext": general_purpose::STANDARD.encode(ciphertext),
+        }))
     }
 
     /// Reads, verifies and decrypts the sealed envelope stored in `bytes`.
@@ -418,70 +405,17 @@ impl FileVoucherArchive {
             .unwrap_or_default();
 
         match kdf {
-            KDF_PBKDF2_SHA512 => {
-                let password = match &self.key_source {
-                    ArchiveKeySource::Password(p) => p,
-                    ArchiveKeySource::RawKey(_) => {
-                        return Err(StorageError::IntegrityViolation(format!(
-                            "Archive record {} requires a password key source.",
-                            path.display()
-                        )));
-                    }
-                };
-                let salt_b64 = value
-                    .get("kdf_salt")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| {
-                        StorageError::IntegrityViolation(format!(
-                            "Archive record {} is missing its KDF salt.",
-                            path.display()
-                        ))
-                    })?;
-                let salt_bytes = general_purpose::STANDARD.decode(salt_b64).map_err(|_| {
+            KDF_RAW => decrypt_data(&self.keys.record_key, &ciphertext)
+                .map(Zeroizing::new)
+                .map_err(|e| {
                     StorageError::IntegrityViolation(format!(
-                        "Archive record {} contains a corrupt KDF salt.",
-                        path.display()
+                        "AEAD verification failed for {}: {}",
+                        path.display(),
+                        e
                     ))
-                })?;
-                let salt: [u8; 16] = salt_bytes.try_into().map_err(|_| {
-                    StorageError::IntegrityViolation(format!(
-                        "Archive record {} contains a KDF salt of invalid length.",
-                        path.display()
-                    ))
-                })?;
-
-                decrypt_symmetric_password(&ciphertext, password, &salt)
-                    .map(Zeroizing::new)
-                    .map_err(|e| {
-                        StorageError::IntegrityViolation(format!(
-                            "AEAD verification failed for {}: {}",
-                            path.display(),
-                            e
-                        ))
-                    })
-            }
-            KDF_RAW => {
-                let key = match &self.key_source {
-                    ArchiveKeySource::RawKey(k) => k,
-                    ArchiveKeySource::Password(_) => {
-                        return Err(StorageError::IntegrityViolation(format!(
-                            "Archive record {} requires a raw key source.",
-                            path.display()
-                        )));
-                    }
-                };
-                decrypt_data(key, &ciphertext)
-                    .map(Zeroizing::new)
-                    .map_err(|e| {
-                        StorageError::IntegrityViolation(format!(
-                            "AEAD verification failed for {}: {}",
-                            path.display(),
-                            e
-                        ))
-                    })
-            }
+                }),
             other => Err(StorageError::IntegrityViolation(format!(
-                "Archive record {} uses an unknown KDF identifier '{}'.",
+                "Archive record {} uses an unsupported KDF identifier '{}'.",
                 path.display(),
                 other
             ))),
@@ -498,7 +432,7 @@ impl FileVoucherArchive {
         &self,
         bytes: &[u8],
         path: &Path,
-        expected_t_id: &str,
+        expected_rec_id: &str,
     ) -> Result<Voucher, StorageError> {
         let plaintext = self.open_envelope(bytes, path)?;
 
@@ -513,11 +447,9 @@ impl FileVoucherArchive {
             ))
         })?;
 
-        // Location/context binding (HMSEC-SA05-09): the AEAD seal
-        // authenticates content, not storage context. A genuine envelope
-        // relocated into another voucher's directory must be rejected instead
-        // of re-attributing its history to that voucher.
-        let context_voucher_id = path
+        // Location/context binding (HMSEC-SA05-09): verify the obfuscated HMAC
+        // directory name matches `dir:<voucher_id>` and record stem matches `rec:<last_t_id>`.
+        let context_dir_name = path
             .parent()
             .and_then(|p| p.file_name())
             .and_then(|n| n.to_str())
@@ -527,19 +459,16 @@ impl FileVoucherArchive {
                     path.display()
                 ))
             })?;
-        if context_voucher_id != voucher.voucher_id {
+        let expected_dir_name = self.obfuscated_dir_name(&voucher.voucher_id);
+        if context_dir_name != expected_dir_name {
             return Err(StorageError::IntegrityViolation(format!(
                 "Archive record {} was relocated: directory context '{}' does \
-                 not match the sealed voucher_id '{}'.",
+                 not match sealed voucher directory binding.",
                 path.display(),
-                context_voucher_id,
-                voucher.voucher_id
+                context_dir_name,
             )));
         }
 
-        // Record ID binding: each archived state file must correspond to the
-        // final transaction ID in its sealed voucher state.
-        let file_stem = expected_t_id;
         let last_t_id = voucher
             .transactions
             .last()
@@ -550,13 +479,12 @@ impl FileVoucherArchive {
                     path.display()
                 ))
             })?;
-        if file_stem != last_t_id {
+        let expected_rec_for_tx = self.obfuscated_record_id(last_t_id);
+        if expected_rec_id != expected_rec_for_tx {
             return Err(StorageError::IntegrityViolation(format!(
-                "Archive record {} filename '{}' does not match the last \
-                 transaction ID '{}'.",
+                "Archive record {} filename '{}' does not match sealed transaction binding.",
                 path.display(),
-                file_stem,
-                last_t_id
+                expected_rec_id,
             )));
         }
 
@@ -669,7 +597,7 @@ impl FileVoucherArchive {
     fn collect_manifest_entries(voucher_dir: &Path) -> Result<Vec<(String, String)>, StorageError> {
         let mut entries = Vec::new();
         for id in Self::collect_record_ids(voucher_dir)? {
-            let path = voucher_dir.join(format!("{}.json", id));
+            let path = voucher_dir.join(format!("{id}.{RECORD_FILE_EXT}"));
             let bytes = read_archive_file_bounded(&path, MAX_ARCHIVE_FILE_BYTES)?;
             entries.push((id, crate::services::crypto::get_hash(&bytes)));
         }
@@ -677,7 +605,7 @@ impl FileVoucherArchive {
     }
 
     /// Collects the sorted IDs of the state records currently on disk in a
-    /// voucher directory (basenames of all regular `*.json` files, rejecting symlinks).
+    /// voucher directory (basenames of all regular `*.enc` files, rejecting symlinks).
     fn collect_record_ids(voucher_dir: &Path) -> Result<Vec<String>, StorageError> {
         let dir_meta = fs::symlink_metadata(voucher_dir)?;
         if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
@@ -697,7 +625,7 @@ impl FileVoucherArchive {
                     path.display()
                 )));
             }
-            if ft.is_file() && path.extension().is_some_and(|s| s == "json") {
+            if ft.is_file() && path.extension().is_some_and(|s| s == RECORD_FILE_EXT) {
                 let stem = path.file_stem().and_then(|s| s.to_str()).ok_or_else(|| {
                     StorageError::IntegrityViolation(format!(
                         "Archive record {} has an unusable file name.",
@@ -772,7 +700,7 @@ impl FileVoucherArchive {
                 && let Some(pending_id) = pending_record_id(&entry.file_name())
             {
                 if let Some(&expected_sha3) = expected_map.get(pending_id) {
-                    let final_path = voucher_dir.join(format!("{pending_id}.json"));
+                    let final_path = voucher_dir.join(format!("{pending_id}.{RECORD_FILE_EXT}"));
                     match fs::symlink_metadata(&final_path) {
                         Ok(meta) if meta.file_type().is_file() => {
                             let bytes =
@@ -829,7 +757,7 @@ impl FileVoucherArchive {
 
         // Verify every manifest-pinned record's SHA-3 hash before accepting disk state.
         for entry in &expected {
-            let path = voucher_dir.join(format!("{}.json", entry.id));
+            let path = voucher_dir.join(format!("{}.{RECORD_FILE_EXT}", entry.id));
             let bytes = read_archive_file_bounded(&path, MAX_ARCHIVE_FILE_BYTES)?;
             let actual_hash = crate::services::crypto::get_hash(&bytes);
             if actual_hash != entry.sha3 {
@@ -843,9 +771,6 @@ impl FileVoucherArchive {
 
         Ok(())
     }
-
-    // TODO: Implement a cleanup function (`purge_deep_archive`)
-    //       that deletes states after a retention period has expired.
 }
 
 /// Returns `true` if the JSON value carries the markers of a sealed archive
@@ -900,7 +825,7 @@ impl FileVoucherArchive {
     fn publish_first_record_atomically(
         &self,
         voucher_dir: &Path,
-        t_id: &str,
+        rec_id: &str,
         envelope_bytes: &[u8],
     ) -> Result<(), StorageError> {
         create_dir_all_restricted(&self.archive_directory)?;
@@ -919,7 +844,7 @@ impl FileVoucherArchive {
         create_dir_all_restricted(&staging_dir)?;
 
         let publish = (|| -> Result<(), StorageError> {
-            let staged_file = staging_dir.join(format!("{}.json", t_id));
+            let staged_file = staging_dir.join(format!("{rec_id}.{RECORD_FILE_EXT}"));
             write_atomic_archive(&staged_file, envelope_bytes)?;
             self.write_manifest(&staging_dir, Self::collect_manifest_entries(&staging_dir)?)?;
             fsync_dir(&staging_dir)?;
@@ -1005,12 +930,15 @@ impl FileVoucherArchive {
         _owner_id: &str,
         _standard: &VoucherStandardDefinition,
     ) -> Result<(), StorageError> {
+        self.archive_voucher_state(voucher)
+    }
+
+    /// Archives a voucher state using the archive's HMAC-obfuscated `<dir_hex>/<rec_hex>.enc` layout.
+    pub fn archive_voucher_state(&self, voucher: &Voucher) -> Result<(), StorageError> {
         self.validate_key_source()?;
         let _archive_guard = self.acquire_archive_lock(true)?;
-        // Validate voucher_id against path traversal before joining
         validate_archive_id(&voucher.voucher_id, "voucher_id")?;
 
-        // Each state is uniquely identified by the ID of the last transaction.
         let last_tx =
             voucher
                 .transactions
@@ -1019,11 +947,11 @@ impl FileVoucherArchive {
                     message: "Cannot archive voucher with no transactions.".to_string(),
                 })?;
 
-        // Validate t_id against path traversal
         validate_archive_id(&last_tx.t_id, "t_id")?;
 
-        // Create a restricted subdirectory for each voucher to group the states.
-        let voucher_dir = self.archive_directory.join(&voucher.voucher_id);
+        let dir_name = self.obfuscated_dir_name(&voucher.voucher_id);
+        let rec_id = self.obfuscated_record_id(&last_tx.t_id);
+        let voucher_dir = self.archive_directory.join(&dir_name);
         let dir_existed = match fs::symlink_metadata(&voucher_dir) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
@@ -1039,9 +967,6 @@ impl FileVoucherArchive {
         };
 
         if dir_existed {
-            // Fail closed before sealing or writing if an existing manifest disagrees
-            // with disk contents (content substitution, deletion, or symlinked manifest),
-            // OR if existing records are present without any manifest (possible deletion).
             let manifest_path = voucher_dir.join(MANIFEST_FILE_NAME);
             match fs::symlink_metadata(&manifest_path) {
                 Ok(_) => self.sync_manifest(&voucher_dir)?,
@@ -1054,10 +979,9 @@ impl FileVoucherArchive {
                 Err(e) => return Err(e.into()),
             }
 
-            let file_path = voucher_dir.join(format!("{}.json", &last_tx.t_id));
+            let file_path = voucher_dir.join(format!("{rec_id}.{RECORD_FILE_EXT}"));
             match fs::symlink_metadata(&file_path) {
                 Ok(meta) if meta.file_type().is_file() => {
-                    // Already archived and sealed manifest already verified above.
                     return Ok(());
                 }
                 Ok(_) => {
@@ -1071,26 +995,18 @@ impl FileVoucherArchive {
             }
         }
 
-        // Seal the canonical voucher JSON into an encrypted envelope BEFORE creating
-        // any new voucher directory (encryption at rest, HMSEC-SA05-01).
         let json_content = Zeroizing::new(to_canonical_json(voucher)?);
         let envelope = self.seal_record(json_content.as_bytes())?;
         let envelope_bytes = serde_json::to_vec(&envelope)?;
 
         if !dir_existed {
-            return self.publish_first_record_atomically(
-                &voucher_dir,
-                &last_tx.t_id,
-                &envelope_bytes,
-            );
+            return self.publish_first_record_atomically(&voucher_dir, &rec_id, &envelope_bytes);
         }
 
-        let pending_path = pending_record_path(&voucher_dir, &last_tx.t_id);
-        let file_path = voucher_dir.join(format!("{}.json", &last_tx.t_id));
+        let pending_path = pending_record_path(&voucher_dir, &rec_id);
+        let file_path = voucher_dir.join(format!("{rec_id}.{RECORD_FILE_EXT}"));
         let new_hash = crate::services::crypto::get_hash(&envelope_bytes);
 
-        // Crash-safe manifest-first commit: stage to `.pending-<t_id>.sealed`, commit
-        // `archive_manifest.sealed` atomically, then rename `.pending-*` to `<t_id>.json`.
         write_atomic_archive(&pending_path, &envelope_bytes)?;
         fsync_dir(&voucher_dir)?;
 
@@ -1099,7 +1015,7 @@ impl FileVoucherArchive {
             .into_iter()
             .map(|e| (e.id, e.sha3))
             .collect();
-        entries.push((last_tx.t_id.clone(), new_hash));
+        entries.push((rec_id, new_hash));
         self.write_manifest(&voucher_dir, entries)?;
         fsync_dir(&voucher_dir)?;
 
@@ -1164,7 +1080,7 @@ impl FileVoucherArchive {
 
         let mut states = Vec::with_capacity(expected_entries.len());
         for entry in &expected_entries {
-            let final_path = voucher_dir.join(format!("{}.json", entry.id));
+            let final_path = voucher_dir.join(format!("{}.{RECORD_FILE_EXT}", entry.id));
             let load_path = match fs::symlink_metadata(&final_path) {
                 Ok(meta) if meta.file_type().is_file() => final_path,
                 Ok(_) => {
@@ -1227,7 +1143,8 @@ impl FileVoucherArchive {
     pub fn get_archived_voucher(&self, voucher_id: &str) -> Result<Voucher, StorageError> {
         let _archive_guard = self.acquire_archive_lock(false)?;
         validate_archive_id(voucher_id, "voucher_id")?;
-        let voucher_dir = self.archive_directory.join(voucher_id);
+        let dir_name = self.obfuscated_dir_name(voucher_id);
+        let voucher_dir = self.archive_directory.join(dir_name);
         match fs::symlink_metadata(&voucher_dir) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 return Err(StorageError::IntegrityViolation(format!(
@@ -1344,32 +1261,70 @@ impl FileVoucherArchive {
             Ok(None)
         }
     }
+
+    /// Removes entire verified voucher archive directories whose states have all passed
+    /// `end_of_month(valid_until) + grace_period <= conservative_cutoff_utc`.
+    /// Returns the number of expired voucher state records removed.
+    pub fn purge_expired(
+        &self,
+        conservative_cutoff_utc: DateTime<Utc>,
+        grace_period: ChronoDuration,
+    ) -> Result<usize, StorageError> {
+        self.validate_key_source()?;
+        let _archive_guard = self.acquire_archive_lock(false)?;
+        let Some(voucher_dir_paths) = self.list_archive_voucher_dirs()? else {
+            return Ok(0);
+        };
+
+        let mut removed_records = 0usize;
+        let mut removed_dirs = false;
+        for voucher_dir_path in voucher_dir_paths {
+            let states = self.load_verified_voucher_states(&voucher_dir_path)?;
+            if states.is_empty() {
+                continue;
+            }
+            let all_expired = states.iter().all(|v| {
+                let Ok(eom) =
+                    crate::services::conflict_manager::end_of_month_rfc3339(&v.valid_until)
+                else {
+                    return false;
+                };
+                let Ok(vu) = DateTime::parse_from_rfc3339(&eom) else {
+                    return false;
+                };
+                vu.with_timezone(&Utc)
+                    .checked_add_signed(grace_period)
+                    .is_some_and(|purge_date| purge_date <= conservative_cutoff_utc)
+            });
+            if all_expired {
+                fs::remove_dir_all(&voucher_dir_path)?;
+                removed_records += states.len();
+                removed_dirs = true;
+            }
+        }
+        if removed_dirs {
+            fsync_dir(&self.archive_directory)?;
+        }
+        Ok(removed_records)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::ArchiveKeySource;
+    use super::ArchiveKeys;
     use zeroize::{Zeroize, ZeroizeOnDrop};
 
     fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
 
     #[test]
-    fn s06_f5_archive_key_source_drop_zeroizes_secrets() {
-        assert_zeroize_on_drop::<ArchiveKeySource>();
+    fn s06_f5_archive_keys_drop_zeroizes_secrets() {
+        assert_zeroize_on_drop::<ArchiveKeys>();
 
-        let mut raw = ArchiveKeySource::RawKey([0xA5u8; 32]);
-        raw.zeroize();
-        match &raw {
-            ArchiveKeySource::RawKey(bytes) => assert!(bytes.iter().all(|&b| b == 0)),
-            ArchiveKeySource::Password(_) => unreachable!(),
-        }
-
-        let mut pw = ArchiveKeySource::Password("archive-secret-password".to_string());
-        pw.zeroize();
-        match &pw {
-            ArchiveKeySource::Password(s) => assert!(s.is_empty()),
-            ArchiveKeySource::RawKey(_) => unreachable!(),
-        }
+        let mut keys = ArchiveKeys::from_master_key([0xA5u8; 32]);
+        assert!(!keys.is_degenerate_zero);
+        keys.zeroize();
+        assert!(keys.record_key.iter().all(|&b| b == 0));
+        assert!(keys.path_key.iter().all(|&b| b == 0));
     }
 
     #[test]
@@ -1400,8 +1355,11 @@ mod tests {
         )
         .unwrap();
 
-        // Pre-create an empty voucher_dir with NO manifest -> must fail closed!
-        let voucher_dir = dir.path().join(&voucher.voucher_id);
+        let obf_dir = archive.obfuscated_dir_name(&voucher.voucher_id);
+        assert_ne!(obf_dir, voucher.voucher_id);
+
+        // Pre-create an empty obfuscated voucher_dir with NO manifest -> must fail closed!
+        let voucher_dir = dir.path().join(&obf_dir);
         std::fs::create_dir_all(&voucher_dir).unwrap();
         let err = archive
             .archive_voucher(
@@ -1425,6 +1383,7 @@ mod tests {
             )
             .unwrap();
         assert!(voucher_dir.join(super::MANIFEST_FILE_NAME).exists());
+        assert!(!dir.path().join(&voucher.voucher_id).exists());
 
         // Leftover `.staging-*` dir inside archive root must be ignored by find_transaction_by_id.
         let leftover_staging = dir.path().join(".staging-abandoned-123");

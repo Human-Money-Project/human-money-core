@@ -63,6 +63,10 @@ pub struct MultiTransferRequest {
     /// This field is an opaque transport payload, not interpreted by `human-money-core`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contact_card_json: Option<String>,
+    /// Explicit per-payment opt-in allowing normal transfers to a recipient flagged as `KnownOffender`
+    /// without enabling a global conflict override (`A8`).
+    #[serde(default)]
+    pub allow_known_offender_recipient: bool,
 }
 
 impl MultiTransferRequest {
@@ -75,6 +79,7 @@ impl MultiTransferRequest {
             use_privacy_mode: None,
             wot_sync_json: None,
             contact_card_json: None,
+            allow_known_offender_recipient: false,
         }
     }
 }
@@ -424,6 +429,21 @@ pub struct AssetClassSummary {
     pub display_currency: String,
 }
 
+/// Machine-readable reason explaining why an active/listed voucher cannot currently be spent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UnspendableReason {
+    PendingL2Intent,
+    ConflictedL2Intent,
+    UpstreamConflict,
+    AlreadySpentLocally,
+    TimeLockedUntil { until: String },
+    CreatorKnownOffender,
+    MaxPathDepthReached,
+    Expired,
+    InactiveStatus,
+}
+
 /// A summary view of a voucher for list representations.
 ///
 /// This structure is returned by `AppService::get_voucher_summaries`
@@ -466,6 +486,12 @@ pub struct VoucherSummary {
     pub display_currency: String,
     /// Formatted standard name for display.
     pub display_standard_name: String,
+    /// `true` if this voucher is split change whose parent L2 send intent is still pending upload (`B4`).
+    #[serde(default)]
+    pub parent_l2_intent_pending: bool,
+    /// Specific reason if the voucher is currently excluded from normal spending (`None` = spendable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unspendable_reason: Option<UnspendableReason>,
 }
 
 /// A summary view of a double-spend proof for list representations.

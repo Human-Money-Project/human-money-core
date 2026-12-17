@@ -135,6 +135,7 @@ fn test_wallet_state_management_on_split() {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
 
     let mut standards = std::collections::HashMap::new();

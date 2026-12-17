@@ -150,8 +150,10 @@ fn append_flexible_transfer_hop(
     let enc_ts = encrypt_transaction_timestamp(&new_tx).unwrap();
     let l2_vid = extract_layer2_voucher_id(voucher).unwrap();
     let trap = new_tx.trap_data.as_ref().unwrap();
+    let hop_binding =
+        human_money_core::services::l2_gateway::calculate_voucher_hop_binding(&l2_vid, &ds_tag);
     let payload_hash = calculate_l2_payload_hash_raw(
-        &l2_vid,
+        &hop_binding,
         &ds_tag,
         &t_id_32,
         &eph_pub_32,
@@ -161,7 +163,6 @@ fn append_flexible_transfer_hop(
         &trap.sigma_z_x,
         &trap.sigma_z_h,
         enc_ts,
-        created_at_ms,
         new_tx.deletable_at.as_deref(),
         &guard_hash,
         voucher.non_redeemable_test_voucher,
@@ -281,6 +282,7 @@ fn single_voucher_bundle(
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -645,6 +647,7 @@ fn setup_endorsed_victim_for_s04_f3(
     );
 
     let sign_req_bundle = human_money_core::SigningRequestBundle {
+        schema_version: human_money_core::models::signature::CURRENT_SIGNING_REQUEST_SCHEMA_VERSION,
         voucher: phantom.clone(),
         anchor_manifest: None,
         anchor_delegations_json: None,
@@ -904,6 +907,7 @@ fn s04_q2_swap_note_never_auto_archives_active_voucher_and_offline_return_works(
                     use_privacy_mode: Some(false),
                     wot_sync_json: None,
                     contact_card_json: None,
+                    allow_known_offender_recipient: false,
                 },
                 None,
             )
@@ -951,6 +955,7 @@ fn s04_q2_swap_note_never_auto_archives_active_voucher_and_offline_return_works(
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -1039,6 +1044,7 @@ fn s04_f5_heterogeneous_mixed_bundle_accepted_and_foreign_manifest_rejected() {
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -1153,6 +1159,7 @@ fn s04_f5_same_anchor_qc_scoped_strictly_by_slot() {
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -1345,6 +1352,7 @@ fn s04_q5_multi_anchor_bundle_delivers_all_manifests_tickets_sigs_and_qcs() {
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -1458,7 +1466,12 @@ fn s04_f6_coin_selection_overflow_guard_and_unspendable_exclusion() {
             created_change_local_id: Some("v_l2_change".into()),
             excluded_equivocating_pubs: vec![],
             conflict_seen_receipts: vec![],
-            terminal_resolution: None,
+            terminal_resolution: Some(
+                human_money_core::models::l2_intent::IntentTerminalResolution::Conflicted {
+                    observed_child: "conflicting-tx".into(),
+                    resolved_at_ms: 1,
+                },
+            ),
         },
     );
 
@@ -1479,6 +1492,7 @@ fn s04_f6_coin_selection_overflow_guard_and_unspendable_exclusion() {
         "proof-victim".into(),
         ProofStoreEntry {
             proof: ProofOfDoubleSpend {
+                schema_version: human_money_core::models::conflict::CURRENT_PROOF_SCHEMA_VERSION,
                 proof_id: "proof-victim".into(),
                 offender_id: charlie.user_id.clone(),
                 fork_point_prev_hash: "prev".into(),

@@ -439,7 +439,6 @@ impl Wallet {
             &expected_ds_tag_bytes,
             entry,
             pt,
-            &expected_l2_voucher_id,
             genesis_del,
             &voucher.valid_until,
         );

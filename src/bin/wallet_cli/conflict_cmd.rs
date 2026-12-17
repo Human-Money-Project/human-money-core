@@ -530,7 +530,7 @@ fn import_proof(
                     )
                 })?;
         } else {
-            match serde_json::from_slice::<ProofOfDoubleSpend>(&bytes) {
+            match ProofOfDoubleSpend::from_json_bytes(&bytes) {
                 Ok(proof) => {
                     app.import_proof(proof, Some(&pwd))
                         .context("Failed to import proof into wallet")?;
@@ -545,7 +545,7 @@ fn import_proof(
                     };
                     match bs58::decode(trimmed).into_vec() {
                         Ok(decoded_bytes) => {
-                            let proof: ProofOfDoubleSpend = serde_json::from_slice(&decoded_bytes)
+                            let proof = ProofOfDoubleSpend::from_json_bytes(&decoded_bytes)
                                 .with_context(|| {
                                     format!(
                                         "Failed to parse decoded Base58 bytes as ProofOfDoubleSpend from '{}'",

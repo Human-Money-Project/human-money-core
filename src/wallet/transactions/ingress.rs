@@ -238,13 +238,27 @@ impl Wallet {
                     ),
                 ));
             }
-            let resolved = self
-                .admit_external_manifest(&expected_anchor, Some(manifest), None, false)?
-                .expect("incoming manifest argument is Some");
-            if self.profile.l2_anchor_manifests.get(&anchor_hex) != Some(&resolved) {
-                manifests.insert(expected_anchor, resolved.clone());
+            match self.admit_external_manifest(&expected_anchor, Some(manifest), None, false) {
+                Ok(Some(resolved)) => {
+                    if self.profile.l2_anchor_manifests.get(&anchor_hex) != Some(&resolved) {
+                        manifests.insert(expected_anchor, resolved.clone());
+                    }
+                    effective_manifests.insert(expected_anchor, std::borrow::Cow::Owned(resolved));
+                }
+                Ok(None) => {}
+                Err(VoucherCoreError::Validation(
+                    crate::error::ValidationError::FutureTimestampRejected {
+                        id, timestamp, ..
+                    },
+                )) => {
+                    log::warn!(
+                        "Skipping incoming AnchorManifest {} (ts={}) due to clock skew / future timestamp; degrading cleanly to Offline-Yellow.",
+                        id,
+                        timestamp
+                    );
+                }
+                Err(e) => return Err(e),
             }
-            effective_manifests.insert(expected_anchor, std::borrow::Cow::Owned(resolved));
         }
 
         // Resolve cached manifests from local profile for anchored vouchers whose bundles omitted
@@ -963,6 +977,7 @@ impl Wallet {
             String,
             crate::models::wallet_event::EventBffData,
         )> = Vec::new();
+        let mut foreign_witness_inserted_this_bundle = false;
 
         for (fork_key, sub_fps) in check_result.verifiable_conflicts.clone() {
             // Only evaluate conflicts whose exact ForkKey was newly introduced or carried by a
@@ -994,25 +1009,33 @@ impl Wallet {
             }
             let relayed_via_sender =
                 (!self.has_local_fork_touch(&fork_key)).then_some(delta.sender_id.as_str());
-            let verified_proof = match self.verify_and_create_proof(identity, &sub_fps, archive) {
-                Ok(proof) => proof,
-                Err(e) => {
-                    log::warn!(
-                        "Conflict proof verification failed during transaction ingress for ds_tag={}: {:?}",
-                        fork_key.ds_tag,
-                        e
-                    );
-                    None
+            let skip_extra_foreign_witness =
+                relayed_via_sender.is_some() && foreign_witness_inserted_this_bundle;
+            let verified_proof = if skip_extra_foreign_witness {
+                None
+            } else {
+                match self.verify_and_create_proof(identity, &sub_fps, archive) {
+                    Ok(proof) => proof,
+                    Err(e) => {
+                        log::warn!(
+                            "Conflict proof verification failed during transaction ingress for ds_tag={}: {:?}",
+                            fork_key.ds_tag,
+                            e
+                        );
+                        None
+                    }
                 }
             };
 
-            self.handle_conflicts_and_quarantine_with_origin(
+            if self.handle_conflicts_and_quarantine_with_origin(
                 &sub_fps,
                 verified_proof,
                 relayed_via_sender,
                 Some(identity),
                 &mut quarantined_events,
-            );
+            ) {
+                foreign_witness_inserted_this_bundle = true;
+            }
         }
 
         // #3/#5 (Law 1): Immediately promote any verified own-spend fingerprints discovered across
@@ -1359,10 +1382,10 @@ mod block_3c2_tests {
                 .unwrap();
         }
 
-        // 2. 250 distinct Sybil offender DIDs flooded via gossip pairs -> strictly routed into
-        //    separated witness_proof_store (FIFO cap = 100, 1 per offender DID), zero impact on proof_store.
+        // 2. 600 distinct Sybil offender DIDs flooded via gossip pairs -> strictly routed into
+        //    separated witness_proof_store (cap = 512), zero impact on proof_store.
         let unrelated = make_minimal_unrelated_voucher(1);
-        for s in 1..=250u64 {
+        for s in 1..=600u64 {
             let mut sk_bytes = [0u8; 32];
             sk_bytes[..8].copy_from_slice(&s.to_le_bytes());
             sk_bytes[31] = 0x22;
@@ -1399,7 +1422,7 @@ mod block_3c2_tests {
         assert_eq!(
             wallet.witness_proof_store.entries.len(),
             crate::models::conflict::MAX_WITNESS_PROOFS,
-            "Separated witness_proof_store must be strictly capped at MAX_WITNESS_PROOFS (100)"
+            "Separated witness_proof_store must be strictly capped at MAX_WITNESS_PROOFS (512)"
         );
     }
 

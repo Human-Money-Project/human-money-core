@@ -46,6 +46,44 @@ pub enum ProfileCreationOrigin {
 }
 
 impl WalletSeal {
+    /// Deserializes a `WalletSeal` from JSON bytes, probing `payload.version` before
+    /// strict field rejection so future v2+ seals surface `UnsupportedFutureFormat`.
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, VoucherCoreError> {
+        #[derive(serde::Deserialize)]
+        struct SealVersionProbe {
+            payload: Option<SealPayloadVersionProbe>,
+        }
+        #[derive(serde::Deserialize)]
+        struct SealPayloadVersionProbe {
+            version: Option<u32>,
+        }
+        match serde_json::from_slice::<Self>(bytes) {
+            Ok(seal) => {
+                if seal.payload.version > CURRENT_SEAL_VERSION {
+                    return Err(crate::Error::UnsupportedFutureFormat {
+                        component: "seal".to_string(),
+                        found: seal.payload.version,
+                        max_supported: CURRENT_SEAL_VERSION,
+                    });
+                }
+                Ok(seal)
+            }
+            Err(orig_err) => {
+                if let Ok(probe) = serde_json::from_slice::<SealVersionProbe>(bytes)
+                    && let Some(v) = probe.payload.and_then(|p| p.version)
+                    && v > CURRENT_SEAL_VERSION
+                {
+                    return Err(crate::Error::UnsupportedFutureFormat {
+                        component: "seal".to_string(),
+                        found: v,
+                        max_supported: CURRENT_SEAL_VERSION,
+                    });
+                }
+                Err(orig_err.into())
+            }
+        }
+    }
+
     /// Creates the very first seal for a brand-new wallet (Epoch 0).
     ///
     /// The initial seal has:
@@ -826,6 +864,50 @@ pub struct LocalSealRecord {
 }
 
 impl LocalSealRecord {
+    /// Deserializes a `LocalSealRecord` from JSON bytes, probing `seal.payload.version`
+    /// before strict rejection so future v2+ seals surface `UnsupportedFutureFormat`.
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, crate::error::StorageError> {
+        #[derive(serde::Deserialize)]
+        struct LocalSealVersionProbe {
+            seal: Option<InnerSealVersionProbe>,
+        }
+        #[derive(serde::Deserialize)]
+        struct InnerSealVersionProbe {
+            payload: Option<InnerPayloadVersionProbe>,
+        }
+        #[derive(serde::Deserialize)]
+        struct InnerPayloadVersionProbe {
+            version: Option<u32>,
+        }
+        match serde_json::from_slice::<Self>(bytes) {
+            Ok(rec) => {
+                if rec.seal.payload.version > CURRENT_SEAL_VERSION {
+                    return Err(crate::error::StorageError::UnsupportedFutureFormat {
+                        component: "seal".to_string(),
+                        found: rec.seal.payload.version,
+                        max_supported: CURRENT_SEAL_VERSION,
+                    });
+                }
+                Ok(rec)
+            }
+            Err(orig_err) => {
+                if let Ok(probe) = serde_json::from_slice::<LocalSealVersionProbe>(bytes)
+                    && let Some(v) = probe.seal.and_then(|s| s.payload).and_then(|p| p.version)
+                    && v > CURRENT_SEAL_VERSION
+                {
+                    return Err(crate::error::StorageError::UnsupportedFutureFormat {
+                        component: "seal".to_string(),
+                        found: v,
+                        max_supported: CURRENT_SEAL_VERSION,
+                    });
+                }
+                Err(crate::error::StorageError::InvalidFormat(
+                    orig_err.to_string(),
+                ))
+            }
+        }
+    }
+
     pub fn is_locked(&self) -> bool {
         self.lock_reason.is_some()
     }

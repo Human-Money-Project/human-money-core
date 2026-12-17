@@ -69,6 +69,16 @@ pub enum StorageError {
     #[error("Invariant violation: {message}")]
     InvariantViolation { message: String },
 
+    /// Persisted seal or store payload was produced by a newer version of the app.
+    #[error(
+        "Unsupported future {component} format version {found} (max supported: {max_supported}). Please update the app."
+    )]
+    UnsupportedFutureFormat {
+        component: String,
+        found: u32,
+        max_supported: u32,
+    },
+
     /// A transaction committed and installed into local storage, but directory durability
     /// could not be confirmed (directory fsync failed after commit-marker rename).
     #[error("Transaction outcome uncertain: {reason}")]

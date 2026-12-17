@@ -233,13 +233,74 @@ fn validate(payload: &BackupManifestPayload, key: &[u8; 32]) -> Result<(), Error
     }
     Ok(())
 }
+fn probe_future_backup_payload_versions(plaintext: &[u8]) -> Result<(), Error> {
+    #[derive(serde::Deserialize)]
+    struct VersionOnly {
+        version: Option<u32>,
+    }
+    #[derive(serde::Deserialize)]
+    struct SealWrap {
+        payload: Option<VersionOnly>,
+    }
+    #[derive(serde::Deserialize)]
+    struct BackupPayloadVersionProbe {
+        format_version: Option<u32>,
+        seal: Option<SealWrap>,
+        integrity: Option<SealWrap>,
+        source_integrity: Option<SealWrap>,
+    }
+    let Ok(probe) = serde_json::from_slice::<BackupPayloadVersionProbe>(plaintext) else {
+        return Ok(());
+    };
+    if let Some(v) = probe.format_version
+        && v > crate::models::backup::CURRENT_BACKUP_FORMAT_VERSION
+    {
+        return Err(Error::UnsupportedFutureFormat {
+            component: "backup".to_string(),
+            found: v,
+            max_supported: crate::models::backup::CURRENT_BACKUP_FORMAT_VERSION,
+        });
+    }
+    if let Some(v) = probe.seal.and_then(|s| s.payload).and_then(|p| p.version)
+        && v > crate::models::seal::CURRENT_SEAL_VERSION
+    {
+        return Err(Error::UnsupportedFutureFormat {
+            component: "seal".to_string(),
+            found: v,
+            max_supported: crate::models::seal::CURRENT_SEAL_VERSION,
+        });
+    }
+    for integ in [probe.integrity, probe.source_integrity]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(v) = integ.payload.and_then(|p| p.version)
+            && v > crate::models::storage_integrity::CURRENT_STORAGE_INTEGRITY_VERSION
+        {
+            return Err(Error::UnsupportedFutureFormat {
+                component: "storage_integrity".to_string(),
+                found: v,
+                max_supported: crate::models::storage_integrity::CURRENT_STORAGE_INTEGRITY_VERSION,
+            });
+        }
+    }
+    Ok(())
+}
+
 fn open_with_key(bytes: &[u8], key: &[u8; 32]) -> Result<BackupManifestPayload, Error> {
     if bytes.len() > 4 * 1024 * 1024 {
         return Err(invalid("Backup manifest exceeds size limit"));
     }
     let header: EncryptedBackupManifest = serde_json::from_slice(bytes)?;
     validate_manifest_envelope_format(&header.format)?;
-    let payload = serde_json::from_slice(&decrypt(key, &decode(&header.ciphertext)?)?)?;
+    let plaintext = zeroize::Zeroizing::new(decrypt(key, &decode(&header.ciphertext)?)?);
+    let payload: BackupManifestPayload = match serde_json::from_slice(&plaintext) {
+        Ok(p) => p,
+        Err(orig_err) => {
+            probe_future_backup_payload_versions(&plaintext)?;
+            return Err(orig_err.into());
+        }
+    };
     validate(&payload, key)?;
     Ok(payload)
 }

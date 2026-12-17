@@ -40,6 +40,7 @@ impl Wallet {
         status_filter: Option<&[VoucherStatus]>,
         test_filter: Option<bool>,
     ) -> Vec<VoucherSummary> {
+        let now = crate::services::utils::now_utc();
         self.voucher_store
             .vouchers
             .iter()
@@ -134,9 +135,98 @@ impl Wallet {
                         &voucher.voucher_standard.name,
                         voucher.non_redeemable_test_voucher,
                     ),
+                    parent_l2_intent_pending: self.has_pending_parent_l2_intent(local_id),
+                    unspendable_reason: self
+                        .diagnose_unspendable_reason(local_id, instance, identity, now),
                 }
             })
             .collect()
+    }
+
+    fn diagnose_unspendable_reason(
+        &self,
+        local_id: &str,
+        inst: &crate::wallet::instance::VoucherInstance,
+        identity: &crate::models::profile::UserIdentity,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Option<super::types::UnspendableReason> {
+        use super::types::UnspendableReason;
+        let now_str = now.to_rfc3339();
+        match inst.effective_status(Some(&now_str)) {
+            VoucherStatus::Expired => return Some(UnspendableReason::Expired),
+            VoucherStatus::Active => {}
+            _ => return Some(UnspendableReason::InactiveStatus),
+        }
+        if inst
+            .voucher
+            .transactions
+            .iter()
+            .any(|tx| tx.t_type == "redeem" || tx.t_type == "claim")
+        {
+            return Some(UnspendableReason::InactiveStatus);
+        }
+        if let Some(intent) = self.profile.l2_send_intents.get(local_id) {
+            if matches!(
+                intent.terminal_resolution,
+                Some(crate::models::l2_intent::IntentTerminalResolution::Conflicted { .. })
+            ) {
+                return Some(UnspendableReason::ConflictedL2Intent);
+            }
+            if intent.terminal_resolution.is_none() {
+                return Some(UnspendableReason::PendingL2Intent);
+            }
+        }
+        if self.assert_no_blocking_l2_intent(local_id).is_err() {
+            return Some(UnspendableReason::ConflictedL2Intent);
+        }
+        if self.assert_no_upstream_conflict(&inst.voucher).is_err() {
+            return Some(UnspendableReason::UpstreamConflict);
+        }
+        if self
+            .find_verified_own_spend_evidence(&inst.voucher, identity)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return Some(UnspendableReason::AlreadySpentLocally);
+        }
+        if inst
+            .voucher
+            .creator_profile
+            .id
+            .as_deref()
+            .is_some_and(|cid| {
+                matches!(
+                    self.check_reputation(cid),
+                    crate::models::conflict::TrustStatus::KnownOffender(_)
+                )
+            })
+        {
+            return Some(UnspendableReason::CreatorKnownOffender);
+        }
+        if inst.voucher.hop_depth() >= crate::models::voucher::MAX_PATH_DEPTH {
+            return Some(UnspendableReason::MaxPathDepthReached);
+        }
+        let Ok(vu) = crate::services::utils::parse_rfc3339_utc(&inst.voucher.valid_until) else {
+            return Some(UnspendableReason::Expired);
+        };
+        if vu <= now {
+            return Some(UnspendableReason::Expired);
+        }
+        if let Some(last_tx) = inst.voucher.transactions.last()
+            && let Ok(last_tx_dt) = crate::services::voucher_validation::parse_rfc3339_instant(
+                &last_tx.t_time,
+                "Transaction",
+                &last_tx.t_id,
+            )
+            && last_tx_dt.with_timezone(&chrono::Utc)
+                > now + chrono::Duration::seconds(crate::wallet::MAX_BACKWARD_NTP_DRIFT_SECS)
+        {
+            return Some(UnspendableReason::TimeLockedUntil {
+                until: last_tx.t_time.clone(),
+            });
+        }
+        None
     }
 
     /// Retrieves a detailed view for a single voucher by its local ID.
@@ -384,19 +474,19 @@ impl Wallet {
         {
             return None;
         }
-        // DESIGN INTENT (#13 deferred): CreatorKnownOffender is intentionally excluded from spendability
-        // queries (red/blocked), while direct manual `_execute_single_transfer_internal` leaves recipient/redemption checks explicit.
-        if inst
-            .voucher
-            .creator_profile
-            .id
-            .as_deref()
-            .is_some_and(|cid| {
-                matches!(
-                    self.check_reputation(cid),
-                    crate::models::conflict::TrustStatus::KnownOffender(_)
-                )
-            })
+        let is_redeem_to_creator = recipient_id.is_some_and(|rid| inst.voucher.is_to_creator(rid));
+        if !is_redeem_to_creator
+            && inst
+                .voucher
+                .creator_profile
+                .id
+                .as_deref()
+                .is_some_and(|cid| {
+                    matches!(
+                        self.check_reputation(cid),
+                        crate::models::conflict::TrustStatus::KnownOffender(_)
+                    )
+                })
         {
             return None;
         }
@@ -425,7 +515,8 @@ impl Wallet {
         )
         .ok()?
         .with_timezone(&chrono::Utc);
-        if last_tx_dt > now {
+        if last_tx_dt > now + chrono::Duration::seconds(crate::wallet::MAX_BACKWARD_NTP_DRIFT_SECS)
+        {
             return None;
         }
 
@@ -1560,6 +1651,7 @@ mod block_3d2_tests {
 
         let proof_id = "proof-test-voucher-17a".to_string();
         let proof = ProofOfDoubleSpend {
+            schema_version: crate::models::conflict::CURRENT_PROOF_SCHEMA_VERSION,
             proof_id: proof_id.clone(),
             offender_id: bob.user_id.clone(),
             fork_point_prev_hash: "prev".into(),

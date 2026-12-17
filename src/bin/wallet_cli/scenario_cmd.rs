@@ -630,6 +630,7 @@ fn execute_step(
                 use_privacy_mode: None,
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             };
 
             let bundle_res = from_actor.app.create_transfer_bundle(

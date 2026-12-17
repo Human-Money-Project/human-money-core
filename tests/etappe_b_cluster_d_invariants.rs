@@ -709,6 +709,7 @@ fn d_06_mixed_standards_rejected_in_coin_selection_and_multi_transfer() {
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -751,6 +752,7 @@ fn d_06_mixed_standards_rejected_in_coin_selection_and_multi_transfer() {
                     use_privacy_mode: Some(false),
                     wot_sync_json: None,
                     contact_card_json: None,
+                    allow_known_offender_recipient: false,
                 },
                 None,
             )
@@ -836,6 +838,7 @@ fn d_13_standard_allowed_t_types_validated_and_spendability_excludes_own_spent_t
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )

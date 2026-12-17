@@ -800,7 +800,6 @@ impl Voucher {
 
         let encrypted_timestamp =
             crate::services::conflict_manager::encrypt_transaction_timestamp(&init_transaction)?;
-        let created_at_ms = crate::services::utils::parse_timestamp_ms(&init_transaction.t_time)?;
 
         let payload_hash = crate::services::l2_gateway::calculate_l2_payload_hash_raw(
             crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER,
@@ -813,7 +812,6 @@ impl Voucher {
             crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER,
             crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER,
             encrypted_timestamp,
-            created_at_ms,
             init_transaction.deletable_at.as_deref(),
             "",
             temp_voucher.non_redeemable_test_voucher,
@@ -1291,7 +1289,7 @@ impl Voucher {
                     .into(),
                 );
             }
-            self.validate_issuance_firewall(standard, sender_id, recipient_id)?;
+            self.validate_issuance_firewall_at(standard, sender_id, recipient_id, t_time_dt)?;
             if is_to_creator {
                 if enters_consolidation_zone {
                     return Err(
@@ -1529,10 +1527,14 @@ impl Voucher {
         let encrypted_timestamp =
             crate::services::conflict_manager::encrypt_transaction_timestamp(&new_transaction)?;
         let l2_voucher_id = crate::services::l2_gateway::extract_layer2_voucher_id(self)?;
+        let hop_binding = crate::services::l2_gateway::calculate_voucher_hop_binding(
+            &l2_voucher_id,
+            &challenge_ds_tag,
+        );
 
         // Step 5: Sign HMC_TX_AUTH_V5 digest binding the full 5-part SST V5 Sigma proof.
         let payload_hash = crate::services::l2_gateway::calculate_l2_payload_hash_raw(
-            &l2_voucher_id,
+            &hop_binding,
             &challenge_ds_tag,
             &t_id_32,
             &sender_pub_32,
@@ -1542,7 +1544,6 @@ impl Voucher {
             &trap.sigma_z_x,
             &trap.sigma_z_h,
             encrypted_timestamp,
-            created_at_ms,
             new_transaction.deletable_at.as_deref(),
             &guard_hash,
             self.non_redeemable_test_voucher,
@@ -1583,7 +1584,26 @@ impl Voucher {
         &self,
         standard: &VoucherStandardDefinition,
         sender_id: &str,
+        recipient_id: &str,
+    ) -> Result<(), VoucherCoreError> {
+        let now_str = crate::services::utils::get_current_timestamp();
+        let now = chrono::DateTime::parse_from_rfc3339(&now_str)
+            .map_err(|e| {
+                crate::Error::Wallet(crate::error::WalletError::InvalidVoucherDate {
+                    field: "now".to_string(),
+                    reason: format!("Failed to parse now date: {}", e),
+                })
+            })?
+            .with_timezone(&chrono::Utc);
+        self.validate_issuance_firewall_at(standard, sender_id, recipient_id, now)
+    }
+
+    pub(crate) fn validate_issuance_firewall_at(
+        &self,
+        standard: &VoucherStandardDefinition,
+        sender_id: &str,
         _recipient_id: &str,
+        now: chrono::DateTime<chrono::Utc>,
     ) -> Result<(), VoucherCoreError> {
         let min_duration_str = match Some(
             &standard
@@ -1600,16 +1620,6 @@ impl Voucher {
         {
             return Ok(());
         }
-
-        let now_str = crate::services::utils::get_current_timestamp();
-        let now = chrono::DateTime::parse_from_rfc3339(&now_str)
-            .map_err(|e| {
-                crate::Error::Wallet(crate::error::WalletError::InvalidVoucherDate {
-                    field: "now".to_string(),
-                    reason: format!("Failed to parse now date: {}", e),
-                })
-            })?
-            .with_timezone(&chrono::Utc);
 
         let valid_until_dt = chrono::DateTime::parse_from_rfc3339(&self.valid_until)
             .map_err(|e| {

@@ -146,6 +146,7 @@ fn build_signed_proof(
     let fork_prev = txs[0].prev_hash.clone();
     let proof_id = derive_proof_id(&offender.user_id, &ds_tag, eph, comm_c, false).unwrap();
     let mut proof = ProofOfDoubleSpend {
+        schema_version: human_money_core::models::conflict::CURRENT_PROOF_SCHEMA_VERSION,
         fingerprints,
         relay_evidence: None,
         proof_id,
@@ -422,6 +423,7 @@ fn mint_and_transfer_l2_pair(
                 use_privacy_mode: privacy,
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             standards,
             None,
@@ -446,6 +448,7 @@ fn mint_and_transfer_l2_pair(
                 use_privacy_mode: privacy,
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             standards,
             None,
@@ -768,6 +771,7 @@ fn test_3b_honest_l2_qc_winner_survives_competing_conflict_and_stays_spendable()
                     use_privacy_mode: Some(true),
                     wot_sync_json: None,
                     contact_card_json: None,
+                    allow_known_offender_recipient: false,
                 },
                 &standards,
                 None,
@@ -928,7 +932,7 @@ fn make_framed_fp(
     let tid_b = decode_bs58_fixed::<32>(victim_tid, "tid").unwrap();
     let eph_b = decode_bs58_fixed::<32>(&forged.sender_ephemeral_pub, "eph").unwrap();
     let digest = l2_gateway::calculate_l2_payload_hash_raw(
-        &forged.layer2_voucher_id,
+        &forged.voucher_hop_binding,
         &forged.ds_tag,
         &tid_b,
         &eph_b,
@@ -938,7 +942,6 @@ fn make_framed_fp(
         &forged.sigma_z_x,
         &forged.sigma_z_h,
         forged.encrypted_timestamp,
-        forged.created_at_ms,
         None,
         &forged.privacy_guard_hash,
         forged.non_redeemable_test_voucher,
@@ -1205,6 +1208,7 @@ fn single_sided_offline_witness_proof_blocks_until_local_override() {
         proof_id.clone(),
         human_money_core::models::conflict::ProofStoreEntry {
             proof: ProofOfDoubleSpend {
+                schema_version: human_money_core::models::conflict::CURRENT_PROOF_SCHEMA_VERSION,
                 proof_id: proof_id.clone(),
                 offender_id: "ephemeral:dummy".into(),
                 fork_point_prev_hash: last_tx.prev_hash.clone(),
@@ -1335,6 +1339,7 @@ fn setup_h1_split_hop_quarantine_wallet(
         "proof-hop1".into(),
         human_money_core::models::conflict::ProofStoreEntry {
             proof: ProofOfDoubleSpend {
+                schema_version: human_money_core::models::conflict::CURRENT_PROOF_SCHEMA_VERSION,
                 proof_id: "proof-hop1".into(),
                 offender_id: creator.user_id.clone(),
                 fork_point_prev_hash: hop1_win_tx.prev_hash.clone(),

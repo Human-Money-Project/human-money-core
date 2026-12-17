@@ -144,6 +144,7 @@ fn transfer_and_deliver(
                 use_privacy_mode: Some(use_privacy),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -192,6 +193,7 @@ fn execute_hop_between_wallets(
                     use_privacy_mode: Some(use_privacy),
                     wot_sync_json: None,
                     contact_card_json: None,
+                    allow_known_offender_recipient: false,
                 },
                 None,
             )

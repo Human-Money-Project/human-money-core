@@ -953,7 +953,8 @@ fn bug16_multi_voucher_checkout_isolates_per_voucher_trust_policies() {
 
     // Sign both vouchers on their N=1 anchor server k1[0] / k2[0] (creator server, requires independent pin when no trusted guarantor).
     let mut receipts = Vec::new();
-    for ((ctx, waves), ks) in prepared.iter().zip([&k1, &k2]) {
+    for (item_opt, ks) in prepared.iter().zip([&k1, &k2]) {
+        let (ctx, waves) = item_opt.as_ref().unwrap();
         for h in &waves[0].1.entries {
             let e = LockEntry::from_wire_hex(h).unwrap();
             let eh = e.entry_hash().unwrap();
@@ -1076,6 +1077,7 @@ fn bug18_signing_request_bundle_rejects_short_manifest_retention() {
     )
     .unwrap();
     let mut srb = SigningRequestBundle {
+        schema_version: human_money_core::models::signature::CURRENT_SIGNING_REQUEST_SCHEMA_VERSION,
         voucher: v,
         anchor_manifest: Some(short_manifest),
         anchor_delegations_json: None,

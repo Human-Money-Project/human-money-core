@@ -51,6 +51,7 @@ mod tests {
             use_privacy_mode: Some(true),
             wot_sync_json: None,
             contact_card_json: None,
+            allow_known_offender_recipient: false,
         };
 
         alice_wallet
@@ -78,6 +79,7 @@ mod tests {
             use_privacy_mode: Some(true),
             wot_sync_json: None,
             contact_card_json: None,
+            allow_known_offender_recipient: false,
         };
 
         let result2 = alice_wallet.execute_multi_transfer_and_bundle(

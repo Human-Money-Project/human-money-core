@@ -724,9 +724,6 @@ fn s01_r2_genesis_competing_entry_builds_valid_fingerprint() {
     // #7a invariant: depth == 0 LockEntry with child_lock != ds_tag MUST be rejected fail-closed!
     let forged_child = [0xAB; 32];
     let del_str = voucher.transactions[0].deletable_at.as_deref().unwrap();
-    let created_ms =
-        human_money_core::services::utils::parse_timestamp_ms(&voucher.transactions[0].t_time)
-            .unwrap();
     let del_ms = human_money_core::services::utils::parse_timestamp_ms(del_str).unwrap();
     let payload_hash = l2_gateway::calculate_l2_payload_hash_raw(
         "none",
@@ -739,7 +736,6 @@ fn s01_r2_genesis_competing_entry_builds_valid_fingerprint() {
         "none",
         "none",
         123,
-        created_ms,
         Some(del_str),
         "",
         voucher.non_redeemable_test_voucher,
@@ -748,7 +744,7 @@ fn s01_r2_genesis_competing_entry_builds_valid_fingerprint() {
     let pt = l2_gateway::HopPlaintextPayload {
         is_genesis: true,
         non_redeemable_test_voucher: voucher.non_redeemable_test_voucher,
-        l2_voucher_id: l2_gateway::extract_layer2_voucher_id_bytes(&voucher).unwrap(),
+        voucher_hop_binding: l2_gateway::extract_layer2_voucher_id_bytes(&voucher).unwrap(),
         commitment_c: [0u8; 32],
         trap_p: [0u8; 32],
         sigma_c: [0u8; 32],
@@ -756,7 +752,6 @@ fn s01_r2_genesis_competing_entry_builds_valid_fingerprint() {
         sigma_z_h: [0u8; 32],
         privacy_guard_hash: None,
         encrypted_timestamp: 123,
-        created_at_ms: created_ms,
         deletable_at_ms: Some(del_ms),
         layer2_signature: l2_sig,
     };
@@ -897,6 +892,7 @@ fn s01_r2_l2_upstream_conflict_proof_roundtrips_peer_import_and_preserves_local_
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             &standards,
             None,
@@ -925,6 +921,7 @@ fn s01_r2_l2_upstream_conflict_proof_roundtrips_peer_import_and_preserves_local_
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             &standards,
             None,
@@ -1029,6 +1026,7 @@ fn s01_r3_record_intent_server_receipts_quarantines_full_transfer_and_upstream_c
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             &standards,
             None,
@@ -1057,6 +1055,7 @@ fn s01_r3_record_intent_server_receipts_quarantines_full_transfer_and_upstream_c
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             &standards,
             None,
@@ -1300,6 +1299,8 @@ fn s01_r5_get_proof_id_for_voucher_prioritizes_tx_id_over_recipient_id() {
             weak_id.clone(),
             ProofStoreEntry {
                 proof: human_money_core::models::conflict::ProofOfDoubleSpend {
+                    schema_version:
+                        human_money_core::models::conflict::CURRENT_PROOF_SCHEMA_VERSION,
                     fingerprints: Vec::new(),
                     relay_evidence: None,
                     proof_id: weak_id,
@@ -1330,6 +1331,8 @@ fn s01_r5_get_proof_id_for_voucher_prioritizes_tx_id_over_recipient_id() {
             strong_id.clone(),
             ProofStoreEntry {
                 proof: human_money_core::models::conflict::ProofOfDoubleSpend {
+                    schema_version:
+                        human_money_core::models::conflict::CURRENT_PROOF_SCHEMA_VERSION,
                     fingerprints: Vec::new(),
                     relay_evidence: None,
                     proof_id: strong_id.clone(),
@@ -1449,9 +1452,8 @@ fn s01_r6_minor_parity_and_access_mode() {
         sigma_c: "sc".into(),
         sigma_z_x: "zx".into(),
         sigma_z_h: "zh".into(),
-        layer2_voucher_id: "v".into(),
+        voucher_hop_binding: "v".into(),
         privacy_guard_hash: String::new(),
-        created_at_ms: 1,
         non_redeemable_test_voucher: false,
     };
     let res = wallet.process_received_fingerprints(
@@ -1592,6 +1594,7 @@ fn setup_anchored_alice_and_send_to_bob(
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -2049,6 +2052,7 @@ fn s04_r4_multi_transfer_canonical_recipient_and_deterministic_sig_attach() {
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -2087,6 +2091,7 @@ fn s04_r4_multi_transfer_canonical_recipient_and_deterministic_sig_attach() {
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -2113,6 +2118,7 @@ fn s04_r4_multi_transfer_canonical_recipient_and_deterministic_sig_attach() {
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -2233,6 +2239,7 @@ fn s05_r1_companion_blob_encrypted_size_and_snapshot_budget_enforced_pre_commit(
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             &standards,
             None,
@@ -2531,6 +2538,7 @@ mod open_points_and_removals {
                     use_privacy_mode: Some(false),
                     wot_sync_json: None,
                     contact_card_json: None,
+                    allow_known_offender_recipient: false,
                 },
                 &standards,
                 None,
@@ -2756,6 +2764,8 @@ mod open_points_and_removals {
         let mut missing_creator_v = created.clone();
         missing_creator_v.creator_profile.id = None;
         let bad_req = SigningRequestBundle {
+            schema_version:
+                human_money_core::models::signature::CURRENT_SIGNING_REQUEST_SCHEMA_VERSION,
             voucher: missing_creator_v,
             anchor_manifest: None,
             anchor_delegations_json: None,

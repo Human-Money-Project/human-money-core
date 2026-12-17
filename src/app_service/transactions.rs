@@ -102,7 +102,7 @@ fn verify_and_insert_lock_receipts(
     Ok(())
 }
 
-pub(super) fn quarantine_self_healing_instance(
+pub(super) fn reconcile_self_healing_instance(
     wallet: &mut crate::wallet::Wallet,
     identity: &crate::models::profile::UserIdentity,
     local_instance_id: &str,
@@ -111,7 +111,12 @@ pub(super) fn quarantine_self_healing_instance(
     let mut promoted_spend: Option<(crate::models::conflict::TransactionFingerprint, String)> =
         None;
     let mut last_tid: Option<String> = None;
+    let mut was_quarantined = false;
     if let Some(inst) = wallet.voucher_store.vouchers.get(local_instance_id) {
+        was_quarantined = matches!(
+            inst.status,
+            crate::wallet::instance::VoucherStatus::Quarantined { .. }
+        );
         last_tid = inst.voucher.transactions.last().map(|tx| tx.t_id.clone());
         if let Ok(Some((_, fp))) =
             wallet.find_verified_own_spend_fingerprint(&inst.voucher, identity)
@@ -123,18 +128,29 @@ pub(super) fn quarantine_self_healing_instance(
         .as_ref()
         .map(|(fp, _)| fp.t_id.clone())
         .or(last_tid);
+    let has_promoted_spend = promoted_spend.is_some();
     if let Some((fp, valid_until)) = promoted_spend {
         wallet.record_promoted_own_spend(fp, Some(&valid_until));
     }
-    // Preserve earlier hop conflicts (0..k-1, #8) while stamping the actual follow-up tip spend
-    // `fp.t_id` (hop `k+1`, W8-#11a) so clean split siblings sharing `last_tx.t_id` are never
-    // blamed for a downstream tip-spend quarantine.
-    wallet.quarantine_voucher(
-        local_instance_id,
-        reason.to_string(),
-        stamp_tid.as_deref(),
-        crate::wallet::transactions::conflicts::QuarantineScope::ConflictStatusGuard,
-    );
+    let has_conflict = wallet.get_proof_id_for_voucher(local_instance_id).is_some();
+    if has_promoted_spend && !was_quarantined && !has_conflict {
+        // Honest stale backup restore / single prior own spend without double-spend conflict:
+        // reconcile cleanly to Archived instead of flagging a false-positive Quarantine (`A10`).
+        wallet.update_voucher_status(
+            local_instance_id,
+            crate::wallet::instance::VoucherStatus::Archived,
+        );
+    } else {
+        // Preserve earlier hop conflicts (0..k-1, #8) while stamping the actual follow-up tip spend
+        // `fp.t_id` (hop `k+1`, W8-#11a) so clean split siblings sharing `last_tx.t_id` are never
+        // blamed for a downstream tip-spend quarantine.
+        wallet.quarantine_voucher(
+            local_instance_id,
+            reason.to_string(),
+            stamp_tid.as_deref(),
+            crate::wallet::transactions::conflicts::QuarantineScope::ConflictStatusGuard,
+        );
+    }
 }
 
 pub(super) fn apply_pre_epoch_outgoing_slot_guard(
@@ -841,7 +857,7 @@ impl AppService {
                         }
                     }
                     Err(Error::DoubleSpendAttemptBlocked { local_instance_id }) => {
-                        quarantine_self_healing_instance(
+                        reconcile_self_healing_instance(
                             temp_wallet,
                             identity,
                             &local_instance_id,
@@ -921,7 +937,7 @@ impl AppService {
                     },
                     // --- SELF-HEALING ---
                     Err(Error::DoubleSpendAttemptBlocked { local_instance_id }) => {
-                        quarantine_self_healing_instance(
+                        reconcile_self_healing_instance(
                             temp_wallet,
                             identity,
                             &local_instance_id,
@@ -1347,7 +1363,8 @@ impl AppService {
         })
     }
 
-    /// Imports a resolution endorsement.
+    /// Imports a resolution endorsement under Law 1 (`CommitNonSealedOnly` when updating
+    /// volatile witness storage, `Commit` when updating sealed victim/own proof storage).
     pub fn import_resolution_endorsement(
         &mut self,
         endorsement: ResolutionEndorsement,
@@ -1355,8 +1372,14 @@ impl AppService {
     ) -> Result<(), Error> {
         self.require_access_mode(AccessMode::ReceiveOnly, password)?;
         self.with_transactional_mut(password, |temp_wallet, _, _, _| {
-            match temp_wallet.add_resolution_endorsement(endorsement) {
-                Ok(_) => TransactionOutcome::Commit(()),
+            match temp_wallet.add_resolution_endorsement_classified(endorsement, |_| false) {
+                Ok(crate::wallet::EndorsementTarget::SealedProofStore) => {
+                    TransactionOutcome::Commit(())
+                }
+                Ok(crate::wallet::EndorsementTarget::VolatileWitnessStore) => {
+                    TransactionOutcome::CommitNonSealedOnly(())
+                }
+                Ok(crate::wallet::EndorsementTarget::Unchanged) => TransactionOutcome::Abort(()),
                 Err(e) => TransactionOutcome::Rollback(e),
             }
         })

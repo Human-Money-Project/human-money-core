@@ -79,11 +79,14 @@ pub fn verify_lock_entry_proof(
             "spend slot plaintext cannot carry is_genesis == true",
         ));
     }
-    if hex::encode(pt.l2_voucher_id) != expected_voucher_id {
+    let challenge_bs58 = bs58::encode(ds_tag).into_string();
+    let expected_binding_bytes =
+        calculate_voucher_hop_binding_bytes(expected_voucher_id, &challenge_bs58);
+    if pt.voucher_hop_binding != expected_binding_bytes {
         return Err(VoucherCoreError::Validation(
             crate::error::ValidationError::VoucherIdMixup {
-                found: hex::encode(pt.l2_voucher_id),
-                expected: expected_voucher_id.to_string(),
+                found: hex::encode(pt.voucher_hop_binding),
+                expected: hex::encode(expected_binding_bytes),
             },
         ));
     }
@@ -127,7 +130,6 @@ pub fn verify_lock_entry_proof(
                 TRAP_NONE_PLACEHOLDER,
                 TRAP_NONE_PLACEHOLDER,
                 pt.encrypted_timestamp,
-                pt.created_at_ms,
                 Some(del_str),
                 &pg_bs58,
                 pt.non_redeemable_test_voucher,
@@ -188,8 +190,9 @@ pub fn verify_lock_entry_proof(
             &pg_bs58,
         )?;
 
+        let expected_binding_hex = hex::encode(expected_binding_bytes);
         let payload_hash = calculate_l2_payload_hash_raw(
-            expected_voucher_id,
+            &expected_binding_hex,
             &challenge_bs58,
             &lock_entry.child_lock,
             &lock_entry.sender_pubkey,
@@ -199,7 +202,6 @@ pub fn verify_lock_entry_proof(
             &sigma_z_x_bs58,
             &sigma_z_h_bs58,
             pt.encrypted_timestamp,
-            pt.created_at_ms,
             None,
             &pg_bs58,
             pt.non_redeemable_test_voucher,
@@ -480,7 +482,6 @@ pub fn verify_competing_entry_and_build_fingerprint(
         ds_tag,
         conflicting_entry,
         pt,
-        &expected_voucher_id,
         genesis_del,
         &local_voucher.valid_until,
     ))
@@ -492,7 +493,6 @@ pub(crate) fn build_fingerprint_from_verified_hop_payload(
     ds_tag: &[u8; 32],
     entry: &LockEntry,
     pt: HopPlaintextPayload,
-    expected_voucher_id: &str,
     genesis_del: Option<&str>,
     fallback_valid_until: &str,
 ) -> TransactionFingerprint {
@@ -539,16 +539,15 @@ pub(crate) fn build_fingerprint_from_verified_hop_payload(
         sigma_c,
         sigma_z_x,
         sigma_z_h,
-        layer2_voucher_id: if pt.is_genesis {
+        voucher_hop_binding: if pt.is_genesis {
             TRAP_NONE_PLACEHOLDER.to_string()
         } else {
-            expected_voucher_id.to_string()
+            hex::encode(pt.voucher_hop_binding)
         },
         privacy_guard_hash: pt
             .privacy_guard_hash
             .map(|h| bs58::encode(h).into_string())
             .unwrap_or_default(),
-        created_at_ms: pt.created_at_ms,
         non_redeemable_test_voucher: pt.non_redeemable_test_voucher,
     }
 }

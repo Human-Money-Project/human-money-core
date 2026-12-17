@@ -294,7 +294,7 @@ fn s05_f3_bundle_processor_caps_tickets_qcs_and_requires_container_sig_on_non_an
         VoucherCoreError::Validation(ValidationError::InvalidL2Proof)
     ));
 
-    // 2. Receive-side requires non-empty container.signature on non-anonymous bundles
+    // 2. Receive-side enforces uniform empty container.signature (`A2`) and rejects any non-empty outer sig
     let (container_bytes, _bundle) = create_and_encrypt_bundle_with_sync_locks(
         &alice,
         Vec::new(),
@@ -313,14 +313,18 @@ fn s05_f3_bundle_processor_caps_tickets_qcs_and_requires_container_sig_on_non_an
     )
     .expect("empty non-anonymous bundle creates cleanly");
 
-    let mut unsigned_container: SecureContainer = serde_json::from_slice(&container_bytes).unwrap();
-    unsigned_container.signature = String::new();
-    unsigned_container.i = String::new();
-    unsigned_container.i = get_hash(to_canonical_json(&unsigned_container).unwrap());
-    let unsigned_bytes = serde_json::to_vec(&unsigned_container).unwrap();
+    let mut stamped_container: SecureContainer = serde_json::from_slice(&container_bytes).unwrap();
+    assert!(
+        stamped_container.signature.is_empty(),
+        "A2: TransactionBundle envelope must emit empty container.signature"
+    );
+    stamped_container.signature = "forged-outer-signature".to_string();
+    stamped_container.i = String::new();
+    stamped_container.i = get_hash(to_canonical_json(&stamped_container).unwrap());
+    let stamped_bytes = serde_json::to_vec(&stamped_container).unwrap();
 
-    let err = open_and_verify_bundle(&bob, &unsigned_bytes)
-        .expect_err("non-anonymous bundle with stripped container.signature must be rejected");
+    let err = open_and_verify_bundle(&bob, &stamped_bytes)
+        .expect_err("bundle with non-empty outer container.signature must be rejected");
     assert!(
         matches!(
             err,
@@ -493,6 +497,7 @@ fn s05_f5_receive_bundle_access_mode_detached_sig_gating_and_fail_closed_seal() 
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             &standards,
             None,
@@ -534,6 +539,7 @@ fn s05_f6_open_voucher_signing_request_requires_non_empty_container_signature() 
 
     // Seal a cleartext VoucherForSigning container and strip signature (recomputing i so verify_integrity passes)
     let sign_req_bundle = human_money_core::SigningRequestBundle {
+        schema_version: human_money_core::models::signature::CURRENT_SIGNING_REQUEST_SCHEMA_VERSION,
         voucher,
         anchor_manifest: None,
         anchor_delegations_json: None,

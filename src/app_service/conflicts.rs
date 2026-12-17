@@ -38,6 +38,29 @@ impl AppService {
         self.with_unlocked_ref(|wallet, _, _| wallet.get_proof_of_double_spend(proof_id))
     }
 
+    /// Exports a `ProofOfDoubleSpend` sealed inside an AEAD `SecureContainer` targeted at `recipient_id`.
+    pub fn export_proof_as_container(
+        &self,
+        proof_id: &str,
+        recipient_id: &str,
+    ) -> Result<Vec<u8>, Error> {
+        let canonical_recipient = crate::services::crypto::ValidatedUserId::parse(recipient_id)?;
+        self.with_unlocked_ref(|wallet, identity, _| {
+            let proof = wallet.get_proof_of_double_spend(proof_id)?;
+            let payload_bytes = zeroize::Zeroizing::new(serde_json::to_vec(&proof)?);
+            let container = crate::models::secure_container::SecureContainer::seal(
+                identity,
+                &crate::models::secure_container::ContainerConfig::TargetDid(
+                    canonical_recipient.as_str().to_string(),
+                    crate::models::secure_container::PrivacyMode::TrialDecryption,
+                ),
+                &payload_bytes,
+                crate::models::secure_container::PayloadType::ProofOfDoubleSpend,
+            )?;
+            serde_json::to_vec(&container).map_err(Error::from)
+        })
+    }
+
     /// Checks the reputation / trust status of a user identity based on the local proof store.
     ///
     /// # Errors
@@ -93,10 +116,17 @@ impl AppService {
                 Ok(e) => e,
                 Err(e) => return TransactionOutcome::Rollback(e),
             };
-            if let Err(e) =
-                temp_wallet.add_resolution_endorsement_with_priority(endorsement.clone(), |_| false)
+            let target = match temp_wallet
+                .add_resolution_endorsement_classified(endorsement.clone(), |_| false)
             {
-                return TransactionOutcome::Rollback(e);
+                Ok(t) => t,
+                Err(e) => return TransactionOutcome::Rollback(e),
+            };
+            if matches!(
+                target,
+                crate::wallet::EndorsementTarget::VolatileWitnessStore
+            ) {
+                temp_wallet.promote_witness_proof_to_sealed(proof_id, false, None);
             }
             if also_set_local_override
                 && let Err(e) = temp_wallet.set_conflict_local_override(proof_id, true, notes)
@@ -174,7 +204,7 @@ impl AppService {
         let json_bytes = bs58::decode(json_bs58)
             .into_vec()
             .map_err(|e| Error::Bs58Decode(e.to_string()))?;
-        let proof: ProofOfDoubleSpend = serde_json::from_slice(&json_bytes).map_err(Error::from)?;
+        let proof = ProofOfDoubleSpend::from_json_bytes(&json_bytes)?;
 
         self.import_proof(proof, password)
     }
@@ -220,10 +250,7 @@ impl AppService {
                     ));
                 }
 
-                let parsed_proof: ProofOfDoubleSpend =
-                    serde_json::from_slice(&decrypted_payload).map_err(Error::from)?;
-
-                parsed_proof
+                ProofOfDoubleSpend::from_json_bytes(&decrypted_payload)?
             } else {
                 return Err(Error::WalletLocked);
             }
@@ -244,6 +271,16 @@ impl AppService {
     /// A `Result` with a `CleanupReport` containing details about the cleanup,
     /// or an error if the process fails.
     pub fn run_storage_cleanup(&mut self, password: Option<&str>) -> Result<CleanupReport, Error> {
+        self.run_storage_cleanup_with_archive(password, None)
+    }
+
+    /// Performs storage cleanup and optionally offloads eligible `Archived` vouchers into
+    /// an encrypted local `FileVoucherArchive` outside cloud backups.
+    pub fn run_storage_cleanup_with_archive(
+        &mut self,
+        password: Option<&str>,
+        archive: Option<&crate::archive::FileVoucherArchive>,
+    ) -> Result<CleanupReport, Error> {
         self.require_access_mode(AccessMode::ReceiveOnly, password)?;
         let mut drift_observed = false;
         let result = crate::app_service::orchestrator::TransactionOrchestrator::execute_with_policy_and_budget(
@@ -251,9 +288,14 @@ impl AppService {
             password,
             ReloadPolicy::IfGenerationMismatch,
             crate::storage::wallet_transaction::BudgetMode::Shrinking,
-            |wallet, _, _, _| {
-                let res =
-                    wallet.run_storage_cleanup(None, super::DEFAULT_ARCHIVE_GRACE_PERIOD_YEARS);
+            |wallet, _, storage, _| {
+                let hot_bytes = storage.measure_hot_scope_bytes();
+                let res = wallet.run_storage_cleanup_with_archive(
+                    None,
+                    super::DEFAULT_ARCHIVE_GRACE_PERIOD_YEARS,
+                    archive,
+                    Some(hot_bytes),
+                );
                 if wallet.clock_drift_detected {
                     drift_observed = true;
                 }
@@ -1026,7 +1068,7 @@ mod tests {
 
         alice
             .with_transactional_mut(Some("pw"), move |temp_wallet, identity, _, _| {
-                crate::app_service::transactions::quarantine_self_healing_instance(
+                crate::app_service::transactions::reconcile_self_healing_instance(
                     temp_wallet,
                     identity,
                     &lid,

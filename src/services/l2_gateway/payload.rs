@@ -5,7 +5,9 @@ use super::*;
 pub struct HopPlaintextPayload {
     pub is_genesis: bool,
     pub non_redeemable_test_voucher: bool,
-    pub l2_voucher_id: [u8; 32],
+    /// Per-hop blinded binding `SHA3-256("HMC_VOUCHER_HOP_BIND_V1" || l2_voucher_id || ds_tag)`
+    /// (`VoucherIdMixup` protection without cross-hop voucher linkage in gossip).
+    pub voucher_hop_binding: [u8; 32],
     pub commitment_c: [u8; 32],
     pub trap_p: [u8; 32],
     pub sigma_c: [u8; 32],
@@ -13,7 +15,6 @@ pub struct HopPlaintextPayload {
     pub sigma_z_h: [u8; 32],
     pub privacy_guard_hash: Option<[u8; 32]>,
     pub encrypted_timestamp: u128,
-    pub created_at_ms: u64,
     pub deletable_at_ms: Option<u64>,
     pub layer2_signature: [u8; 64],
 }
@@ -65,7 +66,7 @@ impl HopPlaintextPayload {
 
         let mut buf = [0u8; HOP_PLAINTEXT_LEN];
         buf[0] = flags;
-        buf[1..33].copy_from_slice(&self.l2_voucher_id);
+        buf[1..33].copy_from_slice(&self.voucher_hop_binding);
         buf[33..65].copy_from_slice(&self.commitment_c);
         buf[65..97].copy_from_slice(&self.trap_p);
         buf[97..129].copy_from_slice(&self.sigma_c);
@@ -75,7 +76,7 @@ impl HopPlaintextPayload {
             buf[193..225].copy_from_slice(&pg);
         }
         buf[225..241].copy_from_slice(&self.encrypted_timestamp.to_le_bytes());
-        buf[241..249].copy_from_slice(&self.created_at_ms.to_le_bytes());
+        // Bytes 241..249 are reserved zeroed padding (cleartext created_at_ms removed for stealth privacy).
         buf[249..257].copy_from_slice(&self.deletable_at_ms.unwrap_or(0).to_le_bytes());
         buf[257..321].copy_from_slice(&self.layer2_signature);
         Ok(buf)
@@ -94,8 +95,8 @@ impl HopPlaintextPayload {
         let has_privacy_guard = (flags & 0x02) != 0;
         let non_redeemable_test_voucher = (flags & 0x04) != 0;
 
-        let mut l2_voucher_id = [0u8; 32];
-        l2_voucher_id.copy_from_slice(&buf[1..33]);
+        let mut voucher_hop_binding = [0u8; 32];
+        voucher_hop_binding.copy_from_slice(&buf[1..33]);
 
         let mut commitment_c = [0u8; 32];
         commitment_c.copy_from_slice(&buf[33..65]);
@@ -152,11 +153,11 @@ impl HopPlaintextPayload {
                 .try_into()
                 .map_err(|_| invalid_l2("encrypted_timestamp slice"))?,
         );
-        let created_at_ms = u64::from_le_bytes(
-            buf[241..249]
-                .try_into()
-                .map_err(|_| invalid_l2("created_at_ms slice"))?,
-        );
+        if buf[241..249] != [0u8; 8] {
+            return Err(invalid_l2(
+                "hop plaintext reserved bytes 241..249 must be zero",
+            ));
+        }
         let deletable_at_raw = u64::from_le_bytes(
             buf[249..257]
                 .try_into()
@@ -178,7 +179,7 @@ impl HopPlaintextPayload {
         Ok(Self {
             is_genesis,
             non_redeemable_test_voucher,
-            l2_voucher_id,
+            voucher_hop_binding,
             commitment_c,
             trap_p,
             sigma_c,
@@ -186,7 +187,6 @@ impl HopPlaintextPayload {
             sigma_z_h,
             privacy_guard_hash,
             encrypted_timestamp,
-            created_at_ms,
             deletable_at_ms,
             layer2_signature,
         })
@@ -236,6 +236,33 @@ pub fn calculate_layer2_voucher_id(transaction: &Transaction) -> Result<String, 
     Ok(hex::encode(hasher.finalize()))
 }
 
+/// Domain-separation prefix for per-hop blinded voucher binding (`SHA3-256`).
+pub const HMC_VOUCHER_HOP_BIND_DOMAIN: &[u8] = b"HMC_VOUCHER_HOP_BIND_V1";
+
+/// Computes the per-hop blinded 32-byte voucher binding
+/// `SHA3-256("HMC_VOUCHER_HOP_BIND_V1" || l2_voucher_id || challenge_ds_tag)`.
+///
+/// Prevents cross-hop voucher clustering in offline gossip while retaining
+/// `VoucherIdMixup` binding on isolated L2 slots and transactions.
+pub fn calculate_voucher_hop_binding_bytes(
+    l2_voucher_id: &str,
+    challenge_ds_tag: &str,
+) -> [u8; 32] {
+    crypto::get_raw_hash_from_slices(&[
+        HMC_VOUCHER_HOP_BIND_DOMAIN,
+        l2_voucher_id.as_bytes(),
+        challenge_ds_tag.as_bytes(),
+    ])
+}
+
+/// Computes the lowercase-hex per-hop blinded voucher binding string.
+pub fn calculate_voucher_hop_binding(l2_voucher_id: &str, challenge_ds_tag: &str) -> String {
+    hex::encode(calculate_voucher_hop_binding_bytes(
+        l2_voucher_id,
+        challenge_ds_tag,
+    ))
+}
+
 /// Canonical commitment of a transaction's `privacy_guard` bound into the V5 payload digest.
 pub fn privacy_guard_commitment(privacy_guard: Option<&str>) -> String {
     match privacy_guard {
@@ -247,7 +274,7 @@ pub fn privacy_guard_commitment(privacy_guard: Option<&str>) -> String {
 /// Inner canonical V5 digest for `HMC_TX_AUTH_V5` signatures across L1, Sync Locks, and Gossip.
 #[allow(clippy::too_many_arguments)]
 pub fn calculate_l2_payload_hash_raw(
-    layer2_voucher_id: &str,
+    voucher_hop_binding: &str,
     challenge_ds_tag: &str,
     t_id_bytes: &[u8; 32],
     sender_pub_bytes: &[u8; 32],
@@ -257,7 +284,6 @@ pub fn calculate_l2_payload_hash_raw(
     sigma_z_x_str: &str,
     sigma_z_h_str: &str,
     encrypted_timestamp: u128,
-    created_at_ms: u64,
     deletable_at: Option<&str>,
     privacy_guard_commitment: &str,
     non_redeemable_test_voucher: bool,
@@ -269,7 +295,7 @@ pub fn calculate_l2_payload_hash_raw(
     };
     crypto::get_raw_hash_from_slices(&[
         domain,
-        layer2_voucher_id.as_bytes(),
+        voucher_hop_binding.as_bytes(),
         challenge_ds_tag.as_bytes(),
         t_id_bytes,
         sender_pub_bytes,
@@ -279,7 +305,6 @@ pub fn calculate_l2_payload_hash_raw(
         sigma_z_x_str.as_bytes(),
         sigma_z_h_str.as_bytes(),
         &encrypted_timestamp.to_le_bytes(),
-        &created_at_ms.to_le_bytes(),
         deletable_at.unwrap_or("").as_bytes(),
         privacy_guard_commitment.as_bytes(),
     ])
@@ -460,7 +485,9 @@ pub fn encrypt_hop_payload_for_tx(
     )?;
     let is_genesis = tx.t_type == "init";
     let voucher_secret = extract_hop_aead_secret(voucher)?;
-    let l2_voucher_id = extract_layer2_voucher_id_bytes(voucher)?;
+    let l2_voucher_id = extract_layer2_voucher_id(voucher)?;
+    let ds_tag_bs58 = bs58::encode(ds_tag).into_string();
+    let voucher_hop_binding = calculate_voucher_hop_binding_bytes(&l2_voucher_id, &ds_tag_bs58);
 
     let (commitment_c, trap_p, sigma_c, sigma_z_x, sigma_z_h) = match &tx.trap_data {
         Some(td) => (
@@ -484,7 +511,6 @@ pub fn encrypt_hop_payload_for_tx(
     };
 
     let encrypted_timestamp = crate::services::conflict_manager::encrypt_transaction_timestamp(tx)?;
-    let created_at_ms = crate::services::utils::parse_timestamp_ms(&tx.t_time)?;
     let deletable_at_ms = if is_genesis {
         tx.deletable_at
             .as_deref()
@@ -502,7 +528,7 @@ pub fn encrypt_hop_payload_for_tx(
     let plaintext = HopPlaintextPayload {
         is_genesis,
         non_redeemable_test_voucher: voucher.non_redeemable_test_voucher,
-        l2_voucher_id,
+        voucher_hop_binding,
         commitment_c,
         trap_p,
         sigma_c,
@@ -510,7 +536,6 @@ pub fn encrypt_hop_payload_for_tx(
         sigma_z_h,
         privacy_guard_hash,
         encrypted_timestamp,
-        created_at_ms,
         deletable_at_ms,
         layer2_signature,
     };

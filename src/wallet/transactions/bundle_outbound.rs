@@ -57,17 +57,18 @@ impl Wallet {
         let validated_recipient = crate::services::crypto::ValidatedUserId::parse(recipient_id)?;
         let recipient_id = validated_recipient.as_str();
 
-        let causal_outputs = vouchers
-            .iter()
-            .flat_map(|voucher| voucher.transactions.iter())
-            .filter_map(|tx| {
-                self.profile
-                    .l2_causal_outputs
-                    .get(&tx.t_id)
-                    .cloned()
-                    .map(|proof| (tx.t_id.clone(), proof))
-            })
-            .collect();
+        let causal_outputs: std::collections::BTreeMap<String, humoco_proto::CausalOutputProof> =
+            vouchers
+                .iter()
+                .flat_map(|voucher| voucher.transactions.iter())
+                .filter_map(|tx| {
+                    self.profile
+                        .l2_causal_outputs
+                        .get(&tx.t_id)
+                        .cloned()
+                        .map(|proof| (tx.t_id.clone(), proof))
+                })
+                .collect();
         let mut anchor_manifests = std::collections::BTreeMap::new();
         let mut genesis_tickets = Vec::new();
         let mut root_mig_sigs = std::collections::BTreeMap::new();
@@ -137,23 +138,61 @@ impl Wallet {
                 );
             }
         }
-        let (container_bytes, bundle) =
+        let make_bundle = |receipts_to_use: Vec<humoco_proto::LockReceipt>| {
             bundle_processor::create_and_encrypt_bundle_with_sync_locks(
                 identity,
                 vouchers.clone(),
                 recipient_id,
-                notes,
-                forwarded_fingerprints,
-                quarantine_pairs,
-                sender_profile_name,
-                causal_outputs,
-                anchor_manifests,
-                genesis_tickets,
-                root_mig_sigs,
-                lock_receipts,
-                wot_sync_json,
-                contact_card_json,
-            )?;
+                notes.clone(),
+                forwarded_fingerprints.clone(),
+                quarantine_pairs.clone(),
+                sender_profile_name.clone(),
+                causal_outputs.clone(),
+                anchor_manifests.clone(),
+                genesis_tickets.clone(),
+                root_mig_sigs.clone(),
+                receipts_to_use,
+                wot_sync_json.clone(),
+                contact_card_json.clone(),
+            )
+        };
+        let (container_bytes, bundle) = match make_bundle(lock_receipts.clone()) {
+            Ok(res) => res,
+            Err(VoucherCoreError::Validation(
+                crate::error::ValidationError::BundleSizeExceeded {
+                    actual_bytes,
+                    max_bytes,
+                },
+            )) if !lock_receipts.is_empty() => {
+                // Strip optional non-tip LockReceipts first to free space within the 2 MiB budget (`A9`).
+                let tip_slots: std::collections::HashSet<[u8; 32]> = vouchers
+                    .iter()
+                    .filter_map(|v| {
+                        let aid = v.layer2_anchor?;
+                        let tx = v.transactions.last()?;
+                        let ds =
+                            crate::services::l2_gateway::derive_challenge_tag_bytes(tx).ok()?;
+                        Some(humoco_proto::derive_slot(&aid, &ds))
+                    })
+                    .collect();
+                let original_len = lock_receipts.len();
+                let tip_only_receipts: Vec<humoco_proto::LockReceipt> = lock_receipts
+                    .into_iter()
+                    .filter(|r| tip_slots.contains(&r.slot))
+                    .collect();
+                if tip_only_receipts.len() < original_len {
+                    make_bundle(tip_only_receipts)?
+                } else {
+                    return Err(VoucherCoreError::Validation(
+                        crate::error::ValidationError::BundleSizeExceeded {
+                            actual_bytes,
+                            max_bytes,
+                        },
+                    ));
+                }
+            }
+            Err(other) => return Err(other),
+        };
 
         let header = bundle.to_header(TransactionDirection::Sent);
         self.bundle_meta_store.insert(header.clone());

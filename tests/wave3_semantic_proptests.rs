@@ -50,7 +50,7 @@ use human_money_core::services::l2_gateway::{
 };
 use human_money_core::services::trap_manager::generate_sst_v5_proof;
 use human_money_core::services::utils::{
-    current_unix_timestamp_ms, parse_timestamp_ms, set_mock_time, to_canonical_json,
+    current_unix_timestamp_ms, set_mock_time, to_canonical_json,
 };
 use human_money_core::storage::{AuthMethod, FileStorage};
 use human_money_core::test_utils::{
@@ -346,9 +346,12 @@ fn resign_non_init_tx(
     let t_id_32 = decode_bs58_fixed::<32>(&new_tid, "t_id").unwrap();
     let eph_pub_32 = eph_key.verifying_key().to_bytes();
     let enc_ts = encrypt_transaction_timestamp(tx).unwrap();
-    let created_ms = parse_timestamp_ms(&tx.t_time).unwrap();
-    let payload_hash = calculate_l2_payload_hash_raw(
+    let hop_binding = human_money_core::services::l2_gateway::calculate_voucher_hop_binding(
         &l2_voucher_id,
+        &ds_tag,
+    );
+    let payload_hash = calculate_l2_payload_hash_raw(
+        &hop_binding,
         &ds_tag,
         &t_id_32,
         &eph_pub_32,
@@ -358,7 +361,6 @@ fn resign_non_init_tx(
         &trap.sigma_z_x,
         &trap.sigma_z_h,
         enc_ts,
-        created_ms,
         None,
         &guard_hash,
         is_test,
@@ -395,7 +397,7 @@ proptest! {
         let plaintext = HopPlaintextPayload {
             is_genesis: false,
             non_redeemable_test_voucher: false,
-            l2_voucher_id: [0x11; 32],
+            voucher_hop_binding: [0x11; 32],
             commitment_c: [0x22; 32],
             trap_p: [0x33; 32],
             sigma_c: [0x44; 32],
@@ -403,7 +405,6 @@ proptest! {
             sigma_z_h: [0x66; 32],
             privacy_guard_hash: None,
             encrypted_timestamp: u128::from(timestamp_ms),
-            created_at_ms: timestamp_ms,
             deletable_at_ms: None,
             layer2_signature: [0x77; 64],
         };
@@ -435,8 +436,11 @@ proptest! {
 
         let decrypted = decrypt_hop_payload(&anchor_id, &secret_a, &ds_tag, &entry)
             .expect("decrypt with matching secret must succeed");
-        prop_assert_eq!(decrypted.l2_voucher_id, plaintext.l2_voucher_id);
-        prop_assert_eq!(decrypted.created_at_ms, plaintext.created_at_ms);
+        prop_assert_eq!(decrypted.voucher_hop_binding, plaintext.voucher_hop_binding);
+        prop_assert_eq!(
+            decrypted.encrypted_timestamp,
+            plaintext.encrypted_timestamp
+        );
 
         let wrong_secret_res = decrypt_hop_payload(&anchor_id, &secret_b, &ds_tag, &entry);
         prop_assert!(
@@ -799,6 +803,7 @@ fn wave3_f7_restored_own_split_change_requires_full_nn_entry_before_unlock() {
         use_privacy_mode: Some(true),
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
     alice_app
         .create_transfer_bundle_with_l2_intents(req, &stds, None, Some(pw), 0)
@@ -961,6 +966,7 @@ fn wave3_f7_intent_nn_receipts_record_l2_finalized_hops() {
             use_privacy_mode: Some(true),
             wot_sync_json: None,
             contact_card_json: None,
+            allow_known_offender_recipient: false,
         },
         &stds,
         None,
@@ -1112,6 +1118,7 @@ fn wave3_f9_moderate_forward_clock_jump_clamps_cleanup_and_seal_timestamp() {
             use_privacy_mode: None,
             wot_sync_json: None,
             contact_card_json: None,
+            allow_known_offender_recipient: false,
         },
         &stds,
         None,
@@ -1528,6 +1535,7 @@ fn wave3_f12_record_intent_server_receipts_accepts_pow0_competing_entry() {
             use_privacy_mode: None,
             wot_sync_json: None,
             contact_card_json: None,
+            allow_known_offender_recipient: false,
         },
         &stds,
         None,

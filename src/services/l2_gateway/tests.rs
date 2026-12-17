@@ -80,7 +80,7 @@ fn test_hop_aead_roundtrip_and_tamper_rejected() {
     let pt = HopPlaintextPayload {
         is_genesis: false,
         non_redeemable_test_voucher: false,
-        l2_voucher_id: [0x55; 32],
+        voucher_hop_binding: [0x55; 32],
         commitment_c: [0x66; 32],
         trap_p: [0x77; 32],
         sigma_c: [0x78; 32],
@@ -88,7 +88,6 @@ fn test_hop_aead_roundtrip_and_tamper_rejected() {
         sigma_z_h: [0x7A; 32],
         privacy_guard_hash: Some([0x88; 32]),
         encrypted_timestamp: 123_456_789,
-        created_at_ms: 1_760_000_000_000,
         deletable_at_ms: None,
         layer2_signature: [0x99; 64],
     };
@@ -308,7 +307,7 @@ fn test_hop_plaintext_payload_genesis_partial_proof_rejected() {
     let base_genesis = HopPlaintextPayload {
         is_genesis: true,
         non_redeemable_test_voucher: false,
-        l2_voucher_id: [0x11; 32],
+        voucher_hop_binding: [0x11; 32],
         commitment_c: [0u8; 32],
         trap_p: [0u8; 32],
         sigma_c: [0u8; 32],
@@ -316,7 +315,6 @@ fn test_hop_plaintext_payload_genesis_partial_proof_rejected() {
         sigma_z_h: [0u8; 32],
         privacy_guard_hash: None,
         encrypted_timestamp: 42,
-        created_at_ms: 1_700_000_000_000,
         deletable_at_ms: Some(1_800_000_000_000),
         layer2_signature: [0x55; 64],
     };
@@ -324,7 +322,7 @@ fn test_hop_plaintext_payload_genesis_partial_proof_rejected() {
     assert_eq!(
         HopPlaintextPayload::from_bytes(&encoded_ok)
             .expect("decode ok")
-            .l2_voucher_id,
+            .voucher_hop_binding,
         [0x11; 32]
     );
 
@@ -362,7 +360,7 @@ fn test_hop_plaintext_payload_spend_partial_zero_proof_rejected() {
     let base_spend = HopPlaintextPayload {
         is_genesis: false,
         non_redeemable_test_voucher: false,
-        l2_voucher_id: [0x22; 32],
+        voucher_hop_binding: [0x22; 32],
         commitment_c: [1u8; 32],
         trap_p: [2u8; 32],
         sigma_c: [3u8; 32],
@@ -370,7 +368,6 @@ fn test_hop_plaintext_payload_spend_partial_zero_proof_rejected() {
         sigma_z_h: [5u8; 32],
         privacy_guard_hash: Some([9u8; 32]),
         encrypted_timestamp: 99,
-        created_at_ms: 1_700_000_000_000,
         deletable_at_ms: None,
         layer2_signature: [0x66; 64],
     };
@@ -425,14 +422,12 @@ fn test_calculate_l2_payload_hash_raw_kat_and_field_sensitivity() {
         "zx-06",
         "zh-07",
         123_456_789,
-        1_700_000_000_000,
         Some("2099-01-01T00:00:00Z"),
         "pg-08",
         false,
     );
 
     let ts_bytes = 123_456_789u128.to_le_bytes();
-    let ms_bytes = 1_700_000_000_000u64.to_le_bytes();
     let slices: &[&[u8]] = &[
         b"HMC_TX_AUTH_V5",
         b"vid-01",
@@ -445,7 +440,6 @@ fn test_calculate_l2_payload_hash_raw_kat_and_field_sensitivity() {
         b"zx-06",
         b"zh-07",
         &ts_bytes,
-        &ms_bytes,
         b"2099-01-01T00:00:00Z",
         b"pg-08",
     ];
@@ -465,7 +459,7 @@ fn test_hop_plaintext_payload_rejects_spend_deletable_at_ms() {
     let mut payload = HopPlaintextPayload {
         is_genesis: false,
         non_redeemable_test_voucher: false,
-        l2_voucher_id: [0x22; 32],
+        voucher_hop_binding: [0x22; 32],
         commitment_c: [1u8; 32],
         trap_p: [2u8; 32],
         sigma_c: [3u8; 32],
@@ -473,7 +467,6 @@ fn test_hop_plaintext_payload_rejects_spend_deletable_at_ms() {
         sigma_z_h: [5u8; 32],
         privacy_guard_hash: None,
         encrypted_timestamp: 99,
-        created_at_ms: 1_700_000_000_000,
         deletable_at_ms: None,
         layer2_signature: [0x66; 64],
     };
@@ -2487,7 +2480,7 @@ fn test_verify_incoming_manifest_not_future_exact_boundaries() {
         .is_ok()
     );
 
-    // Past grace (+1ms) on `issued_at_ms` must fail with exact SecurityViolation message.
+    // Past grace (+1ms) on `issued_at_ms` must fail with FutureTimestampRejected.
     let future_issued_err =
         verify_incoming_manifest_not_future(&mk_manifest(exact_limit_secs * 1_000 + 1, now_secs))
             .unwrap_err();
@@ -2495,14 +2488,14 @@ fn test_verify_incoming_manifest_not_future_exact_boundaries() {
         matches!(
             future_issued_err,
             VoucherCoreError::Validation(
-                crate::error::ValidationError::SecurityViolation(ref m)
-            ) if m == "incoming AnchorManifest issued_at_ms is too far in the future"
+                crate::error::ValidationError::FutureTimestampRejected { ref entity, .. }
+            ) if entity == "AnchorManifest"
         ),
         "unexpected error for future issued_at_ms: {:?}",
         future_issued_err
     );
 
-    // Past grace (+1s) on `server.locator_issued_at` must fail with exact SecurityViolation message.
+    // Past grace (+1s) on `server.locator_issued_at` must fail with FutureTimestampRejected.
     let future_loc_err =
         verify_incoming_manifest_not_future(&mk_manifest(now_secs * 1_000, exact_limit_secs + 1))
             .unwrap_err();
@@ -2510,8 +2503,8 @@ fn test_verify_incoming_manifest_not_future_exact_boundaries() {
         matches!(
             future_loc_err,
             VoucherCoreError::Validation(
-                crate::error::ValidationError::SecurityViolation(ref m)
-            ) if m == "incoming AnchorManifest server locator_issued_at is too far in the future"
+                crate::error::ValidationError::FutureTimestampRejected { ref entity, .. }
+            ) if entity == "AnchorManifestLocator"
         ),
         "unexpected error for future locator_issued_at: {:?}",
         future_loc_err

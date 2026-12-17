@@ -19,19 +19,11 @@ use crate::storage::key_manager::derive_file_subkey;
 // Generic encrypted payload helpers
 // ---------------------------------------------------------------------------
 
-/// Loads, decrypts and deserializes an encrypted payload from `relative_path`.
-///
-/// Returns `Ok(None)` when the file does not exist (caller maps to default).
-/// This is the extracted `FileStorage::load_encrypted_payload` logic, now
-/// operating as a free function that borrows `storage` for path and key resolution.
-pub(crate) fn load_encrypted_payload<T>(
+pub(crate) fn load_encrypted_bytes(
     storage: &FileStorage,
     relative_path: impl AsRef<Path>,
     auth: &AuthMethod,
-) -> Result<Option<T>, StorageError>
-where
-    T: for<'de> Deserialize<'de>,
-{
+) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, StorageError> {
     let file_key = storage.get_master_key_from_auth(auth)?;
     let rel_str = relative_path.as_ref().to_string_lossy();
     let subkey = derive_file_subkey(&file_key, &rel_str);
@@ -51,6 +43,25 @@ where
             ))
         })?,
     );
+    Ok(Some(plain))
+}
+
+/// Loads, decrypts and deserializes an encrypted payload from `relative_path`.
+///
+/// Returns `Ok(None)` when the file does not exist (caller maps to default).
+/// This is the extracted `FileStorage::load_encrypted_payload` logic, now
+/// operating as a free function that borrows `storage` for path and key resolution.
+pub(crate) fn load_encrypted_payload<T>(
+    storage: &FileStorage,
+    relative_path: impl AsRef<Path>,
+    auth: &AuthMethod,
+) -> Result<Option<T>, StorageError>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    let Some(plain) = load_encrypted_bytes(storage, relative_path, auth)? else {
+        return Ok(None);
+    };
     let value =
         serde_json::from_slice(&plain).map_err(|e| StorageError::InvalidFormat(e.to_string()))?;
     Ok(Some(value))

@@ -202,6 +202,7 @@ fn wh4_01_201_import_rejects_unverified_ephemeral_offender_claims() {
     let proof_id =
         derive_proof_id(&offender_claim, &ds_tag, first_eph, &shared_c, false).expect("proof_id");
     let mut forged = ProofOfDoubleSpend {
+        schema_version: human_money_core::models::conflict::CURRENT_PROOF_SCHEMA_VERSION,
         fingerprints: Vec::new(),
         relay_evidence: None,
         proof_id,
@@ -394,7 +395,6 @@ fn wh4_01_203_foreign_ingress_admission_must_be_capacity_bounded() {
             &trap.sigma_z_x,
             &trap.sigma_z_h,
             enc_ts,
-            0,
             None,
             "",
             false,
@@ -412,9 +412,8 @@ fn wh4_01_203_foreign_ingress_admission_must_be_capacity_bounded() {
             sender_ephemeral_pub: eph_b58.clone(),
             layer2_signature: bs58::encode(sig.to_bytes()).into_string(),
             deletable_at: "2099-01-01T00:00:00Z".to_string(),
-            layer2_voucher_id: "none".to_string(),
+            voucher_hop_binding: "none".to_string(),
             privacy_guard_hash: String::new(),
-            created_at_ms: 0,
             non_redeemable_test_voucher: false,
         };
         fps.push(fp);

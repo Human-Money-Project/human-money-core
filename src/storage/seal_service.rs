@@ -18,7 +18,6 @@ use chrono::{DateTime, Duration, SecondsFormat, Utc};
 
 const IMMEDIATE_SEAL_ADVANCE_SECS: i64 = 3600; // 1 hour
 const SEAL_ADVANCE_CONFIRM_SOAK_SECS: i64 = 86_400; // 24 hours
-const SEAL_ADVANCE_CONFIRM_MAX_LAG_DAYS: i64 = 90;
 
 /// Stateless service for cryptographic wallet seals.
 pub struct SealService;
@@ -93,14 +92,13 @@ fn advance_monotonic_seal_timestamp(
     }
 
     // Moderate forward jump (`1h < delta <= 5y`): require a second commit >= 24h later
-    // (within 90d of the first observation) before advancing `seal.payload.timestamp`.
+    // before advancing `seal.payload.timestamp` (no arbitrary max lag expiry, `A11`).
     let soak_min = Duration::seconds(SEAL_ADVANCE_CONFIRM_SOAK_SECS);
-    let soak_max = Duration::days(SEAL_ADVANCE_CONFIRM_MAX_LAG_DAYS);
     if let Some(pending_str) = pending_clock_advance
         && let Ok(pending_utc) = parse_rfc3339_utc(pending_str)
         && pending_utc > prev_utc
     {
-        if now >= pending_utc + soak_min && now <= pending_utc + soak_max {
+        if now >= pending_utc + soak_min {
             return Ok((format_utc(now), None, false));
         }
         if now >= pending_utc && now < pending_utc + soak_min {

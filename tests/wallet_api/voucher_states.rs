@@ -37,6 +37,7 @@ fn test_quarantined_voucher_behavior() {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
     let mut standards_map = std::collections::HashMap::new();
     standards_map.insert(standard.immutable.identity.uuid.clone(), standard.clone());

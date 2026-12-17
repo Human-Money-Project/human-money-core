@@ -123,6 +123,7 @@ fn api_app_service_full_lifecycle() {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
     let mut standards_toml = std::collections::HashMap::new();
     standards_toml.insert(
@@ -525,6 +526,7 @@ fn api_wallet_transfer_full_amount() {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
 
     let mut standards = std::collections::HashMap::new();
@@ -602,6 +604,7 @@ fn api_wallet_transfer_split_amount() {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
 
     let mut standards = std::collections::HashMap::new();
@@ -674,6 +677,7 @@ fn api_wallet_transfer_invalid_amount() {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
 
     let mut standards = std::collections::HashMap::new();
@@ -706,6 +710,7 @@ fn api_wallet_transfer_invalid_amount() {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
 
     let mut standards = std::collections::HashMap::new();
@@ -764,6 +769,7 @@ fn api_wallet_transfer_inactive_voucher() {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
 
     let mut standards = std::collections::HashMap::new();
@@ -816,6 +822,7 @@ fn api_wallet_proactive_double_spend_prevention() {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
 
     let mut standards = std::collections::HashMap::new();
@@ -839,6 +846,7 @@ fn api_wallet_proactive_double_spend_prevention() {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
 
     let mut standards = std::collections::HashMap::new();
@@ -1258,6 +1266,7 @@ fn api_wallet_transfer_multi_source() {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
 
     let mut standards = std::collections::HashMap::new();
@@ -1375,6 +1384,7 @@ fn test_app_service_transfer_with_contact_card_roundtrip() {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: Some(card_json.clone()),
+        allow_known_offender_recipient: false,
     };
 
     let mut standards_toml = std::collections::HashMap::new();
@@ -1457,6 +1467,7 @@ fn test_app_service_transfer_with_oversized_contact_card_fails_creation() {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: Some(oversized_card),
+        allow_known_offender_recipient: false,
     };
 
     let mut standards_toml = std::collections::HashMap::new();
@@ -1543,6 +1554,7 @@ fn test_app_service_receive_oversized_contact_card_succeeds_and_drops_field() {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
 
     let mut standards_toml = std::collections::HashMap::new();

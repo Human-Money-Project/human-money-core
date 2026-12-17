@@ -805,10 +805,11 @@ fn k3_11_restore_backup_locks_same_identity_siblings_and_archive_pending_crash_r
             .unwrap();
 
         let t2_id = v2.transactions.last().unwrap().t_id.clone();
-        let v_dir = arch_dir.join(&v1.voucher_id);
+        let v_dir = archive.test_obfuscated_voucher_dir(&v1.voucher_id);
+        let t2_stem = archive.test_obfuscated_record_stem(&t2_id);
         fs::rename(
-            v_dir.join(format!("{t2_id}.json")),
-            v_dir.join(format!(".pending-{t2_id}.sealed")),
+            v_dir.join(format!("{t2_stem}.enc")),
+            v_dir.join(format!(".pending-{t2_stem}.sealed")),
         )
         .unwrap();
         assert_eq!(
@@ -837,18 +838,19 @@ fn k3_11_restore_backup_locks_same_identity_siblings_and_archive_pending_crash_r
         archive
             .archive_voucher(&v3, &alice_id.user_id, &REGULAR_TEST_STANDARD.0)
             .unwrap();
-        assert!(v_dir.join(format!("{t2_id}.json")).is_file());
-        assert!(!v_dir.join(format!(".pending-{t2_id}.sealed")).exists());
+        assert!(
+            archive
+                .test_obfuscated_record_path(&v1.voucher_id, &t2_id)
+                .is_file()
+        );
+        assert!(!v_dir.join(format!(".pending-{t2_stem}.sealed")).exists());
 
         // Corrupt archive error propagates during LOCAL conflict proof creation.
         let bad_arch_dir = dir.path().join("corrupt_arch");
-        fs::create_dir_all(bad_arch_dir.join(&v1.voucher_id)).unwrap();
-        fs::write(
-            bad_arch_dir.join(&v1.voucher_id).join("broken.json"),
-            b"bad",
-        )
-        .unwrap();
         let bad_archive = FileVoucherArchive::with_key(&bad_arch_dir, [0x44; 32]);
+        let bad_vdir = bad_archive.test_obfuscated_voucher_dir(&v1.voucher_id);
+        fs::create_dir_all(&bad_vdir).unwrap();
+        fs::write(bad_vdir.join("broken.enc"), b"bad").unwrap();
         let mut alice_w = setup_in_memory_wallet(&alice_id);
         let fp1 = create_fingerprint_for_transaction(&v2.transactions[1], &v2).unwrap();
         alice_w

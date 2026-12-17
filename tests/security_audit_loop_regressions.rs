@@ -36,7 +36,6 @@ use human_money_core::services::l2_gateway::{
     CheckoutTrustPolicy, ExpectedHopLock, build_hop_lock_entry, calculate_l2_payload_hash_raw,
     evaluate_voucher_chain_checkout, sign_root_mig_auth,
 };
-use human_money_core::services::utils::parse_timestamp_ms;
 use human_money_core::services::voucher_validation::verify_transactions;
 use human_money_core::test_utils::{
     self, ACTORS, REGULAR_TEST_STANDARD, setup_in_memory_wallet, setup_service_with_profile,
@@ -306,6 +305,7 @@ fn setup_local_pos_fixture(dir: &Path) -> LocalPoSFixture {
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             &standards,
             None,
@@ -371,7 +371,6 @@ fn build_signed_ephemeral_proof(
         tx.t_id = t_id;
         tx.trap_data = Some(trap.clone());
         let enc_ts = encrypt_transaction_timestamp(&tx).unwrap();
-        let created_ms = parse_timestamp_ms(&tx.t_time).unwrap();
         let payload_hash = calculate_l2_payload_hash_raw(
             "",
             &ds_tag,
@@ -383,7 +382,6 @@ fn build_signed_ephemeral_proof(
             &trap.sigma_z_x,
             &trap.sigma_z_h,
             enc_ts,
-            created_ms,
             None,
             "",
             false,
@@ -505,7 +503,6 @@ fn a1_2_cross_tag_tid_injection_immune() {
             &zx,
             &zh,
             ts,
-            0,
             None,
             "",
             false,
@@ -1215,6 +1212,7 @@ fn a2_8_app_service_coin_selection_and_balance_on_stealth_split() {
                 use_privacy_mode: Some(true),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             &standards,
             None,
@@ -1482,7 +1480,6 @@ fn audit_p5_placeholder_proof_upgrades_to_full_proof_preserving_local_override()
             ..Default::default()
         };
         let enc_ts = encrypt_transaction_timestamp(&tx).unwrap();
-        let created_ms = parse_timestamp_ms(&tx.t_time).unwrap();
         let payload_hash = calculate_l2_payload_hash_raw(
             "",
             &ds_tag,
@@ -1494,7 +1491,6 @@ fn audit_p5_placeholder_proof_upgrades_to_full_proof_preserving_local_override()
             &trap.sigma_z_x,
             &trap.sigma_z_h,
             enc_ts,
-            created_ms,
             None,
             "",
             false,
@@ -2177,6 +2173,7 @@ fn setup_guarantor_claim_bundle(
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             &standards,
             None,

@@ -39,7 +39,7 @@ pub enum Error {
 
     /// Underlying storage (file system, database) error.
     #[error("Storage Error: {0}")]
-    Storage(#[from] StorageError),
+    Storage(StorageError),
 
     /// Wallet-domain typed errors (replaces former `Generic` strings).
     #[error("Wallet Error: {0}")]
@@ -394,6 +394,11 @@ pub enum Error {
         transaction_id: String,
         recovered_generation: u64,
     },
+
+    /// Selected vouchers exist in total balance, but cannot fit inside a single 2 MiB
+    /// transaction bundle capacity budget; caller must split into smaller transfers.
+    #[error("Transfer exceeds single-bundle capacity: {reason}")]
+    BundleCapacityExceeded { reason: String },
 }
 
 impl Error {
@@ -413,6 +418,23 @@ pub type VoucherCoreError = Error;
 
 /// Backward compatibility alias for the AppService facade error type.
 pub type AppFacadeError = Error;
+
+impl From<StorageError> for Error {
+    fn from(err: StorageError) -> Self {
+        match err {
+            StorageError::UnsupportedFutureFormat {
+                component,
+                found,
+                max_supported,
+            } => Error::UnsupportedFutureFormat {
+                component,
+                found,
+                max_supported,
+            },
+            other => Error::Storage(other),
+        }
+    }
+}
 
 impl From<GetPubkeyError> for Error {
     fn from(err: GetPubkeyError) -> Self {

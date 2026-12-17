@@ -30,6 +30,7 @@ fn create_mock_proof_of_double_spend(
     resolutions: Option<Vec<ResolutionEndorsement>>,
 ) -> ProofOfDoubleSpend {
     ProofOfDoubleSpend {
+        schema_version: human_money_core::models::conflict::CURRENT_PROOF_SCHEMA_VERSION,
         fingerprints: Vec::new(),
         relay_evidence: None,
         proof_id: crypto::get_hash(offender_id), // Dummy ID for test
@@ -639,6 +640,7 @@ fn create_bob_return_transfer_bundle(
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
 
     let mut standards_toml = HashMap::new();
@@ -679,6 +681,7 @@ fn send_active_voucher_amount(
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
     let standards_toml = HashMap::from([(freetaler_uuid.to_string(), freetaler_toml.to_string())]);
     sender
@@ -1067,6 +1070,7 @@ fn test_concurrent_app_service_causes_stale_state_double_spend() {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
 
     let result_actor =
@@ -1097,6 +1101,7 @@ fn test_concurrent_app_service_causes_stale_state_double_spend() {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
 
     let stale_err = app_stale

@@ -556,7 +556,9 @@ impl Wallet {
             // BEFORE parsing `recipient_id` (`AUDIT-00-WILDCARD-35` precedence).
             request.recipient_id.clone()
         };
-        temp_wallet.assert_not_known_offender(&canonical_recipient)?;
+        if request.sources.is_empty() && !request.allow_known_offender_recipient {
+            temp_wallet.assert_not_known_offender(&canonical_recipient)?;
+        }
         let mut vouchers_for_bundle: Vec<Voucher> = Vec::new();
         let mut ephemeral_intents: Vec<crate::models::l2_intent::L2SendIntent> = Vec::new();
         let mut skipped_l2_past_retention = false;
@@ -572,6 +574,12 @@ impl Wallet {
                 .ok_or_else(|| {
                     VoucherCoreError::VoucherNotFound(source.local_instance_id.clone())
                 })?;
+
+            if !request.allow_known_offender_recipient
+                && !instance.voucher.is_to_creator(&canonical_recipient)
+            {
+                temp_wallet.assert_not_known_offender(&canonical_recipient)?;
+            }
 
             let standard_uuid = instance.voucher.voucher_standard.uuid.clone();
             let standard_definition =
@@ -686,6 +694,13 @@ impl Wallet {
         let validated_recipient =
             crate::services::crypto::ValidatedUserId::parse(&canonical_recipient)?;
         let canonical_recipient = validated_recipient.as_str();
+        let all_to_creator = !vouchers_for_bundle.is_empty()
+            && vouchers_for_bundle
+                .iter()
+                .all(|v| v.is_to_creator(canonical_recipient));
+        if !request.allow_known_offender_recipient && !all_to_creator {
+            temp_wallet.assert_not_known_offender(canonical_recipient)?;
+        }
         let (fingerprints_to_send, quarantine_pairs_to_send) = temp_wallet
             .select_fingerprints_for_bundle(canonical_recipient, &vouchers_for_bundle)?;
 

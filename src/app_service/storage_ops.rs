@@ -429,7 +429,7 @@ impl AppService {
         remote_seal_bytes: &[u8],
         password: Option<&str>,
     ) -> Result<SealSyncState, Error> {
-        let remote_seal: WalletSeal = serde_json::from_slice(remote_seal_bytes)?;
+        let remote_seal = WalletSeal::from_json_bytes(remote_seal_bytes)?;
         self.compare_remote_seal_inner(&remote_seal, None, password)
     }
 
@@ -625,7 +625,7 @@ impl AppService {
             };
             match temp_wallet.find_verified_own_spend_fingerprint(&inst.voucher, identity) {
                 Ok(Some(_)) => {
-                    super::transactions::quarantine_self_healing_instance(
+                    super::transactions::reconcile_self_healing_instance(
                         temp_wallet,
                         identity,
                         &local_id,
@@ -2820,6 +2820,7 @@ signature = "placeholder"
                     use_privacy_mode: Some(false),
                     wot_sync_json: None,
                     contact_card_json: None,
+                    allow_known_offender_recipient: false,
                 },
                 &standards,
                 None,

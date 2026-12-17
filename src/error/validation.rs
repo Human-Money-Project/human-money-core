@@ -476,6 +476,13 @@ pub enum ValidationError {
     /// A voucher's Layer-2 `AnchorManifest` sidecar is missing from both the bundle and local store.
     #[error("bundle missing AnchorManifest sidecar")]
     MissingAnchorManifest,
+
+    /// Outbound transaction bundle exceeds the hard transport size budget.
+    #[error("Transaction bundle size {actual_bytes} bytes exceeds hard cap of {max_bytes} bytes.")]
+    BundleSizeExceeded {
+        actual_bytes: usize,
+        max_bytes: usize,
+    },
 }
 
 impl From<GetPubkeyError> for ValidationError {

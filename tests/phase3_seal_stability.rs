@@ -375,6 +375,7 @@ fn p3_proof_retention_overflow_retains_valid_proof_and_purges_corrupt() {
 
     let mut wallet = setup_in_memory_wallet(&ACTORS.alice);
     let make_proof = |id: &str, deletable_at: &str, report_timestamp: &str| ProofOfDoubleSpend {
+        schema_version: human_money_core::models::conflict::CURRENT_PROOF_SCHEMA_VERSION,
         proof_id: id.into(),
         offender_id: ACTORS.bob.user_id.clone(),
         fork_point_prev_hash: "prev".into(),

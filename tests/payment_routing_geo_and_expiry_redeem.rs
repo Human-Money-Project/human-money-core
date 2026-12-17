@@ -14,9 +14,7 @@ use human_money_core::services::crypto::{
 use human_money_core::services::geo::{
     canonicalize_geo_circle, compute_geo_proximity, haversine_km, parse_geo_circle,
 };
-use human_money_core::services::utils::{
-    add_iso8601_duration, parse_timestamp_ms, to_canonical_json,
-};
+use human_money_core::services::utils::{add_iso8601_duration, to_canonical_json};
 use human_money_core::services::voucher_validation::{
     validate_voucher_against_standard, validate_voucher_structure, verify_signatures,
 };
@@ -1068,7 +1066,6 @@ fn create_backdated_signed_voucher(
     let enc_ts =
         human_money_core::services::conflict_manager::encrypt_transaction_timestamp(&init_tx)
             .unwrap();
-    let created_ms = parse_timestamp_ms(&init_tx.t_time).unwrap();
     let payload_hash = human_money_core::services::l2_gateway::calculate_l2_payload_hash_raw(
         human_money_core::services::l2_gateway::TRAP_NONE_PLACEHOLDER,
         &init_tx.t_id,
@@ -1080,7 +1077,6 @@ fn create_backdated_signed_voucher(
         human_money_core::services::l2_gateway::TRAP_NONE_PLACEHOLDER,
         human_money_core::services::l2_gateway::TRAP_NONE_PLACEHOLDER,
         enc_ts,
-        created_ms,
         init_tx.deletable_at.as_deref(),
         "",
         v.non_redeemable_test_voucher,
@@ -1272,6 +1268,7 @@ fn test_post_expiry_blocks_third_party_transfer_partial_split_and_guarantor_clai
                 use_privacy_mode: None,
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -1297,6 +1294,7 @@ fn test_post_expiry_blocks_third_party_transfer_partial_split_and_guarantor_clai
                 use_privacy_mode: None,
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -1353,6 +1351,7 @@ fn test_post_expiry_courtesy_redeem_succeeds_for_full_amount_to_creator() {
                     use_privacy_mode: None,
                     wot_sync_json: None,
                     contact_card_json: None,
+                    allow_known_offender_recipient: false,
                 },
                 None,
             )
@@ -1565,6 +1564,7 @@ fn test_wallet_partial_return_to_creator_in_time_firewall_uses_self_split_and_re
                 use_privacy_mode: None,
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -1617,6 +1617,7 @@ fn test_wallet_partial_return_to_creator_in_time_firewall_uses_self_split_and_re
                 use_privacy_mode: None,
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -1874,6 +1875,7 @@ fn e1_courtesy_redeem_boundary_180d_exact_allowed_before_rejected_at_cutoff() {
                 use_privacy_mode: None,
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -1904,6 +1906,7 @@ fn e1_courtesy_redeem_boundary_180d_exact_allowed_before_rejected_at_cutoff() {
                 use_privacy_mode: None,
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -2007,6 +2010,7 @@ fn e1_backdated_courtesy_redeem_delivered_after_180d_rejected_at_ingress_while_h
                 use_privacy_mode: None,
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )

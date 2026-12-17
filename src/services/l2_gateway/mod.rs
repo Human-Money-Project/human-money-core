@@ -12,9 +12,9 @@
 //! ## Protocol Architecture (`SPEC.md` §6.3–6.6):
 //! - **Voucher-Pinned Server:** Each anchored voucher carries an immutable `anchor_id`
 //!   (`voucher.layer2_anchor`) matching `AnchorManifest::rev1_anchor_id()`.
-//! - **Pro-Hop AEAD (`XChaCha20-Poly1305`):** Sensitive per-hop metadata (`l2_voucher_id`,
+//! - **Pro-Hop AEAD (`XChaCha20-Poly1305`):** Sensitive per-hop metadata (`voucher_hop_binding`,
 //!   SST V5 proof `(commitment_c, trap_p, sigma_c, sigma_z_x, sigma_z_h)`, `privacy_guard_hash`,
-//!   `encrypted_timestamp`, `created_at_ms`, `deletable_at_ms`, `layer2_signature`) is encrypted
+//!   `encrypted_timestamp`, `deletable_at_ms`, `layer2_signature`) is encrypted
 //!   under `(anchor_id, ds_tag, sender_pubkey)` into a canonical 361-byte blob embedded inside the
 //!   701-byte `LockEntry`.
 //! - **Deterministic Retry Invariant:** Clients deterministically derive the 24-byte nonce from
@@ -76,14 +76,37 @@ fn verify_incoming_manifest_not_future(manifest: &AnchorManifest) -> Result<(), 
         .saturating_add(crate::services::utils::MAX_FUTURE_GRACE_PERIOD_SECONDS);
     let max_allowed_secs_u64 = u64::try_from(max_allowed_secs).unwrap_or(0);
     let max_allowed_ms = max_allowed_secs_u64.saturating_mul(1_000);
+    let anchor_hex = manifest
+        .anchor_id()
+        .map(hex::encode)
+        .unwrap_or_else(|_| "unknown".into());
+    let limit_ts = chrono::DateTime::from_timestamp(max_allowed_secs, 0)
+        .map(|dt| dt.to_rfc3339())
+        .unwrap_or_else(|| max_allowed_secs.to_string());
     if manifest.issued_at_ms > max_allowed_ms {
-        return Err(invalid_l2(
-            "incoming AnchorManifest issued_at_ms is too far in the future",
+        let found_secs = i64::try_from(manifest.issued_at_ms / 1_000).unwrap_or(i64::MAX);
+        let wait_secs = found_secs.saturating_sub(max_allowed_secs).max(1);
+        return Err(VoucherCoreError::Validation(
+            crate::error::ValidationError::FutureTimestampRejected {
+                entity: "AnchorManifest".into(),
+                id: anchor_hex,
+                timestamp: manifest.issued_at_ms.to_string(),
+                limit: limit_ts,
+                wait_duration: format!("{wait_secs}s"),
+            },
         ));
     }
     if manifest.server.locator_issued_at > max_allowed_secs_u64 {
-        return Err(invalid_l2(
-            "incoming AnchorManifest server locator_issued_at is too far in the future",
+        let found_secs = i64::try_from(manifest.server.locator_issued_at).unwrap_or(i64::MAX);
+        let wait_secs = found_secs.saturating_sub(max_allowed_secs).max(1);
+        return Err(VoucherCoreError::Validation(
+            crate::error::ValidationError::FutureTimestampRejected {
+                entity: "AnchorManifestLocator".into(),
+                id: anchor_hex,
+                timestamp: manifest.server.locator_issued_at.to_string(),
+                limit: limit_ts,
+                wait_duration: format!("{wait_secs}s"),
+            },
         ));
     }
     Ok(())

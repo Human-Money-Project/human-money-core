@@ -373,7 +373,7 @@ fn m7b_fail_closed_spendable_amount_and_balance_excludes_intent_blocked_vouchers
     let mut split_req = MultiTransferRequest::new(
         ACTORS.bob.user_id.clone(),
         vec![SourceTransfer {
-            local_instance_id: lid_anchored,
+            local_instance_id: lid_anchored.clone(),
             amount_to_send: "10.00".into(),
         }],
     );
@@ -382,14 +382,34 @@ fn m7b_fail_closed_spendable_amount_and_balance_excludes_intent_blocked_vouchers
         .create_transfer_bundle_with_l2_intents(split_req, &stds, None, Some(pw), 0)
         .unwrap();
 
-    // Total spendable balance must count ONLY the unblocked 50.00 voucher, NOT the intent-blocked 20.00 change!
+    // B4: Offline-pending split change stays spendable in dead zones (50 + 20 = 70).
     let bal_after = alice
         .with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(id))
         .unwrap();
     assert_eq!(
         Decimal::from_str(&bal_after[0].total_amount).unwrap(),
+        Decimal::from(70),
+        "B4: offline-pending split change must remain spendable in total balance"
+    );
+
+    // Once the parent L2 intent is marked Conflicted, the 20.00 split change MUST be excluded (50).
+    {
+        let (w, _) = alice.get_unlocked_mut_for_test();
+        let intent = w.profile.l2_send_intents.get_mut(&lid_anchored).unwrap();
+        intent.terminal_resolution = Some(
+            human_money_core::models::l2_intent::IntentTerminalResolution::Conflicted {
+                observed_child: "conflicting-tx".into(),
+                resolved_at_ms: 1_700_000_000_000,
+            },
+        );
+    }
+    let bal_conflicted = alice
+        .with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(id))
+        .unwrap();
+    assert_eq!(
+        Decimal::from_str(&bal_conflicted[0].total_amount).unwrap(),
         Decimal::from(50),
-        "M7b: get_total_balance_by_currency must exclude Active vouchers blocked by an unresolved L2 send intent"
+        "M7b: get_total_balance_by_currency must exclude Active split change when parent intent is Conflicted"
     );
 }
 

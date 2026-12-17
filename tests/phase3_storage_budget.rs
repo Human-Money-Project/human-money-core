@@ -134,8 +134,7 @@ fn p3_17c1_shrinking_and_cleanup_escape_hatch_recovers_from_oversized_l1() {
                 sender_ephemeral_pub: "eph".into(),
                 deletable_at: old_vu.clone(),
                 encrypted_timestamp: 1,
-                created_at_ms: 1,
-                layer2_voucher_id: "vid".into(),
+                voucher_hop_binding: "vid".into(),
                 privacy_guard_hash: String::new(),
                 non_redeemable_test_voucher: false,
             });

@@ -472,28 +472,12 @@ fn b_06b_abandon_dead_quorum_unblocks_change() {
         .clone()
         .expect("split transfer must track change local_instance_id");
 
-    // Baseline: before abandoning dead quorum, spending change_lid MUST be blocked.
-    let blocked_err = app
-        .create_transfer_bundle_with_l2_intents(
-            MultiTransferRequest::new(
-                ACTORS.bob.user_id.clone(),
-                vec![SourceTransfer {
-                    local_instance_id: change_lid.clone(),
-                    amount_to_send: "10.00".into(),
-                }],
-            ),
-            &stds,
-            None,
-            Some("pw"),
-            0,
-        )
-        .expect_err("positive baseline: split change must be blocked before quorum or abandon");
+    // B4: Split change stays spendable offline while parent L2 intent is pending (info flag set),
+    // and is unblocked/cleared cleanly once dead quorum is abandoned.
     assert!(
-        matches!(
-            blocked_err,
-            Error::Validation(ValidationError::SecurityViolation(_))
-        ),
-        "expected SecurityViolation before abandon, got {blocked_err:?}"
+        app.with_wallet(|w| w.has_pending_parent_l2_intent(&change_lid))
+            .unwrap(),
+        "B4: split change must report pending parent L2 intent before quorum or abandon"
     );
 
     // ReceiveOnly unlock must NOT allow abandoning L2 send intent.
@@ -523,6 +507,11 @@ fn b_06b_abandon_dead_quorum_unblocks_change() {
         IntentTerminalResolution::AbandonedByUser {
             resolved_at_ms: now_ms
         }
+    );
+    assert!(
+        !app.with_wallet(|w| w.has_pending_parent_l2_intent(&change_lid))
+            .unwrap(),
+        "B4: abandoned dead-quorum intent must clear pending parent L2 hint on change"
     );
     app.create_transfer_bundle_with_l2_intents(
         MultiTransferRequest::new(

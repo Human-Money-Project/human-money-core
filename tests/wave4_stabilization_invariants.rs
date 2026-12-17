@@ -387,6 +387,7 @@ fn transfer_anchored_to_bob(
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             &stds_map(),
             None,
@@ -956,6 +957,7 @@ fn w4_03a_same_device_restore_merges_monotone_sibling_facts() {
             use_privacy_mode: None,
             wot_sync_json: None,
             contact_card_json: None,
+            allow_known_offender_recipient: false,
         },
         &stds,
         None,
@@ -1234,16 +1236,14 @@ fn w4_06_rejects_future_incoming_manifest_while_cached_survives_backward_clock()
         .unwrap_err();
     assert!(matches!(
         err,
-        Error::Validation(ValidationError::SecurityViolation(ref m))
-            if m.contains("too far in the future")
+        Error::Validation(ValidationError::FutureTimestampRejected { .. })
     ));
     let prop_err = app
         .update_l2_anchor_manifest(future_manifest.clone(), Some(pw))
         .unwrap_err();
     assert!(matches!(
         prop_err,
-        Error::Validation(ValidationError::SecurityViolation(ref m))
-            if m.contains("too far in the future")
+        Error::Validation(ValidationError::FutureTimestampRejected { .. })
     ));
 
     let now_s = u64::try_from(Utc::now().timestamp()).unwrap();
@@ -1958,6 +1958,7 @@ fn w4_15_build_ephemeral_l2_send_intent_rejects_short_manifest_retention() {
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             &stds_map(),
             None,

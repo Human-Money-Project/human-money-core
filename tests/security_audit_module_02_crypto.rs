@@ -1067,6 +1067,7 @@ mod security_audit_module_02 {
             use_privacy_mode: None,
             wot_sync_json: None,
             contact_card_json: None,
+            allow_known_offender_recipient: false,
         };
         let result = alice
             .create_transfer_bundle(request, &standards_map, None, Some(PASSWORD))
@@ -1119,11 +1120,12 @@ mod security_audit_module_02 {
             .try_into()
             .unwrap();
         let encrypted_timestamp = encrypt_transaction_timestamp(&stripped).unwrap();
-        let created_at_ms =
-            human_money_core::services::utils::parse_timestamp_ms(&stripped.t_time).unwrap();
+        let l2_vid = extract_layer2_voucher_id(&voucher).unwrap();
+        let hop_binding =
+            human_money_core::services::l2_gateway::calculate_voucher_hop_binding(&l2_vid, &ds_tag);
 
         let payload_hash = calculate_l2_payload_hash_raw(
-            &extract_layer2_voucher_id(&voucher).unwrap(),
+            &hop_binding,
             &ds_tag,
             &t_id_bytes,
             &eph_bytes,
@@ -1133,7 +1135,6 @@ mod security_audit_module_02 {
             "",
             "",
             encrypted_timestamp,
-            created_at_ms,
             stripped.deletable_at.as_deref(),
             &privacy_guard_commitment(stripped.privacy_guard.as_deref()),
             voucher.non_redeemable_test_voucher,
@@ -1472,8 +1473,17 @@ mod security_audit_module_02 {
 
         let voucher_a_hex = hex::encode([0xA1u8; 32]);
         let voucher_b_hex = hex::encode([0xB2u8; 32]);
-        let payload_hash = calculate_l2_payload_hash_raw(
+        let hop_bind_str = human_money_core::services::l2_gateway::calculate_voucher_hop_binding(
             &voucher_a_hex,
+            &ds_tag_str,
+        );
+        let hop_bind_bytes =
+            human_money_core::services::l2_gateway::calculate_voucher_hop_binding_bytes(
+                &voucher_a_hex,
+                &ds_tag_str,
+            );
+        let payload_hash = calculate_l2_payload_hash_raw(
+            &hop_bind_str,
             &ds_tag_str,
             &t_id_bytes,
             &spender_pk,
@@ -1483,7 +1493,6 @@ mod security_audit_module_02 {
             &trap.sigma_z_x,
             &trap.sigma_z_h,
             encrypted_timestamp,
-            0,
             None,
             "",
             false,
@@ -1499,7 +1508,7 @@ mod security_audit_module_02 {
         let pt = HopPlaintextPayload {
             is_genesis: false,
             non_redeemable_test_voucher: false,
-            l2_voucher_id: [0xA1u8; 32],
+            voucher_hop_binding: hop_bind_bytes,
             commitment_c: commitment_c_bytes,
             trap_p: trap_p_bytes,
             sigma_c: sigma_c_bytes,
@@ -1507,7 +1516,6 @@ mod security_audit_module_02 {
             sigma_z_h: sigma_z_h_bytes,
             privacy_guard_hash: None,
             encrypted_timestamp,
-            created_at_ms: 0,
             deletable_at_ms: None,
             layer2_signature: l2_signature,
         };
@@ -1586,11 +1594,20 @@ mod security_audit_module_02 {
             false,
         )
         .expect_err("transplanted LockEntry must fail for foreign voucher");
+        let ds_tag_b58 = bs58::encode(&ds_tag_bytes).into_string();
+        let expected_found = human_money_core::services::l2_gateway::calculate_voucher_hop_binding(
+            &voucher_a_hex,
+            &ds_tag_b58,
+        );
+        let expected_target = human_money_core::services::l2_gateway::calculate_voucher_hop_binding(
+            &voucher_b_hex,
+            &ds_tag_b58,
+        );
         assert!(
             matches!(
                 err,
                 VoucherCoreError::Validation(ValidationError::VoucherIdMixup { ref found, ref expected })
-                    if found == &voucher_a_hex && expected == &voucher_b_hex
+                    if found == &expected_found && expected == &expected_target
             ),
             "expected ValidationError::VoucherIdMixup, got {err:?}"
         );

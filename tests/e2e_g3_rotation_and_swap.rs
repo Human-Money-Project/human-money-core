@@ -110,6 +110,7 @@ fn make_transfer_bundle(
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             standards,
             None,

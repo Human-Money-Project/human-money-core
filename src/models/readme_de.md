@@ -74,9 +74,9 @@ Um einen Double-Spend global zu erkennen, muss ein Server wissen, ob ein Sender 
       pub sigma_c: String,              // Base58, 32 Byte, Sigma Fiat-Shamir Challenge c
       pub sigma_z_x: String,            // Base58, 32 Byte, Sigma Antwort z_x
       pub sigma_z_h: String,            // Base58, 32 Byte, Sigma Antwort z_h
-      pub layer2_voucher_id: String,    // Hex für Spends, "none" für Genesis
+      pub voucher_hop_binding: String,  // Base58 pro-Hop-Bindung oder "none" für Genesis
       pub privacy_guard_hash: String,   // Base58 SHA3-256 des Guards oder ""
-      pub created_at_ms: u64,
+      pub non_redeemable_test_voucher: bool, // Kryptografische Trennung Test vs. Live
   }
   ```
 
@@ -122,15 +122,16 @@ Neben der optionalen Online-Absicherung über Layer-2-Sync-Locks ermöglicht die
 
 ### 1. Quelle („Online schaltet Gossip stumm“) & Speicher-Budget
 - **Eigene Offline-Tipps (`local_tips`, max. `20`):** Aufgenommen werden ausschließlich Live-Schritte ohne Online-Grün (alle Schritte reiner Offline-Gutscheine mit $N = 0$ sowie im Funkloch gelb/offline angenommene Schritte bei $N \ge 1$, die bei späterem Online-Grün wieder entfernt werden). Genesis-Schritte (`depth = 0`) und Test-Gutscheine (`is_test = true`) landen nie im Gossip.
-- **Fremde Live-Spuren (`foreign_traces`, max. `2.000`):** Einheitlicher Ringpuffer mit unteilbarem Schlüssel `ForkKey { ds_tag, sender_ephemeral_pub, commitment_c, is_test }` (genau `1` Eintrag pro `ForkKey`, Zufalls-Verdrängung bei vollem Cache).
-- **Getrennter Zeugen-Speicher (`WitnessProofStore` im `DeviceState`):** Bewiesene fremde Betrugsbeweise (`did:key`) liegen lokal verschlüsselt im `DeviceState` (überlebt „Cache leeren“, max. `100` Einträge, max. `1` Eintrag pro Täter-DID, FIFO) — strikt getrennt von eigenen Opfer-Beweisen (`Sealed`).
+- **Fremde Live-Spuren (`foreign_traces`, max. `2.000`, `MAX_FOREIGN_TRACES_PER_SENDER = 64` FIFO pro Absender):** Einheitlicher Ringpuffer mit unteilbarem Schlüssel `ForkKey { ds_tag, sender_ephemeral_pub, commitment_c, is_test }` (genau `1` Eintrag pro `ForkKey`, Zufalls-Verdrängung bei vollem Cache).
+- **Getrennter Zeugen-Speicher (`WitnessProofStore` im `DeviceState`):** Bewiesene fremde Betrugsbeweise (`did:key`) sowie fremde Versöhnungen (`ResolutionEndorsement`, strikt nach Law 1 außerhalb des Backups) liegen lokal verschlüsselt im `DeviceState` (überlebt „Cache leeren“, max. `512` Einträge, max. `5` pro Täter-DID, Verdrängungsschutz für lokal bekannte Kontakte).
+- **Fremde Vorgeschichte (`known_fingerprints.local_history` im `Sealed`-Backup):** Fest gedeckelt auf `MAX_LOCAL_HISTORY_FINGERPRINTS = 4.096` Einträge (Verdrängung ältester tiefer Fremd-Hops bei Schutz eigener `own_fingerprints` und aktueller Wallet-Referenzen).
 
 ### 2. Versand (Neuheits-Mix)
 - Ist der Gossip-Topf leer, beträgt der Anhang `0` Bytes.
 - Andernfalls enthält jede ausgehende Zahlung maximal **`8` Live-Spuren** (`3` frische eigene Offline-Tipps + `3` zufällige aus den neuesten `~50` fremden + `2` zufällige aus dem gesamten Cache, ohne eigene Tags des aktuellen Bündels) sowie maximal **`1` bereits bewiesenes Live-Betrugspaar**.
 
 ### 3. Ingress-Gates & Validierung
-- **V5 SST Authentifizierung:** Jede fremde Spur wird vor Aufnahme vollständig auf gültige `HMC_TX_AUTH_V5`-Signatur, gültigen SST-V5-Sigma-Beweis und Spend-Typ (`commitment_c != "none"`) geprüft; pro *gültig angenommener* Zahlung werden höchstens `8` fremde Live-Spuren und `1` Betrugspaar übernommen.
+- **V5 SST Authentifizierung:** Jede fremde Spur wird vor Aufnahme vollständig auf gültige `HMC_TX_AUTH_V5`-Signatur, gültigen SST-V5-Sigma-Beweis und Spend-Typ (`commitment_c != "none"`) geprüft; pro *gültig angenommener* Zahlung werden höchstens `8` fremde Live-Spuren (`<= 64` pro Absender) und **`1` fremder Zeugenbeweis** übernommen.
 - **Wire-Deadline Neutralisierung:** Untrusted Wire-Deadlines werden auf dem Wire neutralisiert (`""`) und lokal einheitlich auf $+180$ Tage gesetzt (`FOREIGN_FINGERPRINT_RETENTION_DAYS`, HMSEC-SA06-15).
 - **Brandmauer zu Online-Grün:** Unbewiesene Gossip-Spuren blockieren niemals ein Online-Grün (`unverifiable_warnings` entfernt) und überschreiben niemals bestätigtes Online-Grün (`l2_finalized_hops`).
 

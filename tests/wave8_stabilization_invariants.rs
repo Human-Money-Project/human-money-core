@@ -508,7 +508,7 @@ fn w8_13c_partial_guarantor_claim_archives_split_and_claim_inside_core() {
     let mut fx = setup_minuto_held_by_bob(base, &clock);
 
     let archive_dir = tempdir().unwrap();
-    let archive = FileVoucherArchive::new_secure(archive_dir.path().to_path_buf(), fx.pw);
+    let archive = FileVoucherArchive::with_key(archive_dir.path().to_path_buf(), [0x42u8; 32]);
     let (claim_res, _) = fx
         .bob
         .create_guarantor_claim_bundle(

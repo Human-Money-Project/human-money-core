@@ -1155,6 +1155,7 @@ mod tests {
                     use_privacy_mode: Some(false),
                     wot_sync_json: None,
                     contact_card_json: None,
+                    allow_known_offender_recipient: false,
                 },
                 &standards,
                 None,
@@ -1222,6 +1223,7 @@ mod tests {
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             &standards,
             None,
@@ -1354,6 +1356,7 @@ mod tests {
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             &standards,
             None,
@@ -1452,6 +1455,7 @@ mod tests {
                     use_privacy_mode: Some(false),
                     wot_sync_json: None,
                     contact_card_json: None,
+                    allow_known_offender_recipient: false,
                 },
                 standards,
                 None,
@@ -1581,35 +1585,14 @@ mod tests {
             .clone()
             .expect("partial guarantor claim intent must track created change local ID");
 
-        // Spending the split change must be blocked while the partial claim L2 intent is pending!
-        let blocked_err = app_bob
-            .create_transfer_bundle_with_l2_intents(
-                crate::wallet::types::MultiTransferRequest {
-                    recipient_id: ACTORS.charlie.identity.user_id.clone(),
-                    sources: vec![crate::wallet::types::SourceTransfer {
-                        local_instance_id: change_id.clone(),
-                        amount_to_send: "20.00".into(),
-                    }],
-                    notes: None,
-                    sender_profile_name: None,
-                    use_privacy_mode: Some(false),
-                    wot_sync_json: None,
-                    contact_card_json: None,
-                },
-                &standards,
-                None,
-                Some("pw"),
-                0,
-            )
-            .unwrap_err();
-        assert!(
-            matches!(
-                blocked_err,
-                Error::Validation(crate::error::ValidationError::SecurityViolation(ref msg))
-                    if msg == "Split change voucher is blocked by unresolved or conflicted parent intent"
-            ),
-            "Expected exact blocked split-change SecurityViolation, got: {blocked_err:?}"
-        );
+        // B4: Split change stays spendable offline while the partial claim L2 intent is unconflicted pending.
+        app_bob
+            .with_wallet(|w| {
+                assert!(w.has_pending_parent_l2_intent(&change_id));
+                w.assert_no_blocking_l2_intent(&change_id)
+            })
+            .unwrap()
+            .expect("B4: pending unconflicted split change must remain spendable offline");
 
         // Server reports ConflictSeen on the split entry (entries[2].slot) with real competing LockEntry!
         let _split_entry = &claim_intent.entries[2];
@@ -1701,6 +1684,7 @@ mod tests {
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             &standards,
             None,
@@ -1716,34 +1700,13 @@ mod tests {
             .expect("split must populate created_change_local_id");
         assert!(intent.terminal_resolution.is_none());
 
-        let blocked_err = app
-            .create_transfer_bundle_with_l2_intents(
-                crate::wallet::types::MultiTransferRequest {
-                    recipient_id: ACTORS.charlie.identity.user_id.clone(),
-                    sources: vec![crate::wallet::types::SourceTransfer {
-                        local_instance_id: change_id.clone(),
-                        amount_to_send: "60.00".into(),
-                    }],
-                    notes: None,
-                    sender_profile_name: None,
-                    use_privacy_mode: Some(false),
-                    wot_sync_json: None,
-                    contact_card_json: None,
-                },
-                &standards,
-                None,
-                Some("pw"),
-                0,
-            )
-            .unwrap_err();
-        assert!(
-            matches!(
-                blocked_err,
-                Error::Validation(crate::error::ValidationError::SecurityViolation(ref msg))
-                    if msg == "Split change voucher is blocked by unresolved or conflicted parent intent"
-            ),
-            "Expected blocked split-change error before FirstWrite receipt, got: {blocked_err:?}"
-        );
+        // B4: Split change stays spendable offline before FirstWrite receipt (UI flag true).
+        app.with_wallet(|w| {
+            assert!(w.has_pending_parent_l2_intent(&change_id));
+            w.assert_no_blocking_l2_intent(&change_id)
+        })
+        .unwrap()
+        .expect("B4: split change must remain spendable offline while parent intent is unconflicted pending");
 
         let entry = intent.entries.last().unwrap().clone();
         let eh = entry.entry_hash().unwrap();
@@ -1786,6 +1749,7 @@ mod tests {
                     use_privacy_mode: Some(false),
                     wot_sync_json: None,
                     contact_card_json: None,
+                    allow_known_offender_recipient: false,
                 },
                 &standards,
                 None,
@@ -1818,6 +1782,7 @@ mod tests {
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             &standards,
             None,

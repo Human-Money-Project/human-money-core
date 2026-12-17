@@ -191,7 +191,6 @@ mod tests {
                 tx.trap_data = Some(trap.clone());
                 let enc_ts =
                     crate::services::conflict_manager::encrypt_transaction_timestamp(&tx).unwrap();
-                let created_ms = crate::services::utils::parse_timestamp_ms(&tx.t_time).unwrap();
                 let payload_hash = crate::services::l2_gateway::calculate_l2_payload_hash_raw(
                     "",
                     &ds_tag,
@@ -203,7 +202,6 @@ mod tests {
                     &trap.sigma_z_x,
                     &trap.sigma_z_h,
                     enc_ts,
-                    created_ms,
                     None,
                     "",
                     false,
@@ -816,13 +814,13 @@ mod tests {
     fn test_gossip_cache_foreign_traces_capped_at_2000_via_random_eviction() {
         let identity = &ACTORS.alice;
         let mut wallet = setup_in_memory_wallet(identity);
-        let header = TransactionBundleHeader {
-            sender_id: "sender".to_string(),
-            ..Default::default()
-        };
 
-        // Feed 2,200 distinct foreign Live traces in batches of 8
+        // Feed 2,200 distinct foreign Live traces across distinct senders (<= 64 per sender)
         for batch in 0..275 {
+            let header = TransactionBundleHeader {
+                sender_id: format!("sender_{}", batch / 4),
+                ..Default::default()
+            };
             let fps: Vec<TransactionFingerprint> = (0..8)
                 .map(|j| {
                     let idx = batch * 8 + j;
@@ -1111,7 +1109,6 @@ mod tests {
         let foreign_fp = TransactionFingerprint {
             t_id: foreign_t_id.clone(),
             encrypted_timestamp: foreign_enc_ts,
-            created_at_ms: 0,
             ds_tag,
             commitment_c: "c".to_string(),
             trap_p: "p".to_string(),
@@ -1121,7 +1118,7 @@ mod tests {
             layer2_signature: "sig".to_string(),
             deletable_at: "2099-01-01T00:00:00Z".to_string(),
             sender_ephemeral_pub: eph_pub,
-            layer2_voucher_id: String::new(),
+            voucher_hop_binding: String::new(),
             privacy_guard_hash: String::new(),
             non_redeemable_test_voucher: false,
         };
@@ -1536,12 +1533,12 @@ mod tests {
     #[test]
     fn test_gossip_cache_deduplicates_replay_without_eviction() {
         let mut wallet = setup_in_memory_wallet(&ACTORS.alice.identity);
-        let header = TransactionBundleHeader {
-            sender_id: "sender".to_string(),
-            ..Default::default()
-        };
-        // Seed 2,000 distinct entries using 250 batches of 8 traces.
+        // Seed 2,000 distinct entries using 250 batches of 8 traces across distinct senders (<= 64 per sender).
         for batch in 0..250 {
+            let header = TransactionBundleHeader {
+                sender_id: format!("sender_{}", batch / 4),
+                ..Default::default()
+            };
             let fps: Vec<TransactionFingerprint> = (0..8)
                 .map(|j| {
                     let idx = batch * 8 + j;
@@ -1565,10 +1562,14 @@ mod tests {
         let existing_fp = wallet.gossip_cache.foreign_traces[0].clone();
 
         // Replay the same fingerprint 400 times -> MUST deduplicate with zero evictions!
+        let replay_header = TransactionBundleHeader {
+            sender_id: "sender_0".to_string(),
+            ..Default::default()
+        };
         let dup_fps = vec![existing_fp; 8];
         for _ in 0..50 {
             wallet
-                .process_received_fingerprints(&header, &[Voucher::default()], &dup_fps, &[])
+                .process_received_fingerprints(&replay_header, &[Voucher::default()], &dup_fps, &[])
                 .unwrap();
         }
         assert_eq!(
@@ -1886,6 +1887,7 @@ mod tests {
                         report_ts: chrono::DateTime<chrono::Utc>,
                         del_at: String| ProofStoreEntry {
             proof: ProofOfDoubleSpend {
+                schema_version: crate::models::conflict::CURRENT_PROOF_SCHEMA_VERSION,
                 proof_id: id.to_string(),
                 offender_id: offender_id.to_string(),
                 fork_point_prev_hash: "fork".to_string(),

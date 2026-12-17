@@ -27,7 +27,6 @@ use human_money_core::services::l2_gateway::{
 use human_money_core::services::trap_manager::{
     extract_sst_v5_identity, generate_sst_v5_proof, verify_sst_v5_proof,
 };
-use human_money_core::services::utils::parse_timestamp_ms;
 use human_money_core::test_utils::{
     ACTORS, MINUTO_STANDARD, REGULAR_TEST_STANDARD, add_voucher_to_wallet, derive_holder_key,
     setup_in_memory_wallet, sign_proof_fingerprints,
@@ -580,7 +579,6 @@ fn test_wallet_gossip_drops_junk_proofs_and_unmasks_valid_conflict() {
             &s_str,
             &s_str,
             100,
-            100,
             None,
             &guard_hash,
             false,
@@ -596,10 +594,9 @@ fn test_wallet_gossip_drops_junk_proofs_and_unmasks_valid_conflict() {
             sigma_z_h: s_str,
             deletable_at: "2099-12-31T23:59:59Z".to_string(),
             encrypted_timestamp: 100,
-            created_at_ms: 100,
             layer2_signature: bs58::encode(sig.to_bytes()).into_string(),
             sender_ephemeral_pub: eph_b58.clone(),
-            layer2_voucher_id: "none".to_string(),
+            voucher_hop_binding: "none".to_string(),
             privacy_guard_hash: guard_hash,
             non_redeemable_test_voucher: false,
         }
@@ -832,9 +829,12 @@ fn test_manipulated_shard_rejected_by_recipient_witness_check() {
         .try_into()
         .unwrap();
     let encrypted_timestamp = encrypt_transaction_timestamp(last_tx).unwrap();
-    let created_at_ms = parse_timestamp_ms(&last_tx.t_time).unwrap();
-    let payload_hash = calculate_l2_payload_hash_raw(
+    let voucher_hop_binding = human_money_core::services::l2_gateway::calculate_voucher_hop_binding(
         &l2_voucher_id,
+        &fake_trap.ds_tag,
+    );
+    let payload_hash = calculate_l2_payload_hash_raw(
+        &voucher_hop_binding,
         &fake_trap.ds_tag,
         &t_id_raw,
         &sender_raw,
@@ -844,7 +844,6 @@ fn test_manipulated_shard_rejected_by_recipient_witness_check() {
         &fake_trap.sigma_z_x,
         &fake_trap.sigma_z_h,
         encrypted_timestamp,
-        created_at_ms,
         last_tx.deletable_at.as_deref(),
         &privacy_guard_commitment(last_tx.privacy_guard.as_deref()),
         is_test_voucher,

@@ -726,6 +726,7 @@ fn signing_request_bundle_rejects_bidi_and_oversized_statement_on_ingress() {
     let mut ok_voucher = base_voucher.clone();
     ok_voucher.signatures[0].statement = Some("Checked identity document".to_string());
     let mut ok_bundle = SigningRequestBundle {
+        schema_version: human_money_core::models::signature::CURRENT_SIGNING_REQUEST_SCHEMA_VERSION,
         voucher: ok_voucher,
         anchor_manifest: None,
         anchor_delegations_json: None,
@@ -735,6 +736,7 @@ fn signing_request_bundle_rejects_bidi_and_oversized_statement_on_ingress() {
     // Malicious BiDi override in pre-attached voucher signature must fail closed on .ask ingress
     base_voucher.signatures[0].statement = Some("safe\u{202E}evil".to_string());
     let mut bidi_bundle = SigningRequestBundle {
+        schema_version: human_money_core::models::signature::CURRENT_SIGNING_REQUEST_SCHEMA_VERSION,
         voucher: base_voucher.clone(),
         anchor_manifest: None,
         anchor_delegations_json: None,
@@ -754,6 +756,7 @@ fn signing_request_bundle_rejects_bidi_and_oversized_statement_on_ingress() {
     // Oversized statement (> MAX_SIGNATURE_STATEMENT_CHARS) must fail closed on .ask ingress
     base_voucher.signatures[0].statement = Some("x".repeat(MAX_SIGNATURE_STATEMENT_CHARS + 1));
     let mut len_bundle = SigningRequestBundle {
+        schema_version: human_money_core::models::signature::CURRENT_SIGNING_REQUEST_SCHEMA_VERSION,
         voucher: base_voucher,
         anchor_manifest: None,
         anchor_delegations_json: None,

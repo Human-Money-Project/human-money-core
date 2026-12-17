@@ -314,10 +314,9 @@ fn audit_00_wildcard_05_gossip_ingress_must_enforce_global_cap() {
                 sigma_z_x: "none".to_string(),
                 sigma_z_h: "none".to_string(),
                 encrypted_timestamp: 1000u128,
-                created_at_ms: 0,
                 sender_ephemeral_pub: bs58::encode([3u8; 32]).into_string(),
                 layer2_signature: bs58::encode([4u8; 64]).into_string(),
-                layer2_voucher_id: "none".to_string(),
+                voucher_hop_binding: "none".to_string(),
                 privacy_guard_hash: "".to_string(),
                 deletable_at: "2099-01-01T00:00:00Z".to_string(),
                 non_redeemable_test_voucher: false,
@@ -334,10 +333,9 @@ fn audit_00_wildcard_05_gossip_ingress_must_enforce_global_cap() {
         sigma_z_x: "none".to_string(),
         sigma_z_h: "none".to_string(),
         encrypted_timestamp: 1000u128,
-        created_at_ms: 0,
         sender_ephemeral_pub: bs58::encode([7u8; 32]).into_string(),
         layer2_signature: bs58::encode([8u8; 64]).into_string(),
-        layer2_voucher_id: "none".to_string(),
+        voucher_hop_binding: "none".to_string(),
         privacy_guard_hash: "".to_string(),
         deletable_at: "2099-01-01T00:00:00Z".to_string(),
         non_redeemable_test_voucher: false,
@@ -944,6 +942,7 @@ fn audit_00_wildcard_35_expired_voucher_spend_must_be_rejected() {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
 
     let spend_result = wallet.execute_multi_transfer_and_bundle(alice, &standards, req, None);
@@ -1047,6 +1046,7 @@ fn audit_00_wildcard_37_tampered_envelope_signature_must_be_rejected() {
     let signing_voucher = Voucher::create(&alice_identity, standard, standard_hash, draft_data)
         .expect("baseline signing draft must be valid");
     let bundle = human_money_core::SigningRequestBundle {
+        schema_version: human_money_core::models::signature::CURRENT_SIGNING_REQUEST_SCHEMA_VERSION,
         voucher: signing_voucher,
         anchor_manifest: None,
         anchor_delegations_json: None,
@@ -1393,7 +1393,6 @@ fn w42_build_signed_proof(
             &trap.sigma_z_x,
             &trap.sigma_z_h,
             1_700_000_000,
-            0,
             None,
             "",
             false,
@@ -1413,7 +1412,6 @@ fn w42_build_signed_proof(
             ds_tag: ds_tag.clone(),
             t_id: tid,
             encrypted_timestamp: 1_700_000_000,
-            created_at_ms: 0,
             layer2_signature: sig,
             sender_ephemeral_pub: eph_b58_owned.clone(),
             deletable_at: "2099-01-01T00:00:00Z".to_string(),
@@ -1422,7 +1420,7 @@ fn w42_build_signed_proof(
             sigma_c: trap.sigma_c,
             sigma_z_x: trap.sigma_z_x,
             sigma_z_h: trap.sigma_z_h,
-            layer2_voucher_id: "none".to_string(),
+            voucher_hop_binding: "none".to_string(),
             privacy_guard_hash: String::new(),
             non_redeemable_test_voucher: false,
         };

@@ -747,7 +747,7 @@ fn w7_08_15b_unresolved_intent_shields_archived_voucher_during_cleanup() {
 fn w7_10_archive_read_queries_do_not_create_missing_root() {
     let dir = TempDir::new().unwrap();
     let missing_root = dir.path().join("never_created_archive");
-    let archive = FileVoucherArchive::new_secure(&missing_root, "archive-pw-10");
+    let archive = FileVoucherArchive::with_key(&missing_root, [0x42u8; 32]);
     let err = archive.get_archived_voucher("nonexistent-vid").unwrap_err();
     assert!(matches!(err, StorageError::NotFound));
     let not_found = archive.find_transaction_by_id("nonexistent-tx").unwrap();

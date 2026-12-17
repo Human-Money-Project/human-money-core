@@ -81,6 +81,9 @@ pub struct TransactionBundleHeader {
     /// Optional profile name of the sender.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_profile_name: Option<String>,
+    /// Maximum `valid_until` across the bundle's vouchers so expired `Received` headers can be pruned safely.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_valid_until: Option<String>,
 }
 
 /// Current canonical schema version for `TransactionBundle` envelopes.
@@ -218,6 +221,12 @@ impl TransactionBundle {
             sender_signature: self.sender_signature.clone(),
             direction,
             sender_profile_name: self.sender_profile_name.clone(),
+            max_valid_until: self
+                .vouchers
+                .iter()
+                .map(|v| v.valid_until.as_str())
+                .max()
+                .map(str::to_string),
         }
     }
 
@@ -620,7 +629,7 @@ mod tests {
             "completed-expired".into(),
             CheckoutPurchase {
                 bundle_hash: [1u8; 32],
-                contexts: vec![dummy_ctx(1_000)],
+                contexts: vec![Some(dummy_ctx(1_000))],
                 expires_at_ms: 500,
                 completed: true,
                 imported_local_instance_ids: vec!["loc-1".into()],
@@ -630,7 +639,7 @@ mod tests {
             "completed-valid".into(),
             CheckoutPurchase {
                 bundle_hash: [2u8; 32],
-                contexts: vec![dummy_ctx(5_000)],
+                contexts: vec![Some(dummy_ctx(5_000))],
                 expires_at_ms: 500,
                 completed: true,
                 imported_local_instance_ids: vec!["loc-2".into()],
@@ -640,7 +649,7 @@ mod tests {
             "pending-expired".into(),
             CheckoutPurchase {
                 bundle_hash: [3u8; 32],
-                contexts: vec![dummy_ctx(5_000)],
+                contexts: vec![Some(dummy_ctx(5_000))],
                 expires_at_ms: 900,
                 completed: false,
                 imported_local_instance_ids: Vec::new(),

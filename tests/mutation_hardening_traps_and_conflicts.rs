@@ -36,9 +36,8 @@ fn sample_base_fingerprint(ds_tag: &str, t_id: &str) -> TransactionFingerprint {
         sigma_c: "sc_val_1".to_string(),
         sigma_z_x: "zx_val_1".to_string(),
         sigma_z_h: "zh_val_1".to_string(),
-        layer2_voucher_id: "voucher_uuid_1".to_string(),
+        voucher_hop_binding: "voucher_uuid_1".to_string(),
         privacy_guard_hash: "guard_commitment_hash_1".to_string(),
-        created_at_ms: 1_700_000_000_000,
         non_redeemable_test_voucher: false,
     }
 }

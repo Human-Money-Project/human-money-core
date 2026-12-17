@@ -423,14 +423,14 @@ mod security_audit_module_01 {
             .try_into()
             .unwrap();
         let eph_pub = eph_key.verifying_key().to_bytes();
-        let l2_vid = if fp.layer2_voucher_id.is_empty() {
+        let hop_binding = if fp.voucher_hop_binding.is_empty() {
             "none".to_string()
         } else {
-            fp.layer2_voucher_id.clone()
+            fp.voucher_hop_binding.clone()
         };
-        fp.layer2_voucher_id = l2_vid.clone();
+        fp.voucher_hop_binding = hop_binding.clone();
         let payload = calculate_l2_payload_hash_raw(
-            &l2_vid,
+            &hop_binding,
             &fp.ds_tag,
             &t_id_32,
             &eph_pub,
@@ -440,7 +440,6 @@ mod security_audit_module_01 {
             &fp.sigma_z_x,
             &fp.sigma_z_h,
             fp.encrypted_timestamp,
-            fp.created_at_ms,
             None,
             &fp.privacy_guard_hash,
             fp.non_redeemable_test_voucher,
@@ -532,6 +531,7 @@ mod security_audit_module_01 {
             use_privacy_mode: None,
             wot_sync_json: None,
             contact_card_json: None,
+            allow_known_offender_recipient: false,
         };
         alice.unlock_session(PASSWORD, 300).unwrap();
         let result = alice
@@ -596,9 +596,8 @@ mod security_audit_module_01 {
             layer2_signature: String::new(),
             deletable_at: "2099-01-01T00:00:00Z".to_string(),
             encrypted_timestamp: xor_key, // decrypts to nanos = 0 -> always wins
-            created_at_ms: 0,
             sender_ephemeral_pub: String::new(),
-            layer2_voucher_id: "none".to_string(),
+            voucher_hop_binding: "none".to_string(),
             privacy_guard_hash: String::new(),
             non_redeemable_test_voucher: false,
         };
@@ -730,6 +729,7 @@ mod security_audit_module_01 {
         let proof_id =
             derive_proof_id(&offender_id, &ds_tag, &shared_eph, &shared_c, false).unwrap();
         let mut proof = ProofOfDoubleSpend {
+            schema_version: human_money_core::models::conflict::CURRENT_PROOF_SCHEMA_VERSION,
             fingerprints: Vec::new(),
             relay_evidence: None,
             proof_id,
@@ -793,8 +793,6 @@ mod security_audit_module_01 {
             let enc_ts =
                 human_money_core::services::conflict_manager::encrypt_transaction_timestamp(&tx)
                     .expect("enc_ts");
-            let created_ms =
-                human_money_core::services::utils::parse_timestamp_ms(&tx.t_time).expect("ts");
             let payload_hash =
                 human_money_core::services::l2_gateway::calculate_l2_payload_hash_raw(
                     "",
@@ -807,7 +805,6 @@ mod security_audit_module_01 {
                     &trap.sigma_z_x,
                     &trap.sigma_z_h,
                     enc_ts,
-                    created_ms,
                     None,
                     "",
                     false,
@@ -832,6 +829,7 @@ mod security_audit_module_01 {
         )
         .unwrap();
         let mut proof = ProofOfDoubleSpend {
+            schema_version: human_money_core::models::conflict::CURRENT_PROOF_SCHEMA_VERSION,
             fingerprints: fps,
             relay_evidence: None,
             proof_id,
@@ -966,6 +964,7 @@ mod security_audit_module_01 {
         )
         .unwrap();
         let mut proof = ProofOfDoubleSpend {
+            schema_version: human_money_core::models::conflict::CURRENT_PROOF_SCHEMA_VERSION,
             fingerprints: human_money_core::test_utils::sign_proof_fingerprints(
                 &mut conflicting,
                 &eph_key,
@@ -1099,6 +1098,7 @@ mod security_audit_module_01 {
         )
         .unwrap();
         let mut ctrl_proof = ProofOfDoubleSpend {
+            schema_version: human_money_core::models::conflict::CURRENT_PROOF_SCHEMA_VERSION,
             relay_evidence: None,
             fingerprints: human_money_core::test_utils::sign_proof_fingerprints(
                 &mut ctrl_txs,
@@ -1229,6 +1229,7 @@ mod security_audit_module_01 {
         )
         .unwrap();
         let mut forged_framing = ProofOfDoubleSpend {
+            schema_version: human_money_core::models::conflict::CURRENT_PROOF_SCHEMA_VERSION,
             fingerprints: human_money_core::test_utils::sign_proof_fingerprints(
                 &mut attack_txs,
                 &atk_eph_sk,
@@ -1337,9 +1338,8 @@ mod security_audit_module_01 {
             layer2_signature: String::new(),
             deletable_at: "2099-01-01T00:00:00Z".to_string(),
             encrypted_timestamp: 0,
-            created_at_ms: 0,
             sender_ephemeral_pub: String::new(),
-            layer2_voucher_id: "none".to_string(),
+            voucher_hop_binding: "none".to_string(),
             privacy_guard_hash: String::new(),
             non_redeemable_test_voucher: false,
         };
@@ -1608,6 +1608,7 @@ mod security_audit_module_01 {
             use_privacy_mode: None,
             wot_sync_json: None,
             contact_card_json: None,
+            allow_known_offender_recipient: false,
         };
         let result = alice
             .create_transfer_bundle(request, standards_map, None, Some(PASSWORD))
@@ -1817,12 +1818,14 @@ mod security_audit_module_01 {
             .try_into()
             .unwrap();
         let enc_ts = encrypt_transaction_timestamp(&tx).unwrap();
-        let created_at_ms =
-            human_money_core::services::utils::parse_timestamp_ms(&tx.t_time).unwrap();
         let trap = tx.trap_data.as_ref().unwrap();
         let l2_voucher_id = extract_layer2_voucher_id(&poisoned).unwrap();
-        let payload_hash = calculate_l2_payload_hash_raw(
+        let hop_binding = human_money_core::services::l2_gateway::calculate_voucher_hop_binding(
             &l2_voucher_id,
+            &trap.ds_tag,
+        );
+        let payload_hash = calculate_l2_payload_hash_raw(
+            &hop_binding,
             &trap.ds_tag,
             &t_id_bytes,
             &eph_bytes,
@@ -1832,7 +1835,6 @@ mod security_audit_module_01 {
             &trap.sigma_z_x,
             &trap.sigma_z_h,
             enc_ts,
-            created_at_ms,
             tx.deletable_at.as_deref(),
             &privacy_guard_commitment(tx.privacy_guard.as_deref()),
             poisoned.non_redeemable_test_voucher,
@@ -1934,6 +1936,7 @@ mod security_audit_module_01 {
             use_privacy_mode: None,
             wot_sync_json: None,
             contact_card_json: None,
+            allow_known_offender_recipient: false,
         };
         let honest = alice
             .create_transfer_bundle(request, &standards_map, None, Some(PASSWORD))
@@ -2071,6 +2074,7 @@ mod security_audit_module_01 {
         )
         .unwrap();
         let mut junk_proof = ProofOfDoubleSpend {
+            schema_version: human_money_core::models::conflict::CURRENT_PROOF_SCHEMA_VERSION,
             fingerprints: human_money_core::test_utils::sign_proof_fingerprints(
                 &mut conflicting_with_junk,
                 &eph_key,
@@ -2128,6 +2132,7 @@ mod security_audit_module_01 {
         )
         .unwrap();
         let mut proof = ProofOfDoubleSpend {
+            schema_version: human_money_core::models::conflict::CURRENT_PROOF_SCHEMA_VERSION,
             fingerprints: human_money_core::test_utils::sign_proof_fingerprints(
                 &mut conflicting_3way,
                 &eph_key,
@@ -2327,7 +2332,6 @@ mod security_audit_module_01 {
             &trap.sigma_z_x,
             &trap.sigma_z_h,
             encrypted_timestamp,
-            0,
             None,
             "",
             false,
@@ -2345,9 +2349,8 @@ mod security_audit_module_01 {
             sender_ephemeral_pub: bs58::encode(eph_pub).into_string(),
             deletable_at: "2099-01-01T00:00:00Z".to_string(),
             encrypted_timestamp,
-            layer2_voucher_id: "none".to_string(),
+            voucher_hop_binding: "none".to_string(),
             privacy_guard_hash: String::new(),
-            created_at_ms: 0,
             non_redeemable_test_voucher: false,
         }
     }
@@ -2467,6 +2470,7 @@ mod security_audit_module_01 {
             use_privacy_mode: None,
             wot_sync_json: None,
             contact_card_json: None,
+            allow_known_offender_recipient: false,
         };
         let result = alice
             .create_transfer_bundle(request, &standards_map, None, Some(PASSWORD))
@@ -2878,7 +2882,7 @@ mod security_audit_module_01 {
             &trap_a,
         );
         fp_a.encrypted_timestamp = 1000;
-        fp_a.layer2_voucher_id = "none".to_string();
+        fp_a.voucher_hop_binding = "none".to_string();
         sign_fp_v5(&mut fp_a, &eph_key_a);
         let mut fp_b_same_c = shard_fp(
             &collision_tag,
@@ -2887,7 +2891,7 @@ mod security_audit_module_01 {
             &trap_b_same_c,
         );
         fp_b_same_c.encrypted_timestamp = 2000;
-        fp_b_same_c.layer2_voucher_id = "none".to_string();
+        fp_b_same_c.voucher_hop_binding = "none".to_string();
         sign_fp_v5(&mut fp_b_same_c, &eph_key_a);
         let mut fp_b_diff_c = shard_fp(
             &collision_tag,
@@ -2896,7 +2900,7 @@ mod security_audit_module_01 {
             &trap_b_diff_c,
         );
         fp_b_diff_c.encrypted_timestamp = 3000;
-        fp_b_diff_c.layer2_voucher_id = "none".to_string();
+        fp_b_diff_c.voucher_hop_binding = "none".to_string();
         sign_fp_v5(&mut fp_b_diff_c, &eph_key_b);
 
         let id_witness = witness
@@ -3021,7 +3025,7 @@ mod security_audit_module_01 {
             &trap_a,
         );
         fp_a.encrypted_timestamp = 10;
-        fp_a.layer2_voucher_id = "none".to_string();
+        fp_a.voucher_hop_binding = "none".to_string();
         sign_fp_v5(&mut fp_a, &eph_key_a);
         let mut fp_b = shard_fp(
             &tag,
@@ -3030,7 +3034,7 @@ mod security_audit_module_01 {
             &trap_b,
         );
         fp_b.encrypted_timestamp = 20;
-        fp_b.layer2_voucher_id = "none".to_string();
+        fp_b.voucher_hop_binding = "none".to_string();
         sign_fp_v5(&mut fp_b, &eph_key_a);
         let fps = vec![fp_a, fp_b];
         let id_witness = witness

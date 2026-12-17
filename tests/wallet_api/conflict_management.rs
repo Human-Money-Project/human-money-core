@@ -42,6 +42,7 @@ fn create_mock_proof(offender_id: &str) -> ProofOfDoubleSpend {
     );
 
     ProofOfDoubleSpend {
+        schema_version: human_money_core::models::conflict::CURRENT_PROOF_SCHEMA_VERSION,
         fingerprints: Vec::new(),
         relay_evidence: None,
         proof_id,
@@ -318,7 +319,6 @@ fn test_conflict_override_persistence() {
         let enc_ts =
             human_money_core::services::conflict_manager::encrypt_transaction_timestamp(&tx)
                 .unwrap();
-        let created_ms = human_money_core::services::utils::parse_timestamp_ms(&tx.t_time).unwrap();
         let payload_hash = human_money_core::services::l2_gateway::calculate_l2_payload_hash_raw(
             "",
             &ds_tag,
@@ -330,7 +330,6 @@ fn test_conflict_override_persistence() {
             &trap.sigma_z_x,
             &trap.sigma_z_h,
             enc_ts,
-            created_ms,
             None,
             "",
             false,

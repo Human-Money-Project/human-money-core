@@ -86,6 +86,7 @@ impl Wallet {
         };
 
         let mut bundle = crate::models::signature::SigningRequestBundle {
+            schema_version: crate::models::signature::CURRENT_SIGNING_REQUEST_SCHEMA_VERSION,
             voucher: instance.voucher.clone(),
             anchor_manifest,
             anchor_delegations_json,
@@ -386,7 +387,7 @@ impl Wallet {
             return Err(VoucherCoreError::InvalidPayloadType);
         }
 
-        let signature: DetachedSignature = serde_json::from_slice(&payload)?;
+        let signature = DetachedSignature::from_json_bytes(&payload)?;
         let signature_obj_inner = signature.inner();
 
         // P2-OP-05: Symmetric with open_voucher_signing_request — DetachedSignature envelopes
@@ -1127,7 +1128,7 @@ mod tests {
                 Some(pw),
             )
             .unwrap();
-        let bob_sig: DetachedSignature = serde_json::from_slice(
+        let bob_sig = DetachedSignature::from_json_bytes(
             &crate::models::secure_container::SecureContainer::from_json_bytes(&bob_bundle)
                 .unwrap()
                 .open(Some(&ACTORS.alice.identity), None)

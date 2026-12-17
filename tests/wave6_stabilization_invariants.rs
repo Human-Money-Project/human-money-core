@@ -199,6 +199,7 @@ fn transfer_between_apps(
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             stds,
             None,
@@ -1468,6 +1469,7 @@ fn w6_14f_expired_own_spend_archived_and_import_proof_requires_identity() {
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -1487,6 +1489,7 @@ fn w6_14f_expired_own_spend_archived_and_import_proof_requires_identity() {
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )

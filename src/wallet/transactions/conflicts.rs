@@ -357,13 +357,52 @@ impl Wallet {
         proof_opt: Option<crate::models::conflict::ProofOfDoubleSpend>,
         quarantined_events: &mut Vec<(String, String, crate::models::wallet_event::EventBffData)>,
     ) {
-        self.handle_conflicts_and_quarantine_with_origin(
+        let _ = self.handle_conflicts_and_quarantine_with_origin(
             fingerprints,
             proof_opt,
             None,
             None,
             quarantined_events,
         );
+    }
+
+    pub(crate) fn collect_locally_known_dids(&self) -> std::collections::HashSet<String> {
+        let mut dids = std::collections::HashSet::new();
+        for inst in self.voucher_store.vouchers.values() {
+            if let Some(cid) = inst.voucher.creator_profile.id.as_deref()
+                && !cid.trim().is_empty()
+            {
+                dids.insert(cid.trim().to_string());
+            }
+            for sig in &inst.voucher.signatures {
+                if !sig.signer_id.trim().is_empty() {
+                    dids.insert(sig.signer_id.trim().to_string());
+                }
+            }
+            for tx in &inst.voucher.transactions {
+                if let Some(sid) = tx.sender_id.as_deref()
+                    && !sid.trim().is_empty()
+                {
+                    dids.insert(sid.trim().to_string());
+                }
+                if !tx.recipient_id.trim().is_empty()
+                    && tx.recipient_id != crate::models::voucher::ANONYMOUS_ID
+                {
+                    dids.insert(tx.recipient_id.trim().to_string());
+                }
+            }
+        }
+        for header in self.bundle_meta_store.history.values() {
+            if !header.sender_id.trim().is_empty() {
+                dids.insert(header.sender_id.trim().to_string());
+            }
+            if !header.recipient_id.trim().is_empty()
+                && header.recipient_id != crate::models::voucher::ANONYMOUS_ID
+            {
+                dids.insert(header.recipient_id.trim().to_string());
+            }
+        }
+        dids
     }
 
     pub(in crate::wallet) fn handle_conflicts_and_quarantine_with_origin(
@@ -373,15 +412,16 @@ impl Wallet {
         relayed_via_sender: Option<&str>,
         local_identity: Option<&UserIdentity>,
         quarantined_events: &mut Vec<(String, String, crate::models::wallet_event::EventBffData)>,
-    ) {
+    ) -> bool {
         let is_foreign_witness = relayed_via_sender.is_some();
 
         // Hard firewall (Law 1): purely foreign gossip collisions NEVER mutate local vouchers
         // and NEVER enter the sealed `proof_store`. Verified Live DID proofs go strictly into
-        // the separated `witness_proof_store` (`StorageTier::DeviceState`, cap 100, 1/offender)
-        // and the proven Live pair enters `gossip_cache.proven_live_pairs`.
+        // the separated `witness_proof_store` (`StorageTier::DeviceState`, cap 512, max 1 new/bundle,
+        // protecting locally known issuers/guarantors/counterparties) and proven pairs enter cache.
         if is_foreign_witness {
             let own_user_id = self.profile.user_id.trim();
+            let mut witness_inserted = false;
             if let Some(proof) = proof_opt {
                 let mut pair_fps: Vec<crate::models::conflict::TransactionFingerprint> =
                     fingerprints.to_vec();
@@ -394,7 +434,10 @@ impl Wallet {
                     }
                 }
                 if proof.offender_id.trim() != own_user_id {
-                    let _ = self.witness_proof_store.insert_live_witness(proof);
+                    let protected = self.collect_locally_known_dids();
+                    witness_inserted = self
+                        .witness_proof_store
+                        .insert_live_witness_protecting(proof, &protected);
                 }
                 if pair_fps.len() >= 2 {
                     self.gossip_cache
@@ -404,7 +447,7 @@ impl Wallet {
                 self.gossip_cache
                     .push_proven_live_pair([fingerprints[0].clone(), fingerprints[1].clone()]);
             }
-            return;
+            return witness_inserted;
         }
 
         let gossip_pair = if let Some(proof) = proof_opt {
@@ -478,6 +521,7 @@ impl Wallet {
         if let Some(pair) = gossip_pair {
             self.gossip_cache.push_proven_live_pair(pair);
         }
+        false
     }
 
     fn compute_local_conflict_role(
@@ -1837,6 +1881,7 @@ mod review_pass_unit_tests {
                     use_privacy_mode: Some(false),
                     wot_sync_json: None,
                     contact_card_json: None,
+                    allow_known_offender_recipient: false,
                 },
                 None,
             )

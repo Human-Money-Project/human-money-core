@@ -56,6 +56,7 @@ fn send_first_and_receive(
                 use_privacy_mode,
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -126,6 +127,7 @@ fn test_chained_workflow_strict_public() {
                 use_privacy_mode: Some(true),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -154,6 +156,7 @@ fn test_chained_workflow_strict_public() {
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -202,6 +205,7 @@ fn test_chained_workflow_strict_public() {
                 use_privacy_mode: None,
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -274,6 +278,7 @@ fn test_chained_workflow_strict_private() {
                 use_privacy_mode: None,
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -316,6 +321,7 @@ fn test_chained_workflow_strict_private() {
                 use_privacy_mode: None,
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -353,6 +359,7 @@ fn test_chained_workflow_strict_private() {
                 use_privacy_mode: None,
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )

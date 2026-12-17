@@ -1111,6 +1111,7 @@ pub fn handle_tx(ctx: &CliContext, cmd: TxCommand) -> Result<()> {
                 use_privacy_mode: privacy_mode,
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             };
 
             let has_anchored_source = app

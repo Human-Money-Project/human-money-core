@@ -4,13 +4,51 @@
 
 use super::super::Wallet;
 use super::super::types::CleanupReport;
+use crate::archive::FileVoucherArchive;
 use crate::error::VoucherCoreError;
 use crate::models::conflict::TransactionFingerprint;
+use crate::models::profile::TransactionDirection;
 use crate::services::conflict_manager;
 use crate::wallet::instance::VoucherStatus;
 use chrono::{DateTime, Duration, Utc};
 
+/// Age after which completed (`Archived`) vouchers are offloaded from the hot wallet into cold storage.
+pub const HOT_ARCHIVE_RETENTION_DAYS: i64 = 30;
+/// 75% of the 16 MiB sealed budget; triggers immediate offload of `Archived` vouchers.
+pub const HOT_SCOPE_HIGH_WATERMARK_BYTES: usize = 12 * 1024 * 1024;
+
 impl Wallet {
+    pub(crate) fn collect_protected_local_history_tids(&self) -> std::collections::HashSet<String> {
+        let mut protected = std::collections::HashSet::new();
+        for inst in self.voucher_store.vouchers.values() {
+            if matches!(
+                inst.status,
+                VoucherStatus::Quarantined { .. } | VoucherStatus::PendingReconciliation { .. }
+            ) {
+                for tx in &inst.voucher.transactions {
+                    protected.insert(tx.t_id.clone());
+                }
+            } else {
+                if let Some(init) = inst.voucher.transactions.first() {
+                    protected.insert(init.t_id.clone());
+                }
+                if let Some(tip) = inst.voucher.transactions.last() {
+                    protected.insert(tip.t_id.clone());
+                }
+            }
+        }
+        for intent in self
+            .profile
+            .l2_send_intents
+            .values()
+            .filter(|i| i.terminal_resolution.is_none())
+        {
+            for entry in &intent.entries {
+                protected.insert(bs58::encode(entry.child_lock).into_string());
+            }
+        }
+        protected
+    }
     /// Returns the conservative UTC timestamp for storage/cache purging (`#11`).
     ///
     /// Returns `None` (fail-closed, zero deletions) whenever clock drift was already detected
@@ -63,8 +101,24 @@ impl Wallet {
     /// Performs complete storage cleanup for gossip cache, histories, archive data, and L2 sidecars.
     pub fn run_storage_cleanup(
         &mut self,
+        max_fingerprints_override: Option<usize>,
+        archive_grace_period_years: i64,
+    ) -> Result<CleanupReport, VoucherCoreError> {
+        self.run_storage_cleanup_with_archive(
+            max_fingerprints_override,
+            archive_grace_period_years,
+            None,
+            None,
+        )
+    }
+
+    /// Performs storage cleanup including optional hot-to-cold `FileVoucherArchive` offloading.
+    pub fn run_storage_cleanup_with_archive(
+        &mut self,
         _max_fingerprints_override: Option<usize>,
         archive_grace_period_years: i64,
+        archive: Option<&FileVoucherArchive>,
+        hot_scope_bytes: Option<usize>,
     ) -> Result<CleanupReport, VoucherCoreError> {
         let mut report = CleanupReport::default();
         let Some(now) = self.conservative_cleanup_now() else {
@@ -89,9 +143,17 @@ impl Wallet {
             &grace_period,
         );
 
+        let protected_tids = self.collect_protected_local_history_tids();
+        report.limit_based_fingerprints_removed += conflict_manager::enforce_local_history_cap(
+            &mut self.known_fingerprints,
+            &self.own_fingerprints,
+            &protected_tids,
+            conflict_manager::MAX_LOCAL_HISTORY_FINGERPRINTS,
+        );
+
         // 2. Clean up voucher instances in archive (preserving Archived parents/change referenced by
         // unresolved L2 send intents, #15b).
-        let unresolved_intent_lids: std::collections::HashSet<&str> = self
+        let unresolved_intent_lids: std::collections::HashSet<String> = self
             .profile
             .l2_send_intents
             .values()
@@ -100,6 +162,7 @@ impl Wallet {
                 std::iter::once(intent.local_instance_id.as_str())
                     .chain(intent.created_change_local_id.as_deref())
             })
+            .map(str::to_string)
             .collect();
         let unresolved_intent_tids: std::collections::HashSet<String> = self
             .profile
@@ -113,6 +176,9 @@ impl Wallet {
                     .map(|e| bs58::encode(e.child_lock).into_string())
             })
             .collect();
+        let over_hot_watermark =
+            hot_scope_bytes.is_some_and(|bytes| bytes > HOT_SCOPE_HIGH_WATERMARK_BYTES);
+        let hot_archive_cutoff = now - Duration::days(HOT_ARCHIVE_RETENTION_DAYS);
         let before_vouchers = self.voucher_store.vouchers.len();
         self.voucher_store.vouchers.retain(|_, instance| {
             if !matches!(instance.status, VoucherStatus::Archived) {
@@ -127,21 +193,61 @@ impl Wallet {
             {
                 return true;
             }
-            if let Ok(rounded_eom) = crate::services::conflict_manager::end_of_month_rfc3339(
-                &instance.voucher.valid_until,
-            ) && let Ok(valid_until) = DateTime::parse_from_rfc3339(&rounded_eom)
-            {
-                return match valid_until
-                    .with_timezone(&Utc)
-                    .checked_add_signed(grace_period)
+            let expired_past_grace =
+                if let Ok(rounded_eom) = crate::services::conflict_manager::end_of_month_rfc3339(
+                    &instance.voucher.valid_until,
+                ) && let Ok(valid_until) = DateTime::parse_from_rfc3339(&rounded_eom)
                 {
-                    Some(purge_date) => now < purge_date,
-                    None => true,
+                    valid_until
+                        .with_timezone(&Utc)
+                        .checked_add_signed(grace_period)
+                        .is_some_and(|purge_date| now >= purge_date)
+                } else {
+                    false
                 };
+            if expired_past_grace {
+                return false;
+            }
+            if let Some(arch) = archive {
+                let older_than_hot_retention = instance
+                    .voucher
+                    .transactions
+                    .last()
+                    .and_then(|tx| DateTime::parse_from_rfc3339(&tx.t_time).ok())
+                    .is_some_and(|dt| dt.with_timezone(&Utc) <= hot_archive_cutoff);
+                if (over_hot_watermark || older_than_hot_retention)
+                    && arch.archive_voucher_state(&instance.voucher).is_ok()
+                {
+                    return false;
+                }
             }
             true
         });
         archived_removed += before_vouchers - self.voucher_store.vouchers.len();
+        if let Some(arch) = archive
+            && let Err(err) = arch.purge_expired(now, grace_period)
+        {
+            log::warn!("Cold archive expired-voucher purge failed: {}", err);
+        }
+
+        // 2b. Prune Sent bundle headers after 30 days and Received headers after max_valid_until + grace.
+        let before_bundle_meta = self.bundle_meta_store.history.len();
+        self.bundle_meta_store
+            .history
+            .retain(|_, header| match header.direction {
+                TransactionDirection::Sent => DateTime::parse_from_rfc3339(&header.timestamp)
+                    .ok()
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .is_none_or(|ts| ts > hot_archive_cutoff),
+                TransactionDirection::Received => header
+                    .max_valid_until
+                    .as_deref()
+                    .and_then(|vu| conflict_manager::end_of_month_rfc3339(vu).ok())
+                    .and_then(|eom| DateTime::parse_from_rfc3339(&eom).ok())
+                    .and_then(|dt| dt.with_timezone(&Utc).checked_add_signed(grace_period))
+                    .is_none_or(|purge_date| now < purge_date),
+            });
+        archived_removed += before_bundle_meta - self.bundle_meta_store.history.len();
 
         // 3. Clean up old double-spend proofs (preserving manual `local_override` and proofs
         // still referenced by any unpruned `Quarantined` voucher in `voucher_store`).
@@ -237,6 +343,16 @@ impl Wallet {
         let mut live_t_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
 
         for inst in self.voucher_store.vouchers.values() {
+            if matches!(inst.status, VoucherStatus::Archived)
+                && !unresolved_intent_lids.contains(inst.local_instance_id.as_str())
+                && !inst
+                    .voucher
+                    .transactions
+                    .iter()
+                    .any(|tx| unresolved_intent_tids.contains(&tx.t_id))
+            {
+                continue;
+            }
             if let Some(a) = &inst.voucher.layer2_anchor {
                 live_anchors.insert(hex::encode(a));
             }
@@ -258,7 +374,7 @@ impl Wallet {
             }
         }
         for purchase in self.profile.l2_checkout_purchases.values() {
-            for ctx in &purchase.contexts {
+            for ctx in purchase.contexts.iter().flatten() {
                 live_anchors.insert(hex::encode(ctx.anchor_id));
             }
         }

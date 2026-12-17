@@ -234,6 +234,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     fs::create_dir_all(&c4_dir)?;
 
     let proof = ProofOfDoubleSpend {
+        schema_version: human_money_core::models::conflict::CURRENT_PROOF_SCHEMA_VERSION,
         fingerprints: vec![fp1.clone(), fp2.clone()],
         relay_evidence: None,
         proof_id: "test_proof_id_1234567890".into(),

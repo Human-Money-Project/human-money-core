@@ -32,7 +32,7 @@ use human_money_core::services::l2_gateway::{
 };
 use human_money_core::services::trap_manager::generate_sst_v5_proof;
 use human_money_core::services::utils::{
-    current_unix_timestamp_ms, parse_timestamp_ms, set_mock_time, to_canonical_json,
+    current_unix_timestamp_ms, set_mock_time, to_canonical_json,
 };
 use human_money_core::storage::{AuthMethod, FileStorage};
 use human_money_core::test_utils::{
@@ -370,7 +370,6 @@ fn build_sst_branch(
     tx.t_id = t_id.clone();
     tx.trap_data = Some(trap.clone());
     let enc_ts = encrypt_transaction_timestamp(&tx).unwrap();
-    let created_ms = parse_timestamp_ms(t_time).unwrap();
     let payload_hash = calculate_l2_payload_hash_raw(
         TRAP_NONE_PLACEHOLDER,
         ds_tag,
@@ -382,7 +381,6 @@ fn build_sst_branch(
         &trap.sigma_z_x,
         &trap.sigma_z_h,
         enc_ts,
-        created_ms,
         None,
         &guard,
         is_test,
@@ -400,9 +398,8 @@ fn build_sst_branch(
         sender_ephemeral_pub: eph_pub,
         layer2_signature: sig,
         privacy_guard_hash: guard,
-        layer2_voucher_id: TRAP_NONE_PLACEHOLDER.into(),
+        voucher_hop_binding: TRAP_NONE_PLACEHOLDER.into(),
         encrypted_timestamp: enc_ts,
-        created_at_ms: created_ms,
         deletable_at: "2099-01-01T00:00:00Z".into(),
         non_redeemable_test_voucher: is_test,
     };

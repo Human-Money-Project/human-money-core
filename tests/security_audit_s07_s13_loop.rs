@@ -123,7 +123,7 @@ fn s08_f5_hop_plaintext_to_bytes_enforces_invariants() {
     let mut pt = HopPlaintextPayload {
         is_genesis: false,
         non_redeemable_test_voucher: false,
-        l2_voucher_id: [1u8; 32],
+        voucher_hop_binding: [1u8; 32],
         commitment_c: [0u8; 32],
         trap_p: [2u8; 32],
         sigma_c: [2u8; 32],
@@ -131,7 +131,6 @@ fn s08_f5_hop_plaintext_to_bytes_enforces_invariants() {
         sigma_z_h: [2u8; 32],
         privacy_guard_hash: None,
         encrypted_timestamp: 1,
-        created_at_ms: 2,
         deletable_at_ms: None,
         layer2_signature: [3u8; 64],
     };
@@ -190,7 +189,7 @@ fn s08_f5_hop_plaintext_to_bytes_enforces_invariants() {
     let genesis_pt = HopPlaintextPayload {
         is_genesis: true,
         non_redeemable_test_voucher: false,
-        l2_voucher_id: pt.l2_voucher_id,
+        voucher_hop_binding: pt.voucher_hop_binding,
         commitment_c: [0u8; 32],
         trap_p: [0u8; 32],
         sigma_c: [0u8; 32],
@@ -198,7 +197,6 @@ fn s08_f5_hop_plaintext_to_bytes_enforces_invariants() {
         sigma_z_h: [0u8; 32],
         privacy_guard_hash: None,
         encrypted_timestamp: pt.encrypted_timestamp,
-        created_at_ms: pt.created_at_ms,
         deletable_at_ms: Some(1000),
         layer2_signature: pt.layer2_signature,
     };
@@ -524,6 +522,7 @@ mod s07_s13_open_points_regressions {
                     use_privacy_mode: Some(false),
                     wot_sync_json: None,
                     contact_card_json: None,
+                    allow_known_offender_recipient: false,
                 },
                 &standards,
                 None,
@@ -560,6 +559,7 @@ mod s07_s13_open_points_regressions {
                     use_privacy_mode: Some(false),
                     wot_sync_json: None,
                     contact_card_json: None,
+                    allow_known_offender_recipient: false,
                 },
                 &standards,
                 None,
@@ -606,6 +606,7 @@ mod s07_s13_open_points_regressions {
                     use_privacy_mode: Some(false),
                     wot_sync_json: None,
                     contact_card_json: None,
+                    allow_known_offender_recipient: false,
                 },
                 &standards,
                 None,
@@ -767,6 +768,7 @@ mod s07_s13_open_points_regressions {
                     use_privacy_mode: Some(false),
                     wot_sync_json: None,
                     contact_card_json: None,
+                    allow_known_offender_recipient: false,
                 },
                 &standards,
                 None,
@@ -924,6 +926,7 @@ mod s07_s13_open_points_regressions {
                     use_privacy_mode: Some(false),
                     wot_sync_json: None,
                     contact_card_json: None,
+                    allow_known_offender_recipient: false,
                 },
                 &fx.standards,
                 None,
@@ -955,6 +958,7 @@ mod s07_s13_open_points_regressions {
                     use_privacy_mode: Some(false),
                     wot_sync_json: None,
                     contact_card_json: None,
+                    allow_known_offender_recipient: false,
                 },
                 &fx.standards,
                 None,
@@ -1124,6 +1128,8 @@ mod s07_s13_open_points_regressions {
             let (wallet, _) = svc2.get_unlocked_mut_for_test();
             let mk_entry = |id: &str| ProofStoreEntry {
                 proof: ProofOfDoubleSpend {
+                    schema_version:
+                        human_money_core::models::conflict::CURRENT_PROOF_SCHEMA_VERSION,
                     proof_id: id.into(),
                     offender_id: ACTORS.bob.user_id.clone(),
                     fork_point_prev_hash: "fp".into(),

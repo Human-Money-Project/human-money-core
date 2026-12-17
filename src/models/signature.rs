@@ -248,6 +248,12 @@ pub(crate) fn validate_attached_signature_statement(
     Ok(())
 }
 
+/// Current canonical schema version for `SigningRequestBundle` payloads.
+pub const CURRENT_SIGNING_REQUEST_SCHEMA_VERSION: u32 = 1;
+
+/// Current canonical schema version for `DetachedSignature` payloads.
+pub const CURRENT_DETACHED_SIGNATURE_SCHEMA_VERSION: u32 = 1;
+
 /// Canonical encrypted payload for `PayloadType::VoucherForSigning` (`.ask`) containers.
 ///
 /// Bundles the voucher submitted for co-signing together with optional Layer-2
@@ -257,6 +263,8 @@ pub(crate) fn validate_attached_signature_statement(
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct SigningRequestBundle {
+    /// Wire schema version (`1`).
+    pub schema_version: u32,
     /// The voucher submitted to a guarantor or co-signer.
     pub voucher: Voucher,
     /// Optional verified Layer-2 anchor manifest matching `voucher.layer2_anchor`.
@@ -294,13 +302,18 @@ pub fn normalize_anchor_delegations_json(
 }
 
 impl SigningRequestBundle {
-    /// Deserializes a `SigningRequestBundle` from JSON bytes, surfacing future nested voucher versions.
+    /// Deserializes a `SigningRequestBundle` from JSON bytes, surfacing future bundle or nested voucher versions.
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, VoucherCoreError> {
         crate::services::utils::deserialize_versioned_json(
             bytes,
-            "voucher",
-            crate::models::voucher::CURRENT_VOUCHER_SCHEMA_VERSION,
+            "signing_request_bundle",
+            CURRENT_SIGNING_REQUEST_SCHEMA_VERSION,
             |bundle: &SigningRequestBundle| {
+                crate::services::utils::check_schema_version(
+                    "signing_request_bundle",
+                    bundle.schema_version,
+                    CURRENT_SIGNING_REQUEST_SCHEMA_VERSION,
+                )?;
                 crate::services::utils::check_schema_version(
                     "voucher",
                     bundle.voucher.schema_version,
@@ -359,6 +372,8 @@ impl SigningRequestBundle {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct DetachedSignature {
+    /// Wire schema version (`1`).
+    pub schema_version: u32,
     pub signature: VoucherSignature,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub genesis_tickets: Vec<humoco_proto::GenesisTicket>,
@@ -368,9 +383,26 @@ impl DetachedSignature {
     /// Creates an unsigned/pending `DetachedSignature` wrapping `signature` with no attached tickets.
     pub fn new(signature: VoucherSignature) -> Self {
         Self {
+            schema_version: CURRENT_DETACHED_SIGNATURE_SCHEMA_VERSION,
             signature,
             genesis_tickets: Vec::new(),
         }
+    }
+
+    /// Deserializes a `DetachedSignature` from JSON bytes, surfacing future schema versions.
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, VoucherCoreError> {
+        crate::services::utils::deserialize_versioned_json(
+            bytes,
+            "detached_signature",
+            CURRENT_DETACHED_SIGNATURE_SCHEMA_VERSION,
+            |sig: &DetachedSignature| {
+                crate::services::utils::check_schema_version(
+                    "detached_signature",
+                    sig.schema_version,
+                    CURRENT_DETACHED_SIGNATURE_SCHEMA_VERSION,
+                )
+            },
+        )
     }
 
     /// Attaches bound server `GenesisTicket`s to this `DetachedSignature`.

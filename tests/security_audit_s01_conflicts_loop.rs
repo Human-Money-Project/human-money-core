@@ -25,7 +25,7 @@ use human_money_core::services::l2_gateway::{
 };
 use human_money_core::services::mnemonic::MnemonicLanguage;
 use human_money_core::services::trap_manager::{fingerprints_conflict, generate_sst_v5_proof};
-use human_money_core::services::utils::{parse_timestamp_ms, to_canonical_json};
+use human_money_core::services::utils::to_canonical_json;
 use human_money_core::test_utils::{
     ACTORS, REGULAR_TEST_STANDARD, add_voucher_to_wallet, create_voucher_for_manipulation,
     setup_in_memory_wallet, setup_service_with_profile, sign_proof_fingerprints,
@@ -295,7 +295,7 @@ fn s01_f2_init_fingerprint_cannot_forge_double_spend_proof_or_alias_voucher_id()
 
     let fp_a = create_fingerprint_for_transaction(&voucher.transactions[0], &voucher).unwrap();
     let mut fp_b = fp_a.clone();
-    fp_b.layer2_voucher_id = String::new();
+    fp_b.voucher_hop_binding = String::new();
 
     assert!(
         !verify_fingerprint_signature(&fp_b),
@@ -464,9 +464,12 @@ fn build_canonical_spend_tx(
 
     let t_id_32 = crypto::decode_bs58_fixed::<32>(&tx.t_id, "t_id").unwrap();
     let enc_ts = encrypt_transaction_timestamp(&tx).unwrap();
-    let created_ms = parse_timestamp_ms(&tx.t_time).unwrap();
-    let payload_hash = calculate_l2_payload_hash_raw(
+    let hop_binding = human_money_core::services::l2_gateway::calculate_voucher_hop_binding(
         l2_voucher_id,
+        &ds_tag,
+    );
+    let payload_hash = calculate_l2_payload_hash_raw(
+        &hop_binding,
         &ds_tag,
         &t_id_32,
         &eph_pub,
@@ -476,7 +479,6 @@ fn build_canonical_spend_tx(
         &trap.sigma_z_x,
         &trap.sigma_z_h,
         enc_ts,
-        created_ms,
         None,
         "",
         false,
@@ -774,7 +776,7 @@ fn sign_fp_with_eph_key(
     let eph_pub = eph_key.verifying_key().to_bytes();
     fp.sender_ephemeral_pub = bs58::encode(eph_pub).into_string();
     let digest = calculate_l2_payload_hash_raw(
-        &fp.layer2_voucher_id,
+        &fp.voucher_hop_binding,
         &fp.ds_tag,
         &t_id_32,
         &eph_pub,
@@ -784,7 +786,6 @@ fn sign_fp_with_eph_key(
         &fp.sigma_z_x,
         &fp.sigma_z_h,
         fp.encrypted_timestamp,
-        fp.created_at_ms,
         None,
         &fp.privacy_guard_hash,
         fp.non_redeemable_test_voucher,
@@ -881,7 +882,7 @@ fn s01_f5_quarantine_pairs_propagate_junk_shard_and_fresh_nonce_conflicts() {
         sigma_c: trap_1.sigma_c,
         sigma_z_x: trap_1.sigma_z_x,
         sigma_z_h: trap_1.sigma_z_h,
-        layer2_voucher_id: "none".into(),
+        voucher_hop_binding: "none".into(),
         deletable_at: "2099-01-01T00:00:00Z".into(),
         ..Default::default()
     };
@@ -895,7 +896,7 @@ fn s01_f5_quarantine_pairs_propagate_junk_shard_and_fresh_nonce_conflicts() {
         sigma_c: trap_mismatched.sigma_c,
         sigma_z_x: trap_mismatched.sigma_z_x,
         sigma_z_h: trap_mismatched.sigma_z_h,
-        layer2_voucher_id: "none".into(),
+        voucher_hop_binding: "none".into(),
         deletable_at: "2099-01-01T00:00:00Z".into(),
         ..Default::default()
     };
@@ -922,7 +923,7 @@ fn s01_f5_quarantine_pairs_propagate_junk_shard_and_fresh_nonce_conflicts() {
         sigma_c: trap_2.sigma_c,
         sigma_z_x: trap_2.sigma_z_x,
         sigma_z_h: trap_2.sigma_z_h,
-        layer2_voucher_id: "none".into(),
+        voucher_hop_binding: "none".into(),
         deletable_at: "2099-01-01T00:00:00Z".into(),
         ..Default::default()
     };
@@ -1102,7 +1103,7 @@ fn s01_f5_same_id_trap_equivocation_preserved_across_rebuild_and_dedup() {
         sigma_c: trap_1.sigma_c,
         sigma_z_x: trap_1.sigma_z_x,
         sigma_z_h: trap_1.sigma_z_h,
-        layer2_voucher_id: "none".into(),
+        voucher_hop_binding: "none".into(),
         privacy_guard_hash: "same_guard".into(),
         ..Default::default()
     };
@@ -1116,7 +1117,7 @@ fn s01_f5_same_id_trap_equivocation_preserved_across_rebuild_and_dedup() {
         sigma_c: trap_2.sigma_c,
         sigma_z_x: trap_2.sigma_z_x,
         sigma_z_h: trap_2.sigma_z_h,
-        layer2_voucher_id: "none".into(),
+        voucher_hop_binding: "none".into(),
         privacy_guard_hash: "same_guard".into(),
         ..Default::default()
     };

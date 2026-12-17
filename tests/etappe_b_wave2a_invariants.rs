@@ -1726,7 +1726,8 @@ fn b_18c_self_healing_quarantine_stamps_conflict_tx_id() {
         })
         .unwrap();
     assert!(
-        matches!(healed_status, VoucherStatus::Quarantined { conflict_tx_id: Some(ref tid), .. } if tid == &expected_own_spend_tid),
-        "W8-#11a: self-healing quarantine must stamp conflict_tx_id = Some(fp.t_id) (outgoing tip spend), got {healed_status:?}"
+        matches!(healed_status, VoucherStatus::Archived),
+        "A10: honest stale own-spend self-healing must transition directly to Archived, got {healed_status:?}"
     );
+    let _ = expected_own_spend_tid;
 }

@@ -231,6 +231,7 @@ mod tests {
             use_privacy_mode: Some(true),
             wot_sync_json: None,
             contact_card_json: None,
+            allow_known_offender_recipient: false,
         };
         let bytes = sender
             .create_transfer_bundle(req, standards, None, Some(PASSWORD))

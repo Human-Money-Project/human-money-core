@@ -371,6 +371,7 @@ fn w5_03_05a_foreign_gossip_own_spend_promotes_and_survives_cache_wipe() {
         use_privacy_mode: Some(true),
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
     let res = alice
         .create_transfer_bundle_with_l2_intents(req, &stds_map(), None, Some(pw), 0)
@@ -437,6 +438,7 @@ fn w5_03_05a_foreign_gossip_own_spend_promotes_and_survives_cache_wipe() {
         use_privacy_mode: Some(true),
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
     let dummy_res = bob
         .create_transfer_bundle_with_l2_intents(dummy_req, &stds_map(), None, Some(pw), 0)
@@ -630,6 +632,7 @@ fn w5_04_uncached_reconcile_and_causal_conflict_catch_b1_recipient_hijack() {
         use_privacy_mode: Some(true),
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
     let res = alice
         .create_transfer_bundle_with_l2_intents(req, &stds_map(), None, Some(pw), 0)
@@ -809,6 +812,7 @@ fn w5_06_07a_24h_soak_and_post_ntp_fallback_epoch_guard() {
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             &stds_map(),
             None,
@@ -900,6 +904,7 @@ fn w5_07b_large_forward_drift_blocks_cleanup_and_256_intent_eviction() {
                 use_privacy_mode: Some(true),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             &long_stds,
             None,
@@ -934,6 +939,7 @@ fn w5_08_mismatched_first_write_retained_across_waves_exposes_equivocation() {
             use_privacy_mode: Some(true),
             wot_sync_json: None,
             contact_card_json: None,
+            allow_known_offender_recipient: false,
         },
         &stds_map(),
         None,
@@ -1044,6 +1050,7 @@ fn w5_09_pool2_finality_requires_signed_full_chain_under_trust_policy() {
             use_privacy_mode: Some(true),
             wot_sync_json: None,
             contact_card_json: None,
+            allow_known_offender_recipient: false,
         },
         &stds_map(),
         None,
@@ -1166,14 +1173,16 @@ fn w5_10_12_manifest_gatekeeper_rejects_future_and_foreign_manifests() {
     };
     let aid_fut = fut_m.anchor_id().unwrap();
     let mut bad_bundle = SigningRequestBundle {
+        schema_version: human_money_core::models::signature::CURRENT_SIGNING_REQUEST_SCHEMA_VERSION,
         voucher: mk_init_voucher_and_hop0(aid_fut, &cmig).0,
         anchor_manifest: Some(fut_m),
         anchor_delegations_json: None,
     };
     let s_err = bad_bundle.validate_and_normalize().unwrap_err();
-    assert!(
-        matches!(s_err, Error::Validation(ValidationError::SecurityViolation(ref m)) if m.contains("too far in the future"))
-    );
+    assert!(matches!(
+        s_err,
+        Error::Validation(ValidationError::FutureTimestampRejected { .. })
+    ));
 
     let dir = TempDir::new().unwrap();
     let pw = "pw-w5-12";

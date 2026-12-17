@@ -76,7 +76,7 @@ use human_money_core::services::conflict_manager::{
 use human_money_core::services::crypto;
 use human_money_core::services::l2_gateway;
 use human_money_core::services::trap_manager::generate_sst_v5_proof;
-use human_money_core::services::utils::{self, to_canonical_json};
+use human_money_core::services::utils::to_canonical_json;
 use human_money_core::test_utils::{
     self, ACTORS, REGULAR_TEST_STANDARD, setup_in_memory_wallet, sign_proof_fingerprints,
 };
@@ -113,6 +113,7 @@ fn build_test_proof(
         .unwrap_or("");
     let proof_id = derive_proof_id(offender_id, &ds_tag, eph, comm_c, false).unwrap();
     let mut proof = ProofOfDoubleSpend {
+        schema_version: human_money_core::models::conflict::CURRENT_PROOF_SCHEMA_VERSION,
         fingerprints: Vec::new(),
         relay_evidence: None,
         proof_id,
@@ -458,9 +459,9 @@ fn resign_spend_timestamp(
     );
     let trap = tx.trap_data.as_ref().unwrap();
     let enc_ts = conflict_manager::encrypt_transaction_timestamp(&tx).unwrap();
-    let created_at_ms = utils::parse_timestamp_ms(&tx.t_time).unwrap();
+    let hop_binding = l2_gateway::calculate_voucher_hop_binding(&vid, &trap.ds_tag);
     let l2_hash = l2_gateway::calculate_l2_payload_hash_raw(
-        &vid,
+        &hop_binding,
         &trap.ds_tag,
         &t_id_raw,
         &eph_bytes,
@@ -470,7 +471,6 @@ fn resign_spend_timestamp(
         &trap.sigma_z_x,
         &trap.sigma_z_h,
         enc_ts,
-        created_at_ms,
         None,
         &guard,
         branch.non_redeemable_test_voucher,

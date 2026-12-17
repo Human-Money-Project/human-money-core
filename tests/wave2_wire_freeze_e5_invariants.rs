@@ -550,9 +550,8 @@ fn build_signed_fp(
         sigma_c: trap.sigma_c,
         sigma_z_x: trap.sigma_z_x,
         sigma_z_h: trap.sigma_z_h,
-        layer2_voucher_id: "00".repeat(32),
+        voucher_hop_binding: "00".repeat(32),
         privacy_guard_hash: String::new(),
-        created_at_ms: 1_700_000_000_000,
         non_redeemable_test_voucher,
     };
     sign_fingerprint_with_key(&mut fp, &eph_key);
@@ -631,8 +630,7 @@ fn e5a_calculate_l2_payload_hash_raw_separates_live_and_test_domains() {
     let t_id_bytes = [0x11u8; 32];
     let sender_pub_bytes = [0x22u8; 32];
     let enc_ts = 123_456_789u128;
-    let created_ms = 1_700_000_000_000u64;
-    let l2_vid = "vid-e5a-kat";
+    let hop_binding = "hop-bind-e5a-kat";
     let ds_tag = "ds-e5a-kat";
     let c_str = "c-val";
     let p_str = "p-val";
@@ -643,7 +641,7 @@ fn e5a_calculate_l2_payload_hash_raw_separates_live_and_test_domains() {
     let guard_hash = "pg-e5a-kat";
 
     let digest_live = calculate_l2_payload_hash_raw(
-        l2_vid,
+        hop_binding,
         ds_tag,
         &t_id_bytes,
         &sender_pub_bytes,
@@ -653,13 +651,12 @@ fn e5a_calculate_l2_payload_hash_raw_separates_live_and_test_domains() {
         zx_str,
         zh_str,
         enc_ts,
-        created_ms,
         Some(deletable),
         guard_hash,
         false,
     );
     let digest_test = calculate_l2_payload_hash_raw(
-        l2_vid,
+        hop_binding,
         ds_tag,
         &t_id_bytes,
         &sender_pub_bytes,
@@ -669,7 +666,6 @@ fn e5a_calculate_l2_payload_hash_raw_separates_live_and_test_domains() {
         zx_str,
         zh_str,
         enc_ts,
-        created_ms,
         Some(deletable),
         guard_hash,
         true,
@@ -682,7 +678,7 @@ fn e5a_calculate_l2_payload_hash_raw_separates_live_and_test_domains() {
     assert_eq!(
         digest_test,
         calculate_l2_payload_hash_raw(
-            l2_vid,
+            hop_binding,
             ds_tag,
             &t_id_bytes,
             &sender_pub_bytes,
@@ -692,7 +688,6 @@ fn e5a_calculate_l2_payload_hash_raw_separates_live_and_test_domains() {
             zx_str,
             zh_str,
             enc_ts,
-            created_ms,
             Some(deletable),
             guard_hash,
             true,
@@ -701,10 +696,9 @@ fn e5a_calculate_l2_payload_hash_raw_separates_live_and_test_domains() {
 
     let independent_kat = |domain: &[u8]| -> [u8; 32] {
         let enc_le = enc_ts.to_le_bytes();
-        let ms_le = created_ms.to_le_bytes();
         let slices: &[&[u8]] = &[
             domain,
-            l2_vid.as_bytes(),
+            hop_binding.as_bytes(),
             ds_tag.as_bytes(),
             &t_id_bytes,
             &sender_pub_bytes,
@@ -714,7 +708,6 @@ fn e5a_calculate_l2_payload_hash_raw_separates_live_and_test_domains() {
             zx_str.as_bytes(),
             zh_str.as_bytes(),
             &enc_le,
-            &ms_le,
             deletable.as_bytes(),
             guard_hash.as_bytes(),
         ];
@@ -737,7 +730,7 @@ fn e5a_hop_plaintext_flag_0x04_roundtrip_and_unknown_0x08_rejected() {
     let base = HopPlaintextPayload {
         is_genesis: false,
         non_redeemable_test_voucher: true,
-        l2_voucher_id: [0x10u8; 32],
+        voucher_hop_binding: [0x10u8; 32],
         commitment_c: [0x21u8; 32],
         trap_p: [0x32u8; 32],
         sigma_c: [0x43u8; 32],
@@ -745,7 +738,6 @@ fn e5a_hop_plaintext_flag_0x04_roundtrip_and_unknown_0x08_rejected() {
         sigma_z_h: [0x65u8; 32],
         privacy_guard_hash: None,
         encrypted_timestamp: 9_876_543_210u128,
-        created_at_ms: 1_700_000_000_000u64,
         deletable_at_ms: None,
         layer2_signature: [0x76u8; 64],
     };
@@ -754,7 +746,7 @@ fn e5a_hop_plaintext_flag_0x04_roundtrip_and_unknown_0x08_rejected() {
     assert_ne!(buf_test[0] & 0x04, 0, "flag bit 0x04 must be set for test");
     let decoded_test = HopPlaintextPayload::from_bytes(&buf_test).expect("decode test");
     assert!(decoded_test.non_redeemable_test_voucher);
-    assert_eq!(decoded_test.l2_voucher_id, base.l2_voucher_id);
+    assert_eq!(decoded_test.voucher_hop_binding, base.voucher_hop_binding);
 
     let mut live_pt = base;
     live_pt.non_redeemable_test_voucher = false;
@@ -961,7 +953,6 @@ fn build_synthetic_ephemeral_tx(
     .unwrap();
     let t_id_32 = decode_bs58_fixed::<32>(&tx.t_id, "t_id").unwrap();
     let enc_ts = conflict_manager::encrypt_transaction_timestamp(&tx).unwrap();
-    let created_ms = human_money_core::services::utils::parse_timestamp_ms(&tx.t_time).unwrap();
     let payload_hash = calculate_l2_payload_hash_raw(
         "",
         ds_tag,
@@ -973,7 +964,6 @@ fn build_synthetic_ephemeral_tx(
         &trap.sigma_z_x,
         &trap.sigma_z_h,
         enc_ts,
-        created_ms,
         None,
         &guard_hash,
         for_test,
