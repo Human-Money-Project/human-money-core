@@ -429,6 +429,10 @@ pub enum ValidationError {
     #[error("Invalid geo field: {0}")]
     InvalidGeo(String),
 
+    /// A `PublicProfile.gender` value is not a valid ISO/IEC 5218 code (`"0"`, `"1"`, `"2"`, or `"9"`).
+    #[error("Invalid ISO 5218 gender code: '{0}' (expected \"0\", \"1\", \"2\", or \"9\")")]
+    InvalidGender(String),
+
     /// Per-voucher `required_signatures` violates the standard's allowed roles or signature bounds.
     #[error("Invalid required_signatures configuration: {0}")]
     InvalidRequiredSignatures(String),

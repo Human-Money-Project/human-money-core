@@ -209,6 +209,119 @@ fn test_public_profile_geo_validation_on_voucher_and_detached_signature() {
 }
 
 #[test]
+fn test_public_profile_gender_validation_on_voucher_and_detached_signature() {
+    set_signature_bypass(false);
+    let alice = &ACTORS.alice.identity;
+    let bob = &ACTORS.bob.identity;
+    let (std_def, std_hash) = &*REGULAR_TEST_STANDARD;
+
+    let valid_data = NewVoucherData {
+        validity_duration: Some("P2Y".to_string()),
+        nominal_value: ValueDefinition {
+            amount: "100".to_string(),
+            unit: std_def.immutable.blueprint.unit.clone(),
+            abbreviation: std_def.immutable.blueprint.abbreviation.clone(),
+            description: None,
+        },
+        creator_profile: PublicProfile {
+            id: Some(alice.user_id.clone()),
+            gender: Some("2".to_string()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let valid_v = Voucher::create(alice, std_def, std_hash, valid_data)
+        .expect("valid ISO 5218 creator_profile.gender should succeed");
+    validate_voucher_against_standard(&valid_v, std_def)
+        .expect("valid ISO 5218 gender must pass L1 validation");
+
+    for bad_gender in ["weiblich", "male", "3", ""] {
+        let bad_data = NewVoucherData {
+            validity_duration: Some("P2Y".to_string()),
+            nominal_value: ValueDefinition {
+                amount: "100".to_string(),
+                unit: std_def.immutable.blueprint.unit.clone(),
+                abbreviation: std_def.immutable.blueprint.abbreviation.clone(),
+                description: None,
+            },
+            creator_profile: PublicProfile {
+                id: Some(alice.user_id.clone()),
+                gender: Some(bad_gender.to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let create_err = Voucher::create(alice, std_def, std_hash, bad_data)
+            .expect_err("invalid creator_profile.gender must fail Voucher::create");
+        assert!(
+            matches!(
+                create_err,
+                VoucherCoreError::Validation(ValidationError::InvalidGender(ref g)) if g == bad_gender
+            ),
+            "Expected InvalidGender({bad_gender:?}), got {create_err:?}"
+        );
+
+        let mut tampered_v = valid_v.clone();
+        tampered_v.transactions.clear();
+        tampered_v.signatures.clear();
+        tampered_v.voucher_id.clear();
+        tampered_v.creator_profile.gender = Some(bad_gender.to_string());
+        tampered_v.voucher_id = get_hash(to_canonical_json(&tampered_v).unwrap());
+        let val_err = validate_voucher_structure(&tampered_v, std_def).unwrap_err();
+        assert!(
+            matches!(
+                val_err,
+                VoucherCoreError::Validation(ValidationError::InvalidGender(ref g)) if g == bad_gender
+            ),
+            "Expected strict InvalidGender({bad_gender:?}) from validate_voucher_structure, got {val_err:?}"
+        );
+
+        let mut sig_tampered_v = valid_v.clone();
+        let mut bad_sig = sig_tampered_v.signatures[0].clone();
+        bad_sig.signer_id = bob.user_id.clone();
+        bad_sig.role = "guarantor".to_string();
+        bad_sig.details = Some(PublicProfile {
+            id: Some(bob.user_id.clone()),
+            gender: Some(bad_gender.to_string()),
+            ..Default::default()
+        });
+        sig_tampered_v.signatures.push(bad_sig);
+        let sig_val_err = verify_signatures(&sig_tampered_v, std_def).unwrap_err();
+        assert!(
+            matches!(
+                sig_val_err,
+                VoucherCoreError::Validation(ValidationError::InvalidGender(ref g)) if g == bad_gender
+            ),
+            "Expected strict InvalidGender({bad_gender:?}) from verify_signatures, got {sig_val_err:?}"
+        );
+
+        let detached = DetachedSignature::new(VoucherSignature {
+            role: "guarantor".to_string(),
+            ..Default::default()
+        });
+        let sig_err = detached
+            .complete_and_sign(
+                bob,
+                Some(PublicProfile {
+                    id: Some(bob.user_id.clone()),
+                    gender: Some(bad_gender.to_string()),
+                    ..Default::default()
+                }),
+                &valid_v.voucher_id,
+                &valid_v.transactions[0].t_id,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                sig_err,
+                VoucherCoreError::Validation(ValidationError::InvalidGender(ref g)) if g == bad_gender
+            ),
+            "Expected InvalidGender({bad_gender:?}) on DetachedSignature, got {sig_err:?}"
+        );
+    }
+}
+
+#[test]
 fn test_geo_coarse_cap_radius_tiers_gebesee_symmetry_and_antimeridian_pole_safety() {
     // 1. Coarse-voucher exploit cap: r=300 km <= 0.33, r=80 km <= 0.75, r=5 vs r=20 vs r=25 == 1.00
     let h_macro = compute_geo_proximity(&["51.11:10.93:5".into()], &["51:11:300".into()], 1.0);

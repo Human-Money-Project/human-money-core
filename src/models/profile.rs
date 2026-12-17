@@ -372,6 +372,17 @@ impl PublicProfile {
         crate::services::geo::validate_geo_list(&self.geo)
     }
 
+    /// Validates `gender` against ISO/IEC 5218 (`"0"` = not known, `"1"` = male, `"2"` = female, `"9"` = not applicable).
+    /// `None` is valid; empty strings, surrounding whitespace, or arbitrary text are rejected.
+    pub fn validate_gender(&self) -> Result<(), crate::error::ValidationError> {
+        if let Some(ref g) = self.gender {
+            if !matches!(g.as_str(), "0" | "1" | "2" | "9") {
+                return Err(crate::error::ValidationError::InvalidGender(g.clone()));
+            }
+        }
+        Ok(())
+    }
+
     /// Normalizes a caller-supplied `PublicProfile` for embedding inside a detached
     /// `VoucherSignature`: clears redundant `id`, trims empty strings and empty
     /// addresses, and returns `None` when no meaningful field remains.
@@ -848,6 +859,39 @@ mod tests {
                 .normalized_non_empty()
                 .unwrap_or_else(|| panic!("single-component Address ({label}) must remain Some"));
             assert_eq!(normalized.full_address, *expected, "mismatch for {label}");
+        }
+    }
+
+    #[test]
+    fn validate_gender_accepts_iso_5218_and_none() {
+        use super::PublicProfile;
+        for valid in [None, Some("0"), Some("1"), Some("2"), Some("9")] {
+            let profile = PublicProfile {
+                gender: valid.map(str::to_string),
+                ..Default::default()
+            };
+            assert!(
+                profile.validate_gender().is_ok(),
+                "expected ISO 5218 gender {valid:?} to be valid"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_gender_rejects_non_iso_values() {
+        use super::PublicProfile;
+        for invalid in ["", " ", " 1 ", "weiblich", "male", "female", "3", "99", "x"] {
+            let profile = PublicProfile {
+                gender: Some(invalid.to_string()),
+                ..Default::default()
+            };
+            let err = profile
+                .validate_gender()
+                .expect_err(&format!("expected non-ISO gender {invalid:?} to fail"));
+            assert_eq!(
+                err,
+                crate::error::ValidationError::InvalidGender(invalid.to_string())
+            );
         }
     }
 }

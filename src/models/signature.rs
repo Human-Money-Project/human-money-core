@@ -489,6 +489,7 @@ impl DetachedSignature {
 
         if let Some(ref d) = self.signature.details {
             d.validate_geo()?;
+            d.validate_gender()?;
         }
 
         validate_ticket_committee_bounds(&self.genesis_tickets)?;
@@ -581,6 +582,7 @@ impl DetachedSignature {
             }
             if let Some(ref d) = sig.details {
                 d.validate_geo()?;
+                d.validate_gender()?;
             }
             sig.statement = validate_and_normalize_signature_statement(sig.statement.as_deref())?;
         }
@@ -687,6 +689,7 @@ impl DetachedSignature {
 
         if let Some(ref d) = self.signature.details {
             d.validate_geo()?;
+            d.validate_gender()?;
         }
         validate_attached_signature_statement(self.signature.statement.as_deref())?;
 

@@ -517,6 +517,7 @@ impl Voucher {
             );
         }
         data.creator_profile.validate_geo()?;
+        data.creator_profile.validate_gender()?;
 
         crate::services::voucher_validation::validate_required_signatures_policy(
             &data.required_signatures,

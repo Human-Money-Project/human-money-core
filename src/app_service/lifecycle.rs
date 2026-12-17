@@ -2105,11 +2105,16 @@ impl AppService {
     /// inside a single undo-journaled transaction and seal update.
     pub fn update_public_profile_with_companions(
         &mut self,
-        profile: PublicProfile,
+        mut profile: PublicProfile,
         companion_blobs: Vec<(String, Vec<u8>)>,
         password: Option<&str>,
     ) -> Result<(), AppFacadeError> {
+        profile.gender = profile
+            .gender
+            .map(|g| g.trim().to_string())
+            .filter(|g| !g.is_empty());
         profile.validate_geo().map_err(crate::Error::Validation)?;
+        profile.validate_gender().map_err(crate::Error::Validation)?;
         self.require_access_mode(AccessMode::Full, password)?;
         self.with_transactional_mut(password, |temp_wallet, _, _, _| {
             temp_wallet.profile.first_name = profile.first_name;
@@ -2142,12 +2147,17 @@ impl AppService {
     /// encrypted blobs inside a single undo-journaled transaction and seal update.
     pub fn update_profile_with_coordinates_and_companions(
         &mut self,
-        profile: PublicProfile,
+        mut profile: PublicProfile,
         coordinates: Option<String>,
         companion_blobs: Vec<(String, Vec<u8>)>,
         password: Option<&str>,
     ) -> Result<(), AppFacadeError> {
+        profile.gender = profile
+            .gender
+            .map(|g| g.trim().to_string())
+            .filter(|g| !g.is_empty());
         profile.validate_geo().map_err(crate::Error::Validation)?;
+        profile.validate_gender().map_err(crate::Error::Validation)?;
         self.require_access_mode(AccessMode::Full, password)?;
         self.with_transactional_mut(password, |temp_wallet, _, _, _| {
             temp_wallet.profile.first_name = profile.first_name;

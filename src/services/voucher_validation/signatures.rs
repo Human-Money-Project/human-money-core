@@ -150,6 +150,7 @@ fn validate_attached_signature_entry(
 
     if let Some(ref details) = signature_obj.details {
         details.validate_geo()?;
+        details.validate_gender()?;
     }
     crate::models::signature::validate_attached_signature_statement(
         signature_obj.statement.as_deref(),
@@ -171,6 +172,7 @@ pub(crate) fn verify_signing_request_voucher_integrity(
     super::identity::verify_voucher_hash(voucher)?;
     super::identity::verify_anti_spoofing(voucher)?;
     voucher.creator_profile.validate_geo()?;
+    voucher.creator_profile.validate_gender()?;
 
     let creation_dt = super::chain::parse_rfc3339_instant(
         &voucher.creation_date,
@@ -642,7 +644,7 @@ mod tests {
         custom_rules.insert(
             "require_female".to_string(),
             DynamicRule {
-                expression: "Voucher.signatures.exists(s, s.details.gender == 'Female')"
+                expression: "Voucher.signatures.exists(s, s.details.gender == '2')"
                     .to_string(),
                 message: "A female profile is required.".to_string(),
             },
@@ -650,7 +652,7 @@ mod tests {
         custom_rules.insert(
             "no_males".to_string(),
             DynamicRule {
-                expression: "Voucher.signatures.all(s, s.details.gender != 'Male')".to_string(),
+                expression: "Voucher.signatures.all(s, s.details.gender != '1')".to_string(),
                 message: "Males are not allowed.".to_string(),
             },
         );
@@ -697,7 +699,7 @@ mod tests {
         let voucher = create_test_voucher();
 
         let mut profile = PublicProfile::default();
-        profile.gender = Some("Male".to_string());
+        profile.gender = Some("1".to_string());
 
         let impact =
             evaluate_signature_impact(&voucher, &standard, "guarantor", None, Some(&profile))
@@ -723,7 +725,7 @@ mod tests {
         let voucher = create_test_voucher();
 
         let mut profile = PublicProfile::default();
-        profile.gender = Some("Female".to_string());
+        profile.gender = Some("2".to_string());
         profile.geo = vec!["52.52:13.4:5".to_string()];
 
         let impact =
@@ -751,7 +753,7 @@ mod tests {
         let standard = create_test_standard();
         let voucher = create_test_voucher();
         let profile = PublicProfile {
-            gender: Some("Other".to_string()),
+            gender: Some("9".to_string()),
             geo: vec!["48.14:11.58:20".to_string()],
             ..Default::default()
         };
@@ -777,7 +779,7 @@ mod tests {
 
         // Partial profile: resolves `gender` rule, leaving only `geo` open so hints stay scoped
         let partial_profile = PublicProfile {
-            gender: Some("Female".to_string()),
+            gender: Some("2".to_string()),
             geo: vec!["48.14:11.58:20".to_string()],
             ..Default::default()
         };

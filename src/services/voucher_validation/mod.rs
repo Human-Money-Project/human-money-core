@@ -24,6 +24,7 @@ pub fn validate_voucher_structure_pre_activation<'a>(
     identity::verify_standard_name(voucher, standard)?;
     identity::verify_voucher_hash(voucher)?;
     voucher.creator_profile.validate_geo()?;
+    voucher.creator_profile.validate_gender()?;
     identity::verify_anti_spoofing(voucher)?;
     identity::verify_test_only_policy(voucher, standard)?;
 

@@ -2134,6 +2134,44 @@ signature = "placeholder"
     }
 
     #[test]
+    fn test_update_public_profile_enforces_iso_5218_gender() {
+        let (mut app, _temp_dir) = setup_test_app();
+        let base_profile = app.with_wallet(|w| w.profile.to_public_profile()).unwrap();
+
+        // Valid ISO 5218 codes and whitespace-trimmed empty -> None are accepted
+        for (input, expected) in [
+            (Some("1".to_string()), Some("1")),
+            (Some(" 2 ".to_string()), Some("2")),
+            (Some("9".to_string()), Some("9")),
+            (Some("0".to_string()), Some("0")),
+            (Some("   ".to_string()), None),
+            (None, None),
+        ] {
+            let mut p = base_profile.clone();
+            p.gender = input;
+            app.update_public_profile(p, None).unwrap();
+            assert_eq!(
+                app.with_wallet(|w| w.profile.gender.clone())
+                    .unwrap()
+                    .as_deref(),
+                expected
+            );
+        }
+
+        // Arbitrary text must be rejected with ValidationError::InvalidGender
+        let mut invalid = base_profile;
+        invalid.gender = Some("weiblich".to_string());
+        let err = app.update_public_profile(invalid, None).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::Validation(crate::error::ValidationError::InvalidGender(ref v)) if v == "weiblich"
+            ),
+            "expected InvalidGender('weiblich'), got {err:?}"
+        );
+    }
+
+    #[test]
     fn test_save_blob_rolls_back_on_seal_failure() {
         let (mut app, temp_dir) = setup_test_app();
         app.save_blob(StorageTier::Sealed, "alpha", b"v1", None)
