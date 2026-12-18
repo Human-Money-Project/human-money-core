@@ -11,12 +11,11 @@ use std::collections::BTreeSet;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use humoco_proto::hmnn::{
     BlindSigningState, BlindedClauseResponse, CellGenesis, ClauseCommitmentSet, CommitQc,
-    DelegationCert, HmnnAnchorParams, OnboardingIssuerEntry, OnboardingManifest,
-    OnboardingResponse, RoamingDebitReceipt, RoamingPass, RosterCheckpoint, StampAttachment,
-    StampAuth, StampChallengeRequest, StampChallengeResponse, StampIssueRequest,
+    DelegationCert, HmnnAnchorParams, HmnnErrorBody, OnboardingIssuerEntry, OnboardingManifest,
+    OnboardingResponse, RoamingDebitReceipt, RoamingIssuerCert, RoamingPass, RosterCheckpoint,
+    StampAttachment, StampAuth, StampChallengeRequest, StampChallengeResponse, StampIssueRequest,
     StampIssueResponse, StampPurpose, client_blind_message, client_unblind_stamp,
-    compute_stamp_message, derive_tweaked_pubkey, is_valid_stamp_epoch_month, verify_cell_stamp,
-    verify_roster_chain,
+    compute_stamp_message, derive_tweaked_pubkey, verify_cell_stamp, verify_roster_chain,
 };
 use rand_core::OsRng;
 use serde::{Deserialize, Serialize};
@@ -222,20 +221,13 @@ pub fn verify_onboarding_response(
     if resp.active_roster.network_id != *expected_network_id {
         return Err(hmnn_sec_err("onboarding active_roster network_id mismatch"));
     }
-    if resp.active_roster.epoch_id == 0 {
-        if resp.active_roster != resp.genesis.initial_roster {
-            return Err(hmnn_sec_err(
-                "onboarding epoch-0 active_roster does not match CellGenesis initial_roster",
-            ));
-        }
-    } else {
+    let verified_tip = verify_roster_chain(&resp.genesis.initial_roster, &resp.roster_chain)
+        .map_err(|e| hmnn_sec_err(format!("onboarding roster_chain failed verification: {e}")))?;
+    if verified_tip != resp.active_roster {
         return Err(hmnn_sec_err(
-            "onboarding active_roster epoch_id > 0 requires verified roster_chain from CellGenesis",
+            "onboarding active_roster does not match verified roster_chain tip",
         ));
     }
-    resp.active_roster
-        .verify_self_signed()
-        .map_err(|e| hmnn_sec_err(format!("onboarding active_roster failed verification: {e}")))?;
     if resp.active_roster.roster_valid_until <= now_utc_secs {
         return Err(hmnn_sec_err("onboarding active_roster has already expired"));
     }
@@ -493,23 +485,65 @@ impl HmnnCellAccount {
         out
     }
 
-    /// Synchronizes local pass counters after `409 roaming_seq_mismatch` from a second device.
+    /// Synchronizes local pass counters after `409 roaming_seq_mismatch` from a second device,
+    /// requiring a client-signed `RoamingDebitReceipt` whenever `last_debit_seq > 0`.
     pub fn apply_roaming_seq_resync(
         &mut self,
         pass_id: &[u8; 16],
-        server_last_seq: u32,
-        server_cumulative_spent: u32,
-    ) -> bool {
+        err_body: &HmnnErrorBody,
+        weight_class: u16,
+    ) -> Result<(), VoucherCoreError> {
         let Some(entry) = self
             .roaming_passes
             .iter_mut()
             .find(|p| &p.pass.pass_id == pass_id)
         else {
-            return false;
+            return Err(hmnn_err("unknown roaming pass_id"));
         };
-        entry.last_debit_seq = server_last_seq;
-        entry.last_cumulative_spent = server_cumulative_spent;
-        true
+        let (Some(srv_seq), Some(srv_spent)) =
+            (err_body.last_debit_seq, err_body.last_cumulative_spent)
+        else {
+            return Err(hmnn_sec_err(
+                "409 roaming_seq_mismatch missing sequence or cumulative spent",
+            ));
+        };
+        match &err_body.last_debit_receipt {
+            None => {
+                if srv_seq != 0 || srv_spent != 0 || entry.last_debit_seq != 0 {
+                    return Err(hmnn_sec_err(
+                        "409 roaming_seq_mismatch missing signed last_debit_receipt",
+                    ));
+                }
+            }
+            Some(receipt) => {
+                if srv_seq == 0 {
+                    return Err(hmnn_sec_err(
+                        "409 roaming_seq_mismatch receipt invalid for seq 0",
+                    ));
+                }
+                receipt.verify(&entry.pass).map_err(|e| {
+                    hmnn_sec_err(format!("409 roaming_seq_mismatch invalid receipt: {e}"))
+                })?;
+                if receipt.debit_seq != srv_seq || receipt.cumulative_spent != srv_spent {
+                    return Err(hmnn_sec_err(
+                        "409 roaming_seq_mismatch receipt fields mismatch error body",
+                    ));
+                }
+                if srv_seq <= entry.last_debit_seq || srv_spent < entry.last_cumulative_spent {
+                    return Err(hmnn_sec_err(
+                        "409 roaming_seq_mismatch non-monotonic resync rejected",
+                    ));
+                }
+            }
+        }
+        if srv_spent.saturating_add(u32::from(weight_class)) > entry.pass.max_units {
+            return Err(hmnn_err(
+                "roaming pass remaining units exhausted after resync",
+            ));
+        }
+        entry.last_debit_seq = srv_seq;
+        entry.last_cumulative_spent = srv_spent;
+        Ok(())
     }
 
     /// Switches primary issuer to `new_server_id` when provider `#1` exits permanently (`WP-4.2`).
@@ -552,6 +586,65 @@ pub fn build_stamp_challenge_request(
     }
 }
 
+/// Verifies returned `RoamingPass`es and their origin `RoamingIssuerCert` against the cell's
+/// `root_stamp_pub`, `home_cell_id`, `primary_server_id`, and locally generated ephemeral `holder_pairs`.
+pub fn verify_and_extract_roaming_passes(
+    origin_roam_cert_hex: Option<&str>,
+    passes: &[RoamingPass],
+    holder_pairs: &[([u8; 32], [u8; 32])],
+    root_stamp_pub: &[u8; 32],
+    prev_root_stamp_pub: Option<([u8; 32], u16)>,
+    home_cell_id: &[u8; 32],
+    primary_server_id: u16,
+) -> Result<Vec<StoredRoamingPass>, VoucherCoreError> {
+    if passes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let cert_hex = origin_roam_cert_hex
+        .ok_or_else(|| hmnn_sec_err("roaming_passes returned without origin_roam_cert_hex"))?;
+    let cert_bytes = hex::decode(cert_hex)
+        .map_err(|e| hmnn_sec_err(format!("invalid origin_roam_cert_hex: {e}")))?;
+    let origin_cert = RoamingIssuerCert::from_bytes(&cert_bytes)
+        .map_err(|e| hmnn_sec_err(format!("malformed RoamingIssuerCert: {e}")))?;
+    if origin_cert.issuer_cell_id != *home_cell_id {
+        return Err(hmnn_sec_err(
+            "RoamingIssuerCert issuer_cell_id mismatches home cell",
+        ));
+    }
+    if origin_cert.server_id != primary_server_id {
+        return Err(hmnn_sec_err(
+            "RoamingIssuerCert server_id mismatches primary_server_id",
+        ));
+    }
+    origin_cert
+        .verify_with_roster_or_overlap(root_stamp_pub, prev_root_stamp_pub)
+        .map_err(|e| {
+            hmnn_sec_err(format!(
+                "RoamingIssuerCert failed root_stamp_pub verification: {e}"
+            ))
+        })?;
+
+    let mut out = Vec::with_capacity(passes.len());
+    for pass in passes {
+        pass.verify(&origin_cert)
+            .map_err(|e| hmnn_sec_err(format!("RoamingPass failed origin signature check: {e}")))?;
+        let Some((sk_bytes, _)) = holder_pairs.iter().find(|(_, pk)| *pk == pass.holder_pub) else {
+            return Err(hmnn_sec_err(
+                "RoamingPass holder_pub does not match locally generated holder key",
+            ));
+        };
+        out.push(StoredRoamingPass {
+            origin_roam_cert_hex: cert_hex.to_string(),
+            pass: pass.clone(),
+            holder_sk_bytes: *sk_bytes,
+            last_debit_seq: 0,
+            last_cumulative_spent: 0,
+            voided: false,
+        });
+    }
+    Ok(out)
+}
+
 /// Verifies `DelegationCert` strictly against the cell's `root_stamp_pub` (and optional overlap key)
 /// BEFORE generating Round-2 blinded challenges & debit receipts, preventing wasted quota or
 /// rogue-key blind signing (`WP-4.1`).
@@ -560,6 +653,7 @@ pub fn prepare_blind_stamp_issue_request(
     challenge_resp: &StampChallengeResponse,
     root_stamp_pub: &[u8; 32],
     prev_root_stamp_pub: Option<([u8; 32], u16)>,
+    home_cell_id: &[u8; 32],
     target_cell_id: &[u8; 32],
     bundle_root: &[u8; 32],
     purpose: StampPurpose,
@@ -581,33 +675,21 @@ pub fn prepare_blind_stamp_issue_request(
         .map_err(|e| hmnn_err(format!("invalid delegation_cert hex: {e}")))?;
     let cert = DelegationCert::from_bytes(&cert_bytes)
         .map_err(|e| hmnn_sec_err(format!("malformed DelegationCert: {e}")))?;
-    if cert.issuer_cell_id != *target_cell_id {
-        return Err(hmnn_sec_err(
-            "DelegationCert issuer_cell_id mismatches target cell",
-        ));
-    }
-    if cert.server_id == 0 {
-        return Err(hmnn_sec_err("DelegationCert server_id must be >= 1"));
-    }
-    if !is_valid_stamp_epoch_month(epoch_month, now_utc_secs) {
-        return Err(hmnn_sec_err(
-            "requested epoch_month is outside current/grace UTC stamp window",
-        ));
-    }
-    if epoch_month < cert.valid_from_month || epoch_month > cert.valid_until_month {
-        return Err(hmnn_sec_err(
-            "DelegationCert is not valid for requested epoch_month",
-        ));
-    }
-    let cert_ok = cert.verify_with_root_key(root_stamp_pub).is_ok()
-        || prev_root_stamp_pub.is_some_and(|(prev_pub, until_m)| {
-            cert.valid_until_month <= until_m && cert.verify_with_root_key(&prev_pub).is_ok()
-        });
-    if !cert_ok {
-        return Err(hmnn_sec_err(
-            "DelegationCert failed root_stamp_pub verification before Round 2",
-        ));
-    }
+    cert.verify_for_stamp_request(
+        root_stamp_pub,
+        prev_root_stamp_pub,
+        Some(home_cell_id),
+        target_cell_id,
+        purpose,
+        epoch_month,
+        roaming_ctx.map(|(p, _, _)| p.pass.target_server_id),
+        now_utc_secs,
+    )
+    .map_err(|e| {
+        hmnn_sec_err(format!(
+            "DelegationCert verification failed before Round 2: {e}"
+        ))
+    })?;
 
     let p_attr = derive_tweaked_pubkey(&cert.server_base_pub, purpose, epoch_month, weight_class)
         .map_err(|e| hmnn_sec_err(format!("invalid server_base_pub tweak: {e}")))?;
@@ -1029,6 +1111,7 @@ mod tests {
         let good_resp = OnboardingResponse {
             genesis: genesis.clone(),
             active_roster: r0.clone(),
+            roster_chain: Vec::new(),
             latest_heartbeat: None,
             manifest: Some(manifest.clone()),
         };
@@ -1044,6 +1127,7 @@ mod tests {
         let bad_resp = OnboardingResponse {
             genesis: genesis.clone(),
             active_roster: r0.clone(),
+            roster_chain: Vec::new(),
             latest_heartbeat: None,
             manifest: Some(phish),
         };
@@ -1088,6 +1172,7 @@ mod tests {
         let rogue_resp = OnboardingResponse {
             genesis,
             active_roster: rogue_r0,
+            roster_chain: Vec::new(),
             latest_heartbeat: None,
             manifest: Some(rogue_manifest),
         };
@@ -1184,6 +1269,7 @@ mod tests {
             &root_pub,
             None,
             &cell_id,
+            &cell_id,
             &[0x55; 32],
             StampPurpose::Postage,
             m0,
@@ -1249,6 +1335,7 @@ mod tests {
                 &[0xFF; 32],
                 None,
                 &cell_id,
+                &cell_id,
                 &[0x55; 32],
                 StampPurpose::Postage,
                 m0,
@@ -1276,6 +1363,7 @@ mod tests {
                 &root_pub,
                 None,
                 &cell_id,
+                &cell_id,
                 &[0x55; 32],
                 StampPurpose::Postage,
                 m0 + 1,
@@ -1294,6 +1382,7 @@ mod tests {
                 &chal_resp,
                 &root_pub,
                 None,
+                &cell_id,
                 &cell_id,
                 &[0x55; 32],
                 StampPurpose::Postage,
@@ -1315,6 +1404,7 @@ mod tests {
                 &chal_resp,
                 &rotated_pub,
                 Some((root_pub, m0)),
+                &cell_id,
                 &cell_id,
                 &[0x55; 32],
                 StampPurpose::Postage,
@@ -1558,6 +1648,382 @@ mod tests {
         assert!(matches!(
             bad_chain.outcome,
             L2ProcessingOutcome::Quarantined { .. }
+        ));
+    }
+
+    #[test]
+    fn test_verify_onboarding_epoch_1_chain_and_forged_jump() {
+        let now = 1_795_000_000u64;
+        let gov0 = SigningKey::from_bytes(&[11; 32]);
+        let gov_swap = SigningKey::from_bytes(&[12; 32]);
+        let lock_sk = SigningKey::from_bytes(&[21; 32]);
+        let root_sk = SigningKey::from_bytes(&[31; 32]);
+        let r0_raw = RosterCheckpoint {
+            network_id: [0u8; 32],
+            epoch_id: 0,
+            prev_roster_hash: [0u8; 32],
+            protocol_version: 1,
+            key_suite: 1,
+            cell_mode: CellMode::Active,
+            drain_until_quarter: 0,
+            issued_at: now,
+            roster_valid_until: now + 86_400,
+            notice_published_at: 0,
+            root_stamp_pub: root_sk.verifying_key().to_bytes(),
+            prev_root_stamp_pub: None,
+            min_cert_seq: 1,
+            max_retention_quarters: 44,
+            cell_daily_own_cap: 16_384,
+            cell_global_foreign_cap: 8_192,
+            custom_partner_caps: Vec::new(),
+            revoked_servers: Vec::new(),
+            revoked_roaming_origins: Vec::new(),
+            snapshot_root: [0u8; 32],
+            operators: vec![OperatorEntry {
+                gov_pub: gov0.verifying_key().to_bytes(),
+                lock_pub: lock_sk.verifying_key().to_bytes(),
+                base_url: "https://n1.example".to_string(),
+            }],
+            gov_quorum_sigs: QuorumSigBundle {
+                signer_bitmap: 0,
+                sigs: Vec::new(),
+            },
+        };
+        let genesis =
+            CellGenesis::create_signed(now, [7; 32], "Verein".to_string(), r0_raw, &[&gov0])
+                .unwrap();
+        let net_id = genesis.verify().unwrap();
+        let r0 = genesis.initial_roster.clone();
+
+        // Epoch 1 with 0-day SwapGovKey (notice_published_at == 0)
+        let mut r1 = r0.clone();
+        r1.epoch_id = 1;
+        r1.prev_roster_hash = r0.roster_hash().unwrap();
+        r1.issued_at = now + 60;
+        r1.roster_valid_until = now + 86_460;
+        r1.operators[0].gov_pub = gov_swap.verifying_key().to_bytes();
+        let d1 = r1.roster_hash().unwrap();
+        r1.gov_quorum_sigs =
+            QuorumSigBundle::from_indexed_sigs(1, vec![(0, gov0.sign(&d1).to_bytes())]).unwrap();
+
+        let manifest = OnboardingManifest::create_signed(
+            net_id,
+            1,
+            now,
+            0,
+            "Verein".to_string(),
+            vec![OnboardingIssuerEntry {
+                server_id: 1,
+                issuer_url: "https://i1.example".to_string(),
+                topup_url: None,
+                register_url: None,
+            }],
+            &root_sk,
+        )
+        .unwrap();
+
+        let ok_resp = OnboardingResponse {
+            genesis: genesis.clone(),
+            active_roster: r1.clone(),
+            roster_chain: vec![r0.clone(), r1.clone()],
+            latest_heartbeat: None,
+            manifest: Some(manifest.clone()),
+        };
+        assert_eq!(
+            verify_onboarding_response(&net_id, &ok_resp, now + 60)
+                .unwrap()
+                .active_roster
+                .epoch_id,
+            1
+        );
+
+        // Missing chain for epoch 1 active_roster -> SecurityViolation
+        let missing_chain_resp = OnboardingResponse {
+            genesis,
+            active_roster: r1,
+            roster_chain: Vec::new(),
+            latest_heartbeat: None,
+            manifest: Some(manifest),
+        };
+        assert!(matches!(
+            verify_onboarding_response(&net_id, &missing_chain_resp, now + 60),
+            Err(VoucherCoreError::Validation(
+                ValidationError::SecurityViolation(_)
+            ))
+        ));
+    }
+
+    #[test]
+    fn test_prepare_blind_stamp_cross_cell_postage_vs_create() {
+        let now = 1_795_000_000u64;
+        let m0 = epoch_month_of_utc_secs(now).unwrap();
+        let root_sk = SigningKey::from_bytes(&[91; 32]);
+        let root_pub = root_sk.verifying_key().to_bytes();
+        let home_cell = [0xAA; 32];
+        let target_cell = [0xBB; 32];
+        let base_pub = (Scalar::from(7_777u64) * RISTRETTO_BASEPOINT_POINT)
+            .compress()
+            .to_bytes();
+        let cert =
+            DelegationCert::create_signed(home_cell, 1, 1, m0, m0 + 2, 2_500, base_pub, &root_sk)
+                .unwrap();
+        let chal = StampChallengeResponse {
+            session_id: hex::encode([0x33u8; 16]),
+            commitments: [
+                hex::encode(
+                    (Scalar::from(1u64) * RISTRETTO_BASEPOINT_POINT)
+                        .compress()
+                        .to_bytes(),
+                ),
+                hex::encode(
+                    (Scalar::from(2u64) * RISTRETTO_BASEPOINT_POINT)
+                        .compress()
+                        .to_bytes(),
+                ),
+                hex::encode(
+                    (Scalar::from(3u64) * RISTRETTO_BASEPOINT_POINT)
+                        .compress()
+                        .to_bytes(),
+                ),
+                hex::encode(
+                    (Scalar::from(4u64) * RISTRETTO_BASEPOINT_POINT)
+                        .compress()
+                        .to_bytes(),
+                ),
+            ],
+            delegation_cert: hex::encode(cert.to_bytes().unwrap()),
+        };
+
+        // Cross-cell POSTAGE succeeds
+        let (_, unblind) = prepare_blind_stamp_issue_request(
+            &chal,
+            &root_pub,
+            None,
+            &home_cell,
+            &target_cell,
+            &[0x55; 32],
+            StampPurpose::Postage,
+            m0,
+            16,
+            now,
+            None,
+            Some("tok"),
+        )
+        .unwrap();
+        assert_eq!(unblind.target_cell_id, target_cell);
+
+        // Cross-cell CREATE is blocked
+        assert!(matches!(
+            prepare_blind_stamp_issue_request(
+                &chal,
+                &root_pub,
+                None,
+                &home_cell,
+                &target_cell,
+                &[0x55; 32],
+                StampPurpose::Create,
+                m0,
+                128,
+                now,
+                None,
+                Some("tok"),
+            ),
+            Err(VoucherCoreError::Validation(
+                ValidationError::SecurityViolation(_)
+            ))
+        ));
+    }
+
+    #[test]
+    fn test_roaming_seq_resync_enforces_signed_receipt_and_bounds() {
+        let now = 1_795_000_000u64;
+        let m0 = epoch_month_of_utc_secs(now).unwrap();
+        let root_sk = SigningKey::from_bytes(&[91; 32]);
+        let cell_id = [0xAA; 32];
+        let sp = make_test_roaming_pass(cell_id, m0, &root_sk);
+        let pass_id = sp.pass.pass_id;
+        let holder_sk = sp.holder_signing_key();
+        let mut acct = HmnnCellAccount {
+            network_id: cell_id,
+            cell_name: "Test".to_string(),
+            cell_tier: 1,
+            root_stamp_pub: root_sk.verifying_key().to_bytes(),
+            prev_root_stamp_pub: None,
+            notary_urls: Vec::new(),
+            primary_server_id: 1,
+            issuers: Vec::new(),
+            auth_token: "tok".to_string(),
+            initial_granted_units: 512,
+            total_available_units: 512,
+            escrowed_units: 256,
+            overdraft_debt_units: 0,
+            cert_valid_until_month: m0 + 2,
+            roaming_passes: vec![sp.clone()],
+            pending_retry: None,
+            active_roster: None,
+            joined_at_utc: now,
+            last_quota_refresh_utc: now,
+        };
+
+        let make_err = |seq: u32, spent: u32, receipt: Option<RoamingDebitReceipt>| HmnnErrorBody {
+            error: "roaming_seq_mismatch".to_string(),
+            message: "mismatch".to_string(),
+            retry_after: None,
+            min_entry_hex: None,
+            max_entry_hex: None,
+            last_debit_seq: Some(seq),
+            last_cumulative_spent: Some(spent),
+            remaining_units: Some(256u32.saturating_sub(spent)),
+            last_debit_receipt: receipt,
+        };
+
+        // Unsigned 409 for seq == 0 & spent == 0 allowed iff local seq == 0; non-zero spent rejected
+        acct.apply_roaming_seq_resync(&pass_id, &make_err(0, 0, None), 16)
+            .unwrap();
+        assert!(matches!(
+            acct.apply_roaming_seq_resync(&pass_id, &make_err(0, 16, None), 16),
+            Err(VoucherCoreError::Validation(
+                ValidationError::SecurityViolation(_)
+            ))
+        ));
+        assert!(matches!(
+            acct.apply_roaming_seq_resync(&pass_id, &make_err(1, 16, None), 16),
+            Err(VoucherCoreError::Validation(
+                ValidationError::SecurityViolation(_)
+            ))
+        ));
+
+        // Forged receipt signature & mismatched error-body fields rejected
+        let wrong_sk = SigningKey::from_bytes(&[99; 32]);
+        let bad_rec = RoamingDebitReceipt::create_signed(pass_id, 2, 1, 16, [1; 16], &wrong_sk);
+        assert!(matches!(
+            acct.apply_roaming_seq_resync(&pass_id, &make_err(1, 16, Some(bad_rec)), 16),
+            Err(VoucherCoreError::Validation(
+                ValidationError::SecurityViolation(_)
+            ))
+        ));
+        let mismatch_rec =
+            RoamingDebitReceipt::create_signed(pass_id, 2, 1, 32, [1; 16], &holder_sk);
+        assert!(matches!(
+            acct.apply_roaming_seq_resync(&pass_id, &make_err(1, 16, Some(mismatch_rec)), 16),
+            Err(VoucherCoreError::Validation(
+                ValidationError::SecurityViolation(_)
+            ))
+        ));
+
+        // Valid signed receipt accepted (monotonic spent == previous allowed)
+        let rec2 = RoamingDebitReceipt::create_signed(pass_id, 2, 2, 64, [2; 16], &holder_sk);
+        acct.apply_roaming_seq_resync(&pass_id, &make_err(2, 64, Some(rec2)), 16)
+            .unwrap();
+        assert_eq!(acct.roaming_passes[0].last_debit_seq, 2);
+        assert_eq!(acct.roaming_passes[0].last_cumulative_spent, 64);
+
+        // Unsigned seq=0 rejected once local seq > 0; spent rollback & seq rollback rejected
+        assert!(matches!(
+            acct.apply_roaming_seq_resync(&pass_id, &make_err(0, 0, None), 16),
+            Err(VoucherCoreError::Validation(
+                ValidationError::SecurityViolation(_)
+            ))
+        ));
+        let rec1 = RoamingDebitReceipt::create_signed(pass_id, 2, 1, 16, [3; 16], &holder_sk);
+        assert!(matches!(
+            acct.apply_roaming_seq_resync(&pass_id, &make_err(1, 16, Some(rec1)), 16),
+            Err(VoucherCoreError::Validation(
+                ValidationError::SecurityViolation(_)
+            ))
+        ));
+        let spent_back = RoamingDebitReceipt::create_signed(pass_id, 2, 3, 32, [3; 16], &holder_sk);
+        assert!(matches!(
+            acct.apply_roaming_seq_resync(&pass_id, &make_err(3, 32, Some(spent_back)), 16),
+            Err(VoucherCoreError::Validation(
+                ValidationError::SecurityViolation(_)
+            ))
+        ));
+
+        // Exact max_units boundary (240 + 16 == 256) accepted; overflow (241 + 16 > 256) rejected
+        let rec_exact = RoamingDebitReceipt::create_signed(pass_id, 2, 3, 240, [4; 16], &holder_sk);
+        acct.apply_roaming_seq_resync(&pass_id, &make_err(3, 240, Some(rec_exact)), 16)
+            .unwrap();
+        let rec_over = RoamingDebitReceipt::create_signed(pass_id, 2, 4, 241, [5; 16], &holder_sk);
+        assert!(matches!(
+            acct.apply_roaming_seq_resync(&pass_id, &make_err(4, 241, Some(rec_over)), 16),
+            Err(VoucherCoreError::Validation(
+                ValidationError::InvalidTransaction(_)
+            ))
+        ));
+    }
+
+    #[test]
+    fn test_verify_and_extract_roaming_passes_checks_cert_and_holder() {
+        let now = 1_795_000_000u64;
+        let m0 = epoch_month_of_utc_secs(now).unwrap();
+        let root_sk = SigningKey::from_bytes(&[91; 32]);
+        let root_pub = root_sk.verifying_key().to_bytes();
+        let cell_id = [0xAA; 32];
+        let sp = make_test_roaming_pass(cell_id, m0, &root_sk);
+        let holder_pairs = vec![(sp.holder_sk_bytes, sp.pass.holder_pub)];
+
+        let extracted = verify_and_extract_roaming_passes(
+            Some(&sp.origin_roam_cert_hex),
+            std::slice::from_ref(&sp.pass),
+            &holder_pairs,
+            &root_pub,
+            None,
+            &cell_id,
+            1,
+        )
+        .unwrap();
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(extracted[0].pass, sp.pass);
+
+        // Wrong primary_server_id rejected
+        assert!(matches!(
+            verify_and_extract_roaming_passes(
+                Some(&sp.origin_roam_cert_hex),
+                std::slice::from_ref(&sp.pass),
+                &holder_pairs,
+                &root_pub,
+                None,
+                &cell_id,
+                2,
+            ),
+            Err(VoucherCoreError::Validation(
+                ValidationError::SecurityViolation(_)
+            ))
+        ));
+
+        // Forged pass signature rejected
+        let mut forged_pass = sp.pass.clone();
+        forged_pass.origin_sig[0] ^= 0xFF;
+        assert!(matches!(
+            verify_and_extract_roaming_passes(
+                Some(&sp.origin_roam_cert_hex),
+                &[forged_pass],
+                &holder_pairs,
+                &root_pub,
+                None,
+                &cell_id,
+                1,
+            ),
+            Err(VoucherCoreError::Validation(
+                ValidationError::SecurityViolation(_)
+            ))
+        ));
+
+        // Unmatched holder_pub rejected
+        assert!(matches!(
+            verify_and_extract_roaming_passes(
+                Some(&sp.origin_roam_cert_hex),
+                std::slice::from_ref(&sp.pass),
+                &[([0x11; 32], [0x22; 32])],
+                &root_pub,
+                None,
+                &cell_id,
+                1,
+            ),
+            Err(VoucherCoreError::Validation(
+                ValidationError::SecurityViolation(_)
+            ))
         ));
     }
 }
