@@ -33,6 +33,12 @@ pub enum StandardDefinitionError {
     /// file was re-signed under a foreign key after installation).
     #[error("The standard definition was re-signed by a different issuer than the pinned one (issuer pin violation).")]
     IssuerPinViolation,
+    /// min_transfer_amount is invalid (non-positive, unparseable, or scale exceeds amount_decimal_places).
+    #[error("Invalid min_transfer_amount in standard definition: {0}")]
+    InvalidMinTransferAmount(String),
+    /// Format or bounds error in standard definition fields.
+    #[error("Invalid standard definition format: {0}")]
+    InvalidFormat(String),
 }
 
 /// Defines the various errors that can occur during validation.
@@ -40,6 +46,10 @@ pub enum StandardDefinitionError {
 #[derive(Error, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", content = "payload", rename_all = "camelCase")]
 pub enum ValidationError {
+    /// A critical protocol or security boundary rule was violated (e.g. excessive quarantine pairs).
+    #[error("Security violation: {0}")]
+    SecurityViolation(String),
+
     // --- Data-driven validation errors ---
     /// A quantitative rule was violated (e.g. too many or too few signatures).
     #[error(
@@ -532,6 +542,30 @@ pub enum ValidationError {
     /// L2 server rejected request.
     #[error("L2 server rejected request: {reason}")]
     L2Rejected { reason: String },
+
+    #[error("Hop limit exceeded: depth {depth} exceeds maximum path depth {max}.")]
+    HopLimitExceeded { depth: usize, max: usize },
+
+    #[error("Split forbidden in consolidation zone: depth {depth} exceeds max split depth {max_split_depth}.")]
+    SplitForbiddenInConsolidationZone { depth: usize, max_split_depth: usize },
+
+    #[error("Issuer recirculation forbidden: issuer re-entry at depth {depth} exceeds threshold {threshold}.")]
+    IssuerRecirculationForbidden { depth: usize, threshold: usize },
+
+    #[error("Minimum transfer amount violated: amount {amount} is less than minimum allowed {min_allowed}.")]
+    MinTransferAmountViolated { amount: String, min_allowed: String },
+
+    #[error("Terminal state: Transaction at depth {depth} is forbidden because voucher was already redeemed at depth {redeem_depth}.")]
+    TransactionAfterRedeemForbidden { depth: usize, redeem_depth: usize },
+
+    #[error("Invalid redeem recipient: expected creator '{creator}', found '{recipient}'.")]
+    InvalidRedeemRecipient { recipient: String, creator: String },
+
+    #[error("Consolidation zone: Transaction at depth {depth} (threshold: {threshold}) to creator must be of type 'redeem'.")]
+    RedeemRequiredInConsolidationZone { depth: usize, threshold: usize },
+
+    #[error("Expired issuance: Transfer to creator with valid_until '{valid_until}' (min required: '{min_required}') must be of type 'redeem'.")]
+    RedeemRequiredForExpiredIssuance { valid_until: String, min_required: String },
 }
 
 impl From<GetPubkeyError> for ValidationError {

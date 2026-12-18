@@ -14,6 +14,7 @@
 //!   synchronized.
 
 use serde::{Deserialize, Serialize};
+use ed25519_dalek::{SigningKey, VerifyingKey as EdPublicKey};
 use crate::error::VoucherCoreError;
 use crate::models::profile::UserIdentity;
 use crate::services::crypto::{get_hash, get_pubkey_from_user_id, sign_ed25519, verify_ed25519};
@@ -100,12 +101,24 @@ impl WalletSeal {
         let prev_seal_canonical = to_canonical_json(self)?;
         let prev_hash = get_hash(prev_seal_canonical.as_bytes());
 
+        // SECURITY (AUDIT-00-WILDCARD-22 / CWE-190): checked arithmetic — wrap
+        // at u64::MAX would silently produce nonce 0 without epoch bump,
+        // breaking monotonicity and hash-chain invariants.
+        let next_nonce = self.payload.tx_nonce.checked_add(1).ok_or_else(|| {
+            crate::error::VoucherCoreError::Validation(
+                crate::error::ValidationError::InvalidTransaction(
+                    "Seal tx_nonce overflow: counter at u64::MAX, wallet requires recovery"
+                        .to_string(),
+                ),
+            )
+        })?;
+
         let payload = SealPayload {
             version: self.payload.version,
             user_id: self.payload.user_id.clone(),
             epoch: self.payload.epoch,
             epoch_start_time: self.payload.epoch_start_time.clone(),
-            tx_nonce: self.payload.tx_nonce + 1,
+            tx_nonce: next_nonce,
             prev_seal_hash: prev_hash,
             state_hash: new_state_hash.to_string(),
             timestamp: get_current_timestamp(),
@@ -157,7 +170,9 @@ impl WalletSeal {
         }
 
         // 3. Check instance ID (Cloning Protection)
-        // Exception: If self.payload.instance_id.is_empty() (Legacy Wallet), it is valid.
+        // [INTENTIONAL DESIGN REQUIREMENT: LEGACY WALLET MIGRATION]
+        // An empty `self.payload.instance_id` indicates a legacy wallet created prior to cloning protection.
+        // It is considered valid on first login to allow seamless automatic migration and binding to the new device.
         if !self.payload.instance_id.is_empty() && self.payload.instance_id != local_instance_id {
             return Ok(SealValidationResult::DeviceMismatch {
                 expected: self.payload.instance_id.clone(),
@@ -224,11 +239,20 @@ impl WalletSeal {
     ) -> Result<Self, VoucherCoreError> {
         let now = get_current_timestamp();
 
+        // SECURITY (AUDIT-00-WILDCARD-22 / CWE-190): checked epoch bump — wrap
+        // at u32::MAX would collide with genesis epoch 0.
         let (new_epoch, prev_hash) = match last_known_seal {
             Some(seal) => {
                 let seal_canonical = to_canonical_json(seal)?;
                 let hash = get_hash(seal_canonical.as_bytes());
-                (seal.payload.epoch + 1, hash)
+                let bumped = seal.payload.epoch.checked_add(1).ok_or_else(|| {
+                    crate::error::VoucherCoreError::Validation(
+                        crate::error::ValidationError::InvalidTransaction(
+                            "Seal epoch overflow: counter at u32::MAX".to_string(),
+                        ),
+                    )
+                })?;
+                (bumped, hash)
             }
             None => {
                 // Complete data loss: Start at Epoch 1 with genesis hash
@@ -282,10 +306,17 @@ impl WalletSeal {
         }
 
         // Calculate hash of each other's seal (for chain verification)
-        let local_canonical = to_canonical_json(local).unwrap_or_default();
+        // SECURITY (AUDIT-W5-HARDEN): Fail-closed with ForkDetected on serialization errors
+        let local_canonical = match to_canonical_json(local) {
+            Ok(s) => s,
+            Err(_) => return SealSyncState::ForkDetected,
+        };
         let local_hash = get_hash(local_canonical.as_bytes());
 
-        let remote_canonical = to_canonical_json(remote).unwrap_or_default();
+        let remote_canonical = match to_canonical_json(remote) {
+            Ok(s) => s,
+            Err(_) => return SealSyncState::ForkDetected,
+        };
         let remote_hash = get_hash(remote_canonical.as_bytes());
 
         // Epoch comparison: Different epochs are a fork signal,
@@ -306,30 +337,23 @@ impl WalletSeal {
         }
 
         // Same epoch: Nonce-based comparison with hash chain check
+        // SECURITY (AUDIT-00-WILDCARD-19 / Appendix 02-H2): gap>1 heuristic
+        // removed — nonce gaps >1 without a verifiable hash chain must be
+        // ForkDetected (fail-closed). The heuristic `gap>1 => Newer` bypassed
+        // fork detection for cloned wallets with divergent chains (distance ≥2)
+        // and let rolled-back state masquerade as newer.
         if local.payload.tx_nonce > remote.payload.tx_nonce {
-            // Local is further ahead. Check whether the chain leads back to remote.
-            // For direct succession (nonce + 1), prev_seal_hash == remote_hash must hold.
-            // For larger distances, we only check that the general direction matches.
             if local.payload.tx_nonce == remote.payload.tx_nonce + 1
                 && local.payload.prev_seal_hash == remote_hash
             {
                 return SealSyncState::LocalIsNewer;
             }
-            // For larger distances, the chain cannot be verified directly.
-            // We trust nonce ordering as long as epochs are equal.
-            // For strict security: ForkDetected on unknown prev_hash.
-            if local.payload.tx_nonce > remote.payload.tx_nonce + 1 {
-                // Cannot be directly verified -> LocalIsNewer as heuristic
-                return SealSyncState::LocalIsNewer;
-            }
+            // Gap >1 or mismatched prev_hash => ForkDetected (no heuristic trust)
             SealSyncState::ForkDetected
         } else if remote.payload.tx_nonce > local.payload.tx_nonce {
             if remote.payload.tx_nonce == local.payload.tx_nonce + 1
                 && remote.payload.prev_seal_hash == local_hash
             {
-                return SealSyncState::RemoteIsNewer;
-            }
-            if remote.payload.tx_nonce > local.payload.tx_nonce + 1 {
                 return SealSyncState::RemoteIsNewer;
             }
             SealSyncState::ForkDetected
@@ -471,6 +495,99 @@ pub enum SealValidationResult {
     /// The device ID (instance_id) in the seal does not match the current host.
     /// Indicator of a cloned wallet.
     DeviceMismatch { expected: String, actual: String },
+}
+
+// --- Deterministic Key Derivation & Anchor Tree Functions ---
+
+/// Derives the Layer 2 anchor ID (virtual voucher ID) deterministically from the
+/// master signing key and epoch.
+pub fn derive_l2_anchor_id(identity: &UserIdentity, epoch: u64) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"HMC_ANCHOR_ID_V1");
+    hasher.update(&identity.signing_key.to_bytes());
+    hasher.update(&epoch.to_le_bytes());
+    hex::encode(hasher.finalize().as_bytes())
+}
+
+/// Derives the ephemeral step key pair for an anchor step without storing any keys on disk.
+pub fn derive_anchor_step_key(
+    master_key: &SigningKey,
+    epoch: u64,
+    tx_nonce: u64,
+) -> (SigningKey, EdPublicKey) {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"HMC_ANCHOR_STEP_KEY_V1");
+    hasher.update(&epoch.to_le_bytes());
+    hasher.update(&tx_nonce.to_le_bytes());
+    let k_seed = hasher.finalize();
+    crate::services::crypto::derive_ephemeral_key_pair(
+        master_key,
+        k_seed.as_bytes(),
+        "anchor_step",
+        None,
+    )
+    .expect("HKDF expansion for 32 bytes never fails")
+}
+
+/// Derives the deterministic challenge/DS tag for an anchor step from the previous
+/// seal hash and current transaction nonce.
+pub fn derive_anchor_step_tag(prev_seal_hash: &str, tx_nonce: u64) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"HMC_ANCHOR_STEP_TAG_V1");
+    hasher.update(&(prev_seal_hash.len() as u32).to_le_bytes());
+    hasher.update(prev_seal_hash.as_bytes());
+    hasher.update(&tx_nonce.to_le_bytes());
+    bs58::encode(hasher.finalize().as_bytes()).into_string()
+}
+
+/// Calculates the Merkle root of all active (non-archived) vouchers in the wallet.
+///
+/// Hashes `(voucher_id || current_leaf_hash)` for each non-archived voucher with
+/// length prefixes, sorts them lexicographically, and hashes them with the count.
+pub fn calculate_voucher_merkle_root(
+    vouchers: &std::collections::HashMap<String, crate::models::voucher::VoucherInstance>,
+) -> String {
+    let mut leaf_hashes: Vec<[u8; 32]> = Vec::new();
+    for instance in vouchers.values() {
+        if matches!(instance.status, crate::wallet::instance::VoucherStatus::Archived) {
+            continue;
+        }
+        let voucher_id = &instance.voucher.voucher_id;
+        let leaf_tx_hash = instance
+            .voucher
+            .transactions
+            .last()
+            .map(|t| t.t_id.as_str())
+            .unwrap_or("");
+        let mut h = blake3::Hasher::new();
+        h.update(b"HMC_VOUCHER_LEAF_V1");
+        h.update(&(voucher_id.len() as u32).to_le_bytes());
+        h.update(voucher_id.as_bytes());
+        h.update(&(leaf_tx_hash.len() as u32).to_le_bytes());
+        h.update(leaf_tx_hash.as_bytes());
+        leaf_hashes.push(*h.finalize().as_bytes());
+    }
+
+    leaf_hashes.sort();
+
+    let mut root_hasher = blake3::Hasher::new();
+    let count = leaf_hashes.len() as u64;
+    root_hasher.update(&count.to_le_bytes());
+    for h in leaf_hashes {
+        root_hasher.update(&h);
+    }
+    hex::encode(root_hasher.finalize().as_bytes())
+}
+
+/// Summary report after automated rollback reconciliation against Layer 2 network state.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RollbackReconciliationReport {
+    pub quarantined_voucher_ids: Vec<String>,
+    pub archived_voucher_ids: Vec<String>,
+    pub retained_voucher_ids: Vec<String>,
+    pub new_tx_nonce: u64,
+    pub consolidated_state_hash: String,
+    pub message: String,
 }
 
 #[cfg(test)]

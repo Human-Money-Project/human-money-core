@@ -8,10 +8,12 @@ use crate::error::VoucherCoreError;
 use crate::models::profile::{PublicProfile, UserIdentity};
 use crate::models::voucher_standard_definition::VoucherStandardDefinition;
 use ed25519_dalek::SigningKey;
-use rand::Rng;
+use rand_core::{OsRng, RngCore};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
+
+pub use crate::wallet::instance::VoucherInstance;
 
 /// Helper structure bundling all necessary data for creating a new voucher.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
@@ -34,6 +36,9 @@ pub struct TransactionSecrets {
 
 /// The ID used for anonymous participants in transactions.
 pub const ANONYMOUS_ID: &str = "anonymous";
+
+pub const MAX_PATH_DEPTH: usize = 1024;
+pub const CONSOLIDATION_ZONE_THRESHOLD: usize = 512;
 
 /// Defines the standard to which a voucher belongs.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
@@ -319,6 +324,8 @@ impl ValueDefinition {
 }
 
 impl Voucher {
+    pub fn hop_depth(&self) -> usize { self.transactions.len().saturating_sub(1) }
+
     /// Creates a new `Voucher` using the given identity.
     pub fn create(
         identity: &UserIdentity,
@@ -351,7 +358,8 @@ impl Voucher {
         }
 
         let creation_date_str = crate::services::utils::get_current_timestamp();
-        let nonce_bytes = rand::thread_rng().r#gen::<[u8; 16]>();
+        let mut nonce_bytes = [0u8; 16];
+        OsRng.fill_bytes(&mut nonce_bytes);
         let nonce = bs58::encode(nonce_bytes).into_string();
         let creation_dt = chrono::DateTime::parse_from_rfc3339(&creation_date_str)
             .map_err(|e| crate::Error::Wallet(crate::error::WalletError::InvalidCreationDate { reason: format!("Failed to parse creation date: {}", e) }))?
@@ -508,6 +516,15 @@ impl Voucher {
         let decimal_places = verified_standard.immutable.features.amount_decimal_places as u32;
 
         let initial_amount = Decimal::from_str(&temp_voucher.nominal_value.amount)?;
+        if initial_amount.normalize().scale() > decimal_places {
+            return Err(VoucherCoreError::AmountPrecisionExceeded {
+                allowed: decimal_places,
+                found: initial_amount.normalize().scale(),
+            });
+        }
+        if initial_amount <= Decimal::ZERO {
+            return Err(VoucherCoreError::InvalidNominalValue);
+        }
         init_transaction.amount = format!("{:.1$}", initial_amount, decimal_places as usize);
 
         let creator_prefix = crate::services::crypto::get_prefix_from_user_id(&creator_id);
@@ -583,6 +600,54 @@ impl Voucher {
         Ok(temp_voucher)
     }
 
+    /// Creates a 'redeem' transaction transferring the full spendable balance back to the creator.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_redeem_transaction(
+        &self,
+        standard: &VoucherStandardDefinition,
+        sender_id: &str,
+        sender_permanent_key: &SigningKey,
+        sender_ephemeral_key: &SigningKey,
+        recipient_id: &str,
+        amount_to_send_str: &str,
+        use_privacy_mode: Option<bool>,
+    ) -> Result<(Voucher, TransactionSecrets), VoucherCoreError> {
+        self.create_transaction_internal(
+            standard,
+            sender_id,
+            sender_permanent_key,
+            sender_ephemeral_key,
+            recipient_id,
+            amount_to_send_str,
+            use_privacy_mode,
+            Some("redeem"),
+        )
+    }
+
+    /// Creates a 'transfer' transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_transfer_transaction(
+        &self,
+        standard: &VoucherStandardDefinition,
+        sender_id: &str,
+        sender_permanent_key: &SigningKey,
+        sender_ephemeral_key: &SigningKey,
+        recipient_id: &str,
+        amount_to_send_str: &str,
+        use_privacy_mode: Option<bool>,
+    ) -> Result<(Voucher, TransactionSecrets), VoucherCoreError> {
+        self.create_transaction_internal(
+            standard,
+            sender_id,
+            sender_permanent_key,
+            sender_ephemeral_key,
+            recipient_id,
+            amount_to_send_str,
+            use_privacy_mode,
+            Some("transfer"),
+        )
+    }
+
     /// Creates a new transaction on this voucher.
     #[allow(clippy::too_many_arguments)]
     pub fn create_transaction(
@@ -594,6 +659,30 @@ impl Voucher {
         recipient_id: &str,
         amount_to_send_str: &str,
         use_privacy_mode: Option<bool>,
+    ) -> Result<(Voucher, TransactionSecrets), VoucherCoreError> {
+        self.create_transaction_internal(
+            standard,
+            sender_id,
+            sender_permanent_key,
+            sender_ephemeral_key,
+            recipient_id,
+            amount_to_send_str,
+            use_privacy_mode,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_transaction_internal(
+        &self,
+        standard: &VoucherStandardDefinition,
+        sender_id: &str,
+        sender_permanent_key: &SigningKey,
+        sender_ephemeral_key: &SigningKey,
+        recipient_id: &str,
+        amount_to_send_str: &str,
+        use_privacy_mode: Option<bool>,
+        explicit_t_type: Option<&str>,
     ) -> Result<(Voucher, TransactionSecrets), VoucherCoreError> {
         crate::services::voucher_validation::validate_voucher_against_standard(self, standard)?;
 
@@ -630,17 +719,83 @@ impl Voucher {
             });
         }
 
-        let (t_type, sender_remaining_amount) = if amount_to_send < spendable_balance {
-            if !standard.immutable.features.allow_partial_transfers {
-                return Err(VoucherCoreError::VoucherPartialTransferNotAllowed);
+        let is_to_creator = self.is_to_creator(recipient_id);
+
+        let in_consolidation_zone = self.hop_depth() >= crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD;
+
+        let is_expired_issuance = if let Some(min_duration_str) = Some(&standard.immutable.issuance.issuance_minimum_validity_duration) {
+            if !min_duration_str.is_empty() {
+                let now_dt = chrono::Utc::now();
+                if let Ok(valid_until_dt) = chrono::DateTime::parse_from_rfc3339(&self.valid_until) {
+                    let valid_until_utc = valid_until_dt.with_timezone(&chrono::Utc);
+                    if let Ok(min_required_dt) = crate::services::utils::add_iso8601_duration(now_dt, min_duration_str) {
+                        valid_until_utc < min_required_dt
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
             }
-            let remaining = spendable_balance - amount_to_send;
-            (
-                "split".to_string(),
-                Some(format!("{:.1$}", remaining, decimal_places as usize)),
-            )
         } else {
-            ("transfer".to_string(), None)
+            false
+        };
+
+        let auto_redeem = is_to_creator && (in_consolidation_zone || is_expired_issuance);
+
+        let (t_type, sender_remaining_amount) = match explicit_t_type {
+            Some("redeem") => {
+                if amount_to_send != spendable_balance {
+                    return Err(crate::Error::Wallet(crate::error::WalletError::InvariantViolation {
+                        message: "Redeem transaction must consume the entire spendable balance.".to_string(),
+                    }));
+                }
+                ("redeem".to_string(), None)
+            }
+            Some("transfer") => {
+                if amount_to_send < spendable_balance {
+                    if !standard.immutable.features.allow_partial_transfers {
+                        return Err(VoucherCoreError::VoucherPartialTransferNotAllowed);
+                    }
+                    let remaining = spendable_balance - amount_to_send;
+                    if remaining.normalize().scale() > decimal_places {
+                        return Err(VoucherCoreError::AmountPrecisionExceeded {
+                            allowed: decimal_places,
+                            found: remaining.normalize().scale(),
+                        });
+                    }
+                    (
+                        "split".to_string(),
+                        Some(format!("{:.1$}", remaining, decimal_places as usize)),
+                    )
+                } else {
+                    ("transfer".to_string(), None)
+                }
+            }
+            _ => {
+                if amount_to_send < spendable_balance {
+                    if !standard.immutable.features.allow_partial_transfers {
+                        return Err(VoucherCoreError::VoucherPartialTransferNotAllowed);
+                    }
+                    let remaining = spendable_balance - amount_to_send;
+                    if remaining.normalize().scale() > decimal_places {
+                        return Err(VoucherCoreError::AmountPrecisionExceeded {
+                            allowed: decimal_places,
+                            found: remaining.normalize().scale(),
+                        });
+                    }
+                    (
+                        "split".to_string(),
+                        Some(format!("{:.1$}", remaining, decimal_places as usize)),
+                    )
+                } else if auto_redeem {
+                    ("redeem".to_string(), None)
+                } else {
+                    ("transfer".to_string(), None)
+                }
+            }
         };
 
         if !standard.immutable.features.allowed_t_types.contains(&t_type) {
@@ -651,8 +806,11 @@ impl Voucher {
             .into());
         }
 
+        let last_tx = self.transactions.last().ok_or_else(|| {
+            crate::Error::Wallet(crate::error::WalletError::MissingTransactions)
+        })?;
         let prev_hash = crate::services::crypto::get_hash(
-            crate::services::utils::to_canonical_json(self.transactions.last().unwrap())?
+            crate::services::utils::to_canonical_json(last_tx)?
         );
         let t_time = crate::services::utils::get_current_timestamp();
 
@@ -690,7 +848,7 @@ impl Voucher {
             bs58::encode(sender_ephemeral_key.verifying_key().to_bytes()).into_string();
 
         let mut recipient_seed = [0u8; 32];
-        rand::thread_rng().fill(&mut recipient_seed);
+        OsRng.fill_bytes(&mut recipient_seed);
         let recipient_signing_key = SigningKey::from_bytes(&recipient_seed);
         let recipient_ephemeral_pub = recipient_signing_key.verifying_key();
         let receiver_ephemeral_pub_hash = Some(crate::services::crypto::get_hash(recipient_ephemeral_pub.to_bytes()));
@@ -850,7 +1008,11 @@ impl Voucher {
             Some(id) => id,
             None => return Ok(()),
         };
-        if sender_id != creator_id {
+        let is_creator = sender_id == creator_id || (
+            sender_id.contains(':') && creator_id.contains(':') &&
+            crate::services::crypto::get_pubkey_from_user_id(sender_id).ok() == crate::services::crypto::get_pubkey_from_user_id(creator_id).ok()
+        );
+        if !is_creator {
             return Ok(());
         }
 
@@ -896,9 +1058,19 @@ impl Voucher {
         }
 
         let txs: Vec<&Transaction> = if let Some(as_of_time) = as_of {
+            let as_of_dt = match chrono::DateTime::parse_from_rfc3339(as_of_time) {
+                Ok(dt) => dt,
+                Err(_) => return Decimal::ZERO,
+            };
             self.transactions
                 .iter()
-                .filter(|tx| tx.t_time.as_str() <= as_of_time)
+                .filter(|tx| {
+                    if let Ok(tx_dt) = chrono::DateTime::parse_from_rfc3339(&tx.t_time) {
+                        tx_dt <= as_of_dt
+                    } else {
+                        false
+                    }
+                })
                 .collect()
         } else {
             self.transactions.iter().collect()
@@ -908,6 +1080,10 @@ impl Voucher {
             Some(tx) => *tx,
             None => return Decimal::ZERO,
         };
+
+        if txs.iter().any(|tx| tx.t_type == "redeem") {
+            return Decimal::ZERO;
+        }
 
         if let Some(id) = identity {
             let mut holder_match = false;
@@ -940,38 +1116,48 @@ impl Voucher {
                 }
             }
 
+            let is_same_identity = |a: &str, b: &str| -> bool {
+                if a == b {
+                    true
+                } else if a.contains(':') && b.contains(':') {
+                    crate::services::crypto::get_pubkey_from_user_id(a).ok()
+                        == crate::services::crypto::get_pubkey_from_user_id(b).ok()
+                } else {
+                    false
+                }
+            };
+
             // C) Init transaction check for creator
-            if last_tx.t_type == "init" && (last_tx.recipient_id == id.user_id || last_tx.sender_id.as_ref() == Some(&id.user_id)) {
+            if last_tx.t_type == "init" && (is_same_identity(&last_tx.recipient_id, &id.user_id) || last_tx.sender_id.as_ref().is_some_and(|sid| is_same_identity(sid, &id.user_id))) {
                 holder_match = true;
             }
 
-            // SECURITY (AUDIT-00-WILDCARD-13): If amount parsing fails, return Decimal::MIN
-            // as a sentinel rather than Decimal::ZERO to prevent forensic masking where
-            // corrupted/malformed transactions would be silently displayed as empty/unfunded.
+            // SECURITY (AUDIT-W5-HARDEN): Return Decimal::ZERO on unparseable amounts
+            // so malformed/corrupt transaction strings fail closed cleanly.
             if holder_match {
-                Decimal::from_str(&last_tx.amount).unwrap_or(Decimal::MIN)
+                Decimal::from_str(&last_tx.amount).unwrap_or(Decimal::ZERO)
             } else if change_match {
                 last_tx.sender_remaining_amount
                     .as_deref()
                     .and_then(|a| Decimal::from_str(a).ok())
-                    .unwrap_or(Decimal::MIN)
+                    .unwrap_or(Decimal::ZERO)
             } else {
                 // Fallback to DID check (Public mode)
-                if last_tx.recipient_id == id.user_id {
-                    Decimal::from_str(&last_tx.amount).unwrap_or(Decimal::MIN)
-                } else if last_tx.sender_id.as_deref() == Some(&id.user_id) {
+                if is_same_identity(&last_tx.recipient_id, &id.user_id) {
+                    Decimal::from_str(&last_tx.amount).unwrap_or(Decimal::ZERO)
+                } else if last_tx.sender_id.as_deref().is_some_and(|sid| is_same_identity(sid, &id.user_id)) {
                     last_tx.sender_remaining_amount
                         .as_deref()
                         .and_then(|a| Decimal::from_str(a).ok())
-                        .unwrap_or(Decimal::MIN)
+                        .unwrap_or(Decimal::ZERO)
                 } else {
                     Decimal::ZERO
                 }
             }
         } else {
             // No identity provided: return amount of last transaction.
-            // SECURITY (AUDIT-00-WILDCARD-13): Fail-closed with Decimal::MIN on malformed amount strings.
-            Decimal::from_str(&last_tx.amount).unwrap_or(Decimal::MIN)
+            // SECURITY (AUDIT-W5-HARDEN): Fail-closed with Decimal::ZERO on malformed amount strings.
+            Decimal::from_str(&last_tx.amount).unwrap_or(Decimal::ZERO)
         }
     }
 
@@ -986,15 +1172,27 @@ impl Voucher {
             return Ok(Decimal::ZERO);
         }
 
-        match crate::services::voucher_validation::validate_voucher_against_standard(self, standard) {
-            Ok(_) => (),
-            Err(VoucherCoreError::Validation(_)) => (),
-            Err(e) => return Err(e),
-        };
+        crate::services::voucher_validation::validate_voucher_against_standard(self, standard)?;
 
-        let last_tx = self.transactions.last().unwrap();
+        if self.transactions.iter().any(|tx| tx.t_type == "redeem") {
+            return Ok(Decimal::ZERO);
+        }
+
+        let last_tx = self.transactions.last().ok_or_else(|| {
+            crate::Error::Wallet(crate::error::WalletError::MissingTransactions)
+        })?;
         let decimal_places = standard.immutable.features.amount_decimal_places as u32;
 
+        let is_creator_identity = |a: &str, b: &str| -> bool {
+            if a == b {
+                true
+            } else if a.contains(':') && b.contains(':') {
+                crate::services::crypto::get_pubkey_from_user_id(a).ok()
+                    == crate::services::crypto::get_pubkey_from_user_id(b).ok()
+            } else {
+                false
+            }
+        };
         let balance_str = if let Some(hash) = current_holder_pub_hash {
             if Some(hash) == last_tx.receiver_ephemeral_pub_hash.as_deref() {
                 &last_tx.amount
@@ -1004,7 +1202,7 @@ impl Voucher {
                 "0"
             }
         } else {
-            if last_tx.t_type == "init" && last_tx.recipient_id == user_id {
+            if last_tx.t_type == "init" && is_creator_identity(&last_tx.recipient_id, user_id) {
                 &last_tx.amount
             } else if last_tx.t_type == "init" {
                 "0"
@@ -1022,17 +1220,38 @@ impl Voucher {
     }
 
     /// Checks whether this voucher is expired relative to `current_time` (or now if `None`).
+    ///
+    /// SECURITY (AUDIT-00-WILDCARD-19 + AUDIT-00-WILDCARD-03): Malformed `valid_until`
+    /// or `current_time` is treated as expired (fail-closed).
     pub fn is_expired(&self, current_time: Option<&str>) -> bool {
         let now_dt = if let Some(ct) = current_time {
-            chrono::DateTime::parse_from_rfc3339(ct)
-                .map(|dt| dt.with_timezone(&chrono::Utc))
-                .unwrap_or_else(|_| chrono::Utc::now())
+            match chrono::DateTime::parse_from_rfc3339(ct) {
+                Ok(dt) => dt.with_timezone(&chrono::Utc),
+                Err(_) => return true, // Fail-closed: unparseable current_time is treated as expired
+            }
         } else {
             chrono::Utc::now()
         };
 
         if let Ok(valid_until_dt) = chrono::DateTime::parse_from_rfc3339(&self.valid_until) {
             now_dt > valid_until_dt.with_timezone(&chrono::Utc)
+        } else {
+            // Fail-closed: unparseable valid_until => treat as expired
+            true
+        }
+    }
+
+    /// Checks if a recipient ID belongs to the voucher creator (prefix/SAI-tolerant).
+    pub fn is_to_creator(&self, recipient_id: &str) -> bool {
+        if let Some(creator_id) = &self.creator_profile.id {
+            if recipient_id == creator_id {
+                true
+            } else if recipient_id.contains(':') && creator_id.contains(':') {
+                crate::services::crypto::get_pubkey_from_user_id(recipient_id).ok()
+                    == crate::services::crypto::get_pubkey_from_user_id(creator_id).ok()
+            } else {
+                false
+            }
         } else {
             false
         }

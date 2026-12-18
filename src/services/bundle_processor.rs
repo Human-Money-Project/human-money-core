@@ -18,7 +18,18 @@ use crate::services::crypto::{
     decode_base64, get_hash, get_pubkey_from_user_id, sign_ed25519, verify_ed25519,
 };
 use crate::services::utils::{get_current_timestamp, to_canonical_json};
-use std::collections::HashMap;
+
+pub const MAX_VOUCHERS_PER_BUNDLE: usize = 32;
+pub const MAX_FINGERPRINTS_PER_VOUCHER: usize = 10;
+pub const MAX_QUARANTINE_PAIRS_PER_VOUCHER: usize = 3;
+
+/// Deprecated static bundle limit alias, kept for backward compatibility and fuzzer guards:
+#[deprecated(note = "Use MAX_VOUCHERS_PER_BUNDLE * MAX_FINGERPRINTS_PER_VOUCHER dynamically instead")]
+pub const MAX_FORWARDED_FINGERPRINTS_PER_BUNDLE: usize =
+    MAX_VOUCHERS_PER_BUNDLE * MAX_FINGERPRINTS_PER_VOUCHER; // 320
+#[deprecated(note = "Use MAX_VOUCHERS_PER_BUNDLE * MAX_QUARANTINE_PAIRS_PER_VOUCHER dynamically instead")]
+pub const MAX_QUARANTINE_PAIRS_PER_BUNDLE: usize =
+    MAX_VOUCHERS_PER_BUNDLE * MAX_QUARANTINE_PAIRS_PER_VOUCHER; // 96
 
 /// Creates a `TransactionBundle`, wraps it in a `SecureContainer` and serializes it.
 /// This function is stateless and does not modify any wallet.
@@ -32,9 +43,41 @@ pub fn create_and_encrypt_bundle(
     recipient_id: &str,
     notes: Option<String>,
     forwarded_fingerprints: Vec<TransactionFingerprint>,
-    fingerprint_depths: HashMap<String, i8>,
+    quarantine_pairs: Vec<[TransactionFingerprint; 2]>,
     sender_profile_name: Option<String>,
 ) -> Result<(Vec<u8>, TransactionBundle), VoucherCoreError> {
+    if vouchers.len() > MAX_VOUCHERS_PER_BUNDLE {
+        return Err(VoucherCoreError::Validation(
+            ValidationError::InvalidTransaction(format!(
+                "Too many vouchers in bundle: {} exceeds maximum allowed {}",
+                vouchers.len(),
+                MAX_VOUCHERS_PER_BUNDLE
+            )),
+        ));
+    }
+    // ARCHITECTURE (KISS-Immune): Base envelope floor (.max(1)) permits pure gossip / security
+    // frames without vouchers (up to 10 fps and 3 qps), while scaling dynamically up to V * 10 / V * 3.
+    let max_forwarded_fps = vouchers.len().max(1) * MAX_FINGERPRINTS_PER_VOUCHER;
+    if forwarded_fingerprints.len() > max_forwarded_fps {
+        return Err(VoucherCoreError::Validation(
+            ValidationError::InvalidTransaction(format!(
+                "Too many forwarded fingerprints in bundle: {} exceeds maximum allowed ({} per voucher: {})",
+                forwarded_fingerprints.len(),
+                MAX_FINGERPRINTS_PER_VOUCHER,
+                max_forwarded_fps
+            )),
+        ));
+    }
+    let max_quarantine = vouchers.len().max(1) * MAX_QUARANTINE_PAIRS_PER_VOUCHER;
+    if quarantine_pairs.len() > max_quarantine {
+        return Err(VoucherCoreError::Validation(
+            ValidationError::SecurityViolation(format!(
+                "Too many quarantine pairs in bundle: {} exceeds maximum allowed (3 per voucher: {})",
+                quarantine_pairs.len(),
+                max_quarantine
+            )),
+        ));
+    }
     let mut bundle = TransactionBundle {
         bundle_id: "".to_string(),
         sender_id: identity.user_id.clone(),
@@ -44,7 +87,7 @@ pub fn create_and_encrypt_bundle(
         notes,
         sender_signature: "".to_string(),
         forwarded_fingerprints,
-        fingerprint_depths,
+        quarantine_pairs,
         sender_profile_name,
     };
 
@@ -108,10 +151,26 @@ fn bundle_contains_anonymous_chain(bundle: &TransactionBundle) -> bool {
 ///
 /// # Returns
 /// The validated `TransactionBundle`.
+/// Maximum allowed SecureContainer size (1 MB) to prevent OOM on
+/// unauthenticated `from_slice` before integrity verification (AUDIT-00-WILDCARD-24).
+/// Comfortably supports up to MAX_VOUCHERS_PER_BUNDLE (32) with 320 fingerprints and 96 quarantine pairs.
+pub const MAX_CONTAINER_BYTES: usize = 1024 * 1024;
+
 pub fn open_and_verify_bundle(
     identity: &UserIdentity,
     container_bytes: &[u8],
 ) -> Result<TransactionBundle, VoucherCoreError> {
+    // SECURITY (AUDIT-00-WILDCARD-24): Reject oversized containers before
+    // deserialization to prevent OOM DoS via unauthenticated from_slice.
+    if container_bytes.len() > MAX_CONTAINER_BYTES {
+        return Err(VoucherCoreError::Validation(
+            crate::error::ValidationError::InvalidTransaction(format!(
+                "Container exceeds maximum size ({} > {} bytes)",
+                container_bytes.len(),
+                MAX_CONTAINER_BYTES
+            )),
+        ));
+    }
     let mut container: SecureContainer = serde_json::from_slice(container_bytes)?;
 
     if container.c != PayloadType::TransactionBundle {
@@ -135,7 +194,46 @@ pub fn open_and_verify_bundle(
     container.verify_integrity()?;
 
     let decrypted_bundle_bytes = container.open(identity, None)?;
+    const MAX_DECRYPTED_BUNDLE_BYTES: usize = 1024 * 1024;
+    if decrypted_bundle_bytes.len() > MAX_DECRYPTED_BUNDLE_BYTES {
+        return Err(VoucherCoreError::InvalidPayload(
+            "Decrypted bundle exceeds maximum size".into(),
+        ));
+    }
     let bundle: TransactionBundle = serde_json::from_slice(&decrypted_bundle_bytes)?;
+
+    if bundle.vouchers.len() > MAX_VOUCHERS_PER_BUNDLE {
+        return Err(VoucherCoreError::Validation(
+            ValidationError::InvalidTransaction(format!(
+                "Too many vouchers in bundle: {} exceeds maximum allowed {}",
+                bundle.vouchers.len(),
+                MAX_VOUCHERS_PER_BUNDLE
+            )),
+        ));
+    }
+    // ARCHITECTURE (KISS-Immune): Base envelope floor (.max(1)) permits pure gossip / security
+    // frames without vouchers (up to 10 fps and 3 qps), while scaling dynamically up to V * 10 / V * 3.
+    let max_forwarded_fps = bundle.vouchers.len().max(1) * MAX_FINGERPRINTS_PER_VOUCHER;
+    if bundle.forwarded_fingerprints.len() > max_forwarded_fps {
+        return Err(VoucherCoreError::Validation(
+            ValidationError::InvalidTransaction(format!(
+                "Too many forwarded fingerprints in bundle: {} exceeds maximum allowed ({} per voucher: {})",
+                bundle.forwarded_fingerprints.len(),
+                MAX_FINGERPRINTS_PER_VOUCHER,
+                max_forwarded_fps
+            )),
+        ));
+    }
+    let max_quarantine = bundle.vouchers.len().max(1) * MAX_QUARANTINE_PAIRS_PER_VOUCHER;
+    if bundle.quarantine_pairs.len() > max_quarantine {
+        return Err(VoucherCoreError::Validation(
+            ValidationError::SecurityViolation(format!(
+                "Too many quarantine pairs in bundle: {} exceeds maximum allowed (3 per voucher: {})",
+                bundle.quarantine_pairs.len(),
+                max_quarantine
+            )),
+        ));
+    }
 
     // HMC-SEC-06-01 (bundle level): Recompute `bundle_id` from the received
     // content and require an exact match. `bundle_id` and `sender_signature`
@@ -254,7 +352,7 @@ mod tests {
             notes: None,
             sender_signature: "".to_string(),
             forwarded_fingerprints: vec![],
-            fingerprint_depths: std::collections::HashMap::new(),
+            quarantine_pairs: vec![],
             sender_profile_name: None,
         };
 

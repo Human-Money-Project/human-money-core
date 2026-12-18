@@ -145,6 +145,14 @@ pub fn verify_transactions(
         ));
     }
 
+    if voucher.hop_depth() > crate::models::voucher::MAX_PATH_DEPTH {
+        return Err(ValidationError::HopLimitExceeded {
+            depth: voucher.hop_depth(),
+            max: crate::models::voucher::MAX_PATH_DEPTH,
+        }
+        .into());
+    }
+
     let allowed_decimal_places = standard.immutable.features.amount_decimal_places as u32;
 
     for (i, tx) in voucher.transactions.iter().enumerate() {
@@ -182,9 +190,121 @@ pub fn verify_transactions(
     let mut last_tx_time = init_tx.t_time.clone();
 
     let mut valid_previous_outputs = vec![Decimal::from_str(&init_tx.amount)?];
+    let mut redeem_depth: Option<usize> = None;
 
     for (i, tx) in voucher.transactions.iter().enumerate().skip(1) {
         let prev_tx = &voucher.transactions[i - 1];
+
+        if let Some(r_depth) = redeem_depth {
+            return Err(ValidationError::TransactionAfterRedeemForbidden {
+                depth: i,
+                redeem_depth: r_depth,
+            }
+            .into());
+        }
+        if tx.t_type == "redeem" {
+            redeem_depth = Some(i);
+        }
+
+        let is_to_creator = if let Some(creator_id) = &voucher.creator_profile.id {
+            if tx.recipient_id == *creator_id {
+                true
+            } else if tx.recipient_id.contains(':') && creator_id.contains(':') {
+                crate::services::crypto::get_pubkey_from_user_id(&tx.recipient_id).ok()
+                    == crate::services::crypto::get_pubkey_from_user_id(creator_id).ok()
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if is_to_creator && tx.t_type == "transfer" {
+            if i >= crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD {
+                return Err(ValidationError::RedeemRequiredInConsolidationZone {
+                    depth: i,
+                    threshold: crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD,
+                }
+                .into());
+            }
+
+            let min_duration_str = &standard.immutable.issuance.issuance_minimum_validity_duration;
+            if !min_duration_str.is_empty() {
+                let tx_time_dt = parse_rfc3339_instant(&tx.t_time, "Transaction", &tx.t_id)?
+                    .with_timezone(&chrono::Utc);
+                let min_required_dt = crate::services::utils::add_iso8601_duration(tx_time_dt, min_duration_str)?;
+                if let Ok(valid_until_parsed) = chrono::DateTime::parse_from_rfc3339(&voucher.valid_until) {
+                    let valid_until_dt = valid_until_parsed.with_timezone(&chrono::Utc);
+                    if valid_until_dt < min_required_dt {
+                        return Err(ValidationError::RedeemRequiredForExpiredIssuance {
+                            valid_until: voucher.valid_until.clone(),
+                            min_required: min_required_dt.to_rfc3339(),
+                        }
+                        .into());
+                    }
+                }
+            }
+        }
+
+        if i >= crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD {
+            if tx.t_type == "split" {
+                return Err(ValidationError::SplitForbiddenInConsolidationZone {
+                    depth: i,
+                    max_split_depth: crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD,
+                }
+                .into());
+            }
+            // SECURITY (AUDIT-00-WILDCARD — novel SAI recirculation bypass):
+            // Use pubkey equality (prefix-tolerant) instead of raw string equality.
+            // A voucher issued by `did:key:zABC` and later spent by
+            // `evil@did:key:zABC` is the same key — string check would miss it,
+            // letting the issuer `transfer` past the consolidation threshold
+            // instead of being forced to `redeem`.
+            let is_issuer = if let (Some(sid), Some(cid)) =
+                (tx.sender_id.as_deref(), voucher.creator_profile.id.as_deref())
+            {
+                if sid == cid {
+                    true
+                } else if sid.contains(':') && cid.contains(':') {
+                    crate::services::crypto::get_pubkey_from_user_id(sid).ok()
+                        == crate::services::crypto::get_pubkey_from_user_id(cid).ok()
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if is_issuer {
+                return Err(ValidationError::IssuerRecirculationForbidden {
+                    depth: i,
+                    threshold: crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD,
+                }
+                .into());
+            }
+        }
+        if let Some(min_str) = &standard.immutable.features.min_transfer_amount {
+            let min_amt = Decimal::from_str(min_str)?;
+            let amt = Decimal::from_str(&tx.amount)?;
+            if amt < min_amt {
+                return Err(ValidationError::MinTransferAmountViolated {
+                    amount: tx.amount.clone(),
+                    min_allowed: min_str.clone(),
+                }
+                .into());
+            }
+            if tx.t_type == "split" {
+                if let Some(rem) = &tx.sender_remaining_amount {
+                    let rem_amt = Decimal::from_str(rem)?;
+                    if rem_amt < min_amt {
+                        return Err(ValidationError::MinTransferAmountViolated {
+                            amount: rem.clone(),
+                            min_allowed: min_str.clone(),
+                        }
+                        .into());
+                    }
+                }
+            }
+        }
 
         verify_transaction_basics(tx, voucher, false)?;
         verify_transaction_integrity_and_signature(tx, &layer2_voucher_id)?;
@@ -418,7 +538,7 @@ pub fn verify_transactions(
             .into());
         }
 
-        if tx.t_type == "transfer" && sender_balance_before_tx != amount_to_send {
+        if (tx.t_type == "transfer" || tx.t_type == "redeem") && sender_balance_before_tx != amount_to_send {
             return Err(ValidationError::FullTransferAmountMismatch {
                 expected: sender_balance_before_tx.to_string(),
                 found: amount_to_send.to_string(),
@@ -426,9 +546,9 @@ pub fn verify_transactions(
             .into());
         }
 
-        if tx.t_type == "transfer" && tx.sender_remaining_amount.is_some() {
+        if (tx.t_type == "transfer" || tx.t_type == "redeem") && tx.sender_remaining_amount.is_some() {
             return Err(ValidationError::InvalidTransaction(
-                "A 'transfer' transaction must not have a sender_remaining_amount.".to_string(),
+                format!("A '{}' transaction must not have a sender_remaining_amount.", tx.t_type),
             )
             .into());
         }
@@ -616,6 +736,29 @@ pub fn verify_transaction_basics(
             )
             .into());
         }
+    } else if tx.t_type == "redeem" {
+        if tx.sender_remaining_amount.is_some() {
+            return Err(ValidationError::InvalidTransaction(
+                "Transaction of type 'redeem' must not have a sender_remaining_amount."
+                    .to_string(),
+            )
+            .into());
+        }
+        if let Some(creator_id) = &voucher.creator_profile.id {
+            if tx.recipient_id != crate::models::voucher::ANONYMOUS_ID {
+                let is_creator = tx.recipient_id == *creator_id || (
+                    tx.recipient_id.contains(':') && creator_id.contains(':') &&
+                    crate::services::crypto::get_pubkey_from_user_id(&tx.recipient_id).ok() == crate::services::crypto::get_pubkey_from_user_id(creator_id).ok()
+                );
+                if !is_creator {
+                    return Err(ValidationError::InvalidRedeemRecipient {
+                        recipient: tx.recipient_id.clone(),
+                        creator: creator_id.clone(),
+                    }
+                    .into());
+                }
+            }
+        }
     } else if !is_init {
         return Err(ValidationError::InvalidTransaction(format!(
             "Unknown transaction type: {}",
@@ -667,6 +810,15 @@ pub fn verify_transaction_integrity_and_signature(
     // digest.
     tx_for_tid_calc.trap_data = None;
     tx_for_tid_calc.privacy_guard = None;
+
+    if let Some(guard) = &transaction.privacy_guard {
+        if guard.is_empty() {
+            return Err(ValidationError::InvalidTransaction(
+                "Empty privacy_guard is not permitted; omit the field (None) for public transactions".to_string(),
+            )
+            .into());
+        }
+    }
 
     let calculated_tid = get_hash(to_canonical_json(&tx_for_tid_calc)?);
     if transaction.t_id != calculated_tid {

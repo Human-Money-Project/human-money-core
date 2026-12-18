@@ -32,11 +32,17 @@ use chrono::{DateTime, Datelike, NaiveDate, SecondsFormat};
 /// reach remote victims.
 pub const VOID_SPEND_SHARD_MARKER: &str = "invalid";
 
-/// Maximum number of foreign fingerprints admitted per `ds_tag` bucket (DoS prevention).
-/// Symmetric to the outbound cap `MAX_FINGERPRINTS_TO_SEND = 150`.
+/// Maximum number of foreign fingerprints admitted per `ds_tag` bucket in local storage (DoS prevention).
+/// While network transmission budgets scale dynamically ($V \times 10$ standard / $V \times 3$ quarantine),
+/// this storage cap prevents unbounded heap accumulation for any single voucher input chain.
 pub const MAX_FOREIGN_BUCKET_CAP: usize = 150;
 
-/// Creates a single, anonymized fingerprint for a given transaction.
+/// Maximum TOTAL number of foreign fingerprints retained across ALL `ds_tag` buckets.
+/// SECURITY (AUDIT-00-WILDCARD-19): Bounds memory usage against unbounded DoS flooding.
+/// Set to 50,000 entries (~6-7 MB) for vast offline double-spend detection history.
+pub const MAX_TOTAL_FOREIGN_FINGERPRINTS: usize = 50_000;
+
+/// Creates a single, self-authenticating fingerprint for a given transaction.
 /// Contains the logic for anonymizing the `valid_until` timestamp.
 pub fn create_fingerprint_for_transaction(
     transaction: &Transaction,
@@ -195,24 +201,36 @@ pub fn verify_fingerprint_signature(fp: &TransactionFingerprint) -> bool {
         "sender_ephemeral_pub",
     ) {
         Ok(v) => v,
-        Err(_) => return false,
+        Err(e) => {
+            log::debug!("Fingerprint signature verification failed: invalid sender_ephemeral_pub: {e:?}");
+            return false;
+        }
     };
     let t_id_bytes =
         match crate::services::crypto::decode_bs58_fixed::<32>(&fp.t_id, "t_id") {
             Ok(v) => v,
-            Err(_) => return false,
+            Err(e) => {
+                log::debug!("Fingerprint signature verification failed: invalid t_id: {e:?}");
+                return false;
+            }
         };
     let sig_bytes = match crate::services::crypto::decode_bs58_fixed::<64>(
         &fp.layer2_signature,
         "layer2_signature",
     ) {
         Ok(v) => v,
-        Err(_) => return false,
+        Err(e) => {
+            log::debug!("Fingerprint signature verification failed: invalid layer2_signature: {e:?}");
+            return false;
+        }
     };
 
     let verifying_key = match ed25519_dalek::VerifyingKey::from_bytes(&ephem_pub_bytes) {
         Ok(k) => k,
-        Err(_) => return false,
+        Err(e) => {
+            log::debug!("Fingerprint signature verification failed: invalid verifying key: {e:?}");
+            return false;
+        }
     };
     let signature = ed25519_dalek::Signature::from_bytes(&sig_bytes);
 
@@ -244,7 +262,11 @@ pub fn verify_fingerprint_signature(fp: &TransactionFingerprint) -> bool {
         &fp.privacy_guard_hash,
     );
 
-    crate::services::crypto::verify_ed25519(&verifying_key, &payload_hash, &signature)
+    let is_valid = crate::services::crypto::verify_ed25519(&verifying_key, &payload_hash, &signature);
+    if !is_valid {
+        log::debug!("Fingerprint signature verification failed: signature mismatch for t_id={}", fp.t_id);
+    }
+    is_valid
 }
 
 /// Canonical marker for genesis ('init') fingerprints, which carry no trap
@@ -851,9 +873,20 @@ pub fn import_foreign_fingerprints(
     known_fingerprints: &mut KnownFingerprints,
     data: &[u8],
 ) -> Result<usize, VoucherCoreError> {
+    const MAX_RAW_IMPORT_BYTES: usize = 1024 * 1024;
+    if data.len() > MAX_RAW_IMPORT_BYTES {
+        return Err(VoucherCoreError::InvalidPayload(
+            "Import payload exceeds maximum size".into(),
+        ));
+    }
     let incoming: HashMap<String, Vec<TransactionFingerprint>> = serde_json::from_slice(data)?;
     let mut new_count = 0;
     let mut rejected_count = 0usize;
+    let mut current_total_foreign: usize = known_fingerprints
+        .foreign_fingerprints
+        .values()
+        .map(|v| v.len())
+        .sum();
     for (_transport_key, fps) in incoming {
         for mut fp in fps {
             if is_init_fingerprint(&fp) || !verify_fingerprint_signature(&fp) {
@@ -867,11 +900,17 @@ pub fn import_foreign_fingerprints(
             assign_local_retention_to_wire_entry(&mut fp);
             // SECURITY (AUDIT-01-F11): the bucket identity is ALWAYS the
             // fingerprint's own ds_tag — never the transport map key.
+            // SECURITY (WH4-01-203 + AUDIT-00-WILDCARD-19): check caps BEFORE
+            // borrowing the entry mutably, to avoid double-borrow and to
+            // enforce both per-bucket and global limits.
+            if current_total_foreign >= MAX_TOTAL_FOREIGN_FINGERPRINTS {
+                rejected_count += 1;
+                continue;
+            }
             let entry = known_fingerprints
                 .foreign_fingerprints
                 .entry(fp.ds_tag.clone())
                 .or_default();
-            // SECURITY (WH4-01-203): Bounded adversarial ingestion. Enforce bucket cap.
             if entry.len() >= MAX_FOREIGN_BUCKET_CAP {
                 rejected_count += 1;
                 continue;
@@ -904,6 +943,7 @@ pub fn import_foreign_fingerprints(
             }
             entry.push(fp);
             new_count += 1;
+            current_total_foreign += 1;
         }
     }
     known_fingerprints
@@ -917,6 +957,7 @@ pub fn import_foreign_fingerprints(
     Ok(new_count)
 }
 
+/// Derives deterministic 128-bit XOR key for L2 timestamp obfuscation from (prev_hash, t_id).
 fn derive_timestamp_xor_key(transaction: &Transaction) -> Result<u128, VoucherCoreError> {
     let prev_hash_bytes = crate::services::crypto::decode_bs58_fixed::<32>(
         &transaction.prev_hash,

@@ -13,6 +13,7 @@ use crate::wallet::instance::VoucherStatus;
 use crate::wallet::CleanupReport;
 use crate::wallet::ProofOfDoubleSpendSummary;
 use crate::Error;
+use rand_core::{OsRng, RngCore};
 
 impl AppService {
     // --- Conflict Management (from conflict_handler) ---
@@ -107,6 +108,9 @@ impl AppService {
                     return Err(Error::App(crate::error::AppError::ContainerDoesNotContainDoubleSpendProof));
                 }
 
+                // Verify container integrity (header signature and payload binding)
+                container.verify_integrity().map_err(Error::from)?;
+
                 // Wallet identity is required to open the container
                 let decrypted_payload = container.open(
                     identity,
@@ -128,9 +132,9 @@ impl AppService {
     /// Performs storage cleanup for fingerprints and their metadata.
     ///
     /// This method implements the logic defined in the architecture specification:
-    /// 1. Delete all expired fingerprints.
+    /// 1. Delete all expired fingerprints (past `deletable_at`).
     /// 2. If the storage limit (`MAX_FINGERPRINTS`) is still exceeded,
-    ///    fingerprints with the highest `depth` (and oldest `t_time`)
+    ///    fingerprints with the oldest `deletable_at` retention deadline
     ///    are deleted until the limit is no longer exceeded.
     ///
     /// # Returns
@@ -179,8 +183,8 @@ impl AppService {
         let l2_voucher_id =
             l2_gateway::calculate_layer2_voucher_id(&instance.voucher.transactions[0])?;
 
-        // TODO: In the future, derive a proper ephemeral key. For now, use dummy bytes.
-        let ephemeral_key = [0u8; 32];
+        let mut ephemeral_key = [0u8; 32];
+        OsRng.fill_bytes(&mut ephemeral_key);
         let request =
             l2_gateway::generate_lock_request(&l2_voucher_id, transaction, &ephemeral_key)?;
 
@@ -211,8 +215,8 @@ impl AppService {
 
         let locator_prefixes = l2_gateway::generate_locator_prefixes(&instance.voucher);
 
-        // TODO: derive proper ephemeral key
-        let ephemeral_key = [0u8; 32];
+        let mut ephemeral_key = [0u8; 32];
+        OsRng.fill_bytes(&mut ephemeral_key);
         let auth = L2AuthPayload {
             ephemeral_pubkey: ephemeral_key,
             auth_signature: None,
@@ -223,6 +227,7 @@ impl AppService {
             layer2_voucher_id,
             challenge_ds_tag,
             locator_prefixes,
+            read_quorum: 1,
         };
 
         serde_json::to_vec(&query).map_err(Error::from)
@@ -253,7 +258,9 @@ impl AppService {
                     Err(e) => return TransactionOutcome::Rollback(e),
                 };
                 match action {
-                    VerdictAction::ConfirmLocal => TransactionOutcome::Commit(()),
+                    VerdictAction::ConfirmLocal
+                    | VerdictAction::ConfirmFinal { .. }
+                    | VerdictAction::ConfirmProvisional { .. } => TransactionOutcome::Commit(()),
                     VerdictAction::TriggerSync { sync_point } => {
                         println!("Sync needed from: {}", sync_point);
                         TransactionOutcome::Commit(())

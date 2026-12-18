@@ -6,7 +6,7 @@
 use crate::error::{ValidationError, VoucherCoreError};
 use crate::models::voucher_standard_definition::VoucherStandardDefinition;
 use crate::models::{
-    conflict::{CanonicalMetadataStore, KnownFingerprints, OwnFingerprints, ProofStore},
+    conflict::{ActiveGossipState, KnownFingerprints, OwnFingerprints, ProofStore},
     profile::{BundleMetadataStore, UserIdentity, UserProfile, VoucherStore},
     voucher::NewVoucherData,
 };
@@ -17,6 +17,9 @@ use crate::storage::{AuthMethod, FileStorage, StorageError};
 use crate::wallet::Wallet;
 use crate::wallet::instance::{ValidationFailureReason, VoucherStatus};
 
+/// Maximum number of unconsumed wallet events retained in memory before FIFO eviction.
+pub const MAX_PENDING_EVENTS: usize = 256;
+
 impl Wallet {
     /// Helper method to create a new event and add it to the RAM buffer.
     pub fn emit_event(
@@ -26,6 +29,9 @@ impl Wallet {
         voucher_id: &str,
         bff_data: crate::models::wallet_event::EventBffData,
     ) {
+        if self.pending_events.len() >= MAX_PENDING_EVENTS {
+            self.pending_events.remove(0);
+        }
         let event = crate::models::wallet_event::WalletEvent::new(
             local_instance_id.to_string(),
             voucher_id.to_string(),
@@ -47,6 +53,10 @@ impl Wallet {
     /// 
     /// **Correct Usage:** Store this ID in the OS Keychain (e.g., via the `keyring` crate),
     /// or derive it deterministically from hardware (e.g., `/etc/machine-id`).
+    // [INTENTIONAL DESIGN REQUIREMENT: LEGACY COMPATIBILITY & DEVICE MIGRATION]
+    // An empty `local_instance_id` ("") represents an unmigrated legacy wallet.
+    // When logged in via `AppService::login`, legacy wallets are automatically upgraded and bound
+    // to the new device's instance ID. Rejection of empty IDs must not block legacy migrations.
     pub fn new_from_mnemonic(
         mnemonic_phrase: &str,
         passphrase: Option<&str>,
@@ -89,7 +99,8 @@ impl Wallet {
         let known_fingerprints = KnownFingerprints::default();
         let own_fingerprints = OwnFingerprints::default();
         let proof_store = ProofStore::default();
-        let fingerprint_metadata = CanonicalMetadataStore::default();
+        let active_gossip = ActiveGossipState::default();
+        let routing_memory = crate::wallet::routing_memory::RoutingMemoryStore::default();
 
         let wallet = Wallet {
             profile,
@@ -98,7 +109,8 @@ impl Wallet {
             known_fingerprints,
             own_fingerprints,
             proof_store,
-            fingerprint_metadata,
+            active_gossip,
+            routing_memory,
             local_instance_id,
             pending_events: Vec::new(),
             loaded_generation: 0,
@@ -127,7 +139,7 @@ impl Wallet {
         let known_fingerprints = storage.load_known_fingerprints(auth)?;
         let own_fingerprints = storage.load_own_fingerprints(auth)?;
         let proof_store = storage.load_proofs(auth)?;
-        let fingerprint_metadata = storage.load_fingerprint_metadata(auth)?;
+        let active_gossip = storage.load_active_gossip(auth)?;
 
         // Security check to ensure that the decrypted identity
         // matches the profile data.
@@ -144,7 +156,8 @@ impl Wallet {
             known_fingerprints,
             own_fingerprints,
             proof_store,
-            fingerprint_metadata,
+            active_gossip,
+            routing_memory: crate::wallet::routing_memory::RoutingMemoryStore::default(),
             local_instance_id,
             pending_events: Vec::new(),
             loaded_generation,
@@ -153,13 +166,17 @@ impl Wallet {
         // --- EXPIRATION SWEEP ---
         // After deserialization, but before returning: Check all vouchers
         // for expiration and generate VoucherExpired events.
+        // SECURITY (AUDIT-00-WILDCARD-12): use `Voucher::is_expired` uniformly
+        // so unparseable or expired vouchers are consistently marked/handled
+        // (fail-closed). Previously `is_expired` treated unparseable as expired
+        // while the load sweep left it Active, yielding never-expiring vouchers.
         let now = chrono::Utc::now();
+        let now_str = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let expired_local_ids: Vec<(String, String, crate::models::wallet_event::EventBffData)> = {
             let mut expired = Vec::new();
             for instance in wallet.voucher_store.vouchers.values() {
                 if matches!(instance.status, VoucherStatus::Active | VoucherStatus::Incomplete { .. })
-                    && let Ok(valid_until) = chrono::DateTime::parse_from_rfc3339(&instance.voucher.valid_until)
-                    && now > valid_until.with_timezone(&chrono::Utc)
+                    && instance.voucher.is_expired(Some(&now_str))
                 {
                     let bff_data = crate::models::wallet_event::EventBffData {
                         display_currency: crate::wallet::format_bff_name(
@@ -193,6 +210,12 @@ impl Wallet {
             );
         }
         // --- END EXPIRATION SWEEP ---
+
+        // --- ROUTING MEMORY MAINTENANCE ---
+        // Migrate legacy dedup sets and prune expired/decayed entries.
+        wallet.routing_memory.migrate_legacy();
+        wallet.routing_memory.decay_all(now);
+        // --- END ROUTING MEMORY MAINTENANCE ---
 
         // --- PROTOCOL-EPOCH SWEEP (WH3-00-901) ---
         // DESIGN DECISION (documented per design-intent triage): instances

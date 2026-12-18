@@ -234,7 +234,7 @@ pub struct L2LockRequest {
 
 /// Data structure for a single lock entry on Layer 2.
 /// Serves as cryptographic proof for the state of a tag.
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct L2LockEntry {
     pub layer2_voucher_id: String,
     #[serde(with = "crate::models::layer2_api::base58_32")]
@@ -267,6 +267,10 @@ pub struct L2LockEntry {
     pub privacy_guard: Option<String>,
 }
 
+fn default_read_quorum() -> u8 {
+    1
+}
+
 /// Request: Query the state of a voucher and reconcile transaction history.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct L2StatusQuery {
@@ -276,6 +280,8 @@ pub struct L2StatusQuery {
     pub challenge_ds_tag: String,
     /// Exponentially thinned list of ancestor prefixes (10 characters Base58) for LCA search.
     pub locator_prefixes: Vec<String>,
+    #[serde(default = "default_read_quorum")]
+    pub read_quorum: u8,
 }
 
 /// Request: Batch upload of multiple transactions for synchronization.
@@ -284,6 +290,37 @@ pub struct L2BatchLockRequest {
     pub auth: L2AuthPayload,
     pub layer2_voucher_id: String,
     pub locks: Vec<L2LockRequest>,
+}
+
+/// Request: Atomic chain lock for offline steps bundled with genesis.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct L2ChainLockRequest {
+    pub auth: L2AuthPayload,
+    pub layer2_voucher_id: String,
+    pub chain: Vec<L2LockRequest>,
+}
+
+/// Response: The verdict of the L2 server regarding the state of a tag or the chain.
+/// Signed attestation from a consensus or ingress node.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AttestationDto {
+    pub lock_id: String,
+    pub parent_lock: String,
+    pub node_id: u16,
+    pub timestamp: u64,
+    pub signature: String,
+}
+
+/// Assembled quorum certificate with partial signatures from shard nodes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QuorumCertificateDto {
+    pub lock_id: String,
+    pub shard_id: u16,
+    /// 0 = PROVISIONAL, 1 = FINAL
+    pub status: u8,
+    pub active_nodes_count: usize,
+    pub signer_count: usize,
+    pub signatures: Vec<AttestationDto>,
 }
 
 /// Response: The verdict of the L2 server regarding the state of a tag or the chain.
@@ -295,6 +332,8 @@ pub struct L2BatchLockRequest {
 pub enum L2Verdict {
     /// The tag is occupied. Contains the complete proof (LockEntry).
     Verified { lock_entry: L2LockEntry },
+    /// Conflict detected (e.g. 409 double-spend attempt). Contains the existing lock entry.
+    Conflict { existing_lock: L2LockEntry },
     /// The server does not yet know this tag, but found a common ancestor.
     MissingLocks {
         /// The 10-character prefix of the last common transaction.
@@ -319,4 +358,16 @@ pub struct L2ResponseEnvelope {
     pub verdict: L2Verdict,
     #[serde(with = "crate::models::layer2_api::base58_64")]
     pub server_signature: [u8; 64],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quorum_certificate: Option<QuorumCertificateDto>,
+}
+
+impl L2ResponseEnvelope {
+    pub fn new(verdict: L2Verdict, server_signature: [u8; 64]) -> Self {
+        Self {
+            verdict,
+            server_signature,
+            quorum_certificate: None,
+        }
+    }
 }

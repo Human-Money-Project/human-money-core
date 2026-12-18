@@ -245,6 +245,14 @@ pub enum Error {
     #[error("Amount precision exceeds standard limit. Allowed: {allowed}, Found: {found}")]
     AmountPrecisionExceeded { allowed: u32, found: u32 },
 
+    /// The nominal value is invalid (must be positive).
+    #[error("Invalid nominal value: must be positive")]
+    InvalidNominalValue,
+
+    /// Secure container validation failed (e.g. too many recipients).
+    #[error("Container validation failed: {0}")]
+    ContainerValidation(String),
+
     /// A template value from the standard is invalid.
     #[error("Invalid template value from standard: {0}")]
     InvalidTemplateValue(String),
@@ -304,6 +312,10 @@ pub enum Error {
     /// Payload type inside the secure container is invalid or unrecognized.
     #[error("Invalid payload type in secure container.")]
     InvalidPayloadType,
+
+    /// Payload exceeds maximum allowed size (pre-deserialization cap).
+    #[error("Invalid payload: {0}")]
+    InvalidPayload(String),
 
     /// The wallet is currently locked, preventing state changes.
     #[error("Wallet is locked.")]

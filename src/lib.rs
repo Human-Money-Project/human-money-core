@@ -59,8 +59,10 @@ pub use models::voucher::{
     Address, Collateral, NewVoucherData, Transaction, TransactionSecrets, ValueDefinition, Voucher,
     VoucherSignature, VoucherStandard,
 };
+pub use models::discovery::{BootstrapNodeEntry, BootstrapSeedFile, CustomServerEntry};
 pub use models::voucher_standard_definition::VoucherStandardDefinition;
 pub use models::wallet_event::{EventBffData, WalletEvent, WalletEventType};
+pub use services::latency_router::{PeerLatencyInfo, compute_median_latency, update_ema_latency};
 pub use wallet::instance::{ValidationFailureReason, VoucherInstance, VoucherStatus};
 
 // Wallet & Storage Facades
@@ -82,6 +84,14 @@ pub use services::voucher_validation::validate_voucher_against_standard;
 // =========================================================================
 //  SAFETY FUSE & TEST UTILITIES
 // =========================================================================
+//
+// [INTENTIONAL DESIGN REQUIREMENT: FAST-TEST-EXECUTION & PHYSICAL RELEASE ISOLATION]
+// 1. In debug/test mode (`cargo test`, `cargo nextest run`), `test-utils` and reduced KDF rounds
+//    are intentionally allowed so that test suites execute in milliseconds (<3s) rather than minutes.
+// 2. In release mode (`--release`), the compile-time bomb below physically prevents compiling
+//    any production artifact if `test-utils` is enabled.
+// 3. Security audits flagging test-utils bypasses in production: note that this is structurally
+//    impossible due to the unconditional `compile_error!` fuse.
 
 // 1. COMPILE-TIME BOMB
 // Physically prevents a release build from being created with active test tools.

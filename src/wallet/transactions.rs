@@ -100,7 +100,7 @@ impl Wallet {
         recipient_id: &str,
         notes: Option<String>,
         forwarded_fingerprints: Vec<crate::models::conflict::TransactionFingerprint>,
-        fingerprint_depths: HashMap<String, i8>,
+        quarantine_pairs: Vec<[crate::models::conflict::TransactionFingerprint; 2]>,
         sender_profile_name: Option<String>,
     ) -> Result<(Vec<u8>, TransactionBundleHeader), VoucherCoreError> {
         for v in &vouchers {
@@ -117,14 +117,12 @@ impl Wallet {
             recipient_id,
             notes,
             forwarded_fingerprints,
-            fingerprint_depths,
+            quarantine_pairs,
             sender_profile_name,
         )?;
 
         let header = bundle.to_header(TransactionDirection::Sent);
-        self.bundle_meta_store
-            .history
-            .insert(header.bundle_id.clone(), header.clone());
+        self.bundle_meta_store.insert(header.clone());
 
         Ok((container_bytes, header))
     }
@@ -261,7 +259,7 @@ impl Wallet {
 
         // Take ownership of gossip data without cloning (streamlining).
         let forwarded_fingerprints = std::mem::take(&mut bundle.forwarded_fingerprints);
-        let fingerprint_depths = std::mem::take(&mut bundle.fingerprint_depths);
+        let quarantine_pairs = std::mem::take(&mut bundle.quarantine_pairs);
         let received_vouchers = bundle.vouchers.clone();
         // Capture sender metadata before consuming `bundle.vouchers` via `into_iter()`.
         let bundle_sender_id = bundle.sender_id.clone();
@@ -349,6 +347,14 @@ impl Wallet {
             });
         }
 
+        // [INTENTIONAL DESIGN REQUIREMENT: HOP-BY-HOP OFFLINE FORENSICS IN STEALTH MODE]
+        // In Stealth Mode, the public voucher transaction chain (`voucher.transactions`) is anonymized
+        // to protect user privacy against third parties and subsequent chain hops.
+        // However, in decentralized offline cash, the recipient MUST record the immediate 1-hop sender
+        // (`counterparty_id`) in their private, encrypted local event ledger (`TransferReceived`).
+        // This hop-by-hop traceability (A -> B -> C) is the ONLY mechanism to resolve offline double-spends
+        // and hold fraudsters accountable. Since this ledger is encrypted at rest (PBKDF2 + ChaCha20-Poly1305)
+        // and protected by `WalletSeal`, it never leaks across the network.
         // Generate TransferReceived events for each successfully received voucher.
         for info in &involved_vouchers_details {
             let bff_data = crate::models::wallet_event::EventBffData {
@@ -366,16 +372,14 @@ impl Wallet {
             );
         }
 
-        self.bundle_meta_store
-            .history
-            .insert(header.bundle_id.clone(), header.clone());
+        self.bundle_meta_store.insert(header.clone());
 
         // NEW: Process all received fingerprints (active and implicit)
         self.process_received_fingerprints(
             &header,
             &received_vouchers,
             &forwarded_fingerprints,
-            &fingerprint_depths,
+            &quarantine_pairs,
         )?;
 
         // Fingerprint stores are rebuilt from the VoucherStore on every change.
@@ -538,6 +542,28 @@ impl Wallet {
                 quarantined_events,
             );
         }
+
+        // Propagate double-spend conflict to peers via quarantine_direct_queue (3x delivery)
+        if fingerprints.len() >= 2 {
+            let p0 = fingerprints[0].clone();
+            let p1 = fingerprints[1].clone();
+            let already_enqueued = self.active_gossip.quarantine_direct_queue.iter().any(|q| {
+                (q.pair[0].t_id == p0.t_id && q.pair[1].t_id == p1.t_id)
+                    || (q.pair[0].t_id == p1.t_id && q.pair[1].t_id == p0.t_id)
+            });
+            if !already_enqueued {
+                const MAX_QUARANTINE_DIRECT_QUEUE: usize = 500;
+                if self.active_gossip.quarantine_direct_queue.len() >= MAX_QUARANTINE_DIRECT_QUEUE {
+                    self.active_gossip.quarantine_direct_queue.remove(0);
+                }
+                self.active_gossip.quarantine_direct_queue.push(
+                    crate::models::conflict::QuarantineEntry {
+                        pair: [p0, p1],
+                        sent_to: Vec::new(),
+                    },
+                );
+            }
+        }
     }
 
     /// Offline resolution helper that captures pre-statuses, runs the
@@ -612,24 +638,44 @@ impl Wallet {
             return Err(VoucherCoreError::VoucherNotActive(instance.status.clone()));
         }
 
-        // --- NEW: Lock for vouchers in the (near) future ---
+        // --- Expiration Gate ---
+        // Prevents spending vouchers whose validity period has elapsed.
+        if instance.voucher.is_expired(None) {
+            return Err(VoucherCoreError::VoucherNotActive(VoucherStatus::Expired));
+        }
+
+        // --- Lock for vouchers in the (near) future ---
+        // SECURITY (AUDIT-00-WILDCARD-20/21): Compare parsed instants, not raw
+        // RFC 3339 strings — lexicographic order diverges from chronological
+        // order when offsets differ (e.g. +14:00 vs Z). Also fail-closed on
+        // unparseable timestamps (no unwrap panic — attacker-controlled t_time
+        // must not abort the host process).
         if let Some(last_tx) = instance.voucher.transactions.last() {
             let now_str = crate::services::utils::get_current_timestamp();
-            if last_tx.t_time > now_str {
-                let now = chrono::DateTime::parse_from_rfc3339(&now_str).unwrap();
-                let until = chrono::DateTime::parse_from_rfc3339(&last_tx.t_time).unwrap();
-                let diff = until.signed_duration_since(now);
-                let wait_duration = format!(
-                    "{}h {}m {}s",
-                    diff.num_hours(),
-                    diff.num_minutes() % 60,
-                    diff.num_seconds() % 60
-                );
-                return Err(VoucherCoreError::VoucherLockedUntil {
-                    until: last_tx.t_time.clone(),
-                    now: now_str,
-                    wait_duration,
-                });
+            if let (Ok(last_dt), Ok(now_dt)) = (
+                crate::services::voucher_validation::parse_rfc3339_instant(
+                    &last_tx.t_time,
+                    "Transaction",
+                    &last_tx.t_id,
+                ),
+                chrono::DateTime::parse_from_rfc3339(&now_str),
+            ) {
+                let last_utc = last_dt.with_timezone(&chrono::Utc);
+                let now_utc = now_dt.with_timezone(&chrono::Utc);
+                if last_utc > now_utc {
+                    let diff = last_utc.signed_duration_since(now_utc);
+                    let wait_duration = format!(
+                        "{}h {}m {}s",
+                        diff.num_hours(),
+                        diff.num_minutes() % 60,
+                        diff.num_seconds() % 60
+                    );
+                    return Err(VoucherCoreError::VoucherLockedUntil {
+                        until: last_tx.t_time.clone(),
+                        now: now_str,
+                        wait_duration,
+                    });
+                }
             }
         }
 
@@ -700,15 +746,6 @@ impl Wallet {
 
             // 4. Add the new instance with the NEW ID and the correct status.
             self.add_voucher_instance(new_local_id.clone(), new_voucher_state.clone(), new_status);
-
-            // 5. STATELESS: We do NOT store the change seed anymore. It is now deterministic.
-            /*
-            if let Some(change_seed) = secrets.change_seed {
-                 if let Some(instance) = self.voucher_store.vouchers.get_mut(&new_local_id) {
-                     instance.current_secret_seed = Some(change_seed);
-                 }
-            }
-            */
         }
 
         // NOTE (HMC-SEC-04-03): No archive writes here. This method may run on
@@ -834,7 +871,7 @@ impl Wallet {
         }
 
         // 3. **Bundling:** Create a single SecureContainer bundle.
-        let (fingerprints_to_send, depths_to_send) = temp_wallet
+        let (fingerprints_to_send, quarantine_pairs_to_send) = temp_wallet
             .select_fingerprints_for_bundle(&request.recipient_id, &vouchers_for_bundle)?;
 
         // Snapshot of the transferred voucher states for the post-commit
@@ -846,15 +883,22 @@ impl Wallet {
             vouchers_for_bundle,
             &request.recipient_id,
             request.notes,
-            // NEW: Additional arguments
             fingerprints_to_send,
-            depths_to_send,
+            quarantine_pairs_to_send,
             request.sender_profile_name,
         )?;
 
         // 4. **Commit:** If all operations were successful, replace the
         //    original wallet state with that of the temporary instance.
         *self = temp_wallet;
+        // 4b. **Routing memory update**: record corridor usage for each transferred standard
+        {
+            let now = chrono::Utc::now();
+            for voucher in &transferred_states {
+                let std_uuid = voucher.voucher_standard.uuid.clone();
+                self.routing_memory.record_transfer(&std_uuid, &request.recipient_id, &header.bundle_id, now);
+            }
+        }
 
         // 5. **Post-commit archiving (HMC-SEC-04-03):** Archive writes are
         //    side effects that cannot be rolled back with the wallet state,
@@ -1126,6 +1170,18 @@ impl Wallet {
         container_bytes: &[u8],
         password: Option<&str>,
     ) -> Result<String, VoucherCoreError> {
+        // SECURITY (AUDIT-00-WILDCARD-R2-08): Enforce container size cap before
+        // unauthenticated deserialization to prevent OOM DoS via DetachedSignature
+        // preview path (mirrors MAX_CONTAINER_BYTES in bundle_processor).
+        if container_bytes.len() > crate::services::bundle_processor::MAX_CONTAINER_BYTES {
+            return Err(VoucherCoreError::Validation(
+                crate::error::ValidationError::InvalidTransaction(format!(
+                    "Container exceeds maximum size ({} > {} bytes)",
+                    container_bytes.len(),
+                    crate::services::bundle_processor::MAX_CONTAINER_BYTES
+                )),
+            ));
+        }
         let container: SecureContainer = serde_json::from_slice(container_bytes)?;
         let payload =
             container.open(identity, password)?;
@@ -1173,17 +1229,51 @@ impl Wallet {
         let signature_obj = signature.into_inner();
 
         // Find a voucher that is expecting this signature
-        let target_instance = self
-            .voucher_store
-            .vouchers
-            .values_mut()
-            .find(|instance| instance.voucher.voucher_id == signature_obj.voucher_id)
-            .ok_or_else(|| {
-                VoucherCoreError::VoucherNotFound(format!(
+        // SECURITY (AUDIT-00-WILDCARD-21): voucher_id alone is NOT a unique
+        // instance key — after a split the same voucher_id exists twice
+        // (Archived change copy + Incomplete/Active spend copy) under different
+        // local_instance_ids. HashMap iteration order is randomized, so a
+        // naive `find(| voucher_id ==)` attaches to an arbitrary branch.
+        // Prefer the instance that can legally receive the signature
+        // (Incomplete > Active > others), and never attach to Archived.
+        let target_instance = {
+            let mut candidates: Vec<&mut crate::wallet::instance::VoucherInstance> = self
+                .voucher_store
+                .vouchers
+                .values_mut()
+                .filter(|instance| instance.voucher.voucher_id == signature_obj.voucher_id)
+                .collect();
+            if candidates.is_empty() {
+                return Err(VoucherCoreError::VoucherNotFound(format!(
                     "No voucher found matching signature's voucher_id: {}",
                     signature_obj.voucher_id
-                ))
-            })?;
+                )));
+            }
+            // Sort by status priority: Incomplete (0) < Active (1) < Endorsed (2) < others (3)
+            // then by local_instance_id for determinism.
+            candidates.sort_by(|a, b| {
+                let prio = |s: &VoucherStatus| match s {
+                    VoucherStatus::Incomplete { .. } => 0,
+                    VoucherStatus::Active => 1,
+                    VoucherStatus::Endorsed { .. } => 2,
+                    _ => 3,
+                };
+                prio(&a.status).cmp(&prio(&b.status))
+                    .then_with(|| a.local_instance_id.cmp(&b.local_instance_id))
+            });
+            // Reject if the best candidate is Archived/Expired/Quarantined
+            // — those statuses must not receive detached signatures.
+            let best = candidates.into_iter().next().unwrap();
+            if !matches!(
+                best.status,
+                VoucherStatus::Incomplete { .. }
+                    | VoucherStatus::Active
+                    | VoucherStatus::Endorsed { .. }
+            ) {
+                return Err(VoucherCoreError::VoucherNotActive(best.status.clone()));
+            }
+            best
+        };
 
         // (Optional, but recommended) Check if signature is already present
         if target_instance

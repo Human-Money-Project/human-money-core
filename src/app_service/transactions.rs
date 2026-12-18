@@ -62,7 +62,7 @@ impl AppService {
             verified_definitions.insert(uuid.clone(), def);
         }
 
-        self.with_transactional_mut(password, |temp_wallet, identity, _, _| {
+        let res = self.with_transactional_mut(password, |temp_wallet, identity, _, _| {
             match temp_wallet.execute_multi_transfer_and_bundle(
                 identity,
                 &verified_definitions,
@@ -82,7 +82,12 @@ impl AppService {
                 }
                 Err(e) => TransactionOutcome::Rollback(e),
             }
-        })
+        })?;
+
+        // Tier-1 trigger: Immediate L2 synchronization for Spend operations
+        let _ = self.sync_anchor_immediate(password);
+
+        Ok(res)
     }
 
     /// Processes a received transaction or signature bundle.
@@ -165,6 +170,16 @@ impl AppService {
         container_bytes: &[u8],
         password: Option<&str>,
     ) -> Result<Voucher, Error> {
+        if container_bytes.len() > crate::services::bundle_processor::MAX_CONTAINER_BYTES {
+            return Err(Error::Validation(
+                crate::error::ValidationError::InvalidTransaction(format!(
+                    "Signing request container exceeds maximum size ({} > {} bytes)",
+                    container_bytes.len(),
+                    crate::services::bundle_processor::MAX_CONTAINER_BYTES
+                )),
+            ));
+        }
+
         self.with_unlocked_ref(|_, identity, _| {
             let container: crate::models::secure_container::SecureContainer =
                 serde_json::from_slice(container_bytes).map_err(Error::from)?;
@@ -186,6 +201,29 @@ impl AppService {
             )?;
 
             let voucher: Voucher = serde_json::from_slice(&payload).map_err(Error::from)?;
+
+            // SECURITY (AUDIT-00-WILDCARD-37): Verify container envelope signature against voucher creator
+            let creator_id = voucher
+                .creator_profile
+                .id
+                .as_deref()
+                .or_else(|| voucher.transactions.first().map(|tx| tx.recipient_id.as_str()))
+                .ok_or_else(|| {
+                    Error::Validation(crate::error::ValidationError::InvalidTransaction(
+                        "Voucher for signing is missing creator identity".to_string(),
+                    ))
+                })?;
+
+            if !container.signature.is_empty() {
+                container
+                    .verify_container_signature(creator_id)
+                    .map_err(Error::from)?;
+            } else if matches!(container.et, crate::models::secure_container::EncryptionType::Asymmetric) {
+                return Err(Error::Validation(
+                    crate::error::ValidationError::InvalidContainerSignature,
+                ));
+            }
+
             Ok(voucher)
         })
     }

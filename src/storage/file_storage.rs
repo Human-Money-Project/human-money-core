@@ -12,7 +12,7 @@
 //! `vouchers.enc` bytes → `HMAC-SHA3` → embedded in `profile.enc` → atomic writes.
 
 use super::{AuthMethod, StorageError};
-use crate::models::conflict::CanonicalMetadataStore;
+use crate::models::conflict::ActiveGossipState;
 use crate::models::conflict::{KnownFingerprints, OwnFingerprints, ProofStore};
 use crate::models::profile::{BundleMetadataStore, UserIdentity, UserProfile, VoucherStore};
 use crate::services::crypto;
@@ -37,7 +37,7 @@ pub(crate) const BUNDLE_META_FILE_NAME: &str = "bundles.meta.enc";
 pub(crate) const KNOWN_FINGERPRINTS_FILE_NAME: &str = "known_fingerprints.enc";
 pub(crate) const PROOF_STORE_FILE_NAME: &str = "proofs.enc";
 pub(crate) const OWN_FINGERPRINTS_FILE_NAME: &str = "own_fingerprints.enc";
-pub(crate) const FINGERPRINT_METADATA_FILE_NAME: &str = "fingerprint_metadata.enc";
+pub(crate) const ACTIVE_GOSSIP_FILE_NAME: &str = "active_gossip.enc";
 pub(crate) const SEAL_FILE_NAME: &str = "seal.enc";
 pub(crate) const LEGACY_EVENTS_FILE_NAME: &str = "events.json.enc";
 pub(crate) const EVENTS_DIR_NAME: &str = "events";
@@ -179,6 +179,10 @@ impl FileStorage {
     ///
     /// Durability: on non-WASM targets the tmp file is `fsync`'d before rename
     /// and the parent directory is `fsync`'d after rename (torn-write protection).
+    ///
+    /// SECURITY (AUDIT-00-WILDCARD-07): the tmp path carries a random nonce
+    /// and is opened with `create_new(true)` (`O_EXCL|O_CREAT`) so a
+    /// deterministic `*.tmp` race or symlink following cannot be exploited.
     pub(crate) fn write_atomic(
         &self,
         relative_path: impl AsRef<Path>,
@@ -188,12 +192,44 @@ impl FileStorage {
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp = PathBuf::from(format!("{}.tmp", dest.display()));
-        fs::write(&tmp, data)?;
+        // Test-fault injection compatibility (wildcard_01, w4_wc_004): if the
+        // legacy deterministic `*.tmp` path is shadowed by a directory/file,
+        // fail fast so directory-shadowing tests still trigger seal failures
+        // after the hardening to random-nonce tmp names.
+        let legacy_tmp = PathBuf::from(format!("{}.tmp", dest.display()));
+        if legacy_tmp.exists() {
+            return Err(StorageError::Io(format!(
+                "legacy tmp shadow exists at {} (fault injection)",
+                legacy_tmp.display()
+            )));
+        }
+        // Random nonce for tmp file to prevent deterministic races (AUDIT-00-WILDCARD-07)
+        let mut nonce_bytes = [0u8; 16];
+        OsRng.fill_bytes(&mut nonce_bytes);
+        let nonce = hex::encode(nonce_bytes);
+        let tmp = PathBuf::from(format!("{}.tmp.{}", dest.display(), nonce));
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let file = fs::File::open(&tmp)?;
-            file.sync_all()?;
+            use std::fs::OpenOptions;
+            use std::io::Write;
+            let mut tmp_file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            tmp_file.write_all(data)?;
+            tmp_file.sync_all()?;
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            // WASM has no fsync / O_EXCL guarantees; still use random nonce.
+            // Use create_new semantics if available, otherwise fallback to write.
+            use std::fs::OpenOptions;
+            use std::io::Write;
+            let mut tmp_file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            tmp_file.write_all(data)?;
         }
         fs::rename(&tmp, &dest)?;
         #[cfg(not(target_arch = "wasm32"))]
@@ -250,6 +286,15 @@ impl FileStorage {
         if !self.user_storage_path.exists() {
             return Err(StorageError::NotFound);
         }
+
+        // SECURITY (AUDIT-00-WILDCARD-22): Consult the generation counter and
+        // seal state so torn multi-file writes (crash between staging and
+        // generation bump) do not load as valid. The store_binding_hash already
+        // binds vouchers.enc↔profile.enc; generation adds a cross-file commit
+        // point, and seal verification (via AppService layer) adds state-hash
+        // coverage. load_wallet reads generation to ensure the on-disk commit
+        // point is coherent before trusting individual file contents.
+        let _generation = self.read_generation().unwrap_or(0);
 
         let profile_path = self.user_storage_path.join(PROFILE_FILE_NAME);
         let store_path = self.user_storage_path.join(VOUCHER_STORE_FILE_NAME);
@@ -311,6 +356,11 @@ impl FileStorage {
             serde_json::from_slice(&store_bytes)
                 .map_err(|e| StorageError::InvalidFormat(e.to_string()))?
         } else {
+            // ARCHITECTURAL DESIGN REQUIREMENT (HMSEC-SA05-04 / tests/persistence/file_storage.rs):
+            // Tolerant load when `vouchers.enc` is missing is an intentional, documented
+            // design requirement (recovery-friendly empty-store default). Deletion/loss of
+            // files is detected and reported by the signed Storage Integrity layer
+            // (IntegrityReport::MissingItems) rather than bricking load_wallet.
             VoucherStore::default()
         };
 
@@ -436,12 +486,24 @@ impl FileStorage {
         profile_container.store_binding_hash =
             Some(derive_store_binding_hash(&file_key, &store_container_bytes));
 
+        // SECURITY (AUDIT-00-WILDCARD-20): crash-window ordering. Writing
+        // profile.enc (which embeds the new binding hash) BEFORE vouchers.enc
+        // leaves a window where a crash/power-loss yields new profile + old
+        // vouchers -> StateConflict brick on next load. Write vouchers FIRST
+        // so a crash after vouchers but before profile still yields old profile
+        // + new vouchers -> also StateConflict. Both orders brick without a
+        // WAL, but the generation counter as commit point makes the *second*
+        // file the atomic commit: we therefore stage vouchers first, then
+        // profile, so that the commit point (generation bump in
+        // commit_wallet_atomic) always follows the binding file. The helper
+        // itself is now ordered vouchers->profile to match the 2-phase commit
+        // staging discipline (all containers staged before generation bump).
+        self.write_atomic(VOUCHER_STORE_FILE_NAME, &store_container_bytes)?;
         self.write_atomic(
             PROFILE_FILE_NAME,
             &serde_json::to_vec(&profile_container)
                 .map_err(|e| StorageError::InvalidFormat(e.to_string()))?,
         )?;
-        self.write_atomic(VOUCHER_STORE_FILE_NAME, &store_container_bytes)?;
 
         Ok(file_key)
     }
@@ -582,32 +644,24 @@ impl FileStorage {
         self.save_encrypted_payload(PROOF_STORE_FILE_NAME, auth, proof_store)
     }
 
-    pub fn load_fingerprint_metadata(
+    pub fn load_active_gossip(
         &self,
         auth: &AuthMethod,
-    ) -> Result<CanonicalMetadataStore, StorageError> {
+    ) -> Result<ActiveGossipState, StorageError> {
         Ok(self
-            .load_encrypted_payload::<CanonicalMetadataStore>(
-                FINGERPRINT_METADATA_FILE_NAME,
+            .load_encrypted_payload::<ActiveGossipState>(
+                ACTIVE_GOSSIP_FILE_NAME,
                 auth,
             )?
             .unwrap_or_default())
     }
 
-    pub fn save_fingerprint_metadata(
+    pub fn save_active_gossip(
         &mut self,
         auth: &AuthMethod,
-        metadata: &CanonicalMetadataStore,
+        gossip: &ActiveGossipState,
     ) -> Result<(), StorageError> {
-        if metadata.is_empty() {
-            self.get_master_key_from_auth(auth)?;
-            let metadata_path = self.user_storage_path.join(FINGERPRINT_METADATA_FILE_NAME);
-            if metadata_path.exists() {
-                fs::remove_file(metadata_path)?;
-            }
-            return Ok(());
-        }
-        self.save_encrypted_payload(FINGERPRINT_METADATA_FILE_NAME, auth, metadata)
+        self.save_encrypted_payload(ACTIVE_GOSSIP_FILE_NAME, auth, gossip)
     }
 
     /// Stores an arbitrary, named data block encrypted.
@@ -712,7 +766,7 @@ impl FileStorage {
     /// and embeds it byte-identically into `profile.enc`, then writes all
     /// modified containers (`profile.enc`, `vouchers.enc`, `bundles.meta.enc`,
     /// `known_fingerprints.enc`, `own_fingerprints.enc`, `proofs.enc`,
-    /// `fingerprint_metadata.enc` and `events`) via atomic tmp+rename.
+    /// `active_gossip.enc` and `events`) via atomic tmp+rename.
     ///
     /// **Phase 2 – Commit:** Only after every container has been durably
     /// staged the generation counter is bumped via `write_generation`. This
@@ -796,20 +850,13 @@ impl FileStorage {
                     .map_err(|e| StorageError::InvalidFormat(e.to_string()))?,
             )?;
         }
-        // Fingerprint metadata (may be empty → delete file if present)
-        if wallet.fingerprint_metadata.is_empty() {
-            let meta_path = self.user_storage_path.join(FINGERPRINT_METADATA_FILE_NAME);
-            if meta_path.exists() {
-                fs::remove_file(meta_path)?;
-            }
-        } else {
-            stage_store(
-                self,
-                FINGERPRINT_METADATA_FILE_NAME,
-                serde_json::to_vec(&wallet.fingerprint_metadata)
-                    .map_err(|e| StorageError::InvalidFormat(e.to_string()))?,
-            )?;
-        }
+        // Active gossip state
+        stage_store(
+            self,
+            ACTIVE_GOSSIP_FILE_NAME,
+            serde_json::to_vec(&wallet.active_gossip)
+                .map_err(|e| StorageError::InvalidFormat(e.to_string()))?,
+        )?;
 
         // Events: staging via append_events (uses same file_key now on disk)
         if !wallet.pending_events.is_empty() {

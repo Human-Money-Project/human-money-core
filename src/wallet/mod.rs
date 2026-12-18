@@ -8,6 +8,8 @@
 // Declares the `instance` module as a public part of the `wallet` module.
 pub mod instance;
 pub mod types;
+pub mod routing_memory;
+pub mod coin_selection;
 mod conflicts;
 mod lifecycle;
 mod queries;
@@ -22,11 +24,12 @@ mod reputation_tests;
 
 // NEW: Export all public types from the types module
 pub use types::*;
+pub use lifecycle::MAX_PENDING_EVENTS;
 
 pub(crate) use crate::wallet::types::format_bff_name;
 
 use crate::models::conflict::{
-    CanonicalMetadataStore, KnownFingerprints, OwnFingerprints, ProofStore,
+    ActiveGossipState, KnownFingerprints, OwnFingerprints, ProofStore,
 };
 use crate::models::profile::{BundleMetadataStore, UserProfile, VoucherStore};
 
@@ -48,9 +51,10 @@ pub struct Wallet {
     pub own_fingerprints: OwnFingerprints,
     /// Storage for cryptographically proven double-spend conflicts.
     pub proof_store: ProofStore,
-    /// Central, canonical storage for dynamic metadata.
-    /// Contains metadata for ALL fingerprints in the other stores.
-    pub fingerprint_metadata: CanonicalMetadataStore,
+    /// Active gossip state for 30/70 KISS-Gossip protocol.
+    pub active_gossip: ActiveGossipState,
+    /// Intelligent Layer-1 routing memory (corridor reinforcement, lazy decay, LRU).
+    pub routing_memory: crate::wallet::routing_memory::RoutingMemoryStore,
     /// Unique ID of the local device for clone protection.
     pub local_instance_id: String,
     /// In-RAM events that have not yet been persistently flushed to disk.

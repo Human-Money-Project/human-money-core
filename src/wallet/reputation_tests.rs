@@ -1,19 +1,21 @@
 //! # src/wallet/reputation_tests.rs
-//! Unit tests for reputation management and ProofStore.
+//! Unit tests for reputation management, ProofStore, and 30/70 KISS-Gossip protocol.
 
 #[cfg(test)]
 mod tests {
-    use crate::test_utils::{ACTORS, setup_in_memory_wallet};
-    use crate::models::conflict::{ProofOfDoubleSpend, ProofStoreEntry, ConflictRole, TransactionFingerprint, FingerprintMetadata};
-    use crate::models::voucher::Transaction;
+    use crate::test_utils::{ACTORS, setup_in_memory_wallet, make_signed_fingerprint};
+    use crate::models::conflict::{
+        ActiveGossipState, ConflictRole, DirectEntry, ProofOfDoubleSpend, ProofStoreEntry,
+        QuarantineEntry, TransactionFingerprint,
+    };
+    use crate::models::profile::TransactionBundleHeader;
+    use crate::models::voucher::{Transaction, Voucher};
+    use crate::error::{ValidationError, VoucherCoreError};
+    use crate::storage::{AuthMethod, FileStorage};
     use crate::VoucherStatus;
-    use std::collections::HashMap;
+    use tempfile::tempdir;
 
     /// Builds a structurally valid, properly SIGNED proof.
-    ///
-    /// SECURITY NOTE: Since `import_proof` enforces reporter signature,
-    /// proof-id consistency and structural collision checks, dummy proofs
-    /// must satisfy the same gates as production proofs.
     fn create_signed_proof(offender_id: &str) -> ProofOfDoubleSpend {
         let fork_point_prev_hash = bs58::encode([1u8; 32]).into_string();
         let ephemeral_pub = bs58::encode([7u8; 32]).into_string();
@@ -36,6 +38,43 @@ mod tests {
         .unwrap()
     }
 
+    fn create_dummy_voucher_with_txs(tx_count: usize) -> Voucher {
+        let mut voucher = Voucher {
+            voucher_id: "v_test".to_string(),
+            voucher_nonce: "nonce".to_string(),
+            valid_until: "2099-01-01T00:00:00Z".to_string(),
+            transactions: Vec::new(),
+            ..Default::default()
+        };
+        for i in 0..tx_count {
+            let eph = bs58::encode([i as u8 + 1; 32]).into_string();
+            let prev = bs58::encode([i as u8; 32]).into_string();
+            let tid = bs58::encode([i as u8 + 50; 32]).into_string();
+            voucher.transactions.push(Transaction {
+                t_id: tid,
+                prev_hash: prev,
+                t_type: if i == 0 { "init".to_string() } else { "transfer".to_string() },
+                amount: "10.0".to_string(),
+                sender_ephemeral_pub: Some(eph),
+                t_time: "2026-01-01T00:00:00Z".to_string(),
+                trap_data: if i == 0 {
+                    None
+                } else {
+                    Some(crate::models::voucher::TrapData {
+                        ds_tag: format!("ds_tag_{}", i),
+                        ..Default::default()
+                    })
+                },
+                ..Default::default()
+            });
+        }
+        voucher
+    }
+
+    //==============================================================================
+    // Section 1: ProofStore & Reputation Core Tests
+    //==============================================================================
+
     #[test]
     fn test_wrapper_serialization_and_hash_integrity() {
         let proof = create_signed_proof("offender");
@@ -53,7 +92,6 @@ mod tests {
         assert!(deserialized.local_override);
         assert_eq!(deserialized.conflict_role, ConflictRole::Victim);
         
-        // Export simulation: just the inner proof
         let exported_json = serde_json::to_string(&deserialized.proof).unwrap();
         let original_json = serde_json::to_string(&proof).unwrap();
         assert_eq!(exported_json, original_json, "Exported proof must be identical to original");
@@ -67,7 +105,6 @@ mod tests {
         let mut proof = create_signed_proof("offender");
         let proof_id = proof.proof_id.clone();
         
-        // 1. Set manual override
         wallet.proof_store.proofs.insert(proof_id.to_string(), ProofStoreEntry {
             proof: proof.clone(),
             local_override: true,
@@ -75,143 +112,12 @@ mod tests {
             conflict_role: ConflictRole::Victim,
         });
 
-        // 2. Re-import same proof (e.g. with different signature or metadata)
         proof.reporter_id = "malicious_reporter".to_string();
         wallet.import_proof(proof).unwrap();
 
-        // 3. Verify that local state (override) was preserved
         let entry = wallet.proof_store.proofs.get(&proof_id).unwrap();
         assert!(entry.local_override);
         assert_eq!(entry.proof.reporter_id, ACTORS.alice.identity.user_id, "Original reporter should not be overwritten");
-    }
-
-    #[test]
-    fn test_vip_effective_head_start_and_eviction() {
-        let identity = &ACTORS.alice;
-        let mut wallet = setup_in_memory_wallet(identity);
-
-        // 1. Two normal fingerprints (depth 0 and depth 5)
-        wallet.fingerprint_metadata.insert("norm_0".to_string(), FingerprintMetadata { depth: 0, ..Default::default() });
-        wallet.own_fingerprints.history.insert(
-            "norm_0".to_string(), 
-            vec![TransactionFingerprint { ds_tag: "norm_0".to_string(), trap_r: "synthetic_shard".to_string(), trap_s: "synthetic_shard".to_string(), ..Default::default() }]
-        );
-
-        wallet.fingerprint_metadata.insert("norm_5".to_string(), FingerprintMetadata { depth: 5, ..Default::default() });
-        wallet.own_fingerprints.history.insert(
-            "norm_5".to_string(), 
-            vec![TransactionFingerprint { ds_tag: "norm_5".to_string(), trap_r: "synthetic_shard".to_string(), trap_s: "synthetic_shard".to_string(), ..Default::default() }]
-        );
-
-        // 2. A slightly aged VIP fingerprint (-3) -> Effective depth: abs(-3) - 2 = 1
-        wallet.fingerprint_metadata.insert("vip_minus_3".to_string(), FingerprintMetadata { depth: -3, ..Default::default() });
-        wallet.own_fingerprints.history.insert(
-            "vip_minus_3".to_string(), 
-            vec![TransactionFingerprint { ds_tag: "vip_minus_3".to_string(), trap_r: "synthetic_shard".to_string(), trap_s: "synthetic_shard".to_string(), ..Default::default() }]
-        );
-
-        // 3. A heavily aged VIP fingerprint (-10) -> Effective depth: abs(-10) - 2 = 8
-        wallet.fingerprint_metadata.insert("vip_minus_10".to_string(), FingerprintMetadata { depth: -10, ..Default::default() });
-        wallet.own_fingerprints.history.insert(
-            "vip_minus_10".to_string(), 
-            vec![TransactionFingerprint { ds_tag: "vip_minus_10".to_string(), trap_r: "synthetic_shard".to_string(), trap_s: "synthetic_shard".to_string(), ..Default::default() }]
-        );
-
-        // Selection for bundle
-        let (selected, _) = wallet.select_fingerprints_for_bundle("recipient", &[]).unwrap();
-
-        // Verification of sort order based on effective depth!
-        // Rank 1: norm_0 (effective: 0)
-        // Rank 2: vip_minus_3 (effective: 1)
-        // Rank 3: norm_5 (effective: 5)
-        // Rank 4: vip_minus_10 (effective: 8)
-        
-        assert_eq!(selected[0].ds_tag, "norm_0");
-        assert_eq!(selected[1].ds_tag, "vip_minus_3", "VIP with -3 must be treated as depth 1!");
-        assert_eq!(selected[2].ds_tag, "norm_5");
-        assert_eq!(selected[3].ds_tag, "vip_minus_10", "Heavily aged VIP must land behind fresh normal fingerprint!");
-    }
-
-    #[test]
-    fn test_vip_symmetry_check() {
-        let identity = &ACTORS.alice;
-        let mut wallet = setup_in_memory_wallet(identity);
-        
-        let bundle_header = crate::models::profile::TransactionBundleHeader {
-            sender_id: "sender".to_string(),
-            ..Default::default()
-        };
-
-        // Case 1: Asymmetric VIP spam (only one fingerprint with -2)
-        // V2: fingerprints must be self-authenticating to pass the ingress gate.
-        let f1 = crate::test_utils::make_signed_fingerprint("f1", "", 0);
-        let mut depths = HashMap::new();
-        depths.insert("f1".to_string(), -2);
-
-        wallet.process_received_fingerprints(&bundle_header, &[], &[f1], &depths).unwrap();
-        
-        // Must be normalized to positive (e.g. 1 + 1 = 2)
-        assert!(wallet.fingerprint_metadata["f1"].depth > 0);
-
-        // Case 2: Symmetric VIP (two partners with -2)
-        let f2a = crate::test_utils::make_signed_fingerprint("fraud", "", 0);
-        let f2b = crate::test_utils::make_signed_fingerprint("fraud", "", 0);
-        let mut depths2 = HashMap::new();
-        depths2.insert("fraud".to_string(), -2);
-
-        wallet.process_received_fingerprints(&bundle_header, &[], &[f2a, f2b], &depths2).unwrap();
-        
-        // Must remain VIP and age (-2 -> -3)
-        assert_eq!(wallet.fingerprint_metadata["fraud"].depth, -3);
-    }
-
-    #[test]
-    fn test_loop_protection_ignore_fresher_vip() {
-        let identity = &ACTORS.alice;
-        let mut wallet = setup_in_memory_wallet(identity);
-        
-        let ds_tag = "loop_tag".to_string();
-        wallet.fingerprint_metadata.insert(ds_tag.clone(), FingerprintMetadata {
-            depth: -10, // Already aged
-            ..Default::default()
-        });
-        wallet.known_fingerprints.foreign_fingerprints.insert(ds_tag.clone(), vec![
-            crate::test_utils::make_signed_fingerprint(&ds_tag, "", 0)
-        ]);
-
-        let bundle_header = crate::models::profile::TransactionBundleHeader {
-            sender_id: "sender".to_string(), ..Default::default()
-        };
-        
-        // Someone sends the fingerprint "fresh" with -1
-        let f = crate::test_utils::make_signed_fingerprint(&ds_tag, "", 0);
-        let f2 = crate::test_utils::make_signed_fingerprint(&ds_tag, "", 0);
-        let mut depths = HashMap::new();
-        depths.insert(ds_tag.clone(), -1);
-
-        wallet.process_received_fingerprints(&bundle_header, &[], &[f, f2], &depths).unwrap();
-        
-        // Must stay at -10 (-1 is "fresher" and is ignored)
-        assert_eq!(wallet.fingerprint_metadata[&ds_tag].depth, -10);
-    }
-
-    #[test]
-    fn test_saturating_sub_boundary() {
-        let identity = &ACTORS.alice;
-        let mut wallet = setup_in_memory_wallet(identity);
-        
-        let bundle_header = crate::models::profile::TransactionBundleHeader {
-            sender_id: "sender".to_string(), ..Default::default()
-        };
-        
-        let f1 = crate::test_utils::make_signed_fingerprint("bound", "", 0);
-        let f2 = crate::test_utils::make_signed_fingerprint("bound", "", 0);
-        let mut depths = HashMap::new();
-        depths.insert("bound".to_string(), -128);
-
-        wallet.process_received_fingerprints(&bundle_header, &[], &[f1, f2], &depths).unwrap();
-        
-        assert_eq!(wallet.fingerprint_metadata["bound"].depth, -128); // Must not overflow/wrap
     }
 
     #[test]
@@ -220,15 +126,12 @@ mod tests {
         let mut wallet = setup_in_memory_wallet(identity);
         let offender = "bad_guy";
 
-        // Proof A: Resolved via override
         let proof_a = create_signed_proof(offender);
         wallet.import_proof(proof_a).unwrap();
         wallet.set_conflict_local_override(&wallet.list_conflicts()[0].proof_id.clone(), true, Some("Resolved A".to_string())).unwrap();
 
-        // Proof B: Unresolved (different fork point => different proof_id)
         let proof_b = {
             let mut p = create_signed_proof(offender);
-            // Re-derive with a different fork point so the proof ids differ.
             let fork2 = bs58::encode([2u8; 32]).into_string();
             for tx in p.conflicting_transactions.iter_mut() {
                 tx.prev_hash = fork2.clone();
@@ -266,75 +169,27 @@ mod tests {
     }
 
     #[test]
-    fn test_vip_overrides_existing_positive_fingerprint() {
-        let identity = &ACTORS.alice;
-        let mut wallet = setup_in_memory_wallet(identity);
-        let ds_tag = "transition_tag".to_string();
-
-        // 1. Setup: Fingerprint is already known locally as "normal" (positive)
-        wallet.fingerprint_metadata.insert(ds_tag.clone(), FingerprintMetadata {
-            depth: 5, // Positive depth (harmless)
-            ..Default::default()
-        });
-        wallet.known_fingerprints.foreign_fingerprints.insert(ds_tag.clone(), vec![
-            crate::test_utils::make_signed_fingerprint(&ds_tag, "", 0)
-        ]);
-
-        // 2. Action: A legitimate, symmetric VIP update (fraud detection) arrives
-        let bundle_header = crate::models::profile::TransactionBundleHeader {
-            sender_id: "sender".to_string(), ..Default::default()
-        };
-        // Two fingerprints with the same ds_tag satisfy the symmetry rule
-        let f1 = crate::test_utils::make_signed_fingerprint(&ds_tag, "", 0);
-        let f2 = crate::test_utils::make_signed_fingerprint(&ds_tag, "", 0);
-        
-        let mut depths = HashMap::new();
-        depths.insert(ds_tag.clone(), -2); // Incoming VIP status
-
-        wallet.process_received_fingerprints(&bundle_header, &[], &[f1, f2], &depths).unwrap();
-
-        // 3. Verification: The positive value (5) must have been overwritten by the negative value.
-        // For received_depth = -2, aging via saturating_sub(1) applies, so the result must be -3.
-        let updated_depth = wallet.fingerprint_metadata[&ds_tag].depth;
-        assert_eq!(
-            updated_depth, -3, 
-            "The positive value (5) must be overwritten by the legitimate VIP update (-2 - 1 = -3)!"
-        );
-    }
-
-    #[test]
     fn test_conflict_role_victim_identification() {
-        // Tests detection logic: If one of the fraudulent transactions
-        // affects a voucher that we own locally and is therefore quarantined,
-        // our role MUST be "Victim".
-        
         let identity = &ACTORS.alice;
         let mut wallet = setup_in_memory_wallet(identity);
         
-        // 1. Simulate a local voucher that fell victim to a double-spend
         let tx_id_victim = "tx_local_victim_123";
         let mut instance = crate::wallet::instance::VoucherInstance {
             local_instance_id: "inst_1".to_string(),
-            // Status is Quarantined (moved there due to the conflict)
             status: VoucherStatus::Quarantined { reason: "Double Spend".to_string() },
             ..Default::default()
         };
-        // History contains the affected transaction
         instance.voucher.transactions.push(Transaction { t_id: tx_id_victim.to_string(), ..Default::default() });
         wallet.voucher_store.vouchers.insert("inst_1".to_string(), instance);
         
-        // 2. Create a simulated proof whose collision affects us
-        // (role check operates on the transaction list only; the helper
-        // provides valid signatures so the object matches production shape)
         let mut proof = create_signed_proof("offender");
         let fork_point_prev_hash = bs58::encode([3u8; 32]).into_string();
         proof.fork_point_prev_hash = fork_point_prev_hash.clone();
         proof.conflicting_transactions = vec![
-            Transaction { t_id: tx_id_victim.to_string(), prev_hash: fork_point_prev_hash.clone(), ..Default::default() }, // Our path
-            Transaction { t_id: "tx_foreign_456".to_string(), prev_hash: fork_point_prev_hash, ..Default::default() }, // Other path
+            Transaction { t_id: tx_id_victim.to_string(), prev_hash: fork_point_prev_hash.clone(), ..Default::default() },
+            Transaction { t_id: "tx_foreign_456".to_string(), prev_hash: fork_point_prev_hash, ..Default::default() },
         ];
         
-        // 3. Execute exact role check logic from transaction_handler
         let mut conflict_role = ConflictRole::Witness;
         for tx in &proof.conflicting_transactions {
             if let Some(local_inst) = wallet.find_local_voucher_by_tx_id(&tx.t_id)
@@ -344,7 +199,6 @@ mod tests {
                 }
         }
         
-        // 4. Verification
         assert_eq!(
             conflict_role, 
             ConflictRole::Victim, 
@@ -352,61 +206,416 @@ mod tests {
         );
     }
 
+    //==============================================================================
+    // Testsuite 1: Proportionale Protokoll- & Sicherheits-Invarianten
+    //==============================================================================
+
     #[test]
-    fn test_bundle_selection_priority_at_max_limit() {
-        // Tests transmission priority: When the limit of 150 is reached,
-        // VIP fingerprints (negative) must be sent. Normal, weak
-        // fingerprints (high positive depth) are ignored for this bundle.
-        
+    fn test_quarantine_egress_proportional_to_vouchers() {
         let identity = &ACTORS.alice;
         let mut wallet = setup_in_memory_wallet(identity);
 
-        // 1. Fill system with 150 regular fingerprints (all depth 10)
-        for i in 1..=150 {
-            let ds_tag = format!("norm_{:03}", i);
-            wallet.fingerprint_metadata.insert(ds_tag.clone(), FingerprintMetadata {
-                depth: 10,
-                ..Default::default()
+        // Fill quarantine direct queue with 20 entries
+        for i in 0..20 {
+            let fp1 = make_signed_fingerprint(&format!("ds_q_{}", i), &format!("t1_{}", i), 0);
+            let fp2 = make_signed_fingerprint(&format!("ds_q_{}", i), &format!("t2_{}", i), 0);
+            wallet.active_gossip.quarantine_direct_queue.push(QuarantineEntry {
+                pair: [fp1, fp2],
+                sent_to: Vec::new(),
             });
-            wallet.own_fingerprints.history.insert(
-                ds_tag.clone(), 
-                vec![TransactionFingerprint { ds_tag: ds_tag.clone(), trap_r: "synthetic_shard".to_string(), trap_s: "synthetic_shard".to_string(), ..Default::default() }]
-            );
         }
 
-        // 2. Add a VIP fingerprint (depth -1)
-        let vip_tag = "vip_fraud".to_string();
-        wallet.fingerprint_metadata.insert(vip_tag.clone(), FingerprintMetadata {
-            depth: -1,
+        // Case A: 1 voucher in bundle -> max 3 quarantine pairs
+        let v1 = create_dummy_voucher_with_txs(2);
+        let (_, q_pairs_1) = wallet.select_fingerprints_for_bundle("bob", &[v1.clone()]).unwrap();
+        assert_eq!(q_pairs_1.len(), 3, "1 voucher must yield exactly 3 quarantine pairs (V * 3)");
+
+        // Reset wallet quarantine queue with fresh entries
+        wallet.active_gossip.quarantine_direct_queue.clear();
+        for i in 0..20 {
+            let fp1 = make_signed_fingerprint(&format!("ds_q2_{}", i), &format!("t1_{}", i), 0);
+            let fp2 = make_signed_fingerprint(&format!("ds_q2_{}", i), &format!("t2_{}", i), 0);
+            wallet.active_gossip.quarantine_direct_queue.push(QuarantineEntry {
+                pair: [fp1, fp2],
+                sent_to: Vec::new(),
+            });
+        }
+
+        // Case B: 5 vouchers in bundle -> max 15 quarantine pairs
+        let vouchers_5: Vec<Voucher> = (0..5).map(|i| {
+            let mut v = create_dummy_voucher_with_txs(2);
+            v.voucher_id = format!("v_5_{}", i);
+            v
+        }).collect();
+        let (_, q_pairs_5) = wallet.select_fingerprints_for_bundle("bob", &vouchers_5).unwrap();
+        assert_eq!(q_pairs_5.len(), 15, "5 vouchers must yield exactly 15 quarantine pairs (5 * 3)");
+    }
+
+    #[test]
+    fn test_quarantine_ingress_hard_rejection_proportional_excess() {
+        let identity = &ACTORS.alice;
+        let mut wallet = setup_in_memory_wallet(identity);
+        let header = TransactionBundleHeader {
+            sender_id: "sender".to_string(),
             ..Default::default()
-        });
-        wallet.own_fingerprints.history.insert(
-            vip_tag.clone(), 
-            vec![TransactionFingerprint { ds_tag: vip_tag.clone(), trap_r: "synthetic_shard".to_string(), trap_s: "synthetic_shard".to_string(), ..Default::default() }]
-        );
+        };
 
-        // We now have 151 fingerprints in memory.
-        // 3. Trigger bundle selection (accesses MAX_FINGERPRINTS_TO_SEND = 150)
-        let (selected, _depths) = wallet.select_fingerprints_for_bundle("recipient", &[]).unwrap();
+        // Bundle with 1 voucher and 4 quarantine pairs (> 1 * 3)
+        let v1 = create_dummy_voucher_with_txs(2);
+        let q_pairs: Vec<[TransactionFingerprint; 2]> = (0..4).map(|i| {
+            let fp1 = make_signed_fingerprint(&format!("ds_spam_{}", i), &format!("t1_{}", i), 0);
+            let fp2 = make_signed_fingerprint(&format!("ds_spam_{}", i), &format!("t2_{}", i), 0);
+            [fp1, fp2]
+        }).collect();
 
-        // 4. Verification
-        assert_eq!(
-            selected.len(), 
-            150, 
-            "The hard limit of exactly 150 fingerprints in the bundle must be strictly respected."
-        );
-        
-        // The VIP fingerprint MUST have secured a spot
+        let result = wallet.process_received_fingerprints(&header, &[v1], &[], &q_pairs);
+        assert!(result.is_err(), "Must reject bundle with excessive quarantine pairs");
+        assert!(matches!(
+            result.unwrap_err(),
+            VoucherCoreError::Validation(ValidationError::SecurityViolation(_))
+        ));
+    }
+
+    #[test]
+    fn test_bundle_own_fingerprints_bypass_lottery_and_preserved_for_subsequent_transfers() {
+        let identity = &ACTORS.alice;
+        let mut wallet = setup_in_memory_wallet(identity);
+
+        let v1 = create_dummy_voucher_with_txs(2);
+        let bundle_tag = v1.transactions[1].trap_data.as_ref().map(|t| t.ds_tag.clone()).unwrap();
+
+        // Put a fingerprint sharing bundle's ds_tag into fresh_gossip_pool
+        let fp_bundle = make_signed_fingerprint(&bundle_tag, "tx_own_pool", 0);
+        wallet.active_gossip.fresh_gossip_pool.push_back(fp_bundle.clone());
+
+        // Put another foreign fingerprint into pool
+        let fp_foreign = make_signed_fingerprint("foreign_ds_tag", "tx_foreign_pool", 0);
+        wallet.active_gossip.fresh_gossip_pool.push_back(fp_foreign.clone());
+
+        // Run selection for v1
+        let (selected, _) = wallet.select_fingerprints_for_bundle("bob", &[v1]).unwrap();
+
+        // fp_bundle must not be in selected gossip
+        assert!(!selected.iter().any(|f| f.ds_tag == bundle_tag), "Bundle-own fingerprint must not be selected");
+
+        // fp_bundle must be PRESERVED in fresh_gossip_pool for subsequent transfers
         assert!(
-            selected.iter().any(|f| f.ds_tag == vip_tag), 
-            "The VIP fingerprint was not prioritized! It must be in the bundle despite the limit."
-        );
-        
-        // The weakest regular fingerprint (depth 150) was displaced / not selected in favor of the VIP
-        assert!(
-            !selected.iter().any(|f| f.ds_tag == "norm_150"), 
-            "The weakest regular fingerprint should have been ignored in favor of the VIP fingerprint."
+            wallet.active_gossip.fresh_gossip_pool.iter().any(|f| f.ds_tag == bundle_tag),
+            "Bundle-own fingerprint must remain preserved in pool"
         );
     }
+
+    //==============================================================================
+    // Testsuite 2: Ingress-Reinheit, FIFO-Drain & Fließgleichgewicht
+    //==============================================================================
+
+    #[test]
+    fn test_ingress_only_tip_to_direct_queue_predecessors_to_archive() {
+        let identity = &ACTORS.alice;
+        let mut wallet = setup_in_memory_wallet(identity);
+        let header = TransactionBundleHeader {
+            sender_id: "sender".to_string(),
+            ..Default::default()
+        };
+
+        // Construct voucher with 5 transactions
+        let voucher = create_dummy_voucher_with_txs(5);
+        let tip_t_id = voucher.transactions[4].t_id.clone();
+
+        wallet.process_received_fingerprints(&header, &[voucher], &[], &[]).unwrap();
+
+        // Exactly 1 entry in direct_queue, which corresponds to the tip (Tx_5)
+        assert_eq!(wallet.active_gossip.direct_queue.len(), 1);
+        assert_eq!(wallet.active_gossip.direct_queue[0].fingerprint.t_id, tip_t_id);
+
+        // fresh_gossip_pool must remain empty (no pollution)
+        assert!(wallet.active_gossip.fresh_gossip_pool.is_empty());
+
+        // Passive archive (local_history) must contain all transactions
+        let total_archived: usize = wallet.known_fingerprints.local_history.values().map(|v| v.len()).sum();
+        assert_eq!(total_archived, 5);
+    }
+
+    #[test]
+    fn test_fifo_drain_preserves_untested_gossips() {
+        let identity = &ACTORS.alice;
+        let mut wallet = setup_in_memory_wallet(identity);
+
+        // Fill fresh_gossip_pool with 30 fingerprints
+        for i in 0..30 {
+            let fp = make_signed_fingerprint(&format!("foreign_{}", i), &format!("tx_{}", i), 0);
+            wallet.active_gossip.fresh_gossip_pool.push_back(fp);
+        }
+
+        let v1 = create_dummy_voucher_with_txs(2);
+        // Budget M = 1 * 10 = 10 fingerprints
+        let (selected, _) = wallet.select_fingerprints_for_bundle("bob", &[v1]).unwrap();
+
+        assert!(selected.len() <= 10, "Selected fingerprints must not exceed proportional budget of 10");
+        // Untested entries remain in pool
+        assert!(!wallet.active_gossip.fresh_gossip_pool.is_empty(), "Untested entries must remain in fresh_gossip_pool");
+    }
+
+    #[test]
+    fn test_redemption_transaction_enqueued_in_direct_queue() {
+        let identity = &ACTORS.alice;
+        let mut wallet = setup_in_memory_wallet(identity);
+        let header = TransactionBundleHeader {
+            sender_id: "sender".to_string(),
+            ..Default::default()
+        };
+
+        let mut voucher = create_dummy_voucher_with_txs(3);
+        voucher.transactions[2].t_type = "redeem".to_string();
+        let redeem_t_id = voucher.transactions[2].t_id.clone();
+
+        wallet.process_received_fingerprints(&header, &[voucher], &[], &[]).unwrap();
+
+        assert_eq!(wallet.active_gossip.direct_queue.len(), 1);
+        assert_eq!(wallet.active_gossip.direct_queue[0].fingerprint.t_id, redeem_t_id);
+    }
+
+    //==============================================================================
+    // Testsuite 3: Unique Recipient & Persistenz
+    //==============================================================================
+
+    #[test]
+    fn test_direct_queue_distinct_recipient_filter() {
+        let identity = &ACTORS.alice;
+        let mut wallet = setup_in_memory_wallet(identity);
+
+        let fp = make_signed_fingerprint("tip_ds_tag", "tip_tx_id", 0);
+        let tip_tid = fp.t_id.clone();
+        wallet.active_gossip.direct_queue.push_back(DirectEntry {
+            fingerprint: fp.clone(),
+            sent_to: Vec::new(),
+        });
+
+        let v1 = create_dummy_voucher_with_txs(2);
+
+        // 1st payment to Bob: direct tip is selected
+        let (sel1, _) = wallet.select_fingerprints_for_bundle("bob", &[v1.clone()]).unwrap();
+        assert!(sel1.iter().any(|f| f.t_id == tip_tid), "Tip must be sent to Bob on first transfer");
+
+        // 2nd payment to Bob: direct tip is NOT selected (already known by Bob)
+        let (sel2, _) = wallet.select_fingerprints_for_bundle("bob", &[v1.clone()]).unwrap();
+        assert!(!sel2.iter().any(|f| f.t_id == tip_tid), "Tip must NOT be sent to Bob again");
+
+        // 1st payment to Charlie: direct tip IS selected
+        let (sel3, _) = wallet.select_fingerprints_for_bundle("charlie", &[v1.clone()]).unwrap();
+        assert!(sel3.iter().any(|f| f.t_id == tip_tid), "Tip must be sent to Charlie on first transfer");
+
+        // 1st payment to Dave: direct tip IS selected (3rd distinct recipient)
+        let (sel4, _) = wallet.select_fingerprints_for_bundle("dave", &[v1.clone()]).unwrap();
+        assert!(sel4.iter().any(|f| f.t_id == tip_tid), "Tip must be sent to Dave on first transfer");
+
+        // After reaching 3 distinct recipients (Bob, Charlie, Dave), entry must be evicted from direct_queue
+        assert!(wallet.active_gossip.direct_queue.is_empty(), "Direct tip must be evicted after 3 distinct recipients");
+    }
+
+    #[test]
+    fn test_active_gossip_state_persistence_roundtrip() {
+        let dir = tempdir().unwrap();
+        let user_id = ACTORS.alice.identity.user_id.clone();
+        let mut storage = FileStorage::new(dir.path());
+        let auth = AuthMethod::Password("test_pw_123");
+
+        // Initialize wallet storage first
+        let profile = crate::models::profile::UserProfile {
+            user_id: user_id.clone(),
+            ..Default::default()
+        };
+        let voucher_store = crate::models::profile::VoucherStore::default();
+        storage.save_wallet(&profile, &voucher_store, &ACTORS.alice, &auth).unwrap();
+
+        let mut gossip = ActiveGossipState::default();
+        let fp1 = make_signed_fingerprint("tag_1", "tx_1", 0);
+        let fp2 = make_signed_fingerprint("tag_2", "tx_2", 0);
+        gossip.direct_queue.push_back(DirectEntry {
+            fingerprint: fp1.clone(),
+            sent_to: vec![[1, 2, 3, 4]],
+        });
+        gossip.fresh_gossip_pool.push_back(fp2.clone());
+
+        storage.save_active_gossip(&auth, &gossip).unwrap();
+        let loaded = storage.load_active_gossip(&auth).unwrap();
+
+        assert_eq!(loaded.direct_queue.len(), 1);
+        assert_eq!(loaded.direct_queue[0].fingerprint.t_id, fp1.t_id);
+        assert_eq!(loaded.direct_queue[0].sent_to, vec![[1, 2, 3, 4]]);
+        assert_eq!(loaded.fresh_gossip_pool.len(), 1);
+        assert_eq!(loaded.fresh_gossip_pool[0].t_id, fp2.t_id);
+    }
+
+    #[test]
+    fn test_bundle_scaling_32_vouchers_with_320_fingerprints() {
+        use crate::services::bundle_processor::{
+            create_and_encrypt_bundle, open_and_verify_bundle,
+        };
+
+        let alice = &ACTORS.alice.identity;
+        let bob = &ACTORS.bob.identity;
+
+        // Create 32 dummy vouchers
+        let vouchers_32: Vec<Voucher> = (0..32).map(|i| {
+            let mut v = create_dummy_voucher_with_txs(2);
+            v.voucher_id = format!("voucher_{}", i);
+            v
+        }).collect();
+
+        // 320 fingerprints (32 vouchers * 10 max per voucher)
+        let fps_320: Vec<TransactionFingerprint> = (0..320).map(|i| {
+            make_signed_fingerprint(&format!("ds_scale_{}", i), &format!("tx_scale_{}", i), 0)
+        }).collect();
+
+        // 96 quarantine pairs (32 vouchers * 3 max per voucher)
+        let q_pairs_96: Vec<[TransactionFingerprint; 2]> = (0..96).map(|i| {
+            let f1 = make_signed_fingerprint(&format!("ds_qscale_{}", i), &format!("tx_q1_{}", i), 0);
+            let f2 = make_signed_fingerprint(&format!("ds_qscale_{}", i), &format!("tx_q2_{}", i), 0);
+            [f1, f2]
+        }).collect();
+
+        // 1. Bundle creation with 32 vouchers, 320 fps and 96 q-pairs MUST succeed
+        let (bundle_bytes, bundle) = create_and_encrypt_bundle(
+            alice,
+            vouchers_32.clone(),
+            &bob.user_id,
+            None,
+            fps_320.clone(),
+            q_pairs_96.clone(),
+            None,
+        ).expect("Bundle creation with 32 vouchers and 320 fingerprints must succeed");
+
+        assert_eq!(bundle.vouchers.len(), 32);
+        assert_eq!(bundle.forwarded_fingerprints.len(), 320);
+        assert_eq!(bundle.quarantine_pairs.len(), 96);
+
+        // 2. Open and verify on recipient side MUST succeed
+        let received_bundle = open_and_verify_bundle(bob, &bundle_bytes)
+            .expect("Bundle opening with 32 vouchers and 320 fingerprints must succeed");
+        assert_eq!(received_bundle.vouchers.len(), 32);
+        assert_eq!(received_bundle.forwarded_fingerprints.len(), 320);
+        assert_eq!(received_bundle.quarantine_pairs.len(), 96);
+
+        // 3. Exceeding 320 fingerprints (e.g. 321) MUST be rejected
+        let mut fps_321 = fps_320.clone();
+        fps_321.push(make_signed_fingerprint("ds_scale_extra", "tx_scale_extra", 0));
+        let err = create_and_encrypt_bundle(
+            alice,
+            vouchers_32.clone(),
+            &bob.user_id,
+            None,
+            fps_321,
+            q_pairs_96,
+            None,
+        );
+        assert!(err.is_err(), "Bundle with 321 fingerprints for 32 vouchers must be rejected");
+    }
+
+    #[test]
+    fn test_active_gossip_queue_capacity_bounds() {
+        let identity = &ACTORS.alice;
+        let mut wallet = setup_in_memory_wallet(identity);
+        let header = TransactionBundleHeader {
+            sender_id: "sender".to_string(),
+            ..Default::default()
+        };
+
+        // Send 3500 foreign gossip fingerprints (cap is 3000)
+        let fps_3500: Vec<TransactionFingerprint> = (0..3500).map(|i| {
+            make_signed_fingerprint(&format!("ds_bound_{}", i), &format!("tx_bound_{}", i), 0)
+        }).collect();
+
+        wallet.process_received_fingerprints(&header, &[], &fps_3500, &[]).unwrap();
+
+        assert_eq!(
+            wallet.active_gossip.fresh_gossip_pool.len(),
+            3000,
+            "Fresh gossip pool must be capped at 3000 entries (FIFO bounded)"
+        );
+    }
+
+    #[test]
+    fn test_storage_cleanup_phase_2_chronological_retention() {
+        let identity = &ACTORS.alice;
+        let mut wallet = setup_in_memory_wallet(identity);
+
+        // Add 12 fingerprints in foreign_fingerprints with distinct deletable_at dates:
+        // 2030, 2031, ..., 2041.
+        for i in 0..12 {
+            let year = 2030 + i;
+            let tag = format!("ds_tag_{:02}", i);
+            let mut fp = make_signed_fingerprint(&tag, &format!("tx_id_{:02}", i), 0);
+            fp.deletable_at = format!("{}-06-01T00:00:00Z", year);
+            wallet.known_fingerprints.foreign_fingerprints.insert(tag, vec![fp]);
+        }
+
+        assert_eq!(wallet.known_fingerprints.foreign_fingerprints.len(), 12);
+
+        // Run cleanup with max_limit = 10 (target removal = ceil(12 * 0.15) = 2 entries)
+        let report = wallet.run_storage_cleanup(Some(10), 50).unwrap();
+        assert_eq!(report.limit_based_fingerprints_removed, 2);
+        assert_eq!(wallet.known_fingerprints.foreign_fingerprints.len(), 10);
+
+        // The oldest 2 entries (2030 and 2031: ds_tag_00 and ds_tag_01) MUST have been removed
+        assert!(!wallet.known_fingerprints.foreign_fingerprints.contains_key("ds_tag_00"));
+        assert!(!wallet.known_fingerprints.foreign_fingerprints.contains_key("ds_tag_01"));
+        // Later entries (2032..2041) MUST still be present
+        assert!(wallet.known_fingerprints.foreign_fingerprints.contains_key("ds_tag_02"));
+        assert!(wallet.known_fingerprints.foreign_fingerprints.contains_key("ds_tag_11"));
+    }
+
+    #[test]
+    fn test_reproduces_local_tag_invalid_prev_hash() {
+        use crate::models::profile::VoucherStore;
+        use crate::wallet::instance::{VoucherInstance, VoucherStatus};
+
+        let mut store = VoucherStore::default();
+        let mut voucher = create_dummy_voucher_with_txs(2);
+        // Sabotage prev_hash with invalid base58
+        voucher.transactions[1].prev_hash = "invalid-base58-garbage!!!".to_string();
+
+        store.vouchers.insert(
+            "inst_1".to_string(),
+            VoucherInstance {
+                voucher,
+                status: VoucherStatus::Active,
+                local_instance_id: "inst_1".to_string(),
+            },
+        );
+
+        let fp = make_signed_fingerprint("ds_test", "tx_test", 0);
+
+        // Calling resolve_conflict_offline must fail-closed safely without panicking on invalid prev_hash
+        crate::wallet::conflicts::resolve_conflict_offline(&mut store, &[fp]);
+
+        // Status must remain Active (not incorrectly quarantined by invalid base58 evaluation)
+        assert!(matches!(store.vouchers["inst_1"].status, VoucherStatus::Active));
+    }
+
+    #[test]
+    fn test_verify_fingerprint_signature_fuzz_malformed_fields() {
+        let malformed_inputs = [
+            "",
+            "not-base-58!?",
+            "0", // too short
+            "11111111111111111111111111111111111111111111111111111111111111111111111111111111", // too long
+        ];
+
+        for malformed in malformed_inputs {
+            let mut fp = make_signed_fingerprint("ds", "tx", 0);
+            fp.sender_ephemeral_pub = malformed.to_string();
+            assert!(!crate::services::conflict_manager::verify_fingerprint_signature(&fp));
+
+            let mut fp2 = make_signed_fingerprint("ds", "tx", 0);
+            fp2.t_id = malformed.to_string();
+            assert!(!crate::services::conflict_manager::verify_fingerprint_signature(&fp2));
+
+            let mut fp3 = make_signed_fingerprint("ds", "tx", 0);
+            fp3.layer2_signature = malformed.to_string();
+            assert!(!crate::services::conflict_manager::verify_fingerprint_signature(&fp3));
+        }
+    }
 }
+
 

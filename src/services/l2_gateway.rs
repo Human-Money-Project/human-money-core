@@ -1,17 +1,104 @@
 use crate::error::VoucherCoreError;
-use crate::models::layer2_api::{L2AuthPayload, L2LockRequest, L2ResponseEnvelope, L2Verdict};
+use crate::models::layer2_api::{
+    L2AuthPayload, L2ChainLockRequest, L2LockEntry, L2LockRequest, L2ResponseEnvelope,
+    L2StatusQuery, L2Verdict, QuorumCertificateDto,
+};
+use crate::models::profile::UserIdentity;
 use crate::models::voucher::Transaction;
 
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, Verifier, VerifyingKey};
+
+/// Defines the synchronization verdict of a state anchor against Layer 2.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnchorSyncVerdict {
+    /// L2 tip is free/unspent and matches local state anchor.
+    Synchronized,
+    /// Local is ahead of L2 due to offline transactions.
+    PendingLeapLock { sync_point: String },
+    /// L2 has a lock on local tip -> local state is behind (rollback detected).
+    RollbackDetected {
+        remote_t_id: [u8; 32],
+        lock_entry: L2LockEntry,
+    },
+    /// Conflicting lock entry exists on the challenged tag.
+    ForkConflict { foreign_entry: L2LockEntry },
+    /// Unknown voucher / initial state -> Genesis lock required.
+    GenesisRequired,
+}
 
 /// Defines the action that AppService should perform after evaluating the verdict.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VerdictAction {
     /// The L2 network confirmed the transaction as valid.
     ConfirmLocal,
+    /// Confirmed with final quorum certificate (N >= 20, status == 1).
+    ConfirmFinal { certificate: QuorumCertificateDto },
+    /// Confirmed with provisional quorum certificate (N < 20 or provisional status).
+    ConfirmProvisional { certificate: Option<QuorumCertificateDto> },
     /// A double-spend was detected; the wallet/voucher must be placed in quarantine.
     TriggerQuarantine(String),
     /// Synchronization is required. Contains the sync_point (prefix).
     TriggerSync { sync_point: String },
+}
+
+/// Verifies the plausibility of a QuorumCertificate according to order-statistics quorum rules.
+/// Returns Ok((is_valid, is_final)).
+pub fn verify_quorum_plausibility(
+    cert: &QuorumCertificateDto,
+    expected_shard_id: u16,
+) -> Result<(bool, bool), VoucherCoreError> {
+    if cert.shard_id != expected_shard_id {
+        return Ok((false, false));
+    }
+
+    if cert.active_nodes_count == 0 || cert.signatures.is_empty() {
+        return Ok((false, false));
+    }
+
+    let (required_q, is_final) = if cert.active_nodes_count < 20 {
+        let q = (2 * cert.active_nodes_count) / 3 + 1;
+        (q, false)
+    } else {
+        (14, true)
+    };
+
+    if required_q == 0 {
+        return Ok((false, false));
+    }
+
+    // Derive signer node IDs (u16) and deduplicate
+    let mut unique_signers = std::collections::HashSet::new();
+    let mut scores = Vec::new();
+    for att in &cert.signatures {
+        // SECURITY (AUDIT-00-WILDCARD-16): Ensure every attestation binds strictly to cert.lock_id
+        if att.lock_id != cert.lock_id {
+            return Ok((false, false));
+        }
+
+        if unique_signers.insert(att.node_id) {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(&att.node_id.to_le_bytes());
+            hasher.update(&cert.shard_id.to_le_bytes());
+            let hash = hasher.finalize();
+            let val = u128::from_be_bytes(hash.as_bytes()[0..16].try_into().unwrap());
+            let score = val as f64 / u128::MAX as f64;
+            scores.push(score);
+        }
+    }
+
+    if scores.len() < required_q {
+        return Ok((false, false));
+    }
+
+    // Sort descending by HRW score
+    scores.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+
+    // Threshold check at q-th best score (index required_q - 1)
+    let threshold = (1.0 - (20.0 / cert.active_nodes_count as f64)).max(0.0);
+    let q_th_score = scores[required_q - 1];
+
+    let is_valid = q_th_score >= threshold;
+    Ok((is_valid, is_final && is_valid))
 }
 
 /// Generates an L2LockRequest based on the given transaction.
@@ -141,11 +228,16 @@ pub fn calculate_layer2_voucher_id(transaction: &Transaction) -> Result<String, 
 
     let t_id = crate::services::crypto::decode_bs58_fixed::<32>(&transaction.t_id, "t_id")?;
 
-    let sender_pub = transaction
-        .sender_ephemeral_pub
-        .as_deref()
-        .and_then(|s| crate::services::crypto::decode_bs58_fixed::<32>(s, "sender_pub").ok())
-        .unwrap_or([0u8; 32]);
+    let sender_pub = match &transaction.sender_ephemeral_pub {
+        Some(s) => crate::services::crypto::decode_bs58_fixed::<32>(s, "sender_pub")?,
+        None => {
+            return Err(crate::Error::Validation(
+                crate::error::ValidationError::InvalidTransaction(
+                    "Missing sender_ephemeral_pub in init transaction".to_string(),
+                ),
+            ))
+        }
+    };
     let receiver_hash = transaction
         .receiver_ephemeral_pub_hash
         .as_deref()
@@ -302,6 +394,138 @@ pub fn extract_layer2_voucher_id(
     calculate_layer2_voucher_id(&voucher.transactions[0])
 }
 
+/// Helper to verify that a cert lock_id matches the lock entry's t_id.
+/// Accepts case-insensitive hex (with optional 0x prefix) and Base58.
+fn matches_lock_id(t_id_bytes: &[u8; 32], cert_lock_id: &str) -> bool {
+    let trimmed = cert_lock_id.trim();
+    let clean_hex = trimmed.strip_prefix("0x").unwrap_or(trimmed);
+    if hex::encode(t_id_bytes).eq_ignore_ascii_case(clean_hex) {
+        return true;
+    }
+    if bs58::encode(t_id_bytes).into_string() == trimmed {
+        return true;
+    }
+    false
+}
+
+/// Verifies that a lock entry is mathematically authentic (Proof of Truth):
+/// checks voucher ID, ephemeral key validity, canonical payload signature,
+/// and optionally binds the ephemeral public key to the expected key.
+fn verify_lock_entry_proof(
+    lock_entry: &crate::models::layer2_api::L2LockEntry,
+    expected_voucher_id: &str,
+    expected_ephemeral_pub: Option<&str>,
+    challenge_ds_tag: &str,
+) -> Result<(), VoucherCoreError> {
+    // 0. Verify voucher ID match
+    if lock_entry.layer2_voucher_id != expected_voucher_id {
+        return Err(VoucherCoreError::Validation(
+            crate::error::ValidationError::VoucherIdMixup {
+                found: lock_entry.layer2_voucher_id.clone(),
+                expected: expected_voucher_id.to_string(),
+            },
+        ));
+    }
+
+    // 1. Verify L2 signature mathematically (Proof of Truth)
+    let ephem_key =
+        VerifyingKey::from_bytes(&lock_entry.sender_ephemeral_pub).map_err(|_| {
+            VoucherCoreError::Validation(
+                crate::error::ValidationError::InvalidEphemeralKeyInLockEntry,
+            )
+        })?;
+    let signature = Signature::from_bytes(&lock_entry.layer2_signature);
+
+    let entry_is_genesis = lock_entry.trap_r.as_deref() == Some(TRAP_NONE_PLACEHOLDER)
+        && lock_entry.trap_s.as_deref() == Some(TRAP_NONE_PLACEHOLDER);
+    let effective_entry_voucher_id = if entry_is_genesis {
+        TRAP_NONE_PLACEHOLDER
+    } else {
+        lock_entry.layer2_voucher_id.as_str()
+    };
+    let payload_hash = calculate_l2_payload_hash_raw(
+        effective_entry_voucher_id,
+        challenge_ds_tag,
+        &lock_entry.t_id,
+        &lock_entry.sender_ephemeral_pub,
+        lock_entry.trap_r.as_deref().unwrap_or(TRAP_NONE_PLACEHOLDER),
+        lock_entry.trap_s.as_deref().unwrap_or(TRAP_NONE_PLACEHOLDER),
+        lock_entry.encrypted_timestamp,
+        lock_entry.deletable_at.as_deref(),
+        privacy_guard_commitment(lock_entry.privacy_guard.as_deref()).as_str(),
+    );
+
+    #[cfg(feature = "test-utils")]
+    let signature_valid = ephem_key.verify(&payload_hash, &signature).is_ok()
+        || crate::is_signature_bypass_active();
+    #[cfg(not(feature = "test-utils"))]
+    let signature_valid = ephem_key.verify(&payload_hash, &signature).is_ok();
+
+    if !signature_valid {
+        return Err(VoucherCoreError::Validation(
+            crate::error::ValidationError::InvalidL2Proof,
+        ));
+    }
+
+    // 2. Verify that the key in response matches our expected key (if required)
+    if let Some(expected) = expected_ephemeral_pub {
+        let actual_bs58 = bs58::encode(&lock_entry.sender_ephemeral_pub).into_string();
+        if actual_bs58 != expected {
+            return Err(VoucherCoreError::Validation(
+                crate::error::ValidationError::ForeignKeyProof {
+                    actual: actual_bs58,
+                    expected: expected.to_string(),
+                },
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Evaluates any optional QuorumCertificate present on a confirmed lock entry.
+fn evaluate_quorum_certificate(
+    certificate_opt: Option<QuorumCertificateDto>,
+    lock_t_id: &[u8; 32],
+    expected_voucher_id: &str,
+) -> Result<VerdictAction, VoucherCoreError> {
+    if let Some(certificate) = certificate_opt {
+        // SECURITY (AUDIT-00-WILDCARD-16): Ensure certificate binds strictly to this lock
+        if !matches_lock_id(lock_t_id, &certificate.lock_id) {
+            return Err(VoucherCoreError::Validation(
+                crate::error::ValidationError::InvalidL2Proof,
+            ));
+        }
+
+        let expected_shard_id = match hex::decode(expected_voucher_id) {
+            Ok(b) if b.len() >= 2 => {
+                let id_from_voucher = u16::from_be_bytes([b[0], b[1]]);
+                let id_from_lock = u16::from_be_bytes([lock_t_id[0], lock_t_id[1]]);
+                if certificate.shard_id == id_from_lock {
+                    id_from_lock
+                } else {
+                    id_from_voucher
+                }
+            }
+            _ => u16::from_be_bytes([lock_t_id[0], lock_t_id[1]]),
+        };
+        let (is_valid, is_final) = verify_quorum_plausibility(&certificate, expected_shard_id)?;
+        if is_valid && is_final && certificate.status == 1 {
+            Ok(VerdictAction::ConfirmFinal { certificate })
+        } else if is_valid {
+            Ok(VerdictAction::ConfirmProvisional {
+                certificate: Some(certificate),
+            })
+        } else {
+            Err(VoucherCoreError::Validation(
+                crate::error::ValidationError::InvalidL2Proof,
+            ))
+        }
+    } else {
+        Ok(VerdictAction::ConfirmLocal)
+    }
+}
+
 /// Processes the L2Verdict and determines the subsequent wallet action.
 pub fn process_l2_verdict(
     verdict_bytes: &[u8],
@@ -349,83 +573,44 @@ pub fn process_l2_verdict(
 
     match verdict {
         L2Verdict::Verified { lock_entry } => {
-            // 0. Verify voucher ID match
-            if lock_entry.layer2_voucher_id != expected_voucher_id {
-                return Err(VoucherCoreError::Validation(
-                    crate::error::ValidationError::VoucherIdMixup {
-                        found: lock_entry.layer2_voucher_id.clone(),
-                        expected: expected_voucher_id.to_string(),
-                    },
-                ));
-            }
-
-            // 1. Verify L2 signature mathematically (Proof of Truth)
-            let ephem_key =
-                VerifyingKey::from_bytes(&lock_entry.sender_ephemeral_pub).map_err(|_| {
-                    VoucherCoreError::Validation(
-                        crate::error::ValidationError::InvalidEphemeralKeyInLockEntry,
-                    )
-                })?;
-            let signature = Signature::from_bytes(&lock_entry.layer2_signature);
-
-            // Reconstruct payload: layer2_voucher_id + challenge_ds_tag + t_id
-            // + sender_ephemeral_pub + trap shards (R_i, s_i) +
-            // encrypted_timestamp + deletable_at + privacy-guard commitment.
-            // SECURITY (audit_02_11): the voucher id is signature-bound, so a
-            // lock entry relabeled onto a foreign container fails here.
-            // Genesis lock entries signed the canonical "none" placeholder
-            // (reliably detectable via the reserved shard pair — HMSEC-SA06-11
-            // guarantees that spends can never carry it).
-            let entry_is_genesis = lock_entry.trap_r.as_deref() == Some(TRAP_NONE_PLACEHOLDER)
-                && lock_entry.trap_s.as_deref() == Some(TRAP_NONE_PLACEHOLDER);
-            let effective_entry_voucher_id = if entry_is_genesis {
-                TRAP_NONE_PLACEHOLDER
-            } else {
-                lock_entry.layer2_voucher_id.as_str()
-            };
-            let payload_hash = calculate_l2_payload_hash_raw(
-                effective_entry_voucher_id,
+            // Cryptographically verify Proof of Truth and expected ephemeral key
+            verify_lock_entry_proof(
+                &lock_entry,
+                expected_voucher_id,
+                expected_ephemeral_pub,
                 challenge_ds_tag,
-                &lock_entry.t_id,
-                &lock_entry.sender_ephemeral_pub,
-                lock_entry.trap_r.as_deref().unwrap_or(TRAP_NONE_PLACEHOLDER),
-                lock_entry.trap_s.as_deref().unwrap_or(TRAP_NONE_PLACEHOLDER),
-                lock_entry.encrypted_timestamp,
-                lock_entry.deletable_at.as_deref(),
-                privacy_guard_commitment(lock_entry.privacy_guard.as_deref()).as_str(),
-            );
+            )?;
 
-            #[cfg(feature = "test-utils")]
-            let signature_valid = ephem_key.verify(&payload_hash, &signature).is_ok()
-                || crate::is_signature_bypass_active();
-            #[cfg(not(feature = "test-utils"))]
-            let signature_valid = ephem_key.verify(&payload_hash, &signature).is_ok();
-
-            if !signature_valid {
-                return Err(VoucherCoreError::Validation(
-                    crate::error::ValidationError::InvalidL2Proof,
-                ));
-            }
-
-            // 2. Verify that the key in response matches our expected key
-            if let Some(expected) = expected_ephemeral_pub {
-                let actual_bs58 = bs58::encode(&lock_entry.sender_ephemeral_pub).into_string();
-                if actual_bs58 != expected {
-                    return Err(VoucherCoreError::Validation(
-                        crate::error::ValidationError::ForeignKeyProof {
-                            actual: actual_bs58,
-                            expected: expected.to_string(),
-                        },
-                    ));
-                }
-            }
-
-            // 3. Compare t_id
+            // Compare t_id
             let server_t_id = bs58::encode(lock_entry.t_id).into_string();
             if server_t_id == local_t_id {
-                Ok(VerdictAction::ConfirmLocal)
+                evaluate_quorum_certificate(envelope.quorum_certificate, &lock_entry.t_id, expected_voucher_id)
             } else {
                 // Double-spend detected!
+                Ok(VerdictAction::TriggerQuarantine(server_t_id))
+            }
+        }
+        L2Verdict::Conflict { existing_lock } => {
+            let server_t_id = bs58::encode(existing_lock.t_id).into_string();
+            if server_t_id == local_t_id {
+                // Idempotent retry / already anchored on server:
+                // Verify lock with expected ephemeral key and evaluate any QuorumCertificate
+                verify_lock_entry_proof(
+                    &existing_lock,
+                    expected_voucher_id,
+                    expected_ephemeral_pub,
+                    challenge_ds_tag,
+                )?;
+                evaluate_quorum_certificate(envelope.quorum_certificate, &existing_lock.t_id, expected_voucher_id)
+            } else {
+                // Genuine conflict: verify proof of truth on the competing lock
+                // (ephemeral key is verified mathematically without expecting our local key)
+                verify_lock_entry_proof(
+                    &existing_lock,
+                    expected_voucher_id,
+                    None,
+                    challenge_ds_tag,
+                )?;
                 Ok(VerdictAction::TriggerQuarantine(server_t_id))
             }
         }
@@ -484,4 +669,867 @@ pub fn generate_locator_prefixes(voucher: &crate::models::voucher::Voucher) -> V
     }
 
     prefixes
+}
+
+// --- State Anchor (Virtual Voucher) Gateway Operations ---
+
+/// Builds an L2LockRequest for the genesis anchor of a wallet state anchor.
+pub fn build_anchor_genesis_lock(
+    identity: &UserIdentity,
+    epoch: u64,
+    state_hash: &[u8; 32],
+    deletable_at: Option<String>,
+) -> Result<L2LockRequest, VoucherCoreError> {
+    let anchor_id = crate::models::seal::derive_l2_anchor_id(identity, epoch);
+    let (step_key, step_pub) =
+        crate::models::seal::derive_anchor_step_key(&identity.signing_key, epoch, 0);
+    let step_pub_bytes = step_pub.to_bytes();
+    let state_hash_bs58 = bs58::encode(state_hash).into_string();
+
+    let del = deletable_at.unwrap_or_else(|| {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        (now_ms + 2 * 365 * 24 * 3600 * 1000).to_string()
+    });
+
+    let payload_hash = calculate_l2_payload_hash_raw(
+        TRAP_NONE_PLACEHOLDER,
+        &state_hash_bs58,
+        state_hash,
+        &step_pub_bytes,
+        TRAP_NONE_PLACEHOLDER,
+        TRAP_NONE_PLACEHOLDER,
+        0,
+        Some(&del),
+        "",
+    );
+    let sig = step_key.sign(&payload_hash);
+
+    Ok(L2LockRequest {
+        auth: L2AuthPayload {
+            ephemeral_pubkey: step_pub_bytes,
+            auth_signature: None,
+        },
+        layer2_voucher_id: anchor_id,
+        ds_tag: None,
+        transaction_hash: *state_hash,
+        is_genesis: true,
+        sender_ephemeral_pub: step_pub_bytes,
+        receiver_ephemeral_pub_hash: None,
+        change_ephemeral_pub_hash: None,
+        layer2_signature: sig.to_bytes(),
+        trap_r: Some(TRAP_NONE_PLACEHOLDER.into()),
+        trap_s: Some(TRAP_NONE_PLACEHOLDER.into()),
+        encrypted_timestamp: 0,
+        deletable_at: Some(del),
+        privacy_guard: None,
+    })
+}
+
+/// Builds an L2LockRequest for a fast-forward leap-lock transition from an unspent L2 tag to a target state hash.
+pub fn build_anchor_leap_lock(
+    identity: &UserIdentity,
+    epoch: u64,
+    current_tx_nonce: u64,
+    ds_tag: &str,
+    target_state_hash: &[u8; 32],
+) -> Result<L2LockRequest, VoucherCoreError> {
+    let anchor_id = crate::models::seal::derive_l2_anchor_id(identity, epoch);
+    let (step_key, step_pub) =
+        crate::models::seal::derive_anchor_step_key(&identity.signing_key, epoch, current_tx_nonce);
+    let step_pub_bytes = step_pub.to_bytes();
+
+    let payload_hash = calculate_l2_payload_hash_raw(
+        &anchor_id,
+        ds_tag,
+        target_state_hash,
+        &step_pub_bytes,
+        TRAP_NONE_PLACEHOLDER,
+        TRAP_NONE_PLACEHOLDER,
+        0,
+        None,
+        "",
+    );
+    let sig = step_key.sign(&payload_hash);
+
+    Ok(L2LockRequest {
+        auth: L2AuthPayload {
+            ephemeral_pubkey: step_pub_bytes,
+            auth_signature: None,
+        },
+        layer2_voucher_id: anchor_id,
+        ds_tag: Some(ds_tag.to_string()),
+        transaction_hash: *target_state_hash,
+        is_genesis: false,
+        sender_ephemeral_pub: step_pub_bytes,
+        receiver_ephemeral_pub_hash: None,
+        change_ephemeral_pub_hash: None,
+        layer2_signature: sig.to_bytes(),
+        trap_r: Some(TRAP_NONE_PLACEHOLDER.into()),
+        trap_s: Some(TRAP_NONE_PLACEHOLDER.into()),
+        encrypted_timestamp: 0,
+        deletable_at: None,
+        privacy_guard: None,
+    })
+}
+
+/// Builds an L2StatusQuery for state anchor synchronization.
+pub fn build_anchor_status_query(
+    identity: &UserIdentity,
+    epoch: u64,
+    tx_nonce: u64,
+    challenge_ds_tag: &str,
+    locator_prefixes: Vec<String>,
+    read_quorum: u8,
+) -> Result<L2StatusQuery, VoucherCoreError> {
+    let anchor_id = crate::models::seal::derive_l2_anchor_id(identity, epoch);
+    let (_sk, pk) =
+        crate::models::seal::derive_anchor_step_key(&identity.signing_key, epoch, tx_nonce);
+
+    Ok(L2StatusQuery {
+        auth: L2AuthPayload {
+            ephemeral_pubkey: pk.to_bytes(),
+            auth_signature: None,
+        },
+        layer2_voucher_id: anchor_id,
+        challenge_ds_tag: challenge_ds_tag.to_string(),
+        locator_prefixes,
+        read_quorum,
+    })
+}
+
+/// Evaluates a single L2Verdict response against the local wallet state.
+pub fn evaluate_anchor_verdict(
+    verdict: &L2Verdict,
+    local_t_id: &[u8; 32],
+    local_tag: &str,
+) -> AnchorSyncVerdict {
+    match verdict {
+        L2Verdict::Verified { lock_entry } => {
+            if &lock_entry.t_id == local_t_id {
+                AnchorSyncVerdict::Synchronized
+            } else {
+                AnchorSyncVerdict::RollbackDetected {
+                    remote_t_id: lock_entry.t_id,
+                    lock_entry: lock_entry.clone(),
+                }
+            }
+        }
+        L2Verdict::Conflict { existing_lock } => {
+            if &existing_lock.t_id == local_t_id {
+                AnchorSyncVerdict::Synchronized
+            } else {
+                AnchorSyncVerdict::ForkConflict {
+                    foreign_entry: existing_lock.clone(),
+                }
+            }
+        }
+        L2Verdict::MissingLocks { sync_point } => {
+            if sync_point == local_tag {
+                AnchorSyncVerdict::Synchronized
+            } else {
+                AnchorSyncVerdict::PendingLeapLock {
+                    sync_point: sync_point.clone(),
+                }
+            }
+        }
+        L2Verdict::UnknownVoucher => AnchorSyncVerdict::GenesisRequired,
+        L2Verdict::Ok { .. } => AnchorSyncVerdict::Synchronized,
+        L2Verdict::Rejected { .. } => AnchorSyncVerdict::GenesisRequired,
+    }
+}
+
+/// Calculates the fault-tolerant read quorum based on shard node count $N$.
+pub fn calculate_read_quorum(total_nodes: usize) -> u8 {
+    match total_nodes {
+        0 | 1 => 1,
+        2 | 3 => 2,
+        n => (n / 2 + 1) as u8,
+    }
+}
+
+/// Evaluates multi-node responses with CFT majority-quorum rules and quorum-gated rollback protection.
+pub fn evaluate_multi_node_anchor_verdicts(
+    verdicts: &[L2Verdict],
+    local_t_id: &[u8; 32],
+    local_tag: &str,
+    total_nodes: usize,
+) -> AnchorSyncVerdict {
+    let required_q = calculate_read_quorum(total_nodes) as usize;
+    let mut syncd_count = 0;
+    let mut leap_count = 0;
+    let mut last_leap_point = String::new();
+    let mut unknown_count = 0;
+    let mut rollback_count = 0;
+    let mut fork_count = 0;
+    let mut first_rollback: Option<AnchorSyncVerdict> = None;
+    let mut first_fork: Option<AnchorSyncVerdict> = None;
+
+    for v in verdicts {
+        match evaluate_anchor_verdict(v, local_t_id, local_tag) {
+            AnchorSyncVerdict::Synchronized => syncd_count += 1,
+            AnchorSyncVerdict::PendingLeapLock { sync_point } => {
+                leap_count += 1;
+                last_leap_point = sync_point;
+            }
+            AnchorSyncVerdict::GenesisRequired => unknown_count += 1,
+            AnchorSyncVerdict::RollbackDetected { remote_t_id, lock_entry } => {
+                rollback_count += 1;
+                if first_rollback.is_none() {
+                    first_rollback = Some(AnchorSyncVerdict::RollbackDetected {
+                        remote_t_id,
+                        lock_entry: lock_entry.clone(),
+                    });
+                }
+            }
+            AnchorSyncVerdict::ForkConflict { foreign_entry } => {
+                fork_count += 1;
+                if first_fork.is_none() {
+                    first_fork = Some(AnchorSyncVerdict::ForkConflict {
+                        foreign_entry: foreign_entry.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    if rollback_count >= required_q {
+        return first_rollback.unwrap();
+    }
+    if fork_count >= required_q {
+        return first_fork.unwrap();
+    }
+
+    if syncd_count >= required_q {
+        AnchorSyncVerdict::Synchronized
+    } else if leap_count >= required_q {
+        AnchorSyncVerdict::PendingLeapLock {
+            sync_point: last_leap_point,
+        }
+    } else if unknown_count >= required_q {
+        AnchorSyncVerdict::GenesisRequired
+    } else if let Some(first) = verdicts.first() {
+        evaluate_anchor_verdict(first, local_t_id, local_tag)
+    } else {
+        AnchorSyncVerdict::GenesisRequired
+    }
+}
+
+/// Builds an atomic `L2ChainLockRequest` that bundles all not-yet-anchored
+/// voucher steps together with an optional genesis lock.
+///
+/// - If `sync_point` is `None` or `"genesis"` the chain starts at index 0
+///   (genesis lock) — included if the voucher is not yet anchored on L2.
+/// - Otherwise all transactions strictly *after* the transaction identified by
+///   `sync_point` up to and including the transaction referenced by
+///   `target_spend_req` are collected.
+///
+/// `sync_point` may be a full `t_id`, a full `ds_tag`, or a 10-character
+/// prefix (as emitted by [`L2Verdict::MissingLocks`]); it is resolved in that
+/// order. `target_spend_req` itself is reused verbatim as the final chain
+/// element so callers can preserve their pre-signed payload; preceding elements
+/// are freshly derived via [`generate_lock_request`].
+pub fn build_voucher_lock_chain(
+    voucher: &crate::models::voucher::Voucher,
+    sync_point: Option<&str>,
+    target_spend_req: L2LockRequest,
+) -> Result<L2ChainLockRequest, VoucherCoreError> {
+    if voucher.transactions.is_empty() {
+        return Err(crate::Error::Wallet(crate::error::WalletError::MissingTransactions));
+    }
+
+    let expected_voucher_id = extract_layer2_voucher_id(voucher)?;
+
+    // Locate the target transaction index by matching transaction_hash.
+    let target_idx = voucher
+        .transactions
+        .iter()
+        .position(|tx| {
+            crate::services::crypto::decode_bs58_fixed::<32>(&tx.t_id, "t_id")
+                .map(|b| b == target_spend_req.transaction_hash)
+                .unwrap_or(false)
+        })
+        .ok_or_else(|| {
+            VoucherCoreError::Validation(crate::error::ValidationError::InvalidTransaction(
+                "target transaction not found in voucher".to_string(),
+            ))
+        })?;
+
+    let start_idx = match sync_point {
+        None => 0,
+        Some(s) if s == "genesis" => 0,
+        Some(sp) => {
+            let sync_idx = voucher
+                .transactions
+                .iter()
+                .rposition(|tx| {
+                    tx.t_id == sp
+                        || tx
+                            .trap_data
+                            .as_ref()
+                            .is_some_and(|td| td.ds_tag == sp)
+                })
+                .or_else(|| {
+                    voucher.transactions.iter().rposition(|tx| {
+                        tx.t_id.starts_with(sp)
+                            || tx
+                                .trap_data
+                                .as_ref()
+                                .is_some_and(|td| td.ds_tag.starts_with(sp))
+                    })
+                });
+            match sync_idx {
+                Some(idx) => idx + 1,
+                None => {
+                    return Err(VoucherCoreError::Validation(
+                        crate::error::ValidationError::InvalidTransaction(format!(
+                            "sync_point '{}' not found in voucher chain",
+                            sp
+                        )),
+                    ));
+                }
+            }
+        }
+    };
+
+    if start_idx > target_idx {
+        return Err(VoucherCoreError::Validation(
+            crate::error::ValidationError::InvalidTransaction(format!(
+                "sync_point is beyond target transaction (start {} > target {})",
+                start_idx, target_idx
+            )),
+        ));
+    }
+
+    let mut chain = Vec::with_capacity(target_idx - start_idx + 1);
+    for idx in start_idx..=target_idx {
+        if idx == target_idx {
+            chain.push(target_spend_req.clone());
+        } else {
+            let tx = &voucher.transactions[idx];
+            let sender_str = tx.sender_ephemeral_pub.as_deref().ok_or_else(|| {
+                crate::Error::Wallet(crate::error::WalletError::MissingSenderEphemeralPub)
+            })?;
+            let sender_bytes =
+                crate::services::crypto::decode_bs58_fixed::<32>(sender_str, "sender_ephemeral_pub")?;
+            let req = generate_lock_request(&expected_voucher_id, tx, &sender_bytes)?;
+            chain.push(req);
+        }
+    }
+
+    Ok(L2ChainLockRequest {
+        auth: target_spend_req.auth.clone(),
+        layer2_voucher_id: expected_voucher_id,
+        chain,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::layer2_api::{AttestationDto, L2LockEntry, QuorumCertificateDto};
+    use ed25519_dalek::Signer;
+    use sha2::{Digest, Sha256};
+
+    fn make_dummy_attestation(node_id: u16, _shard_id: u16, lock_id: &str) -> AttestationDto {
+        AttestationDto {
+            lock_id: lock_id.to_string(),
+            parent_lock: "test_parent_lock".to_string(),
+            node_id,
+            timestamp: 1_000_000,
+            signature: "dummy_sig_hex".to_string(),
+        }
+    }
+
+    #[test]
+    fn test_quorum_certificate_dto_serde() {
+        let cert = QuorumCertificateDto {
+            lock_id: "lock_123".to_string(),
+            shard_id: 42,
+            status: 1,
+            active_nodes_count: 20,
+            signer_count: 14,
+            signatures: vec![make_dummy_attestation(1, 42, "lock_123"), make_dummy_attestation(2, 42, "lock_123")],
+        };
+
+        let json = serde_json::to_string(&cert).expect("serialize cert");
+        let deserialized: QuorumCertificateDto = serde_json::from_str(&json).expect("deserialize cert");
+        assert_eq!(cert, deserialized);
+    }
+
+    #[test]
+    fn test_verify_quorum_plausibility_bootstrap_n2() {
+        let shard_id = 42u16;
+        // N=2 -> required_q = (2*2)/3 + 1 = 2
+        let cert_ok = QuorumCertificateDto {
+            lock_id: "lock_1".to_string(),
+            shard_id,
+            status: 0,
+            active_nodes_count: 2,
+            signer_count: 2,
+            signatures: vec![make_dummy_attestation(1, shard_id, "lock_1"), make_dummy_attestation(2, shard_id, "lock_1")],
+        };
+        let (valid, is_final) = verify_quorum_plausibility(&cert_ok, shard_id).unwrap();
+        assert!(valid, "2 of 2 must be valid in bootstrap");
+        assert!(!is_final, "N=2 must be provisional");
+
+        // Only 1 signer -> must fail
+        let cert_under = QuorumCertificateDto {
+            lock_id: "lock_1".to_string(),
+            shard_id,
+            status: 0,
+            active_nodes_count: 2,
+            signer_count: 1,
+            signatures: vec![make_dummy_attestation(1, shard_id, "lock_1")],
+        };
+        let (valid_under, _) = verify_quorum_plausibility(&cert_under, shard_id).unwrap();
+        assert!(!valid_under, "1 of 2 must fail quorum");
+
+        // Duplicate signer -> deduplicated -> only 1 unique signer -> must fail
+        let cert_dup = QuorumCertificateDto {
+            lock_id: "lock_1".to_string(),
+            shard_id,
+            status: 0,
+            active_nodes_count: 2,
+            signer_count: 2,
+            signatures: vec![make_dummy_attestation(1, shard_id, "lock_1"), make_dummy_attestation(1, shard_id, "lock_1")],
+        };
+        let (valid_dup, _) = verify_quorum_plausibility(&cert_dup, shard_id).unwrap();
+        assert!(!valid_dup, "Duplicate signers must not satisfy quorum");
+    }
+
+    #[test]
+    fn test_verify_quorum_plausibility_boundary_n20() {
+        let shard_id = 100u16;
+        // Collect 20 distinct node ids
+        let nodes: Vec<u16> = (1..=20).collect();
+
+        // 14 signers (exactly meeting required_q for N=20)
+        let sigs_14: Vec<AttestationDto> = nodes[0..14]
+            .iter()
+            .map(|&nid| make_dummy_attestation(nid, shard_id, "lock_20"))
+            .collect();
+        let cert_14 = QuorumCertificateDto {
+            lock_id: "lock_20".to_string(),
+            shard_id,
+            status: 1,
+            active_nodes_count: 20,
+            signer_count: 14,
+            signatures: sigs_14,
+        };
+        let (valid, is_final) = verify_quorum_plausibility(&cert_14, shard_id).unwrap();
+        assert!(valid);
+        assert!(is_final, "N=20 with 14 signers must be final");
+
+        // 13 signers (under required_q of 14) -> must fail
+        let sigs_13: Vec<AttestationDto> = nodes[0..13]
+            .iter()
+            .map(|&nid| make_dummy_attestation(nid, shard_id, "lock_20"))
+            .collect();
+        let cert_13 = QuorumCertificateDto {
+            lock_id: "lock_20".to_string(),
+            shard_id,
+            status: 1,
+            active_nodes_count: 20,
+            signer_count: 13,
+            signatures: sigs_13,
+        };
+        let (valid_13, _) = verify_quorum_plausibility(&cert_13, shard_id).unwrap();
+        assert!(!valid_13, "13 of 20 must fail quorum");
+
+        // Shard mismatch
+        let (valid_mismatch, _) = verify_quorum_plausibility(&cert_14, 999).unwrap();
+        assert!(!valid_mismatch, "Shard mismatch must return (false, false)");
+    }
+
+    #[test]
+    fn test_l2_verdict_conflict_handling() {
+        let mut rng = rand::thread_rng();
+        let server_sk = ed25519_dalek::SigningKey::generate(&mut rng);
+        let server_pk = server_sk.verifying_key();
+
+        let conflict_sk = ed25519_dalek::SigningKey::generate(&mut rng);
+        let conflict_pk = conflict_sk.verifying_key();
+
+        let existing_t_id = [0x42u8; 32];
+        let challenge_ds_tag = "challenge_tag";
+        let voucher_id = "test_voucher_id";
+
+        let payload_hash = calculate_l2_payload_hash_raw(
+            TRAP_NONE_PLACEHOLDER,
+            challenge_ds_tag,
+            &existing_t_id,
+            conflict_pk.as_bytes(),
+            "none",
+            "none",
+            0,
+            None,
+            "",
+        );
+        let conflict_sig = conflict_sk.sign(&payload_hash);
+
+        let existing_lock = L2LockEntry {
+            layer2_voucher_id: voucher_id.to_string(),
+            t_id: existing_t_id,
+            sender_ephemeral_pub: *conflict_pk.as_bytes(),
+            receiver_ephemeral_pub_hash: None,
+            change_ephemeral_pub_hash: None,
+            layer2_signature: conflict_sig.to_bytes(),
+            trap_r: Some("none".to_string()),
+            trap_s: Some("none".to_string()),
+            encrypted_timestamp: 0,
+            deletable_at: None,
+            privacy_guard: None,
+        };
+
+        let verdict = L2Verdict::Conflict { existing_lock };
+        let verdict_bytes = serde_json::to_vec(&verdict).unwrap();
+        let mut hasher = Sha256::new();
+        hasher.update(&verdict_bytes);
+        let sig = server_sk.sign(&hasher.finalize());
+
+        let envelope = L2ResponseEnvelope {
+            verdict,
+            server_signature: sig.to_bytes(),
+            quorum_certificate: None,
+        };
+        let env_bytes = serde_json::to_vec(&envelope).unwrap();
+
+        let action = process_l2_verdict(
+            &env_bytes,
+            server_pk.as_bytes(),
+            "local_t_id",
+            challenge_ds_tag,
+            None,
+            voucher_id,
+        ).expect("process conflict verdict");
+
+        let expected_server_t_id = bs58::encode(existing_t_id).into_string();
+        assert_eq!(action, VerdictAction::TriggerQuarantine(expected_server_t_id));
+    }
+
+    #[test]
+    fn test_l2_verdict_verified_with_quorum_certificate() {
+        let mut rng = rand::thread_rng();
+        let server_sk = ed25519_dalek::SigningKey::generate(&mut rng);
+        let server_pk = server_sk.verifying_key();
+
+        let client_sk = ed25519_dalek::SigningKey::generate(&mut rng);
+        let client_pk = client_sk.verifying_key();
+
+        let voucher_bytes = [0x55u8; 32];
+        let voucher_id = hex::encode(voucher_bytes);
+        let shard_id = u16::from_be_bytes([voucher_bytes[0], voucher_bytes[1]]);
+
+        let t_id = [0x33u8; 32];
+        let challenge_ds_tag = bs58::encode(t_id).into_string();
+
+        let payload_hash = calculate_l2_payload_hash_raw(
+            TRAP_NONE_PLACEHOLDER,
+            &challenge_ds_tag,
+            &t_id,
+            client_pk.as_bytes(),
+            TRAP_NONE_PLACEHOLDER,
+            TRAP_NONE_PLACEHOLDER,
+            0,
+            None,
+            "",
+        );
+        let client_sig = client_sk.sign(&payload_hash);
+
+        let lock_entry = L2LockEntry {
+            layer2_voucher_id: voucher_id.clone(),
+            t_id,
+            sender_ephemeral_pub: *client_pk.as_bytes(),
+            receiver_ephemeral_pub_hash: None,
+            change_ephemeral_pub_hash: None,
+            layer2_signature: client_sig.to_bytes(),
+            trap_r: Some(TRAP_NONE_PLACEHOLDER.to_string()),
+            trap_s: Some(TRAP_NONE_PLACEHOLDER.to_string()),
+            encrypted_timestamp: 0,
+            deletable_at: None,
+            privacy_guard: None,
+        };
+
+        // 1. Without QuorumCertificate -> ConfirmLocal
+        let verdict1 = L2Verdict::Verified { lock_entry: lock_entry.clone() };
+        let v1_bytes = serde_json::to_vec(&verdict1).unwrap();
+        let mut h1 = Sha256::new();
+        h1.update(&v1_bytes);
+        let sig1 = server_sk.sign(&h1.finalize());
+
+        let env1 = L2ResponseEnvelope {
+            verdict: verdict1,
+            server_signature: sig1.to_bytes(),
+            quorum_certificate: None,
+        };
+        let action1 = process_l2_verdict(
+            &serde_json::to_vec(&env1).unwrap(),
+            server_pk.as_bytes(),
+            &bs58::encode(t_id).into_string(),
+            &challenge_ds_tag,
+            Some(&bs58::encode(client_pk.as_bytes()).into_string()),
+            &voucher_id,
+        ).unwrap();
+        assert_eq!(action1, VerdictAction::ConfirmLocal);
+
+        // 2. With FINAL QuorumCertificate -> ConfirmFinal
+        let lock_id_hex = hex::encode(t_id);
+        let cert_final = QuorumCertificateDto {
+            lock_id: lock_id_hex.clone(),
+            shard_id,
+            status: 1,
+            active_nodes_count: 20,
+            signer_count: 14,
+            signatures: (1..=14).map(|nid| make_dummy_attestation(nid, shard_id, &lock_id_hex)).collect(),
+        };
+        let env2 = L2ResponseEnvelope {
+            verdict: L2Verdict::Verified { lock_entry: lock_entry.clone() },
+            server_signature: sig1.to_bytes(),
+            quorum_certificate: Some(cert_final.clone()),
+        };
+        let action2 = process_l2_verdict(
+            &serde_json::to_vec(&env2).unwrap(),
+            server_pk.as_bytes(),
+            &bs58::encode(t_id).into_string(),
+            &challenge_ds_tag,
+            Some(&bs58::encode(client_pk.as_bytes()).into_string()),
+            &voucher_id,
+        ).unwrap();
+        assert_eq!(action2, VerdictAction::ConfirmFinal { certificate: cert_final });
+
+        // 3. With PROVISIONAL QuorumCertificate -> ConfirmProvisional
+        let cert_prov = QuorumCertificateDto {
+            lock_id: lock_id_hex.clone(),
+            shard_id,
+            status: 0,
+            active_nodes_count: 2,
+            signer_count: 2,
+            signatures: vec![
+                make_dummy_attestation(1, shard_id, &lock_id_hex),
+                make_dummy_attestation(2, shard_id, &lock_id_hex),
+            ],
+        };
+        let env3 = L2ResponseEnvelope {
+            verdict: L2Verdict::Verified { lock_entry },
+            server_signature: sig1.to_bytes(),
+            quorum_certificate: Some(cert_prov.clone()),
+        };
+        let action3 = process_l2_verdict(
+            &serde_json::to_vec(&env3).unwrap(),
+            server_pk.as_bytes(),
+            &bs58::encode(t_id).into_string(),
+            &challenge_ds_tag,
+            Some(&bs58::encode(client_pk.as_bytes()).into_string()),
+            &voucher_id,
+        ).unwrap();
+        assert_eq!(action3, VerdictAction::ConfirmProvisional { certificate: Some(cert_prov) });
+    }
+
+    #[test]
+    fn test_l2_chain_lock_request_serde() {
+        use crate::models::layer2_api::{L2AuthPayload, L2ChainLockRequest, L2LockRequest};
+        let mut rng = rand::thread_rng();
+        let sk1 = ed25519_dalek::SigningKey::generate(&mut rng);
+        let pk1 = sk1.verifying_key().to_bytes();
+        let sk2 = ed25519_dalek::SigningKey::generate(&mut rng);
+        let pk2 = sk2.verifying_key().to_bytes();
+
+        let auth_top = L2AuthPayload {
+            ephemeral_pubkey: pk1,
+            auth_signature: None,
+        };
+        let t_id = [0x11u8; 32];
+        let sig = [0x22u8; 64];
+        let lock1 = L2LockRequest {
+            auth: L2AuthPayload {
+                ephemeral_pubkey: pk1,
+                auth_signature: None,
+            },
+            layer2_voucher_id: "abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234".to_string(),
+            ds_tag: None,
+            transaction_hash: t_id,
+            is_genesis: true,
+            sender_ephemeral_pub: pk1,
+            receiver_ephemeral_pub_hash: None,
+            change_ephemeral_pub_hash: None,
+            layer2_signature: sig,
+            trap_r: Some(TRAP_NONE_PLACEHOLDER.to_string()),
+            trap_s: Some(TRAP_NONE_PLACEHOLDER.to_string()),
+            encrypted_timestamp: 12345,
+            deletable_at: Some("2026-01-01T00:00:00Z".to_string()),
+            privacy_guard: None,
+        };
+        let lock2 = L2LockRequest {
+            auth: L2AuthPayload {
+                ephemeral_pubkey: pk2,
+                auth_signature: None,
+            },
+            layer2_voucher_id: lock1.layer2_voucher_id.clone(),
+            ds_tag: Some("some_ds_tag".to_string()),
+            transaction_hash: [0x33u8; 32],
+            is_genesis: false,
+            sender_ephemeral_pub: pk2,
+            receiver_ephemeral_pub_hash: None,
+            change_ephemeral_pub_hash: None,
+            layer2_signature: sig,
+            trap_r: Some("trapR".to_string()),
+            trap_s: Some("trapS".to_string()),
+            encrypted_timestamp: 999,
+            deletable_at: None,
+            privacy_guard: Some("guard".to_string()),
+        };
+        let chain_req = L2ChainLockRequest {
+            auth: auth_top.clone(),
+            layer2_voucher_id: lock1.layer2_voucher_id.clone(),
+            chain: vec![lock1.clone(), lock2.clone()],
+        };
+        let json = serde_json::to_string(&chain_req).expect("serialize chain req");
+        let de: L2ChainLockRequest = serde_json::from_str(&json).expect("deserialize chain req");
+        assert_eq!(de.layer2_voucher_id, chain_req.layer2_voucher_id);
+        assert_eq!(de.chain.len(), 2);
+        assert_eq!(de.auth.ephemeral_pubkey, auth_top.ephemeral_pubkey);
+        assert_eq!(de.chain[0].transaction_hash, lock1.transaction_hash);
+        assert_eq!(de.chain[1].transaction_hash, lock2.transaction_hash);
+        // Roundtrip determinism
+        let json2 = serde_json::to_string(&de).unwrap();
+        assert_eq!(json, json2);
+    }
+
+    #[test]
+    fn test_build_voucher_lock_chain_genesis_variants() {
+        use crate::test_utils::ACTORS;
+        use crate::test_utils::voucher_setup::{create_transaction_with_auto_decrypt, setup_voucher_with_one_tx};
+
+        let (standard, _hash, _creator, _recipient, voucher1, secrets1) = setup_voucher_with_one_tx();
+        // Build second tx: bob -> charlie
+        let bob = &ACTORS.bob.identity;
+        let charlie = &ACTORS.charlie.identity;
+        let seed_bytes = bs58::decode(&secrets1.recipient_seed)
+            .into_vec()
+            .expect("decode seed");
+        let seed_arr: [u8; 32] = seed_bytes.try_into().expect("32 bytes");
+        let bob_eph = ed25519_dalek::SigningKey::from_bytes(&seed_arr);
+        let (voucher2, _next_seed) = create_transaction_with_auto_decrypt(
+            &voucher1,
+            standard,
+            &bob.user_id,
+            &bob.signing_key,
+            &bob_eph,
+            &charlie.user_id,
+            &charlie.signing_key,
+            "10.00",
+        )
+        .expect("second tx");
+
+        assert_eq!(voucher2.transactions.len(), 3);
+        let layer2_id = extract_layer2_voucher_id(&voucher2).unwrap();
+
+        // Generate target request for last tx (bob->charlie)
+        let last_tx = voucher2.transactions.last().unwrap();
+        let last_sender_str = last_tx.sender_ephemeral_pub.as_deref().unwrap();
+        let last_sender_bytes =
+            crate::services::crypto::decode_bs58_fixed::<32>(last_sender_str, "sender_pub").unwrap();
+        let target_req = generate_lock_request(&layer2_id, last_tx, &last_sender_bytes).unwrap();
+
+        // Case A: sync_point None -> genesis inclusive chain of length 3
+        let chain_none = build_voucher_lock_chain(&voucher2, None, target_req.clone()).unwrap();
+        assert_eq!(chain_none.chain.len(), 3);
+        assert!(chain_none.chain[0].is_genesis);
+        assert_eq!(chain_none.chain[2].transaction_hash, target_req.transaction_hash);
+        assert_eq!(chain_none.layer2_voucher_id, layer2_id);
+
+        // Case B: sync_point "genesis" -> also starts at 0
+        let chain_genesis = build_voucher_lock_chain(&voucher2, Some("genesis"), target_req.clone()).unwrap();
+        assert_eq!(chain_genesis.chain.len(), 3);
+        assert!(chain_genesis.chain[0].is_genesis);
+
+        // Case C: sync_point = t_id of genesis -> chain after genesis (len 2)
+        let genesis_tid = voucher2.transactions[0].t_id.clone();
+        let chain_after_genesis =
+            build_voucher_lock_chain(&voucher2, Some(&genesis_tid), target_req.clone()).unwrap();
+        assert_eq!(chain_after_genesis.chain.len(), 2);
+        assert!(!chain_after_genesis.chain[0].is_genesis);
+        // first element should correspond to tx1
+        let tx1_hash = crate::services::crypto::decode_bs58_fixed::<32>(&voucher2.transactions[1].t_id, "t_id").unwrap();
+        assert_eq!(chain_after_genesis.chain[0].transaction_hash, tx1_hash);
+
+        // Case D: sync_point = ds_tag of first spend -> only last tx
+        let tx1_ds = voucher2.transactions[1].trap_data.as_ref().unwrap().ds_tag.clone();
+        let chain_after_tx1 = build_voucher_lock_chain(&voucher2, Some(&tx1_ds), target_req.clone()).unwrap();
+        assert_eq!(chain_after_tx1.chain.len(), 1);
+        assert_eq!(chain_after_tx1.chain[0].transaction_hash, target_req.transaction_hash);
+
+        // Case E: sync_point prefix (10 chars) of genesis t_id
+        let genesis_prefix: String = genesis_tid.chars().take(10).collect();
+        let chain_prefix = build_voucher_lock_chain(&voucher2, Some(&genesis_prefix), target_req.clone()).unwrap();
+        assert_eq!(chain_prefix.chain.len(), 2);
+
+        // Case F: Exact match takes priority and rposition finds latest match
+        let tx1_tid = voucher2.transactions[1].t_id.clone();
+        let chain_tx1_exact = build_voucher_lock_chain(&voucher2, Some(&tx1_tid), target_req.clone()).unwrap();
+        assert_eq!(chain_tx1_exact.chain.len(), 1); // Only tx2 remains
+        assert_eq!(chain_tx1_exact.chain[0].transaction_hash, target_req.transaction_hash);
+
+        // Serde roundtrip of built chain
+        let json = serde_json::to_string(&chain_none).unwrap();
+        let de: crate::models::layer2_api::L2ChainLockRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(de.chain.len(), 3);
+    }
+
+    #[test]
+    fn test_build_voucher_lock_chain_error_cases() {
+        use crate::test_utils::ACTORS;
+        use crate::test_utils::voucher_setup::{create_transaction_with_auto_decrypt, setup_voucher_with_one_tx};
+
+        let (standard, _hash, _creator, _recipient, voucher1, secrets1) = setup_voucher_with_one_tx();
+        let bob = &ACTORS.bob.identity;
+        let charlie = &ACTORS.charlie.identity;
+        let seed_bytes = bs58::decode(&secrets1.recipient_seed).into_vec().unwrap();
+        let seed_arr: [u8; 32] = seed_bytes.try_into().unwrap();
+        let bob_eph = ed25519_dalek::SigningKey::from_bytes(&seed_arr);
+        let (voucher2, _) = create_transaction_with_auto_decrypt(
+            &voucher1,
+            standard,
+            &bob.user_id,
+            &bob.signing_key,
+            &bob_eph,
+            &charlie.user_id,
+            &charlie.signing_key,
+            "10.00",
+        )
+        .unwrap();
+        let layer2_id = extract_layer2_voucher_id(&voucher2).unwrap();
+        let last_tx = voucher2.transactions.last().unwrap();
+        let last_sender_bytes = crate::services::crypto::decode_bs58_fixed::<32>(
+            last_tx.sender_ephemeral_pub.as_deref().unwrap(),
+            "sender_pub",
+        )
+        .unwrap();
+        let target_req = generate_lock_request(&layer2_id, last_tx, &last_sender_bytes).unwrap();
+
+        // Unknown sync_point
+        let err = build_voucher_lock_chain(&voucher2, Some("nonexistent_sync_point"), target_req.clone()).unwrap_err();
+        assert!(format!("{:?}", err).contains("sync_point"));
+
+        // sync beyond target (use last tx's t_id as sync)
+        let last_tid = last_tx.t_id.clone();
+        let err2 = build_voucher_lock_chain(&voucher2, Some(&last_tid), target_req.clone()).unwrap_err();
+        assert!(format!("{:?}", err2).contains("beyond"));
+
+        // target not in voucher
+        let fake_target = L2LockRequest {
+            transaction_hash: [0xFFu8; 32],
+            ..target_req.clone()
+        };
+        let err3 = build_voucher_lock_chain(&voucher2, None, fake_target).unwrap_err();
+        assert!(format!("{:?}", err3).contains("target"));
+
+        // empty voucher
+        let empty_voucher = crate::models::voucher::Voucher::default();
+        let err4 = build_voucher_lock_chain(&empty_voucher, None, target_req).unwrap_err();
+        assert!(format!("{:?}", err4).contains("MissingTransactions") || format!("{:?}", err4).contains("transactions"));
+    }
 }

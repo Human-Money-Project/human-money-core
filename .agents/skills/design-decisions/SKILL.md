@@ -30,6 +30,10 @@ Dieses Dokument hält die grundlegenden Design-Entscheidungen der `human_money_c
 **Separated Account Identity (SAI):**
 - **Entscheidung:** Kombination aus einheitlichem Web of Trust und strikter Kontotrennung.
 - **Begründung:** Ein Nutzer hat einen Hauptschlüssel (Mnemonic), aber pro Kontext (Präfix oder Root) einen eigenen abgeleiteten Schlüssel (via HKDF). Dies verhindert Identitäts-Hopping und ermöglicht saubere Kontentrennung bei gleicher Identität.
+- **SAI Public-Key Invariante (Prefix-Toleranz in Validierung & Firewall):**
+  - **Entscheidung:** Identitäts- und Rollenprüfungen (z. B. Ersteller/Creator, Recirculation-Sperre in der Konsolidierungszone, `redeem`-Empfänger und Issuance-Firewall) basieren **stets auf dem zugrundeliegenden Ed25519 Public Key** (`get_pubkey_from_user_id` bzw. `Voucher::is_to_creator`), niemals auf reinem String-Vergleich (`==`).
+  - **Begründung:** Derselbe Ersteller/Nutzer agiert auf verschiedenen Geräten mit unterschiedlichen SAI-Präfixen (`creator-pc@did:key:zABC` vs. `creator-mobile@did:key:zABC`). Reiner String-Vergleich führte zu Umgehungen der Zirkulations-Firewalls und verhinderte legitime Rücktransfers/Redeems an Zweitgeräte.
+  - **Symmetrie:** Interne Gerätetransfers des Erstellers (`sender_pk == recipient_pk`) sind vom Mindest-Gültigkeitszeitraum befreit (Device Handover), während Ausgaben an Dritte (`sender_pk != recipient_pk`) selbst mit SAI-Präfix zwingend der Mindest-Gültigkeitsprüfung unterliegen.
 
 ## 3. Sicherheitsschichten
 
@@ -44,6 +48,14 @@ Dieses Dokument hält die grundlegenden Design-Entscheidungen der `human_money_c
 **Anti-Signature-Reuse-Firewall:**
 - **Entscheidung:** Validierung der Signatur-Eindeutigkeit auf Ebene des binären Public Keys (`[u8; 32]`).
 - **Begründung:** Verhindert Sybil-Angriffe, bei denen dieselbe Identität durch verschiedene Präfixe getarnt wird.
+
+**Kryptografische Hygiene & Längenpräfix-Disziplin:**
+- **Entscheidung:** Alle mehrteiligen Hash-Schlüssel (`corridor_key`, Merkle-Roots, Challenge-Tags) nutzen zwingend längenpräfixierte Hashes (`get_hash_from_slices`) statt Ad-hoc-String-Verkettungen (`format!("{}::{}")`).
+- **Begründung:** Eliminiert Delimiter-Injektionen und Streaming-Konkatenations-Malleability vollständig.
+
+**Ressourcen-Limits & DoS-Firewalls (OOM-Prävention):**
+- **Entscheidung:** Strikte Obergrenzen für dynamische In-Memory-Strukturen: `MAX_PENDING_EVENTS = 256`, `MAX_BUNDLE_HISTORY = 1000` (FIFO/LRU-Verdrängung) und `amount_decimal_places <= 18` in der Standard-Validierung.
+- **Begründung:** Schützt mobile/WASM-Umgebungen vor Speichererschöpfung bei Wallet-Klon-Operationen im Transaktions-Orchestrator und verhindert Rust-`Decimal.round_dp`-Panics bei `> 28`.
 
 **Stealth Mode vs. Lokale Offline-Forensik (Hop-by-Hop Rückverfolgbarkeit):**
 - **Entscheidung:** Strikte Unterscheidung zwischen *Artefakt-Anonymität* (Gutscheinkette und Transport-Container) und *lokaler Forensik im Wallet-Ledger*.
@@ -88,6 +100,10 @@ Dieses Dokument hält die grundlegenden Design-Entscheidungen der `human_money_c
 - **Degenerate-Firewall:** Guards vor jeder Inversion: $\tau_1 \neq \tau_2$, $(R_1,s_1) \neq (R_2,s_2)$, strikt kanonische Skalare (Malleability, AUDIT-01-F02/F09), dekomprimierbare Punkte, $c \neq 0$, $\hat{X} \neq \mathcal{O}$; bei $n \ge 3$ Shard-Sets müssen alle weiteren Shards auf der rekonstruierten Linie liegen (`verify_sst_shards_consistency`).
 - **t_id-Präbild-Änderung (V3):** `trap_data` UND `privacy_guard` sind aus dem kanonischen `t_id`-Präbild entfernt. Begründung: Zirkularität $\tau_i(t\_id) \leftrightarrow t\_id(trap)$; Authentifizierung der Shards erfolgt separat über die V3-`layer2_signature` (Digest bindet `trap_r`/`trap_s`), der Privacy Guard ist AEAD-geschützt und wird beim Empfänger strikt entschlüsselungsverifiziert. Die Kettenverknüpfung (`prev_hash`) bleibt weiterhin Hash über das volle kanonische JSON inklusive Trap/Guard.
 - **Breaking Change:** Alle V2-Signaturen/Fingerprints/Locks sind ungültig; `TrapData` heißt nun `{ds_tag, trap_r, trap_s}`, `TransactionFingerprint` ebenso (`u`/`blinded_id` entfallen); `L2LockRequest`/`L2LockEntry` nutzen `trap_r`/`trap_s` unter Domain-Tag `HMC_TX_AUTH_V3`. Der Test `f07_trap_anchoring_framing_arbitrary_slope_must_be_rejected` ist ent-ignoriert und als dauerhafte grüne Invariante in der Suite.
+
+**L2 Gateway Conflict Idempotency & Mathematical Proof of Truth:**
+- **Entscheidung:** Konfliktverdicts von Layer-2-Gateways erfordern zwingend eine mathematische Signaturprüfung (`proof_of_truth`). Stimmt die im Konflikt nachgewiesene Transaktions-ID mit der lokal versuchten Transaktion überein, wird der Aufruf als idempotenter Retry mit `Ok(L2SubmissionStatus::Verified)` quittiert, statt eine Quarantäne auszulösen.
+- **Begründung:** Verhindert Fehlalarme und blockierte Guthaben bei Netzwerk-Timeouts und Verbindungsabbrüchen während der Quorum-Zertifikat-Einholung.
 
 ## 6. WASM & Cross-Platform Kompilierung
 
