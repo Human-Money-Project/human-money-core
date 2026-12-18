@@ -128,17 +128,33 @@ fn reject_future_and_zero_voucher_bundle_and_signing_req_versions() {
         VoucherCoreError::InvalidPayload(_)
     ));
 
-    let mut bundle_v2: serde_json::Value = serde_json::from_str(FROZEN_BUNDLE_V1_JSON).unwrap();
-    bundle_v2["schema_version"] = json!(2);
-    bundle_v2["future_bundle_ext"] = json!(true);
+    let mut bundle_v3: serde_json::Value = serde_json::from_str(FROZEN_BUNDLE_V1_JSON).unwrap();
+    bundle_v3["schema_version"] = json!(3);
+    bundle_v3["future_bundle_ext"] = json!(true);
     assert_eq!(
-        TransactionBundle::from_json_bytes(bundle_v2.to_string().as_bytes()).unwrap_err(),
+        TransactionBundle::from_json_bytes(bundle_v3.to_string().as_bytes()).unwrap_err(),
         VoucherCoreError::UnsupportedFutureFormat {
             component: "transaction_bundle".to_string(),
-            found: 2,
-            max_supported: 1,
+            found: 3,
+            max_supported: 2,
         }
     );
+
+    // B7 Tier-3 strict separation: schema_version=2 bundle must reject Sync-Lock sidecars,
+    // and schema_version=1 bundle must reject HMNN sidecars.
+    let mut mixed_v1: serde_json::Value = serde_json::from_str(FROZEN_BUNDLE_V1_JSON).unwrap();
+    mixed_v1["hmnn_roster_chain"] = json!([]);
+    mixed_v1["hmnn_commit_qcs"] = json!([{
+        "network_id": "00".repeat(32),
+        "epoch_id": 0,
+        "slot": "00".repeat(32),
+        "entry_hash": "00".repeat(32),
+        "quorum_sigs": { "signer_bitmap": 0, "sigs": [] }
+    }]);
+    assert!(matches!(
+        TransactionBundle::from_json_bytes(mixed_v1.to_string().as_bytes()).unwrap_err(),
+        VoucherCoreError::Validation(human_money_core::ValidationError::SecurityViolation(_))
+    ));
 
     let mut bundle_nested_v2: serde_json::Value =
         serde_json::from_str(FROZEN_BUNDLE_V1_JSON).unwrap();

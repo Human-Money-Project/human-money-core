@@ -86,8 +86,11 @@ pub struct TransactionBundleHeader {
     pub max_valid_until: Option<String>,
 }
 
-/// Current canonical schema version for `TransactionBundle` envelopes.
+/// Current canonical schema version for `TransactionBundle` envelopes (Sync-Lock / Offline).
 pub const CURRENT_BUNDLE_SCHEMA_VERSION: u32 = 1;
+
+/// Wire schema version for HMNN v2+ notary bundles (`B7` strict separation from Sync-Lock v1).
+pub const HMNN_BUNDLE_SCHEMA_VERSION: u32 = 2;
 
 /// Represents a complete, signed bundle for an exchange of vouchers.
 /// This is the atomic unit exchanged between users.
@@ -157,6 +160,19 @@ pub struct TransactionBundle {
     /// This field is an opaque transport payload, not interpreted by `human-money-core`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contact_card_json: Option<String>,
+
+    /// HMNN v2+ cell anchor parameters keyed by lowercase 64-hex `anchor_id` (`schema_version = 2`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub hmnn_anchor_params:
+        std::collections::BTreeMap<String, humoco_proto::hmnn::HmnnAnchorParams>,
+
+    /// Verified HMNN v2+ `CommitQc` certificates carried for `0-RTT` offline checkout (`schema_version = 2`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hmnn_commit_qcs: Vec<humoco_proto::hmnn::CommitQc>,
+
+    /// Compact HMNN v2+ `RosterCheckpoint` chain steps carried for `0-RTT` verification (`schema_version = 2`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hmnn_roster_chain: Vec<humoco_proto::hmnn::RosterCheckpoint>,
 }
 
 impl Default for TransactionBundle {
@@ -180,23 +196,68 @@ impl Default for TransactionBundle {
             sender_profile_name: None,
             wot_sync_json: None,
             contact_card_json: None,
+            hmnn_anchor_params: std::collections::BTreeMap::new(),
+            hmnn_commit_qcs: Vec::new(),
+            hmnn_roster_chain: Vec::new(),
         }
     }
 }
 
 impl TransactionBundle {
-    /// Deserializes a `TransactionBundle` from JSON bytes, validating both bundle and nested voucher versions.
+    /// Deserializes a `TransactionBundle` from JSON bytes, validating both bundle and nested voucher versions,
+    /// plus `B7` strict separation between `Online-Postfach` (`schema_version = 1`) and `Notar-Netz` (`schema_version = 2`).
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, crate::error::VoucherCoreError> {
         crate::services::utils::deserialize_versioned_json(
             bytes,
             "transaction_bundle",
-            CURRENT_BUNDLE_SCHEMA_VERSION,
+            HMNN_BUNDLE_SCHEMA_VERSION,
             |bundle: &TransactionBundle| {
                 crate::services::utils::check_schema_version(
                     "transaction_bundle",
                     bundle.schema_version,
-                    CURRENT_BUNDLE_SCHEMA_VERSION,
+                    HMNN_BUNDLE_SCHEMA_VERSION,
                 )?;
+                if bundle.schema_version == CURRENT_BUNDLE_SCHEMA_VERSION {
+                    if !bundle.hmnn_anchor_params.is_empty()
+                        || !bundle.hmnn_commit_qcs.is_empty()
+                        || !bundle.hmnn_roster_chain.is_empty()
+                    {
+                        return Err(crate::error::VoucherCoreError::Validation(
+                            crate::error::ValidationError::SecurityViolation(
+                                "Sync-Lock v1 bundle must not contain HMNN v2 sidecars".to_string(),
+                            ),
+                        ));
+                    }
+                } else if bundle.schema_version == HMNN_BUNDLE_SCHEMA_VERSION {
+                    if !bundle.anchor_manifests.is_empty()
+                        || !bundle.genesis_tickets.is_empty()
+                        || !bundle.lock_receipts.is_empty()
+                    {
+                        return Err(crate::error::VoucherCoreError::Validation(
+                            crate::error::ValidationError::SecurityViolation(
+                                "HMNN v2 bundle must not mix Sync-Lock v1 sidecars (B7)"
+                                    .to_string(),
+                            ),
+                        ));
+                    }
+                    if bundle.hmnn_anchor_params.len()
+                        > crate::services::bundle_processor::MAX_VOUCHERS_PER_BUNDLE
+                        || bundle.hmnn_commit_qcs.len()
+                            > crate::services::bundle_processor::MAX_VOUCHERS_PER_BUNDLE
+                        || bundle.hmnn_roster_chain.len() > 64
+                    {
+                        return Err(crate::error::VoucherCoreError::Validation(
+                            crate::error::ValidationError::InvalidL2Proof,
+                        ));
+                    }
+                    for (key, params) in &bundle.hmnn_anchor_params {
+                        if hex::encode(params.anchor_id()) != *key {
+                            return Err(crate::error::VoucherCoreError::Validation(
+                                crate::error::ValidationError::InvalidL2Proof,
+                            ));
+                        }
+                    }
+                }
                 for v in &bundle.vouchers {
                     crate::services::utils::check_schema_version(
                         "voucher",
@@ -528,6 +589,17 @@ pub struct UserProfile {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub l2_finalized_hops:
         std::collections::BTreeMap<String, std::collections::BTreeMap<String, FinalizedHopEntry>>,
+    /// HMNN v2+ cell anchor parameters keyed by lowercase 64-hex `anchor_id`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub l2_hmnn_anchor_params:
+        std::collections::BTreeMap<String, humoco_proto::hmnn::HmnnAnchorParams>,
+    /// Verified HMNN v2+ `CommitQc` certificates keyed by transaction `t_id`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub l2_hmnn_commit_qcs: std::collections::BTreeMap<String, humoco_proto::hmnn::CommitQc>,
+    /// Cached HMNN `RosterCheckpoint` chains keyed by lowercase 64-hex `network_id`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub l2_hmnn_rosters:
+        std::collections::BTreeMap<String, Vec<humoco_proto::hmnn::RosterCheckpoint>>,
 }
 
 // Implement `Default` for UserProfile to create an empty instance that is then populated.

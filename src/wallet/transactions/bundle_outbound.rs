@@ -76,9 +76,32 @@ impl Wallet {
         let mut seen_receipts = std::collections::HashSet::new();
         let mut slots_by_anchor: std::collections::BTreeMap<[u8; 32], Vec<[u8; 32]>> =
             std::collections::BTreeMap::new();
+        let mut hmnn_anchor_params = std::collections::BTreeMap::new();
+        let mut hmnn_commit_qcs = Vec::new();
+        let mut seen_hmnn_qc_slots = std::collections::HashSet::new();
+        let mut hmnn_roster_chain = Vec::new();
+        let mut seen_roster_epochs = std::collections::HashSet::new();
+
         for v in &vouchers {
             if let Some(aid) = v.layer2_anchor {
                 let anchor_hex = hex::encode(aid);
+                if let Some(params) = self.profile.l2_hmnn_anchor_params.get(&anchor_hex) {
+                    hmnn_anchor_params.insert(anchor_hex.clone(), params.clone());
+                    let net_hex = hex::encode(params.network_id);
+                    if let Some(rosters) = self.profile.l2_hmnn_rosters.get(&net_hex) {
+                        for r in rosters {
+                            if seen_roster_epochs.insert((r.network_id, r.epoch_id)) {
+                                hmnn_roster_chain.push(r.clone());
+                            }
+                        }
+                    }
+                    if let Some(tx) = v.transactions.last()
+                        && let Some(qc) = self.profile.l2_hmnn_commit_qcs.get(&tx.t_id)
+                        && seen_hmnn_qc_slots.insert((qc.slot, qc.entry_hash))
+                    {
+                        hmnn_commit_qcs.push(qc.clone());
+                    }
+                }
                 if let Some(manifest) = self.profile.l2_anchor_manifests.get(&anchor_hex) {
                     anchor_manifests.insert(anchor_hex.clone(), manifest.clone());
                 }
@@ -122,6 +145,30 @@ impl Wallet {
                     }
                 }
             }
+        }
+        if !anchor_manifests.is_empty() && !hmnn_anchor_params.is_empty() {
+            return Err(VoucherCoreError::Wallet(
+                crate::error::WalletError::MixedOnlineBackendsNotAllowed,
+            ));
+        }
+        if !hmnn_anchor_params.is_empty() {
+            let (container_bytes, bundle) = bundle_processor::create_and_encrypt_bundle_with_hmnn(
+                identity,
+                vouchers,
+                recipient_id,
+                notes,
+                forwarded_fingerprints,
+                quarantine_pairs,
+                sender_profile_name,
+                hmnn_anchor_params,
+                hmnn_commit_qcs,
+                hmnn_roster_chain,
+                wot_sync_json,
+                contact_card_json,
+            )?;
+            let header = bundle.to_header(TransactionDirection::Sent);
+            self.bundle_meta_store.insert(header.clone());
+            return Ok((container_bytes, header));
         }
         for (aid, allowed_slots) in &slots_by_anchor {
             let anchor_hex = hex::encode(aid);

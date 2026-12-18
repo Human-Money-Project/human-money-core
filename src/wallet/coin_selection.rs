@@ -690,6 +690,15 @@ pub fn prepare_transfer_with_rules(
         }
     }
 
+    select_ranked_vouchers(wallet, ranked, target, standard_rules)
+}
+
+fn select_ranked_vouchers(
+    wallet: &crate::wallet::Wallet,
+    ranked: Vec<RankedVoucher>,
+    target: Decimal,
+    standard_rules: Option<&HashMap<String, StandardSelectionRules>>,
+) -> Result<TransferPlan, crate::error::VoucherCoreError> {
     let sat_add = |a: Decimal, b: Decimal| {
         crate::services::voucher_validation::exact_add_nonneg_decimal(a, b).unwrap_or(Decimal::MAX)
     };
@@ -711,6 +720,7 @@ pub fn prepare_transfer_with_rules(
     #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
     enum PoolKey {
         SyncServer(humoco_proto::LockPubKey),
+        HmnnCell([u8; 32]),
         AnchoredUnpinned([u8; 32]),
         Offline,
     }
@@ -728,6 +738,9 @@ pub fn prepare_transfer_with_rules(
                 let anchor_hex = hex::encode(aid);
                 if let Some(manifest) = wallet.profile.l2_anchor_manifests.get(&anchor_hex) {
                     PoolKey::SyncServer(manifest.server.lock_pub)
+                } else if let Some(params) = wallet.profile.l2_hmnn_anchor_params.get(&anchor_hex)
+                {
+                    PoolKey::HmnnCell(params.network_id)
                 } else {
                     PoolKey::AnchoredUnpinned(aid)
                 }
@@ -737,6 +750,11 @@ pub fn prepare_transfer_with_rules(
     }
 
     if grouped.len() > 1 {
+        let has_sync = grouped
+            .keys()
+            .any(|k| matches!(k, PoolKey::SyncServer(_) | PoolKey::AnchoredUnpinned(_)));
+        let has_hmnn = grouped.keys().any(|k| matches!(k, PoolKey::HmnnCell(_)));
+
         let mut ordered_pools: Vec<(PoolKey, Vec<RankedVoucher>)> = grouped.into_iter().collect();
         ordered_pools.sort_by(|(ka, pa), (kb, pb)| {
             let eff_a = if matches!(ka, PoolKey::Offline) {
@@ -790,21 +808,23 @@ pub fn prepare_transfer_with_rules(
                 }
             }
         }
-        match select_plan_for_pool(wallet, &ranked, target, standard_rules) {
-            Ok(plan) => return Ok(plan),
-            Err(PoolFailure::BundleCapacityExceeded(reason)) => {
-                return Err(crate::error::VoucherCoreError::BundleCapacityExceeded { reason });
-            }
-            Err(PoolFailure::InsufficientOrUnmatchable) => {
-                if let Some(reason) = capacity_reason {
+        // B7 Tier-3 strict separation: NEVER fall back to mixing SyncLock and HMNN in one plan!
+        if !(has_sync && has_hmnn) {
+            match select_plan_for_pool(wallet, &ranked, target, standard_rules) {
+                Ok(plan) => return Ok(plan),
+                Err(PoolFailure::BundleCapacityExceeded(reason)) => {
                     return Err(crate::error::VoucherCoreError::BundleCapacityExceeded { reason });
                 }
-                return Err(crate::error::VoucherCoreError::InsufficientFunds {
-                    available: total_available,
-                    needed: target,
-                });
+                Err(PoolFailure::InsufficientOrUnmatchable) => {}
             }
         }
+        if let Some(reason) = capacity_reason {
+            return Err(crate::error::VoucherCoreError::BundleCapacityExceeded { reason });
+        }
+        return Err(crate::error::VoucherCoreError::InsufficientFunds {
+            available: total_available,
+            needed: target,
+        });
     }
 
     match select_plan_for_pool(wallet, &ranked, target, standard_rules) {
@@ -819,6 +839,147 @@ pub fn prepare_transfer_with_rules(
             })
         }
     }
+}
+
+/// Backend classification of one voucher or bundle under `B7` (`Online-Postfach` vs `Notar-Netz` vs `Offline`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BundleL2BackendKind {
+    Offline,
+    SyncLock,
+    Hmnn,
+}
+
+impl BundleL2BackendKind {
+    /// Stable lowercase identifier for DTOs (`offline`, `sync_lock`, `hmnn`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Offline => "offline",
+            Self::SyncLock => "sync_lock",
+            Self::Hmnn => "hmnn",
+        }
+    }
+}
+
+/// Classifies one [`VoucherInstance`] into `Offline`, `SyncLock`, or `Hmnn` (`B7`).
+pub fn classify_voucher_l2_backend(
+    wallet: &crate::wallet::Wallet,
+    inst: &crate::wallet::instance::VoucherInstance,
+) -> BundleL2BackendKind {
+    match inst.voucher.layer2_anchor {
+        None => BundleL2BackendKind::Offline,
+        Some(aid) => {
+            let anchor_hex = hex::encode(aid);
+            if wallet.profile.l2_hmnn_anchor_params.contains_key(&anchor_hex) {
+                BundleL2BackendKind::Hmnn
+            } else {
+                BundleL2BackendKind::SyncLock
+            }
+        }
+    }
+}
+
+/// Enforces `B7` Tier-3 strict separation on manually chosen source voucher IDs:
+/// allowing `[SyncLock + Offline]` or `[Hmnn + Offline]` in one bundle, while hard-blocking `[SyncLock + Hmnn]`.
+pub fn validate_manual_selection_b7(
+    wallet: &crate::wallet::Wallet,
+    local_ids: &[String],
+) -> Result<BundleL2BackendKind, crate::error::VoucherCoreError> {
+    let mut saw_sync = false;
+    let mut saw_hmnn = false;
+    for lid in local_ids {
+        if let Some(inst) = wallet.voucher_store.vouchers.get(lid) {
+            match classify_voucher_l2_backend(wallet, inst) {
+                BundleL2BackendKind::SyncLock => saw_sync = true,
+                BundleL2BackendKind::Hmnn => saw_hmnn = true,
+                BundleL2BackendKind::Offline => {}
+            }
+        }
+    }
+    if saw_sync && saw_hmnn {
+        return Err(crate::error::VoucherCoreError::Wallet(
+            crate::error::WalletError::MixedOnlineBackendsNotAllowed,
+        ));
+    }
+    if saw_hmnn {
+        Ok(BundleL2BackendKind::Hmnn)
+    } else if saw_sync {
+        Ok(BundleL2BackendKind::SyncLock)
+    } else {
+        Ok(BundleL2BackendKind::Offline)
+    }
+}
+
+/// Automatic `B7` transfer checkout plan: either 1 bundle (`Single`) or 2 separate online
+/// partial payments (`SplitTwoPayments`) when a wallet only covers `target` across both pools.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum B7TransferPlan {
+    Single(TransferPlan),
+    SplitTwoPayments {
+        sync_lock_plan: TransferPlan,
+        hmnn_plan: TransferPlan,
+    },
+}
+
+/// Plans a transfer under `B7` 3-tier rules, splitting into two separate non-mixing bundles
+/// (`SyncLock` vs `Hmnn`) whenever needed to meet `target` without crossing `schema_version = 1` vs `2`.
+pub fn plan_transfer_b7(
+    wallet: &crate::wallet::Wallet,
+    ranked: Vec<RankedVoucher>,
+    target: Decimal,
+    standard_rules: Option<&HashMap<String, StandardSelectionRules>>,
+) -> Result<B7TransferPlan, crate::error::VoucherCoreError> {
+    if let Ok(single) = select_ranked_vouchers(wallet, ranked.clone(), target, standard_rules) {
+        return Ok(B7TransferPlan::Single(single));
+    }
+
+    let sat_add = |a: Decimal, b: Decimal| {
+        crate::services::voucher_validation::exact_add_nonneg_decimal(a, b).unwrap_or(Decimal::MAX)
+    };
+    let mut sync_and_offline = Vec::new();
+    let mut hmnn_only = Vec::new();
+    for rv in &ranked {
+        let is_hmnn = wallet
+            .voucher_store
+            .vouchers
+            .get(&rv.local_instance_id)
+            .is_some_and(|inst| {
+                classify_voucher_l2_backend(wallet, inst) == BundleL2BackendKind::Hmnn
+            });
+        if is_hmnn {
+            hmnn_only.push(rv.clone());
+        } else {
+            sync_and_offline.push(rv.clone());
+        }
+    }
+
+    let sync_total = sync_and_offline
+        .iter()
+        .fold(Decimal::ZERO, |acc, r| sat_add(acc, r.amount));
+    let hmnn_total = hmnn_only
+        .iter()
+        .fold(Decimal::ZERO, |acc, r| sat_add(acc, r.amount));
+
+    if sync_total > Decimal::ZERO
+        && hmnn_total > Decimal::ZERO
+        && sat_add(sync_total, hmnn_total) >= target
+    {
+        let first_target = sync_total.min(target);
+        let second_target = target.checked_sub(first_target).unwrap_or(Decimal::ZERO);
+        if first_target > Decimal::ZERO && second_target > Decimal::ZERO {
+            if let (Ok(p1), Ok(p2)) = (
+                select_ranked_vouchers(wallet, sync_and_offline, first_target, standard_rules),
+                select_ranked_vouchers(wallet, hmnn_only, second_target, standard_rules),
+            ) {
+                return Ok(B7TransferPlan::SplitTwoPayments {
+                    sync_lock_plan: p1,
+                    hmnn_plan: p2,
+                });
+            }
+        }
+    }
+
+    select_ranked_vouchers(wallet, ranked, target, standard_rules).map(B7TransferPlan::Single)
 }
 
 enum PoolFailure {
@@ -3693,5 +3854,95 @@ mod tests {
         .expect("Voucher at len == 127 must still be splittable");
         assert!(plan_127.needs_split);
         assert_eq!(plan_127.selected[0].local_instance_id, "v-127");
+    }
+
+    #[test]
+    fn b7_three_tier_selection_blocks_cross_backend_mixing_and_splits_two_payments() {
+        let alice = &crate::test_utils::ACTORS.alice.identity;
+        let mut wallet = crate::test_utils::setup_in_memory_wallet(alice);
+
+        let sync_aid = [0x11; 32];
+        let hmnn_aid = [0x22; 32];
+        let params = humoco_proto::hmnn::HmnnAnchorParams {
+            network_id: [0x99; 32],
+            creator_root_pub: [0x88; 32],
+            retain_until_quarter: 8200,
+        };
+        wallet
+            .profile
+            .l2_hmnn_anchor_params
+            .insert(hex::encode(params.anchor_id()), params.clone());
+
+        let mut v_sync = make_test_voucher("v-sync", "std-b7", "50.00", Some(&alice.user_id));
+        v_sync.layer2_anchor = Some(sync_aid);
+        let mut v_hmnn = make_test_voucher("v-hmnn", "std-b7", "50.00", Some(&alice.user_id));
+        v_hmnn.layer2_anchor = Some(params.anchor_id());
+        let mut v_off = make_test_voucher("v-off", "std-b7", "30.00", Some(&alice.user_id));
+        v_off.layer2_anchor = None;
+        let mut v_unpinned_sync =
+            make_test_voucher("v-sync-2", "std-b7", "10.00", Some(&alice.user_id));
+        v_unpinned_sync.layer2_anchor = Some(hmnn_aid); // not in l2_hmnn_anchor_params -> SyncLock
+
+        for (id, v) in [
+            ("v-sync", v_sync),
+            ("v-hmnn", v_hmnn),
+            ("v-off", v_off),
+            ("v-sync-2", v_unpinned_sync),
+        ] {
+            wallet.add_voucher_instance(
+                id.to_string(),
+                v,
+                crate::wallet::instance::VoucherStatus::Active,
+            );
+        }
+
+        // Manual mix [v-sync + v-hmnn] MUST fail with MixedOnlineBackendsNotAllowed
+        assert_eq!(
+            validate_manual_selection_b7(&wallet, &["v-sync".to_string(), "v-hmnn".to_string()]),
+            Err(crate::error::VoucherCoreError::Wallet(
+                crate::error::WalletError::MixedOnlineBackendsNotAllowed,
+            ))
+        );
+        // Tier 2 [v-hmnn + v-off] MUST pass cleanly
+        assert_eq!(
+            validate_manual_selection_b7(&wallet, &["v-hmnn".to_string(), "v-off".to_string()]),
+            Ok(BundleL2BackendKind::Hmnn)
+        );
+
+        let ranked = vec![
+            RankedVoucher {
+                local_instance_id: "v-sync".to_string(),
+                score: 2000,
+                breakdown: ScoreBreakdown::default(),
+                reason: SelectionReason::NotSelected,
+                amount: dec!(50),
+                standard_uuid: "std-b7".to_string(),
+            },
+            RankedVoucher {
+                local_instance_id: "v-hmnn".to_string(),
+                score: 1900,
+                breakdown: ScoreBreakdown::default(),
+                reason: SelectionReason::NotSelected,
+                amount: dec!(50),
+                standard_uuid: "std-b7".to_string(),
+            },
+        ];
+        // Sending 90 requires both Online-Postfach (50) and Notar-Netz (40 of 50) -> SplitTwoPayments!
+        match plan_transfer_b7(&wallet, ranked, dec!(90), None).unwrap() {
+            B7TransferPlan::SplitTwoPayments {
+                sync_lock_plan,
+                hmnn_plan,
+            } => {
+                assert_eq!(sync_lock_plan.total_selected, dec!(50));
+                assert_eq!(hmnn_plan.target, dec!(40));
+                assert_eq!(hmnn_plan.total_selected, dec!(50));
+                assert!(hmnn_plan.needs_split);
+                assert_eq!(sync_lock_plan.selected[0].local_instance_id, "v-sync");
+                assert_eq!(hmnn_plan.selected[0].local_instance_id, "v-hmnn");
+            }
+            B7TransferPlan::Single(p) => {
+                panic!("expected SplitTwoPayments across distinct online backends, got {p:?}")
+            }
+        }
     }
 }

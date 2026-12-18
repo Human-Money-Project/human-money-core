@@ -203,6 +203,7 @@ fn seal_handcrafted_bundle(
         sender_profile_name: None,
         wot_sync_json: None,
         contact_card_json: None,
+        ..Default::default()
     };
     let bundle_json = to_canonical_json(&bundle).unwrap();
     let bid = get_hash(bundle_json);
@@ -1171,6 +1172,7 @@ fn b_14_unsigned_fake_receipt_no_false_equivocation() {
         sender_profile_name: None,
         wot_sync_json: None,
         contact_card_json: None,
+        ..Default::default()
     };
     let sidecars = merge_verified_voucher_l2_sidecars(&v1, &anchor_id, &manifest, &bundle, None);
     assert!(

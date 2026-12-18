@@ -248,6 +248,7 @@ fn create_hacked_bundle_and_container(
         genesis_tickets: Vec::new(),
         root_mig_sigs: Default::default(),
         lock_receipts: Vec::new(),
+        ..Default::default()
     };
     let bundle_json_for_id = to_canonical_json(&bundle).unwrap();
     bundle.bundle_id = get_hash(bundle_json_for_id);

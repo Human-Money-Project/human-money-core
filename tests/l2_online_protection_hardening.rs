@@ -1593,6 +1593,7 @@ fn merge_verified_voucher_l2_sidecars_blocks_unverified_bundle_shadowing_and_ser
         genesis_tickets: vec![bad_ticket],
         root_mig_sigs: BTreeMap::from([(init_t_id.clone(), hex::encode([0u8; 64]))]),
         lock_receipts: unrelated_257,
+        ..Default::default()
     };
 
     let sidecars = alice

@@ -236,7 +236,7 @@ pub fn create_and_encrypt_bundle_with_sync_locks(
     let validated_recipient = ValidatedUserId::parse(recipient_id)?;
     let canonical_recipient = validated_recipient.as_str();
 
-    let mut bundle = TransactionBundle {
+    let bundle = TransactionBundle {
         schema_version: crate::models::profile::CURRENT_BUNDLE_SCHEMA_VERSION,
         bundle_id: "".to_string(),
         sender_id: identity.user_id.clone(),
@@ -255,8 +255,145 @@ pub fn create_and_encrypt_bundle_with_sync_locks(
         lock_receipts,
         wot_sync_json,
         contact_card_json,
+        hmnn_anchor_params: std::collections::BTreeMap::new(),
+        hmnn_commit_qcs: Vec::new(),
+        hmnn_roster_chain: Vec::new(),
     };
 
+    seal_and_finalize_bundle(identity, bundle, canonical_recipient)
+}
+
+/// Creates a `TransactionBundle` carrying HMNN v2+ notary cell sidecars (`schema_version = 2`,
+/// strictly separated from Sync-Lock v1 sidecars per `B7` while permitting Tier-2 HMNN + Offline).
+#[allow(clippy::too_many_arguments)]
+pub fn create_and_encrypt_bundle_with_hmnn(
+    identity: &UserIdentity,
+    vouchers: Vec<Voucher>,
+    recipient_id: &str,
+    notes: Option<String>,
+    forwarded_fingerprints: Vec<TransactionFingerprint>,
+    quarantine_pairs: Vec<[TransactionFingerprint; 2]>,
+    sender_profile_name: Option<String>,
+    hmnn_anchor_params: std::collections::BTreeMap<String, humoco_proto::hmnn::HmnnAnchorParams>,
+    hmnn_commit_qcs: Vec<humoco_proto::hmnn::CommitQc>,
+    hmnn_roster_chain: Vec<humoco_proto::hmnn::RosterCheckpoint>,
+    wot_sync_json: Option<String>,
+    contact_card_json: Option<String>,
+) -> Result<(Vec<u8>, TransactionBundle), VoucherCoreError> {
+    if vouchers.len() > MAX_VOUCHERS_PER_BUNDLE {
+        return Err(VoucherCoreError::Validation(
+            ValidationError::InvalidTransaction(format!(
+                "Too many vouchers in bundle: {} exceeds maximum allowed {}",
+                vouchers.len(),
+                MAX_VOUCHERS_PER_BUNDLE
+            )),
+        ));
+    }
+    reject_duplicate_bundle_vouchers(&vouchers)?;
+    let live_gossip_allowed = bundle_allows_live_gossip(&vouchers);
+    let max_forwarded_fps = if live_gossip_allowed {
+        MAX_FORWARDED_FINGERPRINTS_PER_BUNDLE
+    } else {
+        0
+    };
+    if forwarded_fingerprints.len() > max_forwarded_fps {
+        return Err(VoucherCoreError::Validation(
+            ValidationError::InvalidTransaction(format!(
+                "Too many forwarded fingerprints in bundle: {} exceeds maximum allowed ({})",
+                forwarded_fingerprints.len(),
+                max_forwarded_fps
+            )),
+        ));
+    }
+    let max_quarantine = if live_gossip_allowed {
+        MAX_QUARANTINE_PAIRS_PER_BUNDLE
+    } else {
+        0
+    };
+    if quarantine_pairs.len() > max_quarantine {
+        return Err(VoucherCoreError::Validation(
+            ValidationError::SecurityViolation(format!(
+                "Too many quarantine pairs in bundle: {} exceeds maximum allowed ({})",
+                quarantine_pairs.len(),
+                max_quarantine
+            )),
+        ));
+    }
+    if hmnn_anchor_params.len() > MAX_VOUCHERS_PER_BUNDLE
+        || hmnn_commit_qcs.len() > MAX_VOUCHERS_PER_BUNDLE
+        || hmnn_roster_chain.len() > 64
+    {
+        return Err(VoucherCoreError::Validation(
+            ValidationError::InvalidL2Proof,
+        ));
+    }
+    for (key, params) in &hmnn_anchor_params {
+        if hex::encode(params.anchor_id()) != *key {
+            return Err(VoucherCoreError::Validation(
+                ValidationError::InvalidL2Proof,
+            ));
+        }
+    }
+    if let Some(ref wot) = wot_sync_json
+        && wot.len() > MAX_WOT_SYNC_BYTES
+    {
+        return Err(VoucherCoreError::Validation(
+            ValidationError::InvalidTransaction(format!(
+                "wot_sync_json exceeds maximum allowed size ({} > {} bytes)",
+                wot.len(),
+                MAX_WOT_SYNC_BYTES
+            )),
+        ));
+    }
+    if let Some(ref card) = contact_card_json
+        && card.len() > MAX_CONTACT_CARD_JSON_BYTES
+    {
+        return Err(VoucherCoreError::Validation(
+            ValidationError::InvalidTransaction(format!(
+                "contact_card_json exceeds maximum allowed size ({} > {} bytes)",
+                card.len(),
+                MAX_CONTACT_CARD_JSON_BYTES
+            )),
+        ));
+    }
+    validate_bundle_privacy_homogeneity(&vouchers)?;
+    validate_bundle_realm_homogeneity(&vouchers)?;
+    validate_bundle_standard_homogeneity(&vouchers)?;
+    let validated_recipient = ValidatedUserId::parse(recipient_id)?;
+    let canonical_recipient = validated_recipient.as_str();
+
+    let bundle = TransactionBundle {
+        schema_version: crate::models::profile::HMNN_BUNDLE_SCHEMA_VERSION,
+        bundle_id: String::new(),
+        sender_id: identity.user_id.clone(),
+        recipient_id: canonical_recipient.to_string(),
+        vouchers,
+        timestamp: get_current_timestamp(),
+        notes,
+        sender_signature: String::new(),
+        forwarded_fingerprints,
+        quarantine_pairs,
+        sender_profile_name,
+        causal_outputs: std::collections::BTreeMap::new(),
+        anchor_manifests: std::collections::BTreeMap::new(),
+        genesis_tickets: Vec::new(),
+        root_mig_sigs: std::collections::BTreeMap::new(),
+        lock_receipts: Vec::new(),
+        wot_sync_json,
+        contact_card_json,
+        hmnn_anchor_params,
+        hmnn_commit_qcs,
+        hmnn_roster_chain,
+    };
+
+    seal_and_finalize_bundle(identity, bundle, canonical_recipient)
+}
+
+fn seal_and_finalize_bundle(
+    identity: &UserIdentity,
+    mut bundle: TransactionBundle,
+    canonical_recipient: &str,
+) -> Result<(Vec<u8>, TransactionBundle), VoucherCoreError> {
     let bundle_json_for_id = to_canonical_json(&bundle)?;
     bundle.bundle_id = get_hash(bundle_json_for_id);
 
@@ -622,6 +759,7 @@ mod tests {
             genesis_tickets: vec![],
             root_mig_sigs: Default::default(),
             lock_receipts: vec![],
+            ..Default::default()
         };
 
         let signature = sign_ed25519_domain(
@@ -842,6 +980,7 @@ mod tests {
             genesis_tickets: vec![],
             root_mig_sigs: Default::default(),
             lock_receipts: vec![],
+            ..Default::default()
         };
         bundle.bundle_id = get_hash(to_canonical_json(&bundle).unwrap());
         let sig = sign_ed25519_domain(
@@ -1041,6 +1180,7 @@ mod tests {
             genesis_tickets: vec![],
             root_mig_sigs: Default::default(),
             lock_receipts: vec![],
+            ..Default::default()
         };
         bundle.bundle_id = get_hash(to_canonical_json(&bundle).unwrap());
         let sig = sign_ed25519_domain(
@@ -1157,6 +1297,7 @@ mod tests {
             genesis_tickets: vec![],
             root_mig_sigs: Default::default(),
             lock_receipts: vec![],
+            ..Default::default()
         };
         bundle.bundle_id = get_hash(to_canonical_json(&bundle).unwrap());
         let sig = sign_ed25519_domain(
@@ -1289,6 +1430,7 @@ mod tests {
             genesis_tickets: vec![],
             root_mig_sigs: std::collections::BTreeMap::new(),
             lock_receipts: vec![],
+            ..Default::default()
         };
         let mut signed = bundle;
         signed.bundle_id = get_hash(to_canonical_json(&signed).unwrap());
@@ -1381,6 +1523,7 @@ mod tests {
             genesis_tickets: vec![],
             root_mig_sigs: std::collections::BTreeMap::new(),
             lock_receipts: vec![],
+            ..Default::default()
         };
         signed.bundle_id = get_hash(to_canonical_json(&signed).unwrap());
         let sig = sign_ed25519_domain(

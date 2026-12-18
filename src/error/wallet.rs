@@ -104,4 +104,8 @@ pub enum WalletError {
     /// Sending a voucher transfer to the exact same sender `user_id` is forbidden.
     #[error("Self-transfers to your exact own user ID are not permitted.")]
     SelfTransferNotAllowed,
+
+    /// Mixing `Online-Postfach` (Sync-Lock) and `Notar-Netz` (HMNN) vouchers in one bundle is forbidden (`B7`).
+    #[error("Cannot mix Online-Postfach and Notar-Netz vouchers in a single transaction bundle.")]
+    MixedOnlineBackendsNotAllowed,
 }

@@ -113,6 +113,9 @@ impl Wallet {
             l2_root_mig_sigs: std::collections::BTreeMap::new(),
             l2_lock_receipts: std::collections::BTreeMap::new(),
             l2_finalized_hops: std::collections::BTreeMap::new(),
+            l2_hmnn_anchor_params: std::collections::BTreeMap::new(),
+            l2_hmnn_commit_qcs: std::collections::BTreeMap::new(),
+            l2_hmnn_rosters: std::collections::BTreeMap::new(),
         };
 
         let voucher_store = VoucherStore::default();

@@ -1868,6 +1868,7 @@ mod block_3f_tests {
             sender_profile_name: None,
             wot_sync_json: None,
             contact_card_json: None,
+            ..Default::default()
         };
         let mut to_sign = bundle.clone();
         to_sign.sender_signature.clear();

@@ -1,0 +1,1230 @@
+//! WASM-safe HMNN v2+ client protocol primitives, onboarding verification,
+//! `humoco://cell` URI parsing, encrypted `DeviceState` account/roaming structs,
+//! and `Tip-Only CommitQc` `0-RTT` offline verification (`WP-4.1` / `ADR-001`).
+//!
+//! Zero network I/O runs inside this module; host layers (`humoco-node` CLI/client,
+//! Tauri backend, or WASM host) execute HTTP/2 transport calls and feed responses
+//! into these pure verification & cryptographic state helpers.
+
+use std::collections::BTreeSet;
+
+use ed25519_dalek::{SigningKey, VerifyingKey};
+use humoco_proto::hmnn::{
+    verify_cell_stamp, BlindSigningState, BlindedClauseResponse, CellGenesis,
+    ClauseCommitmentSet, CommitQc, DelegationCert, HmnnAnchorParams, OnboardingIssuerEntry,
+    OnboardingManifest, OnboardingResponse, RoamingDebitReceipt, RoamingPass, RosterCheckpoint,
+    StampAttachment, StampAuth, StampChallengeRequest, StampChallengeResponse, StampIssueRequest,
+    StampIssueResponse, StampPurpose, client_blind_message, client_unblind_stamp,
+    compute_stamp_message, derive_tweaked_pubkey,
+};
+use rand_core::OsRng;
+use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+use crate::error::{ValidationError, VoucherCoreError};
+use crate::models::layer2_api::L2ProcessingOutcome;
+use crate::models::voucher::Voucher;
+use crate::services::l2_gateway::derive_challenge_tag_bytes;
+
+/// Maximum clock skew tolerated in client-side HMNN `RosterCheckpoint` & `OnboardingManifest` checks.
+pub const MAX_HMNN_CLOCK_SKEW_SECS: u64 = 60;
+
+/// Maximum offline offender list age (`24h`) permitted for automatic `0-RTT` Tip-Only Green (`SPEC.md`).
+pub const MAX_OFFLINE_OFFENDER_AGE_SECS: u64 = 86_400;
+
+/// Threshold (`20%`) below `initial_granted_units` that triggers a calm low-stamp notice.
+pub const LOW_STAMP_WARNING_BPS: u64 = 2_000;
+
+fn hmnn_err(msg: impl Into<String>) -> VoucherCoreError {
+    VoucherCoreError::Validation(ValidationError::InvalidTransaction(msg.into()))
+}
+
+fn hmnn_sec_err(msg: impl Into<String>) -> VoucherCoreError {
+    VoucherCoreError::Validation(ValidationError::SecurityViolation(msg.into()))
+}
+
+/// Parsed 1-scan `humoco://cell?...` cell onboarding link (`WP-4.2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParsedCellJoinUri {
+    #[serde(with = "humoco_proto::types::serde_hex_32")]
+    pub network_id: [u8; 32],
+    pub bootstrap_url: String,
+    pub claim_code: Option<String>,
+    pub preferred_server_id: Option<u16>,
+    pub cell_name_hint: Option<String>,
+}
+
+fn validate_cell_http_url(raw: &str) -> Result<String, VoucherCoreError> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(hmnn_err("invalid cell bootstrap URL"));
+    }
+    if let Some(host) = trimmed.strip_prefix("https://") {
+        if host.is_empty() || host.starts_with('/') {
+            return Err(hmnn_err("cell URL missing host"));
+        }
+        return Ok(trimmed.to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("http://") {
+        let host = rest.split(['/', ':']).next().unwrap_or("");
+        if host == "127.0.0.1" || host == "localhost" || host == "[::1]" {
+            return Ok(trimmed.to_string());
+        }
+        return Err(hmnn_sec_err(
+            "non-loopback http:// URLs are forbidden for HMNN cells; use https://",
+        ));
+    }
+    Err(hmnn_err("cell bootstrap URL must use https:// (or loopback http://)"))
+}
+
+/// Parses a `humoco://cell?...` deep-link / QR URI into a `network_id`-pinned join request.
+///
+/// Expected parameters:
+/// - `net=<64-hex>` (or `network_id=<64-hex>`)
+/// - `url=<https://...>` (bootstrap lock-node URL)
+/// - optional `claim=<code_str>`, `server=<u16>`, `name=<label>`
+pub fn parse_cell_join_uri(input: &str) -> Result<ParsedCellJoinUri, VoucherCoreError> {
+    let trimmed = input.trim();
+    let rest = trimmed
+        .strip_prefix("humoco://cell?")
+        .ok_or_else(|| hmnn_err("URI must start with humoco://cell?"))?;
+
+    let mut network_id: Option<[u8; 32]> = None;
+    let mut bootstrap_url: Option<String> = None;
+    let mut claim_code: Option<String> = None;
+    let mut preferred_server_id: Option<u16> = None;
+    let mut cell_name_hint: Option<String> = None;
+
+    for pair in rest.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, raw_v) = pair
+            .split_once('=')
+            .ok_or_else(|| hmnn_err("malformed humoco://cell query parameter"))?;
+        let val = percent_decode_basic(raw_v)?;
+        match k {
+            "net" | "network_id" => {
+                let parsed = humoco_proto::decode_hex_fixed::<32>(val.trim())
+                    .map_err(|e| hmnn_err(format!("invalid cell network_id: {e}")))?;
+                network_id = Some(parsed);
+            }
+            "url" => {
+                bootstrap_url = Some(validate_cell_http_url(&val)?);
+            }
+            "claim" | "code" => {
+                let c = val.trim();
+                if !c.is_empty() {
+                    if c.len() > 128 || c.chars().any(|ch| ch.is_control()) {
+                        return Err(hmnn_err("invalid claim code in humoco://cell URI"));
+                    }
+                    claim_code = Some(c.to_string());
+                }
+            }
+            "server" | "server_id" => {
+                let sid: u16 = val
+                    .trim()
+                    .parse()
+                    .map_err(|_| hmnn_err("invalid server_id in humoco://cell URI"))?;
+                if sid == 0 {
+                    return Err(hmnn_err("server_id must be >= 1"));
+                }
+                preferred_server_id = Some(sid);
+            }
+            "name" => {
+                let n = val.trim();
+                if !n.is_empty() {
+                    let clean: String = n.chars().filter(|c| !c.is_control()).take(80).collect();
+                    if !clean.is_empty() {
+                        cell_name_hint = Some(clean);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(ParsedCellJoinUri {
+        network_id: network_id.ok_or_else(|| hmnn_err("humoco://cell missing net parameter"))?,
+        bootstrap_url: bootstrap_url
+            .ok_or_else(|| hmnn_err("humoco://cell missing url parameter"))?,
+        claim_code,
+        preferred_server_id,
+        cell_name_hint,
+    })
+}
+
+fn percent_decode_basic(s: &str) -> Result<String, VoucherCoreError> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    return Err(hmnn_err("truncated percent encoding"));
+                }
+                let hi = (bytes[i + 1] as char)
+                    .to_digit(16)
+                    .ok_or_else(|| hmnn_err("invalid percent hex"))?;
+                let lo = (bytes[i + 2] as char)
+                    .to_digit(16)
+                    .ok_or_else(|| hmnn_err("invalid percent hex"))?;
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).map_err(|_| hmnn_err("invalid UTF-8 in humoco://cell parameter"))
+}
+
+/// Verified snapshot of `GET /v1/onboarding` after checking genesis pinning & cold signatures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedCellOnboarding {
+    pub network_id: [u8; 32],
+    pub genesis: CellGenesis,
+    pub active_roster: RosterCheckpoint,
+    pub manifest: OnboardingManifest,
+}
+
+/// Verifies `GET /v1/onboarding` response against the `humoco://cell`-pinned `expected_network_id`
+/// and checks cold `OnboardingManifest` signature against `root_stamp_pub` (plus overlap key) to
+/// block compromised lock-node phishing redirects.
+pub fn verify_onboarding_response(
+    expected_network_id: &[u8; 32],
+    resp: &OnboardingResponse,
+    now_utc_secs: u64,
+) -> Result<VerifiedCellOnboarding, VoucherCoreError> {
+    let actual_net = resp
+        .genesis
+        .verify()
+        .map_err(|e| hmnn_sec_err(format!("invalid CellGenesis in onboarding: {e}")))?;
+    if actual_net != *expected_network_id {
+        return Err(hmnn_sec_err(
+            "onboarding CellGenesis network_id does not match scanned humoco://cell link",
+        ));
+    }
+    if resp.active_roster.network_id != *expected_network_id {
+        return Err(hmnn_sec_err("onboarding active_roster network_id mismatch"));
+    }
+    resp.active_roster
+        .verify_self_signed()
+        .map_err(|e| hmnn_sec_err(format!("onboarding active_roster failed verification: {e}")))?;
+    if resp.active_roster.roster_valid_until <= now_utc_secs {
+        return Err(hmnn_sec_err("onboarding active_roster has already expired"));
+    }
+    let manifest = resp.manifest.as_ref().ok_or_else(|| {
+        hmnn_err("notary cell did not advertise a cold-signed OnboardingManifest")
+    })?;
+    if manifest.network_id != *expected_network_id {
+        return Err(hmnn_sec_err("OnboardingManifest network_id mismatch"));
+    }
+    manifest
+        .verify(
+            &resp.active_roster.root_stamp_pub,
+            resp.active_roster.prev_root_stamp_pub,
+        )
+        .map_err(|e| {
+            hmnn_sec_err(format!(
+                "OnboardingManifest failed root_stamp_pub signature check (phishing blocked): {e}"
+            ))
+        })?;
+    if manifest.stamp_issuers.is_empty() {
+        return Err(hmnn_err("OnboardingManifest lists zero stamp issuers"));
+    }
+    Ok(VerifiedCellOnboarding {
+        network_id: actual_net,
+        genesis: resp.genesis.clone(),
+        active_roster: resp.active_roster.clone(),
+        manifest: manifest.clone(),
+    })
+}
+
+/// Authorized blind stamp issuer endpoint inside a joined HMNN cell.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HmnnIssuerEndpoint {
+    pub server_id: u16,
+    pub issuer_url: String,
+    pub topup_url: Option<String>,
+    pub register_url: Option<String>,
+}
+
+impl From<&OnboardingIssuerEntry> for HmnnIssuerEndpoint {
+    fn from(value: &OnboardingIssuerEntry) -> Self {
+        Self {
+            server_id: value.server_id,
+            issuer_url: value.issuer_url.clone(),
+            topup_url: value.topup_url.clone(),
+            register_url: value.register_url.clone(),
+        }
+    }
+}
+
+/// Device-local stored server-pinned `RoamingPass` + client monotonic debit counter (`DeviceState`).
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredRoamingPass {
+    #[zeroize(skip)]
+    pub origin_roam_cert_hex: String,
+    #[zeroize(skip)]
+    pub pass: RoamingPass,
+    /// Ephemeral 32-byte Ed25519 signing seed paired with `pass.holder_pub`.
+    pub holder_sk_bytes: [u8; 32],
+    #[zeroize(skip)]
+    pub last_debit_seq: u32,
+    #[zeroize(skip)]
+    pub last_cumulative_spent: u32,
+    #[zeroize(skip)]
+    pub voided: bool,
+}
+
+impl std::fmt::Debug for StoredRoamingPass {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredRoamingPass")
+            .field("target_server_id", &self.pass.target_server_id)
+            .field("last_debit_seq", &self.last_debit_seq)
+            .field("last_cumulative_spent", &self.last_cumulative_spent)
+            .field("max_units", &self.pass.max_units)
+            .field("voided", &self.voided)
+            .finish()
+    }
+}
+
+impl StoredRoamingPass {
+    /// Remaining spendable stamp units tracked locally on this pass.
+    pub fn remaining_units(&self) -> u32 {
+        if self.voided {
+            return 0;
+        }
+        self.pass
+            .max_units
+            .saturating_sub(self.last_cumulative_spent)
+    }
+
+    /// Reconstructs the signing key for this pass's `RoamingDebitReceipt`s.
+    pub fn holder_signing_key(&self) -> SigningKey {
+        SigningKey::from_bytes(&self.holder_sk_bytes)
+    }
+}
+
+/// Crash-safe persistent record of an in-flight Round-2 stamp issue retry (`session_id` cache).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingStampRetry {
+    pub issuer_url: String,
+    pub session_id_hex: String,
+    pub pass_id_hex: Option<String>,
+    pub debit_seq: Option<u32>,
+    pub cumulative_spent: Option<u32>,
+    pub weight_class: u16,
+    pub created_at_utc: u64,
+}
+
+/// Device-local HMNN v2+ cell account, stamp budget, and roaming pass inventory (`DeviceState`).
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+#[serde(rename_all = "camelCase")]
+pub struct HmnnCellAccount {
+    #[zeroize(skip)]
+    #[serde(with = "humoco_proto::types::serde_hex_32")]
+    pub network_id: [u8; 32],
+    #[zeroize(skip)]
+    pub cell_name: String,
+    #[zeroize(skip)]
+    pub cell_tier: u8,
+    #[zeroize(skip)]
+    #[serde(with = "humoco_proto::types::serde_hex_32")]
+    pub root_stamp_pub: [u8; 32],
+    #[zeroize(skip)]
+    pub prev_root_stamp_pub: Option<([u8; 32], u16)>,
+    #[zeroize(skip)]
+    pub notary_urls: Vec<String>,
+    #[zeroize(skip)]
+    pub primary_server_id: u16,
+    #[zeroize(skip)]
+    pub issuers: Vec<HmnnIssuerEndpoint>,
+    /// Secret member bearer token for primary issuer #1 (zeroized on drop; DeviceState-only).
+    pub auth_token: String,
+    #[zeroize(skip)]
+    pub initial_granted_units: u64,
+    #[zeroize(skip)]
+    pub total_available_units: u64,
+    #[zeroize(skip)]
+    pub escrowed_units: u64,
+    #[zeroize(skip)]
+    pub overdraft_debt_units: u64,
+    #[zeroize(skip)]
+    pub cert_valid_until_month: u16,
+    #[zeroize(skip)]
+    pub roaming_passes: Vec<StoredRoamingPass>,
+    #[zeroize(skip)]
+    pub pending_retry: Option<PendingStampRetry>,
+    #[zeroize(skip)]
+    pub active_roster: Option<RosterCheckpoint>,
+    #[zeroize(skip)]
+    pub joined_at_utc: u64,
+    #[zeroize(skip)]
+    pub last_quota_refresh_utc: u64,
+}
+
+impl std::fmt::Debug for HmnnCellAccount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HmnnCellAccount")
+            .field("network_id", &hex::encode(self.network_id))
+            .field("cell_name", &self.cell_name)
+            .field("primary_server_id", &self.primary_server_id)
+            .field("total_available_units", &self.total_available_units)
+            .field("roaming_passes", &self.roaming_passes.len())
+            .finish()
+    }
+}
+
+/// Collection of joined HMNN v2+ cell accounts stored in encrypted `DeviceState`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+#[serde(rename_all = "camelCase")]
+pub struct HmnnDeviceState {
+    pub cells: Vec<HmnnCellAccount>,
+}
+
+/// Ordered candidate issuer choice for silent failover (`#1` direct -> `#2` -> `#3` roaming).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrderedIssuerCandidate {
+    Primary {
+        server_id: u16,
+        issuer_url: String,
+    },
+    Roaming {
+        pass_index: usize,
+        server_id: u16,
+        issuer_url: String,
+    },
+}
+
+impl HmnnCellAccount {
+    /// Returns the currently selected primary issuer endpoint, if configured.
+    pub fn primary_issuer(&self) -> Option<&HmnnIssuerEndpoint> {
+        self.issuers
+            .iter()
+            .find(|e| e.server_id == self.primary_server_id)
+            .or_else(|| self.issuers.first())
+    }
+
+    /// Returns `true` when remaining stamp units fell below 20% of the initial/granted budget
+    /// (with a calm minimum floor so tiny top-ups do not false-alarm constantly).
+    pub fn low_balance_warning(&self) -> bool {
+        if self.total_available_units == 0 {
+            return true;
+        }
+        if self.initial_granted_units > 0 {
+            return self.total_available_units.saturating_mul(10_000)
+                < self.initial_granted_units.saturating_mul(LOW_STAMP_WARNING_BPS);
+        }
+        self.total_available_units < 64
+    }
+
+    /// Returns `#1` direct issuer followed by valid, non-voided server-pinned roaming passes (`#2`, `#3`).
+    pub fn ordered_issuer_candidates(
+        &self,
+        now_month: u16,
+        purpose: StampPurpose,
+        needed_units: u32,
+    ) -> Vec<OrderedIssuerCandidate> {
+        let mut out = Vec::new();
+        if let Some(primary) = self.primary_issuer() {
+            out.push(OrderedIssuerCandidate::Primary {
+                server_id: primary.server_id,
+                issuer_url: primary.issuer_url.clone(),
+            });
+        }
+        let purpose_bit = match purpose {
+            StampPurpose::Postage => humoco_proto::hmnn::ROAMING_PURPOSE_POSTAGE,
+            StampPurpose::Create => humoco_proto::hmnn::ROAMING_PURPOSE_CREATE,
+        };
+        for (idx, sp) in self.roaming_passes.iter().enumerate() {
+            if sp.voided
+                || sp.pass.target_server_id == self.primary_server_id
+                || (sp.pass.allowed_purpose_mask & purpose_bit) == 0
+                || now_month < sp.pass.valid_from_month
+                || now_month > sp.pass.valid_until_month
+                || sp.remaining_units() < needed_units
+            {
+                continue;
+            }
+            if let Some(ep) = self
+                .issuers
+                .iter()
+                .find(|e| e.server_id == sp.pass.target_server_id)
+            {
+                out.push(OrderedIssuerCandidate::Roaming {
+                    pass_index: idx,
+                    server_id: ep.server_id,
+                    issuer_url: ep.issuer_url.clone(),
+                });
+            }
+        }
+        out
+    }
+
+    /// Synchronizes local pass counters after `409 roaming_seq_mismatch` from a second device.
+    pub fn apply_roaming_seq_resync(
+        &mut self,
+        pass_id: &[u8; 16],
+        server_last_seq: u32,
+        server_cumulative_spent: u32,
+    ) -> bool {
+        let Some(entry) = self
+            .roaming_passes
+            .iter_mut()
+            .find(|p| &p.pass.pass_id == pass_id)
+        else {
+            return false;
+        };
+        entry.last_debit_seq = server_last_seq;
+        entry.last_cumulative_spent = server_cumulative_spent;
+        true
+    }
+
+    /// Switches primary issuer to `new_server_id` when provider `#1` exits permanently (`WP-4.2`).
+    pub fn switch_primary_issuer(&mut self, new_server_id: u16) -> Result<(), VoucherCoreError> {
+        if !self.issuers.iter().any(|e| e.server_id == new_server_id) {
+            return Err(hmnn_err(format!(
+                "unknown stamp issuer server_id={new_server_id} in cell {}",
+                self.cell_name
+            )));
+        }
+        self.primary_server_id = new_server_id;
+        Ok(())
+    }
+}
+
+/// Client-side unblinding secret retained between Round 1 (`/challenge`) and Round 2 (`/issue`).
+pub struct BlindStampUnblindState {
+    pub delegation_cert: DelegationCert,
+    pub epoch_month: u16,
+    pub purpose: StampPurpose,
+    pub weight_class: u16,
+    pub target_cell_id: [u8; 32],
+    pub bundle_root: [u8; 32],
+    pub session_id: [u8; 16],
+    pub blind_state: BlindSigningState,
+}
+
+/// Builds a Round-1 `StampChallengeRequest` for either an `AccountToken` or a `RoamingPass`.
+pub fn build_stamp_challenge_request(
+    auth: StampAuth,
+    purpose: StampPurpose,
+    epoch_month: u16,
+    weight_class: u16,
+) -> StampChallengeRequest {
+    StampChallengeRequest {
+        auth,
+        purpose: purpose as u8,
+        epoch_month,
+        weight_class,
+    }
+}
+
+/// Verifies `DelegationCert` strictly against the cell's `root_stamp_pub` (and optional overlap key)
+/// BEFORE generating Round-2 blinded challenges & debit receipts, preventing wasted quota or
+/// rogue-key blind signing (`WP-4.1`).
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_blind_stamp_issue_request(
+    challenge_resp: &StampChallengeResponse,
+    root_stamp_pub: &[u8; 32],
+    prev_root_stamp_pub: Option<([u8; 32], u16)>,
+    target_cell_id: &[u8; 32],
+    bundle_root: &[u8; 32],
+    purpose: StampPurpose,
+    epoch_month: u16,
+    weight_class: u16,
+    now_utc_secs: u64,
+    roaming_ctx: Option<(&StoredRoamingPass, u32, u32)>,
+    auth_token: Option<&str>,
+) -> Result<(StampIssueRequest, BlindStampUnblindState), VoucherCoreError> {
+    let session_id = humoco_proto::decode_hex_fixed::<16>(&challenge_resp.session_id)
+        .map_err(|e| hmnn_err(format!("invalid challenge session_id: {e}")))?;
+    let mut commitments = [[0u8; 32]; 4];
+    for (idx, c_hex) in challenge_resp.commitments.iter().enumerate() {
+        commitments[idx] = humoco_proto::decode_hex_fixed::<32>(c_hex)
+            .map_err(|e| hmnn_err(format!("invalid challenge commitment {idx}: {e}")))?;
+    }
+
+    let cert_bytes = hex::decode(&challenge_resp.delegation_cert)
+        .map_err(|e| hmnn_err(format!("invalid delegation_cert hex: {e}")))?;
+    let cert = DelegationCert::from_bytes(&cert_bytes)
+        .map_err(|e| hmnn_sec_err(format!("malformed DelegationCert: {e}")))?;
+    if cert.issuer_cell_id != *target_cell_id {
+        return Err(hmnn_sec_err(
+            "DelegationCert issuer_cell_id mismatches target cell",
+        ));
+    }
+    let cert_ok = cert.verify_with_root_key(root_stamp_pub).is_ok()
+        || prev_root_stamp_pub.is_some_and(|(prev_pub, until_m)| {
+            epoch_month <= until_m && cert.verify_with_root_key(&prev_pub).is_ok()
+        });
+    if !cert_ok {
+        return Err(hmnn_sec_err(
+            "DelegationCert failed root_stamp_pub verification before Round 2",
+        ));
+    }
+    if cert.server_id == 0 {
+        return Err(hmnn_sec_err("DelegationCert server_id must be >= 1"));
+    }
+    let _ = now_utc_secs;
+
+    let p_attr = derive_tweaked_pubkey(&cert.server_base_pub, purpose, epoch_month, weight_class)
+        .map_err(|e| hmnn_sec_err(format!("invalid server_base_pub tweak: {e}")))?;
+    let msg_h = compute_stamp_message(
+        target_cell_id,
+        bundle_root,
+        purpose,
+        epoch_month,
+        weight_class,
+    );
+    let mut rng = OsRng;
+    let (blind_req, blind_state) = client_blind_message(
+        &mut rng,
+        &ClauseCommitmentSet {
+            session_id,
+            commitments,
+        },
+        p_attr,
+        msg_h,
+    )
+    .map_err(|e| hmnn_sec_err(format!("client blinding failed: {e}")))?;
+    let blinded_hex = hex::encode(blind_req.to_bytes());
+
+    let auth = if let Some((stored_pass, debit_seq, cumulative_spent)) = roaming_ctx {
+        if stored_pass.voided {
+            return Err(hmnn_err("cannot use a voided RoamingPass"));
+        }
+        if stored_pass.pass.target_server_id != cert.server_id {
+            return Err(hmnn_sec_err(
+                "RoamingPass target_server_id mismatches Challenge DelegationCert server_id",
+            ));
+        }
+        let holder_sk = stored_pass.holder_signing_key();
+        let debit = RoamingDebitReceipt::create_signed(
+            stored_pass.pass.pass_id,
+            stored_pass.pass.target_server_id,
+            debit_seq,
+            cumulative_spent,
+            session_id,
+            &holder_sk,
+        );
+        StampAuth::RoamingPass {
+            origin_roam_cert_hex: stored_pass.origin_roam_cert_hex.clone(),
+            pass: Box::new(stored_pass.pass.clone()),
+            debit: Some(Box::new(debit)),
+        }
+    } else {
+        let token = auth_token
+            .filter(|t| !t.trim().is_empty())
+            .ok_or_else(|| hmnn_err("missing account auth_token for primary stamp issue"))?;
+        StampAuth::AccountToken {
+            auth_token: token.to_string(),
+        }
+    };
+
+    Ok((
+        StampIssueRequest {
+            auth,
+            purpose: purpose as u8,
+            epoch_month,
+            weight_class,
+            blinded_msg: blinded_hex,
+        },
+        BlindStampUnblindState {
+            delegation_cert: cert,
+            epoch_month,
+            purpose,
+            weight_class,
+            target_cell_id: *target_cell_id,
+            bundle_root: *bundle_root,
+            session_id,
+            blind_state,
+        },
+    ))
+}
+
+/// Unblinds a Round-2 `StampIssueResponse` into a verified [`StampAttachment`].
+pub fn finalize_blind_stamp_response(
+    state: &BlindStampUnblindState,
+    resp: &StampIssueResponse,
+) -> Result<StampAttachment, VoucherCoreError> {
+    let raw = hex::decode(&resp.blind_sig)
+        .map_err(|e| hmnn_err(format!("invalid blind_sig hex: {e}")))?;
+    let blind_resp = BlindedClauseResponse::from_bytes(&raw)
+        .map_err(|e| hmnn_sec_err(format!("malformed BlindedClauseResponse: {e}")))?;
+    let cell_stamp = client_unblind_stamp(&state.blind_state, &blind_resp)
+        .map_err(|e| hmnn_sec_err(format!("blind signature failed unblinding/verify: {e}")))?;
+
+    let p_attr = derive_tweaked_pubkey(
+        &state.delegation_cert.server_base_pub,
+        state.purpose,
+        state.epoch_month,
+        state.weight_class,
+    )
+    .map_err(|e| hmnn_sec_err(format!("tweak error: {e}")))?;
+    let msg_h = compute_stamp_message(
+        &state.target_cell_id,
+        &state.bundle_root,
+        state.purpose,
+        state.epoch_month,
+        state.weight_class,
+    );
+    verify_cell_stamp(p_attr, &msg_h, &cell_stamp)
+        .map_err(|e| hmnn_sec_err(format!("unblinded stamp verification failed: {e}")))?;
+
+    Ok(StampAttachment {
+        purpose: state.purpose,
+        epoch_month: state.epoch_month,
+        weight_class: state.weight_class,
+        cert: state.delegation_cert.clone(),
+        cell_stamp,
+    })
+}
+
+/// Outcome of evaluating one HMNN `Tip-Only CommitQc` at `0-RTT` offline POS checkout (`SPEC.md`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HmnnTipCheckoutVerdict {
+    pub outcome: L2ProcessingOutcome,
+    pub verified_epoch_id: Option<u32>,
+    pub signer_count: usize,
+}
+
+/// Evaluates `Tip-Only CommitQc` for a received HMNN voucher without network access:
+/// - **Quarantined**: anchor mismatch, invalid/forged `CommitQc`, missing/invalid roster chain,
+///   wrong slot binding, or any signer present in `revoked_lock_pubs` (`ServerOffenderList`).
+/// - **Yellow**: cryptographically valid `CommitQc`, but local `offender_list_age_secs > 24h` or
+///   `roster_valid_until <= now_utc_secs` (stale security window -> honest Yellow instead of Green).
+/// - **Confirmed**: fresh `0-RTT` Green checkout (`<= 24h` offender list + valid non-revoked quorum).
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_hmnn_tip_only_checkout(
+    voucher: &Voucher,
+    anchor_params: &HmnnAnchorParams,
+    commit_qc: &CommitQc,
+    roster_chain: &[RosterCheckpoint],
+    trusted_network_id: &[u8; 32],
+    revoked_lock_pubs: &BTreeSet<[u8; 32]>,
+    offender_list_age_secs: u64,
+    now_utc_secs: u64,
+) -> HmnnTipCheckoutVerdict {
+    let aid = anchor_params.anchor_id();
+    if voucher.layer2_anchor != Some(aid) {
+        return HmnnTipCheckoutVerdict {
+            outcome: L2ProcessingOutcome::Quarantined {
+                reason: "HMNN anchor_id does not match voucher.layer2_anchor".to_string(),
+            },
+            verified_epoch_id: None,
+            signer_count: 0,
+        };
+    }
+    if anchor_params.network_id != *trusted_network_id {
+        return HmnnTipCheckoutVerdict {
+            outcome: L2ProcessingOutcome::Yellow {
+                reason: "HMNN voucher cell is not pinned as a locally trusted cell".to_string(),
+            },
+            verified_epoch_id: None,
+            signer_count: 0,
+        };
+    }
+    if commit_qc.network_id != anchor_params.network_id {
+        return HmnnTipCheckoutVerdict {
+            outcome: L2ProcessingOutcome::Quarantined {
+                reason: "CommitQc network_id mismatches HmnnAnchorParams".to_string(),
+            },
+            verified_epoch_id: None,
+            signer_count: 0,
+        };
+    }
+
+    // Bind CommitQc.slot to one of the voucher's actual tip/preceding transaction slots.
+    let voucher_slots: Vec<[u8; 32]> = voucher
+        .transactions
+        .iter()
+        .filter_map(|tx| derive_challenge_tag_bytes(tx).ok())
+        .map(|ds| humoco_proto::derive_slot(&aid, &ds))
+        .collect();
+    if !voucher_slots.contains(&commit_qc.slot) {
+        return HmnnTipCheckoutVerdict {
+            outcome: L2ProcessingOutcome::Quarantined {
+                reason: "CommitQc slot is not bound to any transaction in the presented voucher"
+                    .to_string(),
+            },
+            verified_epoch_id: None,
+            signer_count: 0,
+        };
+    }
+
+    let Some(target_roster) = roster_chain
+        .iter()
+        .find(|r| r.network_id == *trusted_network_id && r.epoch_id == commit_qc.epoch_id)
+    else {
+        return HmnnTipCheckoutVerdict {
+            outcome: L2ProcessingOutcome::Yellow {
+                reason: format!(
+                    "missing RosterCheckpoint epoch {} for offline 0-RTT CommitQc verification",
+                    commit_qc.epoch_id
+                ),
+            },
+            verified_epoch_id: None,
+            signer_count: 0,
+        };
+    };
+
+    if target_roster.verify_self_signed().is_err() {
+        return HmnnTipCheckoutVerdict {
+            outcome: L2ProcessingOutcome::Quarantined {
+                reason: "RosterCheckpoint failed cryptographic self-verification".to_string(),
+            },
+            verified_epoch_id: None,
+            signer_count: 0,
+        };
+    }
+
+    let lock_pubkeys: Vec<[u8; 32]> = target_roster.operators.iter().map(|o| o.lock_pub).collect();
+    if commit_qc.verify_with_lock_pubkeys(&lock_pubkeys).is_err() {
+        return HmnnTipCheckoutVerdict {
+            outcome: L2ProcessingOutcome::Quarantined {
+                reason: "Tip-Only CommitQc failed 2/3 quorum signature verification".to_string(),
+            },
+            verified_epoch_id: None,
+            signer_count: 0,
+        };
+    }
+
+    let mut signer_count = 0usize;
+    for (idx, pk) in lock_pubkeys.iter().enumerate() {
+        if idx < 64 && (commit_qc.quorum_sigs.signer_bitmap & (1u64 << idx)) != 0 {
+            signer_count += 1;
+            if revoked_lock_pubs.contains(pk) {
+                return HmnnTipCheckoutVerdict {
+                    outcome: L2ProcessingOutcome::Quarantined {
+                        reason: format!(
+                            "CommitQc signed by revoked equivocating notary {}",
+                            hex::encode(pk)
+                        ),
+                    },
+                    verified_epoch_id: Some(commit_qc.epoch_id),
+                    signer_count,
+                };
+            }
+        }
+    }
+
+    if target_roster.roster_valid_until <= now_utc_secs {
+        return HmnnTipCheckoutVerdict {
+            outcome: L2ProcessingOutcome::Yellow {
+                reason: "RosterCheckpoint validity window expired; online notary check needed"
+                    .to_string(),
+            },
+            verified_epoch_id: Some(commit_qc.epoch_id),
+            signer_count,
+        };
+    }
+    if offender_list_age_secs > MAX_OFFLINE_OFFENDER_AGE_SECS {
+        return HmnnTipCheckoutVerdict {
+            outcome: L2ProcessingOutcome::Yellow {
+                reason: "Local offender/revocation list is older than 24h; cannot grant 0-RTT Green"
+                    .to_string(),
+            },
+            verified_epoch_id: Some(commit_qc.epoch_id),
+            signer_count,
+        };
+    }
+
+    HmnnTipCheckoutVerdict {
+        outcome: L2ProcessingOutcome::Confirmed {
+            receipts: Vec::new(),
+        },
+        verified_epoch_id: Some(commit_qc.epoch_id),
+        signer_count,
+    }
+}
+
+/// Validates a cold `SigningKey` bytes pair from `StoredRoamingPass` without panicking.
+pub fn verify_roaming_holder_match(pass: &RoamingPass, holder_sk_bytes: &[u8; 32]) -> bool {
+    let sk = SigningKey::from_bytes(holder_sk_bytes);
+    let vk: VerifyingKey = sk.verifying_key();
+    vk.to_bytes() == pass.holder_pub
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use curve25519_dalek::{constants::RISTRETTO_BASEPOINT_POINT, scalar::Scalar};
+    use humoco_proto::encode_quarter;
+    use humoco_proto::hmnn::{
+        BlindedClauseRequest, CellMode, HmnnShardReceipt, IssuerSessionNonces, OperatorEntry,
+        QuorumSigBundle, ROAMING_ISSUER_CERT_LEN, ROAMING_PURPOSE_BOTH, RoamingIssuerCert,
+        epoch_month_of_utc_secs, issuer_sign_blinded_clause,
+    };
+
+    #[test]
+    fn test_parse_cell_join_uri_and_rejects_plaintext_non_loopback() {
+        let net = [0x42u8; 32];
+        let uri = format!(
+            "humoco://cell?net={}&url=https%3A%2F%2Fn1.example%3A8443&claim=club-01&server=2&name=DorfMark",
+            hex::encode(net)
+        );
+        let parsed = parse_cell_join_uri(&uri).unwrap();
+        assert_eq!(parsed.network_id, net);
+        assert_eq!(parsed.bootstrap_url, "https://n1.example:8443");
+        assert_eq!(parsed.claim_code.as_deref(), Some("club-01"));
+        assert_eq!(parsed.preferred_server_id, Some(2));
+        assert_eq!(parsed.cell_name_hint.as_deref(), Some("DorfMark"));
+
+        let bad_http = format!(
+            "humoco://cell?net={}&url=http%3A%2F%2Fevil.example",
+            hex::encode(net)
+        );
+        assert!(matches!(
+            parse_cell_join_uri(&bad_http),
+            Err(VoucherCoreError::Validation(ValidationError::SecurityViolation(_)))
+        ));
+    }
+
+    #[test]
+    fn test_verify_onboarding_response_blocks_forged_manifest() {
+        let now = 1_795_000_000u64;
+        let gov_sk = SigningKey::from_bytes(&[11; 32]);
+        let lock_sk = SigningKey::from_bytes(&[21; 32]);
+        let root_sk = SigningKey::from_bytes(&[31; 32]);
+        let mut r0 = RosterCheckpoint {
+            network_id: [0u8; 32],
+            epoch_id: 0,
+            prev_roster_hash: [0u8; 32],
+            protocol_version: 1,
+            key_suite: 1,
+            cell_mode: CellMode::Active,
+            drain_until_quarter: 0,
+            issued_at: now,
+            roster_valid_until: now + 86_400,
+            notice_published_at: 0,
+            root_stamp_pub: root_sk.verifying_key().to_bytes(),
+            prev_root_stamp_pub: None,
+            min_cert_seq: 1,
+            max_retention_quarters: 44,
+            cell_daily_own_cap: 16_384,
+            cell_global_foreign_cap: 8_192,
+            custom_partner_caps: Vec::new(),
+            revoked_servers: Vec::new(),
+            revoked_roaming_origins: Vec::new(),
+            snapshot_root: [0u8; 32],
+            operators: vec![OperatorEntry {
+                gov_pub: gov_sk.verifying_key().to_bytes(),
+                lock_pub: lock_sk.verifying_key().to_bytes(),
+                base_url: "https://n1.example".to_string(),
+            }],
+            gov_quorum_sigs: QuorumSigBundle {
+                signer_bitmap: 0,
+                sigs: Vec::new(),
+            },
+        };
+        let genesis =
+            CellGenesis::create_signed(now, [7; 32], "Verein".to_string(), r0, &[&gov_sk])
+                .unwrap();
+        let net_id = genesis.verify().unwrap();
+        r0 = genesis.initial_roster.clone();
+
+        let manifest = OnboardingManifest::create_signed(
+            net_id,
+            1,
+            now,
+            0,
+            "Verein".to_string(),
+            vec![OnboardingIssuerEntry {
+                server_id: 1,
+                issuer_url: "https://i1.example".to_string(),
+                topup_url: Some("https://i1.example/topup".to_string()),
+                register_url: None,
+            }],
+            &root_sk,
+        )
+        .unwrap();
+
+        let good_resp = OnboardingResponse {
+            genesis: genesis.clone(),
+            active_roster: r0.clone(),
+            latest_heartbeat: None,
+            manifest: Some(manifest.clone()),
+        };
+        assert_eq!(
+            verify_onboarding_response(&net_id, &good_resp, now)
+                .unwrap()
+                .network_id,
+            net_id
+        );
+
+        let mut phish = manifest;
+        phish.stamp_issuers[0].issuer_url = "https://phishing.example".to_string();
+        let bad_resp = OnboardingResponse {
+            genesis,
+            active_roster: r0,
+            latest_heartbeat: None,
+            manifest: Some(phish),
+        };
+        assert!(matches!(
+            verify_onboarding_response(&net_id, &bad_resp, now),
+            Err(VoucherCoreError::Validation(ValidationError::SecurityViolation(_)))
+        ));
+    }
+
+    #[test]
+    fn test_blind_stamp_client_and_roaming_helper_roundtrip() {
+        let now = 1_795_000_000u64;
+        let m0 = epoch_month_of_utc_secs(now).unwrap();
+        let root_sk = SigningKey::from_bytes(&[91; 32]);
+        let root_pub = root_sk.verifying_key().to_bytes();
+        let cell_id = [0xAA; 32];
+        let base_sk = Scalar::from(7_777u64);
+        let base_pub = (base_sk * RISTRETTO_BASEPOINT_POINT).compress().to_bytes();
+        let cert =
+            DelegationCert::create_signed(cell_id, 2, 1, m0, m0 + 2, 2_500, base_pub, &root_sk)
+                .unwrap();
+        let roam_sk = SigningKey::from_bytes(&[52; 32]);
+        let rcert = RoamingIssuerCert::create_signed(
+            cell_id,
+            1,
+            1,
+            m0,
+            m0 + 2,
+            25_000,
+            roam_sk.verifying_key().to_bytes(),
+            &root_sk,
+        )
+        .unwrap();
+        assert_eq!(rcert.to_bytes().unwrap().len(), ROAMING_ISSUER_CERT_LEN);
+
+        let holder_sk = SigningKey::from_bytes(&[66; 32]);
+        let pass = RoamingPass::create_signed(
+            cell_id,
+            1,
+            2,
+            1,
+            [0x19; 16],
+            256,
+            ROAMING_PURPOSE_BOTH,
+            m0,
+            m0,
+            holder_sk.verifying_key().to_bytes(),
+            &roam_sk,
+        )
+        .unwrap();
+        let stored_pass = StoredRoamingPass {
+            origin_roam_cert_hex: hex::encode(rcert.to_bytes().unwrap()),
+            pass: pass.clone(),
+            holder_sk_bytes: [66; 32],
+            last_debit_seq: 0,
+            last_cumulative_spent: 0,
+            voided: false,
+        };
+        assert!(verify_roaming_holder_match(&pass, &stored_pass.holder_sk_bytes));
+
+        let x_attr = humoco_proto::hmnn::derive_tweaked_secret(
+            &base_sk,
+            StampPurpose::Postage,
+            m0,
+            16,
+        );
+        let mut nonces = [Scalar::ZERO; 4];
+        let mut comm_hex = [String::new(), String::new(), String::new(), String::new()];
+        for i in 0..4 {
+            nonces[i] = Scalar::from(100u64 + i as u64);
+            comm_hex[i] = hex::encode(
+                (nonces[i] * RISTRETTO_BASEPOINT_POINT)
+                    .compress()
+                    .to_bytes(),
+            );
+        }
+        let sid = [0x33u8; 16];
+        let chal_resp = StampChallengeResponse {
+            session_id: hex::encode(sid),
+            commitments: comm_hex,
+            delegation_cert: hex::encode(cert.to_bytes().unwrap()),
+        };
+
+        // Forged root key must reject BEFORE Round 2!
+        let wrong_root = [0xFF; 32];
+        assert!(matches!(
+            prepare_blind_stamp_issue_request(
+                &chal_resp,
+                &wrong_root,
+                None,
+                &cell_id,
+                &[0x55; 32],
+                StampPurpose::Postage,
+                m0,
+                16,
+                now,
+                Some((&stored_pass, 1, 16)),
+                None,
+            ),
+            Err(VoucherCoreError::Validation(ValidationError::SecurityViolation(_)))
+        ));
+
+        let (issue_req, unblind) = prepare_blind_stamp_issue_request(
+            &chal_resp,
+            &root_pub,
+            None,
+            &cell_id,
+            &[0x55; 32],
+            StampPurpose::Postage,
+            m0,
+            16,
+            now,
+            Some((&stored_pass, 1, 16)),
+            None,
+        )
+        .unwrap();
+        let req_raw = hex::decode(&issue_req.blinded_msg).unwrap();
+        let blinded_req = BlindedClauseRequest::from_bytes(&req_raw).unwrap();
+        let resp = issuer_sign_blinded_clause(
+            &mut OsRng,
+            IssuerSessionNonces {
+                nonces,
+                epoch_month: m0,
+                purpose: StampPurpose::Postage,
+                weight_class: 16,
+            },
+            &x_attr,
+            &blinded_req,
+        )
+        .unwrap();
+        let att = finalize_blind_stamp_response(
+            &unblind,
+            &StampIssueResponse {
+                delegation_cert: chal_resp.delegation_cert,
+                blind_sig: hex::encode(resp.to_bytes()),
+            },
+        )
+        .unwrap();
+        assert_eq!(att.weight_class, 16);
+    }
+
+    #[test]
+    fn test_tip_only_0rtt_checkout_fresh_stale_and_revoked_signer() {
+        let now = 1_795_000_000u64;
+        let gov_sk = SigningKey::from_bytes(&[11; 32]);
+        let lock_sk = SigningKey::from_bytes(&[21; 32]);
+        let root_sk = SigningKey::from_bytes(&[31; 32]);
+        let r0_raw = RosterCheckpoint {
+            network_id: [0u8; 32],
+            epoch_id: 0,
+            prev_roster_hash: [0u8; 32],
+            protocol_version: 1,
+            key_suite: 1,
+            cell_mode: CellMode::Active,
+            drain_until_quarter: 0,
+            issued_at: now,
+            roster_valid_until: now + 86_400,
+            notice_published_at: 0,
+            root_stamp_pub: root_sk.verifying_key().to_bytes(),
+            prev_root_stamp_pub: None,
+            min_cert_seq: 1,
+            max_retention_quarters: 44,
+            cell_daily_own_cap: 16_384,
+            cell_global_foreign_cap: 8_192,
+            custom_partner_caps: Vec::new(),
+            revoked_servers: Vec::new(),
+            revoked_roaming_origins: Vec::new(),
+            snapshot_root: [0u8; 32],
+            operators: vec![OperatorEntry {
+                gov_pub: gov_sk.verifying_key().to_bytes(),
+                lock_pub: lock_sk.verifying_key().to_bytes(),
+                base_url: "https://n1.example".to_string(),
+            }],
+            gov_quorum_sigs: QuorumSigBundle {
+                signer_bitmap: 0,
+                sigs: Vec::new(),
+            },
+        };
+        let genesis =
+            CellGenesis::create_signed(now, [8; 32], "Cell".to_string(), r0_raw, &[&gov_sk])
+                .unwrap();
+        let net_id = genesis.verify().unwrap();
+        let r0 = genesis.initial_roster;
+
+        let creator_id = SigningKey::from_bytes(&[41; 32]);
+        let alice = &crate::test_utils::ACTORS.alice;
+        let v_data = crate::test_utils::create_minuto_voucher_data(
+            crate::models::profile::PublicProfile {
+                id: Some(alice.user_id.clone()),
+                ..Default::default()
+            },
+        );
+        let mut v = crate::test_utils::create_voucher_for_manipulation(
+            v_data,
+            &crate::test_utils::MINUTO_STANDARD.0,
+            &crate::test_utils::MINUTO_STANDARD.1,
+            &alice.identity.signing_key,
+        );
+        let anchor_params = HmnnAnchorParams {
+            network_id: net_id,
+            creator_root_pub: creator_id.verifying_key().to_bytes(),
+            retain_until_quarter: encode_quarter(2030, 1).unwrap(),
+        };
+        let aid = anchor_params.anchor_id();
+        v.layer2_anchor = Some(aid);
+        let ds = derive_challenge_tag_bytes(v.transactions.last().unwrap()).unwrap();
+        let slot = humoco_proto::derive_slot(&aid, &ds);
+        let entry_hash = [0x99; 32];
+        let rec = HmnnShardReceipt::sign(net_id, 0, slot, entry_hash, now, 0, &lock_sk);
+        let qc = CommitQc::from_receipts(&[lock_sk.verifying_key().to_bytes()], &[rec]).unwrap();
+
+        let empty_revoked = BTreeSet::new();
+        let green = evaluate_hmnn_tip_only_checkout(
+            &v,
+            &anchor_params,
+            &qc,
+            std::slice::from_ref(&r0),
+            &net_id,
+            &empty_revoked,
+            3_600,
+            now,
+        );
+        assert!(matches!(green.outcome, L2ProcessingOutcome::Confirmed { .. }));
+        assert_eq!(green.signer_count, 1);
+
+        // Offender list older than 24h MUST return Yellow, never 0-RTT Green.
+        let stale = evaluate_hmnn_tip_only_checkout(
+            &v,
+            &anchor_params,
+            &qc,
+            std::slice::from_ref(&r0),
+            &net_id,
+            &empty_revoked,
+            86_401,
+            now,
+        );
+        assert!(matches!(stale.outcome, L2ProcessingOutcome::Yellow { .. }));
+
+        // Revoked notary signer MUST Quarantine!
+        let mut revoked = BTreeSet::new();
+        revoked.insert(lock_sk.verifying_key().to_bytes());
+        let quar = evaluate_hmnn_tip_only_checkout(
+            &v,
+            &anchor_params,
+            &qc,
+            &[r0],
+            &net_id,
+            &revoked,
+            60,
+            now,
+        );
+        assert!(matches!(quar.outcome, L2ProcessingOutcome::Quarantined { .. }));
+    }
+}

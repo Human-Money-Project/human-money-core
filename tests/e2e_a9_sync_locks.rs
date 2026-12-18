@@ -49,7 +49,7 @@ fn sync_server_bin() -> PathBuf {
         .unwrap_or_else(|| {
             let core_manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
             let humoco_root = core_manifest.parent().expect("humoco workspace root");
-            humoco_root.join("humoco-sync/rust/target/debug/humoco-sync-server")
+            humoco_root.join("human-money-postbox/rust/target/debug/humoco-sync-server")
         });
     assert!(
         bin.exists(),

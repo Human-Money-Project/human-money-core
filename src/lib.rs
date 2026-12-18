@@ -57,8 +57,8 @@ pub use hex;
 pub use humoco_proto;
 pub use models::conflict::{ForkKey, OfflineGossipCache, WitnessProofStore};
 pub use models::layer2_api::{
-    CheckoutReleaseVerdict, DurablePurchaseBinding, L2ProcessingOutcome, ObservedSlotState,
-    ReceiveGreenCheckout, ReceiveL2Evidence, VoucherReconciliationResult,
+    CheckoutReleaseVerdict, DurablePurchaseBinding, L2Anchor, L2ProcessingOutcome,
+    ObservedSlotState, ReceiveGreenCheckout, ReceiveL2Evidence, VoucherReconciliationResult,
 };
 pub use models::profile::{FinalizedHopEntry, UserIdentity, UserProfile, VoucherStore};
 pub use models::seal::{

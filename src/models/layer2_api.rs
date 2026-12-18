@@ -249,6 +249,38 @@ pub struct ReceiveGreenCheckout<'a> {
     pub extra_excluded_pubs: &'a [LockPubKey],
 }
 
+/// Backend-neutral Layer-2 voucher anchor selector (`ADR-001`, `WP-4.1`).
+///
+/// The 32-byte commitment inside `Voucher::layer2_anchor` stays 100% unchanged and L2-agnostic;
+/// this enum identifies the concrete Layer-2 backend manifest carried alongside the bundle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum L2Anchor {
+    /// Phase-1 `N = 1` Blind Sync-Lock committee manifest (`humoco-sync`).
+    SyncLock(Box<humoco_proto::AnchorManifest>),
+    /// Phase-2 cooperative HMNN v2+ notary cell anchor (`human-money-node`).
+    Hmnn(humoco_proto::hmnn::HmnnAnchorParams),
+}
+
+impl L2Anchor {
+    /// Computes the canonical 32-byte `anchor_id` committed inside `Voucher::layer2_anchor`.
+    pub fn anchor_id(&self) -> Result<[u8; 32], crate::error::VoucherCoreError> {
+        match self {
+            Self::SyncLock(m) => m.anchor_id().map_err(|e| {
+                crate::error::VoucherCoreError::Validation(
+                    crate::error::ValidationError::InvalidTransaction(e.to_string()),
+                )
+            }),
+            Self::Hmnn(p) => Ok(p.anchor_id()),
+        }
+    }
+
+    /// Returns `true` if this anchor belongs to the HMNN v2+ notary network (`human-money-node`).
+    pub fn is_hmnn(&self) -> bool {
+        matches!(self, Self::Hmnn(_))
+    }
+}
+
 /// Verified Layer-2 Sync Lock evidence supplied to an atomic bundle receive commit.
 #[derive(Debug, Default)]
 pub struct ReceiveL2Evidence<'a> {

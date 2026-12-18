@@ -287,6 +287,7 @@ fn sa06_02_received_bundle_content_must_match_signed_bundle_id() {
         genesis_tickets: Vec::new(),
         root_mig_sigs: Default::default(),
         lock_receipts: Vec::new(),
+        ..Default::default()
     };
 
     // Step 3a: Bob wraps the poisoned content in his OWN freshly encrypted
@@ -409,6 +410,7 @@ fn sa06_03_cleartext_financial_containers_must_be_rejected_on_receipt() {
         genesis_tickets: Vec::new(),
         root_mig_sigs: Default::default(),
         lock_receipts: Vec::new(),
+        ..Default::default()
     };
     bundle.bundle_id = get_hash(to_canonical_json(&bundle).unwrap());
     let bundle_sig = human_money_core::services::crypto::sign_ed25519_domain(
@@ -881,6 +883,7 @@ fn sa06_08_mixed_visibility_bundle_must_not_carry_permanent_key_envelope_signatu
         genesis_tickets: Vec::new(),
         root_mig_sigs: Default::default(),
         lock_receipts: Vec::new(),
+        ..Default::default()
     };
     let bundle_canonical =
         human_money_core::services::utils::to_canonical_json(&crafted_bundle).unwrap();
