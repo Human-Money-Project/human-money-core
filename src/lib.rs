@@ -63,7 +63,9 @@ pub use models::layer2_api::{
 pub use models::profile::{FinalizedHopEntry, UserIdentity, UserProfile, VoucherStore};
 pub use models::seal::{
     LocalSealRecord, MAX_PINNED_BACKUP_HASHES, MAX_RECENT_SEALS, ProfileCreationOrigin,
-    SealPayload, SealSyncState, SyncStatus, WalletSeal, seal_state_hash_bytes,
+    RemoteSealClassification, RemoteSealInspectionReport, SEAL_CHANNEL_PADDED_BYTES, SealPayload,
+    SealSyncEnvelope, SealSyncState, SyncStatus, WalletSeal, decrypt_seal_sync_envelope,
+    encrypt_seal_sync_envelope, seal_state_hash_bytes,
 };
 pub use models::secure_container::{
     ContainerConfig, EncryptionType, PayloadType, PrivacyMode, SecureContainer,

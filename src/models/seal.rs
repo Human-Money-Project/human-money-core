@@ -976,6 +976,258 @@ impl LocalSealRecord {
         }
         SealSyncState::ForkDetected
     }
+
+    /// Unified 4-way classification shared across Postbox `seal`, Postbox `backup`, and
+    /// HMNN virtual-voucher state anchors.
+    ///
+    /// Callers MUST verify `remote`'s Ed25519 signature and matching `user_id` before calling.
+    pub fn classify_remote(
+        &self,
+        remote: &WalletSeal,
+        remote_chain: &[WalletSeal],
+    ) -> RemoteSealClassification {
+        if self.seal.payload == remote.payload {
+            return RemoteSealClassification::Synchronized;
+        }
+        if remote.payload.instance_id != self.seal.payload.instance_id {
+            if remote.payload.epoch > self.seal.payload.epoch {
+                let genesis_hash = get_hash("");
+                let earliest_in_epoch = remote_chain
+                    .iter()
+                    .filter(|s| {
+                        s.payload.epoch == remote.payload.epoch
+                            && s.payload.user_id == self.seal.payload.user_id
+                            && s.verify_integrity(
+                                &self.seal.payload.user_id,
+                                &self.seal.payload.user_id,
+                                &s.payload.instance_id,
+                            )
+                            .is_ok_and(|r| r == SealValidationResult::Valid)
+                    })
+                    .min_by_key(|s| s.payload.tx_nonce)
+                    .unwrap_or(remote);
+                let is_seed_recovery = earliest_in_epoch.payload.tx_nonce == 0
+                    && earliest_in_epoch.payload.prev_seal_hash == genesis_hash;
+                return RemoteSealClassification::SupersededByHandover {
+                    target_epoch: remote.payload.epoch,
+                    is_seed_recovery,
+                };
+            }
+            if remote.payload.epoch == self.seal.payload.epoch {
+                return RemoteSealClassification::ConcurrentCloneDetected;
+            }
+            // remote.epoch < local.epoch: accept only if local cryptographically builds on remote
+            return match self.compare_with_remote(remote, remote_chain) {
+                SealSyncState::LocalIsNewer => RemoteSealClassification::LocalIsNewer,
+                SealSyncState::Synchronized => RemoteSealClassification::Synchronized,
+                _ => RemoteSealClassification::ForkDetected,
+            };
+        }
+
+        match self.compare_with_remote(remote, remote_chain) {
+            SealSyncState::Synchronized => RemoteSealClassification::Synchronized,
+            SealSyncState::LocalIsNewer => RemoteSealClassification::LocalIsNewer,
+            SealSyncState::RemoteIsNewer => RemoteSealClassification::StaleLocalBackup {
+                remote_epoch: remote.payload.epoch,
+                remote_tx_nonce: remote.payload.tx_nonce,
+            },
+            SealSyncState::ForkDetected => RemoteSealClassification::ForkDetected,
+        }
+    }
+}
+
+/// Fixed padded wire size for the lightweight Postbox `seal` channel (`16 KiB`).
+pub const SEAL_CHANNEL_PADDED_BYTES: usize = 16_384;
+
+/// 4-byte ASCII wire magic for encrypted `SealSyncEnvelope` blobs.
+pub const SEAL_CHANNEL_MAGIC: [u8; 4] = *b"HMSL";
+
+const SEAL_CHANNEL_HKDF_DOMAIN: &[u8] = b"HUMOCO_SEAL_CHANNEL_AEAD_V1";
+const SEAL_CHANNEL_MAX_PLAINTEXT_BYTES: usize = SEAL_CHANNEL_PADDED_BYTES - 4 - 24 - 4 - 16;
+
+/// Unified 4-way online comparison result shared across Postbox `seal`, Postbox `backup`,
+/// and HMNN virtual-voucher wallet state anchors.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum RemoteSealClassification {
+    Synchronized,
+    LocalIsNewer,
+    StaleLocalBackup {
+        remote_epoch: u32,
+        remote_tx_nonce: u64,
+    },
+    SupersededByHandover {
+        target_epoch: u32,
+        is_seed_recovery: bool,
+    },
+    ConcurrentCloneDetected,
+    ForkDetected,
+}
+
+/// Encrypted envelope uploaded to the lightweight `16 KiB` Postbox `seal` channel.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SealSyncEnvelope {
+    pub version: u32,
+    pub seal: WalletSeal,
+    pub recent_seals: Vec<WalletSeal>,
+}
+
+fn derive_seal_channel_aead_key(identity: &UserIdentity) -> zeroize::Zeroizing<[u8; 32]> {
+    use hkdf::Hkdf;
+    use sha2::Sha256;
+    let hk = Hkdf::<Sha256>::new(
+        Some(SEAL_CHANNEL_HKDF_DOMAIN),
+        &identity.signing_key.to_bytes(),
+    );
+    let mut key = zeroize::Zeroizing::new([0u8; 32]);
+    hk.expand(b"aead-key", key.as_mut())
+        .expect("32-byte HKDF expansion never fails");
+    key
+}
+
+/// Encrypts `(seal, recent_seals)` into a fixed-size `16_384`-byte XChaCha20-Poly1305 blob.
+/// Drops oldest entries from `recent_seals` until plaintext fits cleanly inside `16 KiB`.
+pub fn encrypt_seal_sync_envelope(
+    identity: &UserIdentity,
+    seal: &WalletSeal,
+    recent_seals: &[WalletSeal],
+) -> Result<Vec<u8>, VoucherCoreError> {
+    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+    use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+    use rand_core::RngCore;
+
+    let mut trimmed: Vec<WalletSeal> = recent_seals.to_vec();
+    let plaintext = loop {
+        let env = SealSyncEnvelope {
+            version: CURRENT_SEAL_VERSION,
+            seal: seal.clone(),
+            recent_seals: trimmed.clone(),
+        };
+        let encoded = serde_json::to_vec(&env)?;
+        if encoded.len() <= SEAL_CHANNEL_MAX_PLAINTEXT_BYTES {
+            break encoded;
+        }
+        if trimmed.is_empty() {
+            return Err(VoucherCoreError::Validation(
+                crate::error::ValidationError::InvalidTransaction(
+                    "WalletSeal exceeds 16 KiB seal channel capacity".to_string(),
+                ),
+            ));
+        }
+        trimmed.remove(0);
+    };
+
+    let key = derive_seal_channel_aead_key(identity);
+    let cipher = XChaCha20Poly1305::new(key.as_ref().into());
+    let mut nonce_bytes = [0u8; 24];
+    rand_core::OsRng.fill_bytes(&mut nonce_bytes);
+
+    let mut padded = vec![0u8; SEAL_CHANNEL_MAX_PLAINTEXT_BYTES];
+    let pt_len = plaintext.len() as u32;
+    padded[..plaintext.len()].copy_from_slice(&plaintext);
+
+    let ciphertext = cipher
+        .encrypt(
+            XNonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: &padded,
+                aad: SEAL_CHANNEL_HKDF_DOMAIN,
+            },
+        )
+        .map_err(|_| {
+            VoucherCoreError::Validation(crate::error::ValidationError::SecurityViolation(
+                "Failed to encrypt SealSyncEnvelope".to_string(),
+            ))
+        })?;
+
+    let mut out = Vec::with_capacity(SEAL_CHANNEL_PADDED_BYTES);
+    out.extend_from_slice(&SEAL_CHANNEL_MAGIC);
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&pt_len.to_le_bytes());
+    out.extend_from_slice(&ciphertext);
+    debug_assert_eq!(out.len(), SEAL_CHANNEL_PADDED_BYTES);
+    Ok(out)
+}
+
+/// Decrypts and strictly validates a fixed-size `16_384`-byte `SealSyncEnvelope` blob.
+pub fn decrypt_seal_sync_envelope(
+    identity: &UserIdentity,
+    bytes: &[u8],
+) -> Result<SealSyncEnvelope, VoucherCoreError> {
+    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+    use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+
+    if bytes.len() != SEAL_CHANNEL_PADDED_BYTES {
+        return Err(VoucherCoreError::Validation(
+            crate::error::ValidationError::InvalidTransaction(format!(
+                "Invalid SealSyncEnvelope length: expected {SEAL_CHANNEL_PADDED_BYTES}, got {}",
+                bytes.len()
+            )),
+        ));
+    }
+    if bytes[..4] != SEAL_CHANNEL_MAGIC {
+        return Err(VoucherCoreError::Validation(
+            crate::error::ValidationError::InvalidTransaction(
+                "Invalid SealSyncEnvelope magic".to_string(),
+            ),
+        ));
+    }
+    let nonce_bytes = &bytes[4..28];
+    let pt_len = u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]) as usize;
+    if pt_len == 0 || pt_len > SEAL_CHANNEL_MAX_PLAINTEXT_BYTES {
+        return Err(VoucherCoreError::Validation(
+            crate::error::ValidationError::InvalidTransaction(
+                "Invalid SealSyncEnvelope plaintext length".to_string(),
+            ),
+        ));
+    }
+    let key = derive_seal_channel_aead_key(identity);
+    let cipher = XChaCha20Poly1305::new(key.as_ref().into());
+    let padded = cipher
+        .decrypt(
+            XNonce::from_slice(nonce_bytes),
+            Payload {
+                msg: &bytes[32..],
+                aad: SEAL_CHANNEL_HKDF_DOMAIN,
+            },
+        )
+        .map_err(|_| {
+            VoucherCoreError::Validation(crate::error::ValidationError::SecurityViolation(
+                "Failed to decrypt SealSyncEnvelope".to_string(),
+            ))
+        })?;
+    if padded.len() != SEAL_CHANNEL_MAX_PLAINTEXT_BYTES {
+        return Err(VoucherCoreError::Validation(
+            crate::error::ValidationError::InvalidTransaction(
+                "Corrupt SealSyncEnvelope decrypted length".to_string(),
+            ),
+        ));
+    }
+    let env: SealSyncEnvelope = serde_json::from_slice(&padded[..pt_len])?;
+    if env.version > CURRENT_SEAL_VERSION {
+        return Err(crate::Error::UnsupportedFutureFormat {
+            component: "seal_sync_envelope".to_string(),
+            found: env.version,
+            max_supported: CURRENT_SEAL_VERSION,
+        });
+    }
+    if env.version != CURRENT_SEAL_VERSION {
+        return Err(VoucherCoreError::Validation(
+            crate::error::ValidationError::InvalidTransaction(format!(
+                "Unsupported SealSyncEnvelope version: {}",
+                env.version
+            )),
+        ));
+    }
+    Ok(env)
+}
+
+/// Summary of `LocalSealRecord::classify_remote` returned by `AppService::inspect_encrypted_seal_envelope`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RemoteSealInspectionReport {
+    pub classification: RemoteSealClassification,
+    pub remote_seal: WalletSeal,
+    pub recent_seals_count: usize,
 }
 
 /// Status of the local seal regarding cloud/Layer 2.
@@ -1574,6 +1826,93 @@ mod tests {
         assert_eq!(
             WalletSeal::compare_seals(&remote, &local),
             SealSyncState::ForkDetected
+        );
+    }
+
+    #[test]
+    fn seal_sync_envelope_roundtrip_fixed_16k_trims_oldest_and_rejects_tamper() {
+        let id = test_identity();
+        let mut s = WalletSeal::create_initial(&id.user_id, &id, &get_hash("s0"), "dev-a").unwrap();
+        let mut chain = vec![s.clone()];
+        for i in 1..60 {
+            s = s.update(&id, &get_hash(format!("s{i}")), "dev-a").unwrap();
+            chain.push(s.clone());
+        }
+        let ct = encrypt_seal_sync_envelope(&id, &s, &chain).unwrap();
+        assert_eq!(ct.len(), SEAL_CHANNEL_PADDED_BYTES);
+
+        let dec = decrypt_seal_sync_envelope(&id, &ct).unwrap();
+        assert_eq!(dec.seal.payload, s.payload);
+        assert!(
+            !dec.recent_seals.is_empty() && dec.recent_seals.len() < chain.len(),
+            "oldest seals must trim to fit fixed 16 KiB envelope"
+        );
+        assert_eq!(
+            dec.recent_seals.last().unwrap().payload,
+            chain.last().unwrap().payload
+        );
+
+        let mut tampered = ct.clone();
+        tampered[40] ^= 0x01;
+        let err = decrypt_seal_sync_envelope(&id, &tampered).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                VoucherCoreError::Validation(crate::error::ValidationError::SecurityViolation(_))
+            ),
+            "tampered envelope must fail AEAD with SecurityViolation, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn classify_remote_covers_all_four_way_multi_device_cases() {
+        let id = test_identity();
+        let s0 = WalletSeal::create_initial(&id.user_id, &id, &get_hash("s0"), "dev-a").unwrap();
+        let s1 = s0.update(&id, &get_hash("s1"), "dev-a").unwrap();
+        let s_clone = s0.update(&id, &get_hash("clone"), "dev-b").unwrap();
+        let s_handover =
+            WalletSeal::recover_epoch(Some(&s0), &id.user_id, &id, &get_hash("ho"), "dev-b")
+                .unwrap();
+        let s_seed =
+            WalletSeal::create_seed_recovery_initial(&id.user_id, &id, &get_hash("seed"), "dev-b")
+                .unwrap();
+        let rec = LocalSealRecord {
+            seal: s0.clone(),
+            sync_status: SyncStatus::PendingUpload,
+            lock_reason: None,
+            recent_seals: vec![s0.clone()],
+            pinned_backup_hashes: vec![],
+            pending_clock_advance: None,
+        };
+
+        assert_eq!(
+            rec.classify_remote(&s0, &[]),
+            RemoteSealClassification::Synchronized
+        );
+        assert_eq!(
+            rec.classify_remote(&s1, &[s0.clone(), s1.clone()]),
+            RemoteSealClassification::StaleLocalBackup {
+                remote_epoch: 0,
+                remote_tx_nonce: 1,
+            }
+        );
+        assert_eq!(
+            rec.classify_remote(&s_clone, &[]),
+            RemoteSealClassification::ConcurrentCloneDetected
+        );
+        assert_eq!(
+            rec.classify_remote(&s_handover, &[s0.clone(), s_handover.clone()]),
+            RemoteSealClassification::SupersededByHandover {
+                target_epoch: 1,
+                is_seed_recovery: false,
+            }
+        );
+        assert_eq!(
+            rec.classify_remote(&s_seed, std::slice::from_ref(&s_seed)),
+            RemoteSealClassification::SupersededByHandover {
+                target_epoch: 1,
+                is_seed_recovery: true,
+            }
         );
     }
 }

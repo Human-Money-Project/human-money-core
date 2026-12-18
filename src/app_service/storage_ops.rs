@@ -507,8 +507,110 @@ impl AppService {
         )
     }
 
+    /// Exports the local `(seal, recent_seals)` encrypted into a fixed `16 KiB`
+    /// `SealSyncEnvelope` for the lightweight Postbox `seal` channel.
+    ///
+    /// **Invariant:** Never mutates `LocalSealRecord.sync_status` so full/delta backup
+    /// upload tracking stays strictly independent.
+    pub fn export_encrypted_seal_envelope(
+        &self,
+        password: Option<&str>,
+    ) -> Result<(Vec<u8>, String, u32, u64), Error> {
+        match &self.state {
+            AppState::Unlocked {
+                storage,
+                identity,
+                session_cache,
+                base_access_mode,
+                ..
+            } => {
+                let auth = match Self::resolve_auth_method_for_state(
+                    password,
+                    session_cache,
+                    *base_access_mode,
+                    storage,
+                ) {
+                    Ok(a) => a,
+                    Err(Error::SessionNotActive(_)) => AuthMethod::RecoveryIdentity(identity),
+                    Err(e) => return Err(e),
+                };
+                let record = storage
+                    .load_seal(&auth)?
+                    .ok_or(Error::App(crate::error::AppError::MissingLocalSeal))?;
+                let hash = record.seal.compute_hash()?;
+                let epoch = record.seal.payload.epoch;
+                let tx_nonce = record.seal.payload.tx_nonce;
+                let bytes = crate::models::seal::encrypt_seal_sync_envelope(
+                    identity,
+                    &record.seal,
+                    &record.recent_seals,
+                )?;
+                Ok((bytes, hash, epoch, tx_nonce))
+            }
+            AppState::Locked => Err(Error::WalletLocked),
+        }
+    }
+
+    /// Decrypts, verifies, and classifies a remote `16 KiB` `SealSyncEnvelope` read-only
+    /// (without latching locks so callers can optionally cross-check `backup` on `ForkDetected`).
+    pub fn inspect_encrypted_seal_envelope(
+        &self,
+        encrypted_bytes: &[u8],
+        password: Option<&str>,
+    ) -> Result<crate::models::seal::RemoteSealInspectionReport, Error> {
+        match &self.state {
+            AppState::Unlocked {
+                storage,
+                identity,
+                session_cache,
+                base_access_mode,
+                ..
+            } => {
+                let env =
+                    crate::models::seal::decrypt_seal_sync_envelope(identity, encrypted_bytes)?;
+                match env.seal.verify_integrity(
+                    &identity.user_id,
+                    &identity.user_id,
+                    &env.seal.payload.instance_id,
+                ) {
+                    Ok(crate::models::seal::SealValidationResult::Valid) => {}
+                    Ok(other) => {
+                        return Err(Error::App(
+                            crate::error::AppError::RemoteSealIntegrityFailed {
+                                details: format!("{other:?}"),
+                            },
+                        ));
+                    }
+                    Err(e) => return Err(e),
+                }
+                let auth = match Self::resolve_auth_method_for_state(
+                    password,
+                    session_cache,
+                    *base_access_mode,
+                    storage,
+                ) {
+                    Ok(a) => a,
+                    Err(Error::SessionNotActive(_)) => AuthMethod::RecoveryIdentity(identity),
+                    Err(e) => return Err(e),
+                };
+                let record = storage
+                    .load_seal(&auth)?
+                    .ok_or(Error::App(crate::error::AppError::MissingLocalSeal))?;
+                let classification = record.classify_remote(&env.seal, &env.recent_seals);
+                Ok(crate::models::seal::RemoteSealInspectionReport {
+                    classification,
+                    remote_seal: env.seal,
+                    recent_seals_count: env.recent_seals.len(),
+                })
+            }
+            AppState::Locked => Err(Error::WalletLocked),
+        }
+    }
+
     /// Persists an explicit lock reason into the local seal record on disk (monotonic escalation,
     /// W8-#13a: hard locks can never be downgraded to `ForkDetected`).
+    /// Also wipes any secondary Quick-PIN slot immediately on `SupersededByHandover` or
+    /// `ConcurrentCloneDetected` so an old device cannot be reopened with Quick-PIN.
     pub fn persist_seal_lock_reason(
         &mut self,
         reason: crate::models::seal::SealLockReason,
@@ -524,12 +626,21 @@ impl AppService {
                         record.lock_reason.clone(),
                         reason,
                     );
+                    let wipe_secondary = matches!(
+                        next_reason,
+                        crate::models::seal::SealLockReason::SupersededByHandover { .. }
+                            | crate::models::seal::SealLockReason::ConcurrentCloneDetected { .. }
+                    );
+                    let mut wrote = false;
                     if record.lock_reason.as_ref() != Some(&next_reason) {
                         record.lock_reason = Some(next_reason);
                         storage.save_seal(auth, &record)?;
-                        return Ok((true, true));
+                        wrote = true;
                     }
-                    return Ok((true, false));
+                    if wipe_secondary {
+                        let _ = storage.wipe_secondary_auth_slot();
+                    }
+                    return Ok((true, wrote));
                 }
                 Ok((false, false))
             },
@@ -3064,6 +3175,63 @@ signature = "placeholder"
                 .iter()
                 .any(|f| f.ds_tag == fp_bob.ds_tag),
             "P1-OP-01: verified fingerprints from self-offender proof must still be retained in gossip_cache"
+        );
+    }
+
+    #[test]
+    fn export_seal_envelope_preserves_pending_upload_and_handover_lock_wipes_quick_pin() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut app = AppService::new(dir.path()).unwrap();
+        let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        let pw = "StrongTestPass!123";
+        app.create_profile(
+            "seal-test",
+            mnemonic,
+            None,
+            pw,
+            crate::services::mnemonic::MnemonicLanguage::English,
+            "dev-a".to_string(),
+            true,
+            crate::models::seal::ProfileCreationOrigin::Fresh,
+        )
+        .unwrap();
+        let folder_name = app.list_profiles().unwrap()[0].folder_name.clone();
+        app.unlock_session(pw, 3600).unwrap();
+        app.enable_secondary_auth(pw, "654321", crate::storage::SecondaryScope::DailyPay)
+            .unwrap();
+        assert!(app.has_secondary_auth(&folder_name).unwrap());
+        assert_eq!(
+            app.get_seal_sync_status().unwrap(),
+            SyncStatus::PendingUpload
+        );
+
+        let (env_bytes, _hash, epoch, nonce) =
+            app.export_encrypted_seal_envelope(Some(pw)).unwrap();
+        assert_eq!(
+            env_bytes.len(),
+            crate::models::seal::SEAL_CHANNEL_PADDED_BYTES
+        );
+        assert_eq!((epoch, nonce), (0, 0));
+        assert_eq!(
+            app.get_seal_sync_status().unwrap(),
+            SyncStatus::PendingUpload,
+            "exporting lightweight seal envelope MUST NOT mark backup sync_status as Synced"
+        );
+
+        let wrote = app
+            .persist_seal_lock_reason(
+                crate::models::seal::SealLockReason::SupersededByHandover {
+                    target_epoch: 1,
+                    is_seed_recovery: false,
+                    detected_at: "2026-12-19T00:00:00Z".to_string(),
+                },
+                Some(pw),
+            )
+            .unwrap();
+        assert!(wrote);
+        assert!(
+            !app.has_secondary_auth(&folder_name).unwrap(),
+            "SupersededByHandover must immediately wipe secondary Quick-PIN slot"
         );
     }
 }

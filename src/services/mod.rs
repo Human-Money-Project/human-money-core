@@ -11,5 +11,6 @@ pub mod trap_manager;
 pub mod trust_provider;
 pub mod utils;
 pub mod voucher_validation;
+pub mod wallet_state_anchor;
 
 pub mod l2_causality;
