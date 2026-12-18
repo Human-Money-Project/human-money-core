@@ -17,7 +17,7 @@
 1. **Self-Contained Vouchers Instead of a Global Ledger:** Every voucher is an autonomous JSON `ProofChain` carrying its own cryptographic signature history. Transfers happen asynchronously via any medium — no internet, no mining, no gas fees, and no central custody.
 2. **Offline Fraud Detection (`SST V5`) + Social Reconciliation:** Because Layer 1 works without online consensus, conflicting double-spends embed Pedersen-VRF Sigma proofs (`HMC_TX_AUTH_V5`) that mathematically expose the offender's canonical `did:key` offline when paths converge. Honest mistakes (such as an accidental stale restore) also preserve a transparent `ResolutionEndorsement` social reconciliation path.
 3. **Flexible Standards via CEL:** Communities define their own rules in TOML + Common Expression Language (CEL) — from zero-guarantor test vouchers (**FreeTaler**) to time-backed mutual credit with guarantor signatures (**Minuto**) or custom regional standards.
-4. **Optional Layer-2 Protection Without Lock-In:** Core integrates cleanly with both Launch v1.0 **Online-Postfach** (`humoco-sync`, strictly `N = 1` static pubkey-pinned Sync-Locks) and Phase-2 **Notar-Netz** (`human-money-node` HMNN v2+ notary cells with `MAX_SPLITS_PER_PATH = 6` midpoint split accounting). Layer 1 always stays sovereign and functional offline.
+4. **Optional Layer-2 Protection Without Lock-In:** Core integrates cleanly with both Launch v1.0 **Online-Postfach** (`human-money-postbox`, strictly `N = 1` static pubkey-pinned Sync-Locks) and Phase-2 **Notar-Netz** (`human-money-node` HMNN v2+ notary cells with `MAX_SPLITS_PER_PATH = 6` midpoint split accounting). Layer 1 always stays sovereign and functional offline.
 
 ---
 
@@ -79,7 +79,7 @@ cargo run --example playground_wallet
 - [`human-money-app`](https://github.com/Human-Money-Project/human-money-app) — Desktop & Mobile (Android) Tauri v2 client
 - [`humoco-proto`](https://github.com/Human-Money-Project/humoco-proto) — Shared `#![forbid(unsafe_code)]` L2 wire & verifier crate
 - [`humoco-web-of-trust`](https://github.com/Human-Money-Project/humoco-web-of-trust) — Standalone subjective Web of Trust crate (`humoco-wot`)
-- [`humoco-sync`](https://github.com/Human-Money-Project/humoco-sync) — Launch v1.0 comfort sync & `N = 1` lock server (PHP & Rust)
+- [`human-money-postbox`](https://github.com/Human-Money-Project/human-money-postbox) — Launch v1.0 comfort postbox & `N = 1` lock server (PHP & Rust)
 - [`human-money-node`](https://github.com/Human-Money-Project/human-money-node) — Phase-2 cooperative notary cells & alliances (`2.0.0-alpha.1`)
 
 See [`STATUS.md`](STATUS.md) for current milestones and [`docs/de/README.md`](docs/de/README.md) for German architectural docs.

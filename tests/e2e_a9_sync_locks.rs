@@ -1,7 +1,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 //! End-to-end integration scenarios (`A9`) exercising `human-money-core` Sync-Lock
-//! workflows against real `humoco-sync-server` child processes.
+//! workflows against real `human-money-postbox` child processes.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -49,11 +49,11 @@ fn sync_server_bin() -> PathBuf {
         .unwrap_or_else(|| {
             let core_manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
             let humoco_root = core_manifest.parent().expect("humoco workspace root");
-            humoco_root.join("human-money-postbox/rust/target/debug/humoco-sync-server")
+            humoco_root.join("human-money-postbox/rust/target/debug/human-money-postbox")
         });
     assert!(
         bin.exists(),
-        "humoco-sync-server binary missing at {:?}; build with `cargo build --bin humoco-sync-server --offline`",
+        "human-money-postbox binary missing at {:?}; build with `cargo build --bin human-money-postbox --offline`",
         bin
     );
     bin
@@ -187,7 +187,7 @@ max_inodes = {max_inodes}
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .expect("spawn humoco-sync-server");
+            .expect("spawn human-money-postbox");
         self.child = Some(child);
 
         let client = reqwest::Client::new();
@@ -204,7 +204,7 @@ max_inodes = {max_inodes}
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         panic!(
-            "humoco-sync-server failed to become ready on {}",
+            "human-money-postbox failed to become ready on {}",
             self.base_url
         );
     }
@@ -905,7 +905,7 @@ async fn a9_scenario_1_normal_purchase_2of3_and_3of4_with_leap_lock() {
         L2ProcessingOutcome::Confirmed { .. }
     ));
 
-    // Verify static .lock reads (LOCK_ENTRY_WIRE_LEN bytes) on real humoco-sync-server for hop 0
+    // Verify static .lock reads (LOCK_ENTRY_WIRE_LEN bytes) on real human-money-postbox for hop 0
     let q_str = format_quarter(manifest3.retain_until_quarter).unwrap();
     let bucket1 = hex::encode(derive_bucket(&anchor3, &s1.lock_pub));
     let file1 = hex::encode(derive_slot_file_id(&hop0_entry.slot, &s1.lock_pub));

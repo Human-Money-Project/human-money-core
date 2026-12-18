@@ -378,7 +378,7 @@ The core library is stable and feature-rich. Current focus areas:
 - **RESOLVED HMC-SEC-02-02 (MEDIUM, CWE-20/172)**: `verify_signatures` now enforces canonical identity grammar (`validate_user_id`) before key extraction; non-canonical alias representations (e.g. double-'@') are rejected. Regression-proof: `tests/security_audit_module_02_crypto.rs::audit_02_02_*` passes.
 - **RESOLVED CORE-001 (2026-08-28)**: WoT integration traits defined in `services/trust_provider.rs` (`TrustProvider: Send+Sync`, `NoopTrustProvider`, `Fn` delegation, `Wallet::check_reputation_with_provider(mit Local-First-Semantik)`); konkrete WoT-Graph-/Scoring-/Filterlogik verbleibt in `humoco-web-of-trust`, **not in core** (WASM-kompatibel, kein schweres Dependency).
 - **Note**: WoT implementation code lives in `humoco-web-of-trust`, NOT in this repo. Core only defines trait interfaces.
-- Launch Layer 2 uses voucher-pinned `humoco-sync` Sync-Lock committees via `humoco-proto` (`AnchorManifest`, `701B` `LockEntry`, 3-phase rotation); `human-money-node` (`ADR-001`) remains frozen as an optional future P2P upgrade path.
+- Launch Layer 2 uses voucher-pinned `human-money-postbox` `N = 1` Blind Sync-Locks via `humoco-proto` (`AnchorManifest`, `701B` `LockEntry`); `human-money-node` (`ADR-001`) coexists permanently as Phase-2 cooperative notary cells.
 
 ## Recent Milestones
 

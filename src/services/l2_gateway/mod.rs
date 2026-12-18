@@ -1,9 +1,9 @@
 //! # `src/services/l2_gateway.rs`
 //!
-//! Stateless business logic for HuMoCo Layer-2 Sync Locks (`humoco-sync` Lock Channel).
+//! Stateless business logic for HuMoCo Layer-2 Sync Locks (`human-money-postbox` Lock Channel).
 //!
 //! ## Phase 1 Paradigm (`N = 1` Cooperative Single-Server Protection)
-//! - Phase 1 (`humoco-sync`) deliberately uses **one fixed cooperative protection server (`N = 1`)**
+//! - Phase 1 (`human-money-postbox`) deliberately uses **one fixed cooperative protection server (`N = 1`)**
 //!   per voucher (e.g. a club, regional exchange, or host chosen at issuance). Do NOT introduce BFT
 //!   committees or multi-server quorum math here: multi-server fault tolerance for larger amounts or
 //!   trade among strangers belongs exclusively in Phase 2 (`human-money-node` HMNN v2).

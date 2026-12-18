@@ -256,7 +256,7 @@ pub struct ReceiveGreenCheckout<'a> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum L2Anchor {
-    /// Phase-1 `N = 1` Blind Sync-Lock committee manifest (`humoco-sync`).
+    /// Phase-1 `N = 1` Blind Sync-Lock manifest (`human-money-postbox`).
     SyncLock(Box<humoco_proto::AnchorManifest>),
     /// Phase-2 cooperative HMNN v2+ notary cell anchor (`human-money-node`).
     Hmnn(humoco_proto::hmnn::HmnnAnchorParams),
