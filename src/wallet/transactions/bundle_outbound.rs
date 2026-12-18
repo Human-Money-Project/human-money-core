@@ -81,6 +81,7 @@ impl Wallet {
         let mut seen_hmnn_qc_slots = std::collections::HashSet::new();
         let mut hmnn_roster_chain = Vec::new();
         let mut seen_roster_epochs = std::collections::HashSet::new();
+        let mut saw_non_hmnn_anchored = false;
 
         for v in &vouchers {
             if let Some(aid) = v.layer2_anchor {
@@ -101,7 +102,9 @@ impl Wallet {
                     {
                         hmnn_commit_qcs.push(qc.clone());
                     }
+                    continue;
                 }
+                saw_non_hmnn_anchored = true;
                 if let Some(manifest) = self.profile.l2_anchor_manifests.get(&anchor_hex) {
                     anchor_manifests.insert(anchor_hex.clone(), manifest.clone());
                 }
@@ -146,7 +149,8 @@ impl Wallet {
                 }
             }
         }
-        if !anchor_manifests.is_empty() && !hmnn_anchor_params.is_empty() {
+        if (saw_non_hmnn_anchored || !anchor_manifests.is_empty()) && !hmnn_anchor_params.is_empty()
+        {
             return Err(VoucherCoreError::Wallet(
                 crate::error::WalletError::MixedOnlineBackendsNotAllowed,
             ));
@@ -245,5 +249,61 @@ impl Wallet {
         self.bundle_meta_store.insert(header.clone());
 
         Ok((container_bytes, header))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::WalletError;
+
+    #[test]
+    fn bundle_outbound_blocks_uncached_sync_lock_mixed_with_hmnn() {
+        let alice = &crate::test_utils::ACTORS.alice;
+        let bob = &crate::test_utils::ACTORS.bob;
+        let mut wallet = crate::test_utils::setup_in_memory_wallet(&alice.identity);
+
+        let hmnn_params = humoco_proto::hmnn::HmnnAnchorParams {
+            network_id: [0x11; 32],
+            creator_root_pub: [0x22; 32],
+            retain_until_quarter: humoco_proto::encode_quarter(2030, 1).unwrap(),
+        };
+        let hmnn_aid = hmnn_params.anchor_id();
+        wallet
+            .profile
+            .l2_hmnn_anchor_params
+            .insert(hex::encode(hmnn_aid), hmnn_params);
+
+        let v_data_1 =
+            crate::test_utils::create_minuto_voucher_data(crate::models::profile::PublicProfile {
+                id: Some(alice.user_id.clone()),
+                ..Default::default()
+            });
+        let mut v_hmnn = crate::test_utils::create_voucher_for_manipulation(
+            v_data_1,
+            &crate::test_utils::MINUTO_STANDARD.0,
+            &crate::test_utils::MINUTO_STANDARD.1,
+            &alice.identity.signing_key,
+        );
+        v_hmnn.layer2_anchor = Some(hmnn_aid);
+
+        let mut v_sync_uncached = v_hmnn.clone();
+        v_sync_uncached.layer2_anchor = Some([0x99; 32]); // anchored, NOT in l2_anchor_manifests or l2_hmnn_anchor_params
+
+        let err = wallet
+            .create_and_encrypt_transaction_bundle(
+                &alice.identity,
+                vec![v_hmnn, v_sync_uncached],
+                &bob.user_id,
+                None,
+                Vec::new(),
+                Vec::new(),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            VoucherCoreError::Wallet(WalletError::MixedOnlineBackendsNotAllowed)
+        );
     }
 }

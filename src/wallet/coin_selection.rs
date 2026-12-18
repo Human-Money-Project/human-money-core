@@ -738,8 +738,7 @@ fn select_ranked_vouchers(
                 let anchor_hex = hex::encode(aid);
                 if let Some(manifest) = wallet.profile.l2_anchor_manifests.get(&anchor_hex) {
                     PoolKey::SyncServer(manifest.server.lock_pub)
-                } else if let Some(params) = wallet.profile.l2_hmnn_anchor_params.get(&anchor_hex)
-                {
+                } else if let Some(params) = wallet.profile.l2_hmnn_anchor_params.get(&anchor_hex) {
                     PoolKey::HmnnCell(params.network_id)
                 } else {
                     PoolKey::AnchoredUnpinned(aid)
@@ -870,7 +869,11 @@ pub fn classify_voucher_l2_backend(
         None => BundleL2BackendKind::Offline,
         Some(aid) => {
             let anchor_hex = hex::encode(aid);
-            if wallet.profile.l2_hmnn_anchor_params.contains_key(&anchor_hex) {
+            if wallet
+                .profile
+                .l2_hmnn_anchor_params
+                .contains_key(&anchor_hex)
+            {
                 BundleL2BackendKind::Hmnn
             } else {
                 BundleL2BackendKind::SyncLock
@@ -937,46 +940,99 @@ pub fn plan_transfer_b7(
         crate::services::voucher_validation::exact_add_nonneg_decimal(a, b).unwrap_or(Decimal::MAX)
     };
     let mut sync_and_offline = Vec::new();
+    let mut hmnn_and_offline = Vec::new();
+    let mut sync_only = Vec::new();
     let mut hmnn_only = Vec::new();
     for rv in &ranked {
-        let is_hmnn = wallet
+        let kind = wallet
             .voucher_store
             .vouchers
             .get(&rv.local_instance_id)
-            .is_some_and(|inst| {
-                classify_voucher_l2_backend(wallet, inst) == BundleL2BackendKind::Hmnn
+            .map_or(BundleL2BackendKind::Offline, |inst| {
+                classify_voucher_l2_backend(wallet, inst)
             });
-        if is_hmnn {
-            hmnn_only.push(rv.clone());
-        } else {
-            sync_and_offline.push(rv.clone());
+        match kind {
+            BundleL2BackendKind::Hmnn => {
+                hmnn_only.push(rv.clone());
+                hmnn_and_offline.push(rv.clone());
+            }
+            BundleL2BackendKind::SyncLock => {
+                sync_only.push(rv.clone());
+                sync_and_offline.push(rv.clone());
+            }
+            BundleL2BackendKind::Offline => {
+                sync_and_offline.push(rv.clone());
+                hmnn_and_offline.push(rv.clone());
+            }
         }
     }
 
-    let sync_total = sync_and_offline
-        .iter()
-        .fold(Decimal::ZERO, |acc, r| sat_add(acc, r.amount));
-    let hmnn_total = hmnn_only
-        .iter()
-        .fold(Decimal::ZERO, |acc, r| sat_add(acc, r.amount));
+    // Tier-2 non-mixing single-pool fallback before ever splitting into two payments (`B7`).
+    let sync_tier2 =
+        select_ranked_vouchers(wallet, sync_and_offline.clone(), target, standard_rules);
+    let hmnn_tier2 =
+        select_ranked_vouchers(wallet, hmnn_and_offline.clone(), target, standard_rules);
+    match (sync_tier2, hmnn_tier2) {
+        (Ok(s_plan), Ok(h_plan)) => {
+            let first_is_hmnn = ranked.iter().find_map(|rv| {
+                let is_h = h_plan
+                    .selected
+                    .iter()
+                    .any(|s| s.local_instance_id == rv.local_instance_id);
+                let is_s = s_plan
+                    .selected
+                    .iter()
+                    .any(|s| s.local_instance_id == rv.local_instance_id);
+                match (is_h, is_s) {
+                    (true, false) => Some(true),
+                    (false, true) => Some(false),
+                    _ => None,
+                }
+            });
+            return Ok(B7TransferPlan::Single(if first_is_hmnn == Some(true) {
+                h_plan
+            } else {
+                s_plan
+            }));
+        }
+        (Ok(plan), Err(_)) | (Err(_), Ok(plan)) => {
+            return Ok(B7TransferPlan::Single(plan));
+        }
+        (Err(_), Err(_)) => {}
+    }
 
-    if sync_total > Decimal::ZERO
-        && hmnn_total > Decimal::ZERO
-        && sat_add(sync_total, hmnn_total) >= target
-    {
-        let first_target = sync_total.min(target);
-        let second_target = target.checked_sub(first_target).unwrap_or(Decimal::ZERO);
-        if first_target > Decimal::ZERO && second_target > Decimal::ZERO {
-            if let (Ok(p1), Ok(p2)) = (
-                select_ranked_vouchers(wallet, sync_and_offline, first_target, standard_rules),
-                select_ranked_vouchers(wallet, hmnn_only, second_target, standard_rules),
-            ) {
-                return Ok(B7TransferPlan::SplitTwoPayments {
+    // Tier-3: only split across two payments if both online pools are strictly needed.
+    let try_split = |pool_sync: Vec<RankedVoucher>, pool_hmnn: Vec<RankedVoucher>| {
+        let s_total = pool_sync
+            .iter()
+            .fold(Decimal::ZERO, |acc, r| sat_add(acc, r.amount));
+        let h_total = pool_hmnn
+            .iter()
+            .fold(Decimal::ZERO, |acc, r| sat_add(acc, r.amount));
+        if s_total > Decimal::ZERO && h_total > Decimal::ZERO && sat_add(s_total, h_total) >= target
+        {
+            let first_target = s_total.min(target);
+            let second_target = target.checked_sub(first_target).unwrap_or(Decimal::ZERO);
+            if first_target > Decimal::ZERO
+                && second_target > Decimal::ZERO
+                && let (Ok(p1), Ok(p2)) = (
+                    select_ranked_vouchers(wallet, pool_sync, first_target, standard_rules),
+                    select_ranked_vouchers(wallet, pool_hmnn, second_target, standard_rules),
+                )
+            {
+                return Some(B7TransferPlan::SplitTwoPayments {
                     sync_lock_plan: p1,
                     hmnn_plan: p2,
                 });
             }
         }
+        None
+    };
+
+    if let Some(split) =
+        try_split(sync_and_offline, hmnn_only).or_else(|| try_split(sync_only, hmnn_and_offline))
+    {
+        return Ok(split);
     }
 
     select_ranked_vouchers(wallet, ranked, target, standard_rules).map(B7TransferPlan::Single)
@@ -3943,6 +3999,91 @@ mod tests {
             B7TransferPlan::Single(p) => {
                 panic!("expected SplitTwoPayments across distinct online backends, got {p:?}")
             }
+        }
+    }
+
+    #[test]
+    fn test_plan_transfer_b7_prefers_tier2_single_pool_over_split_or_insufficient() {
+        let alice = &crate::test_utils::ACTORS.alice;
+        let mut wallet = crate::test_utils::setup_in_memory_wallet(&alice.identity);
+
+        let params_a = humoco_proto::hmnn::HmnnAnchorParams {
+            network_id: [0x11; 32],
+            creator_root_pub: [0x22; 32],
+            retain_until_quarter: humoco_proto::encode_quarter(2030, 1).unwrap(),
+        };
+        let params_b = humoco_proto::hmnn::HmnnAnchorParams {
+            network_id: [0x33; 32],
+            creator_root_pub: [0x44; 32],
+            retain_until_quarter: humoco_proto::encode_quarter(2030, 1).unwrap(),
+        };
+        for p in [&params_a, &params_b] {
+            wallet
+                .profile
+                .l2_hmnn_anchor_params
+                .insert(hex::encode(p.anchor_id()), p.clone());
+        }
+
+        let mut v_s1 = make_test_voucher("v-s1", "std-b7", "25.00", Some(&alice.user_id));
+        v_s1.layer2_anchor = Some([0x77; 32]);
+        let mut v_s2 = make_test_voucher("v-s2", "std-b7", "25.00", Some(&alice.user_id));
+        v_s2.layer2_anchor = Some([0x78; 32]);
+        let mut v_off = make_test_voucher("v-off", "std-b7", "30.00", Some(&alice.user_id));
+        v_off.layer2_anchor = None;
+        let mut v_h1 = make_test_voucher("v-h1", "std-b7", "25.00", Some(&alice.user_id));
+        v_h1.layer2_anchor = Some(params_a.anchor_id());
+        let mut v_h2 = make_test_voucher("v-h2", "std-b7", "25.00", Some(&alice.user_id));
+        v_h2.layer2_anchor = Some(params_b.anchor_id());
+        let mut v_s_small = make_test_voucher("v-ss", "std-b7", "10.00", Some(&alice.user_id));
+        v_s_small.layer2_anchor = Some([0x79; 32]);
+
+        for (id, v) in [
+            ("v-s1", v_s1),
+            ("v-s2", v_s2),
+            ("v-off", v_off),
+            ("v-h1", v_h1),
+            ("v-h2", v_h2),
+            ("v-ss", v_s_small),
+        ] {
+            wallet.add_voucher_instance(
+                id.to_string(),
+                v,
+                crate::wallet::instance::VoucherStatus::Active,
+            );
+        }
+
+        let rv = |id: &str, amt: Decimal, score: i64| RankedVoucher {
+            local_instance_id: id.to_string(),
+            score,
+            breakdown: ScoreBreakdown::default(),
+            reason: SelectionReason::NotSelected,
+            amount: amt,
+            standard_uuid: "std-b7".to_string(),
+        };
+
+        // Case A: Sync(25+25=50) + Offline(30) + Hmnn(25+25=50), target=70 -> Single(Sync+Offline=80)
+        let pool_a = vec![
+            rv("v-s1", dec!(25), 2000),
+            rv("v-s2", dec!(25), 1950),
+            rv("v-h1", dec!(25), 1900),
+            rv("v-h2", dec!(25), 1850),
+            rv("v-off", dec!(30), 1800),
+        ];
+        match plan_transfer_b7(&wallet, pool_a, dec!(70), None).unwrap() {
+            B7TransferPlan::Single(p) => assert_eq!(p.total_selected, dec!(80)),
+            other => panic!("expected Single(Sync+Offline), got {other:?}"),
+        }
+
+        // Case B: Sync(10) + Offline(30) + Hmnn(25+25=50), target=70 -> Single(Hmnn+Offline=80), NOT Split!
+        let pool_b = vec![
+            rv("v-ss", dec!(10), 2100),
+            rv("v-h1", dec!(25), 2000),
+            rv("v-h2", dec!(25), 1950),
+            rv("v-off", dec!(30), 1800),
+        ];
+        match plan_transfer_b7(&wallet, pool_b, dec!(70), None).unwrap() {
+            B7TransferPlan::Single(p) => assert_eq!(p.total_selected, dec!(80)),
+            other => panic!("expected Single(Hmnn+Offline), got {other:?}"),
         }
     }
 }
