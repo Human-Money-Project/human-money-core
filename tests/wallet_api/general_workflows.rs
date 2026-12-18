@@ -7,18 +7,17 @@
 // Explicitly include the `test_utils` module via its file path.
 
 use human_money_core::test_utils::{
-    ACTORS, MINUTO_STANDARD, FREETALER_STANDARD, add_voucher_to_wallet,
+    ACTORS, FREETALER_STANDARD, MINUTO_STANDARD, add_voucher_to_wallet,
     create_voucher_for_manipulation, generate_signed_standard_toml, generate_valid_mnemonic,
     setup_in_memory_wallet, setup_service_with_profile,
 };
 use human_money_core::{
-    VoucherCoreError, VoucherStatus, MnemonicLanguage,
+    MnemonicLanguage, NewVoucherData, VoucherCoreError, VoucherStatus,
     app_service::AppService,
     models::{
         profile::PublicProfile, voucher::ValueDefinition,
         voucher_standard_definition::VoucherStandardDefinition,
     },
-    NewVoucherData,
     storage::AuthMethod,
     wallet::Wallet,
 };
@@ -58,19 +57,35 @@ fn api_app_service_full_lifecycle() {
     let (mut service_bob, _) =
         setup_service_with_profile(dir_bob.path(), actor_bob, "Bob", "password");
 
-    let id_alice = service_alice.with_wallet(|w| w.get_user_id().to_string()).unwrap();
-    let id_bob = service_bob.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+    let id_alice = service_alice
+        .with_wallet(|w| w.get_user_id().to_string())
+        .unwrap();
+    let id_bob = service_bob
+        .with_wallet(|w| w.get_user_id().to_string())
+        .unwrap();
 
     // --- 3. Logout and login for Alice ---
     service_alice.logout();
     assert!(
-        service_alice.with_wallet(|w| w.get_user_id().to_string()).is_err(),
+        service_alice
+            .with_wallet(|w| w.get_user_id().to_string())
+            .is_err(),
         "Service should be locked after logout"
     );
     service_alice
-        .login(&profile_info_alice.folder_name, "password", false, "test-id".to_string())
+        .login(
+            &profile_info_alice.folder_name,
+            "password",
+            false,
+            "test-id".to_string(),
+        )
         .expect("Login with correct password should succeed");
-    assert_eq!(service_alice.with_wallet(|w| w.get_user_id().to_string()).unwrap(), id_alice);
+    assert_eq!(
+        service_alice
+            .with_wallet(|w| w.get_user_id().to_string())
+            .unwrap(),
+        id_alice
+    );
 
     // --- 4. Alice creates a voucher ---
     service_alice.unlock_session("password", 60).unwrap();
@@ -107,9 +122,13 @@ fn api_app_service_full_lifecycle() {
         sender_profile_name: None,
         use_privacy_mode: None,
         wot_sync_json: None,
+        contact_card_json: None,
     };
     let mut standards_toml = std::collections::HashMap::new();
-    standards_toml.insert(standard.immutable.identity.uuid.clone(), freetaler_standard_toml.clone());
+    standards_toml.insert(
+        standard.immutable.identity.uuid.clone(),
+        freetaler_standard_toml.clone(),
+    );
     service_alice.unlock_session("password", 60).unwrap();
     let human_money_core::wallet::CreateBundleResult {
         bundle_bytes: transfer_bundle,
@@ -120,12 +139,19 @@ fn api_app_service_full_lifecycle() {
     let summary = service_alice
         .with_wallet(|w| w.get_voucher_details(&local_id_alice).unwrap())
         .expect("Fuzzy search should resolve the old ID to the archived voucher");
-    assert_eq!(summary.status, VoucherStatus::Archived, "The voucher should be archived after a full transfer");
+    assert_eq!(
+        summary.status,
+        VoucherStatus::Archived,
+        "The voucher should be archived after a full transfer"
+    );
 
     // --- 6. Bob receives the voucher ---
     service_bob.unlock_session(password, 60).unwrap();
     let mut standards = std::collections::HashMap::new();
-    standards.insert(standard.immutable.identity.uuid.clone(), freetaler_standard_toml);
+    standards.insert(
+        standard.immutable.identity.uuid.clone(),
+        freetaler_standard_toml,
+    );
     service_bob
         .receive_bundle(&transfer_bundle, &standards, None, Some("password"), false)
         .unwrap();
@@ -158,7 +184,9 @@ fn api_app_service_lifecycle_with_passphrase() {
     // --- 2. Create profile with passphrase and unlock service ---
     let (mut service, profile_info) =
         setup_service_with_profile(dir.path(), actor_with_passphrase, "Test User", "password");
-    let original_user_id = service.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+    let original_user_id = service
+        .with_wallet(|w| w.get_user_id().to_string())
+        .unwrap();
     assert!(original_user_id.starts_with(actor_with_passphrase.prefix.unwrap()));
     service.logout();
 
@@ -185,7 +213,9 @@ fn api_app_service_lifecycle_with_passphrase() {
     );
 
     assert!(
-        service.with_wallet(|w| w.get_user_id().to_string()).is_err(),
+        service
+            .with_wallet(|w| w.get_user_id().to_string())
+            .is_err(),
         "Service should remain locked after failed recovery"
     );
 }
@@ -262,7 +292,9 @@ fn api_app_service_password_recovery() {
             .is_err()
     );
     assert!(
-        service.with_wallet(|w| w.get_user_id().to_string()).is_err(),
+        service
+            .with_wallet(|w| w.get_user_id().to_string())
+            .is_err(),
         "Service should remain locked after failed recovery"
     );
 
@@ -285,13 +317,23 @@ fn api_app_service_password_recovery() {
     service.logout();
     assert!(
         service
-            .login(&profile_info.folder_name, initial_password, false, "test-id".to_string())
+            .login(
+                &profile_info.folder_name,
+                initial_password,
+                false,
+                "test-id".to_string()
+            )
             .is_err(),
         "Login with old password should fail after recovery"
     );
     assert!(
         service
-            .login(&profile_info.folder_name, new_password, false, "test-id".to_string())
+            .login(
+                &profile_info.folder_name,
+                new_password,
+                false,
+                "test-id".to_string()
+            )
             .is_ok(),
         "Login with new password should succeed after recovery"
     );
@@ -345,7 +387,12 @@ fn api_app_service_password_recovery_with_passphrase() {
     // 4. Verification
     service.logout();
     // Re-login after recovery, false for cleanup
-    let login_result = service.login(&profile_info.folder_name, new_password, false, "test-id".to_string());
+    let login_result = service.login(
+        &profile_info.folder_name,
+        new_password,
+        false,
+        "test-id".to_string(),
+    );
     assert!(
         login_result.is_ok(),
         "Login with new password should succeed. Error: {:?}",
@@ -366,9 +413,15 @@ fn api_app_service_password_recovery_with_passphrase() {
 fn api_wallet_lifecycle() {
     let dir = tempdir().unwrap();
     let test_user = &ACTORS.alice; // Use Alice as test person
-    let (mut wallet_a, identity_a) =
-        Wallet::new_from_mnemonic(&test_user.mnemonic, test_user.passphrase, test_user.prefix, MnemonicLanguage::English, "test-id".to_string())
-            .expect("Wallet creation failed");
+    let (mut wallet_a, identity_a) = Wallet::new_from_mnemonic(
+        &test_user.mnemonic,
+        test_user.passphrase,
+        test_user.prefix,
+        MnemonicLanguage::English,
+        "test-id".to_string(),
+        true,
+    )
+    .expect("Wallet creation failed");
     let original_user_id = wallet_a.profile.user_id.clone();
     let folder_name = {
         let secret_string = format!(
@@ -391,7 +444,8 @@ fn api_wallet_lifecycle() {
         .expect("Saving wallet failed");
 
     let auth = AuthMethod::Password("password123");
-    let (wallet_b, _) = Wallet::load(&storage, &auth, "test-id".to_string()).expect("Loading wallet failed");
+    let (wallet_b, _) =
+        Wallet::load(&storage, &auth, "test-id".to_string()).expect("Loading wallet failed");
 
     assert_eq!(
         wallet_b.profile.user_id, original_user_id,
@@ -432,6 +486,7 @@ fn api_wallet_transfer_full_amount() {
         sender_profile_name: None,
         use_privacy_mode: None,
         wot_sync_json: None,
+        contact_card_json: None,
     };
 
     let mut standards = std::collections::HashMap::new();
@@ -466,7 +521,10 @@ fn api_wallet_transfer_full_amount() {
         )
         .unwrap();
 
-    let summary = bob_wallet.list_vouchers(Some(&bob.identity), None, None, None).pop().unwrap();
+    let summary = bob_wallet
+        .list_vouchers(Some(&bob.identity), None, None, None)
+        .pop()
+        .unwrap();
     assert_eq!(summary.current_amount, "100");
     assert_eq!(summary.status, VoucherStatus::Active);
 }
@@ -505,6 +563,7 @@ fn api_wallet_transfer_split_amount() {
         sender_profile_name: None,
         use_privacy_mode: None,
         wot_sync_json: None,
+        contact_card_json: None,
     };
 
     let mut standards = std::collections::HashMap::new();
@@ -538,7 +597,10 @@ fn api_wallet_transfer_split_amount() {
             &standards_for_bob,
         )
         .unwrap();
-    let bob_summary = bob_wallet.list_vouchers(Some(&bob.identity), None, None, None).pop().unwrap();
+    let bob_summary = bob_wallet
+        .list_vouchers(Some(&bob.identity), None, None, None)
+        .pop()
+        .unwrap();
     assert_eq!(bob_summary.current_amount, "30");
 }
 
@@ -573,6 +635,7 @@ fn api_wallet_transfer_invalid_amount() {
         sender_profile_name: None,
         use_privacy_mode: None,
         wot_sync_json: None,
+        contact_card_json: None,
     };
 
     let mut standards = std::collections::HashMap::new();
@@ -585,10 +648,13 @@ fn api_wallet_transfer_invalid_amount() {
         alice_wallet.execute_multi_transfer_and_bundle(&alice.identity, &standards, request, None);
     assert!(matches!(
         result_negative,
-        Err(VoucherCoreError::VoucherManagerGeneric(_))
-            | Err(VoucherCoreError::AmountPrecisionExceeded { .. })
-            | Err(VoucherCoreError::Wallet(human_money_core::error::WalletError::InvalidAmount { .. }))
-            | Err(VoucherCoreError::Wallet(human_money_core::error::WalletError::InvariantViolation { .. }))
+        Err(VoucherCoreError::AmountPrecisionExceeded { .. })
+            | Err(VoucherCoreError::Wallet(
+                human_money_core::error::WalletError::InvalidAmount { .. }
+            ))
+            | Err(VoucherCoreError::Wallet(
+                human_money_core::error::WalletError::InvariantViolation { .. }
+            ))
     ));
 
     let request = human_money_core::wallet::MultiTransferRequest {
@@ -601,6 +667,7 @@ fn api_wallet_transfer_invalid_amount() {
         sender_profile_name: None,
         use_privacy_mode: None,
         wot_sync_json: None,
+        contact_card_json: None,
     };
 
     let mut standards = std::collections::HashMap::new();
@@ -611,7 +678,10 @@ fn api_wallet_transfer_invalid_amount() {
 
     let result_decimal =
         alice_wallet.execute_multi_transfer_and_bundle(&alice.identity, &standards, request, None);
-    assert!(matches!(result_decimal, Err(VoucherCoreError::VoucherManagerGeneric(_)) | Err(VoucherCoreError::AmountPrecisionExceeded { .. })));
+    assert!(matches!(
+        result_decimal,
+        Err(VoucherCoreError::AmountPrecisionExceeded { .. })
+    ));
 }
 
 /// Ensures that transfers are only possible with `Active` vouchers.
@@ -654,6 +724,7 @@ fn api_wallet_transfer_inactive_voucher() {
         sender_profile_name: None,
         use_privacy_mode: None,
         wot_sync_json: None,
+        contact_card_json: None,
     };
 
     let mut standards = std::collections::HashMap::new();
@@ -705,6 +776,7 @@ fn api_wallet_proactive_double_spend_prevention() {
         sender_profile_name: None,
         use_privacy_mode: None,
         wot_sync_json: None,
+        contact_card_json: None,
     };
 
     let mut standards = std::collections::HashMap::new();
@@ -727,6 +799,7 @@ fn api_wallet_proactive_double_spend_prevention() {
         sender_profile_name: None,
         use_privacy_mode: None,
         wot_sync_json: None,
+        contact_card_json: None,
     };
 
     let mut standards = std::collections::HashMap::new();
@@ -766,7 +839,8 @@ fn api_wallet_create_voucher_and_get_id() {
         validity_duration: Some("P4Y".to_string()),
         ..Default::default()
     };
-    let (freetaler_standard, freetaler_standard_hash) = (&FREETALER_STANDARD.0, &FREETALER_STANDARD.1);
+    let (freetaler_standard, freetaler_standard_hash) =
+        (&FREETALER_STANDARD.0, &FREETALER_STANDARD.1);
 
     wallet
         .create_new_voucher(
@@ -823,7 +897,8 @@ fn api_wallet_query_total_balance() {
                 new_voucher_data,
                 standard,
                 &correct_hash,
-                &issuer.identity.signing_key);
+                &issuer.identity.signing_key,
+            );
             let local_id =
                 Wallet::calculate_local_instance_id(&voucher, &issuer.identity.user_id).unwrap();
             wallet.add_voucher_instance(local_id, voucher, status);
@@ -889,7 +964,8 @@ fn api_wallet_rejects_invalid_bundle() {
     let toml_str = include_str!("../test_data/standards/standard_content_rules.toml");
     let mut standard: VoucherStandardDefinition = toml::from_str(toml_str).unwrap();
     standard.immutable.blueprint.unit = "EUR".to_string();
-    standard.mutable.i18n.descriptions = std::collections::HashMap::from([("en".to_string(), "INV-123456".to_string())]);
+    standard.mutable.i18n.descriptions =
+        std::collections::HashMap::from([("en".to_string(), "INV-123456".to_string())]);
 
     let voucher_data = NewVoucherData {
         creator_profile: PublicProfile {
@@ -917,7 +993,7 @@ fn api_wallet_rejects_invalid_bundle() {
     .unwrap();
 
     voucher.creator_profile.first_name = Some("123-bad-name".to_string()); // Violates regex
-    
+
     // UPDATE VOUCHER HASH (prevents premature abort by InvalidVoucherHash check)
     let voucher_nonce = voucher.voucher_nonce.clone();
     let mut voucher_to_hash = voucher.clone();
@@ -925,19 +1001,23 @@ fn api_wallet_rejects_invalid_bundle() {
     voucher_to_hash.transactions.clear();
     voucher_to_hash.signatures.clear();
     voucher.voucher_id = human_money_core::services::crypto::get_hash(
-        human_money_core::services::utils::to_canonical_json(&voucher_to_hash).unwrap()
+        human_money_core::services::utils::to_canonical_json(&voucher_to_hash).unwrap(),
     );
     if !voucher.transactions.is_empty() {
         let v_id_bytes = bs58::decode(&voucher.voucher_id).into_vec().unwrap();
         let v_nonce_bytes = bs58::decode(&voucher_nonce).into_vec().unwrap();
-        voucher.transactions[0].prev_hash = human_money_core::services::crypto::get_hash_from_slices(&[&v_id_bytes, &v_nonce_bytes]);
+        voucher.transactions[0].prev_hash =
+            human_money_core::services::crypto::get_hash_from_slices(&[
+                &v_id_bytes,
+                &v_nonce_bytes,
+            ]);
         // Also update tx hash so it is valid
         let mut tx_to_hash = voucher.transactions[0].clone();
         tx_to_hash.t_id = "".to_string();
         tx_to_hash.sender_identity_signature = None;
         tx_to_hash.layer2_signature = None;
         voucher.transactions[0].t_id = human_money_core::services::crypto::get_hash(
-            human_money_core::services::utils::to_canonical_json(&tx_to_hash).unwrap()
+            human_money_core::services::utils::to_canonical_json(&tx_to_hash).unwrap(),
         );
     }
 
@@ -966,7 +1046,7 @@ fn api_wallet_rejects_invalid_bundle() {
             received_voucher,
             &standard,
         );
-    
+
     human_money_core::set_signature_bypass(false);
 
     assert!(
@@ -1004,10 +1084,21 @@ fn api_app_service_get_voucher_details_returns_correct_data() {
 
     // 1. Create profile
     service_alice
-        .create_profile("Alice Details", &mnemonic, None, Some("alice"), "password", MnemonicLanguage::English, "test-id".to_string())
+        .create_profile(
+            "Alice Details",
+            &mnemonic,
+            None,
+            Some("alice"),
+            "password",
+            MnemonicLanguage::English,
+            "test-id".to_string(),
+            true,
+        )
         .expect("Alice profile creation failed");
 
-    let id_alice = service_alice.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+    let id_alice = service_alice
+        .with_wallet(|w| w.get_user_id().to_string())
+        .unwrap();
 
     // 2. Alice creates a voucher
     service_alice.unlock_session("password", 60).unwrap();
@@ -1124,6 +1215,7 @@ fn api_wallet_transfer_multi_source() {
         sender_profile_name: None,
         use_privacy_mode: None,
         wot_sync_json: None,
+        contact_card_json: None,
     };
 
     let mut standards = std::collections::HashMap::new();
@@ -1177,9 +1269,304 @@ fn api_wallet_transfer_multi_source() {
         "Bob's total balance should be 50"
     );
     assert_eq!(
-        bob_wallet.list_vouchers(Some(&bob.identity), None, None, None).len(),
+        bob_wallet
+            .list_vouchers(Some(&bob.identity), None, None, None)
+            .len(),
         2,
         "Bob should have received two new vouchers"
     );
 }
 
+#[test]
+fn test_app_service_transfer_with_contact_card_roundtrip() {
+    let freetaler_standard_toml =
+        generate_signed_standard_toml("voucher_standards/freetaler_v1/standard.toml");
+    let (standard, _) = (&FREETALER_STANDARD.0, &FREETALER_STANDARD.1);
+    let dir_alice = tempdir().expect("Failed to create temp dir for Alice");
+    let dir_bob = tempdir().expect("Failed to create temp dir for Bob");
+
+    let (mut service_alice, _) =
+        setup_service_with_profile(dir_alice.path(), &ACTORS.alice, "Alice", "password");
+    let (mut service_bob, _) =
+        setup_service_with_profile(dir_bob.path(), &ACTORS.bob, "Bob", "password");
+
+    let id_alice = service_alice
+        .with_wallet(|w| w.get_user_id().to_string())
+        .unwrap();
+    let id_bob = service_bob
+        .with_wallet(|w| w.get_user_id().to_string())
+        .unwrap();
+
+    service_alice.unlock_session("password", 60).unwrap();
+    service_alice
+        .create_new_voucher(
+            &freetaler_standard_toml,
+            NewVoucherData {
+                nominal_value: ValueDefinition {
+                    amount: "50".to_string(),
+                    ..Default::default()
+                },
+                creator_profile: PublicProfile {
+                    id: Some(id_alice.clone()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            Some("password"),
+        )
+        .unwrap();
+
+    let summaries_alice = service_alice
+        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .unwrap();
+    let local_id_alice = summaries_alice[0].local_instance_id.clone();
+
+    let card_json = r#"{"name":"Alice","skills":["Rust","Decentralization"]}"#.to_string();
+
+    let request = human_money_core::wallet::MultiTransferRequest {
+        recipient_id: id_bob.clone(),
+        sources: vec![human_money_core::wallet::SourceTransfer {
+            local_instance_id: local_id_alice.clone(),
+            amount_to_send: "50".to_string(),
+        }],
+        notes: Some("Payment with business card".to_string()),
+        sender_profile_name: Some("Alice".to_string()),
+        use_privacy_mode: None,
+        wot_sync_json: None,
+        contact_card_json: Some(card_json.clone()),
+    };
+
+    let mut standards_toml = std::collections::HashMap::new();
+    standards_toml.insert(
+        standard.immutable.identity.uuid.clone(),
+        freetaler_standard_toml.clone(),
+    );
+
+    let create_res = service_alice
+        .create_transfer_bundle(request, &standards_toml, None, Some("password"))
+        .expect("Transfer creation with contact_card_json must succeed");
+
+    service_bob.unlock_session("password", 60).unwrap();
+    let receive_res = service_bob
+        .receive_bundle(
+            &create_res.bundle_bytes,
+            &standards_toml,
+            None,
+            Some("password"),
+            false,
+        )
+        .expect("Receive bundle must succeed");
+
+    assert_eq!(receive_res.contact_card_json, Some(card_json));
+    let bob_vouchers = service_bob
+        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .unwrap();
+    assert_eq!(bob_vouchers.len(), 1);
+    assert_eq!(bob_vouchers[0].status, VoucherStatus::Active);
+    assert_eq!(bob_vouchers[0].current_amount, "50.00");
+}
+
+#[test]
+fn test_app_service_transfer_with_oversized_contact_card_fails_creation() {
+    let freetaler_standard_toml =
+        generate_signed_standard_toml("voucher_standards/freetaler_v1/standard.toml");
+    let (standard, _) = (&FREETALER_STANDARD.0, &FREETALER_STANDARD.1);
+    let dir_alice = tempdir().expect("Failed to create temp dir for Alice");
+
+    let (mut service_alice, _) =
+        setup_service_with_profile(dir_alice.path(), &ACTORS.alice, "Alice", "password");
+    let id_alice = service_alice
+        .with_wallet(|w| w.get_user_id().to_string())
+        .unwrap();
+
+    service_alice.unlock_session("password", 60).unwrap();
+    service_alice
+        .create_new_voucher(
+            &freetaler_standard_toml,
+            NewVoucherData {
+                nominal_value: ValueDefinition {
+                    amount: "50".to_string(),
+                    ..Default::default()
+                },
+                creator_profile: PublicProfile {
+                    id: Some(id_alice.clone()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            Some("password"),
+        )
+        .unwrap();
+
+    let summaries_alice = service_alice
+        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .unwrap();
+    let local_id_alice = summaries_alice[0].local_instance_id.clone();
+
+    let oversized_card =
+        "c".repeat(human_money_core::services::bundle_processor::MAX_CONTACT_CARD_JSON_BYTES + 1);
+
+    let request = human_money_core::wallet::MultiTransferRequest {
+        recipient_id: ACTORS.bob.user_id.clone(),
+        sources: vec![human_money_core::wallet::SourceTransfer {
+            local_instance_id: local_id_alice,
+            amount_to_send: "50".to_string(),
+        }],
+        notes: None,
+        sender_profile_name: None,
+        use_privacy_mode: None,
+        wot_sync_json: None,
+        contact_card_json: Some(oversized_card),
+    };
+
+    let mut standards_toml = std::collections::HashMap::new();
+    standards_toml.insert(
+        standard.immutable.identity.uuid.clone(),
+        freetaler_standard_toml,
+    );
+
+    let result =
+        service_alice.create_transfer_bundle(request, &standards_toml, None, Some("password"));
+    assert!(
+        result.is_err(),
+        "Oversized contact card must fail on creation"
+    );
+    assert!(matches!(
+        result.unwrap_err(),
+        human_money_core::Error::Validation(human_money_core::ValidationError::InvalidTransaction(
+            _
+        ))
+    ));
+}
+
+#[test]
+fn test_app_service_receive_oversized_contact_card_succeeds_and_drops_field() {
+    use human_money_core::models::secure_container::{
+        ContainerConfig, PayloadType, PrivacyMode, SecureContainer,
+    };
+    use human_money_core::services::crypto::{get_hash, sign_ed25519};
+    use human_money_core::services::utils::to_canonical_json;
+
+    let freetaler_standard_toml =
+        generate_signed_standard_toml("voucher_standards/freetaler_v1/standard.toml");
+    let (standard, _) = (&FREETALER_STANDARD.0, &FREETALER_STANDARD.1);
+    let dir_alice = tempdir().expect("Failed to create temp dir for Alice");
+    let dir_bob = tempdir().expect("Failed to create temp dir for Bob");
+
+    let (mut service_alice, _) =
+        setup_service_with_profile(dir_alice.path(), &ACTORS.alice, "Alice", "password");
+    let (mut service_bob, _) =
+        setup_service_with_profile(dir_bob.path(), &ACTORS.bob, "Bob", "password");
+
+    let id_alice = service_alice
+        .with_wallet(|w| w.get_user_id().to_string())
+        .unwrap();
+    let id_bob = service_bob
+        .with_wallet(|w| w.get_user_id().to_string())
+        .unwrap();
+
+    service_alice.unlock_session("password", 60).unwrap();
+    service_alice
+        .create_new_voucher(
+            &freetaler_standard_toml,
+            NewVoucherData {
+                nominal_value: ValueDefinition {
+                    amount: "50".to_string(),
+                    ..Default::default()
+                },
+                creator_profile: PublicProfile {
+                    id: Some(id_alice.clone()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            Some("password"),
+        )
+        .unwrap();
+
+    let summaries_alice = service_alice
+        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .unwrap();
+    let local_id_alice = summaries_alice[0].local_instance_id.clone();
+
+    // Normal valid bundle creation without card
+    let request = human_money_core::wallet::MultiTransferRequest {
+        recipient_id: id_bob.clone(),
+        sources: vec![human_money_core::wallet::SourceTransfer {
+            local_instance_id: local_id_alice,
+            amount_to_send: "50".to_string(),
+        }],
+        notes: None,
+        sender_profile_name: None,
+        use_privacy_mode: None,
+        wot_sync_json: None,
+        contact_card_json: None,
+    };
+
+    let mut standards_toml = std::collections::HashMap::new();
+    standards_toml.insert(
+        standard.immutable.identity.uuid.clone(),
+        freetaler_standard_toml.clone(),
+    );
+
+    let create_res = service_alice
+        .create_transfer_bundle(request, &standards_toml, None, Some("password"))
+        .unwrap();
+
+    // Now Alice's identity re-wraps the transferred voucher in a bundle with >8192 bytes contact_card_json
+    let container_bytes_with_oversized_card = service_alice
+        .with_wallet_and_identity(|_w, alice_id| {
+            let open_container: SecureContainer =
+                serde_json::from_slice(&create_res.bundle_bytes).unwrap();
+            let decrypted_bytes = open_container.open(Some(alice_id), None).unwrap();
+            let mut bundle: human_money_core::models::profile::TransactionBundle =
+                serde_json::from_slice(&decrypted_bytes).unwrap();
+
+            // Attach oversized card (>8192 bytes)
+            let oversized_card = "c".repeat(
+                human_money_core::services::bundle_processor::MAX_CONTACT_CARD_JSON_BYTES + 500,
+            );
+            bundle.contact_card_json = Some(oversized_card);
+
+            // Recompute bundle_id and sign
+            bundle.bundle_id = String::new();
+            bundle.sender_signature = String::new();
+            bundle.bundle_id = get_hash(to_canonical_json(&bundle).unwrap());
+            let sig = sign_ed25519(&alice_id.signing_key, bundle.bundle_id.as_bytes());
+            bundle.sender_signature = bs58::encode(sig.to_bytes()).into_string();
+
+            let bundle_bytes = serde_json::to_vec(&bundle).unwrap();
+            let container = SecureContainer::seal(
+                alice_id,
+                &ContainerConfig::TargetDid(id_bob.clone(), PrivacyMode::TrialDecryption),
+                &bundle_bytes,
+                PayloadType::TransactionBundle,
+            )
+            .unwrap();
+            Ok::<_, human_money_core::Error>(serde_json::to_vec(&container).unwrap())
+        })
+        .unwrap()
+        .unwrap();
+
+    service_bob.unlock_session("password", 60).unwrap();
+    let receive_res = service_bob
+        .receive_bundle(
+            &container_bytes_with_oversized_card,
+            &standards_toml,
+            None,
+            Some("password"),
+            false,
+        )
+        .expect("Receive of oversized contact card must succeed and NOT reject payment");
+
+    // contact_card_json is safely dropped to None!
+    assert_eq!(receive_res.contact_card_json, None);
+
+    // Voucher is correctly accepted into Bob's wallet!
+    let bob_vouchers = service_bob
+        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .unwrap();
+    assert_eq!(bob_vouchers.len(), 1);
+    assert_eq!(bob_vouchers[0].status, VoucherStatus::Active);
+    assert_eq!(bob_vouchers[0].current_amount, "50.00");
+}

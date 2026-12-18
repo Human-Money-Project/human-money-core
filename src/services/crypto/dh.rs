@@ -2,17 +2,18 @@
 //!
 //! Contains Diffie-Hellman key exchange logic using X25519.
 
+use ed25519_dalek::{SigningKey, VerifyingKey as EdPublicKey};
+use hkdf::Hkdf;
 use rand_core::OsRng;
 use sha2::{Digest, Sha256, Sha512};
-use ed25519_dalek::{SigningKey, VerifyingKey as EdPublicKey};
-use x25519_dalek::{EphemeralSecret, PublicKey as X25519PublicKey, StaticSecret};
-use hkdf::Hkdf;
 use std::convert::TryInto;
+use x25519_dalek::{EphemeralSecret, PublicKey as X25519PublicKey, StaticSecret};
+use zeroize::Zeroizing;
 
-use crate::error::VoucherCoreError;
 use super::constants::HKDF_X25519_EXCHANGE_LABEL;
 use super::symmetric::{decrypt_data, encrypt_data};
 use super::utils::{decode_base64, encode_base64};
+use crate::error::VoucherCoreError;
 
 /// Converts an Ed25519 public key to an X25519 public key for Diffie-Hellman key exchange.
 ///
@@ -35,8 +36,13 @@ pub fn ed25519_pub_to_x25519(ed_pub: &EdPublicKey) -> X25519PublicKey {
 /// Helper: Builds the deterministic info string for HKDF.
 /// The `recipient_id` is mandatory to enforce cryptographic separation
 /// between different SAIs (Separated Account Identities) of the same user.
-pub fn build_hkdf_info(pk1: &X25519PublicKey, pk2: &X25519PublicKey, recipient_id: &str) -> Vec<u8> {
-    let mut info = Vec::with_capacity(HKDF_X25519_EXCHANGE_LABEL.len() + 64 + recipient_id.len() + 2);
+pub fn build_hkdf_info(
+    pk1: &X25519PublicKey,
+    pk2: &X25519PublicKey,
+    recipient_id: &str,
+) -> Vec<u8> {
+    let mut info =
+        Vec::with_capacity(HKDF_X25519_EXCHANGE_LABEL.len() + 64 + recipient_id.len() + 2);
     info.extend_from_slice(HKDF_X25519_EXCHANGE_LABEL);
     info.extend_from_slice(b"|");
     info.extend_from_slice(recipient_id.as_bytes());
@@ -86,7 +92,7 @@ pub fn perform_diffie_hellman(
     our_secret: EphemeralSecret,
     their_public: &X25519PublicKey,
     recipient_id: &str,
-) -> Result<[u8; 32], VoucherCoreError> {
+) -> Result<Zeroizing<[u8; 32]>, VoucherCoreError> {
     // 1. Derive own public key (for context binding)
     let our_public = X25519PublicKey::from(&our_secret);
 
@@ -115,9 +121,9 @@ pub fn perform_diffie_hellman(
     let info = build_hkdf_info(&our_public, their_public, recipient_id);
 
     // Derivation of the key
-    let mut symmetric_key = [0u8; 32];
+    let mut symmetric_key = Zeroizing::new([0u8; 32]);
     // expand should never fail here since the output length is fixed.
-    hkdf.expand(&info, &mut symmetric_key)
+    hkdf.expand(&info, &mut *symmetric_key)
         .map_err(|_| VoucherCoreError::Crypto("HKDF expansion failed".to_string()))?;
 
     Ok(symmetric_key)
@@ -143,14 +149,17 @@ pub fn perform_diffie_hellman(
 /// is hashed with SHA-512. The lower 32 bytes of the hash are used. The function
 /// `StaticSecret::from` then performs the clamping required for X25519.
 pub fn ed25519_sk_to_x25519_sk(ed_sk: &SigningKey) -> StaticSecret {
+    let sk_bytes = Zeroizing::new(ed_sk.to_bytes());
     let mut hasher = Sha512::new();
-    hasher.update(ed_sk.to_bytes());
-    let hash = hasher.finalize();
+    hasher.update(sk_bytes.as_slice());
+    let hash: Zeroizing<[u8; 64]> = Zeroizing::new(hasher.finalize().into());
     // We must explicitly specify the target type for `try_into` to the compiler.
-    let key_bytes: [u8; 32] = hash[..32]
-        .try_into()
-        .expect("SHA512 hash is guaranteed to be 64 bytes");
-    StaticSecret::from(key_bytes)
+    let key_bytes: Zeroizing<[u8; 32]> = Zeroizing::new(
+        hash[..32]
+            .try_into()
+            .expect("SHA512 hash is guaranteed to be 64 bytes"),
+    );
+    StaticSecret::from(*key_bytes)
 }
 
 /// Encrypts the Privacy Guard payload for the recipient.
@@ -186,7 +195,14 @@ pub fn decrypt_recipient_payload(
     privacy_guard_base64: &str,
     recipient_secret_key: &SigningKey,
     recipient_id: &str,
-) -> Result<Vec<u8>, VoucherCoreError> {
+) -> Result<Zeroizing<Vec<u8>>, VoucherCoreError> {
+    const MAX_PRIVACY_GUARD_B64_BYTES: usize = 65_536;
+    if privacy_guard_base64.len() > MAX_PRIVACY_GUARD_B64_BYTES {
+        return Err(VoucherCoreError::Crypto(
+            "Privacy guard exceeds maximum allowed length".to_string(),
+        ));
+    }
+
     // 1. Decode Base64
     let guard_bytes = decode_base64(privacy_guard_base64)?;
 
@@ -229,10 +245,12 @@ pub fn decrypt_recipient_payload(
     let info = build_hkdf_info(&ephemeral_pk_x, &recipient_public_x, recipient_id);
 
     let hkdf = Hkdf::<Sha256>::new(None, shared_secret_bytes);
-    let mut symmetric_key = [0u8; 32];
-    hkdf.expand(&info, &mut symmetric_key)
+    let mut symmetric_key = Zeroizing::new([0u8; 32]);
+    hkdf.expand(&info, &mut *symmetric_key)
         .map_err(|_| VoucherCoreError::Crypto("HKDF expansion failed".to_string()))?;
 
     // 6. Decrypt
-    decrypt_data(&symmetric_key, encrypted_content).map_err(VoucherCoreError::SymmetricEncryption)
+    decrypt_data(&symmetric_key, encrypted_content)
+        .map(Zeroizing::new)
+        .map_err(VoucherCoreError::SymmetricEncryption)
 }

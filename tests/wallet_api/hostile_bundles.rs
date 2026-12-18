@@ -6,10 +6,9 @@
 //! internally inconsistent vouchers.
 
 use human_money_core::{
-    UserIdentity,
+    NewVoucherData, UserIdentity,
     app_service::AppService,
     models::{profile::PublicProfile, voucher::ValueDefinition},
-    NewVoucherData,
     test_utils::{
         ACTORS, FREETALER_STANDARD, create_test_bundle, generate_signed_standard_toml,
         setup_service_with_profile,
@@ -28,7 +27,12 @@ fn setup_test_environment(
     let (mut alice_service, alice_profile) =
         setup_service_with_profile(dir.path(), &ACTORS.alice, "Alice", PASSWORD);
     alice_service
-        .login(&alice_profile.folder_name, PASSWORD, false, "test-id".to_string())
+        .login(
+            &alice_profile.folder_name,
+            PASSWORD,
+            false,
+            "test-id".to_string(),
+        )
         .unwrap();
     alice_service.unlock_session(PASSWORD, 60).unwrap();
     let alice_identity = alice_service.get_unlocked_mut_for_test().1.clone();
@@ -37,10 +41,17 @@ fn setup_test_environment(
     let (mut bob_service, bob_profile) =
         setup_service_with_profile(dir.path(), &ACTORS.bob, "Bob", PASSWORD);
     bob_service
-        .login(&bob_profile.folder_name, PASSWORD, false, "test-id".to_string())
+        .login(
+            &bob_profile.folder_name,
+            PASSWORD,
+            false,
+            "test-id".to_string(),
+        )
         .unwrap();
     bob_service.unlock_session(PASSWORD, 60).unwrap();
-    let bob_id = bob_service.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+    let bob_id = bob_service
+        .with_wallet(|w| w.get_user_id().to_string())
+        .unwrap();
 
     ((alice_service, alice_identity), (bob_service, bob_id))
 }
@@ -63,7 +74,9 @@ fn setup_sender_recipient(
     let (mut service_recipient, _) =
         setup_service_with_profile(dir_recipient.path(), recipient, "Recipient", "pwd");
     service_recipient.unlock_session("pwd", 60).unwrap();
-    let id_recipient = service_recipient.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+    let id_recipient = service_recipient
+        .with_wallet(|w| w.get_user_id().to_string())
+        .unwrap();
 
     (
         service_sender,
@@ -86,7 +99,11 @@ fn test_rejection_of_broken_transaction_chain() {
             &freetaler_toml,
             NewVoucherData {
                 creator_profile: PublicProfile {
-                    id: Some(service_sender.with_wallet(|w| w.get_user_id().to_string()).unwrap()),
+                    id: Some(
+                        service_sender
+                            .with_wallet(|w| w.get_user_id().to_string())
+                            .unwrap(),
+                    ),
                     ..Default::default()
                 },
                 nominal_value: ValueDefinition {
@@ -135,11 +152,15 @@ fn test_rejection_of_broken_transaction_chain() {
     let bundle = create_test_bundle(&identity_sender, vec![voucher], &id_recipient, None).unwrap();
 
     let mut standards_map = HashMap::new();
-    standards_map.insert(FREETALER_STANDARD.0.immutable.identity.uuid.clone(), freetaler_toml.clone());
+    standards_map.insert(
+        FREETALER_STANDARD.0.immutable.identity.uuid.clone(),
+        freetaler_toml.clone(),
+    );
 
     // 2. ACT
     human_money_core::set_signature_bypass(true);
-    let result = service_recipient.receive_bundle(&bundle, &standards_map, None, Some(PASSWORD), false);
+    let result =
+        service_recipient.receive_bundle(&bundle, &standards_map, None, Some(PASSWORD), false);
     human_money_core::set_signature_bypass(false);
 
     // 3. ASSERT
@@ -168,9 +189,13 @@ fn test_rejection_of_inconsistent_split_math() {
     let dir_recipient = tempdir().unwrap();
     let (mut service_sender, identity_sender, mut service_recipient, id_recipient) =
         setup_sender_recipient(&dir_sender, &dir_recipient);
-    let freetaler_toml = generate_signed_standard_toml("voucher_standards/freetaler_v1/standard.toml");
+    let freetaler_toml =
+        generate_signed_standard_toml("voucher_standards/freetaler_v1/standard.toml");
     let mut standards_map = HashMap::new();
-    standards_map.insert(FREETALER_STANDARD.0.immutable.identity.uuid.clone(), freetaler_toml.clone());
+    standards_map.insert(
+        FREETALER_STANDARD.0.immutable.identity.uuid.clone(),
+        freetaler_toml.clone(),
+    );
 
     // Create a voucher with 100 (via the public API)
     let mut voucher = service_sender
@@ -178,7 +203,11 @@ fn test_rejection_of_inconsistent_split_math() {
             &freetaler_toml, // Create a voucher with 100
             NewVoucherData {
                 creator_profile: PublicProfile {
-                    id: Some(service_sender.with_wallet(|w| w.get_user_id().to_string()).unwrap()),
+                    id: Some(
+                        service_sender
+                            .with_wallet(|w| w.get_user_id().to_string())
+                            .unwrap(),
+                    ),
                     ..Default::default()
                 },
                 nominal_value: ValueDefinition {
@@ -205,32 +234,34 @@ fn test_rejection_of_inconsistent_split_math() {
     tx2.sender_remaining_amount = Some("80.00".to_string()); // Wrong remaining amount
 
     // NEW: Attach a valid Privacy Guard so ingest check passes
-    let payload = human_money_core::models::voucher::RecipientPayload {
-        sender_permanent_did: identity_sender.user_id.clone(),
-        target_prefix: id_recipient.split(':').next().unwrap_or("").to_string(),
-        timestamp: 1625097600,
-        next_key_seed: "test".to_string(),
-        ..Default::default()
-    };
+    let mut payload = human_money_core::models::voucher::RecipientPayload::default();
+    payload.sender_permanent_did = identity_sender.user_id.clone();
+    payload.target_prefix = id_recipient.split(':').next().unwrap_or("").to_string();
+    payload.timestamp = 1625097600;
+    payload.next_key_seed = "test".to_string();
     let payload_bytes = serde_json::to_vec(&payload).unwrap();
-    let recipient_pubkey = human_money_core::services::crypto::get_pubkey_from_user_id(&id_recipient).unwrap();
-    tx2.privacy_guard = Some(human_money_core::services::crypto::encrypt_recipient_payload(
-        &payload_bytes,
-        &recipient_pubkey,
-        &id_recipient,
-    ).unwrap());
+    let recipient_pubkey =
+        human_money_core::services::crypto::get_pubkey_from_user_id(&id_recipient).unwrap();
+    tx2.privacy_guard = Some(
+        human_money_core::services::crypto::encrypt_recipient_payload(
+            &payload_bytes,
+            &recipient_pubkey,
+            &id_recipient,
+        )
+        .unwrap(),
+    );
 
     // 3. IMPORTANT: Thanks to signature bypass, we only update t_id.
-    tx2.t_id = human_money_core::crypto::get_hash(
-        human_money_core::to_canonical_json(&tx2).unwrap(),
-    );
+    tx2.t_id =
+        human_money_core::crypto::get_hash(human_money_core::to_canonical_json(&tx2).unwrap());
     voucher.transactions.push(tx2);
 
     let bundle = create_test_bundle(&identity_sender, vec![voucher], &id_recipient, None).unwrap();
 
     // 2. ACT
     human_money_core::set_signature_bypass(true);
-    let result = service_recipient.receive_bundle(&bundle, &standards_map, None, Some("pwd"), false);
+    let result =
+        service_recipient.receive_bundle(&bundle, &standards_map, None, Some("pwd"), false);
     human_money_core::set_signature_bypass(false);
 
     // 3. ASSERT
@@ -257,9 +288,13 @@ fn test_rejection_of_self_received_bundle() {
     let (mut service_sender, _, mut service_recipient, id_recipient) =
         setup_sender_recipient(&dir_sender, &dir_recipient);
 
-    let freetaler_toml = generate_signed_standard_toml("voucher_standards/freetaler_v1/standard.toml");
+    let freetaler_toml =
+        generate_signed_standard_toml("voucher_standards/freetaler_v1/standard.toml");
     let mut standards_map = HashMap::new();
-    standards_map.insert(FREETALER_STANDARD.0.immutable.identity.uuid.clone(), freetaler_toml.clone());
+    standards_map.insert(
+        FREETALER_STANDARD.0.immutable.identity.uuid.clone(),
+        freetaler_toml.clone(),
+    );
 
     // Sender creates a new voucher
     let _ = service_sender // The returned voucher object is not directly needed
@@ -267,7 +302,11 @@ fn test_rejection_of_self_received_bundle() {
             &freetaler_toml,
             NewVoucherData {
                 creator_profile: PublicProfile {
-                    id: Some(service_sender.with_wallet(|w| w.get_user_id().to_string()).unwrap()),
+                    id: Some(
+                        service_sender
+                            .with_wallet(|w| w.get_user_id().to_string())
+                            .unwrap(),
+                    ),
                     ..Default::default()
                 },
                 nominal_value: ValueDefinition {
@@ -301,6 +340,7 @@ fn test_rejection_of_self_received_bundle() {
         sender_profile_name: None,
         use_privacy_mode: None,
         wot_sync_json: None,
+        contact_card_json: None,
     };
 
     let bundle_result = service_sender
@@ -310,14 +350,20 @@ fn test_rejection_of_self_received_bundle() {
 
     // 2. ACT
     // The SENDER now tries to ingest the bundle intended for Bob THEMSELVES.
-    let result_self_receive =
-        service_sender.receive_bundle(&bundle_bytes_for_bob, &standards_map, None, Some("pwd"), false);
+    let result_self_receive = service_sender.receive_bundle(
+        &bundle_bytes_for_bob,
+        &standards_map,
+        None,
+        Some("pwd"),
+        false,
+    );
 
     // 3. ASSERT
     assert!(result_self_receive.is_err());
     let err_str = result_self_receive.unwrap_err().to_string();
     assert!(
-        err_str.contains("Bundle has already been processed") || err_str.contains("Bundle Recipient Mismatch"),
+        err_str.contains("Bundle has already been processed")
+            || err_str.contains("Bundle Recipient Mismatch"),
         "Error should be Replay Check or Recipient Mismatch. Got: {}",
         err_str
     );
@@ -332,8 +378,13 @@ fn test_rejection_of_self_received_bundle() {
     assert_eq!(summaries[0].current_amount, "50.00"); // Remaining amount after split
 
     // Recipient (Bob) can receive it without issues
-    let result_recipient =
-        service_recipient.receive_bundle(&bundle_bytes_for_bob, &standards_map, None, Some("pwd"), false);
+    let result_recipient = service_recipient.receive_bundle(
+        &bundle_bytes_for_bob,
+        &standards_map,
+        None,
+        Some("pwd"),
+        false,
+    );
     assert!(result_recipient.is_ok());
     assert_eq!(
         service_recipient
@@ -354,9 +405,13 @@ fn test_rejection_of_identical_bundle_replay() {
     let (mut service_sender, _, mut service_recipient, id_recipient) =
         setup_sender_recipient(&dir_sender, &dir_recipient);
 
-    let freetaler_toml = generate_signed_standard_toml("voucher_standards/freetaler_v1/standard.toml");
+    let freetaler_toml =
+        generate_signed_standard_toml("voucher_standards/freetaler_v1/standard.toml");
     let mut standards_map = HashMap::new();
-    standards_map.insert(FREETALER_STANDARD.0.immutable.identity.uuid.clone(), freetaler_toml.clone());
+    standards_map.insert(
+        FREETALER_STANDARD.0.immutable.identity.uuid.clone(),
+        freetaler_toml.clone(),
+    );
 
     // Sender creates a new voucher
     let _ = service_sender
@@ -364,7 +419,11 @@ fn test_rejection_of_identical_bundle_replay() {
             &freetaler_toml,
             NewVoucherData {
                 creator_profile: PublicProfile {
-                    id: Some(service_sender.with_wallet(|w| w.get_user_id().to_string()).unwrap()),
+                    id: Some(
+                        service_sender
+                            .with_wallet(|w| w.get_user_id().to_string())
+                            .unwrap(),
+                    ),
                     ..Default::default()
                 },
                 nominal_value: ValueDefinition {
@@ -393,6 +452,7 @@ fn test_rejection_of_identical_bundle_replay() {
         sender_profile_name: None,
         use_privacy_mode: None,
         wot_sync_json: None,
+        contact_card_json: None,
     };
 
     let bundle_result = service_sender
@@ -446,9 +506,13 @@ fn test_rejection_of_voucher_replay_in_new_bundle() {
     let (mut service_sender, identity_sender, mut service_recipient, id_recipient) =
         setup_sender_recipient(&dir_sender, &dir_recipient);
 
-    let freetaler_toml = generate_signed_standard_toml("voucher_standards/freetaler_v1/standard.toml");
+    let freetaler_toml =
+        generate_signed_standard_toml("voucher_standards/freetaler_v1/standard.toml");
     let mut standards_map = HashMap::new();
-    standards_map.insert(FREETALER_STANDARD.0.immutable.identity.uuid.clone(), freetaler_toml.clone());
+    standards_map.insert(
+        FREETALER_STANDARD.0.immutable.identity.uuid.clone(),
+        freetaler_toml.clone(),
+    );
 
     // Manually create voucher_A (as in Test 2.1)
     let voucher_a = service_sender
@@ -456,7 +520,11 @@ fn test_rejection_of_voucher_replay_in_new_bundle() {
             &freetaler_toml,
             NewVoucherData {
                 creator_profile: PublicProfile {
-                    id: Some(service_sender.with_wallet(|w| w.get_user_id().to_string()).unwrap()),
+                    id: Some(
+                        service_sender
+                            .with_wallet(|w| w.get_user_id().to_string())
+                            .unwrap(),
+                    ),
                     ..Default::default()
                 },
                 nominal_value: ValueDefinition {
@@ -536,9 +604,13 @@ fn test_rejection_of_voucher_replay_in_new_bundle() {
 #[test]
 fn test_rejection_of_bundle_for_different_prefix_same_identity() {
     // 1. ARRANGE
-    let freetaler_toml = generate_signed_standard_toml("voucher_standards/freetaler_v1/standard.toml");
+    let freetaler_toml =
+        generate_signed_standard_toml("voucher_standards/freetaler_v1/standard.toml");
     let mut standards_map = HashMap::new();
-    standards_map.insert(FREETALER_STANDARD.0.immutable.identity.uuid.clone(), freetaler_toml.clone());
+    standards_map.insert(
+        FREETALER_STANDARD.0.immutable.identity.uuid.clone(),
+        freetaler_toml.clone(),
+    );
 
     // --- Sender (Alice) ---
     let dir_sender = tempdir().unwrap();
@@ -563,7 +635,9 @@ fn test_rejection_of_bundle_for_different_prefix_same_identity() {
         "pwd_bob",
     );
     service_recipient_pc.unlock_session("pwd_bob", 60).unwrap();
-    let id_recipient_pc = service_recipient_pc.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+    let id_recipient_pc = service_recipient_pc
+        .with_wallet(|w| w.get_user_id().to_string())
+        .unwrap();
 
     // Wallet 2: Mobile
     let dir_recipient_mobil = tempdir().unwrap();
@@ -576,15 +650,16 @@ fn test_rejection_of_bundle_for_different_prefix_same_identity() {
     service_recipient_mobil
         .unlock_session("pwd_bob", 60)
         .unwrap();
-    let id_recipient_mobil = service_recipient_mobil.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+    let id_recipient_mobil = service_recipient_mobil
+        .with_wallet(|w| w.get_user_id().to_string())
+        .unwrap();
 
     // Sanity Check: Ensure public keys are identical,
     // but full User IDs (addresses) differ.
-    let pk_pc = human_money_core::services::crypto::get_pubkey_from_user_id(&id_recipient_pc)
-        .unwrap();
+    let pk_pc =
+        human_money_core::services::crypto::get_pubkey_from_user_id(&id_recipient_pc).unwrap();
     let pk_mobil =
-        human_money_core::services::crypto::get_pubkey_from_user_id(&id_recipient_mobil)
-            .unwrap();
+        human_money_core::services::crypto::get_pubkey_from_user_id(&id_recipient_mobil).unwrap();
     assert_eq!(
         pk_pc, pk_mobil,
         "Public keys must be identical for this test."
@@ -602,7 +677,11 @@ fn test_rejection_of_bundle_for_different_prefix_same_identity() {
             &freetaler_toml,
             NewVoucherData {
                 creator_profile: PublicProfile {
-                    id: Some(service_sender.with_wallet(|w| w.get_user_id().to_string()).unwrap()),
+                    id: Some(
+                        service_sender
+                            .with_wallet(|w| w.get_user_id().to_string())
+                            .unwrap(),
+                    ),
                     ..Default::default()
                 },
                 nominal_value: ValueDefinition {
@@ -633,6 +712,7 @@ fn test_rejection_of_bundle_for_different_prefix_same_identity() {
         sender_profile_name: None,
         use_privacy_mode: None,
         wot_sync_json: None,
+        contact_card_json: None,
     };
 
     let bundle_result = service_sender
@@ -657,7 +737,8 @@ fn test_rejection_of_bundle_for_different_prefix_same_identity() {
         // With PrivacyMode::TrialDecryption the container is opened successfully
         // (since public keys match), but Layer 3 bundle validation
         // fails because recipient_id does not match the wallet User ID.
-        err_str.contains("Bundle Recipient Mismatch") || err_str.contains("not intended for this wallet"),
+        err_str.contains("Bundle Recipient Mismatch")
+            || err_str.contains("not intended for this wallet"),
         "Error must indicate recipient mismatch. Got: {}",
         err_str
     );

@@ -23,6 +23,9 @@ fn create_test_identity(seed: &str, prefix: &str) -> UserIdentity {
         signing_key,
         public_key,
         user_id,
+        mnemonic_entropy: None,
+        mnemonic_language: None,
+        has_bip39_passphrase: false,
     }
 }
 
@@ -68,12 +71,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             gender: Some("2".into()),
             ..Default::default()
         },
+        layer2_anchor: None,
     };
-    let initial_voucher = Voucher::create(
-        &alice_identity,
-        &standard,
-        &standard_hash,
-        voucher_data)?;
+    let initial_voucher =
+        Voucher::create(&alice_identity, &standard, &standard_hash, voucher_data)?;
     let local_id = Wallet::calculate_local_instance_id(&initial_voucher, &alice_identity.user_id)?;
     alice_wallet.add_voucher_instance(local_id, initial_voucher, VoucherStatus::Active);
     println!("✅ Initialen Gutschein erstellt und zu Alices Wallet hinzugefügt.");
@@ -101,6 +102,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         sender_profile_name: None,
         use_privacy_mode: None,
         wot_sync_json: None,
+        contact_card_json: None,
     };
 
     let mut standards_map = std::collections::HashMap::new();

@@ -6,32 +6,30 @@
 //! cryptographic operations of the `UserIdentity`.
 
 // Declares the `instance` module as a public part of the `wallet` module.
-pub mod instance;
-pub mod types;
-pub mod routing_memory;
 pub mod coin_selection;
-pub mod reconciliation;
 mod conflicts;
+pub mod instance;
 mod lifecycle;
 mod queries;
+pub mod reconciliation;
 mod transactions;
+pub mod types;
 
 // in src/wallet/mod.rs
 // ...
 #[cfg(test)]
-mod tests;
-#[cfg(test)]
 mod reputation_tests;
+#[cfg(test)]
+mod tests;
 
 // NEW: Export all public types from the types module
-pub use types::*;
 pub use lifecycle::MAX_PENDING_EVENTS;
+pub use types::*;
 
 pub(crate) use crate::wallet::types::format_bff_name;
+pub use transactions::L2TransferMode;
 
-use crate::models::conflict::{
-    ActiveGossipState, KnownFingerprints, OwnFingerprints, ProofStore,
-};
+use crate::models::conflict::{ActiveGossipState, KnownFingerprints, OwnFingerprints, ProofStore};
 use crate::models::profile::{BundleMetadataStore, UserProfile, VoucherStore};
 
 // ALL STRUCT DEFINITIONS WERE MOVED TO src/wallet/types.rs.
@@ -54,8 +52,6 @@ pub struct Wallet {
     pub proof_store: ProofStore,
     /// Active gossip state for 30/70 KISS-Gossip protocol.
     pub active_gossip: ActiveGossipState,
-    /// Intelligent Layer-1 routing memory (corridor reinforcement, lazy decay, LRU).
-    pub routing_memory: crate::wallet::routing_memory::RoutingMemoryStore,
     /// Unique ID of the local device for clone protection.
     pub local_instance_id: String,
     /// In-RAM events that have not yet been persistently flushed to disk.
@@ -67,18 +63,12 @@ pub struct Wallet {
 }
 
 impl Wallet {
-    // METHODS FOR lifecycle.rs WERE MOVED
-    // - new_from_mnemonic
-    // - load
-    // - save
-    // - reset_password
-    // - create_new_voucher
-
-    // METHODS FOR transaction_handler.rs WERE MOVED
-    // - create_and_encrypt_transaction_bundle
-    // - process_encrypted_transaction_bundle
-    // - _execute_single_transfer
-    // - execute_multi_transfer_and_bundle
+    // Wallet methods are organized across focused submodules:
+    // - `lifecycle`: wallet creation, loading, persistence, password changes, voucher creation
+    // - `transactions`: transfer execution, bundle processing, guarantor claims, detached signatures
+    // - `reconciliation`: Tier-2 Sync Lock state and historical hop reconciliation
+    // - `conflicts`: double-spend proof storage, offline conflict resolution, 30/70 gossip
+    // - `queries`: read-only balance, summary, and search helpers
 }
 
 mod l2_intents;

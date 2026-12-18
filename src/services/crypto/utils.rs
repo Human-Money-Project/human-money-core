@@ -7,15 +7,15 @@
 use crate::services::mnemonic::{MnemonicLanguage, MnemonicProcessor};
 
 // Symmetric encryption and hashes
-use sha2::{Digest as _, Sha512};
-use ed25519_dalek::{
-    Signature, Signer, SigningKey, VerifyingKey as EdPublicKey,
-};
-use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
-use curve25519_dalek::scalar::Scalar;
-use curve25519_dalek::constants::ED25519_BASEPOINT_POINT;
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::{Engine as _, engine::general_purpose};
+use curve25519_dalek::constants::ED25519_BASEPOINT_POINT;
+use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
+use curve25519_dalek::scalar::Scalar;
+use curve25519_dalek::traits::IsIdentity;
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey as EdPublicKey};
+use sha2::{Digest as _, Sha512};
+use zeroize::Zeroizing;
 
 use crate::error::VoucherCoreError;
 
@@ -89,13 +89,13 @@ pub fn derive_argon2_id(password: &[u8], salt: &[u8]) -> Result<String, VoucherC
         .map_err(|e| VoucherCoreError::Crypto(format!("Invalid Argon2 parameters: {}", e)))?;
 
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-    let mut output = [0u8; 32];
+    let mut output = Zeroizing::new([0u8; 32]);
 
     argon2
-        .hash_password_into(password, salt, &mut output)
+        .hash_password_into(password, salt, &mut *output)
         .map_err(|e| VoucherCoreError::Crypto(format!("Argon2 derivation failed: {}", e)))?;
 
-    Ok(bs58::encode(output).into_string())
+    Ok(bs58::encode(&*output).into_string())
 }
 
 /// Computes a SHA3-256 hash of multiple inputs concatenated and returns it as a base58-encoded string.
@@ -136,14 +136,21 @@ pub fn get_short_hash_from_user_id(user_id: &str) -> [u8; 4] {
 }
 
 /// Converts an Ed25519 public key into an EdwardsPoint on the curve.
-/// This is required to use the ID in the trap equation ($V = m \cdot U + ID$).
+/// Rejects identity and non-torsion-free (small-order / mixed-torsion) points fail-closed.
+/// This is required to use the ID in the trap equation ($V = m \cdot U + ID$) and stealth blinding.
 pub fn ed25519_pk_to_curve_point(ed_pub: &EdPublicKey) -> Result<EdwardsPoint, VoucherCoreError> {
-    CompressedEdwardsY::from_slice(ed_pub.as_bytes())
+    let point = CompressedEdwardsY::from_slice(ed_pub.as_bytes())
         .map_err(|_| VoucherCoreError::Crypto("Invalid Ed25519 public key bytes".to_string()))?
         .decompress()
         .ok_or_else(|| {
             VoucherCoreError::Crypto("Failed to decompress Ed25519 public key point".to_string())
-        })
+        })?;
+    if point.is_identity() || !point.is_torsion_free() {
+        return Err(VoucherCoreError::Crypto(
+            "Ed25519 public key is not a prime-order curve point".to_string(),
+        ));
+    }
+    Ok(point)
 }
 
 /// Signs a message with an Ed25519 signing key.
@@ -162,20 +169,21 @@ pub fn sign_ed25519(signing_key: &(impl Signer<Signature> + ?Sized), message: &[
 
 /// Signs a message with an Ed25519 secret scalar and public point using standard RFC 8032 equations.
 ///
-/// Uses deterministic nonce derivation via `SST_DOMAIN_STEALTH_NONCE`.
+/// Uses deterministic nonce derivation via `SST_DOMAIN_STEALTH_NONCE`, binding `public_point`
+/// into the nonce derivation to prevent public-key substitution secret-scalar extraction.
 /// The resulting signature verifies strictly against `public_point` with any RFC 8032 Ed25519 verifier.
 pub fn sign_ed25519_scalar(
     secret_scalar: &Scalar,
     public_point: &EdwardsPoint,
     message: &[u8],
 ) -> Signature {
-    let r = crate::services::trap_manager::sst_scalar(
-        crate::services::trap_manager::SST_DOMAIN_STEALTH_NONCE,
-        &[secret_scalar.as_bytes(), message],
-    );
-    let r_point = r * ED25519_BASEPOINT_POINT;
-    let r_bytes = r_point.compress().to_bytes();
     let p_bytes = public_point.compress().to_bytes();
+    let r = Zeroizing::new(crate::services::trap_manager::sst_scalar(
+        crate::services::trap_manager::SST_DOMAIN_STEALTH_NONCE,
+        &[secret_scalar.as_bytes(), &p_bytes, message],
+    ));
+    let r_point = *r * ED25519_BASEPOINT_POINT;
+    let r_bytes = r_point.compress().to_bytes();
 
     let mut hasher = Sha512::new();
     hasher.update(r_bytes);
@@ -183,7 +191,7 @@ pub fn sign_ed25519_scalar(
     hasher.update(message);
     let k = Scalar::from_hash(hasher);
 
-    let s = r + k * secret_scalar;
+    let s = *r + k * secret_scalar;
     Signature::from_components(r_bytes, s.to_bytes())
 }
 
@@ -228,14 +236,16 @@ pub fn decode_base64(encoded_data: &str) -> Result<Vec<u8>, VoucherCoreError> {
 
 /// Derives the secret scalar corresponding to the public key point from an Ed25519 `SigningKey`.
 pub fn get_secret_scalar(signing_key: &SigningKey) -> curve25519_dalek::scalar::Scalar {
+    let sk_bytes = Zeroizing::new(signing_key.to_bytes());
     let mut hasher = Sha512::new();
-    hasher.update(signing_key.to_bytes());
-    let hash = hasher.finalize();
-    let mut scalar_bytes: [u8; 32] = hash[..32].try_into().unwrap();
+    hasher.update(sk_bytes.as_slice());
+    let hash: Zeroizing<[u8; 64]> = Zeroizing::new(hasher.finalize().into());
+    let mut scalar_bytes = Zeroizing::new([0u8; 32]);
+    scalar_bytes.copy_from_slice(&hash[..32]);
     scalar_bytes[0] &= 248;
     scalar_bytes[31] &= 127;
     scalar_bytes[31] |= 64;
-    curve25519_dalek::scalar::Scalar::from_bytes_mod_order(scalar_bytes)
+    curve25519_dalek::scalar::Scalar::from_bytes_mod_order(*scalar_bytes)
 }
 
 /// Computes the double-spend tag `ds_tag = H(prev_hash || sender_ephemeral_pub)`.
@@ -252,12 +262,20 @@ pub fn get_secret_scalar(signing_key: &SigningKey) -> curve25519_dalek::scalar::
 /// # Errors
 /// Returns `VoucherCoreError::Crypto` if either input is not valid Base58.
 pub fn get_ds_tag(prev_hash: &str, sender_ephemeral_pub: &str) -> Result<String, VoucherCoreError> {
+    const MAX_DS_TAG_INPUT_B58_LEN: usize = 128;
+    if prev_hash.len() > MAX_DS_TAG_INPUT_B58_LEN
+        || sender_ephemeral_pub.len() > MAX_DS_TAG_INPUT_B58_LEN
+    {
+        return Err(VoucherCoreError::Crypto(
+            "Input exceeds maximum Base58 length for ds_tag".to_string(),
+        ));
+    }
     let prev_hash_bytes = bs58::decode(prev_hash)
         .into_vec()
         .map_err(|e| VoucherCoreError::Crypto(format!("Invalid Base58 for prev_hash: {}", e)))?;
-    let ephem_pub_bytes = bs58::decode(sender_ephemeral_pub)
-        .into_vec()
-        .map_err(|e| VoucherCoreError::Crypto(format!("Invalid Base58 for sender_ephemeral_pub: {}", e)))?;
+    let ephem_pub_bytes = bs58::decode(sender_ephemeral_pub).into_vec().map_err(|e| {
+        VoucherCoreError::Crypto(format!("Invalid Base58 for sender_ephemeral_pub: {}", e))
+    })?;
     Ok(get_hash_from_slices(&[&prev_hash_bytes, &ephem_pub_bytes]))
 }
 
@@ -272,15 +290,18 @@ pub fn hash_to_curve(data: &[u8]) -> EdwardsPoint {
 /// Rejects inputs whose Base58 length exceeds `N*2+10` before allocating,
 /// then validates that the decoded payload is exactly `N` bytes.
 /// Errors preserve the `InvalidHashFormat` taxonomy (no flattening).
-pub fn decode_bs58_fixed<const N: usize>(s: &str, field_name: &str) -> Result<[u8; N], VoucherCoreError> {
+pub fn decode_bs58_fixed<const N: usize>(
+    s: &str,
+    field_name: &str,
+) -> Result<[u8; N], VoucherCoreError> {
     if s.len() > N * 2 + 10 {
         return Err(VoucherCoreError::InvalidHashFormat(format!(
             "{field_name} string exceeds maximum Base58 length for {N} bytes"
         )));
     }
-    let bytes = bs58::decode(s)
-        .into_vec()
-        .map_err(|e| VoucherCoreError::InvalidHashFormat(format!("Invalid base58 for {field_name}: {e}")))?;
+    let bytes = bs58::decode(s).into_vec().map_err(|e| {
+        VoucherCoreError::InvalidHashFormat(format!("Invalid base58 for {field_name}: {e}"))
+    })?;
     let len = bytes.len();
     bytes.try_into().map_err(|_| {
         VoucherCoreError::InvalidHashFormat(format!("{field_name} must be {N} bytes, got {len}"))
@@ -309,7 +330,8 @@ mod tests {
     fn test_decode_bs58_fixed_64_bytes_ok() {
         let raw = [9u8; 64];
         let encoded = bs58::encode(&raw).into_string();
-        let decoded = decode_bs58_fixed::<64>(&encoded, "layer2_signature").expect("valid 64 bytes");
+        let decoded =
+            decode_bs58_fixed::<64>(&encoded, "layer2_signature").expect("valid 64 bytes");
         assert_eq!(decoded, raw);
     }
 
@@ -318,7 +340,9 @@ mod tests {
         // '0', 'O', 'I', 'l' are not in the Bitcoin Base58 alphabet
         let err = decode_bs58_fixed::<32>("0OIl", "t_id").unwrap_err();
         match err {
-            VoucherCoreError::InvalidHashFormat(msg) => assert!(msg.contains("Invalid base58 for t_id")),
+            VoucherCoreError::InvalidHashFormat(msg) => {
+                assert!(msg.contains("Invalid base58 for t_id"))
+            }
             other => panic!("unexpected error variant: {other:?}"),
         }
     }
@@ -330,7 +354,9 @@ mod tests {
         let encoded = bs58::encode(&raw).into_string();
         let err = decode_bs58_fixed::<32>(&encoded, "t_id").unwrap_err();
         match err {
-            VoucherCoreError::InvalidHashFormat(msg) => assert!(msg.contains("must be 32 bytes, got 16")),
+            VoucherCoreError::InvalidHashFormat(msg) => {
+                assert!(msg.contains("must be 32 bytes, got 16"))
+            }
             other => panic!("unexpected error variant: {other:?}"),
         }
     }

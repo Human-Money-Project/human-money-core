@@ -1,16 +1,23 @@
-//! Durable exact-byte send intents. No transport or outcome guess can free an
-//! uncertain output; matching retained originals are observations, not clearance.
+//! Durable exact-byte Sync Lock send intents & mandatory `1..=N` completion (`CORE-020`).
 use super::{AppService, TransactionOutcome};
-use crate::{Error, models::layer2_api::L2LockRequest};
-use serde::Deserialize;
+use crate::{
+    Error,
+    models::layer2_api::{
+        LockEntry, LockPubKey, LockReceipt, LockReceiptKind, ServerEntry, SyncLockBatchRequest,
+    },
+    services::l2_gateway,
+};
+use humoco_proto::{EquivocationProof, derive_bucket, derive_slot};
+use std::collections::{HashMap, HashSet};
 
 pub use crate::models::l2_intent::{IntentTerminalResolution, L2SendIntent};
-use rand_core::RngCore;
+
 fn invalid(reason: &str) -> Error {
     Error::Validation(crate::error::ValidationError::SecurityViolation(
         reason.into(),
     ))
 }
+
 fn terminal_resolved_at(resolution: &IntentTerminalResolution) -> u64 {
     match resolution {
         IntentTerminalResolution::Confirmed { resolved_at_ms }
@@ -18,31 +25,32 @@ fn terminal_resolved_at(resolution: &IntentTerminalResolution) -> u64 {
         | IntentTerminalResolution::Expired { resolved_at_ms } => *resolved_at_ms,
     }
 }
+
 impl AppService {
-    /// Authenticates, reloads and durably commits exact bytes BEFORE a host may
-    /// begin HTTP. An existing intent is returned unchanged even after timeout.
+    /// Authenticates, reloads, and durably commits exact `LockEntry` bytes BEFORE any HTTP.
     pub fn prepare_l2_send_intent(
         &mut self,
         local_id: &str,
-        network: u8,
+        pow_base_bits: u32,
         password: Option<&str>,
     ) -> Result<L2SendIntent, Error> {
+        self.require_access_mode(crate::storage::AccessMode::DailyPay, password)?;
         self.with_transactional_mut(password, |wallet, _, _, _| {
-            let result = if let Some(intent) = wallet.profile.l2_send_intents.get(local_id) {
-                if intent.network == network { Ok(intent.clone()) } else { Err(invalid("pending intent network cannot change")) }
-            } else {
-                let voucher = wallet.get_voucher_instance(local_id)
-                    .ok_or_else(|| Error::VoucherNotFound(local_id.into()))
-                    .map(|instance|instance.voucher.clone());
-                voucher.and_then(|voucher|wallet.stage_l2_send_intent(local_id,&voucher,network))
-            };
-            match result {
+            if let Some(intent) = wallet.profile.l2_send_intents.get(local_id) {
+                return TransactionOutcome::Abort(intent.clone());
+            }
+            let voucher = wallet
+                .get_voucher_instance(local_id)
+                .ok_or_else(|| Error::VoucherNotFound(local_id.into()))
+                .map(|instance| instance.voucher.clone());
+            match voucher.and_then(|v| wallet.stage_l2_send_intent(local_id, &v, pow_base_bits)) {
                 Ok(intent) => TransactionOutcome::Commit(intent),
                 Err(error) => TransactionOutcome::Rollback(error),
             }
         })
     }
-    /// Reads committed intent bytes. This method never creates a fresh request.
+
+    /// Reads committed intent bytes. Never creates or re-signs an intent.
     pub fn pending_l2_send_intent(&self, local_id: &str) -> Result<L2SendIntent, Error> {
         self.get_wallet()?
             .profile
@@ -51,7 +59,8 @@ impl AppService {
             .cloned()
             .ok_or_else(|| invalid("pending intent missing"))
     }
-    /// Enumerates every intent whose outcome is still unresolved in a stable order.
+
+    /// Enumerates every intent whose mandatory `1..=N` completion is still unresolved.
     pub fn unresolved_l2_send_intents(&self) -> Result<Vec<L2SendIntent>, Error> {
         let wallet = self.get_wallet()?;
         let mut intents: Vec<L2SendIntent> = wallet
@@ -68,506 +77,404 @@ impl AppService {
         });
         Ok(intents)
     }
-    /// Returns the original lookup target after thirty seconds. A host performs
-    /// the read; Core stays network-free and never synthesizes a new wallet T0.
-    pub fn retained_choice_target(&self, local_id: &str, now_ms: u64) -> Result<String, Error> {
-        let intent = self.pending_l2_send_intent(local_id)?;
-        if now_ms < intent.created_at_ms.saturating_add(30_000) {
-            return Err(invalid("intent reconciliation is not due"));
-        }
-        let request: L2LockRequest = serde_json::from_slice(&intent.request_bytes)?;
-        if request.is_genesis {
-            Ok(bs58::encode(request.transaction_hash).into_string())
-        } else {
-            request
-                .ds_tag
-                .ok_or_else(|| invalid("intent parent missing"))
-        }
+
+    /// Builds exact per-server `SyncLockBatchRequest` payloads (up to `64` entries per packet
+    /// starting at each server's earliest unconfirmed hop) for committee servers not yet
+    /// confirmed at the target slot (or all `N`).
+    pub fn build_intent_committee_requests(
+        &self,
+        local_id: &str,
+        recipient_nonce: &[u8; 32],
+        known_head_receipts: &HashMap<LockPubKey, LockReceipt>,
+        only_missing_servers: bool,
+    ) -> Result<Vec<(ServerEntry, SyncLockBatchRequest)>, Error> {
+        let waves = self.build_intent_committee_request_chunks(
+            local_id,
+            recipient_nonce,
+            known_head_receipts,
+            only_missing_servers,
+        )?;
+        Ok(waves.into_iter().next().unwrap_or_default())
     }
-    /// Validates exact retained original bytes as first-party evidence. This is
-    /// deliberately not an authority/quorum check and does not free the output.
-    pub fn record_retained_choice_observation(
+
+    /// Builds ordered `<= 64`-entry request waves per server covering all remaining unconfirmed
+    /// hops (supports offline chains up to `MAX_PATH_DEPTH + 1 = 257` within PHP packet limits).
+    pub fn build_intent_committee_request_chunks(
+        &self,
+        local_id: &str,
+        recipient_nonce: &[u8; 32],
+        known_head_receipts: &HashMap<LockPubKey, LockReceipt>,
+        only_missing_servers: bool,
+    ) -> Result<Vec<Vec<(ServerEntry, SyncLockBatchRequest)>>, Error> {
+        let intent = self.pending_l2_send_intent(local_id)?;
+        let target_slot = intent
+            .entries
+            .last()
+            .ok_or_else(|| invalid("intent has no LockEntry"))?
+            .slot;
+        let done_pubs: HashSet<LockPubKey> = intent
+            .collected_receipts
+            .iter()
+            .filter(|r| r.kind == LockReceiptKind::FirstWrite && r.slot == target_slot)
+            .map(|r| r.lock_pub)
+            .collect();
+
+        let mut per_server_waves: Vec<Vec<(ServerEntry, SyncLockBatchRequest)>> = Vec::new();
+        let empty_tail_start = intent
+            .entries
+            .len()
+            .saturating_sub(l2_gateway::MAX_SYNC_LOCK_ENTRIES_PER_REQUEST);
+
+        for srv in &intent.manifest.servers {
+            if only_missing_servers && done_pubs.contains(&srv.lock_pub) {
+                continue;
+            }
+            let confirmed_slots: HashSet<[u8; 32]> = intent
+                .collected_receipts
+                .iter()
+                .filter(|r| r.kind == LockReceiptKind::FirstWrite && r.lock_pub == srv.lock_pub)
+                .map(|r| r.slot)
+                .collect();
+            let start = intent
+                .entries
+                .iter()
+                .position(|e| !confirmed_slots.contains(&e.slot))
+                .unwrap_or(empty_tail_start);
+
+            let best_collected_head = intent
+                .collected_receipts
+                .iter()
+                .filter(|r| r.kind == LockReceiptKind::FirstWrite && r.lock_pub == srv.lock_pub)
+                .max_by_key(|r| r.write_seq)
+                .cloned();
+            let best_head = match (known_head_receipts.get(&srv.lock_pub), best_collected_head) {
+                (Some(a), Some(b)) => Some(if a.write_seq >= b.write_seq {
+                    a.clone()
+                } else {
+                    b
+                }),
+                (Some(a), None) => Some(a.clone()),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+
+            let mut srv_waves = Vec::new();
+            for (wave_idx, chunk) in intent.entries[start..]
+                .chunks(l2_gateway::MAX_SYNC_LOCK_ENTRIES_PER_REQUEST)
+                .enumerate()
+            {
+                let req = l2_gateway::build_server_batch_request(
+                    &intent.anchor_id,
+                    &intent.manifest,
+                    srv,
+                    &intent.genesis_tickets,
+                    chunk,
+                    recipient_nonce,
+                    if wave_idx == 0 {
+                        best_head.clone()
+                    } else {
+                        None
+                    },
+                )?;
+                srv_waves.push((srv.clone(), req));
+            }
+            per_server_waves.push(srv_waves);
+        }
+
+        let max_waves = per_server_waves.iter().map(Vec::len).max().unwrap_or(0);
+        let mut grouped = Vec::with_capacity(max_waves);
+        for wave_idx in 0..max_waves {
+            let mut wave_reqs = Vec::new();
+            for srv_waves in &per_server_waves {
+                if let Some(pair) = srv_waves.get(wave_idx) {
+                    wave_reqs.push(pair.clone());
+                }
+            }
+            if !wave_reqs.is_empty() {
+                grouped.push(wave_reqs);
+            }
+        }
+        Ok(grouped)
+    }
+
+    /// Validates incoming committee server receipts for an unresolved `L2SendIntent`, persists
+    /// receipts atomically, detects equivocation, handles `ConflictSeen` (quarantining local state),
+    /// and resolves `Confirmed` strictly after all `N` committee members acknowledge (`1..=N`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_intent_server_receipts(
         &mut self,
         local_id: &str,
-        response: &[u8],
+        expected_nonce: &[u8; 32],
+        receipts: &[LockReceipt],
+        conflicting_entry: Option<&LockEntry>,
+        pow_base_bits: u32,
         now_ms: u64,
         password: Option<&str>,
-    ) -> Result<bool, Error> {
-        if response.len() > 65_536 {
-            return Err(invalid("retained response too large"));
+    ) -> Result<(Option<IntentTerminalResolution>, Option<EquivocationProof>), Error> {
+        self.require_access_mode(crate::storage::AccessMode::ReceiveOnly, password)?;
+        if *expected_nonce == [0u8; 32] {
+            return Err(invalid("expected_nonce must be non-zero"));
         }
-        #[derive(Deserialize)]
-        struct Retained {
-            found: bool,
-            #[serde(default)]
-            network: u8,
-            #[serde(default)]
-            lookup_tag: String,
-            #[serde(default)]
-            child: String,
-            #[serde(default)]
-            node_pubkey: String,
-            #[serde(default)]
-            purpose: String,
-            #[serde(default)]
-            version: u8,
-            #[serde(default)]
-            final_approval: Option<String>,
-            #[serde(default)]
-            provisional_approval: Option<String>,
-        }
-        let value: Retained = serde_json::from_slice(response)?;
-        if !value.found {
-            return Ok(false);
-        }
-        let intent = self.pending_l2_send_intent(local_id)?;
-        let tag = self.retained_choice_target(local_id, now_ms)?;
-        let request: L2LockRequest = serde_json::from_slice(&intent.request_bytes)?;
-        if value.network != intent.network
-            || value.lookup_tag != tag
-            || value.child != hex::encode(request.transaction_hash)
-            || value.purpose != "original_approval"
-            || value.version != 1
-            || now_ms >= intent.root_valid_until_ms
-        {
-            return Err(invalid("retained context mismatch"));
-        }
-        let (status, raw) = if let Some(raw) = value.final_approval {
-            (1, raw)
-        } else if let Some(raw) = value.provisional_approval {
-            (0, raw)
-        } else {
-            return Err(invalid("retained original missing"));
-        };
-        let bytes = hex::decode(raw).map_err(|_| invalid("invalid retained bytes"))?;
-        let approval: crate::models::layer2_api::AttestationDto =
-            bincode::deserialize(&bytes).map_err(|_| invalid("invalid retained approval"))?;
-        let parent = *blake3::hash(tag.as_bytes()).as_bytes();
-        if approval.node_pubkey != value.node_pubkey
-            || approval.lock_id != value.child
-            || approval.parent_lock != hex::encode(parent)
-            || approval.shard_id != intent.shard_id
-        {
-            return Err(invalid("retained approval transplant"));
-        }
-        let key = approval
-            .node_pubkey_bytes()
-            .ok_or_else(|| invalid("retained signer missing"))?;
-        let sig: [u8; 64] = hex::decode(&approval.signature)
-            .map_err(|_| invalid("retained signature malformed"))?
-            .try_into()
-            .map_err(|_| invalid("retained signature malformed"))?;
-        let digest = humoco_proto::live::original_approval_digest(
-            intent.network,
-            intent.shard_id,
-            status,
-            &parent,
-            &request.transaction_hash,
-        )
-        .map_err(invalid)?;
-        ed25519_dalek::VerifyingKey::from_bytes(&key)
-            .map_err(|_| invalid("retained key malformed"))?
-            .verify_strict(&digest, &ed25519_dalek::Signature::from_bytes(&sig))
-            .map_err(|_| invalid("retained signature invalid"))?;
-        self.with_transactional_mut(password, |wallet, _, _, _| {
-            let Some(current) = wallet.profile.l2_send_intents.get_mut(local_id) else {
+        self.with_transactional_mut(password, |wallet, identity, _, _| {
+            let Some(intent_snapshot) = wallet.profile.l2_send_intents.get(local_id).cloned()
+            else {
                 return TransactionOutcome::Rollback(invalid("intent disappeared"));
             };
-            if current.request_bytes != intent.request_bytes || current.network != intent.network {
-                return TransactionOutcome::Rollback(invalid(
-                    "intent changed during reconciliation",
-                ));
+            if intent_snapshot.terminal_resolution.is_some() {
+                return TransactionOutcome::Abort((intent_snapshot.terminal_resolution, None));
             }
-            current.retained_original_observed = true;
-            TransactionOutcome::Commit(true)
-        })
-    }
-
-    /// Initiates authenticated live-state quorum reconciliation for a pending intent.
-    /// Available 30 seconds after intent creation, binds an unpredictable fresh challenge,
-    /// and derives the required committee from the wallet's regional mesh policy.
-    pub fn begin_intent_reconciliation(
-        &mut self,
-        local_id: &str,
-        views: &[humoco_proto::mesh::RegionalMeshView],
-        now_ms: u64,
-        password: Option<&str>,
-    ) -> Result<humoco_proto::live::LiveStateContext, Error> {
-        let intent = self.pending_l2_send_intent(local_id)?;
-        if intent.terminal_resolution.is_some() {
-            return Err(invalid("intent already terminally resolved"));
-        }
-        if now_ms < intent.created_at_ms.saturating_add(30_000) {
-            return Err(invalid("intent reconciliation is not due"));
-        }
-        if now_ms >= intent.root_valid_until_ms {
-            return Err(invalid("intent root expired"));
-        }
-        let request: L2LockRequest = serde_json::from_slice(&intent.request_bytes)?;
-        let tag = if request.is_genesis {
-            bs58::encode(request.transaction_hash).into_string()
-        } else {
-            request.ds_tag.clone().ok_or_else(|| invalid("intent parent missing"))?
-        };
-        let parent = *blake3::hash(tag.as_bytes()).as_bytes();
-        let entry = crate::models::layer2_api::L2LockEntry::from(&request);
-        let state_digest = *blake3::hash(&serde_json::to_vec(&entry)?).as_bytes();
-
-        self.with_transactional_mut(password, |wallet, _, _, _| {
-            let policy = match wallet.profile.l2_regional_mesh_policy.as_ref() {
-                Some(p) => p,
-                None => return TransactionOutcome::Rollback(invalid("reconciliation authority missing")),
-            };
-            let committee = match humoco_proto::mesh::regional_committee(policy, views, intent.shard_id, now_ms) {
+            let committee = match intent_snapshot.manifest.committee() {
                 Ok(c) => c,
                 Err(e) => return TransactionOutcome::Rollback(invalid(e)),
             };
-            let committee_arr: Option<[[u8; 32]; 20]> = committee.clone().try_into().ok();
-            let current = match wallet.profile.l2_send_intents.get_mut(local_id) {
-                Some(c) => c,
-                None => return TransactionOutcome::Rollback(invalid("intent disappeared")),
+            let target_entry = match intent_snapshot.entries.last() {
+                Some(e) => e.clone(),
+                None => return TransactionOutcome::Rollback(invalid("intent missing LockEntry")),
             };
-            if current.terminal_resolution.is_some() {
-                return TransactionOutcome::Rollback(invalid("intent already terminally resolved"));
-            }
-            if current.request_bytes != intent.request_bytes || current.network != intent.network {
-                return TransactionOutcome::Rollback(invalid("intent changed during reconciliation"));
-            }
+            let target_child_b58 = bs58::encode(target_entry.child_lock).into_string();
+            let resolved_inst_opt = wallet
+                .voucher_store
+                .vouchers
+                .get(local_id)
+                .or_else(|| {
+                    intent_snapshot
+                        .created_change_local_id
+                        .as_deref()
+                        .and_then(|cid| wallet.voucher_store.vouchers.get(cid))
+                })
+                .or_else(|| {
+                    wallet.voucher_store.vouchers.values().find(|v| {
+                        v.voucher
+                            .transactions
+                            .last()
+                            .is_some_and(|t| t.t_id == target_child_b58)
+                    })
+                })
+                .cloned();
 
-            let mut mutated = false;
-            let nonce = if let (Some(ch), Some(exp)) = (current.stored_challenge, current.challenge_expires_at_ms) {
-                if now_ms < exp && now_ms < intent.root_valid_until_ms {
-                    if current.stored_committee != committee_arr {
-                        current.stored_committee = committee_arr;
-                        mutated = true;
-                    }
-                    ch
-                } else {
-                    let mut fresh = [0u8; 32];
-                    if rand_core::OsRng.try_fill_bytes(&mut fresh).is_err() || fresh == [0u8; 32] {
-                        return TransactionOutcome::Rollback(invalid("reconciliation entropy unavailable"));
-                    }
-                    current.stored_challenge = Some(fresh);
-                    current.challenge_expires_at_ms = Some(now_ms.saturating_add(30_000));
-                    current.stored_committee = committee_arr;
-                    mutated = true;
-                    fresh
-                }
-            } else {
-                let mut fresh = [0u8; 32];
-                if rand_core::OsRng.try_fill_bytes(&mut fresh).is_err() || fresh == [0u8; 32] {
-                    return TransactionOutcome::Rollback(invalid("reconciliation entropy unavailable"));
-                }
-                current.stored_challenge = Some(fresh);
-                current.challenge_expires_at_ms = Some(now_ms.saturating_add(30_000));
-                current.stored_committee = committee_arr;
-                mutated = true;
-                fresh
-            };
+            let mut valid_incoming = Vec::new();
+            let mut conflict_receipt: Option<LockReceipt> = None;
 
-            let context = humoco_proto::live::LiveStateContext {
-                version: 1,
-                network: intent.network,
-                shard_id: intent.shard_id,
-                voucher_id: request.layer2_voucher_id.clone(),
-                lookup_tag: tag.clone(),
-                parent_lock: parent,
-                child_lock: request.transaction_hash,
-                root_valid_until: intent.root_valid_until_ms,
-                state_digest,
-                recipient_nonce: nonce,
-                committee,
-            };
-
-            if mutated {
-                TransactionOutcome::Commit(context)
-            } else {
-                TransactionOutcome::Abort(context)
-            }
-        })
-    }
-
-    /// Verifies current live-state quorum proof against the stored fresh challenge and
-    /// the intent's context. Terminally resolves the intent as Confirmed upon valid 14/20 quorum.
-    pub fn complete_intent_reconciliation(
-        &mut self,
-        local_id: &str,
-        proof: &humoco_proto::live::LiveStateProof,
-        views: &[humoco_proto::mesh::RegionalMeshView],
-        now_ms: u64,
-        password: Option<&str>,
-    ) -> Result<IntentTerminalResolution, Error> {
-        self.with_transactional_mut(password, |wallet, _, _, _| {
-            let (stored_nonce, challenge_expires_at, request_bytes, network, shard_id, root_valid_until_ms, change_id_opt, tx_t_id_opt) = {
-                let Some(intent) = wallet.profile.l2_send_intents.get(local_id) else {
-                    return TransactionOutcome::Rollback(invalid("intent disappeared"));
+            for r in receipts {
+                let Some(matched_entry) = intent_snapshot.entries.iter().find(|e| e.slot == r.slot)
+                else {
+                    return TransactionOutcome::Rollback(invalid(
+                        "receipt failed strict Sync Lock verification",
+                    ));
                 };
-                if let Some(res) = &intent.terminal_resolution {
-                    return TransactionOutcome::Abort(res.clone());
-                }
-                let stored_nonce = match intent.stored_challenge {
-                    Some(n) => n,
-                    None => return TransactionOutcome::Rollback(invalid("stored reconciliation challenge missing")),
-                };
-                let tx_t_id_opt = serde_json::from_slice::<crate::models::voucher::Transaction>(&intent.transaction_bytes)
-                    .ok()
-                    .map(|tx| tx.t_id);
-                (
-                    stored_nonce,
-                    intent.challenge_expires_at_ms,
-                    intent.request_bytes.clone(),
-                    intent.network,
-                    intent.shard_id,
-                    intent.root_valid_until_ms,
-                    intent.created_change_local_id.clone(),
-                    tx_t_id_opt,
-                )
-            };
-
-            if let Some(exp) = challenge_expires_at {
-                if now_ms >= exp {
-                    return TransactionOutcome::Rollback(invalid("reconciliation challenge expired"));
-                }
-            }
-            if proof.context.recipient_nonce != stored_nonce {
-                return TransactionOutcome::Rollback(invalid("reconciliation challenge mismatch"));
-            }
-            let request: L2LockRequest = match serde_json::from_slice(&request_bytes) {
-                Ok(r) => r,
-                Err(e) => return TransactionOutcome::Rollback(invalid(&e.to_string())),
-            };
-            let tag = if request.is_genesis {
-                bs58::encode(request.transaction_hash).into_string()
-            } else {
-                match &request.ds_tag {
-                    Some(t) => t.clone(),
-                    None => return TransactionOutcome::Rollback(invalid("intent parent missing")),
-                }
-            };
-            let parent = *blake3::hash(tag.as_bytes()).as_bytes();
-            let entry = crate::models::layer2_api::L2LockEntry::from(&request);
-            let state_digest = match serde_json::to_vec(&entry) {
-                Ok(bytes) => *blake3::hash(&bytes).as_bytes(),
-                Err(e) => return TransactionOutcome::Rollback(invalid(&e.to_string())),
-            };
-            let policy = match wallet.profile.l2_regional_mesh_policy.as_ref() {
-                Some(p) => p,
-                None => return TransactionOutcome::Rollback(invalid("reconciliation authority missing")),
-            };
-            let committee = match humoco_proto::mesh::regional_committee(policy, views, shard_id, now_ms) {
-                Ok(c) => c,
-                Err(e) => return TransactionOutcome::Rollback(invalid(e)),
-            };
-            let expected_context = humoco_proto::live::LiveStateContext {
-                version: 1,
-                network,
-                shard_id,
-                voucher_id: request.layer2_voucher_id,
-                lookup_tag: tag,
-                parent_lock: parent,
-                child_lock: request.transaction_hash,
-                root_valid_until: root_valid_until_ms,
-                state_digest,
-                recipient_nonce: stored_nonce,
-                committee,
-            };
-
-            if proof.context.child_lock == [0u8; 32] {
-                return TransactionOutcome::Rollback(invalid("parent slot is unoccupied on Layer 2; retry original intent"));
-            }
-
-            let res = if proof.context.child_lock == request.transaction_hash {
-                if let Err(e) = humoco_proto::live::verify_live_state_proof(proof, &expected_context) {
-                    if now_ms >= root_valid_until_ms {
-                        IntentTerminalResolution::Expired { resolved_at_ms: now_ms }
-                    } else {
-                        return TransactionOutcome::Rollback(invalid(e));
-                    }
-                } else {
-                    IntentTerminalResolution::Confirmed { resolved_at_ms: now_ms }
-                }
-            } else {
-                let expected_conflict_context = humoco_proto::live::LiveStateContext {
-                    child_lock: proof.context.child_lock,
-                    state_digest: proof.context.state_digest,
-                    ..expected_context
-                };
-                if let Err(e) = humoco_proto::live::verify_live_state_proof(proof, &expected_conflict_context) {
-                    if now_ms >= root_valid_until_ms {
-                        IntentTerminalResolution::Expired { resolved_at_ms: now_ms }
-                    } else {
-                        return TransactionOutcome::Rollback(invalid(e));
-                    }
-                } else {
-                    let reason = format!(
-                        "Parent L2 send intent conflicted: observed child {}",
-                        hex::encode(proof.context.child_lock)
-                    );
-
-                    if let Some(ref change_id) = change_id_opt {
-                        if wallet.voucher_store.vouchers.contains_key(change_id) {
-                            wallet.update_voucher_status(
-                                change_id,
-                                crate::wallet::instance::VoucherStatus::Quarantined {
-                                    reason: reason.clone(),
-                                },
-                            );
-                        }
-                    }
-                    if let Some(ref tx_id) = tx_t_id_opt {
-                        let matching_ids: Vec<String> = wallet
-                            .voucher_store
-                            .vouchers
-                            .iter()
-                            .filter(|(_, inst)| {
-                                inst.voucher.transactions.last().map(|t| &t.t_id) == Some(tx_id)
-                            })
-                            .map(|(id, _)| id.clone())
-                            .collect();
-                        for mid in matching_ids {
-                            wallet.update_voucher_status(
-                                &mid,
-                                crate::wallet::instance::VoucherStatus::Quarantined {
-                                    reason: reason.clone(),
-                                },
-                            );
-                        }
-                    }
-                    IntentTerminalResolution::Conflicted {
-                        resolved_at_ms: now_ms,
-                        observed_child: hex::encode(proof.context.child_lock),
-                    }
-                }
-            };
-            if let Some(intent) = wallet.profile.l2_send_intents.get_mut(local_id) {
-                intent.terminal_resolution = Some(res.clone());
-                intent.stored_challenge = None;
-                intent.challenge_expires_at_ms = None;
-                if matches!(res, IntentTerminalResolution::Conflicted { .. }) {
-                    intent.retained_original_observed = false;
-                }
-            }
-            TransactionOutcome::Commit(res)
-        })
-    }
-
-    /// Records a quorum-proven conflicting child spend for the intent's parent lock.
-    /// Delegates verification to reconciliation and requires a Conflicted outcome.
-    pub fn record_intent_conflict(
-        &mut self,
-        local_id: &str,
-        proof: &humoco_proto::live::LiveStateProof,
-        views: &[humoco_proto::mesh::RegionalMeshView],
-        now_ms: u64,
-        password: Option<&str>,
-    ) -> Result<IntentTerminalResolution, Error> {
-        let resolution =
-            self.complete_intent_reconciliation(local_id, proof, views, now_ms, password)?;
-        match resolution {
-            IntentTerminalResolution::Conflicted { .. } => Ok(resolution),
-            _ => Err(invalid("proof did not establish a conflicting choice")),
-        }
-    }
-
-    /// Verifies a 14/20 unoccupied live proof from shard custodians.
-    ///
-    /// If valid, the slot is confirmed still unoccupied on Layer 2:
-    /// clears the stored challenge so the host supervisor can safely re-dispatch the intent,
-    /// leaving terminal_resolution = None, and returns Ok(true).
-    /// If the proof is Occupied, returns Ok(false).
-    pub fn verify_intent_unoccupied_for_retry(
-        &mut self,
-        local_id: &str,
-        proof: &humoco_proto::live::LiveStateProof,
-        views: &[humoco_proto::mesh::RegionalMeshView],
-        now_ms: u64,
-        password: Option<&str>,
-    ) -> Result<bool, Error> {
-        if proof.occupancy != humoco_proto::live::LiveSlotOccupancy::Unoccupied {
-            return Ok(false);
-        }
-        self.with_transactional_mut(password, |wallet, _, _, _| {
-            let (stored_nonce, challenge_expires_at, request_bytes, network, shard_id) = {
-                let Some(intent) = wallet.profile.l2_send_intents.get(local_id) else {
-                    return TransactionOutcome::Rollback(invalid("intent disappeared"));
-                };
-                if intent.terminal_resolution.is_some() {
-                    return TransactionOutcome::Abort(false);
-                }
-                let stored_nonce = match intent.stored_challenge {
-                    Some(n) => n,
-                    None => {
-                        return TransactionOutcome::Rollback(invalid(
-                            "stored reconciliation challenge missing",
-                        ))
-                    }
-                };
-                (
-                    stored_nonce,
-                    intent.challenge_expires_at_ms,
-                    intent.request_bytes.clone(),
-                    intent.network,
-                    intent.shard_id,
-                )
-            };
-
-            if let Some(exp) = challenge_expires_at {
-                if now_ms >= exp {
-                    return TransactionOutcome::Rollback(invalid("reconciliation challenge expired"));
-                }
-            }
-            if proof.context.recipient_nonce != stored_nonce {
-                return TransactionOutcome::Rollback(invalid("reconciliation challenge mismatch"));
-            }
-            let request: L2LockRequest = match serde_json::from_slice(&request_bytes) {
-                Ok(r) => r,
-                Err(e) => return TransactionOutcome::Rollback(invalid(&e.to_string())),
-            };
-            let tag = if request.is_genesis {
-                bs58::encode(request.transaction_hash).into_string()
-            } else {
-                match &request.ds_tag {
-                    Some(t) => t.clone(),
-                    None => return TransactionOutcome::Rollback(invalid("intent parent missing")),
-                }
-            };
-            let parent = *blake3::hash(tag.as_bytes()).as_bytes();
-            let policy = match wallet.profile.l2_regional_mesh_policy.as_ref() {
-                Some(p) => p,
-                None => {
-                    return TransactionOutcome::Rollback(invalid("reconciliation authority missing"))
-                }
-            };
-            let committee =
-                match humoco_proto::mesh::regional_committee(policy, views, shard_id, now_ms) {
-                    Ok(c) => c,
+                let matched_entry_hash = match matched_entry.entry_hash() {
+                    Ok(h) => h,
                     Err(e) => return TransactionOutcome::Rollback(invalid(e)),
                 };
-            let expected_context = humoco_proto::live::LiveStateContext {
-                version: 1,
-                network,
-                shard_id,
-                voucher_id: request.layer2_voucher_id,
-                lookup_tag: tag,
-                parent_lock: parent,
-                child_lock: [0u8; 32],
-                root_valid_until: 0,
-                state_digest: [0u8; 32],
-                recipient_nonce: stored_nonce,
-                committee,
+                if !committee.contains(&r.lock_pub)
+                    || r.bucket != derive_bucket(&intent_snapshot.anchor_id, &r.lock_pub)
+                    || r.recipient_nonce != *expected_nonce
+                    || r.write_seq == 0
+                    || r.retain_until_quarter != intent_snapshot.manifest.retain_until_quarter
+                    || !r.verify_signature()
+                {
+                    return TransactionOutcome::Rollback(invalid(
+                        "receipt failed strict Sync Lock verification",
+                    ));
+                }
+                if r.kind == LockReceiptKind::ConflictSeen
+                    || r.child_lock != matched_entry.child_lock
+                    || (r.kind == LockReceiptKind::FirstWrite && r.entry_hash != matched_entry_hash)
+                {
+                    conflict_receipt = Some(r.clone());
+                }
+                valid_incoming.push(r.clone());
+            }
+
+            let mut combined = intent_snapshot.collected_receipts.clone();
+            combined.extend(valid_incoming);
+
+            if let Some(equiv_proof) = l2_gateway::detect_equivocation(&combined) {
+                let observed_child = bs58::encode(&equiv_proof.receipt_b.child_lock).into_string();
+                let res = IntentTerminalResolution::Conflicted {
+                    resolved_at_ms: now_ms,
+                    observed_child: observed_child.clone(),
+                };
+                if let Some(intent_mut) = wallet.profile.l2_send_intents.get_mut(local_id) {
+                    intent_mut.collected_receipts = combined;
+                    intent_mut.terminal_resolution = Some(res.clone());
+                }
+                let q_reason = format!(
+                    "Sync Lock equivocation observed conflicting lock {}",
+                    observed_child
+                );
+                if wallet.voucher_store.vouchers.contains_key(local_id) {
+                    wallet.update_voucher_status(
+                        local_id,
+                        crate::wallet::instance::VoucherStatus::Quarantined {
+                            reason: q_reason.clone(),
+                        },
+                    );
+                }
+                if let Some(inst) = &resolved_inst_opt
+                    && wallet
+                        .voucher_store
+                        .vouchers
+                        .contains_key(&inst.local_instance_id)
+                    && inst.local_instance_id != local_id
+                {
+                    wallet.update_voucher_status(
+                        &inst.local_instance_id,
+                        crate::wallet::instance::VoucherStatus::Quarantined { reason: q_reason },
+                    );
+                }
+                if let Some(change_id) = &intent_snapshot.created_change_local_id
+                    && wallet.voucher_store.vouchers.contains_key(change_id)
+                {
+                    wallet.update_voucher_status(
+                        change_id,
+                        crate::wallet::instance::VoucherStatus::Quarantined {
+                            reason: "Parent split branch conflicted via Sync Lock equivocation"
+                                .to_string(),
+                        },
+                    );
+                }
+                return TransactionOutcome::Commit((Some(res), Some(equiv_proof)));
+            }
+
+            if let Some(conf_r) = conflict_receipt {
+                let mut verified_conflict: Option<(
+                    crate::models::voucher::Transaction,
+                    crate::models::conflict::TransactionFingerprint,
+                )> = None;
+                if let Some(comp) = conflicting_entry
+                    && let Some(inst) = &resolved_inst_opt
+                {
+                    if comp.slot != conf_r.slot
+                        || comp.child_lock != conf_r.child_lock
+                        || comp.entry_hash().ok() != Some(conf_r.entry_hash)
+                    {
+                        return TransactionOutcome::Rollback(invalid(
+                            "competing LockEntry does not match ConflictSeen receipt",
+                        ));
+                    }
+                    let Some((hop_tx, hop_ds_tag)) =
+                        inst.voucher.transactions.iter().rev().find_map(|hop_tx| {
+                            let ds = l2_gateway::derive_challenge_tag_bytes(hop_tx).ok()?;
+                            (derive_slot(&intent_snapshot.anchor_id, &ds) == comp.slot)
+                                .then(|| (hop_tx.clone(), ds))
+                        })
+                    else {
+                        return TransactionOutcome::Rollback(invalid(
+                            "competing LockEntry slot does not match voucher",
+                        ));
+                    };
+                    let Ok(competing_fp) = l2_gateway::verify_competing_entry_and_build_fingerprint(
+                        &intent_snapshot.anchor_id,
+                        &hop_ds_tag,
+                        comp,
+                        &inst.voucher,
+                        Some(&intent_snapshot.manifest.authority.creator_mig_pub),
+                        pow_base_bits,
+                    ) else {
+                        return TransactionOutcome::Rollback(invalid(
+                            "competing LockEntry failed proof verification",
+                        ));
+                    };
+                    verified_conflict = Some((hop_tx, competing_fp));
+                }
+                let observed_child = bs58::encode(conf_r.child_lock).into_string();
+                let res = IntentTerminalResolution::Conflicted {
+                    resolved_at_ms: now_ms,
+                    observed_child: observed_child.clone(),
+                };
+                if let Some(intent_mut) = wallet.profile.l2_send_intents.get_mut(local_id) {
+                    intent_mut.collected_receipts = combined;
+                    intent_mut.terminal_resolution = Some(res.clone());
+                }
+                let q_reason = format!(
+                    "Sync Lock ConflictSeen observed competing lock {}",
+                    observed_child
+                );
+                if wallet.voucher_store.vouchers.contains_key(local_id) {
+                    wallet.update_voucher_status(
+                        local_id,
+                        crate::wallet::instance::VoucherStatus::Quarantined {
+                            reason: q_reason.clone(),
+                        },
+                    );
+                }
+                if let Some(inst) = &resolved_inst_opt
+                    && wallet
+                        .voucher_store
+                        .vouchers
+                        .contains_key(&inst.local_instance_id)
+                    && inst.local_instance_id != local_id
+                {
+                    wallet.update_voucher_status(
+                        &inst.local_instance_id,
+                        crate::wallet::instance::VoucherStatus::Quarantined { reason: q_reason },
+                    );
+                }
+                if let Some(change_id) = &intent_snapshot.created_change_local_id
+                    && wallet.voucher_store.vouchers.contains_key(change_id)
+                {
+                    wallet.update_voucher_status(
+                        change_id,
+                        crate::wallet::instance::VoucherStatus::Quarantined {
+                            reason: "Parent split branch conflicted via Sync Lock ConflictSeen"
+                                .to_string(),
+                        },
+                    );
+                }
+                if let Some((hop_tx, competing_fp)) = verified_conflict
+                    && let Some(inst) = &resolved_inst_opt
+                {
+                    let local_fp =
+                        match crate::services::conflict_manager::create_fingerprint_for_transaction(
+                            &hop_tx,
+                            &inst.voucher,
+                        ) {
+                            Ok(fp) => fp,
+                            Err(e) => return TransactionOutcome::Rollback(e),
+                        };
+                    wallet.apply_l2_upstream_conflict_and_quarantine(
+                        local_fp,
+                        competing_fp,
+                        &hop_tx,
+                        &inst.voucher,
+                        identity,
+                    );
+                }
+                return TransactionOutcome::Commit((Some(res), None));
+            }
+
+            // Dedup receipts per (lock_pub, slot) across all intent slots, tracking target-slot quorum.
+            let intent_slots: HashSet<[u8; 32]> =
+                intent_snapshot.entries.iter().map(|e| e.slot).collect();
+            let mut deduped: Vec<LockReceipt> = Vec::new();
+            let mut seen_pub_slots = HashSet::new();
+            let mut target_seen_pubs = HashSet::new();
+            for r in combined {
+                if r.kind == LockReceiptKind::FirstWrite
+                    && intent_slots.contains(&r.slot)
+                    && seen_pub_slots.insert((r.lock_pub, r.slot))
+                {
+                    if r.slot == target_entry.slot {
+                        target_seen_pubs.insert(r.lock_pub);
+                    }
+                    deduped.push(r);
+                }
+            }
+
+            let terminal = if target_seen_pubs.len() == committee.members.len() {
+                Some(IntentTerminalResolution::Confirmed {
+                    resolved_at_ms: now_ms,
+                })
+            } else {
+                None
             };
 
-            if let Err(e) =
-                humoco_proto::live::verify_live_unoccupied_proof(proof, &expected_context)
-            {
-                return TransactionOutcome::Rollback(invalid(e));
+            if let Some(intent_mut) = wallet.profile.l2_send_intents.get_mut(local_id) {
+                intent_mut.collected_receipts = deduped;
+                intent_mut.terminal_resolution = terminal.clone();
             }
-
-            if let Some(intent) = wallet.profile.l2_send_intents.get_mut(local_id) {
-                intent.stored_challenge = None;
-                intent.challenge_expires_at_ms = None;
-            }
-            TransactionOutcome::Commit(true)
+            TransactionOutcome::Commit((terminal, None))
         })
     }
 
@@ -578,6 +485,7 @@ impl AppService {
         now_ms: u64,
         password: Option<&str>,
     ) -> Result<Option<IntentTerminalResolution>, Error> {
+        self.require_access_mode(crate::storage::AccessMode::ReceiveOnly, password)?;
         self.with_transactional_mut(password, |wallet, _, _, _| {
             let Some(intent) = wallet.profile.l2_send_intents.get_mut(local_id) else {
                 return TransactionOutcome::Abort(None);
@@ -586,10 +494,10 @@ impl AppService {
                 return TransactionOutcome::Abort(Some(res.clone()));
             }
             if now_ms >= intent.root_valid_until_ms {
-                let res = IntentTerminalResolution::Expired { resolved_at_ms: now_ms };
+                let res = IntentTerminalResolution::Expired {
+                    resolved_at_ms: now_ms,
+                };
                 intent.terminal_resolution = Some(res.clone());
-                intent.stored_challenge = None;
-                intent.challenge_expires_at_ms = None;
                 TransactionOutcome::Commit(Some(res))
             } else {
                 TransactionOutcome::Abort(None)
@@ -597,21 +505,27 @@ impl AppService {
         })
     }
 
-    /// Cleans up terminally resolved intents that have reached the end of their retention
-    /// window or physical root validity plus grace period.
+    /// Cleans up terminally resolved intents past `max_retain_ms`.
     pub fn cleanup_terminal_intents(
         &mut self,
         max_retain_ms: u64,
         now_ms: u64,
         password: Option<&str>,
     ) -> Result<usize, Error> {
-        let needs_cleanup = self.get_wallet()?.profile.l2_send_intents.values().any(|intent| {
-            if let Some(res) = &intent.terminal_resolution {
-                now_ms >= terminal_resolved_at(res).saturating_add(max_retain_ms)
-            } else {
-                false
-            }
-        });
+        self.require_access_mode(crate::storage::AccessMode::ReceiveOnly, password)?;
+        let needs_cleanup = self
+            .get_wallet()?
+            .profile
+            .l2_send_intents
+            .values()
+            .any(|intent| {
+                if let Some(res) = &intent.terminal_resolution {
+                    !matches!(res, IntentTerminalResolution::Conflicted { .. })
+                        && now_ms >= terminal_resolved_at(res).saturating_add(max_retain_ms)
+                } else {
+                    false
+                }
+            });
         if !needs_cleanup {
             return Ok(0);
         }
@@ -619,7 +533,8 @@ impl AppService {
             let initial_count = wallet.profile.l2_send_intents.len();
             wallet.profile.l2_send_intents.retain(|_, intent| {
                 if let Some(res) = &intent.terminal_resolution {
-                    now_ms < terminal_resolved_at(res).saturating_add(max_retain_ms)
+                    matches!(res, IntentTerminalResolution::Conflicted { .. })
+                        || now_ms < terminal_resolved_at(res).saturating_add(max_retain_ms)
                 } else {
                     true
                 }
@@ -638,652 +553,635 @@ impl AppService {
 mod tests {
     use super::*;
     use crate::{
-        NewVoucherData,
-        models::{profile::PublicProfile, voucher::ValueDefinition},
-        test_utils::{self, ACTORS},
+        models::profile::PublicProfile,
+        models::voucher::{NewVoucherData, ValueDefinition},
+        test_utils::{ACTORS, FREETALER_STANDARD, setup_service_with_profile},
     };
-    #[test]
-    fn exact_intent_is_durable_before_transport_and_blocks_replacement_after_restart() {
-        let dir = tempfile::tempdir().unwrap();
-        let password = "durable-intent-password";
-        let (mut app, profile) = test_utils::setup_service_with_profile(
-            dir.path(),
-            &ACTORS.test_user,
-            "Intent",
-            password,
-        );
-        let user = app.with_wallet(|w| w.get_user_id().to_string()).unwrap();
-        let standard = test_utils::generate_signed_standard_toml(
-            "voucher_standards/freetaler_v1/standard.toml",
-        );
-        app.create_new_voucher(
-            &standard,
-            NewVoucherData {
-                creator_profile: PublicProfile {
-                    id: Some(user),
-                    ..Default::default()
-                },
-                nominal_value: ValueDefinition {
-                    amount: "100".into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            Some(password),
-        )
-        .unwrap();
-        let local_id = app
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
-            .unwrap()[0]
-            .local_instance_id
-            .clone();
-        let intent = app
-            .prepare_l2_send_intent(&local_id, 0, Some(password))
-            .unwrap();
-        assert_eq!(
-            app.prepare_l2_send_intent(&local_id, 0, Some(password))
-                .unwrap(),
-            intent
-        );
-        let request: L2LockRequest = serde_json::from_slice(&intent.request_bytes).unwrap();
-        assert_eq!(request.created_at_ms, intent.created_at_ms);
-        assert!(!intent.transaction_bytes.is_empty());
-        assert!(
-            app.retained_choice_target(&local_id, intent.created_at_ms + 29_999)
-                .is_err()
-        );
-        assert!(
-            app.retained_choice_target(&local_id, intent.created_at_ms + 30_000)
-                .is_ok()
-        );
-        assert!(
-            !serde_json::to_string(&app.get_wallet().unwrap().profile.to_public_profile())
-                .unwrap()
-                .contains("l2_send_intents")
-        );
-        app.logout();
-        drop(app);
-        let mut app = AppService::new(dir.path()).unwrap();
-        app.login(&profile.folder_name, password, false, "test-id".into())
-            .unwrap();
-        assert_eq!(app.pending_l2_send_intent(&local_id).unwrap(), intent);
-        assert_eq!(
-            app.prepare_l2_send_intent(&local_id, 0, Some(password))
-                .unwrap()
-                .request_bytes,
-            intent.request_bytes
-        );
-        use ed25519_dalek::Signer;
-        let node = ed25519_dalek::SigningKey::from_bytes(&[77; 32]);
-        let tag = app
-            .retained_choice_target(&local_id, intent.created_at_ms + 30_000)
-            .unwrap();
-        let parent = *blake3::hash(tag.as_bytes()).as_bytes();
-        let digest = humoco_proto::live::original_approval_digest(
-            0,
-            intent.shard_id,
-            1,
-            &parent,
-            &request.transaction_hash,
-        )
-        .unwrap();
-        let mut approval = crate::models::layer2_api::AttestationDto {
-            lock_id: hex::encode(request.transaction_hash),
-            parent_lock: hex::encode(parent),
-            node_id: 77,
-            node_pubkey: hex::encode(node.verifying_key().to_bytes()),
-            timestamp: intent.created_at_ms,
-            signature: hex::encode([0; 64]),
-            shard_id: intent.shard_id,
-        };
-        let response = |att: &crate::models::layer2_api::AttestationDto| {
-            serde_json::to_vec(&serde_json::json!({
-            "found":true,"network":0,"lookup_tag":tag,"child":att.lock_id,"node_pubkey":att.node_pubkey,
-            "purpose":"original_approval","version":1,"final_approval":hex::encode(bincode::serialize(att).unwrap())
-        })).unwrap()
-        };
-        assert!(
-            app.record_retained_choice_observation(
-                &local_id,
-                &response(&approval),
-                intent.created_at_ms + 30_000,
-                Some(password)
-            )
-            .is_err()
-        );
-        assert!(
-            !app.pending_l2_send_intent(&local_id)
-                .unwrap()
-                .retained_original_observed
-        );
-        approval.signature = hex::encode(node.sign(&digest).to_bytes());
-        assert!(
-            app.record_retained_choice_observation(
-                &local_id,
-                &response(&approval),
-                intent.created_at_ms + 30_000,
-                Some(password)
-            )
-            .unwrap()
-        );
-        assert!(
-            app.pending_l2_send_intent(&local_id)
-                .unwrap()
-                .retained_original_observed
-        );
-        // Even a genuine retained original from one node is no current quorum:
-        // the exact output remains pending and cannot fund a replacement.
-        let result = app.create_transfer_bundle(
-            crate::wallet::MultiTransferRequest {
-                recipient_id: ACTORS.bob.user_id.clone(),
-                sources: vec![crate::wallet::SourceTransfer {
-                    local_instance_id: local_id,
-                    amount_to_send: "1".into(),
-                }],
-                notes: None,
-                sender_profile_name: None,
-                use_privacy_mode: None,
-                wot_sync_json: None,
-            },
-            &std::collections::HashMap::new(),
-            None,
-            Some(password),
-        );
-        assert!(
-            matches!(result,Err(Error::Validation(crate::error::ValidationError::SecurityViolation(ref reason))) if reason.contains("unresolved durable L2 send intent")),
-            "{result:?}"
-        );
-    }
-
-    #[test]
-    fn terminal_reconciliation_verifies_quorum_rejects_conflicts_and_cleans_up() {
-        use ed25519_dalek::{Signer, SigningKey};
-        use humoco_proto::{AttestationVote, live::LiveStateProof, mesh::{RegionalMeshMember, RegionalMeshPolicy, RegionalMeshView}};
-
-        let dir = tempfile::tempdir().unwrap();
-        let password = "terminal-reconcile-test";
-        let (mut app, _profile) = test_utils::setup_service_with_profile(
-            dir.path(),
-            &ACTORS.alice,
-            "ReconcileSender",
-            password,
-        );
-        let user = app.with_wallet(|w| w.get_user_id().to_string()).unwrap();
-        let standard = test_utils::generate_signed_standard_toml(
-            "voucher_standards/freetaler_v1/standard.toml",
-        );
-        let voucher = app.create_new_voucher(
-            &standard,
-            NewVoucherData {
-                creator_profile: PublicProfile {
-                    id: Some(user),
-                    ..Default::default()
-                },
-                nominal_value: ValueDefinition {
-                    amount: "100".into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            Some(password),
-        )
-        .unwrap();
-        let local_id = app
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
-            .unwrap()[0]
-            .local_instance_id
-            .clone();
-
-        let standards = std::collections::HashMap::from([(voucher.voucher_standard.uuid.clone(), standard)]);
-        let _bundle = app.create_transfer_bundle_with_l2_intents(
-            crate::wallet::MultiTransferRequest {
-                recipient_id: ACTORS.bob.user_id.clone(),
-                sources: vec![crate::wallet::SourceTransfer {
-                    local_instance_id: local_id.clone(),
-                    amount_to_send: "10".into(),
-                }],
-                notes: None,
-                sender_profile_name: None,
-                use_privacy_mode: Some(false),
-                wot_sync_json: None,
-            },
-            &standards,
-            None,
-            Some(password),
-            0,
-        )
-        .unwrap();
-
-        let intent = app.pending_l2_send_intent(&local_id).unwrap();
-        let now_ms = intent.created_at_ms;
-
-        // 1. Before 30s, reconciliation is rejected
-        let source = SigningKey::from_bytes(&[101; 32]);
-        let keys: Vec<_> = (1..=20).map(|i| SigningKey::from_bytes(&[i; 32])).collect();
-        let mut members: Vec<_> = keys
-            .iter()
-            .enumerate()
-            .map(|(i, key)| RegionalMeshMember {
-                node_pubkey: key.verifying_key().to_bytes(),
-                hrw_routing_id: [i as u8; 32],
-            })
-            .collect();
-        members.sort_by_key(|m| m.node_pubkey);
-        let mut view = RegionalMeshView {
-            version: 1,
-            network: 0,
-            source_key: source.verifying_key().to_bytes(),
-            issued_at_ms: now_ms,
-            valid_until_ms: now_ms + 60_000,
-            members,
-            signature: [0; 64],
-        };
-        view.signature = source.sign(&view.digest().unwrap()).to_bytes();
-
-        app.configure_regional_mesh_authority(
-            RegionalMeshPolicy {
-                network: 0,
-                source_keys: vec![view.source_key],
-            },
-            Some(password),
-        )
-        .unwrap();
-
-        assert!(
-            app.begin_intent_reconciliation(&local_id, std::slice::from_ref(&view), now_ms + 10_000, Some(password))
-                .is_err()
-        );
-
-        // 2. After 30s, reconciliation context is generated with stored fresh challenge
-        let context = app
-            .begin_intent_reconciliation(&local_id, std::slice::from_ref(&view), now_ms + 30_000, Some(password))
-            .unwrap();
-        assert_ne!(context.recipient_nonce, [0; 32]);
-        assert_eq!(
-            app.pending_l2_send_intent(&local_id).unwrap().stored_challenge,
-            Some(context.recipient_nonce)
-        );
-
-        // 3. Mathematical quorum proof verification
-        let digest = humoco_proto::live::live_state_digest(&context).unwrap();
-        let votes: Vec<_> = context.committee[..14]
-            .iter()
-            .map(|public| {
-                let key = keys
-                    .iter()
-                    .find(|k| k.verifying_key().to_bytes() == *public)
-                    .unwrap();
-                AttestationVote {
-                    signer_pubkey: *public,
-                    signature: key.sign(&digest).to_bytes(),
-                }
-            })
-            .collect();
-        let proof = LiveStateProof {
-            occupancy: humoco_proto::live::LiveSlotOccupancy::Occupied,
-            context: context.clone(),
-            votes,
-        };
-
-        // Forged/mismatched nonce must fail
-        let mut forged_proof = proof.clone();
-        forged_proof.context.recipient_nonce = [99; 32];
-        assert!(
-            app.complete_intent_reconciliation(
-                &local_id,
-                &forged_proof,
-                std::slice::from_ref(&view),
-                now_ms + 30_500,
-                Some(password)
-            )
-            .is_err()
-        );
-
-        // Valid proof completes reconciliation as Confirmed
-        let resolution = app
-            .complete_intent_reconciliation(
-                &local_id,
-                &proof,
-                std::slice::from_ref(&view),
-                now_ms + 30_500,
-                Some(password)
-            )
-            .unwrap();
-        assert_eq!(
-            resolution,
-            IntentTerminalResolution::Confirmed { resolved_at_ms: now_ms + 30_500 }
-        );
-        let updated_intent = app.pending_l2_send_intent(&local_id).unwrap();
-        assert_eq!(updated_intent.terminal_resolution, Some(resolution));
-        assert_eq!(updated_intent.stored_challenge, None);
-
-        // 4. Bounded journal cleanup prunes after max_retain_ms
-        assert_eq!(
-            app.cleanup_terminal_intents(60_000, now_ms + 31_000, Some(password)).unwrap(),
-            0
-        );
-        assert_eq!(
-            app.cleanup_terminal_intents(60_000, now_ms + 95_000, Some(password)).unwrap(),
-            1
-        );
-        assert!(app.pending_l2_send_intent(&local_id).is_err());
-    }
-
     use ed25519_dalek::{Signer, SigningKey};
     use humoco_proto::{
-        AttestationVote,
-        live::{LiveStateContext, LiveStateProof},
-        mesh::{RegionalMeshMember, RegionalMeshPolicy, RegionalMeshView},
+        AnchorAuthority, AnchorManifest, GenesisTicket, LockReceiptKind, NominatedBy, ServerEntry,
+        derive_bucket, derive_slot, encode_quarter,
     };
+    use tempfile::tempdir;
 
-    fn signed_live_proof(context: &LiveStateContext, keys: &[SigningKey]) -> LiveStateProof {
-        let digest = humoco_proto::live::live_state_digest(context).unwrap();
-        let votes = context.committee[..14]
+    fn intent_fixture(
+        dir: &std::path::Path,
+    ) -> (
+        AppService,
+        [SigningKey; 3],
+        AnchorManifest,
+        HashMap<String, String>,
+    ) {
+        crate::set_signature_bypass(false);
+        let (standard, _) = (*FREETALER_STANDARD).clone();
+        let toml = std::fs::read_to_string(format!(
+            "{}/voucher_standards/freetaler_v1/standard.toml",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        let mut standards = HashMap::new();
+        standards.insert(standard.immutable.identity.uuid.clone(), toml);
+        let (mut app, _) = setup_service_with_profile(dir, &ACTORS.alice, "Alice", "pw");
+
+        let keys = [
+            SigningKey::from_bytes(&[1; 32]),
+            SigningKey::from_bytes(&[2; 32]),
+            SigningKey::from_bytes(&[3; 32]),
+        ];
+        let creator_mig_sk = SigningKey::from_bytes(&[9; 32]);
+        let g_mig_sk = SigningKey::from_bytes(&[10; 32]);
+        let retain_q = encode_quarter(2035, 4).unwrap();
+        let manifest = AnchorManifest {
+            revision: 1,
+            threshold: 2,
+            servers: vec![
+                ServerEntry {
+                    write_url: "https://s1.example/sync.php".into(),
+                    read_url: "https://s1.example/locks".into(),
+                    admin_pub: keys[0].verifying_key().to_bytes(),
+                    lock_pub: keys[0].verifying_key().to_bytes(),
+                    nominated_by: NominatedBy::Creator,
+                },
+                ServerEntry {
+                    write_url: "https://s2.example/sync.php".into(),
+                    read_url: "https://s2.example/locks".into(),
+                    admin_pub: keys[1].verifying_key().to_bytes(),
+                    lock_pub: keys[1].verifying_key().to_bytes(),
+                    nominated_by: NominatedBy::Guarantor(0),
+                },
+                ServerEntry {
+                    write_url: "https://s3.example/sync.php".into(),
+                    read_url: "https://s3.example/locks".into(),
+                    admin_pub: keys[2].verifying_key().to_bytes(),
+                    lock_pub: keys[2].verifying_key().to_bytes(),
+                    nominated_by: NominatedBy::Guarantor(0),
+                },
+            ],
+            successors: vec![],
+            authority: AnchorAuthority {
+                creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
+                guarantor_mig_pubs: vec![g_mig_sk.verifying_key().to_bytes()],
+            },
+            migration_chain: vec![],
+            issued_at_ms: 1_760_000_000_000,
+            retain_until_quarter: retain_q,
+        };
+        let anchor_id = manifest.rev1_anchor_id().unwrap();
+        let tickets: Vec<GenesisTicket> = keys
             .iter()
-            .map(|public| {
-                let key = keys
-                    .iter()
-                    .find(|k| k.verifying_key().to_bytes() == *public)
-                    .unwrap();
-                AttestationVote {
-                    signer_pubkey: *public,
-                    signature: key.sign(&digest).to_bytes(),
-                }
+            .map(|sk| {
+                let mut t = GenesisTicket {
+                    anchor_id,
+                    retain_until_quarter: retain_q,
+                    issued_at: 1_760_000_000,
+                    lock_pub: sk.verifying_key().to_bytes(),
+                    sig: [0; 64],
+                };
+                t.sig = sk.sign(&t.digest()).to_bytes();
+                t
             })
             .collect();
-        LiveStateProof {
-            occupancy: humoco_proto::live::LiveSlotOccupancy::Occupied,
-            context: context.clone(),
-            votes,
-        }
-    }
-
-    fn reconciliation_fixture(
-        dir: &tempfile::TempDir,
-        password: &str,
-    ) -> (AppService, String, u64, Vec<SigningKey>, RegionalMeshView) {
-        let (mut app, _profile) = test_utils::setup_service_with_profile(
-            dir.path(),
-            &ACTORS.test_user,
-            "ConflictSender",
-            password,
-        );
-        let user = app.with_wallet(|w| w.get_user_id().to_string()).unwrap();
-        let standard = test_utils::generate_signed_standard_toml(
-            "voucher_standards/freetaler_v1/standard.toml",
-        );
-        let voucher = app
+        app.register_l2_anchor_template(manifest.clone(), tickets, Some("pw"))
+            .unwrap();
+        let toml_str = standards.values().next().unwrap().clone();
+        let v = app
             .create_new_voucher(
-                &standard,
+                &toml_str,
                 NewVoucherData {
                     creator_profile: PublicProfile {
-                        id: Some(user),
+                        id: Some(ACTORS.alice.identity.user_id.clone()),
                         ..Default::default()
                     },
                     nominal_value: ValueDefinition {
-                        amount: "100".into(),
+                        amount: "100.00".into(),
                         ..Default::default()
                     },
+                    validity_duration: Some("P2Y".into()),
+                    layer2_anchor: Some(anchor_id),
                     ..Default::default()
                 },
-                Some(password),
+                Some("pw"),
             )
             .unwrap();
-        let local_id = app
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
-            .unwrap()[0]
-            .local_instance_id
-            .clone();
-        let standards =
-            std::collections::HashMap::from([(voucher.voucher_standard.uuid.clone(), standard)]);
-        app.create_transfer_bundle_with_l2_intents(
-            crate::wallet::MultiTransferRequest {
-                recipient_id: ACTORS.bob.user_id.clone(),
-                sources: vec![crate::wallet::SourceTransfer {
-                    local_instance_id: local_id.clone(),
-                    amount_to_send: "10".into(),
-                }],
-                notes: None,
-                sender_profile_name: None,
-                use_privacy_mode: Some(false),
-                wot_sync_json: None,
-            },
-            &standards,
-            None,
-            Some(password),
-            0,
+        let init = &v.transactions[0];
+        let root_slot = derive_slot(
+            &anchor_id,
+            &crate::services::crypto::decode_bs58_fixed::<32>(&init.t_id, "id").unwrap(),
+        );
+        let gen_pub = crate::services::crypto::decode_bs58_fixed::<32>(
+            init.sender_ephemeral_pub.as_deref().unwrap(),
+            "gp",
         )
         .unwrap();
-        let intent = app.pending_l2_send_intent(&local_id).unwrap();
-        let now_ms = intent.created_at_ms;
-        let source = SigningKey::from_bytes(&[101; 32]);
-        let keys: Vec<_> = (1..=20).map(|i| SigningKey::from_bytes(&[i; 32])).collect();
-        let mut members: Vec<_> = keys
-            .iter()
-            .enumerate()
-            .map(|(i, key)| RegionalMeshMember {
-                node_pubkey: key.verifying_key().to_bytes(),
-                hrw_routing_id: [i as u8; 32],
-            })
-            .collect();
-        members.sort_by_key(|m| m.node_pubkey);
-        let mut view = RegionalMeshView {
-            version: 1,
-            network: 0,
-            source_key: source.verifying_key().to_bytes(),
-            issued_at_ms: now_ms,
-            valid_until_ms: now_ms + 60_000,
-            members,
-            signature: [0; 64],
+        let rms = l2_gateway::sign_root_mig_auth(&creator_mig_sk, &anchor_id, &root_slot, &gen_pub);
+        app.register_l2_root_mig_sig(&init.t_id, rms, Some("pw"))
+            .unwrap();
+        (app, keys, manifest, standards)
+    }
+
+    fn make_receipt(
+        sk: &SigningKey,
+        intent: &L2SendIntent,
+        kind: LockReceiptKind,
+        child: [u8; 32],
+        eh: [u8; 32],
+        nonce: [u8; 32],
+    ) -> LockReceipt {
+        let entry = intent.entries.last().unwrap();
+        let lock_pub = sk.verifying_key().to_bytes();
+        let mut r = LockReceipt {
+            kind,
+            lock_pub,
+            bucket: derive_bucket(&intent.anchor_id, &lock_pub),
+            slot: entry.slot,
+            child_lock: child,
+            entry_hash: eh,
+            retain_until_quarter: intent.manifest.retain_until_quarter,
+            write_seq: 1,
+            bucket_head: [0x11; 32],
+            recipient_nonce: nonce,
+            sig: [0; 64],
         };
-        view.signature = source.sign(&view.digest().unwrap()).to_bytes();
-        app.configure_regional_mesh_authority(
-            RegionalMeshPolicy {
-                network: 0,
-                source_keys: vec![view.source_key],
-            },
-            Some(password),
-        )
-        .unwrap();
-        (app, local_id, now_ms, keys, view)
+        r.sig = sk.sign(&r.digest()).to_bytes();
+        r
     }
 
     #[test]
-    fn unresolved_intents_are_enumerated_until_terminal_resolution() {
-        let dir = tempfile::tempdir().unwrap();
-        let password = "unresolved-intents";
-        let (mut app, local_id, now_ms, keys, view) = reconciliation_fixture(&dir, password);
+    fn mandatory_1_to_n_completion_and_equivocation_detection() {
+        let dir = tempdir().unwrap();
+        let (mut app, keys, _manifest, standards) = intent_fixture(dir.path());
+        let local_id = app
+            .with_wallet(|w| w.voucher_store.vouchers.keys().next().cloned())
+            .unwrap()
+            .unwrap();
 
-        let unresolved = app.unresolved_l2_send_intents().unwrap();
-        assert_eq!(unresolved.len(), 1);
-        assert_eq!(unresolved[0].local_instance_id, local_id);
-
-        let context = app
-            .begin_intent_reconciliation(
-                &local_id,
-                std::slice::from_ref(&view),
-                now_ms + 30_000,
-                Some(password),
+        let _res = app
+            .create_transfer_bundle_with_l2_intents(
+                crate::wallet::types::MultiTransferRequest {
+                    recipient_id: ACTORS.bob.identity.user_id.clone(),
+                    sources: vec![crate::wallet::types::SourceTransfer {
+                        local_instance_id: local_id.clone(),
+                        amount_to_send: "40.00".into(),
+                    }],
+                    notes: None,
+                    sender_profile_name: None,
+                    use_privacy_mode: Some(false),
+                    wot_sync_json: None,
+                    contact_card_json: None,
+                },
+                &standards,
+                None,
+                Some("pw"),
+                0,
             )
             .unwrap();
-        let proof = signed_live_proof(&context, &keys);
-        app.complete_intent_reconciliation(
-            &local_id,
-            &proof,
-            std::slice::from_ref(&view),
-            now_ms + 30_500,
-            Some(password),
-        )
-        .unwrap();
+        let intent = app.pending_l2_send_intent(&local_id).unwrap();
+        let entry = intent.entries.last().unwrap().clone();
+        let eh = entry.entry_hash().unwrap();
+        let now_ms = crate::services::utils::current_unix_timestamp_ms();
+        let nonce1 = [0xAA; 32];
 
+        // 2/3 receipts only (Q=2 < N=3) -> must stay unresolved until 3rd server completes!
+        let r0 = make_receipt(
+            &keys[0],
+            &intent,
+            LockReceiptKind::FirstWrite,
+            entry.child_lock,
+            eh,
+            nonce1,
+        );
+        let r1 = make_receipt(
+            &keys[1],
+            &intent,
+            LockReceiptKind::FirstWrite,
+            entry.child_lock,
+            eh,
+            nonce1,
+        );
+        let (term1, eq1) = app
+            .record_intent_server_receipts(
+                &local_id,
+                &nonce1,
+                &[r0, r1],
+                None,
+                0,
+                now_ms,
+                Some("pw"),
+            )
+            .unwrap();
+        assert!(term1.is_none());
+        assert!(eq1.is_none());
+        assert_eq!(app.unresolved_l2_send_intents().unwrap().len(), 1);
+
+        // Missing server requests returns only server 2!
+        let nonce2 = [0xBB; 32];
+        let remaining = app
+            .build_intent_committee_requests(&local_id, &nonce2, &HashMap::new(), true)
+            .unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].0.lock_pub, keys[2].verifying_key().to_bytes());
+
+        // 3rd server completes 1..=N -> Confirmed!
+        let r2 = make_receipt(
+            &keys[2],
+            &intent,
+            LockReceiptKind::FirstWrite,
+            entry.child_lock,
+            eh,
+            nonce2,
+        );
+        let (term2, eq2) = app
+            .record_intent_server_receipts(
+                &local_id,
+                &nonce2,
+                &[r2],
+                None,
+                0,
+                now_ms + 1,
+                Some("pw"),
+            )
+            .unwrap();
+        assert!(matches!(
+            term2,
+            Some(IntentTerminalResolution::Confirmed { .. })
+        ));
+        assert!(eq2.is_none());
         assert!(app.unresolved_l2_send_intents().unwrap().is_empty());
     }
 
     #[test]
-    fn verified_conflicting_live_state_proof_resolves_conflicted() {
-        let dir = tempfile::tempdir().unwrap();
-        let password = "verified-conflict";
-        let (mut app, local_id, now_ms, keys, view) = reconciliation_fixture(&dir, password);
-
-        let context = app
-            .begin_intent_reconciliation(
-                &local_id,
-                std::slice::from_ref(&view),
-                now_ms + 30_000,
-                Some(password),
-            )
+    fn equivocating_server_during_completion_returns_equivocation_proof() {
+        let dir = tempdir().unwrap();
+        let (mut app, keys, _manifest, standards) = intent_fixture(dir.path());
+        let local_id = app
+            .with_wallet(|w| w.voucher_store.vouchers.keys().next().cloned())
+            .unwrap()
             .unwrap();
-        let mut conflict_context = context.clone();
-        conflict_context.child_lock = [42; 32];
-        conflict_context.state_digest = [43; 32];
-        let proof = signed_live_proof(&conflict_context, &keys);
-
-        let resolution = app
-            .complete_intent_reconciliation(
-                &local_id,
-                &proof,
-                std::slice::from_ref(&view),
-                now_ms + 30_500,
-                Some(password),
-            )
-            .unwrap();
-        let expected = IntentTerminalResolution::Conflicted {
-            resolved_at_ms: now_ms + 30_500,
-            observed_child: hex::encode([42; 32]),
-        };
-        assert_eq!(resolution, expected);
-        let intent = app.pending_l2_send_intent(&local_id).unwrap();
-        assert_eq!(intent.terminal_resolution, Some(expected));
-        assert_eq!(intent.stored_challenge, None);
-        assert!(!intent.retained_original_observed);
-    }
-
-    #[test]
-    fn forged_conflicting_live_state_proof_is_rejected() {
-        let dir = tempfile::tempdir().unwrap();
-        let password = "forged-conflict";
-        let (mut app, local_id, now_ms, keys, view) = reconciliation_fixture(&dir, password);
-
-        let context = app
-            .begin_intent_reconciliation(
-                &local_id,
-                std::slice::from_ref(&view),
-                now_ms + 30_000,
-                Some(password),
-            )
-            .unwrap();
-        let mut conflict_context = context.clone();
-        conflict_context.child_lock = [42; 32];
-        conflict_context.state_digest = [43; 32];
-        let mut proof = signed_live_proof(&conflict_context, &keys);
-        proof.context.child_lock = [44; 32];
-
-        assert!(
-            app.complete_intent_reconciliation(
-                &local_id,
-                &proof,
-                std::slice::from_ref(&view),
-                now_ms + 30_500,
-                Some(password),
-            )
-            .is_err()
-        );
-        let intent = app.pending_l2_send_intent(&local_id).unwrap();
-        assert_eq!(intent.terminal_resolution, None);
-        assert_eq!(intent.stored_challenge, Some(context.recipient_nonce));
-    }
-
-    #[test]
-    fn record_intent_conflict_resolves_verified_conflicting_proof() {
-        let dir = tempfile::tempdir().unwrap();
-        let password = "record-conflict";
-        let (mut app, local_id, now_ms, keys, view) = reconciliation_fixture(&dir, password);
-
-        let context = app
-            .begin_intent_reconciliation(
-                &local_id,
-                std::slice::from_ref(&view),
-                now_ms + 30_000,
-                Some(password),
-            )
-            .unwrap();
-        let mut conflict_context = context.clone();
-        conflict_context.child_lock = [42; 32];
-        conflict_context.state_digest = [43; 32];
-        let proof = signed_live_proof(&conflict_context, &keys);
-
-        let resolution = app
-            .record_intent_conflict(
-                &local_id,
-                &proof,
-                std::slice::from_ref(&view),
-                now_ms + 30_500,
-                Some(password),
-            )
-            .unwrap();
-        assert_eq!(
-            resolution,
-            IntentTerminalResolution::Conflicted {
-                resolved_at_ms: now_ms + 30_500,
-                observed_child: hex::encode([42; 32]),
-            }
-        );
-        assert_eq!(
-            app.record_intent_conflict(
-                &local_id,
-                &proof,
-                std::slice::from_ref(&view),
-                now_ms + 30_600,
-                Some(password),
-            )
-            .unwrap(),
-            resolution
-        );
-    }
-
-    #[test]
-    fn cleanup_terminal_intents_skips_disk_write_when_idle_and_stage_prunes_inline() {
-        let dir = tempfile::tempdir().unwrap();
-        let password = "no-op-cleanup-and-inline-prune";
-        let (mut app, local_id, now_ms, _keys, _view) = reconciliation_fixture(&dir, password);
-
-        // When no intent is due for cleanup, calling cleanup_terminal_intents with an invalid
-        // password must still succeed with Ok(0) because it returns early before opening a write transaction.
-        assert_eq!(
-            app.cleanup_terminal_intents(60_000, now_ms + 1_000, Some("wrong-password-would-fail-write"))
-                .unwrap(),
-            0
-        );
-
-        // Fill wallet profile with 256 terminally resolved intents that are past their retention window,
-        // then verify stage_l2_send_intent prunes them inline instead of failing with capacity exhaustion.
-        let template = app.pending_l2_send_intent(&local_id).unwrap();
-        app.with_transactional_mut(Some(password), |wallet, _, _, _| {
-            let voucher = wallet
-                .voucher_store
-                .vouchers
-                .values()
-                .next()
-                .expect("fixture voucher present")
-                .voucher
-                .clone();
-            wallet.profile.l2_send_intents.clear();
-            for i in 0..256 {
-                let mut item = template.clone();
-                item.local_instance_id = format!("terminal-{i}");
-                item.created_at_ms = 1_000;
-                item.root_valid_until_ms = 5_000;
-                item.terminal_resolution = Some(IntentTerminalResolution::Confirmed {
-                    resolved_at_ms: 2_000,
-                });
-                wallet.profile.l2_send_intents.insert(item.local_instance_id.clone(), item);
-            }
-            wallet
-                .stage_l2_send_intent("fresh-intent-after-inline-prune", &voucher, 0)
-                .expect("inline pruning must free expired terminal intents before enforcing the 256 cap");
-            assert_eq!(wallet.profile.l2_send_intents.len(), 1);
-            crate::app_service::TransactionOutcome::Commit(())
-        })
+        app.create_transfer_bundle_with_l2_intents(
+            crate::wallet::types::MultiTransferRequest {
+                recipient_id: ACTORS.bob.identity.user_id.clone(),
+                sources: vec![crate::wallet::types::SourceTransfer {
+                    local_instance_id: local_id.clone(),
+                    amount_to_send: "100.00".into(),
+                }],
+                notes: None,
+                sender_profile_name: None,
+                use_privacy_mode: Some(false),
+                wot_sync_json: None,
+                contact_card_json: None,
+            },
+            &standards,
+            None,
+            Some("pw"),
+            0,
+        )
         .unwrap();
+        let intent = app.pending_l2_send_intent(&local_id).unwrap();
+        let entry = intent.entries.last().unwrap().clone();
+        let eh = entry.entry_hash().unwrap();
+        let n1 = [0x12; 32];
+        let n2 = [0x34; 32];
+
+        let r0_good = make_receipt(
+            &keys[0],
+            &intent,
+            LockReceiptKind::FirstWrite,
+            entry.child_lock,
+            eh,
+            n1,
+        );
+        app.record_intent_server_receipts(&local_id, &n1, &[r0_good], None, 0, 100, Some("pw"))
+            .unwrap();
+
+        let r0_evil = make_receipt(
+            &keys[0],
+            &intent,
+            LockReceiptKind::FirstWrite,
+            [0xEE; 32],
+            [0xFE; 32],
+            n2,
+        );
+        let (term, eq) = app
+            .record_intent_server_receipts(&local_id, &n2, &[r0_evil], None, 0, 200, Some("pw"))
+            .unwrap();
+        assert!(matches!(
+            term,
+            Some(IntentTerminalResolution::Conflicted { .. })
+        ));
+        let proof = eq.expect("must return EquivocationProof");
+        assert_eq!(proof.verify().unwrap(), keys[0].verifying_key().to_bytes());
+    }
+
+    #[test]
+    fn mixed_anchored_and_offline_bundle_stages_only_anchored_intent() {
+        let dir = tempdir().unwrap();
+        let (mut app, _keys, _manifest, standards) = intent_fixture(dir.path());
+        let toml_str = standards.values().next().unwrap().clone();
+
+        // Issue a second voucher WITHOUT layer2_anchor (offline N=0)
+        app.create_new_voucher(
+            &toml_str,
+            crate::models::voucher::NewVoucherData {
+                creator_profile: crate::models::profile::PublicProfile {
+                    id: Some(ACTORS.alice.identity.user_id.clone()),
+                    ..Default::default()
+                },
+                nominal_value: crate::models::voucher::ValueDefinition {
+                    amount: "50.00".into(),
+                    ..Default::default()
+                },
+                validity_duration: Some("P2Y".into()),
+                layer2_anchor: None,
+                ..Default::default()
+            },
+            Some("pw"),
+        )
+        .unwrap();
+
+        let (anchored_lid, offline_lid) = app
+            .with_wallet(|w| {
+                let mut anchored = None;
+                let mut offline = None;
+                for (lid, inst) in &w.voucher_store.vouchers {
+                    if inst.voucher.layer2_anchor.is_some() {
+                        anchored = Some(lid.clone());
+                    } else {
+                        offline = Some(lid.clone());
+                    }
+                }
+                (anchored.unwrap(), offline.unwrap())
+            })
+            .unwrap();
+
+        app.create_transfer_bundle_with_l2_intents(
+            crate::wallet::types::MultiTransferRequest {
+                recipient_id: ACTORS.bob.identity.user_id.clone(),
+                sources: vec![
+                    crate::wallet::types::SourceTransfer {
+                        local_instance_id: anchored_lid.clone(),
+                        amount_to_send: "100.00".into(),
+                    },
+                    crate::wallet::types::SourceTransfer {
+                        local_instance_id: offline_lid.clone(),
+                        amount_to_send: "50.00".into(),
+                    },
+                ],
+                notes: None,
+                sender_profile_name: None,
+                use_privacy_mode: Some(false),
+                wot_sync_json: None,
+                contact_card_json: None,
+            },
+            &standards,
+            None,
+            Some("pw"),
+            0,
+        )
+        .unwrap();
+
+        assert!(app.pending_l2_send_intent(&anchored_lid).is_ok());
+        assert!(app.pending_l2_send_intent(&offline_lid).is_err());
+        assert_eq!(app.unresolved_l2_send_intents().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn partial_guarantor_claim_stages_durable_intent_and_quarantines_on_hop0_conflict() {
+        let dir = tempdir().unwrap();
+        let (mut app, keys, manifest, standards) = intent_fixture(dir.path());
+        let toml_str = standards.values().next().unwrap().clone();
+        let anchor_id = manifest.rev1_anchor_id().unwrap();
+
+        let dir_g = tempdir().unwrap();
+        let (mut app_g, _) =
+            setup_service_with_profile(dir_g.path(), &ACTORS.guarantor1, "G1", "pw");
+        let dir_bob = tempdir().unwrap();
+        let (mut app_bob, _) = setup_service_with_profile(dir_bob.path(), &ACTORS.bob, "Bob", "pw");
+
+        let alice_uid = app.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+        let bob_uid = app_bob
+            .with_wallet(|w| w.get_user_id().to_string())
+            .unwrap();
+        let g1_uid = app_g.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+
+        let (v_init, root_mig_sig) = app
+            .with_wallet(|w| {
+                let v = w
+                    .voucher_store
+                    .vouchers
+                    .values()
+                    .next()
+                    .unwrap()
+                    .voucher
+                    .clone();
+                let sig = w.profile.l2_root_mig_sigs[&v.transactions[0].t_id].clone();
+                (v, sig)
+            })
+            .unwrap();
+        let init_t_id = v_init.transactions[0].t_id.clone();
+
+        // Guarantor signs v_init and Alice attaches signature
+        let sig_bytes = app_g
+            .create_detached_signature_response_bundle(
+                &v_init,
+                "guarantor",
+                true,
+                crate::models::secure_container::ContainerConfig::TargetDid(
+                    alice_uid,
+                    crate::models::secure_container::PrivacyMode::TrialDecryption,
+                ),
+                Some("pw"),
+            )
+            .unwrap();
+        let updated_alice_lid = app
+            .process_and_attach_signature(&sig_bytes, &standards, None, Some("pw"))
+            .unwrap();
+
+        // Alice transfers full 100.00 voucher to Bob using DurableIntent so we get causal proofs + entries [0, 1]
+        let transfer_res = app
+            .create_transfer_bundle_with_l2_intents(
+                crate::wallet::types::MultiTransferRequest {
+                    recipient_id: bob_uid,
+                    sources: vec![crate::wallet::types::SourceTransfer {
+                        local_instance_id: updated_alice_lid.clone(),
+                        amount_to_send: "100.00".into(),
+                    }],
+                    notes: None,
+                    sender_profile_name: None,
+                    use_privacy_mode: Some(false),
+                    wot_sync_json: None,
+                    contact_card_json: None,
+                },
+                &standards,
+                None,
+                Some("pw"),
+                0,
+            )
+            .unwrap();
+        let alice_intent = app.pending_l2_send_intent(&updated_alice_lid).unwrap();
+        assert_eq!(alice_intent.entries.len(), 2);
+
+        app_bob
+            .register_l2_anchor_template(
+                manifest.clone(),
+                app.with_wallet(|w| {
+                    w.profile
+                        .l2_genesis_tickets
+                        .get(&hex::encode(anchor_id))
+                        .cloned()
+                        .unwrap()
+                })
+                .unwrap(),
+                Some("pw"),
+            )
+            .unwrap();
+        let root_mig_bytes = humoco_proto::types::decode_hex_fixed::<64>(&root_mig_sig).unwrap();
+        app_bob
+            .register_l2_root_mig_sig(&init_t_id, root_mig_bytes, Some("pw"))
+            .unwrap();
+
+        // Build valid QuorumCertificates for hop 0 (init) and hop 1 (transfer)
+        let qc_nonce = [0x61; 32];
+        let qcs: Vec<humoco_proto::QuorumCertificate> = alice_intent
+            .entries
+            .iter()
+            .map(|entry| {
+                let eh = entry.entry_hash().unwrap();
+                let receipts = keys[..2]
+                    .iter()
+                    .map(|sk| {
+                        let lock_pub = sk.verifying_key().to_bytes();
+                        let mut r = LockReceipt {
+                            kind: LockReceiptKind::FirstWrite,
+                            lock_pub,
+                            bucket: derive_bucket(&anchor_id, &lock_pub),
+                            slot: entry.slot,
+                            child_lock: entry.child_lock,
+                            entry_hash: eh,
+                            retain_until_quarter: manifest.retain_until_quarter,
+                            write_seq: 1,
+                            bucket_head: [0x11; 32],
+                            recipient_nonce: qc_nonce,
+                            sig: [0; 64],
+                        };
+                        r.sig = sk.sign(&r.digest()).to_bytes();
+                        r
+                    })
+                    .collect();
+                humoco_proto::QuorumCertificate {
+                    slot: entry.slot,
+                    child_lock: entry.child_lock,
+                    receipts,
+                }
+            })
+            .collect();
+        app_bob
+            .record_l2_quorum_certificates(&init_t_id, qcs, Some("pw"))
+            .unwrap();
+
+        let recv = app_bob
+            .receive_bundle(
+                &transfer_res.bundle_bytes,
+                &standards,
+                None,
+                Some("pw"),
+                false,
+            )
+            .unwrap();
+        let bob_local_id = recv.involved_vouchers[0].clone();
+
+        // Execute partial guarantor claim (40.00 of 100.00) with DurableIntent
+        let (_claim_res, claim_intent_opt) = app_bob
+            .create_guarantor_claim_bundle(
+                &bob_local_id,
+                &g1_uid,
+                "40.00",
+                &toml_str,
+                Some(true),
+                None,
+                crate::wallet::L2TransferMode::DurableIntent(0),
+                Some("pw"),
+            )
+            .unwrap();
+        let claim_intent = claim_intent_opt.expect("anchored guarantor claim must stage L2 intent");
+        assert_eq!(
+            claim_intent.entries.len(),
+            2,
+            "partial claim must cover split + claim hops"
+        );
+        let change_id = claim_intent
+            .created_change_local_id
+            .clone()
+            .expect("partial guarantor claim intent must track created change local ID");
+
+        // Spending the split change must be blocked while the partial claim L2 intent is pending!
+        let blocked_err = app_bob
+            .create_transfer_bundle_with_l2_intents(
+                crate::wallet::types::MultiTransferRequest {
+                    recipient_id: ACTORS.charlie.identity.user_id.clone(),
+                    sources: vec![crate::wallet::types::SourceTransfer {
+                        local_instance_id: change_id.clone(),
+                        amount_to_send: "20.00".into(),
+                    }],
+                    notes: None,
+                    sender_profile_name: None,
+                    use_privacy_mode: Some(false),
+                    wot_sync_json: None,
+                    contact_card_json: None,
+                },
+                &standards,
+                None,
+                Some("pw"),
+                0,
+            )
+            .unwrap_err();
+        assert!(blocked_err.to_string().contains("blocked"), "{blocked_err}");
+
+        // Server reports ConflictSeen on HOP 0 (split entry, entries[0].slot)!
+        let split_entry = &claim_intent.entries[0];
+        let nonce = [0x55; 32];
+        let lock_pub = keys[0].verifying_key().to_bytes();
+        let mut hop0_conflict = LockReceipt {
+            kind: LockReceiptKind::ConflictSeen,
+            lock_pub,
+            bucket: derive_bucket(&claim_intent.anchor_id, &lock_pub),
+            slot: split_entry.slot,
+            child_lock: [0x99; 32],
+            entry_hash: [0x88; 32],
+            retain_until_quarter: claim_intent.manifest.retain_until_quarter,
+            write_seq: 2,
+            bucket_head: [0x22; 32],
+            recipient_nonce: nonce,
+            sig: [0; 64],
+        };
+        hop0_conflict.sig = keys[0].sign(&hop0_conflict.digest()).to_bytes();
+
+        let (term, _) = app_bob
+            .record_intent_server_receipts(
+                &claim_intent.local_instance_id,
+                &nonce,
+                &[hop0_conflict],
+                None,
+                0,
+                999,
+                Some("pw"),
+            )
+            .unwrap();
+        assert!(matches!(
+            term,
+            Some(IntentTerminalResolution::Conflicted { .. })
+        ));
+
+        app_bob
+            .with_wallet(|w| {
+                assert!(matches!(
+                    w.voucher_store.vouchers[&claim_intent.local_instance_id].status,
+                    crate::wallet::instance::VoucherStatus::Quarantined { .. }
+                ));
+                assert!(matches!(
+                    w.voucher_store.vouchers[&change_id].status,
+                    crate::wallet::instance::VoucherStatus::Quarantined { .. }
+                ));
+            })
+            .unwrap();
     }
 }

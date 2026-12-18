@@ -29,6 +29,7 @@ pub struct BackupManifestPayload {
     pub profile_name: String,
     pub folder_name: String,
     pub seal: WalletSeal,
+    pub seal_chain: Vec<WalletSeal>,
     pub integrity: StorageIntegrityRecord,
     pub blob_map: HashMap<String, String>,
     /// Hashes before profile key-slot transformation, used only for diff reuse.
@@ -67,10 +68,9 @@ pub struct BackupInspectionReport {
     pub manifest: BackupManifestPayload,
     pub sync_state: Option<SealSyncState>,
 }
-/// Queries are prepared locally; the application transports them to Layer 2.
+/// Restored voucher references; the application reconciles active L2-anchored vouchers via Sync Locks.
 #[derive(Debug)]
 pub struct RestoreOutcome {
     pub folder_name: String,
-    pub anchor_query: crate::models::layer2_api::L2StatusQuery,
-    pub voucher_queries: HashMap<String, crate::models::layer2_api::L2StatusQuery>,
+    pub voucher_ids_to_check: Vec<String>,
 }

@@ -14,7 +14,7 @@ use human_money_core::models::voucher::{NewVoucherData, ValueDefinition};
 use human_money_core::models::voucher_standard_definition::VoucherStandardDefinition;
 use human_money_core::services::mnemonic::MnemonicLanguage;
 use human_money_core::wallet::instance::VoucherStatus;
-use human_money_core::wallet::types::{AggregatedBalance, MultiTransferRequest, SourceTransfer};
+use human_money_core::wallet::types::{AggregatedBalance, MultiTransferRequest};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -128,10 +128,7 @@ pub enum ScenarioStep {
     },
 
     /// Flushes and drops an actor's lock, then restores the profile directory from a snapshot.
-    SnapshotRestore {
-        profile: String,
-        tag: String,
-    },
+    SnapshotRestore { profile: String, tag: String },
 }
 
 /// Execution report summarizing a scenario run.
@@ -208,8 +205,12 @@ fn run_scenario(ctx: &CliContext, scenario_path: &Path) -> Result<()> {
     let raw_content = fs::read_to_string(scenario_path)
         .with_context(|| format!("Failed to read scenario file '{}'", scenario_path.display()))?;
 
-    let scenario: ScenarioFile = serde_json::from_str(&raw_content)
-        .with_context(|| format!("Failed to parse scenario JSON '{}'", scenario_path.display()))?;
+    let scenario: ScenarioFile = serde_json::from_str(&raw_content).with_context(|| {
+        format!(
+            "Failed to parse scenario JSON '{}'",
+            scenario_path.display()
+        )
+    })?;
 
     let start_overall = Instant::now();
 
@@ -284,7 +285,10 @@ fn run_scenario(ctx: &CliContext, scenario_path: &Path) -> Result<()> {
             rep.completed_steps, rep.total_steps, rep.total_duration_ms
         );
 
-        println!("{:<4} {:<18} {:<40} {:<10}", "#", "ACTION", "DETAILS", "DURATION");
+        println!(
+            "{:<4} {:<18} {:<40} {:<10}",
+            "#", "ACTION", "DETAILS", "DURATION"
+        );
         println!("{}", "-".repeat(76));
         for r in &rep.step_results {
             println!(
@@ -357,6 +361,7 @@ fn execute_step(
                 &pwd,
                 MnemonicLanguage::English,
                 device_id,
+                true,
             )?;
 
             if first_name.is_some() || last_name.is_some() || gender.is_some() {
@@ -372,7 +377,12 @@ fn execute_step(
             let profile = profiles
                 .into_iter()
                 .find(|p| p.profile_name == name)
-                .ok_or_else(|| anyhow!("Profile '{}' not found in profiles index after creation", name))?;
+                .ok_or_else(|| {
+                    anyhow!(
+                        "Profile '{}' not found in profiles index after creation",
+                        name
+                    )
+                })?;
 
             known_actors.insert(
                 name.clone(),
@@ -423,11 +433,14 @@ fn execute_step(
                 },
                 collateral: None,
                 creator_profile,
+                layer2_anchor: None,
             };
 
-            let created = actor
-                .app
-                .create_new_voucher(&std_info.toml_content, voucher_data, Some(&actor.password))?;
+            let created = actor.app.create_new_voucher(
+                &std_info.toml_content,
+                voucher_data,
+                Some(&actor.password),
+            )?;
 
             let local_id = actor
                 .app
@@ -478,7 +491,10 @@ fn execute_step(
                                 .map(|(id, _)| id.clone())
                         })?
                         .ok_or_else(|| {
-                            anyhow!("No active or incomplete voucher found in creator '{}' wallet", creator)
+                            anyhow!(
+                                "No active or incomplete voucher found in creator '{}' wallet",
+                                creator
+                            )
                         })?
                 }
             };
@@ -499,69 +515,47 @@ fn execute_step(
                 let creator_actor = get_or_unlock_actor(actors, known_actors, ctx, &creator)?;
                 let req_config =
                     ContainerConfig::TargetDid(signer_user_id, PrivacyMode::TrialDecryption);
-                match creator_actor
-                    .app
-                    .create_signing_request_bundle(&local_id, req_config)
-                {
-                    Ok(b) => b,
-                    Err(_) => creator_actor
-                        .app
-                        .create_signing_request_bundle(&local_id, ContainerConfig::Cleartext)?,
-                }
+                creator_actor.app.create_signing_request_bundle(
+                    &local_id,
+                    req_config,
+                    None,
+                    Some(&creator_actor.password),
+                )?
             };
 
             // 4. Signer reviews and creates detached signature response bundle
             let endorsement_role = role.as_deref().unwrap_or("guarantor");
             let response_bytes = {
                 let signer_actor = get_or_unlock_actor(actors, known_actors, ctx, &signer)?;
-                let voucher_to_sign = signer_actor
+                let bundle = signer_actor
                     .app
                     .open_voucher_signing_request(&request_bytes, None)?;
+                let voucher_to_sign = bundle.voucher;
                 let resp_config =
                     ContainerConfig::TargetDid(creator_user_id, PrivacyMode::TrialDecryption);
 
-                match signer_actor.app.create_detached_signature_response_bundle(
+                signer_actor.app.create_detached_signature_response_bundle(
                     &voucher_to_sign,
                     endorsement_role,
                     true,
                     resp_config,
                     Some(&signer_actor.password),
-                ) {
-                    Ok(b) => b,
-                    Err(_) => signer_actor.app.create_detached_signature_response_bundle(
-                        &voucher_to_sign,
-                        endorsement_role,
-                        true,
-                        ContainerConfig::Cleartext,
-                        Some(&signer_actor.password),
-                    )?,
-                }
+                )?
             };
 
             // 5. Creator attaches detached signature
-            let standard_toml = match standard {
-                Some(s) => ctx.resolve_standard(&s, &[])?.toml_content,
-                None => {
-                    let uuid = {
-                        let creator_actor = get_or_unlock_actor(actors, known_actors, ctx, &creator)?;
-                        creator_actor
-                            .app
-                            .with_wallet(|w| {
-                                w.voucher_store
-                                    .vouchers
-                                    .get(&local_id)
-                                    .map(|inst| inst.voucher.voucher_standard.uuid.clone())
-                            })?
-                            .ok_or_else(|| anyhow!("Voucher '{}' not found in creator wallet", local_id))?
-                    };
-                    ctx.resolve_standard(&uuid, &[])?.toml_content
+            let standards_map = match standard {
+                Some(s) => {
+                    let std_def = ctx.resolve_standard(&s, &[])?;
+                    HashMap::from([(std_def.uuid, std_def.toml_content)])
                 }
+                None => ctx.load_standards_toml_map(&[])?,
             };
 
             let creator_actor = get_or_unlock_actor(actors, known_actors, ctx, &creator)?;
             let updated_id = creator_actor.app.process_and_attach_signature(
                 &response_bytes,
-                &standard_toml,
+                &standards_map,
                 None,
                 Some(&creator_actor.password),
             )?;
@@ -589,10 +583,12 @@ fn execute_step(
             } else if to.starts_with("did:key:") {
                 (to.clone(), false)
             } else {
-                match ctx.resolve_did_or_local_profile(&to, None) {
-                    Ok(did) => (did, true),
-                    Err(_) => (to.clone(), false),
-                }
+                let did = ctx
+                    .resolve_did_or_local_profile(&to, None)
+                    .with_context(|| {
+                        format!("Failed to resolve recipient profile or DID '{to}'")
+                    })?;
+                (did, true)
             };
 
             let std_info = ctx.resolve_standard(&standard, &[])?;
@@ -602,14 +598,16 @@ fn execute_step(
             // Greedy coin selection from sender's active vouchers
             let sources = {
                 let from_actor = get_or_unlock_actor(actors, known_actors, ctx, &from)?;
-                let summaries = from_actor.app.with_wallet_and_identity(|wallet, identity| {
-                    wallet.list_vouchers(
-                        Some(identity),
-                        Some(std::slice::from_ref(&std_info.uuid)),
-                        Some(&[VoucherStatus::Active]),
-                        None,
-                    )
-                })?;
+                let summaries = from_actor
+                    .app
+                    .with_wallet_and_identity(|wallet, identity| {
+                        wallet.list_vouchers(
+                            Some(identity),
+                            Some(std::slice::from_ref(&std_info.uuid)),
+                            Some(&[VoucherStatus::Active]),
+                            None,
+                        )
+                    })?;
 
                 let mut available = Vec::new();
                 for s in summaries {
@@ -620,43 +618,12 @@ fn execute_step(
                     }
                 }
 
-                if available.is_empty() {
-                    bail!(
-                        "Profile '{}' has no active vouchers matching standard '{}'",
-                        from,
-                        std_info.name
-                    );
-                }
-
-                let mut remaining = needed;
-                let mut chosen = Vec::new();
-
-                for (inst_id, cur_bal) in available {
-                    if remaining <= Decimal::ZERO {
-                        break;
-                    }
-                    let take = if !std_info.allow_partial_transfers {
-                        cur_bal
-                    } else {
-                        cur_bal.min(remaining)
-                    };
-                    chosen.push(SourceTransfer {
-                        local_instance_id: inst_id,
-                        amount_to_send: take.to_string(),
-                    });
-                    remaining -= take;
-                }
-
-                if remaining > Decimal::ZERO {
-                    bail!(
-                        "Insufficient funds for profile '{}': needed {} {}, but only found {}",
-                        from,
-                        amount,
-                        std_info.unit,
-                        needed - remaining
-                    );
-                }
-                chosen
+                crate::context::select_source_transfers(
+                    available,
+                    needed,
+                    std_info.allow_partial_transfers,
+                    &std_info.name,
+                )?
             };
 
             let from_actor = get_or_unlock_actor(actors, known_actors, ctx, &from)?;
@@ -667,6 +634,7 @@ fn execute_step(
                 sender_profile_name: Some(from_actor.profile.profile_name.clone()),
                 use_privacy_mode: None,
                 wot_sync_json: None,
+                contact_card_json: None,
             };
 
             let bundle_res = from_actor.app.create_transfer_bundle(
@@ -708,10 +676,9 @@ fn execute_step(
             force_accept_tolerance,
         } => {
             let bundle_bytes = match (bundle_ref, in_file) {
-                (Some(r), _) => bundles
-                    .get(&r)
-                    .cloned()
-                    .ok_or_else(|| anyhow!("Bundle reference '{r}' not found in scenario bundles"))?,
+                (Some(r), _) => bundles.get(&r).cloned().ok_or_else(|| {
+                    anyhow!("Bundle reference '{r}' not found in scenario bundles")
+                })?,
                 (None, Some(p)) => fs::read(&p)
                     .with_context(|| format!("Failed to read bundle file '{}'", p.display()))?,
                 (None, None) => bail!("ReceiveBundle requires either `bundle_ref` or `in_file`"),
@@ -736,10 +703,7 @@ fn execute_step(
             tag,
             overwrite,
         } => {
-            let cred = known_actors
-                .get(&profile)
-                .ok_or_else(|| anyhow!("Profile '{}' is not registered among scenario actors", profile))?
-                .clone();
+            let profile_info = resolve_scenario_profile_info(known_actors, ctx, &profile)?;
 
             // CRITICAL LOCK RULE: Drop open AppService so .wallet.lock is freed and files flushed
             if let Some(active) = actors.remove(&profile) {
@@ -748,7 +712,7 @@ fn execute_step(
 
             crate::snapshot_cmd::save_snapshot_internal(
                 &ctx.data_dir,
-                &cred.profile,
+                &profile_info,
                 &tag,
                 overwrite.unwrap_or(false),
             )?;
@@ -757,25 +721,31 @@ fn execute_step(
         }
 
         ScenarioStep::SnapshotRestore { profile, tag } => {
-            let cred = known_actors
-                .get(&profile)
-                .ok_or_else(|| anyhow!("Profile '{}' is not registered among scenario actors", profile))?
-                .clone();
+            let profile_info = resolve_scenario_profile_info(known_actors, ctx, &profile)?;
 
             // CRITICAL LOCK RULE: Drop open AppService before restoring disk state
             if let Some(active) = actors.remove(&profile) {
                 drop(active);
             }
 
-            crate::snapshot_cmd::restore_snapshot_internal(
-                &ctx.data_dir,
-                &cred.profile,
-                &tag,
-            )?;
+            crate::snapshot_cmd::restore_snapshot_internal(&ctx.data_dir, &profile_info, &tag)?;
 
             Ok(())
         }
     }
+}
+
+/// Resolves a scenario actor's [`ProfileInfo`] from session state or falls back to on-disk profiles.
+fn resolve_scenario_profile_info(
+    known_actors: &HashMap<String, ActorCredentials>,
+    ctx: &CliContext,
+    profile: &str,
+) -> Result<ProfileInfo> {
+    if let Some(cred) = known_actors.get(profile) {
+        return Ok(cred.profile.clone());
+    }
+    let app = ctx.open_service()?;
+    ctx.resolve_profile(&app, profile)
 }
 
 /// Helper resolving or lazily logging in an actor to an unlocked state.
@@ -819,7 +789,9 @@ fn get_or_unlock_actor<'a>(
         );
     }
 
-    Ok(actors.get_mut(name).expect("Actor guaranteed to exist in map"))
+    Ok(actors
+        .get_mut(name)
+        .expect("Actor guaranteed to exist in map"))
 }
 
 fn step_action_name(step: &ScenarioStep) -> &'static str {
@@ -861,7 +833,9 @@ fn step_description(step: &ScenarioStep) -> String {
             amount,
             ..
         } => format!("{amount} {standard} from '{from}' to '{to}'"),
-        ScenarioStep::ReceiveBundle { profile, .. } => format!("Profile '{profile}' ingested bundle"),
+        ScenarioStep::ReceiveBundle { profile, .. } => {
+            format!("Profile '{profile}' ingested bundle")
+        }
         ScenarioStep::SnapshotSave { profile, tag, .. } => {
             format!("Profile '{profile}' snapshot '{tag}'")
         }
@@ -884,7 +858,10 @@ fn truncate_str(s: &str, max_len: usize) -> String {
 /// Emits scenario schema documentation and a complete runnable example JSON playbook.
 fn print_schema(ctx: &CliContext) -> Result<()> {
     let example = ScenarioFile {
-        description: Some("Multi-actor Minuto issuance, guarantor endorsement, and offline double-spend test".to_string()),
+        description: Some(
+            "Multi-actor Minuto issuance, guarantor endorsement, and offline double-spend test"
+                .to_string(),
+        ),
         steps: vec![
             ScenarioStep::CreateProfile {
                 name: "Alice".to_string(),

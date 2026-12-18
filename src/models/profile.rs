@@ -27,17 +27,26 @@ pub struct UserIdentity {
     /// The public, shareable user ID, generated from the public key.
     #[zeroize(skip)]
     pub user_id: String,
+    /// Optional BIP-39 mnemonic entropy bytes (16 or 32 bytes) zeroized on drop.
+    pub mnemonic_entropy: Option<Vec<u8>>,
+    /// Optional language used for the retained BIP-39 mnemonic phrase.
+    #[zeroize(skip)]
+    pub mnemonic_language: Option<crate::services::mnemonic::MnemonicLanguage>,
+    /// Indicates whether a BIP-39 25th-word passphrase was supplied during profile creation.
+    /// Note: The actual passphrase is NEVER stored.
+    #[zeroize(skip)]
+    pub has_bip39_passphrase: bool,
 }
 
-impl Default for UserIdentity {
-    fn default() -> Self {
-        let signing_key = SigningKey::from_bytes(&[0u8; 32]);
-        let public_key = signing_key.verifying_key();
-        Self {
-            signing_key,
-            public_key,
-            user_id: String::new(),
+impl UserIdentity {
+    /// Securely wipes any cached mnemonic entropy and metadata from RAM.
+    pub fn clear_mnemonic_cache(&mut self) {
+        if let Some(ref mut entropy) = self.mnemonic_entropy {
+            zeroize::Zeroize::zeroize(entropy);
         }
+        self.mnemonic_entropy = None;
+        self.mnemonic_language = None;
+        self.has_bip39_passphrase = false;
     }
 }
 
@@ -105,6 +114,26 @@ pub struct TransactionBundle {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub causal_outputs: std::collections::BTreeMap<String, humoco_proto::causal::CausalOutputProof>,
 
+    /// Voucher-pinned Sync Lock committee manifests, keyed by hex-encoded `effective_anchor_id`.
+    ///
+    /// **Architectural Invariant (ADR-001):** `bundle_id` hashes canonical JSON of `TransactionBundle`.
+    /// Future additive L2 sidecars MUST either use `#[serde(default, skip_serializing_if = "Option::is_none")]`
+    /// (preserving byte-identical `bundle_id` for Sync-Lock bundles) or a dedicated `SecureContainer`
+    /// `PayloadType`, ensuring older clients fail closed cleanly.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub anchor_manifests: std::collections::BTreeMap<String, humoco_proto::AnchorManifest>,
+
+    /// Server-signed offline `GenesisTicket`s for initial bucket creation.
+    pub genesis_tickets: Vec<humoco_proto::GenesisTicket>,
+
+    /// Offline creator migration signatures authorizing `depth == 0` (`HUMOCO_ROOT_MIG_AUTH_V1`),
+    /// keyed by each voucher's `init.t_id` and hex-encoded (64 bytes).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub root_mig_sigs: std::collections::BTreeMap<String, String>,
+
+    /// Verified hop `QuorumCertificate`s carried along offline/online transfers (`0..m`).
+    pub quorum_certificates: Vec<humoco_proto::QuorumCertificate>,
+
     /// Optional profile name of the sender.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_profile_name: Option<String>,
@@ -112,6 +141,11 @@ pub struct TransactionBundle {
     /// Optional serialized WOT sync package for trust graph piggybacking.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wot_sync_json: Option<String>,
+
+    /// Optional serialized contact card JSON for marketplace piggybacking.
+    /// This field is an opaque transport payload, not interpreted by `human-money-core`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contact_card_json: Option<String>,
 }
 
 impl TransactionBundle {
@@ -128,6 +162,24 @@ impl TransactionBundle {
             direction,
             sender_profile_name: self.sender_profile_name.clone(),
         }
+    }
+
+    /// Returns the carried `AnchorManifest` matching `anchor_id`, verified via `verify_anchor_id`.
+    pub fn anchor_manifest_for(
+        &self,
+        anchor_id: &[u8; 32],
+    ) -> Option<&humoco_proto::AnchorManifest> {
+        let key = hex::encode(anchor_id);
+        self.anchor_manifests
+            .get(&key)
+            .filter(|m| m.verify_anchor_id(anchor_id).is_ok())
+    }
+
+    /// Returns the decoded `root_mig_sig` for `init_t_id`, if present and valid 64-byte hex.
+    pub fn root_mig_sig_for(&self, init_t_id: &str) -> Option<[u8; 64]> {
+        self.root_mig_sigs
+            .get(init_t_id)
+            .and_then(|s| humoco_proto::types::decode_hex_fixed::<64>(s).ok())
     }
 }
 
@@ -155,15 +207,34 @@ pub struct BundleMetadataStore {
 impl BundleMetadataStore {
     /// Inserts a bundle header into history, enforcing `MAX_BUNDLE_HISTORY` via oldest-first pruning.
     pub fn insert(&mut self, header: TransactionBundleHeader) {
-        if self.history.len() >= MAX_BUNDLE_HISTORY && !self.history.contains_key(&header.bundle_id)
-        {
-            if let Some(oldest_key) = self
+        let updating_existing = self.history.contains_key(&header.bundle_id);
+        let target_max = if updating_existing {
+            MAX_BUNDLE_HISTORY
+        } else {
+            MAX_BUNDLE_HISTORY.saturating_sub(1)
+        };
+        while self.history.len() > target_max {
+            let oldest_key = self
                 .history
                 .iter()
-                .min_by_key(|(_, h)| &h.timestamp)
-                .map(|(k, _)| k.clone())
-            {
-                self.history.remove(&oldest_key);
+                .filter(|(k, _)| !updating_existing || *k != &header.bundle_id)
+                .min_by(|(k1, h1), (k2, h2)| {
+                    let t1 = chrono::DateTime::parse_from_rfc3339(&h1.timestamp)
+                        .ok()
+                        .map(|dt| dt.with_timezone(&chrono::Utc));
+                    let t2 = chrono::DateTime::parse_from_rfc3339(&h2.timestamp)
+                        .ok()
+                        .map(|dt| dt.with_timezone(&chrono::Utc));
+                    t1.cmp(&t2)
+                        .then_with(|| h1.timestamp.cmp(&h2.timestamp))
+                        .then_with(|| k1.cmp(k2))
+                })
+                .map(|(k, _)| k.clone());
+            match oldest_key {
+                Some(key) => {
+                    self.history.remove(&key);
+                }
+                None => break,
             }
         }
         self.history.insert(header.bundle_id.clone(), header);
@@ -262,22 +333,26 @@ pub struct UserProfile {
     pub needs: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub picture_url: Option<String>,
-    /// The public key of the L2 server trusted by this wallet.
-    #[serde(with = "crate::models::layer2_api::base58_32_opt", default)]
-    pub l2_server_pubkey: Option<[u8; 32]>,
-    /// Recipient-owned pinned regional observation sources, separate from proofs.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub l2_regional_mesh_policy: Option<humoco_proto::mesh::RegionalMeshPolicy>,
-    /// Private durable transport intents, never included in public profiles.
+    /// Private durable Sync Lock completion intents, never included in public profiles.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub l2_send_intents: HashMap<String, crate::models::l2_intent::L2SendIntent>,
     /// Recipient-owned durable challenges and completed purchase associations.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub l2_checkout_purchases: HashMap<String, crate::app_service::checkout::CheckoutPurchase>,
     /// Client-custodied L2 sidecars; never serialized into L1 vouchers.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub l2_causal_outputs:
         std::collections::BTreeMap<String, humoco_proto::causal::CausalOutputProof>,
+    /// Sync Lock committee manifests keyed by lowercase 64-hex `anchor_id`.
+    pub l2_anchor_manifests: std::collections::BTreeMap<String, humoco_proto::AnchorManifest>,
+    /// Optional hex-encoded `anchor_nonce`s keyed by lowercase 64-hex `anchor_id` for offline root sigs.
+    pub l2_anchor_nonces: std::collections::BTreeMap<String, String>,
+    /// Server-signed offline `GenesisTicket`s keyed by lowercase 64-hex `anchor_id`.
+    pub l2_genesis_tickets: std::collections::BTreeMap<String, Vec<humoco_proto::GenesisTicket>>,
+    /// Creator offline root migration signatures (`128-hex`) keyed by `init.t_id`.
+    pub l2_root_mig_sigs: std::collections::BTreeMap<String, String>,
+    /// Verified Sync Lock `QuorumCertificate`s collected per voucher keyed by `init.t_id`.
+    pub l2_quorum_certificates:
+        std::collections::BTreeMap<String, Vec<humoco_proto::QuorumCertificate>>,
 }
 
 // Implement `Default` for UserProfile to create an empty instance that is then populated.
@@ -287,9 +362,11 @@ impl UserProfile {
     pub(crate) fn prune_expired_checkout_purchases(&mut self, now_ms: u64) -> bool {
         let previous_len = self.l2_checkout_purchases.len();
         self.l2_checkout_purchases.retain(|_, purchase| {
-            purchase.completed
-                || (purchase.expires_at_ms > now_ms
-                    && purchase.context.root_valid_until > now_ms)
+            if purchase.completed {
+                purchase.context.root_valid_until_ms > now_ms
+            } else {
+                purchase.expires_at_ms > now_ms && purchase.context.root_valid_until_ms > now_ms
+            }
         });
         previous_len != self.l2_checkout_purchases.len()
     }
@@ -300,7 +377,7 @@ impl UserProfile {
             .filter(|purchase| {
                 !purchase.completed
                     && purchase.expires_at_ms > now_ms
-                    && purchase.context.root_valid_until > now_ms
+                    && purchase.context.root_valid_until_ms > now_ms
             })
             .count()
     }
@@ -347,5 +424,88 @@ impl UserProfile {
 impl From<&UserProfile> for PublicProfile {
     fn from(profile: &UserProfile) -> Self {
         profile.to_public_profile()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UserProfile;
+    use crate::app_service::checkout::{CheckoutChallengeContext, CheckoutPurchase};
+    use humoco_proto::{AnchorAuthority, AnchorManifest};
+
+    fn dummy_ctx(root_valid_until_ms: u64) -> CheckoutChallengeContext {
+        CheckoutChallengeContext {
+            anchor_id: [1u8; 32],
+            target_slot: [2u8; 32],
+            target_child_lock: [3u8; 32],
+            recipient_nonce: [4u8; 32],
+            init_deletable_at_ms: root_valid_until_ms,
+            manifest: AnchorManifest {
+                revision: 1,
+                threshold: 1,
+                servers: vec![],
+                successors: vec![],
+                authority: AnchorAuthority {
+                    creator_mig_pub: [0u8; 32],
+                    guarantor_mig_pubs: vec![],
+                },
+                migration_chain: vec![],
+                issued_at_ms: 0,
+                retain_until_quarter: 0,
+            },
+            root_valid_until_ms,
+        }
+    }
+
+    #[test]
+    fn prune_expired_checkout_purchases_removes_completed_after_root_validity() {
+        let mut profile = UserProfile::default();
+        profile.l2_checkout_purchases.insert(
+            "completed-expired".into(),
+            CheckoutPurchase {
+                bundle_hash: [1u8; 32],
+                context: dummy_ctx(1_000),
+                expires_at_ms: 500,
+                completed: true,
+                imported_local_instance_id: Some("loc-1".into()),
+            },
+        );
+        profile.l2_checkout_purchases.insert(
+            "completed-valid".into(),
+            CheckoutPurchase {
+                bundle_hash: [2u8; 32],
+                context: dummy_ctx(5_000),
+                expires_at_ms: 500,
+                completed: true,
+                imported_local_instance_id: Some("loc-2".into()),
+            },
+        );
+        profile.l2_checkout_purchases.insert(
+            "pending-expired".into(),
+            CheckoutPurchase {
+                bundle_hash: [3u8; 32],
+                context: dummy_ctx(5_000),
+                expires_at_ms: 900,
+                completed: false,
+                imported_local_instance_id: None,
+            },
+        );
+
+        assert!(profile.prune_expired_checkout_purchases(1_000));
+        assert!(
+            !profile
+                .l2_checkout_purchases
+                .contains_key("completed-expired")
+        );
+        assert!(
+            profile
+                .l2_checkout_purchases
+                .contains_key("completed-valid")
+        );
+        assert!(
+            !profile
+                .l2_checkout_purchases
+                .contains_key("pending-expired")
+        );
     }
 }

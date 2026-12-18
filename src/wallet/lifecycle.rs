@@ -53,16 +53,13 @@ impl Wallet {
     ///
     /// **Correct Usage:** Store this ID in the OS Keychain (e.g., via the `keyring` crate),
     /// or derive it deterministically from hardware (e.g., `/etc/machine-id`).
-    // [INTENTIONAL DESIGN REQUIREMENT: LEGACY COMPATIBILITY & DEVICE MIGRATION]
-    // An empty `local_instance_id` ("") represents an unmigrated legacy wallet.
-    // When logged in via `AppService::login`, legacy wallets are automatically upgraded and bound
-    // to the new device's instance ID. Rejection of empty IDs must not block legacy migrations.
     pub fn new_from_mnemonic(
         mnemonic_phrase: &str,
         passphrase: Option<&str>,
         user_prefix: Option<&str>,
         language: crate::services::mnemonic::MnemonicLanguage,
         local_instance_id: String,
+        retain_mnemonic: bool,
     ) -> Result<(Self, UserIdentity), VoucherCoreError> {
         let (public_key, signing_key) =
             crate::services::crypto::derive_ed25519_keypair(mnemonic_phrase, passphrase, language)?;
@@ -70,10 +67,24 @@ impl Wallet {
         let user_id = create_user_id(&public_key, user_prefix)
             .map_err(|e| VoucherCoreError::Crypto(e.to_string()))?;
 
+        let (mnemonic_entropy, mnemonic_language) = if retain_mnemonic {
+            let entropy = crate::services::mnemonic::MnemonicProcessor::to_entropy(
+                mnemonic_phrase,
+                language,
+            )?;
+            (Some(entropy), Some(language))
+        } else {
+            (None, None)
+        };
+        let has_bip39_passphrase = passphrase.is_some_and(|p| !p.is_empty());
+
         let identity = UserIdentity {
             signing_key,
             public_key,
             user_id: user_id.clone(),
+            mnemonic_entropy,
+            mnemonic_language,
+            has_bip39_passphrase,
         };
 
         let profile = UserProfile {
@@ -91,11 +102,14 @@ impl Wallet {
             service_offer: None,
             needs: None,
             picture_url: None,
-            l2_server_pubkey: None,
-            l2_regional_mesh_policy: None,
             l2_send_intents: std::collections::HashMap::new(),
             l2_checkout_purchases: std::collections::HashMap::new(),
             l2_causal_outputs: std::collections::BTreeMap::new(),
+            l2_anchor_manifests: std::collections::BTreeMap::new(),
+            l2_anchor_nonces: std::collections::BTreeMap::new(),
+            l2_genesis_tickets: std::collections::BTreeMap::new(),
+            l2_root_mig_sigs: std::collections::BTreeMap::new(),
+            l2_quorum_certificates: std::collections::BTreeMap::new(),
         };
 
         let voucher_store = VoucherStore::default();
@@ -104,7 +118,6 @@ impl Wallet {
         let own_fingerprints = OwnFingerprints::default();
         let proof_store = ProofStore::default();
         let active_gossip = ActiveGossipState::default();
-        let routing_memory = crate::wallet::routing_memory::RoutingMemoryStore::default();
 
         let wallet = Wallet {
             profile,
@@ -114,7 +127,6 @@ impl Wallet {
             own_fingerprints,
             proof_store,
             active_gossip,
-            routing_memory,
             local_instance_id,
             pending_events: Vec::new(),
             loaded_generation: 0,
@@ -133,8 +145,8 @@ impl Wallet {
         let (profile, voucher_store, identity) = storage.load_wallet(auth)?;
 
         if let AuthMethod::Mnemonic(..) = auth {
-            println!(
-                "[Debug Wallet::load] Recovery successful! Decrypted identity with Mnemonic. User ID: {}",
+            log::debug!(
+                "[Wallet::load] Recovery successful! Decrypted identity with Mnemonic. User ID: {}",
                 identity.user_id
             );
         }
@@ -162,7 +174,6 @@ impl Wallet {
             own_fingerprints,
             proof_store,
             active_gossip,
-            routing_memory: crate::wallet::routing_memory::RoutingMemoryStore::default(),
             local_instance_id,
             pending_events: Vec::new(),
             loaded_generation,
@@ -250,15 +261,10 @@ impl Wallet {
         }
         // --- END EXPIRATION SWEEP ---
 
-        // --- ROUTING MEMORY MAINTENANCE ---
-        // Prune expired/decayed entries.
-        wallet.routing_memory.decay_all(now);
-        // --- END ROUTING MEMORY MAINTENANCE ---
-
         // --- PROTOCOL-EPOCH SWEEP (WH3-00-901) ---
         // DESIGN DECISION (documented per design-intent triage): instances
         // whose chain fails the CURRENT protocol's transaction authentication
-        // (V3 t_id preimage + HMC_TX_AUTH_V3 digest — every pre-V3 legacy
+        // (V4 t_id preimage + HMC_TX_AUTH_V4 digest — every pre-V4 legacy
         // chain fails here) are marked distinctly NON-SPENDABLE
         // (`Incomplete` + reason) instead of hard-failing the whole load.
         // Rationale: this is offline cash — bricking the entire wallet login
@@ -290,14 +296,14 @@ impl Wallet {
             if chain_broken {
                 log::warn!(
                     "Wallet::load: voucher '{}' carries a transaction that fails \
-                     current protocol authentication (legacy pre-V3 chain); marking \
+                     current protocol authentication (legacy pre-V4 chain); marking \
                      it non-spendable instead of leaving it silently stranded as Active.",
                     instance.local_instance_id
                 );
                 instance.status = VoucherStatus::Incomplete {
                     reasons: vec![ValidationFailureReason::BusinessRule {
                         message: "Protocol epoch mismatch: this voucher chain was \
-                                  created by a legacy (< V3) client and fails current \
+                                  created by a legacy (< V4) client and fails current \
                                   transaction authentication. The funds are not lost, \
                                   but this client version cannot spend them."
                             .to_string(),
@@ -377,21 +383,8 @@ impl Wallet {
 
             // Case 1: Missing signatures (Incomplete)
             Err(VoucherCoreError::Validation(
-                ref validation_err @ ValidationError::FieldValueCountOutOfBounds {
-                    ref path,
-                    ref field,
-                    ..
-                },
-            )) if path == "signatures" && (field == "role" || field == "details.gender") => {
-                VoucherStatus::Incomplete {
-                    reasons: vec![ValidationFailureReason::RequiredSignatureMissing {
-                        role_description: validation_err.to_string(),
-                    }],
-                }
-            }
-            Err(VoucherCoreError::Validation(
-                ref validation_err @ ValidationError::MissingRequiredSignature { .. },
-            )) => VoucherStatus::Incomplete {
+                ref validation_err @ ValidationError::CountOutOfBounds { found, min, .. },
+            )) if found < (min as usize) => VoucherStatus::Incomplete {
                 reasons: vec![ValidationFailureReason::RequiredSignatureMissing {
                     role_description: validation_err.to_string(),
                 }],
@@ -421,9 +414,45 @@ impl Wallet {
             prefix,
         )?;
         let proof = crate::services::l2_causality::create_output_proof(&new_voucher, &key)?;
+        let init_t_id = new_voucher.transactions[0].t_id.clone();
         self.profile
             .l2_causal_outputs
-            .insert(new_voucher.transactions[0].t_id.clone(), proof);
+            .insert(init_t_id.clone(), proof);
+
+        if let Some(anchor_id) = new_voucher.layer2_anchor {
+            let anchor_hex = hex::encode(anchor_id);
+            if let (Some(nonce_hex), Some(manifest)) = (
+                self.profile.l2_anchor_nonces.get(&anchor_hex),
+                self.profile.l2_anchor_manifests.get(&anchor_hex),
+            ) {
+                if let Ok(nonce_bytes) = hex::decode(nonce_hex) {
+                    let mig_sk = crate::services::l2_gateway::derive_anchor_mig_signing_key(
+                        identity,
+                        &nonce_bytes,
+                    )?;
+                    if mig_sk.verifying_key().to_bytes() == manifest.authority.creator_mig_pub {
+                        let ds_tag = crate::services::crypto::decode_bs58_fixed::<32>(
+                            &init_t_id,
+                            "init.t_id",
+                        )?;
+                        let root_slot = humoco_proto::derive_slot(&anchor_id, &ds_tag);
+                        let gen_pub = crate::services::crypto::decode_bs58_fixed::<32>(
+                            new_voucher.transactions[0]
+                                .sender_ephemeral_pub
+                                .as_deref()
+                                .unwrap_or(""),
+                            "init.sender_ephemeral_pub",
+                        )?;
+                        let root_sig = crate::services::l2_gateway::sign_root_mig_auth(
+                            &mig_sk, &anchor_id, &root_slot, &gen_pub,
+                        );
+                        self.profile
+                            .l2_root_mig_sigs
+                            .insert(init_t_id, hex::encode(root_sig));
+                    }
+                }
+            }
+        }
 
         // 3. Add the instance with the correct ID and status.
         self.add_voucher_instance(local_id.clone(), new_voucher.clone(), initial_status);

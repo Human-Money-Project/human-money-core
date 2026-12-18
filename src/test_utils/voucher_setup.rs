@@ -1,3 +1,5 @@
+use super::ACTORS;
+use crate::models::conflict::TransactionFingerprint;
 use crate::models::profile::PublicProfile;
 use crate::models::signature::DetachedSignature;
 use crate::models::voucher::{
@@ -5,10 +7,8 @@ use crate::models::voucher::{
     VoucherSignature,
 };
 use crate::models::voucher_standard_definition::VoucherStandardDefinition;
-use crate::models::conflict::TransactionFingerprint;
 use crate::services::crypto::{self, get_hash, get_hash_from_slices, sign_ed25519};
 use crate::services::utils::{get_timestamp, to_canonical_json};
-use super::{ACTORS};
 use crate::{UserIdentity, VoucherCoreError};
 use ed25519_dalek::SigningKey;
 
@@ -38,28 +38,26 @@ pub fn setup_voucher_with_one_tx() -> (
             ..Default::default()
         },
         validity_duration: Some("P4Y".to_string()),
+        layer2_anchor: None,
         ..Default::default()
     };
 
-    let initial_voucher = Voucher::create_with_key(
-        voucher_data,
-        standard,
-        standard_hash,
-        &creator.signing_key,
-    )
-    .unwrap();
+    let initial_voucher =
+        Voucher::create_with_key(voucher_data, standard, standard_hash, &creator.signing_key)
+            .unwrap();
 
     let holder_key = derive_holder_key(&initial_voucher, &creator.signing_key);
-    let (voucher_after_tx1, secrets) = initial_voucher.create_transaction(
-        standard,
-        &creator.user_id,
-        &creator.signing_key,
-        &holder_key,
-        &recipient.user_id,
-        "40.00",
-        None,
-    )
-    .unwrap();
+    let (voucher_after_tx1, secrets) = initial_voucher
+        .create_transaction(
+            standard,
+            &creator.user_id,
+            &creator.signing_key,
+            &holder_key,
+            &recipient.user_id,
+            "40.00",
+            None,
+        )
+        .unwrap();
 
     (
         standard,
@@ -92,7 +90,7 @@ pub fn create_transaction_with_auto_decrypt(
         None,
     )?;
 
-    let seed_bytes = bs58::decode(secrets.recipient_seed)
+    let seed_bytes = bs58::decode(&secrets.recipient_seed)
         .into_vec()
         .map_err(|e| VoucherCoreError::Crypto(format!("Invalid seed base58: {}", e)))?;
 
@@ -181,6 +179,7 @@ pub fn create_minuto_voucher_data(creator_profile: PublicProfile) -> NewVoucherD
             redeem_condition: Some("".to_string()),
         }),
         creator_profile,
+        layer2_anchor: None,
     }
 }
 
@@ -203,7 +202,7 @@ pub fn create_voucher_for_manipulation(
         crate::services::utils::add_iso8601_duration(creation_dt.into(), duration_str)
             .expect("Failed to calculate validity in test helper");
 
-    if let Some(rule) = &standard.mutable.app_config.round_up_validity_to
+    if let Some(rule) = &standard.immutable.issuance.round_up_validity_to
         && let Ok(rounded) = crate::services::utils::round_up_date(valid_until_dt, rule)
     {
         valid_until_dt = rounded;
@@ -258,6 +257,7 @@ pub fn create_voucher_for_manipulation(
         nominal_value: final_nominal_value,
         collateral: final_collateral,
         creator_profile: data.creator_profile,
+        layer2_anchor: data.layer2_anchor,
         transactions: vec![],
         signatures: vec![],
     };
@@ -272,13 +272,9 @@ pub fn create_voucher_for_manipulation(
         .as_ref()
         .and_then(|id| crypto::get_prefix_from_user_id(id));
 
-    let (genesis_secret, genesis_public) = crypto::derive_ephemeral_key_pair(
-        signing_key,
-        &nonce_bytes,
-        "genesis",
-        prefix,
-    )
-    .expect("Failed to derive genesis key");
+    let (genesis_secret, genesis_public) =
+        crypto::derive_ephemeral_key_pair(signing_key, &nonce_bytes, "genesis", prefix)
+            .expect("Failed to derive genesis key");
     let genesis_pub_str = bs58::encode(genesis_public.to_bytes()).into_string();
 
     let holder = crypto::derive_holder_ephemeral_key(signing_key, &nonce_bytes, prefix).unwrap();
@@ -319,12 +315,7 @@ pub fn create_voucher_for_manipulation(
 
     let v_id = crate::services::l2_gateway::calculate_layer2_voucher_id(&init_tx)
         .expect("Failed to calculate v_id");
-    let init_tx = resign_transaction_ext(
-        init_tx,
-        signing_key,
-        &v_id,
-        Some(&genesis_secret),
-    );
+    let init_tx = resign_transaction_ext(init_tx, signing_key, &v_id, Some(&genesis_secret));
 
     let init_tx_hash = get_hash(to_canonical_json(&init_tx).unwrap());
 
@@ -338,7 +329,9 @@ pub fn create_voucher_for_manipulation(
         details: None,
     };
 
-    creator_sig_obj.signature_id = creator_sig_obj.calculate_signature_id(&init_tx_hash).unwrap();
+    creator_sig_obj.signature_id = creator_sig_obj
+        .calculate_signature_id(&init_tx_hash)
+        .unwrap();
 
     let digital_signature =
         crypto::sign_ed25519(signing_key, creator_sig_obj.signature_id.as_bytes());
@@ -435,11 +428,7 @@ pub fn create_female_guarantor_signature(voucher: &Voucher) -> VoucherSignature 
 }
 
 #[allow(dead_code)]
-pub fn resign_transaction(
-    tx: Transaction,
-    signer_key: &SigningKey,
-    v_id: &str,
-) -> Transaction {
+pub fn resign_transaction(tx: Transaction, signer_key: &SigningKey, v_id: &str) -> Transaction {
     resign_transaction_ext(tx, signer_key, v_id, None)
 }
 
@@ -496,8 +485,7 @@ pub fn resign_transaction_ext(
         ),
     };
     let encrypted_timestamp =
-        crate::services::conflict_manager::encrypt_transaction_timestamp(&tx)
-            .unwrap_or(0);
+        crate::services::conflict_manager::encrypt_transaction_timestamp(&tx).unwrap_or(0);
     let created_at_ms = crate::services::utils::parse_timestamp_ms(&tx.t_time).unwrap_or(0);
 
     let payload_hash = crate::services::l2_gateway::calculate_l2_payload_hash_raw(
@@ -530,21 +518,21 @@ pub fn resign_transaction_ext(
 }
 
 pub fn attach_privacy_guard(tx: &mut Transaction, recipient_id: &str, sender_id: &str) {
-    let payload = crate::models::voucher::RecipientPayload {
-        sender_permanent_did: sender_id.to_string(),
-        target_prefix: recipient_id.split(':').next().unwrap_or("").to_string(),
-        timestamp: chrono::Utc::now().timestamp() as u64,
-        next_key_seed: "test_seed_123".to_string(),
-        ..Default::default()
-    };
+    let seed = [0x42u8; 32];
+    let mut payload = crate::models::voucher::RecipientPayload::default();
+    payload.sender_permanent_did = sender_id.to_string();
+    payload.target_prefix = recipient_id.split(':').next().unwrap_or("").to_string();
+    payload.timestamp = chrono::Utc::now().timestamp() as u64;
+    payload.next_key_seed = bs58::encode(seed).into_string();
     let payload_bytes = serde_json::to_vec(&payload).unwrap();
     let recipient_pubkey = crypto::get_pubkey_from_user_id(recipient_id).unwrap();
+    if let Ok(eph_point) = crypto::derive_stealth_ephemeral_point(&recipient_pubkey, &seed) {
+        tx.receiver_ephemeral_pub_hash = Some(crypto::get_hash(eph_point.compress().as_bytes()));
+    }
 
-    tx.privacy_guard = Some(crypto::encrypt_recipient_payload(
-        &payload_bytes,
-        &recipient_pubkey,
-        recipient_id,
-    ).unwrap());
+    tx.privacy_guard = Some(
+        crypto::encrypt_recipient_payload(&payload_bytes, &recipient_pubkey, recipient_id).unwrap(),
+    );
 }
 
 #[allow(dead_code)]
@@ -564,9 +552,16 @@ pub fn resign_transaction_with_privacy(
     resign_transaction_ext(tx, signer_key, v_id, l2_signer_key)
 }
 
-pub fn derive_holder_key(voucher: &Voucher, creator_signing_key: &SigningKey) -> crypto::EphemeralKey {
+pub fn derive_holder_key(
+    voucher: &Voucher,
+    creator_signing_key: &SigningKey,
+) -> crypto::EphemeralKey {
     let nonce_bytes = bs58::decode(&voucher.voucher_nonce).into_vec().unwrap();
-    let prefix = voucher.creator_profile.id.as_ref().and_then(|id| crypto::get_prefix_from_user_id(id));
+    let prefix = voucher
+        .creator_profile
+        .id
+        .as_ref()
+        .and_then(|id| crypto::get_prefix_from_user_id(id));
     crypto::derive_holder_ephemeral_key(creator_signing_key, &nonce_bytes, prefix).unwrap()
 }
 
@@ -638,8 +633,8 @@ pub fn make_signed_fingerprint(
 /// passes the V3 ingress signature gate.
 #[allow(dead_code)]
 pub fn sign_fingerprint_in_place(fp: &mut TransactionFingerprint) {
-    use crate::services::l2_gateway::calculate_l2_payload_hash_raw;
     use crate::services::conflict_manager::is_init_fingerprint;
+    use crate::services::l2_gateway::calculate_l2_payload_hash_raw;
     use rand::RngCore;
 
     let mut seed = [0u8; 32];
@@ -666,9 +661,7 @@ pub fn sign_fingerprint_in_place(fp: &mut TransactionFingerprint) {
 
     // Genesis fingerprints signed the canonical "none" placeholder for the
     // voucher-id field; spends bind fp.layer2_voucher_id verbatim.
-    let effective_voucher_id = if fp.layer2_voucher_id.is_empty()
-        && is_init_fingerprint(fp)
-    {
+    let effective_voucher_id = if fp.layer2_voucher_id.is_empty() && is_init_fingerprint(fp) {
         crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER.to_string()
     } else {
         fp.layer2_voucher_id.clone()

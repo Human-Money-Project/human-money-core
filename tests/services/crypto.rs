@@ -8,7 +8,9 @@
 
 // --- Tests from test_secure_container.rs ---
 use human_money_core::VoucherCoreError;
-use human_money_core::models::secure_container::{ContainerConfig, PayloadType, PrivacyMode, SecureContainer};
+use human_money_core::models::secure_container::{
+    ContainerConfig, PayloadType, PrivacyMode, SecureContainer,
+};
 use human_money_core::test_utils::ACTORS;
 
 #[test]
@@ -38,7 +40,7 @@ fn test_multi_recipient_secure_container() {
     // --- 3. VERIFICATION BY RECIPIENTS ---
 
     // Bob attempts to open the container.
-    let bob_payload = container.open(bob_identity, None).unwrap();
+    let bob_payload = container.open(Some(bob_identity), None).unwrap();
     assert_eq!(bob_payload, secret_payload);
     assert_eq!(
         container.c,
@@ -47,7 +49,7 @@ fn test_multi_recipient_secure_container() {
     println!("SUCCESS: Bob successfully opened the container.");
 
     // Carol attempts to open the same container.
-    let carol_payload = container.open(carol_identity, None).unwrap();
+    let carol_payload = container.open(Some(carol_identity), None).unwrap();
     assert_eq!(carol_payload, secret_payload);
     assert_eq!(
         container.c,
@@ -58,7 +60,7 @@ fn test_multi_recipient_secure_container() {
     // --- 4. VERIFICATION BY UNAUTHORIZED THIRD PARTY ---
 
     // Dave attempts to open the container. This MUST fail.
-    let david_result = container.open(david_identity, None);
+    let david_result = container.open(Some(david_identity), None);
     assert!(david_result.is_err());
     assert!(matches!(
         david_result.unwrap_err(),
@@ -80,7 +82,10 @@ fn test_sender_can_reopen_container() {
     // Sender creates a container for the recipient.
     let container = SecureContainer::seal(
         sender,
-        &ContainerConfig::TargetDids(vec![recipient.user_id.clone()], PrivacyMode::TrialDecryption),
+        &ContainerConfig::TargetDids(
+            vec![recipient.user_id.clone()],
+            PrivacyMode::TrialDecryption,
+        ),
         payload,
         PayloadType::TransactionBundle,
     )
@@ -88,7 +93,7 @@ fn test_sender_can_reopen_container() {
 
     // --- 3. VERIFICATION BY RECIPIENT (Standard Case) ---
     // The recipient can open the container.
-    let recipient_payload = container.open(recipient, None).unwrap();
+    let recipient_payload = container.open(Some(recipient), None).unwrap();
     assert_eq!(
         recipient_payload, payload,
         "Recipient should be able to open the container"
@@ -96,7 +101,7 @@ fn test_sender_can_reopen_container() {
 
     // --- 4. VERIFICATION BY SENDER (Critical Test Case) ---
     // The sender must also be able to open the same container.
-    let sender_payload = container.open(sender, None).unwrap();
+    let sender_payload = container.open(Some(sender), None).unwrap();
     assert_eq!(
         sender_payload, payload,
         "Sender should be able to re-open their own container"
@@ -106,8 +111,8 @@ fn test_sender_can_reopen_container() {
 
 // --- Tests from test_crypto_utils.rs ---
 
-use human_money_core::MnemonicLanguage;
 use hkdf::Hkdf;
+use human_money_core::MnemonicLanguage;
 use human_money_core::services::crypto::{
     create_user_id, decrypt_data, derive_ed25519_keypair, ed25519_pub_to_x25519,
     ed25519_sk_to_x25519_sk, encrypt_data, generate_ed25519_keypair_for_tests,
@@ -201,7 +206,7 @@ fn test_user_id_creation_supports_root_and_prefix() -> Result<(), Box<dyn std::e
     // Validation for all formats
     assert!(validate_user_id(&root_id_none));
     assert!(validate_user_id(&user_id_with_prefix));
-    
+
     Ok(())
 }
 
@@ -230,12 +235,13 @@ fn test_ephemeral_dh_key_generation() {
         hex::encode(bob_dh_pub.to_bytes())
     );
 
-    let alice_shared = perform_diffie_hellman(alice_dh_priv, &bob_dh_pub, "test-recipient").unwrap();
+    let alice_shared =
+        perform_diffie_hellman(alice_dh_priv, &bob_dh_pub, "test-recipient").unwrap();
     let bob_shared = perform_diffie_hellman(bob_dh_priv, &alice_dh_pub, "test-recipient").unwrap();
     assert_eq!(alice_shared.len(), 32);
     assert_eq!(bob_shared.len(), 32);
-    println!("Alice's shared secret: {}", hex::encode(alice_shared));
-    println!("Bob's shared secret: {}", hex::encode(bob_shared));
+    println!("Alice's shared secret: {}", hex::encode(*alice_shared));
+    println!("Bob's shared secret: {}", hex::encode(*bob_shared));
 
     assert_eq!(alice_shared, bob_shared);
     println!("Success! Shared secrets match.");
@@ -345,5 +351,3 @@ fn test_static_encryption_flow() {
     assert!(result.is_err(), "Decryption should fail with a wrong key");
     println!("SUCCESS: Decryption correctly failed with the wrong key.");
 }
-
-

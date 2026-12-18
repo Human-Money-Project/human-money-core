@@ -1,12 +1,90 @@
 ---
 project: human-money-core
-version: "0.5.1"
+version: "0.5.7"
 phase: "active-development"
 health: "green"
-last_updated: "2026-11-01"
+last_updated: "2026-11-22"
 blocks: []
 blocked_by: []
 priority_tasks:
+  - id: "CORE-026"
+    title: "Resolved Audit Open Points (`P1-OP-*`, `P2-OP-*`), 128/256 Chain Limits & `zero-compat` Removals"
+    status: "completed"
+    priority: "high"
+    depends_on: ["CORE-025"]
+    description: "Implemented all maintainer-approved Pass 1 & Pass 2 Open Points and `zero-compat` removals across `human-money-core` and lockstep `human-money-app`: 1) Chain & CEL alignment (`CONSOLIDATION_ZONE_THRESHOLD = 128`, `MAX_PATH_DEPTH = 256`, `MAX_COMPREHENSION_ITERATIONS = 512`, `MAX_QUORUM_CERTIFICATES_PER_VOUCHER = 257` with linear per-voucher bundle QC scaling, `DynamicPolicyEngine::validate_cel_syntax` inside `validate_draft_invariants` via `catch_unwind` `compile_and_validate_ast`, non-empty `uuid` + `custom_rules` in `validate_invariants`); 2) Conflict, crypto & L1 hardening (omitted own-slot self-accusing `ProofOfDoubleSpend`, deleted `OwnFingerprints.active_fingerprints` while preserving `KnownFingerprints`/`ActiveGossipState` 30/70 immune system, removed `Match 4` heuristic + guarded empty IDs, added `identity` directly to `Wallet::reconcile_voucher_hop_entry`, added 30/70 gossip + `TransferSent` in `execute_guarantor_claim`, `pub(crate)` `Zeroizing` change seed + public-point stealth checks, fail-closed `creator_profile.id` in `open_voucher_signing_request`, exempt `split` in `chain.rs` for Public partial guarantor claims, monotonic `+1ms` Wallet transfers, mandatory outer container signature verified against `signer_id` in `process_and_attach_signature`); 3) Auth & Seal/Recovery invariants (`AccessMode::DailyPay` on `export_voucher_standard`/`seal_trust_container` & `AccessMode::ReceiveOnly` prechecks on checkout/reconciliation mutators synced with `human-money-app`, rollback `epoch + 1` via `WalletSeal::recover_epoch_with_nonce`, fail-closed pre-reset `load_seal` in `recover_wallet_and_set_new_password`, `ConfirmedEmpty` `AnchorManifest` cross-check, mnemonic vault preservation on `RecoveryIdentity` + lockstep `human-money-app` `backup_service.rs`); 4) Executed `P1-REM-01`–`03` and `P2-REM-01` deletions and added regression tests in `tests/security_audit_s01_s06_recheck_loop.rs` (`mod open_points_and_removals`)."
+  - id: "CORE-025"
+    title: "Two-Pass Security Audit ReCheck (`S01`–`S06` & Cross-Slice `S13` `F2`–`F4`)"
+    status: "completed"
+    priority: "high"
+    depends_on: ["CORE-024"]
+    description: "Completed two parallel audit passes across slices `S01`–`S06` (`🟡 ReCheck`) and remaining Cross-Slice `S13` flows `F2`–`F4`: 1) Fixed clear Pass 1 defects (`S01`–`S03`, `S13-F3`: tiered `get_proof_id_for_voucher`, instant-ordered conflict cleanup without sibling wipe & overflow-safe grace period, upstream conflict attribution/witness extraction/`Archived` full-spend quarantine in `record_intent_server_receipts` & `reconcile_voucher_hop_entry_with_identity`, genesis competing fingerprint verification, `run_storage_cleanup` atomic commit & `cleanup_on_login` seal sync, streaming `sst_scalar`, `DetachedSignature` case/whitespace role rejection, `validate_cel_syntax` AST validation, backtick/digit-raw CEL budget fixes, `Incomplete` status on missing additional signatures, `init` `sender_remaining_amount` rejection); 2) Fixed clear Pass 2 defects (`S04`–`S06`, `S13-F2`/`F4`: pre-validation staged L2 bundle sidecars, 0-voucher sidecar rejection, `GenesisTicket` committee check & non-destructive merge, outbound QC slot filtering/dedup, guarantor claim `VoucherLockedUntil` + monotonic `split -> claim` timestamp + `display_standard_name` + `Zeroizing`, canonical recipient & deterministic `process_and_attach_signature`, pre/post-commit companion AEAD size & snapshot undo budget, `TrialDecryption` malformed-base64 skip, untrimmed `init_t_id` rejection, `sync_l2` `Confirmed` arm, `reconcile_rollback` `PendingUpload`, `0o700` backup restore & archive seal-before-mkdir / `cfg(unix)` fsync, fail-closed symlink checks in `integrity`/`event_store`/`lock`, `e2e_g3::g3_02` cold `pre_freeze` `404` alignment with `SYNC-S02-05`); 3) Logged Open Points & Planned Removals for maintainer review in `prompts/reports/2026-11-22_recheck_s01_s06.md` and `prompts/AUDIT_STATE.md`. Verified with `cargo fmt --all -- --check`, `cargo nextest run --workspace --offline`, `cargo test --workspace --doc --offline` (4 passed), `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings), `wasm32-unknown-unknown` core + bindings checks, `--release --lib --no-default-features`, and `git diff --check`."
+  - id: "CORE-024"
+    title: "Systemic Audit Remediation: Transactional Companion Blobs, Lock Lifecycle & Precision Guards (`v0.5.7`)"
+    status: "completed"
+    priority: "high"
+    depends_on: ["CORE-023"]
+    description: "Hardened Core APIs and invariants in `v0.5.7`: 1) Added atomic `AppService::process_and_attach_signature_with_companions` with rollback on invalid/excess signatures instead of quarantining existing vouchers (`src/app_service/transactions.rs`); 2) Enforced `GenesisTicket` committee membership (`lock_pub` in `manifest.servers`) and uniqueness in `register_l2_anchor_template`; 3) Normalized trailing fractional zeros (`amount_to_send.normalize().scale()`) and fail-closed subaccount creator comparisons in `src/models/voucher.rs`; 4) Added `FileStorage::owns_lock` RAII `Drop` cleanup (`adopt_session_lock`/`disarm_session_lock`) alongside lifecycle/chain/CLI hardening and regression coverage (`tests/audit_wave1_regressions.rs`). Verified with `cargo test --offline`, `cargo clippy --all-targets --offline -- -D warnings`, and `cargo fmt --all -- --check`."
+  - id: "CORE-023"
+    title: "Strict Manifest Revision Guard (K1) & Multi-Standard Exact-UUID Signature Attachment (H3)"
+    status: "completed"
+    priority: "high"
+    depends_on: ["CORE-022"]
+    description: "Tightened `wallet/transactions.rs` L2 anchor manifest ingestion from `>=` to `>` so bundles cannot overwrite same-revision authenticated locator state (K1), and updated `AppService::process_and_attach_signature` to accept `&HashMap<String, String>` standard definitions, select the exact matching `voucher_standard.uuid`, and fail closed with `Rollback` on standard/validation mismatch without `Incomplete` masking (H3). Verified with `cargo test --offline` (`966` passed, `0` failed, `6` pre-existing ignored) and `cargo clippy --all-targets --offline -- -D warnings` (`0` warnings)."
+  - id: "CORE-022"
+    title: "Pubkey-Only Relocation-Safe Sync-Lock Anchors (`humoco-proto v0.1.1` Integration)"
+    status: "completed"
+    priority: "high"
+    depends_on: ["PROTO-005", "CORE-021"]
+    description: "Aligned Core L2 client & E2E suites (`e2e_a9_sync_locks`, `e2e_g3_rotation_and_swap`) with `humoco-proto v0.1.1` pubkey-only `anchor_id` hashing (`write_url`/`read_url` excluded from canonical manifest hash) and `ServerEntry::same_identity`. Verified with `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings), and `cargo test --workspace --offline` (`968` passed, `0` failed, `6` pre-existing ignored)."
+  - id: "CORE-021"
+    title: "Committee Rotation Authority/Veto, Guarantor `Tx_claim` & Dead-Quorum L1 Swap"
+    status: "completed"
+    priority: "high"
+    depends_on: ["PROTO-004", "SYNC-007", "CORE-020"]
+    description: "Implemented committee rotation authority/veto, guarantor L1 settlement, historical QC continuity, and dead-quorum swap across `human-money-core`: 1) New `services::l2_rotation` (`derive_guarantor_mig_signing_key`, `build_creator_rotation_proposal`, `build_guarantor_takeover_proposal` enforcing `30d` inactivity, `build_holder_standby_proposal`, `cosign_proposal_as_guarantor`, `build_creator_heartbeat`, `evaluate_guarantor_veto_reason`, `sign_migration_veto`, `assemble_migrated_manifest`); 2) Regular `Tx_claim` transaction (`t_type = \"claim\"`, `InvalidClaimRecipient` guard verifying guaranteed-voucher membership, automatic partial self-split in `Wallet::execute_guarantor_claim` + `AppService::create_guarantor_claim_bundle`, `freetaler_v1` / `minuto_v1` / `standard_template` updated & re-signed); 3) Historical multi-revision QC continuity via `manifest.verified_committees()` in `l2_gateway::first_unconfirmed_hop_index` & `checkout::begin_checkout_purchase` plus monotonic manifest ingestion/upgrade on incomplete `l2_checkout_purchases` and `l2_send_intents` in `wallet/transactions.rs`, `AppService::update_l2_anchor_manifest`, and `AppService::begin_checkout_purchase`; 4) Stateless `services::dead_quorum_swap` (`DeadQuorumSwapOffer`, `DeadQuorumClaimSubmission`, `adjudicate_dead_quorum_claims` with `30d` claim window, deepest-chain dominance preserving independent split outputs, and SST V4 offender extraction); 5) Added live Gate G3 integration suite `tests/e2e_g3_rotation_and_swap.rs` (7/7 scenarios against real `humoco-sync-server` child processes covering outage rotation without QC lock loss + `409 epoch_frozen`, pre-freeze TTL expiry + phase crash/resume, nomination binding & `reduced_guarantor_protection`, guarantor timelock veto, 30d takeover + `CreatorHeartbeat` guard, `DeadQuorumSwap` deepest-chain + SST V4 exposure + partial `Tx_claim`, and 3-revision `Rev 1 -> Rev 4` drawer find). Verified with `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings), `e2e_g3_rotation_and_swap` (7/7), `core_021_rotation_claims_and_swap` (4/4), and full workspace tests (939 passed [931 unit/integration + 4 wasm + 4 doctests], 0 failed, 6 pre-existing ignored)."
+  - id: "CORE-020"
+    title: "Sync Lock L2 Client Transition, Bundle Sidecars, Retention & Mandatory 1..=N Completion"
+    status: "completed"
+    priority: "critical"
+    depends_on: ["PROTO-003", "CORE-019", "SYNC-006b"]
+    description: "Replaced human-money-node client paths, `RegionalMeshPolicy`, `LiveStateProof`, `layer2_verdict`, and `CORE-012` virtual voucher anchors (`epoch_valid_until`) with voucher-pinned `LockCommittee` Sync Locks across `l2_causality.rs` (`CausalOutputProof`), `l2_gateway.rs` (225B Pro-Hop AEAD + XChaCha20-Poly1305 deterministic nonce, 605B `LockEntry` Leap-Lock batch builder, `HUMOCO_ROOT_MIG_AUTH_V1` + `register_l2_anchor_template_with_nonce` offline auto-signing, `retention_covers`, `LÜCKE-03` creator-server isolation, `EquivocationProof`), `checkout.rs` (`begin_checkout_purchase`/`prepare_checkout_requests`/`complete_checkout_purchase`/`record_checkout_upstream_conflict`), `l2_intents.rs` (`1..=N` completion), `reconciliation.rs` (`build_voucher_read_targets`/`reconcile_voucher_state`/`reconcile_voucher_hop_entry`), `bundle_processor.rs`, `wallet-cli`, and `fuzz_backup_and_l2_envelopes`. Fixed multi-hop `verify_root_mig_auth` argument order in `wallet/transactions.rs` and `l2_gateway.rs`. Added `tests/core_020_sync_locks.rs` (5/5 passing, incl. mandatory `LÜCKE-04d` 2-device stale backup restore & SST V4 offender detection) and `tests/e2e_a9_sync_locks.rs` (8/8 real local `humoco-sync-server` E2E scenarios covering 2-of-3/3-of-4 Leap-Locks, parallel 2:1 double-spend + SST V4, 1:1:1 hard-freeze, lying server `EquivocationProof`, server outage Green/Yellow & recovery catchup, mid-batch abort & byte-identical retry, simulated hoster rollback self-freeze, and retention rejection / `lock-gc` / `max_inodes` / `DELETE ?account` immunity). Full Core workspace verification: 928 passed, 0 failed, 6 pre-existing ignored + 4 doctests passed; `clippy --workspace --all-targets --offline -- -D warnings` clean."
+  - id: "CORE-019"
+    title: "L1 `layer2_anchor` Header Field in `voucher_id` Hash"
+    status: "completed"
+    priority: "critical"
+    depends_on: ["PROTO-003"]
+    description: "Added mandatory opaque `layer2_anchor: Option<[u8; 32]>` (`null` when `N=0`, 64-char lowercase hex via `serde_opt_hex_32` when anchored, no `#[serde(default)]` / `skip_serializing_if` per Zero-Compat) to `Voucher` and `NewVoucherData` plus `--layer2-anchor` to `wallet-cli`. Commits immutably into JCS `voucher_id` and guarantor signatures without any Core L1 interpretation of L2 contents. Verified with `tests/core_019_layer2_anchor.rs` (2/2 passing: explicit null serialization, missing/uppercase/malformed rejection, guarantor signature invalidation on anchor mutation/recompute) + full Core workspace suite."
+  - id: "CORE-018"
+    title: "Slot Uniqueness Property Tests (SYNC-LOCKS Foundation)"
+    status: "completed"
+    priority: "critical"
+    depends_on: []
+    description: "Added property-based foundation tests (`tests/sync_locks_slot_uniqueness.rs`, 20 proptest cases each, real Ed25519 + SST V4 signatures without signature bypass) proving: 1) conflicting spends of the same input yield identical `ds_tag`, distinct `t_id`s, and deterministic SST V4 offender identity recovery; 2) arbitrary split trees generate strictly disjoint follow-up `ds_tag`s across recipient and change branches; 3) a merchant deterministically reconstructs every hop's `ds_tag`, P2PKH linkage, and `CausalOutputProof` (`0..=k` across `init`, `transfer`, `split`, `redeem`) from a received `TransactionBundle`. Verified with full Core suite (967 passed, 6 pre-existing skipped, 4 doctests passed, Clippy 0 warnings)."
+  - id: "CORE-017"
+    title: "Mnemonic Vault Isolation & Generalized Secondary Key Slot (`AccessMode` Enforcement)"
+    status: "completed"
+    priority: "high"
+    depends_on: ["CORE-015"]
+    description: "Isolated BIP-39 mnemonic entropy into a separate `MnemonicVaultPayload` encrypted solely under a master-password-derived `vault_key` (`password_wrapped_vault_key_with_nonce` / `entropy_wrapped_vault_key_with_nonce`) so `Secondary` credentials or `file_key` can never unwrap recovery secrets. Added hidden sidecar `.secondary_auth.json` (`SecondaryKeySlot` with bounded Argon2id `m=131072, t=8, p=1`, AEAD-authenticated `SecondaryScopeBinding` over `SecondaryScope::{DailyPay, ReceiveOnly}` & `user_id`, excluded from integrity manifests & backups). Enforced `AccessMode::{Full, DailyPay, ReceiveOnly}` across `AppService` (`unlock_secondary_session`, `login_with_secondary`, `enable_secondary_auth`, `disable_secondary_auth`, `wipe_secondary_auth_slot`, `elevate_session`, `get_access_mode`), allowed `MnemonicOnly` backup export from secondary sessions via `repackage_profile_for_backup_with_slot`, and preserved `store_binding_hash` (`#[serde(default)]`) for `sa05_07`. Verified with 5 integration tests in `tests/secondary_auth_and_vault_isolation.rs` plus full Core suite (958 tests + 4 doctests passed, 6 pre-existing ignored, Clippy 0 warnings)."
+  - id: "CORE-016"
+    title: "Unified Self-Orchestrating Quality & Specification Conformance Loop (prompts/AUDIT_LOOP.md & AUDIT_STATE.md)"
+    status: "completed"
+    priority: "high"
+    depends_on: ["CORE-009"]
+    description: "Introduced the unified, self-orchestrating review loop (`prompts/AUDIT_LOOP.md`, `prompts/AUDIT_STATE.md`, `prompts/README.md`) modeled after `human-money-node`. Partitions 100% of all 103 workspace `.rs` files (`src/`, `bindings/wasm/src/`, `fuzz/fuzz_targets/`) into 12 balanced slices (`S01`–`S12`) with zero blind spots, built-in Coverage Drift Guard, linked deep cryptographic checklists (`docs/security/ai-audits/00`–`07`), updated `DESIGN_INTENT_TRIAGE.md` (`CORE-010`..`CORE-015` invariants), and Fail-First TDD + WASM verification fix prompts."
+  - id: "CORE-015"
+    title: "Optional Encrypted BIP-39 Entropy Retention in ProfilePayload (retain_mnemonic & export_mnemonic)"
+    status: "completed"
+    priority: "high"
+    depends_on: []
+    description: "Store optional `(mnemonic_entropy, mnemonic_language, has_bip39_passphrase)` controlled by `retain_mnemonic: bool` on `AppService::create_profile` (`true` in Standard Mode, optional `false` in Expert Mode) and held on `UserIdentity` (`ZeroizeOnDrop`, hydrated in `Wallet::new_from_mnemonic` and `FileStorage::load_wallet`, persisted in `write_profile_and_voucher_store_containers` so `wallet.save()` / `restore_backup` never wipe it) inside `ProfilePayload` (never storing external BIP-39 25th-word passphrases, automatically preserved across `MnemonicOnly` backups via `profile.enc`), and expose strictly password-verified `AppService::export_mnemonic` for progressive security, social recovery setup, and printable emergency kits. Zero changes needed to `BackupProtection` wire formats. See `docs/concepts/soziale_wallet_wiederherstellung_plan.md` (Rev. 5)."
+  - id: "CORE-014"
+    title: "Opaque Contact Card Piggybacking Transport Field (MAX_CONTACT_CARD_JSON_BYTES = 8192)"
+    status: "completed"
+    priority: "high"
+    depends_on: []
+    description: "Added opaque `contact_card_json: Option<String>` (`MAX_CONTACT_CARD_JSON_BYTES = 8192`) to `TransactionBundle`, `MultiTransferRequest`, and `ProcessBundleResult` for marketplace business card piggybacking. Sending enforces the 8 KiB size limit. Verification ensures tamper-proof signature coverage over the card, and receiving safely drops oversized cards (`None`) after signature verification so payments never fail."
   - id: "CORE-013"
     title: "Proof-Carrying L2 Reconciliation, Unoccupied Intent Retry & 1-RTT PoS Checkout"
     status: "closed"
@@ -90,6 +168,16 @@ priority_tasks:
 # Human Money Core — Status
 
 ## Current Focus
+
+Slot Uniqueness Property Tests (`CORE-018`, 2026-11-17):
+- **Foundation Tests (`tests/sync_locks_slot_uniqueness.rs`)**: Added three real-signature `proptest` invariants verifying identical `ds_tag` derivation + SST V4 identity recovery on conflicting spends, pairwise disjoint `ds_tag`s across split trees, and full `0..=k` slot and `CausalOutputProof` reconstruction by a merchant receiving a `TransactionBundle`.
+- **Validation**: `cargo nextest run --workspace --offline` (967 passed, 6 pre-existing skipped), 4 doctests passed, `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings).
+
+Opaque Contact Card Piggybacking Transport Field (`CORE-014`, 2026-11-08):
+- **Opaque Transport Field (`contact_card_json`)**: Added `contact_card_json: Option<String>` (`MAX_CONTACT_CARD_JSON_BYTES = 8192` / 8 KiB) to `TransactionBundle`, `MultiTransferRequest`, and `ProcessBundleResult` right next to `wot_sync_json`. The field is an opaque payload not interpreted by `human-money-core`.
+- **Tamper Protection**: The field is hashed into canonical `bundle_id` and signed by the sender (`sender_signature`). Any modification or removal of the card invalidates the bundle signature.
+- **Fail-Safe Receive Semantics**: If an incoming bundle contains an oversized `contact_card_json` (> 8192 bytes), the bundle signature and `bundle_id` integrity are verified against the received payload first; upon successful verification, the oversized field is safely discarded (`None`) in the returned result. The payment and voucher ingestion **never** fail due to `contact_card_json`.
+- **Validation**: 100% test pass rate across unit and integration tests.
 
 Proof-Carrying L2 Reconciliation & Next-Step Anchor Sync (`CORE-012` & `CORE-013`, 2026-11-01):
 - **Next-Step WalletSeal Anchor-Sync (`CORE-012`)**: Stored `SyncedAnchorCheckpoint` (`last_synced_anchor`) in `LocalSealRecord` ensuring gapless leap-lock continuity across restarts, aligned `prepare_anchor_status_query` to challenge successor slot $n+1$, enforced mandatory `verify_lock_entry_proof` during envelope evaluation, and aligned wire domains to canonical `HMC_TX_AUTH_V4_DOMAIN` re-exported directly from `humoco-proto`.

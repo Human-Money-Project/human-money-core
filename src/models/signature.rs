@@ -5,10 +5,100 @@
 
 use crate::error::{ValidationError, VoucherCoreError};
 use crate::models::profile::{PublicProfile, UserIdentity};
-use crate::models::voucher::VoucherSignature;
-use crate::services::crypto::{get_pubkey_from_user_id, sign_ed25519, verify_ed25519};
+use crate::models::voucher::{Voucher, VoucherSignature};
+use crate::services::crypto::{ValidatedUserId, sign_ed25519, verify_ed25519};
 use crate::services::utils::get_current_timestamp;
 use serde::{Deserialize, Serialize};
+
+/// Maximum permitted UTF-8 byte length for opaque `anchor_delegations_json` carried
+/// inside an encrypted [`SigningRequestBundle`].
+pub const MAX_ANCHOR_DELEGATIONS_JSON_BYTES: usize = 65_536;
+
+/// Canonical encrypted payload for `PayloadType::VoucherForSigning` (`.ask`) containers.
+///
+/// Bundles the voucher submitted for co-signing together with optional Layer-2
+/// [`humoco_proto::AnchorManifest`] and opaque `anchor_delegations_json` sidecars
+/// inside the AEAD-encrypted and creator-signed `SecureContainer`, eliminating
+/// cleartext metadata leakage in the outer envelope.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct SigningRequestBundle {
+    /// The voucher submitted to a guarantor or co-signer.
+    pub voucher: Voucher,
+    /// Optional verified Layer-2 anchor manifest matching `voucher.layer2_anchor`.
+    /// Must be `None` when `voucher.layer2_anchor.is_none()`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_manifest: Option<humoco_proto::AnchorManifest>,
+    /// Optional opaque JSON array of signed server delegations (bounded to
+    /// [`MAX_ANCHOR_DELEGATIONS_JSON_BYTES`]). Must be `None` when
+    /// `voucher.layer2_anchor.is_none()`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_delegations_json: Option<String>,
+}
+
+/// Validates byte bounds and normalizes empty/whitespace `anchor_delegations_json` to `None`.
+pub fn normalize_anchor_delegations_json(
+    raw: Option<&str>,
+) -> Result<Option<String>, VoucherCoreError> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    if s.len() > MAX_ANCHOR_DELEGATIONS_JSON_BYTES {
+        return Err(VoucherCoreError::Validation(
+            ValidationError::InvalidTransaction(format!(
+                "anchor_delegations_json exceeds maximum size ({} > {} bytes)",
+                s.len(),
+                MAX_ANCHOR_DELEGATIONS_JSON_BYTES
+            )),
+        ));
+    }
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+impl SigningRequestBundle {
+    /// Enforces fail-closed invariants on `anchor_manifest` and `anchor_delegations_json`
+    /// and normalizes empty/whitespace delegation strings to `None`.
+    pub fn validate_and_normalize(&mut self) -> Result<(), VoucherCoreError> {
+        self.anchor_delegations_json =
+            normalize_anchor_delegations_json(self.anchor_delegations_json.as_deref())?;
+
+        match self.voucher.layer2_anchor {
+            None => {
+                if self.anchor_manifest.is_some() {
+                    return Err(VoucherCoreError::Validation(
+                        ValidationError::InvalidTransaction(
+                            "SigningRequestBundle cannot carry anchor_manifest for unanchored (N=0) voucher"
+                                .to_string(),
+                        ),
+                    ));
+                }
+                if self.anchor_delegations_json.is_some() {
+                    return Err(VoucherCoreError::Validation(
+                        ValidationError::InvalidTransaction(
+                            "SigningRequestBundle cannot carry anchor_delegations_json for unanchored (N=0) voucher"
+                                .to_string(),
+                        ),
+                    ));
+                }
+            }
+            Some(aid) => {
+                if let Some(ref manifest) = self.anchor_manifest {
+                    manifest.verify_anchor_id(&aid).map_err(|e| {
+                        VoucherCoreError::Validation(ValidationError::InvalidTransaction(format!(
+                            "SigningRequestBundle anchor_manifest failed verify_anchor_id: {}",
+                            e
+                        )))
+                    })?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
 
 /// An enum encapsulating one of the possible detached signatures.
 ///
@@ -59,7 +149,15 @@ impl DetachedSignature {
         voucher_id: &str,
         init_t_id: &str,
     ) -> Result<Self, VoucherCoreError> {
-        let signer_id = match &mut self {
+        let role = self.inner().role.as_str();
+        if role.is_empty() || role.trim() != role || role.eq_ignore_ascii_case("creator") {
+            return Err(VoucherCoreError::MismatchedSignatureData(
+                "Detached signatures must specify a non-empty, trimmed, non-'creator' role"
+                    .to_string(),
+            ));
+        }
+
+        match &mut self {
             DetachedSignature::Signature(sig) => {
                 sig.signer_id = signer_identity.user_id.clone();
                 sig.voucher_id = voucher_id.to_string();
@@ -72,38 +170,71 @@ impl DetachedSignature {
                         // Details are provided - merge with existing details or use entirely
                         match &sig.details {
                             Some(sig_details) => {
-                                // Both signature and profile have details - merge giving priority to profile where it has values
+                                // Both signature and profile have details - exhaustively merge all
+                                // fields giving priority to profile where it has values.
+                                let PublicProfile {
+                                    protocol_version,
+                                    id,
+                                    first_name,
+                                    last_name,
+                                    organization,
+                                    community,
+                                    address,
+                                    gender,
+                                    email,
+                                    phone,
+                                    coordinates,
+                                    url,
+                                    service_offer,
+                                    needs,
+                                    picture_url,
+                                } = profile_details;
                                 let mut merged_details = sig_details.clone();
 
-                                if profile_details.first_name.is_some() {
-                                    merged_details.first_name = profile_details.first_name.clone();
+                                if let Some(v) = protocol_version {
+                                    merged_details.protocol_version = Some(v.clone());
                                 }
-                                if profile_details.last_name.is_some() {
-                                    merged_details.last_name = profile_details.last_name.clone();
+                                if let Some(v) = id {
+                                    merged_details.id = Some(v.clone());
                                 }
-                                if profile_details.gender.is_some() {
-                                    merged_details.gender = profile_details.gender.clone();
+                                if let Some(v) = first_name {
+                                    merged_details.first_name = Some(v.clone());
                                 }
-                                if profile_details.organization.is_some() {
-                                    merged_details.organization = profile_details.organization.clone();
+                                if let Some(v) = last_name {
+                                    merged_details.last_name = Some(v.clone());
                                 }
-                                if profile_details.community.is_some() {
-                                    merged_details.community = profile_details.community.clone();
+                                if let Some(v) = organization {
+                                    merged_details.organization = Some(v.clone());
                                 }
-                                if profile_details.email.is_some() {
-                                    merged_details.email = profile_details.email.clone();
+                                if let Some(v) = community {
+                                    merged_details.community = Some(v.clone());
                                 }
-                                if profile_details.phone.is_some() {
-                                    merged_details.phone = profile_details.phone.clone();
+                                if let Some(v) = address {
+                                    merged_details.address = Some(v.clone());
                                 }
-                                if profile_details.url.is_some() {
-                                    merged_details.url = profile_details.url.clone();
+                                if let Some(v) = gender {
+                                    merged_details.gender = Some(v.clone());
                                 }
-                                if profile_details.coordinates.is_some() {
-                                    merged_details.coordinates = profile_details.coordinates.clone();
+                                if let Some(v) = email {
+                                    merged_details.email = Some(v.clone());
                                 }
-                                if profile_details.address.is_some() {
-                                    merged_details.address = profile_details.address.clone();
+                                if let Some(v) = phone {
+                                    merged_details.phone = Some(v.clone());
+                                }
+                                if let Some(v) = coordinates {
+                                    merged_details.coordinates = Some(v.clone());
+                                }
+                                if let Some(v) = url {
+                                    merged_details.url = Some(v.clone());
+                                }
+                                if let Some(v) = service_offer {
+                                    merged_details.service_offer = Some(v.clone());
+                                }
+                                if let Some(v) = needs {
+                                    merged_details.needs = Some(v.clone());
+                                }
+                                if let Some(v) = picture_url {
+                                    merged_details.picture_url = Some(v.clone());
                                 }
 
                                 sig.details = Some(merged_details);
@@ -119,15 +250,7 @@ impl DetachedSignature {
                         sig.details = None;
                     }
                 }
-
-                sig.signer_id.clone()
             }
-        };
-
-        if signer_identity.user_id != signer_id {
-            return Err(VoucherCoreError::MismatchedSignatureData(
-                "Signer ID in signature does not match signer identity".to_string(),
-            ));
         }
 
         // Reset cryptographic fields and determine timestamp uniformly
@@ -165,6 +288,14 @@ impl DetachedSignature {
     /// # Returns
     /// An empty `Result` if validation succeeds.
     pub fn validate(&self, init_t_id: &str) -> Result<(), VoucherCoreError> {
+        let role = self.inner().role.as_str();
+        if role.is_empty() || role.trim() != role || role.eq_ignore_ascii_case("creator") {
+            return Err(VoucherCoreError::MismatchedSignatureData(
+                "Detached signatures must specify a non-empty, trimmed, non-'creator' role"
+                    .to_string(),
+            ));
+        }
+
         // --- BYPASS CHECK START ---
         #[cfg(feature = "test-utils")]
         {
@@ -191,11 +322,14 @@ impl DetachedSignature {
             ));
         }
 
-        let public_key = get_pubkey_from_user_id(&signer_id)?;
-        let signature_array = crate::services::crypto::decode_bs58_fixed::<64>(&signature_b58, "signature")
-            .map_err(|e| {
-                VoucherCoreError::Validation(ValidationError::SignatureDecodeError(e.to_string()))
-            })?;
+        let public_key = *ValidatedUserId::parse_exact(&signer_id)?.public_key();
+        let signature_array = crate::services::crypto::decode_bs58_fixed::<64>(
+            &signature_b58,
+            "signature",
+        )
+        .map_err(|e| {
+            VoucherCoreError::Validation(ValidationError::SignatureDecodeError(e.to_string()))
+        })?;
         let signature = ed25519_dalek::Signature::from_bytes(&signature_array);
 
         if !verify_ed25519(&public_key, expected_sig_id.as_bytes(), &signature) {

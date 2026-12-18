@@ -2,8 +2,8 @@ use crate::error::{ValidationError, VoucherCoreError};
 use crate::models::profile::PublicProfile;
 use crate::models::voucher::{Voucher, VoucherSignature};
 use crate::models::voucher_standard_definition::VoucherStandardDefinition;
-use crate::services::crypto::{get_pubkey_from_user_id, validate_user_id, verify_ed25519};
-use ed25519_dalek::Signature;
+use crate::services::crypto::{ValidatedUserId, verify_ed25519};
+use ed25519_dalek::{Signature, VerifyingKey as EdPublicKey};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -13,25 +13,40 @@ pub fn verify_signatures(
 ) -> Result<(), VoucherCoreError> {
     let mut seen_signers: HashSet<[u8; 32]> = HashSet::new();
 
-    let init_tx = voucher
-        .transactions
-        .first()
-        .ok_or_else(|| {
-            VoucherCoreError::Validation(ValidationError::VoucherMustHaveInitTransaction)
-        })?;
+    let init_tx = voucher.transactions.first().ok_or_else(|| {
+        VoucherCoreError::Validation(ValidationError::VoucherMustHaveInitTransaction)
+    })?;
     let init_t_id = &init_tx.t_id;
-    let init_tx_hash = crate::services::crypto::get_hash(
-        crate::services::utils::to_canonical_json(init_tx)?
-    );
+    let init_tx_hash =
+        crate::services::crypto::get_hash(crate::services::utils::to_canonical_json(init_tx)?);
 
-    let allowed_roles = standard.immutable.issuance.allowed_signature_roles.as_slice();
-    let min_sigs = standard.immutable.issuance.additional_signatures_range.first().copied().unwrap_or(0);
-    let max_sigs = standard.immutable.issuance.additional_signatures_range.get(1).copied().unwrap_or(0);
+    let allowed_roles = standard
+        .immutable
+        .issuance
+        .allowed_signature_roles
+        .as_slice();
+    let min_sigs = standard
+        .immutable
+        .issuance
+        .additional_signatures_range
+        .first()
+        .copied()
+        .unwrap_or(0);
+    let max_sigs = standard
+        .immutable
+        .issuance
+        .additional_signatures_range
+        .get(1)
+        .copied()
+        .unwrap_or(0);
 
     let mut additional_sig_count = 0;
+    let mut creator_sig_count: usize = 0;
 
     for signature_obj in &voucher.signatures {
-        if signature_obj.role != "creator" {
+        if signature_obj.role == "creator" {
+            creator_sig_count += 1;
+        } else {
             if !allowed_roles.contains(&signature_obj.role) {
                 return Err(ValidationError::BusinessRuleViolated(format!(
                     "Role '{}' is not an allowed signature role.",
@@ -42,23 +57,17 @@ pub fn verify_signatures(
             additional_sig_count += 1;
         }
 
-        // SECURITY: Canonical identity firewall. Only user IDs that satisfy
-        // the canonical grammar (as produced by `create_user_id`) may enter
-        // signed containers. Lenient alias representations tolerated by the
-        // rfind-based parser (e.g. multiple '@' separators) are rejected
-        // before key extraction.
-        if !validate_user_id(&signature_obj.signer_id) {
-            return Err(ValidationError::BusinessRuleViolated(format!(
-                "Signer ID '{}' violates the canonical identity grammar.",
-                signature_obj.signer_id
-            ))
-            .into());
-        }
-
-        let pk = match get_pubkey_from_user_id(&signature_obj.signer_id) {
-            Ok(pk) => pk,
-            Err(e) => return Err(ValidationError::InvalidCreatorId(e.to_string()).into()),
-        };
+        // SECURITY: Strict canonical identity firewall. Only user IDs that satisfy
+        // the exact canonical grammar without whitespace obfuscation may enter
+        // signed containers.
+        let parsed_signer =
+            ValidatedUserId::parse_exact(&signature_obj.signer_id).map_err(|e| {
+                ValidationError::InvalidCreatorId(format!(
+                    "Signer ID '{}' violates the canonical identity grammar: {}",
+                    signature_obj.signer_id, e
+                ))
+            })?;
+        let pk = *parsed_signer.public_key();
 
         // SECURITY: Creator attribution binding (HMC-SEC-02-04). A signature
         // claiming the "creator" role must resolve to the exact public key
@@ -68,19 +77,14 @@ pub fn verify_signatures(
         // interchangeable, while a foreign key can never hijack the creator
         // attribution (guaranty/reputation fraud vector).
         if signature_obj.role == "creator" {
-            let creator_id = voucher
-                .creator_profile
-                .id
-                .as_deref()
-                .ok_or_else(|| {
-                    ValidationError::BusinessRuleViolated(
-                        "Creator-role signature present but the creator profile has no id."
-                            .to_string(),
-                    )
-                })?;
-            let creator_pk = get_pubkey_from_user_id(creator_id)
+            let creator_id = voucher.creator_profile.id.as_deref().ok_or_else(|| {
+                ValidationError::BusinessRuleViolated(
+                    "Creator-role signature present but the creator profile has no id.".to_string(),
+                )
+            })?;
+            let creator_parsed = ValidatedUserId::parse_exact(creator_id)
                 .map_err(|e| ValidationError::InvalidCreatorId(e.to_string()))?;
-            if pk.to_bytes() != creator_pk.to_bytes() {
+            if pk.to_bytes() != creator_parsed.public_key().to_bytes() {
                 return Err(ValidationError::BusinessRuleViolated(format!(
                     "Creator-role signer '{}' does not match the attributed creator '{}'.",
                     signature_obj.signer_id, creator_id
@@ -122,7 +126,7 @@ pub fn verify_signatures(
             init_t_id
         };
 
-        is_signature_valid(signature_obj, bound_hash)?;
+        is_signature_valid(signature_obj, &pk, &voucher.voucher_id, bound_hash)?;
     }
 
     if additional_sig_count < min_sigs || additional_sig_count > max_sigs {
@@ -135,11 +139,21 @@ pub fn verify_signatures(
         .into());
     }
 
+    if creator_sig_count == 0 {
+        return Err(ValidationError::InvalidCreatorSignature {
+            creator_id: voucher.creator_profile.id.clone().unwrap_or_default(),
+            data_hash: init_tx_hash,
+        }
+        .into());
+    }
+
     Ok(())
 }
 
 fn is_signature_valid(
     signature_obj: &VoucherSignature,
+    public_key: &EdPublicKey,
+    expected_voucher_id: &str,
     bound_hash: &str,
 ) -> Result<(), ValidationError> {
     #[cfg(feature = "test-utils")]
@@ -147,9 +161,16 @@ fn is_signature_valid(
         return Ok(());
     }
 
+    if signature_obj.voucher_id != expected_voucher_id {
+        return Err(ValidationError::MismatchedVoucherIdInSignature {
+            expected: expected_voucher_id.to_string(),
+            found: signature_obj.voucher_id.clone(),
+        });
+    }
+
     let calculated_id_hash = signature_obj
         .calculate_signature_id(bound_hash)
-        .unwrap_or_default();
+        .map_err(|_| ValidationError::InvalidSignatureId(signature_obj.signature_id.clone()))?;
 
     if calculated_id_hash != signature_obj.signature_id {
         return Err(ValidationError::InvalidSignatureId(
@@ -157,19 +178,13 @@ fn is_signature_valid(
         ));
     }
 
-    let public_key = match get_pubkey_from_user_id(&signature_obj.signer_id) {
-        Ok(pk) => pk,
-        Err(e) => return Err(ValidationError::InvalidCreatorId(e.to_string())),
-    };
-    let signature_array = crate::services::crypto::decode_bs58_fixed::<64>(
-        &signature_obj.signature,
-        "signature",
-    )
-    .map_err(|e| ValidationError::SignatureDecodeError(e.to_string()))?;
+    let signature_array =
+        crate::services::crypto::decode_bs58_fixed::<64>(&signature_obj.signature, "signature")
+            .map_err(|e| ValidationError::SignatureDecodeError(e.to_string()))?;
     let signature = Signature::from_bytes(&signature_array);
 
     if !verify_ed25519(
-        &public_key,
+        public_key,
         signature_obj.signature_id.as_bytes(),
         &signature,
     ) {
@@ -237,18 +252,22 @@ pub fn evaluate_signature_impact(
         }
     }
 
-    // gentle_hints: Scan the raw CEL expressions of the rules in List B for known profile attributes
+    // gentle_hints: Scan the raw CEL expressions of the rules in List B for known PublicProfile fields.
     let mut gentle_hints = Vec::new();
-    let keywords = vec![
-        ".gender", "gender",
-        ".location", "location",
-        ".age", "age",
-        ".first_name", "first_name",
-        ".last_name", "last_name",
-        ".email", "email",
-        ".phone", "phone",
-        ".organization", "organization",
-        ".community", "community",
+    const PROFILE_FIELDS: &[&str] = &[
+        "first_name",
+        "last_name",
+        "organization",
+        "community",
+        "address",
+        "gender",
+        "email",
+        "phone",
+        "coordinates",
+        "url",
+        "service_offer",
+        "needs",
+        "picture_url",
     ];
 
     for rule_msg in &failing_hyp {
@@ -257,17 +276,12 @@ pub fn evaluate_signature_impact(
             if rule_def.message == *rule_msg {
                 let expr = &rule_def.expression;
                 // Add a specific hint based on what field is missing or checked
-                for kw in &keywords {
-                    if expr.contains(kw)
-                        && !gentle_hints.contains(&format!(
-                            "Note: An open rule checks for your {}",
-                            kw.trim_start_matches('.')
-                        ))
-                    {
-                        gentle_hints.push(format!(
-                            "Note: An open rule checks for your {}",
-                            kw.trim_start_matches('.')
-                        ));
+                for &field in PROFILE_FIELDS {
+                    if cel_references_profile_field(expr, field) {
+                        let hint = format!("Note: An open rule checks for your {}", field);
+                        if !gentle_hints.contains(&hint) {
+                            gentle_hints.push(hint);
+                        }
                     }
                 }
             }
@@ -280,6 +294,27 @@ pub fn evaluate_signature_impact(
         resolved_rules,
         gentle_hints,
     })
+}
+
+fn cel_references_profile_field(expr: &str, field: &str) -> bool {
+    let double_bracket = format!("[\"{}\"]", field);
+    let single_bracket = format!("['{}']", field);
+    if expr.contains(&double_bracket) || expr.contains(&single_bracket) {
+        return true;
+    }
+
+    let dot_pattern = format!(".{}", field);
+    let mut offset = 0;
+    while let Some(pos) = expr[offset..].find(&dot_pattern) {
+        let after_idx = offset + pos + dot_pattern.len();
+        let next_char = expr[after_idx..].chars().next();
+        if !matches!(next_char, Some(c) if c.is_ascii_alphanumeric() || c == '_') {
+            return true;
+        }
+        offset += pos + 1;
+    }
+
+    false
 }
 
 #[cfg(test)]
@@ -298,7 +333,8 @@ mod tests {
         custom_rules.insert(
             "require_female".to_string(),
             DynamicRule {
-                expression: "Voucher.signatures.exists(s, s.details.gender == 'Female')".to_string(),
+                expression: "Voucher.signatures.exists(s, s.details.gender == 'Female')"
+                    .to_string(),
                 message: "A female profile is required.".to_string(),
             },
         );
@@ -310,10 +346,11 @@ mod tests {
             },
         );
         custom_rules.insert(
-            "require_location".to_string(),
+            "require_coordinates".to_string(),
             DynamicRule {
-                expression: "Voucher.signatures.exists(s, s.details.location == 'Berlin')".to_string(),
-                message: "Location must be Berlin.".to_string(),
+                expression: "Voucher.signatures.exists(s, s.details.coordinates == 'Berlin')"
+                    .to_string(),
+                message: "Coordinates must be Berlin.".to_string(),
             },
         );
 
@@ -323,6 +360,8 @@ mod tests {
         let immutable = ImmutableZone {
             identity: ImmutableIdentity {
                 uuid: "test-uuid".to_string(),
+                issuer_id: "0:test@did:key:z6Mki8QqVMb66hjtTwcceVXbZuSHTk61jqiprRvEhuotZmSA"
+                    .to_string(),
                 ..Default::default()
             },
             blueprint: ImmutableBlueprint::default(),
@@ -355,8 +394,16 @@ mod tests {
         let impact = evaluate_signature_impact(&voucher, &standard, "guarantor", &profile).unwrap();
 
         assert!(impact.is_allowed_role);
-        assert!(impact.fatal_conflicts.contains(&"Males are not allowed.".to_string()));
-        assert!(!impact.resolved_rules.contains(&"A female profile is required.".to_string()));
+        assert!(
+            impact
+                .fatal_conflicts
+                .contains(&"Males are not allowed.".to_string())
+        );
+        assert!(
+            !impact
+                .resolved_rules
+                .contains(&"A female profile is required.".to_string())
+        );
         assert!(impact.gentle_hints.iter().any(|h| h.contains("gender")));
     }
 
@@ -372,7 +419,15 @@ mod tests {
         let impact = evaluate_signature_impact(&voucher, &standard, "guarantor", &profile).unwrap();
 
         assert!(impact.is_allowed_role);
-        assert!(!impact.fatal_conflicts.contains(&"A female profile is required.".to_string()));
-        assert!(impact.resolved_rules.contains(&"A female profile is required.".to_string()));
+        assert!(
+            !impact
+                .fatal_conflicts
+                .contains(&"A female profile is required.".to_string())
+        );
+        assert!(
+            impact
+                .resolved_rules
+                .contains(&"A female profile is required.".to_string())
+        );
     }
 }

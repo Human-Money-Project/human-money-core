@@ -101,7 +101,11 @@ impl CliContext {
             .unwrap_or_else(|| PathBuf::from(DEFAULT_DATA_DIR));
 
         let resolved_standards_dir = standards_dir
-            .or_else(|| std::env::var("HUMOCO_STANDARDS_DIR").ok().map(PathBuf::from))
+            .or_else(|| {
+                std::env::var("HUMOCO_STANDARDS_DIR")
+                    .ok()
+                    .map(PathBuf::from)
+            })
             .unwrap_or_else(|| PathBuf::from(DEFAULT_STANDARDS_DIR));
 
         let resolved_password = password.or_else(|| std::env::var("HUMOCO_PASSWORD").ok());
@@ -123,9 +127,7 @@ impl CliContext {
     /// Returns the configured wallet password or a clear actionable error.
     pub fn require_password(&self) -> Result<&str> {
         self.password.as_deref().ok_or_else(|| {
-            anyhow!(
-                "Wallet password required. Pass `--password <PW>` or set `HUMOCO_PASSWORD`."
-            )
+            anyhow!("Wallet password required. Pass `--password <PW>` or set `HUMOCO_PASSWORD`.")
         })
     }
 
@@ -200,9 +202,12 @@ impl CliContext {
             Ok(()) => Ok((UnlockedService(app), profile, password)),
             Err(login_err) => {
                 let err_msg = login_err.to_string();
-                let is_device_mismatch = err_msg.contains("DeviceMismatch")
-                    || err_msg.contains("device")
-                    || err_msg.contains("handover");
+                let is_device_mismatch = matches!(
+                    login_err,
+                    human_money_core::Error::App(
+                        human_money_core::error::AppError::DeviceMismatch { .. }
+                    )
+                );
 
                 if self.auto_handover && is_device_mismatch {
                     app.handover_to_this_device(
@@ -221,7 +226,10 @@ impl CliContext {
                         "Login blocked by WalletSeal device binding ({err_msg}). Pass `--auto-handover` (or matching `--device-id`) to bind this profile to the CLI."
                     );
                 } else {
-                    bail!("Failed to unlock profile '{}': {err_msg}", profile.profile_name);
+                    bail!(
+                        "Failed to unlock profile '{}': {err_msg}",
+                        profile.profile_name
+                    );
                 }
             }
         }
@@ -348,29 +356,55 @@ impl CliContext {
         extra_files: &[PathBuf],
     ) -> Result<HashMap<String, String>> {
         let list = self.load_standards(extra_files)?;
-        Ok(list
-            .into_iter()
-            .map(|s| (s.uuid, s.toml_content))
-            .collect())
+        Ok(list.into_iter().map(|s| (s.uuid, s.toml_content)).collect())
     }
 
     /// Resolves a single voucher standard by `.toml` file path, exact UUID, unit/abbreviation, or substring match.
     pub fn resolve_standard(&self, spec: &str, extra_files: &[PathBuf]) -> Result<LoadedStandard> {
         let candidate_path = Path::new(spec);
         if candidate_path.exists() && candidate_path.is_file() {
-            let mut extras = extra_files.to_vec();
-            extras.push(candidate_path.to_path_buf());
-            let all = self.load_standards(&extras)?;
-            if let Some(found) = all.into_iter().find(|s| s.path == candidate_path) {
-                return Ok(found);
-            }
+            let content = fs::read_to_string(candidate_path)
+                .with_context(|| format!("Failed to read '{}'", candidate_path.display()))?;
+            let (def, _hash) =
+                VoucherStandardDefinition::from_toml(&content).with_context(|| {
+                    format!(
+                        "Invalid or unsigned explicit standard file '{}'",
+                        candidate_path.display()
+                    )
+                })?;
+            let default_validity = def
+                .immutable
+                .issuance
+                .validity_duration_range
+                .first()
+                .cloned()
+                .or_else(|| {
+                    let min_v = &def.immutable.issuance.issuance_minimum_validity_duration;
+                    (!min_v.is_empty()).then(|| min_v.clone())
+                });
+            let min_signatures = def
+                .immutable
+                .issuance
+                .additional_signatures_range
+                .first()
+                .copied()
+                .unwrap_or(0);
+            return Ok(LoadedStandard {
+                uuid: def.immutable.identity.uuid,
+                name: def.immutable.identity.name,
+                abbreviation: def.immutable.identity.abbreviation,
+                unit: def.immutable.blueprint.unit,
+                decimals: def.immutable.features.amount_decimal_places,
+                allow_partial_transfers: def.immutable.features.allow_partial_transfers,
+                default_validity,
+                min_signatures,
+                path: candidate_path.to_path_buf(),
+                toml_content: content,
+            });
         }
 
         let standards = self.load_standards(extra_files)?;
-        if let Some(s) = standards
-            .iter()
-            .find(|s| s.uuid.eq_ignore_ascii_case(spec))
-        {
+        if let Some(s) = standards.iter().find(|s| s.uuid.eq_ignore_ascii_case(spec)) {
             return Ok(s.clone());
         }
         if let Some(s) = standards.iter().find(|s| {
@@ -386,7 +420,10 @@ impl CliContext {
             .filter(|s| {
                 s.name.to_lowercase().contains(&spec_lower)
                     || s.uuid.to_lowercase().contains(&spec_lower)
-                    || s.path.to_string_lossy().to_lowercase().contains(&spec_lower)
+                    || s.path
+                        .to_string_lossy()
+                        .to_lowercase()
+                        .contains(&spec_lower)
             })
             .collect();
         if fuzzy.len() == 1 {
@@ -462,4 +499,197 @@ fn collect_toml_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Selects active voucher instances covering `target`, respecting `allow_partial`.
+///
+/// Sorts candidates descending by amount (with deterministic ID tie-break). When `allow_partial`
+/// is `false`, selects only whole vouchers summing *exactly* to `target` without splitting or
+/// over-sending.
+pub fn select_source_transfers(
+    mut candidates: Vec<(String, rust_decimal::Decimal)>,
+    target: rust_decimal::Decimal,
+    allow_partial: bool,
+    standard_name: &str,
+) -> Result<Vec<human_money_core::wallet::types::SourceTransfer>> {
+    use human_money_core::wallet::types::SourceTransfer;
+    use rust_decimal::Decimal;
+
+    if target <= Decimal::ZERO {
+        bail!("Transfer amount must be positive, got {}", target);
+    }
+    if candidates.is_empty() {
+        bail!(
+            "No active '{}' vouchers with positive balance available",
+            standard_name
+        );
+    }
+
+    candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let total_available = candidates
+        .iter()
+        .try_fold(Decimal::ZERO, |acc, (_, amt)| acc.checked_add(*amt))
+        .ok_or_else(|| {
+            anyhow!(
+                "Decimal overflow summing available '{}' voucher amounts",
+                standard_name
+            )
+        })?;
+    if total_available < target {
+        bail!(
+            "Insufficient funds in active '{}' vouchers: available {}, requested {}",
+            standard_name,
+            total_available,
+            target
+        );
+    }
+
+    if allow_partial {
+        let mut remaining = target;
+        let mut chosen = Vec::new();
+        for (lid, amt) in candidates {
+            if remaining <= Decimal::ZERO {
+                break;
+            }
+            let to_take = amt.min(remaining);
+            chosen.push(SourceTransfer {
+                local_instance_id: lid,
+                amount_to_send: to_take.to_string(),
+            });
+            remaining -= to_take;
+        }
+        return Ok(chosen);
+    }
+
+    // Whole-voucher selection: greedy pass first (skipping candidates exceeding `remaining`).
+    let mut remaining = target;
+    let mut greedy_chosen = Vec::new();
+    for (lid, amt) in &candidates {
+        if remaining <= Decimal::ZERO {
+            break;
+        }
+        if *amt <= remaining {
+            greedy_chosen.push(SourceTransfer {
+                local_instance_id: lid.clone(),
+                amount_to_send: amt.to_string(),
+            });
+            remaining -= *amt;
+        }
+    }
+    if remaining == Decimal::ZERO {
+        return Ok(greedy_chosen);
+    }
+
+    // Bounded exact subset-sum fallback avoids greedy traps (e.g. [60, 50, 50] for target 100).
+    let eligible: Vec<&(String, Decimal)> = candidates
+        .iter()
+        .filter(|(_, amt)| *amt <= target)
+        .collect();
+    let mut suffix_sums = vec![Decimal::ZERO; eligible.len() + 1];
+    for i in (0..eligible.len()).rev() {
+        suffix_sums[i] = suffix_sums[i + 1]
+            .checked_add(eligible[i].1)
+            .ok_or_else(|| anyhow!("Decimal overflow during whole-voucher coin selection"))?;
+    }
+
+    fn search_exact(
+        idx: usize,
+        remaining: Decimal,
+        eligible: &[&(String, Decimal)],
+        suffix_sums: &[Decimal],
+        picked: &mut Vec<usize>,
+        steps: &mut usize,
+    ) -> bool {
+        if remaining == Decimal::ZERO {
+            return true;
+        }
+        if *steps >= 10_000 || idx >= eligible.len() || remaining > suffix_sums[idx] {
+            return false;
+        }
+        *steps += 1;
+        let amt = eligible[idx].1;
+        if amt <= remaining {
+            picked.push(idx);
+            if search_exact(
+                idx + 1,
+                remaining - amt,
+                eligible,
+                suffix_sums,
+                picked,
+                steps,
+            ) {
+                return true;
+            }
+            picked.pop();
+        }
+        search_exact(idx + 1, remaining, eligible, suffix_sums, picked, steps)
+    }
+
+    let mut picked = Vec::new();
+    let mut steps = 0usize;
+    if search_exact(0, target, &eligible, &suffix_sums, &mut picked, &mut steps) {
+        return Ok(picked
+            .into_iter()
+            .map(|i| SourceTransfer {
+                local_instance_id: eligible[i].0.clone(),
+                amount_to_send: eligible[i].1.to_string(),
+            })
+            .collect());
+    }
+
+    bail!(
+        "Standard '{}' does not allow partial transfers, and no exact combination of whole vouchers sums to requested amount {}",
+        standard_name,
+        target
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::select_source_transfers;
+    use rust_decimal::Decimal;
+    use std::str::FromStr;
+
+    #[test]
+    fn select_source_transfers_enforces_exact_whole_vouchers_and_partial_splits() {
+        let dec = |s: &str| Decimal::from_str(s).unwrap();
+
+        // Exact subset sum fallback when greedy picks 60 first and gets stuck on [50, 50] for 100
+        let chosen = select_source_transfers(
+            vec![
+                ("v60".to_string(), dec("60")),
+                ("v50a".to_string(), dec("50")),
+                ("v50b".to_string(), dec("50")),
+            ],
+            dec("100"),
+            false,
+            "TestNoSplit",
+        )
+        .unwrap();
+        assert_eq!(chosen.len(), 2);
+        assert_eq!(chosen[0].local_instance_id, "v50a");
+        assert_eq!(chosen[1].local_instance_id, "v50b");
+
+        // Rejects partial split / over-send when !allow_partial
+        let err = select_source_transfers(
+            vec![("v100".to_string(), dec("100"))],
+            dec("50"),
+            false,
+            "TestNoSplit",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("does not allow partial transfers"));
+
+        // Allows partial split when allow_partial == true
+        let partial = select_source_transfers(
+            vec![("v100".to_string(), dec("100"))],
+            dec("50"),
+            true,
+            "TestSplit",
+        )
+        .unwrap();
+        assert_eq!(partial.len(), 1);
+        assert_eq!(partial[0].amount_to_send, "50");
+    }
 }

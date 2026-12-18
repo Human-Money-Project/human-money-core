@@ -2,10 +2,10 @@
 //!
 //! Storage maintenance, cleanup and helper utilities for fingerprint management.
 
-use super::super::types::CleanupReport;
 use super::super::Wallet;
+use super::super::types::CleanupReport;
 use crate::error::VoucherCoreError;
-use crate::models::conflict::{KnownFingerprints, OwnFingerprints, TransactionFingerprint};
+use crate::models::conflict::TransactionFingerprint;
 use crate::services::conflict_manager;
 use crate::wallet::instance::VoucherStatus;
 use chrono::{DateTime, Duration, Utc};
@@ -49,36 +49,43 @@ impl Wallet {
         let mut report = CleanupReport::default();
         let now = Utc::now();
 
-        // --- Phase 1: Deletion of expired entries ---
-        let mut expired_keys = std::collections::HashSet::new();
+        // --- Phase 1: Deletion of expired volatile/known entries (per-entry, never cross-store bucket wipe) ---
+        // Note: `own_fingerprints.history` is preserved until Phase 3 (`cleanup_expired_histories`)
+        // so expired own-spend fingerprints remain verifiable throughout `archive_grace_period_years`.
+        let is_expired = |deletable_at: &str| {
+            DateTime::parse_from_rfc3339(deletable_at)
+                .is_ok_and(|valid_until| valid_until.with_timezone(&Utc) < now)
+        };
 
-        // Collect all expired keys from all relevant stores (3-way helper)
-        for fp in self.all_fingerprints() {
-            if let Ok(valid_until) = DateTime::parse_from_rfc3339(&fp.deletable_at)
-                && valid_until.with_timezone(&Utc) < now
-            {
-                expired_keys.insert(fp.ds_tag.clone());
-            }
+        let has_expired_known = self
+            .known_fingerprints
+            .local_history
+            .values()
+            .flatten()
+            .chain(
+                self.known_fingerprints
+                    .foreign_fingerprints
+                    .values()
+                    .flatten(),
+            )
+            .any(|fp| is_expired(&fp.deletable_at));
+        if has_expired_known {
+            report.expired_fingerprints_removed =
+                self.retain_known_fingerprints(|fp| !is_expired(&fp.deletable_at));
         }
 
-        if !expired_keys.is_empty() {
-            report.expired_fingerprints_removed = expired_keys.len();
-
-            // Remove expired entries from all stores (3-way helper)
-            self.retain_fingerprints(|k| !expired_keys.contains(k));
-            self.active_gossip
-                .direct_queue
-                .retain(|d| !expired_keys.contains(&d.fingerprint.ds_tag));
-            self.active_gossip
-                .fresh_gossip_pool
-                .retain(|fp| !expired_keys.contains(&fp.ds_tag));
-            self.active_gossip
-                .quarantine_direct_queue
-                .retain(|q| !expired_keys.contains(&q.pair[0].ds_tag));
-            self.active_gossip
-                .quarantine_relay_pool
-                .retain(|pair| !expired_keys.contains(&pair[0].ds_tag));
-        }
+        self.active_gossip
+            .direct_queue
+            .retain(|d| !is_expired(&d.fingerprint.deletable_at));
+        self.active_gossip
+            .fresh_gossip_pool
+            .retain(|fp| !is_expired(&fp.deletable_at));
+        self.active_gossip.quarantine_direct_queue.retain(|q| {
+            !(is_expired(&q.pair[0].deletable_at) && is_expired(&q.pair[1].deletable_at))
+        });
+        self.active_gossip.quarantine_relay_pool.retain(|pair| {
+            !(is_expired(&pair[0].deletable_at) && is_expired(&pair[1].deletable_at))
+        });
 
         // --- Phase 2: Selective deletion by recency ---
         // ARCHITECTURE (KISS-Immune): Only volatile foreign and local history caches participate
@@ -102,36 +109,92 @@ impl Wallet {
             let target_removal_count =
                 (current_total_count as f32 * CLEANUP_PERCENTAGE).ceil() as usize;
 
-            let mut candidates: Vec<(String, String, String)> = Vec::new();
+            let parse_ts = |s: &str| -> (i64, u32) {
+                DateTime::parse_from_rfc3339(s)
+                    .map(|dt| (dt.timestamp(), dt.timestamp_subsec_nanos()))
+                    .unwrap_or((i64::MIN, 0))
+            };
+
+            // Track exact `(is_foreign, ds_tag, vec_idx)` targets rather than deleting by `t_id`
+            // globally so same-`t_id` equivocation siblings are never collaterally wiped.
+            struct Phase2EvictCandidate {
+                ts: (i64, u32),
+                is_foreign: bool,
+                ds_tag: String,
+                vec_idx: usize,
+                t_id: String,
+            }
+            let mut candidates: Vec<Phase2EvictCandidate> = Vec::new();
             for (tag, fps) in &self.known_fingerprints.foreign_fingerprints {
-                for fp in fps {
-                    candidates.push((fp.t_id.clone(), tag.clone(), fp.deletable_at.clone()));
+                for (idx, fp) in fps.iter().enumerate() {
+                    candidates.push(Phase2EvictCandidate {
+                        ts: parse_ts(&fp.deletable_at),
+                        is_foreign: true,
+                        ds_tag: tag.clone(),
+                        vec_idx: idx,
+                        t_id: fp.t_id.clone(),
+                    });
                 }
             }
             for (tag, fps) in &self.known_fingerprints.local_history {
-                for fp in fps {
-                    candidates.push((fp.t_id.clone(), tag.clone(), fp.deletable_at.clone()));
+                for (idx, fp) in fps.iter().enumerate() {
+                    candidates.push(Phase2EvictCandidate {
+                        ts: parse_ts(&fp.deletable_at),
+                        is_foreign: false,
+                        ds_tag: tag.clone(),
+                        vec_idx: idx,
+                        t_id: fp.t_id.clone(),
+                    });
                 }
             }
-            // Sort chronologically: oldest deletable_at first, t_id tie-breaker for determinism
-            candidates.sort_by(|a, b| a.2.cmp(&b.2).then(a.0.cmp(&b.0)));
+            candidates.sort_by(|a, b| {
+                a.ts.cmp(&b.ts)
+                    .then_with(|| a.t_id.cmp(&b.t_id))
+                    .then_with(|| a.is_foreign.cmp(&b.is_foreign))
+                    .then_with(|| a.ds_tag.cmp(&b.ds_tag))
+                    .then_with(|| a.vec_idx.cmp(&b.vec_idx))
+            });
 
-            let t_ids_to_remove: std::collections::HashSet<String> = candidates
-                .into_iter()
-                .take(target_removal_count)
-                .map(|(t_id, _, _)| t_id)
-                .collect();
+            let mut foreign_drop: std::collections::HashMap<
+                String,
+                std::collections::HashSet<usize>,
+            > = std::collections::HashMap::new();
+            let mut local_drop: std::collections::HashMap<
+                String,
+                std::collections::HashSet<usize>,
+            > = std::collections::HashMap::new();
+            for c in candidates.into_iter().take(target_removal_count) {
+                if c.is_foreign {
+                    foreign_drop.entry(c.ds_tag).or_default().insert(c.vec_idx);
+                } else {
+                    local_drop.entry(c.ds_tag).or_default().insert(c.vec_idx);
+                }
+            }
 
             let mut removed_count = 0;
-            for fps in self.known_fingerprints.local_history.values_mut() {
-                let before = fps.len();
-                fps.retain(|fp| !t_ids_to_remove.contains(&fp.t_id));
-                removed_count += before - fps.len();
+            for (tag, fps) in self.known_fingerprints.local_history.iter_mut() {
+                if let Some(drop_set) = local_drop.get(tag) {
+                    let before = fps.len();
+                    let mut idx = 0usize;
+                    fps.retain(|_| {
+                        let keep = !drop_set.contains(&idx);
+                        idx += 1;
+                        keep
+                    });
+                    removed_count += before - fps.len();
+                }
             }
-            for fps in self.known_fingerprints.foreign_fingerprints.values_mut() {
-                let before = fps.len();
-                fps.retain(|fp| !t_ids_to_remove.contains(&fp.t_id));
-                removed_count += before - fps.len();
+            for (tag, fps) in self.known_fingerprints.foreign_fingerprints.iter_mut() {
+                if let Some(drop_set) = foreign_drop.get(tag) {
+                    let before = fps.len();
+                    let mut idx = 0usize;
+                    fps.retain(|_| {
+                        let keep = !drop_set.contains(&idx);
+                        idx += 1;
+                        keep
+                    });
+                    removed_count += before - fps.len();
+                }
             }
 
             // Clean up now-empty buckets
@@ -146,11 +209,13 @@ impl Wallet {
         }
 
         // --- Phase 3: Archive cleanup ---
-        let grace_period = Duration::days(archive_grace_period_years * 365);
+        let grace_days = archive_grace_period_years.max(0).saturating_mul(365);
+        let grace_period = Duration::try_days(grace_days).unwrap_or(Duration::MAX);
         let mut archived_removed = 0;
 
         // 1. Clean up volatile stores via ConflictManager (uses internal grace period)
-        archived_removed += conflict_manager::cleanup_known_fingerprints(&mut self.known_fingerprints);
+        archived_removed +=
+            conflict_manager::cleanup_known_fingerprints(&mut self.known_fingerprints);
         archived_removed += conflict_manager::cleanup_expired_histories(
             &mut self.own_fingerprints,
             &mut self.known_fingerprints,
@@ -165,8 +230,13 @@ impl Wallet {
                 return true;
             }
             if let Ok(valid_until) = DateTime::parse_from_rfc3339(&instance.voucher.valid_until) {
-                let purge_date = valid_until.with_timezone(&Utc) + grace_period;
-                return now < purge_date;
+                return match valid_until
+                    .with_timezone(&Utc)
+                    .checked_add_signed(grace_period)
+                {
+                    Some(purge_date) => now < purge_date,
+                    None => true,
+                };
             }
             true
         });
@@ -176,13 +246,18 @@ impl Wallet {
         let before_proofs = self.proof_store.proofs.len();
         self.proof_store.proofs.retain(|_, entry| {
             if let Ok(valid_until) = DateTime::parse_from_rfc3339(&entry.proof.deletable_at) {
-                let purge_date = valid_until.with_timezone(&Utc) + grace_period;
-                return now < purge_date;
+                return match valid_until
+                    .with_timezone(&Utc)
+                    .checked_add_signed(grace_period)
+                {
+                    Some(purge_date) => now < purge_date,
+                    None => true,
+                };
             }
             true
         });
         archived_removed += before_proofs - self.proof_store.proofs.len();
-        
+
         report.archived_items_removed = archived_removed;
 
         Ok(report)
@@ -191,68 +266,27 @@ impl Wallet {
     /// Rebuilds derived stores from the `VoucherStore`.
     ///
     /// Ensures that the state of own and known local fingerprints is consistent
-    /// with the stored vouchers.
+    /// with the stored vouchers and purges unauthenticated foreign entries.
     pub fn rebuild_derived_stores(&mut self) -> Result<(), VoucherCoreError> {
-        let preserved_foreign_fingerprints = std::mem::take(&mut self.known_fingerprints.foreign_fingerprints);
+        let mut preserved_foreign_fingerprints =
+            std::mem::take(&mut self.known_fingerprints.foreign_fingerprints);
+        conflict_manager::purge_unauthenticated_foreign_fingerprints(
+            &mut preserved_foreign_fingerprints,
+        );
 
-        self.own_fingerprints = OwnFingerprints::default();
-        self.known_fingerprints = KnownFingerprints::default();
+        let (own, mut known) = conflict_manager::scan_and_rebuild_fingerprints(
+            &self.voucher_store,
+            &self.profile.user_id,
+        )?;
+        known.foreign_fingerprints = preserved_foreign_fingerprints;
 
-        for instance in self.voucher_store.vouchers.values() {
-            if matches!(
-                instance.status,
-                crate::wallet::instance::VoucherStatus::Endorsed { .. }
-            ) {
-                continue;
-            }
-            for tx in &instance.voucher.transactions {
-                let fingerprint =
-                    conflict_manager::create_fingerprint_for_transaction(tx, &instance.voucher)?;
-
-                if conflict_manager::is_own_transaction(tx, &self.profile.user_id) {
-                    let entry = self
-                        .own_fingerprints
-                        .history
-                        .entry(fingerprint.ds_tag.clone())
-                        .or_default();
-                    if !entry.contains(&fingerprint) {
-                        entry.push(fingerprint.clone());
-                    }
-                } else {
-                    let entry = self
-                        .known_fingerprints
-                        .local_history
-                        .entry(fingerprint.ds_tag.clone())
-                        .or_default();
-                    if !entry.contains(&fingerprint) {
-                        entry.push(fingerprint.clone());
-                    }
-                }
-            }
-        }
-
-        self.known_fingerprints.foreign_fingerprints = preserved_foreign_fingerprints;
+        self.own_fingerprints = own;
+        self.known_fingerprints = known;
         Ok(())
     }
 }
 
 impl Wallet {
-    /// Iterator over *all* fingerprints from the three canonical stores
-    /// (`own.history`, `known.local_history`, `known.foreign_fingerprints`).
-    pub(crate) fn all_fingerprints(&self) -> impl Iterator<Item = &TransactionFingerprint> + '_ {
-        self.own_fingerprints
-            .history
-            .values()
-            .flatten()
-            .chain(self.known_fingerprints.local_history.values().flatten())
-            .chain(
-                self.known_fingerprints
-                    .foreign_fingerprints
-                    .values()
-                    .flatten(),
-            )
-    }
-
     /// Iterator over fingerprints for a single `ds_tag` across the three stores.
     pub(crate) fn fingerprints_for_tag(
         &self,
@@ -279,19 +313,25 @@ impl Wallet {
             )
     }
 
-    /// Retains only entries whose key satisfies `keep` in all three
-    /// fingerprint-related maps (`own.history`, `known.local_history`, `known.foreign_fingerprints`).
-    pub(crate) fn retain_fingerprints<F>(&mut self, mut keep: F)
+    /// Retains only entries satisfying `keep` across the volatile/known
+    /// fingerprint maps (`known.local_history`, `known.foreign_fingerprints`),
+    /// returning the count of removed entries and pruning empty buckets.
+    pub(crate) fn retain_known_fingerprints<F>(&mut self, mut keep: F) -> usize
     where
-        F: FnMut(&String) -> bool,
+        F: FnMut(&TransactionFingerprint) -> bool,
     {
-        self.own_fingerprints.history.retain(|k, _| keep(k));
-        self.known_fingerprints
-            .local_history
-            .retain(|k, _| keep(k));
-        self.known_fingerprints
-            .foreign_fingerprints
-            .retain(|k, _| keep(k));
+        let mut removed = 0;
+        for map in [
+            &mut self.known_fingerprints.local_history,
+            &mut self.known_fingerprints.foreign_fingerprints,
+        ] {
+            map.retain(|_, fps| {
+                let before = fps.len();
+                fps.retain(|fp| keep(fp));
+                removed += before - fps.len();
+                !fps.is_empty()
+            });
+        }
+        removed
     }
 }
-

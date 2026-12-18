@@ -11,27 +11,38 @@
 //! exact `save_wallet` store-binding serialization order:
 //! `vouchers.enc` bytes → `HMAC-SHA3` → embedded in `profile.enc` → atomic writes.
 
-use super::{AuthMethod, StorageError};
+use super::{AuthMethod, SecondaryScope, StorageError};
 use crate::models::conflict::ActiveGossipState;
 use crate::models::conflict::{KnownFingerprints, OwnFingerprints, ProofStore};
 use crate::models::profile::{BundleMetadataStore, UserIdentity, UserProfile, VoucherStore};
 use crate::services::crypto;
-use crate::storage::key_manager::{KEY_SIZE, SALT_SIZE};
+use crate::services::mnemonic::{MnemonicLanguage, MnemonicProcessor};
+use crate::storage::key_manager::{
+    KEY_SIZE, SALT_SIZE, SECONDARY_KDF_M_KIB_DEFAULT, SECONDARY_KDF_P_COST_DEFAULT,
+    SECONDARY_KDF_T_COST_DEFAULT,
+};
 use base64::{Engine as _, engine::general_purpose};
 use ed25519_dalek::SigningKey;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
-use std::{fs, path::{Path, PathBuf}};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+use zeroize::{Zeroize, Zeroizing};
 
 // Re-export key-manager helpers for internal crate use (keeps import paths stable)
 use crate::storage::key_manager::{
-    derive_key_from_password, derive_key_from_signing_key, derive_store_binding_hash, get_file_key,
+    derive_file_subkey, derive_key_from_entropy, derive_key_from_password,
+    derive_key_from_signing_key, derive_scope_auth_key, derive_secondary_key,
+    derive_store_binding_hash, get_file_key_with_secondary,
 };
 
 // --- Internal Constants and Structures ---
 
 pub(crate) const LOCK_FILE_NAME: &str = ".wallet.lock";
 pub(crate) const PROFILE_FILE_NAME: &str = "profile.enc";
+pub(crate) const SECONDARY_AUTH_FILE_NAME: &str = ".secondary_auth.json";
 pub(crate) const VOUCHER_STORE_FILE_NAME: &str = "vouchers.enc";
 pub(crate) const BUNDLE_META_FILE_NAME: &str = "bundles.meta.enc";
 pub(crate) const KNOWN_FINGERPRINTS_FILE_NAME: &str = "known_fingerprints.enc";
@@ -40,6 +51,76 @@ pub(crate) const OWN_FINGERPRINTS_FILE_NAME: &str = "own_fingerprints.enc";
 pub(crate) const ACTIVE_GOSSIP_FILE_NAME: &str = "active_gossip.enc";
 pub(crate) const SEAL_FILE_NAME: &str = "seal.enc";
 pub(crate) const EVENTS_DIR_NAME: &str = "events";
+pub(crate) const MAX_STORAGE_FILE_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const AEAD_OVERHEAD_BYTES: usize = 28;
+const MAX_GENERATION_FILE_BYTES: usize = 64;
+const MAX_SECONDARY_AUTH_FILE_BYTES: usize = 64 * 1024;
+
+#[cfg(any(test, feature = "test-utils"))]
+static WRITE_FAULT_ONCE: std::sync::Mutex<Option<(std::thread::ThreadId, String)>> =
+    std::sync::Mutex::new(None);
+
+/// Test-only fault injection hook: causes the next `FileStorage::write_atomic` call on the
+/// current thread matching `relative_path` to fail once with `StorageError::Io`.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn inject_write_fault_once(relative_path: &str) {
+    if let Ok(mut guard) = WRITE_FAULT_ONCE.lock() {
+        *guard = Some((std::thread::current().id(), relative_path.to_string()));
+    }
+}
+
+pub(crate) fn create_dir_all_restricted(path: &Path) -> Result<(), StorageError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(path)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn read_file_bounded_if_exists(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, StorageError> {
+    use std::io::Read;
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(StorageError::from(err)),
+    };
+    if !meta.file_type().is_file() {
+        return Err(StorageError::IntegrityViolation(format!(
+            "Refusing non-regular file or symlink at {}",
+            path.display()
+        )));
+    }
+    let file = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(StorageError::from(err)),
+    };
+    let mut bytes = Vec::new();
+    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(StorageError::InvalidFormat(format!(
+            "File {} exceeds maximum size limit ({} bytes)",
+            path.display(),
+            max_bytes
+        )));
+    }
+    Ok(Some(bytes))
+}
+
+pub(crate) fn read_file_if_exists(path: &Path) -> Result<Option<Vec<u8>>, StorageError> {
+    read_file_bounded_if_exists(path, MAX_STORAGE_FILE_BYTES)
+}
 
 /// Private module to encapsulate Serde logic for Base64 encoding of vectors.
 pub(crate) mod base64_serde {
@@ -108,6 +189,15 @@ pub(crate) struct ProfileStorageContainer {
     pub(crate) mnemonic_wrapped_key_with_nonce: Vec<u8>,
     #[serde(with = "base64_serde")]
     pub(crate) encrypted_profile_payload: Vec<u8>,
+    /// Vault key wrapping the isolated mnemonic entropy payload, encrypted ONLY under `password_key`.
+    #[serde(with = "base64_serde")]
+    pub(crate) password_wrapped_vault_key_with_nonce: Vec<u8>,
+    /// Vault key wrapped under HKDF(mnemonic_entropy) for mnemonic-based recovery (or random noise if unretained).
+    #[serde(with = "base64_serde")]
+    pub(crate) entropy_wrapped_vault_key_with_nonce: Vec<u8>,
+    /// Cryptographically isolated BIP-39 mnemonic payload encrypted under `vault_key`.
+    #[serde(with = "base64_serde")]
+    pub(crate) encrypted_mnemonic_vault: Vec<u8>,
     /// Crash-consistency binding (HMSEC-SA05-04/-07): keyed SHA3-256
     /// commitment over the exact serialized bytes of the
     /// `VoucherStorageContainer` written in the same `save_wallet` cycle,
@@ -116,11 +206,59 @@ pub(crate) struct ProfileStorageContainer {
     pub(crate) store_binding_hash: Option<String>,
 }
 
-/// Bundles the profile and the private key for storage.
+/// Bundles the profile and the operational signing key for storage under `file_key`.
+/// Deliberately excludes BIP-39 mnemonic entropy so secondary auth credentials can never decrypt it.
 #[derive(Serialize, Deserialize, Clone)]
 pub(crate) struct ProfilePayload {
     pub(crate) profile: UserProfile,
     pub(crate) signing_key_bytes: Vec<u8>,
+}
+
+impl Drop for ProfilePayload {
+    fn drop(&mut self) {
+        self.signing_key_bytes.zeroize();
+    }
+}
+
+impl zeroize::ZeroizeOnDrop for ProfilePayload {}
+
+/// Isolated mnemonic retention payload encrypted exclusively under `vault_key`.
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub(crate) struct MnemonicVaultPayload {
+    pub(crate) mnemonic_entropy: Option<Vec<u8>>,
+    pub(crate) mnemonic_language: Option<MnemonicLanguage>,
+    pub(crate) has_bip39_passphrase: bool,
+}
+
+impl Drop for MnemonicVaultPayload {
+    fn drop(&mut self) {
+        if let Some(ref mut entropy) = self.mnemonic_entropy {
+            entropy.zeroize();
+        }
+    }
+}
+
+impl zeroize::ZeroizeOnDrop for MnemonicVaultPayload {}
+
+/// Local-only hidden sidecar slot (`.secondary_auth.json`) storing secondary credential wrapping.
+/// Skipped by `integrity::get_all_item_hashes` and excluded from backups/sync.
+#[derive(Serialize, Deserialize, Clone)]
+pub(crate) struct SecondaryKeySlot {
+    #[serde(with = "base64_array_serde")]
+    pub(crate) kdf_salt: [u8; SALT_SIZE],
+    pub(crate) m_kib: u32,
+    pub(crate) t_cost: u32,
+    pub(crate) p_cost: u32,
+    #[serde(with = "base64_serde")]
+    pub(crate) wrapped_file_key_with_nonce: Vec<u8>,
+    #[serde(with = "base64_serde")]
+    pub(crate) encrypted_scope_payload: Vec<u8>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub(crate) struct SecondaryScopeBinding {
+    pub(crate) scope: SecondaryScope,
+    pub(crate) user_id: String,
 }
 
 /// Generic container for any encrypted store payload (consolidated from 8 identical containers).
@@ -141,6 +279,8 @@ pub struct FileStorage {
     pub user_storage_path: PathBuf,
     /// The path to the lock file for this wallet.
     lock_file_path: PathBuf,
+    /// Tracks whether this `FileStorage` instance owns the session `.wallet.lock`.
+    owns_lock: std::sync::atomic::AtomicBool,
 }
 
 impl FileStorage {
@@ -150,28 +290,57 @@ impl FileStorage {
         FileStorage {
             lock_file_path: path_buf.join(LOCK_FILE_NAME),
             user_storage_path: path_buf,
+            owns_lock: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
     /// Loads the `ProfileStorageContainer` to access the key metadata.
     pub(crate) fn load_profile_container(&self) -> Result<ProfileStorageContainer, StorageError> {
         let profile_path = self.user_storage_path.join(PROFILE_FILE_NAME);
-        if !profile_path.exists() {
-            return Err(StorageError::NotFound);
-        }
-        let container_bytes = fs::read(profile_path)?;
+        let container_bytes = read_file_if_exists(&profile_path)?.ok_or(StorageError::NotFound)?;
         serde_json::from_slice(&container_bytes)
             .map_err(|e| StorageError::InvalidFormat(e.to_string()))
     }
 
-    /// Fetches the master file key using any `AuthMethod`.
-    pub(crate) fn get_master_key_from_auth(&self, auth: &AuthMethod) -> Result<[u8; KEY_SIZE], StorageError> {
-        let profile_container = self.load_profile_container()?;
-        let file_key_bytes = get_file_key(auth, &profile_container)?;
+    /// Loads the optional `.secondary_auth.json` sidecar if present on disk.
+    pub(crate) fn load_secondary_slot(&self) -> Result<Option<SecondaryKeySlot>, StorageError> {
+        let slot_path = self.user_storage_path.join(SECONDARY_AUTH_FILE_NAME);
+        let Some(bytes) = read_file_bounded_if_exists(&slot_path, MAX_SECONDARY_AUTH_FILE_BYTES)?
+        else {
+            return Ok(None);
+        };
+        let slot: SecondaryKeySlot = serde_json::from_slice(&bytes)
+            .map_err(|e| StorageError::InvalidFormat(e.to_string()))?;
+        Ok(Some(slot))
+    }
 
-        file_key_bytes
+    /// Returns true if `.secondary_auth.json` exists and parses cleanly.
+    pub fn has_secondary_slot(&self) -> bool {
+        matches!(self.load_secondary_slot(), Ok(Some(_)))
+    }
+
+    /// Fetches the master file key using any `AuthMethod`.
+    pub(crate) fn get_master_key_from_auth(
+        &self,
+        auth: &AuthMethod,
+    ) -> Result<Zeroizing<[u8; KEY_SIZE]>, StorageError> {
+        let profile_container = self.load_profile_container()?;
+        let secondary_slot = if matches!(
+            auth,
+            AuthMethod::Secondary(_) | AuthMethod::SecondarySessionKey(_)
+        ) {
+            self.load_secondary_slot()?
+        } else {
+            None
+        };
+        let file_key_bytes =
+            get_file_key_with_secondary(auth, &profile_container, secondary_slot.as_ref())?;
+
+        let arr: [u8; KEY_SIZE] = file_key_bytes
+            .as_slice()
             .try_into()
-            .map_err(|_| StorageError::InvalidFormat("Invalid file key length".to_string()))
+            .map_err(|_| StorageError::InvalidFormat("Invalid file key length".to_string()))?;
+        Ok(Zeroizing::new(arr))
     }
 
     /// Atomic write helper: writes `data` to `relative_path` via tmp-file + rename.
@@ -190,49 +359,57 @@ impl FileStorage {
     ) -> Result<(), StorageError> {
         let dest = self.user_storage_path.join(relative_path.as_ref());
         if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
+            create_dir_all_restricted(parent)?;
         }
-        // Test-fault injection compatibility (wildcard_01, w4_wc_004): if the
-        // legacy deterministic `*.tmp` path is shadowed by a directory/file,
-        // fail fast so directory-shadowing tests still trigger seal failures
-        // after the hardening to random-nonce tmp names.
-        let legacy_tmp = PathBuf::from(format!("{}.tmp", dest.display()));
-        if legacy_tmp.exists() {
-            return Err(StorageError::Io(format!(
-                "legacy tmp shadow exists at {} (fault injection)",
-                legacy_tmp.display()
-            )));
+        #[cfg(any(test, feature = "test-utils"))]
+        {
+            let rel_str = relative_path.as_ref().to_string_lossy();
+            let tid = std::thread::current().id();
+            if let Ok(mut guard) = WRITE_FAULT_ONCE.lock()
+                && guard.as_ref().is_some_and(|(target_tid, target_rel)| {
+                    *target_tid == tid && *target_rel == rel_str
+                })
+            {
+                *guard = None;
+                return Err(StorageError::Io(format!(
+                    "Injected write fault for {} (test-utils)",
+                    rel_str
+                )));
+            }
         }
         // Random nonce for tmp file to prevent deterministic races (AUDIT-00-WILDCARD-07)
         let mut nonce_bytes = [0u8; 16];
         OsRng.fill_bytes(&mut nonce_bytes);
         let nonce = hex::encode(nonce_bytes);
-        let tmp = PathBuf::from(format!("{}.tmp.{}", dest.display(), nonce));
-        #[cfg(not(target_arch = "wasm32"))]
-        {
+        let mut tmp_os = dest.as_os_str().to_os_string();
+        tmp_os.push(".tmp.");
+        tmp_os.push(&nonce);
+        let tmp = PathBuf::from(tmp_os);
+        let write_res = (|| -> Result<(), StorageError> {
             use std::fs::OpenOptions;
             use std::io::Write;
-            let mut tmp_file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp)?;
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut tmp_file = opts.open(&tmp)?;
             tmp_file.write_all(data)?;
+            #[cfg(not(target_arch = "wasm32"))]
             tmp_file.sync_all()?;
+            crate::storage::wallet_transaction::checkpoint(&format!(
+                "staged:{}",
+                relative_path.as_ref().display()
+            ));
+            fs::rename(&tmp, &dest)?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
         }
-        #[cfg(target_arch = "wasm32")]
-        {
-            // WASM has no fsync / O_EXCL guarantees; still use random nonce.
-            // Use create_new semantics if available, otherwise fallback to write.
-            use std::fs::OpenOptions;
-            use std::io::Write;
-            let mut tmp_file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp)?;
-            tmp_file.write_all(data)?;
-        }
-        crate::storage::wallet_transaction::checkpoint(&format!("staged:{}", relative_path.as_ref().display()));
-        fs::rename(&tmp, &dest)?;
         if let Some(parent) = dest.parent() {
             self.sync_directory(parent)?;
             // Also persist newly created subdirectory entries (for example events/).
@@ -257,8 +434,10 @@ impl FileStorage {
 
     pub(crate) fn remove_durable(&self, relative: &str) -> Result<(), StorageError> {
         let path = self.user_storage_path.join(relative);
-        if path.try_exists()? {
-            fs::remove_file(&path)?;
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(StorageError::from(e)),
         }
         if let Some(parent) = path.parent() {
             self.sync_directory(parent)?;
@@ -295,8 +474,192 @@ impl FileStorage {
     }
 
     pub fn derive_key_for_session(&self, password: &str) -> Result<[u8; 32], StorageError> {
+        if password.is_empty() {
+            return Err(StorageError::EmptyPassword);
+        }
         let profile_container = self.load_profile_container()?;
         derive_key_from_password(password, &profile_container.password_kdf_salt)
+    }
+
+    /// Verifies the given master password against the on-disk profile container.
+    pub fn verify_password(&self, password: &str) -> Result<(), StorageError> {
+        if password.is_empty() {
+            return Err(StorageError::EmptyPassword);
+        }
+        let _key = self.get_master_key_from_auth(&AuthMethod::Password(password))?;
+        Ok(())
+    }
+
+    fn decrypt_mnemonic_vault(
+        profile_container: &ProfileStorageContainer,
+        vault_key_bytes: &[u8],
+    ) -> Result<MnemonicVaultPayload, StorageError> {
+        let vault_key: [u8; KEY_SIZE] = vault_key_bytes
+            .try_into()
+            .map_err(|_| StorageError::InvalidFormat("Invalid vault key length".to_string()))?;
+        let vault_plain = Zeroizing::new(
+            crypto::decrypt_data(&vault_key, &profile_container.encrypted_mnemonic_vault)
+                .map_err(|_| StorageError::AuthenticationFailed)?,
+        );
+        serde_json::from_slice(&vault_plain).map_err(|e| StorageError::InvalidFormat(e.to_string()))
+    }
+
+    /// Decrypts the isolated `MnemonicVaultPayload` using ONLY the master password.
+    pub(crate) fn load_mnemonic_vault_with_password(
+        &self,
+        password: &str,
+    ) -> Result<MnemonicVaultPayload, StorageError> {
+        if password.is_empty() {
+            return Err(StorageError::EmptyPassword);
+        }
+        let profile_container = self.load_profile_container()?;
+        let password_key = Zeroizing::new(derive_key_from_password(
+            password,
+            &profile_container.password_kdf_salt,
+        )?);
+        let vault_key_bytes = Zeroizing::new(
+            crypto::decrypt_data(
+                &password_key,
+                &profile_container.password_wrapped_vault_key_with_nonce,
+            )
+            .map_err(|_| StorageError::AuthenticationFailed)?,
+        );
+        Self::decrypt_mnemonic_vault(&profile_container, &vault_key_bytes)
+    }
+
+    /// Enables or replaces `.secondary_auth.json` after verifying `master_password` against disk.
+    pub fn enable_secondary_auth(
+        &mut self,
+        master_password: &str,
+        secondary_secret: &str,
+        scope: SecondaryScope,
+        expected_user_id: &str,
+    ) -> Result<(), StorageError> {
+        if master_password.is_empty() || secondary_secret.is_empty() {
+            return Err(StorageError::EmptyPassword);
+        }
+        let file_key = self.get_master_key_from_auth(&AuthMethod::Password(master_password))?;
+        let mut sec_salt = [0u8; SALT_SIZE];
+        OsRng.fill_bytes(&mut sec_salt);
+        let sec_key = Zeroizing::new(derive_secondary_key(
+            secondary_secret,
+            &sec_salt,
+            SECONDARY_KDF_M_KIB_DEFAULT,
+            SECONDARY_KDF_T_COST_DEFAULT,
+            SECONDARY_KDF_P_COST_DEFAULT,
+        )?);
+        let wrapped_file_key_with_nonce = crypto::encrypt_data(&sec_key, file_key.as_slice())
+            .map_err(|e| StorageError::EncryptionFailed {
+                reason: e.to_string(),
+            })?;
+        let scope_key = Zeroizing::new(derive_scope_auth_key(&file_key));
+        let binding = SecondaryScopeBinding {
+            scope,
+            user_id: expected_user_id.to_string(),
+        };
+        let scope_bytes = Zeroizing::new(
+            serde_json::to_vec(&binding).map_err(|e| StorageError::InvalidFormat(e.to_string()))?,
+        );
+        let encrypted_scope_payload =
+            crypto::encrypt_data(&scope_key, &scope_bytes).map_err(|e| {
+                StorageError::EncryptionFailed {
+                    reason: e.to_string(),
+                }
+            })?;
+        let slot = SecondaryKeySlot {
+            kdf_salt: sec_salt,
+            m_kib: SECONDARY_KDF_M_KIB_DEFAULT,
+            t_cost: SECONDARY_KDF_T_COST_DEFAULT,
+            p_cost: SECONDARY_KDF_P_COST_DEFAULT,
+            wrapped_file_key_with_nonce,
+            encrypted_scope_payload,
+        };
+        let slot_bytes =
+            serde_json::to_vec(&slot).map_err(|e| StorageError::InvalidFormat(e.to_string()))?;
+        self.write_atomic(SECONDARY_AUTH_FILE_NAME, &slot_bytes)
+    }
+
+    /// Removes `.secondary_auth.json` after verifying `master_password` against disk.
+    pub fn disable_secondary_auth(&mut self, master_password: &str) -> Result<(), StorageError> {
+        self.verify_password(master_password)?;
+        self.remove_durable(SECONDARY_AUTH_FILE_NAME)
+    }
+
+    /// Removes `.secondary_auth.json` unconditionally (e.g. after exceeding failed PIN strikes).
+    /// Returns `true` if a secondary slot existed and was removed.
+    pub fn wipe_secondary_auth_slot(&mut self) -> Result<bool, StorageError> {
+        let slot_path = self.user_storage_path.join(SECONDARY_AUTH_FILE_NAME);
+        if slot_path.try_exists()? {
+            self.remove_durable(SECONDARY_AUTH_FILE_NAME)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Decrypts and verifies the authentic `SecondaryScope` bound to `expected_user_id`.
+    pub(crate) fn load_secondary_scope(
+        &self,
+        auth: &AuthMethod,
+        expected_user_id: &str,
+    ) -> Result<SecondaryScope, StorageError> {
+        let slot = self
+            .load_secondary_slot()?
+            .ok_or(StorageError::AuthenticationFailed)?;
+        let file_key = self.get_master_key_from_auth(auth)?;
+        let scope_key = Zeroizing::new(derive_scope_auth_key(&file_key));
+        let plain = Zeroizing::new(
+            crypto::decrypt_data(&scope_key, &slot.encrypted_scope_payload)
+                .map_err(|_| StorageError::AuthenticationFailed)?,
+        );
+        let binding: SecondaryScopeBinding = serde_json::from_slice(&plain)
+            .map_err(|e| StorageError::InvalidFormat(e.to_string()))?;
+        if binding.user_id != expected_user_id {
+            return Err(StorageError::AuthenticationFailed);
+        }
+        Ok(binding.scope)
+    }
+
+    pub(crate) fn derive_secondary_key_for_session(
+        &self,
+        secondary_secret: &str,
+    ) -> Result<[u8; KEY_SIZE], StorageError> {
+        if secondary_secret.is_empty() {
+            return Err(StorageError::EmptyPassword);
+        }
+        let slot = self
+            .load_secondary_slot()?
+            .ok_or(StorageError::AuthenticationFailed)?;
+        derive_secondary_key(
+            secondary_secret,
+            &slot.kdf_salt,
+            slot.m_kib,
+            slot.t_cost,
+            slot.p_cost,
+        )
+    }
+
+    pub(crate) fn test_secondary_session_key(
+        &self,
+        session_key: &[u8; KEY_SIZE],
+    ) -> Result<(), StorageError> {
+        let slot = self
+            .load_secondary_slot()?
+            .ok_or(StorageError::AuthenticationFailed)?;
+        let _decrypted = Zeroizing::new(
+            crypto::decrypt_data(session_key, &slot.wrapped_file_key_with_nonce)
+                .map_err(|_| StorageError::AuthenticationFailed)?,
+        );
+        Ok(())
+    }
+
+    pub(crate) fn verify_secondary_secret(
+        &self,
+        secret: &str,
+        expected_user_id: &str,
+    ) -> Result<SecondaryScope, StorageError> {
+        let sk = Zeroizing::new(self.derive_secondary_key_for_session(secret)?);
+        self.test_secondary_session_key(&sk)?;
+        self.load_secondary_scope(&AuthMethod::SecondarySessionKey(*sk), expected_user_id)
     }
 
     pub fn profile_exists(&self) -> bool {
@@ -307,10 +670,6 @@ impl FileStorage {
         &self,
         auth: &AuthMethod,
     ) -> Result<(UserProfile, VoucherStore, UserIdentity), StorageError> {
-        if !self.user_storage_path.exists() {
-            return Err(StorageError::NotFound);
-        }
-
         // Recovery is performed by the guarded AppService entry points before loading.
         // Reject malformed counters here as well; the counter does not select file versions.
         self.read_generation()?;
@@ -318,38 +677,143 @@ impl FileStorage {
         let profile_path = self.user_storage_path.join(PROFILE_FILE_NAME);
         let store_path = self.user_storage_path.join(VOUCHER_STORE_FILE_NAME);
 
-        let profile_container_bytes = fs::read(profile_path)?;
+        let profile_container_bytes =
+            read_file_if_exists(&profile_path)?.ok_or(StorageError::NotFound)?;
         let profile_container: ProfileStorageContainer =
             serde_json::from_slice(&profile_container_bytes)
                 .map_err(|e| StorageError::InvalidFormat(e.to_string()))?;
 
         // Decrypt the master file key based on the authentication method.
-        let file_key_bytes = get_file_key(auth, &profile_container)?;
-        let file_key: [u8; KEY_SIZE] = file_key_bytes
-            .try_into()
-            .map_err(|_| StorageError::InvalidFormat("Invalid file key length".to_string()))?;
+        let secondary_slot = if matches!(
+            auth,
+            AuthMethod::Secondary(_) | AuthMethod::SecondarySessionKey(_)
+        ) {
+            self.load_secondary_slot()?
+        } else {
+            None
+        };
+        let file_key_bytes =
+            get_file_key_with_secondary(auth, &profile_container, secondary_slot.as_ref())?;
+        let file_key = Zeroizing::new(
+            <[u8; KEY_SIZE]>::try_from(file_key_bytes.as_slice())
+                .map_err(|_| StorageError::InvalidFormat("Invalid file key length".to_string()))?,
+        );
 
         // Decrypt the payload containing the profile and private key.
-        let payload_bytes =
-            crypto::decrypt_data(&file_key, &profile_container.encrypted_profile_payload)
-                .map_err(|e| {
-                    StorageError::InvalidFormat(format!("Failed to decrypt profile payload: {}", e))
-                })?;
-        let payload: ProfilePayload = serde_json::from_slice(&payload_bytes)
+        let profile_subkey = derive_file_subkey(&file_key, PROFILE_FILE_NAME);
+        let payload_bytes = Zeroizing::new(
+            crypto::decrypt_data(
+                &profile_subkey,
+                &profile_container.encrypted_profile_payload,
+            )
+            .map_err(|e| {
+                StorageError::InvalidFormat(format!("Failed to decrypt profile payload: {}", e))
+            })?,
+        );
+        let mut payload: ProfilePayload = serde_json::from_slice(&payload_bytes)
             .map_err(|e| StorageError::InvalidFormat(e.to_string()))?;
 
-        // Load the VoucherStore.
-        let store = if store_path.exists() {
-            let store_container_bytes = fs::read(store_path)?;
+        // Enforce authentic secondary scope binding if unlocking via secondary credentials.
+        if let Some(ref slot) = secondary_slot {
+            let scope_key = Zeroizing::new(derive_scope_auth_key(&file_key));
+            let scope_plain = Zeroizing::new(
+                crypto::decrypt_data(&scope_key, &slot.encrypted_scope_payload)
+                    .map_err(|_| StorageError::AuthenticationFailed)?,
+            );
+            let binding: SecondaryScopeBinding = serde_json::from_slice(&scope_plain)
+                .map_err(|e| StorageError::InvalidFormat(e.to_string()))?;
+            if binding.user_id != payload.profile.user_id {
+                return Err(StorageError::AuthenticationFailed);
+            }
+        }
 
-            let expected_hash = profile_container.store_binding_hash.as_ref().ok_or_else(|| {
-                StorageError::StateConflict(
-                    "profile.enc does not carry an authenticated store_binding_hash \
+        // Unwrap the cryptographically isolated mnemonic vault ONLY for primary/mnemonic auth.
+        let mut mnemonic_vault: MnemonicVaultPayload = match auth {
+            AuthMethod::Password(pw) => {
+                let pw_key = Zeroizing::new(derive_key_from_password(
+                    pw,
+                    &profile_container.password_kdf_salt,
+                )?);
+                let vault_key_bytes = Zeroizing::new(
+                    crypto::decrypt_data(
+                        &pw_key,
+                        &profile_container.password_wrapped_vault_key_with_nonce,
+                    )
+                    .map_err(|_| StorageError::AuthenticationFailed)?,
+                );
+                Self::decrypt_mnemonic_vault(&profile_container, &vault_key_bytes)?
+            }
+            AuthMethod::SessionKey(session_key) => {
+                let vault_key_bytes = Zeroizing::new(
+                    crypto::decrypt_data(
+                        session_key,
+                        &profile_container.password_wrapped_vault_key_with_nonce,
+                    )
+                    .map_err(|_| StorageError::AuthenticationFailed)?,
+                );
+                Self::decrypt_mnemonic_vault(&profile_container, &vault_key_bytes)?
+            }
+            AuthMethod::Mnemonic(phrase, _, lang) => {
+                if let Ok(entropy) = MnemonicProcessor::to_entropy(phrase, *lang) {
+                    let entropy = Zeroizing::new(entropy);
+                    let ent_key = Zeroizing::new(derive_key_from_entropy(
+                        &entropy,
+                        &profile_container.mnemonic_kdf_salt,
+                    ));
+                    if let Ok(vault_key_bytes) = crypto::decrypt_data(
+                        &ent_key,
+                        &profile_container.entropy_wrapped_vault_key_with_nonce,
+                    ) {
+                        let vault_key_bytes = Zeroizing::new(vault_key_bytes);
+                        Self::decrypt_mnemonic_vault(&profile_container, &vault_key_bytes)?
+                    } else {
+                        MnemonicVaultPayload::default()
+                    }
+                } else {
+                    MnemonicVaultPayload::default()
+                }
+            }
+            AuthMethod::Secondary(_) | AuthMethod::SecondarySessionKey(_) => {
+                MnemonicVaultPayload::default()
+            }
+            AuthMethod::RecoveryIdentity(rec_id) => {
+                if let Some(ref entropy) = rec_id.mnemonic_entropy {
+                    let ent_key = Zeroizing::new(derive_key_from_entropy(
+                        entropy,
+                        &profile_container.mnemonic_kdf_salt,
+                    ));
+                    if let Ok(vault_key_bytes) = crypto::decrypt_data(
+                        &ent_key,
+                        &profile_container.entropy_wrapped_vault_key_with_nonce,
+                    ) {
+                        let vault_key_bytes = Zeroizing::new(vault_key_bytes);
+                        Self::decrypt_mnemonic_vault(&profile_container, &vault_key_bytes)?
+                    } else {
+                        MnemonicVaultPayload {
+                            mnemonic_entropy: Some(entropy.clone()),
+                            mnemonic_language: rec_id.mnemonic_language,
+                            has_bip39_passphrase: rec_id.has_bip39_passphrase,
+                        }
+                    }
+                } else {
+                    MnemonicVaultPayload::default()
+                }
+            }
+        };
+
+        // Load the VoucherStore.
+        let store = if let Some(store_container_bytes) = read_file_if_exists(&store_path)? {
+            let expected_hash = profile_container
+                .store_binding_hash
+                .as_ref()
+                .ok_or_else(|| {
+                    StorageError::StateConflict(
+                        "profile.enc does not carry an authenticated store_binding_hash \
                      (field stripped or pre-hardening container); refusing to load \
                      possibly rolled-back wallet state"
-                        .to_string(),
-                )
-            })?;
+                            .to_string(),
+                    )
+                })?;
             let actual_hash = derive_store_binding_hash(&file_key, &store_container_bytes);
             if actual_hash != *expected_hash {
                 return Err(StorageError::StateConflict(
@@ -363,11 +827,13 @@ impl FileStorage {
             let store_container: VoucherStorageContainer =
                 serde_json::from_slice(&store_container_bytes)
                     .map_err(|e| StorageError::InvalidFormat(e.to_string()))?;
-            let store_bytes =
-                crypto::decrypt_data(&file_key, &store_container.encrypted_store_payload)
+            let store_subkey = derive_file_subkey(&file_key, VOUCHER_STORE_FILE_NAME);
+            let store_bytes = Zeroizing::new(
+                crypto::decrypt_data(&store_subkey, &store_container.encrypted_store_payload)
                     .map_err(|e| {
                         StorageError::InvalidFormat(format!("Failed to decrypt store: {}", e))
-                    })?;
+                    })?,
+            );
 
             serde_json::from_slice(&store_bytes)
                 .map_err(|e| StorageError::InvalidFormat(e.to_string()))?
@@ -395,9 +861,12 @@ impl FileStorage {
             signing_key,
             public_key,
             user_id: payload.profile.user_id.clone(),
+            mnemonic_entropy: mnemonic_vault.mnemonic_entropy.take(),
+            mnemonic_language: mnemonic_vault.mnemonic_language,
+            has_bip39_passphrase: mnemonic_vault.has_bip39_passphrase,
         };
 
-        Ok((payload.profile, store, identity))
+        Ok((std::mem::take(&mut payload.profile), store, identity))
     }
 
     fn write_profile_and_voucher_store_containers(
@@ -406,11 +875,11 @@ impl FileStorage {
         store: &VoucherStore,
         identity: &UserIdentity,
         auth: &AuthMethod,
-    ) -> Result<[u8; KEY_SIZE], StorageError> {
-        fs::create_dir_all(&self.user_storage_path)?;
+    ) -> Result<Zeroizing<[u8; KEY_SIZE]>, StorageError> {
+        create_dir_all_restricted(&self.user_storage_path)?;
         let profile_path = self.user_storage_path.join(PROFILE_FILE_NAME);
 
-        let file_key: [u8; KEY_SIZE];
+        let file_key: Zeroizing<[u8; KEY_SIZE]>;
         let mut profile_container: ProfileStorageContainer;
 
         let payload = ProfilePayload {
@@ -418,75 +887,155 @@ impl FileStorage {
             signing_key_bytes: identity.signing_key.to_bytes().to_vec(),
         };
 
-        if !profile_path.exists() {
-            // Initial save: Generate all keys and salts.
-            let mut new_file_key = [0u8; KEY_SIZE];
-            OsRng.fill_bytes(&mut new_file_key);
-            file_key = new_file_key;
+        match read_file_if_exists(&profile_path)? {
+            None => {
+                // Initial save: Generate all keys and salts.
+                let mut new_file_key = Zeroizing::new([0u8; KEY_SIZE]);
+                OsRng.fill_bytes(new_file_key.as_mut_slice());
+                file_key = new_file_key;
 
-            let mut pw_salt = [0u8; SALT_SIZE];
-            OsRng.fill_bytes(&mut pw_salt);
-            let password_key = match auth {
-                AuthMethod::Password(p) => {
-                    if p.is_empty() {
-                        return Err(StorageError::EmptyPassword);
+                let mut pw_salt = [0u8; SALT_SIZE];
+                OsRng.fill_bytes(&mut pw_salt);
+                let password_key = Zeroizing::new(match auth {
+                    AuthMethod::Password(p) => {
+                        if p.is_empty() {
+                            return Err(StorageError::EmptyPassword);
+                        }
+                        derive_key_from_password(p, &pw_salt)?
                     }
-                    derive_key_from_password(p, &pw_salt)?
-                }
-                _ => {
-                    return Err(StorageError::InvalidAuthMethod {
-                        reason: "Only Password auth supported for initial save".to_string(),
-                    });
-                }
-            };
-            let pw_wrapped_key = crypto::encrypt_data(&password_key, &file_key)
-                .map_err(|e| StorageError::EncryptionFailed { reason: e.to_string() })?;
+                    _ => {
+                        return Err(StorageError::InvalidAuthMethod {
+                            reason: "Only Password auth supported for initial save".to_string(),
+                        });
+                    }
+                });
+                let pw_wrapped_key = crypto::encrypt_data(&password_key, file_key.as_slice())
+                    .map_err(|e| StorageError::EncryptionFailed {
+                        reason: e.to_string(),
+                    })?;
 
-            let mut mn_salt = [0u8; SALT_SIZE];
-            OsRng.fill_bytes(&mut mn_salt);
-            let mnemonic_key = derive_key_from_signing_key(&identity.signing_key, &mn_salt)?;
-            let mn_wrapped_key = crypto::encrypt_data(&mnemonic_key, &file_key)
-                .map_err(|e| StorageError::EncryptionFailed { reason: e.to_string() })?;
+                let mut mn_salt = [0u8; SALT_SIZE];
+                OsRng.fill_bytes(&mut mn_salt);
+                let mnemonic_key = Zeroizing::new(derive_key_from_signing_key(
+                    &identity.signing_key,
+                    &mn_salt,
+                )?);
+                let mn_wrapped_key = crypto::encrypt_data(&mnemonic_key, file_key.as_slice())
+                    .map_err(|e| StorageError::EncryptionFailed {
+                        reason: e.to_string(),
+                    })?;
 
-            let profile_payload =
-                crypto::encrypt_data(&file_key, &serde_json::to_vec(&payload)
-                    .map_err(|e| StorageError::InvalidFormat(e.to_string()))?)
-                    .map_err(|e| StorageError::EncryptionFailed { reason: e.to_string() })?;
+                // Cryptographically isolated mnemonic vault (inaccessible to Secondary credentials)
+                let mut vault_key = Zeroizing::new([0u8; KEY_SIZE]);
+                OsRng.fill_bytes(vault_key.as_mut_slice());
+                let vault_payload = MnemonicVaultPayload {
+                    mnemonic_entropy: identity.mnemonic_entropy.clone(),
+                    mnemonic_language: identity.mnemonic_language,
+                    has_bip39_passphrase: identity.has_bip39_passphrase,
+                };
+                let vault_plain = Zeroizing::new(
+                    serde_json::to_vec(&vault_payload)
+                        .map_err(|e| StorageError::InvalidFormat(e.to_string()))?,
+                );
+                let encrypted_mnemonic_vault = crypto::encrypt_data(&vault_key, &vault_plain)
+                    .map_err(|e| StorageError::EncryptionFailed {
+                        reason: e.to_string(),
+                    })?;
+                let password_wrapped_vault_key_with_nonce =
+                    crypto::encrypt_data(&password_key, vault_key.as_slice()).map_err(|e| {
+                        StorageError::EncryptionFailed {
+                            reason: e.to_string(),
+                        }
+                    })?;
+                let entropy_wrapped_vault_key_with_nonce =
+                    if let Some(ref entropy) = identity.mnemonic_entropy {
+                        let ent_key = Zeroizing::new(derive_key_from_entropy(entropy, &mn_salt));
+                        crypto::encrypt_data(&ent_key, vault_key.as_slice()).map_err(|e| {
+                            StorageError::EncryptionFailed {
+                                reason: e.to_string(),
+                            }
+                        })?
+                    } else {
+                        // Fixed-length random noise (12-byte nonce + 32-byte key + 16-byte tag = 60 bytes)
+                        let mut noise = vec![0u8; 60];
+                        OsRng.fill_bytes(&mut noise);
+                        noise
+                    };
 
-            profile_container = ProfileStorageContainer {
-                password_kdf_salt: pw_salt,
-                password_wrapped_key_with_nonce: pw_wrapped_key,
-                mnemonic_kdf_salt: mn_salt,
-                mnemonic_wrapped_key_with_nonce: mn_wrapped_key,
-                encrypted_profile_payload: profile_payload,
-                // Bound to the store generation below (HMSEC-SA05-04).
-                store_binding_hash: None,
-            };
-        } else {
-            // Update an existing wallet: Load container, decrypt key, and encrypt new payload.
-            let existing_container_bytes = fs::read(&profile_path)?;
-            let mut existing_container: ProfileStorageContainer =
-                serde_json::from_slice(&existing_container_bytes)
-                    .map_err(|e| StorageError::InvalidFormat(e.to_string()))?;
+                let profile_plain = Zeroizing::new(
+                    serde_json::to_vec(&payload)
+                        .map_err(|e| StorageError::InvalidFormat(e.to_string()))?,
+                );
+                let profile_subkey = derive_file_subkey(&file_key, PROFILE_FILE_NAME);
+                let profile_payload = crypto::encrypt_data(&profile_subkey, &profile_plain)
+                    .map_err(|e| StorageError::EncryptionFailed {
+                        reason: e.to_string(),
+                    })?;
 
-            let decrypted_file_key = get_file_key(auth, &existing_container)?;
+                profile_container = ProfileStorageContainer {
+                    password_kdf_salt: pw_salt,
+                    password_wrapped_key_with_nonce: pw_wrapped_key,
+                    mnemonic_kdf_salt: mn_salt,
+                    mnemonic_wrapped_key_with_nonce: mn_wrapped_key,
+                    encrypted_profile_payload: profile_payload,
+                    password_wrapped_vault_key_with_nonce,
+                    entropy_wrapped_vault_key_with_nonce,
+                    encrypted_mnemonic_vault,
+                    // Bound to the store generation below (HMSEC-SA05-04).
+                    store_binding_hash: None,
+                };
+            }
+            Some(existing_container_bytes) => {
+                // Update an existing wallet: Load container, decrypt key, and encrypt new payload.
+                // Mnemonic vault fields remain untouched on disk so Secondary sessions never overwrite them.
+                let mut existing_container: ProfileStorageContainer =
+                    serde_json::from_slice(&existing_container_bytes)
+                        .map_err(|e| StorageError::InvalidFormat(e.to_string()))?;
 
-            file_key = decrypted_file_key
-                .try_into()
-                .map_err(|_| StorageError::InvalidFormat("Invalid file key".to_string()))?;
+                let secondary_slot = if matches!(
+                    auth,
+                    AuthMethod::Secondary(_) | AuthMethod::SecondarySessionKey(_)
+                ) {
+                    self.load_secondary_slot()?
+                } else {
+                    None
+                };
+                let decrypted_file_key = get_file_key_with_secondary(
+                    auth,
+                    &existing_container,
+                    secondary_slot.as_ref(),
+                )?;
 
-            existing_container.encrypted_profile_payload =
-                crypto::encrypt_data(&file_key, &serde_json::to_vec(&payload)
-                    .map_err(|e| StorageError::InvalidFormat(e.to_string()))?)
-                    .map_err(|e| StorageError::EncryptionFailed { reason: e.to_string() })?;
-            profile_container = existing_container;
+                file_key = Zeroizing::new(
+                    <[u8; KEY_SIZE]>::try_from(decrypted_file_key.as_slice())
+                        .map_err(|_| StorageError::InvalidFormat("Invalid file key".to_string()))?,
+                );
+
+                let profile_plain = Zeroizing::new(
+                    serde_json::to_vec(&payload)
+                        .map_err(|e| StorageError::InvalidFormat(e.to_string()))?,
+                );
+                let profile_subkey = derive_file_subkey(&file_key, PROFILE_FILE_NAME);
+                existing_container.encrypted_profile_payload =
+                    crypto::encrypt_data(&profile_subkey, &profile_plain).map_err(|e| {
+                        StorageError::EncryptionFailed {
+                            reason: e.to_string(),
+                        }
+                    })?;
+                profile_container = existing_container;
+            }
         }
 
         // Save the VoucherStore.
-        let store_payload =
-            crypto::encrypt_data(&file_key, &serde_json::to_vec(store)
-                .map_err(|e| StorageError::InvalidFormat(e.to_string()))?)
-                .map_err(|e| StorageError::EncryptionFailed { reason: e.to_string() })?;
+        let store_plain = Zeroizing::new(
+            serde_json::to_vec(store).map_err(|e| StorageError::InvalidFormat(e.to_string()))?,
+        );
+        let store_subkey = derive_file_subkey(&file_key, VOUCHER_STORE_FILE_NAME);
+        let store_payload = crypto::encrypt_data(&store_subkey, &store_plain).map_err(|e| {
+            StorageError::EncryptionFailed {
+                reason: e.to_string(),
+            }
+        })?;
         let store_container = VoucherStorageContainer {
             encrypted_store_payload: store_payload,
         };
@@ -535,34 +1084,112 @@ impl FileStorage {
             return Err(StorageError::EmptyPassword);
         }
         let profile_path = self.user_storage_path.join(PROFILE_FILE_NAME);
-        if !profile_path.exists() {
-            return Err(StorageError::NotFound);
-        }
-
-        let container_bytes = fs::read(&profile_path)?;
+        let container_bytes = read_file_if_exists(&profile_path)?.ok_or(StorageError::NotFound)?;
         let mut container: ProfileStorageContainer = serde_json::from_slice(&container_bytes)
             .map_err(|e| StorageError::InvalidFormat(e.to_string()))?;
 
-        let mnemonic_key =
-            derive_key_from_signing_key(&identity.signing_key, &container.mnemonic_kdf_salt)?;
-        let file_key =
+        let mnemonic_key = Zeroizing::new(derive_key_from_signing_key(
+            &identity.signing_key,
+            &container.mnemonic_kdf_salt,
+        )?);
+        let file_key = Zeroizing::new(
             crypto::decrypt_data(&mnemonic_key, &container.mnemonic_wrapped_key_with_nonce)
-                .map_err(|_| StorageError::AuthenticationFailed)?;
+                .map_err(|_| StorageError::AuthenticationFailed)?,
+        );
 
         let mut new_pw_salt = [0u8; SALT_SIZE];
         OsRng.fill_bytes(&mut new_pw_salt);
-        let new_password_key = derive_key_from_password(new_password, &new_pw_salt)?;
-        let new_pw_wrapped_key = crypto::encrypt_data(&new_password_key, &file_key)
-            .map_err(|e| StorageError::EncryptionFailed { reason: e.to_string() })?;
+        let new_password_key =
+            Zeroizing::new(derive_key_from_password(new_password, &new_pw_salt)?);
+        let new_pw_wrapped_key =
+            crypto::encrypt_data(&new_password_key, &file_key).map_err(|e| {
+                StorageError::EncryptionFailed {
+                    reason: e.to_string(),
+                }
+            })?;
+
+        // Re-wrap the isolated mnemonic vault under the new master password.
+        if let Some(ref entropy) = identity.mnemonic_entropy {
+            let ent_key = Zeroizing::new(derive_key_from_entropy(
+                entropy,
+                &container.mnemonic_kdf_salt,
+            ));
+            if let Ok(vault_key) =
+                crypto::decrypt_data(&ent_key, &container.entropy_wrapped_vault_key_with_nonce)
+            {
+                let vault_key = Zeroizing::new(vault_key);
+                container.password_wrapped_vault_key_with_nonce =
+                    crypto::encrypt_data(&new_password_key, &vault_key).map_err(|e| {
+                        StorageError::EncryptionFailed {
+                            reason: e.to_string(),
+                        }
+                    })?;
+            } else {
+                let mut fresh_vault_key = Zeroizing::new([0u8; KEY_SIZE]);
+                OsRng.fill_bytes(fresh_vault_key.as_mut_slice());
+                let vault_payload = MnemonicVaultPayload {
+                    mnemonic_entropy: Some(entropy.clone()),
+                    mnemonic_language: identity.mnemonic_language,
+                    has_bip39_passphrase: identity.has_bip39_passphrase,
+                };
+                let vault_plain = Zeroizing::new(
+                    serde_json::to_vec(&vault_payload)
+                        .map_err(|e| StorageError::InvalidFormat(e.to_string()))?,
+                );
+                container.encrypted_mnemonic_vault =
+                    crypto::encrypt_data(&fresh_vault_key, &vault_plain).map_err(|e| {
+                        StorageError::EncryptionFailed {
+                            reason: e.to_string(),
+                        }
+                    })?;
+                container.password_wrapped_vault_key_with_nonce =
+                    crypto::encrypt_data(&new_password_key, fresh_vault_key.as_slice()).map_err(
+                        |e| StorageError::EncryptionFailed {
+                            reason: e.to_string(),
+                        },
+                    )?;
+                container.entropy_wrapped_vault_key_with_nonce =
+                    crypto::encrypt_data(&ent_key, fresh_vault_key.as_slice()).map_err(|e| {
+                        StorageError::EncryptionFailed {
+                            reason: e.to_string(),
+                        }
+                    })?;
+            }
+        } else {
+            let mut fresh_vault_key = Zeroizing::new([0u8; KEY_SIZE]);
+            OsRng.fill_bytes(fresh_vault_key.as_mut_slice());
+            let empty_vault = Zeroizing::new(
+                serde_json::to_vec(&MnemonicVaultPayload::default())
+                    .map_err(|e| StorageError::InvalidFormat(e.to_string()))?,
+            );
+            container.encrypted_mnemonic_vault =
+                crypto::encrypt_data(&fresh_vault_key, &empty_vault).map_err(|e| {
+                    StorageError::EncryptionFailed {
+                        reason: e.to_string(),
+                    }
+                })?;
+            container.password_wrapped_vault_key_with_nonce =
+                crypto::encrypt_data(&new_password_key, fresh_vault_key.as_slice()).map_err(
+                    |e| StorageError::EncryptionFailed {
+                        reason: e.to_string(),
+                    },
+                )?;
+            let mut noise = vec![0u8; 60];
+            OsRng.fill_bytes(&mut noise);
+            container.entropy_wrapped_vault_key_with_nonce = noise;
+        }
 
         container.password_kdf_salt = new_pw_salt;
         container.password_wrapped_key_with_nonce = new_pw_wrapped_key;
 
+        // Write updated profile BEFORE removing prior secondary auth slot so
+        // an interrupted profile write never leaves the user locked out of secondary auth.
         self.write_atomic(
             PROFILE_FILE_NAME,
             &serde_json::to_vec(&container)
                 .map_err(|e| StorageError::InvalidFormat(e.to_string()))?,
         )?;
+        self.remove_durable(SECONDARY_AUTH_FILE_NAME)?;
 
         Ok(())
     }
@@ -605,12 +1232,6 @@ impl FileStorage {
         &self,
         auth: &AuthMethod,
     ) -> Result<BundleMetadataStore, StorageError> {
-        let meta_path = self.user_storage_path.join(BUNDLE_META_FILE_NAME);
-        if !meta_path.exists() {
-            // Preserve NotFound when profile is missing (original checked profile first).
-            self.get_master_key_from_auth(auth)?;
-            return Ok(BundleMetadataStore::default());
-        }
         Ok(self
             .load_encrypted_payload::<BundleMetadataStore>(BUNDLE_META_FILE_NAME, auth)?
             .unwrap_or_default())
@@ -625,11 +1246,6 @@ impl FileStorage {
     }
 
     pub fn load_proofs(&self, auth: &AuthMethod) -> Result<ProofStore, StorageError> {
-        let proof_path = self.user_storage_path.join(PROOF_STORE_FILE_NAME);
-        if !proof_path.exists() {
-            self.get_master_key_from_auth(auth)?;
-            return Ok(ProofStore::default());
-        }
         Ok(self
             .load_encrypted_payload::<ProofStore>(PROOF_STORE_FILE_NAME, auth)?
             .unwrap_or_default())
@@ -643,7 +1259,7 @@ impl FileStorage {
         if proof_store.proofs.is_empty() {
             self.get_master_key_from_auth(auth)?;
             let proof_path = self.user_storage_path.join(PROOF_STORE_FILE_NAME);
-            if proof_path.exists() {
+            if proof_path.try_exists()? {
                 self.remove_durable(PROOF_STORE_FILE_NAME)?;
             }
             return Ok(());
@@ -651,15 +1267,9 @@ impl FileStorage {
         self.save_encrypted_payload(PROOF_STORE_FILE_NAME, auth, proof_store)
     }
 
-    pub fn load_active_gossip(
-        &self,
-        auth: &AuthMethod,
-    ) -> Result<ActiveGossipState, StorageError> {
+    pub fn load_active_gossip(&self, auth: &AuthMethod) -> Result<ActiveGossipState, StorageError> {
         Ok(self
-            .load_encrypted_payload::<ActiveGossipState>(
-                ACTIVE_GOSSIP_FILE_NAME,
-                auth,
-            )?
+            .load_encrypted_payload::<ActiveGossipState>(ACTIVE_GOSSIP_FILE_NAME, auth)?
             .unwrap_or_default())
     }
 
@@ -671,6 +1281,61 @@ impl FileStorage {
         self.save_encrypted_payload(ACTIVE_GOSSIP_FILE_NAME, auth, gossip)
     }
 
+    pub(crate) fn validate_data_block_name(name: &str) -> Result<(), StorageError> {
+        if name.is_empty()
+            || name.len() > 200
+            || name.starts_with('.')
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains("..")
+            || name.contains('\0')
+            || name.chars().any(|c| c.is_control())
+        {
+            return Err(StorageError::InvalidDataBlockName {
+                name: name.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    fn save_encrypted_blob_at(
+        &self,
+        auth: &AuthMethod,
+        filename: &str,
+        data: &[u8],
+    ) -> Result<(), StorageError> {
+        if data
+            .len()
+            .checked_add(AEAD_OVERHEAD_BYTES)
+            .is_none_or(|n| n > MAX_STORAGE_FILE_BYTES)
+        {
+            return Err(StorageError::InvalidFormat(format!(
+                "Encrypted blob '{}' exceeds {} byte limit",
+                filename, MAX_STORAGE_FILE_BYTES
+            )));
+        }
+        let master_key = self.get_master_key_from_auth(auth)?;
+        let subkey = derive_file_subkey(&master_key, filename);
+        let ciphertext =
+            crypto::encrypt_data(&subkey, data).map_err(|e| StorageError::EncryptionFailed {
+                reason: e.to_string(),
+            })?;
+        self.write_atomic(filename, &ciphertext)?;
+        Ok(())
+    }
+
+    fn load_encrypted_blob_at(
+        &self,
+        auth: &AuthMethod,
+        filename: &str,
+    ) -> Result<Vec<u8>, StorageError> {
+        let master_key = self.get_master_key_from_auth(auth)?;
+        let subkey = derive_file_subkey(&master_key, filename);
+        let path = self.user_storage_path.join(filename);
+        let ciphertext = read_file_if_exists(&path)?.ok_or(StorageError::NotFound)?;
+        crypto::decrypt_data(&subkey, &ciphertext).map_err(|_| StorageError::AuthenticationFailed)
+    }
+
     /// Stores an arbitrary, named data block encrypted.
     pub fn save_arbitrary_data(
         &mut self,
@@ -678,17 +1343,8 @@ impl FileStorage {
         name: &str,
         data: &[u8],
     ) -> Result<(), StorageError> {
-        if name.contains('/') || name.contains('\\') || name.contains("..") {
-            return Err(StorageError::InvalidDataBlockName { name: name.to_string() });
-        }
-
-        let master_key = self.get_master_key_from_auth(auth)?;
-
-        let ciphertext = crypto::encrypt_data(&master_key, data)
-            .map_err(|e| StorageError::EncryptionFailed { reason: e.to_string() })?;
-        self.write_atomic(format!("generic_{}.enc", name), &ciphertext)?;
-
-        Ok(())
+        Self::validate_data_block_name(name)?;
+        self.save_encrypted_blob_at(auth, &format!("generic_{}.enc", name), data)
     }
 
     /// Loads any named and encrypted data block.
@@ -697,33 +1353,43 @@ impl FileStorage {
         auth: &AuthMethod,
         name: &str,
     ) -> Result<Vec<u8>, StorageError> {
-        if name.contains('/') || name.contains('\\') || name.contains("..") {
-            return Err(StorageError::InvalidDataBlockName { name: name.to_string() });
-        }
+        Self::validate_data_block_name(name)?;
+        self.load_encrypted_blob_at(auth, &format!("generic_{}.enc", name))
+    }
 
-        let master_key = self.get_master_key_from_auth(auth)?;
+    /// Stores a device-local encrypted sidecar dotfile (`.local_<name>.enc`).
+    ///
+    /// Excluded from `StorageIntegrityRecord`, `WalletSeal`, and portable backups.
+    pub fn save_local_sidecar_data(
+        &mut self,
+        auth: &AuthMethod,
+        name: &str,
+        data: &[u8],
+    ) -> Result<(), StorageError> {
+        Self::validate_data_block_name(name)?;
+        self.save_encrypted_blob_at(auth, &format!(".local_{}.enc", name), data)
+    }
 
-        let path = self
-            .user_storage_path
-            .join(format!("generic_{}.enc", name));
-
-        if !path.exists() {
-            return Err(StorageError::NotFound);
-        }
-
-        let ciphertext = fs::read(&path).map_err(StorageError::from)?;
-        crypto::decrypt_data(&master_key, &ciphertext)
-            .map_err(|_| StorageError::AuthenticationFailed)
+    /// Loads a device-local encrypted sidecar dotfile (`.local_<name>.enc`).
+    pub fn load_local_sidecar_data(
+        &self,
+        auth: &AuthMethod,
+        name: &str,
+    ) -> Result<Vec<u8>, StorageError> {
+        Self::validate_data_block_name(name)?;
+        self.load_encrypted_blob_at(auth, &format!(".local_{}.enc", name))
     }
 
     pub fn test_session_key(&self, session_key: &[u8; 32]) -> Result<(), StorageError> {
         let profile_container = self.load_profile_container()?;
 
-        let _decrypted = crypto::decrypt_data(
-            session_key,
-            &profile_container.password_wrapped_key_with_nonce,
-        )
-        .map_err(|_| StorageError::AuthenticationFailed)?;
+        let _decrypted = Zeroizing::new(
+            crypto::decrypt_data(
+                session_key,
+                &profile_container.password_wrapped_key_with_nonce,
+            )
+            .map_err(|_| StorageError::AuthenticationFailed)?,
+        );
 
         Ok(())
     }
@@ -731,10 +1397,27 @@ impl FileStorage {
     // --- Lock Logic (delegated) ---
 
     pub fn lock(&self) -> Result<bool, StorageError> {
-        crate::storage::lock::acquire_lock(self)
+        let newly_locked = crate::storage::lock::acquire_lock(self)?;
+        if newly_locked {
+            self.owns_lock
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(newly_locked)
+    }
+
+    pub(crate) fn adopt_session_lock(&self) {
+        self.owns_lock
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn disarm_session_lock(&self) {
+        self.owns_lock
+            .store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub fn unlock(&self) -> Result<(), StorageError> {
+        self.owns_lock
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         crate::storage::lock::release_lock(self)
     }
 
@@ -744,10 +1427,12 @@ impl FileStorage {
 
     pub fn read_generation(&self) -> Result<u64, StorageError> {
         let path = self.user_storage_path.join(".wallet.generation");
-        if !path.exists() {
+        let Some(bytes) = read_file_bounded_if_exists(&path, MAX_GENERATION_FILE_BYTES)? else {
             return Ok(0);
-        }
-        let content = fs::read_to_string(&path)?;
+        };
+        let content = String::from_utf8(bytes).map_err(|e| {
+            StorageError::InvalidFormat(format!("Invalid UTF-8 in generation counter: {}", e))
+        })?;
         let gen_count = content.trim().parse::<u64>().map_err(|e| {
             StorageError::InvalidFormat(format!("Failed to parse generation counter: {}", e))
         })?;
@@ -755,7 +1440,7 @@ impl FileStorage {
     }
 
     pub fn write_generation(&mut self, expected: u64, new: u64) -> Result<(), StorageError> {
-        fs::create_dir_all(&self.user_storage_path)?;
+        create_dir_all_restricted(&self.user_storage_path)?;
         let current = self.read_generation()?;
         if current != expected {
             return Err(StorageError::StateConflict(format!(
@@ -808,17 +1493,23 @@ impl FileStorage {
 
         // --- 2. Staging: write all remaining containers atomically via tmp+rename ---
 
-        // Helper to stage an encrypted store with the same file_key
-        let stage_store = |this: &Self, rel: &str, plain_bytes: Vec<u8>| -> Result<(), StorageError> {
-            let enc = crypto::encrypt_data(&file_key, &plain_bytes)
-                .map_err(|e| StorageError::EncryptionFailed { reason: e.to_string() })?;
-            let container = EncryptedStorageContainer {
-                encrypted_store_payload: enc,
+        // Helper to stage an encrypted store with its per-file derived subkey
+        let stage_store =
+            |this: &Self, rel: &str, plain_bytes: Vec<u8>| -> Result<(), StorageError> {
+                let plain_bytes = Zeroizing::new(plain_bytes);
+                let subkey = derive_file_subkey(&file_key, rel);
+                let enc = crypto::encrypt_data(&subkey, &plain_bytes).map_err(|e| {
+                    StorageError::EncryptionFailed {
+                        reason: e.to_string(),
+                    }
+                })?;
+                let container = EncryptedStorageContainer {
+                    encrypted_store_payload: enc,
+                };
+                let data = serde_json::to_vec(&container)
+                    .map_err(|e| StorageError::InvalidFormat(e.to_string()))?;
+                this.write_atomic(rel, &data)
             };
-            let data = serde_json::to_vec(&container)
-                .map_err(|e| StorageError::InvalidFormat(e.to_string()))?;
-            this.write_atomic(rel, &data)
-        };
 
         // Bundle metadata
         stage_store(
@@ -844,7 +1535,7 @@ impl FileStorage {
         // Proofs (may be empty → delete file if present, matching save_proofs semantics)
         if wallet.proof_store.proofs.is_empty() {
             let proof_path = self.user_storage_path.join(PROOF_STORE_FILE_NAME);
-            if proof_path.exists() {
+            if proof_path.try_exists()? {
                 self.remove_durable(PROOF_STORE_FILE_NAME)?;
             }
         } else {
@@ -914,18 +1605,18 @@ impl FileStorage {
         let path = self
             .user_storage_path
             .join(crate::models::storage_integrity::INTEGRITY_FILE_NAME);
-        if !path.exists() {
+        let Some(json) = read_file_if_exists(&path)? else {
             return Ok(None);
-        }
-
-        let json = fs::read(path)?;
+        };
         let record = serde_json::from_slice(&json)
             .map_err(|e| StorageError::InvalidFormat(e.to_string()))?;
 
         Ok(Some(record))
     }
 
-    pub fn get_all_item_hashes(&self) -> Result<std::collections::HashMap<String, String>, StorageError> {
+    pub fn get_all_item_hashes(
+        &self,
+    ) -> Result<std::collections::HashMap<String, String>, StorageError> {
         crate::storage::integrity::get_all_item_hashes(self)
     }
 
@@ -944,5 +1635,26 @@ impl FileStorage {
         limit: usize,
     ) -> Result<Vec<crate::models::wallet_event::WalletEvent>, StorageError> {
         crate::storage::event_store::load_events(self, auth, offset, limit)
+    }
+}
+
+impl Drop for FileStorage {
+    fn drop(&mut self) {
+        if *self.owns_lock.get_mut() {
+            let _ = self.unlock();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+
+    #[test]
+    fn s06_f5_profile_and_mnemonic_payloads_zeroize_on_drop() {
+        assert_zeroize_on_drop::<ProfilePayload>();
+        assert_zeroize_on_drop::<MnemonicVaultPayload>();
     }
 }

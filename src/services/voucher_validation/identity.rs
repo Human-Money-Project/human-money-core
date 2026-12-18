@@ -16,7 +16,9 @@ pub fn verify_standard_identity(
         .into());
     }
 
-    let expected_hash = get_hash(to_canonical_json(&standard.immutable)?);
+    standard.validate_invariants()?;
+
+    let expected_hash = standard.compute_logic_hash()?;
 
     if voucher.voucher_standard.standard_definition_hash != expected_hash {
         return Err(VoucherCoreError::Standard(
@@ -40,6 +42,21 @@ pub fn verify_standard_identity(
     Ok(())
 }
 
+pub fn verify_standard_name(
+    voucher: &Voucher,
+    standard: &VoucherStandardDefinition,
+) -> Result<(), VoucherCoreError> {
+    if voucher.voucher_standard.name != standard.immutable.identity.name {
+        return Err(ValidationError::FieldValueMismatch {
+            field: "voucher_standard.name".to_string(),
+            expected: serde_json::Value::String(standard.immutable.identity.name.clone()),
+            found: serde_json::Value::String(voucher.voucher_standard.name.clone()),
+        }
+        .into());
+    }
+    Ok(())
+}
+
 pub fn verify_voucher_hash(voucher: &Voucher) -> Result<(), VoucherCoreError> {
     let mut voucher_to_hash = voucher.clone();
     voucher_to_hash.voucher_id = "".to_string();
@@ -57,8 +74,8 @@ pub fn verify_voucher_hash(voucher: &Voucher) -> Result<(), VoucherCoreError> {
 
 pub fn verify_anti_spoofing(voucher: &Voucher) -> Result<(), VoucherCoreError> {
     if !voucher.non_redeemable_test_voucher {
-        let currency_upper = voucher.nominal_value.unit.to_uppercase();
-        let standard_upper = voucher.voucher_standard.name.to_uppercase();
+        let currency_upper = voucher.nominal_value.unit.trim_start().to_uppercase();
+        let standard_upper = voucher.voucher_standard.name.trim_start().to_uppercase();
 
         if currency_upper.starts_with("TEST") {
             return Err(ValidationError::DeceptiveNaming {
@@ -93,7 +110,11 @@ pub fn verify_validity_duration(
     voucher: &Voucher,
     standard: &VoucherStandardDefinition,
 ) -> Result<(), VoucherCoreError> {
-    let standard_min_duration = standard.immutable.issuance.issuance_minimum_validity_duration.clone();
+    let standard_min_duration = standard
+        .immutable
+        .issuance
+        .issuance_minimum_validity_duration
+        .clone();
 
     if !standard_min_duration.is_empty() {
         let creation_dt = chrono::DateTime::parse_from_rfc3339(&voucher.creation_date)
@@ -103,10 +124,8 @@ pub fn verify_validity_duration(
             })?
             .with_timezone(&chrono::Utc);
 
-        let min_valid_until_dt = crate::services::utils::add_iso8601_duration(
-            creation_dt,
-            &standard_min_duration,
-        )?;
+        let min_valid_until_dt =
+            crate::services::utils::add_iso8601_duration(creation_dt, &standard_min_duration)?;
 
         let actual_valid_until_dt = chrono::DateTime::parse_from_rfc3339(&voucher.valid_until)
             .map_err(|_| ValidationError::InvalidDateLogic {
@@ -123,7 +142,8 @@ pub fn verify_validity_duration(
     let standard_min_range = standard
         .immutable
         .issuance
-        .validity_duration_range.first()
+        .validity_duration_range
+        .first()
         .cloned()
         .unwrap_or_default();
 
@@ -135,10 +155,8 @@ pub fn verify_validity_duration(
             })?
             .with_timezone(&chrono::Utc);
 
-        let min_range_valid_until_dt = crate::services::utils::add_iso8601_duration(
-            creation_dt,
-            &standard_min_range,
-        )?;
+        let min_range_valid_until_dt =
+            crate::services::utils::add_iso8601_duration(creation_dt, &standard_min_range)?;
 
         let actual_valid_until_dt = chrono::DateTime::parse_from_rfc3339(&voucher.valid_until)
             .map_err(|_| ValidationError::InvalidDateLogic {
@@ -152,7 +170,13 @@ pub fn verify_validity_duration(
         }
     }
 
-    let standard_max_duration = standard.immutable.issuance.validity_duration_range.get(1).cloned().unwrap_or_default();
+    let standard_max_duration = standard
+        .immutable
+        .issuance
+        .validity_duration_range
+        .get(1)
+        .cloned()
+        .unwrap_or_default();
 
     if !standard_max_duration.is_empty() {
         let creation_dt = chrono::DateTime::parse_from_rfc3339(&voucher.creation_date)
@@ -162,13 +186,12 @@ pub fn verify_validity_duration(
             })?
             .with_timezone(&chrono::Utc);
 
-        let mut max_valid_until_dt = crate::services::utils::add_iso8601_duration(
-            creation_dt,
-            &standard_max_duration,
-        )?;
+        let mut max_valid_until_dt =
+            crate::services::utils::add_iso8601_duration(creation_dt, &standard_max_duration)?;
 
-        if let Some(rounding_str) = &standard.mutable.app_config.round_up_validity_to {
-            max_valid_until_dt = crate::services::utils::round_up_date(max_valid_until_dt, rounding_str)?;
+        if let Some(rounding_str) = &standard.immutable.issuance.round_up_validity_to {
+            max_valid_until_dt =
+                crate::services::utils::round_up_date(max_valid_until_dt, rounding_str)?;
         }
 
         let actual_valid_until_dt = chrono::DateTime::parse_from_rfc3339(&voucher.valid_until)
@@ -215,7 +238,10 @@ mod tests {
         let result = verify_nominal_value(&voucher, &standard);
         assert!(result.is_err());
         match result {
-            Err(VoucherCoreError::Validation(ValidationError::NominalUnitMismatch { expected, found })) => {
+            Err(VoucherCoreError::Validation(ValidationError::NominalUnitMismatch {
+                expected,
+                found,
+            })) => {
                 assert_eq!(expected, "Minuten");
                 assert_eq!(found, "Gramm Gold");
             }
@@ -231,9 +257,13 @@ mod tests {
         voucher.valid_until = "2028-01-01T00:00:00Z".to_string();
 
         let mut standard = VoucherStandardDefinition::default();
-        standard.immutable.issuance.issuance_minimum_validity_duration = "P1Y".to_string();
+        standard
+            .immutable
+            .issuance
+            .issuance_minimum_validity_duration = "P1Y".to_string();
         // Standard requires between 3 and 5 years
-        standard.immutable.issuance.validity_duration_range = vec!["P3Y".to_string(), "P5Y".to_string()];
+        standard.immutable.issuance.validity_duration_range =
+            vec!["P3Y".to_string(), "P5Y".to_string()];
 
         let result = verify_validity_duration(&voucher, &standard);
         assert!(result.is_err());

@@ -5,11 +5,11 @@
 //! Callers must hold `WalletLockGuard` throughout recovery and mutation.
 
 use super::file_storage::{EncryptedStorageContainer, ProfileStorageContainer};
-use super::key_manager::get_file_key;
+use super::key_manager::{derive_file_subkey, get_file_key_with_secondary};
 use super::{AuthMethod, FileStorage, StorageError};
 use crate::services::crypto;
-use serde::{Deserialize, Serialize};
 use rand_core::RngCore;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
@@ -188,8 +188,45 @@ fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, StorageError> {
     serde_json::to_vec(value).map_err(|e| StorageError::InvalidFormat(e.to_string()))
 }
 
+fn stage_and_rename_tx_file(
+    dest: &Path,
+    bytes: &[u8],
+    stage_checkpoint: &str,
+) -> Result<(), StorageError> {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    let mut nonce_bytes = [0u8; 16];
+    rand_core::OsRng.fill_bytes(&mut nonce_bytes);
+    let nonce = hex::encode(nonce_bytes);
+    let mut tmp_os = dest.as_os_str().to_os_string();
+    tmp_os.push(".tmp.");
+    tmp_os.push(&nonce);
+    let tmp = PathBuf::from(tmp_os);
+    let res = (|| -> Result<(), StorageError> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut tmp_file = opts.open(&tmp)?;
+        tmp_file.write_all(bytes)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        tmp_file.sync_all()?;
+        checkpoint(stage_checkpoint);
+        fs::rename(&tmp, dest)?;
+        Ok(())
+    })();
+    if let Err(err) = res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
 fn encrypted<T: Serialize>(key: &[u8; 32], value: &T) -> Result<Vec<u8>, StorageError> {
-    let plain = encode(value)?;
+    let plain = Zeroizing::new(encode(value)?);
     let encrypted_store_payload =
         crypto::encrypt_data(key, &plain).map_err(|e| StorageError::EncryptionFailed {
             reason: e.to_string(),
@@ -205,8 +242,11 @@ fn load_commit(storage: &FileStorage, key: &[u8; 32]) -> Result<Option<Commit>, 
         return Ok(None);
     }
     let container: EncryptedStorageContainer = decode(&read_bounded(&path, 64 * 1024)?)?;
-    let plain = crypto::decrypt_data(key, &container.encrypted_store_payload)
-        .map_err(|_| invalid("commit record authentication failed"))?;
+    let commit_key = derive_file_subkey(key, MARKER);
+    let plain = Zeroizing::new(
+        crypto::decrypt_data(&commit_key, &container.encrypted_store_payload)
+            .map_err(|_| invalid("commit record authentication failed"))?,
+    );
     let record: Commit = decode(&plain)?;
     // A completed wallet directory may move. The AEAD key identifies its
     // owner; only an outstanding undo journal is bound to an absolute path.
@@ -220,13 +260,18 @@ fn load_seal_record(
     storage: &FileStorage,
     key: &[u8; 32],
 ) -> Result<Option<crate::models::seal::LocalSealRecord>, StorageError> {
-    let path = storage.user_storage_path.join(super::file_storage::SEAL_FILE_NAME);
+    let path = storage
+        .user_storage_path
+        .join(super::file_storage::SEAL_FILE_NAME);
     if !path.try_exists()? {
         return Ok(None);
     }
     let container: EncryptedStorageContainer = decode(&read_bounded(&path, MAX_FILE_BYTES)?)?;
-    let plain = crypto::decrypt_data(key, &container.encrypted_store_payload)
-        .map_err(|_| invalid("seal authentication failed"))?;
+    let seal_key = derive_file_subkey(key, super::file_storage::SEAL_FILE_NAME);
+    let plain = Zeroizing::new(
+        crypto::decrypt_data(&seal_key, &container.encrypted_store_payload)
+            .map_err(|_| invalid("seal authentication failed"))?,
+    );
     let record: crate::models::seal::LocalSealRecord = decode(&plain)?;
     Ok(Some(record))
 }
@@ -236,8 +281,11 @@ fn decode_seal_bytes(
     bytes: &[u8],
 ) -> Result<crate::models::seal::LocalSealRecord, StorageError> {
     let container: EncryptedStorageContainer = decode(bytes)?;
-    let plain = crypto::decrypt_data(key, &container.encrypted_store_payload)
-        .map_err(|_| invalid("undo seal authentication failed"))?;
+    let seal_key = derive_file_subkey(key, super::file_storage::SEAL_FILE_NAME);
+    let plain = Zeroizing::new(
+        crypto::decrypt_data(&seal_key, &container.encrypted_store_payload)
+            .map_err(|_| invalid("undo seal authentication failed"))?,
+    );
     let record: crate::models::seal::LocalSealRecord = decode(&plain)?;
     Ok(record)
 }
@@ -284,20 +332,117 @@ impl FileStorage {
         Ok(())
     }
 
+    #[cfg(all(test, feature = "test-utils", not(target_arch = "wasm32")))]
     pub(crate) fn record_commit_marker(
         &self,
         auth: &AuthMethod,
         generation: u64,
     ) -> Result<(), StorageError> {
-        let key = zeroize::Zeroizing::new(self.get_master_key_from_auth(auth)?);
+        let key = self.get_master_key_from_auth(auth)?;
+        let commit_key = derive_file_subkey(&key, MARKER);
         let commit = Commit {
             version: 1,
             wallet_path: wallet_path(self)?,
             id: uuid::Uuid::new_v4().to_string(),
             generation,
         };
-        let bytes = encrypted(&key, &commit)?;
+        let bytes = encrypted(&commit_key, &commit)?;
         self.write_atomic(MARKER, &bytes)
+    }
+
+    /// Pre-checks companion blob names, encrypted per-file bounds (`<= MAX_FILE_BYTES`),
+    /// and projected post-commit managed storage footprint (`<= MAX_JOURNAL_BYTES / 4`)
+    /// BEFORE any wallet mutation hits disk.
+    pub(crate) fn precheck_companion_blobs(
+        &self,
+        _blobs: &[(String, Vec<u8>)],
+    ) -> Result<(), StorageError> {
+        #[cfg(target_arch = "wasm32")]
+        return Ok(());
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let blobs = _blobs;
+            if blobs.is_empty() {
+                return Ok(());
+            }
+            let mut managed_sizes: BTreeMap<String, usize> = BTreeMap::new();
+            for name in list_managed(self)? {
+                let meta = fs::symlink_metadata(self.user_storage_path.join(&name))?;
+                if !meta.file_type().is_file() {
+                    return Err(invalid("expected a regular file"));
+                }
+                let len = usize::try_from(meta.len())
+                    .map_err(|_| invalid("managed file exceeds platform size limit"))?;
+                if len > MAX_FILE_BYTES {
+                    return Err(invalid("existing managed file exceeds limit"));
+                }
+                managed_sizes.insert(name, len);
+            }
+            for (name, bytes) in blobs {
+                Self::validate_data_block_name(name)?;
+                let enc_len = bytes
+                    .len()
+                    .checked_add(super::file_storage::AEAD_OVERHEAD_BYTES)
+                    .ok_or_else(|| {
+                        StorageError::InvalidFormat("companion blob size overflow".into())
+                    })?;
+                if enc_len > MAX_FILE_BYTES {
+                    return Err(StorageError::InvalidFormat(format!(
+                        "Companion blob '{}' exceeds {} byte encrypted file limit ({} bytes)",
+                        name, MAX_FILE_BYTES, enc_len
+                    )));
+                }
+                managed_sizes.insert(format!("generic_{name}.enc"), enc_len);
+            }
+            if managed_sizes.len() > MAX_FILES {
+                return Err(invalid("companion blobs exceed managed file count limit"));
+            }
+            let mut total = 0usize;
+            for len in managed_sizes.into_values() {
+                total = total
+                    .checked_add(len)
+                    .ok_or_else(|| invalid("snapshot size overflow"))?;
+                if total > MAX_JOURNAL_BYTES / 4 {
+                    return Err(StorageError::InvalidFormat(format!(
+                        "Companion batch would exceed undo snapshot limit ({total} > {} bytes)",
+                        MAX_JOURNAL_BYTES / 4
+                    )));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// Verifies post-write that all managed wallet files remain within the per-file and
+    /// `MAX_JOURNAL_BYTES / 4` undo-journal recovery budget before committing the transaction.
+    pub(crate) fn verify_managed_snapshot_budget(&self) -> Result<(), StorageError> {
+        #[cfg(target_arch = "wasm32")]
+        return Ok(());
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut total = 0usize;
+            for name in list_managed(self)? {
+                let meta = fs::symlink_metadata(self.user_storage_path.join(&name))?;
+                if !meta.file_type().is_file() {
+                    return Err(invalid("expected a regular file"));
+                }
+                let len = usize::try_from(meta.len())
+                    .map_err(|_| invalid("managed file exceeds platform size limit"))?;
+                if len > MAX_FILE_BYTES {
+                    return Err(invalid("managed file exceeds transaction size limit"));
+                }
+                total = total
+                    .checked_add(len)
+                    .ok_or_else(|| invalid("snapshot size overflow"))?;
+                if total > MAX_JOURNAL_BYTES / 4 {
+                    return Err(StorageError::InvalidFormat(format!(
+                        "Wallet transaction exceeds undo snapshot limit ({total} > {} bytes)",
+                        MAX_JOURNAL_BYTES / 4
+                    )));
+                }
+            }
+            Ok(())
+        }
     }
 
     /// Starts a bounded undo transaction before invoking a mutating closure.
@@ -306,11 +451,11 @@ impl FileStorage {
         &self,
         _auth: &AuthMethod,
     ) -> Result<WalletTransaction, StorageError> {
-        #[cfg(not(unix))]
+        #[cfg(target_arch = "wasm32")]
         return Err(invalid(
-            "durable wallet transactions require directory fsync support",
+            "durable wallet transactions are unavailable on wasm32",
         ));
-        #[cfg(unix)]
+        #[cfg(not(target_arch = "wasm32"))]
         {
             let auth = _auth;
             self.clean_orphaned_transaction_temps()?;
@@ -319,7 +464,7 @@ impl FileStorage {
                     "recover the previous transaction before starting another",
                 ));
             }
-            let key = Zeroizing::new(self.get_master_key_from_auth(auth)?);
+            let key = self.get_master_key_from_auth(auth)?;
             let previous = load_commit(self, &key)?;
             let generation = self.read_generation()?;
             if previous.as_ref().is_some_and(|m| m.generation > generation) {
@@ -348,7 +493,7 @@ impl FileStorage {
                 previous_commit: previous.map(|m| m.id),
                 files,
             };
-            let plain = encode(&undo)?;
+            let plain = Zeroizing::new(encode(&undo)?);
             if plain.len() > MAX_JOURNAL_BYTES / 2 {
                 return Err(invalid("encoded snapshot exceeds limit"));
             }
@@ -358,9 +503,12 @@ impl FileStorage {
                 .ok_or_else(|| invalid("missing profile"))?
                 .0
                 .clone();
+            let journal_key = derive_file_subkey(&key, JOURNAL);
             let encrypted_store_payload =
-                crypto::encrypt_data(&key, &plain).map_err(|e| StorageError::EncryptionFailed {
-                    reason: e.to_string(),
+                crypto::encrypt_data(&journal_key, &plain).map_err(|e| {
+                    StorageError::EncryptionFailed {
+                        reason: e.to_string(),
+                    }
                 })?;
             let bytes = encode(&Envelope {
                 key_profile,
@@ -371,22 +519,7 @@ impl FileStorage {
             }
 
             let dest = self.user_storage_path.join(JOURNAL);
-            let mut nonce_bytes = [0u8; 16];
-            rand_core::OsRng.fill_bytes(&mut nonce_bytes);
-            let nonce = hex::encode(nonce_bytes);
-            let tmp = PathBuf::from(format!("{}.tmp.{}", dest.display(), nonce));
-            {
-                use std::fs::OpenOptions;
-                use std::io::Write;
-                let mut tmp_file = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&tmp)?;
-                tmp_file.write_all(&bytes)?;
-                tmp_file.sync_all()?;
-            }
-            checkpoint("staged:.wallet.undo.enc");
-            fs::rename(&tmp, &dest)?;
+            stage_and_rename_tx_file(&dest, &bytes, "staged:.wallet.undo.enc")?;
             if let Some(parent) = dest.parent() {
                 self.sync_directory(parent)?;
             }
@@ -412,12 +545,25 @@ impl FileStorage {
             return Err(invalid("oversized profile header"));
         }
         let profile: ProfileStorageContainer = decode(&envelope.key_profile)?;
-        let key: [u8; 32] = get_file_key(auth, &profile)?
+        let secondary_slot = if matches!(
+            auth,
+            AuthMethod::Secondary(_) | AuthMethod::SecondarySessionKey(_)
+        ) {
+            self.load_secondary_slot()?
+        } else {
+            None
+        };
+        let key_vec = get_file_key_with_secondary(auth, &profile, secondary_slot.as_ref())?;
+        let key_arr: [u8; 32] = key_vec
+            .as_slice()
             .try_into()
             .map_err(|_| invalid("invalid journal key length"))?;
-        let key = Zeroizing::new(key);
-        let plain = crypto::decrypt_data(&key, &envelope.encrypted_store_payload)
-            .map_err(|_| invalid("undo journal authentication failed"))?;
+        let key = Zeroizing::new(key_arr);
+        let journal_key = derive_file_subkey(&key, JOURNAL);
+        let plain = Zeroizing::new(
+            crypto::decrypt_data(&journal_key, &envelope.encrypted_store_payload)
+                .map_err(|_| invalid("undo journal authentication failed"))?,
+        );
         let undo: Undo = decode(&plain)?;
         if undo.files.get("profile.enc").map(|file| &file.0) != Some(&envelope.key_profile) {
             return Err(invalid("unauthenticated profile header"));
@@ -438,7 +584,7 @@ impl WalletTransaction {
             return Err(invalid("foreign or invalid undo journal"));
         }
         for (name, bytes) in &self.undo.files {
-            if !managed(name)
+            if !managed_base(name)
                 || bytes.0.len() > MAX_FILE_BYTES
                 || Path::new(name)
                     .components()
@@ -460,19 +606,6 @@ impl WalletTransaction {
         storage.clean_orphaned_transaction_temps()?;
         let current_files = self.validate(storage)?;
 
-        // Ensure recovery does not restore an unlocked seal over an active fork lock
-        if let Ok(Some(current_seal)) = load_seal_record(storage, &self.key) {
-            if current_seal.is_locked_due_to_fork {
-                if let Some(undo_seal_file) = self.undo.files.get(super::file_storage::SEAL_FILE_NAME) {
-                    if let Ok(undo_seal) = decode_seal_bytes(&self.key, &undo_seal_file.0) {
-                        if !undo_seal.is_locked_due_to_fork {
-                            return Err(invalid("refusing to restore unlocked seal over active fork lock"));
-                        }
-                    }
-                }
-            }
-        }
-
         let current_commit = load_commit(storage, &self.key)?;
         if current_commit
             .as_ref()
@@ -486,6 +619,25 @@ impl WalletTransaction {
                 return Err(invalid("invalid committed generation"));
             }
             return self.remove_journal(storage);
+        }
+
+        // Ensure rollback does not delete or unlock an active fork-locked seal
+        // before checking commit-chain preconditions.
+        if let Some(current_seal) = load_seal_record(storage, &self.key)?
+            && current_seal.is_locked()
+        {
+            let undo_seal_locked = self
+                .undo
+                .files
+                .get(super::file_storage::SEAL_FILE_NAME)
+                .ok_or_else(|| invalid("refusing rollback that would remove an active locked seal"))
+                .and_then(|file| decode_seal_bytes(&self.key, &file.0))?
+                .is_locked();
+            if !undo_seal_locked {
+                return Err(invalid(
+                    "refusing to restore unlocked seal over active fork lock",
+                ));
+            }
         }
         if current_commit.as_ref().map(|m| &m.id) != self.undo.previous_commit.as_ref() {
             return Err(invalid("unexpected commit record; refusing rollback"));
@@ -524,8 +676,9 @@ impl WalletTransaction {
             return Err(invalid("sealed commit must advance exactly one generation"));
         }
 
+        let commit_key = derive_file_subkey(&self.key, MARKER);
         let commit_data = encrypted(
-            &self.key,
+            &commit_key,
             &Commit {
                 version: 1,
                 wallet_path: self.undo.wallet_path.clone(),
@@ -535,30 +688,16 @@ impl WalletTransaction {
         )?;
 
         let dest = storage.user_storage_path.join(MARKER);
-        let mut nonce_bytes = [0u8; 16];
-        rand_core::OsRng.fill_bytes(&mut nonce_bytes);
-        let nonce = hex::encode(nonce_bytes);
-        let tmp = PathBuf::from(format!("{}.tmp.{}", dest.display(), nonce));
-
-        {
-            use std::fs::OpenOptions;
-            use std::io::Write;
-            let mut tmp_file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp)?;
-            tmp_file.write_all(&commit_data)?;
-            tmp_file.sync_all()?;
-        }
-        checkpoint("staged:.wallet.commit.enc");
-        fs::rename(&tmp, &dest)?;
+        stage_and_rename_tx_file(&dest, &commit_data, "staged:.wallet.commit.enc")?;
 
         let sync_res = (|| -> Result<(), StorageError> {
             #[cfg(all(test, feature = "test-utils"))]
             {
                 if let Ok(inject_target) = std::env::var("HMC_INJECT_COMMIT_DIR_FSYNC_FAIL") {
                     if inject_target == "1" || dest.to_string_lossy().contains(&inject_target) {
-                        return Err(StorageError::Io("injected directory fsync failure".to_string()));
+                        return Err(StorageError::Io(
+                            "injected directory fsync failure".to_string(),
+                        ));
                     }
                 }
             }
@@ -631,11 +770,13 @@ mod tests {
         let key = storage
             .get_master_key_from_auth(&AuthMethod::Password(PASSWORD))
             .expect("fixture key");
+        let proofs_key = derive_file_subkey(&key, "proofs.enc");
         // Valid empty encrypted stores exercise physical proof deletion.
         storage
             .write_atomic(
                 "proofs.enc",
-                &encrypted(&key, &crate::models::conflict::ProofStore::default()).expect("proofs"),
+                &encrypted(&proofs_key, &crate::models::conflict::ProofStore::default())
+                    .expect("proofs"),
             )
             .expect("seed proofs");
         service.logout();
@@ -810,11 +951,24 @@ mod tests {
         let _guard = crate::storage::WalletLockGuard::new(&storage).expect("guard");
         let before_generation = storage.read_generation().expect("generation");
         let path = storage.user_storage_path.join("generic_large.enc");
-        fs::File::create(&path).expect("file").set_len(MAX_FILE_BYTES as u64 + 1).expect("length");
-        assert!(storage.begin_wallet_transaction(&AuthMethod::Password(PASSWORD)).is_err());
+        fs::File::create(&path)
+            .expect("file")
+            .set_len(MAX_FILE_BYTES as u64 + 1)
+            .expect("length");
+        assert!(
+            storage
+                .begin_wallet_transaction(&AuthMethod::Password(PASSWORD))
+                .is_err()
+        );
         assert!(!storage.user_storage_path.join(JOURNAL).exists());
-        assert_eq!(storage.read_generation().expect("generation"), before_generation);
-        assert_eq!(fs::metadata(path).expect("metadata").len(), MAX_FILE_BYTES as u64 + 1);
+        assert_eq!(
+            storage.read_generation().expect("generation"),
+            before_generation
+        );
+        assert_eq!(
+            fs::metadata(path).expect("metadata").len(),
+            MAX_FILE_BYTES as u64 + 1
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -904,7 +1058,11 @@ mod tests {
 
         // 1. Must return an explicit UncertainOutcome error, not an ordinary rollback error
         match create_res {
-            Err(crate::Error::UncertainOutcome { reason, transaction_id, recovered_generation }) => {
+            Err(crate::Error::UncertainOutcome {
+                reason,
+                transaction_id,
+                recovered_generation,
+            }) => {
                 assert!(reason.contains("directory fsync failed"));
                 assert_eq!(transaction_id.len(), 36);
                 assert!(recovered_generation > 0);
@@ -913,27 +1071,53 @@ mod tests {
         }
 
         // 2. The voucher was installed locally into memory and disk
-        let count = service.with_wallet(|w| w.voucher_store.vouchers.len()).expect("count");
-        assert_eq!(count, 1, "voucher was installed despite directory fsync failure");
-        let voucher_instance_id = service.with_wallet(|w| {
-            w.voucher_store.vouchers.values().next().unwrap().local_instance_id.clone()
-        }).expect("id");
+        let count = service
+            .with_wallet(|w| w.voucher_store.vouchers.len())
+            .expect("count");
+        assert_eq!(
+            count, 1,
+            "voucher was installed despite directory fsync failure"
+        );
+        let voucher_instance_id = service
+            .with_wallet(|w| {
+                w.voucher_store
+                    .vouchers
+                    .values()
+                    .next()
+                    .unwrap()
+                    .local_instance_id
+                    .clone()
+            })
+            .expect("id");
 
         // 3. Prevent replacement spend / conflicting creation
-        let spend_guard = service.with_wallet(|w| {
-            w.voucher_store.vouchers.values().next().unwrap().status == crate::wallet::instance::VoucherStatus::Active
-        }).expect("status");
+        let spend_guard = service
+            .with_wallet(|w| {
+                w.voucher_store.vouchers.values().next().unwrap().status
+                    == crate::wallet::instance::VoucherStatus::Active
+            })
+            .expect("status");
         assert!(spend_guard, "installed voucher is present and tracked");
 
         // 4. Clean reopen/recovery preserves the installed state
         service.logout();
         let service2 = open(dir.path(), &folder);
-        let count2 = service2.with_wallet(|w| w.voucher_store.vouchers.len()).expect("count");
+        let count2 = service2
+            .with_wallet(|w| w.voucher_store.vouchers.len())
+            .expect("count");
         assert_eq!(count2, 1, "recovered state retains the installed voucher");
         assert_eq!(
-            service2.with_wallet(|w| {
-                w.voucher_store.vouchers.values().next().unwrap().local_instance_id.clone()
-            }).expect("id"),
+            service2
+                .with_wallet(|w| {
+                    w.voucher_store
+                        .vouchers
+                        .values()
+                        .next()
+                        .unwrap()
+                        .local_instance_id
+                        .clone()
+                })
+                .expect("id"),
             voucher_instance_id
         );
     }
@@ -956,11 +1140,15 @@ mod tests {
         {
             let _guard = crate::storage::WalletLockGuard::new(&storage).expect("guard");
             let mut record = storage.load_seal(&auth).expect("load seal").unwrap();
-            record.is_locked_due_to_fork = true;
+            record.lock_reason = Some(crate::models::seal::SealLockReason::ForkDetected);
             storage.save_seal(&auth, &record).expect("save seal");
             let current_gen = storage.read_generation().expect("read gen");
-            let new_gen = storage.advance_generation(current_gen).expect("advance gen");
-            storage.record_commit_marker(&auth, new_gen).expect("record commit marker");
+            let new_gen = storage
+                .advance_generation(current_gen)
+                .expect("advance gen");
+            storage
+                .record_commit_marker(&auth, new_gen)
+                .expect("record commit marker");
         }
 
         // 3. Inject the authentic stale undo journal from before the fork-lock
@@ -972,17 +1160,24 @@ mod tests {
         let recovery_res = storage.recover_wallet_transaction(&auth);
 
         // Must be rejected!
-        assert!(recovery_res.is_err(), "Recovery must reject stale journal over fork lock");
+        assert!(
+            recovery_res.is_err(),
+            "Recovery must reject stale journal over fork lock"
+        );
         drop(guard);
 
         // 5. Verify the fork lock is STILL active and was NOT erased/unlocked
         let seal_after = storage.load_seal(&auth).expect("load").unwrap();
-        assert!(seal_after.is_locked_due_to_fork, "Fork lock must remain active");
+        assert!(seal_after.is_locked(), "Fork lock must remain active");
 
         // 6. Login with stale journal present fails during recovery check
         let mut service_with_stale = AppService::new(dir.path()).expect("service");
-        let login_with_stale = service_with_stale.login(&folder, PASSWORD, false, "test-id".to_owned());
-        assert!(login_with_stale.is_err(), "Login must fail with stale journal");
+        let login_with_stale =
+            service_with_stale.login(&folder, PASSWORD, false, "test-id".to_owned());
+        assert!(
+            login_with_stale.is_err(),
+            "Login must fail with stale journal"
+        );
 
         // Clean up the rejected stale journal to test normal login with the locked seal
         fs::remove_file(storage.user_storage_path.join(JOURNAL)).expect("remove rejected journal");
@@ -990,7 +1185,10 @@ mod tests {
         // 7. Login without stale journal must still be refused because of the active fork lock
         let mut service2 = AppService::new(dir.path()).expect("service");
         let login_res = service2.login(&folder, PASSWORD, false, "test-id".to_owned());
-        assert!(matches!(login_res, Err(crate::Error::WalletLockedDueToFork)));
+        assert!(matches!(
+            login_res,
+            Err(crate::Error::WalletLockedDueToFork)
+        ));
     }
 
     #[test]
@@ -1000,13 +1198,19 @@ mod tests {
         let storage = FileStorage::new(dir.path().join(&folder));
 
         // Create recognized temp files without a completed journal
-        let journal_tmp = storage.user_storage_path.join(".wallet.undo.enc.tmp.0123456789abcdef0123456789abcdef");
+        let journal_tmp = storage
+            .user_storage_path
+            .join(".wallet.undo.enc.tmp.0123456789abcdef0123456789abcdef");
         fs::write(&journal_tmp, b"temporary snapshot data").expect("write journal tmp");
 
-        let marker_tmp = storage.user_storage_path.join(".wallet.commit.enc.tmp.fedcba9876543210fedcba9876543210");
+        let marker_tmp = storage
+            .user_storage_path
+            .join(".wallet.commit.enc.tmp.fedcba9876543210fedcba9876543210");
         fs::write(&marker_tmp, b"temporary commit data").expect("write marker tmp");
 
-        let voucher_tmp = storage.user_storage_path.join("vouchers.enc.tmp.aabbccddeeff00112233445566778899");
+        let voucher_tmp = storage
+            .user_storage_path
+            .join("vouchers.enc.tmp.aabbccddeeff00112233445566778899");
         fs::write(&voucher_tmp, b"temporary voucher data").expect("write voucher tmp");
 
         // Create unknown files that MUST be preserved
@@ -1032,5 +1236,89 @@ mod tests {
         assert_eq!(fs::read(&unknown_file).expect("read"), b"user notes");
         assert!(unknown_tmp.exists(), "unknown tmp must be preserved");
         assert_eq!(fs::read(&unknown_tmp).expect("read"), b"other tmp");
+    }
+
+    #[test]
+    fn s06_f2_validate_and_recover_enforce_base_managed_and_fork_lock_order() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let folder = fixture(dir.path());
+        let storage = FileStorage::new(dir.path().join(&folder));
+        let _guard = crate::storage::WalletLockGuard::new(&storage).expect("guard");
+        let auth = AuthMethod::Password(PASSWORD);
+        let key = storage.get_master_key_from_auth(&auth).expect("key");
+
+        // 1. Undo::validate must reject `.tmp.<nonce>` managed entries
+        let mut bad_undo = Undo {
+            version: 1,
+            wallet_path: wallet_path(&storage).expect("wallet_path"),
+            id: uuid::Uuid::new_v4().to_string(),
+            generation: storage.read_generation().expect("gen"),
+            previous_commit: None,
+            files: BTreeMap::new(),
+        };
+        bad_undo.files.insert(
+            ".wallet.undo.enc.tmp.0123456789abcdef0123456789abcdef".to_string(),
+            SavedFile(b"x".to_vec()),
+        );
+        let tx = WalletTransaction {
+            key: key.clone(),
+            undo: bad_undo,
+        };
+        assert!(
+            tx.validate(&storage).is_err(),
+            "Undo::validate must reject temp-file names in undo.files"
+        );
+
+        // 2. Rollback refusing to proceed if current seal is locked and undo.files lacks seal.enc
+        let mut storage_mut = FileStorage::new(dir.path().join(&folder));
+        let mut tx = storage_mut
+            .begin_wallet_transaction(&auth)
+            .expect("begin tx");
+        tx.undo
+            .files
+            .remove(super::super::file_storage::SEAL_FILE_NAME);
+        let mut seal_rec = storage_mut.load_seal(&auth).expect("load").unwrap();
+        seal_rec.lock_reason = Some(crate::models::seal::SealLockReason::ForkDetected);
+        storage_mut
+            .save_seal(&auth, &seal_rec)
+            .expect("save locked seal");
+        assert!(
+            tx.recover(&storage_mut).is_err(),
+            "rollback must fail closed when active locked seal is absent from undo.files"
+        );
+        let _ = tx.remove_journal(&storage_mut);
+
+        // 3. Committed fork-lock transaction cleans up journal even though current seal is locked & undo seal was unlocked
+        seal_rec.lock_reason = None;
+        storage_mut
+            .save_seal(&auth, &seal_rec)
+            .expect("reset unlocked seal");
+        let tx2 = storage_mut
+            .begin_wallet_transaction(&auth)
+            .expect("begin tx2");
+        seal_rec.lock_reason = Some(crate::models::seal::SealLockReason::ForkDetected);
+        storage_mut.save_seal(&auth, &seal_rec).expect("lock seal");
+        let g = storage_mut.read_generation().expect("gen");
+        storage_mut.advance_generation(g).expect("advance gen");
+        tx2.commit(&storage_mut).expect("commit fork-lock tx");
+        // Put journal back as if crash occurred right before remove_journal
+        let journal_plain = encode(&tx2.undo).expect("encode");
+        let journal_key = derive_file_subkey(&key, JOURNAL);
+        let env = Envelope {
+            key_profile: tx2.undo.files.get("profile.enc").unwrap().0.clone(),
+            encrypted_store_payload: crypto::encrypt_data(&journal_key, &journal_plain).unwrap(),
+        };
+        fs::write(
+            storage_mut.user_storage_path.join(JOURNAL),
+            encode(&env).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            storage_mut
+                .recover_wallet_transaction(&auth)
+                .expect("committed journal cleanup must succeed over locked seal"),
+            "committed journal recovery must succeed cleanly"
+        );
+        assert!(!storage_mut.user_storage_path.join(JOURNAL).exists());
     }
 }

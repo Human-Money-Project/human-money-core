@@ -5,10 +5,10 @@ use human_money_core::error::{ValidationError, VoucherCoreError};
 use human_money_core::models::voucher::{Transaction, Voucher};
 use human_money_core::services::crypto::get_hash;
 use human_money_core::services::utils::get_current_timestamp;
-use human_money_core::{self};
 use human_money_core::services::voucher_validation;
 use human_money_core::test_utils::{self, ACTORS, FREETALER_STANDARD};
 use human_money_core::to_canonical_json;
+use human_money_core::{self};
 
 // --- Helper: Create voucher with specific privacy mode ---
 fn create_privacy_test_voucher(
@@ -47,7 +47,8 @@ fn create_privacy_test_voucher(
         data,
         &standard,
         &new_std_hash,
-        &ACTORS.issuer.signing_key)
+        &ACTORS.issuer.signing_key,
+    )
     .unwrap();
 
     (voucher, standard)
@@ -248,7 +249,7 @@ fn test_privacy_mode_flexible_requires_anonymous_recipient() {
         t_time: get_current_timestamp(),
         t_type: "transfer".to_string(),
         amount: "10.00".to_string(),
-        sender_id: Some("did:example:sender".to_string()),
+        sender_id: Some(ACTORS.issuer.user_id.clone()),
         recipient_id: "did:example:recipient".to_string(),
         ..Default::default()
     };
@@ -272,7 +273,7 @@ fn test_privacy_mode_flexible_success_with_anonymous_recipient() {
         t_time: get_current_timestamp(),
         t_type: "transfer".to_string(),
         amount: "10.00".to_string(),
-        sender_id: Some("did:example:sender".to_string()),
+        sender_id: Some(ACTORS.issuer.user_id.clone()),
         recipient_id: human_money_core::models::voucher::ANONYMOUS_ID.to_string(),
         ..Default::default()
     };

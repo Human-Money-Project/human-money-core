@@ -245,6 +245,7 @@ dependencies = [
  "bitcoin_hashes",
  "serde",
  "unicode-normalization",
+ "zeroize",
 ]
 
 [[package]]
@@ -1092,7 +1093,7 @@ checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
 name = "human_money_core"
-version = "0.5.1"
+version = "0.5.7"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -1130,6 +1131,7 @@ dependencies = [
  "serde_json_canonicalizer",
  "sha2",
  "sha3",
+ "subtle",
  "sysinfo",
  "tempfile",
  "thiserror 1.0.69",
@@ -1145,8 +1147,6 @@ name = "human_money_wasm"
 version = "0.3.2"
 dependencies = [
  "bs58",
- "cel-interpreter",
- "ed25519-dalek",
  "getrandom 0.2.17",
  "human_money_core",
  "serde",
@@ -1160,12 +1160,16 @@ dependencies = [
 
 [[package]]
 name = "humoco-proto"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "bincode",
  "blake3",
  "ed25519-dalek",
+ "hex",
+ "hmac",
  "serde",
+ "sha2",
+ "sha3",
 ]
 
 [[package]]

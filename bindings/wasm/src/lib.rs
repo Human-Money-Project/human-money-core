@@ -5,9 +5,10 @@
 //! and browser-side CEL expression syntax validation.
 
 use human_money_core::{
+    MnemonicLanguage,
     crypto::{self, get_hash},
     models::voucher_standard_definition::{SignatureBlock, VoucherStandardDefinition},
-    to_canonical_json, MnemonicLanguage,
+    to_canonical_json,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -123,19 +124,24 @@ pub fn sanitize_toml_content(raw: &str) -> String {
     text
 }
 
-/// Safely validates CEL expression without panicking even on malformed antlr tokens.
+/// Safely validates CEL expression without panicking even on malformed antlr tokens,
+/// enforcing the same static length and nesting depth budgets as `DynamicPolicyEngine`.
 pub fn safe_validate_cel(expr: &str) -> Result<(), String> {
     if expr.trim().is_empty() {
         return Err("CEL expression cannot be empty".to_string());
     }
     let expr_owned = expr.to_string();
     let res = std::panic::catch_unwind(move || {
-        cel_interpreter::Program::compile(&expr_owned)
+        human_money_core::services::dynamic_policy_engine::DynamicPolicyEngine::validate_cel_syntax(
+            &expr_owned,
+        )
     });
     match res {
-        Ok(Ok(_)) => Ok(()),
-        Ok(Err(e)) => Err(format!("CEL syntax error: {}", e)),
-        Err(_) => Err("CEL syntax error: expression contains invalid tokens or structure".to_string()),
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(format!("CEL syntax error: {:?}", e)),
+        Err(_) => {
+            Err("CEL syntax error: expression contains invalid tokens or structure".to_string())
+        }
     }
 }
 
@@ -167,8 +173,7 @@ pub fn derive_issuer_id(
     let (public_key, _) = crypto::derive_ed25519_keypair(mnemonic, pass, MnemonicLanguage::English)
         .map_err(|e| JsError::new(&e.to_string()))?;
 
-    crypto::create_user_id(&public_key, Some(&pref))
-        .map_err(|e| JsError::new(&e.to_string()))
+    crypto::create_user_id(&public_key, Some(&pref)).map_err(|e| JsError::new(&e.to_string()))
 }
 
 /// Validates a CEL (Common Expression Language) expression for syntax correctness.
@@ -258,13 +263,25 @@ pub fn parse_and_diagnose_standard(raw_input: &str) -> Result<String, JsError> {
         // Sort CEL diagnostics by rule_id for deterministic order
         cel_diagnostics.sort_by(|a, b| a.rule_id.cmp(&b.rule_id));
 
-        // 4. Check Signature if present
+        // 4. Check Signature and invariants if signed
         let is_signed = standard.signature.is_some();
-        let (signature_valid, issuer_id) = if let Some(ref sig_block) = standard.signature {
+        let (signature_valid, issuer_id) = if standard.signature.is_some() {
+            if let Err(e) = standard.validate_invariants() {
+                errors.push(format!("Invariante verletzt: {}", e));
+            }
             let is_valid = VoucherStandardDefinition::from_toml(&clean_toml).is_ok();
-            (Some(is_valid), Some(sig_block.issuer_id.clone()))
+            let id_opt = (!standard.immutable.identity.issuer_id.is_empty())
+                .then(|| standard.immutable.identity.issuer_id.clone());
+            (Some(is_valid), id_opt)
         } else {
-            (None, None)
+            if let Err(e) = standard.validate_draft_invariants() {
+                errors.push(format!("Invariante verletzt: {}", e));
+            }
+            (
+                None,
+                (!standard.immutable.identity.issuer_id.is_empty())
+                    .then(|| standard.immutable.identity.issuer_id.clone()),
+            )
         };
 
         if is_signed && signature_valid == Some(false) {
@@ -291,10 +308,12 @@ pub fn parse_and_diagnose_standard(raw_input: &str) -> Result<String, JsError> {
             name: standard.immutable.identity.name.clone(),
             abbreviation: standard.immutable.identity.abbreviation.clone(),
             unit: standard.immutable.blueprint.unit.clone(),
-            primary_redemption_type: serde_json::to_value(&standard.immutable.blueprint.primary_redemption_type)
-                .ok()
-                .and_then(|v| v.as_str().map(|s| s.to_string()))
-                .unwrap_or_else(|| "goods_or_services".to_string()),
+            primary_redemption_type: serde_json::to_value(
+                &standard.immutable.blueprint.primary_redemption_type,
+            )
+            .ok()
+            .and_then(|v| v.as_str().map(|s| s.to_string()))
+            .unwrap_or_else(|| "goods_or_services".to_string()),
             collateral_type: serde_json::to_value(&standard.immutable.blueprint.collateral_type)
                 .ok()
                 .and_then(|v| v.as_str().map(|s| s.to_string()))
@@ -308,15 +327,27 @@ pub fn parse_and_diagnose_standard(raw_input: &str) -> Result<String, JsError> {
                 .unwrap_or_else(|| "flexible".to_string()),
             allowed_t_types: standard.immutable.features.allowed_t_types.clone(),
             validity_duration_range: standard.immutable.issuance.validity_duration_range.clone(),
-            issuance_minimum_validity_duration: standard.immutable.issuance.issuance_minimum_validity_duration.clone(),
-            additional_signatures_range: standard.immutable.issuance.additional_signatures_range.clone(),
+            issuance_minimum_validity_duration: standard
+                .immutable
+                .issuance
+                .issuance_minimum_validity_duration
+                .clone(),
+            additional_signatures_range: standard
+                .immutable
+                .issuance
+                .additional_signatures_range
+                .clone(),
             allowed_signature_roles: standard.immutable.issuance.allowed_signature_roles.clone(),
             issuer_name: standard.mutable.metadata.issuer_name.clone(),
             homepage_url: standard.mutable.metadata.homepage_url.clone(),
             documentation_url: standard.mutable.metadata.documentation_url.clone(),
             keywords: standard.mutable.metadata.keywords.clone(),
-            default_validity_duration: standard.mutable.app_config.default_validity_duration.clone(),
-            round_up_validity_to: standard.mutable.app_config.round_up_validity_to.clone(),
+            default_validity_duration: standard
+                .mutable
+                .app_config
+                .default_validity_duration
+                .clone(),
+            round_up_validity_to: standard.immutable.issuance.round_up_validity_to.clone(),
             server_history_retention: standard.mutable.app_config.server_history_retention.clone(),
             i18n_languages,
         };
@@ -383,13 +414,18 @@ pub fn sign_standard(
     // 2. Validate mnemonic and derive Ed25519 keypair
     let pref = prefix.unwrap_or_else(|| "0".to_string());
     let pass = passphrase.as_deref().filter(|p| !p.is_empty());
-    let (public_key, signing_key) = crypto::derive_ed25519_keypair(mnemonic, pass, MnemonicLanguage::English)
-        .map_err(|e| JsError::new(&format!("Key derivation error: {}", e)))?;
+    let (public_key, signing_key) =
+        crypto::derive_ed25519_keypair(mnemonic, pass, MnemonicLanguage::English)
+            .map_err(|e| JsError::new(&format!("Key derivation error: {}", e)))?;
 
     let issuer_id = crypto::create_user_id(&public_key, Some(&pref))
         .map_err(|e| JsError::new(&format!("Issuer ID generation error: {}", e)))?;
 
-    // 3. Clear existing signature block for canonical hash calculation
+    // 3. Bind issuer_id inside [immutable.identity], validate invariants, and clear signature block for canonical hash calculation
+    standard.immutable.identity.issuer_id = issuer_id.clone();
+    standard
+        .validate_invariants()
+        .map_err(|e| JsError::new(&format!("Standard invariant error: {}", e)))?;
     standard.signature = None;
 
     // 4. Create canonical JSON representation of entire standard
@@ -405,7 +441,6 @@ pub fn sign_standard(
 
     // 7. Attach signature block
     let sig_block = SignatureBlock {
-        issuer_id: issuer_id.clone(),
         signature: signature_b58.clone(),
     };
     standard.signature = Some(sig_block);
@@ -426,8 +461,7 @@ pub fn sign_standard(
         logic_hash,
     };
 
-    serde_json::to_string(&result)
-        .map_err(|e| JsError::new(&format!("JSON response error: {}", e)))
+    serde_json::to_string(&result).map_err(|e| JsError::new(&format!("JSON response error: {}", e)))
 }
 
 /// Verifies a signed standard TOML string and returns logic_hash and issuer details.
@@ -436,19 +470,18 @@ pub fn verify_standard(toml_content: &str) -> Result<String, JsError> {
     let (standard, logic_hash) = VoucherStandardDefinition::from_toml(toml_content)
         .map_err(|e| JsError::new(&format!("Standard verification failed: {}", e)))?;
 
-    let sig_block = standard.signature.ok_or_else(|| {
-        JsError::new("Missing signature block")
-    })?;
+    let sig_block = standard
+        .signature
+        .ok_or_else(|| JsError::new("Missing signature block"))?;
 
     let result = VerifyStandardResult {
         valid: true,
         logic_hash,
-        issuer_id: sig_block.issuer_id,
+        issuer_id: standard.immutable.identity.issuer_id,
         signature: sig_block.signature,
     };
 
-    serde_json::to_string(&result)
-        .map_err(|e| JsError::new(&format!("JSON response error: {}", e)))
+    serde_json::to_string(&result).map_err(|e| JsError::new(&format!("JSON response error: {}", e)))
 }
 
 #[cfg(test)]
@@ -506,8 +539,8 @@ additional_signatures_range = [2, 2]
 allowed_signature_roles = ["guarantor"]
 
 [immutable.custom_rules.max_transfer]
-expression = "Transaction.amount <= 5000"
-message = "Max transfer is 5000"
+expression = "Voucher.transactions.all(t, t.t_type == 'init' || t.amount != '0')"
+message = "Transactions must have positive amount"
 
 [mutable.metadata]
 issuer_name = "Minuto Association"
@@ -558,7 +591,7 @@ additional_signatures_range = [2, 2]
 allowed_signature_roles = ["guarantor"]
 
 [immutable.custom_rules.broken_rule]
-expression = "Transaction.amount <<<<< 5000"
+expression = "Voucher.nominal_value.amount <<<<< '5000'"
 message = "Invalid"
 
 [mutable.metadata]

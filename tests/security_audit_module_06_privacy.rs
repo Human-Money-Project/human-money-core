@@ -111,6 +111,7 @@ fn send_bundle(
                 sender_profile_name: None,
                 use_privacy_mode,
                 wot_sync_json: None,
+                contact_card_json: None,
             },
             None,
         )
@@ -277,6 +278,11 @@ fn sa06_02_received_bundle_content_must_match_signed_bundle_id() {
         quarantine_pairs: Vec::new(),
         sender_profile_name: Some("Alice Support Team".to_string()),
         wot_sync_json: None,
+        contact_card_json: None,
+        anchor_manifests: Default::default(),
+        genesis_tickets: Vec::new(),
+        root_mig_sigs: Default::default(),
+        quorum_certificates: Vec::new(),
     };
 
     // Step 3: Bob wraps the poisoned content in his OWN freshly encrypted
@@ -353,6 +359,9 @@ fn sa06_03_cleartext_financial_containers_must_be_rejected_on_receipt() {
         user_id: mallory_id,
         signing_key: mallory_pk_sk.1,
         public_key: mallory_pk_sk.0,
+        mnemonic_entropy: None,
+        mnemonic_language: None,
+        has_bip39_passphrase: false,
     };
     let charlie = &ACTORS.charlie.identity;
 
@@ -373,6 +382,11 @@ fn sa06_03_cleartext_financial_containers_must_be_rejected_on_receipt() {
         quarantine_pairs: Vec::new(),
         sender_profile_name: None,
         wot_sync_json: None,
+        contact_card_json: None,
+        anchor_manifests: Default::default(),
+        genesis_tickets: Vec::new(),
+        root_mig_sigs: Default::default(),
+        quorum_certificates: Vec::new(),
     };
     bundle.bundle_id = get_hash(to_canonical_json(&bundle).unwrap());
     let bundle_sig = sign_ed25519(&mallory.signing_key, bundle.bundle_id.as_bytes());
@@ -664,8 +678,11 @@ fn sa06_06_jws_must_reject_tampered_typ_and_noncanonical_did() {
     );
 
     // INVARIANT 3 (interop): prefixed SAI user ids must import successfully.
+    let prefixed_user_id =
+        human_money_core::services::crypto::create_user_id(&public_key, Some("community"))
+            .expect("valid prefixed SAI");
     let prefixed_profile = PublicProfile {
-        id: Some(format!("community:fY7@{}", did_key)),
+        id: Some(prefixed_user_id),
         first_name: Some("Prefixed".to_string()),
         ..Default::default()
     };
@@ -902,6 +919,7 @@ fn sa06_08_mixed_visibility_bundle_must_not_carry_permanent_key_envelope_signatu
             sender_profile_name: None,
             use_privacy_mode: None,
             wot_sync_json: None,
+            contact_card_json: None,
         },
         None,
     );
@@ -951,6 +969,11 @@ fn sa06_08_mixed_visibility_bundle_must_not_carry_permanent_key_envelope_signatu
         quarantine_pairs: Vec::new(),
         sender_profile_name: None,
         wot_sync_json: None,
+        contact_card_json: None,
+        anchor_manifests: Default::default(),
+        genesis_tickets: Vec::new(),
+        root_mig_sigs: Default::default(),
+        quorum_certificates: Vec::new(),
     };
     let bundle_canonical =
         human_money_core::services::utils::to_canonical_json(&crafted_bundle).unwrap();
@@ -1060,6 +1083,7 @@ fn sa06_09_signing_paths_must_rebind_container_integrity_id() {
                 receiver_did.clone(),
                 human_money_core::models::secure_container::PrivacyMode::TrialDecryption,
             ),
+            None,
         )
         .expect("legitimate signing request creation failed");
 
@@ -1083,6 +1107,9 @@ fn sa06_09_signing_paths_must_rebind_container_integrity_id() {
         user_id: create_user_id(&mallory_kp.0, Some("mallory")).unwrap(),
         signing_key: mallory_kp.1,
         public_key: mallory_kp.0,
+        mnemonic_entropy: None,
+        mnemonic_language: None,
+        has_bip39_passphrase: false,
     };
     let poisoned_voucher = Voucher {
         transactions: Vec::new(),
@@ -1259,6 +1286,9 @@ fn sa06_10_received_display_name_must_be_sanitized_and_bounded() {
         user_id: create_user_id(&mallory_kp.0, Some("mallory")).unwrap(),
         signing_key: mallory_kp.1,
         public_key: mallory_kp.0,
+        mnemonic_entropy: None,
+        mnemonic_language: None,
+        has_bip39_passphrase: false,
     };
     let (mut mallory_wallet, source_id) = funded_wallet(&mallory, "100", &standard_def);
 
@@ -1277,6 +1307,7 @@ fn sa06_10_received_display_name_must_be_sanitized_and_bounded() {
                 sender_profile_name: Some(attacker_name),
                 use_privacy_mode: None,
                 wot_sync_json: None,
+                contact_card_json: None,
             },
             None,
         )
@@ -1350,6 +1381,7 @@ fn sa06_10_received_display_name_must_be_sanitized_and_bounded() {
                 sender_profile_name: Some("Alice".to_string()),
                 use_privacy_mode: None,
                 wot_sync_json: None,
+                contact_card_json: None,
             },
             None,
         )
@@ -1467,6 +1499,7 @@ fn sa06_11_placeholder_shard_spend_must_fail_reception_validation() {
                 sender_profile_name: None,
                 use_privacy_mode: None,
                 wot_sync_json: None,
+                contact_card_json: None,
             },
             None,
         )
@@ -1698,8 +1731,7 @@ fn build_sa06_soft_proof(
 // =============================================================================
 #[test]
 fn sa06_12_unverified_endorsements_and_verdicts_must_not_flip_reputation() {
-    use human_money_core::models::conflict::{Layer2Verdict, TrustStatus};
-    use human_money_core::services::utils::get_current_timestamp;
+    use human_money_core::models::conflict::TrustStatus;
 
     human_money_core::set_signature_bypass(true);
 
@@ -1708,6 +1740,9 @@ fn sa06_12_unverified_endorsements_and_verdicts_must_not_flip_reputation() {
         user_id: create_user_id(&attacker_kp.0, Some("mallory")).unwrap(),
         signing_key: attacker_kp.1,
         public_key: attacker_kp.0,
+        mnemonic_entropy: None,
+        mnemonic_language: None,
+        has_bip39_passphrase: false,
     };
     let mut wallet = test_utils::setup_in_memory_wallet(&ACTORS.bob.identity);
 
@@ -1739,7 +1774,7 @@ fn sa06_12_unverified_endorsements_and_verdicts_must_not_flip_reputation() {
             None,
         )
         .expect("endorsement creation");
-    forged_endorsement.victim_id = ACTORS.bob.identity.user_id.clone();
+    forged_endorsement.endorser_id = ACTORS.bob.identity.user_id.clone();
 
     let _ = wallet.add_resolution_endorsement(forged_endorsement);
 
@@ -1754,36 +1789,6 @@ fn sa06_12_unverified_endorsements_and_verdicts_must_not_flip_reputation() {
          ATTACKER-SIGNED endorsement (claiming victim '{}') was attached — \
          victim_signature is never verified (CWE-347).",
         ACTORS.bob.identity.user_id
-    );
-
-    // -------------------------------------------------------------------
-    // PRONG 2: forged Layer2Verdict smuggled through import_proof
-    // -------------------------------------------------------------------
-    let mut proof_2 = build_sa06_soft_proof(0x43, "603-verdict", &ACTORS.hacker.identity);
-    let offender_2 = proof_2.offender_id.clone();
-    let winner_t_id = proof_2.conflicting_transactions[0].t_id.clone();
-    proof_2.layer2_verdict = Some(Layer2Verdict {
-        server_id: "forged-l2-server".to_string(),
-        verdict_timestamp: get_current_timestamp(),
-        valid_transaction_id: winner_t_id,
-        server_signature: "FORGED_SERVER_SIGNATURE".to_string(),
-    });
-
-    wallet
-        .import_proof(proof_2)
-        .expect("verdict-bearing soft proof must import (baseline: no check)");
-
-    // SECURE INVARIANT 2: an unverifiable L2 verdict MUST NOT override the
-    // local maximum-caution assessment.
-    assert!(
-        matches!(
-            wallet.check_reputation(&offender_2),
-            TrustStatus::KnownOffender(_)
-        ),
-        "HMSEC-SA06-12 VIOLATION: check_reputation honored a FORGED \
-         layer2_verdict (server_signature '{}' never verified) and flipped \
-         the offender to Resolved.",
-        "FORGED_SERVER_SIGNATURE"
     );
 }
 
@@ -1911,12 +1916,11 @@ fn sa06_13_suspected_identity_must_be_bound_or_neutralized_on_import() {
 fn sa06_14_l2_lock_request_anchors_must_be_absent_or_digest_bound() {
     use human_money_core::models::voucher::{Transaction, TrapData};
     use human_money_core::services::crypto::get_hash_from_slices;
-    use human_money_core::services::l2_gateway::generate_lock_request;
+    use human_money_core::services::l2_gateway::HopPlaintextPayload;
     use human_money_core::services::utils::get_current_timestamp;
 
     human_money_core::set_signature_bypass(true);
 
-    // Split-form spend transaction: payment branch + change branch.
     let prev_b58 = get_hash("sa06-14-prev");
     let prev_bytes = bs58::decode(&prev_b58).into_vec().expect("prev base58");
     let eph = [0x21u8; 32];
@@ -1943,12 +1947,41 @@ fn sa06_14_l2_lock_request_anchors_must_be_absent_or_digest_bound() {
         ..Default::default()
     };
 
-    let _req = generate_lock_request("sa06-14-voucher", &tx, &[0x33u8; 32])
-        .expect("lock request generation");
-
-    // SECURE INVARIANT (HMSEC-SA06-14 Remediation):
-    // The outgoing L2LockRequest carries NO receiver/change branch anchors on the wire.
-    // The fields were completely removed from L2LockRequest (zero wire leak).
+    // Pro-Hop AEAD encrypts all sensitive trap/timestamp metadata into an opaque 265B blob,
+    // leaving only hashed output commitments (`receiver_pubkey_hash`, `change_pubkey_hash`) digest-bound.
+    let anchor_id = [0x44u8; 32];
+    let ds_bytes: [u8; 32] = bs58::decode(&tx.trap_data.as_ref().unwrap().ds_tag)
+        .into_vec()
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let slot = human_money_core::humoco_proto::derive_slot(&anchor_id, &ds_bytes);
+    let child_lock: [u8; 32] = bs58::decode(&tx.t_id)
+        .into_vec()
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let pt = HopPlaintextPayload {
+        is_genesis: false,
+        l2_voucher_id: [0x11u8; 32],
+        trap_r: [0x01u8; 32],
+        trap_s: [0x02u8; 32],
+        privacy_guard_hash: None,
+        encrypted_timestamp: 12345,
+        created_at_ms: 1_760_000_000_000,
+        deletable_at_ms: None,
+        layer2_signature: [0xAAu8; 64],
+    };
+    let blob = human_money_core::services::l2_gateway::encrypt_hop_payload(
+        &anchor_id,
+        &ds_bytes,
+        &slot,
+        &child_lock,
+        &eph,
+        &pt,
+    )
+    .unwrap();
+    assert_eq!(blob.len(), 265);
 }
 
 // =============================================================================
@@ -2016,6 +2049,7 @@ fn sa06_15_gossip_wireformat_must_not_link_family_spends_via_deletable_at() {
                 sender_profile_name: None,
                 use_privacy_mode: None,
                 wot_sync_json: None,
+                contact_card_json: None,
             },
             None,
         )
@@ -2048,6 +2082,7 @@ fn sa06_15_gossip_wireformat_must_not_link_family_spends_via_deletable_at() {
                 sender_profile_name: None,
                 use_privacy_mode: None,
                 wot_sync_json: None,
+                contact_card_json: None,
             },
             None,
         )

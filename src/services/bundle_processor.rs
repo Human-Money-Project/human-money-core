@@ -14,16 +14,19 @@ use crate::models::secure_container::{
     ContainerConfig, EncryptionType, PayloadType, PrivacyMode, SecureContainer,
 };
 use crate::models::voucher::Voucher;
-use crate::services::crypto::{
-    decode_base64, get_hash, get_pubkey_from_user_id, sign_ed25519, verify_ed25519,
-};
+use crate::services::crypto::{ValidatedUserId, get_hash, sign_ed25519, verify_ed25519};
 use crate::services::utils::{get_current_timestamp, to_canonical_json};
+use zeroize::Zeroizing;
 
 pub const MAX_VOUCHERS_PER_BUNDLE: usize = 32;
 pub const MAX_FINGERPRINTS_PER_VOUCHER: usize = 10;
 pub const MAX_QUARANTINE_PAIRS_PER_VOUCHER: usize = 3;
+pub const MAX_GENESIS_TICKETS_PER_BUNDLE: usize = humoco_proto::MAX_COMMITTEE_SIZE;
+pub const MAX_QUORUM_CERTIFICATES_PER_VOUCHER: usize = crate::models::voucher::MAX_PATH_DEPTH + 1;
+pub const MAX_QUORUM_CERTIFICATES_PER_BUNDLE: usize =
+    MAX_VOUCHERS_PER_BUNDLE * MAX_QUORUM_CERTIFICATES_PER_VOUCHER;
 pub const MAX_WOT_SYNC_BYTES: usize = 65_536; // 64 KiB
-
+pub const MAX_CONTACT_CARD_JSON_BYTES: usize = 8192; // 8 KiB
 
 /// Creates a `TransactionBundle`, wraps it in a `SecureContainer` and serializes it.
 /// This function is stateless and does not modify any wallet.
@@ -74,10 +77,12 @@ pub fn create_and_encrypt_bundle_with_causal_outputs(
         sender_profile_name,
         causal_outputs,
         None,
+        None,
     )
 }
 
-/// Creates a `TransactionBundle` with optional L2 causal outputs and optional piggybacked WOT sync package.
+/// Creates a `TransactionBundle` with optional L2 causal outputs, optional piggybacked WOT sync package,
+/// and optional piggybacked contact card JSON.
 #[allow(clippy::too_many_arguments)]
 pub fn create_and_encrypt_bundle_with_causal_outputs_and_wot(
     identity: &UserIdentity,
@@ -89,6 +94,44 @@ pub fn create_and_encrypt_bundle_with_causal_outputs_and_wot(
     sender_profile_name: Option<String>,
     causal_outputs: std::collections::BTreeMap<String, humoco_proto::causal::CausalOutputProof>,
     wot_sync_json: Option<String>,
+    contact_card_json: Option<String>,
+) -> Result<(Vec<u8>, TransactionBundle), VoucherCoreError> {
+    create_and_encrypt_bundle_with_sync_locks(
+        identity,
+        vouchers,
+        recipient_id,
+        notes,
+        forwarded_fingerprints,
+        quarantine_pairs,
+        sender_profile_name,
+        causal_outputs,
+        std::collections::BTreeMap::new(),
+        Vec::new(),
+        std::collections::BTreeMap::new(),
+        Vec::new(),
+        wot_sync_json,
+        contact_card_json,
+    )
+}
+
+/// Creates a `TransactionBundle` carrying full Sync Lock committee sidecars (`AnchorManifest` map,
+/// offline `GenesisTicket`s, `root_mig_sigs` map, and collected hop `QuorumCertificate`s).
+#[allow(clippy::too_many_arguments)]
+pub fn create_and_encrypt_bundle_with_sync_locks(
+    identity: &UserIdentity,
+    vouchers: Vec<Voucher>,
+    recipient_id: &str,
+    notes: Option<String>,
+    forwarded_fingerprints: Vec<TransactionFingerprint>,
+    quarantine_pairs: Vec<[TransactionFingerprint; 2]>,
+    sender_profile_name: Option<String>,
+    causal_outputs: std::collections::BTreeMap<String, humoco_proto::causal::CausalOutputProof>,
+    anchor_manifests: std::collections::BTreeMap<String, humoco_proto::AnchorManifest>,
+    genesis_tickets: Vec<humoco_proto::GenesisTicket>,
+    root_mig_sigs: std::collections::BTreeMap<String, String>,
+    quorum_certificates: Vec<humoco_proto::QuorumCertificate>,
+    wot_sync_json: Option<String>,
+    contact_card_json: Option<String>,
 ) -> Result<(Vec<u8>, TransactionBundle), VoucherCoreError> {
     if vouchers.len() > MAX_VOUCHERS_PER_BUNDLE {
         return Err(VoucherCoreError::Validation(
@@ -122,21 +165,45 @@ pub fn create_and_encrypt_bundle_with_causal_outputs_and_wot(
             )),
         ));
     }
-    if wot_sync_json.as_ref().is_some_and(|s| s.len() > MAX_WOT_SYNC_BYTES) {
+    if anchor_manifests.len() > MAX_VOUCHERS_PER_BUNDLE
+        || root_mig_sigs.len() > MAX_VOUCHERS_PER_BUNDLE
+        || genesis_tickets.len() > anchor_manifests.len().max(1) * MAX_GENESIS_TICKETS_PER_BUNDLE
+        || quorum_certificates.len() > vouchers.len().max(1) * MAX_QUORUM_CERTIFICATES_PER_VOUCHER
+    {
+        return Err(VoucherCoreError::Validation(
+            ValidationError::InvalidL2Proof,
+        ));
+    }
+    if let Some(ref wot) = wot_sync_json
+        && wot.len() > MAX_WOT_SYNC_BYTES
+    {
         return Err(VoucherCoreError::Validation(
             ValidationError::InvalidTransaction(format!(
                 "wot_sync_json exceeds maximum allowed size ({} > {} bytes)",
-                wot_sync_json.as_ref().unwrap().len(),
+                wot.len(),
                 MAX_WOT_SYNC_BYTES
             )),
         ));
     }
+    if let Some(ref card) = contact_card_json
+        && card.len() > MAX_CONTACT_CARD_JSON_BYTES
+    {
+        return Err(VoucherCoreError::Validation(
+            ValidationError::InvalidTransaction(format!(
+                "contact_card_json exceeds maximum allowed size ({} > {} bytes)",
+                card.len(),
+                MAX_CONTACT_CARD_JSON_BYTES
+            )),
+        ));
+    }
     validate_bundle_privacy_homogeneity(&vouchers)?;
+    let validated_recipient = ValidatedUserId::parse(recipient_id)?;
+    let canonical_recipient = validated_recipient.as_str();
 
     let mut bundle = TransactionBundle {
         bundle_id: "".to_string(),
         sender_id: identity.user_id.clone(),
-        recipient_id: recipient_id.to_string(),
+        recipient_id: canonical_recipient.to_string(),
         vouchers,
         timestamp: get_current_timestamp(),
         notes,
@@ -145,7 +212,12 @@ pub fn create_and_encrypt_bundle_with_causal_outputs_and_wot(
         quarantine_pairs,
         sender_profile_name,
         causal_outputs,
+        anchor_manifests,
+        genesis_tickets,
+        root_mig_sigs,
+        quorum_certificates,
         wot_sync_json,
+        contact_card_json,
     };
 
     let bundle_json_for_id = to_canonical_json(&bundle)?;
@@ -153,11 +225,14 @@ pub fn create_and_encrypt_bundle_with_causal_outputs_and_wot(
 
     let signature = sign_ed25519(&identity.signing_key, bundle.bundle_id.as_bytes());
     bundle.sender_signature = bs58::encode(signature.to_bytes()).into_string();
-    let signed_bundle_bytes = serde_json::to_vec(&bundle)?;
+    let signed_bundle_bytes = Zeroizing::new(serde_json::to_vec(&bundle)?);
 
     let mut secure_container = SecureContainer::seal(
         identity,
-        &ContainerConfig::TargetDid(recipient_id.to_string(), PrivacyMode::TrialDecryption),
+        &ContainerConfig::TargetDid(
+            canonical_recipient.to_string(),
+            PrivacyMode::TrialDecryption,
+        ),
         &signed_bundle_bytes,
         PayloadType::TransactionBundle, // content type
     )?;
@@ -247,7 +322,7 @@ pub fn open_and_verify_bundle(
             )),
         ));
     }
-    let mut container: SecureContainer = serde_json::from_slice(container_bytes)?;
+    let container: SecureContainer = serde_json::from_slice(container_bytes)?;
 
     if container.c != PayloadType::TransactionBundle {
         return Err(VoucherCoreError::InvalidPayloadType);
@@ -269,20 +344,22 @@ pub fn open_and_verify_bundle(
     // `(i, signature)` pair can graft it onto different container content.
     container.verify_integrity()?;
 
-    let decrypted_bundle_bytes = container.open(identity, None)?;
+    let decrypted_bundle_bytes = Zeroizing::new(container.open(Some(identity), None)?);
     const MAX_DECRYPTED_BUNDLE_BYTES: usize = 1024 * 1024;
     if decrypted_bundle_bytes.len() > MAX_DECRYPTED_BUNDLE_BYTES {
         return Err(VoucherCoreError::InvalidPayload(
             "Decrypted bundle exceeds maximum size".into(),
         ));
     }
-    let bundle: TransactionBundle = serde_json::from_slice(&decrypted_bundle_bytes)?;
+    let mut bundle: TransactionBundle = serde_json::from_slice(&decrypted_bundle_bytes)?;
 
-    if bundle.wot_sync_json.as_ref().is_some_and(|s| s.len() > MAX_WOT_SYNC_BYTES) {
+    if let Some(ref wot) = bundle.wot_sync_json
+        && wot.len() > MAX_WOT_SYNC_BYTES
+    {
         return Err(VoucherCoreError::Validation(
             ValidationError::InvalidTransaction(format!(
                 "wot_sync_json exceeds maximum allowed size ({} > {} bytes)",
-                bundle.wot_sync_json.as_ref().unwrap().len(),
+                wot.len(),
                 MAX_WOT_SYNC_BYTES
             )),
         ));
@@ -295,6 +372,17 @@ pub fn open_and_verify_bundle(
                 bundle.vouchers.len(),
                 MAX_VOUCHERS_PER_BUNDLE
             )),
+        ));
+    }
+    if bundle.anchor_manifests.len() > MAX_VOUCHERS_PER_BUNDLE
+        || bundle.root_mig_sigs.len() > MAX_VOUCHERS_PER_BUNDLE
+        || bundle.genesis_tickets.len()
+            > bundle.anchor_manifests.len().max(1) * MAX_GENESIS_TICKETS_PER_BUNDLE
+        || bundle.quorum_certificates.len()
+            > bundle.vouchers.len().max(1) * MAX_QUORUM_CERTIFICATES_PER_VOUCHER
+    {
+        return Err(VoucherCoreError::Validation(
+            ValidationError::InvalidL2Proof,
         ));
     }
     // ARCHITECTURE (KISS-Immune): Base envelope floor (.max(1)) permits pure gossip / security
@@ -345,34 +433,37 @@ pub fn open_and_verify_bundle(
     //    guaranteed exclusively by the inner bundle signature below. A
     //    present signature is always verified against the claimed sender.
     if !container.signature.is_empty() {
-        verify_container_signature(&mut container, &bundle.sender_id)?;
+        container.verify_container_signature(&bundle.sender_id)?;
     }
 
     // 2. Then verify the internal signature of the *bundle*.
     verify_bundle_signature(&bundle)?;
 
-    Ok(bundle)
-}
-
-/// Verifies the digital signature of the SecureContainer.
-fn verify_container_signature(
-    container: &mut SecureContainer,
-    sender_id: &str,
-) -> Result<(), VoucherCoreError> {
-    let sender_pubkey_ed = get_pubkey_from_user_id(sender_id)?;
-    let signature_bytes = decode_base64(&container.signature)?;
-    let signature = Signature::from_slice(&signature_bytes)?;
-
-    if !verify_ed25519(&sender_pubkey_ed, container.i.as_bytes(), &signature) {
+    // S05-F3: Only privacy-mode bundles (containing at least one anonymous/stealth
+    // chain) may omit the container signature; all non-anonymous bundles MUST be
+    // envelope-signed. Checked after verify_bundle_signature so tampered unsigned
+    // bundles continue reporting InvalidBundleSignature.
+    if container.signature.is_empty() && !bundle_contains_anonymous_chain(&bundle) {
         return Err(ValidationError::InvalidContainerSignature.into());
     }
 
-    Ok(())
+    // CORE-014: If contact_card_json exceeds MAX_CONTACT_CARD_JSON_BYTES, drop it (None)
+    // after the signature and bundle_id have been verified so payment never fails because of an oversized card.
+    if bundle
+        .contact_card_json
+        .as_ref()
+        .is_some_and(|s| s.len() > MAX_CONTACT_CARD_JSON_BYTES)
+    {
+        bundle.contact_card_json = None;
+    }
+
+    Ok(bundle)
 }
 
 /// Verifies the digital signature of a `TransactionBundle`.
 fn verify_bundle_signature(bundle: &TransactionBundle) -> Result<(), VoucherCoreError> {
-    let sender_pubkey_ed = get_pubkey_from_user_id(&bundle.sender_id)?;
+    let validated_sender = ValidatedUserId::parse_exact(&bundle.sender_id)?;
+    let sender_pubkey_ed = validated_sender.public_key();
     let signature_bytes = crate::services::crypto::decode_bs58_fixed::<64>(
         &bundle.sender_signature,
         "sender_signature",
@@ -380,7 +471,7 @@ fn verify_bundle_signature(bundle: &TransactionBundle) -> Result<(), VoucherCore
     .map_err(|e| ValidationError::SignatureDecodeError(e.to_string()))?;
     let signature = Signature::from_bytes(&signature_bytes);
 
-    if !verify_ed25519(&sender_pubkey_ed, bundle.bundle_id.as_bytes(), &signature) {
+    if !verify_ed25519(sender_pubkey_ed, bundle.bundle_id.as_bytes(), &signature) {
         return Err(ValidationError::InvalidBundleSignature.into());
     }
 
@@ -392,7 +483,7 @@ mod tests {
     use super::*;
     use crate::models::secure_container::ContainerConfig;
     use crate::services::crypto::{
-        create_user_id, encode_base64, generate_ed25519_keypair_for_tests,
+        create_user_id, decode_base64, encode_base64, generate_ed25519_keypair_for_tests,
     };
 
     #[test]
@@ -402,6 +493,9 @@ mod tests {
             user_id: create_user_id(&pub_key1, Some("test")).unwrap(),
             signing_key: sign_key1,
             public_key: pub_key1,
+            mnemonic_entropy: None,
+            mnemonic_language: None,
+            has_bip39_passphrase: false,
         };
 
         let (pub_key2, _sign_key2) = generate_ed25519_keypair_for_tests(None);
@@ -420,7 +514,7 @@ mod tests {
         sig_bytes[0] ^= 0xFF; // Flip bits
         container.signature = encode_base64(&sig_bytes);
 
-        let result = verify_container_signature(&mut container, &id1.user_id);
+        let result = container.verify_container_signature(&id1.user_id);
         assert!(result.is_err());
         assert!(matches!(
             result.unwrap_err(),
@@ -446,6 +540,11 @@ mod tests {
             quarantine_pairs: vec![],
             sender_profile_name: None,
             wot_sync_json: None,
+            contact_card_json: None,
+            anchor_manifests: Default::default(),
+            genesis_tickets: vec![],
+            root_mig_sigs: Default::default(),
+            quorum_certificates: vec![],
         };
 
         let signature = sign_ed25519(&sign_key, b"different_data");
@@ -466,12 +565,18 @@ mod tests {
             user_id: create_user_id(&pub_a, Some("alice")).unwrap(),
             signing_key: sign_a,
             public_key: pub_a,
+            mnemonic_entropy: None,
+            mnemonic_language: None,
+            has_bip39_passphrase: false,
         };
         let (pub_b, sign_b) = generate_ed25519_keypair_for_tests(None);
         let bob = UserIdentity {
             user_id: create_user_id(&pub_b, Some("bob")).unwrap(),
             signing_key: sign_b,
             public_key: pub_b,
+            mnemonic_entropy: None,
+            mnemonic_language: None,
+            has_bip39_passphrase: false,
         };
 
         let wot_sync_payload = r#"{"version":1,"trust_list":["did:key:zTest"]}"#.to_string();
@@ -487,6 +592,7 @@ mod tests {
                 None,
                 Default::default(),
                 Some(wot_sync_payload.clone()),
+                None,
             )
             .expect("Bundle creation with wot_sync_json must succeed");
 
@@ -508,16 +614,21 @@ mod tests {
             user_id: create_user_id(&pub_a, Some("alice")).unwrap(),
             signing_key: sign_a,
             public_key: pub_a,
+            mnemonic_entropy: None,
+            mnemonic_language: None,
+            has_bip39_passphrase: false,
         };
         let (pub_b, sign_b) = generate_ed25519_keypair_for_tests(None);
         let bob = UserIdentity {
             user_id: create_user_id(&pub_b, Some("bob")).unwrap(),
             signing_key: sign_b,
             public_key: pub_b,
+            mnemonic_entropy: None,
+            mnemonic_language: None,
+            has_bip39_passphrase: false,
         };
 
-        let (_, _, _, _, mut stealth_voucher, _) =
-            crate::test_utils::setup_voucher_with_one_tx();
+        let (_, _, _, _, mut stealth_voucher, _) = crate::test_utils::setup_voucher_with_one_tx();
         if let Some(last_tx) = stealth_voucher.transactions.last_mut() {
             last_tx.recipient_id = crate::models::voucher::ANONYMOUS_ID.to_string();
             last_tx.sender_id = None;
@@ -536,12 +647,16 @@ mod tests {
                 None,
                 Default::default(),
                 Some(wot_sync_payload.clone()),
+                None,
             )
             .expect("Stealth bundle creation with wot_sync_json must succeed");
 
         // Verify that in stealth mode, container envelope signature is cleared (HMSEC-SA06-08)
         let container: SecureContainer = serde_json::from_slice(&container_bytes).unwrap();
-        assert!(container.signature.is_empty(), "Stealth mode envelope signature must be cleared");
+        assert!(
+            container.signature.is_empty(),
+            "Stealth mode envelope signature must be cleared"
+        );
 
         // Decrypt on Bob's side
         let opened_bundle = open_and_verify_bundle(&bob, &container_bytes)
@@ -558,12 +673,18 @@ mod tests {
             user_id: create_user_id(&pub_a, Some("alice")).unwrap(),
             signing_key: sign_a,
             public_key: pub_a,
+            mnemonic_entropy: None,
+            mnemonic_language: None,
+            has_bip39_passphrase: false,
         };
         let (pub_b, sign_b) = generate_ed25519_keypair_for_tests(None);
         let bob = UserIdentity {
             user_id: create_user_id(&pub_b, Some("bob")).unwrap(),
             signing_key: sign_b,
             public_key: pub_b,
+            mnemonic_entropy: None,
+            mnemonic_language: None,
+            has_bip39_passphrase: false,
         };
 
         let oversized_wot = "x".repeat(MAX_WOT_SYNC_BYTES + 1);
@@ -579,6 +700,7 @@ mod tests {
             None,
             Default::default(),
             Some(oversized_wot.clone()),
+            None,
         );
         assert!(result.is_err());
         assert!(matches!(
@@ -600,6 +722,11 @@ mod tests {
             quarantine_pairs: vec![],
             sender_profile_name: None,
             wot_sync_json: Some(oversized_wot),
+            contact_card_json: None,
+            anchor_manifests: Default::default(),
+            genesis_tickets: vec![],
+            root_mig_sigs: Default::default(),
+            quorum_certificates: vec![],
         };
         bundle.bundle_id = get_hash(to_canonical_json(&bundle).unwrap());
         let sig = sign_ed25519(&alice.signing_key, bundle.bundle_id.as_bytes());
@@ -621,5 +748,295 @@ mod tests {
             open_result.unwrap_err(),
             VoucherCoreError::Validation(ValidationError::InvalidTransaction(_))
         ));
+    }
+
+    #[test]
+    fn test_bundle_contact_card_roundtrip() {
+        let (pub_a, sign_a) = generate_ed25519_keypair_for_tests(None);
+        let alice = UserIdentity {
+            user_id: create_user_id(&pub_a, Some("alice")).unwrap(),
+            signing_key: sign_a,
+            public_key: pub_a,
+            mnemonic_entropy: None,
+            mnemonic_language: None,
+            has_bip39_passphrase: false,
+        };
+        let (pub_b, sign_b) = generate_ed25519_keypair_for_tests(None);
+        let bob = UserIdentity {
+            user_id: create_user_id(&pub_b, Some("bob")).unwrap(),
+            signing_key: sign_b,
+            public_key: pub_b,
+            mnemonic_entropy: None,
+            mnemonic_language: None,
+            has_bip39_passphrase: false,
+        };
+
+        let card_payload = r#"{"name":"Alice Smith","email":"alice@example.com"}"#.to_string();
+
+        let (container_bytes, created_bundle) =
+            create_and_encrypt_bundle_with_causal_outputs_and_wot(
+                &alice,
+                vec![],
+                &bob.user_id,
+                Some("Here is my card".to_string()),
+                vec![],
+                vec![],
+                None,
+                Default::default(),
+                None,
+                Some(card_payload.clone()),
+            )
+            .expect("Bundle creation with contact_card_json must succeed");
+
+        assert_eq!(created_bundle.contact_card_json, Some(card_payload.clone()));
+
+        let opened_bundle = open_and_verify_bundle(&bob, &container_bytes)
+            .expect("Bob must successfully open and verify bundle");
+
+        assert_eq!(opened_bundle.contact_card_json, Some(card_payload));
+        assert_eq!(opened_bundle.bundle_id, created_bundle.bundle_id);
+    }
+
+    #[test]
+    fn test_bundle_contact_card_missing_omitted_in_json() {
+        let bundle = TransactionBundle {
+            contact_card_json: None,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&bundle).unwrap();
+        assert!(!json.contains("contact_card_json"));
+    }
+
+    #[test]
+    fn test_bundle_contact_card_oversized_rejected_on_creation() {
+        let (pub_a, sign_a) = generate_ed25519_keypair_for_tests(None);
+        let alice = UserIdentity {
+            user_id: create_user_id(&pub_a, Some("alice")).unwrap(),
+            signing_key: sign_a,
+            public_key: pub_a,
+            mnemonic_entropy: None,
+            mnemonic_language: None,
+            has_bip39_passphrase: false,
+        };
+        let (pub_b, sign_b) = generate_ed25519_keypair_for_tests(None);
+        let bob = UserIdentity {
+            user_id: create_user_id(&pub_b, Some("bob")).unwrap(),
+            signing_key: sign_b,
+            public_key: pub_b,
+            mnemonic_entropy: None,
+            mnemonic_language: None,
+            has_bip39_passphrase: false,
+        };
+
+        let oversized_card = "c".repeat(MAX_CONTACT_CARD_JSON_BYTES + 1);
+
+        let result = create_and_encrypt_bundle_with_causal_outputs_and_wot(
+            &alice,
+            vec![],
+            &bob.user_id,
+            None,
+            vec![],
+            vec![],
+            None,
+            Default::default(),
+            None,
+            Some(oversized_card),
+        );
+        assert!(result.is_err());
+        assert!(matches!(
+            result.unwrap_err(),
+            VoucherCoreError::Validation(ValidationError::InvalidTransaction(_))
+        ));
+    }
+
+    #[test]
+    fn test_bundle_contact_card_oversized_dropped_on_receive() {
+        let (pub_a, sign_a) = generate_ed25519_keypair_for_tests(None);
+        let alice = UserIdentity {
+            user_id: create_user_id(&pub_a, Some("alice")).unwrap(),
+            signing_key: sign_a,
+            public_key: pub_a,
+            mnemonic_entropy: None,
+            mnemonic_language: None,
+            has_bip39_passphrase: false,
+        };
+        let (pub_b, sign_b) = generate_ed25519_keypair_for_tests(None);
+        let bob = UserIdentity {
+            user_id: create_user_id(&pub_b, Some("bob")).unwrap(),
+            signing_key: sign_b,
+            public_key: pub_b,
+            mnemonic_entropy: None,
+            mnemonic_language: None,
+            has_bip39_passphrase: false,
+        };
+
+        // Handcraft a bundle with >8192 bytes contact_card_json and sign it legitimately
+        let oversized_card = "c".repeat(MAX_CONTACT_CARD_JSON_BYTES + 100);
+        let mut bundle = TransactionBundle {
+            causal_outputs: Default::default(),
+            bundle_id: String::new(),
+            sender_id: alice.user_id.clone(),
+            recipient_id: bob.user_id.clone(),
+            vouchers: vec![],
+            timestamp: crate::services::utils::get_current_timestamp(),
+            notes: None,
+            sender_signature: String::new(),
+            forwarded_fingerprints: vec![],
+            quarantine_pairs: vec![],
+            sender_profile_name: None,
+            wot_sync_json: None,
+            contact_card_json: Some(oversized_card),
+            anchor_manifests: Default::default(),
+            genesis_tickets: vec![],
+            root_mig_sigs: Default::default(),
+            quorum_certificates: vec![],
+        };
+        bundle.bundle_id = get_hash(to_canonical_json(&bundle).unwrap());
+        let sig = sign_ed25519(&alice.signing_key, bundle.bundle_id.as_bytes());
+        bundle.sender_signature = bs58::encode(sig.to_bytes()).into_string();
+        let bundle_bytes = serde_json::to_vec(&bundle).unwrap();
+
+        let container = SecureContainer::seal(
+            &alice,
+            &ContainerConfig::TargetDid(bob.user_id.clone(), PrivacyMode::TrialDecryption),
+            &bundle_bytes,
+            PayloadType::TransactionBundle,
+        )
+        .unwrap();
+        let container_bytes = serde_json::to_vec(&container).unwrap();
+
+        // On receive: verification succeeds, payment is NOT rejected, but contact_card_json is None!
+        let opened_bundle = open_and_verify_bundle(&bob, &container_bytes)
+            .expect("Receive must succeed even if contact_card_json is oversized");
+        assert_eq!(opened_bundle.contact_card_json, None);
+        assert_eq!(opened_bundle.bundle_id, bundle.bundle_id);
+    }
+
+    #[test]
+    fn test_bundle_contact_card_opaque_garbage_payload() {
+        let (pub_a, sign_a) = generate_ed25519_keypair_for_tests(None);
+        let alice = UserIdentity {
+            user_id: create_user_id(&pub_a, Some("alice")).unwrap(),
+            signing_key: sign_a,
+            public_key: pub_a,
+            mnemonic_entropy: None,
+            mnemonic_language: None,
+            has_bip39_passphrase: false,
+        };
+        let (pub_b, sign_b) = generate_ed25519_keypair_for_tests(None);
+        let bob = UserIdentity {
+            user_id: create_user_id(&pub_b, Some("bob")).unwrap(),
+            signing_key: sign_b,
+            public_key: pub_b,
+            mnemonic_entropy: None,
+            mnemonic_language: None,
+            has_bip39_passphrase: false,
+        };
+
+        // Garbage non-JSON string with control/unicode characters
+        let garbage = "not-json\x00\x01\x1f---🚀🎉\n\t--random-bytes-opaque";
+
+        let (container_bytes, created_bundle) =
+            create_and_encrypt_bundle_with_causal_outputs_and_wot(
+                &alice,
+                vec![],
+                &bob.user_id,
+                None,
+                vec![],
+                vec![],
+                None,
+                Default::default(),
+                None,
+                Some(garbage.to_string()),
+            )
+            .expect("Bundle creation with opaque garbage payload must succeed");
+
+        assert_eq!(created_bundle.contact_card_json, Some(garbage.to_string()));
+
+        let opened_bundle = open_and_verify_bundle(&bob, &container_bytes)
+            .expect("Bob must successfully open bundle with opaque garbage");
+
+        assert_eq!(opened_bundle.contact_card_json, Some(garbage.to_string()));
+    }
+
+    #[test]
+    fn test_bundle_contact_card_tampering_detected() {
+        let (pub_a, sign_a) = generate_ed25519_keypair_for_tests(None);
+        let alice = UserIdentity {
+            user_id: create_user_id(&pub_a, Some("alice")).unwrap(),
+            signing_key: sign_a,
+            public_key: pub_a,
+            mnemonic_entropy: None,
+            mnemonic_language: None,
+            has_bip39_passphrase: false,
+        };
+        let (pub_b, sign_b) = generate_ed25519_keypair_for_tests(None);
+        let bob = UserIdentity {
+            user_id: create_user_id(&pub_b, Some("bob")).unwrap(),
+            signing_key: sign_b,
+            public_key: pub_b,
+            mnemonic_entropy: None,
+            mnemonic_language: None,
+            has_bip39_passphrase: false,
+        };
+
+        let card_payload = r#"{"name":"Alice Smith"}"#.to_string();
+
+        let mut bundle = TransactionBundle {
+            causal_outputs: Default::default(),
+            bundle_id: String::new(),
+            sender_id: alice.user_id.clone(),
+            recipient_id: bob.user_id.clone(),
+            vouchers: vec![],
+            timestamp: crate::services::utils::get_current_timestamp(),
+            notes: None,
+            sender_signature: String::new(),
+            forwarded_fingerprints: vec![],
+            quarantine_pairs: vec![],
+            sender_profile_name: None,
+            wot_sync_json: None,
+            contact_card_json: Some(card_payload),
+            anchor_manifests: Default::default(),
+            genesis_tickets: vec![],
+            root_mig_sigs: Default::default(),
+            quorum_certificates: vec![],
+        };
+        bundle.bundle_id = get_hash(to_canonical_json(&bundle).unwrap());
+        let sig = sign_ed25519(&alice.signing_key, bundle.bundle_id.as_bytes());
+        bundle.sender_signature = bs58::encode(sig.to_bytes()).into_string();
+
+        // 1. Tamper by changing payload content
+        let mut tampered_bundle = bundle.clone();
+        tampered_bundle.contact_card_json = Some(r#"{"name":"Eve Smith"}"#.to_string());
+        let tampered_bytes = serde_json::to_vec(&tampered_bundle).unwrap();
+        let container = SecureContainer::seal(
+            &alice,
+            &ContainerConfig::TargetDid(bob.user_id.clone(), PrivacyMode::TrialDecryption),
+            &tampered_bytes,
+            PayloadType::TransactionBundle,
+        )
+        .unwrap();
+        let res = open_and_verify_bundle(&bob, &serde_json::to_vec(&container).unwrap());
+        assert!(
+            res.is_err(),
+            "Tampered contact_card_json must fail verification"
+        );
+
+        // 2. Tamper by clearing payload (Some -> None)
+        let mut tampered_bundle2 = bundle.clone();
+        tampered_bundle2.contact_card_json = None;
+        let tampered_bytes2 = serde_json::to_vec(&tampered_bundle2).unwrap();
+        let container2 = SecureContainer::seal(
+            &alice,
+            &ContainerConfig::TargetDid(bob.user_id.clone(), PrivacyMode::TrialDecryption),
+            &tampered_bytes2,
+            PayloadType::TransactionBundle,
+        )
+        .unwrap();
+        let res2 = open_and_verify_bundle(&bob, &serde_json::to_vec(&container2).unwrap());
+        assert!(
+            res2.is_err(),
+            "Removing contact_card_json must fail verification"
+        );
     }
 }

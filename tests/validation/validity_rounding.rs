@@ -1,14 +1,14 @@
 // tests/validation/validity_rounding.rs
 // cargo test --test integration_tests validation::validity_rounding
 
+use human_money_core::NewVoucherData;
 use human_money_core::error::{ValidationError, VoucherCoreError};
 use human_money_core::models::profile::PublicProfile;
 use human_money_core::models::voucher::ValueDefinition;
-use human_money_core::NewVoucherData;
 use human_money_core::services::voucher_validation::validate_voucher_against_standard;
 use human_money_core::test_utils::{
-    create_custom_standard, create_female_guarantor_signature, create_male_guarantor_signature,
-    ACTORS, MINUTO_STANDARD,
+    ACTORS, MINUTO_STANDARD, create_custom_standard, create_female_guarantor_signature,
+    create_male_guarantor_signature,
 };
 
 #[test]
@@ -19,7 +19,7 @@ fn test_validation_accepts_valid_voucher_with_rounded_max_duration_yearly() {
         // Default validity duration is 5 years
         s.mutable.app_config.default_validity_duration = Some("P5Y".to_string());
         // Rounding rule: round up to end of calendar year (P1Y)
-        s.mutable.app_config.round_up_validity_to = Some("P1Y".to_string());
+        s.immutable.issuance.round_up_validity_to = Some("P1Y".to_string());
     });
 
     let creator_identity = &ACTORS.alice;
@@ -73,7 +73,7 @@ fn test_validation_accepts_quarterly_and_half_year_rounding() {
             s.immutable.issuance.validity_duration_range =
                 vec!["P1Y".to_string(), "P3Y".to_string()];
             s.mutable.app_config.default_validity_duration = Some("P3Y".to_string());
-            s.mutable.app_config.round_up_validity_to = Some(rounding_rule.to_string());
+            s.immutable.issuance.round_up_validity_to = Some(rounding_rule.to_string());
         });
 
         let voucher_data = NewVoucherData {
@@ -118,7 +118,7 @@ fn test_validation_accepts_quarterly_and_half_year_rounding() {
 fn test_validation_rejects_voucher_exceeding_rounded_max_duration() {
     let (custom_standard, standard_hash) = create_custom_standard(&MINUTO_STANDARD.0, |s| {
         s.immutable.issuance.validity_duration_range = vec!["P1Y".to_string(), "P5Y".to_string()];
-        s.mutable.app_config.round_up_validity_to = Some("P1Y".to_string());
+        s.immutable.issuance.round_up_validity_to = Some("P1Y".to_string());
     });
 
     let creator_identity = &ACTORS.alice;
@@ -153,23 +153,30 @@ fn test_validation_rejects_voucher_exceeding_rounded_max_duration() {
     // Manipulate valid_until to 1 year beyond the allowed rounded maximum
     let original_valid_until_dt =
         chrono::DateTime::parse_from_rfc3339(&voucher.valid_until).unwrap();
-    let exceeded_valid_until_dt =
-        human_money_core::services::utils::add_iso8601_duration(original_valid_until_dt.into(), "P1Y")
-            .unwrap();
+    let exceeded_valid_until_dt = human_money_core::services::utils::add_iso8601_duration(
+        original_valid_until_dt.into(),
+        "P1Y",
+    )
+    .unwrap();
     voucher.valid_until = exceeded_valid_until_dt.to_rfc3339();
 
     // Check validity duration validation directly
-    let validation_result = human_money_core::services::voucher_validation::verify_validity_duration(&voucher, &custom_standard);
+    let validation_result =
+        human_money_core::services::voucher_validation::verify_validity_duration(
+            &voucher,
+            &custom_standard,
+        );
     assert!(
         validation_result.is_err(),
         "Validation should fail when valid_until exceeds rounded max duration"
     );
 
     match validation_result {
-        Err(VoucherCoreError::Validation(ValidationError::ValidityDurationTooLong { max_allowed })) => {
+        Err(VoucherCoreError::Validation(ValidationError::ValidityDurationTooLong {
+            max_allowed,
+        })) => {
             assert_eq!(max_allowed, "P5Y");
         }
         other => panic!("Expected ValidityDurationTooLong, got: {:?}", other),
     }
 }
-

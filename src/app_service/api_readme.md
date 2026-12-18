@@ -98,10 +98,16 @@ These methods modify the wallet state and require authentication.
 
 #### `pub fn create_transfer_bundle(...) -> Result<CreateBundleResult, String>`
 * **Description:** The primary function for **sending** value. It bundles one or more voucher `sources` into an encrypted `SecureContainer` (returned as `bundle_bytes: Vec<u8>`) for the recipient.
+* **Payload Piggybacking (`MultiTransferRequest`):**
+    * `wot_sync_json`: Optional serialized Web of Trust sync package (max 64 KiB, `MAX_WOT_SYNC_BYTES`).
+    * `contact_card_json`: Optional serialized contact card JSON for marketplace piggybacking (max 8 KiB, `MAX_CONTACT_CARD_JSON_BYTES`). Opaque transport payload not interpreted by core. Exceeding 8192 bytes fails creation with `ValidationError::InvalidTransaction`.
 * **Auth:** Requires `password: Option<&str>`.
 
 #### `pub fn receive_bundle(...) -> Result<ProcessBundleResult, String>`
 * **Description:** The primary function for **receiving** value. It processes a `bundle_data` blob. It validates the transaction, checks for double-spending, and adds the new value to the wallet.
+* **Payload Piggybacking (`ProcessBundleResult`):**
+    * `wot_sync_json`: Extracted Web of Trust sync package, if present.
+    * `contact_card_json`: Extracted contact card JSON, if present. If received `contact_card_json` exceeds `MAX_CONTACT_CARD_JSON_BYTES` (8192 bytes), it is safely dropped (`None`) after signature verification; the payment and voucher transfer are **never** rejected due to an oversized contact card.
 * **Auth:** Requires `password: Option<&str>`.
 
 ---
@@ -110,15 +116,17 @@ These methods modify the wallet state and require authentication.
 
 Methods for handling multi-role signatures (e.g., guarantors, notaries).
 
-#### `pub fn create_signing_request_bundle(local_instance_id: &str, config: ContainerConfig) -> Result<Vec<u8>, String>`
-* **Description:** Creates an encrypted bundle to send a voucher to another user (e.g., a guarantor) requesting their signature.
+#### `pub fn create_signing_request_bundle(local_instance_id: &str, config: ContainerConfig, anchor_delegations_json: Option<&str>, password: Option<&str>) -> Result<Vec<u8>, Error>`
+* **Description:** Creates an encrypted `SecureContainer` (`PayloadType::VoucherForSigning`) carrying a canonical `SigningRequestBundle` (voucher + optional verified local `AnchorManifest` + optional opaque `anchor_delegations_json` sidecar) to send to another user (e.g., a guarantor) requesting their signature.
 * **Parameters:**
     * `local_instance_id`: The local ID of the voucher to be signed.
-    * `config`: The encryption configuration. Use `ContainerConfig::TargetDid(did)` for a specific recipient, `TargetDids(vec)` for multiple, `Password(pass)` for symmetric encryption, or `Cleartext` for unencrypted transmission.
-* **Auth:** Read-only (if wallet is unlocked), no password needed.
+    * `config`: The encryption configuration. Use `ContainerConfig::TargetDid(did, mode)` for a specific recipient, `TargetDids(vec, mode)` for multiple, `Password(pass)` for symmetric encryption, or `Cleartext` for unencrypted transmission.
+    * `anchor_delegations_json`: Optional opaque JSON array of signed server delegations (`<= 65_536` bytes; must be `None`/empty for unanchored `N = 0` vouchers).
+    * `password`: Optional secret for session override when the active session does not satisfy `DailyPay` or has `timeout == 0`.
+* **Auth:** Requires `DailyPay` access mode (read-only wallet access once authorized).
 
-#### `pub fn open_voucher_signing_request(container_bytes: &[u8], password: Option<&str>) -> Result<Voucher, String>`
-* **Description:** (Called by the signer). Opens a received signature request bundle and returns the voucher part so the user can preview what they are signing.
+#### `pub fn open_voucher_signing_request(container_bytes: &[u8], password: Option<&str>) -> Result<SigningRequestBundle, Error>`
+* **Description:** (Called by the signer). Opens a received signature request container, verifies envelope integrity, creator signature, and anchor invariants, and returns the decrypted `SigningRequestBundle` (`voucher`, `anchor_manifest`, `anchor_delegations_json`) for review.
 * **Parameters:**
     * `container_bytes`: The received encrypted bundle.
     * `password`: Optional password if the container was symmetrically encrypted.
@@ -134,11 +142,11 @@ Methods for handling multi-role signatures (e.g., guarantors, notaries).
     * `password`: The password for authentication (Wallet Password).
 * **Auth:** Requires `password: Option<&str>`.
 
-#### `pub fn process_and_attach_signature(container_bytes: &[u8], standard_toml_content: &str, container_password: Option<&str>, wallet_password: Option<&str>) -> Result<String, String>`
-* **Description:** Receives a signature response bundle, validates it, and attaches it locally. Returns the local instance ID of the updated voucher.
+#### `pub fn process_and_attach_signature(container_bytes: &[u8], standard_definitions_toml: &HashMap<String, String>, container_password: Option<&str>, wallet_password: Option<&str>) -> Result<String, Error>`
+* **Description:** Receives a signature response bundle, matches the target voucher's exact standard UUID against `standard_definitions_toml`, validates it, and attaches it locally. Returns the local instance ID of the updated voucher.
 * **Parameters:**
     * `container_bytes`: The received encrypted signature bundle.
-    * `standard_toml_content`: The voucher's standard definition (TOML).
+    * `standard_definitions_toml`: Map of `standard_uuid -> standard_toml_content`.
     * `container_password`: Optional password to decrypt the response bundle.
     * `wallet_password`: Optional password to unlock the local wallet for saving.
 * **Status Behavior:** If this signature fulfills the last missing requirement, status transitions to `Active`.
@@ -197,13 +205,21 @@ Methods for handling double-spend conflicts.
 * **Description:** Retrieves the full details of a specific double-spend proof by its ID.
 * **Auth:** Read-only, no password needed.
 
-#### `pub fn create_resolution_endorsement(...) -> Result<ResolutionEndorsement, String>`
-* **Description:** Creates a signed resolution endorsement for a conflict, indicating that the conflict is resolved from the wallet owner's perspective.
-* **Auth:** Read-only, no password needed.
+#### `pub fn create_resolution_endorsement(&self, proof_id: &str, notes: Option<String>, password: Option<&str>) -> Result<ResolutionEndorsement, Error>`
+* **Description:** Creates a signed resolution confirmation (`ResolutionEndorsement`) for a conflict without modifying local wallet state. Endorsements act solely as subjective Web-of-Trust advisory hints for other wallets and never lift `KnownOffender` automatically (`local_override == true` is the sole truth for `TrustStatus::Resolved`). `notes` is capped at 512 UTF-8 bytes.
+* **Auth:** Requires `AccessMode::Full` (active `Full` session or master `password: Some(...)`).
 
-#### `pub fn import_resolution_endorsement(...) -> Result<(), String>`
-* **Description:** Imports a `ResolutionEndorsement` from another party (e.g., the victim) to mark a local conflict proof as resolved.
-* **Auth:** Requires `password: Option<&str>`.
+#### `pub fn endorse_conflict_resolution(&mut self, proof_id: &str, notes: Option<String>, also_set_local_override: bool, password: Option<&str>) -> Result<ResolutionEndorsement, Error>`
+* **Description:** Creates a signed `ResolutionEndorsement`, attaches it locally to the stored proof (with `OwnIdentity > Trusted > Unknown` priority retention), and optionally enables `local_override = true` in a single atomic transaction.
+* **Auth:** Requires `AccessMode::Full` (active `Full` session or master `password: Some(...)`).
+
+#### `pub fn import_resolution_endorsement(&mut self, endorsement: ResolutionEndorsement, password: Option<&str>) -> Result<(), Error>`
+* **Description:** Imports a signed `ResolutionEndorsement` from another participant into an existing conflict proof as an advisory note (at most one First-Seen-Immutable endorsement per Ed25519 signer pubkey, up to `MAX_RESOLUTION_ENDORSEMENTS = 32`).
+* **Auth:** Requires `AccessMode::ReceiveOnly` and `password: Option<&str>`.
+
+#### `pub fn import_proof_with_trust_check<F>(&mut self, proof: ProofOfDoubleSpend, is_trusted: F, password: Option<&str>) -> Result<ProofImportOutcome, Error>`
+* **Description:** Imports a new double-spend proof or atomically merges newly arrived, cryptographically verified endorsements into an existing proof while keeping `local_override`, `local_note`, `conflict_role`, and core evidence completely immutable. Uses `is_trusted(&did)` for Web-of-Trust priority retention when `MAX_RESOLUTION_ENDORSEMENTS` is reached.
+* **Auth:** Requires `AccessMode::ReceiveOnly` and `password: Option<&str>`.
 
 ---
 

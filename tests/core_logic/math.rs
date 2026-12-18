@@ -19,7 +19,9 @@
 //! - **Full transfer:** Correct creation of a transaction without remaining amount
 //!   when the entire balance is transferred.
 
-use human_money_core::test_utils::{ACTORS, FREETALER_STANDARD, create_custom_standard, derive_recipient_holder_key};
+use human_money_core::test_utils::{
+    ACTORS, FREETALER_STANDARD, create_custom_standard, derive_recipient_holder_key,
+};
 use human_money_core::{
     // Structs/Enums from the crate root (or re-exported there)
     NewVoucherData,
@@ -39,11 +41,11 @@ fn test_chained_transaction_math_and_scaling() {
     // (AUDIT-M03-010 enforces signature validity when the standard enters validation).
     let (standard_obj, standard_hash_val) = create_custom_standard(&FREETALER_STANDARD.0, |s| {
         s.immutable.features.amount_decimal_places = 4;
-        s.immutable.features.privacy_mode = human_money_core::models::voucher_standard_definition::PrivacyMode::Public;
+        s.immutable.features.privacy_mode =
+            human_money_core::models::voucher_standard_definition::PrivacyMode::Public;
     });
     let standard = &standard_obj;
     let standard_hash = &standard_hash_val;
-
 
     // Create Alice (sender) and Bob (recipient)
     let alice = &ACTORS.alice;
@@ -67,15 +69,20 @@ fn test_chained_transaction_math_and_scaling() {
         voucher_data,
         standard,
         standard_hash,
-        &alice.signing_key)
+        &alice.signing_key,
+    )
     .unwrap();
     validate_voucher_against_standard(&current_voucher, standard).unwrap();
     assert_eq!(
-        current_voucher.spendable_balance_for_user( &alice.user_id, standard, None).unwrap(),
+        current_voucher
+            .spendable_balance_for_user(&alice.user_id, standard, None)
+            .unwrap(),
         dec!(100)
     );
     assert_eq!(
-        current_voucher.spendable_balance_for_user( &bob.user_id, standard, None).unwrap(),
+        current_voucher
+            .spendable_balance_for_user(&bob.user_id, standard, None)
+            .unwrap(),
         dec!(0)
     );
 
@@ -98,11 +105,15 @@ fn test_chained_transaction_math_and_scaling() {
 
     validate_voucher_against_standard(&current_voucher, standard).unwrap();
     assert_eq!(
-        current_voucher.spendable_balance_for_user( &alice.user_id, standard, None).unwrap(),
+        current_voucher
+            .spendable_balance_for_user(&alice.user_id, standard, None)
+            .unwrap(),
         dec!(60)
     );
     assert_eq!(
-        current_voucher.spendable_balance_for_user( &bob.user_id, standard, None).unwrap(),
+        current_voucher
+            .spendable_balance_for_user(&bob.user_id, standard, None)
+            .unwrap(),
         dec!(40)
     );
     let tx1 = current_voucher.transactions.last().unwrap();
@@ -112,8 +123,11 @@ fn test_chained_transaction_math_and_scaling() {
     // --- 3. CASE: DECIMAL SPLIT (MAX PRECISION) FROM INTEGER BALANCE ---
     // Alice (60) sends "10.1234" to Bob.
     // Use change seed from Tx1 for Tx2
-    let change_seed_1 = secrets_1.change_seed.expect("Tx1 should have change");
-    let change_key_1 = derive_recipient_holder_key(&alice.identity, &change_seed_1);
+    let change_seed_1 = secrets_1
+        .change_seed
+        .as_deref()
+        .expect("Tx1 should have change");
+    let change_key_1 = derive_recipient_holder_key(&alice.identity, change_seed_1);
 
     let (v, secrets_2) = human_money_core::models::voucher::Transaction::create(
         &current_voucher,
@@ -129,19 +143,26 @@ fn test_chained_transaction_math_and_scaling() {
     current_voucher = v;
     validate_voucher_against_standard(&current_voucher, standard).unwrap();
     assert_eq!(
-        current_voucher.spendable_balance_for_user( &alice.user_id, standard, None).unwrap(),
+        current_voucher
+            .spendable_balance_for_user(&alice.user_id, standard, None)
+            .unwrap(),
         dec!(49.8766)
     );
     assert_eq!(
-        current_voucher.spendable_balance_for_user( &bob.user_id, standard, None).unwrap(),
+        current_voucher
+            .spendable_balance_for_user(&bob.user_id, standard, None)
+            .unwrap(),
         dec!(10.1234) // Balance is only the amount of the last transaction
     );
 
     // --- 4. CASE: INTEGER SPLIT FROM DECIMAL BALANCE ---
     // Alice (49.8766) sends "9" to Bob.
     // Use change seed from Tx2 for Tx3
-    let change_seed_2 = secrets_2.change_seed.expect("Tx2 should have change");
-    let change_key_2 = derive_recipient_holder_key(&alice.identity, &change_seed_2);
+    let change_seed_2 = secrets_2
+        .change_seed
+        .as_deref()
+        .expect("Tx2 should have change");
+    let change_key_2 = derive_recipient_holder_key(&alice.identity, change_seed_2);
 
     let (v, secrets_3) = human_money_core::models::voucher::Transaction::create(
         &current_voucher,
@@ -157,11 +178,15 @@ fn test_chained_transaction_math_and_scaling() {
     current_voucher = v;
     validate_voucher_against_standard(&current_voucher, standard).unwrap();
     assert_eq!(
-        current_voucher.spendable_balance_for_user( &alice.user_id, standard, None).unwrap(),
+        current_voucher
+            .spendable_balance_for_user(&alice.user_id, standard, None)
+            .unwrap(),
         dec!(40.8766)
     );
     assert_eq!(
-        current_voucher.spendable_balance_for_user( &bob.user_id, standard, None).unwrap(),
+        current_voucher
+            .spendable_balance_for_user(&bob.user_id, standard, None)
+            .unwrap(),
         dec!(9.0000) // Balance is only the amount of the last transaction
     );
     let tx3 = current_voucher.transactions.last().unwrap();
@@ -169,8 +194,11 @@ fn test_chained_transaction_math_and_scaling() {
 
     // --- 5. CASE: SPLIT WITH FEWER DECIMAL PLACES THAN ALLOWED ---
     // Alice (40.8766) sends "0.87" (2 instead of 4 decimal places) to Bob.
-    let change_seed_3 = secrets_3.change_seed.expect("Tx3 should have change");
-    let change_key_3 = derive_recipient_holder_key(&alice.identity, &change_seed_3);
+    let change_seed_3 = secrets_3
+        .change_seed
+        .as_deref()
+        .expect("Tx3 should have change");
+    let change_key_3 = derive_recipient_holder_key(&alice.identity, change_seed_3);
 
     let (v, secrets_4) = human_money_core::models::voucher::Transaction::create(
         &current_voucher,
@@ -186,11 +214,15 @@ fn test_chained_transaction_math_and_scaling() {
     current_voucher = v;
     validate_voucher_against_standard(&current_voucher, standard).unwrap();
     assert_eq!(
-        current_voucher.spendable_balance_for_user( &alice.user_id, standard, None).unwrap(),
+        current_voucher
+            .spendable_balance_for_user(&alice.user_id, standard, None)
+            .unwrap(),
         dec!(40.0066)
     );
     assert_eq!(
-        current_voucher.spendable_balance_for_user( &bob.user_id, standard, None).unwrap(),
+        current_voucher
+            .spendable_balance_for_user(&bob.user_id, standard, None)
+            .unwrap(),
         dec!(0.8700) // Balance is only the amount of the last transaction
     );
     let tx4 = current_voucher.transactions.last().unwrap();
@@ -198,8 +230,11 @@ fn test_chained_transaction_math_and_scaling() {
 
     // --- 6. CASE: FULL TRANSFER OF REMAINING BALANCE ---
     // Alice (40.0066) sends her complete remaining balance "40.0066" to Bob.
-    let change_seed_4 = secrets_4.change_seed.expect("Tx4 should have change");
-    let change_key_4 = derive_recipient_holder_key(&alice.identity, &change_seed_4);
+    let change_seed_4 = secrets_4
+        .change_seed
+        .as_deref()
+        .expect("Tx4 should have change");
+    let change_key_4 = derive_recipient_holder_key(&alice.identity, change_seed_4);
 
     let (v, secrets_5) = human_money_core::models::voucher::Transaction::create(
         &current_voucher,
@@ -215,11 +250,15 @@ fn test_chained_transaction_math_and_scaling() {
     current_voucher = v;
     validate_voucher_against_standard(&current_voucher, standard).unwrap();
     assert_eq!(
-        current_voucher.spendable_balance_for_user( &alice.user_id, standard, None).unwrap(),
+        current_voucher
+            .spendable_balance_for_user(&alice.user_id, standard, None)
+            .unwrap(),
         dec!(0)
     );
     assert_eq!(
-        current_voucher.spendable_balance_for_user( &bob.user_id, standard, None).unwrap(),
+        current_voucher
+            .spendable_balance_for_user(&bob.user_id, standard, None)
+            .unwrap(),
         dec!(40.0066) // Balance is only the amount of the last transaction
     );
     let tx5 = current_voucher.transactions.last().unwrap();
@@ -248,17 +287,24 @@ fn test_chained_transaction_math_and_scaling() {
 
     // Check balances after the first return transaction
     assert_eq!(
-        current_voucher.spendable_balance_for_user( &bob.user_id, standard, None).unwrap(),
+        current_voucher
+            .spendable_balance_for_user(&bob.user_id, standard, None)
+            .unwrap(),
         dec!(30.0066) // Bob's remaining balance
     );
     assert_eq!(
-        current_voucher.spendable_balance_for_user( &alice.user_id, standard, None).unwrap(),
+        current_voucher
+            .spendable_balance_for_user(&alice.user_id, standard, None)
+            .unwrap(),
         dec!(10.0000) // Alice's new balance
     );
 
     // Bob (balance: 30.0066) sends "0.0066" (decimal) back to Alice.
-    let bob_change_seed = secrets_6.change_seed.expect("Tx7 should have change");
-    let bob_change_key = derive_recipient_holder_key(&bob.identity, &bob_change_seed);
+    let bob_change_seed = secrets_6
+        .change_seed
+        .as_deref()
+        .expect("Tx7 should have change");
+    let bob_change_key = derive_recipient_holder_key(&bob.identity, bob_change_seed);
 
     let (v, _) = human_money_core::models::voucher::Transaction::create(
         &current_voucher,
@@ -276,11 +322,15 @@ fn test_chained_transaction_math_and_scaling() {
 
     // Check balances after the second return transaction
     assert_eq!(
-        current_voucher.spendable_balance_for_user( &bob.user_id, standard, None).unwrap(),
+        current_voucher
+            .spendable_balance_for_user(&bob.user_id, standard, None)
+            .unwrap(),
         dec!(30.0000) // Bob's remaining balance
     );
     assert_eq!(
-        current_voucher.spendable_balance_for_user( &alice.user_id, standard, None).unwrap(),
+        current_voucher
+            .spendable_balance_for_user(&alice.user_id, standard, None)
+            .unwrap(),
         dec!(0.0066) // Alice's new balance
     );
 }
@@ -291,7 +341,8 @@ fn test_transaction_fails_on_excess_precision() {
     // Re-signed mutated clone (see AUDIT-M03-010 note above).
     let (standard_obj, standard_hash_val) = create_custom_standard(&FREETALER_STANDARD.0, |s| {
         s.immutable.features.amount_decimal_places = 4;
-        s.immutable.features.privacy_mode = human_money_core::models::voucher_standard_definition::PrivacyMode::Public;
+        s.immutable.features.privacy_mode =
+            human_money_core::models::voucher_standard_definition::PrivacyMode::Public;
     });
     let standard = &standard_obj;
     let standard_hash = &standard_hash_val;
@@ -315,7 +366,8 @@ fn test_transaction_fails_on_excess_precision() {
         voucher_data,
         standard,
         standard_hash,
-        &alice.signing_key)
+        &alice.signing_key,
+    )
     .unwrap();
 
     // --- ACTION & VERIFICATION ---

@@ -168,29 +168,33 @@ pub fn save_snapshot_internal(
             data_dir.display()
         );
     }
-    check_no_active_lock(&profile_dir, &profile.profile_name)?;
+    let _tx_lock = acquire_snapshot_tx_lock(&profile_dir, &profile.profile_name)?;
 
-    let snapshots_base = data_dir.join(SNAPSHOT_STORE_DIR).join(&profile.folder_name);
+    let snapshots_root = data_dir.join(SNAPSHOT_STORE_DIR);
+    create_dir_all_restricted(&snapshots_root).with_context(|| {
+        format!(
+            "Failed to create snapshot root directory '{}'",
+            snapshots_root.display()
+        )
+    })?;
+    let snapshots_base = snapshots_root.join(&profile.folder_name);
     let target_snapshot_dir = snapshots_base.join(tag);
     let target_meta_path = snapshots_base.join(format!("{tag}_meta.json"));
 
-    if target_snapshot_dir.exists() {
-        if !overwrite {
-            bail!(
-                "Snapshot '{}' already exists for profile '{}'. Pass `--overwrite` to replace it.",
-                tag,
-                profile.profile_name
-            );
-        }
-        fs::remove_dir_all(&target_snapshot_dir)
-            .with_context(|| format!("Failed to remove old snapshot dir '{}'", target_snapshot_dir.display()))?;
-        if target_meta_path.exists() {
-            let _ = fs::remove_file(&target_meta_path);
-        }
+    if target_snapshot_dir.exists() && !overwrite {
+        bail!(
+            "Snapshot '{}' already exists for profile '{}'. Pass `--overwrite` to replace it.",
+            tag,
+            profile.profile_name
+        );
     }
 
-    fs::create_dir_all(&snapshots_base)
-        .with_context(|| format!("Failed to create snapshot directory '{}'", snapshots_base.display()))?;
+    create_dir_all_restricted(&snapshots_base).with_context(|| {
+        format!(
+            "Failed to create snapshot directory '{}'",
+            snapshots_base.display()
+        )
+    })?;
 
     // Copy atomically via temporary staging directory inside .cli_snapshots
     let nonce = uuid::Uuid::new_v4();
@@ -206,12 +210,26 @@ pub fn save_snapshot_internal(
         return Err(err).context("Failed to copy profile files into snapshot staging area");
     }
 
+    if target_snapshot_dir.exists() {
+        fs::remove_dir_all(&target_snapshot_dir).with_context(|| {
+            format!(
+                "Failed to remove old snapshot dir '{}'",
+                target_snapshot_dir.display()
+            )
+        })?;
+        if target_meta_path.exists() {
+            let _ = fs::remove_file(&target_meta_path);
+        }
+    }
+
     if let Err(err) = fs::rename(&staging_dir, &target_snapshot_dir) {
         if staging_dir.exists() {
             let _ = fs::remove_dir_all(&staging_dir);
         }
-        return Err(err)
-            .context(format!("Failed to move staging dir to final snapshot dir '{}'", target_snapshot_dir.display()));
+        return Err(err).context(format!(
+            "Failed to move staging dir to final snapshot dir '{}'",
+            target_snapshot_dir.display()
+        ));
     }
 
     let meta = SnapshotMeta {
@@ -222,10 +240,14 @@ pub fn save_snapshot_internal(
         files_count,
     };
 
-    let serialized_meta = serde_json::to_string_pretty(&meta)
-        .context("Failed to serialize snapshot metadata")?;
-    fs::write(&target_meta_path, serialized_meta)
-        .with_context(|| format!("Failed to write snapshot metadata to '{}'", target_meta_path.display()))?;
+    let serialized_meta =
+        serde_json::to_string_pretty(&meta).context("Failed to serialize snapshot metadata")?;
+    fs::write(&target_meta_path, serialized_meta).with_context(|| {
+        format!(
+            "Failed to write snapshot metadata to '{}'",
+            target_meta_path.display()
+        )
+    })?;
 
     Ok(meta)
 }
@@ -258,8 +280,8 @@ pub fn restore_snapshot_internal(
 
     let target_dir = data_dir.join(&profile.folder_name);
 
-    // Verify target directory has no active lock
-    check_no_active_lock(&target_dir, &profile.profile_name)?;
+    // Verify target directory has no active lock and hold transaction lock during copy.
+    let tx_lock = acquire_snapshot_tx_lock(&target_dir, &profile.profile_name)?;
 
     // Copy snapshot into a temporary staging directory in data_dir
     let nonce = uuid::Uuid::new_v4();
@@ -274,6 +296,9 @@ pub fn restore_snapshot_internal(
         }
         return Err(err).context("Failed to copy snapshot files to staging area");
     }
+
+    // Release the transaction lock immediately before atomic directory swap.
+    drop(tx_lock);
 
     // Atomic swap: move existing target_dir to backup, rename staging to target, then delete backup
     let backup_dir = data_dir.join(format!(".tmp_old_{}_{}", profile.folder_name, nonce));
@@ -372,12 +397,20 @@ pub fn delete_snapshot_internal(
     };
 
     if snapshot_dir.exists() {
-        fs::remove_dir_all(&snapshot_dir)
-            .with_context(|| format!("Failed to remove snapshot directory '{}'", snapshot_dir.display()))?;
+        fs::remove_dir_all(&snapshot_dir).with_context(|| {
+            format!(
+                "Failed to remove snapshot directory '{}'",
+                snapshot_dir.display()
+            )
+        })?;
     }
     if meta_path.exists() {
-        fs::remove_file(&meta_path)
-            .with_context(|| format!("Failed to remove snapshot metadata file '{}'", meta_path.display()))?;
+        fs::remove_file(&meta_path).with_context(|| {
+            format!(
+                "Failed to remove snapshot metadata file '{}'",
+                meta_path.display()
+            )
+        })?;
     }
 
     Ok(meta)
@@ -465,9 +498,27 @@ pub fn list_all_snapshots(
     Ok(all)
 }
 
+/// Creates directory recursively with owner-only `0o700` permissions on Unix.
+fn create_dir_all_restricted(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(path)?;
+    }
+    Ok(())
+}
+
 /// Recursively copies directory contents while filtering out locks and security traps.
 fn copy_dir_recursive(src: &Path, dst: &Path, file_count: &mut usize) -> Result<()> {
-    fs::create_dir_all(dst)
+    create_dir_all_restricted(dst)
         .with_context(|| format!("Failed to create directory '{}'", dst.display()))?;
 
     for entry in fs::read_dir(src)? {
@@ -494,8 +545,13 @@ fn copy_dir_recursive(src: &Path, dst: &Path, file_count: &mut usize) -> Result<
         if file_type.is_dir() {
             copy_dir_recursive(&src_path, &dst_path, file_count)?;
         } else if file_type.is_file() {
-            fs::copy(&src_path, &dst_path)
-                .with_context(|| format!("Failed to copy '{}' to '{}'", src_path.display(), dst_path.display()))?;
+            fs::copy(&src_path, &dst_path).with_context(|| {
+                format!(
+                    "Failed to copy '{}' to '{}'",
+                    src_path.display(),
+                    dst_path.display()
+                )
+            })?;
             *file_count += 1;
         }
     }
@@ -528,15 +584,24 @@ fn validate_tag_name(tag: &str) -> Result<()> {
         bail!("CRITICAL SECURITY VIOLATION: Tag cannot be named 'instance_id'");
     }
     if tag.len() > 64 {
-        bail!("Snapshot tag '{}' exceeds maximum allowed length of 64 characters", tag);
+        bail!(
+            "Snapshot tag '{}' exceeds maximum allowed length of 64 characters",
+            tag
+        );
     }
-    if !tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
-        bail!("Invalid snapshot tag '{}': path separators and traversal not allowed (must be ASCII alphanumeric, '_' or '-')", tag);
+    if !tag
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        bail!(
+            "Invalid snapshot tag '{}': path separators and traversal not allowed (must be ASCII alphanumeric, '_' or '-')",
+            tag
+        );
     }
     Ok(())
 }
 
-fn check_no_active_lock(profile_dir: &Path, profile_name: &str) -> Result<()> {
+fn acquire_snapshot_tx_lock(profile_dir: &Path, profile_name: &str) -> Result<Option<fs::File>> {
     let lock_file = profile_dir.join(".wallet.lock");
     if lock_file.exists() {
         #[cfg(not(target_arch = "wasm32"))]
@@ -580,10 +645,10 @@ fn check_no_active_lock(profile_dir: &Path, profile_name: &str) -> Result<()> {
                         e
                     );
                 }
-                let _ = file.unlock();
+                return Ok(Some(file));
             }
         }
     }
 
-    Ok(())
+    Ok(None)
 }

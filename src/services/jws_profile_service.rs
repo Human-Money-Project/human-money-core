@@ -10,10 +10,14 @@ use crate::services::crypto::{decode_base64, encode_base64, sign_ed25519, verify
 use ed25519_dalek::{Signature, SigningKey, VerifyingKey as EdPublicKey};
 use serde::{Deserialize, Serialize};
 
+pub const MAX_JWS_PROFILE_BYTES: usize = 65_536;
+const MAX_JWS_HEADER_B64_BYTES: usize = 1024;
+
 /// JWS Protected Header for profile signatures.
 ///
 /// Follows RFC 7515 with standard algorithms for Ed25519.
 #[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct JwsHeader {
     /// Algorithm: EdDSA with Ed25519
     pub alg: String,
@@ -49,13 +53,11 @@ pub fn export_profile_as_jws(
 ) -> Result<String, VoucherCoreError> {
     // 1. Create and serialize header
     let header = JwsHeader::default();
-    let header_json = serde_json::to_string(&header)
-        .map_err(VoucherCoreError::from)?;
+    let header_json = serde_json::to_string(&header).map_err(VoucherCoreError::from)?;
     let header_b64 = encode_base64(header_json.as_bytes());
 
     // 2. Serialize payload (the profile)
-    let payload_json = serde_json::to_string(profile)
-        .map_err(VoucherCoreError::from)?;
+    let payload_json = serde_json::to_string(profile).map_err(VoucherCoreError::from)?;
     let payload_b64 = encode_base64(payload_json.as_bytes());
 
     // 3. Create message to sign: header.payload
@@ -66,10 +68,7 @@ pub fn export_profile_as_jws(
     let signature_b64 = encode_base64(signature.to_bytes().as_slice());
 
     // 5. Combine into JWS Compact: header.payload.signature
-    Ok(format!(
-        "{}.{}.{}",
-        header_b64, payload_b64, signature_b64
-    ))
+    Ok(format!("{}.{}.{}", header_b64, payload_b64, signature_b64))
 }
 
 /// Verifies and imports a JWS-encoded profile.
@@ -82,28 +81,50 @@ pub fn export_profile_as_jws(
 pub fn verify_and_import_jws_profile(
     jws_compact: &str,
 ) -> Result<(PublicProfile, String), VoucherCoreError> {
+    if jws_compact.len() > MAX_JWS_PROFILE_BYTES {
+        return Err(crate::Error::Wallet(crate::error::WalletError::JwsError {
+            reason: format!(
+                "JWS profile exceeds maximum size ({} > {} bytes)",
+                jws_compact.len(),
+                MAX_JWS_PROFILE_BYTES
+            ),
+        }));
+    }
     // 1. Split into three parts
     let parts: Vec<&str> = jws_compact.split('.').collect();
     if parts.len() != 3 {
-        return Err(crate::Error::Wallet(crate::error::WalletError::JwsError { reason: 
-            "JWS must have exactly 3 parts separated by dots".to_string(),
-         }));
+        return Err(crate::Error::Wallet(crate::error::WalletError::JwsError {
+            reason: "JWS must have exactly 3 parts separated by dots".to_string(),
+        }));
     }
 
     let header_b64 = parts[0];
     let payload_b64 = parts[1];
     let signature_b64 = parts[2];
 
+    if header_b64.len() > MAX_JWS_HEADER_B64_BYTES || signature_b64.len() != 86 {
+        return Err(crate::Error::Wallet(crate::error::WalletError::JwsError {
+            reason: "Invalid JWS header or signature component length".to_string(),
+        }));
+    }
+
     // 2. Decode header
     let header_bytes = decode_base64(header_b64)?;
-    let header: JwsHeader = serde_json::from_slice(&header_bytes)
-        .map_err(VoucherCoreError::from)?;
+    let header: JwsHeader =
+        serde_json::from_slice(&header_bytes).map_err(VoucherCoreError::from)?;
 
     // Validate algorithm
     if header.alg != "EdDSA" {
         return Err(VoucherCoreError::Crypto(format!(
             "Unsupported algorithm: {} (expected EdDSA)",
             header.alg
+        )));
+    }
+
+    if header.cty != "application/json" {
+        return Err(VoucherCoreError::Crypto(format!(
+            "Unsupported content-type header: {} (expected application/json)",
+            header.cty
         )));
     }
 
@@ -120,12 +141,14 @@ pub fn verify_and_import_jws_profile(
 
     // 3. Decode payload (profile)
     let payload_bytes = decode_base64(payload_b64)?;
-    let profile: PublicProfile = serde_json::from_slice(&payload_bytes)
-        .map_err(VoucherCoreError::from)?;
+    let profile: PublicProfile =
+        serde_json::from_slice(&payload_bytes).map_err(VoucherCoreError::from)?;
 
     // 4. Extract did:key from profile (if present) or from signature verification
     let did_key = profile.id.clone().ok_or_else(|| {
-        crate::Error::Wallet(crate::error::WalletError::JwsError { reason: "Profile must contain an 'id' field (did:key)".to_string() })
+        crate::Error::Wallet(crate::error::WalletError::JwsError {
+            reason: "Profile must contain an 'id' field (did:key)".to_string(),
+        })
     })?;
 
     // 5. Decode signature
@@ -143,7 +166,9 @@ pub fn verify_and_import_jws_profile(
     // 7. Verify signature
     let signing_input = format!("{}.{}", header_b64, payload_b64);
     if !verify_ed25519(&public_key, signing_input.as_bytes(), &signature) {
-        return Err(VoucherCoreError::Crypto("Signature verification failed".to_string()));
+        return Err(VoucherCoreError::Crypto(
+            "Signature verification failed".to_string(),
+        ));
     }
 
     Ok((profile, did_key))
@@ -167,7 +192,8 @@ pub fn verify_and_import_jws_profile(
 /// # Returns
 /// The EdPublicKey or an error.
 fn extract_pubkey_from_did_key(did_key: &str) -> Result<EdPublicKey, VoucherCoreError> {
-    crate::services::crypto::get_pubkey_from_user_id(did_key)
+    crate::services::crypto::ValidatedUserId::parse_exact(did_key)
+        .map(|v| *v.public_key())
         .map_err(VoucherCoreError::from)
 }
 

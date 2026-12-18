@@ -102,6 +102,7 @@ use human_money_core::models::profile::UserIdentity;
 use human_money_core::models::secure_container::{
     ContainerConfig, EncryptionType, JweRecipient, PayloadType, PrivacyMode, SecureContainer,
 };
+use human_money_core::services::crypto::dh::ed25519_pub_to_x25519;
 use human_money_core::services::crypto::symmetric::{encrypt_data, encrypt_data_with_aad};
 use human_money_core::services::crypto::{
     create_user_id, encode_base64, generate_ed25519_keypair_for_tests, get_hash, sign_ed25519,
@@ -118,6 +119,9 @@ fn wave4_identity(seed: &str) -> UserIdentity {
         user_id,
         signing_key,
         public_key,
+        mnemonic_entropy: None,
+        mnemonic_language: None,
+        has_bip39_passphrase: false,
     }
 }
 
@@ -165,9 +169,14 @@ mod security_audit_wave4_crypto {
             PayloadType::VoucherForSigning,
         )
         .expect("Positive control failed: a non-empty password must remain usable");
-        let reopened = control.open(&sender, Some("pin1234"))
+        let reopened = control
+            .open(Some(&sender), Some("pin1234"))
             .expect("Positive control failed: PIN-sealed payload must reopen");
-        assert_eq!(reopened, payload.to_vec(), "PIN round-trip must stay intact");
+        assert_eq!(
+            reopened,
+            payload.to_vec(),
+            "PIN round-trip must stay intact"
+        );
     }
 
     // ===========================================================================
@@ -204,7 +213,8 @@ mod security_audit_wave4_crypto {
         )
         .expect("Honest container creation must succeed");
         assert_eq!(
-            honest.open(&victim, None)
+            honest
+                .open(Some(&victim), None)
                 .expect("Honest decryption for the intended recipient must succeed"),
             honest_payload.to_vec(),
             "Honest round-trip broke while the forgery scenario is exercised"
@@ -225,10 +235,14 @@ mod security_audit_wave4_crypto {
         let protected_b64 = encode_base64(protected_json.as_bytes());
 
         // The KEK is PUBLICLY computable: shared secret collapses to [0u8;32]
-        // for every victim, and derive_kek applies a static HKDF label.
+        // for every victim, and derive_kek expands with transcript info.
+        let victim_x = ed25519_pub_to_x25519(&victim.public_key);
         let mut kek = [0u8; 32];
         Hkdf::<Sha256>::new(None, &[0u8; 32])
-            .expand(b"secure-container-kek", &mut kek)
+            .expand_multi_info(
+                &[b"secure-container-kek-v2", &epk_zero, victim_x.as_bytes()],
+                &mut kek,
+            )
             .expect("HKDF expansion with valid lengths must succeed");
 
         let cek = [42u8; 32]; // attacker-chosen payload key
@@ -268,7 +282,7 @@ mod security_audit_wave4_crypto {
         forged.signature = encode_base64(&attacker_sig.to_bytes());
 
         // --- SOLL-VERHALTEN: the forged low-order-epk container MUST be rejected ---
-        match forged.open(&victim, None) {
+        match forged.open(Some(&victim), None) {
             Ok(opened) => panic!(
                 "SECURITY VIOLATION AUDIT-W4-CRY-301: open_secure_container accepted a \
                  container forged under a NON-CONTRIBUTORY (low-order) epk. The DH \

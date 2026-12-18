@@ -50,25 +50,31 @@ pub mod wallet;
 // Instead of `human_money_core::models::voucher::Voucher`, users can now write `human_money_core::Voucher`.
 
 // Models & Error
-pub use error::{AppFacadeError, Error, StandardDefinitionError, ValidationError, VoucherCoreError};
+pub use error::{
+    AppFacadeError, Error, StandardDefinitionError, ValidationError, VoucherCoreError,
+};
+pub use hex;
+pub use humoco_proto;
+pub use models::layer2_api::{
+    CheckoutReleaseVerdict, DurablePurchaseBinding, L2ProcessingOutcome, ObservedSlotState,
+    ReceiveL2Evidence, VoucherReconciliationResult,
+};
 pub use models::profile::{UserIdentity, UserProfile, VoucherStore};
 pub use models::seal::{
-    LocalSealRecord, SealPayload, SealSyncState, SyncStatus, SyncedAnchorCheckpoint, WalletSeal,
+    LocalSealRecord, MAX_RECENT_SEALS, SealPayload, SealSyncState, SyncStatus, WalletSeal,
     seal_state_hash_bytes,
 };
-pub use models::secure_container::{ContainerConfig, EncryptionType, PayloadType, PrivacyMode, SecureContainer};
-pub use models::storage_integrity::{IntegrityPayload, IntegrityReport, LocalIntegrityRecord, StorageIntegrityRecord};
+pub use models::secure_container::{
+    ContainerConfig, EncryptionType, PayloadType, PrivacyMode, SecureContainer,
+};
+pub use models::signature::{MAX_ANCHOR_DELEGATIONS_JSON_BYTES, SigningRequestBundle};
+pub use models::storage_integrity::{
+    IntegrityPayload, IntegrityReport, LocalIntegrityRecord, StorageIntegrityRecord,
+};
 pub use models::voucher::{
     Address, Collateral, NewVoucherData, Transaction, TransactionSecrets, ValueDefinition, Voucher,
     VoucherSignature, VoucherStandard,
 };
-pub use models::discovery::{BootstrapNodeEntry, BootstrapSeedFile, CustomServerEntry};
-pub use models::layer2_api::{
-    CheckoutReleaseVerdict, DurablePurchaseBinding, L2CheckoutRequest, L2CheckoutResponse,
-    L2ProcessingOutcome, VoucherReconciliationResult,
-};
-pub use humoco_proto;
-pub use hex;
 pub use models::voucher_standard_definition::VoucherStandardDefinition;
 pub use models::wallet_event::{EventBffData, WalletEvent, WalletEventType};
 pub use services::latency_router::{PeerLatencyInfo, compute_median_latency, update_ema_latency};
@@ -76,17 +82,17 @@ pub use wallet::instance::{ValidationFailureReason, VoucherInstance, VoucherStat
 
 // Wallet & Storage Facades
 pub use services::mnemonic::MnemonicLanguage;
-pub use app_service::storage_ops::{AnchorStatusQueryContext, AnchorSyncUploadPlan};
 pub use storage::file_storage::FileStorage;
-pub use storage::{AuthMethod, StorageError};
-pub use wallet::Wallet;
+pub use storage::{AccessMode, AuthMethod, SecondaryScope, StorageError};
+pub use wallet::{L2TransferMode, Wallet};
 
 // Archive
 pub use archive::file_archive::FileVoucherArchive;
 
 // Services
 pub use services::crypto;
-pub use services::crypto::EphemeralKey;
+pub use services::crypto::{EphemeralKey, ValidatedUserId};
+pub use services::l2_rotation;
 pub use services::trust_provider::{NoopTrustProvider, TrustProvider};
 pub use services::utils;
 pub use services::utils::to_canonical_json;

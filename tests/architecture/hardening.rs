@@ -64,7 +64,7 @@ mod tests {
         );
 
         // WHEN: Storage cleanup is executed.
-        service.run_storage_cleanup().unwrap();
+        service.run_storage_cleanup(Some(PASSWORD)).unwrap();
 
         // THEN: The fingerprint was removed from history.
         let final_wallet = service.get_unlocked_mut_for_test().0;
@@ -156,6 +156,7 @@ mod tests {
             sender_profile_name: None,
             use_privacy_mode: None,
             wot_sync_json: None,
+            contact_card_json: None,
         };
         let mut standards_toml = std::collections::HashMap::new();
         standards_toml.insert(
@@ -172,23 +173,29 @@ mod tests {
             std::fs::remove_file(&lock_file).unwrap();
         }
 
-        // WHEN: Derived stores are rebuilt from vouchers upon login.
-        // Also remove the seal as it contains the old state_hash.
+        // WHEN: Local seal is removed, login must fail closed with MissingLocalSeal,
+        // while Wallet::load directly rebuilds derived stores from vouchers.
         let seal_path = wallet_path.join("seal.enc");
         if seal_path.exists() {
             std::fs::remove_file(seal_path).unwrap();
         }
-        alice_service
+        let login_err = alice_service
             .login(
                 &alice_profile.folder_name,
                 PASSWORD,
                 false,
                 "test-id".to_string(),
             )
-            .unwrap();
+            .unwrap_err();
+        assert!(matches!(
+            login_err,
+            human_money_core::Error::App(human_money_core::error::AppError::MissingLocalSeal)
+        ));
 
-        // THEN: The transactions and their own_fingerprints are correctly restored.
-        let wallet = alice_service.get_unlocked_mut_for_test().0;
+        let storage = human_money_core::storage::FileStorage::new(&wallet_path);
+        let auth = human_money_core::storage::AuthMethod::Password(PASSWORD);
+        let (wallet, _identity) =
+            human_money_core::wallet::Wallet::load(&storage, &auth, "test-id".to_string()).unwrap();
         let voucher_instance = wallet
             .voucher_store
             .vouchers
@@ -239,7 +246,7 @@ mod tests {
         // WHEN: Maintenance operations are executed.
         // THEN: The operations run without errors or panics.
         let cleanup_report = service
-            .run_storage_cleanup()
+            .run_storage_cleanup(Some(PASSWORD))
             .expect("Cleanup on empty wallet should not fail");
         assert_eq!(cleanup_report.expired_fingerprints_removed, 0);
         assert_eq!(cleanup_report.limit_based_fingerprints_removed, 0);
@@ -278,13 +285,14 @@ mod tests {
 
         // Attempting to create a profile should immediately trigger the trap!
         let result = service.create_profile(
-            "Trap Test", 
-            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about", 
-            None, 
-            None, 
-            "password", 
-            human_money_core::services::mnemonic::MnemonicLanguage::English, 
-            "dummy-device-123".to_string()
+            "Trap Test",
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+            None,
+            None,
+            "password",
+            human_money_core::services::mnemonic::MnemonicLanguage::English,
+            "dummy-device-123".to_string(),
+            true,
         );
 
         assert!(result.is_err(), "Die Falle hat nicht zugeschnappt!");

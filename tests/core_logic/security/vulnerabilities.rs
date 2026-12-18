@@ -38,13 +38,11 @@ fn attach_test_privacy_guard(
     recipient_id: &str,
     sender_id: &str,
 ) {
-    let payload = human_money_core::models::voucher::RecipientPayload {
-        sender_permanent_did: sender_id.to_string(),
-        target_prefix: recipient_id.split(':').next().unwrap_or("").to_string(),
-        timestamp: 1625097600, // 2021-07-01 dummy timestamp
-        next_key_seed: "test_seed_123".to_string(),
-        ..Default::default()
-    };
+    let mut payload = human_money_core::models::voucher::RecipientPayload::default();
+    payload.sender_permanent_did = sender_id.to_string();
+    payload.target_prefix = recipient_id.split(':').next().unwrap_or("").to_string();
+    payload.timestamp = 1625097600; // 2021-07-01 dummy timestamp
+    payload.next_key_seed = "test_seed_123".to_string();
     let payload_bytes = serde_json::to_vec(&payload).unwrap();
     let recipient_pubkey =
         human_money_core::services::crypto::get_pubkey_from_user_id(recipient_id).unwrap();
@@ -161,17 +159,19 @@ fn new_test_voucher_data(creator_id: String) -> NewVoucherData {
             id: Some(creator_id),
             ..Default::default()
         },
+        layer2_anchor: None,
     }
 }
 
 /// Creates a valid personal guarantee for a given voucher.
 fn create_guarantor_signature(
-    _voucher: &Voucher,
+    voucher: &Voucher,
     guarantor_identity: &UserIdentity,
     organization: Option<&str>,
     gender: &str,
 ) -> VoucherSignature {
     let mut sig_obj = VoucherSignature {
+        voucher_id: voucher.voucher_id.clone(),
         signer_id: guarantor_identity.user_id.clone(),
         role: "guarantor".to_string(),
         signature_time: get_current_timestamp(),
@@ -188,7 +188,7 @@ fn create_guarantor_signature(
     let mut sig_obj_for_id = sig_obj.clone();
     sig_obj_for_id.signature_id = "".to_string();
     sig_obj_for_id.signature = "".to_string();
-    let init_t_id = &_voucher.transactions[0].t_id;
+    let init_t_id = &voucher.transactions[0].t_id;
     let id_hash = get_hash_from_slices(&[
         to_canonical_json(&sig_obj_for_id).unwrap().as_bytes(),
         init_t_id.as_bytes(),
@@ -222,6 +222,11 @@ fn create_hacked_bundle_and_container(
         quarantine_pairs: Vec::new(),
         sender_profile_name: None,
         wot_sync_json: None,
+        contact_card_json: None,
+        anchor_manifests: Default::default(),
+        genesis_tickets: Vec::new(),
+        root_mig_sigs: Default::default(),
+        quorum_certificates: Vec::new(),
     };
     let bundle_json_for_id = to_canonical_json(&bundle).unwrap();
     bundle.bundle_id = get_hash(bundle_json_for_id);
@@ -348,6 +353,7 @@ fn create_test_voucher_data_with_amount(
         },
         collateral: Some(Collateral::default()),
         creator_profile,
+        layer2_anchor: None,
     }
 }
 
@@ -383,7 +389,10 @@ fn generate_valid_trap_for_test(
         .0
 }
 
-fn add_p2pkh_layer(tx: &mut Transaction, holder_secret: impl Into<human_money_core::services::crypto::EphemeralKey>) {
+fn add_p2pkh_layer(
+    tx: &mut Transaction,
+    holder_secret: impl Into<human_money_core::services::crypto::EphemeralKey>,
+) {
     let holder_secret = holder_secret.into();
     let holder_pub = holder_secret.verifying_key();
     let holder_pub_str = bs58::encode(holder_pub.to_bytes()).into_string();
@@ -451,6 +460,7 @@ fn test_attack_tamper_core_data_and_guarantors() {
         sender_profile_name: None,
         use_privacy_mode: None,
         wot_sync_json: None,
+        contact_card_json: None,
     };
 
     let mut standards = std::collections::HashMap::new();
@@ -693,6 +703,7 @@ fn test_attack_tamper_transaction_history() {
         sender_profile_name: None,
         use_privacy_mode: None,
         wot_sync_json: None,
+        contact_card_json: None,
     };
 
     let mut standards = std::collections::HashMap::new();
@@ -802,6 +813,7 @@ fn test_attack_create_inconsistent_transaction() {
         sender_profile_name: None,
         use_privacy_mode: None,
         wot_sync_json: None,
+        contact_card_json: None,
     };
 
     let mut standards = std::collections::HashMap::new();
@@ -951,13 +963,11 @@ fn test_attack_inconsistent_split_transaction() {
     ));
     let v_id = human_money_core::services::l2_gateway::extract_layer2_voucher_id(&voucher).unwrap();
     // NEW: Attach a valid Privacy Guard so ingest check passes
-    let payload = human_money_core::models::voucher::RecipientPayload {
-        sender_permanent_did: hacker_identity.user_id.clone(),
-        target_prefix: "victim".to_string(),
-        timestamp: 1625097600,
-        next_key_seed: "test".to_string(),
-        ..Default::default()
-    };
+    let mut payload = human_money_core::models::voucher::RecipientPayload::default();
+    payload.sender_permanent_did = hacker_identity.user_id.clone();
+    payload.target_prefix = "victim".to_string();
+    payload.timestamp = 1625097600;
+    payload.next_key_seed = "test".to_string();
     let _payload_bytes = serde_json::to_vec(&payload).unwrap();
     let inconsistent_tx = create_hacked_tx(
         &holder_key,
@@ -1122,6 +1132,9 @@ fn test_attack_full_transfer_amount_mismatch() {
         signing_key,
         public_key,
         user_id: user_id.clone(),
+        mnemonic_entropy: None,
+        mnemonic_language: None,
+        has_bip39_passphrase: false,
     };
     let creator = human_money_core::models::profile::PublicProfile {
         id: Some(user_id),
@@ -1181,6 +1194,9 @@ fn test_attack_remainder_in_full_transfer() {
         signing_key,
         public_key,
         user_id: user_id.clone(),
+        mnemonic_entropy: None,
+        mnemonic_language: None,
+        has_bip39_passphrase: false,
     };
     let creator = human_money_core::models::profile::PublicProfile {
         id: Some(user_id),
@@ -1372,8 +1388,11 @@ fn test_attack_fuzzing_random_mutations() {
     )
     .unwrap();
     master_voucher = mv;
-    let alice_seed = secrets_1.recipient_seed;
-    let alice_key = human_money_core::test_utils::derive_recipient_holder_key(&ACTORS.alice.identity, &alice_seed);
+    let alice_seed = secrets_1.recipient_seed.clone();
+    let alice_key = human_money_core::test_utils::derive_recipient_holder_key(
+        &ACTORS.alice.identity,
+        &alice_seed,
+    );
     let (mv, _) = human_money_core::models::voucher::Transaction::create(
         &master_voucher,
         standard,

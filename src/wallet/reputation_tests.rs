@@ -3,16 +3,16 @@
 
 #[cfg(test)]
 mod tests {
-    use crate::test_utils::{ACTORS, setup_in_memory_wallet, make_signed_fingerprint};
+    use crate::VoucherStatus;
+    use crate::error::{ValidationError, VoucherCoreError};
     use crate::models::conflict::{
         ActiveGossipState, ConflictRole, DirectEntry, ProofOfDoubleSpend, ProofStoreEntry,
         QuarantineEntry, TransactionFingerprint,
     };
     use crate::models::profile::TransactionBundleHeader;
     use crate::models::voucher::{Transaction, Voucher};
-    use crate::error::{ValidationError, VoucherCoreError};
     use crate::storage::{AuthMethod, FileStorage};
-    use crate::VoucherStatus;
+    use crate::test_utils::{ACTORS, make_signed_fingerprint, setup_in_memory_wallet};
     use tempfile::tempdir;
 
     /// Builds a structurally valid, properly SIGNED proof.
@@ -20,10 +20,16 @@ mod tests {
         let fork_point_prev_hash = bs58::encode([1u8; 32]).into_string();
         let ephemeral_pub = bs58::encode([7u8; 32]).into_string();
 
-        let mut tx1 = Transaction { t_id: "t1".to_string(), ..Default::default() };
+        let mut tx1 = Transaction {
+            t_id: "t1".to_string(),
+            ..Default::default()
+        };
         tx1.prev_hash = fork_point_prev_hash.clone();
         tx1.sender_ephemeral_pub = Some(ephemeral_pub.clone());
-        let mut tx2 = Transaction { t_id: "t2".to_string(), ..Default::default() };
+        let mut tx2 = Transaction {
+            t_id: "t2".to_string(),
+            ..Default::default()
+        };
         tx2.prev_hash = fork_point_prev_hash.clone();
         tx2.sender_ephemeral_pub = Some(ephemeral_pub.clone());
 
@@ -53,7 +59,11 @@ mod tests {
             voucher.transactions.push(Transaction {
                 t_id: tid,
                 prev_hash: prev,
-                t_type: if i == 0 { "init".to_string() } else { "transfer".to_string() },
+                t_type: if i == 0 {
+                    "init".to_string()
+                } else {
+                    "transfer".to_string()
+                },
                 amount: "10.0".to_string(),
                 sender_ephemeral_pub: Some(eph),
                 t_time: "2026-01-01T00:00:00Z".to_string(),
@@ -91,78 +101,139 @@ mod tests {
         assert_eq!(deserialized.proof.proof_id, proof.proof_id);
         assert!(deserialized.local_override);
         assert_eq!(deserialized.conflict_role, ConflictRole::Victim);
-        
+
         let exported_json = serde_json::to_string(&deserialized.proof).unwrap();
         let original_json = serde_json::to_string(&proof).unwrap();
-        assert_eq!(exported_json, original_json, "Exported proof must be identical to original");
+        assert_eq!(
+            exported_json, original_json,
+            "Exported proof must be identical to original"
+        );
     }
 
     #[test]
     fn test_import_protection_immunity() {
         let identity = &ACTORS.alice;
         let mut wallet = setup_in_memory_wallet(identity);
-        
+
         let mut proof = create_signed_proof("offender");
         let proof_id = proof.proof_id.clone();
-        
-        wallet.proof_store.proofs.insert(proof_id.to_string(), ProofStoreEntry {
-            proof: proof.clone(),
-            local_override: true,
-            local_note: None,
-            conflict_role: ConflictRole::Victim,
-        });
+
+        wallet.proof_store.proofs.insert(
+            proof_id.to_string(),
+            ProofStoreEntry {
+                proof: proof.clone(),
+                local_override: true,
+                local_note: None,
+                conflict_role: ConflictRole::Victim,
+            },
+        );
 
         proof.reporter_id = "malicious_reporter".to_string();
         wallet.import_proof(proof).unwrap();
 
         let entry = wallet.proof_store.proofs.get(&proof_id).unwrap();
         assert!(entry.local_override);
-        assert_eq!(entry.proof.reporter_id, ACTORS.alice.identity.user_id, "Original reporter should not be overwritten");
+        assert_eq!(
+            entry.proof.reporter_id, ACTORS.alice.identity.user_id,
+            "Original reporter should not be overwritten"
+        );
     }
 
     #[test]
     fn test_multi_proof_reputation_check() {
         let identity = &ACTORS.alice;
         let mut wallet = setup_in_memory_wallet(identity);
-        let offender = "bad_guy";
+        let eph_sk = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let eph_pub_32 = eph_sk.verifying_key().to_bytes();
+        let eph_pub = bs58::encode(eph_pub_32).into_string();
+        let offender = format!("ephemeral:{eph_pub}");
 
-        let proof_a = create_signed_proof(offender);
-        wallet.import_proof(proof_a).unwrap();
-        wallet.set_conflict_local_override(&wallet.list_conflicts()[0].proof_id.clone(), true, Some("Resolved A".to_string())).unwrap();
-
-        let proof_b = {
-            let mut p = create_signed_proof(offender);
-            let fork2 = bs58::encode([2u8; 32]).into_string();
-            for tx in p.conflicting_transactions.iter_mut() {
-                tx.prev_hash = fork2.clone();
-                tx.trap_data = None;
-            }
-            let rebuilt = crate::services::conflict_manager::create_proof_of_double_spend(
-                offender.to_string(),
-                fork2,
-                p.conflicting_transactions.clone(),
-                p.deletable_at.clone(),
+        let mk_proof = |fork_bytes: [u8; 32], tid_seed: u8| {
+            let fork_point = bs58::encode(fork_bytes).into_string();
+            let ds_tag = crate::services::crypto::get_ds_tag(&fork_point, &eph_pub).unwrap();
+            let mk_tx = |idx: u8| {
+                let t_id_32 = [tid_seed.wrapping_add(idx); 32];
+                let trap_r = format!("r_{idx}");
+                let trap_s = format!("s_{idx}");
+                let mut tx = Transaction {
+                    t_id: bs58::encode(t_id_32).into_string(),
+                    t_type: "transfer".to_string(),
+                    prev_hash: fork_point.clone(),
+                    sender_ephemeral_pub: Some(eph_pub.clone()),
+                    t_time: "2026-08-24T12:00:00Z".to_string(),
+                    amount: "5.00".to_string(),
+                    recipient_id: "did:key:zSomeRecipient".to_string(),
+                    trap_data: Some(crate::models::voucher::TrapData {
+                        ds_tag: ds_tag.clone(),
+                        trap_r: trap_r.clone(),
+                        trap_s: trap_s.clone(),
+                    }),
+                    ..Default::default()
+                };
+                let enc_ts =
+                    crate::services::conflict_manager::encrypt_transaction_timestamp(&tx).unwrap();
+                let created_ms = crate::services::utils::parse_timestamp_ms(&tx.t_time).unwrap();
+                let payload_hash = crate::services::l2_gateway::calculate_l2_payload_hash_raw(
+                    "",
+                    &ds_tag,
+                    &t_id_32,
+                    &eph_pub_32,
+                    &trap_r,
+                    &trap_s,
+                    enc_ts,
+                    created_ms,
+                    None,
+                    "",
+                );
+                tx.layer2_signature = Some(
+                    bs58::encode(
+                        crate::services::crypto::sign_ed25519(&eph_sk, &payload_hash).to_bytes(),
+                    )
+                    .into_string(),
+                );
+                tx
+            };
+            let txs = vec![mk_tx(0), mk_tx(1)];
+            crate::services::conflict_manager::create_proof_of_double_spend(
+                offender.clone(),
+                fork_point,
+                txs,
+                "2099-01-01T00:00:00Z".to_string(),
                 &ACTORS.alice.identity,
                 false,
             )
-            .unwrap();
-            assert_ne!(rebuilt.proof_id, p.proof_id);
-            rebuilt
+            .unwrap()
         };
+
+        let proof_a = mk_proof([1u8; 32], 0x10);
+        wallet.import_proof(proof_a.clone()).unwrap();
+        wallet
+            .set_conflict_local_override(
+                &wallet.list_conflicts()[0].proof_id.clone(),
+                true,
+                Some("Resolved A".to_string()),
+            )
+            .unwrap();
+
+        let proof_b = mk_proof([2u8; 32], 0x20);
+        assert_ne!(proof_b.proof_id, proof_a.proof_id);
         wallet.import_proof(proof_b).unwrap();
 
         use crate::models::conflict::TrustStatus;
-        let status = wallet.check_reputation(offender);
-        
+        let status = wallet.check_reputation(&offender);
+
         let expected_unresolved = wallet
             .list_conflicts()
             .into_iter()
-            .find(|c| c.offender_id == offender && !c.is_resolved && !c.local_override)
+            .find(|c| c.offender_id == offender && !c.local_override)
             .map(|c| c.proof_id)
             .expect("one unresolved proof must exist");
 
         if let TrustStatus::KnownOffender(pid) = status {
-            assert_eq!(pid, expected_unresolved, "Must return the unsolved proof, even if the other one is resolved");
+            assert_eq!(
+                pid, expected_unresolved,
+                "Must return the unsolved proof, even if the other one is resolved"
+            );
         } else {
             panic!("Should be KnownOffender(unresolved proof)");
         }
@@ -172,37 +243,77 @@ mod tests {
     fn test_conflict_role_victim_identification() {
         let identity = &ACTORS.alice;
         let mut wallet = setup_in_memory_wallet(identity);
-        
+
         let tx_id_victim = "tx_local_victim_123";
         let mut instance = crate::wallet::instance::VoucherInstance {
             local_instance_id: "inst_1".to_string(),
-            status: VoucherStatus::Quarantined { reason: "Double Spend".to_string() },
+            status: VoucherStatus::Quarantined {
+                reason: "Double Spend".to_string(),
+            },
             ..Default::default()
         };
-        instance.voucher.transactions.push(Transaction { t_id: tx_id_victim.to_string(), ..Default::default() });
-        wallet.voucher_store.vouchers.insert("inst_1".to_string(), instance);
-        
+        instance.voucher.transactions.push(Transaction {
+            t_id: tx_id_victim.to_string(),
+            ..Default::default()
+        });
+        wallet
+            .voucher_store
+            .vouchers
+            .insert("inst_1".to_string(), instance);
+
         let mut proof = create_signed_proof("offender");
         let fork_point_prev_hash = bs58::encode([3u8; 32]).into_string();
         proof.fork_point_prev_hash = fork_point_prev_hash.clone();
         proof.conflicting_transactions = vec![
-            Transaction { t_id: tx_id_victim.to_string(), prev_hash: fork_point_prev_hash.clone(), ..Default::default() },
-            Transaction { t_id: "tx_foreign_456".to_string(), prev_hash: fork_point_prev_hash, ..Default::default() },
+            Transaction {
+                t_id: tx_id_victim.to_string(),
+                prev_hash: fork_point_prev_hash.clone(),
+                ..Default::default()
+            },
+            Transaction {
+                t_id: "tx_foreign_456".to_string(),
+                prev_hash: fork_point_prev_hash,
+                ..Default::default()
+            },
         ];
-        
-        let mut conflict_role = ConflictRole::Witness;
-        for tx in &proof.conflicting_transactions {
-            if let Some(local_inst) = wallet.find_local_voucher_by_tx_id(&tx.t_id)
-                && matches!(local_inst.status, VoucherStatus::Quarantined { .. }) {
-                    conflict_role = ConflictRole::Victim;
-                    break;
-                }
-        }
-        
+
+        let mut events = Vec::new();
+        wallet.handle_conflicts_and_quarantine(&[], Some(proof.clone()), &mut events);
+        let stored = wallet
+            .proof_store
+            .proofs
+            .get(&proof.proof_id)
+            .expect("proof stored by handle_conflicts_and_quarantine");
         assert_eq!(
-            conflict_role, 
-            ConflictRole::Victim, 
-            "The user must be identified as Victim since their local voucher is affected and quarantined."
+            stored.conflict_role,
+            ConflictRole::Victim,
+            "The user must be identified as Victim since their local voucher is affected and quarantined without an active winning branch."
+        );
+
+        // When an active winning branch coexists, role must classify as Witness.
+        let mut active_winner = crate::wallet::instance::VoucherInstance {
+            local_instance_id: "inst_active_winner".to_string(),
+            status: VoucherStatus::Active,
+            ..Default::default()
+        };
+        active_winner.voucher.transactions.push(Transaction {
+            t_id: "tx_foreign_456".to_string(),
+            ..Default::default()
+        });
+        wallet
+            .voucher_store
+            .vouchers
+            .insert("inst_active_winner".to_string(), active_winner);
+        wallet.handle_conflicts_and_quarantine(&[], Some(proof.clone()), &mut events);
+        assert_eq!(
+            wallet
+                .proof_store
+                .proofs
+                .get(&proof.proof_id)
+                .unwrap()
+                .conflict_role,
+            ConflictRole::Witness,
+            "Coexisting Active branch must classify conflict role as Witness."
         );
     }
 
@@ -219,36 +330,56 @@ mod tests {
         for i in 0..20 {
             let fp1 = make_signed_fingerprint(&format!("ds_q_{}", i), &format!("t1_{}", i), 0);
             let fp2 = make_signed_fingerprint(&format!("ds_q_{}", i), &format!("t2_{}", i), 0);
-            wallet.active_gossip.quarantine_direct_queue.push(QuarantineEntry {
-                pair: [fp1, fp2],
-                sent_to: Vec::new(),
-            });
+            wallet
+                .active_gossip
+                .quarantine_direct_queue
+                .push(QuarantineEntry {
+                    pair: [fp1, fp2],
+                    sent_to: Vec::new(),
+                });
         }
 
         // Case A: 1 voucher in bundle -> max 3 quarantine pairs
         let v1 = create_dummy_voucher_with_txs(2);
-        let (_, q_pairs_1) = wallet.select_fingerprints_for_bundle("bob", std::slice::from_ref(&v1)).unwrap();
-        assert_eq!(q_pairs_1.len(), 3, "1 voucher must yield exactly 3 quarantine pairs (V * 3)");
+        let (_, q_pairs_1) = wallet
+            .select_fingerprints_for_bundle("bob", std::slice::from_ref(&v1))
+            .unwrap();
+        assert_eq!(
+            q_pairs_1.len(),
+            3,
+            "1 voucher must yield exactly 3 quarantine pairs (V * 3)"
+        );
 
         // Reset wallet quarantine queue with fresh entries
         wallet.active_gossip.quarantine_direct_queue.clear();
         for i in 0..20 {
             let fp1 = make_signed_fingerprint(&format!("ds_q2_{}", i), &format!("t1_{}", i), 0);
             let fp2 = make_signed_fingerprint(&format!("ds_q2_{}", i), &format!("t2_{}", i), 0);
-            wallet.active_gossip.quarantine_direct_queue.push(QuarantineEntry {
-                pair: [fp1, fp2],
-                sent_to: Vec::new(),
-            });
+            wallet
+                .active_gossip
+                .quarantine_direct_queue
+                .push(QuarantineEntry {
+                    pair: [fp1, fp2],
+                    sent_to: Vec::new(),
+                });
         }
 
         // Case B: 5 vouchers in bundle -> max 15 quarantine pairs
-        let vouchers_5: Vec<Voucher> = (0..5).map(|i| {
-            let mut v = create_dummy_voucher_with_txs(2);
-            v.voucher_id = format!("v_5_{}", i);
-            v
-        }).collect();
-        let (_, q_pairs_5) = wallet.select_fingerprints_for_bundle("bob", &vouchers_5).unwrap();
-        assert_eq!(q_pairs_5.len(), 15, "5 vouchers must yield exactly 15 quarantine pairs (5 * 3)");
+        let vouchers_5: Vec<Voucher> = (0..5)
+            .map(|i| {
+                let mut v = create_dummy_voucher_with_txs(2);
+                v.voucher_id = format!("v_5_{}", i);
+                v
+            })
+            .collect();
+        let (_, q_pairs_5) = wallet
+            .select_fingerprints_for_bundle("bob", &vouchers_5)
+            .unwrap();
+        assert_eq!(
+            q_pairs_5.len(),
+            15,
+            "5 vouchers must yield exactly 15 quarantine pairs (5 * 3)"
+        );
     }
 
     #[test]
@@ -262,14 +393,21 @@ mod tests {
 
         // Bundle with 1 voucher and 4 quarantine pairs (> 1 * 3)
         let v1 = create_dummy_voucher_with_txs(2);
-        let q_pairs: Vec<[TransactionFingerprint; 2]> = (0..4).map(|i| {
-            let fp1 = make_signed_fingerprint(&format!("ds_spam_{}", i), &format!("t1_{}", i), 0);
-            let fp2 = make_signed_fingerprint(&format!("ds_spam_{}", i), &format!("t2_{}", i), 0);
-            [fp1, fp2]
-        }).collect();
+        let q_pairs: Vec<[TransactionFingerprint; 2]> = (0..4)
+            .map(|i| {
+                let fp1 =
+                    make_signed_fingerprint(&format!("ds_spam_{}", i), &format!("t1_{}", i), 0);
+                let fp2 =
+                    make_signed_fingerprint(&format!("ds_spam_{}", i), &format!("t2_{}", i), 0);
+                [fp1, fp2]
+            })
+            .collect();
 
         let result = wallet.process_received_fingerprints(&header, &[v1], &[], &q_pairs);
-        assert!(result.is_err(), "Must reject bundle with excessive quarantine pairs");
+        assert!(
+            result.is_err(),
+            "Must reject bundle with excessive quarantine pairs"
+        );
         assert!(matches!(
             result.unwrap_err(),
             VoucherCoreError::Validation(ValidationError::SecurityViolation(_))
@@ -282,25 +420,42 @@ mod tests {
         let mut wallet = setup_in_memory_wallet(identity);
 
         let v1 = create_dummy_voucher_with_txs(2);
-        let bundle_tag = v1.transactions[1].trap_data.as_ref().map(|t| t.ds_tag.clone()).unwrap();
+        let bundle_tag = v1.transactions[1]
+            .trap_data
+            .as_ref()
+            .map(|t| t.ds_tag.clone())
+            .unwrap();
 
         // Put a fingerprint sharing bundle's ds_tag into fresh_gossip_pool
         let fp_bundle = make_signed_fingerprint(&bundle_tag, "tx_own_pool", 0);
-        wallet.active_gossip.fresh_gossip_pool.push_back(fp_bundle.clone());
+        wallet
+            .active_gossip
+            .fresh_gossip_pool
+            .push_back(fp_bundle.clone());
 
         // Put another foreign fingerprint into pool
         let fp_foreign = make_signed_fingerprint("foreign_ds_tag", "tx_foreign_pool", 0);
-        wallet.active_gossip.fresh_gossip_pool.push_back(fp_foreign.clone());
+        wallet
+            .active_gossip
+            .fresh_gossip_pool
+            .push_back(fp_foreign.clone());
 
         // Run selection for v1
         let (selected, _) = wallet.select_fingerprints_for_bundle("bob", &[v1]).unwrap();
 
         // fp_bundle must not be in selected gossip
-        assert!(!selected.iter().any(|f| f.ds_tag == bundle_tag), "Bundle-own fingerprint must not be selected");
+        assert!(
+            !selected.iter().any(|f| f.ds_tag == bundle_tag),
+            "Bundle-own fingerprint must not be selected"
+        );
 
         // fp_bundle must be PRESERVED in fresh_gossip_pool for subsequent transfers
         assert!(
-            wallet.active_gossip.fresh_gossip_pool.iter().any(|f| f.ds_tag == bundle_tag),
+            wallet
+                .active_gossip
+                .fresh_gossip_pool
+                .iter()
+                .any(|f| f.ds_tag == bundle_tag),
             "Bundle-own fingerprint must remain preserved in pool"
         );
     }
@@ -322,17 +477,27 @@ mod tests {
         let voucher = create_dummy_voucher_with_txs(5);
         let tip_t_id = voucher.transactions[4].t_id.clone();
 
-        wallet.process_received_fingerprints(&header, &[voucher], &[], &[]).unwrap();
+        wallet
+            .process_received_fingerprints(&header, &[voucher], &[], &[])
+            .unwrap();
 
         // Exactly 1 entry in direct_queue, which corresponds to the tip (Tx_5)
         assert_eq!(wallet.active_gossip.direct_queue.len(), 1);
-        assert_eq!(wallet.active_gossip.direct_queue[0].fingerprint.t_id, tip_t_id);
+        assert_eq!(
+            wallet.active_gossip.direct_queue[0].fingerprint.t_id,
+            tip_t_id
+        );
 
         // fresh_gossip_pool must remain empty (no pollution)
         assert!(wallet.active_gossip.fresh_gossip_pool.is_empty());
 
         // Passive archive (local_history) must contain all transactions
-        let total_archived: usize = wallet.known_fingerprints.local_history.values().map(|v| v.len()).sum();
+        let total_archived: usize = wallet
+            .known_fingerprints
+            .local_history
+            .values()
+            .map(|v| v.len())
+            .sum();
         assert_eq!(total_archived, 5);
     }
 
@@ -351,9 +516,15 @@ mod tests {
         // Budget M = 1 * 10 = 10 fingerprints
         let (selected, _) = wallet.select_fingerprints_for_bundle("bob", &[v1]).unwrap();
 
-        assert!(selected.len() <= 10, "Selected fingerprints must not exceed proportional budget of 10");
+        assert!(
+            selected.len() <= 10,
+            "Selected fingerprints must not exceed proportional budget of 10"
+        );
         // Untested entries remain in pool
-        assert!(!wallet.active_gossip.fresh_gossip_pool.is_empty(), "Untested entries must remain in fresh_gossip_pool");
+        assert!(
+            !wallet.active_gossip.fresh_gossip_pool.is_empty(),
+            "Untested entries must remain in fresh_gossip_pool"
+        );
     }
 
     #[test]
@@ -369,10 +540,15 @@ mod tests {
         voucher.transactions[2].t_type = "redeem".to_string();
         let redeem_t_id = voucher.transactions[2].t_id.clone();
 
-        wallet.process_received_fingerprints(&header, &[voucher], &[], &[]).unwrap();
+        wallet
+            .process_received_fingerprints(&header, &[voucher], &[], &[])
+            .unwrap();
 
         assert_eq!(wallet.active_gossip.direct_queue.len(), 1);
-        assert_eq!(wallet.active_gossip.direct_queue[0].fingerprint.t_id, redeem_t_id);
+        assert_eq!(
+            wallet.active_gossip.direct_queue[0].fingerprint.t_id,
+            redeem_t_id
+        );
     }
 
     //==============================================================================
@@ -394,23 +570,46 @@ mod tests {
         let v1 = create_dummy_voucher_with_txs(2);
 
         // 1st payment to Bob: direct tip is selected
-        let (sel1, _) = wallet.select_fingerprints_for_bundle("bob", std::slice::from_ref(&v1)).unwrap();
-        assert!(sel1.iter().any(|f| f.t_id == tip_tid), "Tip must be sent to Bob on first transfer");
+        let (sel1, _) = wallet
+            .select_fingerprints_for_bundle("bob", std::slice::from_ref(&v1))
+            .unwrap();
+        assert!(
+            sel1.iter().any(|f| f.t_id == tip_tid),
+            "Tip must be sent to Bob on first transfer"
+        );
 
         // 2nd payment to Bob: direct tip is NOT selected (already known by Bob)
-        let (sel2, _) = wallet.select_fingerprints_for_bundle("bob", std::slice::from_ref(&v1)).unwrap();
-        assert!(!sel2.iter().any(|f| f.t_id == tip_tid), "Tip must NOT be sent to Bob again");
+        let (sel2, _) = wallet
+            .select_fingerprints_for_bundle("bob", std::slice::from_ref(&v1))
+            .unwrap();
+        assert!(
+            !sel2.iter().any(|f| f.t_id == tip_tid),
+            "Tip must NOT be sent to Bob again"
+        );
 
         // 1st payment to Charlie: direct tip IS selected
-        let (sel3, _) = wallet.select_fingerprints_for_bundle("charlie", std::slice::from_ref(&v1)).unwrap();
-        assert!(sel3.iter().any(|f| f.t_id == tip_tid), "Tip must be sent to Charlie on first transfer");
+        let (sel3, _) = wallet
+            .select_fingerprints_for_bundle("charlie", std::slice::from_ref(&v1))
+            .unwrap();
+        assert!(
+            sel3.iter().any(|f| f.t_id == tip_tid),
+            "Tip must be sent to Charlie on first transfer"
+        );
 
         // 1st payment to Dave: direct tip IS selected (3rd distinct recipient)
-        let (sel4, _) = wallet.select_fingerprints_for_bundle("dave", std::slice::from_ref(&v1)).unwrap();
-        assert!(sel4.iter().any(|f| f.t_id == tip_tid), "Tip must be sent to Dave on first transfer");
+        let (sel4, _) = wallet
+            .select_fingerprints_for_bundle("dave", std::slice::from_ref(&v1))
+            .unwrap();
+        assert!(
+            sel4.iter().any(|f| f.t_id == tip_tid),
+            "Tip must be sent to Dave on first transfer"
+        );
 
         // After reaching 3 distinct recipients (Bob, Charlie, Dave), entry must be evicted from direct_queue
-        assert!(wallet.active_gossip.direct_queue.is_empty(), "Direct tip must be evicted after 3 distinct recipients");
+        assert!(
+            wallet.active_gossip.direct_queue.is_empty(),
+            "Direct tip must be evicted after 3 distinct recipients"
+        );
     }
 
     #[test]
@@ -426,7 +625,9 @@ mod tests {
             ..Default::default()
         };
         let voucher_store = crate::models::profile::VoucherStore::default();
-        storage.save_wallet(&profile, &voucher_store, &ACTORS.alice, &auth).unwrap();
+        storage
+            .save_wallet(&profile, &voucher_store, &ACTORS.alice, &auth)
+            .unwrap();
 
         let mut gossip = ActiveGossipState::default();
         let fp1 = make_signed_fingerprint("tag_1", "tx_1", 0);
@@ -457,23 +658,37 @@ mod tests {
         let bob = &ACTORS.bob.identity;
 
         // Create 32 dummy vouchers
-        let vouchers_32: Vec<Voucher> = (0..32).map(|i| {
-            let mut v = create_dummy_voucher_with_txs(2);
-            v.voucher_id = format!("voucher_{}", i);
-            v
-        }).collect();
+        let vouchers_32: Vec<Voucher> = (0..32)
+            .map(|i| {
+                let mut v = create_dummy_voucher_with_txs(2);
+                v.voucher_id = format!("voucher_{}", i);
+                v
+            })
+            .collect();
 
         // 320 fingerprints (32 vouchers * 10 max per voucher)
-        let fps_320: Vec<TransactionFingerprint> = (0..320).map(|i| {
-            make_signed_fingerprint(&format!("ds_scale_{}", i), &format!("tx_scale_{}", i), 0)
-        }).collect();
+        let fps_320: Vec<TransactionFingerprint> = (0..320)
+            .map(|i| {
+                make_signed_fingerprint(&format!("ds_scale_{}", i), &format!("tx_scale_{}", i), 0)
+            })
+            .collect();
 
         // 96 quarantine pairs (32 vouchers * 3 max per voucher)
-        let q_pairs_96: Vec<[TransactionFingerprint; 2]> = (0..96).map(|i| {
-            let f1 = make_signed_fingerprint(&format!("ds_qscale_{}", i), &format!("tx_q1_{}", i), 0);
-            let f2 = make_signed_fingerprint(&format!("ds_qscale_{}", i), &format!("tx_q2_{}", i), 0);
-            [f1, f2]
-        }).collect();
+        let q_pairs_96: Vec<[TransactionFingerprint; 2]> = (0..96)
+            .map(|i| {
+                let f1 = make_signed_fingerprint(
+                    &format!("ds_qscale_{}", i),
+                    &format!("tx_q1_{}", i),
+                    0,
+                );
+                let f2 = make_signed_fingerprint(
+                    &format!("ds_qscale_{}", i),
+                    &format!("tx_q2_{}", i),
+                    0,
+                );
+                [f1, f2]
+            })
+            .collect();
 
         // 1. Bundle creation with 32 vouchers, 320 fps and 96 q-pairs MUST succeed
         let (bundle_bytes, bundle) = create_and_encrypt_bundle(
@@ -484,7 +699,8 @@ mod tests {
             fps_320.clone(),
             q_pairs_96.clone(),
             None,
-        ).expect("Bundle creation with 32 vouchers and 320 fingerprints must succeed");
+        )
+        .expect("Bundle creation with 32 vouchers and 320 fingerprints must succeed");
 
         assert_eq!(bundle.vouchers.len(), 32);
         assert_eq!(bundle.forwarded_fingerprints.len(), 320);
@@ -499,7 +715,11 @@ mod tests {
 
         // 3. Exceeding 320 fingerprints (e.g. 321) MUST be rejected
         let mut fps_321 = fps_320.clone();
-        fps_321.push(make_signed_fingerprint("ds_scale_extra", "tx_scale_extra", 0));
+        fps_321.push(make_signed_fingerprint(
+            "ds_scale_extra",
+            "tx_scale_extra",
+            0,
+        ));
         let err = create_and_encrypt_bundle(
             alice,
             vouchers_32.clone(),
@@ -509,7 +729,10 @@ mod tests {
             q_pairs_96,
             None,
         );
-        assert!(err.is_err(), "Bundle with 321 fingerprints for 32 vouchers must be rejected");
+        assert!(
+            err.is_err(),
+            "Bundle with 321 fingerprints for 32 vouchers must be rejected"
+        );
     }
 
     #[test]
@@ -522,11 +745,15 @@ mod tests {
         };
 
         // Send 3500 foreign gossip fingerprints (cap is 3000)
-        let fps_3500: Vec<TransactionFingerprint> = (0..3500).map(|i| {
-            make_signed_fingerprint(&format!("ds_bound_{}", i), &format!("tx_bound_{}", i), 0)
-        }).collect();
+        let fps_3500: Vec<TransactionFingerprint> = (0..3500)
+            .map(|i| {
+                make_signed_fingerprint(&format!("ds_bound_{}", i), &format!("tx_bound_{}", i), 0)
+            })
+            .collect();
 
-        wallet.process_received_fingerprints(&header, &[], &fps_3500, &[]).unwrap();
+        wallet
+            .process_received_fingerprints(&header, &[], &fps_3500, &[])
+            .unwrap();
 
         assert_eq!(
             wallet.active_gossip.fresh_gossip_pool.len(),
@@ -547,7 +774,10 @@ mod tests {
             let tag = format!("ds_tag_{:02}", i);
             let mut fp = make_signed_fingerprint(&tag, &format!("tx_id_{:02}", i), 0);
             fp.deletable_at = format!("{}-06-01T00:00:00Z", year);
-            wallet.known_fingerprints.foreign_fingerprints.insert(tag, vec![fp]);
+            wallet
+                .known_fingerprints
+                .foreign_fingerprints
+                .insert(tag, vec![fp]);
         }
 
         assert_eq!(wallet.known_fingerprints.foreign_fingerprints.len(), 12);
@@ -558,11 +788,31 @@ mod tests {
         assert_eq!(wallet.known_fingerprints.foreign_fingerprints.len(), 10);
 
         // The oldest 2 entries (2030 and 2031: ds_tag_00 and ds_tag_01) MUST have been removed
-        assert!(!wallet.known_fingerprints.foreign_fingerprints.contains_key("ds_tag_00"));
-        assert!(!wallet.known_fingerprints.foreign_fingerprints.contains_key("ds_tag_01"));
+        assert!(
+            !wallet
+                .known_fingerprints
+                .foreign_fingerprints
+                .contains_key("ds_tag_00")
+        );
+        assert!(
+            !wallet
+                .known_fingerprints
+                .foreign_fingerprints
+                .contains_key("ds_tag_01")
+        );
         // Later entries (2032..2041) MUST still be present
-        assert!(wallet.known_fingerprints.foreign_fingerprints.contains_key("ds_tag_02"));
-        assert!(wallet.known_fingerprints.foreign_fingerprints.contains_key("ds_tag_11"));
+        assert!(
+            wallet
+                .known_fingerprints
+                .foreign_fingerprints
+                .contains_key("ds_tag_02")
+        );
+        assert!(
+            wallet
+                .known_fingerprints
+                .foreign_fingerprints
+                .contains_key("ds_tag_11")
+        );
     }
 
     #[test]
@@ -590,7 +840,10 @@ mod tests {
         crate::wallet::conflicts::resolve_conflict_offline(&mut store, &[fp]);
 
         // Status must remain Active (not incorrectly quarantined by invalid base58 evaluation)
-        assert!(matches!(store.vouchers["inst_1"].status, VoucherStatus::Active));
+        assert!(matches!(
+            store.vouchers["inst_1"].status,
+            VoucherStatus::Active
+        ));
     }
 
     #[test]
@@ -621,8 +874,12 @@ mod tests {
     fn test_clock_drift_protection_skips_expiration_sweep() {
         let dir = tempdir().unwrap();
         let password = "correct_password";
-        let (mut app, profile_info) =
-            crate::test_utils::setup_service_with_profile(dir.path(), &ACTORS.alice, "Alice", password);
+        let (mut app, profile_info) = crate::test_utils::setup_service_with_profile(
+            dir.path(),
+            &ACTORS.alice,
+            "Alice",
+            password,
+        );
         app.unlock_session(password, 60).unwrap();
 
         // Create a voucher that is technically expired relative to now
@@ -636,8 +893,15 @@ mod tests {
         let mut storage = FileStorage::new(dir.path().join(&profile_info.folder_name));
         let auth = AuthMethod::Password(password);
 
-        app.get_wallet_mut().unwrap().add_voucher_instance("inst_drift".to_string(), voucher, VoucherStatus::Active);
-        app.get_wallet_mut().unwrap().save(&mut storage, &ACTORS.alice.identity, &auth).unwrap();
+        app.get_wallet_mut().unwrap().add_voucher_instance(
+            "inst_drift".to_string(),
+            voucher,
+            VoucherStatus::Active,
+        );
+        app.get_wallet_mut()
+            .unwrap()
+            .save(&mut storage, &ACTORS.alice.identity, &auth)
+            .unwrap();
 
         // 1. With normal seal (timestamp = now), loading triggers expiration sweep:
         let (loaded_normal, _) =
@@ -648,8 +912,17 @@ mod tests {
         );
 
         // Reset voucher to Active and persist to disk
-        app.get_wallet_mut().unwrap().voucher_store.vouchers.get_mut("inst_drift").unwrap().status = VoucherStatus::Active;
-        app.get_wallet_mut().unwrap().save(&mut storage, &ACTORS.alice.identity, &auth).unwrap();
+        app.get_wallet_mut()
+            .unwrap()
+            .voucher_store
+            .vouchers
+            .get_mut("inst_drift")
+            .unwrap()
+            .status = VoucherStatus::Active;
+        app.get_wallet_mut()
+            .unwrap()
+            .save(&mut storage, &ACTORS.alice.identity, &auth)
+            .unwrap();
 
         // 2. Simulate clock drift backward: seal timestamp in the future (2099)
         let future_seal = crate::models::seal::WalletSeal {
@@ -669,8 +942,8 @@ mod tests {
         let seal_record = crate::models::seal::LocalSealRecord {
             seal: future_seal,
             sync_status: crate::models::seal::SyncStatus::Synced,
-            is_locked_due_to_fork: false,
-            last_synced_anchor: None,
+            lock_reason: None,
+            recent_seals: Vec::new(),
         };
         storage.save_seal(&auth, &seal_record).unwrap();
 
@@ -703,8 +976,8 @@ mod tests {
         let seal_record_past = crate::models::seal::LocalSealRecord {
             seal: past_seal,
             sync_status: crate::models::seal::SyncStatus::Synced,
-            is_locked_due_to_fork: false,
-            last_synced_anchor: None,
+            lock_reason: None,
+            recent_seals: Vec::new(),
         };
         storage.save_seal(&auth, &seal_record_past).unwrap();
 
@@ -729,10 +1002,17 @@ mod tests {
         let eph_pub = bs58::encode(eph_bytes).into_string();
 
         let local_t_id = bs58::encode([4u8; 32]).into_string();
+        let ds_tag = crate::services::crypto::get_ds_tag(&prev_hash, &eph_pub).unwrap();
         let local_tx = Transaction {
             t_id: local_t_id.clone(),
             prev_hash: prev_hash.clone(),
             sender_ephemeral_pub: Some(eph_pub.clone()),
+            layer2_signature: Some("sig".to_string()),
+            trap_data: Some(crate::models::voucher::TrapData {
+                ds_tag: ds_tag.clone(),
+                trap_r: "u".to_string(),
+                trap_s: "b".to_string(),
+            }),
             t_time: "2026-06-01T12:00:00Z".to_string(),
             ..Default::default()
         };
@@ -752,7 +1032,6 @@ mod tests {
 
         // Construct a foreign gossip fingerprint with an earlier timestamp
         let foreign_t_id = bs58::encode([5u8; 32]).into_string();
-        let ds_tag = crate::services::crypto::get_ds_tag(&prev_hash, &eph_pub).unwrap();
 
         let foreign_tx = Transaction {
             t_id: foreign_t_id.clone(),
@@ -836,8 +1115,12 @@ mod tests {
     fn test_app_service_check_reputation() {
         let dir = tempdir().unwrap();
         let password = "correct_password";
-        let (mut app, _) =
-            crate::test_utils::setup_service_with_profile(dir.path(), &ACTORS.alice, "Alice", password);
+        let (mut app, _) = crate::test_utils::setup_service_with_profile(
+            dir.path(),
+            &ACTORS.alice,
+            "Alice",
+            password,
+        );
         app.unlock_session(password, 60).unwrap();
 
         let offender_id = "offender_123";
@@ -885,7 +1168,8 @@ mod tests {
             vec![],
             vec![],
             None,
-        ).expect("Bundle creation should succeed");
+        )
+        .expect("Bundle creation should succeed");
 
         // Record a double-spend proof making Alice a known offender in Bob's wallet
         let proof = create_signed_proof(&alice.user_id);
@@ -903,15 +1187,9 @@ mod tests {
         let registry = StandardRegistry::new();
 
         // 1. Without force_accept: bundle from KnownOffender must be rejected with KnownOffenderTransactionBlocked
-        let err = bob_wallet.process_bundle_with_registry_inner(
-            bob,
-            &bundle_bytes,
-            None,
-            &registry,
-            None,
-            0,
-            false,
-        ).unwrap_err();
+        let err = bob_wallet
+            .process_bundle_with_registry_inner(bob, &bundle_bytes, None, &registry, None, 0, false)
+            .unwrap_err();
 
         match err {
             VoucherCoreError::KnownOffenderTransactionBlocked { id, proof_id: p_id } => {
@@ -957,7 +1235,8 @@ mod tests {
             vec![],
             vec![],
             None,
-        ).expect("Bundle creation should succeed");
+        )
+        .expect("Bundle creation should succeed");
 
         // Record a double-spend proof making the voucher creator a known offender
         let proof = create_signed_proof(&bad_creator_id);
@@ -975,15 +1254,9 @@ mod tests {
         let registry = StandardRegistry::new();
 
         // 1. Without force_accept: bundle with KnownOffender creator must be rejected
-        let err = bob_wallet.process_bundle_with_registry_inner(
-            bob,
-            &bundle_bytes,
-            None,
-            &registry,
-            None,
-            0,
-            false,
-        ).unwrap_err();
+        let err = bob_wallet
+            .process_bundle_with_registry_inner(bob, &bundle_bytes, None, &registry, None, 0, false)
+            .unwrap_err();
 
         match err {
             VoucherCoreError::KnownOffenderTransactionBlocked { id, proof_id: p_id } => {
@@ -1004,9 +1277,151 @@ mod tests {
             true,
         );
         if let Err(VoucherCoreError::KnownOffenderTransactionBlocked { .. }) = res {
-            panic!("force_accept = true should bypass KnownOffenderTransactionBlocked check for creator");
+            panic!(
+                "force_accept = true should bypass KnownOffenderTransactionBlocked check for creator"
+            );
         }
     }
+
+    #[test]
+    fn s04_r1d_direct_process_bundle_inner_failure_leaves_profile_l2_clean() {
+        use crate::models::layer2_api::{AnchorManifest, GenesisTicket};
+        use crate::models::secure_container::{
+            ContainerConfig, PayloadType, PrivacyMode, SecureContainer,
+        };
+        use crate::models::voucher::{NewVoucherData, ValueDefinition, Voucher};
+        use crate::services::bundle_processor::{
+            create_and_encrypt_bundle_with_sync_locks, open_and_verify_bundle,
+        };
+        use crate::test_utils::{ACTORS, FREETALER_STANDARD};
+        use ed25519_dalek::{Signer, SigningKey};
+        use humoco_proto::{AnchorAuthority, NominatedBy, ServerEntry, encode_quarter};
+        use std::collections::BTreeMap;
+
+        let alice = &ACTORS.alice.identity;
+        let bob = &ACTORS.bob.identity;
+        let charlie = &ACTORS.charlie.identity;
+        let (std_def, std_hash) = (&FREETALER_STANDARD.0, &FREETALER_STANDARD.1);
+
+        let srv_keys = [
+            SigningKey::from_bytes(&[71; 32]),
+            SigningKey::from_bytes(&[72; 32]),
+            SigningKey::from_bytes(&[73; 32]),
+        ];
+        let retain_q = encode_quarter(2035, 4).unwrap();
+        let manifest = AnchorManifest {
+            revision: 1,
+            threshold: 2,
+            servers: srv_keys
+                .iter()
+                .enumerate()
+                .map(|(i, sk)| ServerEntry {
+                    write_url: format!("https://s{i}.example/sync.php"),
+                    read_url: format!("https://s{i}.example/locks"),
+                    admin_pub: sk.verifying_key().to_bytes(),
+                    lock_pub: sk.verifying_key().to_bytes(),
+                    nominated_by: if i == 0 {
+                        NominatedBy::Creator
+                    } else {
+                        NominatedBy::Guarantor(0)
+                    },
+                })
+                .collect(),
+            successors: vec![],
+            authority: AnchorAuthority {
+                creator_mig_pub: SigningKey::from_bytes(&[74; 32]).verifying_key().to_bytes(),
+                guarantor_mig_pubs: vec![
+                    SigningKey::from_bytes(&[75; 32]).verifying_key().to_bytes(),
+                ],
+            },
+            migration_chain: vec![],
+            issued_at_ms: 1_760_000_000_000,
+            retain_until_quarter: retain_q,
+        };
+        let anchor_id = manifest.rev1_anchor_id().unwrap();
+        let mut ticket = GenesisTicket {
+            anchor_id,
+            retain_until_quarter: retain_q,
+            issued_at: 1_760_000_000,
+            lock_pub: srv_keys[0].verifying_key().to_bytes(),
+            sig: [0; 64],
+        };
+        ticket.sig = srv_keys[0].sign(&ticket.digest()).to_bytes();
+
+        let v = Voucher::create(
+            alice,
+            std_def,
+            std_hash,
+            NewVoucherData {
+                nominal_value: ValueDefinition {
+                    amount: "25.00".into(),
+                    ..Default::default()
+                },
+                validity_duration: Some("P2Y".into()),
+                layer2_anchor: Some(anchor_id),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut manifests = BTreeMap::new();
+        manifests.insert(hex::encode(anchor_id), manifest);
+
+        let (wrong_bytes, _) = create_and_encrypt_bundle_with_sync_locks(
+            alice,
+            vec![v],
+            &charlie.user_id,
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+            BTreeMap::new(),
+            manifests,
+            vec![ticket],
+            BTreeMap::new(),
+            Vec::new(),
+            None,
+            None,
+        )
+        .unwrap();
+        let raw = open_and_verify_bundle(charlie, &wrong_bytes).unwrap();
+        let wrapped_for_bob = SecureContainer::seal(
+            alice,
+            &ContainerConfig::TargetDid(bob.user_id.clone(), PrivacyMode::TrialDecryption),
+            serde_json::to_vec(&raw).unwrap().as_slice(),
+            PayloadType::TransactionBundle,
+        )
+        .unwrap();
+        let wrapped_bytes = serde_json::to_vec(&wrapped_for_bob).unwrap();
+
+        let mut bob_wallet = crate::Wallet::new_from_mnemonic(
+            &ACTORS.bob.mnemonic,
+            ACTORS.bob.passphrase,
+            ACTORS.bob.prefix,
+            crate::MnemonicLanguage::English,
+            "bob-dev".into(),
+            false,
+        )
+        .unwrap()
+        .0;
+        let err = bob_wallet
+            .process_bundle_with_registry_inner(
+                bob,
+                &wrapped_bytes,
+                None,
+                &crate::services::voucher_validation::StandardRegistry::new(),
+                None,
+                0,
+                false,
+            )
+            .expect_err("Bundle addressed to Charlie must fail Layer 0 check");
+        assert!(matches!(
+            err,
+            VoucherCoreError::BundleRecipientMismatch { .. }
+        ));
+        assert!(
+            bob_wallet.profile.l2_anchor_manifests.is_empty()
+                && bob_wallet.profile.l2_genesis_tickets.is_empty(),
+            "Direct process_bundle_with_registry_inner failure must not leave L2 sidecars staged in Wallet.profile"
+        );
+    }
 }
-
-

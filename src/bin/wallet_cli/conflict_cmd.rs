@@ -1,23 +1,18 @@
-//! Double-spend conflict and Layer-2 CLI subcommands.
-//!
-//! Provides inspection, export/import, override management, and resolution endorsement
-//! for double-spend proofs, as well as Layer-2 lock/status queries and live synchronization.
+//! Double-spend conflict and Layer-2 CLI subcommands (`Sync Locks`).
 
 use crate::context::CliContext;
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
-use human_money_core::models::conflict::{
-    ProofOfDoubleSpend, ResolutionEndorsement, TrustStatus,
-};
+use human_money_core::models::conflict::{ProofOfDoubleSpend, ResolutionEndorsement, TrustStatus};
 use human_money_core::models::l2_intent::L2SendIntent;
-use human_money_core::models::layer2_api::L2ProcessingOutcome;
+use human_money_core::models::layer2_api::{
+    AnchorManifest, L2ProcessingOutcome, SyncLockBatchResponse,
+};
+use human_money_core::services::l2_gateway;
 use human_money_core::wallet::ProofOfDoubleSpendSummary;
 use serde::Serialize;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-
-// =============================================================================
-// CLI Subcommands
-// =============================================================================
 
 /// Subcommands for inspecting, exporting, importing, and resolving double-spend conflicts.
 #[derive(Subcommand, Debug)]
@@ -144,10 +139,10 @@ pub enum ConflictCommand {
     },
 }
 
-/// Subcommands for Layer-2 lock/status operations and live synchronization.
+/// Subcommands for Sync Lock batch operations and live synchronization.
 #[derive(Subcommand, Debug)]
 pub enum L2Command {
-    /// Generate an immutable Layer-2 lock request for the latest transaction of a voucher.
+    /// Generate immutable per-server Sync Lock batch requests for an anchored voucher.
     LockRequest {
         /// Profile name or folder.
         #[arg(long, short = 'u')]
@@ -161,7 +156,7 @@ pub enum L2Command {
         out: Option<PathBuf>,
     },
 
-    /// Generate a Layer-2 status query for a voucher instance.
+    /// Compute static read URL paths (`<read_url>/<YYYY-QN>/<bucket>/<file_S>.lock`) for a voucher's next outgoing slot.
     StatusQuery {
         /// Profile name or folder.
         #[arg(long, short = 'u')]
@@ -175,28 +170,14 @@ pub enum L2Command {
         out: Option<PathBuf>,
     },
 
-    /// Apply a raw Layer-2 HTTP response to the wallet state.
-    ApplyResponse {
-        /// Profile name or folder.
-        #[arg(long, short = 'u')]
-        profile: String,
-
-        /// Local voucher instance ID.
-        local_id: String,
-
-        /// Input file containing raw Layer-2 HTTP response bytes.
-        #[arg(long = "in")]
-        input: PathBuf,
-    },
-
-    /// List unresolved Layer-2 send intents in the wallet.
+    /// List unresolved Sync Lock send intents in the wallet.
     Intents {
         /// Profile name or folder.
         #[arg(long, short = 'u')]
         profile: String,
     },
 
-    /// Synchronize a voucher's Layer-2 state directly with a gateway URL.
+    /// Synchronize a voucher's Sync Lock batch directly against all committee servers (`POST ?lock`).
     Sync {
         /// Profile name or folder.
         #[arg(long, short = 'u')]
@@ -204,16 +185,8 @@ pub enum L2Command {
 
         /// Local voucher instance ID.
         local_id: String,
-
-        /// Target Layer-2 gateway URL (e.g. http://localhost:8080/lock).
-        #[arg(long)]
-        url: String,
     },
 }
-
-// =============================================================================
-// Output DTOs for JSON Serialization
-// =============================================================================
 
 #[derive(Serialize)]
 struct ForVoucherOutput {
@@ -258,33 +231,21 @@ struct ImportEndorsementOutput {
 struct LockRequestOutput {
     local_instance_id: String,
     out_file: Option<String>,
-    request: serde_json::Value,
+    requests: serde_json::Value,
 }
 
 #[derive(Serialize)]
 struct StatusQueryOutput {
     local_instance_id: String,
     out_file: Option<String>,
-    query: serde_json::Value,
-}
-
-#[derive(Serialize)]
-struct ApplyResponseOutput {
-    local_instance_id: String,
-    outcome: L2ProcessingOutcome,
+    targets: Vec<String>,
 }
 
 #[derive(Serialize)]
 struct SyncOutput {
     local_instance_id: String,
-    url: String,
-    http_status: u16,
     outcome: L2ProcessingOutcome,
 }
-
-// =============================================================================
-// Public Entrypoints
-// =============================================================================
 
 /// Dispatches conflict-related CLI commands.
 pub fn handle_conflict(ctx: &CliContext, cmd: ConflictCommand) -> Result<()> {
@@ -323,7 +284,7 @@ pub fn handle_conflict(ctx: &CliContext, cmd: ConflictCommand) -> Result<()> {
     }
 }
 
-/// Dispatches Layer-2 CLI commands.
+/// Dispatches Sync Lock Layer-2 CLI commands.
 pub fn handle_l2(ctx: &CliContext, cmd: L2Command) -> Result<()> {
     match cmd {
         L2Command::LockRequest {
@@ -336,23 +297,10 @@ pub fn handle_l2(ctx: &CliContext, cmd: L2Command) -> Result<()> {
             local_id,
             out,
         } => status_query(ctx, &profile, &local_id, out),
-        L2Command::ApplyResponse {
-            profile,
-            local_id,
-            input,
-        } => apply_response(ctx, &profile, &local_id, &input),
         L2Command::Intents { profile } => list_intents(ctx, &profile),
-        L2Command::Sync {
-            profile,
-            local_id,
-            url,
-        } => sync_l2(ctx, &profile, &local_id, &url),
+        L2Command::Sync { profile, local_id } => sync_l2(ctx, &profile, &local_id),
     }
 }
-
-// =============================================================================
-// Conflict Command Implementations
-// =============================================================================
 
 fn list_conflicts(ctx: &CliContext, profile: &str) -> Result<()> {
     let (app, profile_info, _pwd) = ctx.unlock_profile(profile)?;
@@ -373,21 +321,24 @@ fn list_conflicts(ctx: &CliContext, profile: &str) -> Result<()> {
                 list.len()
             );
             for c in list {
-                let status = if c.is_resolved {
-                    "Resolved"
-                } else if c.local_override {
-                    "Overridden (Trusted)"
+                let status = if c.local_override {
+                    "Overridden (Locally Trusted)"
                 } else {
                     "Active / Fraud"
                 };
                 println!(
-                    "  • Proof ID: {}\n    Offender: {}\n    Role: {:?}\n    Status: {}\n    Reported: {}",
-                    c.proof_id, c.offender_id, c.conflict_role, status, c.report_timestamp
+                    "  • Proof ID: {}\n    Offender: {}\n    Role: {:?}\n    Status: {}\n    Endorsements: {}\n    Reported: {}",
+                    c.proof_id,
+                    c.offender_id,
+                    c.conflict_role,
+                    status,
+                    c.endorsement_count,
+                    c.report_timestamp
                 );
                 if let Some(ref note) = c.local_note {
                     println!("    Local Note: {note}");
                 }
-                if let Some(ref vname) = c.affected_voucher_name {
+                if let Some(ref vname) = c.display_affected_voucher_name {
                     println!("    Voucher: {vname}");
                 }
             }
@@ -423,22 +374,16 @@ fn show_conflict(ctx: &CliContext, profile: &str, proof_id: &str) -> Result<()> 
             );
         }
         if let Some(ref resolutions) = p.resolutions {
-            println!("  Resolutions ({}):", resolutions.len());
+            println!("  Resolution Endorsements ({}):", resolutions.len());
             for r in resolutions {
                 println!(
-                    "    - Endorsement {}: victim={}, ts={}",
-                    r.endorsement_id, r.victim_id, r.resolution_timestamp
+                    "    - Endorsement {}: endorser={}, ts={}",
+                    r.endorsement_id, r.endorser_id, r.resolution_timestamp
                 );
                 if let Some(ref note) = r.notes {
                     println!("      Note: {note}");
                 }
             }
-        }
-        if let Some(ref verdict) = p.layer2_verdict {
-            println!(
-                "  L2 Verdict from {}: valid_tx={}",
-                verdict.server_id, verdict.valid_transaction_id
-            );
         }
     })?;
 
@@ -494,14 +439,8 @@ fn check_reputation(ctx: &CliContext, profile: &str, did: &str) -> Result<()> {
             TrustStatus::KnownOffender(pid) => {
                 println!("  Status: Known Offender! Active conflict proof: {pid}");
             }
-            TrustStatus::Resolved {
-                proof_id,
-                is_local,
-                note,
-            } => {
-                println!(
-                    "  Status: Resolved (proof: {proof_id}, local_override: {is_local})"
-                );
+            TrustStatus::Resolved { proof_id, note } => {
+                println!("  Status: Resolved (local_override for proof: {proof_id})");
                 if let Some(n) = note {
                     println!("  Note: {n}");
                 }
@@ -684,9 +623,9 @@ fn endorse_resolution(
     notes: Option<String>,
     out: Option<PathBuf>,
 ) -> Result<()> {
-    let (app, _profile_info, _pwd) = ctx.unlock_profile(profile)?;
+    let (app, _profile_info, pwd) = ctx.unlock_profile(profile)?;
     let endorsement = app
-        .create_resolution_endorsement(proof_id, notes)
+        .create_resolution_endorsement(proof_id, notes, Some(&pwd))
         .with_context(|| {
             format!("Failed to create resolution endorsement for proof '{proof_id}'")
         })?;
@@ -704,7 +643,7 @@ fn endorse_resolution(
     ctx.output(&endorsement, |e| {
         println!("Created Resolution Endorsement: {}", e.endorsement_id);
         println!("  Proof ID: {}", e.proof_id);
-        println!("  Victim ID: {}", e.victim_id);
+        println!("  Endorser ID: {}", e.endorser_id);
         println!("  Timestamp: {}", e.resolution_timestamp);
         if let Some(ref n) = e.notes {
             println!("  Notes: {n}");
@@ -742,48 +681,40 @@ fn import_endorsement(ctx: &CliContext, profile: &str, input: &Path) -> Result<(
     Ok(())
 }
 
-// =============================================================================
-// Layer-2 Command Implementations
-// =============================================================================
-
 fn lock_request(
     ctx: &CliContext,
     profile: &str,
     local_id: &str,
     out: Option<PathBuf>,
 ) -> Result<()> {
+    use rand_core::RngCore;
     let (app, _profile_info, _pwd) = ctx.unlock_profile(profile)?;
+    let mut nonce = [0u8; 32];
+    rand_core::OsRng.fill_bytes(&mut nonce);
     let bytes = app
-        .generate_l2_lock_request(local_id)
-        .with_context(|| format!("Failed to generate L2 lock request for voucher '{local_id}'"))?;
-
+        .generate_l2_batch_requests(local_id, &nonce, 8, &HashMap::new())
+        .with_context(|| format!("Failed to generate Sync Lock batch requests for '{local_id}'"))?;
     let out_file = if let Some(ref path) = out {
-        std::fs::write(path, &bytes)
-            .with_context(|| format!("Failed to write lock request to '{}'", path.display()))?;
+        std::fs::write(path, &bytes)?;
         Some(path.display().to_string())
     } else {
         None
     };
-
-    let json_val: serde_json::Value = serde_json::from_slice(&bytes)
-        .context("Failed to parse generated lock request bytes as JSON")?;
-
+    let json_val: serde_json::Value = serde_json::from_slice(&bytes)?;
     let result = LockRequestOutput {
         local_instance_id: local_id.to_string(),
         out_file,
-        request: json_val,
+        requests: json_val,
     };
-
     ctx.output(&result, |o| {
-        println!("Layer-2 Lock Request for voucher '{}':", o.local_instance_id);
-        if let Some(ref file) = o.out_file {
-            println!("  Saved to: {file}");
-        }
-        if let Ok(pretty) = serde_json::to_string_pretty(&o.request) {
+        println!(
+            "Sync Lock Batch Requests for voucher '{}':",
+            o.local_instance_id
+        );
+        if let Ok(pretty) = serde_json::to_string_pretty(&o.requests) {
             println!("{pretty}");
         }
     })?;
-
     Ok(())
 }
 
@@ -794,188 +725,340 @@ fn status_query(
     out: Option<PathBuf>,
 ) -> Result<()> {
     let (app, _profile_info, _pwd) = ctx.unlock_profile(profile)?;
-    let bytes = app
-        .generate_l2_status_query(local_id)
-        .with_context(|| format!("Failed to generate L2 status query for voucher '{local_id}'"))?;
-
+    let targets = app
+        .generate_l2_read_urls(local_id)
+        .with_context(|| format!("Failed to generate Sync Lock read paths for '{local_id}'"))?;
     let out_file = if let Some(ref path) = out {
-        std::fs::write(path, &bytes)
-            .with_context(|| format!("Failed to write status query to '{}'", path.display()))?;
+        std::fs::write(path, serde_json::to_vec_pretty(&targets)?)?;
         Some(path.display().to_string())
     } else {
         None
     };
-
-    let json_val: serde_json::Value = serde_json::from_slice(&bytes)
-        .context("Failed to parse generated status query bytes as JSON")?;
-
     let result = StatusQueryOutput {
         local_instance_id: local_id.to_string(),
         out_file,
-        query: json_val,
+        targets,
     };
-
     ctx.output(&result, |o| {
-        println!("Layer-2 Status Query for voucher '{}':", o.local_instance_id);
-        if let Some(ref file) = o.out_file {
-            println!("  Saved to: {file}");
-        }
-        if let Ok(pretty) = serde_json::to_string_pretty(&o.query) {
-            println!("{pretty}");
-        }
-    })?;
-
-    Ok(())
-}
-
-fn apply_response(
-    ctx: &CliContext,
-    profile: &str,
-    local_id: &str,
-    input: &Path,
-) -> Result<()> {
-    let (mut app, _profile_info, pwd) = ctx.unlock_profile(profile)?;
-    let bytes = std::fs::read(input)
-        .with_context(|| format!("Failed to read L2 response file '{}'", input.display()))?;
-
-    let outcome = app
-        .process_l2_response(local_id.to_string(), &bytes, Some(&pwd))
-        .with_context(|| format!("Failed to process L2 response for voucher '{local_id}'"))?;
-
-    let out = ApplyResponseOutput {
-        local_instance_id: local_id.to_string(),
-        outcome,
-    };
-
-    ctx.output(&out, |o| {
-        println!("Processed L2 response for voucher '{}':", o.local_instance_id);
-        match &o.outcome {
-            L2ProcessingOutcome::Found => println!("  Outcome: Found (locally confirmed)"),
-            L2ProcessingOutcome::Provisional => {
-                println!("  Outcome: Provisional (awaiting final quorum)");
-            }
-            L2ProcessingOutcome::Confirmed => {
-                println!("  Outcome: Confirmed (final live-state quorum verified)");
-            }
-            L2ProcessingOutcome::Quarantined { reason } => {
-                println!("  Outcome: Quarantined ({reason})");
-            }
-            L2ProcessingOutcome::SyncRequired { sync_point } => {
-                println!("  Outcome: SyncRequired ({sync_point})");
-            }
+        println!(
+            "Sync Lock Static Read Targets for voucher '{}':",
+            o.local_instance_id
+        );
+        for t in &o.targets {
+            println!("  - {t}");
         }
     })?;
-
     Ok(())
 }
 
 fn list_intents(ctx: &CliContext, profile: &str) -> Result<()> {
-    let (app, profile_info, _pwd) = ctx.unlock_profile(profile)?;
-    let intents: Vec<L2SendIntent> = app
-        .unresolved_l2_send_intents()
-        .context("Failed to list unresolved L2 send intents")?;
-
+    let (app, _profile_info, _pwd) = ctx.unlock_profile(profile)?;
+    let intents: Vec<L2SendIntent> = app.unresolved_l2_send_intents()?;
     ctx.output(&intents, |list| {
         if list.is_empty() {
+            println!("No unresolved Sync Lock send intents.");
+            return;
+        }
+        println!("Unresolved Sync Lock Send Intents ({}):", list.len());
+        for i in list {
             println!(
-                "No unresolved Layer-2 send intents for profile '{}'.",
-                profile_info.profile_name
+                "  - Local ID: {}  |  anchor: {}  |  entries: {}  |  receipts: {}",
+                i.local_instance_id,
+                hex::encode(i.anchor_id),
+                i.entries.len(),
+                i.collected_receipts.len(),
             );
-        } else {
-            println!(
-                "Unresolved Layer-2 Send Intents for profile '{}' ({} found):",
-                profile_info.profile_name,
-                list.len()
-            );
-            for intent in list {
-                println!(
-                    "  • Local ID: {}\n    Network: {}, Shard: {}\n    Created At: {} ms\n    Root Valid Until: {} ms\n    Retained Original Observed: {}",
-                    intent.local_instance_id,
-                    intent.network,
-                    intent.shard_id,
-                    intent.created_at_ms,
-                    intent.root_valid_until_ms,
-                    intent.retained_original_observed
-                );
-            }
         }
     })?;
-
     Ok(())
 }
 
 #[cfg(target_arch = "wasm32")]
-fn sync_l2(_ctx: &CliContext, _profile: &str, _local_id: &str, _url: &str) -> Result<()> {
-    bail!("L2 sync over HTTP is not supported on wasm32 targets")
+fn sync_l2(_ctx: &CliContext, _profile: &str, _local_id: &str) -> Result<()> {
+    bail!("Sync Lock HTTP transport is not supported on wasm32 targets")
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn sync_l2(ctx: &CliContext, profile: &str, local_id: &str, url: &str) -> Result<()> {
-    let (mut app, _profile_info, pwd) = ctx.unlock_profile(profile)?;
-    let req_bytes = app
-        .generate_l2_lock_request(local_id)
-        .with_context(|| format!("Failed to generate L2 lock request for voucher '{local_id}'"))?;
+fn is_blocked_cli_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            let is_cgnat = o[0] == 100 && (o[1] & 0b1100_0000) == 64;
+            let is_doc = (o[0] == 192 && o[1] == 0 && o[2] == 2)
+                || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+                || (o[0] == 203 && o[1] == 0 && o[2] == 113);
+            let is_reserved_extra =
+                o[0] == 0 || (o[0] == 198 && (o[1] & 0xfe) == 18) || o[0] >= 240;
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || is_cgnat
+                || is_doc
+                || is_reserved_extra
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_blocked_cli_ip(std::net::IpAddr::V4(mapped));
+            }
+            let s = v6.segments();
+            // NAT64 (64:ff9b::/96, 64:ff9b:1::/48)
+            if (s[0] == 0x0064
+                && s[1] == 0xff9b
+                && s[2] == 0
+                && s[3] == 0
+                && s[4] == 0
+                && s[5] == 0)
+                || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001)
+            {
+                return true;
+            }
+            // IPv4-translated (::ffff:0:0:0/96) and deprecated IPv4-compatible (::/96)
+            if (s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0xffff && s[5] == 0)
+                || (s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0)
+            {
+                return true;
+            }
+            // 6to4 (2002::/16), Teredo (2001::/32), Benchmarking (2001:2::/48), ORCHID, Discard (100::/64), Doc (2001:db8::/32, 3fff::/20)
+            if s[0] == 0x2002
+                || (s[0] == 0x2001 && s[1] == 0)
+                || (s[0] == 0x2001 && s[1] == 2 && s[2] == 0)
+                || (s[0] == 0x2001 && (s[1] & 0xfff0) == 0x0010)
+                || (s[0] == 0x2001 && (s[1] & 0xfff0) == 0x0020)
+                || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0)
+                || (s[0] == 0x2001 && s[1] == 0x0db8)
+                || (s[0] & 0xfff0) == 0x3ff0
+            {
+                return true;
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                || (s[0] & 0xffc0) == 0xfec0
+        }
+    }
+}
 
-    let (http_status, resp_bytes) = {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .context("Failed to initialize tokio runtime for L2 sync")?;
-        rt.block_on(async {
-            let client = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(30))
-                .build()
-                .context("Failed to build HTTP client")?;
-            let res = client
-                .post(url)
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(req_bytes)
-                .send()
-                .await
-                .with_context(|| format!("Failed to send HTTP POST to '{url}'"))?;
-            let status = res.status().as_u16();
-            let bytes = res
-                .bytes()
-                .await
-                .with_context(|| format!("Failed to read response body from '{url}'"))?
-                .to_vec();
-            Ok::<(u16, Vec<u8>), anyhow::Error>((status, bytes))
-        })?
-    };
-
-    let outcome = app
-        .process_l2_response(local_id.to_string(), &resp_bytes, Some(&pwd))
-        .with_context(|| format!("Failed to process L2 response for voucher '{local_id}'"))?;
-
-    let result = SyncOutput {
-        local_instance_id: local_id.to_string(),
-        url: url.to_string(),
-        http_status,
-        outcome,
-    };
-
-    ctx.output(&result, |o| {
-        println!(
-            "Synchronized voucher '{}' with Layer-2 gateway at '{}':",
-            o.local_instance_id, o.url
+#[cfg(not(target_arch = "wasm32"))]
+fn validate_and_pin_cli_sync_url(
+    raw: &str,
+) -> Result<(String, Option<(String, std::net::SocketAddr)>)> {
+    use std::net::ToSocketAddrs;
+    let parsed = reqwest::Url::parse(raw.trim())
+        .map_err(|e| anyhow::anyhow!("Invalid Sync Lock server URL '{}': {}", raw, e))?;
+    if parsed.scheme() != "https" {
+        bail!("Sync Lock server URL must use HTTPS: '{}'", raw);
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        bail!(
+            "Sync Lock server URL must not contain credentials, query, or fragment: '{}'",
+            raw
         );
-        println!("  HTTP Status: {}", o.http_status);
-        match &o.outcome {
-            L2ProcessingOutcome::Found => println!("  Outcome: Found (locally confirmed)"),
-            L2ProcessingOutcome::Provisional => {
-                println!("  Outcome: Provisional (awaiting final quorum)");
+    }
+    let host_str = parsed
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("Missing host in Sync Lock URL '{}'", raw))?;
+    if host_str.ends_with('.') {
+        bail!(
+            "Sync Lock server host must not have a trailing dot: '{}'",
+            raw
+        );
+    }
+    let host_clean = host_str.trim_matches(|c| c == '[' || c == ']');
+    let lower = host_clean.to_ascii_lowercase();
+    if lower.is_empty()
+        || lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+    {
+        bail!("Blocked internal Sync Lock host '{}'", host_str);
+    }
+    if let Ok(ip) = host_clean.parse::<std::net::IpAddr>() {
+        if is_blocked_cli_ip(ip) {
+            bail!("Blocked private/loopback Sync Lock IP '{}'", ip);
+        }
+        return Ok((parsed.as_str().trim_end_matches('/').to_string(), None));
+    }
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let addrs: Vec<std::net::SocketAddr> = (host_clean, port)
+        .to_socket_addrs()
+        .map_err(|e| anyhow::anyhow!("DNS resolution failed for '{}': {}", host_clean, e))?
+        .collect();
+    if addrs.is_empty() || addrs.iter().any(|a| is_blocked_cli_ip(a.ip())) {
+        bail!(
+            "Blocked resolved IP address for Sync Lock host '{}'",
+            host_clean
+        );
+    }
+    Ok((
+        parsed.as_str().trim_end_matches('/').to_string(),
+        Some((host_clean.to_string(), addrs[0])),
+    ))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn sync_l2(ctx: &CliContext, profile: &str, local_id: &str) -> Result<()> {
+    use rand_core::RngCore;
+    let (mut app, _profile_info, pwd) = ctx.unlock_profile(profile)?;
+    let mut nonce = [0u8; 32];
+    rand_core::OsRng.fill_bytes(&mut nonce);
+
+    let intent = app
+        .prepare_l2_send_intent(local_id, l2_gateway::DEFAULT_LOCK_POW_BASE_BITS, Some(&pwd))
+        .with_context(|| format!("Failed to prepare Sync Lock intent for '{local_id}'"))?;
+    let reqs = app.build_intent_committee_requests(local_id, &nonce, &HashMap::new(), true)?;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    const MAX_L2_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+    let mut collected = Vec::new();
+    let mut competing = None;
+    let mut server_errors = Vec::new();
+    for (srv, batch_req) in reqs {
+        let (clean_base, pinned) = match validate_and_pin_cli_sync_url(&srv.write_url) {
+            Ok(v) => v,
+            Err(e) => {
+                server_errors.push(format!("{}: {e:#}", srv.write_url));
+                continue;
             }
-            L2ProcessingOutcome::Confirmed => {
-                println!("  Outcome: Confirmed (final live-state quorum verified)");
+        };
+        let mut client_builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(30));
+        if let Some((host, addr)) = pinned {
+            client_builder = client_builder.resolve(&host, addr);
+        }
+        let client = match client_builder.build() {
+            Ok(c) => c,
+            Err(e) => {
+                server_errors.push(format!("{}: {e:#}", srv.write_url));
+                continue;
             }
-            L2ProcessingOutcome::Quarantined { reason } => {
-                println!("  Outcome: Quarantined ({reason})");
+        };
+        let url = format!("{clean_base}?lock");
+        let resp_res: anyhow::Result<SyncLockBatchResponse> = rt.block_on(async {
+            let mut r = client.post(&url).json(&batch_req).send().await?;
+            let status = r.status();
+            if let Some(len) = r.content_length()
+                && len > MAX_L2_RESPONSE_BYTES as u64
+            {
+                bail!("Server {} response exceeds max size ({} bytes)", url, len);
             }
-            L2ProcessingOutcome::SyncRequired { sync_point } => {
-                println!("  Outcome: SyncRequired ({sync_point})");
+            let mut body = Vec::new();
+            while let Some(chunk) = r.chunk().await? {
+                if body.len().saturating_add(chunk.len()) > MAX_L2_RESPONSE_BYTES {
+                    bail!(
+                        "Server {} response body exceeds {} bytes",
+                        url,
+                        MAX_L2_RESPONSE_BYTES
+                    );
+                }
+                body.extend_from_slice(&chunk);
+            }
+            if !status.is_success() {
+                let text = String::from_utf8_lossy(&body);
+                bail!("Server {} returned HTTP {}: {}", url, status, text);
+            }
+            Ok(serde_json::from_slice(&body)?)
+        });
+        match resp_res {
+            Ok(resp) => {
+                collected.extend(resp.receipts);
+                if let Some(c) = resp.conflict {
+                    collected.push(c.receipt);
+                    if let Ok(entry) =
+                        human_money_core::humoco_proto::LockEntry::from_wire_hex(&c.competing_entry)
+                    {
+                        competing = Some(entry);
+                    }
+                }
+            }
+            Err(e) => {
+                server_errors.push(format!("{url}: {e:#}"));
             }
         }
-    })?;
+    }
+    if collected.is_empty() && competing.is_none() && !server_errors.is_empty() {
+        bail!(
+            "All L2 servers failed during sync: {}",
+            server_errors.join("; ")
+        );
+    }
 
+    let now_ms = human_money_core::services::utils::current_unix_timestamp_ms();
+    let (term, eq) = app.record_intent_server_receipts(
+        local_id,
+        &nonce,
+        &collected,
+        competing.as_ref(),
+        l2_gateway::DEFAULT_LOCK_POW_BASE_BITS,
+        now_ms,
+        Some(&pwd),
+    )?;
+    if let Some(ep) = eq {
+        bail!(
+            "Server equivocation detected during Sync: {:?}",
+            ep.verify()
+        );
+    }
+    let outcome = match term {
+        Some(human_money_core::models::l2_intent::IntentTerminalResolution::Conflicted {
+            observed_child,
+            ..
+        }) => L2ProcessingOutcome::Quarantined {
+            reason: format!("ConflictSeen: {observed_child}"),
+        },
+        Some(human_money_core::models::l2_intent::IntentTerminalResolution::Confirmed {
+            ..
+        }) => L2ProcessingOutcome::Confirmed {
+            quorum_certificates: Vec::new(),
+        },
+        _ => {
+            let trusted: Vec<_> = intent.manifest.servers.iter().map(|s| s.lock_pub).collect();
+            let voucher =
+                app.with_wallet(|w| w.get_voucher_instance(local_id).map(|v| v.voucher.clone()))?;
+            if let Some(v) = voucher {
+                let target_entry = intent.entries.last().ok_or_else(|| {
+                    anyhow::anyhow!("L2SendIntent for '{}' has no entries", local_id)
+                })?;
+                l2_gateway::evaluate_bundle_checkout(
+                    &v,
+                    &intent.manifest,
+                    &target_entry.slot,
+                    &target_entry.child_lock,
+                    &nonce,
+                    &collected,
+                    "",
+                    &trusted,
+                    &[],
+                )
+            } else {
+                L2ProcessingOutcome::Yellow {
+                    reason: "Voucher archived after spend; intent receipts updated".into(),
+                }
+            }
+        }
+    };
+    let _manifest: &AnchorManifest = &intent.manifest;
+    let out = SyncOutput {
+        local_instance_id: local_id.to_string(),
+        outcome,
+    };
+    ctx.output(&out, |o| {
+        println!(
+            "Sync Lock result for '{}': {:?}",
+            o.local_instance_id, o.outcome
+        )
+    })?;
     Ok(())
 }

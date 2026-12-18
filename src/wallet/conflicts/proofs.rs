@@ -10,13 +10,90 @@ use crate::models::profile::UserIdentity;
 use crate::services::conflict_manager;
 use crate::wallet::ProofOfDoubleSpendSummary;
 use crate::wallet::format_bff_name;
+use ed25519_dalek::VerifyingKey;
+
+pub(crate) enum EndorsementInsertOutcome {
+    Added,
+    ReplacedLowerPriority,
+    DuplicateIgnored,
+    CapacityFullIgnored,
+}
+
+fn parse_endorsement_ts_key(ts: &str) -> (i64, u32) {
+    chrono::DateTime::parse_from_rfc3339(ts)
+        .map(|dt| (dt.timestamp(), dt.timestamp_subsec_nanos()))
+        .unwrap_or((i64::MIN, 0))
+}
+
+/// Inserts a cryptographically verified endorsement into `resolutions` enforcing:
+/// - First-Seen-Immutable deduplication per decoded Ed25519 public key (`endorser_pk`)
+/// - `MAX_RESOLUTION_ENDORSEMENTS` capacity with `OwnIdentity (2) > Trusted (1) > Unknown (0)` eviction
+pub(crate) fn insert_verified_endorsement(
+    resolutions: &mut Vec<ResolutionEndorsement>,
+    endorsement: ResolutionEndorsement,
+    endorser_pk: VerifyingKey,
+    own_pk: Option<VerifyingKey>,
+    is_trusted: &dyn Fn(&str) -> bool,
+) -> EndorsementInsertOutcome {
+    let new_pk_bytes = endorser_pk.to_bytes();
+
+    if resolutions.iter().any(|existing| {
+        crate::services::crypto::get_pubkey_from_user_id(&existing.endorser_id)
+            .ok()
+            .map(|pk| pk.to_bytes())
+            == Some(new_pk_bytes)
+    }) {
+        return EndorsementInsertOutcome::DuplicateIgnored;
+    }
+
+    if resolutions.len() < conflict_manager::MAX_RESOLUTION_ENDORSEMENTS {
+        resolutions.push(endorsement);
+        return EndorsementInsertOutcome::Added;
+    }
+
+    let own_pk_bytes = own_pk.map(|pk| pk.to_bytes());
+    let priority_of = |did: &str, pk_bytes: Option<[u8; 32]>| -> u8 {
+        if own_pk_bytes.is_some() && pk_bytes == own_pk_bytes {
+            2
+        } else if is_trusted(did) {
+            1
+        } else {
+            0
+        }
+    };
+
+    let new_prio = priority_of(&endorsement.endorser_id, Some(new_pk_bytes));
+    let min_entry = resolutions.iter().enumerate().min_by_key(|(_, existing)| {
+        let existing_pk_bytes =
+            crate::services::crypto::get_pubkey_from_user_id(&existing.endorser_id)
+                .ok()
+                .map(|pk| pk.to_bytes());
+        (
+            priority_of(&existing.endorser_id, existing_pk_bytes),
+            parse_endorsement_ts_key(&existing.resolution_timestamp),
+            std::cmp::Reverse(existing.endorsement_id.as_str()),
+        )
+    });
+
+    if let Some((min_idx, existing)) = min_entry {
+        let min_pk_bytes = crate::services::crypto::get_pubkey_from_user_id(&existing.endorser_id)
+            .ok()
+            .map(|pk| pk.to_bytes());
+        let min_prio = priority_of(&existing.endorser_id, min_pk_bytes);
+        if new_prio > min_prio {
+            resolutions[min_idx] = endorsement;
+            return EndorsementInsertOutcome::ReplacedLowerPriority;
+        }
+    }
+
+    EndorsementInsertOutcome::CapacityFullIgnored
+}
 
 impl Wallet {
     /// Returns a list of summaries of all known double-spend conflicts.
     ///
     /// This method iterates through the `proof_store` and creates a simplified
     /// `ProofOfDoubleSpendSummary` for each `ProofStoreEntry`.
-    /// The status (`is_resolved`, `has_l2_verdict`) is determined dynamically.
     pub fn list_conflicts(&self) -> Vec<ProofOfDoubleSpendSummary> {
         self.proof_store
             .proofs
@@ -28,9 +105,8 @@ impl Wallet {
                     offender_id: proof.offender_id.clone(),
                     fork_point_prev_hash: proof.fork_point_prev_hash.clone(),
                     report_timestamp: proof.report_timestamp.clone(),
-                    is_resolved: proof.resolutions.as_ref().is_some_and(|v| !v.is_empty()),
-                    has_l2_verdict: proof.layer2_verdict.is_some(),
                     local_override: entry.local_override,
+                    endorsement_count: proof.resolutions.as_ref().map_or(0, Vec::len),
                     local_note: entry.local_note.clone(),
                     conflict_role: entry.conflict_role,
                     affected_voucher_name: proof.affected_voucher_name.clone(),
@@ -77,82 +153,56 @@ impl Wallet {
         let instance = self.voucher_store.vouchers.get(local_id)?;
         let voucher_txs = &instance.voucher.transactions;
 
-        for entry in self.proof_store.proofs.values() {
-            let proof = &entry.proof;
+        let mut entries: Vec<_> = self.proof_store.proofs.values().collect();
+        entries.sort_by(|a, b| a.proof.proof_id.cmp(&b.proof.proof_id));
 
-            // Match 1: Direct transaction ID match (Checks all transactions in the voucher)
-            let has_tx_match = proof
+        // Match 1: Direct transaction ID match (Checks all non-empty transaction IDs in the voucher)
+        for entry in &entries {
+            let proof = &entry.proof;
+            if proof
                 .conflicting_transactions
                 .iter()
-                .any(|tx| voucher_txs.iter().any(|vtx| vtx.t_id == tx.t_id));
-            if has_tx_match {
+                .filter(|tx| !tx.t_id.is_empty())
+                .any(|tx| voucher_txs.iter().any(|vtx| vtx.t_id == tx.t_id))
+            {
                 log::info!("  ✅ Match 1 (t_id) found!");
                 return Some(proof.proof_id.to_string());
             }
+        }
 
-            // Match 2: DS-Tag match (Very robust)
+        // Match 2: DS-Tag match (Very robust)
+        for entry in &entries {
+            let proof = &entry.proof;
             let proof_ds_tags: Vec<&str> = proof
                 .conflicting_transactions
                 .iter()
-                .filter_map(|tx| tx.trap_data.as_ref().map(|td| td.ds_tag.as_str()))
+                .filter_map(|tx| {
+                    tx.trap_data
+                        .as_ref()
+                        .map(|td| td.ds_tag.as_str())
+                        .filter(|tag| !tag.is_empty())
+                })
                 .collect();
-            let has_ds_tag_match = voucher_txs.iter().any(|vtx| {
+            if voucher_txs.iter().any(|vtx| {
                 vtx.trap_data
                     .as_ref()
-                    .map(|td| proof_ds_tags.contains(&td.ds_tag.as_str()))
-                    .unwrap_or(false)
-            });
-            if has_ds_tag_match {
+                    .is_some_and(|td| proof_ds_tags.contains(&td.ds_tag.as_str()))
+            }) {
                 log::info!("  ✅ Match 2 (ds_tag) found!");
                 return Some(proof.proof_id.to_string());
             }
+        }
 
-            // Match 3: Deep Fork Point match (Scans entire chain)
-            let has_deep_fork_match = voucher_txs.iter().any(|vtx| {
-                vtx.prev_hash == proof.fork_point_prev_hash
-                    || vtx.t_id == proof.fork_point_prev_hash
-            });
-            let has_any_history_match = voucher_txs
-                .iter()
-                .any(|vtx| vtx.prev_hash == proof.fork_point_prev_hash);
-            if has_deep_fork_match || has_any_history_match {
+        // Match 3: Deep Fork Point match (Scans entire chain)
+        for entry in &entries {
+            let proof = &entry.proof;
+            if !proof.fork_point_prev_hash.is_empty()
+                && voucher_txs.iter().any(|vtx| {
+                    vtx.prev_hash == proof.fork_point_prev_hash
+                        || vtx.t_id == proof.fork_point_prev_hash
+                })
+            {
                 log::info!("  ✅ Match 3 (fork_point) found!");
-                return Some(proof.proof_id.to_string());
-            }
-
-            // Match 4: Fork-point & DS-Tag linkage (restricted - not blind offender match)
-            // Only match if the proof's fork point prev_hash is in the voucher's
-            // transaction prev_hashes, OR the ds_tag matches between proof and voucher.
-            let fork_point_match = voucher_txs
-                .iter()
-                .any(|vtx| vtx.prev_hash == proof.fork_point_prev_hash);
-            let ds_tag_match = voucher_txs.iter().any(|vtx| {
-                vtx.trap_data
-                    .as_ref()
-                    .map(|td| {
-                        let proof_ds_tags: Vec<&str> = proof
-                            .conflicting_transactions
-                            .iter()
-                            .filter_map(|tx| tx.trap_data.as_ref().map(|td| td.ds_tag.as_str()))
-                            .collect();
-                        proof_ds_tags.contains(&td.ds_tag.as_str())
-                    })
-                    .unwrap_or(false)
-            });
-            let has_fork_point_or_ds_tag_match = fork_point_match || ds_tag_match;
-            if has_fork_point_or_ds_tag_match {
-                log::info!("  ✅ Match 4 (fork-point/ds_tag) found!");
-                return Some(proof.proof_id.to_string());
-            }
-
-            // Match 5: Recipient match (Targeted at the victim)
-            let voucher_last_recipient = voucher_txs.last().map(|tx| tx.recipient_id.as_str());
-            let has_recipient_match = proof
-                .conflicting_transactions
-                .iter()
-                .any(|tx| voucher_last_recipient == Some(tx.recipient_id.as_str()));
-            if has_recipient_match {
-                log::info!("  ✅ Match 5 (recipient_id) found!");
                 return Some(proof.proof_id.to_string());
             }
         }
@@ -171,21 +221,35 @@ impl Wallet {
     /// signed object which can then be transmitted to other parties.
     ///
     /// # Arguments
-    /// * `identity` - The identity of the wallet owner (the victim) signing the resolution.
+    /// * `identity` - The identity of the wallet owner confirming the resolution.
     /// * `proof_id` - The ID of the conflict being resolved.
-    /// * `notes` - An optional human-readable note.
+    /// * `notes` - An optional human-readable note (max 512 UTF-8 bytes).
     pub fn create_resolution_endorsement(
         &self,
         identity: &UserIdentity,
         proof_id: &str,
         notes: Option<String>,
     ) -> Result<ResolutionEndorsement, VoucherCoreError> {
-        // Ensure that the proof exists before creating an endorsement.
-        if !self.proof_store.proofs.contains_key(proof_id) {
-            return Err(crate::Error::Wallet(
-                crate::error::WalletError::ProofNotFound {
-                    proof_id: proof_id.to_string(),
-                },
+        let entry = self.proof_store.proofs.get(proof_id).ok_or_else(|| {
+            crate::Error::Wallet(crate::error::WalletError::ProofNotFound {
+                proof_id: proof_id.to_string(),
+            })
+        })?;
+        let is_offender =
+            crate::services::crypto::get_pubkey_from_user_id(&entry.proof.offender_id).ok()
+                == Some(identity.public_key)
+                || entry
+                    .proof
+                    .suspected_identity
+                    .as_deref()
+                    .and_then(|s| crate::services::crypto::get_pubkey_from_user_id(s).ok())
+                    == Some(identity.public_key);
+        if is_offender {
+            return Err(VoucherCoreError::Validation(
+                crate::error::ValidationError::SecurityViolation(
+                    "Cannot add endorsement: offender cannot endorse their own conflict resolution"
+                        .to_string(),
+                ),
             ));
         }
         conflict_manager::create_and_sign_resolution_endorsement(proof_id, identity, notes)
@@ -193,87 +257,38 @@ impl Wallet {
 
     /// Adds an (externally received) resolution endorsement to an existing conflict proof.
     ///
-    /// # Security (HMSEC-SA06-12)
-    /// The endorsement's `victim_signature` MUST verify over `endorsement_id`
-    /// with the permanent identity key referenced by `victim_id` before the
-    /// endorsement is accepted. Without this gate anyone holding a proof ID
-    /// could attach a self-signed endorsement while CLAIMING a real victim
-    /// identity, flipping `check_reputation` from `KnownOffender` to
-    /// `Resolved` (network-wide reputation laundering through unverified
-    /// signatures).
-    ///
-    /// # Security (HMSEC-SA04: endorsement replay / cross-proof attachment)
-    /// The `endorsement_id` MUST equal the canonical content hash of the
-    /// endorsement's own fields (`proof_id`, `victim_id`,
-    /// `resolution_timestamp`, `notes`). Without this integrity gate a
-    /// validly signed endorsement minted for one conflict could be replayed
-    /// verbatim onto a DIFFERENT proof (cross-proof attachment), since the
-    /// signature only binds `endorsement_id` itself and never re-derives it.
+    /// Enforces integrity (`endorsement_id`, `notes <= 512` bytes, RFC3339 timestamp, Ed25519
+    /// signature), proof linkage, non-self-forgiveness, 1 endorsement per `endorser_pk`
+    /// (First-Seen-Immutable), and `MAX_RESOLUTION_ENDORSEMENTS` capacity.
+    /// Note: Endorsements are advisory WoT evidence only and NEVER flip `KnownOffender`
+    /// to `Resolved` without explicit `local_override`.
     pub fn add_resolution_endorsement(
         &mut self,
         endorsement: ResolutionEndorsement,
     ) -> Result<(), VoucherCoreError> {
-        // --- Content-hash gate: endorsement_id MUST be the canonical hash of the
-        // endorsement's own content fields (proof_id, victim_id,
-        // resolution_timestamp, notes). Without this gate a validly signed
-        // endorsement minted for one conflict can be replayed verbatim onto a
-        // different proof (cross-proof attachment), since the signature only binds
-        // endorsement_id itself.
-        let expected_endorsement_id = crate::services::crypto::get_hash(
-            crate::services::utils::to_canonical_json(&serde_json::json!({
-                "proof_id": endorsement.proof_id,
-                "victim_id": endorsement.victim_id,
-                "resolution_timestamp": endorsement.resolution_timestamp,
-                "notes": endorsement.notes,
-            }))?,
-        );
-        if endorsement.endorsement_id != expected_endorsement_id {
-            return Err(crate::Error::Wallet(crate::error::WalletError::InvariantViolation { message: 
-                "Cannot add endorsement: endorsement_id does not match canonical hash of endorsement fields".to_string(),
-             }));
-        }
+        self.add_resolution_endorsement_with_priority(endorsement, |_| false)
+            .map(|_| ())
+    }
 
-        // --- Signature gate: victim_signature over endorsement_id ---
-        let victim_pk = crate::services::crypto::get_pubkey_from_user_id(&endorsement.victim_id)
-            .map_err(|_| {
-                crate::Error::Wallet(crate::error::WalletError::InvariantViolation {
-                    message: format!(
-                        "Cannot add endorsement: victim_id '{}' is not a resolvable DID identity.",
-                        endorsement.victim_id
-                    ),
-                })
-            })?;
-        let sig_bytes = bs58::decode(&endorsement.victim_signature)
-            .into_vec()
-            .map_err(|e| {
-                crate::Error::Wallet(crate::error::WalletError::InvariantViolation {
-                    message: format!(
-                        "Cannot add endorsement: invalid victim_signature encoding: {}",
-                        e
-                    ),
-                })
-            })?;
-        let signature = ed25519_dalek::Signature::from_bytes(
-            sig_bytes.as_slice().try_into().map_err(|_| {
-                crate::Error::Wallet(crate::error::WalletError::InvariantViolation {
-                    message: "Cannot add endorsement: invalid victim_signature length.".to_string(),
-                })
-            })?,
-        );
-        if !crate::services::crypto::verify_ed25519(
-            &victim_pk,
-            endorsement.endorsement_id.as_bytes(),
-            &signature,
-        ) {
-            return Err(crate::Error::Wallet(
-                crate::error::WalletError::InvariantViolation {
-                    message: "Cannot add endorsement: victim_signature does not verify over \
-                 endorsement_id for the claimed victim identity."
-                        .to_string(),
-                },
-            ));
-        }
+    /// Adds a verified resolution endorsement using `is_trusted` for Sybil-resistant
+    /// priority eviction (`OwnIdentity > Trusted > Unknown`) when the proof already
+    /// holds `MAX_RESOLUTION_ENDORSEMENTS` entries.
+    ///
+    /// Returns `Ok(true)` if inserted or replacing a lower-priority entry, `Ok(false)` if
+    /// ignored because an endorsement from the same public key is already present, or `Err`
+    /// if validation failed or capacity is full with equal/higher priority entries.
+    pub fn add_resolution_endorsement_with_priority<F>(
+        &mut self,
+        endorsement: ResolutionEndorsement,
+        is_trusted: F,
+    ) -> Result<bool, VoucherCoreError>
+    where
+        F: Fn(&str) -> bool,
+    {
+        // Verify content hash, field bounds, and endorser signature before looking up state.
+        let endorser_pk = conflict_manager::verify_resolution_endorsement_integrity(&endorsement)?;
 
+        let own_pk = crate::services::crypto::get_pubkey_from_user_id(&self.profile.user_id).ok();
         let entry = self
             .proof_store
             .proofs
@@ -284,41 +299,30 @@ impl Wallet {
                 })
             })?;
 
-        // SECURITY (AUDIT-01-V051-02): Offender cannot self-forgive
-        if crate::services::crypto::get_pubkey_from_user_id(&entry.proof.offender_id).ok().as_ref() == Some(&victim_pk) {
-            return Err(VoucherCoreError::Validation(crate::error::ValidationError::SecurityViolation(
-                "Cannot add endorsement: offender cannot endorse their own conflict resolution".to_string(),
-            )));
-        }
-
-        // SECURITY (AUDIT-01-V051-02): Victim must match at least one recipient of the conflicting transactions
-        let mut did_recipients_found = false;
-        let mut matched_recipient = false;
-
-        for tx in &entry.proof.conflicting_transactions {
-            if let Ok(tx_recipient_pk) = crate::services::crypto::get_pubkey_from_user_id(&tx.recipient_id) {
-                did_recipients_found = true;
-                if tx_recipient_pk == victim_pk {
-                    matched_recipient = true;
-                    break;
-                }
-            }
-        }
-
-        if did_recipients_found && !matched_recipient {
-            return Err(VoucherCoreError::Validation(crate::error::ValidationError::SecurityViolation(
-                "Cannot add endorsement: victim_id does not match any recipient in conflicting_transactions".to_string(),
-            )));
-        }
+        conflict_manager::verify_resolution_endorsement_authorization(
+            &entry.proof,
+            &endorsement,
+            &endorser_pk,
+        )?;
 
         let resolutions = entry.proof.resolutions.get_or_insert_with(Vec::new);
-        if !resolutions
-            .iter()
-            .any(|e| e.endorsement_id == endorsement.endorsement_id)
-        {
-            resolutions.push(endorsement);
+        match insert_verified_endorsement(
+            resolutions,
+            endorsement,
+            endorser_pk,
+            own_pk,
+            &is_trusted,
+        ) {
+            EndorsementInsertOutcome::Added | EndorsementInsertOutcome::ReplacedLowerPriority => {
+                Ok(true)
+            }
+            EndorsementInsertOutcome::DuplicateIgnored => Ok(false),
+            EndorsementInsertOutcome::CapacityFullIgnored => Err(VoucherCoreError::Wallet(
+                crate::error::WalletError::EndorsementError {
+                    reason: "Resolution endorsement capacity reached for this proof".to_string(),
+                },
+            )),
         }
-        Ok(())
     }
 
     /// Sets the local override for a conflict.

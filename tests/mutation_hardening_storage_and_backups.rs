@@ -6,7 +6,7 @@
 //! - WalletTransaction::recover active fork lock preservation (preventing restoration of unlocked seals)
 //! - WalletTransaction::recover idempotent commit marker verification (generation and path consistency)
 
-use base64::{engine::general_purpose::STANDARD, Engine};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use human_money_core::{
     app_service::AppService,
     models::{
@@ -16,16 +16,14 @@ use human_money_core::{
     services::{crypto, mnemonic::MnemonicLanguage},
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::{
-    collections::BTreeMap,
-    fs,
-    path::Path,
-};
+use std::{collections::BTreeMap, fs, path::Path};
 use tempfile::tempdir;
 
 const PASSWORD: &str = "hardening-test-password-123";
-const PHRASE_ALICE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
-const PHRASE_BOB: &str = "legal winner thank year wave sausage worth useful legal winner thank yellow";
+const PHRASE_ALICE: &str =
+    "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+const PHRASE_BOB: &str =
+    "legal winner thank year wave sausage worth useful legal winner thank yellow";
 
 mod base64_serde {
     use super::*;
@@ -106,15 +104,20 @@ fn extract_master_key(wallet_path: &Path, password: &str) -> [u8; 32] {
     master.try_into().expect("32 byte key")
 }
 
-fn write_journal(
-    wallet_path: &Path,
-    master_key: &[u8; 32],
-    key_profile: &[u8],
-    undo: &Undo,
-) {
+fn derive_file_subkey(master_key: &[u8; 32], rel_path: &str) -> [u8; 32] {
+    let mut subkey = [0u8; 32];
+    let info = format!("HMC_FILE_KEY_V1:{}", rel_path.replace('\\', "/"));
+    hkdf::Hkdf::<sha2::Sha256>::new(None, master_key)
+        .expand(info.as_bytes(), &mut subkey)
+        .expect("32 bytes is valid HKDF output length");
+    subkey
+}
+
+fn write_journal(wallet_path: &Path, master_key: &[u8; 32], key_profile: &[u8], undo: &Undo) {
     let plain = serde_json::to_vec(undo).expect("encode undo");
+    let journal_key = derive_file_subkey(master_key, ".wallet.undo.enc");
     let encrypted_store_payload =
-        crypto::encrypt_data(master_key, &plain).expect("encrypt undo payload");
+        crypto::encrypt_data(&journal_key, &plain).expect("encrypt undo payload");
     let envelope = Envelope {
         key_profile: key_profile.to_vec(),
         encrypted_store_payload,
@@ -125,8 +128,9 @@ fn write_journal(
 
 fn write_commit(wallet_path: &Path, master_key: &[u8; 32], commit: &Commit) {
     let plain = serde_json::to_vec(commit).expect("encode commit");
+    let commit_key = derive_file_subkey(master_key, ".wallet.commit.enc");
     let encrypted_store_payload =
-        crypto::encrypt_data(master_key, &plain).expect("encrypt commit payload");
+        crypto::encrypt_data(&commit_key, &plain).expect("encrypt commit payload");
     let container = EncryptedStorageContainer {
         encrypted_store_payload,
     };
@@ -178,6 +182,7 @@ fn test_inspect_backup_sync_state_strictly_matches_unlocked_user() {
         PASSWORD,
         MnemonicLanguage::English,
         "dev-a".into(),
+        true,
     )
     .expect("create alice");
 
@@ -214,6 +219,7 @@ fn test_inspect_backup_sync_state_strictly_matches_unlocked_user() {
             PASSWORD,
             MnemonicLanguage::English,
             "dev-b".into(),
+            true,
         )
         .expect("create bob");
 
@@ -263,6 +269,7 @@ fn test_wallet_transaction_validate_header_field_boundaries() {
         PASSWORD,
         MnemonicLanguage::English,
         "dev-1".into(),
+        true,
     )
     .expect("create profile");
 
@@ -439,6 +446,7 @@ fn test_wallet_transaction_validate_file_entry_bounds_and_paths() {
         PASSWORD,
         MnemonicLanguage::English,
         "dev-1".into(),
+        true,
     )
     .expect("create profile");
 
@@ -455,7 +463,10 @@ fn test_wallet_transaction_validate_file_entry_bounds_and_paths() {
     {
         let mut files = BTreeMap::new();
         files.insert("profile.enc".to_string(), SavedFile(key_profile.clone()));
-        files.insert("malicious_shell.sh".to_string(), SavedFile(b"#!/bin/sh".to_vec()));
+        files.insert(
+            "malicious_shell.sh".to_string(),
+            SavedFile(b"#!/bin/sh".to_vec()),
+        );
         let undo = Undo {
             version: 1,
             wallet_path: canonical_path.clone(),
@@ -591,6 +602,7 @@ fn test_wallet_transaction_recover_refuses_restoring_unlocked_seal_over_active_f
         PASSWORD,
         MnemonicLanguage::English,
         "dev-1".into(),
+        true,
     )
     .expect("create profile");
 
@@ -610,20 +622,21 @@ fn test_wallet_transaction_recover_refuses_restoring_unlocked_seal_over_active_f
         #[serde(with = "base64_serde")]
         encrypted_store_payload: Vec<u8>,
     }
+    let seal_key = derive_file_subkey(&master_key, "seal.enc");
     let seal_container: LocalSealContainer =
         serde_json::from_slice(&unlocked_seal_bytes).expect("parse seal container");
     let decrypted_seal_bytes =
-        crypto::decrypt_data(&master_key, &seal_container.encrypted_store_payload)
+        crypto::decrypt_data(&seal_key, &seal_container.encrypted_store_payload)
             .expect("decrypt seal");
     let mut seal_record: serde_json::Value =
         serde_json::from_slice(&decrypted_seal_bytes).expect("parse seal record json");
-    assert_eq!(seal_record["is_locked_due_to_fork"], false);
+    assert!(seal_record["lock_reason"].is_null());
 
     // Mark locked
-    seal_record["is_locked_due_to_fork"] = serde_json::Value::Bool(true);
+    seal_record["lock_reason"] = serde_json::json!("ForkDetected");
     let locked_seal_plain = serde_json::to_vec(&seal_record).expect("encode locked seal");
     let locked_seal_enc =
-        crypto::encrypt_data(&master_key, &locked_seal_plain).expect("encrypt locked seal");
+        crypto::encrypt_data(&seal_key, &locked_seal_plain).expect("encrypt locked seal");
     let new_seal_container = LocalSealContainer {
         encrypted_store_payload: locked_seal_enc,
     };
@@ -670,11 +683,10 @@ fn test_wallet_transaction_recover_refuses_restoring_unlocked_seal_over_active_f
     let disk_container: LocalSealContainer =
         serde_json::from_slice(&current_seal_disk).expect("parse disk container");
     let disk_seal_plain =
-        crypto::decrypt_data(&master_key, &disk_container.encrypted_store_payload)
-            .expect("decrypt");
+        crypto::decrypt_data(&seal_key, &disk_container.encrypted_store_payload).expect("decrypt");
     let disk_seal_val: serde_json::Value = serde_json::from_slice(&disk_seal_plain).unwrap();
     assert_eq!(
-        disk_seal_val["is_locked_due_to_fork"], true,
+        disk_seal_val["lock_reason"], "ForkDetected",
         "Fork lock must remain active and not be wiped"
     );
 }
@@ -694,6 +706,7 @@ fn test_wallet_transaction_recover_idempotent_commit_invariants() {
         PASSWORD,
         MnemonicLanguage::English,
         "dev-1".into(),
+        true,
     )
     .expect("create profile");
 

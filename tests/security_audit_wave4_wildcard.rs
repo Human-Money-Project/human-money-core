@@ -18,20 +18,24 @@
 
 use std::collections::HashMap;
 
+use human_money_core::NewVoucherData;
 use human_money_core::app_service::{AppService, ProfileInfo};
 use human_money_core::models::profile::PublicProfile;
-use human_money_core::models::secure_container::{ContainerConfig, PayloadType, PrivacyMode, SecureContainer};
+use human_money_core::models::secure_container::{
+    ContainerConfig, PayloadType, PrivacyMode, SecureContainer,
+};
 use human_money_core::models::signature::DetachedSignature;
-use human_money_core::models::voucher::{Transaction, TrapData, ValueDefinition, Voucher, VoucherSignature};
+use human_money_core::models::voucher::{
+    Transaction, TrapData, ValueDefinition, Voucher, VoucherSignature,
+};
 use human_money_core::services::crypto::{
     derive_ephemeral_key_pair, get_hash, get_prefix_from_user_id,
 };
 use human_money_core::services::mnemonic::MnemonicLanguage;
 use human_money_core::services::utils::to_canonical_json;
-use human_money_core::NewVoucherData;
 use human_money_core::test_utils::{
-    create_voucher_for_manipulation, generate_signed_standard_toml, resign_transaction_ext,
-    setup_service_with_profile, ACTORS, FREETALER_STANDARD,
+    ACTORS, FREETALER_STANDARD, create_voucher_for_manipulation, generate_signed_standard_toml,
+    resign_transaction_ext, setup_service_with_profile,
 };
 use human_money_core::wallet::instance::VoucherStatus;
 use human_money_core::wallet::{MultiTransferRequest, SourceTransfer};
@@ -81,8 +85,17 @@ fn attacker_minted_voucher(attacker: &UserIdentity) -> Voucher {
 
 /// Attacker wraps an arbitrary voucher as a VoucherForSigning request
 /// addressed to the victim (the exact transport used by the real workflow).
-fn wrap_voucher_for_signing(attacker: &UserIdentity, victim_did: &str, voucher: &Voucher) -> Vec<u8> {
-    let payload = to_canonical_json(voucher).expect("canonical json of voucher");
+fn wrap_voucher_for_signing(
+    attacker: &UserIdentity,
+    victim_did: &str,
+    voucher: &Voucher,
+) -> Vec<u8> {
+    let bundle = human_money_core::SigningRequestBundle {
+        voucher: voucher.clone(),
+        anchor_manifest: None,
+        anchor_delegations_json: None,
+    };
+    let payload = to_canonical_json(&bundle).expect("canonical json of signing request bundle");
     let container = SecureContainer::seal(
         attacker,
         &ContainerConfig::TargetDid(victim_did.to_string(), PrivacyMode::TrialDecryption),
@@ -106,7 +119,10 @@ fn endorse_via_signing_workflow(
     let preview = service_victim
         .open_voucher_signing_request(&bytes, None)
         .expect("signing request must open for preview");
-    assert_eq!(preview.voucher_id, voucher.voucher_id, "preview mismatch");
+    assert_eq!(
+        preview.voucher.voucher_id, voucher.voucher_id,
+        "preview mismatch"
+    );
 
     let response = service_victim.create_detached_signature_response_bundle(
         voucher,
@@ -126,7 +142,10 @@ fn endorse_via_signing_workflow(
 }
 
 /// Finds the wallet instance carrying the given global voucher id.
-fn find_instance_by_voucher_id<'a>(service: &'a AppService, voucher_id: &str) -> &'a VoucherInstance {
+fn find_instance_by_voucher_id<'a>(
+    service: &'a AppService,
+    voucher_id: &str,
+) -> &'a VoucherInstance {
     service
         .get_wallet_for_test()
         .expect("wallet must be unlocked for instance lookup")
@@ -197,7 +216,9 @@ fn w4_wc_001_poisoned_endorsed_voucher_must_not_brick_login() {
         setup_service_with_profile(dir.path(), &ACTORS.bob, "W4-WC001-Victim", PASSWORD);
     // NOTE: containers must address the PERSISTED profile identity
     // (production KDF), not a possibly fast-derived actor identity.
-    let victim_did = service.with_wallet(|w| w.get_user_id().to_string()).expect("victim user id");
+    let victim_did = service
+        .with_wallet(|w| w.get_user_id().to_string())
+        .expect("victim user id");
 
     let mut hostile = attacker_minted_voucher(&ACTORS.alice.identity);
     hostile.valid_until = "not-a-date".to_string();
@@ -216,7 +237,12 @@ fn w4_wc_001_poisoned_endorsed_voucher_must_not_brick_login() {
     let mut relaunched = AppService::new(dir.path()).expect("fresh AppService");
 
     // SECURE INVARIANT: a stored Endorsed voucher must never brick login.
-    let login = relaunched.login(&profile.folder_name, PASSWORD, false, INSTANCE_ID.to_string());
+    let login = relaunched.login(
+        &profile.folder_name,
+        PASSWORD,
+        false,
+        INSTANCE_ID.to_string(),
+    );
     assert!(
         login.is_ok(),
         "AUDIT-W4-WC-001 VIOLATION: a single unvalidated Endorsed voucher \
@@ -235,7 +261,9 @@ fn w4_wc_001_poisoned_endorsed_voucher_must_not_brick_mnemonic_recovery() {
     let dir = tempdir().expect("tempdir");
     let (mut service, profile) =
         setup_service_with_profile(dir.path(), &ACTORS.alice, "W4-WC001-Recover", PASSWORD);
-    let victim_did = service.with_wallet(|w| w.get_user_id().to_string()).expect("victim user id");
+    let victim_did = service
+        .with_wallet(|w| w.get_user_id().to_string())
+        .expect("victim user id");
 
     let mut hostile = attacker_minted_voucher(&ACTORS.bob.identity);
     hostile.valid_until = "not-a-date".to_string();
@@ -324,7 +352,9 @@ fn w4_wc_002_endorsed_voucher_must_not_pollute_own_fingerprints_at_load_rebuild(
     let dir = tempdir().expect("tempdir");
     let (mut service, profile) =
         setup_service_with_profile(dir.path(), &ACTORS.victim, "W4-WC002-Victim", PASSWORD);
-    let victim_did = service.with_wallet(|w| w.get_user_id().to_string()).expect("victim user id");
+    let victim_did = service
+        .with_wallet(|w| w.get_user_id().to_string())
+        .expect("victim user id");
 
     let attacker = &ACTORS.charlie.identity;
 
@@ -354,7 +384,7 @@ fn w4_wc_002_endorsed_voucher_must_not_pollute_own_fingerprints_at_load_rebuild(
             trap_s: bs58::encode([10u8; 32]).into_string(),
         }),
         layer2_signature: None,
-        deletable_at: Some(hostile.valid_until.clone()),
+        deletable_at: None,
     };
     // Honestly (re-)signed over canonical bytes incl. the hostile claim.
     let signed_tx2 = resign_transaction_ext(tx2, &attacker.signing_key, "", Some(&eph_key));
@@ -366,7 +396,10 @@ fn w4_wc_002_endorsed_voucher_must_not_pollute_own_fingerprints_at_load_rebuild(
     {
         let wallet = service.get_wallet_for_test().expect("unlocked");
         assert!(
-            !wallet.own_fingerprints.history.contains_key(ATTACKER_DS_TAG_002),
+            !wallet
+                .own_fingerprints
+                .history
+                .contains_key(ATTACKER_DS_TAG_002),
             "control violated: Endorsed voucher polluted own history already \
              before reload — isolate divergence to the load-time rebuild"
         );
@@ -375,7 +408,12 @@ fn w4_wc_002_endorsed_voucher_must_not_pollute_own_fingerprints_at_load_rebuild(
     // Trigger load-time rebuild via logout/login cycle.
     service.logout();
     service
-        .login(&profile.folder_name, PASSWORD, false, INSTANCE_ID.to_string())
+        .login(
+            &profile.folder_name,
+            PASSWORD,
+            false,
+            INSTANCE_ID.to_string(),
+        )
         .expect("login itself must succeed for well-formed voucher");
 
     // SECURE INVARIANT: Endorsed vouchers must not contribute to
@@ -448,17 +486,13 @@ fn w4_wc_002_endorsed_voucher_must_not_pollute_own_fingerprints_at_load_rebuild(
 // =============================================================================
 fn stage1_store_phantom_as_endorsed(
     t_time_override: Option<&str>,
-) -> (
-    AppService,
-    ProfileInfo,
-    tempfile::TempDir,
-    Voucher,
-    String,
-) {
+) -> (AppService, ProfileInfo, tempfile::TempDir, Voucher, String) {
     let dir = tempdir().expect("tempdir");
     let (mut service, profile) =
         setup_service_with_profile(dir.path(), &ACTORS.david, "W4-WC003-Victim", PASSWORD);
-    let victim_did = service.with_wallet(|w| w.get_user_id().to_string()).expect("victim user id");
+    let victim_did = service
+        .with_wallet(|w| w.get_user_id().to_string())
+        .expect("victim user id");
 
     // Colluding attackers with DISTINCT identities: bob mints the voucher,
     // alice later supplies the detached signature (identical identities would
@@ -505,12 +539,7 @@ fn stage2_attach_attacker_signature_raw(
     });
     let init_t_id = &phantom.transactions[0].t_id;
     let signed_sig = sig_data
-        .complete_and_sign(
-            attacker,
-            None,
-            &phantom.voucher_id,
-            init_t_id,
-        )
+        .complete_and_sign(attacker, None, &phantom.voucher_id, init_t_id)
         .expect("honest detached signature creation");
 
     let payload = to_canonical_json(&signed_sig).expect("canonical signature json");
@@ -523,18 +552,16 @@ fn stage2_attach_attacker_signature_raw(
     .expect("detached signature container");
     let bytes = serde_json::to_vec(&container).expect("serialize container");
 
-    service.process_and_attach_signature(
-        &bytes,
-        &generate_signed_standard_toml(FREETALER_TOML_PATH),
-        None,
-        Some(PASSWORD),
-    )
+    let standards_map = HashMap::from([(
+        FREETALER_STANDARD.0.immutable.identity.uuid.clone(),
+        generate_signed_standard_toml(FREETALER_TOML_PATH),
+    )]);
+    service.process_and_attach_signature(&bytes, &standards_map, None, Some(PASSWORD))
 }
 
 #[test]
 fn w4_wc_003_attach_must_not_activate_never_received_voucher() {
-    let (mut service, _profile, _dir, phantom, victim_did) =
-        stage1_store_phantom_as_endorsed(None);
+    let (mut service, _profile, _dir, phantom, victim_did) = stage1_store_phantom_as_endorsed(None);
 
     // Precondition: stored copy is Endorsed before the signature arrives.
     let inst = find_instance_by_voucher_id(&service, &phantom.voucher_id);
@@ -632,6 +659,7 @@ fn w4_wc_003_spending_garbage_ttime_voucher_must_fail_gracefully_regression_guar
         sender_profile_name: None,
         use_privacy_mode: None,
         wot_sync_json: None,
+        contact_card_json: None,
     };
     let mut standards_toml = HashMap::new();
     standards_toml.insert(
@@ -705,37 +733,49 @@ fn w4_wc_004_swallowed_seal_failure_in_persisting_commands_must_keep_integrity_c
     // integrity record; a clean login/check must report Valid.
     service.logout();
     service
-        .login(&profile.folder_name, PASSWORD, false, INSTANCE_ID.to_string())
+        .login(
+            &profile.folder_name,
+            PASSWORD,
+            false,
+            INSTANCE_ID.to_string(),
+        )
         .expect("baseline login");
-    let baseline = service.check_integrity(Some(PASSWORD)).expect("baseline check");
+    let baseline = service
+        .check_integrity(Some(PASSWORD))
+        .expect("baseline check");
     assert!(
-        matches!(baseline, human_money_core::models::storage_integrity::IntegrityReport::Valid),
+        matches!(
+            baseline,
+            human_money_core::models::storage_integrity::IntegrityReport::Valid
+        ),
         "test precondition violated: baseline integrity not Valid ({:?})",
         baseline
     );
 
-    // --- FAULT INJECTION: block ONLY the seal temp-file write path ----------
-    let seal_tmp_path = dir
-        .path()
-        .join(&profile.folder_name)
-        .join("seal.enc.tmp");
-    std::fs::create_dir_all(&seal_tmp_path).expect("shadow seal temp path");
+    // --- FAULT INJECTION: block ONLY the seal write path via test-utils hook ---
+    human_money_core::storage::file_storage::inject_write_fault_once("seal.enc");
 
     // Persisting command OUTSIDE the transactional discipline.
-    let outcome = service.save_encrypted_data("wave4_audit_settings", b"top-secret", Some(PASSWORD));
+    let outcome =
+        service.save_encrypted_data("wave4_audit_settings", b"top-secret", Some(PASSWORD));
     let reported_ok = outcome.is_ok();
-
-    std::fs::remove_dir(&seal_tmp_path).expect("remove seal shadow");
 
     // Fresh login WITH cleanup-on-login (the degraded path under attack).
     service.logout();
     service
-        .login(&profile.folder_name, PASSWORD, true, INSTANCE_ID.to_string())
+        .login(
+            &profile.folder_name,
+            PASSWORD,
+            true,
+            INSTANCE_ID.to_string(),
+        )
         .expect("login must remain possible (data files untouched)");
 
     // SECURE INVARIANT (disjunctive commit contract):
     // Ok => data file, seal AND integrity record mutually consistent.
-    let report = service.check_integrity(Some(PASSWORD)).expect("post-fault check");
+    let report = service
+        .check_integrity(Some(PASSWORD))
+        .expect("post-fault check");
     assert!(
         matches!(
             report,

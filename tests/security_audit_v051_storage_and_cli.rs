@@ -124,26 +124,39 @@ fn test_audit_07_05b_reconcile_rollback_preserves_quarantined_vouchers() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn test_audit_07_09_rollback_preserves_ram_only_l2_server_pubkey() {
+fn test_audit_07_09_rollback_preserves_ram_pending_events() {
     let dir = TempDir::new().unwrap();
     let (mut app, _profile) =
         test_utils::setup_service_with_profile(dir.path(), &ACTORS.alice, "Alice", PASSWORD);
 
-    let test_pubkey: [u8; 32] = [42u8; 32];
-
-    // Set RAM-only l2_server_pubkey (simulating live session configuration)
-    app.get_wallet_mut().unwrap().profile.l2_server_pubkey = Some(test_pubkey);
+    let event = human_money_core::models::wallet_event::WalletEvent {
+        event_id: "evt_ram_1".to_string(),
+        timestamp: chrono::Utc::now(),
+        event_type: human_money_core::models::wallet_event::WalletEventType::VoucherCreated,
+        local_instance_id: "inst-1".to_string(),
+        voucher_id: "v-1".to_string(),
+        bff_data: human_money_core::models::wallet_event::EventBffData {
+            display_currency: "Freetaler".to_string(),
+            amount: "10".to_string(),
+            is_test_voucher: false,
+            counterparty_id: None,
+            counterparty_name: None,
+        },
+    };
+    app.get_wallet_mut().unwrap().pending_events.push(event);
 
     // Trigger an aborted/rollback transaction
     let outcome_result = app.rollback_transaction_for_test(Some(PASSWORD));
     assert!(outcome_result.is_err());
 
-    // Verify that RAM-only l2_server_pubkey was preserved across the reload
-    let pubkey_after = app.get_unlocked_for_test().0.profile.l2_server_pubkey;
-    assert_eq!(
-        pubkey_after,
-        Some(test_pubkey),
-        "RAM-only l2_server_pubkey must be preserved via StateMergeHook on rollback"
+    // Verify that RAM pending_events was preserved via StateMergeHook on rollback
+    assert!(
+        app.get_unlocked_for_test()
+            .0
+            .pending_events
+            .iter()
+            .any(|e| e.event_id == "evt_ram_1"),
+        "RAM pending_events must be preserved via StateMergeHook on rollback"
     );
 }
 
@@ -165,7 +178,10 @@ fn test_audit_07_09_rollback_rejects_disk_tampered_state() {
     let result = app.rollback_transaction_for_test(Some(PASSWORD));
 
     // Orchestrator reload must verify state matches seal and fail closed
-    assert!(result.is_err(), "Reload from tampered disk must fail closed");
+    assert!(
+        result.is_err(),
+        "Reload from tampered disk must fail closed"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -189,24 +205,39 @@ fn test_bug_01_snapshot_tag_validation() {
     assert!(!ok, "Tag '..' must be rejected");
 
     // 3. Invalid tag 'foo/bar'
-    let (ok, _out, _err) = run_cli(dir.path(), &["snapshot", "save", "-u", "Alice", "-t", "foo/bar"]);
+    let (ok, _out, _err) = run_cli(
+        dir.path(),
+        &["snapshot", "save", "-u", "Alice", "-t", "foo/bar"],
+    );
     assert!(!ok, "Tag with path separators must be rejected");
 
     // 4. Invalid tag 'instance_id'
-    let (ok, _out, _err) = run_cli(dir.path(), &["snapshot", "save", "-u", "Alice", "-t", "instance_id"]);
+    let (ok, _out, _err) = run_cli(
+        dir.path(),
+        &["snapshot", "save", "-u", "Alice", "-t", "instance_id"],
+    );
     assert!(!ok, "Tag 'instance_id' must be rejected");
 
     // 5. Over-long tag (>64 chars)
     let long_tag = "a".repeat(65);
-    let (ok, _out, _err) = run_cli(dir.path(), &["snapshot", "save", "-u", "Alice", "-t", &long_tag]);
+    let (ok, _out, _err) = run_cli(
+        dir.path(),
+        &["snapshot", "save", "-u", "Alice", "-t", &long_tag],
+    );
     assert!(!ok, "Tag > 64 chars must be rejected");
 
     // 6. Tag with spaces or special symbols
-    let (ok, _out, _err) = run_cli(dir.path(), &["snapshot", "save", "-u", "Alice", "-t", "tag with spaces"]);
+    let (ok, _out, _err) = run_cli(
+        dir.path(),
+        &["snapshot", "save", "-u", "Alice", "-t", "tag with spaces"],
+    );
     assert!(!ok, "Tag with spaces must be rejected");
 
     // 7. Valid tag
-    let (ok, _out, _err) = run_cli(dir.path(), &["snapshot", "save", "-u", "Alice", "-t", "valid-tag_1"]);
+    let (ok, _out, _err) = run_cli(
+        dir.path(),
+        &["snapshot", "save", "-u", "Alice", "-t", "valid-tag_1"],
+    );
     assert!(ok, "Valid ASCII alphanumeric tag must succeed");
 }
 
@@ -223,8 +254,14 @@ fn test_bug_05_snapshot_refuses_when_locked() {
     let lock_file = profile_dir.join(".wallet.lock");
     fs::write(&lock_file, std::process::id().to_string()).unwrap();
 
-    let (ok, _out, err) = run_cli(dir.path(), &["snapshot", "save", "-u", "Alice", "-t", "locked-test"]);
-    assert!(!ok, "Snapshot save must fail while active .wallet.lock exists");
+    let (ok, _out, err) = run_cli(
+        dir.path(),
+        &["snapshot", "save", "-u", "Alice", "-t", "locked-test"],
+    );
+    assert!(
+        !ok,
+        "Snapshot save must fail while active .wallet.lock exists"
+    );
     assert!(err.contains("locked by active process") || err.contains("Cannot access profile"));
 
     let _ = fs::remove_file(&lock_file);
@@ -245,9 +282,18 @@ fn test_bug_05_snapshot_refuses_when_locked() {
         let lock_res = tx_file.try_lock();
         assert!(lock_res.is_ok(), "Must be able to lock tx lock for testing");
 
-        let (ok, _out, err) = run_cli(dir.path(), &["snapshot", "save", "-u", "Alice", "-t", "tx-locked-test"]);
-        assert!(!ok, "Snapshot save must fail while .wallet.transaction.lock is held");
-        assert!(err.contains("wallet transaction is currently in progress") || err.contains("Cannot access profile"));
+        let (ok, _out, err) = run_cli(
+            dir.path(),
+            &["snapshot", "save", "-u", "Alice", "-t", "tx-locked-test"],
+        );
+        assert!(
+            !ok,
+            "Snapshot save must fail while .wallet.transaction.lock is held"
+        );
+        assert!(
+            err.contains("wallet transaction is currently in progress")
+                || err.contains("Cannot access profile")
+        );
 
         let _ = tx_file.unlock();
     }
@@ -278,7 +324,11 @@ fn test_bug_02_utf8_rendering_with_multibyte_characters() {
     });
 
     let playbook_path = dir.path().join("playbook_utf8.json");
-    fs::write(&playbook_path, serde_json::to_string_pretty(&playbook_json).unwrap()).unwrap();
+    fs::write(
+        &playbook_path,
+        serde_json::to_string_pretty(&playbook_json).unwrap(),
+    )
+    .unwrap();
 
     let output = Command::new(CLI_BIN)
         .arg("--data-dir")
@@ -315,7 +365,9 @@ fn test_bug_04_clean_orphaned_transaction_temps_in_root_and_events() {
     fs::create_dir_all(&events_dir).unwrap();
 
     // Create recognized temp in root
-    let root_temp = storage.user_storage_path.join("vouchers.enc.tmp.0123456789abcdef0123456789abcdef");
+    let root_temp = storage
+        .user_storage_path
+        .join("vouchers.enc.tmp.0123456789abcdef0123456789abcdef");
     fs::write(&root_temp, b"staged root temp").unwrap();
 
     // Create recognized temp in events/
@@ -330,7 +382,9 @@ fn test_bug_04_clean_orphaned_transaction_temps_in_root_and_events() {
     fs::write(&event_unknown, b"other event data").unwrap();
 
     // Run clean_orphaned_transaction_temps
-    storage.clean_orphaned_transaction_temps().expect("Cleanup must succeed");
+    storage
+        .clean_orphaned_transaction_temps()
+        .expect("Cleanup must succeed");
 
     // Assert temps cleaned
     assert!(!root_temp.exists(), "Root temp must be cleaned");
@@ -338,5 +392,8 @@ fn test_bug_04_clean_orphaned_transaction_temps_in_root_and_events() {
 
     // Assert unknown files preserved
     assert!(root_unknown.exists(), "Root unknown file must be preserved");
-    assert!(event_unknown.exists(), "Event unknown file must be preserved");
+    assert!(
+        event_unknown.exists(),
+        "Event unknown file must be preserved"
+    );
 }
