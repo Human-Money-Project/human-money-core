@@ -208,7 +208,6 @@ impl AppService {
                 &wallet.local_instance_id,
             ) {
                 Ok(crate::models::seal::SealValidationResult::Valid) => {},
-                Ok(crate::models::seal::SealValidationResult::LegacyValid) => {},
                 Ok(crate::models::seal::SealValidationResult::DeviceMismatch { .. }) => {
                     // Remote seal from other device is OK for comparison (indicator for fork check)
                 },
@@ -234,7 +233,7 @@ impl AppService {
             if sync_state == SealSyncState::ForkDetected {
                 let mut locked_record = record;
                 locked_record.is_locked_due_to_fork = true;
-                let _ = storage.save_seal(auth, &locked_record);
+                storage.save_seal(auth, &locked_record)?;
             }
 
             Ok(sync_state)
@@ -264,6 +263,135 @@ impl AppService {
             Ok(())
         })
     }
+}
+
+/// Plan for uploading pending wallet state anchors to Layer 2.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct AnchorSyncUploadPlan {
+    pub chain_request: crate::models::layer2_api::L2ChainLockRequest,
+    pub target_checkpoint: crate::models::seal::SyncedAnchorCheckpoint,
+}
+
+/// Context for querying and verifying the next outgoing anchor slot against Layer 2.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct AnchorStatusQueryContext {
+    pub query: crate::models::layer2_api::L2StatusQuery,
+    pub local_t_id: [u8; 32],
+    pub challenge_tag: String,
+    pub epoch: u64,
+    pub step_nonce: u64,
+    pub expected_step_pub: [u8; 32],
+    pub anchor_id: String,
+}
+
+impl AppService {
+    /// Prepares an upload plan for pending anchor state to Layer 2.
+    pub fn prepare_anchor_sync_upload(&self) -> Result<Option<AnchorSyncUploadPlan>, Error> {
+        match &self.state {
+            AppState::Unlocked {
+                storage,
+                identity,
+                session_cache,
+                ..
+            } => {
+                let auth = match self.get_read_auth(session_cache) {
+                    Ok(a) => a,
+                    Err(_) => crate::storage::AuthMethod::RecoveryIdentity(identity),
+                };
+                let record = storage
+                    .load_seal(&auth)?
+                    .ok_or(Error::App(crate::error::AppError::MissingLocalSeal))?;
+                if record.sync_status != SyncStatus::PendingUpload {
+                    return Ok(None);
+                }
+                let current_seal_hash = record.seal.compute_hash()?;
+                let target_state_bytes =
+                    crate::models::seal::seal_state_hash_bytes(&record.seal.payload.state_hash);
+                let epoch = record.seal.payload.epoch as u64;
+                let target_checkpoint = crate::models::seal::SyncedAnchorCheckpoint {
+                    epoch: record.seal.payload.epoch,
+                    tx_nonce: record.seal.payload.tx_nonce,
+                    seal_hash: current_seal_hash.clone(),
+                    state_hash: record.seal.payload.state_hash.clone(),
+                };
+                let anchor_id = crate::models::seal::derive_l2_anchor_id(identity, epoch);
+
+                let chain = match &record.last_synced_anchor {
+                    Some(cp) if cp.epoch == record.seal.payload.epoch => {
+                        let step_nonce = cp.tx_nonce.checked_add(1).ok_or_else(|| {
+                            Error::Crypto("step_nonce counter overflow".to_string())
+                        })?;
+                        let out_tag =
+                            crate::models::seal::derive_anchor_step_tag(&cp.seal_hash, step_nonce);
+                        let leap_lock = crate::services::l2_gateway::build_anchor_leap_lock(
+                            identity,
+                            epoch,
+                            step_nonce,
+                            &out_tag,
+                            &target_state_bytes,
+                        )?;
+                        vec![leap_lock]
+                    }
+                    _ => {
+                        let hop_0 = crate::services::l2_gateway::build_anchor_genesis_lock(
+                            identity,
+                            epoch,
+                            &target_state_bytes,
+                            None,
+                        )?;
+                        if record.seal.payload.tx_nonce == 0 {
+                            vec![hop_0]
+                        } else {
+                            let hop_1 = crate::services::l2_gateway::build_anchor_leap_lock(
+                                identity,
+                                epoch,
+                                1,
+                                &crate::models::seal::derive_anchor_step_tag(&anchor_id, 1),
+                                &target_state_bytes,
+                            )?;
+                            vec![hop_0, hop_1]
+                        }
+                    }
+                };
+
+                let last_ephem = chain
+                    .last()
+                    .map(|l| l.sender_ephemeral_pub)
+                    .unwrap_or_default();
+                let chain_request = crate::models::layer2_api::L2ChainLockRequest {
+                    auth: crate::models::layer2_api::L2AuthPayload {
+                        ephemeral_pubkey: last_ephem,
+                        auth_signature: None,
+                    },
+                    layer2_voucher_id: anchor_id,
+                    chain,
+                };
+
+                Ok(Some(AnchorSyncUploadPlan {
+                    chain_request,
+                    target_checkpoint,
+                }))
+            }
+            AppState::Locked => Err(Error::WalletLocked),
+        }
+    }
+
+    /// Completes anchor sync upload after Layer 2 confirmation, marking Synced and saving checkpoint.
+    pub fn complete_anchor_sync_upload(
+        &mut self,
+        checkpoint: crate::models::seal::SyncedAnchorCheckpoint,
+        password: Option<&str>,
+    ) -> Result<bool, Error> {
+        TransactionOrchestrator::execute_seal_only(self, password, |storage, auth, _wallet, _identity| {
+            if let Some(mut record) = storage.load_seal(auth)? {
+                record.sync_status = SyncStatus::Synced;
+                record.last_synced_anchor = Some(checkpoint);
+                storage.save_seal(auth, &record)?;
+                return Ok(true);
+            }
+            Ok(false)
+        })
+    }
 
     /// Flushes any pending anchor sync to L2 (e.g. on backgrounding or before close).
     pub fn flush_pending_anchor_sync(&mut self, password: Option<&str>) -> Result<bool, Error> {
@@ -271,6 +399,13 @@ impl AppService {
             if let Some(mut record) = storage.load_seal(auth)? {
                 if record.sync_status == SyncStatus::PendingUpload {
                     record.sync_status = SyncStatus::Synced;
+                    let current_seal_hash = record.seal.compute_hash().unwrap_or_default();
+                    record.last_synced_anchor = Some(crate::models::seal::SyncedAnchorCheckpoint {
+                        epoch: record.seal.payload.epoch,
+                        tx_nonce: record.seal.payload.tx_nonce,
+                        seal_hash: current_seal_hash,
+                        state_hash: record.seal.payload.state_hash.clone(),
+                    });
                     storage.save_seal(auth, &record)?;
                     return Ok(true);
                 }
@@ -279,9 +414,8 @@ impl AppService {
         })
     }
 
-    /// Prepares an L2StatusQuery for state anchor synchronization.
-    /// Returns (query, local_t_id, challenge_ds_tag).
-    pub fn prepare_anchor_status_query(&self) -> Result<(crate::models::layer2_api::L2StatusQuery, [u8; 32], String), Error> {
+    /// Prepares context and L2StatusQuery for state anchor synchronization.
+    pub fn prepare_anchor_status_query_context(&self) -> Result<AnchorStatusQueryContext, Error> {
         match &self.state {
             AppState::Unlocked {
                 storage,
@@ -289,39 +423,176 @@ impl AppService {
                 session_cache,
                 ..
             } => {
-                let auth = self.get_read_auth(session_cache)?;
-                let record = storage.load_seal(&auth)?.ok_or(Error::App(crate::error::AppError::MissingLocalSeal))?;
+                let auth = match self.get_read_auth(session_cache) {
+                    Ok(a) => a,
+                    Err(_) => crate::storage::AuthMethod::RecoveryIdentity(identity),
+                };
+                let record = storage
+                    .load_seal(&auth)?
+                    .ok_or(Error::App(crate::error::AppError::MissingLocalSeal))?;
                 let epoch = record.seal.payload.epoch as u64;
-                let tx_nonce = record.seal.payload.tx_nonce;
-                let prev_hash = &record.seal.payload.prev_seal_hash;
-                let current_tag = crate::models::seal::derive_anchor_step_tag(prev_hash, tx_nonce);
+                let anchor_id = crate::models::seal::derive_l2_anchor_id(identity, epoch);
+                let local_t_id =
+                    crate::models::seal::seal_state_hash_bytes(&record.seal.payload.state_hash);
 
-                let mut local_t_id = [0u8; 32];
-                if let Ok(bytes) = hex::decode(&record.seal.payload.state_hash) {
-                    if bytes.len() == 32 {
-                        local_t_id.copy_from_slice(&bytes);
+                let (step_nonce, challenge_tag, locator_prefixes) = match &record.last_synced_anchor {
+                    Some(cp) if cp.epoch == record.seal.payload.epoch => {
+                        let nonce = cp.tx_nonce.checked_add(1).ok_or_else(|| {
+                            Error::Crypto("step_nonce counter overflow".to_string())
+                        })?;
+                        let tag = crate::models::seal::derive_anchor_step_tag(&cp.seal_hash, nonce);
+                        let cp_bytes = crate::models::seal::seal_state_hash_bytes(&cp.state_hash);
+                        let prefix: String = bs58::encode(cp_bytes)
+                            .into_string()
+                            .chars()
+                            .take(10)
+                            .collect();
+                        (nonce, tag, vec![prefix])
                     }
-                } else if let Ok(bytes) = bs58::decode(&record.seal.payload.state_hash).into_vec() {
-                    if bytes.len() == 32 {
-                        local_t_id.copy_from_slice(&bytes);
+                    _ => {
+                        let nonce = 1;
+                        let tag = if record.seal.payload.tx_nonce == 0 {
+                            let h = record.seal.compute_hash()?;
+                            crate::models::seal::derive_anchor_step_tag(&h, 1)
+                        } else {
+                            crate::models::seal::derive_anchor_step_tag(&anchor_id, 1)
+                        };
+                        (nonce, tag, vec![])
                     }
-                } else {
-                    let h = blake3::hash(record.seal.payload.state_hash.as_bytes());
-                    local_t_id = *h.as_bytes();
-                }
+                };
 
+                let (_sk, pk) = crate::models::seal::derive_anchor_step_key(
+                    &identity.signing_key,
+                    epoch,
+                    step_nonce,
+                );
+                let expected_step_pub = pk.to_bytes();
                 let query = crate::services::l2_gateway::build_anchor_status_query(
                     identity,
                     epoch,
-                    tx_nonce,
-                    &current_tag,
-                    vec![],
+                    step_nonce,
+                    &challenge_tag,
+                    locator_prefixes,
                     1,
                 )?;
-                Ok((query, local_t_id, current_tag))
+
+                Ok(AnchorStatusQueryContext {
+                    query,
+                    local_t_id,
+                    challenge_tag,
+                    epoch,
+                    step_nonce,
+                    expected_step_pub,
+                    anchor_id,
+                })
             }
             AppState::Locked => Err(Error::WalletLocked),
         }
+    }
+
+    /// Prepares an L2StatusQuery for state anchor synchronization.
+    /// Returns (query, local_t_id, challenge_ds_tag).
+    pub fn prepare_anchor_status_query(&self) -> Result<(crate::models::layer2_api::L2StatusQuery, [u8; 32], String), Error> {
+        let ctx = self.prepare_anchor_status_query_context()?;
+        Ok((ctx.query, ctx.local_t_id, ctx.challenge_tag))
+    }
+
+    /// Evaluates multi-gateway responses for a state anchor query with zero-trust cryptographic verification.
+    pub fn evaluate_verified_anchor_envelopes(
+        &self,
+        envelopes: &[crate::models::layer2_api::L2ResponseEnvelope],
+    ) -> Result<crate::services::l2_gateway::AnchorSyncVerdict, Error> {
+        let ctx = self.prepare_anchor_status_query_context()?;
+        let record = match &self.state {
+            AppState::Unlocked {
+                storage,
+                identity,
+                session_cache,
+                ..
+            } => {
+                let auth = match self.get_read_auth(session_cache) {
+                    Ok(a) => a,
+                    Err(_) => crate::storage::AuthMethod::RecoveryIdentity(identity),
+                };
+                storage
+                    .load_seal(&auth)?
+                    .ok_or(Error::App(crate::error::AppError::MissingLocalSeal))?
+            }
+            AppState::Locked => return Err(Error::WalletLocked),
+        };
+
+        let expected_step_pub_bs58 = bs58::encode(ctx.expected_step_pub).into_string();
+
+        // 1. Mandatory cryptographic proof check on all Verified / Conflict entries
+        for env in envelopes {
+            let entry_opt = match &env.verdict {
+                crate::models::layer2_api::L2Verdict::Verified { lock_entry } => Some(lock_entry),
+                crate::models::layer2_api::L2Verdict::Conflict { existing_lock } => Some(existing_lock),
+                _ => None,
+            };
+
+            if let Some(entry) = entry_opt {
+                if crate::services::l2_gateway::verify_lock_entry_proof(
+                    entry,
+                    &ctx.anchor_id,
+                    Some(&expected_step_pub_bs58),
+                    &ctx.challenge_tag,
+                )
+                .is_ok()
+                {
+                    // Valid positive cryptographic signature proof!
+                    if entry.t_id != ctx.local_t_id {
+                        return Ok(crate::services::l2_gateway::AnchorSyncVerdict::RollbackDetected {
+                            remote_t_id: entry.t_id,
+                            lock_entry: entry.clone(),
+                        });
+                    } else {
+                        return Ok(crate::services::l2_gateway::AnchorSyncVerdict::Synchronized);
+                    }
+                }
+                // If verify_lock_entry_proof failed: ignore that malicious/corrupt envelope!
+            }
+        }
+
+        // 2. Check for MissingLocks or UnknownVoucher
+        let mut missing_locks_point = None;
+        let mut unknown_voucher = false;
+
+        for env in envelopes {
+            match &env.verdict {
+                crate::models::layer2_api::L2Verdict::MissingLocks { sync_point, .. } => {
+                    missing_locks_point = Some(sync_point.clone());
+                }
+                crate::models::layer2_api::L2Verdict::UnknownVoucher => {
+                    unknown_voucher = true;
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(sync_point) = missing_locks_point {
+            if record.sync_status == SyncStatus::PendingUpload {
+                return Ok(crate::services::l2_gateway::AnchorSyncVerdict::PendingLeapLock {
+                    sync_point,
+                });
+            } else {
+                return Ok(crate::services::l2_gateway::AnchorSyncVerdict::Synchronized);
+            }
+        }
+
+        if unknown_voucher {
+            return Ok(crate::services::l2_gateway::AnchorSyncVerdict::GenesisRequired);
+        }
+
+        Ok(crate::services::l2_gateway::AnchorSyncVerdict::Inconclusive)
+    }
+
+    /// Evaluates a single verified response envelope for an anchor query.
+    pub fn verify_and_evaluate_anchor_envelope(
+        &self,
+        envelope: &crate::models::layer2_api::L2ResponseEnvelope,
+    ) -> Result<crate::services::l2_gateway::AnchorSyncVerdict, Error> {
+        self.evaluate_verified_anchor_envelopes(std::slice::from_ref(envelope))
     }
 
     /// Explicitly archives a voucher and marks the state for debounced anchor update.
@@ -334,6 +605,19 @@ impl AppService {
         self.with_transactional_mut(password, |temp_wallet, _, _, _| {
             temp_wallet.update_voucher_status(&local_id, crate::wallet::instance::VoucherStatus::Archived);
             TransactionOutcome::Commit(())
+        })
+    }
+
+    /// Explicitly triggers a transaction rollback for testing failure paths and state merge.
+    #[doc(hidden)]
+    pub fn rollback_transaction_for_test(
+        &mut self,
+        password: Option<&str>,
+    ) -> Result<(), Error> {
+        self.with_transactional_mut(password, |_temp_wallet, _, _, _| {
+            TransactionOutcome::Rollback(Error::App(crate::error::AppError::ReloadFailed {
+                reason: "Simulated test rollback".to_string(),
+            }))
         })
     }
 
@@ -356,14 +640,14 @@ impl AppService {
         TransactionOrchestrator::execute_reconciliation(self, password, move |temp_wallet, identity, storage, auth| {
             let mut archived = Vec::new();
             let mut retained = Vec::new();
-            let quarantined = Vec::new();
+            let mut quarantined = Vec::new();
 
             for (id, instance) in &mut temp_wallet.voucher_store.vouchers {
-                let is_spent = spent_ids.contains(id)
+                if matches!(instance.status, crate::wallet::instance::VoucherStatus::Quarantined { .. }) {
+                    quarantined.push(id.clone());
+                } else if spent_ids.contains(id)
                     || spent_ids.contains(&instance.voucher.voucher_id)
-                    || matches!(instance.status, crate::wallet::instance::VoucherStatus::Quarantined { .. });
-
-                if is_spent {
+                {
                     instance.status = crate::wallet::instance::VoucherStatus::Archived;
                     archived.push(id.clone());
                 } else if matches!(instance.status, crate::wallet::instance::VoucherStatus::Active) {
@@ -417,10 +701,17 @@ impl AppService {
                 }
             };
 
+            let seal_hash = updated_seal.compute_hash().unwrap_or_default();
             let new_record = crate::models::seal::LocalSealRecord {
                 seal: updated_seal.clone(),
                 sync_status: SyncStatus::Synced,
                 is_locked_due_to_fork: false,
+                last_synced_anchor: Some(crate::models::seal::SyncedAnchorCheckpoint {
+                    epoch: updated_seal.payload.epoch,
+                    tx_nonce: updated_seal.payload.tx_nonce,
+                    seal_hash,
+                    state_hash: updated_seal.payload.state_hash.clone(),
+                }),
             };
             storage.save_seal(auth, &new_record)?;
 
@@ -470,7 +761,7 @@ impl AppService {
         storage: &FileStorage,
         password: &str,
         local_instance_id: &str,
-    ) -> Result<bool, Error> {
+    ) -> Result<(), Error> {
         let auth = AuthMethod::Password(password);
         let seal_record = storage.load_seal(&auth).ok().flatten();
 
@@ -489,10 +780,6 @@ impl AppService {
 
             match validation {
                 crate::models::seal::SealValidationResult::Valid => {}
-                crate::models::seal::SealValidationResult::LegacyValid => {
-                    println!("Legacy Wallet detected. Will bind to this device after login.");
-                    return Ok(true); // needs_legacy_binding = true
-                }
                 crate::models::seal::SealValidationResult::DeviceMismatch { expected, actual } => {
                     let err_msg = format!(
                         "Device Mismatch: This wallet is bound to device '{}', but you are on '{}'. \
@@ -518,100 +805,74 @@ impl AppService {
             // Load the RAW own_fingerprints store directly from storage
             let raw_own_fingerprints = storage.load_own_fingerprints(&auth)?;
 
-            let current_state_hash =
+            let own_fp_hash =
                 crate::storage::seal_service::SealService::calculate_state_hash(&raw_own_fingerprints)?;
 
-            if record.seal.payload.state_hash != current_state_hash {
+            let (_, voucher_store, _) = storage.load_wallet(&auth)?;
+            let merkle_root = crate::models::seal::calculate_voucher_merkle_root(&voucher_store.vouchers);
+            let comp_hash = crate::storage::seal_service::SealService::calculate_comprehensive_state_hash(
+                record.seal.payload.epoch as u64,
+                record.seal.payload.tx_nonce,
+                &merkle_root,
+                &own_fp_hash,
+            );
+
+            if record.seal.payload.state_hash != comp_hash {
                 return Err(Error::StateRollbackDetected);
             }
         }
-        Ok(false)
+        Ok(())
     }
 
-    pub(super) fn migrate_seal_on_login(
+    pub(super) fn initialize_seal_if_missing(
         storage: &mut FileStorage,
         wallet: &crate::wallet::Wallet,
         identity: &crate::models::profile::UserIdentity,
         password: &str,
-        needs_legacy_binding: bool,
     ) -> Result<(), Error> {
         let auth = AuthMethod::Password(password);
         let seal_record = storage
             .load_seal(&auth)?;
 
-        // Only migrate if necessary (legacy binding or no seal present)
-        if needs_legacy_binding || seal_record.is_none() {
-            let state_hash =
+        if seal_record.is_none() {
+            let merkle_root = crate::models::seal::calculate_voucher_merkle_root(&wallet.voucher_store.vouchers);
+            let own_fp_hash =
                 crate::storage::seal_service::SealService::calculate_state_hash(&wallet.own_fingerprints)?;
 
-            let migrated_seal = if needs_legacy_binding {
-                if let Some(existing_record) = seal_record {
-                    // Legacy Migration: Update existing seal to preserve the tx_nonce
-                    existing_record.seal.update(
-                        identity,
-                        &state_hash,
-                        &wallet.local_instance_id,
-                    )?
-                } else {
-                    // Completely new seal (Genesis)
-                    WalletSeal::create_initial(
-                        &identity.user_id,
-                        identity,
-                        &state_hash,
-                        &wallet.local_instance_id,
-                    )?
-                }
-            } else {
-                // Completely new seal (Genesis)
-                WalletSeal::create_initial(
-                    &identity.user_id,
-                    identity,
-                    &state_hash,
-                    &wallet.local_instance_id,
-                )?
-            };
+            let genesis_hash = crate::storage::seal_service::SealService::calculate_comprehensive_state_hash(
+                0,
+                0,
+                &merkle_root,
+                &own_fp_hash,
+            );
+            // Completely new seal (Genesis)
+            let new_seal = WalletSeal::create_initial(
+                &identity.user_id,
+                identity,
+                &genesis_hash,
+                &wallet.local_instance_id,
+            )?;
 
             let new_record = LocalSealRecord {
-                seal: migrated_seal.clone(),
+                seal: new_seal.clone(),
                 sync_status: SyncStatus::PendingUpload,
                 is_locked_due_to_fork: false,
+                last_synced_anchor: None,
             };
             storage
                 .save_seal(&auth, &new_record)?;
 
-            // Initialize integrity for the new migrated seal
+            // Initialize integrity for the new seal
             let hashes = storage.get_all_item_hashes().unwrap_or_default();
             if let Ok(ir) = StorageIntegrityRecord::create_record(
                 identity,
-                &migrated_seal,
+                &new_seal,
                 hashes,
             ) {
                 let _ = storage.save_integrity(&ir);
             }
         }
         Ok(())
-    }
-
-    #[allow(unused_variables)]
-    pub(crate) fn check_fork_lock(&self, password: Option<&str>) -> Result<(), Error> {
-        match &self.state {
-            AppState::Unlocked {
-                storage,
-                identity,
-                session_cache,
-                ..
-            } => {
-                let auth = Self::resolve_auth_method(password, session_cache)?;
-                let record = storage
-                    .load_seal(&auth)?;
-
-                match record {
-                    Some(r) if r.is_locked_due_to_fork => Err(Error::WalletLockedDueToFork),
-                    _ => Ok(()),
-                }
-            }
-            AppState::Locked => Err(Error::WalletLocked),
-        }
     }
 
     #[allow(unused_variables)]
@@ -655,10 +916,20 @@ impl AppService {
                 ..
             } => {
                 let auth = Self::resolve_auth_method(password, session_cache)?;
-                storage.commit_wallet_atomic(wallet, identity, &auth)?;
-                crate::storage::seal_service::SealService::persist_seal_for_wallet_state(
-                    storage, identity, &auth, wallet,
-                )
+                let tx = storage.begin_wallet_transaction(&auth)?;
+                let step = (|| -> Result<(), Error> {
+                    storage.commit_wallet_atomic(wallet, identity, &auth)?;
+                    crate::storage::seal_service::SealService::persist_seal_for_wallet_state(
+                        storage, identity, &auth, wallet,
+                    )?;
+                    Ok(())
+                })();
+                if let Err(e) = step {
+                    let _ = tx.abort(storage);
+                    return Err(e);
+                }
+                tx.commit(storage)?;
+                Ok(())
             }
             AppState::Locked => Err(Error::WalletLocked),
         }
@@ -934,6 +1205,83 @@ impl AppService {
                 .map_err(Error::from),
             AppState::Locked => Err(Error::WalletLocked),
         }
+    }
+
+    // --- Web-of-Trust Container Helpers ---
+
+    /// Seals and signs a .wot trust container payload.
+    /// Trust containers MUST be encrypted (TargetDid, TargetDids, or Password);
+    /// Cleartext configuration is rejected (CWE-311/CWE-347 prevention).
+    pub fn seal_trust_container(
+        &self,
+        payload: &[u8],
+        config: ContainerConfig,
+    ) -> Result<Vec<u8>, Error> {
+        if matches!(config, ContainerConfig::Cleartext) {
+            return Err(Error::PlaintextNotAllowedForFinancialPayload);
+        }
+
+        let identity = self.get_identity()?;
+        let container = SecureContainer::seal(
+            identity,
+            &config,
+            payload,
+            PayloadType::TrustAssertion,
+        )?;
+
+        serde_json::to_vec(&container).map_err(Error::from)
+    }
+
+    /// Opens, decrypts, and cryptographically authenticates a .wot trust container.
+    ///
+    /// CWE-347 Prevention: SecureContainer::open only decrypts the AEAD ciphertext;
+    /// this function additionally verifies container integrity and validates
+    /// the container's Ed25519 envelope signature against the extracted sender ID.
+    pub fn open_trust_container<F>(
+        &self,
+        container_bytes: &[u8],
+        password: Option<&str>,
+        extract_sender_id: F,
+    ) -> Result<Vec<u8>, Error>
+    where
+        F: FnOnce(&[u8]) -> Result<String, Error>,
+    {
+        if container_bytes.len() > crate::services::bundle_processor::MAX_CONTAINER_BYTES {
+            return Err(Error::Validation(
+                crate::error::ValidationError::InvalidTransaction(format!(
+                    "Container exceeds maximum size ({} > {} bytes)",
+                    container_bytes.len(),
+                    crate::services::bundle_processor::MAX_CONTAINER_BYTES
+                )),
+            ));
+        }
+
+        let identity = self.get_identity()?;
+        let container: SecureContainer = serde_json::from_slice(container_bytes)?;
+
+        if container.c != PayloadType::TrustAssertion {
+            return Err(Error::InvalidPayloadType);
+        }
+
+        if container.et == crate::models::secure_container::EncryptionType::None {
+            return Err(Error::PlaintextNotAllowedForFinancialPayload);
+        }
+
+        container.verify_integrity()?;
+
+        let plaintext = container.open(identity, password)?;
+
+        let sender_id = extract_sender_id(&plaintext)?;
+
+        if container.signature.is_empty() {
+            return Err(Error::Validation(
+                crate::error::ValidationError::InvalidContainerSignature,
+            ));
+        }
+
+        container.verify_container_signature(&sender_id)?;
+
+        Ok(plaintext)
     }
 }
 
@@ -1284,5 +1632,139 @@ signature = "5aomSjj76rEb4VVjhAd6p6qvmU79wkkTpj84AnY3D9p8xRDNfxBqKL4EbEHTKfPevgg
 
         let result = app.delete_voucher_standard("non_existent_id", &target_standards_dir);
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_seal_open_trust_container_target_did() {
+        let (alice, _alice_dir) = setup_test_app("test_wot_target_did_alice");
+        let dir_bob = std::env::temp_dir().join("test_wot_target_did_bob");
+        if dir_bob.exists() {
+            let _ = fs::remove_dir_all(&dir_bob);
+        }
+        let _ = fs::create_dir_all(&dir_bob);
+        let mut bob = AppService::new(&dir_bob).unwrap();
+        let bob_mnemonic = "legal winner thank year wave sausage worth useful legal winner thank yellow";
+        bob.create_profile(
+            "Bob Profile",
+            bob_mnemonic,
+            None,
+            Some("bob"),
+            "password123",
+            MnemonicLanguage::English,
+            "device-bob".to_string(),
+        )
+        .unwrap();
+
+        let alice_id = alice.get_identity().unwrap().user_id.clone();
+        let bob_id = bob.get_identity().unwrap().user_id.clone();
+
+        let payload = br#"{"version":1,"claims":[{"sub":"did:key:z123","level":2}]}"#;
+
+        let container_bytes = alice
+            .seal_trust_container(
+                payload,
+                ContainerConfig::TargetDid(bob_id.clone(), crate::models::secure_container::PrivacyMode::TrialDecryption),
+            )
+            .expect("Alice seal trust container must succeed");
+
+        let decrypted = bob
+            .open_trust_container(&container_bytes, None, |_| Ok(alice_id.clone()))
+            .expect("Bob open trust container must succeed");
+
+        assert_eq!(decrypted, payload);
+    }
+
+    #[test]
+    fn test_seal_open_trust_container_password() {
+        let (alice, _alice_dir) = setup_test_app("test_wot_pwd_alice");
+        let dir_bob = std::env::temp_dir().join("test_wot_pwd_bob");
+        if dir_bob.exists() {
+            let _ = fs::remove_dir_all(&dir_bob);
+        }
+        let _ = fs::create_dir_all(&dir_bob);
+        let mut bob = AppService::new(&dir_bob).unwrap();
+        let bob_mnemonic = "legal winner thank year wave sausage worth useful legal winner thank yellow";
+        bob.create_profile(
+            "Bob Profile",
+            bob_mnemonic,
+            None,
+            Some("bob"),
+            "password123",
+            MnemonicLanguage::English,
+            "device-bob".to_string(),
+        )
+        .unwrap();
+
+        let alice_id = alice.get_identity().unwrap().user_id.clone();
+        let payload = br#"{"symmetric_wot_sync":true}"#;
+        let password = "WotContainerPassword999";
+
+        let container_bytes = alice
+            .seal_trust_container(payload, ContainerConfig::Password(password.to_string()))
+            .expect("Alice seal trust container with password must succeed");
+
+        // Wrong password fails
+        let wrong_open = bob.open_trust_container(&container_bytes, Some("WrongPassword"), |_| Ok(alice_id.clone()));
+        assert!(wrong_open.is_err());
+
+        // Correct password succeeds
+        let decrypted = bob
+            .open_trust_container(&container_bytes, Some(password), |_| Ok(alice_id.clone()))
+            .expect("Bob open trust container with correct password must succeed");
+
+        assert_eq!(decrypted, payload);
+    }
+
+    #[test]
+    fn test_seal_open_trust_container_spoofed_sender_rejected() {
+        let (alice, _alice_dir) = setup_test_app("test_wot_spoof_alice");
+        let dir_bob = std::env::temp_dir().join("test_wot_spoof_bob");
+        if dir_bob.exists() {
+            let _ = fs::remove_dir_all(&dir_bob);
+        }
+        let _ = fs::create_dir_all(&dir_bob);
+        let mut bob = AppService::new(&dir_bob).unwrap();
+        let bob_mnemonic = "legal winner thank year wave sausage worth useful legal winner thank yellow";
+        bob.create_profile(
+            "Bob Profile",
+            bob_mnemonic,
+            None,
+            Some("bob"),
+            "password123",
+            MnemonicLanguage::English,
+            "device-bob".to_string(),
+        )
+        .unwrap();
+
+        let bob_id = bob.get_identity().unwrap().user_id.clone();
+        let payload = br#"{"claimed_sender":"did:key:zBob","payload":"tampered"}"#;
+        let password = "WotContainerPassword999";
+
+        // Alice seals container
+        let container_bytes = alice
+            .seal_trust_container(payload, ContainerConfig::Password(password.to_string()))
+            .expect("Alice seal container must succeed");
+
+        // Bob opens container, but extract_sender_id claims the sender was Bob!
+        // Signature verification MUST fail because container was signed by Alice!
+        let result = bob.open_trust_container(&container_bytes, Some(password), |_| Ok(bob_id.clone()));
+        assert!(result.is_err(), "Spoofed sender DID must fail signature verification");
+        let err = result.unwrap_err();
+        assert!(
+            matches!(err, Error::Validation(crate::error::ValidationError::InvalidContainerSignature)),
+            "Expected InvalidContainerSignature, got: {:?}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_seal_trust_container_rejects_cleartext() {
+        let (alice, _alice_dir) = setup_test_app("test_wot_cleartext");
+        let result = alice.seal_trust_container(b"cleartext_data", ContainerConfig::Cleartext);
+        assert!(result.is_err());
+        assert!(matches!(
+            result.unwrap_err(),
+            Error::PlaintextNotAllowedForFinancialPayload
+        ));
     }
 }

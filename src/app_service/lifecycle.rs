@@ -137,12 +137,19 @@ impl AppService {
             .save(&mut storage, &identity, &AuthMethod::Password(password))?;
 
         // --- WALLET SEAL: Create initial seal (Epoch 0) ---
-        let state_hash =
+        let merkle_root = crate::models::seal::calculate_voucher_merkle_root(&wallet.voucher_store.vouchers);
+        let own_fp_hash =
             crate::storage::seal_service::SealService::calculate_state_hash(&wallet.own_fingerprints)?;
+        let genesis_hash = crate::storage::seal_service::SealService::calculate_comprehensive_state_hash(
+            0,
+            0,
+            &merkle_root,
+            &own_fp_hash,
+        );
         let initial_seal = WalletSeal::create_initial(
             &identity.user_id,
             &identity,
-            &state_hash,
+            &genesis_hash,
             &local_instance_id,
         )?;
 
@@ -150,6 +157,7 @@ impl AppService {
             seal: initial_seal,
             sync_status: SyncStatus::PendingUpload,
             is_locked_due_to_fork: false,
+            last_synced_anchor: None,
         };
         storage
             .save_seal(&AuthMethod::Password(password), &seal_record)?;
@@ -211,8 +219,12 @@ impl AppService {
 
         let mut storage = FileStorage::new(profile_path);
 
+        // Lock before recovery, authentication gates, or wallet reads.
+        let mut login_guard = crate::storage::WalletLockGuard::new(&storage)?;
+        storage.recover_wallet_transaction(&AuthMethod::Password(password))?;
+
         // --- WALLET SEAL: Load seal and verify RAW state hash ---
-        let needs_legacy_binding = Self::verify_seal_on_login(&storage, password, &local_instance_id)?;
+        Self::verify_seal_on_login(&storage, password, &local_instance_id)?;
         // --- WALLET SEAL: Pre-Check END ---
 
         let (mut wallet, identity) = Wallet::load(&storage, &AuthMethod::Password(password), local_instance_id)
@@ -265,8 +277,8 @@ impl AppService {
             }
         }
 
-        // --- WALLET SEAL: Migration for existing wallets without seal or without InstanceID ---
-        Self::migrate_seal_on_login(&mut storage, &wallet, &identity, password, needs_legacy_binding)?;
+        // --- WALLET SEAL: Initialize seal for new wallets if not present ---
+        Self::initialize_seal_if_missing(&mut storage, &wallet, &identity, password)?;
         // --- WALLET SEAL END ---
 
         // Acquire lock
@@ -279,6 +291,10 @@ impl AppService {
             identity,
             session_cache: None,
         };
+
+        // The session-anchor helper acquires its own transaction guard.
+        login_guard.keep_session_lock();
+        drop(login_guard);
 
         // BUG-FIX: Initialize the "session anchor". (See create_profile)
         // This ensures that Mode A / Mode B operations work after a
@@ -314,6 +330,10 @@ impl AppService {
 
         let mut storage = FileStorage::new(profile_path);
 
+        let mut recovery_guard = crate::storage::WalletLockGuard::new(&storage)?;
+        let recovery_auth = AuthMethod::Mnemonic(mnemonic, passphrase, language);
+        storage.recover_wallet_transaction(&recovery_auth)?;
+
         // 1. Load the wallet with the mnemonic phrase (opens the "second lock").
         let auth_method = AuthMethod::Mnemonic(mnemonic, passphrase, language);
         let (mut wallet, identity) = Wallet::load(&storage, &auth_method, local_instance_id.clone()).map_err(|e| {
@@ -342,14 +362,22 @@ impl AppService {
                 .ok()
                 .flatten();
 
-            let current_state_hash =
+            let merkle_root = crate::models::seal::calculate_voucher_merkle_root(&wallet.voucher_store.vouchers);
+            let own_fp_hash =
                 crate::storage::seal_service::SealService::calculate_state_hash(&wallet.own_fingerprints)?;
+            let next_epoch = existing_seal.as_ref().map_or(1, |r| (r.seal.payload.epoch as u64) + 1);
+            let comp_hash = crate::storage::seal_service::SealService::calculate_comprehensive_state_hash(
+                next_epoch,
+                0,
+                &merkle_root,
+                &own_fp_hash,
+            );
 
             let recovered_seal = WalletSeal::recover_epoch(
                 existing_seal.as_ref().map(|r| &r.seal),
                 &identity.user_id,
                 &identity,
-                &current_state_hash,
+                &comp_hash,
                 &local_instance_id,
             )?;
 
@@ -357,6 +385,7 @@ impl AppService {
                 seal: recovered_seal,
                 sync_status: SyncStatus::PendingUpload,
                 is_locked_due_to_fork: false, // Recovery lifts the fork lock!
+                last_synced_anchor: None,
             };
             storage
                 .save_seal(&auth_for_seal, &new_record)?;
@@ -387,6 +416,7 @@ impl AppService {
             session_cache: None,
         };
 
+        recovery_guard.keep_session_lock();
         Ok(())
     }
 
@@ -504,6 +534,7 @@ impl AppService {
             seal: new_seal.clone(),
             sync_status: crate::models::seal::SyncStatus::PendingUpload,
             is_locked_due_to_fork: false,
+            last_synced_anchor: old_record.last_synced_anchor,
         };
         storage
             .save_seal(&auth, &new_record)

@@ -226,6 +226,7 @@ fn audit_00_wildcard_05_gossip_ingress_must_enforce_global_cap() {
             trap_r: "none".to_string(),
             trap_s: "none".to_string(),
             encrypted_timestamp: 1000u128,
+            created_at_ms: 0,
             sender_ephemeral_pub: bs58::encode([3u8; 32]).into_string(),
             layer2_signature: bs58::encode([4u8; 64]).into_string(),
             layer2_voucher_id: "none".to_string(),
@@ -241,6 +242,7 @@ fn audit_00_wildcard_05_gossip_ingress_must_enforce_global_cap() {
         trap_r: "none".to_string(),
         trap_s: "none".to_string(),
         encrypted_timestamp: 1000u128,
+        created_at_ms: 0,
         sender_ephemeral_pub: bs58::encode([7u8; 32]).into_string(),
         layer2_signature: bs58::encode([8u8; 64]).into_string(),
         layer2_voucher_id: "none".to_string(),
@@ -340,10 +342,10 @@ fn audit_00_wildcard_32_multi_node_quorum_must_not_collapse_syncd_and_leap() {
 
     // 2x Synchronized (MissingLocks matching local), 2x Leap (MissingLocks non-matching), 1x Unknown
     let verdicts = vec![
-        L2Verdict::MissingLocks { sync_point: local_t_id_str.clone() },
-        L2Verdict::MissingLocks { sync_point: local_t_id_str },
-        L2Verdict::MissingLocks { sync_point: "other_pt".to_string() },
-        L2Verdict::MissingLocks { sync_point: "other_pt".to_string() },
+        L2Verdict::MissingLocks { sync_point: local_t_id_str.clone(), anchor_lock: None },
+        L2Verdict::MissingLocks { sync_point: local_t_id_str, anchor_lock: None },
+        L2Verdict::MissingLocks { sync_point: "other_pt".to_string(), anchor_lock: None },
+        L2Verdict::MissingLocks { sync_point: "other_pt".to_string(), anchor_lock: None },
         L2Verdict::UnknownVoucher,
     ];
 
@@ -645,6 +647,7 @@ fn audit_00_wildcard_35_expired_voucher_spend_must_be_rejected() {
         notes: None,
         sender_profile_name: None,
         use_privacy_mode: None,
+        wot_sync_json: None,
     };
 
     let spend_result = wallet.execute_multi_transfer_and_bundle(
@@ -807,6 +810,7 @@ fn audit_00_wildcard_40_foreign_gossip_must_survive_wallet_load() {
         trap_r: "none".to_string(),
         trap_s: "none".to_string(),
         encrypted_timestamp: 1000,
+        created_at_ms: 0,
         sender_ephemeral_pub: bs58::encode([3u8;32]).into_string(),
         layer2_signature: bs58::encode([4u8;64]).into_string(),
         layer2_voucher_id: "none".to_string(),
@@ -848,6 +852,8 @@ fn audit_00_wildcard_42_proof_store_must_enforce_cap() {
     const ATTEMPTED: usize = 1500;
     for i in 0..ATTEMPTED {
         let proof = ProofOfDoubleSpend {
+        fingerprints: Vec::new(),
+        victim_witnesses: Vec::new(),
             proof_id: format!("proof_cap_test_{:05}", i),
             offender_id: format!("offender_{}", i % 10),
             reporter_id: alice_id.clone(),

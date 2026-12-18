@@ -4,7 +4,7 @@ use crate::models::voucher::{Transaction, Voucher};
 use crate::models::voucher_standard_definition::{VoucherStandardDefinition, PrivacyMode};
 use crate::services::crypto::{get_hash, get_hash_from_slices, get_pubkey_from_user_id};
 use crate::services::utils::to_canonical_json;
-use ed25519_dalek::{Signature, Verifier};
+use ed25519_dalek::Signature;
 use rust_decimal::Decimal;
 use std::str::FromStr;
 
@@ -393,54 +393,20 @@ pub fn verify_transactions(
         }
 
         if let Some(revealed_pub) = &tx.sender_ephemeral_pub {
-            let correct_anchor = if prev_tx.recipient_id == tx.sender_id.clone().unwrap_or_default()
-            {
-                let pub_bytes = crate::services::crypto::decode_bs58_fixed::<32>(
-                    revealed_pub, "revealed_pub",
-                )?;
-                let hash_pub = get_hash(pub_bytes);
-                if let Some(prev_recv_hash) = &prev_tx.receiver_ephemeral_pub_hash {
-                    if hash_pub == *prev_recv_hash {
-                        Some(prev_recv_hash)
-                    } else if let Some(prev_change_hash) = &prev_tx.change_ephemeral_pub_hash {
-                        if hash_pub == *prev_change_hash {
-                            Some(prev_change_hash)
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                if Some(prev_tx.recipient_id.clone()) == tx.sender_id {
-                    prev_tx.receiver_ephemeral_pub_hash.as_ref()
-                } else if tx.sender_id.is_some() && tx.sender_id == prev_tx.sender_id {
-                    prev_tx.change_ephemeral_pub_hash.as_ref()
-                } else {
-                    let pub_bytes = crate::services::crypto::decode_bs58_fixed::<32>(
-                        revealed_pub, "revealed_pub",
-                    )?;
-                    let hash_pub = get_hash(pub_bytes);
-                    if let Some(prev_recv_hash) = &prev_tx.receiver_ephemeral_pub_hash {
-                        if hash_pub == *prev_recv_hash {
-                            Some(prev_recv_hash)
-                        } else if let Some(prev_change_hash) = &prev_tx.change_ephemeral_pub_hash {
-                            if hash_pub == *prev_change_hash {
-                                Some(prev_change_hash)
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
+            let pub_bytes = crate::services::crypto::decode_bs58_fixed::<32>(revealed_pub, "revealed_pub")?;
+            let hash_pub = get_hash(pub_bytes);
+            let (correct_anchor, owner) = if prev_tx.receiver_ephemeral_pub_hash.as_ref() == Some(&hash_pub) {
+                (prev_tx.receiver_ephemeral_pub_hash.as_ref(), Some(prev_tx.recipient_id.as_str()))
+            } else if prev_tx.change_ephemeral_pub_hash.as_ref() == Some(&hash_pub) {
+                (prev_tx.change_ephemeral_pub_hash.as_ref(), prev_tx.sender_id.as_deref())
+            } else { (None, None) };
+            if let (Some(owner), Some(sender)) = (owner, tx.sender_id.as_deref()) {
+                if let Ok(owner_pk) = crate::services::crypto::get_pubkey_from_user_id(owner) {
+                    if owner_pk != crate::services::crypto::get_pubkey_from_user_id(sender)? {
+                        return Err(ValidationError::InvalidTransaction("Public sender differs from the spent output owner".into()).into());
                     }
                 }
-            };
+            }
 
             if correct_anchor.is_none() {
                 return Err(ValidationError::InvalidTransaction(
@@ -875,6 +841,7 @@ pub fn verify_transaction_integrity_and_signature(
             };
             let encrypted_timestamp = crate::services::conflict_manager::
                 encrypt_transaction_timestamp(transaction)?;
+            let created_at_ms = crate::services::utils::parse_timestamp_ms(&transaction.t_time)?;
 
             let payload_hash = crate::services::l2_gateway::calculate_l2_payload_hash_raw(
                 if transaction.t_type == "init" {
@@ -888,13 +855,14 @@ pub fn verify_transaction_integrity_and_signature(
                 trap_r_str,
                 trap_s_str,
                 encrypted_timestamp,
+                created_at_ms,
                 transaction.deletable_at.as_deref(),
                 &crate::services::l2_gateway::privacy_guard_commitment(
                     transaction.privacy_guard.as_deref(),
                 ),
             );
 
-            if ephem_key.verify(&payload_hash, &signature).is_err() {
+            if ephem_key.verify_strict(&payload_hash, &signature).is_err() {
                 return Err(ValidationError::InvalidTransaction(
                     "Invalid layer2_signature (Technical Proof)".to_string(),
                 )
@@ -935,7 +903,7 @@ pub fn verify_transaction_integrity_and_signature(
             "t_id",
         )
         .map_err(|e| ValidationError::SignatureDecodeError(e.to_string()))?;
-        if pub_key.verify(&t_id_raw, &signature).is_err() {
+        if pub_key.verify_strict(&t_id_raw, &signature).is_err() {
             return Err(ValidationError::InvalidTransaction(
                 "Invalid sender_identity_signature".to_string(),
             )

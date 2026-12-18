@@ -217,6 +217,7 @@ async fn cmd_genesis(url: &str) {
 
     // Compute signature: challenge_ds_tag for Genesis = bs58(t_id)
     let challenge_ds_tag = t_id_bs58.clone();
+    let created_at_ms = human_money_core::services::utils::current_unix_timestamp_ms();
     let payload_hash = calculate_l2_payload_hash_raw(
         TRAP_NONE_PLACEHOLDER,
         &challenge_ds_tag,
@@ -225,12 +226,13 @@ async fn cmd_genesis(url: &str) {
         "none",
         "none",
         0,
+        created_at_ms,
         None,
         "",
     );
     let signature = sender_key.sign(&payload_hash);
 
-    let req = L2LockRequest {
+    let req = L2LockRequest { causal_output: None,
         auth: L2AuthPayload {
             ephemeral_pubkey: sender_pub,
             auth_signature: None,
@@ -240,11 +242,10 @@ async fn cmd_genesis(url: &str) {
         transaction_hash: t_id_bytes,
         is_genesis: true,
         sender_ephemeral_pub: sender_pub,
-        receiver_ephemeral_pub_hash: None,
-        change_ephemeral_pub_hash: None,
         trap_r: Some("none".to_string()),
         trap_s: Some("none".to_string()),
         encrypted_timestamp: 0,
+        created_at_ms,
         layer2_signature: signature.to_bytes(),
         deletable_at: None,
         privacy_guard: None,
@@ -266,7 +267,7 @@ async fn cmd_genesis(url: &str) {
     if status.is_success() {
         let envelope: L2ResponseEnvelope = res.json().await.expect("Failed to parse response");
         match &envelope.verdict {
-            L2Verdict::Verified { .. } | L2Verdict::Ok { .. } => {
+            L2Verdict::Verified { .. } | L2Verdict::Confirmed { .. } => {
                 println!("  Server     : [OK] Verified / Accepted");
             }
             other => {
@@ -341,6 +342,7 @@ async fn cmd_transfer(url: &str, voucher_id: &str) {
 
     // ds_tag = bs58(previous t_id) – as required by core logic
     let ds_tag = old_t_id_bs58.clone();
+    let created_at_ms = human_money_core::services::utils::current_unix_timestamp_ms();
 
     let payload_hash = calculate_l2_payload_hash_raw(
         voucher_id,
@@ -350,12 +352,13 @@ async fn cmd_transfer(url: &str, voucher_id: &str) {
         "none",
         "none",
         0,
+        created_at_ms,
         None,
         "",
     );
     let signature = new_key.sign(&payload_hash);
 
-    let req = L2LockRequest {
+    let req = L2LockRequest { causal_output: None,
         auth: L2AuthPayload {
             ephemeral_pubkey: new_pub,
             auth_signature: None,
@@ -365,11 +368,10 @@ async fn cmd_transfer(url: &str, voucher_id: &str) {
         transaction_hash: new_t_id,
         is_genesis: false,
         sender_ephemeral_pub: new_pub,
-        receiver_ephemeral_pub_hash: None,
-        change_ephemeral_pub_hash: None,
         trap_r: Some("none".to_string()),
         trap_s: Some("none".to_string()),
         encrypted_timestamp: 0,
+        created_at_ms,
         layer2_signature: signature.to_bytes(),
         deletable_at: None,
         privacy_guard: None,
@@ -394,7 +396,7 @@ async fn cmd_transfer(url: &str, voucher_id: &str) {
     if status.is_success() {
         let envelope: L2ResponseEnvelope = res.json().await.expect("Failed to parse response");
         match &envelope.verdict {
-            L2Verdict::Verified { .. } | L2Verdict::Ok { .. } => {
+            L2Verdict::Verified { .. } | L2Verdict::Confirmed { .. } => {
                 println!("  Server       : [OK] Transfer accepted!");
             }
             L2Verdict::Rejected { reason } => {
@@ -461,6 +463,8 @@ async fn cmd_split(url: &str, voucher_id: &str) {
     rng.fill_bytes(&mut split_t_id);
     let split_t_id_bs58 = bs58::encode(&split_t_id).into_string();
 
+    let created_at_ms = human_money_core::services::utils::current_unix_timestamp_ms();
+
     let split_payload_hash = calculate_l2_payload_hash_raw(
         voucher_id,
         &ds_tag,
@@ -469,12 +473,13 @@ async fn cmd_split(url: &str, voucher_id: &str) {
         "none",
         "none",
         0,
+        created_at_ms,
         None,
         "",
     );
     let split_sig = split_key.sign(&split_payload_hash);
 
-    let split_req = L2LockRequest {
+    let split_req = L2LockRequest { causal_output: None,
         auth: L2AuthPayload {
             ephemeral_pubkey: split_pub,
             auth_signature: None,
@@ -484,11 +489,10 @@ async fn cmd_split(url: &str, voucher_id: &str) {
         transaction_hash: split_t_id,
         is_genesis: false,
         sender_ephemeral_pub: split_pub,
-        receiver_ephemeral_pub_hash: None,
-        change_ephemeral_pub_hash: None,
         trap_r: Some("none".to_string()),
         trap_s: Some("none".to_string()),
         encrypted_timestamp: 0,
+        created_at_ms,
         layer2_signature: split_sig.to_bytes(),
         deletable_at: None,
         privacy_guard: None,
@@ -512,7 +516,7 @@ async fn cmd_split(url: &str, voucher_id: &str) {
     if status.is_success() {
         let envelope: L2ResponseEnvelope = res.json().await.expect("Failed to parse response");
         match &envelope.verdict {
-            L2Verdict::Verified { .. } | L2Verdict::Ok { .. } => {
+            L2Verdict::Verified { .. } | L2Verdict::Confirmed { .. } => {
                 println!("  Server            : [OK] Split anchor accepted!");
             }
             L2Verdict::Rejected { reason } => {
@@ -604,6 +608,8 @@ async fn cmd_double_spend(url: &str, voucher_id: &str) {
         attempt_t_id[31] = attempt;
         let attempt_t_id_bs58 = bs58::encode(&attempt_t_id).into_string();
 
+        let created_at_ms = human_money_core::services::utils::current_unix_timestamp_ms();
+
         let payload_hash = calculate_l2_payload_hash_raw(
             voucher_id,
             &ds_tag,
@@ -612,12 +618,13 @@ async fn cmd_double_spend(url: &str, voucher_id: &str) {
             "none",
             "none",
             0,
+            created_at_ms,
             None,
             "",
         );
         let sig = spend_key.sign(&payload_hash);
 
-        let req = L2LockRequest {
+        let req = L2LockRequest { causal_output: None,
             auth: L2AuthPayload {
                 ephemeral_pubkey: spend_pub,
                 auth_signature: None,
@@ -627,11 +634,10 @@ async fn cmd_double_spend(url: &str, voucher_id: &str) {
             transaction_hash: attempt_t_id,
             is_genesis: false,
             sender_ephemeral_pub: spend_pub,
-            receiver_ephemeral_pub_hash: None,
-            change_ephemeral_pub_hash: None,
             trap_r: Some("none".to_string()),
             trap_s: Some("none".to_string()),
             encrypted_timestamp: 0,
+            created_at_ms,
             layer2_signature: sig.to_bytes(),
             deletable_at: None,
             privacy_guard: None,
@@ -754,7 +760,7 @@ async fn cmd_query(url: &str, voucher_id: &str) {
             L2Verdict::UnknownVoucher => {
                 println!("  Server: [UNKNOWN VOUCHER] – not yet registered on L2.");
             }
-            L2Verdict::MissingLocks { sync_point } => {
+            L2Verdict::MissingLocks { sync_point, .. } => {
                 println!("  Server: [MISSING LOCKS] – sync from '{}'", sync_point);
             }
             other => {
@@ -839,6 +845,8 @@ fn generate_mock_lock_request(
         ds_tag.clone().unwrap()
     };
 
+    let created_at_ms = human_money_core::services::utils::current_unix_timestamp_ms();
+
     let payload_hash = calculate_l2_payload_hash_raw(
         if is_genesis {
             TRAP_NONE_PLACEHOLDER
@@ -851,13 +859,14 @@ fn generate_mock_lock_request(
         "none",
         "none",
         0,
+        created_at_ms,
         None,
         "",
     );
 
     let signature = sender_key.sign(&payload_hash);
 
-    let req = L2LockRequest {
+    let req = L2LockRequest { causal_output: None,
         auth: L2AuthPayload {
             ephemeral_pubkey: sender_pub,
             auth_signature: None,
@@ -867,11 +876,10 @@ fn generate_mock_lock_request(
         transaction_hash,
         is_genesis,
         sender_ephemeral_pub: sender_pub,
-        receiver_ephemeral_pub_hash: None,
-        change_ephemeral_pub_hash: None,
         trap_r: Some("none".to_string()),
         trap_s: Some("none".to_string()),
         encrypted_timestamp: 0,
+        created_at_ms,
         layer2_signature: signature.to_bytes(),
         deletable_at: None,
         privacy_guard: None,
@@ -904,8 +912,29 @@ async fn run_compliance_test(url: &str, _server_pubkey: Option<&str>) {
 
     let envelope: L2ResponseEnvelope = res.json().await.expect("Failed to parse L2ResponseEnvelope");
     match envelope.verdict {
-        L2Verdict::Verified { .. } | L2Verdict::Ok { .. } => println!("   [OK] Genesis Lock verified!"),
-        _ => panic!("Expected Verified or Ok verdict!"),
+        L2Verdict::Verified { .. } | L2Verdict::Confirmed { .. } => println!("   [OK] Genesis Lock verified!"),
+        _ => panic!("Expected Verified or Confirmed verdict!"),
+    }
+
+    // 1b. Idempotent Retry (Gateway Retry Invariance)
+    println!("-> Testing Idempotent Retry (Gateway Retry Invariance: resending identical lock request)...");
+    let res = client
+        .post(format!("{}/lock", url))
+        .json(&genesis_req)
+        .send()
+        .await
+        .expect("Failed to reach server on retry");
+    assert!(
+        res.status().is_success(),
+        "Idempotent retry failed with status {}",
+        res.status()
+    );
+    let envelope: L2ResponseEnvelope = res.json().await.expect("Failed to parse retry L2ResponseEnvelope");
+    match envelope.verdict {
+        L2Verdict::Verified { .. } | L2Verdict::Confirmed { .. } => {
+            println!("   [OK] Idempotent retry verified successfully!");
+        }
+        other => panic!("Expected Verified or Confirmed verdict on idempotent retry, got {:?}", other),
     }
 
     // 2. Happy Path Query
@@ -931,8 +960,7 @@ async fn run_compliance_test(url: &str, _server_pubkey: Option<&str>) {
 
     let envelope: L2ResponseEnvelope = res.json().await.expect("Parse failed");
     match envelope.verdict {
-        L2Verdict::Verified { .. } => println!("   [OK] Happy Path Verified!"),
-        L2Verdict::Ok { .. } => println!("   [OK] Happy Path Verified (Legacy OK)!"),
+        L2Verdict::Verified { .. } | L2Verdict::Confirmed { .. } => println!("   [OK] Happy Path Verified!"),
         _ => panic!("Expected Verified verdict for Genesis status!"),
     }
 
@@ -1024,7 +1052,7 @@ async fn run_compliance_test(url: &str, _server_pubkey: Option<&str>) {
             L2Verdict::Rejected { reason } => {
                 println!("   [OK] Invalid Signature rejected by server: {}", reason);
             }
-            L2Verdict::Verified { .. } | L2Verdict::Ok { .. } => {
+            L2Verdict::Verified { .. } | L2Verdict::Confirmed { .. } => {
                 panic!("Server accepted invalid cryptographic signature!");
             }
             other => {
@@ -1218,6 +1246,7 @@ fn cmd_offline_transfer(voucher_id: &str, count: u32) {
 
         // ds_tag = current t_id of predecessor
         let ds_tag = current_t_id_bs58.clone();
+        let created_at_ms = human_money_core::services::utils::current_unix_timestamp_ms();
 
         let payload_hash = calculate_l2_payload_hash_raw(
             voucher_id,
@@ -1227,12 +1256,13 @@ fn cmd_offline_transfer(voucher_id: &str, count: u32) {
             "none",
             "none",
             0,
+            created_at_ms,
             None,
             "",
         );
         let signature = new_key.sign(&payload_hash);
 
-        let lock = L2LockRequest {
+        let lock = L2LockRequest { causal_output: None,
             auth: L2AuthPayload {
                 ephemeral_pubkey: new_pub,
                 auth_signature: None,
@@ -1242,11 +1272,10 @@ fn cmd_offline_transfer(voucher_id: &str, count: u32) {
             transaction_hash: new_t_id,
             is_genesis: false,
             sender_ephemeral_pub: new_pub,
-            receiver_ephemeral_pub_hash: None,
-            change_ephemeral_pub_hash: None,
             trap_r: Some("none".to_string()),
             trap_s: Some("none".to_string()),
             encrypted_timestamp: 0,
+            created_at_ms,
             layer2_signature: signature.to_bytes(),
             deletable_at: None,
             privacy_guard: None,
@@ -1407,7 +1436,7 @@ async fn cmd_sync(url: &str, voucher_id: &str) {
     let offline_locks = voucher.leaves[0].offline_locks.clone();
 
     match envelope.verdict {
-        L2Verdict::MissingLocks { sync_point } => {
+        L2Verdict::MissingLocks { sync_point, .. } => {
             println!("  Server: [MISSING LOCKS] sync_point = '{}'", sync_point);
 
             // Determine start index: first lock whose ds_tag starts with sync_point
@@ -1454,7 +1483,7 @@ async fn cmd_sync(url: &str, voucher_id: &str) {
                     let env: L2ResponseEnvelope =
                         res.json().await.expect("Failed to parse lock response");
                     match env.verdict {
-                        L2Verdict::Verified { .. } | L2Verdict::Ok { .. } => {
+                        L2Verdict::Verified { .. } | L2Verdict::Confirmed { .. } => {
                             println!(
                                 "    [{}/{}] ds_tag={} → [OK]",
                                 start_idx + i + 1, n_locks, ds_display
@@ -1542,6 +1571,7 @@ mod tests {
             req.trap_r.as_deref().unwrap_or("none"),
             req.trap_s.as_deref().unwrap_or("none"),
             req.encrypted_timestamp,
+            req.created_at_ms,
             req.deletable_at.as_deref(),
             "",
         );

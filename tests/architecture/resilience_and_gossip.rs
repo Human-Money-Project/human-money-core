@@ -65,6 +65,7 @@ mod tests {
             deletable_at: expired_date,
             t_id: String::new(),
             encrypted_timestamp: 0,
+            created_at_ms: 0,
             layer2_signature: String::new(),
             sender_ephemeral_pub: String::new(),
             layer2_voucher_id: String::new(),
@@ -77,6 +78,7 @@ mod tests {
             deletable_at: valid_date,
             t_id: String::new(),
             encrypted_timestamp: 0,
+            created_at_ms: 0,
             layer2_signature: String::new(),
             sender_ephemeral_pub: String::new(),
             layer2_voucher_id: String::new(),
@@ -133,6 +135,7 @@ mod tests {
                 trap_s: "synthetic_shard".to_string(),
                 t_id: format!("tx_{:02}", i),
                 encrypted_timestamp: 0,
+                created_at_ms: 0,
                 layer2_signature: String::new(),
                 deletable_at: String::new(),
                 sender_ephemeral_pub: String::new(),
@@ -294,6 +297,7 @@ mod tests {
             notes: None,
             sender_profile_name: None,
             use_privacy_mode: None,
+            wot_sync_json: None,
         };
 
         let bundle_res = alice_service
@@ -388,7 +392,7 @@ mod tests {
 
         // 2. V = 1 voucher -> standard budget = 10 (3 direct + 7 gossip)
         let (fingerprints_to_send, quarantine_to_send) =
-            wallet.select_fingerprints_for_bundle(&bob_id, &[voucher.clone()]).unwrap();
+            wallet.select_fingerprints_for_bundle(&bob_id, std::slice::from_ref(&voucher)).unwrap();
 
         assert_eq!(fingerprints_to_send.len(), 10);
         assert!(quarantine_to_send.is_empty());
@@ -555,17 +559,17 @@ mod tests {
         });
 
         // Send 1 to Bob
-        let (fps1, _) = wallet.select_fingerprints_for_bundle("user_1@did:key:z6Mku", &[voucher.clone()]).unwrap();
+        let (fps1, _) = wallet.select_fingerprints_for_bundle("user_1@did:key:z6Mku", std::slice::from_ref(&voucher)).unwrap();
         assert_eq!(fps1.len(), 1);
         assert_eq!(wallet.active_gossip.direct_queue.len(), 1);
         assert_eq!(wallet.active_gossip.direct_queue[0].sent_to.len(), 1);
 
         // Sending again to same recipient must NOT re-select it
-        let (fps1_dup, _) = wallet.select_fingerprints_for_bundle("user_1@did:key:z6Mku", &[voucher.clone()]).unwrap();
+        let (fps1_dup, _) = wallet.select_fingerprints_for_bundle("user_1@did:key:z6Mku", std::slice::from_ref(&voucher)).unwrap();
         assert!(fps1_dup.is_empty());
 
         // Send to 2nd recipient
-        let (fps2, _) = wallet.select_fingerprints_for_bundle("user_2@did:key:z6Mkv", &[voucher.clone()]).unwrap();
+        let (fps2, _) = wallet.select_fingerprints_for_bundle("user_2@did:key:z6Mkv", std::slice::from_ref(&voucher)).unwrap();
         assert_eq!(fps2.len(), 1);
         assert_eq!(wallet.active_gossip.direct_queue[0].sent_to.len(), 2);
 

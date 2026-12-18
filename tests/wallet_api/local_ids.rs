@@ -39,8 +39,7 @@ fn test_path_dependency_long_chain() {
     let (standard, _, _, bob, voucher_after_tx1, secrets) = test_utils::setup_voucher_with_one_tx();
     let charlie = &ACTORS.charlie;
 
-    let bob_seed_bytes = bs58::decode(secrets.recipient_seed).into_vec().unwrap();
-    let bob_ephemeral_key = ed25519_dalek::SigningKey::from_bytes(&bob_seed_bytes.try_into().unwrap());
+    let bob_ephemeral_key = test_utils::derive_recipient_holder_key(bob, &secrets.recipient_seed);
 
     let (voucher_after_tx2, _) = human_money_core::models::voucher::Transaction::create(
         &voucher_after_tx1,
@@ -67,8 +66,7 @@ fn test_path_dependency_long_chain() {
 fn test_path_dependency_bounce_back() {
     let (standard, _, alice, bob, voucher_after_tx1, secrets) = test_utils::setup_voucher_with_one_tx();
 
-    let bob_seed_bytes = bs58::decode(secrets.recipient_seed).into_vec().unwrap();
-    let bob_ephemeral_key = ed25519_dalek::SigningKey::from_bytes(&bob_seed_bytes.try_into().unwrap());
+    let bob_ephemeral_key = test_utils::derive_recipient_holder_key(bob, &secrets.recipient_seed);
 
     let (voucher_after_tx2, _) = human_money_core::models::voucher::Transaction::create(
         &voucher_after_tx1,
@@ -97,7 +95,7 @@ fn test_correct_id_for_archived_state() {
 
     let alice_change_seed = secrets.change_seed.expect("Alice should have received change from split");
     let alice_change_key_bytes = bs58::decode(alice_change_seed).into_vec().unwrap();
-    let alice_ephemeral_key = ed25519_dalek::SigningKey::from_bytes(&alice_change_key_bytes.try_into().unwrap());
+    let alice_ephemeral_key = human_money_core::services::crypto::derive_owned_ephemeral_key(&alice.signing_key, &alice_change_key_bytes.try_into().unwrap()).unwrap();
 
     let (voucher_after_full_transfer, _) = human_money_core::models::voucher::Transaction::create(
         &initial_voucher,

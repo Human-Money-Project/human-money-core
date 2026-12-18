@@ -373,6 +373,7 @@ fn test_save_and_load_with_bundle_history() {
         notes: Some("Test transfer".to_string()),
         sender_profile_name: None,
         use_privacy_mode: None,
+        wot_sync_json: None,
     };
 
     let mut standards = std::collections::HashMap::new();
@@ -641,6 +642,7 @@ fn dummy_fingerprint(key: &str) -> TransactionFingerprint {
         trap_s: "blinded".to_string(),
         t_id: "tid".to_string(),
         encrypted_timestamp: 0,
+        created_at_ms: 0,
         layer2_signature: "sig".to_string(),
         sender_ephemeral_pub: String::new(),
         deletable_at: "2099-01-01".to_string(),
@@ -909,4 +911,30 @@ fn test_wallet_lock_guard_does_not_delete_persistent_lock() {
     // 4. Simulate logout
     storage.unlock().unwrap();
     assert!(!storage.get_lock_file_path().exists());
+}
+
+#[test]
+fn test_wallet_lock_guard_concurrent_same_process_rejected() {
+    use human_money_core::storage::WalletLockGuard;
+    use human_money_core::storage::file_storage::FileStorage;
+    use tempfile::tempdir;
+
+    let dir = tempdir().unwrap();
+    let storage = FileStorage::new(dir.path());
+
+    let guard1 = WalletLockGuard::new(&storage).expect("First guard should succeed");
+
+    // Concurrent attempt within same process MUST be rejected by process lock table
+    let guard2_res = WalletLockGuard::new(&storage);
+    assert!(
+        guard2_res.is_err(),
+        "Concurrent guard acquisition in same process must be rejected"
+    );
+
+    // Drop first guard
+    drop(guard1);
+
+    // Now acquisition must succeed again
+    let guard3 = WalletLockGuard::new(&storage).expect("Guard acquisition should succeed after drop");
+    drop(guard3);
 }

@@ -126,10 +126,10 @@ fn test_bumerang_priority_dominates() {
     insert_active(&mut wallet, "local-b", v_b);
 
     // Even if we artificially boost corridor for A, bumerang should still win
-    let mut mem = RoutingMemoryStore::new();
+    let mem = RoutingMemoryStore::new();
     // Give corridor weight to A's path? Both share same std_uuid + recipient, so corridor equal.
     // So boomerang (+10000) must dominate.
-    let ranked = rank_vouchers(&wallet, dec!(10), Some(std_uuid), &bob_id, &mut mem);
+    let ranked = rank_vouchers(&wallet, dec!(10), Some(std_uuid), &bob_id, &mem);
     assert_eq!(ranked.len(), 2);
     // B (boomerang) must be first
     assert_eq!(ranked[0].local_instance_id, "local-b");
@@ -188,8 +188,8 @@ fn test_exact_match_single_avoids_split() {
     insert_active(&mut wallet, "local-100", v100);
     insert_active(&mut wallet, "local-60", v60);
 
-    let mut mem = RoutingMemoryStore::new();
-    let plan = prepare_transfer(&wallet, dec!(60), Some(std_uuid), &bob_id, &mut mem).unwrap();
+    let mem = RoutingMemoryStore::new();
+    let plan = prepare_transfer(&wallet, dec!(60), Some(std_uuid), &bob_id, &mem).unwrap();
     assert_eq!(plan.plan_reason, SelectionReason::ExactMatch);
     assert_eq!(plan.selected.len(), 1);
     assert_eq!(plan.selected[0].local_instance_id, "local-60");
@@ -215,8 +215,8 @@ fn test_subset_sum_preferred_over_greedy_split() {
     insert_active(&mut wallet, "local-30b", v30b);
     insert_active(&mut wallet, "local-100b", v100);
 
-    let mut mem = RoutingMemoryStore::new();
-    let plan = prepare_transfer(&wallet, dec!(60), Some(std_uuid), &bob_id, &mut mem).unwrap();
+    let mem = RoutingMemoryStore::new();
+    let plan = prepare_transfer(&wallet, dec!(60), Some(std_uuid), &bob_id, &mem).unwrap();
     // Should find exact subset 30+30, not greedy
     assert_eq!(plan.plan_reason, SelectionReason::SubsetExact);
     assert!(!plan.needs_split);
@@ -242,8 +242,8 @@ fn test_greedy_split_when_no_exact_available() {
     insert_active(&mut wallet, "local-50c", v50);
     insert_active(&mut wallet, "local-40", v40);
 
-    let mut mem = RoutingMemoryStore::new();
-    let plan = prepare_transfer(&wallet, dec!(60), Some(std_uuid), &bob_id, &mut mem).unwrap();
+    let mem = RoutingMemoryStore::new();
+    let plan = prepare_transfer(&wallet, dec!(60), Some(std_uuid), &bob_id, &mem).unwrap();
     assert_eq!(plan.plan_reason, SelectionReason::Greedy);
     assert!(plan.needs_split);
     // Total selected > target (50+40=90) and last will be split
@@ -269,8 +269,8 @@ fn test_relative_fefo_older_scores_higher() {
     insert_active(&mut wallet, "local-old", v_old);
     insert_active(&mut wallet, "local-young", v_young);
 
-    let mut mem = RoutingMemoryStore::new();
-    let ranked = rank_vouchers(&wallet, dec!(10), Some(std_uuid), &bob_id, &mut mem);
+    let mem = RoutingMemoryStore::new();
+    let ranked = rank_vouchers(&wallet, dec!(10), Some(std_uuid), &bob_id, &mem);
     assert_eq!(ranked.len(), 2);
     let old_entry = ranked.iter().find(|r| r.local_instance_id == "local-old").unwrap();
     let young_entry = ranked.iter().find(|r| r.local_instance_id == "local-young").unwrap();
@@ -415,9 +415,9 @@ fn test_deterministic_ranking_tie_break() {
     let v2 = make_voucher("vid-2", std_uuid, "Freetaler", &bob_id, "10.00", vec![("t-2", &bob_id, Some("10.00"))], "2024-01-01T00:00:00.000000Z");
     insert_active(&mut wallet, "local-a", v1);
     insert_active(&mut wallet, "local-b", v2);
-    let mut mem = RoutingMemoryStore::new();
-    let r1 = rank_vouchers(&wallet, dec!(5), Some(std_uuid), &bob_id, &mut mem);
-    let r2 = rank_vouchers(&wallet, dec!(5), Some(std_uuid), &bob_id, &mut mem);
+    let mem = RoutingMemoryStore::new();
+    let r1 = rank_vouchers(&wallet, dec!(5), Some(std_uuid), &bob_id, &mem);
+    let r2 = rank_vouchers(&wallet, dec!(5), Some(std_uuid), &bob_id, &mem);
     assert_eq!(r1[0].local_instance_id, r2[0].local_instance_id, "ranking must be deterministic");
     // Lexicographic tie break: local-a before local-b if scores equal
     assert_eq!(r1[0].local_instance_id, "local-a");
@@ -440,4 +440,28 @@ fn test_wallet_rank_and_prepare_integration() {
     let plan = wallet.prepare_transfer("42.00", Some(std_uuid), &bob_id).unwrap();
     assert_eq!(plan.plan_reason, SelectionReason::ExactMatch);
     assert_eq!(plan.selected[0].local_instance_id, "local-int");
+}
+
+#[test]
+fn test_wallet_rank_and_prepare_with_wot_facade() {
+    human_money_core::set_signature_bypass(true);
+    let alice = &ACTORS.alice.identity;
+    let bob_id = ACTORS.bob.identity.user_id.clone();
+    let mut wallet = setup_in_memory_wallet(alice);
+    let std_uuid = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+    let v1 = make_voucher("vid-1", std_uuid, "Freetaler", &bob_id, "20.00", vec![("t-1", &bob_id, Some("20.00"))], "2024-01-01T00:00:00.000000Z");
+    let v2 = make_voucher("vid-2", std_uuid, "Freetaler", &bob_id, "20.00", vec![("t-2", &bob_id, Some("20.00"))], "2024-01-01T00:00:00.000000Z");
+    insert_active(&mut wallet, "local-1", v1);
+    insert_active(&mut wallet, "local-2", v2);
+
+    let mut bonuses = std::collections::HashMap::new();
+    bonuses.insert("local-2".to_string(), 1200);
+
+    let ranked = wallet.rank_vouchers_with_wot("20.00", Some(std_uuid), &bob_id, Some(&bonuses)).unwrap();
+    assert_eq!(ranked[0].local_instance_id, "local-2");
+    assert_eq!(ranked[0].breakdown.s_wot, 1200);
+
+    let plan = wallet.prepare_transfer_with_wot("20.00", Some(std_uuid), &bob_id, Some(&bonuses)).unwrap();
+    assert_eq!(plan.selected[0].local_instance_id, "local-2");
+    assert_eq!(plan.selected[0].breakdown.s_wot, 1200);
 }

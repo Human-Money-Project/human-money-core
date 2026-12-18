@@ -82,26 +82,24 @@ impl MockL2Node {
         let voucher_locks = self.locks.entry(req.layer2_voucher_id.clone()).or_default();
 
         let entry = L2LockEntry {
+            causal_output: None,
             layer2_voucher_id: req.layer2_voucher_id.clone(),
             t_id: req.transaction_hash,
             sender_ephemeral_pub: req.sender_ephemeral_pub,
-            receiver_ephemeral_pub_hash: req.receiver_ephemeral_pub_hash,
-            change_ephemeral_pub_hash: req.change_ephemeral_pub_hash,
             layer2_signature: req.layer2_signature,
             trap_r: req.trap_r.clone(),
             trap_s: req.trap_s.clone(),
             encrypted_timestamp: req.encrypted_timestamp,
+            created_at_ms: req.created_at_ms,
             deletable_at: req.deletable_at.clone(),
             privacy_guard: None,
         };
 
         // Store entry in in-memory DB ("Locking")
-        voucher_locks.insert(ds_tag, entry);
+        voucher_locks.insert(ds_tag, entry.clone());
 
-        // Send confirmation back (Fallback/Old-Style Ok in this example)
-        let verdict = L2Verdict::Ok {
-            signature: [0u8; 64],
-        };
+        // Send confirmation back
+        let verdict = L2Verdict::Verified { lock_entry: entry };
         self.wrap_and_sign(verdict)
     }
 
@@ -126,10 +124,11 @@ impl MockL2Node {
 
         // 3. Locator search (Find Last Common Ancestor for sync)
         for prefix in &req.locator_prefixes {
-            for ds_tag in voucher_locks.keys() {
+            for (ds_tag, entry) in voucher_locks {
                 if ds_tag.starts_with(prefix) {
                     return self.wrap_and_sign(L2Verdict::MissingLocks {
                         sync_point: prefix.clone(),
+                        anchor_lock: Some(entry.clone()),
                     });
                 }
             }
@@ -139,6 +138,7 @@ impl MockL2Node {
         // (should rarely happen with proper Genesis handling)
         self.wrap_and_sign(L2Verdict::MissingLocks {
             sync_point: "genesis".to_string(),
+            anchor_lock: None,
         })
     }
 }

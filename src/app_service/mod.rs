@@ -69,11 +69,17 @@ pub use crate::error::Error as AppFacadeError;
 
 // Declaration of the consolidated domain modules as public sub-modules.
 // Each file contains `impl AppService` blocks for its specific domain.
+pub mod backup_ops;
+pub mod checkout;
 pub mod conflicts;
+pub mod l2_intents;
 pub mod lifecycle;
 pub mod orchestrator;
 pub mod storage_ops;
 pub mod transactions;
+
+pub use crate::models::l2_intent::IntentTerminalResolution;
+pub use checkout::{CheckoutCompletion, CheckoutPurchase};
 
 /// Represents the publicly visible information of a profile.
 /// Used to pass a list of available profiles to the frontend.
@@ -139,6 +145,10 @@ pub(super) enum TransactionOutcome<T, E> {
     /// issues or marking state transitions) must not be rolled back. The state is saved to disk,
     /// seal is updated, and the error `E` is returned.
     CommitAndReturnError(E),
+    /// Indicates a successful no-op. Any modifications made to the temporary wallet
+    /// state are discarded, no files are written, and no seals are updated, but the
+    /// successful value `T` is returned. The memory state remains unchanged.
+    Abort(T),
     /// Indicates the transaction must be aborted. All modifications made to the temporary
     /// wallet state are discarded. No files are written, no seals are updated, and the error `E`
     /// is returned. The memory state remains unchanged.
@@ -169,9 +179,6 @@ impl AppService {
             .unwrap_or_else(|_| crypto::get_hash(secret_string.as_bytes()))
     }
 
-
-
-
     /// Resolves the authentication method (password or session key).
     /// Also checks the session timeout.
     pub(super) fn resolve_auth_method<'a>(
@@ -185,12 +192,18 @@ impl AppService {
                     // Panic-free deadline check: elapsed() cannot overflow, unlike
                     // `last_activity + session_duration` for host-supplied durations.
                     if cache.last_activity.elapsed() > cache.session_duration {
-                        Err(crate::Error::App(crate::error::AppError::SessionExpired { reason: "Session timed out. Please provide password.".to_string() }))
+                        Err(crate::Error::App(crate::error::AppError::SessionExpired {
+                            reason: "Session timed out. Please provide password.".to_string(),
+                        }))
                     } else {
                         Ok(crate::storage::AuthMethod::SessionKey(cache.session_key))
                     }
                 }
-                None => Err(crate::Error::App(crate::error::AppError::SessionNotActive { reason: "Password required. Please use 'unlock_session'.".to_string() })),
+                None => Err(crate::Error::App(
+                    crate::error::AppError::SessionNotActive {
+                        reason: "Password required. Please use 'unlock_session'.".to_string(),
+                    },
+                )),
             },
         }
     }
@@ -246,7 +259,7 @@ impl AppService {
     /// Orchestrates the lifecycle of a mutating transaction on the wallet state.
     ///
     /// This method is the central safety boundary for state changes in the `AppService`.
-    /// It coordinates concurrent access control, memory isolation, file persistence, 
+    /// It coordinates concurrent access control, memory isolation, file persistence,
     /// cryptographic signing (sealing), and automatic rollback in case of execution errors.
     ///
     /// # Architecture & Transaction Security Model
@@ -294,6 +307,9 @@ impl AppService {
     ///      actions where we want to persist structural corrections even if a specific logic query failed.
     ///      If save fails, it also falls back to the original memory state.
     ///      
+    ///    - [`TransactionOutcome::Abort`]: Discards the mutated clone without writing any files,
+    ///      restores the original memory state, and returns the successful value unchanged.
+    ///
     ///    - [`TransactionOutcome::Rollback`]: Instantly discards the mutated clone, restores the original
     ///      unmodified state in memory, and returns the error without writing any changes to disk or updating the seal.
     ///
@@ -336,14 +352,18 @@ impl AppService {
                     if cache.last_activity.elapsed() > cache.session_duration {
                         // --- Timeout! ---
                         *session_cache = None; // Clear key
-                        Err(crate::Error::SessionExpired("Session timed out. Please provide password.".to_string()))
+                        Err(crate::Error::SessionExpired(
+                            "Session timed out. Please provide password.".to_string(),
+                        ))
                     } else {
                         // --- OK, activity detected ---
                         cache.last_activity = Instant::now(); // "Sliding Window"
                         Ok(cache.session_key)
                     }
                 } else {
-                    Err(crate::Error::SessionNotActive("Password required. Please use 'unlock_session'.".to_string()))
+                    Err(crate::Error::SessionNotActive(
+                        "Password required. Please use 'unlock_session'.".to_string(),
+                    ))
                 }
             }
             AppState::Locked => Err(crate::Error::WalletLocked),
@@ -413,4 +433,3 @@ impl AppService {
         }
     }
 }
-

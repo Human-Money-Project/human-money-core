@@ -1,12 +1,66 @@
 ---
 project: human-money-core
-version: "0.3.1"
+version: "0.5.1"
 phase: "active-development"
 health: "green"
-last_updated: "2026-09-14"
+last_updated: "2026-11-01"
 blocks: []
 blocked_by: []
 priority_tasks:
+  - id: "CORE-013"
+    title: "Proof-Carrying L2 Reconciliation, Unoccupied Intent Retry & 1-RTT PoS Checkout"
+    status: "closed"
+    priority: "high"
+    depends_on: ["CORE-012"]
+    description: "Implemented `verify_intent_unoccupied_for_retry` (14/20 `LIVE_UNOCCUPIED_STATE` verification), fail-closed `Occupied` enforcement on checkout, `prepare_checkout_request` + `record_checkout_upstream_conflict` for 1-RTT offline-buyer PoS checkout, and verified `MissingLocks.anchor_lock` upstream conflict quarantine."
+  - id: "CORE-012"
+    title: "Next-Step WalletSeal Anchor-Sync & Canonical Proto Domain Alignment"
+    status: "closed"
+    priority: "critical"
+    depends_on: []
+    description: "Added `SyncedAnchorCheckpoint` (`last_synced_anchor`) to `LocalSealRecord` for gapless leap-lock continuity, switched `prepare_anchor_status_query` to challenge the outgoing successor slot (`n + 1`), enforced mandatory `verify_lock_entry_proof` in `evaluate_verified_anchor_envelopes`, and re-exported canonical `HMC_TX_AUTH_V4_DOMAIN` from `humoco-proto`."
+  - id: "CORE-011"
+    title: "Multi-Recipient SecureContainer Scaling (MAX_RECIPIENTS = 256) for Dunbar-Scale .wot Sharing"
+    status: "closed"
+    priority: "high"
+    depends_on: ["CORE-010"]
+    description: "Raised `MAX_RECIPIENTS` to `256` (`MAX_RECIPIENT_SLOTS = 257` preserving sender Double-Key-Wrapping) in `models::secure_container` and fuzz targets so a single encrypted `.wot` `TrustAssertion` container can address all rated personal contacts (`PrivacyMode::TrialDecryption`) without requiring a file password. Verified with 32- and 256-recipient roundtrip unit tests and full integration suite."
+  - id: "CORE-010"
+    title: "Web of Trust Transport Hooks, Authenticated Trust Containers & Gravitational Coin Selection (s_wot)"
+    status: "closed"
+    priority: "high"
+    depends_on: ["CORE-001", "WOT-005"]
+    description: "Added graph-free Web of Trust transport and scoring primitives while keeping `human-money-core` 100% independent of `humoco-wot`: 1) Optional `wot_sync_json` attachment (`MAX_WOT_SYNC_BYTES = 65_536`) in `TransactionBundle`, `MultiTransferRequest`, and `ProcessBundleResult` supporting E2E-encrypted transaction piggybacking across both Public and Stealth transfers; 2) Authenticated `.wot` container helpers (`AppService::seal_trust_container` and `AppService::open_trust_container`) enforcing `PayloadType::TrustAssertion`, mandatory encryption, `verify_integrity()`, and Ed25519 `verify_container_signature(&sender_id)` against CWE-347 sender spoofing; 3) Optional `s_wot` (`0..=1500`) bonus in Gravitational Coin Selection (`ScoreBreakdown`, `rank_vouchers_with_wot`, `prepare_transfer_with_wot`)."
+  - id: "CORE-009"
+    title: "Post-v0.5.1 Security Assurance Campaign (AI Audits, Mutation Hardening & Fuzzing)"
+    status: "closed"
+    priority: "critical"
+    depends_on: []
+    description: "Modernized the AI Security Audit suite (`00`–`07`, `DESIGN_INTENT_TRIAGE.md`) to v0.5.1, executed adversarial delta audits across SST V4/SAI, L2 Checkout/Quorum/Intents, and Storage/Backups/CLI, remediated all 20 confirmed findings via Fail-First TDD, closed 33 surviving test gaps uncovered by `cargo-mutants` across 7 v0.5.1 hotspot modules, and ran >1.27M `cargo-fuzz` executions across 5 fuzz targets with 0 crashes/panics. Workspace validation: 915 tests and 4 doctests passed, 6 pre-existing skips; Clippy, WASM, fuzz, and release checks passed."
+  - id: "CORE-008"
+    title: "Agent-Native Wallet CLI Controller & Multi-Actor Scenario Framework"
+    status: "closed"
+    priority: "high"
+    depends_on: []
+    description: "Implemented high-performance `wallet-cli` binary with machine-readable JSON envelopes, full profile and voucher lifecycle management, detached guarantor workflows, P2P transfers, atomic profile snapshots for offline double-spending tests, in-memory scenario runner, L2/conflict inspection, and complete AI Wallet Operator documentation skill."
+  - id: "CORE-007"
+    title: "SST V4 Input Ownership and Victim Witness Disclosure"
+    status: "closed"
+    priority: "critical"
+    depends_on: []
+    description: "Implemented identity-bound outputs, removal of legacy seed fallbacks, self-verifying signature masks, secret nonce derivation, same-ID guard evaluation, authenticated victim disclosure, and bounded original fingerprint evidence. Public shards remain 64 bytes; normal stealth history remains private. Workspace validation: 856 tests and 4 doctests passed, 6 pre-existing skips; Clippy, WASM and release checks passed."
+  - id: "CORE-006"
+    title: "V3 SST Trap Protocol Hardening (VRF/DLEQ, Stealth-Key Custody & Malleability Defense)"
+    status: "closed"
+    priority: "critical"
+    depends_on: []
+    description: "Hardened the Shared-Signature Trap (SST) against deanonymization evasion: 1) VRF + Chaum-Pedersen DLEQ forces deterministic line derivation; 2) Asymmetric stealth-key derivation prevents sender reuse of recipient seeds; 3) Genesis canonical binding eliminates signature-malleable ds_tag evasion; 4) Fixed soft-placeholder shard propagation; 5) Enforced sender_ephemeral_pub consistency across all extraction gates. Maintained 100% anonymous L2 compatibility and RFC 8032 strict verification."
+  - id: "CORE-005"
+    title: "Z10 Terminal Retained-Choice Reconciliation & Z08 Checkout Replay"
+    status: "closed"
+    priority: "high"
+    depends_on: []
+    description: "Implemented terminal intent reconciliation lifecycle (30s hold, unforgeable stored challenge, committee validation, 14/20 quorum verification, conflict marking, expiry cleanup) and offline purchase replay idempotency (newly_committed = false) without network dependencies."
   - id: "CORE-001"
     title: "Define WoT integration traits"
     status: "closed"
@@ -14,17 +68,17 @@ priority_tasks:
     depends_on: ["WOT-001", "WOT-002"]
     description: "Define trait interfaces for WoT integration (TrustProvider trait, identity mapping). WoT implementation lives in humoco-web-of-trust, NOT in core. Implemented: services/trust_provider.rs (TrustProvider + NoopTrustProvider + Fn impl), Wallet::check_reputation_with_provider."
   - id: "CORE-002"
-    title: "Offline trust proof protocol"
+    title: "Offline BLE/NFC stranger discovery handshake (Post-MVP)"
     status: "open"
-    priority: "high"
-    depends_on: ["WOT-003"]
-    description: "Implement BLE/NFC stranger discovery handshake in core"
+    priority: "low"
+    depends_on: []
+    description: "Optional interactive BLE/NFC stranger discovery handshake in core (standalone `.wot` containers and transaction piggybacking already delivered in CORE-010)."
   - id: "CORE-003"
     title: "Cuckoo filter implementation"
     status: "open"
-    priority: "medium"
-    depends_on: ["WOT-003"]
-    description: "Key-Value Cuckoo filter for efficient trust storage"
+    priority: "low"
+    depends_on: []
+    description: "Optional Cuckoo filter exploration (superseded for MVP by 128-bit SD-JWT Dual-Storage in humoco-wot)."
   - id: "CORE-004"
     title: "Stealth Mode Local Event Metadata Retention for Offline Forensics"
     status: "closed"
@@ -37,6 +91,95 @@ priority_tasks:
 
 ## Current Focus
 
+Proof-Carrying L2 Reconciliation & Next-Step Anchor Sync (`CORE-012` & `CORE-013`, 2026-11-01):
+- **Next-Step WalletSeal Anchor-Sync (`CORE-012`)**: Stored `SyncedAnchorCheckpoint` (`last_synced_anchor`) in `LocalSealRecord` ensuring gapless leap-lock continuity across restarts, aligned `prepare_anchor_status_query` to challenge successor slot $n+1$, enforced mandatory `verify_lock_entry_proof` during envelope evaluation, and aligned wire domains to canonical `HMC_TX_AUTH_V4_DOMAIN` re-exported directly from `humoco-proto`.
+- **Proof-Carrying L2 Reconciliation & 1-RTT Checkout (`CORE-013`)**: Implemented `verify_intent_unoccupied_for_retry` accepting verified 14/20 `LIVE_UNOCCUPIED_STATE` proofs for safe intent re-dispatch, enforced fail-closed `Occupied` checkout status, wired `prepare_checkout_request` and `record_checkout_upstream_conflict` for 1-RTT offline-buyer PoS checkout, and quarantined upstream conflicts via verified `MissingLocks.anchor_lock` envelopes.
+- **Validation**: 903 tests passing, 0 clippy warnings, clean WASM compilation.
+
+Multi-Recipient SecureContainer Scaling (`CORE-011`, 2026-11-01): Raised `MAX_RECIPIENTS` to `256` (`MAX_RECIPIENT_SLOTS = 257` preserving sender Double-Key-Wrapping) in `models::secure_container` and fuzz targets so a single encrypted `.wot` `TrustAssertion` container can address all rated personal contacts (`PrivacyMode::TrialDecryption`) without requiring a file password. Verified with 32- and 256-recipient roundtrip unit tests and full integration suite.
+
+Web of Trust Transport, Container & Coin-Selection Hooks (`CORE-010`, 2026-10-31): Added clean, backward-compatible Layer-1 transport and coin-selection primitives for `humoco-wot` without introducing any social-graph dependency into `human-money-core`:
+- **Transaction Piggybacking (`wot_sync_json`)**: Optional `wot_sync_json: Option<String>` (`MAX_WOT_SYNC_BYTES = 65_536`) in `TransactionBundle`, `MultiTransferRequest`, and `ProcessBundleResult`, integrity-bound inside `bundle_id` / `sender_signature` and supported in both Public and Stealth transfers (`skip_serializing_if = "Option::is_none"` preserves 100% wire compatibility when absent).
+- **Authenticated `.wot` Trust Containers**: `AppService::seal_trust_container` and `AppService::open_trust_container` (`PayloadType::TrustAssertion`) rejecting cleartext containers and enforcing `verify_integrity()` + Ed25519 `verify_container_signature(&sender_id)` across both `TargetDid` and `Password` modes.
+- **Gravitational Coin Selection (`s_wot`)**: Added `s_wot: i64` (`0..=1500`) to `ScoreBreakdown` alongside `rank_vouchers_with_wot` and `prepare_transfer_with_wot` so callers can prioritize vouchers trusted by the recipient.
+
+Post-v0.5.1 Security Assurance Campaign (2026-10-30): Executed a three-pillar post-milestone security and test-gap verification campaign across the v0.5.0/v0.5.1 architecture:
+1. **AI Security Audit Modernization & Adversarial Delta Audit (`docs/security/ai-audits/`)**: Updated modules `00`–`06` and `DESIGN_INTENT_TRIAGE.md` to v0.5.1, added `07_l2_checkout_and_intents.md`, and archived three adversarial delta audit reports in `docs/security/ai-audits/reports/`. Confirmed SST V4 algebra and AEAD/HMAC backup cryptography hold intact, while identifying and remediating **20 cross-boundary, state-machine, conflict-attribution, storage-rollback, and CLI vulnerabilities** via Fail-First TDD (`tests/security_audit_module_07_l2_checkout.rs`, `tests/security_audit_v051_conflicts_and_sai.rs`, `tests/security_audit_v051_storage_and_cli.rs`) without altering L1 serialization schemas.
+2. **Targeted Mutation Testing (`cargo-mutants`)**: Configured `.cargo/mutants.toml` for offline `nextest` execution and evaluated 121 security-critical mutants across `trap_manager.rs` (0 missed), `conflict_manager.rs`, `reconciliation.rs`, `checkout.rs`, `l2_intents.rs`, `backup_ops.rs`, and `wallet_transaction.rs`, closing all 33 real surviving boundary/logic test gaps across 3 dedicated hardening suites (`tests/mutation_hardening_*.rs`).
+3. **Fuzzing Campaign (`cargo-fuzz`)**: Synchronized `fuzz/` with v0.5.1 APIs, expanded SST V4 witness disclosure fuzzing, added `fuzz_backup_and_l2_envelopes`, and executed **1,276,313 fuzz runs** across all 5 fuzz targets with **0 crashes, panics, or OOMs**.
+Validation completed:
+- `cargo nextest run --workspace --status-level fail --offline --no-fail-fast`: **915 passed, 0 failed, 6 pre-existing skips**.
+- `cargo test --workspace --doc --offline`: **4 passed**.
+- `cargo clippy --workspace --all-targets --offline -- -D warnings`: passed (0 warnings).
+- `cargo check --workspace --lib --target wasm32-unknown-unknown --offline`: passed.
+- `cargo check --release --lib --no-default-features --offline`: passed without `test-utils`.
+- `cargo +nightly check --manifest-path fuzz/Cargo.toml --offline`: passed.
+- `git diff --check`: passed.
+
+Agent-Native Wallet CLI & Multi-Actor Testing Framework (2026-10-30): Delivered `wallet-cli`,
+an agent-native CLI controller and multi-wallet testing framework directly integrated with
+`AppService` and `FileStorage`. Enables sub-50ms execution, deterministic JSON envelopes
+(`--json`), non-interactive scriptability, atomic point-in-time profile snapshots (`snapshot save/restore`)
+for deterministic offline double-spend UI staging, an in-memory `scenario` runner executing complex
+multi-actor playbooks in <3s, full detached-signature guarantor cycles, and L1/L2 conflict forensics.
+Accompanied by the comprehensive `wallet-operator` skill and full E2E test suite.
+
+SST V4 audit hardening (2026-10-26): identity-bound output keys and authenticated
+victim witness disclosure close identity swaps, historical junk-hop attribution
+evasion, and same-ID guard conflicts. The public shard stays 64 bytes. V4 also
+removes a permanent-key recovery path caused by deriving a disclosed signature's
+nonce from the private handover's `K_trap`. No historical ZK certificates are
+added to L1, and prior senders stay private during normal stealth handovers.
+See `docs/security/sst_v4_regression_hardening.md` for the changed authorization
+domain, API/key-derivation contract, attribution gates, and regression evidence.
+Validation completed:
+
+- `cargo nextest run --workspace --status-level fail --offline --no-fail-fast`: **856 passed, 0 failed, 6 pre-existing skips**. The skips cover external WoT vectors, retired container compatibility, host TOFU pinning, and wallet-seal catch-up; none belongs to these SST regressions.
+- `cargo test --workspace --doc --offline`: **4 passed**.
+- `cargo clippy --workspace --all-targets --offline -- -D warnings`: passed.
+- `cargo check --workspace --lib --target wasm32-unknown-unknown --offline`: passed; the pre-existing unused `auth` warning in `storage/wallet_transaction.rs` remains.
+- `cargo check --release --lib --no-default-features --offline`: passed without `test-utils`.
+- `git diff --check`: passed.
+
+
+Z01 fail-closed checkout release (2026-10-23): `Confirmed` live-proof verification
+is now a pure mathematical observation; automatic goods release is fail-closed and
+requires the crate-internal `DurablePurchaseBinding` capability token (Z08 durable
+purchase state). See Recent Milestones for the full contract and test evidence.
+
+Wallet backup milestone (2026-10-21): added transport-independent differential
+backup export, authenticated inspection, and staged restore through `AppService`.
+Cloud exports strip or replace the local password slot, encrypt identifying
+metadata, and use HMAC-derived opaque blob names. Both exported and source byte
+inventories are signed to prevent forged diff reuse. Restore validates all blobs
+before staging, preserves existing profiles, binds a recovery epoch to the new
+device, and returns original-anchor and active-voucher L2 queries. Fixed
+reconciliation integrity signing order so final encrypted bytes are covered.
+See `docs/usage/wallet-backups.md` for transport publication and recovery contracts.
+Validation: seven focused tests cover both credential routes, weak-password
+exclusion, no-op/deletion diffs, tampering/traversal, L2 reconciliation, and
+property-based HMAC/AEAD invariants. Full `cargo nextest run --status-level fail
+--no-fail-fast --offline`: 815 passed, 6 failed, 7 skipped. All six failures
+(`WalletLocked` in existing transactionality/save-failure tests) were independently
+reproduced on an unchanged HEAD archive. `cargo check --lib --target
+wasm32-unknown-unknown --offline` passed with an existing unused-variable warning
+in `storage/wallet_transaction.rs`. `git diff --check` passed.
+
+
+Architecture implementation increment (2026-10-20): canonical L2 signature
+verification now requires independently supplied full-key authority; unverified
+lookup is `Found`, provisional evidence is `Provisional`, and live proofs use a
+separate recipient challenge/purpose in `humoco-proto`. The response facade reports original registration as `Found`, even for a valid
+original certificate: an old write receipt cannot authorize merchant release. `Confirmed` is reserved for
+live recipient-challenge-bound proofs, and a regression test enforces that
+`verify_checkout_response_with_authority` never authorizes automatic goods release. `cargo test --lib --offline`
+passed 149 tests, including forged/duplicate/short/wrong-network proof cases.
+Actual host dispatch, durable checkout intent, challenge custody and release
+integration remain unverified; this milestone does not certify a wallet/PoS host.
+See the node repository's `docs/ARCHITECTURE_IMPLEMENTATION_PROGRESS.md` for
+cross-repository proof gates and execution status.
+
+
 The core library is stable and feature-rich. Current focus areas:
 - **New**: Modularization and structure cleanup of validation and utility modules
 - **New**: Fuzzy-Search for historical voucher logs (Voucher Linkage Recovery)
@@ -45,7 +188,7 @@ The core library is stable and feature-rich. Current focus areas:
 - Voucher validation hardening (edge-case tests for ISO 8601, date rounding)
 - Security: Anti-Signature-Reuse-Firewall implemented
 - **New**: 'Endorsed' voucher status for persistent guarantor signature tracking
-- **New**: Trap-framing research completed (H-01-01 remediation design): "Shared-Signature Trap" (SST, 64 B, info-theoretic single-fingerprint anonymity, EUF-CMA framing immunity) recommended in `temp/trap-framing-evaluation/AUSWERTUNG.md`; **IMPLEMENTED as protocol V3** (see Recent Milestones).
+- **New**: SST V4 keeps 64-byte public shards with computational single-shard hiding, identity-bound keys, self-verifying signature masks, and authenticated victim receipt disclosure. Historical V3 security claims below are superseded by the V4 protocol report.
 - **New**: Storage Integrity for all wallet records
 - **New**: Wallet Event Sourcing (Append-only Ledger for transaction history)
 
@@ -91,6 +234,20 @@ The core library is stable and feature-rich. Current focus areas:
 - L2 integration uses mock/playground setup (no real L2 node exists yet)
 
 ## Recent Milestones
+
+- [x] **Multi-Recipient SecureContainer Scaling (`CORE-011`, 2026-11-01)**: Raised `MAX_RECIPIENTS` to `256` (`MAX_RECIPIENT_SLOTS = 257` preserving sender Double-Key-Wrapping) in `models::secure_container` and fuzz targets so a single encrypted `.wot` `TrustAssertion` container can address all rated personal contacts (`PrivacyMode::TrialDecryption`) without requiring a file password. Verified with 32- and 256-recipient roundtrip unit tests and full integration suite.
+
+- [x] **Web of Trust Transport Hooks, Authenticated Trust Containers & Gravitational Coin Selection (`CORE-010`, 2026-10-31)**: Added graph-free Web of Trust transport and scoring primitives (`wot_sync_json` piggybacking, Ed25519-authenticated `.wot` containers, `s_wot` coin selection bonus).
+
+- [x] **Agent-Native Wallet CLI & Multi-Actor Testing Framework (2026-10-30)**: Implemented `wallet-cli`, an agent-native and developer-friendly CLI controller built directly on `AppService` and `FileStorage`. Exposes full wallet and voucher operations with deterministic JSON envelopes (`--json`), non-interactive credentials (`--password`), and seamless interoperability with the Tauri desktop UI (`--auto-handover` for dynamic `WalletSeal` device binding and strict lockfile discipline). Subcommands include: `mnemonic` (generation/validation), `profile` (CRUD, public metadata, audit event history), `standards` (dynamic discovery and verification), `balance` (aggregated multi-standard balances), `voucher` (minting, status/standard filtering, detail inspection, incomplete cleanup), detached `sign` workflows (guarantor/notary request, inspect, endorse, attach, remove), P2P `tx` (greedy multi-source transfers, encrypted send/receive bundles), atomic `snapshot` time-travel (point-in-time state preservation and rollback for staging offline double-spends), high-speed in-memory `scenario` runner (<3s execution across multiple actors with cached unlocked sessions), and `conflict`/`l2` forensic inspection and gateway bridge tools. Fully documented in `.agents/skills/wallet-operator/SKILL.md` with operational golden rules, standard-specific issuance guides (FreeTaler vs Minuto gender parity), and copy-paste recipes for rapid UI test staging. Verified with comprehensive end-to-end integration tests (`tests/wallet_cli_e2e_tests.rs`).
+
+- [x] **SST V4 security audit remediation (2026-10-26)**: Added fail-first regressions for the supplied audit (six original assertions reproduced red), plus an end-to-end historical junk-hop counterexample. Bound all output types and handover witnesses to their permanent owner; removed raw-seed legacy fallbacks; derived self-verifying masks from the base signature; kept the Schnorr nonce secret from the recipient; included signed guard commitments in tau. Victim witness disclosure now authenticates the true owner even when the other E-signed shard is junk. Full signed fingerprints, including same-ID guard and metadata variants, survive synthetic proof conversion and import. Definitive DID claims require the ownership receipt; unbound gossip remains ephemeral. Single-key/context checks and fingerprint-only import status prevent synthetic evidence from quarantining unrelated IDs. Ordinary L1 shards remain 64 bytes and normal stealth history carries no public receipts. Verified: 856 workspace tests and 4 doctests passed, 6 pre-existing skips; workspace Clippy with warnings denied, WASM, and release builds passed.
+
+- [x] **Z01 Fail-Closed Goods Release Boundary (2026-10-23)**: Decoupled mathematical live-proof verification from automatic goods release authorization in `models/layer2_api` and `app_service/conflicts.rs`. `CheckoutReleaseVerdict::new` now treats `L2ProcessingOutcome::Confirmed` strictly as a mathematical observation (14/20 live quorum + recipient challenge): `can_release_goods_automatically == false`, `is_goods_release_authorized == false`, and an explanatory `merchant_warning` is emitted until the backend durably commits purchase/operation state (Z08). Automatic release can only be minted through the new `with_durable_purchase_binding` escalation path, which requires the new capability token `DurablePurchaseBinding` (no public constructor, no serde, unconstructible from caller-supplied data). `AppService::verify_live_checkout_proof` still succeeds at cryptographic verification but returns the fail-closed verdict. Test suite updated in `checkout_release_tests` to assert the Z01 fail-closed boundary plus the explicit durable binding path. Known pre-existing failures: 6 `WalletLocked` transactionality/save-failure tests (reproduced on unchanged HEAD) and one timing-flaky session-refresh test (green in isolation).
+
+- [x] **Layer-2 Wallet Safety, Backup Reconciliation, and Ingress Invariants (2026-10-18)**: Implemented Two-Tier Ingress Safety Architecture in `human-money-core`. Added `VoucherReconciliationResult` enum (`UnspentSafe`, `AlreadySpent`) in `models::layer2_api`. In `services::l2_gateway`, introduced `is_l2_success_http_status` (verifying 200 OK and 201 Created as confirmations), exposed `verify_lock_entry_proof`, and added unit test `test_l2_lock_request_signature_commits_to_created_at_ms` confirming that `created_at_ms` and `encrypted_timestamp` independently invalidate the V3 payload digest upon mutation. Created `wallet/reconciliation.rs` implementing `Wallet::build_voucher_status_query` and `Wallet::reconcile_voucher_state`. Implemented `AppService::reconcile_voucher_state` using `TransactionOrchestrator` with `ReloadPolicy::ReconcileReload` to safely synchronize out-of-sync or restored backup states. Provided `Wallet::get_aggregated_balances` convenience query and exposed `_execute_single_transfer`. Created comprehensive integration and recovery test suite `tests/l2_wallet_safety_tests.rs` verifying gateway retry payload determinism, status code acceptance, Rule 3 idempotent retry, backup recovery with balance adjustments and merkle root exclusion, and double-spend prevention. Full test suite green.
+
+- [x] **L2 Lock Request `created_at_ms` & Gateway Retry Invariance (2026-10-18)**: Implemented explicit `created_at_ms: u64` in `L2LockRequest`, `L2LockEntry`, and `TransactionFingerprint`. Placed `&created_at_ms.to_le_bytes()` as canonical slice #9 in `calculate_l2_payload_hash_raw` (between `encrypted_timestamp` and `deletable_at`), achieving strict 1:1 digest parity with `human-money-node`'s `HMC_TX_AUTH_V3`. Enforced and documented the Gateway Retry & Multi-Homing Invariant across all interfaces (`generate_l2_lock_request`, `AppService`, `l2_gateway`): deterministic 5-minute bucket allocation `floor(created_at_ms / 300_000)`, 30-second clock-drift acceptance window `|created_at_ms - net_time_ms| <= 30_000`, and Rule 3 hot-path idempotency on retries. Added dedicated invariance integration tests in `tests/services/l2_integration.rs` verifying that mutating `created_at_ms` alters the payload hash and invalidates the Ed25519 signature, while identical retries evaluate idempotently to `L2ProcessingOutcome::Confirmed`. Full test suite green.
 
 - [x] **Security Remediation Wave 4 & Pre-1.0 Refactoring (2026-08-28)**: Fix-phase remediation der drei Wave-4 Trap-/Ingress-Findings (report section "Wave 4 Addendum" in `docs/security/ai-audits/reports/01_traps_conflicts_report.md`) + übergreifendes Pre-1.0 Refactoring. **WH4-01-201 / Ephemeral Offender Evidence Gate (HIGH, CWE-345) FIXED** — neuer Gate 3c in `wallet/conflicts.rs::import_proof`: `offender_id = "ephemeral:<pub>"` wird nur akzeptiert, wenn ALLE `conflicting_transactions` eine gültige V3-`layer2_signature` unter genau diesem Ephemeral-Public-Key tragen (BS58→32 B, Ed25519-Verify über `HMC_TX_AUTH_V3`-Digest mit korrektem `challenge_ds_tag`/`deletable_at`/`privacy_guard_hash`; `t_id`-Länge, Signatur-Encoding und `sender_ephemeral_pub`-Match fail-closed). Unverifizierte Ephemeral-Claims erhalten keine persistente Offender-Verknüpfung mehr. Bypass-respektierend (`is_signature_bypass_active` nur mit `test-utils`-Feature). Regression-proof: `tests/security_audit_wave4_traps.rs::wh4_01_201_*` (3 green). **WH4-01-202 / Init Trap Restriction (MEDIUM, CWE-20) FIXED** — `voucher_validation/chain.rs::verify_transaction_basics` lehnt jede `init`-Transaktion mit nicht-trivialer `trap_data` fail-closed ab (nur `""`/`"none"`-Shards + `"none"`/`""`-`ds_tag` zulässig); `conflict_manager::create_fingerprint_for_transaction` erzwingt für `t_type == "init"` kanonisch die `"none"`-Placeholder-Shards und Fallback-`ds_tag = hash(prev_hash || sender_ephemeral_pub)` unabhängig von eingebettetem `trap_data` — spend-claim masquerade aus Genesis-Zeile geschlossen. Regression-proof: `tests/security_audit_wave4_traps.rs::wh4_01_202_*`. **WH4-01-203 / Bounded Ingress & Fixture Signer (MEDIUM, CWE-770/400) FIXED** — `conflict_manager::MAX_FOREIGN_BUCKET_CAP = 150` (symmetrisch zu `MAX_FINGERPRINTS_TO_SEND`) begrenzt `import_foreign_fingerprints` pro `ds_tag`-Bucket (cap-check vor Dedup, `rejected_count`); Fixture-Härtung `test_utils::sign_fingerprint_in_place` wählt jetzt Challenge-Tag/Deadline und `layer2_voucher_id`-Placeholder via `is_init_fingerprint` korrekt (Genesis bindet `"none"`, Spends binden echte ID) — Digest-Parität zu `verify_fingerprint_signature`. Regression-proof: `tests/security_audit_wave4_traps.rs::wh4_01_203_*`. **Pre-1.0 Refactoring (BREAKING-API konsistent, konsolidiert)** — AppService/Wallet-Konsolidierung: `wallet/` 10 → kohärente Domain-Module (`lifecycle`, `transactions`, `conflicts`, `queries`, `types`), `app_service/` Handler-Fragmentierung konsolidiert, `preview_signing_request` 1:1-Forwarder entfernt; DLEQ-Entfernung: veraltetes DLEQ-Subsystem (75 LOC aus `crypto/utils.rs`, superseded durch SST V3) entfernt, Ed25519-Test-Helper unter `cfg(test|test-utils)` gegatet, `format_bff_name`-Duplikat in `wallet/types.rs` zentralisiert; TrustProvider Trait (CORE-001): minimales, objekt-sicheres Trait `TrustProvider: Send+Sync` (`services/trust_provider.rs`, `NoopTrustProvider`, `Fn(&str)->TrustStatus`-Delegation, doctest grün), `Wallet::check_reputation_with_provider` mit Local-First-Semantik (lokale `KnownOffender`-Evidenz schlägt Provider), typisierte `Error`-Varianten (`Fingerprint`, `ProofImport`, `InvalidTimestamp` + `From`-Impls), `FileStorage`-Signaturen gestrafft (redundantes `_user_id` aus 16 Methoden entfernt, Doku auf konkretes `FileStorage`-Modell aktualisiert). Verifikation: `cargo test --all-targets` 644 passed / 7 ignored, `cargo test --doc` 2 passed, `cargo check --target wasm32-unknown-unknown` ✔, `cargo check --manifest-path bindings/wasm/Cargo.toml` ✔.
 
@@ -171,3 +328,33 @@ The core library is stable and feature-rich. Current focus areas:
 - [ ] DID:key identity mapping helpers (Ed25519 ↔ did:key)
 - [ ] Accept external WoT crate via dependency injection (trait objects)
 - [ ] Stranger discovery protocol primitives (offline trust proof)
+
+
+### 2026-10-23 — Recipient regional authority boundary
+
+Added recipient-owned regional mesh source configuration in authenticated durable
+wallet state and backend derivation of the exact current committee from bounded
+signed source views. Missing, forged, stale or disagreeing sources, mismatched
+proof rosters and expired roots fail closed. Policy persistence across logout and
+reload is tested. The existing Z01 automatic-release gate remains closed pending
+a durable challenge/purchase producer; mathematical proof validity is insufficient.
+Validation: 171 library tests passed with nextest against the local sibling Proto.
+This does not certify the published Git dependency graph or full turnover safety.
+
+### 2026-10-23 — Durable intent, purchase and separate L2 causality
+
+Added bounded durable exact-byte send intents, retained-choice observations,
+recipient-generated challenges and atomic L1-import/purchase completion. Release
+capabilities are minted only after a successful managed wallet transaction, with
+independent configured regional authority and a locally verified 14/20 proof.
+Separately signed author output proofs travel in the transport envelope and
+private profile; L1 Transaction/Voucher serialization and SST remain unchanged.
+Original authors produce proofs while they hold the ephemeral key. Missing legacy
+foreign proofs cannot be forged retroactively. Full UI orchestration, terminal
+intent resolution, historical freshness composition and cross-repository E2E
+fault injection remain open. Validation: full nextest, 824 passed, 7 skipped;
+actual two-wallet purchase/import and durable retry/restart tests included.
+Additional lint audit: `cargo clippy --offline --all-targets -- -D warnings`
+reports 11 warnings-as-errors (redundant conversions/guards, lifetimes, auto-deref,
+derivable default, argument count and map simplification), including surrounding
+existing code. The full test result does not imply a clean strict Core lint audit.

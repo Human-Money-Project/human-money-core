@@ -400,6 +400,25 @@ impl ValidationPipeline {
                     }
                     .into());
                 }
+
+                if let Some(expected_recv_hash) = &last_tx.receiver_ephemeral_pub_hash {
+                    let seed_arr = crate::services::crypto::decode_bs58_fixed::<32>(
+                        &payload.next_key_seed,
+                        "next_key_seed",
+                    )?;
+                    let mut matched = false;
+                    if let Ok((_, p_eph, _)) = crate::services::crypto::derive_stealth_secret_key(&identity.signing_key, &seed_arr) {
+                        let candidate_hash = crate::services::crypto::get_hash(p_eph.compress().as_bytes());
+                        if candidate_hash == *expected_recv_hash {
+                            matched = true;
+                        }
+                    }
+                    if !matched {
+                        return Err(VoucherCoreError::Validation(ValidationError::SecurityViolation(
+                            "Decrypted recipient key seed does not match receiver_ephemeral_pub_hash".to_string(),
+                        )));
+                    }
+                }
             }
         }
         Ok(())
@@ -488,20 +507,21 @@ impl ValidationPipeline {
                         // Witness completeness gate
                         let missing_witness = || ValidationError::IncompleteSstWitness;
                         let witness = crate::services::trap_manager::TrapWitness {
-                            r_sig: payload
-                                .trap_r_sig
+                            r_sig: payload.trap_r_sig.clone().ok_or_else(missing_witness)?,
+                            s_sig: payload.trap_s_sig.clone().ok_or_else(missing_witness)?,
+                            m_r: payload.trap_m_r.clone().ok_or_else(missing_witness)?,
+                            m_s: payload.trap_m_s.clone().ok_or_else(missing_witness)?,
+                            input_seed: payload.input_key_seed.clone().ok_or_else(missing_witness)?,
+                            k_trap: payload
+                                .trap_k_point
                                 .clone()
                                 .ok_or_else(missing_witness)?,
-                            s_sig: payload
-                                .trap_s_sig
+                            dleq_c: payload
+                                .dleq_c
                                 .clone()
                                 .ok_or_else(missing_witness)?,
-                            m_r: payload
-                                .trap_m_r
-                                .clone()
-                                .ok_or_else(missing_witness)?,
-                            m_s: payload
-                                .trap_m_s
+                            dleq_s: payload
+                                .dleq_s
                                 .clone()
                                 .ok_or_else(missing_witness)?,
                         };
@@ -531,6 +551,7 @@ impl ValidationPipeline {
                             &trap.ds_tag,
                             &eph_pub_bytes,
                             &last_tx.t_id,
+                            &crate::services::l2_gateway::privacy_guard_commitment(last_tx.privacy_guard.as_deref()),
                         )
                         .map_err(|e| ValidationError::SstWitnessVerificationFailed {
                             reason: e.to_string(),

@@ -77,11 +77,11 @@ pub fn create_transaction_with_auto_decrypt(
     standard: &VoucherStandardDefinition,
     sender_id: &str,
     sender_permanent_key: &SigningKey,
-    sender_ephemeral_key: &SigningKey,
+    sender_ephemeral_key: impl Into<crypto::EphemeralKey>,
     recipient_id: &str,
-    _recipient_permanent_key: &SigningKey,
+    recipient_permanent_key: &SigningKey,
     amount: &str,
-) -> Result<(Voucher, SigningKey), VoucherCoreError> {
+) -> Result<(Voucher, crypto::EphemeralKey), VoucherCoreError> {
     let (new_voucher, secrets) = voucher.create_transaction(
         standard,
         sender_id,
@@ -97,9 +97,18 @@ pub fn create_transaction_with_auto_decrypt(
         .map_err(|e| VoucherCoreError::Crypto(format!("Invalid seed base58: {}", e)))?;
 
     let seed_arr: [u8; 32] = seed_bytes.try_into().expect("Seed must be 32 bytes");
-    let next_key = SigningKey::from_bytes(&seed_arr);
+    let next_key = crypto::derive_owned_ephemeral_key(recipient_permanent_key, &seed_arr)?;
 
     Ok((new_voucher, next_key))
+}
+
+pub fn derive_recipient_holder_key(
+    recipient_identity: &UserIdentity,
+    recipient_seed: &str,
+) -> crypto::EphemeralKey {
+    let seed_bytes = bs58::decode(recipient_seed).into_vec().unwrap();
+    let seed_arr: [u8; 32] = seed_bytes.try_into().unwrap();
+    crypto::derive_owned_ephemeral_key(&recipient_identity.signing_key, &seed_arr).unwrap()
 }
 
 pub fn create_guarantor_signature_data(
@@ -272,10 +281,8 @@ pub fn create_voucher_for_manipulation(
     .expect("Failed to derive genesis key");
     let genesis_pub_str = bs58::encode(genesis_public.to_bytes()).into_string();
 
-    let (_, holder_public) =
-        crypto::derive_ephemeral_key_pair(signing_key, &nonce_bytes, "holder", prefix)
-            .expect("Failed to derive holder key");
-    let holder_anchor_hash = crypto::get_hash(holder_public.to_bytes());
+    let holder = crypto::derive_holder_ephemeral_key(signing_key, &nonce_bytes, prefix).unwrap();
+    let holder_anchor_hash = crypto::get_hash(holder.verifying_key().to_bytes());
 
     let prev_hash = {
         let v_id_bytes = bs58::decode(&voucher.voucher_id)
@@ -310,6 +317,17 @@ pub fn create_voucher_for_manipulation(
     let init_t_id = get_hash(tx_json_for_id);
     init_tx.t_id = init_t_id.clone();
 
+    let v_id = crate::services::l2_gateway::calculate_layer2_voucher_id(&init_tx)
+        .expect("Failed to calculate v_id");
+    let init_tx = resign_transaction_ext(
+        init_tx,
+        signing_key,
+        &v_id,
+        Some(&genesis_secret),
+    );
+
+    let init_tx_hash = get_hash(to_canonical_json(&init_tx).unwrap());
+
     let mut creator_sig_obj = VoucherSignature {
         voucher_id: voucher_hash.clone(),
         signature_id: "".to_string(),
@@ -320,25 +338,14 @@ pub fn create_voucher_for_manipulation(
         details: None,
     };
 
-    creator_sig_obj.signature_id = get_hash_from_slices(&[
-        to_canonical_json(&creator_sig_obj).unwrap().as_bytes(),
-        init_t_id.as_bytes(),
-    ]);
+    creator_sig_obj.signature_id = creator_sig_obj.calculate_signature_id(&init_tx_hash).unwrap();
 
     let digital_signature =
         crypto::sign_ed25519(signing_key, creator_sig_obj.signature_id.as_bytes());
     creator_sig_obj.signature = bs58::encode(digital_signature.to_bytes()).into_string();
 
     voucher.signatures.push(creator_sig_obj);
-
-    let v_id = crate::services::l2_gateway::calculate_layer2_voucher_id(&init_tx)
-        .expect("Failed to calculate v_id");
-    voucher.transactions.push(resign_transaction_ext(
-        init_tx,
-        signing_key,
-        &v_id,
-        Some(&genesis_secret),
-    ));
+    voucher.transactions.push(init_tx);
 
     voucher
 }
@@ -443,7 +450,7 @@ pub fn resign_transaction_ext(
     // V3 Protocol (audit_02_11): the voucher id is signature-bound again.
     // Genesis transactions sign the canonical "none" placeholder.
     v_id: &str,
-    l2_signer_key: Option<&SigningKey>,
+    l2_signer_key: Option<&dyn ed25519_dalek::Signer<ed25519_dalek::Signature>>,
 ) -> Transaction {
     // V3 Protocol (SST): the t_id preimage excludes `trap_data` and
     // `privacy_guard` — both are attached only after t_id computation at
@@ -491,6 +498,7 @@ pub fn resign_transaction_ext(
     let encrypted_timestamp =
         crate::services::conflict_manager::encrypt_transaction_timestamp(&tx)
             .unwrap_or(0);
+    let created_at_ms = crate::services::utils::parse_timestamp_ms(&tx.t_time).unwrap_or(0);
 
     let payload_hash = crate::services::l2_gateway::calculate_l2_payload_hash_raw(
         if tx.t_type == "init" {
@@ -504,6 +512,7 @@ pub fn resign_transaction_ext(
         trap_r,
         trap_s,
         encrypted_timestamp,
+        created_at_ms,
         tx.deletable_at.as_deref(),
         &crate::services::l2_gateway::privacy_guard_commitment(tx.privacy_guard.as_deref()),
     );
@@ -543,7 +552,7 @@ pub fn resign_transaction_with_privacy(
     mut tx: Transaction,
     signer_key: &SigningKey,
     v_id: &str,
-    l2_signer_key: Option<&SigningKey>,
+    l2_signer_key: Option<&dyn ed25519_dalek::Signer<ed25519_dalek::Signature>>,
     recipient_id: &str,
 ) -> Transaction {
     if tx.recipient_id == crate::models::voucher::ANONYMOUS_ID && tx.privacy_guard.is_none() {
@@ -555,27 +564,10 @@ pub fn resign_transaction_with_privacy(
     resign_transaction_ext(tx, signer_key, v_id, l2_signer_key)
 }
 
-pub fn derive_holder_key(
-    voucher: &Voucher,
-    creator_signing_key: &SigningKey,
-) -> SigningKey {
+pub fn derive_holder_key(voucher: &Voucher, creator_signing_key: &SigningKey) -> crypto::EphemeralKey {
     let nonce_bytes = bs58::decode(&voucher.voucher_nonce).into_vec().unwrap();
-    let nonce_arr: [u8; 16] = nonce_bytes.try_into().unwrap();
-
-    let prefix = voucher
-        .creator_profile
-        .id
-        .as_ref()
-        .and_then(|id| crypto::get_prefix_from_user_id(id));
-
-    let (holder_key, _) = crypto::derive_ephemeral_key_pair(
-        creator_signing_key,
-        &nonce_arr,
-        "holder",
-        prefix,
-    )
-    .unwrap();
-    holder_key
+    let prefix = voucher.creator_profile.id.as_ref().and_then(|id| crypto::get_prefix_from_user_id(id));
+    crypto::derive_holder_ephemeral_key(creator_signing_key, &nonce_bytes, prefix).unwrap()
 }
 
 /// Creates a fully self-authenticating (V3) gossip fingerprint for tests.
@@ -621,6 +613,7 @@ pub fn make_signed_fingerprint(
         "test_u",
         "test_blinded_id",
         encrypted_timestamp,
+        0,
         None,
         "",
     );
@@ -637,6 +630,7 @@ pub fn make_signed_fingerprint(
         encrypted_timestamp,
         layer2_voucher_id: crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER.to_string(),
         privacy_guard_hash: String::new(),
+        created_at_ms: 0,
     }
 }
 
@@ -688,10 +682,94 @@ pub fn sign_fingerprint_in_place(fp: &mut TransactionFingerprint) {
         &fp.trap_r,
         &fp.trap_s,
         fp.encrypted_timestamp,
+        fp.created_at_ms,
         deletable_at,
         &fp.privacy_guard_hash,
     );
     let sig = crypto::sign_ed25519(&eph_key, &payload_hash);
     fp.layer2_signature = bs58::encode(sig.to_bytes()).into_string();
     fp.sender_ephemeral_pub = bs58::encode(eph_pub).into_string();
+}
+
+/// Deterministic identity-bound output fixture used by protocol-level tests.
+pub fn bound_test_key(owner: &SigningKey) -> crypto::EphemeralKey {
+    crypto::derive_owned_ephemeral_key(owner, &[0u8; 32]).unwrap()
+}
+
+pub fn bound_test_point(owner: &SigningKey) -> [u8; 32] {
+    bound_test_key(owner).verifying_key().to_bytes()
+}
+
+/// Signs complete gossip evidence for isolated proof-import fixtures.
+pub fn sign_proof_fingerprints(
+    transactions: &mut [Transaction],
+    key: &crypto::EphemeralKey,
+) -> Vec<TransactionFingerprint> {
+    transactions
+        .iter_mut()
+        .map(|tx| {
+            let trap = tx.trap_data.as_ref().unwrap();
+            let t_id = crypto::decode_bs58_fixed::<32>(&tx.t_id, "t_id").unwrap();
+            let pubkey = key.verifying_key().to_bytes();
+            let guard =
+                crate::services::l2_gateway::privacy_guard_commitment(tx.privacy_guard.as_deref());
+            let digest = crate::services::l2_gateway::calculate_l2_payload_hash_raw(
+                "none",
+                &trap.ds_tag,
+                &t_id,
+                &pubkey,
+                &trap.trap_r,
+                &trap.trap_s,
+                0,
+                0,
+                None,
+                &guard,
+            );
+            let signature = bs58::encode(key.sign(&digest).to_bytes()).into_string();
+            tx.layer2_signature = Some(signature.clone());
+            TransactionFingerprint {
+                ds_tag: trap.ds_tag.clone(),
+                t_id: tx.t_id.clone(),
+                trap_r: trap.trap_r.clone(),
+                trap_s: trap.trap_s.clone(),
+                sender_ephemeral_pub: bs58::encode(pubkey).into_string(),
+                layer2_signature: signature,
+                privacy_guard_hash: guard,
+                layer2_voucher_id: "none".into(),
+                ..Default::default()
+            }
+        })
+        .collect()
+}
+
+/// Adds a checked private receipt to a signed proof fixture.
+pub fn disclose_proof_receipt(
+    proof: &mut crate::models::conflict::ProofOfDoubleSpend,
+    owner: &UserIdentity,
+    input_seed: &[u8; 32],
+    index: usize,
+) {
+    let fp = &proof.fingerprints[index];
+    let eph =
+        crypto::decode_bs58_fixed::<32>(&fp.sender_ephemeral_pub, "sender_ephemeral_pub").unwrap();
+    let (_, witness) = crate::services::trap_manager::generate_sst_trap(
+        &owner.signing_key,
+        &fp.ds_tag,
+        &eph,
+        &fp.t_id,
+        &fp.privacy_guard_hash,
+        input_seed,
+    )
+    .unwrap();
+    let disclosure = crate::models::conflict::VictimWitnessDisclosure {
+        fingerprint_index: index,
+        sender_permanent_did: owner.user_id.clone(),
+        witness,
+    };
+    crate::services::trap_manager::verify_victim_witness_disclosure(
+        &disclosure,
+        &proof.fingerprints,
+    )
+    .unwrap();
+    proof.victim_witnesses = vec![disclosure];
 }

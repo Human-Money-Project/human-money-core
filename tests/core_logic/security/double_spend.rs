@@ -41,6 +41,7 @@ fn new_dummy_fingerprint(t_id: &str) -> TransactionFingerprint {
         trap_s: "".to_string(),
         t_id: t_id.to_string(),
         encrypted_timestamp: 0,
+        created_at_ms: 0,
         layer2_signature: "".to_string(),
         deletable_at: "2099-12-31T23:59:59.999999Z".to_string(),
         sender_ephemeral_pub: String::new(),
@@ -456,6 +457,7 @@ fn test_proactive_double_spend_prevention_and_self_healing_in_appservice() {
         notes: None,
         sender_profile_name: None,
         use_privacy_mode: None,
+        wot_sync_json: None,
     };
 
     let transfer1_result =
@@ -527,6 +529,13 @@ fn test_proactive_double_spend_prevention_and_self_healing_in_appservice() {
             &AuthMethod::Password("password123"),
         )
         .unwrap();
+    human_money_core::storage::seal_service::SealService::persist_seal_for_wallet_state(
+        &mut storage,
+        &identity,
+        &AuthMethod::Password("password123"),
+        &wallet,
+    )
+    .unwrap();
 
     // Reload AppService (simulates app restart after "restore")
     let mut app_service = AppService::new(storage_path).unwrap();
@@ -555,6 +564,7 @@ fn test_proactive_double_spend_prevention_and_self_healing_in_appservice() {
         notes: None,
         sender_profile_name: None,
         use_privacy_mode: None,
+        wot_sync_json: None,
     };
 
     // CORRECTION: E0425 Replace old sender_wallet logic
@@ -656,6 +666,7 @@ fn test_local_double_spend_detection_lifecycle() {
         notes: None,
         sender_profile_name: None,
         use_privacy_mode: None,
+        wot_sync_json: None,
     };
 
     let mut standards = std::collections::HashMap::new();
@@ -839,6 +850,7 @@ fn test_local_double_spend_detection_lifecycle() {
         notes: None,
         sender_profile_name: None,
         use_privacy_mode: None,
+        wot_sync_json: None,
     };
 
     let mut standards = std::collections::HashMap::new();
@@ -910,6 +922,7 @@ fn test_local_double_spend_detection_lifecycle() {
         notes: None,
         sender_profile_name: None,
         use_privacy_mode: None,
+        wot_sync_json: None,
     };
 
     let mut standards = std::collections::HashMap::new();
@@ -1001,6 +1014,7 @@ fn test_local_double_spend_detection_lifecycle() {
         notes: None,
         sender_profile_name: None,
         use_privacy_mode: None,
+        wot_sync_json: None,
     };
 
     let mut standards = std::collections::HashMap::new();

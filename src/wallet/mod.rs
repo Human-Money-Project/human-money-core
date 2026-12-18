@@ -10,6 +10,7 @@ pub mod instance;
 pub mod types;
 pub mod routing_memory;
 pub mod coin_selection;
+pub mod reconciliation;
 mod conflicts;
 mod lifecycle;
 mod queries;
@@ -79,3 +80,5 @@ impl Wallet {
     // - _execute_single_transfer
     // - execute_multi_transfer_and_bundle
 }
+
+mod l2_intents;

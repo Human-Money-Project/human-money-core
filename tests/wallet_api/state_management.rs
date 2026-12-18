@@ -31,6 +31,8 @@ fn create_mock_proof_of_double_spend(
     verdict: Option<human_money_core::models::conflict::Layer2Verdict>,
 ) -> ProofOfDoubleSpend {
     ProofOfDoubleSpend {
+        fingerprints: Vec::new(),
+        victim_witnesses: Vec::new(),
         proof_id: crypto::get_hash(offender_id), // Dummy ID for test
         offender_id: offender_id.to_string(),
         suspected_identity: None,
@@ -515,6 +517,7 @@ fn api_wallet_save_and_load_fidelity() {
             notes: None,
             sender_profile_name: None,
         use_privacy_mode: None,
+        wot_sync_json: None,
         };
         let mut standards_toml = std::collections::HashMap::new();
         standards_toml.insert(freetaler_standard.immutable.identity.uuid.clone(), freetaler_toml.clone());
@@ -562,6 +565,7 @@ fn api_wallet_save_and_load_fidelity() {
                 notes: None,
                 sender_profile_name: None,
         use_privacy_mode: None,
+        wot_sync_json: None,
             };
 
             let mut standards_toml = std::collections::HashMap::new();
@@ -595,6 +599,7 @@ fn api_wallet_save_and_load_fidelity() {
             notes: None,
             sender_profile_name: None,
         use_privacy_mode: None,
+        wot_sync_json: None,
         };
         let mut standards_toml = std::collections::HashMap::new();
         standards_toml.insert(freetaler_standard.immutable.identity.uuid.clone(), freetaler_toml.clone());
@@ -750,6 +755,9 @@ fn test_create_voucher_is_transactional_on_save_failure() {
         creation_result_fail.is_err(),
         "Creation with wrong password should fail"
     );
+    assert!(app_service.with_wallet(|_| ()).is_err());
+    let profile = app_service.list_profiles().unwrap().remove(0);
+    app_service.login(&profile.folder_name, correct_password, false, "test-id".into()).unwrap();
     let summaries_after_fail = app_service
         .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
         .unwrap();
@@ -856,6 +864,7 @@ fn test_concurrent_app_service_causes_stale_state_double_spend() {
         notes: Some("Transfer 1 (Actor)".to_string()),
         sender_profile_name: None,
         use_privacy_mode: None,
+        wot_sync_json: None,
     };
 
     let result_actor =
@@ -884,6 +893,7 @@ fn test_concurrent_app_service_causes_stale_state_double_spend() {
         notes: Some("Transfer 2 (Stale)".to_string()),
         sender_profile_name: None,
         use_privacy_mode: None,
+        wot_sync_json: None,
     };
 
     let result_stale =

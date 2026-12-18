@@ -48,6 +48,7 @@ fn build_signed_fingerprint(
     dummy_tx.prev_hash = prev_hash;
     dummy_tx.t_time = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
     let enc_ts = conflict_manager::encrypt_transaction_timestamp(&dummy_tx).unwrap();
+    let created_at_ms = human_money_core::services::utils::parse_timestamp_ms(&dummy_tx.t_time).unwrap();
 
     let payload = human_money_core::services::l2_gateway::calculate_l2_payload_hash_raw(
         "none",
@@ -57,6 +58,7 @@ fn build_signed_fingerprint(
         &trap_r,
         &trap_s,
         enc_ts,
+        created_at_ms,
         None,
         "",
     );
@@ -72,6 +74,7 @@ fn build_signed_fingerprint(
         trap_s,
         layer2_voucher_id: "none".to_string(),
         privacy_guard_hash: String::new(),
+        created_at_ms,
     }
 }
 
@@ -105,7 +108,7 @@ fn wave5_shard_structure_rejects_oversized_strings() {
     let id_alice = service.with_wallet(|w| w.get_user_id().to_string()).unwrap();
     service.unlock_session("pwd", 300).unwrap();
     let _bundle_res = service.create_transfer_bundle(
-        MultiTransferRequest { recipient_id: id_alice.clone(), sources: vec![SourceTransfer { local_instance_id: local_id, amount_to_send: "10".to_string() }], notes: None, sender_profile_name: None, use_privacy_mode: None },
+        MultiTransferRequest { recipient_id: id_alice.clone(), sources: vec![SourceTransfer { local_instance_id: local_id, amount_to_send: "10".to_string() }], notes: None, sender_profile_name: None, use_privacy_mode: None , wot_sync_json: None},
         &standards, None, Some("pwd"),
     ).unwrap();
     // Instead of bundle, test chain validation directly with huge shards on a cloned voucher
@@ -148,10 +151,9 @@ fn wave5_foreign_equivocation_same_tid_divergent_shards_both_stored_and_detected
         let mut sk_bytes = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut sk_bytes);
         let sk = ed25519_dalek::SigningKey::from_bytes(&sk_bytes);
-        let mut eph = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut eph);
+        let eph = human_money_core::test_utils::bound_test_point(&sk);
         let td = format!("equiv-a-{}", &t_id_shared[..8]);
-        let (trap, _) = generate_sst_trap(&sk, &ds_tag, &eph, &td).unwrap();
+        let (trap, _) = generate_sst_trap(&sk, &ds_tag, &eph, &td, "", &[0u8; 32]).unwrap();
         trap
     };
     // For second shard use different eph-derived trap (guaranteed divergent)
@@ -159,10 +161,9 @@ fn wave5_foreign_equivocation_same_tid_divergent_shards_both_stored_and_detected
         let mut sk_bytes = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut sk_bytes);
         let sk = ed25519_dalek::SigningKey::from_bytes(&sk_bytes);
-        let mut eph = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut eph);
+        let eph = human_money_core::test_utils::bound_test_point(&sk);
         let td = format!("equiv-b-{}", &t_id_shared[..8]);
-        let (trap, _) = generate_sst_trap(&sk, &ds_tag, &eph, &td).unwrap();
+        let (trap, _) = generate_sst_trap(&sk, &ds_tag, &eph, &td, "", &[0u8; 32]).unwrap();
         trap
     };
     assert_ne!(trap_a.trap_r, trap_b.trap_r, "shards must diverge for equivocation");
@@ -237,9 +238,8 @@ fn wave5_foreign_bucket_cap_150_is_enforced() {
         let mut sk_bytes = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut sk_bytes);
         let sk = ed25519_dalek::SigningKey::from_bytes(&sk_bytes);
-        let mut eph = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut eph);
-        let (trap, _) = generate_sst_trap(&sk, &ds_tag, &eph, &t_id).unwrap();
+        let eph = human_money_core::test_utils::bound_test_point(&sk);
+        let (trap, _) = generate_sst_trap(&sk, &ds_tag, &eph, &t_id, "", &[0u8; 32]).unwrap();
         let fp = build_signed_fingerprint(&ds_tag, &t_id, &eph_sk, &eph_pub_b58, trap.trap_r, trap.trap_s);
         assert!(conflict_manager::verify_fingerprint_signature(&fp));
         fps.push(fp);
@@ -285,7 +285,7 @@ fn wave5_bundle_receive_atomicity_on_unknown_standard() {
     let sources: Vec<SourceTransfer> = summaries.iter().map(|s| SourceTransfer { local_instance_id: s.local_instance_id.clone(), amount_to_send: s.current_amount.clone() }).collect();
     let mut standards = HashMap::new();
     standards.insert(FREETALER_STANDARD.0.immutable.identity.uuid.clone(), freetaler_toml.clone());
-    let bundle_res = alice.create_transfer_bundle(MultiTransferRequest { recipient_id: id_bob.clone(), sources, notes: None, sender_profile_name: None, use_privacy_mode: None }, &standards, None, Some("pwd")).unwrap();
+    let bundle_res = alice.create_transfer_bundle(MultiTransferRequest { recipient_id: id_bob.clone(), sources, notes: None, sender_profile_name: None, use_privacy_mode: None , wot_sync_json: None}, &standards, None, Some("pwd")).unwrap();
 
     // Bob has pre-existing voucher
     bob.unlock_session("pwd", 300).unwrap();

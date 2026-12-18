@@ -107,7 +107,7 @@ fn test_rejection_of_broken_transaction_chain() {
         &FREETALER_STANDARD.0, // Object from test_utils
         &identity_sender.user_id,
         &identity_sender.signing_key,
-        &human_money_core::test_utils::derive_holder_key(&voucher, &identity_sender.signing_key), // Init -> Tx1
+        human_money_core::test_utils::derive_holder_key(&voucher, &identity_sender.signing_key), // Init -> Tx1
         &id_recipient,
         "50.00",
         None,
@@ -300,6 +300,7 @@ fn test_rejection_of_self_received_bundle() {
         notes: Some("For Bob".to_string()),
         sender_profile_name: None,
         use_privacy_mode: None,
+        wot_sync_json: None,
     };
 
     let bundle_result = service_sender
@@ -391,6 +392,7 @@ fn test_rejection_of_identical_bundle_replay() {
         notes: None,
         sender_profile_name: None,
         use_privacy_mode: None,
+        wot_sync_json: None,
     };
 
     let bundle_result = service_sender
@@ -471,7 +473,7 @@ fn test_rejection_of_voucher_replay_in_new_bundle() {
         &FREETALER_STANDARD.0,
         &identity_sender.user_id,
         &identity_sender.signing_key,
-        &human_money_core::test_utils::derive_holder_key(&voucher_a, &identity_sender.signing_key), // Init -> Tx 1
+        human_money_core::test_utils::derive_holder_key(&voucher_a, &identity_sender.signing_key), // Init -> Tx 1
         &id_recipient,
         "50.00",
         None,
@@ -630,6 +632,7 @@ fn test_rejection_of_bundle_for_different_prefix_same_identity() {
         notes: Some("For Bob's mobile".to_string()),
         sender_profile_name: None,
         use_privacy_mode: None,
+        wot_sync_json: None,
     };
 
     let bundle_result = service_sender

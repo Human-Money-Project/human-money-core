@@ -30,8 +30,10 @@ pub struct NewVoucherData {
 /// present in the voucher in encrypted or hashed form.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransactionSecrets {
-    pub recipient_seed: String,      // BS58 encoded seed for the recipient
-    pub change_seed: Option<String>, // BS58 encoded seed for change (if split)
+    /// Base58 blinding seed; combine with the recipient identity via derive_owned_ephemeral_key.
+    pub recipient_seed: String,
+    /// Base58 blinding seed for the sender's change output.
+    pub change_seed: Option<String>,
 }
 
 /// The ID used for anonymous participants in transactions.
@@ -118,6 +120,7 @@ pub struct Address {
 /// Schnorr signature and mathematically reveal the offender's `did:key`
 /// identity with EUF-CMA security (no framing possible).
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
 pub struct TrapData {
     pub ds_tag: String,
     /// The spend-specific commitment shard $R_i$ (compressed point, Base58).
@@ -126,6 +129,33 @@ pub struct TrapData {
     /// The spend-specific response shard $s_i$ (canonical scalar, Base58).
     #[serde(default)]
     pub trap_s: String,
+}
+
+/// The private trap witness handed to the payment recipient at L1.
+///
+/// Contains everything needed to verify the trap shard locally:
+/// the underlying Schnorr signature $(R_{sig}, s_{sig})$, the masking
+/// values $(M_R, m_s)$, the VRF point $K_{trap}$, and the Chaum-Pedersen
+/// DLEQ proof $(c_{dleq}, s_{dleq})$ binding $K_{trap}$ to the payer's identity.
+/// All fields are Base58-encoded 32-byte values.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TrapWitness {
+    /// Opening of the spent identity-bound output; private until a confirmed conflict.
+    pub input_seed: String,
+    /// The Schnorr commitment $R_{sig}$ over the spend input.
+    pub r_sig: String,
+    /// The Schnorr response $s_{sig}$ over the spend input.
+    pub s_sig: String,
+    /// The masking point $M_R$ (compressed, Base58).
+    pub m_r: String,
+    /// The masking scalar $m_s$ (canonical scalar, Base58).
+    pub m_s: String,
+    /// The VRF point $K_{trap} = x \cdot H_\mu$ (compressed point, Base58).
+    pub k_trap: String,
+    /// The Chaum-Pedersen DLEQ challenge $c_{dleq}$ (canonical scalar, Base58).
+    pub dleq_c: String,
+    /// The Chaum-Pedersen DLEQ response $s_{dleq}$ (canonical scalar, Base58).
+    pub dleq_s: String,
 }
 
 /// The decrypted payload of the privacy guard.
@@ -148,21 +178,18 @@ pub struct RecipientPayload {
     /// Response s component of the DLEQ proof.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dleq_s: Option<String>,
-    /// # V3 Protocol (SST): private trap witness $\sigma = (R_{sig}, s_{sig})$
-    /// The Schnorr commitment over the spend input (32 bytes, Base58).
-    /// Handed over privately at L1 so the recipient can reject garbage traps
-    /// immediately (fraud *prevention* at handover, R5).
+    /// Private base signature and mask parameters for handover verification.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trap_r_sig: Option<String>,
-    /// The Schnorr response over the spend input (32 bytes, Base58).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trap_s_sig: Option<String>,
-    /// The masking point $M_R$ of the shared-signature trap (Base58).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trap_m_r: Option<String>,
-    /// The masking scalar $m_s$ of the shared-signature trap (Base58).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trap_m_s: Option<String>,
+    /// Opening of the spent input's identity-bound key (private handover only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_key_seed: Option<String>,
 }
 
 /// Represents a single transaction in the voucher's transaction chain.
@@ -257,15 +284,16 @@ impl VoucherSignature {
     ///
     /// The ID is the length-prefixed SHA3-256 hash of the canonical JSON
     /// representation (with `signature_id` and `signature` cleared) concatenated
-    /// with the genesis transaction ID `init_t_id`.
-    pub fn calculate_signature_id(&self, init_t_id: &str) -> Result<String, VoucherCoreError> {
+    /// with the genesis transaction context hash (`init_tx_hash` for the creator,
+    /// or `init_t_id` for additional / detached signatures).
+    pub fn calculate_signature_id(&self, bound_hash: &str) -> Result<String, VoucherCoreError> {
         let mut sig_clone = self.clone();
         sig_clone.signature_id.clear();
         sig_clone.signature.clear();
         let json_str = crate::services::utils::to_canonical_json(&sig_clone)?;
         Ok(crate::services::crypto::get_hash_from_slices(&[
             json_str.as_bytes(),
-            init_t_id.as_bytes(),
+            bound_hash.as_bytes(),
         ]))
     }
 }
@@ -537,18 +565,53 @@ impl Voucher {
         let genesis_pub_str = bs58::encode(genesis_public.to_bytes()).into_string();
         init_transaction.sender_ephemeral_pub = Some(genesis_pub_str.clone());
 
-        let (_, holder_public) = crate::services::crypto::derive_ephemeral_key_pair(
-            creator_signing_key,
-            &nonce_bytes,
-            "holder",
-            creator_prefix,
-        )?;
-        let holder_anchor_hash = crate::services::crypto::get_hash(holder_public.to_bytes());
+        let holder = crate::services::crypto::derive_holder_ephemeral_key(
+            creator_signing_key, &nonce_bytes, creator_prefix)?;
+        let holder_anchor_hash = crate::services::crypto::get_hash(holder.verifying_key().to_bytes());
         init_transaction.receiver_ephemeral_pub_hash = Some(holder_anchor_hash);
 
         let tx_json_for_id = crate::services::utils::to_canonical_json(&init_transaction)?;
         let init_t_id = crate::services::crypto::get_hash(tx_json_for_id);
         init_transaction.t_id = init_t_id.clone();
+
+        let t_id_32 = crate::services::crypto::decode_bs58_fixed::<32>(&init_transaction.t_id, "t_id")?;
+
+        let sender_pub_32 =
+            crate::services::crypto::decode_bs58_fixed::<32>(&genesis_pub_str, "sender_pub")?;
+
+        let challenge_ds_tag = init_transaction.t_id.clone();
+
+        let encrypted_timestamp =
+            crate::services::conflict_manager::encrypt_transaction_timestamp(&init_transaction)?;
+        let created_at_ms = crate::services::utils::parse_timestamp_ms(&init_transaction.t_time)?;
+
+        let payload_hash = crate::services::l2_gateway::calculate_l2_payload_hash_raw(
+            crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER,
+            &challenge_ds_tag,
+            &t_id_32,
+            &sender_pub_32,
+            crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER,
+            crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER,
+            encrypted_timestamp,
+            created_at_ms,
+            init_transaction.deletable_at.as_deref(),
+            "",
+        );
+
+        let l2_sig_bytes = crate::services::crypto::sign_ed25519(&genesis_secret, &payload_hash);
+        init_transaction.layer2_signature = Some(bs58::encode(l2_sig_bytes.to_bytes()).into_string());
+
+        let identity_sig_bytes = crate::services::crypto::sign_ed25519(creator_signing_key, &t_id_32);
+        init_transaction.sender_identity_signature =
+            Some(bs58::encode(identity_sig_bytes.to_bytes()).into_string());
+
+        // SECURITY (FIX 3): The creator signature MUST bind the complete, canonical
+        // state of the genesis transaction (including its layer2 and sender_identity
+        // signatures). This prevents signer-malleability evasion where a creator
+        // re-randomizes signatures to forge diverging prev_hash and ds_tag chains.
+        let init_tx_hash = crate::services::crypto::get_hash(
+            crate::services::utils::to_canonical_json(&init_transaction)?
+        );
 
         let mut creator_sig_obj = VoucherSignature {
             voucher_id: voucher_hash.clone(),
@@ -560,39 +623,10 @@ impl Voucher {
             details: None,
         };
 
-        creator_sig_obj.signature_id = creator_sig_obj.calculate_signature_id(&init_t_id)?;
+        creator_sig_obj.signature_id = creator_sig_obj.calculate_signature_id(&init_tx_hash)?;
         let creator_signature =
             crate::services::crypto::sign_ed25519(creator_signing_key, creator_sig_obj.signature_id.as_bytes());
         creator_sig_obj.signature = bs58::encode(creator_signature.to_bytes()).into_string();
-
-        let t_id_32 = crate::services::crypto::decode_bs58_fixed::<32>(&init_transaction.t_id, "t_id")?;
-
-        let sender_pub_32 =
-            crate::services::crypto::decode_bs58_fixed::<32>(&genesis_pub_str, "sender_pub")?;
-
-        let challenge_ds_tag = init_transaction.t_id.clone();
-
-        let encrypted_timestamp =
-            crate::services::conflict_manager::encrypt_transaction_timestamp(&init_transaction)?;
-
-        let payload_hash = crate::services::l2_gateway::calculate_l2_payload_hash_raw(
-            crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER,
-            &challenge_ds_tag,
-            &t_id_32,
-            &sender_pub_32,
-            crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER,
-            crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER,
-            encrypted_timestamp,
-            init_transaction.deletable_at.as_deref(),
-            "",
-        );
-
-        let l2_sig_bytes = crate::services::crypto::sign_ed25519(&genesis_secret, &payload_hash);
-        init_transaction.layer2_signature = Some(bs58::encode(l2_sig_bytes.to_bytes()).into_string());
-
-        let identity_sig_bytes = crate::services::crypto::sign_ed25519(creator_signing_key, &t_id_32);
-        init_transaction.sender_identity_signature =
-            Some(bs58::encode(identity_sig_bytes.to_bytes()).into_string());
 
         temp_voucher.signatures.push(creator_sig_obj);
         temp_voucher.transactions.push(init_transaction);
@@ -607,7 +641,7 @@ impl Voucher {
         standard: &VoucherStandardDefinition,
         sender_id: &str,
         sender_permanent_key: &SigningKey,
-        sender_ephemeral_key: &SigningKey,
+        sender_ephemeral_key: impl Into<crate::services::crypto::EphemeralKey>,
         recipient_id: &str,
         amount_to_send_str: &str,
         use_privacy_mode: Option<bool>,
@@ -616,7 +650,7 @@ impl Voucher {
             standard,
             sender_id,
             sender_permanent_key,
-            sender_ephemeral_key,
+            &sender_ephemeral_key.into(),
             recipient_id,
             amount_to_send_str,
             use_privacy_mode,
@@ -631,7 +665,7 @@ impl Voucher {
         standard: &VoucherStandardDefinition,
         sender_id: &str,
         sender_permanent_key: &SigningKey,
-        sender_ephemeral_key: &SigningKey,
+        sender_ephemeral_key: impl Into<crate::services::crypto::EphemeralKey>,
         recipient_id: &str,
         amount_to_send_str: &str,
         use_privacy_mode: Option<bool>,
@@ -640,7 +674,7 @@ impl Voucher {
             standard,
             sender_id,
             sender_permanent_key,
-            sender_ephemeral_key,
+            &sender_ephemeral_key.into(),
             recipient_id,
             amount_to_send_str,
             use_privacy_mode,
@@ -655,7 +689,7 @@ impl Voucher {
         standard: &VoucherStandardDefinition,
         sender_id: &str,
         sender_permanent_key: &SigningKey,
-        sender_ephemeral_key: &SigningKey,
+        sender_ephemeral_key: impl Into<crate::services::crypto::EphemeralKey>,
         recipient_id: &str,
         amount_to_send_str: &str,
         use_privacy_mode: Option<bool>,
@@ -664,7 +698,7 @@ impl Voucher {
             standard,
             sender_id,
             sender_permanent_key,
-            sender_ephemeral_key,
+            &sender_ephemeral_key.into(),
             recipient_id,
             amount_to_send_str,
             use_privacy_mode,
@@ -678,7 +712,7 @@ impl Voucher {
         standard: &VoucherStandardDefinition,
         sender_id: &str,
         sender_permanent_key: &SigningKey,
-        sender_ephemeral_key: &SigningKey,
+        sender_ephemeral_key: &crate::services::crypto::EphemeralKey,
         recipient_id: &str,
         amount_to_send_str: &str,
         use_privacy_mode: Option<bool>,
@@ -849,15 +883,16 @@ impl Voucher {
 
         let mut recipient_seed = [0u8; 32];
         OsRng.fill_bytes(&mut recipient_seed);
-        let recipient_signing_key = SigningKey::from_bytes(&recipient_seed);
-        let recipient_ephemeral_pub = recipient_signing_key.verifying_key();
-        let receiver_ephemeral_pub_hash = Some(crate::services::crypto::get_hash(recipient_ephemeral_pub.to_bytes()));
+
+        let recipient_ed_pk = crate::services::crypto::get_pubkey_from_user_id(recipient_id)?;
+        let p_eph = crate::services::crypto::derive_stealth_ephemeral_point(&recipient_ed_pk, &recipient_seed)?;
+        let receiver_ephemeral_pub_hash = Some(crate::services::crypto::get_hash(p_eph.compress().as_bytes()));
 
         let (change_ephemeral_pub_hash, change_key_seed_opt) = if t_type == "split" {
             let change_signing_key = crate::services::crypto::derive_deterministic_change_key(sender_permanent_key, sender_id, &prev_hash)?;
             let change_pub = change_signing_key.verifying_key();
             let change_hash = crate::services::crypto::get_hash(change_pub.to_bytes());
-            let change_seed = change_signing_key.to_bytes();
+            let change_seed = change_signing_key.input_seed()?;
             (
                 Some(change_hash),
                 Some(bs58::encode(change_seed).into_string()),
@@ -896,14 +931,16 @@ impl Voucher {
         let tx_json_for_id = crate::services::utils::to_canonical_json(&new_transaction)?;
         new_transaction.t_id = crate::services::crypto::get_hash(tx_json_for_id);
 
-        let (sst_trap, sst_witness) =
+        let (_, sst_witness) =
             crate::services::trap_manager::generate_sst_trap(
                 sender_permanent_key,
                 &ds_tag,
                 &eph_pub_32,
                 &new_transaction.t_id,
+                "",
+                &sender_ephemeral_key.input_seed()?,
             )?;
-        new_transaction.trap_data = Some(sst_trap);
+        crate::services::trap_manager::verify_input_owner(sender_id, &sst_witness.input_seed, &eph_pub_32)?;
 
         let encoded_recipient_seed = bs58::encode(recipient_seed).into_string();
 
@@ -919,13 +956,14 @@ impl Voucher {
                 target_prefix,
                 timestamp: chrono::Utc::now().timestamp() as u64,
                 next_key_seed: encoded_recipient_seed.clone(),
-                trap_k_point: None,
-                dleq_c: None,
-                dleq_s: None,
-                trap_r_sig: Some(sst_witness.r_sig),
-                trap_s_sig: Some(sst_witness.s_sig),
-                trap_m_r: Some(sst_witness.m_r),
-                trap_m_s: Some(sst_witness.m_s),
+                trap_k_point: Some(sst_witness.k_trap.clone()),
+                dleq_c: Some(sst_witness.dleq_c.clone()),
+                dleq_s: Some(sst_witness.dleq_s.clone()),
+                input_key_seed: Some(sst_witness.input_seed.clone()),
+                trap_r_sig: Some(sst_witness.r_sig.clone()),
+                trap_s_sig: Some(sst_witness.s_sig.clone()),
+                trap_m_r: Some(sst_witness.m_r.clone()),
+                trap_m_s: Some(sst_witness.m_s.clone()),
             };
 
             let (ephemeral_pk, ephemeral_sk) = crate::services::crypto::generate_ephemeral_x25519_keypair();
@@ -943,6 +981,10 @@ impl Voucher {
             None
         };
         new_transaction.privacy_guard = privacy_guard;
+        let guard_hash = crate::services::l2_gateway::privacy_guard_commitment(new_transaction.privacy_guard.as_deref());
+        let identity_point = crate::services::crypto::ed25519_pk_to_curve_point(&sender_permanent_key.verifying_key())?;
+        new_transaction.trap_data = Some(crate::services::trap_manager::shard_from_witness(
+            &sst_witness, &identity_point, &ds_tag, &eph_pub_32, &new_transaction.t_id, &guard_hash)?);
 
         let t_id_32 = crate::services::crypto::decode_bs58_fixed::<32>(&new_transaction.t_id, "t_id")?;
         let sender_pub_32 =
@@ -953,6 +995,7 @@ impl Voucher {
         let trap = new_transaction.trap_data.as_ref().ok_or(VoucherCoreError::MissingTrapData)?;
         let encrypted_timestamp =
             crate::services::conflict_manager::encrypt_transaction_timestamp(&new_transaction)?;
+        let created_at_ms = crate::services::utils::parse_timestamp_ms(&new_transaction.t_time)?;
         let l2_voucher_id = crate::services::l2_gateway::extract_layer2_voucher_id(self)?;
 
         let payload_hash = crate::services::l2_gateway::calculate_l2_payload_hash_raw(
@@ -963,6 +1006,7 @@ impl Voucher {
             &trap.trap_r,
             &trap.trap_s,
             encrypted_timestamp,
+            created_at_ms,
             new_transaction.deletable_at.as_deref(),
             crate::services::l2_gateway::privacy_guard_commitment(
                 new_transaction.privacy_guard.as_deref(),
@@ -970,7 +1014,7 @@ impl Voucher {
             .as_str(),
         );
 
-        let l2_sig_bytes = crate::services::crypto::sign_ed25519(sender_ephemeral_key, &payload_hash);
+        let l2_sig_bytes = sender_ephemeral_key.sign(&payload_hash);
         new_transaction.layer2_signature = Some(bs58::encode(l2_sig_bytes.to_bytes()).into_string());
 
         if new_transaction.sender_id.is_some() {
@@ -1101,14 +1145,15 @@ impl Voucher {
                             &payload.next_key_seed,
                             "next_key_seed",
                         ) {
-                                let candidate_key = SigningKey::from_bytes(&seed_arr);
-                                let candidate_hash = crate::services::crypto::get_hash(candidate_key.verifying_key().to_bytes());
-                                if Some(&candidate_hash) == last_tx.receiver_ephemeral_pub_hash.as_ref() {
-                                    holder_match = true;
+                                if let Ok((_, p_eph, _)) = crate::services::crypto::derive_stealth_secret_key(&id.signing_key, &seed_arr) {
+                                    let candidate_hash = crate::services::crypto::get_hash(p_eph.compress().as_bytes());
+                                    if Some(&candidate_hash) == last_tx.receiver_ephemeral_pub_hash.as_ref() {
+                                        holder_match = true;
+                                    }
                                 }
                             }
 
-            // B) Check change key via HKDF (Change mode)
+            // B) Check the identity-bound change key
             if let Ok(candidate_key) = crate::services::crypto::derive_deterministic_change_key(&id.signing_key, &id.user_id, &last_tx.prev_hash) {
                 let candidate_hash = crate::services::crypto::get_hash(candidate_key.verifying_key().to_bytes());
                 if Some(&candidate_hash) == last_tx.change_ephemeral_pub_hash.as_ref() {
@@ -1119,11 +1164,14 @@ impl Voucher {
             let is_same_identity = |a: &str, b: &str| -> bool {
                 if a == b {
                     true
-                } else if a.contains(':') && b.contains(':') {
-                    crate::services::crypto::get_pubkey_from_user_id(a).ok()
-                        == crate::services::crypto::get_pubkey_from_user_id(b).ok()
                 } else {
-                    false
+                    match (
+                        crate::services::crypto::get_pubkey_from_user_id(a),
+                        crate::services::crypto::get_pubkey_from_user_id(b),
+                    ) {
+                        (Ok(pk_a), Ok(pk_b)) => pk_a == pk_b,
+                        _ => false,
+                    }
                 }
             };
 
@@ -1183,14 +1231,17 @@ impl Voucher {
         })?;
         let decimal_places = standard.immutable.features.amount_decimal_places as u32;
 
-        let is_creator_identity = |a: &str, b: &str| -> bool {
+        let is_same_user_id = |a: &str, b: &str| -> bool {
             if a == b {
                 true
-            } else if a.contains(':') && b.contains(':') {
-                crate::services::crypto::get_pubkey_from_user_id(a).ok()
-                    == crate::services::crypto::get_pubkey_from_user_id(b).ok()
             } else {
-                false
+                match (
+                    crate::services::crypto::get_pubkey_from_user_id(a),
+                    crate::services::crypto::get_pubkey_from_user_id(b),
+                ) {
+                    (Ok(pk_a), Ok(pk_b)) => pk_a == pk_b,
+                    _ => false,
+                }
             }
         };
         let balance_str = if let Some(hash) = current_holder_pub_hash {
@@ -1202,7 +1253,7 @@ impl Voucher {
                 "0"
             }
         } else {
-            if last_tx.t_type == "init" && is_creator_identity(&last_tx.recipient_id, user_id) {
+            if last_tx.t_type == "init" && is_same_user_id(&last_tx.recipient_id, user_id) {
                 &last_tx.amount
             } else if last_tx.t_type == "init" {
                 "0"
@@ -1276,7 +1327,7 @@ impl Transaction {
         standard: &VoucherStandardDefinition,
         sender_id: &str,
         sender_permanent_key: &SigningKey,
-        sender_ephemeral_key: &SigningKey,
+        sender_ephemeral_key: impl Into<crate::services::crypto::EphemeralKey>,
         recipient_id: &str,
         amount_to_send_str: &str,
         use_privacy_mode: Option<bool>,

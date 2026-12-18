@@ -1,6 +1,6 @@
 [package]
 name = "human_money_core"
-version = "0.4.0"
+version = "0.5.1"
 edition = "2024"
 
 [workspace]
@@ -16,6 +16,7 @@ resolver = "2"
 
 [dependencies]
 ed25519-dalek = { version = "2.1.1", features = ["rand_core"] }
+humoco-proto = { path = "../humoco-proto" }
 serde_json_canonicalizer = "0.3.0"
 curve25519-dalek = { version = "4.1", features = ["group", "digest", "rand_core"] }
 bip39 = { version = "2.1.0", features = ["std", "all-languages"] }
@@ -71,12 +72,17 @@ test-utils = []
 name = "voucher-cli"
 path = "src/bin/voucher-cli.rs"
 
+[[bin]]
+name = "wallet-cli"
+path = "src/bin/wallet_cli/main.rs"
+
 
 
 [dev-dependencies]
+proptest = "1.11"
 aes-gcm = "0.10.3"
 rand = "0.8"
-human_money_core = { version = "0.4.0", path = ".", features = ["test-utils"] }
+human_money_core = { version = "0.5.1", path = ".", features = ["test-utils"] }
 regex = "1.10.4"
 tempfile = "3.10.1"
 lazy_static = "1.4.0"

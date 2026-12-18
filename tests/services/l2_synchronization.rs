@@ -68,24 +68,10 @@ impl MockL2Node {
 
         let voucher_locks = self.locks.entry(req.layer2_voucher_id.clone()).or_default();
 
-        let entry = L2LockEntry {
-            layer2_voucher_id: req.layer2_voucher_id.clone(),
-            t_id: req.transaction_hash,
-            sender_ephemeral_pub: req.sender_ephemeral_pub,
-            receiver_ephemeral_pub_hash: req.receiver_ephemeral_pub_hash,
-            change_ephemeral_pub_hash: req.change_ephemeral_pub_hash,
-            layer2_signature: req.layer2_signature,
-            trap_r: req.trap_r.clone(),
-            trap_s: req.trap_s.clone(),
-            encrypted_timestamp: req.encrypted_timestamp,
-            deletable_at: req.deletable_at.clone(),
-            privacy_guard: req.privacy_guard.clone(),
-        };
-        voucher_locks.insert(ds_tag, entry);
+        let entry = L2LockEntry::from(&req);
+        voucher_locks.insert(ds_tag, entry.clone());
 
-        let verdict = L2Verdict::Ok {
-            signature: [0u8; 64],
-        };
+        let verdict = L2Verdict::Verified { lock_entry: entry };
         self.wrap_and_sign(verdict)
     }
 
@@ -111,6 +97,7 @@ impl MockL2Node {
                 if ds_tag.starts_with(prefix) {
                     return self.wrap_and_sign(L2Verdict::MissingLocks {
                         sync_point: prefix.clone(),
+                        anchor_lock: voucher_locks.get(ds_tag).cloned(),
                     });
                 }
             }
@@ -118,6 +105,7 @@ impl MockL2Node {
 
         self.wrap_and_sign(L2Verdict::MissingLocks {
             sync_point: "genesis".to_string(),
+            anchor_lock: None,
         })
     }
 }
@@ -176,9 +164,10 @@ fn test_scenario_1_happy_path() {
     // Should be Verified
     assert!(matches!(envelope.verdict, L2Verdict::Verified { .. }));
 
-    // Process should confirm local
-    app.process_l2_response(&voucher_id, &resp_query, Some(correct_password))
+    // A matching single-node lookup is Found, never payment confirmation.
+    let outcome = app.process_l2_response(voucher_id.clone(), &resp_query, Some(correct_password))
         .unwrap();
+    assert_eq!(outcome, human_money_core::L2ProcessingOutcome::Found);
 }
 
 #[test]
@@ -247,6 +236,7 @@ fn test_scenario_2_offline_sync() {
             notes: None,
             sender_profile_name: None,
         use_privacy_mode: None,
+        wot_sync_json: None,
         },
         &standards_toml,
         None,
@@ -280,6 +270,7 @@ fn test_scenario_2_offline_sync() {
             notes: None,
             sender_profile_name: None,
         use_privacy_mode: None,
+        wot_sync_json: None,
         },
         &standards_toml,
         None,
@@ -308,15 +299,16 @@ fn test_scenario_2_offline_sync() {
     let envelope: L2ResponseEnvelope = serde_json::from_slice(&resp_query).unwrap();
 
     // Should indicate MissingLocks with sync_point from Genesis (since only Genesis is known)
-    if let L2Verdict::MissingLocks { sync_point } = envelope.verdict {
+    if let L2Verdict::MissingLocks { sync_point, .. } = envelope.verdict {
         assert!(sync_point.len() == 10 || sync_point == "genesis");
     } else {
         panic!("Expected MissingLocks, got {:?}", envelope.verdict);
     }
 
     // Process output
-    app.process_l2_response(&v_id_tx2, &resp_query, Some(correct_password))
+    let outcome = app.process_l2_response(v_id_tx2.clone(), &resp_query, Some(correct_password))
         .unwrap();
+    assert!(matches!(outcome, human_money_core::L2ProcessingOutcome::SyncRequired { .. }));
 }
 
 #[test]
@@ -383,6 +375,7 @@ fn test_scenario_3_double_spend_detection() {
             notes: None,
             sender_profile_name: None,
         use_privacy_mode: None,
+        wot_sync_json: None,
         },
         &standards_toml,
         None,
@@ -418,8 +411,9 @@ fn test_scenario_3_double_spend_detection() {
     let resp_query = mock_l2.handle_status_query(&query_bytes);
 
     // Should be Verified (but with conflicting t_id)
-    app.process_l2_response(&v_id_transfer, &resp_query, Some(correct_password))
+    let outcome = app.process_l2_response(v_id_transfer.clone(), &resp_query, Some(correct_password))
         .unwrap();
+    assert!(matches!(outcome, human_money_core::L2ProcessingOutcome::Quarantined { .. }));
 
     // 5. Check if quarantined
     let details = app.with_wallet(|w| w.get_voucher_details(&v_id_transfer).unwrap()).unwrap();
@@ -481,6 +475,7 @@ fn test_scenario_4_initial_registration() {
     assert!(matches!(envelope.verdict, L2Verdict::UnknownVoucher));
 
     // Process output
-    app.process_l2_response(&voucher_id, &resp_query, Some(correct_password))
+    let outcome = app.process_l2_response(voucher_id.clone(), &resp_query, Some(correct_password))
         .unwrap();
+    assert_eq!(outcome, human_money_core::L2ProcessingOutcome::SyncRequired { sync_point: "genesis".to_string() });
 }

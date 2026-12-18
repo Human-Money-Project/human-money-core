@@ -59,7 +59,7 @@ fn audit_00_wildcard_19_unbounded_foreign_ingress_must_be_bounded() {
     let mut blob: HashMap<String, Vec<TransactionFingerprint>> = HashMap::new();
     for _ in 0..4000 {
         let sk = w3_fresh_sk();
-        let eph = sk.verifying_key().to_bytes();
+        let eph = human_money_core::test_utils::bound_test_point(&sk);
         let eph_b58 = bs58::encode(&eph).into_string();
         let prev = w3_random_b58_32();
         let ds_tag = get_hash_from_slices(&[
@@ -74,7 +74,7 @@ fn audit_00_wildcard_19_unbounded_foreign_ingress_must_be_bounded() {
                 .unwrap(),
         );
         // generate a valid SST shard pair so the fingerprint passes ingress
-        let (trap, _) = trap_manager::generate_sst_trap(&sk, &ds_tag, &eph, &t_id).unwrap();
+        let (trap, _) = trap_manager::generate_sst_trap(&sk, &ds_tag, &eph, &t_id, "", &[0u8; 32]).unwrap();
         let payload_hash = calculate_l2_payload_hash_raw(
             TRAP_NONE_PLACEHOLDER,
             &ds_tag,
@@ -83,10 +83,11 @@ fn audit_00_wildcard_19_unbounded_foreign_ingress_must_be_bounded() {
             &trap.trap_r,
             &trap.trap_s,
             encrypted_ts,
+            0,
             None,
             "",
         );
-        let sig = sign_ed25519(&sk, &payload_hash);
+        let sig = sign_ed25519(&human_money_core::test_utils::bound_test_key(&sk), &payload_hash);
         let fp = TransactionFingerprint {
             ds_tag: ds_tag.clone(),
             t_id: t_id.clone(),
@@ -98,6 +99,7 @@ fn audit_00_wildcard_19_unbounded_foreign_ingress_must_be_bounded() {
             encrypted_timestamp: encrypted_ts,
             layer2_voucher_id: TRAP_NONE_PLACEHOLDER.to_string(),
             privacy_guard_hash: String::new(),
+            created_at_ms: 0,
         };
         blob.entry(ds_tag).or_default().push(fp);
     }
@@ -484,6 +486,7 @@ fn audit_00_wildcard_24_future_locked_tip_must_not_grief_recipient() {
         notes: None,
         sender_profile_name: None,
         use_privacy_mode: None,
+        wot_sync_json: None,
     };
     human_money_core::set_signature_bypass(true);
     let bundle = sender_wallet.execute_multi_transfer_and_bundle(&sender_id, &defs, req, None);
@@ -512,6 +515,7 @@ fn audit_00_wildcard_24_future_locked_tip_must_not_grief_recipient() {
                     notes: None,
                     sender_profile_name: None,
                     use_privacy_mode: None,
+                    wot_sync_json: None,
                 };
                 human_money_core::set_signature_bypass(true);
                 let spend = recipient_wallet.execute_multi_transfer_and_bundle(&recipient_id, &defs, spend_req, None);

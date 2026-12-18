@@ -301,6 +301,13 @@ impl Wallet {
         Ok(None)
     }
 
+    /// Returns aggregated balances across all active vouchers.
+    ///
+    /// Alias / convenience wrapper around [`Wallet::get_total_balance_by_currency`].
+    pub fn get_aggregated_balances(&self) -> Vec<AggregatedBalance> {
+        self.get_total_balance_by_currency(None)
+    }
+
     /// Aggregates the balances of all active vouchers, grouped by currency/unit.
     ///
     /// This function sums up the values of all vouchers with status `Active`
@@ -462,8 +469,22 @@ impl Wallet {
 
         let mut latest_resolved = None;
 
+        let is_same_identity = |a: &str, b: &str| -> bool {
+            if a == b {
+                true
+            } else {
+                match (
+                    crate::services::crypto::get_pubkey_from_user_id(a),
+                    crate::services::crypto::get_pubkey_from_user_id(b),
+                ) {
+                    (Ok(pk_a), Ok(pk_b)) => pk_a == pk_b,
+                    _ => false,
+                }
+            }
+        };
+
         for entry in self.proof_store.proofs.values() {
-            if entry.proof.offender_id == offender_id {
+            if is_same_identity(&entry.proof.offender_id, offender_id) {
                 let is_officially_resolved = entry.proof.resolutions.as_ref().is_some_and(|r| !r.is_empty())
                     || entry.proof.layer2_verdict.is_some();
 
@@ -640,12 +661,30 @@ impl Wallet {
         standard_uuid_filter: Option<&str>,
         recipient_id: &str,
     ) -> Result<Vec<crate::wallet::coin_selection::RankedVoucher>, VoucherCoreError> {
+        self.rank_vouchers_with_wot(target_amount, standard_uuid_filter, recipient_id, None)
+    }
+
+    /// Returns ranked list sorted descending with optional WoT score bonuses.
+    pub fn rank_vouchers_with_wot(
+        &self,
+        target_amount: &str,
+        standard_uuid_filter: Option<&str>,
+        recipient_id: &str,
+        wot_bonuses: Option<&HashMap<String, i64>>,
+    ) -> Result<Vec<crate::wallet::coin_selection::RankedVoucher>, VoucherCoreError> {
         let target = Decimal::from_str(target_amount).map_err(|e| {
             crate::error::VoucherCoreError::Wallet(crate::error::WalletError::InvalidAmount {
                 reason: format!("Invalid target amount '{}': {}", target_amount, e),
             })
         })?;
-        let ranked = crate::wallet::coin_selection::rank_vouchers(self, target, standard_uuid_filter, recipient_id, &self.routing_memory);
+        let ranked = crate::wallet::coin_selection::rank_vouchers_with_wot(
+            self,
+            target,
+            standard_uuid_filter,
+            recipient_id,
+            &self.routing_memory,
+            wot_bonuses,
+        );
         Ok(ranked)
     }
 
@@ -656,12 +695,30 @@ impl Wallet {
         standard_uuid_filter: Option<&str>,
         recipient_id: &str,
     ) -> Result<crate::wallet::coin_selection::TransferPlan, VoucherCoreError> {
+        self.prepare_transfer_with_wot(target_amount, standard_uuid_filter, recipient_id, None)
+    }
+
+    /// Prepares a gravitational transfer plan with optional WoT score bonuses.
+    pub fn prepare_transfer_with_wot(
+        &self,
+        target_amount: &str,
+        standard_uuid_filter: Option<&str>,
+        recipient_id: &str,
+        wot_bonuses: Option<&HashMap<String, i64>>,
+    ) -> Result<crate::wallet::coin_selection::TransferPlan, VoucherCoreError> {
         let target = Decimal::from_str(target_amount).map_err(|e| {
             crate::error::VoucherCoreError::Wallet(crate::error::WalletError::InvalidAmount {
                 reason: format!("Invalid target amount '{}': {}", target_amount, e),
             })
         })?;
-        let plan = crate::wallet::coin_selection::prepare_transfer(self, target, standard_uuid_filter, recipient_id, &self.routing_memory)?;
+        let plan = crate::wallet::coin_selection::prepare_transfer_with_wot(
+            self,
+            target,
+            standard_uuid_filter,
+            recipient_id,
+            &self.routing_memory,
+            wot_bonuses,
+        )?;
         Ok(plan)
     }
 
