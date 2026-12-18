@@ -2,7 +2,7 @@
 use super::Wallet;
 use crate::{
     Error,
-    models::{l2_intent::L2SendIntent, voucher::Voucher},
+    models::{l2_intent::L2SendIntent, layer2_api::AnchorManifest, voucher::Voucher},
     services::l2_gateway,
 };
 
@@ -14,7 +14,7 @@ fn invalid(reason: &str) -> Error {
 
 impl Wallet {
     /// Rejects operations on vouchers blocked by an unresolved or conflicted durable Sync Lock intent,
-    /// including split change branches created by an unresolved/conflicted parent intent.
+    /// including split change branches created before their parent intent reached target-slot quorum.
     pub fn assert_no_blocking_l2_intent(&self, local_instance_id: &str) -> Result<(), Error> {
         if let Some(intent) = self.profile.l2_send_intents.get(local_instance_id)
             && (intent.terminal_resolution.is_none()
@@ -27,11 +27,10 @@ impl Wallet {
         }
         if self.profile.l2_send_intents.values().any(|intent| {
             intent.created_change_local_id.as_deref() == Some(local_instance_id)
-                && (intent.terminal_resolution.is_none()
-                    || matches!(
-                        intent.terminal_resolution,
-                        Some(crate::models::l2_intent::IntentTerminalResolution::Conflicted { .. })
-                    ))
+                && (matches!(
+                    intent.terminal_resolution,
+                    Some(crate::models::l2_intent::IntentTerminalResolution::Conflicted { .. })
+                ) || (intent.terminal_resolution.is_none() && !intent.has_target_slot_quorum()))
         }) {
             return Err(invalid(
                 "Split change voucher is blocked by unresolved or conflicted parent intent",
@@ -72,12 +71,18 @@ impl Wallet {
             .get(&anchor_hex)
             .cloned()
             .ok_or_else(|| invalid("missing AnchorManifest for voucher layer2_anchor"))?;
-        let genesis_tickets = self
+        let stored_tickets = self
             .profile
             .l2_genesis_tickets
             .get(&anchor_hex)
-            .cloned()
-            .unwrap_or_default();
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        let genesis_tickets = crate::services::l2_gateway::filter_valid_genesis_tickets_for_voucher(
+            stored_tickets,
+            voucher,
+            &anchor_id,
+            &manifest,
+        );
 
         let root = voucher
             .transactions
@@ -103,7 +108,7 @@ impl Wallet {
             .unwrap_or(&[]);
 
         let first_unconfirmed = l2_gateway::first_unconfirmed_hop_index(voucher, &manifest, qcs)?;
-        let entries = l2_gateway::build_voucher_lock_batch(
+        let entries = l2_gateway::build_voucher_lock_batch_prefer_hop0(
             voucher,
             first_unconfirmed,
             &self.profile.l2_causal_outputs,
@@ -200,10 +205,13 @@ impl Wallet {
             .profile
             .l2_send_intents
             .values()
-            .map(|i| i.entries.len() * 605 + i.transaction_bytes.len())
+            .map(|i| {
+                i.entries.len() * humoco_proto::causal::LOCK_ENTRY_WIRE_LEN
+                    + i.transaction_bytes.len()
+            })
             .sum();
         if used
-            .saturating_add(intent.entries.len() * 605)
+            .saturating_add(intent.entries.len() * humoco_proto::causal::LOCK_ENTRY_WIRE_LEN)
             .saturating_add(intent.transaction_bytes.len())
             > 8 * 1024 * 1024
         {
@@ -213,5 +221,326 @@ impl Wallet {
             .l2_send_intents
             .insert(local_id.into(), intent.clone());
         Ok(intent)
+    }
+
+    /// Collects `(frontier_slots, non_archived_slots)` still needed for `init_t_id` on `anchor_id`
+    /// across non-archived voucher instances and unresolved durable send intents.
+    fn collect_protected_l2_qc_slots(
+        &self,
+        init_t_id: &str,
+        anchor_id: &[u8; 32],
+    ) -> (
+        std::collections::HashSet<[u8; 32]>,
+        std::collections::HashSet<[u8; 32]>,
+    ) {
+        use std::collections::HashSet;
+        let mut frontier_slots = HashSet::new();
+        let mut non_archived_slots = HashSet::new();
+
+        for inst in self.voucher_store.vouchers.values() {
+            if inst.voucher.layer2_anchor != Some(*anchor_id)
+                || inst.voucher.transactions.first().map(|t| t.t_id.as_str()) != Some(init_t_id)
+                || matches!(
+                    inst.status,
+                    crate::wallet::instance::VoucherStatus::Archived
+                )
+            {
+                continue;
+            }
+            let len = inst.voucher.transactions.len();
+            for (idx, tx) in inst.voucher.transactions.iter().enumerate() {
+                if let Ok(ds_tag) = l2_gateway::derive_challenge_tag_bytes(tx) {
+                    let slot = humoco_proto::derive_slot(anchor_id, &ds_tag);
+                    non_archived_slots.insert(slot);
+                    if idx + 1 == len {
+                        frontier_slots.insert(slot);
+                    }
+                }
+            }
+        }
+
+        for intent in self.profile.l2_send_intents.values() {
+            if intent.terminal_resolution.is_none() && intent.anchor_id == *anchor_id {
+                for entry in &intent.entries {
+                    frontier_slots.insert(entry.slot);
+                    non_archived_slots.insert(entry.slot);
+                    if entry.parent_slot != [0u8; 32] {
+                        frontier_slots.insert(entry.parent_slot);
+                        non_archived_slots.insert(entry.parent_slot);
+                    }
+                }
+            }
+        }
+
+        (frontier_slots, non_archived_slots)
+    }
+
+    /// Prunes stored `QuorumCertificate`s down to `cap` oldest-first while ensuring active
+    /// `frontier_slots` strictly outrank superseded incoming intermediate hops:
+    /// 1) archived and not incoming, 2) non-frontier and not incoming,
+    /// 3) non-frontier (even if incoming, e.g. superseded ancestor hops),
+    /// 4) remaining entries not in `incoming_keys`, 5) oldest tail overflow.
+    fn prune_qcs_to_cap(
+        qcs: &mut Vec<humoco_proto::QuorumCertificate>,
+        incoming_keys: &std::collections::HashSet<([u8; 32], [u8; 32])>,
+        frontier_slots: &std::collections::HashSet<[u8; 32]>,
+        non_archived_slots: &std::collections::HashSet<[u8; 32]>,
+        cap: usize,
+    ) -> bool {
+        if qcs.len() <= cap {
+            return false;
+        }
+        let mut evict_where = |predicate: &dyn Fn(&humoco_proto::QuorumCertificate) -> bool| {
+            let mut excess = qcs.len().saturating_sub(cap);
+            if excess == 0 {
+                return;
+            }
+            qcs.retain(|qc| {
+                if excess > 0 && predicate(qc) {
+                    excess -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        };
+
+        evict_where(&|qc| {
+            !non_archived_slots.contains(&qc.slot)
+                && !incoming_keys.contains(&(qc.slot, qc.child_lock))
+        });
+        evict_where(&|qc| {
+            !frontier_slots.contains(&qc.slot) && !incoming_keys.contains(&(qc.slot, qc.child_lock))
+        });
+        evict_where(&|qc| !frontier_slots.contains(&qc.slot));
+        evict_where(&|qc| !incoming_keys.contains(&(qc.slot, qc.child_lock)));
+
+        if qcs.len() > cap {
+            let overflow = qcs.len() - cap;
+            qcs.drain(..overflow);
+        }
+        true
+    }
+
+    /// Merges verified `QuorumCertificate`s for `init_t_id` and prunes superseded archived split
+    /// certificates so local profile storage stays within `MAX_QUORUM_CERTIFICATES_PER_VOUCHER`.
+    pub(crate) fn merge_and_prune_l2_qcs(
+        &mut self,
+        init_t_id: &str,
+        incoming_qcs: &[humoco_proto::QuorumCertificate],
+        manifest: &humoco_proto::AnchorManifest,
+        anchor_id: &[u8; 32],
+    ) -> Result<bool, crate::error::VoucherCoreError> {
+        let (frontier_slots, non_archived_slots) =
+            self.collect_protected_l2_qc_slots(init_t_id, anchor_id);
+        let incoming_keys: std::collections::HashSet<([u8; 32], [u8; 32])> = incoming_qcs
+            .iter()
+            .filter(|qc| {
+                qc.verify_for_historical_revision(manifest, anchor_id)
+                    .is_ok()
+            })
+            .map(|qc| (qc.slot, qc.child_lock))
+            .collect();
+        let entry = self
+            .profile
+            .l2_quorum_certificates
+            .entry(init_t_id.to_string())
+            .or_default();
+        let changed = l2_gateway::merge_existing_quorum_certificates(
+            entry,
+            incoming_qcs,
+            manifest,
+            anchor_id,
+            None,
+            usize::MAX,
+        )?;
+        let pruned = Self::prune_qcs_to_cap(
+            entry,
+            &incoming_keys,
+            &frontier_slots,
+            &non_archived_slots,
+            crate::services::bundle_processor::MAX_QUORUM_CERTIFICATES_PER_VOUCHER,
+        );
+        Ok(changed || pruned)
+    }
+
+    /// Merges verified `LockReceipt`s into `QuorumCertificate`s for `init_t_id` and prunes
+    /// superseded archived split certificates under `MAX_QUORUM_CERTIFICATES_PER_VOUCHER`.
+    pub(crate) fn merge_and_prune_l2_receipts(
+        &mut self,
+        init_t_id: &str,
+        incoming_receipts: &[humoco_proto::LockReceipt],
+        manifest: &humoco_proto::AnchorManifest,
+        anchor_id: &[u8; 32],
+        allowed_slots: Option<&std::collections::HashSet<[u8; 32]>>,
+    ) -> Result<bool, crate::error::VoucherCoreError> {
+        let (frontier_slots, non_archived_slots) =
+            self.collect_protected_l2_qc_slots(init_t_id, anchor_id);
+        let entry = self
+            .profile
+            .l2_quorum_certificates
+            .entry(init_t_id.to_string())
+            .or_default();
+        let before: std::collections::HashMap<([u8; 32], [u8; 32]), (u64, usize)> = entry
+            .iter()
+            .map(|qc| {
+                (
+                    (qc.slot, qc.child_lock),
+                    (qc.manifest_revision().unwrap_or(0), qc.receipts.len()),
+                )
+            })
+            .collect();
+        let changed = l2_gateway::merge_quorum_certificates(
+            entry,
+            incoming_receipts,
+            manifest,
+            anchor_id,
+            allowed_slots,
+            usize::MAX,
+        )?;
+        let incoming_keys: std::collections::HashSet<([u8; 32], [u8; 32])> = entry
+            .iter()
+            .filter(|qc| {
+                let state = (qc.manifest_revision().unwrap_or(0), qc.receipts.len());
+                before.get(&(qc.slot, qc.child_lock)) != Some(&state)
+            })
+            .map(|qc| (qc.slot, qc.child_lock))
+            .collect();
+        let pruned = Self::prune_qcs_to_cap(
+            entry,
+            &incoming_keys,
+            &frontier_slots,
+            &non_archived_slots,
+            crate::services::bundle_processor::MAX_QUORUM_CERTIFICATES_PER_VOUCHER,
+        );
+        Ok(changed || pruned)
+    }
+
+    /// Validates, caches, and propagates an `AnchorManifest` (including same-revision locator
+    /// additions) across cached manifests, incomplete checkout purchases, and unresolved L2 send
+    /// intents. Returns `Ok(true)` if any wallet state changed.
+    pub(crate) fn propagate_l2_anchor_manifest(
+        &mut self,
+        anchor_id: [u8; 32],
+        manifest: humoco_proto::AnchorManifest,
+    ) -> Result<bool, Error> {
+        manifest.verify_anchor_id(&anchor_id).map_err(invalid)?;
+        let anchor_hex = hex::encode(anchor_id);
+        let mut changed = false;
+
+        let effective_manifest = match AnchorManifest::merge_verified_pair(
+            &anchor_id,
+            self.profile.l2_anchor_manifests.get(&anchor_hex),
+            Some(&manifest),
+        ) {
+            Ok(Some(merged)) => {
+                if self.profile.l2_anchor_manifests.get(&anchor_hex) != Some(&merged) {
+                    self.profile
+                        .l2_anchor_manifests
+                        .insert(anchor_hex.clone(), merged.clone());
+                    changed = true;
+                }
+                merged
+            }
+            Ok(None) => unreachable!("manifest argument is Some"),
+            Err(reason) => {
+                return Err(invalid(&format!(
+                    "Conflicting AnchorManifest for anchor {}: {reason}",
+                    anchor_hex
+                )));
+            }
+        };
+
+        let eff_committee = effective_manifest.committee().map_err(invalid)?;
+
+        for purchase in self.profile.l2_checkout_purchases.values_mut() {
+            if !purchase.completed {
+                for ctx in &mut purchase.contexts {
+                    if ctx.anchor_id == anchor_id {
+                        match AnchorManifest::merge_verified_pair(
+                            &anchor_id,
+                            Some(&ctx.manifest),
+                            Some(&effective_manifest),
+                        ) {
+                            Ok(Some(merged)) => {
+                                if merged != ctx.manifest {
+                                    ctx.manifest = merged;
+                                    changed = true;
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(reason) => {
+                                return Err(invalid(&format!(
+                                    "Conflicting AnchorManifest on checkout purchase: {reason}"
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let cached_tickets = self.profile.l2_genesis_tickets.get(&anchor_hex).cloned();
+        for intent in self.profile.l2_send_intents.values_mut() {
+            if intent.terminal_resolution.is_none() && intent.anchor_id == anchor_id {
+                match AnchorManifest::merge_verified_pair(
+                    &anchor_id,
+                    Some(&intent.manifest),
+                    Some(&effective_manifest),
+                ) {
+                    Ok(Some(merged)) => {
+                        if merged != intent.manifest {
+                            if merged.revision != intent.manifest.revision {
+                                intent.collected_receipts.retain(|r| {
+                                    eff_committee.contains(&r.lock_pub)
+                                        && r.manifest_revision == merged.revision
+                                        && r.retain_until_quarter == merged.retain_until_quarter
+                                });
+                            }
+                            intent.manifest = merged;
+                            changed = true;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(reason) => {
+                        return Err(invalid(&format!(
+                            "Conflicting AnchorManifest on send intent: {reason}"
+                        )));
+                    }
+                }
+                if let Some(ref tickets) = cached_tickets {
+                    for t in tickets {
+                        let valid = crate::services::l2_gateway::is_valid_genesis_ticket_for_manifest_and_slots(
+                            t,
+                            &anchor_id,
+                            &intent.manifest,
+                            &intent
+                                .entries
+                                .first()
+                                .map(|e| vec![e.slot])
+                                .unwrap_or_default(),
+                        );
+                        if !valid {
+                            continue;
+                        }
+                        if let Some(ex) = intent.genesis_tickets.iter_mut().find(|e| {
+                            e.anchor_id == t.anchor_id
+                                && e.lock_pub == t.lock_pub
+                                && e.bound_root_slot == t.bound_root_slot
+                        }) {
+                            if t.issued_at > ex.issued_at {
+                                *ex = t.clone();
+                                changed = true;
+                            }
+                        } else {
+                            intent.genesis_tickets.push(t.clone());
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(changed)
     }
 }

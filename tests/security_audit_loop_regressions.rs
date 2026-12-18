@@ -33,10 +33,10 @@ use human_money_core::services::crypto::{
 use human_money_core::services::dynamic_policy_engine::{DynamicPolicyEngine, PolicyEngineError};
 use human_money_core::services::l2_causality::create_output_proof;
 use human_money_core::services::l2_gateway::{
-    build_hop_lock_entry, calculate_l2_payload_hash_raw, evaluate_bundle_checkout,
-    sign_root_mig_auth,
+    CheckoutTrustPolicy, build_hop_lock_entry, calculate_l2_payload_hash_raw,
+    evaluate_bundle_checkout, sign_root_mig_auth,
 };
-use human_money_core::services::l2_rotation::evaluate_guarantor_veto_reason;
+use human_money_core::services::l2_rotation::evaluate_cosigner_veto_reason;
 use human_money_core::services::latency_router::{PeerLatencyInfo, select_best_peer};
 use human_money_core::services::utils::parse_timestamp_ms;
 use human_money_core::services::voucher_validation::verify_transactions;
@@ -47,8 +47,8 @@ use human_money_core::wallet::coin_selection::SelectionReason;
 use human_money_core::wallet::instance::{VoucherInstance, VoucherStatus};
 use human_money_core::wallet::types::{MultiTransferRequest, SourceTransfer};
 use humoco_proto::{
-    AnchorAuthority, LockEntry, MigrationProposal, NominatedBy, ProposalInitiator, ServerEntry,
-    derive_bucket, derive_slot, encode_quarter,
+    AnchorAuthority, LockEntry, MigrationProposal, NominatedBy, ProposalInitiator, derive_bucket,
+    derive_slot, encode_quarter,
 };
 use rust_decimal_macros::dec;
 use serde_json::json;
@@ -94,32 +94,32 @@ fn make_test_committee_manifest(
         revision: 1,
         threshold: 2,
         servers: vec![
-            ServerEntry {
-                write_url: "https://s1.example/sync.php".into(),
-                read_url: "https://s1.example/locks".into(),
-                admin_pub: keys[0].verifying_key().to_bytes(),
-                lock_pub: keys[0].verifying_key().to_bytes(),
-                nominated_by: NominatedBy::Creator,
-            },
-            ServerEntry {
-                write_url: "https://s2.example/sync.php".into(),
-                read_url: "https://s2.example/locks".into(),
-                admin_pub: keys[1].verifying_key().to_bytes(),
-                lock_pub: keys[1].verifying_key().to_bytes(),
-                nominated_by: NominatedBy::Guarantor(0),
-            },
-            ServerEntry {
-                write_url: "https://s3.example/sync.php".into(),
-                read_url: "https://s3.example/locks".into(),
-                admin_pub: keys[2].verifying_key().to_bytes(),
-                lock_pub: keys[2].verifying_key().to_bytes(),
-                nominated_by: NominatedBy::Guarantor(0),
-            },
+            human_money_core::test_utils::signed_server_entry(
+                "https://s1.example/sync.php",
+                "https://s1.example/locks",
+                &keys[0],
+                keys[0].verifying_key().to_bytes(),
+                NominatedBy::Creator,
+            ),
+            human_money_core::test_utils::signed_server_entry(
+                "https://s2.example/sync.php",
+                "https://s2.example/locks",
+                &keys[1],
+                keys[1].verifying_key().to_bytes(),
+                NominatedBy::Cosigner(0),
+            ),
+            human_money_core::test_utils::signed_server_entry(
+                "https://s3.example/sync.php",
+                "https://s3.example/locks",
+                &keys[2],
+                keys[2].verifying_key().to_bytes(),
+                NominatedBy::Cosigner(0),
+            ),
         ],
         successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub: cmig.verifying_key().to_bytes(),
-            guarantor_mig_pubs: vec![gmig.verifying_key().to_bytes()],
+            cosigner_mig_pubs: vec![gmig.verifying_key().to_bytes()],
         },
         migration_chain: vec![],
         issued_at_ms: 1_760_000_000_000,
@@ -134,6 +134,7 @@ fn make_test_committee_manifest(
                 retain_until_quarter: retain_q,
                 issued_at: 1_760_000_000,
                 lock_pub: sk.verifying_key().to_bytes(),
+                bound_root_slot: None,
                 sig: [0; 64],
             };
             t.sig = sk.sign(&t.digest()).to_bytes();
@@ -193,6 +194,7 @@ fn sign_first_write_receipts_for_entries(
                 child_lock: entry.child_lock,
                 entry_hash: eh,
                 retain_until_quarter,
+                manifest_revision: 1,
                 write_seq: start_write_seq + idx as u64,
                 bucket_head,
                 recipient_nonce,
@@ -241,8 +243,9 @@ impl LocalPoSFixture {
             bucket: derive_bucket(&ctx.anchor_id, &lp),
             slot: ctx.target_slot,
             child_lock,
-            entry_hash: [0x55; 32],
+            entry_hash: ctx.target_entry_hash,
             retain_until_quarter,
+            manifest_revision: ctx.manifest.revision,
             write_seq,
             bucket_head: [0x66; 32],
             recipient_nonce,
@@ -358,31 +361,46 @@ fn build_signed_ephemeral_proof(
     report_timestamp: &str,
 ) -> ProofOfDoubleSpend {
     let fork_point = get_hash_from_slices(&[&[fork_seed]]);
-    let eph_sk = SigningKey::from_bytes(&[fork_seed.wrapping_add(11); 32]);
-    let eph_pub_32 = eph_sk.verifying_key().to_bytes();
+    let owner_sk = SigningKey::from_bytes(&[fork_seed.wrapping_add(11); 32]);
+    let eph_key =
+        human_money_core::services::crypto::derive_owned_ephemeral_key(&owner_sk, &[fork_seed; 32])
+            .unwrap();
+    let eph_pub_32 = eph_key.verifying_key().to_bytes();
     let shared_eph = bs58::encode(eph_pub_32).into_string();
     let ds_tag = get_ds_tag(&fork_point, &shared_eph).unwrap();
-    let offender_id = format!("ephemeral:{shared_eph}");
+    let offender_id =
+        human_money_core::services::crypto::create_user_id(&owner_sk.verifying_key()).unwrap();
+    let blinding_h = eph_key.blinding_scalar().unwrap();
+    let e_pt = eph_key.public_point().unwrap();
+    let c_pt = eph_key.commitment_point().unwrap();
 
     let mk_tx = |idx: u8| {
-        let t_id_32 = [fork_seed.wrapping_mul(2).wrapping_add(idx); 32];
-        let trap_r = format!("r_{idx}");
-        let trap_s = format!("s_{idx}");
         let mut tx = Transaction {
-            t_id: bs58::encode(t_id_32).into_string(),
+            t_id: String::new(),
             t_type: "transfer".to_string(),
             prev_hash: fork_point.clone(),
             sender_ephemeral_pub: Some(shared_eph.clone()),
             t_time: "2026-08-24T12:00:00Z".to_string(),
-            amount: "5.00".to_string(),
+            amount: format!("{}.00", 5 + idx),
             recipient_id: "did:key:zSomeRecipient".to_string(),
-            trap_data: Some(TrapData {
-                ds_tag: ds_tag.clone(),
-                trap_r: trap_r.clone(),
-                trap_s: trap_s.clone(),
-            }),
             ..Default::default()
         };
+        let t_id = human_money_core::services::crypto::get_hash(
+            human_money_core::services::utils::to_canonical_json(&tx).unwrap(),
+        );
+        let t_id_32: [u8; 32] = bs58::decode(&t_id).into_vec().unwrap().try_into().unwrap();
+        let trap = human_money_core::services::trap_manager::generate_sst_v5_proof(
+            &owner_sk,
+            &blinding_h,
+            &e_pt,
+            &c_pt,
+            &ds_tag,
+            &t_id,
+            "",
+        )
+        .unwrap();
+        tx.t_id = t_id;
+        tx.trap_data = Some(trap.clone());
         let enc_ts = encrypt_transaction_timestamp(&tx).unwrap();
         let created_ms = parse_timestamp_ms(&tx.t_time).unwrap();
         let payload_hash = calculate_l2_payload_hash_raw(
@@ -390,29 +408,40 @@ fn build_signed_ephemeral_proof(
             &ds_tag,
             &t_id_32,
             &eph_pub_32,
-            &trap_r,
-            &trap_s,
+            &trap.commitment_c,
+            &trap.trap_p,
+            &trap.sigma_c,
+            &trap.sigma_z_x,
+            &trap.sigma_z_h,
             enc_ts,
             created_ms,
             None,
             "",
+            false,
         );
         tx.layer2_signature =
-            Some(bs58::encode(sign_ed25519(&eph_sk, &payload_hash).to_bytes()).into_string());
+            Some(bs58::encode(eph_key.sign(&payload_hash).to_bytes()).into_string());
         tx
     };
 
-    let txs = vec![mk_tx(1), mk_tx(2)];
+    let mut txs = vec![mk_tx(1), mk_tx(2)];
+    let fps = human_money_core::test_utils::sign_proof_fingerprints(&mut txs, &eph_key);
     let mut proof = create_proof_of_double_spend(
         offender_id,
         fork_point,
+        ds_tag,
         txs,
         "2099-01-01T00:00:00Z".to_string(),
         reporter,
         false,
     )
     .unwrap();
+    proof.fingerprints = fps;
     proof.report_timestamp = report_timestamp.to_string();
+    human_money_core::services::conflict_manager::resign_proof_of_double_spend(
+        &mut proof, reporter,
+    )
+    .unwrap();
     proof
 }
 
@@ -466,8 +495,11 @@ fn a1_2_cross_tag_tid_injection_immune() {
         t_time: "2026-08-24T12:00:00Z".to_string(),
         trap_data: Some(TrapData {
             ds_tag: ds_tag_b,
-            trap_r: bs58::encode([0x11; 32]).into_string(),
-            trap_s: bs58::encode([0x12; 32]).into_string(),
+            commitment_c: bs58::encode([0x11; 32]).into_string(),
+            trap_p: bs58::encode([0x12; 32]).into_string(),
+            sigma_c: bs58::encode([0x13; 32]).into_string(),
+            sigma_z_x: bs58::encode([0x14; 32]).into_string(),
+            sigma_z_h: bs58::encode([0x15; 32]).into_string(),
         }),
         ..Default::default()
     };
@@ -488,19 +520,26 @@ fn a1_2_cross_tag_tid_injection_immune() {
 
     let build_fp = |t_id_str: String, ts: u128, tag_label: &str| {
         let t_id_32 = decode_bs58_fixed::<32>(&t_id_str, "t_id").unwrap();
-        let r = format!("r_{tag_label}");
-        let s = format!("s_{tag_label}");
+        let c = format!("c_{tag_label}");
+        let p = format!("p_{tag_label}");
+        let sc = format!("sc_{tag_label}");
+        let zx = format!("zx_{tag_label}");
+        let zh = format!("zh_{tag_label}");
         let hash = calculate_l2_payload_hash_raw(
             "",
             &ds_tag_a,
             &t_id_32,
             &eph_a_pub_32,
-            &r,
-            &s,
+            &c,
+            &p,
+            &sc,
+            &zx,
+            &zh,
             ts,
             0,
             None,
             "",
+            false,
         );
         let sig = bs58::encode(sign_ed25519(&eph_a_sk, &hash).to_bytes()).into_string();
         human_money_core::models::conflict::TransactionFingerprint {
@@ -510,8 +549,11 @@ fn a1_2_cross_tag_tid_injection_immune() {
             layer2_signature: sig,
             sender_ephemeral_pub: eph_a_pub.clone(),
             deletable_at: "2099-01-01T00:00:00Z".to_string(),
-            trap_r: r,
-            trap_s: s,
+            commitment_c: c,
+            trap_p: p,
+            sigma_c: sc,
+            sigma_z_x: zx,
+            sigma_z_h: zh,
             ..Default::default()
         }
     };
@@ -529,10 +571,11 @@ fn a1_2_cross_tag_tid_injection_immune() {
         timestamp: Utc::now().to_rfc3339(),
         ..Default::default()
     };
+    let dummy_carriers = [human_money_core::Voucher::default()];
     wallet
         .process_received_fingerprints(
             &header,
-            &[],
+            &dummy_carriers,
             &[fp_early.clone(), fp_spoofed.clone()],
             &[[fp_early, fp_spoofed]],
         )
@@ -572,10 +615,14 @@ fn a1_3_import_proof_fail_closed_and_tier_eviction() {
             build_signed_ephemeral_proof(&ACTORS.alice.identity, 1, "2026-01-01T00:00:00Z");
         proof.offender_id = bad_id.clone();
         proof.proof_id =
-            derive_proof_id(&bad_id, &proof.fork_point_prev_hash).unwrap_or_else(|_| "bad".into());
-        let sig = sign_ed25519(
+            derive_proof_id(&bad_id, &proof.ds_tag, false).unwrap_or_else(|_| "bad".into());
+        let digest =
+            human_money_core::services::conflict_manager::compute_proof_reporter_digest(&proof)
+                .unwrap();
+        let sig = human_money_core::services::crypto::sign_ed25519_domain(
             &ACTORS.alice.identity.signing_key,
-            proof.proof_id.as_bytes(),
+            human_money_core::services::crypto::SIG_DOMAIN_CONFLICT_PROOF,
+            digest.as_bytes(),
         );
         proof.reporter_signature = bs58::encode(sig.to_bytes()).into_string();
         let res = wallet.import_proof_with_priority(proof, |_| false);
@@ -610,14 +657,15 @@ fn a1_3_import_proof_fail_closed_and_tier_eviction() {
                 local_override: false,
                 local_note: None,
                 conflict_role: ConflictRole::Victim,
+                origin: Default::default(),
             },
         );
     }
     assert_eq!(wallet.proof_store.proofs.len(), 1000);
 
-    // Incoming ephemeral proof (tier 0) with far-future timestamp must NOT evict higher-tier proofs.
+    // Incoming ephemeral proof (tier 0) with newer timestamp must NOT evict higher-tier proofs.
     let low_proof =
-        build_signed_ephemeral_proof(&ACTORS.alice.identity, 250, "2099-01-01T00:00:00Z");
+        build_signed_ephemeral_proof(&ACTORS.alice.identity, 250, "2026-01-02T00:00:00Z");
     let low_id = low_proof.proof_id.clone();
     wallet
         .import_proof_with_priority(low_proof, |_| false)
@@ -777,16 +825,21 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
         wrong_nonce,
         1,
     );
+    let guarantor_ids = [ACTORS.male_guarantor.identity.user_id.clone()];
     let out1 = evaluate_bundle_checkout(
         received_v,
         &pos.manifest,
         &ctx.target_slot,
         &ctx.target_child_lock,
+        &ctx.target_entry_hash,
         &ctx.recipient_nonce,
         &[r0.clone(), r1.clone(), conflict_r2],
-        &rec_id,
-        &pos.trusted_all(),
-        &[],
+        CheckoutTrustPolicy {
+            merchant_id: &rec_id,
+            base_trusted_keys: &pos.trusted_all(),
+            independently_pinned_creator_keys: &[],
+            trusted_guarantor_ids: &guarantor_ids,
+        },
     );
     assert!(matches!(out1, L2ProcessingOutcome::Quarantined { .. }));
 
@@ -805,11 +858,15 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
         &pos.manifest,
         &ctx.target_slot,
         &ctx.target_child_lock,
+        &ctx.target_entry_hash,
         &ctx.recipient_nonce,
         &[r0.clone(), r1.clone(), wrong_child_r2],
-        &rec_id,
-        &pos.trusted_all(),
-        &[],
+        CheckoutTrustPolicy {
+            merchant_id: &rec_id,
+            base_trusted_keys: &pos.trusted_all(),
+            independently_pinned_creator_keys: &[],
+            trusted_guarantor_ids: &guarantor_ids,
+        },
     );
     assert!(matches!(out2, L2ProcessingOutcome::Quarantined { .. }));
 
@@ -828,11 +885,15 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
         &pos.manifest,
         &ctx.target_slot,
         &ctx.target_child_lock,
+        &ctx.target_entry_hash,
         &ctx.recipient_nonce,
         &[r0.clone(), r1.clone(), bad_ret_r2],
-        &rec_id,
-        &pos.trusted_all(),
-        &[],
+        CheckoutTrustPolicy {
+            merchant_id: &rec_id,
+            base_trusted_keys: &pos.trusted_all(),
+            independently_pinned_creator_keys: &[],
+            trusted_guarantor_ids: &guarantor_ids,
+        },
     );
     assert!(matches!(out3, L2ProcessingOutcome::Quarantined { .. }));
 
@@ -853,11 +914,15 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
         &pos.manifest,
         &ctx.target_slot,
         &ctx.target_child_lock,
+        &ctx.target_entry_hash,
         &ctx.recipient_nonce,
         &[r0, r1, eq_r1],
-        &rec_id,
-        &pos.trusted_all(),
-        &[],
+        CheckoutTrustPolicy {
+            merchant_id: &rec_id,
+            base_trusted_keys: &pos.trusted_all(),
+            independently_pinned_creator_keys: &[],
+            trusted_guarantor_ids: &guarantor_ids,
+        },
     );
     assert!(matches!(out4, L2ProcessingOutcome::Quarantined { .. }));
 }
@@ -885,7 +950,7 @@ fn a2_2_begin_checkout_does_not_persist_manifest_on_error() {
 
     // Advance past voucher valid_until -> expired purchase pruned AND new purchase fails
     // AFTER manifest_to_cache was staged in begin_checkout_purchase!
-    let past_expiry = first_ctx.root_valid_until_ms + 1_000;
+    let past_expiry = first_ctx.l2_deadline_ms + 1_000;
     let err = pos
         .receiver
         .begin_checkout_purchase(
@@ -911,7 +976,7 @@ fn a2_2_begin_checkout_does_not_persist_manifest_on_error() {
 }
 
 #[test]
-fn a2_3_prefixed_sai_self_clone_detected_in_reconciliation() {
+fn a2_3_self_clone_detected_in_reconciliation_without_own_fingerprints() {
     let dir = tempdir().unwrap();
     let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 
@@ -921,11 +986,11 @@ fn a2_3_prefixed_sai_self_clone_detected_in_reconciliation() {
             "Cafe",
             mnemonic,
             None,
-            Some("cafe"),
             PW,
             MnemonicLanguage::English,
             "dev-cafe".into(),
             true,
+            human_money_core::ProfileCreationOrigin::Fresh,
         )
         .unwrap();
     let mut shop_app = AppService::new(&dir.path().join("shop")).unwrap();
@@ -934,11 +999,11 @@ fn a2_3_prefixed_sai_self_clone_detected_in_reconciliation() {
             "Shop",
             mnemonic,
             None,
-            Some("shop"),
             PW,
             MnemonicLanguage::English,
             "dev-shop".into(),
             true,
+            human_money_core::ProfileCreationOrigin::Fresh,
         )
         .unwrap();
 
@@ -1018,7 +1083,7 @@ fn a2_3_prefixed_sai_self_clone_detected_in_reconciliation() {
     );
     let competing_entry = build_hop_lock_entry(&spent_competing, 1, &outputs, None, 0).unwrap();
 
-    // Put `spent_hop1` into `shop_app`'s wallet WITHOUT `own_fingerprints` so only `same_root_identity`
+    // Put `spent_hop1` into `shop_app`'s wallet WITHOUT `own_fingerprints` so only key-equality
     // recognizes that `cafe_app` and `shop_app` share the same permanent Ed25519 root key!
     let rec = {
         let (shop_w, shop_id) = shop_app.get_unlocked_mut_for_test();
@@ -1047,7 +1112,7 @@ fn a2_3_prefixed_sai_self_clone_detected_in_reconciliation() {
             ));
             assert!(
                 w.proof_store.proofs.is_empty(),
-                "Prefixed SAI sibling must be recognized via same_root_identity and must NOT store a self-accusing ProofStoreEntry"
+                "Cloned-seed device must recognize self-spend by user_id and must NOT store a self-accusing ProofStoreEntry"
             );
         })
         .unwrap();
@@ -1064,12 +1129,14 @@ fn a2_4_guarantor_veto_rejects_threshold_reduction() {
     let cmig = SigningKey::from_bytes(&[85; 32]);
     let gmig = SigningKey::from_bytes(&[86; 32]);
     let retain_q = encode_quarter(2035, 4).unwrap();
-    let mk_srv = |idx: usize, nom: NominatedBy| ServerEntry {
-        write_url: format!("https://s{idx}.example/sync.php"),
-        read_url: format!("https://s{idx}.example/locks"),
-        admin_pub: keys[idx].verifying_key().to_bytes(),
-        lock_pub: keys[idx].verifying_key().to_bytes(),
-        nominated_by: nom,
+    let mk_srv = |idx: usize, nom: NominatedBy| {
+        human_money_core::test_utils::signed_server_entry(
+            format!("https://s{idx}.example/sync.php"),
+            format!("https://s{idx}.example/locks"),
+            &keys[idx],
+            keys[idx].verifying_key().to_bytes(),
+            nom,
+        )
     };
     let rev1 = AnchorManifest {
         revision: 1,
@@ -1077,13 +1144,13 @@ fn a2_4_guarantor_veto_rejects_threshold_reduction() {
         servers: vec![
             mk_srv(0, NominatedBy::Creator),
             mk_srv(1, NominatedBy::Creator),
-            mk_srv(2, NominatedBy::Guarantor(0)),
-            mk_srv(3, NominatedBy::Guarantor(0)),
+            mk_srv(2, NominatedBy::Cosigner(0)),
+            mk_srv(3, NominatedBy::Cosigner(0)),
         ],
         successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub: cmig.verifying_key().to_bytes(),
-            guarantor_mig_pubs: vec![gmig.verifying_key().to_bytes()],
+            cosigner_mig_pubs: vec![gmig.verifying_key().to_bytes()],
         },
         migration_chain: vec![],
         issued_at_ms: 1_760_000_000_000,
@@ -1101,11 +1168,11 @@ fn a2_4_guarantor_veto_rejects_threshold_reduction() {
         proposed_at: 1_760_000_100,
         initiator: ProposalInitiator::Creator,
         proposer_sig: None,
-        guarantor_cosigs: Vec::new(),
+        cosigner_cosigs: Vec::new(),
     };
     prop.proposer_sig = Some(cmig.sign(&prop.core_digest().unwrap()).to_bytes());
 
-    let veto = evaluate_guarantor_veto_reason(&rev1, &prop, 0);
+    let veto = evaluate_cosigner_veto_reason(&rev1, &prop, 0);
     assert!(
         veto.is_some_and(|r| r.contains("threshold")),
         "Un-cosigned threshold reduction must trigger guarantor veto reason, got: {veto:?}"
@@ -1274,7 +1341,7 @@ fn a3_f3_login_flushes_expired_pending_events_preserving_integrity() {
             },
         );
     }
-    svc.update_seal_after_state_change(Some(PW)).unwrap();
+    svc.flush_wallet_and_seal_for_test(Some(PW)).unwrap();
     svc.logout();
 
     // login() detects expiration -> creates VoucherExpired pending_event -> flushes via
@@ -1421,28 +1488,39 @@ fn audit_p5_placeholder_proof_upgrades_to_full_proof_preserving_local_override()
     let full_proof = build_signed_ephemeral_proof(reporter, fork_seed, "2026-08-25T10:00:00Z");
 
     let fork_point = get_hash_from_slices(&[&[fork_seed]]);
-    let eph_sk = SigningKey::from_bytes(&[fork_seed.wrapping_add(11); 32]);
-    let eph_pub_32 = eph_sk.verifying_key().to_bytes();
+    let owner_sk = SigningKey::from_bytes(&[fork_seed.wrapping_add(11); 32]);
+    let eph_key =
+        human_money_core::services::crypto::derive_owned_ephemeral_key(&owner_sk, &[fork_seed; 32])
+            .unwrap();
+    let eph_pub_32 = eph_key.verifying_key().to_bytes();
     let shared_eph = bs58::encode(eph_pub_32).into_string();
     let ds_tag = get_ds_tag(&fork_point, &shared_eph).unwrap();
+    let blinding_h = eph_key.blinding_scalar().unwrap();
+    let e_pt = eph_key.public_point().unwrap();
+    let c_pt = eph_key.commitment_point().unwrap();
 
-    let mk_placeholder_tx = |idx: u8| {
-        let t_id_32 = [fork_seed.wrapping_mul(3).wrapping_add(idx); 32];
-        let trap_r = format!("ph_r_{idx}");
-        let trap_s = format!("ph_s_{idx}");
+    let mk_placeholder_tx = |idx: usize| {
+        let t_id = full_proof.conflicting_transactions[idx].t_id.clone();
+        let t_id_32: [u8; 32] = bs58::decode(&t_id).into_vec().unwrap().try_into().unwrap();
+        let trap = human_money_core::services::trap_manager::generate_sst_v5_proof(
+            &owner_sk,
+            &blinding_h,
+            &e_pt,
+            &c_pt,
+            &ds_tag,
+            &t_id,
+            "",
+        )
+        .unwrap();
         let mut tx = Transaction {
-            t_id: bs58::encode(t_id_32).into_string(),
+            t_id,
             t_type: "gossip_soft_placeholder".to_string(),
             prev_hash: fork_point.clone(),
             sender_ephemeral_pub: Some(shared_eph.clone()),
             t_time: "2026-08-24T12:00:00Z".to_string(),
             amount: "0".to_string(),
             recipient_id: "did:key:zPlaceholder".to_string(),
-            trap_data: Some(TrapData {
-                ds_tag: ds_tag.clone(),
-                trap_r: trap_r.clone(),
-                trap_s: trap_s.clone(),
-            }),
+            trap_data: Some(trap.clone()),
             ..Default::default()
         };
         let enc_ts = encrypt_transaction_timestamp(&tx).unwrap();
@@ -1452,26 +1530,39 @@ fn audit_p5_placeholder_proof_upgrades_to_full_proof_preserving_local_override()
             &ds_tag,
             &t_id_32,
             &eph_pub_32,
-            &trap_r,
-            &trap_s,
+            &trap.commitment_c,
+            &trap.trap_p,
+            &trap.sigma_c,
+            &trap.sigma_z_x,
+            &trap.sigma_z_h,
             enc_ts,
             created_ms,
             None,
             "",
+            false,
         );
         tx.layer2_signature =
-            Some(bs58::encode(sign_ed25519(&eph_sk, &payload_hash).to_bytes()).into_string());
+            Some(bs58::encode(eph_key.sign(&payload_hash).to_bytes()).into_string());
         tx
     };
 
-    let placeholder_txs = vec![mk_placeholder_tx(1), mk_placeholder_tx(2)];
-    let placeholder_proof = create_proof_of_double_spend(
-        format!("ephemeral:{shared_eph}"),
+    let mut placeholder_txs = vec![mk_placeholder_tx(0), mk_placeholder_tx(1)];
+    let placeholder_fps =
+        human_money_core::test_utils::sign_proof_fingerprints(&mut placeholder_txs, &eph_key);
+    let mut placeholder_proof = create_proof_of_double_spend(
+        full_proof.offender_id.clone(),
         fork_point,
+        ds_tag,
         placeholder_txs,
         "2099-01-01T00:00:00Z".to_string(),
         reporter,
         false,
+    )
+    .unwrap();
+    placeholder_proof.fingerprints = placeholder_fps;
+    human_money_core::services::conflict_manager::resign_proof_of_double_spend(
+        &mut placeholder_proof,
+        reporter,
     )
     .unwrap();
     assert_eq!(placeholder_proof.proof_id, full_proof.proof_id);
@@ -1518,16 +1609,22 @@ fn audit_p6_storage_cleanup_preserves_own_fingerprints_during_grace_period() {
 
     let own_expired_fp = TransactionFingerprint {
         ds_tag: "own-expired-tag".to_string(),
-        trap_r: "r_own".to_string(),
-        trap_s: "s_own".to_string(),
+        commitment_c: "c_own".to_string(),
+        trap_p: "p_own".to_string(),
+        sigma_c: "sc_own".to_string(),
+        sigma_z_x: "zx_own".to_string(),
+        sigma_z_h: "zh_own".to_string(),
         deletable_at: ten_days_ago.clone(),
         t_id: "tid_own".to_string(),
         ..Default::default()
     };
     let foreign_expired_fp = TransactionFingerprint {
         ds_tag: "foreign-expired-tag".to_string(),
-        trap_r: "r_for".to_string(),
-        trap_s: "s_for".to_string(),
+        commitment_c: "c_for".to_string(),
+        trap_p: "p_for".to_string(),
+        sigma_c: "sc_for".to_string(),
+        sigma_z_x: "zx_for".to_string(),
+        sigma_z_h: "zh_for".to_string(),
         deletable_at: ten_days_ago,
         t_id: "tid_for".to_string(),
         ..Default::default()
@@ -1746,6 +1843,7 @@ fn audit_p10_reputation_provider_surfaces_new_offense_despite_local_resolved_ove
             local_override: true,
             local_note: Some("settled P1".to_string()),
             conflict_role: ConflictRole::Witness,
+            origin: Default::default(),
         },
     );
 
@@ -1843,7 +1941,7 @@ fn audit_p1_l2_chunking_handles_over_64_offline_hops_within_256_depth() {
         .unwrap();
 
     let all_chunks = app
-        .build_intent_committee_request_chunks("deep-intent", &nonce, &HashMap::new(), true)
+        .build_intent_committee_request_chunks("deep-intent", &nonce, &HashMap::new(), true, 0)
         .unwrap();
     assert_eq!(all_chunks.len(), 2);
     assert_eq!(all_chunks[0].len(), 3);
@@ -1852,7 +1950,10 @@ fn audit_p1_l2_chunking_handles_over_64_offline_hops_within_256_depth() {
 
     // Execute Wave 1 (entries 0..64): receipt collection must keep intent non-terminal.
     let wave1 = app
-        .build_intent_committee_requests("deep-intent", &nonce, &HashMap::new(), true)
+        .build_intent_committee_request_chunks("deep-intent", &nonce, &HashMap::new(), true, 0)
+        .unwrap()
+        .into_iter()
+        .next()
         .unwrap();
     assert_eq!(wave1[0].1.entries.len(), 64);
     let wave1_receipts = sign_first_write_receipts_for_entries(
@@ -1869,7 +1970,7 @@ fn audit_p1_l2_chunking_handles_over_64_offline_hops_within_256_depth() {
             "deep-intent",
             &nonce,
             &wave1_receipts,
-            None,
+            &[],
             0,
             1_760_000_000_100,
             Some(PW),
@@ -1880,7 +1981,10 @@ fn audit_p1_l2_chunking_handles_over_64_offline_hops_within_256_depth() {
 
     // Execute Wave 2 (remaining entries 64..70): confirms target slot 69.
     let wave2 = app
-        .build_intent_committee_requests("deep-intent", &nonce, &HashMap::new(), true)
+        .build_intent_committee_request_chunks("deep-intent", &nonce, &HashMap::new(), true, 0)
+        .unwrap()
+        .into_iter()
+        .next()
         .unwrap();
     assert_eq!(wave2[0].1.entries.len(), 6);
     assert_eq!(
@@ -1901,7 +2005,7 @@ fn audit_p1_l2_chunking_handles_over_64_offline_hops_within_256_depth() {
             "deep-intent",
             &nonce,
             &wave2_receipts,
-            None,
+            &[],
             0,
             1_760_000_000_200,
             Some(PW),
@@ -2089,10 +2193,10 @@ fn setup_guarantor_claim_bundle(
 
     bob.register_l2_anchor_template(manifest.clone(), tickets, Some(PW))
         .unwrap();
-    bob.register_l2_root_mig_sig(&init.t_id, rms, Some(PW))
-        .unwrap();
     let recv = bob
         .receive_bundle(&transfer.bundle_bytes, &standards, None, Some(PW), false)
+        .unwrap();
+    bob.register_l2_root_mig_sig(&init.t_id, rms, Some(PW))
         .unwrap();
     let bob_lid = recv.involved_vouchers[0].clone();
 
@@ -2158,6 +2262,7 @@ fn audit_p9_checkout_accepts_archived_guarantor_claim() {
             child_lock: last_entry.child_lock,
             entry_hash: last_entry.entry_hash().unwrap(),
             retain_until_quarter: manifest.retain_until_quarter,
+            manifest_revision: manifest.revision,
             write_seq: (idx + 1) as u64,
             bucket_head: [0x5A; 32],
             recipient_nonce: ctx.recipient_nonce,
@@ -2167,6 +2272,9 @@ fn audit_p9_checkout_accepts_archived_guarantor_claim() {
         receipts.push(r);
     }
 
+    let charlie_id = charlie
+        .with_wallet(|w| w.get_user_id().to_string())
+        .unwrap();
     let completion = charlie
         .complete_checkout_purchase(
             "claim-pos-1",
@@ -2174,6 +2282,7 @@ fn audit_p9_checkout_accepts_archived_guarantor_claim() {
             &receipts,
             &trusted_all,
             &[],
+            std::slice::from_ref(&charlie_id),
             &standards,
             now_ms,
             Some(PW),
@@ -2187,7 +2296,7 @@ fn audit_p9_checkout_accepts_archived_guarantor_claim() {
                 .profile
                 .l2_checkout_purchases
                 .get("claim-pos-1")
-                .and_then(|p| p.imported_local_instance_id.as_ref())
+                .and_then(|p| p.imported_local_instance_ids.first())
                 .unwrap();
             let inst = w.voucher_store.vouchers.get(imported_id).unwrap();
             (

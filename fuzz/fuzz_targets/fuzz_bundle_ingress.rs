@@ -1,15 +1,17 @@
 #![no_main]
 
+#[path = "../common.rs"]
+mod common;
+
 use human_money_core::models::profile::TransactionBundle;
 use human_money_core::services::bundle_processor::{
     open_and_verify_bundle, MAX_FINGERPRINTS_PER_VOUCHER, MAX_VOUCHERS_PER_BUNDLE,
 };
-use human_money_core::test_utils::ACTORS;
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
-    let alice = &ACTORS.alice.identity;
-    let bob = &ACTORS.bob.identity;
+    let alice = common::alice();
+    let bob = common::bob();
 
     // Path 1: Fuzz the complete secure container bundle ingress boundary
     let _ = open_and_verify_bundle(alice, data);

@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use tempfile::tempdir;
 
 use human_money_core::models::conflict::TransactionFingerprint;
-use human_money_core::services::crypto::{get_hash_from_slices, sign_ed25519};
+use human_money_core::services::crypto::get_hash_from_slices;
 use human_money_core::services::l2_gateway::{
     TRAP_NONE_PLACEHOLDER, calculate_l2_payload_hash_raw,
 };
@@ -75,55 +75,64 @@ fn audit_00_wildcard_19_unbounded_foreign_ingress_must_be_bounded() {
         setup_service_with_profile(dir.path(), &ACTORS.charlie, "W19-Victim", "pw-w19-12345");
     let (wallet, _) = service.get_unlocked_mut_for_test();
 
-    // Build 4000 distinct ds_tag buckets, each with one valid fingerprint
+    // Build 4000 distinct ds_tag buckets, each with one valid SST V5 fingerprint
     let mut blob: HashMap<String, Vec<TransactionFingerprint>> = HashMap::new();
-    for _ in 0..4000 {
+    for i in 0..4000usize {
         let sk = w3_fresh_sk();
-        let eph = human_money_core::test_utils::bound_test_point(&sk);
+        let eph_key =
+            human_money_core::services::crypto::derive_owned_ephemeral_key(&sk, &[0xE1u8; 32])
+                .unwrap();
+        let e_pt = eph_key.public_point().unwrap();
+        let c_pt = eph_key.commitment_point().unwrap();
+        let h_blind = eph_key.blinding_scalar().unwrap();
+        let eph = e_pt.compress().to_bytes();
         let eph_b58 = bs58::encode(&eph).into_string();
         let prev = w3_random_b58_32();
         let ds_tag = get_hash_from_slices(&[
             bs58::decode(&prev).into_vec().unwrap().as_slice(),
             eph.as_slice(),
         ]);
-        let t_id = w3_random_b58_32();
-        let t_id_bytes: [u8; 32] = bs58::decode(&t_id).into_vec().unwrap().try_into().unwrap();
-        let encrypted_ts = u128::from_le_bytes(
-            bs58::decode(w3_random_b58_32()).into_vec().unwrap()[..16]
-                .try_into()
-                .unwrap(),
-        );
-        // generate a valid SST shard pair so the fingerprint passes ingress
-        let (trap, _) =
-            trap_manager::generate_sst_trap(&sk, &ds_tag, &eph, &t_id, "", &[0u8; 32]).unwrap();
+        let mut t_id_bytes = [0u8; 32];
+        t_id_bytes[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        t_id_bytes[8] = 1;
+        let t_id = bs58::encode(t_id_bytes).into_string();
+        let encrypted_ts = (i as u128).wrapping_add(1);
+        let trap =
+            trap_manager::generate_sst_v5_proof(&sk, &h_blind, &e_pt, &c_pt, &ds_tag, &t_id, "")
+                .unwrap();
         let payload_hash = calculate_l2_payload_hash_raw(
             TRAP_NONE_PLACEHOLDER,
             &ds_tag,
             &t_id_bytes,
             &eph,
-            &trap.trap_r,
-            &trap.trap_s,
+            &trap.commitment_c,
+            &trap.trap_p,
+            &trap.sigma_c,
+            &trap.sigma_z_x,
+            &trap.sigma_z_h,
             encrypted_ts,
             0,
             None,
             "",
+            false,
         );
-        let sig = sign_ed25519(
-            &human_money_core::test_utils::bound_test_key(&sk),
-            &payload_hash,
-        );
+        let sig = eph_key.sign(&payload_hash);
         let fp = TransactionFingerprint {
             ds_tag: ds_tag.clone(),
-            t_id: t_id.clone(),
-            trap_r: trap.trap_r.clone(),
-            trap_s: trap.trap_s.clone(),
+            t_id,
+            commitment_c: trap.commitment_c,
+            trap_p: trap.trap_p,
+            sigma_c: trap.sigma_c,
+            sigma_z_x: trap.sigma_z_x,
+            sigma_z_h: trap.sigma_z_h,
             layer2_signature: bs58::encode(sig.to_bytes()).into_string(),
-            sender_ephemeral_pub: eph_b58.clone(),
+            sender_ephemeral_pub: eph_b58,
             deletable_at: "2099-01-01T00:00:00Z".to_string(),
             encrypted_timestamp: encrypted_ts,
             layer2_voucher_id: TRAP_NONE_PLACEHOLDER.to_string(),
             privacy_guard_hash: String::new(),
             created_at_ms: 0,
+            non_redeemable_test_voucher: false,
         };
         blob.entry(ds_tag).or_default().push(fp);
     }
@@ -386,12 +395,15 @@ fn audit_00_wildcard_21_detached_signature_must_not_attach_to_arbitrary_instance
         );
         assert_eq!(wallet.voucher_store.vouchers.len(), 2);
     }
+    service
+        .flush_wallet_and_seal_for_test(Some("pw-w21-12345"))
+        .unwrap();
 
     // Attacker (Alice) creates an honest guarantor signature for voucher_id
     let (alice_pub, alice_sk) = generate_ed25519_keypair_for_tests(Some("w21-alice"));
-    let alice_did = create_user_id(&alice_pub, Some("alice")).unwrap();
+    let alice_did = create_user_id(&alice_pub).unwrap();
     let init_t_id = base.transactions[0].t_id.clone();
-    let sig_data = DetachedSignature::Signature(VoucherSignature {
+    let sig_data = DetachedSignature::new(VoucherSignature {
         voucher_id: voucher_id.clone(),
         signer_id: alice_did.clone(),
         role: "guarantor".to_string(),
@@ -496,7 +508,7 @@ fn audit_00_wildcard_22_trial_decryption_recipient_loop_must_be_bounded() {
     use human_money_core::services::crypto::{create_user_id, generate_ed25519_keypair_for_tests};
 
     let (victim_pub, _victim_sk) = generate_ed25519_keypair_for_tests(Some("w22-victim"));
-    let victim_did = create_user_id(&victim_pub, Some("victim")).unwrap();
+    let victim_did = create_user_id(&victim_pub).unwrap();
     let victim_identity = human_money_core::models::profile::UserIdentity {
         user_id: victim_did.clone(),
         signing_key: _victim_sk,
@@ -508,7 +520,7 @@ fn audit_00_wildcard_22_trial_decryption_recipient_loop_must_be_bounded() {
 
     // Honest container with one recipient
     let (sender_pub, sender_sk) = generate_ed25519_keypair_for_tests(Some("w22-sender"));
-    let sender_did = create_user_id(&sender_pub, Some("sender")).unwrap();
+    let sender_did = create_user_id(&sender_pub).unwrap();
     let sender = human_money_core::models::profile::UserIdentity {
         user_id: sender_did,
         signing_key: sender_sk,
@@ -559,6 +571,7 @@ fn audit_00_wildcard_22_trial_decryption_recipient_loop_must_be_bounded() {
 }
 
 fn w23_build_signed_sibling(
+    owner_sk: &ed25519_dalek::SigningKey,
     eph_sk: &human_money_core::EphemeralKey,
     prev_hash: &str,
     ds_tag: &str,
@@ -580,21 +593,29 @@ fn w23_build_signed_sibling(
     let enc_ts = encrypt_transaction_timestamp(&sib_tx).expect("encrypt_transaction_timestamp");
     let created_at_ms = human_money_core::services::utils::parse_timestamp_ms(sibling_t_time)
         .unwrap_or(1_700_000_000_000);
-    let eph_pub_bytes = eph_sk.verifying_key().to_bytes();
+    let e_pt = eph_sk.public_point().unwrap();
+    let c_pt = eph_sk.commitment_point().unwrap();
+    let h_blind = eph_sk.blinding_scalar().unwrap();
+    let eph_pub_bytes = e_pt.compress().to_bytes();
     let eph_b58 = bs58::encode(eph_pub_bytes).into_string();
-    let trap_r = bs58::encode([seed.wrapping_add(1); 32]).into_string();
-    let trap_s = bs58::encode([seed.wrapping_add(2); 32]).into_string();
+    let trap =
+        trap_manager::generate_sst_v5_proof(owner_sk, &h_blind, &e_pt, &c_pt, ds_tag, &t_id, "")
+            .unwrap();
     let digest = calculate_l2_payload_hash_raw(
         l2_voucher_id,
         ds_tag,
         &[seed; 32],
         &eph_pub_bytes,
-        &trap_r,
-        &trap_s,
+        &trap.commitment_c,
+        &trap.trap_p,
+        &trap.sigma_c,
+        &trap.sigma_z_x,
+        &trap.sigma_z_h,
         enc_ts,
         created_at_ms,
         None,
         "",
+        false,
     );
     let fp = TransactionFingerprint {
         ds_tag: ds_tag.to_string(),
@@ -605,13 +626,17 @@ fn w23_build_signed_sibling(
         deletable_at: "2099-01-01T00:00:00Z".to_string(),
         layer2_signature: bs58::encode(eph_sk.sign(&digest).to_bytes()).into_string(),
         sender_ephemeral_pub: eph_b58,
-        trap_r,
-        trap_s,
+        commitment_c: trap.commitment_c,
+        trap_p: trap.trap_p,
+        sigma_c: trap.sigma_c,
+        sigma_z_x: trap.sigma_z_x,
+        sigma_z_h: trap.sigma_z_h,
         privacy_guard_hash: String::new(),
+        non_redeemable_test_voucher: false,
     };
     assert!(
         verify_fingerprint_signature(&fp),
-        "precondition: sibling fingerprint must carry valid Ed25519 L2 signature"
+        "precondition: sibling fingerprint must carry valid SST V5 + Ed25519 L2 signature"
     );
     fp
 }
@@ -639,9 +664,24 @@ fn w23_run_sibling_scenario(
         (*standard).clone(),
     );
 
-    let v_target =
-        add_voucher_to_wallet(&mut alice_wallet, &alice_id, "100", standard, true).unwrap();
-    let v_trig = add_voucher_to_wallet(&mut alice_wallet, &alice_id, "50", standard, true).unwrap();
+    struct MockTimeResetGuard;
+    impl Drop for MockTimeResetGuard {
+        fn drop(&mut self) {
+            human_money_core::services::utils::set_mock_time(None);
+        }
+    }
+
+    let (v_target, v_trig) = {
+        let _mock_guard = MockTimeResetGuard;
+        let past_creation = (chrono::Utc::now() - chrono::Duration::seconds(120))
+            .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+        human_money_core::services::utils::set_mock_time(Some(past_creation));
+        let v_target =
+            add_voucher_to_wallet(&mut alice_wallet, &alice_id, "100", standard, true).unwrap();
+        let v_trig =
+            add_voucher_to_wallet(&mut alice_wallet, &alice_id, "50", standard, true).unwrap();
+        (v_target, v_trig)
+    };
 
     let eph_sk = derive_holder_key(
         &alice_wallet.voucher_store.vouchers[&v_target].voucher,
@@ -685,6 +725,7 @@ fn w23_run_sibling_scenario(
             .to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
     };
     let fp = w23_build_signed_sibling(
+        &alice_id.signing_key,
         &eph_sk,
         &tx_honest.prev_hash,
         &ds_tag,
@@ -701,13 +742,40 @@ fn w23_run_sibling_scenario(
         assert!(dec < 5_000_000_000);
     }
 
-    bob_wallet
-        .known_fingerprints
-        .foreign_fingerprints
-        .entry(ds_tag)
-        .or_default()
-        .push(fp);
-    let b_trig = send(v_trig, "50", &mut alice_wallet);
+    let _ = send;
+    let b_trig = {
+        let v_trig_voucher = alice_wallet.voucher_store.vouchers[&v_trig].voucher.clone();
+        let v_trig_eph = derive_holder_key(&v_trig_voucher, &alice_id.signing_key);
+        let (spent_trig, _) = v_trig_voucher
+            .create_transfer_transaction(
+                standard,
+                &alice_id.user_id,
+                &alice_id.signing_key,
+                v_trig_eph,
+                &bob_id.user_id,
+                "50",
+                None,
+            )
+            .expect("spend trigger voucher to bob");
+        human_money_core::services::bundle_processor::create_and_encrypt_bundle_with_sync_locks(
+            &alice_id,
+            vec![spent_trig],
+            &bob_id.user_id,
+            None,
+            vec![fp],
+            Vec::new(),
+            None,
+            std::collections::BTreeMap::new(),
+            std::collections::BTreeMap::new(),
+            Vec::new(),
+            std::collections::BTreeMap::new(),
+            Vec::new(),
+            None,
+            None,
+        )
+        .expect("trigger bundle")
+        .0
+    };
     bob_wallet
         .process_encrypted_transaction_bundle(&bob_id, &b_trig, None, &defs)
         .expect("trigger bundle processed");

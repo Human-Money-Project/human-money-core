@@ -11,8 +11,7 @@ use crate::services::mnemonic::MnemonicLanguage;
 use crate::services::utils::to_canonical_json;
 use crate::wallet::Wallet;
 use crate::{
-    UserIdentity, VoucherCoreError, VoucherInstance, VoucherStatus,
-    models::signature::DetachedSignature, models::voucher::Voucher,
+    UserIdentity, VoucherCoreError, VoucherInstance, VoucherStatus, models::voucher::Voucher,
 };
 use std::path::Path;
 
@@ -33,6 +32,8 @@ pub fn setup_in_memory_wallet(identity: &UserIdentity) -> Wallet {
         local_instance_id: "memory-instance".to_string(),
         pending_events: Vec::new(),
         loaded_generation: 0,
+        needs_lifecycle_persist: false,
+        clock_drift_detected: false,
     }
 }
 
@@ -42,8 +43,8 @@ pub fn create_test_wallet(
     local_instance_id: String,
 ) -> Result<(Wallet, UserIdentity), VoucherCoreError> {
     let (public_key, signing_key) = generate_ed25519_keypair_for_tests(Some(seed_phrase_extra));
-    let user_id = create_user_id(&public_key, Some("test"))
-        .map_err(|e| VoucherCoreError::Crypto(e.to_string()))?;
+    let user_id =
+        create_user_id(&public_key).map_err(|e| VoucherCoreError::Crypto(e.to_string()))?;
 
     let identity = UserIdentity {
         signing_key,
@@ -70,6 +71,8 @@ pub fn create_test_wallet(
         local_instance_id,
         pending_events: Vec::new(),
         loaded_generation: 0,
+        needs_lifecycle_persist: false,
+        clock_drift_detected: false,
     };
 
     Ok((wallet, identity))
@@ -119,12 +122,8 @@ pub fn add_voucher_to_wallet(
         let sig_data2 =
             create_guarantor_signature_data(&ACTORS.guarantor2.identity, "2", &voucher.voucher_id);
 
-        let details1 = match &sig_data1 {
-            DetachedSignature::Signature(s) => s.details.clone(),
-        };
-        let details2 = match &sig_data2 {
-            DetachedSignature::Signature(s) => s.details.clone(),
-        };
+        let details1 = sig_data1.signature.details.clone();
+        let details2 = sig_data2.signature.details.clone();
 
         let init_t_id = &voucher.transactions[0].t_id;
 
@@ -141,10 +140,8 @@ pub fn add_voucher_to_wallet(
             init_t_id,
         )?;
 
-        let DetachedSignature::Signature(s1) = signed_sig1;
-        let DetachedSignature::Signature(s2) = signed_sig2;
-        voucher.signatures.push(s1);
-        voucher.signatures.push(s2);
+        voucher.signatures.push(signed_sig1.into_inner());
+        voucher.signatures.push(signed_sig2.into_inner());
     }
 
     let local_id = Wallet::calculate_local_instance_id(&voucher, &identity.user_id)?;
@@ -185,11 +182,11 @@ pub fn setup_service_with_profile(
             profile_name,
             &user.mnemonic,
             user.passphrase,
-            user.prefix,
             password,
             MnemonicLanguage::English,
             "test-id".to_string(),
             true,
+            crate::ProfileCreationOrigin::Fresh,
         )
         .unwrap_or_else(|e| {
             panic!(

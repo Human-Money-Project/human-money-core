@@ -130,7 +130,7 @@ fn api_wallet_full_signature_workflow() {
         .create_detached_signature_response(
             &bob.identity,
             &voucher_from_alice,
-            DetachedSignature::Signature(guarantor_metadata),
+            DetachedSignature::new(guarantor_metadata),
             Some(bob_details),
             ContainerConfig::TargetDid(
                 alice.identity.user_id.clone(),
@@ -228,7 +228,7 @@ fn api_wallet_signature_fail_tampered_container() {
         .create_detached_signature_response(
             &bob.identity,
             &voucher,
-            DetachedSignature::Signature(guarantor_metadata),
+            DetachedSignature::new(guarantor_metadata),
             Some(bob_details),
             ContainerConfig::TargetDid(
                 alice.identity.user_id.clone(),
@@ -310,7 +310,7 @@ fn api_wallet_signature_fail_mismatched_voucher_id() {
         .create_detached_signature_response(
             &bob.identity,
             &voucher_b,
-            DetachedSignature::Signature(guarantor_metadata),
+            DetachedSignature::new(guarantor_metadata),
             Some(bob_details),
             ContainerConfig::TargetDid(
                 alice.identity.user_id.clone(),
@@ -375,7 +375,11 @@ fn api_wallet_signature_fail_wrong_payload_type() {
 /// 6.  Voucher details display the new signature.
 #[test]
 fn api_app_service_full_signature_workflow() {
-    let freetaler_standard_toml = human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML.clone();
+    let (notary_std, _) = test_utils::create_custom_standard(&REGULAR_TEST_STANDARD.0, |s| {
+        s.immutable.issuance.allowed_signature_roles =
+            vec!["guarantor".to_string(), "notary".to_string()];
+    });
+    let freetaler_standard_toml = toml::to_string(&notary_std).unwrap();
     let dir_creator = tempdir().unwrap();
     let dir_guarantor = tempdir().unwrap();
     let password = "sig-password";
@@ -464,7 +468,7 @@ fn api_app_service_full_signature_workflow() {
         .unwrap();
 
     let freetaler_map = std::collections::HashMap::from([(
-        REGULAR_TEST_STANDARD.0.immutable.identity.uuid.clone(),
+        notary_std.immutable.identity.uuid.clone(),
         freetaler_standard_toml.clone(),
     )]);
     service_creator
@@ -536,7 +540,7 @@ fn api_wallet_signature_roundtrip_minuto_required() {
         &voucher_for_signing.voucher_id,
     );
     // We modify the inner structure via pattern matching
-    let DetachedSignature::Signature(guarantor_struct) = &mut signature_data_enum;
+    let guarantor_struct = &mut signature_data_enum.signature;
     assert_eq!(guarantor_struct.role, "guarantor");
     // Setting `first_name` etc. is no longer necessary because `create_detached_signature_response`
     // automatically inserts `details` (PublicProfile) from the wallet (here Bob).
@@ -846,7 +850,7 @@ fn api_wallet_signature_roundtrip_silver_optional() {
         "1",
         &voucher_for_signing.voucher_id,
     );
-    let DetachedSignature::Signature(guarantor_struct) = &mut signature_data_enum;
+    let guarantor_struct = &mut signature_data_enum.signature;
     assert_eq!(guarantor_struct.role, "guarantor");
     // Setting `first_name` etc. is no longer necessary because `create_detached_signature_response`
     // automatically inserts `details` (PublicProfile) from the wallet (here Bob).
@@ -883,7 +887,11 @@ fn api_wallet_signature_roundtrip_silver_optional() {
 /// Tests signature request and response via symmetric encryption (password).
 #[test]
 fn api_app_service_symmetric_signature_workflow() {
-    let freetaler_standard_toml = human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML.clone();
+    let (notary_std, _) = test_utils::create_custom_standard(&REGULAR_TEST_STANDARD.0, |s| {
+        s.immutable.issuance.allowed_signature_roles =
+            vec!["guarantor".to_string(), "notary".to_string()];
+    });
+    let freetaler_standard_toml = toml::to_string(&notary_std).unwrap();
     let dir_creator = tempdir().unwrap();
     let dir_guarantor = tempdir().unwrap();
     let wallet_password = "wallet-password";
@@ -980,7 +988,7 @@ fn api_app_service_symmetric_signature_workflow() {
 
     // 5. Creator attaches response using PASSWORD for decryption
     let freetaler_map = std::collections::HashMap::from([(
-        REGULAR_TEST_STANDARD.0.immutable.identity.uuid.clone(),
+        notary_std.immutable.identity.uuid.clone(),
         freetaler_standard_toml.clone(),
     )]);
     service_creator
@@ -1518,6 +1526,7 @@ fn test_remove_signature_fails_invalid_state() {
         &voucher_id,
         VoucherStatus::Quarantined {
             reason: "Test quarantine".to_string(),
+            conflict_tx_id: None,
         },
     );
 
@@ -1779,7 +1788,7 @@ fn test_per_voucher_required_signatures_incomplete_to_active_lifecycle() {
         .signature_id
         .clone();
     svc_creator
-        .remove_voucher_signature(&local_id, &g2_sig_id, Some(password))
+        .remove_voucher_signature(&local_id, &g2_sig_id, &std_map, Some(password))
         .expect("remove_signature must succeed while Incomplete");
     attach(&mut svc_creator, &mut svc_g2, &g2_id);
 

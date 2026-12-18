@@ -34,19 +34,9 @@ pub fn ed25519_pub_to_x25519(ed_pub: &EdPublicKey) -> X25519PublicKey {
 }
 
 /// Helper: Builds the deterministic info string for HKDF.
-/// The `recipient_id` is mandatory to enforce cryptographic separation
-/// between different SAIs (Separated Account Identities) of the same user.
-pub fn build_hkdf_info(
-    pk1: &X25519PublicKey,
-    pk2: &X25519PublicKey,
-    recipient_id: &str,
-) -> Vec<u8> {
-    let mut info =
-        Vec::with_capacity(HKDF_X25519_EXCHANGE_LABEL.len() + 64 + recipient_id.len() + 2);
+pub fn build_hkdf_info(pk1: &X25519PublicKey, pk2: &X25519PublicKey) -> Vec<u8> {
+    let mut info = Vec::with_capacity(HKDF_X25519_EXCHANGE_LABEL.len() + 64);
     info.extend_from_slice(HKDF_X25519_EXCHANGE_LABEL);
-    info.extend_from_slice(b"|");
-    info.extend_from_slice(recipient_id.as_bytes());
-    info.extend_from_slice(b"|");
 
     let (key_a, key_b) = if pk1.as_bytes() < pk2.as_bytes() {
         (pk1.as_bytes(), pk2.as_bytes())
@@ -91,7 +81,6 @@ pub fn generate_ephemeral_x25519_keypair() -> (X25519PublicKey, EphemeralSecret)
 pub fn perform_diffie_hellman(
     our_secret: EphemeralSecret,
     their_public: &X25519PublicKey,
-    recipient_id: &str,
 ) -> Result<Zeroizing<[u8; 32]>, VoucherCoreError> {
     // 1. Derive own public key (for context binding)
     let our_public = X25519PublicKey::from(&our_secret);
@@ -117,8 +106,7 @@ pub fn perform_diffie_hellman(
     // - Unidirectionality does not require separation into Send/Receive keys.
     let hkdf = Hkdf::<Sha256>::new(None, shared_secret.as_bytes());
 
-    // CANONICALIZATION & info string construction with SAI-Binding
-    let info = build_hkdf_info(&our_public, their_public, recipient_id);
+    let info = build_hkdf_info(&our_public, their_public);
 
     // Derivation of the key
     let mut symmetric_key = Zeroizing::new([0u8; 32]);
@@ -170,11 +158,10 @@ pub fn ed25519_sk_to_x25519_sk(ed_sk: &SigningKey) -> StaticSecret {
 pub fn encrypt_recipient_payload(
     payload_bytes: &[u8],
     recipient_public_key_ed: &EdPublicKey,
-    recipient_id: &str,
 ) -> Result<String, VoucherCoreError> {
     let (ephemeral_pk, ephemeral_sk) = generate_ephemeral_x25519_keypair();
     let recipient_x_pk = ed25519_pub_to_x25519(recipient_public_key_ed);
-    let shared_secret = perform_diffie_hellman(ephemeral_sk, &recipient_x_pk, recipient_id)?;
+    let shared_secret = perform_diffie_hellman(ephemeral_sk, &recipient_x_pk)?;
     let encrypted_bytes = encrypt_data(&shared_secret, payload_bytes)?;
 
     let mut privacy_guard_bytes = Vec::new();
@@ -194,7 +181,6 @@ pub fn encrypt_recipient_payload(
 pub fn decrypt_recipient_payload(
     privacy_guard_base64: &str,
     recipient_secret_key: &SigningKey,
-    recipient_id: &str,
 ) -> Result<Zeroizing<Vec<u8>>, VoucherCoreError> {
     const MAX_PRIVACY_GUARD_B64_BYTES: usize = 65_536;
     if privacy_guard_base64.len() > MAX_PRIVACY_GUARD_B64_BYTES {
@@ -240,9 +226,9 @@ pub fn decrypt_recipient_payload(
 
     let shared_secret_bytes = shared_point.as_bytes();
 
-    // 5. HKDF Derivation with SAI-Binding
+    // 5. HKDF Derivation
     let recipient_public_x = X25519PublicKey::from(&recipient_secret_x);
-    let info = build_hkdf_info(&ephemeral_pk_x, &recipient_public_x, recipient_id);
+    let info = build_hkdf_info(&ephemeral_pk_x, &recipient_public_x);
 
     let hkdf = Hkdf::<Sha256>::new(None, shared_secret_bytes);
     let mut symmetric_key = Zeroizing::new([0u8; 32]);

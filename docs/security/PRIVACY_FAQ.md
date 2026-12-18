@@ -131,3 +131,10 @@ Therefore, storing the direct `counterparty_id` in `TransferSent` and `TransferR
 | **Subsequent Voucher Holders (Downstream)** | ❌ No (`sender_id: None`) | ❌ No (`ANONYMOUS_ID`) | ✔️ Yes (chain conservation) |
 | **Direct Sender (Local Storage)** | ✔️ Yes (self) | ✔️ Yes (local `TransferSent`) | ✔️ Yes |
 | **Direct Recipient (Local Storage)** | ✔️ Yes (local `TransferReceived`) | ✔️ Yes (self) | ✔️ Yes |
+
+---
+
+## 5. Two-Hop Stealth Boundary & V5 Shared-Signature Traps
+
+* **No Historical Sender Signatures Beyond 1-Hop:** On multi-hop chains in Stealth Mode (`sender_id: None`), intermediate hops intentionally omit permanent sender DIDs from the `ProofChain` so downstream holders cannot trace prior owners.
+* **Math Over Identity on Historical Hops:** Each hop proves spending authority in zero knowledge via `HMC_TX_AUTH_V5` Pedersen-VRF Sigma proofs ($E = X + hG$, $C = X + hB$), allowing autonomous extraction of `X` upon any `(ds_tag, E, C)` collision without requiring victim witness disclosure.

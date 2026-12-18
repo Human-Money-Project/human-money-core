@@ -164,6 +164,84 @@ fn test_expiration_sweep_on_load() {
         loaded_wallet.voucher_store.vouchers[local_id].status,
         human_money_core::VoucherStatus::Expired
     );
+    assert_eq!(
+        loaded_wallet.pending_events[0].bff_data.amount, "0",
+        "empty-transaction synthetic expired voucher must fail-safe to \"0\" in expiration sweep, not nominal_value"
+    );
+}
+
+#[test]
+fn test_expiration_sweep_on_load_logs_remaining_split_amount() {
+    let dir = tempdir().unwrap();
+    let alice = &ACTORS.alice;
+    let (mut service, profile) =
+        setup_service_with_profile(dir.path(), alice, "test-split", "pass");
+    let alice_id = service
+        .with_wallet(|w| w.get_user_id().to_string())
+        .unwrap();
+
+    let (std_def, std_hash) = human_money_core::test_utils::create_custom_standard(
+        &human_money_core::test_utils::REGULAR_TEST_STANDARD.0,
+        |s| {
+            s.immutable.features.allow_partial_transfers = true;
+        },
+    );
+    let mut base = human_money_core::models::voucher::Voucher::create_with_key(
+        human_money_core::models::voucher::NewVoucherData {
+            creator_profile: human_money_core::models::profile::PublicProfile {
+                id: Some(alice_id.clone()),
+                ..Default::default()
+            },
+            nominal_value: human_money_core::models::voucher::ValueDefinition {
+                amount: "100.00".into(),
+                unit: std_def.immutable.blueprint.unit.clone(),
+                ..Default::default()
+            },
+            validity_duration: Some("P3Y".into()),
+            ..Default::default()
+        },
+        &std_def,
+        &std_hash,
+        &alice.identity.signing_key,
+    )
+    .unwrap();
+    let holder_key =
+        human_money_core::test_utils::derive_holder_key(&base, &alice.identity.signing_key);
+    let (mut split_v, _) = human_money_core::models::voucher::Voucher::create_transaction(
+        &base,
+        &std_def,
+        &alice_id,
+        &alice.identity.signing_key,
+        &holder_key,
+        &ACTORS.bob.user_id,
+        "35.00",
+        Some(false),
+    )
+    .unwrap();
+    let _ = &mut base;
+    split_v.valid_until = (Utc::now() - Duration::days(1)).to_rfc3339();
+
+    let auth = AuthMethod::Password("pass");
+    let (wallet, identity_ref): (&mut Wallet, &UserIdentity) = service.get_unlocked_mut_for_test();
+    let split_lid = Wallet::calculate_local_instance_id(&split_v, &alice_id).unwrap();
+    wallet.voucher_store.vouchers.insert(
+        split_lid.clone(),
+        human_money_core::VoucherInstance {
+            voucher: split_v,
+            status: human_money_core::VoucherStatus::Active,
+            local_instance_id: split_lid,
+        },
+    );
+    let profile_path = dir.path().join(&profile.folder_name);
+    let mut storage = FileStorage::new(profile_path);
+    wallet.save(&mut storage, identity_ref, &auth).unwrap();
+
+    let (loaded_wallet, _) = Wallet::load(&storage, &auth, "test-id".to_string()).unwrap();
+    assert_eq!(loaded_wallet.pending_events.len(), 1);
+    assert_eq!(
+        loaded_wallet.pending_events[0].bff_data.amount, "65.00",
+        "expired split voucher must log exact remaining holder amount instead of full nominal 100.00"
+    );
 }
 
 #[test]

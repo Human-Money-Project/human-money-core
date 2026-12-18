@@ -125,9 +125,9 @@ pub enum Error {
     #[error("Only the creator of the voucher can remove signatures.")]
     NotTheCreator,
 
-    /// Signatures cannot be removed because the voucher has already been spent or circulated.
+    /// Draft signatures cannot be added or removed because the voucher has already been spent or circulated.
     #[error(
-        "Cannot remove signatures from a voucher that is already in circulation (has more than one transaction)."
+        "Cannot add or remove draft signatures on a voucher that is already in circulation (has more than one transaction)."
     )]
     VoucherAlreadyInCirculation,
 
@@ -190,9 +190,9 @@ pub enum Error {
         is_seed_recovery: bool,
     },
 
-    /// Concurrent active usage with the same seed and user prefix detected on another device without handover.
+    /// Concurrent active usage with the same account detected on another device without handover.
     #[error(
-        "Security Lockdown: Concurrent clone detected! Another device has performed transactions with the exact same prefix without a handover."
+        "Security Lockdown: Concurrent clone detected! Another device has performed transactions with the same account without a handover."
     )]
     WalletConcurrentCloneDetected,
 
@@ -216,6 +216,15 @@ pub enum Error {
         "Transaction Rejected: This transaction is too old relative to the last wallet recovery date. Permanently rejected."
     )]
     BundlePredatesCurrentEpoch,
+
+    /// Layer-2 Sync Lock confirmed that a received pre-epoch voucher was already spent at its outgoing slot.
+    #[error(
+        "Bundle rejected: Voucher '{voucher_id}' was already spent on Layer-2 (successor lock: {successor_t_id})."
+    )]
+    BundleAlreadySpentOnL2 {
+        voucher_id: String,
+        successor_t_id: String,
+    },
 
     /// Race condition protection: The acknowledge_seal_sync was called with a hash
     /// that no longer matches the latest local seal (new transaction during upload).

@@ -166,6 +166,37 @@ pub fn validate_privacy_mode(
     Ok(())
 }
 
+/// Checks whether `valid_until` satisfies `tx_time + min_duration_str`.
+///
+/// Returns `Ok(Some(min_required_rfc3339))` if `valid_until < tx_time + min_duration_str`,
+/// `Ok(None)` if satisfied or `min_duration_str` is empty.
+pub(crate) fn check_min_issuance_validity(
+    tx_time: &str,
+    tx_id: &str,
+    valid_until: &str,
+    creation_date: &str,
+    min_duration_str: &str,
+) -> Result<Option<String>, VoucherCoreError> {
+    if min_duration_str.is_empty() {
+        return Ok(None);
+    }
+    let tx_time_dt =
+        parse_rfc3339_instant(tx_time, "Transaction", tx_id)?.with_timezone(&chrono::Utc);
+    let min_required_dt =
+        crate::services::utils::add_iso8601_duration(tx_time_dt, min_duration_str)?;
+    let valid_until_dt = chrono::DateTime::parse_from_rfc3339(valid_until)
+        .map_err(|_| ValidationError::InvalidDateLogic {
+            creation: creation_date.to_string(),
+            valid_until: valid_until.to_string(),
+        })?
+        .with_timezone(&chrono::Utc);
+    if valid_until_dt < min_required_dt {
+        Ok(Some(min_required_dt.to_rfc3339()))
+    } else {
+        Ok(None)
+    }
+}
+
 pub fn verify_transactions(
     voucher: &Voucher,
     standard: &VoucherStandardDefinition,
@@ -223,17 +254,44 @@ pub fn verify_transactions(
     let layer2_voucher_id = crate::services::l2_gateway::extract_layer2_voucher_id(voucher)?;
 
     verify_transaction_basics(init_tx, voucher, true)?;
-    verify_transaction_integrity_and_signature(init_tx, &layer2_voucher_id)?;
+    verify_transaction_integrity_and_signature(
+        init_tx,
+        &layer2_voucher_id,
+        voucher.non_redeemable_test_voucher,
+    )?;
     verify_transaction_output_anchors(init_tx)?;
 
-    let mut last_tx_hash = get_hash(to_canonical_json(init_tx)?);
+    let mut last_tx_id = init_tx.t_id.clone();
     let mut last_tx_time = init_tx.t_time.clone();
+
+    let valid_until_dt = chrono::DateTime::parse_from_rfc3339(&voucher.valid_until)
+        .map_err(|_| ValidationError::InvalidDateLogic {
+            creation: voucher.creation_date.clone(),
+            valid_until: voucher.valid_until.clone(),
+        })?
+        .with_timezone(&chrono::Utc);
+    let courtesy_deadline_dt = voucher.courtesy_redeem_deadline();
 
     let mut valid_previous_outputs = vec![Decimal::from_str(&init_tx.amount)?];
     let mut redeem_depth: Option<usize> = None;
 
     for (i, tx) in voucher.transactions.iter().enumerate().skip(1) {
         let prev_tx = &voucher.transactions[i - 1];
+
+        let tx_time_dt =
+            parse_rfc3339_instant(&tx.t_time, "Transaction", &tx.t_id)?.with_timezone(&chrono::Utc);
+        let tx_expired = if tx.t_type == "redeem" {
+            courtesy_deadline_dt.is_none_or(|dl| tx_time_dt >= dl)
+        } else {
+            tx_time_dt >= valid_until_dt
+        };
+        if tx_expired {
+            return Err(ValidationError::VoucherExpired {
+                valid_until: voucher.valid_until.clone(),
+                tx_time: tx.t_time.clone(),
+            }
+            .into());
+        }
 
         if let Some(r_depth) = redeem_depth {
             return Err(ValidationError::TransactionAfterRedeemForbidden {
@@ -246,26 +304,20 @@ pub fn verify_transactions(
             redeem_depth = Some(i);
         }
 
-        let is_to_creator = if let Some(creator_id) = &voucher.creator_profile.id {
-            if tx.recipient_id == *creator_id {
-                true
-            } else if tx.recipient_id.contains(':') && creator_id.contains(':') {
-                matches!(
-                    (
-                        crate::services::crypto::get_pubkey_from_user_id(&tx.recipient_id),
-                        crate::services::crypto::get_pubkey_from_user_id(creator_id),
-                    ),
-                    (Ok(a), Ok(b)) if a == b
-                )
-            } else {
-                false
+        if i == crate::models::voucher::MAX_PATH_DEPTH
+            && !matches!(tx.t_type.as_str(), "redeem" | "claim")
+        {
+            return Err(ValidationError::HopLimitExceeded {
+                depth: i,
+                max: crate::models::voucher::MAX_PATH_DEPTH,
             }
-        } else {
-            false
-        };
+            .into());
+        }
 
-        if is_to_creator && tx.t_type == "transfer" {
-            if i >= crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD {
+        let is_to_creator = voucher.is_to_creator(&tx.recipient_id);
+
+        if is_to_creator && matches!(tx.t_type.as_str(), "transfer" | "split") {
+            if i + 1 >= crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD {
                 return Err(ValidationError::RedeemRequiredInConsolidationZone {
                     depth: i,
                     threshold: crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD,
@@ -273,28 +325,21 @@ pub fn verify_transactions(
                 .into());
             }
 
-            let min_duration_str = &standard
-                .immutable
-                .issuance
-                .issuance_minimum_validity_duration;
-            if !min_duration_str.is_empty() {
-                let tx_time_dt = parse_rfc3339_instant(&tx.t_time, "Transaction", &tx.t_id)?
-                    .with_timezone(&chrono::Utc);
-                let min_required_dt =
-                    crate::services::utils::add_iso8601_duration(tx_time_dt, min_duration_str)?;
-                let valid_until_dt = chrono::DateTime::parse_from_rfc3339(&voucher.valid_until)
-                    .map_err(|_| ValidationError::InvalidDateLogic {
-                        creation: voucher.creation_date.clone(),
-                        valid_until: voucher.valid_until.clone(),
-                    })?
-                    .with_timezone(&chrono::Utc);
-                if valid_until_dt < min_required_dt {
-                    return Err(ValidationError::RedeemRequiredForExpiredIssuance {
-                        valid_until: voucher.valid_until.clone(),
-                        min_required: min_required_dt.to_rfc3339(),
-                    }
-                    .into());
+            if let Some(min_required) = check_min_issuance_validity(
+                &tx.t_time,
+                &tx.t_id,
+                &voucher.valid_until,
+                &voucher.creation_date,
+                &standard
+                    .immutable
+                    .issuance
+                    .issuance_minimum_validity_duration,
+            )? {
+                return Err(ValidationError::RedeemRequiredForExpiredIssuance {
+                    valid_until: voucher.valid_until.clone(),
+                    min_required,
                 }
+                .into());
             }
         }
 
@@ -306,39 +351,45 @@ pub fn verify_transactions(
                 }
                 .into());
             }
-            // SECURITY (AUDIT-00-WILDCARD — novel SAI recirculation bypass):
-            // Use pubkey equality (prefix-tolerant) instead of raw string equality.
-            // A voucher issued by `did:key:zABC` and later spent by
-            // `evil@did:key:zABC` is the same key — string check would miss it,
-            // letting the issuer `transfer` past the consolidation threshold
-            // instead of being forced to `redeem`.
-            let is_issuer = if let (Some(sid), Some(cid)) = (
-                tx.sender_id.as_deref(),
-                voucher.creator_profile.id.as_deref(),
-            ) {
-                if sid == cid {
-                    true
-                } else if sid.contains(':') && cid.contains(':') {
-                    matches!(
-                        (
-                            crate::services::crypto::get_pubkey_from_user_id(sid),
-                            crate::services::crypto::get_pubkey_from_user_id(cid),
-                        ),
-                        (Ok(a), Ok(b)) if a == b
-                    )
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-            if is_issuer {
+            // DESIGN INTENT (not a vulnerability): Prior stealth-hop identities remain hidden (`None`)
+            // to downstream verifiers (`#1b`): authenticity is enforced via per-hop SST V5 Sigma proofs
+            // (`HMC_TX_AUTH_V5`), while immediate 1-hop sender identity is authenticated by the receiver
+            // over the decrypted envelope/channel and logged locally for offline forensics.
+            if tx
+                .sender_id
+                .as_deref()
+                .is_some_and(|sid| voucher.is_to_creator(sid))
+            {
                 return Err(ValidationError::IssuerRecirculationForbidden {
                     depth: i,
                     threshold: crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD,
                 }
                 .into());
             }
+        }
+
+        if matches!(tx.t_type.as_str(), "transfer" | "split")
+            && (i == 1
+                || tx
+                    .sender_id
+                    .as_deref()
+                    .is_some_and(|sid| voucher.is_to_creator(sid)))
+            && let Some(min_required) = check_min_issuance_validity(
+                &tx.t_time,
+                &tx.t_id,
+                &voucher.valid_until,
+                &voucher.creation_date,
+                &standard
+                    .immutable
+                    .issuance
+                    .issuance_minimum_validity_duration,
+            )?
+        {
+            return Err(ValidationError::IssuanceMinimumValidityViolated {
+                valid_until: voucher.valid_until.clone(),
+                min_required,
+            }
+            .into());
         }
         if let Some(min_str) = &standard.immutable.features.min_transfer_amount {
             let min_amt = Decimal::from_str(min_str)?;
@@ -365,12 +416,16 @@ pub fn verify_transactions(
         }
 
         verify_transaction_basics(tx, voucher, false)?;
-        verify_transaction_integrity_and_signature(tx, &layer2_voucher_id)?;
+        verify_transaction_integrity_and_signature(
+            tx,
+            &layer2_voucher_id,
+            voucher.non_redeemable_test_voucher,
+        )?;
         verify_transaction_output_anchors(tx)?;
 
-        if tx.prev_hash != last_tx_hash {
+        if tx.prev_hash != last_tx_id {
             return Err(ValidationError::InvalidTransaction(
-                "Transaction chain broken: prev_hash does not match hash of previous transaction."
+                "Transaction chain broken: prev_hash does not match t_id of previous transaction."
                     .to_string(),
             )
             .into());
@@ -455,23 +510,26 @@ pub fn verify_transactions(
             let pub_bytes =
                 crate::services::crypto::decode_bs58_fixed::<32>(revealed_pub, "revealed_pub")?;
             let hash_pub = get_hash(pub_bytes);
-            let (correct_anchor, owner) =
+            let (correct_anchor, expected_commit_anchor, owner) =
                 if prev_tx.receiver_ephemeral_pub_hash.as_ref() == Some(&hash_pub) {
                     (
                         prev_tx.receiver_ephemeral_pub_hash.as_ref(),
+                        prev_tx.receiver_commitment_hash.as_ref(),
                         Some(prev_tx.recipient_id.as_str()),
                     )
                 } else if prev_tx.change_ephemeral_pub_hash.as_ref() == Some(&hash_pub) {
                     (
                         prev_tx.change_ephemeral_pub_hash.as_ref(),
+                        prev_tx.change_commitment_hash.as_ref(),
                         prev_tx.sender_id.as_deref(),
                     )
                 } else {
-                    (None, None)
+                    (None, None, None)
                 };
             if let (Some(owner), Some(sender)) = (owner, tx.sender_id.as_deref()) {
-                if let Ok(owner_pk) = crate::services::crypto::get_pubkey_from_user_id(owner) {
-                    if owner_pk != crate::services::crypto::get_pubkey_from_user_id(sender)? {
+                if owner != crate::models::voucher::ANONYMOUS_ID {
+                    let _ = crate::services::crypto::get_pubkey_from_user_id(sender)?;
+                    if owner != sender {
                         return Err(ValidationError::InvalidTransaction(
                             "Public sender differs from the spent output owner".into(),
                         )
@@ -487,42 +545,40 @@ pub fn verify_transactions(
                 )
                 .into());
             }
-        }
 
-        if let Some(trap) = &tx.trap_data {
-            // Base58 hygiene / DID-injection guard: shards are pure
-            // cryptographic material and must never smuggle DID marker
-            // characters (':' / '@').
-            if trap.trap_r.contains(':')
-                || trap.trap_r.contains('@')
-                || trap.trap_s.contains(':')
-                || trap.trap_s.contains('@')
-            {
-                return Err(ValidationError::TrapDataInvalid {
+            // SST V5: EVERY spend hop (1..=k) MUST carry a valid Pedersen-VRF Sigma proof
+            // and open to the spent output's Pedersen commitment C hash.
+            let trap = tx
+                .trap_data
+                .as_ref()
+                .ok_or_else(|| ValidationError::InvalidSstProof {
                     t_id: tx.t_id.clone(),
+                    reason: "Spend transaction missing required SST V5 trap_data".to_string(),
+                })?;
+
+            if trap.ds_tag.contains(':')
+                || trap.ds_tag.contains('@')
+                || trap.commitment_c.contains(':')
+                || trap.commitment_c.contains('@')
+                || trap.trap_p.contains(':')
+                || trap.trap_p.contains('@')
+                || trap.sigma_c.contains(':')
+                || trap.sigma_c.contains('@')
+                || trap.sigma_z_x.contains(':')
+                || trap.sigma_z_x.contains('@')
+                || trap.sigma_z_h.contains(':')
+                || trap.sigma_z_h.contains('@')
+            {
+                return Err(ValidationError::InvalidSstProof {
+                    t_id: tx.t_id.clone(),
+                    reason: "Forbidden DID markers in SST V5 trap_data".to_string(),
                 }
                 .into());
             }
 
-            // Structural ds_tag hygiene: must be valid Base58 32-byte hash.
             let _ = crate::services::crypto::decode_bs58_fixed::<32>(&trap.ds_tag, "ds_tag")?;
 
-            // SECURITY (HMSEC-SA04-09): Structural shard sanity. The V4
-            // digest binds the shard STRINGS verbatim, so a malicious payer
-            // could otherwise sign arbitrary garbage as trap shards and
-            // permanently blind the SST against double-spend attribution.
-            // Enforce the generation contract (decompressable Edwards point
-            // for R_i, canonical scalar encoding for s_i) BEFORE acceptance;
-            // the genesis placeholder pair ("none"/"none") fails these gates
-            // by design. Honest sends always satisfy this via
-            // generate_sst_trap, so no legitimate path regresses.
-            crate::services::trap_manager::validate_shard_structure(&trap.trap_r, &trap.trap_s)?;
-
-            let expected_ds_tag = crate::services::crypto::get_ds_tag(
-                &tx.prev_hash,
-                tx.sender_ephemeral_pub.as_deref().unwrap_or(""),
-            )?;
-
+            let expected_ds_tag = crate::services::crypto::get_ds_tag(&tx.prev_hash, revealed_pub)?;
             if trap.ds_tag != expected_ds_tag {
                 return Err(VoucherCoreError::Crypto(format!(
                     "Trap DS-Tag does not match expected input (Context Mismatch/Replay). Expected: {}, Found: {}",
@@ -530,12 +586,43 @@ pub fn verify_transactions(
                 )));
             }
 
-            // V4 (SST): The shards cannot be verified standalone against a
-            // claimed identity on-chain. They are authenticated indirectly by
-            // the HMC_TX_AUTH_V4 layer2_signature digest checked below, while
-            // attribution happens autonomously via SST collision extraction in
-            // conflict handling (two colliding shards mathematically reveal
-            // the signer).
+            let c_point =
+                crate::services::trap_manager::parse_point_bs58(&trap.commitment_c, "commitment_c")
+                    .map_err(|e| ValidationError::InvalidSstProof {
+                        t_id: tx.t_id.clone(),
+                        reason: e.to_string(),
+                    })?;
+            let actual_commit_hash = get_hash(c_point.compress().as_bytes());
+            let expected_commit_hash =
+                expected_commit_anchor.ok_or_else(|| ValidationError::CommitmentHashMismatch {
+                    t_id: tx.t_id.clone(),
+                    reason: "Spent parent output lacks Pedersen commitment hash anchor".to_string(),
+                })?;
+            if &actual_commit_hash != expected_commit_hash {
+                return Err(ValidationError::CommitmentHashMismatch {
+                    t_id: tx.t_id.clone(),
+                    reason: format!(
+                        "Commitment hash mismatch: expected {}, got {}",
+                        expected_commit_hash, actual_commit_hash
+                    ),
+                }
+                .into());
+            }
+
+            let guard_hash =
+                crate::services::l2_gateway::privacy_guard_commitment(tx.privacy_guard.as_deref());
+            crate::services::trap_manager::verify_sst_v5_proof(
+                trap,
+                &pub_bytes,
+                &trap.ds_tag,
+                &tx.t_id,
+                &guard_hash,
+            )?;
+        } else {
+            return Err(ValidationError::InvalidTransaction(
+                "Missing sender_ephemeral_pub on spend transaction".to_string(),
+            )
+            .into());
         }
 
         let sender_balance_before_tx = {
@@ -640,7 +727,7 @@ pub fn verify_transactions(
             }
         }
 
-        last_tx_hash = get_hash(to_canonical_json(tx)?);
+        last_tx_id = tx.t_id.clone();
         last_tx_time = tx.t_time.clone();
     }
 
@@ -688,27 +775,14 @@ pub fn verify_transaction_basics(
             )
             .into());
         }
-        // SECURITY (AUDIT-W4-TRAP-202): Genesis/init transactions must not contain
-        // non-trivial trap_data. Shards / foreign ds_tags in the init row are
-        // rejected fail-closed to prevent authenticated spend-claim masquerades.
-        if let Some(trap) = &tx.trap_data {
-            let is_trivial = (trap.trap_r.is_empty() || trap.trap_r == "none")
-                && (trap.trap_s.is_empty() || trap.trap_s == "none")
-                && (trap.ds_tag.is_empty() || trap.ds_tag == "none");
-            if !is_trivial {
-                return Err(ValidationError::InvalidTransaction(
-                    "Initial ('init') transaction must not contain non-trivial trap_data."
-                        .to_string(),
-                )
-                .into());
-            }
+        // SST V5: Genesis ('init') must not carry trap_data, and must bind (E_0, C_0) via genesis_blinding_scalar h_0.
+        if tx.trap_data.is_some() {
+            return Err(ValidationError::InvalidTransaction(
+                "Initial ('init') transaction must not carry trap_data.".to_string(),
+            )
+            .into());
         }
-        // SECURITY (AUDIT-W4-INT-501): issuer attribution is MANDATORY for
-        // issuance. Previously every attribution gate was conditional on
-        // `creator_profile.id` being present, so a hand-crafted voucher with
-        // `creator_profile.id = None` bypassed the init party check, the
-        // creator-signature binding and the issuance firewall entirely —
-        // enabling unaccountable self-minting under trusted standard UUIDs.
+        // SECURITY (AUDIT-W4-INT-501): issuer attribution is MANDATORY for issuance.
         let creator_id = voucher.creator_profile.id.as_deref().ok_or_else(|| {
             ValidationError::BusinessRuleViolated(
                 "Initial transaction has no attributed creator (creator_profile.id is \
@@ -720,6 +794,68 @@ pub fn verify_transaction_basics(
             return Err(ValidationError::InitPartyMismatch {
                 expected: creator_id.to_string(),
                 found: tx.sender_id.clone().unwrap_or_default(),
+            }
+            .into());
+        }
+
+        let h0_str = tx.genesis_blinding_scalar.as_deref().ok_or_else(|| {
+            ValidationError::InvalidGenesisBlindingScalar {
+                t_id: tx.t_id.clone(),
+                reason: "Initial ('init') transaction missing genesis_blinding_scalar h_0"
+                    .to_string(),
+            }
+        })?;
+        let h0 =
+            crate::services::trap_manager::parse_scalar_bs58(h0_str, "genesis_blinding_scalar")
+                .map_err(|e| ValidationError::InvalidGenesisBlindingScalar {
+                    t_id: tx.t_id.clone(),
+                    reason: e.to_string(),
+                })?;
+        if h0 == curve25519_dalek::scalar::Scalar::ZERO {
+            return Err(ValidationError::InvalidGenesisBlindingScalar {
+                t_id: tx.t_id.clone(),
+                reason: "genesis_blinding_scalar h_0 must be non-zero".to_string(),
+            }
+            .into());
+        }
+        let creator_pk = crate::services::crypto::ValidatedUserId::parse_exact(creator_id)?
+            .public_key()
+            .to_owned();
+        let x_creator = crate::services::crypto::ed25519_pk_to_curve_point(&creator_pk)?;
+        let e_0 = x_creator + curve25519_dalek::constants::ED25519_BASEPOINT_POINT * h0;
+        let c_0 = x_creator + crate::services::trap_manager::pedersen_generator_b() * h0;
+        if curve25519_dalek::traits::IsIdentity::is_identity(&e_0)
+            || !e_0.is_torsion_free()
+            || curve25519_dalek::traits::IsIdentity::is_identity(&c_0)
+            || !c_0.is_torsion_free()
+        {
+            return Err(ValidationError::InvalidGenesisBlindingScalar {
+                t_id: tx.t_id.clone(),
+                reason: "Derived genesis (E_0, C_0) is not a prime-order non-identity point"
+                    .to_string(),
+            }
+            .into());
+        }
+        let expected_e0_hash = get_hash(e_0.compress().as_bytes());
+        let expected_c0_hash = get_hash(c_0.compress().as_bytes());
+        if tx.receiver_ephemeral_pub_hash.as_deref() != Some(expected_e0_hash.as_str()) {
+            return Err(ValidationError::InvalidGenesisBlindingScalar {
+                t_id: tx.t_id.clone(),
+                reason: "init receiver_ephemeral_pub_hash does not match X_Creator + h_0 * G"
+                    .to_string(),
+            }
+            .into());
+        }
+        let init_commit_hash = tx.receiver_commitment_hash.as_deref().ok_or_else(|| {
+            ValidationError::MissingReceiverCommitmentHash {
+                t_id: tx.t_id.clone(),
+            }
+        })?;
+        if init_commit_hash != expected_c0_hash.as_str() {
+            return Err(ValidationError::InvalidGenesisBlindingScalar {
+                t_id: tx.t_id.clone(),
+                reason: "init receiver_commitment_hash does not match X_Creator + h_0 * B"
+                    .to_string(),
             }
             .into());
         }
@@ -743,6 +879,35 @@ pub fn verify_transaction_basics(
                 time2: tx.t_time.clone(),
             }
             .into());
+        }
+        if voucher.layer2_anchor.is_some() {
+            let del_str =
+                tx.deletable_at
+                    .as_deref()
+                    .ok_or_else(|| ValidationError::InvalidDateLogic {
+                        creation: String::new(),
+                        valid_until: voucher.valid_until.clone(),
+                    })?;
+            let del_dt = chrono::DateTime::parse_from_rfc3339(del_str).map_err(|_| {
+                ValidationError::InvalidDateLogic {
+                    creation: del_str.to_string(),
+                    valid_until: voucher.valid_until.clone(),
+                }
+            })?;
+            let vu_dt =
+                chrono::DateTime::parse_from_rfc3339(&voucher.valid_until).map_err(|_| {
+                    ValidationError::InvalidDateLogic {
+                        creation: del_str.to_string(),
+                        valid_until: voucher.valid_until.clone(),
+                    }
+                })?;
+            if del_dt < vu_dt {
+                return Err(ValidationError::InvalidDateLogic {
+                    creation: del_str.to_string(),
+                    valid_until: voucher.valid_until.clone(),
+                }
+                .into());
+            }
         }
     } else {
         if tx.t_type == "init" {
@@ -796,30 +961,40 @@ pub fn verify_transaction_basics(
                 creator: String::new(),
             }
         })?;
-        if tx.recipient_id != crate::models::voucher::ANONYMOUS_ID {
-            let is_creator = tx.recipient_id == creator_id
-                || (tx.recipient_id.contains(':')
-                    && creator_id.contains(':')
-                    && matches!(
-                        (
-                            crate::services::crypto::get_pubkey_from_user_id(&tx.recipient_id),
-                            crate::services::crypto::get_pubkey_from_user_id(creator_id),
-                        ),
-                        (Ok(a), Ok(b)) if a == b
-                    ));
-            if !is_creator {
-                return Err(ValidationError::InvalidRedeemRecipient {
-                    recipient: tx.recipient_id.clone(),
-                    creator: creator_id.to_string(),
-                }
-                .into());
+        if tx.recipient_id != crate::models::voucher::ANONYMOUS_ID && tx.recipient_id != creator_id
+        {
+            return Err(ValidationError::InvalidRedeemRecipient {
+                recipient: tx.recipient_id.clone(),
+                creator: creator_id.to_string(),
             }
+            .into());
         }
     } else if tx.t_type == "claim" {
         if tx.sender_remaining_amount.is_some() {
             return Err(ValidationError::InvalidTransaction(
                 "Transaction of type 'claim' must not have a sender_remaining_amount.".to_string(),
             )
+            .into());
+        }
+        if voucher
+            .transactions
+            .first()
+            .is_some_and(|init| tx.prev_hash == init.t_id)
+            || tx
+                .sender_id
+                .as_deref()
+                .is_some_and(|sid| voucher.is_to_creator(sid))
+        {
+            return Err(ValidationError::CreatorClaimForbidden.into());
+        }
+        if tx
+            .sender_id
+            .as_deref()
+            .is_some_and(|sid| sid == tx.recipient_id)
+        {
+            return Err(ValidationError::InvalidClaimRecipient {
+                recipient: tx.recipient_id.clone(),
+            }
             .into());
         }
         if !voucher.signatures.iter().any(|s| {
@@ -870,10 +1045,29 @@ pub fn verify_transaction_basics(
         }
     }
 
+    if !is_init {
+        if tx.genesis_blinding_scalar.is_some() {
+            return Err(ValidationError::InvalidGenesisBlindingScalar {
+                t_id: tx.t_id.clone(),
+                reason: "Non-init transaction must not carry genesis_blinding_scalar".to_string(),
+            }
+            .into());
+        }
+        if tx.trap_data.is_none() {
+            return Err(ValidationError::InvalidSstProof {
+                t_id: tx.t_id.clone(),
+                reason: "Spend transaction missing required SST V5 trap_data".to_string(),
+            }
+            .into());
+        }
+    }
+
     Ok(())
 }
 
-fn verify_transaction_output_anchors(transaction: &Transaction) -> Result<(), VoucherCoreError> {
+pub(super) fn verify_transaction_output_anchors(
+    transaction: &Transaction,
+) -> Result<(), VoucherCoreError> {
     #[cfg(feature = "test-utils")]
     if crate::is_signature_bypass_active() {
         return Ok(());
@@ -898,6 +1092,45 @@ fn verify_transaction_output_anchors(transaction: &Transaction) -> Result<(), Vo
         }
     }
 
+    match &transaction.receiver_commitment_hash {
+        Some(hash) => {
+            crate::services::crypto::decode_bs58_fixed::<32>(hash, "receiver_commitment_hash")
+                .map_err(|e| ValidationError::CommitmentHashMismatch {
+                    t_id: transaction.t_id.clone(),
+                    reason: format!("Invalid receiver_commitment_hash: {}", e),
+                })?;
+        }
+        None => {
+            return Err(ValidationError::MissingReceiverCommitmentHash {
+                t_id: transaction.t_id.clone(),
+            }
+            .into());
+        }
+    }
+
+    match (
+        &transaction.change_ephemeral_pub_hash,
+        &transaction.change_commitment_hash,
+    ) {
+        (Some(_), None) => {
+            return Err(ValidationError::ChangeCommitmentHashMismatch {
+                t_id: transaction.t_id.clone(),
+                reason: "change_ephemeral_pub_hash is set without change_commitment_hash"
+                    .to_string(),
+            }
+            .into());
+        }
+        (None, Some(_)) => {
+            return Err(ValidationError::ChangeCommitmentHashMismatch {
+                t_id: transaction.t_id.clone(),
+                reason: "change_commitment_hash is set without change_ephemeral_pub_hash"
+                    .to_string(),
+            }
+            .into());
+        }
+        _ => {}
+    }
+
     if transaction.t_type == "split" {
         match &transaction.change_ephemeral_pub_hash {
             Some(hash) => {
@@ -917,23 +1150,35 @@ fn verify_transaction_output_anchors(transaction: &Transaction) -> Result<(), Vo
                 .into());
             }
         }
-    } else if transaction.change_ephemeral_pub_hash.is_some() {
-        return Err(ValidationError::InvalidTransaction(format!(
-            "Non-split transaction {} ('{}') must not carry change_ephemeral_pub_hash",
-            transaction.t_id, transaction.t_type
-        ))
+        if let Some(ch_hash) = &transaction.change_commitment_hash {
+            crate::services::crypto::decode_bs58_fixed::<32>(ch_hash, "change_commitment_hash")
+                .map_err(|e| ValidationError::ChangeCommitmentHashMismatch {
+                    t_id: transaction.t_id.clone(),
+                    reason: format!("Invalid change_commitment_hash: {}", e),
+                })?;
+        }
+    } else if transaction.change_ephemeral_pub_hash.is_some()
+        || transaction.change_commitment_hash.is_some()
+    {
+        return Err(ValidationError::ChangeCommitmentHashMismatch {
+            t_id: transaction.t_id.clone(),
+            reason: format!(
+                "Non-split transaction ('{}') must not carry change anchors",
+                transaction.t_type
+            ),
+        }
         .into());
     }
 
     Ok(())
 }
 
-pub fn verify_transaction_integrity_and_signature(
+/// Verifies transaction ID integrity, optional `privacy_guard` non-emptiness, non-init
+/// `deletable_at` absence, public-sender identity signature, and `#1a` `sender_blinding_scalar`
+/// binding ($E = X_S + h \cdot G \land C = X_S + h \cdot B$ when `sender_id` is public).
+/// Safe to execute without local voucher context (e.g. Gate 4 `NoLocalContext` conflict import).
+pub fn verify_transaction_core_integrity(
     transaction: &Transaction,
-    // SECURITY (audit_02_11): the layer2_voucher_id is signature-bound again
-    // (HMC_TX_AUTH_V4 digest, field 2). Genesis transactions signed the
-    // canonical "none" placeholder; callers pass the voucher's derived id.
-    layer2_voucher_id: &str,
 ) -> Result<(), VoucherCoreError> {
     #[cfg(feature = "test-utils")]
     if crate::is_signature_bypass_active() {
@@ -941,25 +1186,22 @@ pub fn verify_transaction_integrity_and_signature(
     }
 
     let mut tx_for_tid_calc = transaction.clone();
-
     tx_for_tid_calc.t_id = "".to_string();
     tx_for_tid_calc.layer2_signature = None;
     tx_for_tid_calc.sender_identity_signature = None;
-    // V4 (SST) rule: The canonical t_id preimage EXCLUDES `trap_data` AND
-    // `privacy_guard`. The trap shards depend on tau(t_id) (circularity), and
-    // the privacy guard is AEAD-protected + recipient-verified anyway; both
-    // are separately authenticated via the HMC_TX_AUTH_V4 layer2_signature
-    // digest.
+    // SST V5 rule: The canonical t_id preimage EXCLUDES `trap_data` AND
+    // `privacy_guard` (while binding output E/C hashes and public blinding scalars).
     tx_for_tid_calc.trap_data = None;
     tx_for_tid_calc.privacy_guard = None;
 
-    if let Some(guard) = &transaction.privacy_guard {
-        if guard.is_empty() {
-            return Err(ValidationError::InvalidTransaction(
-                "Empty privacy_guard is not permitted; omit the field (None) for public transactions".to_string(),
-            )
-            .into());
-        }
+    if let Some(guard) = &transaction.privacy_guard
+        && guard.is_empty()
+    {
+        return Err(ValidationError::InvalidTransaction(
+            "Empty privacy_guard is not permitted; omit the field (None) for public transactions"
+                .to_string(),
+        )
+        .into());
     }
 
     let calculated_tid = get_hash(to_canonical_json(&tx_for_tid_calc)?);
@@ -969,6 +1211,129 @@ pub fn verify_transaction_integrity_and_signature(
         }
         .into());
     }
+
+    if transaction.t_type != "init" && transaction.deletable_at.is_some() {
+        return Err(ValidationError::InvalidTransaction(
+            "Non-init transaction must not carry deletable_at.".to_string(),
+        )
+        .into());
+    }
+
+    if transaction.t_type == "init" {
+        if transaction.sender_blinding_scalar.is_some() {
+            return Err(ValidationError::InvalidTransaction(
+                "init transaction must not carry sender_blinding_scalar".to_string(),
+            )
+            .into());
+        }
+    } else if let Some(sender_id) = &transaction.sender_id {
+        let h_str = transaction
+            .sender_blinding_scalar
+            .as_deref()
+            .ok_or_else(|| {
+                ValidationError::InvalidTransaction(
+                    "Public spend transaction missing required sender_blinding_scalar".to_string(),
+                )
+            })?;
+        let h = crate::services::trap_manager::parse_scalar_bs58(h_str, "sender_blinding_scalar")
+            .map_err(|e| ValidationError::InvalidTransaction(e.to_string()))?;
+        if h == curve25519_dalek::scalar::Scalar::ZERO {
+            return Err(ValidationError::InvalidTransaction(
+                "sender_blinding_scalar must be non-zero".to_string(),
+            )
+            .into());
+        }
+        let validated_sender = crate::services::crypto::ValidatedUserId::parse_exact(sender_id)?;
+        let x_s =
+            crate::services::crypto::ed25519_pk_to_curve_point(validated_sender.public_key())?;
+        let expected_e = x_s + curve25519_dalek::constants::ED25519_BASEPOINT_POINT * h;
+        let expected_c = x_s + crate::services::trap_manager::pedersen_generator_b() * h;
+
+        let e_str = transaction.sender_ephemeral_pub.as_deref().ok_or_else(|| {
+            ValidationError::InvalidTransaction(
+                "Public spend transaction missing sender_ephemeral_pub".to_string(),
+            )
+        })?;
+        let e_bytes =
+            crate::services::crypto::decode_bs58_fixed::<32>(e_str, "sender_ephemeral_pub")
+                .map_err(|e| ValidationError::InvalidTransaction(e.to_string()))?;
+        if e_bytes != expected_e.compress().to_bytes() {
+            return Err(ValidationError::InvalidTransaction(
+                "sender_ephemeral_pub E does not equal X_S + sender_blinding_scalar * G"
+                    .to_string(),
+            )
+            .into());
+        }
+        let trap = transaction.trap_data.as_ref().ok_or_else(|| {
+            ValidationError::InvalidTransaction(
+                "Public spend transaction missing trap_data commitment_c".to_string(),
+            )
+        })?;
+        let c_bytes =
+            crate::services::crypto::decode_bs58_fixed::<32>(&trap.commitment_c, "commitment_c")
+                .map_err(|e| ValidationError::InvalidTransaction(e.to_string()))?;
+        if c_bytes != expected_c.compress().to_bytes() {
+            return Err(ValidationError::InvalidTransaction(
+                "trap_data.commitment_c does not equal X_S + sender_blinding_scalar * B"
+                    .to_string(),
+            )
+            .into());
+        }
+    } else if transaction.sender_blinding_scalar.is_some() {
+        return Err(ValidationError::InvalidTransaction(
+            "Stealth spend transaction must not carry sender_blinding_scalar".to_string(),
+        )
+        .into());
+    }
+
+    if let Some(sender_id) = &transaction.sender_id {
+        let identity_sig_enc = transaction
+            .sender_identity_signature
+            .as_ref()
+            .ok_or_else(|| {
+                ValidationError::InvalidTransaction(
+                    "Missing sender_identity_signature for public sender".to_string(),
+                )
+            })?;
+
+        let validated_sender = crate::services::crypto::ValidatedUserId::parse_exact(sender_id)?;
+        let pub_key = validated_sender.public_key();
+        let sig_bytes = crate::services::crypto::decode_bs58_fixed::<64>(
+            identity_sig_enc,
+            "sender_identity_signature",
+        )
+        .map_err(|e| ValidationError::SignatureDecodeError(e.to_string()))?;
+        let signature = Signature::from_bytes(&sig_bytes);
+
+        let t_id_raw = crate::services::crypto::decode_bs58_fixed::<32>(&transaction.t_id, "t_id")
+            .map_err(|e| ValidationError::SignatureDecodeError(e.to_string()))?;
+        if !crate::services::crypto::verify_ed25519_domain(
+            pub_key,
+            crate::services::crypto::SIG_DOMAIN_TX_SENDER,
+            &t_id_raw,
+            &signature,
+        ) {
+            return Err(ValidationError::InvalidTransaction(
+                "Invalid sender_identity_signature".to_string(),
+            )
+            .into());
+        }
+    }
+
+    Ok(())
+}
+
+pub fn verify_transaction_integrity_and_signature(
+    transaction: &Transaction,
+    layer2_voucher_id: &str,
+    non_redeemable_test_voucher: bool,
+) -> Result<(), VoucherCoreError> {
+    #[cfg(feature = "test-utils")]
+    if crate::is_signature_bypass_active() {
+        return Ok(());
+    }
+
+    verify_transaction_core_integrity(transaction)?;
 
     if let Some(l2_sig) = &transaction.layer2_signature {
         if let Some(sender_ephem_pub) = &transaction.sender_ephemeral_pub {
@@ -998,15 +1363,18 @@ pub fn verify_transaction_integrity_and_signature(
                 )
             })?;
 
-            // V4 Protocol (HMC_TX_AUTH_V4): verify against the unified,
-            // domain-separated digest binding the voucher id (audit_02_11),
-            // the SST trap shards (trap_r, trap_s), the encrypted timestamp
-            // and the canonical privacy-guard commitment (HMSEC-SA04-08).
-            // This makes the layer2_signature serve simultaneously as L1
-            // ownership proof and gossip ingress proof.
-            let (trap_r_str, trap_s_str) = match &transaction.trap_data {
-                Some(td) => (td.trap_r.as_str(), td.trap_s.as_str()),
+            let (c_str, p_str, sc_str, zx_str, zh_str) = match &transaction.trap_data {
+                Some(td) => (
+                    td.commitment_c.as_str(),
+                    td.trap_p.as_str(),
+                    td.sigma_c.as_str(),
+                    td.sigma_z_x.as_str(),
+                    td.sigma_z_h.as_str(),
+                ),
                 None => (
+                    crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER,
+                    crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER,
+                    crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER,
                     crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER,
                     crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER,
                 ),
@@ -1015,12 +1383,6 @@ pub fn verify_transaction_integrity_and_signature(
                 crate::services::conflict_manager::encrypt_transaction_timestamp(transaction)?;
             let created_at_ms = crate::services::utils::parse_timestamp_ms(&transaction.t_time)?;
 
-            if transaction.t_type != "init" && transaction.deletable_at.is_some() {
-                return Err(ValidationError::InvalidTransaction(
-                    "Non-init transaction must not carry deletable_at.".to_string(),
-                )
-                .into());
-            }
             let effective_deletable_at = if transaction.t_type == "init" {
                 transaction.deletable_at.as_deref()
             } else {
@@ -1035,14 +1397,18 @@ pub fn verify_transaction_integrity_and_signature(
                 &challenge_ds_tag,
                 &t_id_32,
                 &ephem_pub_32,
-                trap_r_str,
-                trap_s_str,
+                c_str,
+                p_str,
+                sc_str,
+                zx_str,
+                zh_str,
                 encrypted_timestamp,
                 created_at_ms,
                 effective_deletable_at,
                 &crate::services::l2_gateway::privacy_guard_commitment(
                     transaction.privacy_guard.as_deref(),
                 ),
+                non_redeemable_test_voucher,
             );
 
             if ephem_key.verify_strict(&payload_hash, &signature).is_err() {
@@ -1063,34 +1429,284 @@ pub fn verify_transaction_integrity_and_signature(
         );
     }
 
-    if let Some(sender_id) = &transaction.sender_id {
-        let identity_sig_enc = transaction
-            .sender_identity_signature
-            .as_ref()
-            .ok_or_else(|| {
-                ValidationError::InvalidTransaction(
-                    "Missing sender_identity_signature for public sender".to_string(),
-                )
-            })?;
+    Ok(())
+}
 
-        let validated_sender = crate::services::crypto::ValidatedUserId::parse_exact(sender_id)?;
-        let pub_key = validated_sender.public_key();
-        let sig_bytes = crate::services::crypto::decode_bs58_fixed::<64>(
-            identity_sig_enc,
-            "sender_identity_signature",
+#[cfg(test)]
+mod block_3f_tests {
+    use super::*;
+    use crate::NewVoucherData;
+    use crate::models::profile::{PublicProfile, TransactionBundle};
+    use crate::models::voucher::{ValueDefinition, Voucher};
+    use crate::services::voucher_validation::{StandardRegistry, ValidationPipeline};
+    use crate::test_utils::{
+        ACTORS, REGULAR_TEST_STANDARD, REGULAR_TEST_STANDARD_TOML, derive_holder_key,
+    };
+
+    fn sign_sybil_spend_with_sender(
+        tx: &mut Transaction,
+        voucher_id: &str,
+        sybil_identity: &crate::models::profile::UserIdentity,
+        eph_key: &crate::services::crypto::EphemeralKey,
+        claimed_sender: &crate::models::profile::UserIdentity,
+    ) {
+        tx.sender_id = Some(claimed_sender.user_id.clone());
+        tx.t_id = "".into();
+        tx.layer2_signature = None;
+        tx.sender_identity_signature = None;
+        tx.trap_data = None;
+        tx.privacy_guard = None;
+        tx.t_id = get_hash(to_canonical_json(tx).unwrap());
+
+        let ds_tag = crate::services::crypto::get_ds_tag(
+            &tx.prev_hash,
+            tx.sender_ephemeral_pub.as_deref().unwrap(),
         )
-        .map_err(|e| ValidationError::SignatureDecodeError(e.to_string()))?;
-        let signature = Signature::from_bytes(&sig_bytes);
-
-        let t_id_raw = crate::services::crypto::decode_bs58_fixed::<32>(&transaction.t_id, "t_id")
-            .map_err(|e| ValidationError::SignatureDecodeError(e.to_string()))?;
-        if pub_key.verify_strict(&t_id_raw, &signature).is_err() {
-            return Err(ValidationError::InvalidTransaction(
-                "Invalid sender_identity_signature".to_string(),
+        .unwrap();
+        let guard_hash = crate::services::l2_gateway::privacy_guard_commitment(None);
+        let h = eph_key.blinding_scalar().unwrap();
+        let e_pt = eph_key.public_point().unwrap();
+        let c_pt = eph_key.commitment_point().unwrap();
+        tx.trap_data = Some(
+            crate::services::trap_manager::generate_sst_v5_proof(
+                &sybil_identity.signing_key,
+                &h,
+                &e_pt,
+                &c_pt,
+                &ds_tag,
+                &tx.t_id,
+                &guard_hash,
             )
-            .into());
-        }
+            .unwrap(),
+        );
+        let t_id_32 = crate::services::crypto::decode_bs58_fixed::<32>(&tx.t_id, "t_id").unwrap();
+        let ephem_32 = crate::services::crypto::decode_bs58_fixed::<32>(
+            tx.sender_ephemeral_pub.as_deref().unwrap(),
+            "eph",
+        )
+        .unwrap();
+        let trap = tx.trap_data.as_ref().unwrap();
+        let enc_ts = crate::services::conflict_manager::encrypt_transaction_timestamp(tx).unwrap();
+        let created_ms = crate::services::utils::parse_timestamp_ms(&tx.t_time).unwrap();
+        let payload_hash = crate::services::l2_gateway::calculate_l2_payload_hash_raw(
+            voucher_id,
+            &ds_tag,
+            &t_id_32,
+            &ephem_32,
+            &trap.commitment_c,
+            &trap.trap_p,
+            &trap.sigma_c,
+            &trap.sigma_z_x,
+            &trap.sigma_z_h,
+            enc_ts,
+            created_ms,
+            None,
+            &guard_hash,
+            false,
+        );
+        tx.layer2_signature =
+            Some(bs58::encode(eph_key.sign(&payload_hash).to_bytes()).into_string());
+        let id_sig = crate::services::crypto::sign_ed25519(&claimed_sender.signing_key, &t_id_32);
+        tx.sender_identity_signature = Some(bs58::encode(id_sig.to_bytes()).into_string());
     }
 
-    Ok(())
+    #[test]
+    fn test_1a_public_spend_sybil_key_mismatch_rejected() {
+        crate::set_signature_bypass(false);
+        let alice = &ACTORS.alice.identity;
+        let bob = &ACTORS.bob.identity;
+        let charlie = &ACTORS.charlie.identity;
+        let (std_def, std_hash) = (*REGULAR_TEST_STANDARD).clone();
+
+        let v_c = Voucher::create_with_key(
+            NewVoucherData {
+                creator_profile: PublicProfile {
+                    id: Some(charlie.user_id.clone()),
+                    ..Default::default()
+                },
+                nominal_value: ValueDefinition {
+                    amount: "20.00".into(),
+                    ..Default::default()
+                },
+                validity_duration: Some("P2Y".into()),
+                ..Default::default()
+            },
+            &std_def,
+            &std_hash,
+            &charlie.signing_key,
+        )
+        .unwrap();
+        let c_holder = derive_holder_key(&v_c, &charlie.signing_key);
+        let (v_spent, _) = Voucher::create_transaction(
+            &v_c,
+            &std_def,
+            &charlie.user_id,
+            &charlie.signing_key,
+            &c_holder,
+            &bob.user_id,
+            "20.00",
+            Some(false),
+        )
+        .unwrap();
+        let mut sybil_tx = v_spent.transactions[1].clone();
+        sign_sybil_spend_with_sender(
+            &mut sybil_tx,
+            &v_spent.voucher_id,
+            charlie,
+            &c_holder,
+            alice,
+        );
+
+        let err = verify_transaction_integrity_and_signature(&sybil_tx, &v_spent.voucher_id, false)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                VoucherCoreError::Validation(ValidationError::InvalidTransaction(_))
+            ),
+            "#1a: Public spend whose (E,C) came from Sybil X_Charlie instead of claimed sender X_Alice MUST be rejected, got: {err:?}"
+        );
+
+        // Also assert verify_transaction_core_integrity rejects missing/zero scalar, stealth-with-scalar, and init-with-scalar.
+        let (v_stealth, _) = Voucher::create_transaction(
+            &v_c,
+            &std_def,
+            &charlie.user_id,
+            &charlie.signing_key,
+            &c_holder,
+            &bob.user_id,
+            "20.00",
+            Some(true),
+        )
+        .unwrap();
+        let mut stealth_with_scalar = v_stealth.transactions[1].clone();
+        stealth_with_scalar.sender_blinding_scalar = Some("1111".into());
+        assert!(matches!(
+            verify_transaction_core_integrity(&stealth_with_scalar),
+            Err(VoucherCoreError::Validation(
+                ValidationError::MismatchedTransactionId { .. }
+                    | ValidationError::InvalidTransaction(_)
+            ))
+        ));
+
+        let mut init_with_scalar = v_c.transactions[0].clone();
+        init_with_scalar.sender_blinding_scalar = init_with_scalar.genesis_blinding_scalar.clone();
+        init_with_scalar.t_id = String::new();
+        init_with_scalar.layer2_signature = None;
+        init_with_scalar.sender_identity_signature = None;
+        init_with_scalar.trap_data = None;
+        init_with_scalar.privacy_guard = None;
+        init_with_scalar.t_id = get_hash(to_canonical_json(&init_with_scalar).unwrap());
+        assert!(matches!(
+            verify_transaction_core_integrity(&init_with_scalar),
+            Err(VoucherCoreError::Validation(
+                ValidationError::InvalidTransaction(_)
+            ))
+        ));
+    }
+
+    #[test]
+    fn test_1a_pipeline_public_bundle_rejects_mismatched_last_tx_sender_id() {
+        crate::set_signature_bypass(false);
+        let alice = &ACTORS.alice.identity;
+        let bob = &ACTORS.bob.identity;
+        let charlie = &ACTORS.charlie.identity;
+        let (std_def, std_hash) = (*REGULAR_TEST_STANDARD).clone();
+
+        let v_a = Voucher::create_with_key(
+            NewVoucherData {
+                creator_profile: PublicProfile {
+                    id: Some(alice.user_id.clone()),
+                    ..Default::default()
+                },
+                nominal_value: ValueDefinition {
+                    amount: "20.00".into(),
+                    ..Default::default()
+                },
+                validity_duration: Some("P2Y".into()),
+                ..Default::default()
+            },
+            &std_def,
+            &std_hash,
+            &alice.signing_key,
+        )
+        .unwrap();
+        let a_holder = derive_holder_key(&v_a, &alice.signing_key);
+        let (mut v_spent, _) = Voucher::create_transaction(
+            &v_a,
+            &std_def,
+            &alice.user_id,
+            &alice.signing_key,
+            &a_holder,
+            &bob.user_id,
+            "20.00",
+            Some(false),
+        )
+        .unwrap();
+        // Rebuild tx1 with privacy_guard = None (valid public tx where recipient_id is explicit)
+        sign_sybil_spend_with_sender(
+            &mut v_spent.transactions[1],
+            &v_spent.voucher_id,
+            alice,
+            &a_holder,
+            alice,
+        );
+        assert!(v_spent.transactions[1].privacy_guard.is_none());
+        assert_eq!(
+            v_spent.transactions[1].sender_id.as_deref(),
+            Some(alice.user_id.as_str())
+        );
+
+        let mut bundle = TransactionBundle {
+            schema_version: 1,
+            bundle_id: "bundle-1a".into(),
+            sender_id: charlie.user_id.clone(),
+            recipient_id: bob.user_id.clone(),
+            vouchers: vec![v_spent],
+            timestamp: crate::services::utils::get_current_timestamp(),
+            notes: None,
+            sender_signature: String::new(),
+            forwarded_fingerprints: vec![],
+            quarantine_pairs: vec![],
+            anchor_manifests: std::collections::BTreeMap::new(),
+            genesis_tickets: vec![],
+            causal_outputs: std::collections::BTreeMap::new(),
+            quorum_certificates: vec![],
+            root_mig_sigs: std::collections::BTreeMap::new(),
+            sender_profile_name: None,
+            wot_sync_json: None,
+            contact_card_json: None,
+        };
+        let mut to_sign = bundle.clone();
+        to_sign.sender_signature.clear();
+        let digest = crate::services::crypto::get_hash(
+            crate::services::utils::to_canonical_json(&to_sign).unwrap(),
+        );
+        bundle.sender_signature = bs58::encode(
+            crate::services::crypto::sign_ed25519_domain(
+                &charlie.signing_key,
+                crate::services::crypto::SIG_DOMAIN_BUNDLE,
+                digest.as_bytes(),
+            )
+            .to_bytes(),
+        )
+        .into_string();
+
+        let mut map = std::collections::HashMap::new();
+        map.insert(
+            std_def.immutable.identity.uuid.clone(),
+            REGULAR_TEST_STANDARD_TOML.clone(),
+        );
+        let registry = StandardRegistry::from_toml_map(&map).unwrap();
+        let err =
+            ValidationPipeline::validate_incoming_bundle(&bundle, bob, &registry, None, 0, false)
+                .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                VoucherCoreError::Validation(ValidationError::InvalidTransaction(_))
+            ),
+            "#1a: Public bundle where last_tx.sender_id != bundle.sender_id MUST be rejected, got: {err:?}"
+        );
+    }
 }

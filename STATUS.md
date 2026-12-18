@@ -1,12 +1,24 @@
 ---
 project: human-money-core
-version: "0.5.7"
+version: "0.6.1"
 phase: "active-development"
 health: "green"
-last_updated: "2026-11-27"
+last_updated: "2026-12-07"
 blocks: []
 blocked_by: []
 priority_tasks:
+  - id: "CORE-030"
+    title: "Phase 2 Hardening: Rolling Eviction Fix, Hop-Scoped Quarantine, Intent Rotation & Multi-Voucher Checkout"
+    status: "completed"
+    priority: "high"
+    depends_on: ["CORE-029"]
+    description: "Completed Phase 2 hardening across `human-money-core`: 1) Fixed non-local rolling eviction at `non_local_cap` with 0 local entries (`H9`) in `src/services/conflict_manager.rs` (`insert_foreign_fingerprint_with_rolling_eviction`) + 2 unit tests; 2) Added hop-scoped `conflict_tx_id: Option<String>` to `VoucherStatus::Quarantined` (`src/wallet/instance.rs` and all conflict/reconciliation/ingress constructors) and updated `Wallet::is_local_surviving_winner_with` (`H1`) so descendant Hop-3 split quarantine never blocks an independent Hop-1 winner sibling while preserving same-hop (`<=`) blocks + positive & negative counter-tests in `tests/phase1b_conflict_invariants.rs`; 3) Upgraded lagging intent manifests from `profile.l2_anchor_manifests` in `record_intent_server_receipts` (`H2+M3`) while pruning stale revision/quarter receipts in `propagate_l2_anchor_manifest` + rotation test in `src/app_service/l2_intents.rs`; 4) Added `ReceiveGreenCheckout.voucher_tip_t_id` matching init+tip `t_id` and generalized `CheckoutPurchase` + `AppService` (`begin_multi_checkout_purchase`, `prepare_multi_checkout_request_chunks`, atomic `complete_multi_checkout_purchase_with_companions`) to support 1..=N anchored vouchers (`K2`) + atomic multi-voucher & rollback tests in `src/app_service/checkout.rs`. Verified `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --offline -- -D warnings`, `cargo check --target wasm32-unknown-unknown --offline`, full `cargo nextest run --offline`, `scan_test_slop.py --diff HEAD`, and targeted `cargo mutants` (`H1` 5/5 caught, `H9` 6/6 non-macro mutants caught)."
+  - id: "CORE-029"
+    title: "Complete KISS Removal of Subaccount Prefix System (`1 Account = 1 Canonical did:key`)"
+    status: "completed"
+    priority: "high"
+    depends_on: ["CORE-028"]
+    description: "Removed the Separated Account Identity (SAI) subaccount prefix system (`<prefix>:<checksum>@`) cleanly under `zero-compat`: 1) Simplified `src/services/crypto/{identity,keys,dh,utils}.rs` and `src/error/{mod,validation}.rs` to canonical bare `did:key:z...` identifiers without prefix parsing, `same_root_identity`, or prefix-bound HKDF context; 2) Removed `RecipientPayload.target_prefix`, `user_prefix`, `verify_explicit_backup_prefix`, and all pubkey-sibling fallback paths in `voucher.rs`, `voucher_validation/`, `wallet/`, and `app_service/`, leaving `derive_folder_name` derived strictly from `(mnemonic, passphrase)` and updating profile collision errors to prefix-free guidance; 3) Re-signed `voucher_standards/{minuto_v1,freetaler_v1}/standard.toml` and all 10 test standards under bare `did:key` issuer IDs (`voucher-cli`, `sign_standards.sh`, `sign_test_standards.sh`), removed `--prefix` from CLI/WASM (`bindings/wasm` `0.4.0`)/`tools/standard-builder`, and regenerated `wire_format_golden_vectors.rs`; 4) Removed obsolete SAI-only tests and verified `cargo nextest run` (`1320` passed, `0` failed, `2` pre-existing ignored), doc-tests (`4` passed), `bindings/wasm` tests (`7` passed) + `wasm32-unknown-unknown` check, `cargo clippy --workspace --all-targets -- -D warnings` (`0` warnings), and `validate_standards.sh`."
   - id: "CORE-028"
     title: "v1.0 Future-Format Version Guards (`UnsupportedFutureFormat`) & Android Lock/TLS Readiness"
     status: "completed"
@@ -181,9 +193,11 @@ priority_tasks:
 
 ## Current Focus
 
-Slot Uniqueness Property Tests (`CORE-018`, 2026-11-17):
-- **Foundation Tests (`tests/sync_locks_slot_uniqueness.rs`)**: Added three real-signature `proptest` invariants verifying identical `ds_tag` derivation + SST V4 identity recovery on conflicting spends, pairwise disjoint `ds_tag`s across split trees, and full `0..=k` slot and `CausalOutputProof` reconstruction by a merchant receiving a `TransactionBundle`.
-- **Validation**: `cargo nextest run --workspace --offline` (967 passed, 6 pre-existing skipped), 4 doctests passed, `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings).
+**v0.6.0 / `CORE-029` Completed (2026-12-05) — Prefix-Free Bare `did:key` Protocol, `V8_Firewall_Redeem`, `ManualGeo`, and `v1.0` Format Guards:**
+- **Subaccount Prefix Removal (`CORE-029`):** Removed the entire SAI subaccount prefix system (`zero-compat`), enforcing strictly bare canonical `did:key:z...` IDs across crypto/identity, `RecipientPayload`, storage paths, CLI/WASM (`bindings/wasm` `0.4.0`), and all re-signed voucher standards.
+- **Zero-Margin Minimum Validity Guard:** `Voucher::create_with_key` now rejects drafts where `final_valid_until_dt <= required_end_dt` (`InvalidValidityDuration`), preventing unspendable exact-boundary vouchers (`CHAOS` `FIND-03`).
+- **`v1.0` Format Guards & Android Readiness (`CORE-028`):** Added `UnsupportedFutureFormat` guards for backup/seal/integrity versions `> 1`, SELinux-safe lock checks, and `webpki-root-certs` TLS roots on Android.
+- **Routing & Expiry Upgrades (`CORE-027`):** `PublicProfile.geo` geohash gravitation (`ManualGeo`), `V8_Firewall_Redeem`, and terminal post-expiry courtesy `redeem`.
 
 Opaque Contact Card Piggybacking Transport Field (`CORE-014`, 2026-11-08):
 - **Opaque Transport Field (`contact_card_json`)**: Added `contact_card_json: Option<String>` (`MAX_CONTACT_CARD_JSON_BYTES = 8192` / 8 KiB) to `TransactionBundle`, `MultiTransferRequest`, and `ProcessBundleResult` right next to `wot_sync_json`. The field is an opaque payload not interpreted by `human-money-core`.
@@ -331,9 +345,12 @@ The core library is stable and feature-rich. Current focus areas:
 - **RESOLVED HMC-SEC-02-02 (MEDIUM, CWE-20/172)**: `verify_signatures` now enforces canonical identity grammar (`validate_user_id`) before key extraction; non-canonical alias representations (e.g. double-'@') are rejected. Regression-proof: `tests/security_audit_module_02_crypto.rs::audit_02_02_*` passes.
 - **RESOLVED CORE-001 (2026-08-28)**: WoT integration traits defined in `services/trust_provider.rs` (`TrustProvider: Send+Sync`, `NoopTrustProvider`, `Fn` delegation, `Wallet::check_reputation_with_provider(mit Local-First-Semantik)`); konkrete WoT-Graph-/Scoring-/Filterlogik verbleibt in `humoco-web-of-trust`, **not in core** (WASM-kompatibel, kein schweres Dependency).
 - **Note**: WoT implementation code lives in `humoco-web-of-trust`, NOT in this repo. Core only defines trait interfaces.
-- L2 integration uses mock/playground setup (no real L2 node exists yet)
+- Launch Layer 2 uses voucher-pinned `humoco-sync` Sync-Lock committees via `humoco-proto` (`AnchorManifest`, `701B` `LockEntry`, 3-phase rotation); `human-money-node` (`ADR-001`) remains frozen as an optional future P2P upgrade path.
 
 ## Recent Milestones
+
+- [x] **Subaccount Prefix System Removal (`CORE-029`, `v0.6.0`, 2026-12-05)**: Removed SAI prefix parsing/routing (`target_prefix`, `user_prefix`, `--prefix`), enforced bare `did:key:z...`, re-signed `minuto_v1` / `freetaler_v1` + 10 test standards, updated `bindings/wasm` to `0.4.0`, and rejected zero-margin exact-minimum validity drafts at creation.
+- [x] **Future-Format Guards, `ManualGeo` & `V8_Firewall_Redeem` (`CORE-027`/`028`, 2026-11–12)**: Added `UnsupportedFutureFormat`, Android lock/TLS support, geohash routing (`PublicProfile.geo`), post-expiry courtesy `redeem`, and `CORE-019`..`026` Sync-Lock + SST V5 upgrades.
 
 - [x] **Multi-Recipient SecureContainer Scaling (`CORE-011`, 2026-11-01)**: Raised `MAX_RECIPIENTS` to `256` (`MAX_RECIPIENT_SLOTS = 257` preserving sender Double-Key-Wrapping) in `models::secure_container` and fuzz targets so a single encrypted `.wot` `TrustAssertion` container can address all rated personal contacts (`PrivacyMode::TrialDecryption`) without requiring a file password. Verified with 32- and 256-recipient roundtrip unit tests and full integration suite.
 

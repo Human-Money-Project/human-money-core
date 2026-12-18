@@ -148,14 +148,14 @@ fn create_mock_proof_of_double_spend(
 ) -> ProofOfDoubleSpend {
     ProofOfDoubleSpend {
         fingerprints: Vec::new(),
-        victim_witnesses: Vec::new(),
+        relay_evidence: None,
         proof_id: crypto::get_hash(offender_id),
         offender_id: offender_id.to_string(),
-        suspected_identity: None,
         conflicting_transactions: vec![],
         reporter_id: victim_id.to_string(),
         resolutions,
         fork_point_prev_hash: "dummy_hash".to_string(),
+        ds_tag: "dummy_ds_tag".to_string(),
         deletable_at: (Utc::now() + Duration::days(365)).to_rfc3339(),
         report_timestamp: Utc::now().to_rfc3339(),
         reporter_signature: "dummy_sig".to_string(),
@@ -518,6 +518,7 @@ fn test_import_endorsement_is_transactional_on_save_failure() {
                 local_override: false,
                 local_note: None,
                 conflict_role: ConflictRole::Witness,
+                origin: Default::default(),
             },
         );
     }
@@ -543,6 +544,7 @@ fn test_import_endorsement_is_transactional_on_save_failure() {
             local_override: false,
             local_note: None,
             conflict_role: ConflictRole::Witness,
+            origin: Default::default(),
         },
     );
     let endorsement = service_victim

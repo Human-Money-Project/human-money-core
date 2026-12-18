@@ -65,10 +65,9 @@ fn test_wallet_creation_save_and_load() {
     let identity = &ACTORS.alice;
     let folder_name = {
         let secret_string = format!(
-            "{}{}{}",
+            "{}{}",
             &identity.mnemonic,
-            identity.passphrase.unwrap_or(""),
-            identity.prefix.unwrap_or("")
+            identity.passphrase.unwrap_or("")
         );
         const SALT: &[u8] = b"human-money-profile-folder-v1";
         crypto::derive_argon2_id(secret_string.as_bytes(), SALT).unwrap()
@@ -116,10 +115,9 @@ fn test_password_recovery_and_reset_with_data() {
     let identity = &ACTORS.test_user;
     let folder_name = {
         let secret_string = format!(
-            "{}{}{}",
+            "{}{}",
             &identity.mnemonic,
-            identity.passphrase.unwrap_or(""),
-            identity.prefix.unwrap_or("")
+            identity.passphrase.unwrap_or("")
         );
         const SALT: &[u8] = b"human-money-profile-folder-v1";
         crypto::derive_argon2_id(secret_string.as_bytes(), SALT).unwrap()
@@ -224,10 +222,9 @@ fn test_load_with_missing_voucher_store() {
     let identity = &ACTORS.test_user;
     let folder_name = {
         let secret_string = format!(
-            "{}{}{}",
+            "{}{}",
             &identity.mnemonic,
-            identity.passphrase.unwrap_or(""),
-            identity.prefix.unwrap_or("")
+            identity.passphrase.unwrap_or("")
         );
         const SALT: &[u8] = b"human-money-profile-folder-v1";
         crypto::derive_argon2_id(secret_string.as_bytes(), SALT).unwrap()
@@ -265,10 +262,9 @@ fn test_load_from_corrupted_profile_file() {
     let identity = &ACTORS.victim;
     let folder_name = {
         let secret_string = format!(
-            "{}{}{}",
+            "{}{}",
             &identity.mnemonic,
-            identity.passphrase.unwrap_or(""),
-            identity.prefix.unwrap_or("")
+            identity.passphrase.unwrap_or("")
         );
         const SALT: &[u8] = b"human-money-profile-folder-v1";
         crypto::derive_argon2_id(secret_string.as_bytes(), SALT).unwrap()
@@ -307,10 +303,9 @@ fn test_empty_password_handling() {
     let identity = &ACTORS.test_user;
     let folder_name = {
         let secret_string = format!(
-            "{}{}{}",
+            "{}{}",
             &identity.mnemonic,
-            identity.passphrase.unwrap_or(""),
-            identity.prefix.unwrap_or("")
+            identity.passphrase.unwrap_or("")
         );
         const SALT: &[u8] = b"human-money-profile-folder-v1";
         crypto::derive_argon2_id(secret_string.as_bytes(), SALT).unwrap()
@@ -382,10 +377,9 @@ fn test_save_and_load_with_bundle_history() {
     let alice_identity = &ACTORS.alice;
     let folder_name = {
         let secret_string = format!(
-            "{}{}{}",
+            "{}{}",
             &alice_identity.mnemonic,
-            alice_identity.passphrase.unwrap_or(""),
-            alice_identity.prefix.unwrap_or("")
+            alice_identity.passphrase.unwrap_or("")
         );
         const SALT: &[u8] = b"human-money-profile-folder-v1";
         crypto::derive_argon2_id(secret_string.as_bytes(), SALT).unwrap()
@@ -492,10 +486,9 @@ fn test_save_and_load_arbitrary_data() {
     let identity = &ACTORS.alice;
     let folder_name = {
         let secret_string = format!(
-            "{}{}{}",
+            "{}{}",
             &identity.mnemonic,
-            identity.passphrase.unwrap_or(""),
-            identity.prefix.unwrap_or("")
+            identity.passphrase.unwrap_or("")
         );
         const SALT: &[u8] = b"human-money-profile-folder-v1";
         crypto::derive_argon2_id(secret_string.as_bytes(), SALT).unwrap()
@@ -642,10 +635,9 @@ fn test_storage_reentrancy_same_process() {
     // Path computation analogous to other tests
     let folder_name = {
         let secret_string = format!(
-            "{}{}{}",
+            "{}{}",
             &identity.mnemonic,
-            identity.passphrase.unwrap_or(""),
-            identity.prefix.unwrap_or("")
+            identity.passphrase.unwrap_or("")
         );
         const SALT: &[u8] = b"human-money-profile-folder-v1";
         crypto::derive_argon2_id(secret_string.as_bytes(), SALT).unwrap()
@@ -700,8 +692,11 @@ use human_money_core::models::conflict::{
 fn dummy_fingerprint(key: &str) -> TransactionFingerprint {
     TransactionFingerprint {
         ds_tag: key.to_string(),
-        trap_r: "u_value".to_string(),
-        trap_s: "blinded".to_string(),
+        commitment_c: "c_value".to_string(),
+        trap_p: "p_value".to_string(),
+        sigma_c: "sc_value".to_string(),
+        sigma_z_x: "zx_value".to_string(),
+        sigma_z_h: "zh_value".to_string(),
         t_id: "tid".to_string(),
         encrypted_timestamp: 0,
         created_at_ms: 0,
@@ -710,6 +705,7 @@ fn dummy_fingerprint(key: &str) -> TransactionFingerprint {
         deletable_at: "2099-01-01".to_string(),
         layer2_voucher_id: String::new(),
         privacy_guard_hash: String::new(),
+        non_redeemable_test_voucher: false,
     }
 }
 
@@ -919,6 +915,7 @@ fn test_active_gossip_persists_and_loads() {
 
     let mut gossip = ActiveGossipState::default();
     let fp = human_money_core::test_utils::make_signed_fingerprint("ds_tag_sentinel", "", 0);
+    let expected_ds_tag = fp.ds_tag.clone();
     gossip.direct_queue.push_back(DirectEntry {
         fingerprint: fp,
         sent_to: Vec::new(),
@@ -935,7 +932,7 @@ fn test_active_gossip_persists_and_loads() {
         .expect("load_active_gossip should succeed");
 
     assert_eq!(loaded.direct_queue.len(), 1);
-    assert_eq!(loaded.direct_queue[0].fingerprint.ds_tag, "ds_tag_sentinel");
+    assert_eq!(loaded.direct_queue[0].fingerprint.ds_tag, expected_ds_tag);
 }
 
 #[test]

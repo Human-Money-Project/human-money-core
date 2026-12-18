@@ -36,58 +36,6 @@ impl Drop for SignatureBypassGuard {
     }
 }
 
-fn create_and_send_voucher_bundle(
-    sender: &mut AppService,
-    standards_map: &HashMap<String, String>,
-    standard_toml: &str,
-    recipient_id: &str,
-    amount_to_send: &str,
-    notes: Option<&str>,
-    password: &str,
-) -> Vec<u8> {
-    let sender_id = sender.with_wallet(|w| w.get_user_id().to_string()).unwrap();
-    sender
-        .create_new_voucher(
-            standard_toml,
-            NewVoucherData {
-                creator_profile: PublicProfile {
-                    id: Some(sender_id),
-                    ..Default::default()
-                },
-                nominal_value: ValueDefinition {
-                    amount: "100".to_string(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            Some(password),
-        )
-        .unwrap();
-    let local_id = sender
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
-        .unwrap()
-        .first()
-        .expect("Wallet should have one voucher summary after creation")
-        .local_instance_id
-        .clone();
-    let transfer_request = MultiTransferRequest {
-        recipient_id: recipient_id.to_string(),
-        sources: vec![SourceTransfer {
-            local_instance_id: local_id,
-            amount_to_send: amount_to_send.to_string(),
-        }],
-        notes: notes.map(str::to_string),
-        sender_profile_name: None,
-        use_privacy_mode: None,
-        wot_sync_json: None,
-        contact_card_json: None,
-    };
-    sender
-        .create_transfer_bundle(transfer_request, standards_map, None, Some(password))
-        .unwrap()
-        .bundle_bytes
-}
-
 fn setup_test_environment(
     dir: &tempfile::TempDir,
 ) -> ((AppService, UserIdentity), (AppService, String)) {
@@ -442,8 +390,8 @@ fn test_rejection_of_self_received_bundle() {
     };
     assert_eq!(found_rcpt, id_recipient);
     assert!(
-        expected_rcpt.starts_with("al:"),
-        "Expected sender prefix 'al:', got: {expected_rcpt}"
+        expected_rcpt.starts_with("did:key:z"),
+        "Expected canonical sender did:key, got: {expected_rcpt}"
     );
 
     // Ensure that the original voucher (now with remaining amount)
@@ -677,146 +625,6 @@ fn test_rejection_of_voucher_replay_in_new_bundle() {
     );
     assert_eq!(
         service_recipient
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
-            .unwrap()
-            .len(),
-        1
-    );
-}
-
-/// Test 2.6: (Layer 3) A bundle sent to another prefix (mobile) of the same
-/// identity must be rejected by the wallet with the "pc" prefix.
-/// This is the core test for "Separated Account Identity (SAI)".
-#[test]
-fn test_rejection_of_bundle_for_different_prefix_same_identity() {
-    // 1. ARRANGE
-    let freetaler_toml = human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML.clone();
-    let mut standards_map = HashMap::new();
-    standards_map.insert(
-        REGULAR_TEST_STANDARD.0.immutable.identity.uuid.clone(),
-        freetaler_toml.clone(),
-    );
-
-    // --- Sender (Alice) ---
-    let dir_sender = tempdir().unwrap();
-    let sender = &ACTORS.alice;
-    let (mut service_sender, _) =
-        setup_service_with_profile(dir_sender.path(), sender, "Sender", "pwd");
-    service_sender.unlock_session("pwd", 60).unwrap();
-
-    // --- Recipient wallets (both "Bob", but different prefixes) ---
-    // IMPORTANT: We use ACTORS.bob and ACTORS.issuer. Both use
-    // the same mnemonic (mnemonics::BOB), but different prefixes ("bo", "is").
-    // This simulates the same user on two devices.
-    let recipient_user_pc = &ACTORS.bob; // prefix "bo"
-    let recipient_user_mobil = &ACTORS.issuer; // prefix "is"
-
-    // Wallet 1: PC
-    let dir_recipient_pc = tempdir().unwrap();
-    let (mut service_recipient_pc, _) = setup_service_with_profile(
-        dir_recipient_pc.path(),
-        recipient_user_pc,
-        "Bob_PC",
-        "pwd_bob",
-    );
-    service_recipient_pc.unlock_session("pwd_bob", 60).unwrap();
-    let id_recipient_pc = service_recipient_pc
-        .with_wallet(|w| w.get_user_id().to_string())
-        .unwrap();
-
-    // Wallet 2: Mobile
-    let dir_recipient_mobil = tempdir().unwrap();
-    let (mut service_recipient_mobil, _) = setup_service_with_profile(
-        dir_recipient_mobil.path(),
-        recipient_user_mobil,
-        "Bob_Mobil",
-        "pwd_bob",
-    );
-    service_recipient_mobil
-        .unlock_session("pwd_bob", 60)
-        .unwrap();
-    let id_recipient_mobil = service_recipient_mobil
-        .with_wallet(|w| w.get_user_id().to_string())
-        .unwrap();
-
-    // Sanity Check: Ensure public keys are identical,
-    // but full User IDs (addresses) differ.
-    let pk_pc =
-        human_money_core::services::crypto::get_pubkey_from_user_id(&id_recipient_pc).unwrap();
-    let pk_mobil =
-        human_money_core::services::crypto::get_pubkey_from_user_id(&id_recipient_mobil).unwrap();
-    assert_eq!(
-        pk_pc, pk_mobil,
-        "Public keys must be identical for this test."
-    );
-    assert_ne!(
-        id_recipient_pc, id_recipient_mobil,
-        "Full User IDs (addresses) must be different."
-    );
-    assert!(id_recipient_pc.starts_with("bo:")); // Prefix of ACTORS.bob
-    assert!(id_recipient_mobil.starts_with("is:")); // Prefix of ACTORS.issuer
-
-    // --- Sender creates voucher and bundle for "Mobile" ---
-    let bundle_bytes_for_mobil = create_and_send_voucher_bundle(
-        &mut service_sender,
-        &standards_map,
-        &freetaler_toml,
-        &id_recipient_mobil,
-        "50",
-        Some("For Bob's mobile"),
-        "pwd",
-    );
-
-    // 2. ACT
-    // The "PC" wallet attempts to ingest the bundle intended for "Mobile".
-    let result_pc_receive = service_recipient_pc.receive_bundle(
-        &bundle_bytes_for_mobil,
-        &standards_map,
-        None,
-        Some("pwd_bob"),
-        false,
-    );
-
-    // Assert PC wallet rejects bundle with exact recipient mismatch
-    // With PrivacyMode::TrialDecryption the container is opened successfully
-    // (since public keys match), but Layer 3 bundle validation
-    // fails because recipient_id does not match the wallet User ID.
-    let mismatch_err =
-        result_pc_receive.expect_err("PC wallet must reject Mobile-addressed bundle");
-    let (expected_rcpt, found_rcpt) = match &mismatch_err {
-        human_money_core::Error::BundleRecipientMismatch { expected, found } => {
-            (expected.as_str(), found.as_str())
-        }
-        other => panic!("Expected BundleRecipientMismatch for wrong prefix, got: {other:?}"),
-    };
-    assert!(
-        !expected_rcpt.is_empty(),
-        "Expected non-empty expected recipient"
-    );
-    assert!(
-        !found_rcpt.is_empty() && expected_rcpt != found_rcpt,
-        "Expected distinct expected/found recipients, got expected={expected_rcpt}, found={found_rcpt}"
-    );
-    // The PC wallet must remain empty
-    assert!(
-        service_recipient_pc
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
-            .unwrap()
-            .is_empty()
-    );
-
-    // 4. ASSERT (Mobile Wallet - Sanity Check)
-    // The "Mobile" wallet (correct recipient) can accept it without issues.
-    let result_mobil_receive = service_recipient_mobil.receive_bundle(
-        &bundle_bytes_for_mobil,
-        &standards_map,
-        None,
-        Some("pwd_bob"),
-        false,
-    );
-    assert!(result_mobil_receive.is_ok());
-    assert_eq!(
-        service_recipient_mobil
             .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
             .unwrap()
             .len(),

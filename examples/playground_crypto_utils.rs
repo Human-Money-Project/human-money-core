@@ -5,7 +5,7 @@
 //! - Conversions from Ed25519 to X25519 key formats
 //! - Diffie-Hellman ephemeral key exchange
 //! - Ed25519 message signing and verification
-//! - User ID generation, checksumming, and key recovery
+//! - Canonical User ID (`did:key`) generation and key recovery
 //!
 //! Run with: `cargo run --example playground_crypto_utils`
 
@@ -36,13 +36,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Generate and print User ID
     println!("\nGenerating User ID...");
-    let prefix = "id";
-    let user_id_with_prefix = create_user_id(&ed_pub, Some(prefix)).unwrap();
-    println!("User ID (prefix '{}'): {}", prefix, user_id_with_prefix);
+    let user_id = create_user_id(&ed_pub).unwrap();
+    println!("User ID: {}", user_id);
 
-    // Check checksum of generated user_id
-    let is_valid = validate_user_id(&user_id_with_prefix);
-    println!("Checksum validation for user_id: {}", is_valid);
+    // Check canonical format of generated user_id
+    let is_valid = validate_user_id(&user_id);
+    println!("Validation for user_id: {}", is_valid);
 
     // Convert Ed25519 to X25519
     println!("\nConverting to X25519...");
@@ -65,9 +64,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Perform key exchange
     println!("\nPerforming Diffie-Hellman...");
-    let recipient_id = "test-recipient";
-    let alice_shared = perform_diffie_hellman(alice_dh_priv, &bob_dh_pub, recipient_id)?;
-    let bob_shared = perform_diffie_hellman(bob_dh_priv, &alice_dh_pub, recipient_id)?;
+    let alice_shared = perform_diffie_hellman(alice_dh_priv, &bob_dh_pub)?;
+    let bob_shared = perform_diffie_hellman(bob_dh_priv, &alice_dh_pub)?;
 
     println!("Alice's shared secret: {}", hex::encode(*alice_shared));
     println!("Bob's shared secret: {}", hex::encode(*bob_shared));
@@ -97,10 +95,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Signature verification with key recovered from user_id
     println!("\nTesting signature verification with key recovered from User ID...");
-    println!("Using User ID: {}", user_id_with_prefix);
+    println!("Using User ID: {}", user_id);
 
     // Convert User ID back to Public Key
-    let recovered_ed_pub = get_pubkey_from_user_id(&user_id_with_prefix)?;
+    let recovered_ed_pub = get_pubkey_from_user_id(&user_id)?;
 
     println!(
         "Recovered public key: {}",

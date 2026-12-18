@@ -22,6 +22,7 @@ fn test_quarantined_voucher_behavior() {
     let instance = wallet.voucher_store.vouchers.get_mut(&local_id).unwrap();
     instance.status = VoucherStatus::Quarantined {
         reason: "Test".to_string(),
+        conflict_tx_id: None,
     };
 
     // 1. Test execute_multi_transfer_and_bundle

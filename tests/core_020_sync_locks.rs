@@ -18,14 +18,14 @@ use human_money_core::models::profile::PublicProfile;
 use human_money_core::models::voucher::{NewVoucherData, ValueDefinition, Voucher};
 use human_money_core::services::crypto::decode_bs58_fixed;
 use human_money_core::services::l2_gateway::{
-    evaluate_bundle_checkout, first_unconfirmed_hop_index,
+    CheckoutTrustPolicy, evaluate_bundle_checkout, first_unconfirmed_hop_index,
 };
 use human_money_core::services::utils::current_unix_timestamp_ms;
 use human_money_core::test_utils::{self, ACTORS, REGULAR_TEST_STANDARD};
 use human_money_core::wallet::instance::VoucherStatus;
 use human_money_core::wallet::types::{MultiTransferRequest, SourceTransfer};
 use humoco_proto::{
-    AnchorAuthority, NominatedBy, ServerEntry, derive_bucket, derive_slot, encode_quarter,
+    AnchorAuthority, NominatedBy, derive_bucket, derive_slot, encode_quarter,
     quarter_of_timestamp_ms,
 };
 use tempfile::TempDir;
@@ -40,32 +40,32 @@ fn build_test_committee(
         revision: 1,
         threshold: 2,
         servers: vec![
-            ServerEntry {
-                write_url: "https://s1.example/sync.php".into(),
-                read_url: "https://s1.example/locks".into(),
-                admin_pub: server_keys[0].verifying_key().to_bytes(),
-                lock_pub: server_keys[0].verifying_key().to_bytes(),
-                nominated_by: NominatedBy::Creator,
-            },
-            ServerEntry {
-                write_url: "https://s2.example/sync.php".into(),
-                read_url: "https://s2.example/locks".into(),
-                admin_pub: server_keys[1].verifying_key().to_bytes(),
-                lock_pub: server_keys[1].verifying_key().to_bytes(),
-                nominated_by: NominatedBy::Guarantor(0),
-            },
-            ServerEntry {
-                write_url: "https://s3.example/sync.php".into(),
-                read_url: "https://s3.example/locks".into(),
-                admin_pub: server_keys[2].verifying_key().to_bytes(),
-                lock_pub: server_keys[2].verifying_key().to_bytes(),
-                nominated_by: NominatedBy::Guarantor(0),
-            },
+            human_money_core::test_utils::signed_server_entry(
+                "https://s1.example/sync.php",
+                "https://s1.example/locks",
+                &server_keys[0],
+                server_keys[0].verifying_key().to_bytes(),
+                NominatedBy::Creator,
+            ),
+            human_money_core::test_utils::signed_server_entry(
+                "https://s2.example/sync.php",
+                "https://s2.example/locks",
+                &server_keys[1],
+                server_keys[1].verifying_key().to_bytes(),
+                NominatedBy::Cosigner(0),
+            ),
+            human_money_core::test_utils::signed_server_entry(
+                "https://s3.example/sync.php",
+                "https://s3.example/locks",
+                &server_keys[2],
+                server_keys[2].verifying_key().to_bytes(),
+                NominatedBy::Cosigner(0),
+            ),
         ],
         successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub,
-            guarantor_mig_pubs: vec![guarantor_mig_pub],
+            cosigner_mig_pubs: vec![guarantor_mig_pub],
         },
         migration_chain: vec![],
         issued_at_ms: 1_760_000_000_000,
@@ -80,6 +80,7 @@ fn build_test_committee(
                 retain_until_quarter,
                 issued_at: 1_760_000_000,
                 lock_pub: sk.verifying_key().to_bytes(),
+                bound_root_slot: None,
                 sig: [0; 64],
             };
             ticket.sig = sk.sign(&ticket.digest()).to_bytes();
@@ -117,6 +118,7 @@ fn sign_lock_receipt(
         child_lock,
         entry_hash,
         retain_until_quarter,
+        manifest_revision: 1,
         write_seq: 1,
         bucket_head: [0x22; 32],
         recipient_nonce,
@@ -217,13 +219,35 @@ fn create_anchored_voucher_for_alice(
             Some(pw),
         )
         .unwrap();
-    let local_id = service
+    let gsig = test_utils::create_guarantor_signature_with_time(
+        &voucher,
+        &ACTORS.male_guarantor.identity,
+        "Martin",
+        "guarantor",
+        "1",
+        &voucher.creation_date,
+    );
+    let detached = human_money_core::models::signature::DetachedSignature::new(gsig);
+    let gwallet = test_utils::setup_in_memory_wallet(&ACTORS.male_guarantor.identity);
+    let gsig_bytes = gwallet
+        .create_detached_signature_response(
+            &ACTORS.male_guarantor.identity,
+            &voucher,
+            detached,
+            None,
+            human_money_core::ContainerConfig::Cleartext,
+        )
+        .unwrap();
+    service
+        .process_and_attach_signature(&gsig_bytes, &standards, None, Some(pw))
+        .unwrap();
+    let (local_id, voucher) = service
         .with_wallet(|w| {
             w.voucher_store
                 .vouchers
                 .iter()
                 .find(|(_, v)| v.voucher.voucher_id == voucher.voucher_id)
-                .map(|(k, _)| k.clone())
+                .map(|(k, v)| (k.clone(), v.voucher.clone()))
                 .unwrap()
         })
         .unwrap();
@@ -245,7 +269,6 @@ fn restore_stale_device(
             BackupRestoreCredentials::Mnemonic {
                 phrase: &ACTORS.alice.mnemonic,
                 passphrase: ACTORS.alice.passphrase,
-                prefix: ACTORS.alice.prefix,
                 language: MnemonicLanguage::English,
             },
             new_pw,
@@ -428,6 +451,9 @@ fn test_lucke04d_two_device_stale_backup_reconciliation_and_sst_v4_detection() {
     // offline spend to Bob -> ConflictSeen at Bob deterministically exposes Alice's DID via SST V4!
     let (mut dev_b2, _) =
         restore_stale_device(dir.path(), "dev_b2", &stale_backup, pw_b2, "device-b2-id");
+    dev_b2
+        .confirm_restored_voucher_unspent(&local_id_a, Some(pw_b2))
+        .unwrap();
     let bundle_bob = transfer_with_intents(
         &mut dev_b2,
         pw_b2,
@@ -550,19 +576,25 @@ fn test_leap_lock_0_to_k_and_m_to_k_with_bundle_sidecars() {
         )
         .unwrap();
     assert_eq!(reqs_m_to_k.len(), 3);
-    let first_entries: Vec<LockEntry> = reqs_m_to_k[0]
+    assert_eq!(
+        reqs_m_to_k[0].1.entries.len(),
+        3,
+        "lagging server_keys[0] absent from qc0/qc1 must receive full 0..=2 catchup"
+    );
+    let q_confirmed_entries: Vec<LockEntry> = reqs_m_to_k[1]
         .1
         .entries
         .iter()
         .map(|h| LockEntry::from_wire_hex(h).unwrap())
         .collect();
     assert_eq!(
-        first_entries.len(),
+        q_confirmed_entries.len(),
         1,
-        "m..=k batch must skip QC-covered hops 0 and 1"
+        "QC-covered Q-server m..=k batch must skip hops 0 and 1"
     );
-    assert_eq!(first_entries[0].depth, 2);
-    assert!(first_entries[0].root_mig_sig.is_none());
+    assert_eq!(q_confirmed_entries[0].depth, 2);
+    assert!(q_confirmed_entries[0].root_mig_sig.is_none());
+    assert_eq!(reqs_m_to_k[2].1.entries.len(), 1);
 
     // Receive bundle at Charlie and verify transferred Voucher has 2 QC-covered hops (`first_unconfirmed == 2`).
     charlie
@@ -614,7 +646,8 @@ fn test_retention_covers_blocks_short_manifest_or_short_receipt() {
     let now_ms = current_unix_timestamp_ms();
     match bob.begin_checkout_purchase("short-manifest", &bundle_short, now_ms, Some(pw_b)) {
         Err(VoucherCoreError::Validation(ValidationError::SecurityViolation(ref msg)))
-            if msg.contains("manifest retain_until_quarter does not cover init.deletable_at") => {}
+            if msg.contains("manifest retain_until_quarter does not cover voucher.valid_until") => {
+        }
         other => panic!(
             "Expected SecurityViolation for manifest with short retain_until_quarter, got: {:?}",
             other
@@ -648,7 +681,11 @@ fn test_retention_covers_blocks_short_manifest_or_short_receipt() {
             &server_keys[1],
             LockReceiptKind::FirstWrite,
             &ctx.anchor_id,
-            (ctx.target_slot, ctx.target_child_lock, [0x33; 32]),
+            (
+                ctx.target_slot,
+                ctx.target_child_lock,
+                ctx.target_entry_hash,
+            ),
             short_q,
             ctx.recipient_nonce,
         ),
@@ -656,7 +693,11 @@ fn test_retention_covers_blocks_short_manifest_or_short_receipt() {
             &server_keys[2],
             LockReceiptKind::FirstWrite,
             &ctx.anchor_id,
-            (ctx.target_slot, ctx.target_child_lock, [0x33; 32]),
+            (
+                ctx.target_slot,
+                ctx.target_child_lock,
+                ctx.target_entry_hash,
+            ),
             valid_q,
             ctx.recipient_nonce,
         ),
@@ -665,12 +706,14 @@ fn test_retention_covers_blocks_short_manifest_or_short_receipt() {
         .iter()
         .map(|k| k.verifying_key().to_bytes())
         .collect();
+    let guarantor_ids = [ACTORS.male_guarantor.identity.user_id.clone()];
     match bob.complete_checkout_purchase(
         "short-receipt",
         &bundle_valid,
         &bad_receipts,
         &trusted,
         &[],
+        &guarantor_ids,
         &standards,
         now_ms + 50,
         Some(pw_b),
@@ -689,7 +732,11 @@ fn test_retention_covers_blocks_short_manifest_or_short_receipt() {
             &server_keys[1],
             LockReceiptKind::FirstWrite,
             &ctx.anchor_id,
-            (ctx.target_slot, ctx.target_child_lock, [0x33; 32]),
+            (
+                ctx.target_slot,
+                ctx.target_child_lock,
+                ctx.target_entry_hash,
+            ),
             valid_q,
             ctx.recipient_nonce,
         ),
@@ -702,6 +749,7 @@ fn test_retention_covers_blocks_short_manifest_or_short_receipt() {
             &good_receipts,
             &trusted,
             &[],
+            &guarantor_ids,
             &standards,
             now_ms + 60,
             Some(pw_b),
@@ -720,8 +768,11 @@ fn test_lucke03_creator_nominated_server_isolation_and_self_redemption() {
     let alice_did = alice.with_wallet(|w| w.get_user_id().to_string()).unwrap();
 
     let retain_q = encode_quarter(2035, 4).unwrap();
-    let (voucher, _, manifest, anchor_id, server_keys) =
+    let (mut voucher, _, manifest, anchor_id, server_keys) =
         create_anchored_voucher_for_alice(&mut alice, pw_a, retain_q, "20.00");
+    voucher
+        .signatures
+        .push(test_utils::create_male_guarantor_signature(&voucher));
 
     let ds_tag = decode_bs58_fixed::<32>(&voucher.transactions[0].t_id, "t_id").unwrap();
     let slot = derive_slot(&anchor_id, &ds_tag);
@@ -749,17 +800,22 @@ fn test_lucke03_creator_nominated_server_isolation_and_self_redemption() {
         .map(|k| k.verifying_key().to_bytes())
         .collect();
 
+    let guarantor_ids = [ACTORS.male_guarantor.identity.user_id.clone()];
     // Foreign merchant (`Bob != alice_did`) with `[s0 (Creator), s1 (Guarantor)]`: Yellow unless s0 is pinned.
     let bob_eval = evaluate_bundle_checkout(
         &voucher,
         &manifest,
         &slot,
         &child_lock,
+        &[0x77; 32],
         &nonce,
         &[r0.clone(), r1.clone()],
-        &ACTORS.bob.identity.user_id,
-        &base_trusted,
-        &[],
+        CheckoutTrustPolicy {
+            merchant_id: &ACTORS.bob.identity.user_id,
+            base_trusted_keys: &base_trusted,
+            independently_pinned_creator_keys: &[],
+            trusted_guarantor_ids: &guarantor_ids,
+        },
     );
     assert!(matches!(bob_eval, L2ProcessingOutcome::Yellow { .. }));
 
@@ -768,11 +824,15 @@ fn test_lucke03_creator_nominated_server_isolation_and_self_redemption() {
         &manifest,
         &slot,
         &child_lock,
+        &[0x77; 32],
         &nonce,
         &[r0.clone(), r1.clone()],
-        &ACTORS.bob.identity.user_id,
-        &base_trusted,
-        &[server_keys[0].verifying_key().to_bytes()],
+        CheckoutTrustPolicy {
+            merchant_id: &ACTORS.bob.identity.user_id,
+            base_trusted_keys: &base_trusted,
+            independently_pinned_creator_keys: &[server_keys[0].verifying_key().to_bytes()],
+            trusted_guarantor_ids: &guarantor_ids,
+        },
     );
     assert!(matches!(bob_pinned, L2ProcessingOutcome::Confirmed { .. }));
 
@@ -782,11 +842,15 @@ fn test_lucke03_creator_nominated_server_isolation_and_self_redemption() {
         &manifest,
         &slot,
         &child_lock,
+        &[0x77; 32],
         &nonce,
         &[r0, r1],
-        &alice_did,
-        &base_trusted,
-        &[],
+        CheckoutTrustPolicy {
+            merchant_id: &alice_did,
+            base_trusted_keys: &base_trusted,
+            independently_pinned_creator_keys: &[],
+            trusted_guarantor_ids: &guarantor_ids,
+        },
     );
     assert!(matches!(
         creator_self,
@@ -844,7 +908,7 @@ fn test_mandatory_1_to_n_completion_requires_all_committee_servers() {
         nonce1,
     );
     let (res_partial, eq_partial) = alice
-        .record_intent_server_receipts(&local_a, &nonce1, &[r0, r1], None, 0, now_ms, Some(pw_a))
+        .record_intent_server_receipts(&local_a, &nonce1, &[r0, r1], &[], 0, now_ms, Some(pw_a))
         .unwrap();
     assert!(
         res_partial.is_none(),
@@ -872,7 +936,7 @@ fn test_mandatory_1_to_n_completion_requires_all_committee_servers() {
         nonce2,
     );
     let (res_full, eq_full) = alice
-        .record_intent_server_receipts(&local_a, &nonce2, &[r2], None, 0, now_ms + 50, Some(pw_a))
+        .record_intent_server_receipts(&local_a, &nonce2, &[r2], &[], 0, now_ms + 50, Some(pw_a))
         .unwrap();
     assert!(matches!(
         res_full,
@@ -933,19 +997,413 @@ fn test_conflicting_server_receipts_emit_verifiable_equivocation_proof() {
             &local_eq,
             &nonce_eq,
             &[r_a, r_b],
-            None,
+            &[],
             0,
             now_ms + 100,
             Some(pw_a),
         )
         .unwrap();
-    assert!(matches!(
-        term_eq,
-        Some(IntentTerminalResolution::Conflicted { .. })
-    ));
+    assert!(
+        term_eq.is_none(),
+        "server equivocation must not falsely resolve honest intent as Conflicted, got: {term_eq:?}"
+    );
     let proof = proof_opt.expect("double-signing server must emit verifiable EquivocationProof");
     assert_eq!(
         proof.verify().unwrap(),
         server_keys[0].verifying_key().to_bytes()
     );
+}
+
+struct MockTimeResetGuard;
+impl Drop for MockTimeResetGuard {
+    fn drop(&mut self) {
+        human_money_core::services::utils::set_mock_time(None);
+    }
+}
+
+#[test]
+fn plan03_detached_signature_carries_bound_tickets_and_resends_idempotently() {
+    human_money_core::set_signature_bypass(false);
+    let dir = TempDir::new().unwrap();
+    let pw_a = "pw-sig-a";
+    let pw_b = "pw-sig-b";
+    let (mut alice, _) =
+        test_utils::setup_service_with_profile(&dir.path().join("a"), &ACTORS.alice, "Alice", pw_a);
+    let (mut bob, _) =
+        test_utils::setup_service_with_profile(&dir.path().join("b"), &ACTORS.bob, "Bob", pw_b);
+
+    let retain_q = encode_quarter(2035, 4).unwrap();
+    let c_sk = SigningKey::from_bytes(&[88u8; 32]);
+    let g_sk = SigningKey::from_bytes(&[89u8; 32]);
+    let s1 = SigningKey::from_bytes(&[101u8; 32]);
+    let s2 = SigningKey::from_bytes(&[102u8; 32]);
+    let s3 = SigningKey::from_bytes(&[103u8; 32]);
+    let (manifest, _, anchor_id) = build_test_committee(
+        c_sk.verifying_key().to_bytes(),
+        g_sk.verifying_key().to_bytes(),
+        &[s1.clone(), s2.clone(), s3.clone()],
+        retain_q,
+    );
+    alice
+        .register_l2_anchor_template(manifest.clone(), Vec::new(), Some(pw_a))
+        .unwrap();
+
+    let standards = freetaler_map();
+    let toml_str = standards.values().next().unwrap();
+    let alice_id = alice.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+    let v = alice
+        .create_new_voucher(
+            toml_str,
+            NewVoucherData {
+                creator_profile: PublicProfile {
+                    id: Some(alice_id),
+                    ..Default::default()
+                },
+                nominal_value: ValueDefinition {
+                    amount: "50.00".into(),
+                    ..Default::default()
+                },
+                validity_duration: Some("P2Y".into()),
+                layer2_anchor: Some(anchor_id),
+                ..Default::default()
+            },
+            Some(pw_a),
+        )
+        .unwrap();
+    let init_ds = decode_bs58_fixed::<32>(&v.transactions[0].t_id, "init.t_id").unwrap();
+    let root_slot = derive_slot(&anchor_id, &init_ds);
+    let local_id = human_money_core::wallet::Wallet::calculate_local_instance_id(
+        &v,
+        &ACTORS.alice.identity.user_id,
+    )
+    .unwrap();
+    let req_bytes = alice
+        .create_signing_request_bundle(
+            &local_id,
+            human_money_core::ContainerConfig::Cleartext,
+            None,
+            Some(pw_a),
+        )
+        .unwrap();
+    let opened_req = bob.open_voucher_signing_request(&req_bytes, None).unwrap();
+
+    // Step 1: Offline co-signing with no ticket yet -> attaches cleanly
+    let sig1_bytes = bob
+        .create_detached_signature_response_bundle(
+            &opened_req.voucher,
+            "guarantor",
+            Some("Verified offline"),
+            None,
+            human_money_core::ContainerConfig::Cleartext,
+            Some(pw_b),
+        )
+        .unwrap();
+    alice
+        .process_and_attach_signature(&sig1_bytes, &standards, None, Some(pw_a))
+        .unwrap();
+
+    // Guards: unbound ticket, wrong bound_root_slot, and non-committee lock_pub MUST fail
+    let mk_ticket = |sk: &SigningKey, aid: [u8; 32], slot_opt: Option<[u8; 32]>| {
+        let mut t = GenesisTicket {
+            anchor_id: aid,
+            retain_until_quarter: retain_q,
+            issued_at: 1_760_000_000,
+            lock_pub: sk.verifying_key().to_bytes(),
+            bound_root_slot: slot_opt,
+            sig: [0; 64],
+        };
+        t.sig = sk.sign(&t.digest()).to_bytes();
+        t
+    };
+    let bad_unbound = mk_ticket(&s2, anchor_id, None);
+    let mut bad_sig_bound = mk_ticket(&s2, anchor_id, Some(root_slot));
+    bad_sig_bound.sig = [0xAA; 64];
+    let wrong_slot_tkt = mk_ticket(&s2, anchor_id, Some([0x44; 32]));
+
+    // Outbound bundle helper refuses unbound, forged-sig, and wrong-slot tickets
+    assert!(matches!(
+        bob.create_detached_signature_response_bundle_with_tickets(
+            &opened_req.voucher,
+            "guarantor",
+            Some("Verified offline"),
+            None,
+            vec![bad_unbound.clone()],
+            human_money_core::ContainerConfig::Cleartext,
+            Some(pw_b),
+        )
+        .unwrap_err(),
+        VoucherCoreError::Validation(ValidationError::SecurityViolation(ref msg))
+            if msg == "DetachedSignature GenesisTicket must bind strictly to voucher root_slot"
+    ));
+    assert!(matches!(
+        bob.create_detached_signature_response_bundle_with_tickets(
+            &opened_req.voucher,
+            "guarantor",
+            Some("Verified offline"),
+            None,
+            vec![bad_sig_bound.clone()],
+            human_money_core::ContainerConfig::Cleartext,
+            Some(pw_b),
+        )
+        .unwrap_err(),
+        VoucherCoreError::Validation(ValidationError::SecurityViolation(ref msg))
+            if msg == "Invalid GenesisTicket carried in DetachedSignature"
+    ));
+    assert!(matches!(
+        bob.create_detached_signature_response_bundle_with_tickets(
+            &opened_req.voucher,
+            "guarantor",
+            Some("Verified offline"),
+            None,
+            vec![wrong_slot_tkt.clone()],
+            human_money_core::ContainerConfig::Cleartext,
+            Some(pw_b),
+        )
+        .unwrap_err(),
+        VoucherCoreError::Validation(ValidationError::SecurityViolation(ref msg))
+            if msg == "DetachedSignature GenesisTicket must bind strictly to voucher root_slot"
+    ));
+
+    // Direct first-time complete_and_sign path refuses invalid/unbound tickets, and Alice's
+    // ingress guard refuses raw forged containers crafted outside complete_and_sign.
+    let (bob_w, bob_ident) = bob.get_unlocked_for_test();
+    assert!(matches!(
+        bob_w
+            .create_detached_signature_response(
+                bob_ident,
+                &opened_req.voucher,
+                human_money_core::models::signature::DetachedSignature::new(
+                    human_money_core::VoucherSignature {
+                        role: "guarantor".to_string(),
+                        ..Default::default()
+                    },
+                )
+                .with_genesis_tickets(vec![bad_sig_bound.clone()]),
+                None,
+                human_money_core::ContainerConfig::Cleartext,
+            )
+            .unwrap_err(),
+        VoucherCoreError::Validation(ValidationError::SecurityViolation(ref msg))
+            if msg == "Invalid GenesisTicket carried in DetachedSignature"
+    ));
+    assert!(matches!(
+        bob_w
+            .create_detached_signature_response(
+                bob_ident,
+                &opened_req.voucher,
+                human_money_core::models::signature::DetachedSignature::new(
+                    human_money_core::VoucherSignature {
+                        role: "guarantor".to_string(),
+                        ..Default::default()
+                    },
+                )
+                .with_genesis_tickets(vec![bad_unbound.clone()]),
+                None,
+                human_money_core::ContainerConfig::Cleartext,
+            )
+            .unwrap_err(),
+        VoucherCoreError::Validation(ValidationError::SecurityViolation(ref msg))
+            if msg == "DetachedSignature GenesisTicket must bind strictly to voucher root_slot"
+    ));
+
+    let seal_raw_detached = |tickets: Vec<GenesisTicket>| {
+        let tampered = human_money_core::models::signature::DetachedSignature::new(
+            human_money_core::VoucherSignature {
+                role: "guarantor".to_string(),
+                statement: Some("Verified offline".to_string()),
+                ..Default::default()
+            },
+        )
+        .complete_and_sign(
+            bob_ident,
+            None,
+            &opened_req.voucher.voucher_id,
+            &opened_req.voucher.transactions[0].t_id,
+        )
+        .unwrap()
+        .with_genesis_tickets(tickets);
+        let payload = human_money_core::services::utils::to_canonical_json(&tampered).unwrap();
+        let container = human_money_core::models::secure_container::SecureContainer::seal(
+            bob_ident,
+            &human_money_core::ContainerConfig::Cleartext,
+            payload.as_bytes(),
+            human_money_core::models::secure_container::PayloadType::DetachedSignature,
+        )
+        .unwrap();
+        serde_json::to_vec(&container).unwrap()
+    };
+
+    let err_unbound = alice
+        .process_and_attach_signature(
+            &seal_raw_detached(vec![bad_unbound]),
+            &standards,
+            None,
+            Some(pw_a),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err_unbound,
+        VoucherCoreError::Validation(ValidationError::SecurityViolation(ref msg))
+            if msg == "DetachedSignature GenesisTicket must bind strictly to voucher root_slot"
+    ));
+
+    let ingress_tamper_err = alice
+        .process_and_attach_signature(
+            &seal_raw_detached(vec![bad_sig_bound]),
+            &standards,
+            None,
+            Some(pw_a),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            ingress_tamper_err,
+            VoucherCoreError::Validation(ValidationError::SecurityViolation(ref msg))
+                if msg == "Invalid GenesisTicket carried in DetachedSignature"
+        ),
+        "Expected exact SecurityViolation for tampered ticket on ingress, got {ingress_tamper_err:?}"
+    );
+
+    let wrong_slot_bytes = seal_raw_detached(vec![wrong_slot_tkt]);
+    assert!(matches!(
+        alice
+            .process_and_attach_signature(&wrong_slot_bytes, &standards, None, Some(pw_a))
+            .unwrap_err(),
+        VoucherCoreError::Validation(ValidationError::SecurityViolation(ref msg))
+            if msg == "DetachedSignature GenesisTicket must bind strictly to voucher root_slot"
+    ));
+
+    let rogue_sk = SigningKey::from_bytes(&[199u8; 32]);
+    let rogue_bytes = bob
+        .create_detached_signature_response_bundle_with_tickets(
+            &opened_req.voucher,
+            "guarantor",
+            Some("Verified offline"),
+            None,
+            vec![mk_ticket(&rogue_sk, anchor_id, Some(root_slot))],
+            human_money_core::ContainerConfig::Cleartext,
+            Some(pw_b),
+        )
+        .unwrap();
+    assert!(matches!(
+        alice
+            .process_and_attach_signature(&rogue_bytes, &standards, None, Some(pw_a))
+            .unwrap_err(),
+        VoucherCoreError::Validation(ValidationError::SecurityViolation(ref msg))
+            if msg == "DetachedSignature GenesisTicket lock_pub is not in voucher committee"
+    ));
+
+    // Step 2: Later online resend WITH bound ticket reuses exact signature_id & merges idempotently!
+    let bound_t2 = mk_ticket(&s2, anchor_id, Some(root_slot));
+    let resend_bytes = bob
+        .create_detached_signature_response_bundle_with_tickets(
+            &opened_req.voucher,
+            "guarantor",
+            Some("Verified offline"),
+            None,
+            vec![bound_t2.clone()],
+            human_money_core::ContainerConfig::Cleartext,
+            Some(pw_b),
+        )
+        .unwrap();
+    alice
+        .process_and_attach_signature(&resend_bytes, &standards, None, Some(pw_a))
+        .unwrap();
+
+    alice
+        .with_wallet(|w| {
+            let inst = w.get_voucher_instance(&local_id).unwrap();
+            assert_eq!(inst.voucher.signatures.len(), 2);
+            let stored = &w.profile.l2_genesis_tickets[&hex::encode(anchor_id)];
+            assert_eq!(stored.len(), 1);
+            assert_eq!(stored[0], bound_t2);
+        })
+        .unwrap();
+}
+
+#[test]
+fn plan03_14b_past_retention_courtesy_redeem_skips_l2_intent() {
+    human_money_core::set_signature_bypass(false);
+    let _mock_guard = MockTimeResetGuard;
+    human_money_core::services::utils::set_mock_time(Some("2030-03-15T12:00:00Z".to_string()));
+
+    let dir = TempDir::new().unwrap();
+    let pw_a = "pw-14b-a";
+    let pw_b = "pw-14b-b";
+    let (mut alice, _) =
+        test_utils::setup_service_with_profile(&dir.path().join("a"), &ACTORS.alice, "Alice", pw_a);
+    let (mut bob, _) =
+        test_utils::setup_service_with_profile(&dir.path().join("b"), &ACTORS.bob, "Bob", pw_b);
+
+    let retain_q = encode_quarter(2032, 2).unwrap();
+    let (_, local_a, _manifest, _anchor_id, _server_keys) =
+        create_anchored_voucher_for_alice(&mut alice, pw_a, retain_q, "40.00");
+    let standards = freetaler_map();
+
+    // Transfer voucher to Bob while valid
+    let alice_id = alice.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+    let bob_id = bob.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+    let transfer_res = alice
+        .create_transfer_bundle_with_l2_intents(
+            MultiTransferRequest {
+                recipient_id: bob_id,
+                sources: vec![SourceTransfer {
+                    local_instance_id: local_a,
+                    amount_to_send: "40.00".into(),
+                }],
+                notes: None,
+                sender_profile_name: None,
+                use_privacy_mode: Some(false),
+                wot_sync_json: None,
+                contact_card_json: None,
+            },
+            &standards,
+            None,
+            Some(pw_a),
+            0,
+        )
+        .unwrap();
+    assert!(!transfer_res.skipped_l2_past_retention);
+    assert_eq!(alice.unresolved_l2_send_intents().unwrap().len(), 1);
+    bob.receive_bundle(
+        &transfer_res.bundle_bytes,
+        &standards,
+        None,
+        Some(pw_b),
+        false,
+    )
+    .unwrap();
+    let local_b = bob
+        .with_wallet(|w| w.voucher_store.vouchers.keys().next().cloned())
+        .unwrap()
+        .unwrap();
+
+    // Advance mock clock PAST bucket_purge_after_secs(2032-Q2) (~2032-07-30) while staying
+    // inside the 180-day courtesy redeem grace window (valid_until 2032-03-31 + 152d < 180d).
+    human_money_core::services::utils::set_mock_time(Some("2032-08-30T00:00:00Z".to_string()));
+    let redeem_res = bob
+        .create_transfer_bundle_with_l2_intents(
+            MultiTransferRequest {
+                recipient_id: alice_id,
+                sources: vec![SourceTransfer {
+                    local_instance_id: local_b,
+                    amount_to_send: "40.00".into(),
+                }],
+                notes: None,
+                sender_profile_name: None,
+                use_privacy_mode: Some(false),
+                wot_sync_json: None,
+                contact_card_json: None,
+            },
+            &standards,
+            None,
+            Some(pw_b),
+            0,
+        )
+        .unwrap();
+    assert!(
+        redeem_res.skipped_l2_past_retention,
+        "Past-retention courtesy redeem MUST flag skipped_l2_past_retention"
+    );
+    assert!(bob.unresolved_l2_send_intents().unwrap().is_empty());
 }

@@ -10,17 +10,13 @@ use crate::services::mnemonic::{MnemonicLanguage, MnemonicProcessor};
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::{Engine as _, engine::general_purpose};
 use curve25519_dalek::constants::ED25519_BASEPOINT_POINT;
-use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
+use curve25519_dalek::edwards::EdwardsPoint;
 use curve25519_dalek::scalar::Scalar;
-use curve25519_dalek::traits::IsIdentity;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey as EdPublicKey};
 use sha2::{Digest as _, Sha512};
 use zeroize::Zeroizing;
 
 use crate::error::VoucherCoreError;
-
-// Re-export for canonical change-key derivation (allows `super::utils::get_prefix_from_user_id` in keys.rs)
-pub use super::identity::get_prefix_from_user_id;
 
 /// Generates a mnemonic phrase with a specified word count and language.
 ///
@@ -139,21 +135,14 @@ pub fn get_short_hash_from_user_id(user_id: &str) -> [u8; 4] {
 /// Rejects identity and non-torsion-free (small-order / mixed-torsion) points fail-closed.
 /// This is required to use the ID in the trap equation ($V = m \cdot U + ID$) and stealth blinding.
 pub fn ed25519_pk_to_curve_point(ed_pub: &EdPublicKey) -> Result<EdwardsPoint, VoucherCoreError> {
-    let point = CompressedEdwardsY::from_slice(ed_pub.as_bytes())
-        .map_err(|_| VoucherCoreError::Crypto("Invalid Ed25519 public key bytes".to_string()))?
-        .decompress()
-        .ok_or_else(|| {
-            VoucherCoreError::Crypto("Failed to decompress Ed25519 public key point".to_string())
-        })?;
-    if point.is_identity() || !point.is_torsion_free() {
-        return Err(VoucherCoreError::Crypto(
-            "Ed25519 public key is not a prime-order curve point".to_string(),
-        ));
-    }
-    Ok(point)
+    crate::services::trap_manager::parse_strict_point_bytes(ed_pub.as_bytes(), "Ed25519 public key")
 }
 
-/// Signs a message with an Ed25519 signing key.
+/// Signs a message with an Ed25519 signing key without an extra domain prefix.
+///
+/// NOTE: All Core domain objects MUST use [`sign_ed25519_domain`] with a `SIG_DOMAIN_*` constant.
+/// Raw `sign_ed25519` is strictly reserved for pre-domain-hashed L2 digests (`layer2_signature`),
+/// RFC 7515 JWS signatures, and external `humoco-wot` trait adapters.
 ///
 /// # Arguments
 ///
@@ -165,6 +154,18 @@ pub fn ed25519_pk_to_curve_point(ed_pub: &EdPublicKey) -> Result<EdwardsPoint, V
 /// The signature.
 pub fn sign_ed25519(signing_key: &(impl Signer<Signature> + ?Sized), message: &[u8]) -> Signature {
     signing_key.sign(message)
+}
+
+/// Signs `domain || message` with an Ed25519 signing key to prevent cross-context signature replay.
+pub fn sign_ed25519_domain(
+    signing_key: &(impl Signer<Signature> + ?Sized),
+    domain: &[u8],
+    message: &[u8],
+) -> Signature {
+    let mut buf = Zeroizing::new(Vec::with_capacity(domain.len() + message.len()));
+    buf.extend_from_slice(domain);
+    buf.extend_from_slice(message);
+    signing_key.sign(&buf)
 }
 
 /// Signs a message with an Ed25519 secret scalar and public point using standard RFC 8032 equations.
@@ -195,7 +196,11 @@ pub fn sign_ed25519_scalar(
     Signature::from_components(r_bytes, s.to_bytes())
 }
 
-/// Verifies an Ed25519 signature.
+/// Verifies an Ed25519 signature without an extra domain prefix (strict RFC 8032 check).
+///
+/// NOTE: All Core domain objects MUST use [`verify_ed25519_domain`] with a `SIG_DOMAIN_*` constant.
+/// Raw `verify_ed25519` is strictly reserved for pre-domain-hashed L2 digests (`layer2_signature`),
+/// RFC 7515 JWS signatures, and external `humoco-wot` trait adapters.
 ///
 /// # Arguments
 ///
@@ -208,6 +213,19 @@ pub fn sign_ed25519_scalar(
 /// `true` if the signature is valid, `false` otherwise.
 pub fn verify_ed25519(public_key: &EdPublicKey, message: &[u8], signature: &Signature) -> bool {
     public_key.verify_strict(message, signature).is_ok()
+}
+
+/// Verifies an Ed25519 signature over `domain || message` using strict verification.
+pub fn verify_ed25519_domain(
+    public_key: &EdPublicKey,
+    domain: &[u8],
+    message: &[u8],
+    signature: &Signature,
+) -> bool {
+    let mut buf = Vec::with_capacity(domain.len() + message.len());
+    buf.extend_from_slice(domain);
+    buf.extend_from_slice(message);
+    public_key.verify_strict(&buf, signature).is_ok()
 }
 
 /// Encodes byte data into a URL-safe Base64 string.

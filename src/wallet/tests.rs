@@ -61,8 +61,11 @@ mod internal_logic {
             layer2_signature: Some("sig".to_string()),
             trap_data: Some(crate::models::voucher::TrapData {
                 ds_tag: "tag".to_string(),
-                trap_r: "u".to_string(),
-                trap_s: "b".to_string(),
+                commitment_c: "c".to_string(),
+                trap_p: "p".to_string(),
+                sigma_c: "sc".to_string(),
+                sigma_z_x: "zx".to_string(),
+                sigma_z_h: "zh".to_string(),
             }),
             ..Default::default()
         };
@@ -76,8 +79,11 @@ mod internal_logic {
             layer2_signature: Some("sig".to_string()),
             trap_data: Some(crate::models::voucher::TrapData {
                 ds_tag: "tag".to_string(),
-                trap_r: "u".to_string(),
-                trap_s: "b".to_string(),
+                commitment_c: "c".to_string(),
+                trap_p: "p".to_string(),
+                sigma_c: "sc".to_string(),
+                sigma_z_x: "zx".to_string(),
+                sigma_z_h: "zh".to_string(),
             }),
             ..Default::default()
         };
@@ -116,26 +122,34 @@ mod internal_logic {
             encrypted_timestamp: enc_early,
             created_at_ms: 0,
             ds_tag: "tag".to_string(),
-            trap_r: "u".to_string(),
-            trap_s: "b".to_string(),
+            commitment_c: "c".to_string(),
+            trap_p: "p".to_string(),
+            sigma_c: "sc".to_string(),
+            sigma_z_x: "zx".to_string(),
+            sigma_z_h: "zh".to_string(),
             layer2_signature: "sig".to_string(),
             deletable_at: "2099-01-01T00:00:00Z".to_string(),
             sender_ephemeral_pub: "eph".to_string(),
             layer2_voucher_id: String::new(),
             privacy_guard_hash: String::new(),
+            non_redeemable_test_voucher: false,
         };
         let fp_late = TransactionFingerprint {
             t_id: t_id_late,
             encrypted_timestamp: enc_late,
             created_at_ms: 0,
             ds_tag: "tag".to_string(),
-            trap_r: "u".to_string(),
-            trap_s: "b".to_string(),
+            commitment_c: "c".to_string(),
+            trap_p: "p".to_string(),
+            sigma_c: "sc".to_string(),
+            sigma_z_x: "zx".to_string(),
+            sigma_z_h: "zh".to_string(),
             layer2_signature: "sig".to_string(),
             deletable_at: "2099-01-01T00:00:00Z".to_string(),
             sender_ephemeral_pub: "eph".to_string(),
             layer2_voucher_id: String::new(),
             privacy_guard_hash: String::new(),
+            non_redeemable_test_voucher: false,
         };
 
         // resolve_conflict_offline is pub(crate), hence directly testable here.
@@ -180,8 +194,11 @@ mod internal_logic {
                 layer2_signature: Some(String::new()),
                 trap_data: Some(crate::models::voucher::TrapData {
                     ds_tag: "tag".to_string(),
-                    trap_r: "u".to_string(),
-                    trap_s: "b".to_string(),
+                    commitment_c: "c".to_string(),
+                    trap_p: "p".to_string(),
+                    sigma_c: "sc".to_string(),
+                    sigma_z_x: "zx".to_string(),
+                    sigma_z_h: "zh".to_string(),
                 }),
                 ..Default::default()
             }
@@ -193,13 +210,17 @@ mod internal_logic {
                 encrypted_timestamp: encrypt_transaction_timestamp(tx).unwrap(),
                 created_at_ms: 0,
                 ds_tag: "tag".to_string(),
-                trap_r: "u".to_string(),
-                trap_s: "b".to_string(),
+                commitment_c: "c".to_string(),
+                trap_p: "p".to_string(),
+                sigma_c: "sc".to_string(),
+                sigma_z_x: "zx".to_string(),
+                sigma_z_h: "zh".to_string(),
                 layer2_signature: String::new(),
                 deletable_at: "2099-01-01T00:00:00Z".to_string(),
                 sender_ephemeral_pub: "eph".to_string(),
                 layer2_voucher_id: String::new(),
                 privacy_guard_hash: String::new(),
+                non_redeemable_test_voucher: false,
             }
         }
 
@@ -275,6 +296,7 @@ mod internal_logic {
                     // take precedence over any later heuristic race.
                     status: VoucherStatus::Quarantined {
                         reason: "L2 verdict".to_string(),
+                        conflict_tx_id: None,
                     },
                     local_instance_id: "local_verdict".to_string(),
                 },
@@ -300,7 +322,7 @@ mod internal_logic {
             assert!(
                 matches!(
                     &store.vouchers["local_verdict"].status,
-                    VoucherStatus::Quarantined { reason } if reason == "L2 verdict"
+                    VoucherStatus::Quarantined { reason, .. } if reason == "L2 verdict"
                 ),
                 "AUDIT-01-F15: an L2-adjudicated quarantine must not be \
                  reactivated to Active by a heuristic offline race"
@@ -335,60 +357,68 @@ mod internal_logic {
         let identity = &ACTORS.alice;
         let wallet = setup_in_memory_wallet(identity);
 
-        // Genuine double spend bound to an attacker key (shards a, b) plus a
-        // structurally VALID but off-line third shard (parseable point and
-        // canonical scalar under the same ds_tag/ephemeral key).
+        // Genuine double spend bound to an attacker key (proofs a, b) plus a
+        // third junk shard under the same ds_tag/ephemeral key.
         let offender_sk = ed25519_dalek::SigningKey::from_bytes(&[42u8; 32]);
+        let seed = [0x42u8; 32];
+        let input =
+            crate::services::crypto::derive_owned_ephemeral_key(&offender_sk, &seed).unwrap();
+        let blinding_h = input.blinding_scalar().unwrap();
+        let e_pt = input.public_point().unwrap();
+        let c_pt = input.commitment_point().unwrap();
         let prev_hash_b58 = random_b58_32();
-        let eph_b58 = bs58::encode(crate::test_utils::bound_test_point(&offender_sk)).into_string();
+        let eph_bytes = input.verifying_key().to_bytes();
+        let eph_b58 = bs58::encode(eph_bytes).into_string();
         let ds_tag = {
             let prev = bs58::decode(&prev_hash_b58).into_vec().unwrap();
-            let eph = bs58::decode(&eph_b58).into_vec().unwrap();
-            crate::services::crypto::get_hash_from_slices(&[&prev, &eph])
+            crate::services::crypto::get_hash_from_slices(&[&prev, &eph_bytes])
         };
-        let eph_bytes: [u8; 32] = bs58::decode(&eph_b58)
-            .into_vec()
-            .unwrap()
-            .try_into()
-            .unwrap();
 
         let t_a = random_b58_32();
         let t_b = random_b58_32();
-        let (trap_a, _) = trap_manager::generate_sst_trap(
+        let trap_a = trap_manager::generate_sst_v5_proof(
             &offender_sk,
+            &blinding_h,
+            &e_pt,
+            &c_pt,
             &ds_tag,
-            &eph_bytes,
             &t_a,
             "",
-            &[0u8; 32],
         )
         .unwrap();
-        let (trap_b, _) = trap_manager::generate_sst_trap(
+        let trap_b = trap_manager::generate_sst_v5_proof(
             &offender_sk,
+            &blinding_h,
+            &e_pt,
+            &c_pt,
             &ds_tag,
-            &eph_bytes,
             &t_b,
             "",
-            &[0u8; 32],
         )
         .unwrap();
 
-        let mut junk_r = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut junk_r);
+        let mut junk_p = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut junk_p);
         let mut junk_s = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut junk_s);
         let t_c = random_b58_32();
         let junk_trap = TrapData {
             ds_tag: ds_tag.clone(),
-            trap_r: bs58::encode(junk_r).into_string(),
-            trap_s: bs58::encode(junk_s).into_string(),
+            commitment_c: trap_a.commitment_c.clone(),
+            trap_p: bs58::encode(junk_p).into_string(),
+            sigma_c: bs58::encode(junk_s).into_string(),
+            sigma_z_x: bs58::encode(junk_s).into_string(),
+            sigma_z_h: bs58::encode(junk_s).into_string(),
         };
 
         let mk_fp = |t_id: String, trap: &TrapData| TransactionFingerprint {
             ds_tag: ds_tag.clone(),
             t_id,
-            trap_r: trap.trap_r.clone(),
-            trap_s: trap.trap_s.clone(),
+            commitment_c: trap.commitment_c.clone(),
+            trap_p: trap.trap_p.clone(),
+            sigma_c: trap.sigma_c.clone(),
+            sigma_z_x: trap.sigma_z_x.clone(),
+            sigma_z_h: trap.sigma_z_h.clone(),
             sender_ephemeral_pub: eph_b58.clone(),
             deletable_at: "2099-01-01T00:00:00Z".to_string(),
             ..Default::default()
@@ -398,12 +428,24 @@ mod internal_logic {
             mk_fp(t_b, &trap_b),
             mk_fp(t_c, &junk_trap),
         ];
-        let input = crate::test_utils::bound_test_key(&offender_sk);
         for fp in &mut fps {
             fp.layer2_voucher_id = "none".into();
             let id = crate::services::crypto::decode_bs58_fixed::<32>(&fp.t_id, "t_id").unwrap();
             let digest = crate::services::l2_gateway::calculate_l2_payload_hash_raw(
-                "none", &fp.ds_tag, &id, &eph_bytes, &fp.trap_r, &fp.trap_s, 0, 0, None, "",
+                "none",
+                &fp.ds_tag,
+                &id,
+                &eph_bytes,
+                &fp.commitment_c,
+                &fp.trap_p,
+                &fp.sigma_c,
+                &fp.sigma_z_x,
+                &fp.sigma_z_h,
+                0,
+                0,
+                None,
+                "",
+                false,
             );
             fp.layer2_signature = bs58::encode(input.sign(&digest).to_bytes()).into_string();
         }
@@ -416,12 +458,10 @@ mod internal_logic {
             .extend(fps.iter().cloned());
 
         // The deterministic true attribution for comparison.
-        let expected_point =
-            trap_manager::extract_sst_identity(&ds_tag, &eph_bytes, &fps[0], &fps[1]).unwrap();
+        let expected_point = trap_manager::extract_sst_v5_identity(&fps[0], &fps[1]).unwrap();
         let pk_bytes = expected_point.compress().to_bytes();
         let expected_did = crate::services::crypto::create_user_id(
             &ed25519_dalek::VerifyingKey::from_bytes(&pk_bytes).unwrap(),
-            None,
         )
         .unwrap();
 
@@ -429,7 +469,11 @@ mod internal_logic {
         // (different SipHash seeds per call) must yield ONE stable outcome.
         let mut observed: Vec<String> = Vec::new();
         for _ in 0..40 {
-            let result = conflict_manager::check_for_double_spend(&wallet.own_fingerprints, &known);
+            let result = conflict_manager::check_for_double_spend(
+                &wallet.own_fingerprints,
+                &known,
+                &wallet.proof_store,
+            );
             let bucket = result
                 .verifiable_conflicts
                 .get(&ds_tag)
@@ -437,11 +481,7 @@ mod internal_logic {
             let proof = wallet
                 .verify_and_create_proof(&identity.identity, bucket, None)
                 .expect("attribution must not error")
-                .expect("soft proof must be created");
-            assert_eq!(
-                proof.suspected_identity.as_deref(),
-                Some(expected_did.as_str())
-            );
+                .expect("proof must be created");
             observed.push(proof.offender_id);
         }
         observed.dedup();
@@ -452,9 +492,8 @@ mod internal_logic {
              function of the evidence set, got variants: {observed:?}"
         );
         assert_eq!(
-            observed[0],
-            format!("ephemeral:{}", eph_b58),
-            "the deterministic outcome must be the genuine SST attribution"
+            observed[0], expected_did,
+            "the deterministic outcome must be the genuine SST V5 DID attribution"
         );
     }
 
@@ -480,8 +519,11 @@ mod internal_logic {
             layer2_signature: Some("sig".to_string()),
             trap_data: Some(crate::models::voucher::TrapData {
                 ds_tag: "tag".to_string(),
-                trap_r: "u".to_string(),
-                trap_s: "b".to_string(),
+                commitment_c: "c".to_string(),
+                trap_p: "p".to_string(),
+                sigma_c: "sc".to_string(),
+                sigma_z_x: "zx".to_string(),
+                sigma_z_h: "zh".to_string(),
             }),
             ..Default::default()
         };
@@ -495,8 +537,11 @@ mod internal_logic {
             layer2_signature: Some("sig".to_string()),
             trap_data: Some(crate::models::voucher::TrapData {
                 ds_tag: "tag".to_string(),
-                trap_r: "u".to_string(),
-                trap_s: "b".to_string(),
+                commitment_c: "c".to_string(),
+                trap_p: "p".to_string(),
+                sigma_c: "sc".to_string(),
+                sigma_z_x: "zx".to_string(),
+                sigma_z_h: "zh".to_string(),
             }),
             ..Default::default()
         };
@@ -507,26 +552,34 @@ mod internal_logic {
             encrypted_timestamp: enc_a,
             created_at_ms: 0,
             ds_tag: "tag".to_string(),
-            trap_r: "u".to_string(),
-            trap_s: "b".to_string(),
+            commitment_c: "c".to_string(),
+            trap_p: "p".to_string(),
+            sigma_c: "sc".to_string(),
+            sigma_z_x: "zx".to_string(),
+            sigma_z_h: "zh".to_string(),
             layer2_signature: "sig".to_string(),
             deletable_at: "2099-01-01T00:00:00Z".to_string(),
             sender_ephemeral_pub: "eph".to_string(),
             layer2_voucher_id: String::new(),
             privacy_guard_hash: String::new(),
+            non_redeemable_test_voucher: false,
         };
         let fp_b = TransactionFingerprint {
             t_id: t_id_b.clone(),
             encrypted_timestamp: enc_b,
             created_at_ms: 0,
             ds_tag: "tag".to_string(),
-            trap_r: "u".to_string(),
-            trap_s: "b".to_string(),
+            commitment_c: "c".to_string(),
+            trap_p: "p".to_string(),
+            sigma_c: "sc".to_string(),
+            sigma_z_x: "zx".to_string(),
+            sigma_z_h: "zh".to_string(),
             layer2_signature: "sig".to_string(),
             deletable_at: "2099-01-01T00:00:00Z".to_string(),
             sender_ephemeral_pub: "eph".to_string(),
             layer2_voucher_id: String::new(),
             privacy_guard_hash: String::new(),
+            non_redeemable_test_voucher: false,
         };
 
         // Test with order [A, B]
@@ -617,14 +670,26 @@ mod internal_logic {
         use crate::services::l2_gateway::calculate_l2_payload_hash_raw;
         use crate::wallet::instance::{VoucherInstance, VoucherStatus};
 
-        let (_, eph_sk) = crypto::generate_ed25519_keypair_for_tests(Some("s01-f4-resolve"));
-        let eph_pub_32 = eph_sk.verifying_key().to_bytes();
+        let (_, owner_sk) = crypto::generate_ed25519_keypair_for_tests(Some("s01-f4-resolve"));
+        let stealth =
+            crypto::derive_owned_ephemeral_key(&owner_sk, &[0x29u8; 32]).expect("stealth key");
+        let eph_pub_32 = stealth.verifying_key().to_bytes();
         let eph_b58 = bs58::encode(eph_pub_32).into_string();
         let prev_hash = bs58::encode([0x11u8; 32]).into_string();
         let ds_tag = crypto::get_ds_tag(&prev_hash, &eph_b58).unwrap();
 
         let t_id_winner = bs58::encode([0x21u8; 32]).into_string();
         let t_id_loser = bs58::encode([0x22u8; 32]).into_string();
+        let trap_win = crate::services::trap_manager::generate_sst_v5_proof(
+            &owner_sk,
+            &stealth.blinding_scalar().unwrap(),
+            &stealth.public_point().unwrap(),
+            &stealth.commitment_point().unwrap(),
+            &ds_tag,
+            &t_id_winner,
+            "",
+        )
+        .unwrap();
 
         let now = chrono::Utc::now();
         let t_early = (now - chrono::Duration::minutes(10)).to_rfc3339();
@@ -647,8 +712,11 @@ mod internal_logic {
             layer2_signature: Some("local".into()),
             trap_data: Some(TrapData {
                 ds_tag: ds_tag.clone(),
-                trap_r: "r_loser".into(),
-                trap_s: "s_loser".into(),
+                commitment_c: trap_win.commitment_c.clone(),
+                trap_p: "p_loser".into(),
+                sigma_c: "sc_loser".into(),
+                sigma_z_x: "zx_loser".into(),
+                sigma_z_h: "zh_loser".into(),
             }),
             ..Default::default()
         };
@@ -676,11 +744,15 @@ mod internal_logic {
             layer2_signature: "bogus".into(),
             sender_ephemeral_pub: eph_b58.clone(),
             deletable_at: "2099-01-01T00:00:00Z".into(),
-            trap_r: "r_win".into(),
-            trap_s: "s_win".into(),
+            commitment_c: trap_win.commitment_c.clone(),
+            trap_p: trap_win.trap_p.clone(),
+            sigma_c: trap_win.sigma_c.clone(),
+            sigma_z_x: trap_win.sigma_z_x.clone(),
+            sigma_z_h: trap_win.sigma_z_h.clone(),
             layer2_voucher_id: "none".into(),
             privacy_guard_hash: String::new(),
             created_at_ms: 0,
+            non_redeemable_test_voucher: false,
         };
         let mut fp_winner_verified = fp_winner_unverified.clone();
         let digest = calculate_l2_payload_hash_raw(
@@ -688,15 +760,19 @@ mod internal_logic {
             &fp_winner_verified.ds_tag,
             &[0x21u8; 32],
             &eph_pub_32,
-            &fp_winner_verified.trap_r,
-            &fp_winner_verified.trap_s,
+            &fp_winner_verified.commitment_c,
+            &fp_winner_verified.trap_p,
+            &fp_winner_verified.sigma_c,
+            &fp_winner_verified.sigma_z_x,
+            &fp_winner_verified.sigma_z_h,
             fp_winner_verified.encrypted_timestamp,
             fp_winner_verified.created_at_ms,
             None,
             &fp_winner_verified.privacy_guard_hash,
+            fp_winner_verified.non_redeemable_test_voucher,
         );
         fp_winner_verified.layer2_signature =
-            bs58::encode(crypto::sign_ed25519(&eph_sk, &digest).to_bytes()).into_string();
+            bs58::encode(ed25519_dalek::Signer::sign(&stealth, &digest).to_bytes()).into_string();
         fp_winner_unverified.layer2_signature = "bogus".into();
 
         let fp_loser = TransactionFingerprint {
@@ -706,11 +782,15 @@ mod internal_logic {
             layer2_signature: "local".into(),
             sender_ephemeral_pub: eph_b58,
             deletable_at: "2099-01-01T00:00:00Z".into(),
-            trap_r: "r_loser".into(),
-            trap_s: "s_loser".into(),
+            commitment_c: trap_win.commitment_c,
+            trap_p: "p_loser".into(),
+            sigma_c: "sc_loser".into(),
+            sigma_z_x: "zx_loser".into(),
+            sigma_z_h: "zh_loser".into(),
             layer2_voucher_id: "none".into(),
             privacy_guard_hash: String::new(),
             created_at_ms: 0,
+            non_redeemable_test_voucher: false,
         };
 
         crate::wallet::conflicts::resolve_conflict_offline(
@@ -728,29 +808,40 @@ mod internal_logic {
     }
 
     #[test]
-    fn s01_q3_same_tid_equivocation_reaches_conflict_detection_while_exact_replay_rejected() {
+    fn s01_q3_reencryption_deduplicates_while_conflicting_tid_quarantines() {
         use crate::error::VoucherCoreError;
         use crate::models::profile::VoucherStore;
-        use crate::models::voucher::{Transaction, TrapData, Voucher};
+        use crate::models::voucher::{Transaction, Voucher};
         use crate::services::conflict_manager::{
             create_fingerprint_for_transaction, encrypt_transaction_timestamp,
         };
-        use crate::services::crypto;
-        use crate::services::l2_gateway::{
-            calculate_l2_payload_hash_raw, privacy_guard_commitment,
-        };
+        use crate::services::l2_gateway::calculate_l2_payload_hash_raw;
+        use crate::services::{crypto, trap_manager};
         use crate::wallet::instance::{VoucherInstance, VoucherStatus};
 
-        let (_, eph_sk) = crypto::generate_ed25519_keypair_for_tests(Some("s01-q3-equiv"));
-        let eph_pub_32 = eph_sk.verifying_key().to_bytes();
+        let (_, owner_sk) = crypto::generate_ed25519_keypair_for_tests(Some("s01-q3-equiv"));
+        let stealth = crypto::derive_owned_ephemeral_key(&owner_sk, &[0x43u8; 32]).unwrap();
+        let eph_pub_32 = stealth.verifying_key().to_bytes();
         let eph_b58 = bs58::encode(eph_pub_32).into_string();
         let prev_hash = bs58::encode([0x41u8; 32]).into_string();
         let ds_tag = crypto::get_ds_tag(&prev_hash, &eph_b58).unwrap();
-        let shared_tid = bs58::encode([0x42u8; 32]).into_string();
+        let tid_win_bytes = [0x41u8; 32];
+        let tid_lose_bytes = [0x42u8; 32];
         let shared_time = chrono::Utc::now().to_rfc3339();
 
-        let make_signed_voucher = |guard: &str, trap_r: &str, trap_s: &str| {
-            let guard_hash = privacy_guard_commitment(Some(guard));
+        let make_signed_voucher = |tid_bytes: [u8; 32], guard: &str| {
+            let tid_b58 = bs58::encode(tid_bytes).into_string();
+            let guard_hash = crate::services::l2_gateway::privacy_guard_commitment(Some(guard));
+            let trap = trap_manager::generate_sst_v5_proof(
+                &owner_sk,
+                &stealth.blinding_scalar().unwrap(),
+                &stealth.public_point().unwrap(),
+                &stealth.commitment_point().unwrap(),
+                &ds_tag,
+                &tid_b58,
+                &guard_hash,
+            )
+            .unwrap();
             let init_tx = Transaction {
                 t_id: prev_hash.clone(),
                 prev_hash: prev_hash.clone(),
@@ -761,17 +852,13 @@ mod internal_logic {
                 ..Default::default()
             };
             let mut tx = Transaction {
-                t_id: shared_tid.clone(),
+                t_id: tid_b58,
                 prev_hash: prev_hash.clone(),
                 t_type: "transfer".into(),
                 t_time: shared_time.clone(),
                 sender_ephemeral_pub: Some(eph_b58.clone()),
                 privacy_guard: Some(guard.to_string()),
-                trap_data: Some(TrapData {
-                    ds_tag: ds_tag.clone(),
-                    trap_r: trap_r.to_string(),
-                    trap_s: trap_s.to_string(),
-                }),
+                trap_data: Some(trap.clone()),
                 ..Default::default()
             };
             let enc_ts = encrypt_transaction_timestamp(&tx).unwrap();
@@ -786,38 +873,29 @@ mod internal_logic {
             let digest = calculate_l2_payload_hash_raw(
                 &v_id,
                 &ds_tag,
-                &[0x42u8; 32],
+                &tid_bytes,
                 &eph_pub_32,
-                trap_r,
-                trap_s,
+                &trap.commitment_c,
+                &trap.trap_p,
+                &trap.sigma_c,
+                &trap.sigma_z_x,
+                &trap.sigma_z_h,
                 enc_ts,
                 crate::services::utils::parse_timestamp_ms(&tx.t_time).unwrap_or(0),
                 None,
                 &guard_hash,
+                voucher.non_redeemable_test_voucher,
             );
             tx.layer2_signature =
-                Some(bs58::encode(crypto::sign_ed25519(&eph_sk, &digest).to_bytes()).into_string());
+                Some(bs58::encode(stealth.sign(&digest).to_bytes()).into_string());
             voucher.transactions[1] = tx;
             voucher
         };
 
-        // Branch A and Branch B share exact same ds_tag and exact same t_id,
-        // diverging in privacy_guard (creating a smaller guard commitment for A).
-        let g_win = if privacy_guard_commitment(Some("guard-alpha"))
-            < privacy_guard_commitment(Some("guard-beta"))
-        {
-            "guard-alpha"
-        } else {
-            "guard-beta"
-        };
-        let g_lose = if g_win == "guard-alpha" {
-            "guard-beta"
-        } else {
-            "guard-alpha"
-        };
-
-        let v_win = make_signed_voucher(g_win, "trap_r_same_tid_a", "trap_s_same_tid_a");
-        let v_lose = make_signed_voucher(g_lose, "trap_r_same_tid_b", "trap_s_same_tid_b");
+        // 1. Same t_id with re-encrypted privacy_guard stays replay-deduplicated (neutral under SST V5).
+        let v_win = make_signed_voucher(tid_win_bytes, "guard-alpha");
+        let v_reencrypted = make_signed_voucher(tid_win_bytes, "guard-beta");
+        let v_lose = make_signed_voucher(tid_lose_bytes, "guard-gamma");
         let fp_win = create_fingerprint_for_transaction(&v_win.transactions[1], &v_win).unwrap();
         let fp_lose = create_fingerprint_for_transaction(&v_lose.transactions[1], &v_lose).unwrap();
 
@@ -827,28 +905,25 @@ mod internal_logic {
             .local_history
             .insert(ds_tag.clone(), vec![fp_win.clone()]);
 
-        // 1. Exact replay (identical spend evidence) MUST still be rejected.
         let replay_res =
-            wallet.check_bundle_fingerprints_against_history(std::slice::from_ref(&v_win));
+            wallet.check_bundle_fingerprints_against_history(std::slice::from_ref(&v_reencrypted));
         assert!(
             matches!(
                 replay_res,
                 Err(VoucherCoreError::TransactionFingerprintAlreadyKnown { .. })
             ),
-            "S01-Q3: exact replay must still be rejected as TransactionFingerprintAlreadyKnown, got {replay_res:?}"
+            "SST V5: re-encrypted honest spend with same t_id must deduplicate as TransactionFingerprintAlreadyKnown, got {replay_res:?}"
         );
 
-        // 2. Same-t_id equivocation (diverging guard/trap) MUST pass the replay gate
-        // so downstream conflict detection and quarantine run.
-        let equiv_res =
+        // 2. Conflicting t_id passes the replay gate so downstream conflict detection runs.
+        let conflict_res =
             wallet.check_bundle_fingerprints_against_history(std::slice::from_ref(&v_lose));
         assert!(
-            equiv_res.is_ok(),
-            "S01-Q3: same-t_id equivocation must not be silently dropped as replay, got {equiv_res:?}"
+            conflict_res.is_ok(),
+            "conflicting t_id must not be rejected as replay, got {conflict_res:?}"
         );
 
-        // 3. Offline race with equal timestamps & equal t_id must tie-break deterministically
-        // and quarantine the losing same-t_id equivocation branch.
+        // 3. Offline race with equal timestamps quarantines the losing branch deterministically.
         let mut store = VoucherStore::default();
         store.vouchers.insert(
             "v_lose".into(),
@@ -864,45 +939,186 @@ mod internal_logic {
                 store.vouchers["v_lose"].status,
                 VoucherStatus::Quarantined { .. }
             ),
-            "S01-Q3: losing same-t_id equivocation branch must be quarantined"
+            "losing branch must be quarantined"
         );
     }
 
     #[test]
     fn test_storage_cleanup_precise_fingerprint_count() {
-        use crate::models::conflict::TransactionFingerprint;
         let mut wallet = setup_in_memory_wallet(&ACTORS.alice);
 
         // Populate a single bucket with 12 distinct fingerprints (deletable_at in future)
         let mut fps = Vec::new();
         for i in 0..12 {
-            fps.push(TransactionFingerprint {
-                t_id: crate::services::crypto::get_hash(format!("tid_{:02}", i)),
-                ds_tag: "single_bucket".to_string(),
-                deletable_at: format!("2099-01-01T{:02}:00:00Z", i),
-                ..Default::default()
-            });
+            let mut fp = crate::test_utils::make_signed_fingerprint(
+                "single_bucket",
+                &format!("tid_{:02}", i),
+                (i as u128) + 1,
+            );
+            fp.deletable_at = format!("2099-01-01T{:02}:00:00Z", i);
+            fps.push(fp);
         }
         let expected_kept_first_tid = fps[2].t_id.clone();
         wallet
             .known_fingerprints
-            .local_history
+            .foreign_fingerprints
             .insert("single_bucket".to_string(), fps);
 
         // Limit = 10 fingerprints. Total count is 12 (in 1 bucket).
-        // Trimming 10% ceil = 2 oldest fingerprints.
+        // Trimming 10% ceil = 2 oldest fingerprints (#15: foreign pool is trimmed, local_history preserved).
         let report = wallet.run_storage_cleanup(Some(10), 10).unwrap();
         assert_eq!(report.limit_based_fingerprints_removed, 2);
 
-        let remaining = &wallet.known_fingerprints.local_history["single_bucket"];
+        let remaining = &wallet.known_fingerprints.foreign_fingerprints["single_bucket"];
         assert_eq!(remaining.len(), 10);
         // Oldest two (tid_00, tid_01) must have been removed
         assert_eq!(remaining[0].t_id, expected_kept_first_tid);
     }
+
+    fn make_valid_replay_tx_and_voucher(
+        t_type: &str,
+        tid_byte: u8,
+    ) -> (
+        crate::models::voucher::Transaction,
+        crate::Voucher,
+        crate::models::conflict::TransactionFingerprint,
+    ) {
+        use crate::services::{conflict_manager, crypto, trap_manager};
+        let owner_sk = &ACTORS.alice.identity.signing_key;
+        let stealth =
+            crypto::derive_owned_ephemeral_key(owner_sk, &[tid_byte.wrapping_add(1); 32]).unwrap();
+        let eph_pub_32 = stealth.verifying_key().to_bytes();
+        let eph_b58 = bs58::encode(eph_pub_32).into_string();
+        let prev_hash = bs58::encode([tid_byte.wrapping_add(2); 32]).into_string();
+        let ds_tag = crypto::get_ds_tag(&prev_hash, &eph_b58).unwrap();
+        let init_tx = crate::models::voucher::Transaction {
+            t_id: prev_hash.clone(),
+            prev_hash: prev_hash.clone(),
+            t_type: "init".into(),
+            t_time: "2026-01-01T00:00:00Z".into(),
+            sender_ephemeral_pub: Some(eph_b58.clone()),
+            layer2_signature: Some(eph_b58.clone()),
+            ..Default::default()
+        };
+        let mut tx = crate::models::voucher::Transaction {
+            t_id: bs58::encode([tid_byte; 32]).into_string(),
+            prev_hash: prev_hash.clone(),
+            t_type: t_type.to_string(),
+            t_time: "2026-01-02T00:00:00Z".into(),
+            amount: "10".into(),
+            sender_remaining_amount: (t_type == "split").then(|| "10".to_string()),
+            recipient_id: ACTORS.bob.user_id.clone(),
+            sender_ephemeral_pub: Some(eph_b58),
+            privacy_guard: Some("guard-replay".into()),
+            ..Default::default()
+        };
+        let guard_hash =
+            crate::services::l2_gateway::privacy_guard_commitment(tx.privacy_guard.as_deref());
+        let trap = trap_manager::generate_sst_v5_proof(
+            owner_sk,
+            &stealth.blinding_scalar().unwrap(),
+            &stealth.public_point().unwrap(),
+            &stealth.commitment_point().unwrap(),
+            &ds_tag,
+            &tx.t_id,
+            &guard_hash,
+        )
+        .unwrap();
+        tx.trap_data = Some(trap.clone());
+        let enc_ts = conflict_manager::encrypt_transaction_timestamp(&tx).unwrap();
+        let mut voucher = crate::Voucher {
+            voucher_id: format!("v-{t_type}-{tid_byte}"),
+            valid_until: "2099-01-01T00:00:00Z".into(),
+            creation_date: "2026-01-01T00:00:00Z".into(),
+            transactions: vec![init_tx, tx.clone()],
+            ..Default::default()
+        };
+        let v_id = crate::services::l2_gateway::extract_layer2_voucher_id(&voucher).unwrap();
+        let digest = crate::services::l2_gateway::calculate_l2_payload_hash_raw(
+            &v_id,
+            &ds_tag,
+            &[tid_byte; 32],
+            &eph_pub_32,
+            &trap.commitment_c,
+            &trap.trap_p,
+            &trap.sigma_c,
+            &trap.sigma_z_x,
+            &trap.sigma_z_h,
+            enc_ts,
+            crate::services::utils::parse_timestamp_ms(&tx.t_time).unwrap_or(0),
+            None,
+            &guard_hash,
+            voucher.non_redeemable_test_voucher,
+        );
+        tx.layer2_signature = Some(bs58::encode(stealth.sign(&digest).to_bytes()).into_string());
+        voucher.transactions[1] = tx.clone();
+        let fp = conflict_manager::create_fingerprint_for_transaction(&tx, &voucher).unwrap();
+        (tx, voucher, fp)
+    }
+
+    #[test]
+    fn replay_check_matches_own_fingerprints_history_alone() {
+        let mut wallet = setup_in_memory_wallet(&ACTORS.alice);
+        let (_tx, v, fp) = make_valid_replay_tx_and_voucher("transfer", 0x51);
+        let ds_tag = fp.ds_tag.clone();
+        wallet
+            .own_fingerprints
+            .history
+            .insert(ds_tag.clone(), vec![fp]);
+
+        let res = wallet.check_bundle_fingerprints_against_history(&[v]);
+        assert!(
+            matches!(
+                res,
+                Err(crate::VoucherCoreError::TransactionFingerprintAlreadyKnown {
+                    ref fingerprint_hash
+                }) if fingerprint_hash == &ds_tag
+            ),
+            "own_fingerprints.history alone must trigger TransactionFingerprintAlreadyKnown, got {res:?}"
+        );
+    }
+
+    #[test]
+    fn replay_check_split_in_local_history_with_empty_voucher_store_fails_closed() {
+        let mut wallet = setup_in_memory_wallet(&ACTORS.alice);
+        let (_tx, v, fp) = make_valid_replay_tx_and_voucher("split", 0x52);
+        let ds_tag = fp.ds_tag.clone();
+        wallet
+            .known_fingerprints
+            .local_history
+            .insert(ds_tag.clone(), vec![fp]);
+
+        let res = wallet.check_bundle_fingerprints_against_history(&[v]);
+        assert!(
+            matches!(
+                res,
+                Err(crate::VoucherCoreError::TransactionFingerprintAlreadyKnown {
+                    ref fingerprint_hash
+                }) if fingerprint_hash == &ds_tag
+            ),
+            "split in local_history with empty voucher_store must fail closed as replay, got {res:?}"
+        );
+    }
+
+    #[test]
+    fn replay_check_ignores_foreign_fingerprints_only() {
+        let mut wallet = setup_in_memory_wallet(&ACTORS.alice);
+        let (_tx, v, fp) = make_valid_replay_tx_and_voucher("transfer", 0x53);
+        wallet
+            .known_fingerprints
+            .foreign_fingerprints
+            .insert(fp.ds_tag.clone(), vec![fp]);
+
+        let res = wallet.check_bundle_fingerprints_against_history(&[v]);
+        assert!(
+            res.is_ok(),
+            "foreign_fingerprints gossip alone must NOT trigger TransactionFingerprintAlreadyKnown, got {res:?}"
+        );
+    }
 }
 
 #[test]
-fn sst_guard_equivocation_with_same_id_survives_proof_creation_and_import() {
+fn sst_v5_autonomous_did_proof_creation_and_import() {
     use crate::models::voucher::Transaction;
     use crate::services::{conflict_manager, crypto, trap_manager};
     let owner = &ACTORS.bob.identity;
@@ -910,54 +1126,48 @@ fn sst_guard_equivocation_with_same_id_survives_proof_creation_and_import() {
     let seed = [13; 32];
     let input = crypto::derive_owned_ephemeral_key(&owner.signing_key, &seed).unwrap();
     let eph = input.verifying_key().to_bytes();
-    let id = crypto::get_hash(b"same transaction ID");
     let tag = crypto::get_hash(b"collision");
-    let mut txs: Vec<Transaction> = ["guard A", "guard B"]
+    let ids = [
+        crypto::get_hash(b"branch A transaction"),
+        crypto::get_hash(b"branch B transaction"),
+    ];
+    let mut txs: Vec<Transaction> = ids
         .into_iter()
-        .map(|guard| {
-            let guard_hash = crate::services::l2_gateway::privacy_guard_commitment(Some(guard));
-            let (trap, _) = trap_manager::generate_sst_trap(
+        .map(|id| {
+            let guard = format!("guard_{id}");
+            let guard_hash = crate::services::l2_gateway::privacy_guard_commitment(Some(&guard));
+            let trap = trap_manager::generate_sst_v5_proof(
                 &owner.signing_key,
+                &input.blinding_scalar().unwrap(),
+                &input.public_point().unwrap(),
+                &input.commitment_point().unwrap(),
                 &tag,
-                &eph,
                 &id,
                 &guard_hash,
-                &seed,
             )
             .unwrap();
             Transaction {
-                t_id: id.clone(),
+                t_id: id,
                 prev_hash: tag.clone(),
                 t_type: "gossip_soft_placeholder".into(),
                 sender_ephemeral_pub: Some(bs58::encode(eph).into_string()),
                 trap_data: Some(trap),
-                privacy_guard: Some(guard.into()),
+                privacy_guard: Some(guard),
                 ..Default::default()
             }
         })
         .collect();
     let fps = crate::test_utils::sign_proof_fingerprints(&mut txs, &input);
     let source = setup_in_memory_wallet(reporter);
-    let mut proof = source
+    let proof = source
         .verify_and_create_proof(reporter, &fps, None)
         .unwrap()
         .unwrap();
     assert_eq!(proof.conflicting_transactions.len(), 2);
     assert_eq!(proof.fingerprints, fps);
     conflict_manager::verify_proof_structure(&proof).unwrap();
-    assert_eq!(
-        proof.offender_id,
-        format!("ephemeral:{}", bs58::encode(eph).into_string())
-    );
-    crate::test_utils::disclose_proof_receipt(&mut proof, owner, &seed, 0);
-    proof.offender_id = owner.user_id.clone();
-    proof.suspected_identity = Some(owner.user_id.clone());
-    proof.proof_id =
-        conflict_manager::derive_proof_id(&proof.offender_id, &proof.fork_point_prev_hash).unwrap();
-    proof.reporter_signature = bs58::encode(
-        crypto::sign_ed25519(&reporter.signing_key, proof.proof_id.as_bytes()).to_bytes(),
-    )
-    .into_string();
+    let expected_owner_did = crypto::create_user_id(&owner.public_key).unwrap();
+    assert_eq!(proof.offender_id, expected_owner_did);
     let pk = crypto::get_pubkey_from_user_id(&proof.offender_id).unwrap();
     assert_eq!(pk, owner.public_key);
     let mut destination = setup_in_memory_wallet(&ACTORS.charlie.identity);
@@ -966,7 +1176,7 @@ fn sst_guard_equivocation_with_same_id_survives_proof_creation_and_import() {
 }
 
 #[test]
-fn test_forged_prefix_and_checksum_rejected_at_transfer_claim_and_container_boundaries() {
+fn test_prefixed_user_ids_rejected_at_transfer_claim_and_container_boundaries() {
     use crate::L2TransferMode;
     use crate::models::profile::PublicProfile;
     use crate::models::secure_container::{
@@ -981,7 +1191,7 @@ fn test_forged_prefix_and_checksum_rejected_at_transfer_claim_and_container_boun
 
     let alice = &ACTORS.alice.identity;
     let bob = &ACTORS.bob.identity;
-    let bob_root = create_user_id(&bob.public_key, None).unwrap();
+    let bob_root = create_user_id(&bob.public_key).unwrap();
     let forged_no_checksum = format!("forged@{}", bob_root);
     let forged_bad_checksum = format!("forged:BAD@{}", bob_root);
 
@@ -1079,4 +1289,102 @@ fn test_forged_prefix_and_checksum_rejected_at_transfer_claim_and_container_boun
             err
         );
     }
+}
+
+#[test]
+fn test_rederive_secret_seed_init_and_offline_conflict_without_self_accusation() {
+    use crate::models::voucher::{Transaction, Voucher};
+    use crate::services::crypto::create_user_id;
+
+    let alice_id = &ACTORS.alice.identity;
+    let bob_id = &ACTORS.bob.identity;
+
+    let nonce_b58 = bs58::encode([0x55u8; 32]).into_string();
+    let voucher = Voucher {
+        voucher_nonce: nonce_b58.clone(),
+        transactions: vec![Transaction {
+            t_type: "init".to_string(),
+            sender_id: Some(alice_id.user_id.clone()),
+            recipient_id: alice_id.user_id.clone(),
+            amount: "100".to_string(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    // Owning creator succeeds; a non-creator identity MUST fail Case C derivation.
+    let alice_wallet = setup_in_memory_wallet(alice_id);
+    assert!(
+        alice_wallet
+            .rederive_secret_seed(&voucher, alice_id)
+            .is_ok()
+    );
+
+    let bob_wallet = setup_in_memory_wallet(bob_id);
+    let Err(crate::Error::Wallet(crate::error::WalletError::SeedDerivationFailed { reason })) =
+        bob_wallet.rederive_secret_seed(&voucher, bob_id)
+    else {
+        panic!("non-creator identity must not rederive creator init ephemeral seed");
+    };
+    assert!(reason.contains("No valid ownership strategy found"));
+
+    // Offline conflict with own offender_id must quarantine/gossip WITHOUT self-accusing KnownOffender.
+    let mut conflict_wallet = setup_in_memory_wallet(alice_id);
+    let own_proof = crate::models::conflict::ProofOfDoubleSpend {
+        proof_id: "p-own".to_string(),
+        offender_id: create_user_id(&alice_id.public_key).unwrap(),
+        ds_tag: "ds-1".to_string(),
+        fork_point_prev_hash: "prev-1".to_string(),
+        conflicting_transactions: vec![Transaction {
+            t_id: "tx-a".to_string(),
+            prev_hash: "prev-1".to_string(),
+            sender_id: Some(alice_id.user_id.clone()),
+            ..Default::default()
+        }],
+        fingerprints: Vec::new(),
+        reporter_id: alice_id.user_id.clone(),
+        report_timestamp: "1760000000".to_string(),
+        reporter_signature: String::new(),
+        resolutions: None,
+        relay_evidence: None,
+        deletable_at: String::new(),
+        affected_voucher_name: None,
+        voucher_standard_uuid: None,
+        non_redeemable_test_voucher: false,
+    };
+    let mut events = Vec::new();
+    conflict_wallet.handle_conflicts_and_quarantine(&[], Some(own_proof), &mut events);
+    assert!(
+        conflict_wallet.proof_store.proofs.is_empty(),
+        "own-identity offline conflict must NOT store a self-accusing ProofStoreEntry"
+    );
+
+    // Foreign offender MUST still be persisted into proof_store.
+    let bob_proof = crate::models::conflict::ProofOfDoubleSpend {
+        proof_id: "p-bob".to_string(),
+        offender_id: ACTORS.bob.user_id.clone(),
+        ds_tag: "ds-2".to_string(),
+        fork_point_prev_hash: "prev-2".to_string(),
+        conflicting_transactions: vec![Transaction {
+            t_id: "tx-b".to_string(),
+            prev_hash: "prev-2".to_string(),
+            sender_id: Some(ACTORS.bob.user_id.clone()),
+            ..Default::default()
+        }],
+        fingerprints: Vec::new(),
+        reporter_id: alice_id.user_id.clone(),
+        report_timestamp: "1760000001".to_string(),
+        reporter_signature: "sig".to_string(),
+        resolutions: None,
+        relay_evidence: None,
+        deletable_at: String::new(),
+        affected_voucher_name: None,
+        voucher_standard_uuid: None,
+        non_redeemable_test_voucher: false,
+    };
+    conflict_wallet.handle_conflicts_and_quarantine(&[], Some(bob_proof), &mut events);
+    assert!(
+        conflict_wallet.proof_store.proofs.contains_key("p-bob"),
+        "foreign offline conflict must be persisted in proof_store"
+    );
 }

@@ -8,7 +8,6 @@ use human_money_core::app_service::AppService;
 use human_money_core::app_service::checkout::CheckoutChallengeContext;
 use human_money_core::error::{ValidationError, VoucherCoreError};
 use human_money_core::models::backup::{BackupProtection, BackupRestoreCredentials};
-use human_money_core::models::l2_intent::IntentTerminalResolution;
 use human_money_core::models::layer2_api::{
     AnchorManifest, GenesisTicket, L2ProcessingOutcome, LockPubKey, LockReceipt, LockReceiptKind,
     ObservedSlotState, VoucherReconciliationResult,
@@ -21,9 +20,7 @@ use human_money_core::services::l2_gateway::{
 use human_money_core::test_utils::{self, ACTORS, REGULAR_TEST_STANDARD};
 use human_money_core::wallet::instance::VoucherStatus;
 use human_money_core::wallet::types::{MultiTransferRequest, SourceTransfer};
-use humoco_proto::{
-    AnchorAuthority, NominatedBy, ServerEntry, derive_bucket, derive_slot, encode_quarter,
-};
+use humoco_proto::{AnchorAuthority, NominatedBy, derive_bucket, derive_slot, encode_quarter};
 
 struct TestPoSFixture {
     sender: AppService,
@@ -58,8 +55,9 @@ impl TestPoSFixture {
                     bucket: derive_bucket(&ctx.anchor_id, &lp),
                     slot: ctx.target_slot,
                     child_lock: ctx.target_child_lock,
-                    entry_hash: [0x55; 32],
+                    entry_hash: ctx.target_entry_hash,
                     retain_until_quarter: ctx.manifest.retain_until_quarter,
+                    manifest_revision: ctx.manifest.revision,
                     write_seq: 1,
                     bucket_head: [0x66; 32],
                     recipient_nonce: ctx.recipient_nonce,
@@ -106,32 +104,32 @@ fn setup_pos_fixture(dir: &Path) -> TestPoSFixture {
         revision: 1,
         threshold: 2,
         servers: vec![
-            ServerEntry {
-                write_url: "https://s1.example/sync.php".into(),
-                read_url: "https://s1.example/locks".into(),
-                admin_pub: keys[0].verifying_key().to_bytes(),
-                lock_pub: keys[0].verifying_key().to_bytes(),
-                nominated_by: NominatedBy::Creator,
-            },
-            ServerEntry {
-                write_url: "https://s2.example/sync.php".into(),
-                read_url: "https://s2.example/locks".into(),
-                admin_pub: keys[1].verifying_key().to_bytes(),
-                lock_pub: keys[1].verifying_key().to_bytes(),
-                nominated_by: NominatedBy::Guarantor(0),
-            },
-            ServerEntry {
-                write_url: "https://s3.example/sync.php".into(),
-                read_url: "https://s3.example/locks".into(),
-                admin_pub: keys[2].verifying_key().to_bytes(),
-                lock_pub: keys[2].verifying_key().to_bytes(),
-                nominated_by: NominatedBy::Guarantor(0),
-            },
+            human_money_core::test_utils::signed_server_entry(
+                "https://s1.example/sync.php",
+                "https://s1.example/locks",
+                &keys[0],
+                keys[0].verifying_key().to_bytes(),
+                NominatedBy::Creator,
+            ),
+            human_money_core::test_utils::signed_server_entry(
+                "https://s2.example/sync.php",
+                "https://s2.example/locks",
+                &keys[1],
+                keys[1].verifying_key().to_bytes(),
+                NominatedBy::Cosigner(0),
+            ),
+            human_money_core::test_utils::signed_server_entry(
+                "https://s3.example/sync.php",
+                "https://s3.example/locks",
+                &keys[2],
+                keys[2].verifying_key().to_bytes(),
+                NominatedBy::Cosigner(0),
+            ),
         ],
         successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub: cmig.verifying_key().to_bytes(),
-            guarantor_mig_pubs: vec![gmig.verifying_key().to_bytes()],
+            cosigner_mig_pubs: vec![gmig.verifying_key().to_bytes()],
         },
         migration_chain: vec![],
         issued_at_ms: 1_760_000_000_000,
@@ -146,6 +144,7 @@ fn setup_pos_fixture(dir: &Path) -> TestPoSFixture {
                 retain_until_quarter: retain_q,
                 issued_at: 1_760_000_000,
                 lock_pub: sk.verifying_key().to_bytes(),
+                bound_root_slot: None,
                 sig: [0; 64],
             };
             t.sig = sk.sign(&t.digest()).to_bytes();
@@ -181,6 +180,28 @@ fn setup_pos_fixture(dir: &Path) -> TestPoSFixture {
             },
             Some(sender_pw),
         )
+        .unwrap();
+    let gsig = test_utils::create_guarantor_signature_with_time(
+        &voucher,
+        &ACTORS.male_guarantor.identity,
+        "Martin",
+        "guarantor",
+        "1",
+        &voucher.creation_date,
+    );
+    let detached = human_money_core::models::signature::DetachedSignature::new(gsig);
+    let gwallet = test_utils::setup_in_memory_wallet(&ACTORS.male_guarantor.identity);
+    let gsig_bytes = gwallet
+        .create_detached_signature_response(
+            &ACTORS.male_guarantor.identity,
+            &voucher,
+            detached,
+            None,
+            human_money_core::ContainerConfig::Cleartext,
+        )
+        .unwrap();
+    sender
+        .process_and_attach_signature(&gsig_bytes, &standards, None, Some(sender_pw))
         .unwrap();
     let init = &voucher.transactions[0];
     let root_slot = derive_slot(
@@ -376,6 +397,7 @@ fn audit_07_02_complete_checkout_fails_closed_when_l1_import_quarantines_double_
             &receipts,
             &trusted,
             &[],
+            std::slice::from_ref(&ACTORS.male_guarantor.identity.user_id),
             &pos.standards,
             pos.now + 50,
             Some(pos.receiver_pw),
@@ -399,6 +421,7 @@ fn audit_07_02_complete_checkout_fails_closed_when_l1_import_quarantines_double_
         &receipts2,
         &trusted,
         &[],
+        std::slice::from_ref(&ACTORS.male_guarantor.identity.user_id),
         &pos.standards,
         pos.now + 70,
         Some(pos.receiver_pw),
@@ -430,6 +453,7 @@ fn audit_07_03_zero_child_lock_rejected_split_change_quarantined_and_confirmed_s
         child_lock: [0u8; 32],
         entry_hash: eh,
         retain_until_quarter: intent.manifest.retain_until_quarter,
+        manifest_revision: intent.manifest.revision,
         write_seq: 1,
         bucket_head: [0x12; 32],
         recipient_nonce: nonce,
@@ -442,16 +466,23 @@ fn audit_07_03_zero_child_lock_rejected_split_change_quarantined_and_confirmed_s
             &pos.local_id,
             &nonce,
             &[zero_r],
-            None,
+            &[],
             0,
             pos.now + 30_000,
             Some(pos.sender_pw),
         )
         .unwrap();
-    assert!(matches!(
-        term,
-        Some(IntentTerminalResolution::Conflicted { .. })
-    ));
+    // #12: All-zero child_lock in FirstWrite without a corroborated competing LockEntry MUST be
+    // rejected from accepted receipts / Confirmed without falsely quarantining honest change_id!
+    assert!(
+        term.is_none(),
+        "mismatched FirstWrite without competing LockEntry must not mark Conflicted or Confirmed, got: {term:?}"
+    );
+    let intent_after = pos.sender.pending_l2_send_intent(&pos.local_id).unwrap();
+    assert!(
+        intent_after.collected_receipts.is_empty(),
+        "mismatched FirstWrite must be dropped from collected_receipts"
+    );
     assert!(matches!(
         pos.sender
             .with_wallet(|w| w
@@ -462,7 +493,7 @@ fn audit_07_03_zero_child_lock_rejected_split_change_quarantined_and_confirmed_s
                 .status
                 .clone())
             .unwrap(),
-        VoucherStatus::Quarantined { .. }
+        VoucherStatus::Active
     ));
 }
 
@@ -517,6 +548,7 @@ fn audit_07_05_restored_backup_invalidates_inflight_checkout_challenges() {
         &receipts,
         &trusted,
         &[],
+        std::slice::from_ref(&ACTORS.male_guarantor.identity.user_id),
         &pos.standards,
         pos.now + 100,
         Some(pos.receiver_pw),
@@ -548,6 +580,7 @@ fn audit_07_06_sealed_verdict_and_gated_replay_checkout() {
             &receipts,
             &trusted,
             &[],
+            std::slice::from_ref(&ACTORS.male_guarantor.identity.user_id),
             &pos.standards,
             pos.now + 100,
             Some(pos.receiver_pw),
@@ -591,11 +624,15 @@ fn audit_07_08_authority_verdict_rejects_missing_quorum_certificate_and_bare_ok(
         &pos.manifest,
         &slot,
         &child,
+        &[0x55; 32],
         &[0x33; 32],
         &[],
-        &ACTORS.bob.identity.user_id,
-        &trusted,
-        &[],
+        human_money_core::CheckoutTrustPolicy {
+            merchant_id: &ACTORS.bob.identity.user_id,
+            base_trusted_keys: &trusted,
+            independently_pinned_creator_keys: &[],
+            trusted_guarantor_ids: &[],
+        },
     );
     assert!(matches!(out, L2ProcessingOutcome::Yellow { .. }));
 }

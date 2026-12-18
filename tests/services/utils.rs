@@ -173,7 +173,11 @@ fn test_chronological_validation_with_timezones() {
     tx.layer2_signature = Some(bs58::encode(l2_sig.to_bytes()).into_string());
 
     // CORRECTION: Sign t_id raw for identity (social)
-    let identity_sig = crypto::sign_ed25519(&test_user.signing_key, &t_id_raw);
+    let identity_sig = crypto::sign_ed25519_domain(
+        &test_user.signing_key,
+        crypto::SIG_DOMAIN_TX_SENDER,
+        &t_id_raw,
+    );
     tx.sender_identity_signature = Some(bs58::encode(identity_sig.to_bytes()).into_string());
 
     voucher.transactions[0] = tx;
@@ -497,6 +501,10 @@ fn create_base_voucher(creator_id: &str, amount: &str) -> Voucher {
         layer2_signature: None,
         deletable_at: None,
         change_ephemeral_pub_hash: None,
+        receiver_commitment_hash: None,
+        change_commitment_hash: None,
+        genesis_blinding_scalar: None,
+        sender_blinding_scalar: None,
     };
     voucher.transactions.push(init_transaction);
     voucher
@@ -545,6 +553,10 @@ fn test_local_id_after_full_transfer() {
         layer2_signature: None,
         deletable_at: None,
         change_ephemeral_pub_hash: None,
+        receiver_commitment_hash: None,
+        change_commitment_hash: None,
+        genesis_blinding_scalar: None,
+        sender_blinding_scalar: None,
     };
     voucher.transactions.push(transfer_tx);
 
@@ -602,6 +614,10 @@ fn test_local_id_after_split() {
         layer2_signature: None,
         deletable_at: None,
         change_ephemeral_pub_hash: None,
+        receiver_commitment_hash: None,
+        change_commitment_hash: None,
+        genesis_blinding_scalar: None,
+        sender_blinding_scalar: None,
     };
     voucher.transactions.push(split_tx);
 
@@ -678,6 +694,10 @@ fn test_local_id_changes_on_round_trip() {
         layer2_signature: None,
         deletable_at: None,
         change_ephemeral_pub_hash: None,
+        receiver_commitment_hash: None,
+        change_commitment_hash: None,
+        genesis_blinding_scalar: None,
+        sender_blinding_scalar: None,
     };
     voucher.transactions.push(tx_to_bob);
 
@@ -730,6 +750,10 @@ fn test_local_id_changes_on_round_trip() {
         layer2_signature: None,
         deletable_at: None,
         change_ephemeral_pub_hash: None,
+        receiver_commitment_hash: None,
+        change_commitment_hash: None,
+        genesis_blinding_scalar: None,
+        sender_blinding_scalar: None,
     };
     voucher.transactions.push(tx_to_alice);
 

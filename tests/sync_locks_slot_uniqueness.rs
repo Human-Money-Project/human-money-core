@@ -15,7 +15,7 @@ use human_money_core::services::crypto::{
 };
 use human_money_core::services::l2_causality::{create_output_proof, validate_output_proof};
 use human_money_core::services::trap_manager;
-use human_money_core::services::utils::{set_mock_time, to_canonical_json};
+use human_money_core::services::utils::set_mock_time;
 use human_money_core::services::voucher_validation::validate_voucher_against_standard;
 use human_money_core::test_utils::{
     ACTORS, REGULAR_TEST_STANDARD, TestUser, setup_in_memory_wallet,
@@ -249,12 +249,10 @@ fn verify_bundle_hop_reconstruction(
         let prev_tx = &voucher.transactions[i - 1];
         let tx = &voucher.transactions[i];
 
-        let expected_prev_hash =
-            get_hash(to_canonical_json(prev_tx).expect("canonical JSON of prev_tx"));
         assert_eq!(
             tx.prev_hash,
-            expected_prev_hash,
-            "hop {i} prev_hash must match SHA3-256(JCS(tx[{prev}]))",
+            prev_tx.t_id,
+            "hop {i} prev_hash must match tx[{prev}].t_id",
             prev = i - 1
         );
 
@@ -275,7 +273,7 @@ fn verify_bundle_hop_reconstruction(
         );
 
         let reconstructed_ds_tag =
-            get_ds_tag(&expected_prev_hash, eph_pub_str).expect("ds_tag derivation must succeed");
+            get_ds_tag(&prev_tx.t_id, eph_pub_str).expect("ds_tag derivation must succeed");
         let stored_ds_tag = &tx
             .trap_data
             .as_ref()
@@ -428,25 +426,19 @@ proptest! {
         prop_assert_eq!(ds_tag1, ds_tag2, "same spent input MUST derive identical ds_tag");
         prop_assert_ne!(&tx1.t_id, &tx2.t_id, "conflicting spends must have distinct t_ids");
 
-        // Self-authenticating fingerprints + SST V4 identity recovery
+        // Self-authenticating fingerprints + SST V5 identity recovery
         let fp1 = conflict_manager::create_fingerprint_for_transaction(tx1, &voucher1).unwrap();
         let fp2 = conflict_manager::create_fingerprint_for_transaction(tx2, &voucher2).unwrap();
         prop_assert!(conflict_manager::verify_fingerprint_signature(&fp1));
         prop_assert!(conflict_manager::verify_fingerprint_signature(&fp2));
 
-        let eph_pub_bytes = decode_bs58_fixed::<32>(
-            tx1.sender_ephemeral_pub.as_deref().unwrap(),
-            "sender_ephemeral_pub",
-        )
-        .unwrap();
-        let extracted_point =
-            trap_manager::extract_sst_identity(ds_tag1, &eph_pub_bytes, &fp1, &fp2)
-                .expect("SST V4 must extract spender identity from colliding spends");
+        let extracted_point = trap_manager::extract_sst_v5_identity(&fp1, &fp2)
+            .expect("SST V5 must extract spender identity from colliding spends");
         let expected_point = ed25519_pk_to_curve_point(&spender_identity.public_key).unwrap();
         prop_assert_eq!(
             extracted_point,
             expected_point,
-            "SST V4 must recover the exact permanent did:key curve point of the double-spender"
+            "SST V5 must recover the exact permanent did:key curve point of the double-spender"
         );
 
         // Also check victim1 detects the double-spend via foreign fingerprint import

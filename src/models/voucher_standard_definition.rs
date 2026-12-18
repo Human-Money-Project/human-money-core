@@ -17,10 +17,11 @@
 
 use crate::error::{StandardDefinitionError, VoucherCoreError};
 use crate::services::crypto::{
-    ValidatedUserId, decode_bs58_fixed, get_hash, get_pubkey_from_user_id, verify_ed25519,
+    SIG_DOMAIN_STANDARD, ValidatedUserId, create_user_id, decode_bs58_fixed, get_hash,
+    get_pubkey_from_user_id, sign_ed25519_domain, verify_ed25519_domain,
 };
 use crate::services::utils::to_canonical_json;
-use ed25519_dalek::Signature;
+use ed25519_dalek::{Signature, SigningKey};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -283,6 +284,22 @@ impl VoucherStandardDefinition {
         Ok(get_hash(canonical_json_immutable.as_bytes()))
     }
 
+    /// Sets `immutable.identity.issuer_id` from `signing_key`, signs the canonical JSON body
+    /// under `SIG_DOMAIN_STANDARD`, stores `[signature]`, and returns the Base58 signature.
+    pub fn sign(&mut self, signing_key: &SigningKey) -> Result<String, VoucherCoreError> {
+        self.immutable.identity.issuer_id = create_user_id(&signing_key.verifying_key())?;
+        self.signature = None;
+        let canonical_json_all = to_canonical_json(self)?;
+        let signature_hash = get_hash(canonical_json_all.as_bytes());
+        let signature =
+            sign_ed25519_domain(signing_key, SIG_DOMAIN_STANDARD, signature_hash.as_bytes());
+        let sig_b58 = bs58::encode(signature.to_bytes()).into_string();
+        self.signature = Some(SignatureBlock {
+            signature: sig_b58.clone(),
+        });
+        Ok(sig_b58)
+    }
+
     /// Verifies the Ed25519 issuer signature against the canonical JSON representation
     /// of the entire standard (excluding the signature block itself), using
     /// `immutable.identity.issuer_id` as the sole authoritative signing identity.
@@ -312,8 +329,9 @@ impl VoucherStandardDefinition {
             }
         }
 
-        Ok(verify_ed25519(
+        Ok(verify_ed25519_domain(
             &public_key,
+            SIG_DOMAIN_STANDARD,
             signature_hash.as_bytes(),
             &signature,
         ))
@@ -421,6 +439,11 @@ impl VoucherStandardDefinition {
     /// Validates structural bounds and numeric invariants of an unsigned draft standard
     /// definition without requiring `issuer_id` or `uuid` to already be populated.
     pub fn validate_draft_invariants(&self) -> Result<(), VoucherCoreError> {
+        crate::services::utils::check_schema_version(
+            "voucher_standard",
+            self.schema_version,
+            CURRENT_STANDARD_SCHEMA_VERSION,
+        )?;
         if self.mutable.revision < 1 {
             return Err(VoucherCoreError::Standard(
                 StandardDefinitionError::InvalidFormat("mutable.revision must be >= 1".to_string()),

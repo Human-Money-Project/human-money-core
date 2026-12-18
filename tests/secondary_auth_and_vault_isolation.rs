@@ -30,11 +30,11 @@ fn setup_creator_profile(
         "Alice Creator",
         &mnemonic,
         None,
-        Some("al"),
         master_pw,
         MnemonicLanguage::English,
         device_id.into(),
         true,
+        human_money_core::ProfileCreationOrigin::Fresh,
     )
     .unwrap();
     let folder = app.list_profiles().unwrap()[0].folder_name.clone();
@@ -323,7 +323,6 @@ fn test_wipe_secondary_auth_slot_preserves_integrity_and_backups_exclude_seconda
             &BackupRestoreCredentials::Mnemonic {
                 phrase: &mnemonic,
                 passphrase: None,
-                prefix: Some("al"),
                 language: MnemonicLanguage::English,
             },
         )
@@ -346,7 +345,6 @@ fn test_wipe_secondary_auth_slot_preserves_integrity_and_backups_exclude_seconda
             BackupRestoreCredentials::Mnemonic {
                 phrase: &mnemonic,
                 passphrase: None,
-                prefix: Some("al"),
                 language: MnemonicLanguage::English,
             },
             "Restored-Master-99",
@@ -730,5 +728,38 @@ fn test_h2_require_access_mode_and_authorized_identity_fail_closed() {
             .clone())
             .unwrap(),
         user_id
+    );
+}
+
+#[test]
+fn empty_password_override_fails_closed_with_empty_password_despite_active_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let master_pw = "Master-Empty-Guard-123!";
+    let (mut app, _mnemonic, _folder) =
+        setup_creator_profile(dir.path(), master_pw, "dev-empty-guard");
+    app.unlock_session(master_pw, 300).unwrap();
+
+    // Passing Some("") to require_access_mode must fail closed with EmptyPassword,
+    // never falling back to the active session cache.
+    let req_err = app
+        .require_access_mode(AccessMode::DailyPay, Some(""))
+        .unwrap_err();
+    assert!(
+        matches!(req_err, Error::Storage(StorageError::EmptyPassword)),
+        "require_access_mode with Some(\"\") must return EmptyPassword, got: {req_err:?}"
+    );
+
+    // Passing Some("") to with_authorized_identity / resolve_auth_method_for_state
+    // must likewise fail closed with EmptyPassword instead of AuthenticationFailed.
+    let mut invoked = false;
+    let id_err = app
+        .with_authorized_identity(AccessMode::Full, Some(""), |_, _| {
+            invoked = true;
+        })
+        .unwrap_err();
+    assert!(!invoked);
+    assert!(
+        matches!(id_err, Error::Storage(StorageError::EmptyPassword)),
+        "with_authorized_identity with Some(\"\") must return EmptyPassword, got: {id_err:?}"
     );
 }

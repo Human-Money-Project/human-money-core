@@ -7,7 +7,10 @@
 use crate::error::VoucherCoreError;
 use crate::models::profile::UserIdentity;
 use crate::models::seal::WalletSeal;
-use crate::services::crypto::{get_hash, get_pubkey_from_user_id, sign_ed25519, verify_ed25519};
+use crate::services::crypto::{
+    SIG_DOMAIN_INTEGRITY, get_hash, get_pubkey_from_user_id, sign_ed25519_domain,
+    verify_ed25519_domain,
+};
 use crate::services::utils::{get_current_timestamp, to_canonical_json};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -46,7 +49,11 @@ impl LocalIntegrityRecord {
 
         let payload_canonical = to_canonical_json(&payload)?;
         let payload_hash = get_hash(payload_canonical.as_bytes());
-        let signature = sign_ed25519(&identity.signing_key, payload_hash.as_bytes());
+        let signature = sign_ed25519_domain(
+            &identity.signing_key,
+            SIG_DOMAIN_INTEGRITY,
+            payload_hash.as_bytes(),
+        );
         let signature_str = bs58::encode(signature.to_bytes()).into_string();
 
         Ok(Self {
@@ -55,14 +62,12 @@ impl LocalIntegrityRecord {
         })
     }
 
-    /// Verifies an Integrity Record and creates an integrity report.
-    pub fn verify(
+    /// Verifies the Ed25519 signature over the canonical integrity payload hash
+    /// under [`SIG_DOMAIN_INTEGRITY`].
+    pub fn verify_signature(
         &self,
-        current_seal: &WalletSeal,
-        actual_item_hashes: HashMap<String, String>,
         expected_pubkey_user_id: &str,
-    ) -> Result<IntegrityReport, VoucherCoreError> {
-        // 1. Verify signature of Integrity Record
+    ) -> Result<bool, VoucherCoreError> {
         let pubkey = get_pubkey_from_user_id(expected_pubkey_user_id)?;
         let payload_canonical = to_canonical_json(&self.payload)?;
         let payload_hash = get_hash(payload_canonical.as_bytes());
@@ -76,8 +81,42 @@ impl LocalIntegrityRecord {
         })?;
 
         let signature = ed25519_dalek::Signature::from_bytes(&signature_bytes);
+        Ok(verify_ed25519_domain(
+            &pubkey,
+            SIG_DOMAIN_INTEGRITY,
+            payload_hash.as_bytes(),
+            &signature,
+        ))
+    }
 
-        if !verify_ed25519(&pubkey, payload_hash.as_bytes(), &signature) {
+    /// Verifies an Integrity Record and creates an integrity report.
+    pub fn verify(
+        &self,
+        current_seal: &WalletSeal,
+        actual_item_hashes: HashMap<String, String>,
+        expected_pubkey_user_id: &str,
+    ) -> Result<IntegrityReport, VoucherCoreError> {
+        // 0. Schema version gate before signature check (matches WalletSeal convention).
+        if self.payload.version > CURRENT_STORAGE_INTEGRITY_VERSION {
+            return Err(VoucherCoreError::UnsupportedFutureFormat {
+                component: "storage_integrity".to_string(),
+                found: self.payload.version,
+                max_supported: CURRENT_STORAGE_INTEGRITY_VERSION,
+            });
+        }
+        if self.payload.version != CURRENT_STORAGE_INTEGRITY_VERSION {
+            return Err(VoucherCoreError::Wallet(
+                crate::error::WalletError::InvariantViolation {
+                    message: format!(
+                        "Unsupported storage integrity schema version: {}",
+                        self.payload.version
+                    ),
+                },
+            ));
+        }
+
+        // 1. Verify signature of Integrity Record
+        if !self.verify_signature(expected_pubkey_user_id)? {
             return Ok(IntegrityReport::InvalidSignature);
         }
 
@@ -171,7 +210,7 @@ mod tests {
     fn test_identity() -> UserIdentity {
         let (public_key, signing_key) =
             generate_ed25519_keypair_for_tests(Some("integrity_test_seed"));
-        let user_id = create_user_id(&public_key, Some("test")).unwrap();
+        let user_id = create_user_id(&public_key).unwrap();
         UserIdentity {
             signing_key,
             public_key,
@@ -251,7 +290,7 @@ mod tests {
         // 6. Wrong signer identity and tampered payload must both yield InvalidSignature
         let (wrong_pub, _) =
             crate::services::crypto::generate_ed25519_keypair_for_tests(Some("wrong-signer"));
-        let wrong_user_id = crate::services::crypto::create_user_id(&wrong_pub, None).unwrap();
+        let wrong_user_id = crate::services::crypto::create_user_id(&wrong_pub).unwrap();
         let report_wrong_signer = record
             .verify(&seal, item_hashes.clone(), &wrong_user_id)
             .unwrap();
@@ -268,8 +307,22 @@ mod tests {
         let mut malformed_sig = record.clone();
         malformed_sig.signature = "0OIl".to_string();
         assert!(matches!(
-            malformed_sig.verify(&seal, item_hashes, &identity.user_id),
+            malformed_sig.verify(&seal, item_hashes.clone(), &identity.user_id),
             Err(VoucherCoreError::Bs58Decode(_))
+        ));
+
+        // 8. Future schema version (> CURRENT_STORAGE_INTEGRITY_VERSION) must return UnsupportedFutureFormat
+        //    BEFORE verifying the signature.
+        let mut future_record = record;
+        future_record.payload.version = CURRENT_STORAGE_INTEGRITY_VERSION + 1;
+        future_record.signature = "0OIl".to_string();
+        assert!(matches!(
+            future_record.verify(&seal, item_hashes, &identity.user_id),
+            Err(VoucherCoreError::UnsupportedFutureFormat {
+                ref component,
+                found: 2,
+                max_supported: 1,
+            }) if component == "storage_integrity"
         ));
     }
 }

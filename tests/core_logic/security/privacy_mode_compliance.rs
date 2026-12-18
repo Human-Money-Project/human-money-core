@@ -20,9 +20,15 @@ mod tests {
         let sig_bytes =
             decode_bs58_fixed::<64>(sig_b58, "sender_identity_signature").expect("valid sig bs58");
         let t_id_raw = decode_bs58_fixed::<32>(&tx.t_id, "t_id").expect("valid t_id bs58");
-        expected_pk
-            .verify_strict(&t_id_raw, &Signature::from_bytes(&sig_bytes))
-            .expect("sender_identity_signature must cryptographically verify over decoded t_id");
+        assert!(
+            human_money_core::services::crypto::verify_ed25519_domain(
+                expected_pk,
+                human_money_core::services::crypto::SIG_DOMAIN_TX_SENDER,
+                &t_id_raw,
+                &Signature::from_bytes(&sig_bytes),
+            ),
+            "sender_identity_signature must cryptographically verify over decoded t_id under SIG_DOMAIN_TX_SENDER"
+        );
     }
 
     #[test]
@@ -87,7 +93,7 @@ mod tests {
 
         // 4. Try to use privacy mode (Must Fail)
         let request_private = MultiTransferRequest {
-            recipient_id: bob.identity.user_id.clone(),
+            recipient_id: alice.identity.user_id.clone(),
             sources: vec![SourceTransfer {
                 local_instance_id: bob_local_id.clone(),
                 amount_to_send: "100".to_string(),

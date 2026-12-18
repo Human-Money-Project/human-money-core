@@ -5,9 +5,11 @@ use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 use human_money_core::models::conflict::{ProofOfDoubleSpend, ResolutionEndorsement, TrustStatus};
 use human_money_core::models::l2_intent::L2SendIntent;
+#[cfg(not(target_arch = "wasm32"))]
 use human_money_core::models::layer2_api::{
     AnchorManifest, L2ProcessingOutcome, SyncLockBatchResponse,
 };
+#[cfg(not(target_arch = "wasm32"))]
 use human_money_core::services::l2_gateway;
 use human_money_core::wallet::ProofOfDoubleSpendSummary;
 use serde::Serialize;
@@ -241,6 +243,7 @@ struct StatusQueryOutput {
     targets: Vec<String>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Serialize)]
 struct SyncOutput {
     local_instance_id: String,
@@ -357,9 +360,6 @@ fn show_conflict(ctx: &CliContext, profile: &str, proof_id: &str) -> Result<()> 
     ctx.output(&proof, |p| {
         println!("Proof of Double-Spend: {}", p.proof_id);
         println!("  Offender ID: {}", p.offender_id);
-        if let Some(ref s) = p.suspected_identity {
-            println!("  Suspected Identity: {s}");
-        }
         println!("  Fork Point Prev Hash: {}", p.fork_point_prev_hash);
         println!("  Report Timestamp: {}", p.report_timestamp);
         println!("  Reporter ID: {}", p.reporter_id);
@@ -915,88 +915,91 @@ fn sync_l2(ctx: &CliContext, profile: &str, local_id: &str) -> Result<()> {
     let intent = app
         .prepare_l2_send_intent(local_id, l2_gateway::DEFAULT_LOCK_POW_BASE_BITS, Some(&pwd))
         .with_context(|| format!("Failed to prepare Sync Lock intent for '{local_id}'"))?;
-    let reqs = app.build_intent_committee_requests(local_id, &nonce, &HashMap::new(), true)?;
+    let waves = app.build_intent_committee_request_chunks(
+        local_id,
+        &nonce,
+        &HashMap::new(),
+        true,
+        l2_gateway::DEFAULT_LOCK_POW_BASE_BITS,
+    )?;
+    if waves.is_empty() {
+        return Ok(());
+    }
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     const MAX_L2_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
     let mut collected = Vec::new();
-    let mut competing = None;
+    let mut competing = Vec::new();
     let mut server_errors = Vec::new();
-    for (srv, batch_req) in reqs {
-        let (clean_base, pinned) = match validate_and_pin_cli_sync_url(&srv.write_url) {
-            Ok(v) => v,
-            Err(e) => {
-                server_errors.push(format!("{}: {e:#}", srv.write_url));
-                continue;
-            }
-        };
-        let mut client_builder = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(std::time::Duration::from_secs(30));
-        #[cfg(target_os = "android")]
-        {
-            let roots: Vec<reqwest::Certificate> = webpki_root_certs::TLS_SERVER_ROOT_CERTS
-                .iter()
-                .filter_map(|c| reqwest::Certificate::from_der(c.as_ref()).ok())
-                .collect();
-            client_builder = client_builder.tls_certs_only(roots);
-        }
-        if let Some((host, addr)) = pinned {
-            client_builder = client_builder.resolve(&host, addr);
-        }
-        let client = match client_builder.build() {
-            Ok(c) => c,
-            Err(e) => {
-                server_errors.push(format!("{}: {e:#}", srv.write_url));
-                continue;
-            }
-        };
-        let url = format!("{clean_base}?lock");
-        let resp_res: anyhow::Result<SyncLockBatchResponse> = rt.block_on(async {
-            let mut r = client.post(&url).json(&batch_req).send().await?;
-            let status = r.status();
-            if let Some(len) = r.content_length()
-                && len > MAX_L2_RESPONSE_BYTES as u64
+    for wave_reqs in waves {
+        for (srv, batch_req) in wave_reqs {
+            let (clean_base, pinned) = match validate_and_pin_cli_sync_url(&srv.write_url) {
+                Ok(v) => v,
+                Err(e) => {
+                    server_errors.push(format!("{}: {e:#}", srv.write_url));
+                    continue;
+                }
+            };
+            let mut client_builder = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(30));
+            #[cfg(target_os = "android")]
             {
-                bail!("Server {} response exceeds max size ({} bytes)", url, len);
+                let roots: Vec<reqwest::Certificate> = webpki_root_certs::TLS_SERVER_ROOT_CERTS
+                    .iter()
+                    .filter_map(|c| reqwest::Certificate::from_der(c.as_ref()).ok())
+                    .collect();
+                client_builder = client_builder.tls_certs_only(roots);
             }
-            let mut body = Vec::new();
-            while let Some(chunk) = r.chunk().await? {
-                if body.len().saturating_add(chunk.len()) > MAX_L2_RESPONSE_BYTES {
-                    bail!(
-                        "Server {} response body exceeds {} bytes",
-                        url,
-                        MAX_L2_RESPONSE_BYTES
-                    );
+            if let Some((host, addr)) = pinned {
+                client_builder = client_builder.resolve(&host, addr);
+            }
+            let client = match client_builder.build() {
+                Ok(c) => c,
+                Err(e) => {
+                    server_errors.push(format!("{}: {e:#}", srv.write_url));
+                    continue;
                 }
-                body.extend_from_slice(&chunk);
-            }
-            if !status.is_success() {
-                let text = String::from_utf8_lossy(&body);
-                bail!("Server {} returned HTTP {}: {}", url, status, text);
-            }
-            Ok(serde_json::from_slice(&body)?)
-        });
-        match resp_res {
-            Ok(resp) => {
-                collected.extend(resp.receipts);
-                if let Some(c) = resp.conflict {
-                    collected.push(c.receipt);
-                    if let Ok(entry) =
-                        human_money_core::humoco_proto::LockEntry::from_wire_hex(&c.competing_entry)
-                    {
-                        competing = Some(entry);
+            };
+            let url = format!("{clean_base}?lock");
+            let resp_res: anyhow::Result<SyncLockBatchResponse> = rt.block_on(async {
+                let mut r = client.post(&url).json(&batch_req).send().await?;
+                let status = r.status();
+                if let Some(len) = r.content_length()
+                    && len > MAX_L2_RESPONSE_BYTES as u64
+                {
+                    bail!("Server {} response exceeds max size ({} bytes)", url, len);
+                }
+                let mut body = Vec::new();
+                while let Some(chunk) = r.chunk().await? {
+                    if body.len().saturating_add(chunk.len()) > MAX_L2_RESPONSE_BYTES {
+                        bail!(
+                            "Server {} response body exceeds {} bytes",
+                            url,
+                            MAX_L2_RESPONSE_BYTES
+                        );
                     }
+                    body.extend_from_slice(&chunk);
                 }
-            }
-            Err(e) => {
-                server_errors.push(format!("{url}: {e:#}"));
+                if !status.is_success() {
+                    let text = String::from_utf8_lossy(&body);
+                    bail!("Server {} returned HTTP {}: {}", url, status, text);
+                }
+                Ok(serde_json::from_slice(&body)?)
+            });
+            match resp_res {
+                Ok(resp) => {
+                    collect_batch_response_receipts(resp, &mut collected, &mut competing);
+                }
+                Err(e) => {
+                    server_errors.push(format!("{url}: {e:#}"));
+                }
             }
         }
     }
-    if collected.is_empty() && competing.is_none() && !server_errors.is_empty() {
+    if collected.is_empty() && competing.is_empty() && !server_errors.is_empty() {
         bail!(
             "All L2 servers failed during sync: {}",
             server_errors.join("; ")
@@ -1008,7 +1011,7 @@ fn sync_l2(ctx: &CliContext, profile: &str, local_id: &str) -> Result<()> {
         local_id,
         &nonce,
         &collected,
-        competing.as_ref(),
+        &competing,
         l2_gateway::DEFAULT_LOCK_POW_BASE_BITS,
         now_ms,
         Some(&pwd),
@@ -1039,16 +1042,21 @@ fn sync_l2(ctx: &CliContext, profile: &str, local_id: &str) -> Result<()> {
                 let target_entry = intent.entries.last().ok_or_else(|| {
                     anyhow::anyhow!("L2SendIntent for '{}' has no entries", local_id)
                 })?;
+                let target_eh = target_entry.entry_hash().map_err(|e| anyhow::anyhow!(e))?;
                 l2_gateway::evaluate_bundle_checkout(
                     &v,
                     &intent.manifest,
                     &target_entry.slot,
                     &target_entry.child_lock,
+                    &target_eh,
                     &nonce,
                     &collected,
-                    "",
-                    &trusted,
-                    &[],
+                    l2_gateway::CheckoutTrustPolicy {
+                        merchant_id: "",
+                        base_trusted_keys: &trusted,
+                        independently_pinned_creator_keys: &[],
+                        trusted_guarantor_ids: &[],
+                    },
                 )
             } else {
                 L2ProcessingOutcome::Yellow {
@@ -1069,4 +1077,87 @@ fn sync_l2(ctx: &CliContext, profile: &str, local_id: &str) -> Result<()> {
         )
     })?;
     Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn collect_batch_response_receipts(
+    resp: SyncLockBatchResponse,
+    collected: &mut Vec<human_money_core::models::layer2_api::LockReceipt>,
+    competing: &mut Vec<human_money_core::humoco_proto::LockEntry>,
+) {
+    collected.extend(
+        resp.receipts
+            .into_iter()
+            .filter(|r| r.kind == human_money_core::humoco_proto::LockReceiptKind::FirstWrite),
+    );
+    if let Some(c) = resp.conflict
+        && c.receipt.kind == human_money_core::humoco_proto::LockReceiptKind::ConflictSeen
+        && let Ok(entry) =
+            human_money_core::humoco_proto::LockEntry::from_wire_hex(&c.competing_entry)
+        && entry.slot == c.receipt.slot
+        && entry.child_lock == c.receipt.child_lock
+        && entry.entry_hash().ok() == Some(c.receipt.entry_hash)
+    {
+        collected.push(c.receipt);
+        competing.push(entry);
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::collect_batch_response_receipts;
+    use ed25519_dalek::{Signer, SigningKey};
+    use human_money_core::humoco_proto::{LockEntry, LockReceipt, LockReceiptKind, derive_bucket};
+    use human_money_core::models::layer2_api::{SyncLockBatchResponse, SyncLockConflict};
+
+    #[test]
+    fn collect_batch_response_receipts_drops_healed_ancestor_conflict_and_unparseable_competing_entry()
+     {
+        let sk = SigningKey::from_bytes(&[7; 32]);
+        let lp = sk.verifying_key().to_bytes();
+        let anchor_id = [0x11; 32];
+        let bucket = derive_bucket(&anchor_id, &lp);
+        let slot = [0x22; 32];
+        let mut fw = LockReceipt {
+            kind: LockReceiptKind::FirstWrite,
+            lock_pub: lp,
+            bucket,
+            slot,
+            child_lock: [0x33; 32],
+            entry_hash: [0x44; 32],
+            retain_until_quarter: 8159,
+            manifest_revision: 1,
+            write_seq: 1,
+            bucket_head: [0x55; 32],
+            recipient_nonce: [0x66; 32],
+            sig: [0; 64],
+        };
+        fw.sig = sk.sign(&fw.digest()).to_bytes();
+        let mut spoofed_cs = fw.clone();
+        spoofed_cs.kind = LockReceiptKind::ConflictSeen;
+        spoofed_cs.sig = sk.sign(&spoofed_cs.digest()).to_bytes();
+
+        let bad_resp = SyncLockBatchResponse {
+            status: "conflict".into(),
+            bucket,
+            retain_until_quarter: 8159,
+            receipts: vec![fw.clone(), spoofed_cs.clone()],
+            conflict: Some(SyncLockConflict {
+                entry_index: 0,
+                slot,
+                receipt: spoofed_cs,
+                competing_entry: "not-valid-hex".into(),
+            }),
+        };
+        let mut collected = Vec::new();
+        let mut competing: Vec<LockEntry> = Vec::new();
+        collect_batch_response_receipts(bad_resp, &mut collected, &mut competing);
+        assert_eq!(
+            collected.len(),
+            1,
+            "must keep only FirstWrite from receipts and drop unparseable conflict: {collected:?}"
+        );
+        assert_eq!(collected[0].kind, LockReceiptKind::FirstWrite);
+        assert!(competing.is_empty());
+    }
 }

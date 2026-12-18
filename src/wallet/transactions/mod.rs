@@ -23,6 +23,7 @@ pub(super) use crate::wallet::{format_bff_name, types};
 mod bundle_outbound;
 mod claims;
 mod conflicts;
+pub(in crate::wallet) use conflicts::quarantine_pair_key;
 mod ingress;
 mod signatures;
 mod transfer;
@@ -70,15 +71,11 @@ pub(super) fn sanitize_display_name(raw: Option<String>) -> Option<String> {
 /// transaction's `prev_hash`.
 ///
 /// Delegates to the canonical implementation in `crate::services::crypto`.
-pub(super) fn derive_deterministic_change_key(
+pub(crate) fn derive_deterministic_change_key(
     identity: &UserIdentity,
     prev_hash: &str,
 ) -> Result<crate::services::crypto::EphemeralKey, VoucherCoreError> {
-    crate::services::crypto::derive_deterministic_change_key(
-        &identity.signing_key,
-        &identity.user_id,
-        prev_hash,
-    )
+    crate::services::crypto::derive_deterministic_change_key(&identity.signing_key, prev_hash)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

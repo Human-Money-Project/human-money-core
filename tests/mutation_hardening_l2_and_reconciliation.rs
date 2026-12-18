@@ -24,9 +24,7 @@ use human_money_core::services::l2_gateway::{build_hop_lock_entry, sign_root_mig
 use human_money_core::test_utils::{self, ACTORS, REGULAR_TEST_STANDARD};
 use human_money_core::wallet::instance::VoucherStatus;
 use human_money_core::wallet::types::{MultiTransferRequest, SourceTransfer};
-use humoco_proto::{
-    AnchorAuthority, NominatedBy, ServerEntry, derive_bucket, derive_slot, encode_quarter,
-};
+use humoco_proto::{AnchorAuthority, NominatedBy, derive_bucket, derive_slot, encode_quarter};
 
 struct TestPoSFixture {
     sender: AppService,
@@ -56,8 +54,9 @@ impl TestPoSFixture {
                     bucket: derive_bucket(&ctx.anchor_id, &lp),
                     slot: ctx.target_slot,
                     child_lock: ctx.target_child_lock,
-                    entry_hash: [0x55; 32],
+                    entry_hash: ctx.target_entry_hash,
                     retain_until_quarter: ctx.manifest.retain_until_quarter,
+                    manifest_revision: ctx.manifest.revision,
                     write_seq: 1,
                     bucket_head: [0x66; 32],
                     recipient_nonce: ctx.recipient_nonce,
@@ -105,32 +104,32 @@ fn setup_pos_fixture(dir: &Path) -> TestPoSFixture {
         revision: 1,
         threshold: 2,
         servers: vec![
-            ServerEntry {
-                write_url: "https://s1.example/sync.php".into(),
-                read_url: "https://s1.example/locks".into(),
-                admin_pub: keys[0].verifying_key().to_bytes(),
-                lock_pub: keys[0].verifying_key().to_bytes(),
-                nominated_by: NominatedBy::Creator,
-            },
-            ServerEntry {
-                write_url: "https://s2.example/sync.php".into(),
-                read_url: "https://s2.example/locks".into(),
-                admin_pub: keys[1].verifying_key().to_bytes(),
-                lock_pub: keys[1].verifying_key().to_bytes(),
-                nominated_by: NominatedBy::Guarantor(0),
-            },
-            ServerEntry {
-                write_url: "https://s3.example/sync.php".into(),
-                read_url: "https://s3.example/locks".into(),
-                admin_pub: keys[2].verifying_key().to_bytes(),
-                lock_pub: keys[2].verifying_key().to_bytes(),
-                nominated_by: NominatedBy::Guarantor(0),
-            },
+            human_money_core::test_utils::signed_server_entry(
+                "https://s1.example/sync.php",
+                "https://s1.example/locks",
+                &keys[0],
+                keys[0].verifying_key().to_bytes(),
+                NominatedBy::Creator,
+            ),
+            human_money_core::test_utils::signed_server_entry(
+                "https://s2.example/sync.php",
+                "https://s2.example/locks",
+                &keys[1],
+                keys[1].verifying_key().to_bytes(),
+                NominatedBy::Cosigner(0),
+            ),
+            human_money_core::test_utils::signed_server_entry(
+                "https://s3.example/sync.php",
+                "https://s3.example/locks",
+                &keys[2],
+                keys[2].verifying_key().to_bytes(),
+                NominatedBy::Cosigner(0),
+            ),
         ],
         successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
-            guarantor_mig_pubs: vec![g_mig_sk.verifying_key().to_bytes()],
+            cosigner_mig_pubs: vec![g_mig_sk.verifying_key().to_bytes()],
         },
         migration_chain: vec![],
         issued_at_ms: 1_760_000_000_000,
@@ -145,6 +144,7 @@ fn setup_pos_fixture(dir: &Path) -> TestPoSFixture {
                 retain_until_quarter: retain_q,
                 issued_at: 1_760_000_000,
                 lock_pub: sk.verifying_key().to_bytes(),
+                bound_root_slot: None,
                 sig: [0; 64],
             };
             t.sig = sk.sign(&t.digest()).to_bytes();
@@ -178,6 +178,28 @@ fn setup_pos_fixture(dir: &Path) -> TestPoSFixture {
             },
             Some(sender_pw),
         )
+        .unwrap();
+    let gsig = test_utils::create_guarantor_signature_with_time(
+        &voucher,
+        &ACTORS.male_guarantor.identity,
+        "Martin",
+        "guarantor",
+        "1",
+        &voucher.creation_date,
+    );
+    let detached = human_money_core::models::signature::DetachedSignature::new(gsig);
+    let gwallet = test_utils::setup_in_memory_wallet(&ACTORS.male_guarantor.identity);
+    let gsig_bytes = gwallet
+        .create_detached_signature_response(
+            &ACTORS.male_guarantor.identity,
+            &voucher,
+            detached,
+            None,
+            human_money_core::ContainerConfig::Cleartext,
+        )
+        .unwrap();
+    sender
+        .process_and_attach_signature(&gsig_bytes, &standards, None, Some(sender_pw))
         .unwrap();
 
     let init = &voucher.transactions[0];
@@ -426,6 +448,7 @@ fn test_complete_checkout_purchase_oversized_bundle_boundary() {
         &[],
         &trusted,
         &[],
+        std::slice::from_ref(&ACTORS.male_guarantor.identity.user_id),
         &pos.standards,
         pos.now,
         Some(pos.receiver_pw),
@@ -468,6 +491,7 @@ fn test_complete_checkout_purchase_authority_mismatch_network_or_committee() {
         &bad_receipts,
         &trusted,
         &[],
+        std::slice::from_ref(&ACTORS.male_guarantor.identity.user_id),
         &pos.standards,
         pos.now + 100,
         Some(pos.receiver_pw),
@@ -508,6 +532,7 @@ fn test_complete_checkout_purchase_fails_closed_on_conflicts_or_warnings() {
         child_lock: [0xEE; 32],
         entry_hash: [0xEE; 32],
         retain_until_quarter: ctx.manifest.retain_until_quarter,
+        manifest_revision: ctx.manifest.revision,
         write_seq: 2,
         bucket_head: [0x99; 32],
         recipient_nonce: ctx.recipient_nonce,
@@ -526,6 +551,7 @@ fn test_complete_checkout_purchase_fails_closed_on_conflicts_or_warnings() {
         &conf_receipts,
         &trusted,
         &[],
+        std::slice::from_ref(&ACTORS.male_guarantor.identity.user_id),
         &pos.standards,
         pos.now + 100,
         Some(pos.receiver_pw),
@@ -552,6 +578,7 @@ fn test_complete_checkout_purchase_fails_closed_on_conflicts_or_warnings() {
             &honest_receipts,
             &trusted,
             &[],
+            std::slice::from_ref(&ACTORS.male_guarantor.identity.user_id),
             &pos.standards,
             pos.now + 110,
             Some(pos.receiver_pw),
@@ -583,6 +610,7 @@ fn test_complete_intent_reconciliation_invalid_proof_before_root_valid_until_rol
         child_lock: entry.child_lock,
         entry_hash: entry.entry_hash().unwrap(),
         retain_until_quarter: intent.manifest.retain_until_quarter,
+        manifest_revision: intent.manifest.revision,
         write_seq: 1,
         bucket_head: [0x11; 32],
         recipient_nonce: [0xAA; 32],
@@ -592,7 +620,7 @@ fn test_complete_intent_reconciliation_invalid_proof_before_root_valid_until_rol
         &local_id,
         &[0xAA; 32],
         &[bad_receipt],
-        None,
+        &[],
         0,
         pos.now + 30_000,
         Some(pos.sender_pw),
@@ -660,6 +688,38 @@ fn test_complete_intent_reconciliation_conflict_quarantines_only_matching_tx_id(
 
     let intent = pos.sender.pending_l2_send_intent(&local_id).unwrap();
     let entry = intent.entries.last().unwrap();
+    let change_id = intent.created_change_local_id.as_ref().unwrap();
+    let mut base_v = pos
+        .sender
+        .with_wallet(|w| w.voucher_store.vouchers[change_id].voucher.clone())
+        .unwrap();
+    base_v.transactions.truncate(1);
+    let holder_key = test_utils::derive_holder_key(&base_v, &ACTORS.alice.identity.signing_key);
+    let (comp_v, _) = base_v
+        .create_transaction(
+            &REGULAR_TEST_STANDARD.0,
+            &ACTORS.alice.identity.user_id,
+            &ACTORS.alice.identity.signing_key,
+            &holder_key,
+            &ACTORS.charlie.user_id,
+            "20",
+            Some(false),
+        )
+        .unwrap();
+    let mut causal = std::collections::BTreeMap::new();
+    let out_proof =
+        human_money_core::services::l2_causality::create_output_proof(&comp_v, &holder_key)
+            .unwrap();
+    causal.insert(comp_v.transactions[1].t_id.clone(), out_proof);
+    let competing_entry = human_money_core::services::l2_gateway::build_voucher_lock_batch(
+        &comp_v, 1, &causal, None, 0,
+    )
+    .unwrap()
+    .into_iter()
+    .next()
+    .unwrap();
+    assert_eq!(competing_entry.slot, entry.slot);
+
     let nonce = [0xCD; 32];
     let lp = pos.keys[1].verifying_key().to_bytes();
     let mut cr = LockReceipt {
@@ -667,9 +727,10 @@ fn test_complete_intent_reconciliation_conflict_quarantines_only_matching_tx_id(
         lock_pub: lp,
         bucket: derive_bucket(&intent.anchor_id, &lp),
         slot: entry.slot,
-        child_lock: [0xAB; 32],
-        entry_hash: [0xCD; 32],
+        child_lock: competing_entry.child_lock,
+        entry_hash: competing_entry.entry_hash().unwrap(),
         retain_until_quarter: intent.manifest.retain_until_quarter,
+        manifest_revision: intent.manifest.revision,
         write_seq: 1,
         bucket_head: [0x11; 32],
         recipient_nonce: nonce,
@@ -682,7 +743,7 @@ fn test_complete_intent_reconciliation_conflict_quarantines_only_matching_tx_id(
             &local_id,
             &nonce,
             &[cr],
-            None,
+            std::slice::from_ref(&competing_entry),
             0,
             pos.now + 31_000,
             Some(pos.sender_pw),

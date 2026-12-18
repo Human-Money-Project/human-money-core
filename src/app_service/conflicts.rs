@@ -150,8 +150,9 @@ impl AppService {
         F: Fn(&str) -> bool,
     {
         self.require_access_mode(AccessMode::ReceiveOnly, password)?;
-        self.with_transactional_mut(password, |temp_wallet, _, _, _| {
-            match temp_wallet.import_proof_with_priority(proof, &is_trusted) {
+        self.with_transactional_mut(password, |temp_wallet, identity, _, _| {
+            match temp_wallet.import_proof_with_priority_and_identity(proof, &is_trusted, identity)
+            {
                 Ok(outcome) => TransactionOutcome::Commit(outcome),
                 Err(e) => TransactionOutcome::Rollback(e),
             }
@@ -193,8 +194,9 @@ impl AppService {
         self.require_access_mode(AccessMode::ReceiveOnly, password)?;
         let proof = {
             if let AppState::Unlocked { identity, .. } = &self.state {
-                let container: crate::models::secure_container::SecureContainer =
-                    serde_json::from_slice(container_bytes).map_err(Error::from)?;
+                let container = crate::models::secure_container::SecureContainer::from_json_bytes(
+                    container_bytes,
+                )?;
 
                 if container.c != crate::models::secure_container::PayloadType::ProofOfDoubleSpend {
                     return Err(Error::App(
@@ -207,6 +209,17 @@ impl AppService {
 
                 // Wallet identity is required to open the container
                 let decrypted_payload = container.open(Some(identity), None)?;
+                if decrypted_payload.len()
+                    > crate::services::bundle_processor::MAX_DECRYPTED_BUNDLE_BYTES
+                {
+                    return Err(Error::Validation(
+                        crate::error::ValidationError::InvalidTransaction(format!(
+                            "Decrypted proof container exceeds maximum allowed size ({} > {} bytes)",
+                            decrypted_payload.len(),
+                            crate::services::bundle_processor::MAX_DECRYPTED_BUNDLE_BYTES
+                        )),
+                    ));
+                }
 
                 let parsed_proof: ProofOfDoubleSpend =
                     serde_json::from_slice(&decrypted_payload).map_err(Error::from)?;
@@ -233,8 +246,14 @@ impl AppService {
     /// or an error if the process fails.
     pub fn run_storage_cleanup(&mut self, password: Option<&str>) -> Result<CleanupReport, Error> {
         self.require_access_mode(AccessMode::ReceiveOnly, password)?;
-        self.with_transactional_mut(password, |wallet, _, _, _| {
-            match wallet.run_storage_cleanup(None, super::DEFAULT_ARCHIVE_GRACE_PERIOD_YEARS) {
+        crate::app_service::orchestrator::TransactionOrchestrator::execute_with_policy_and_budget(
+            self,
+            password,
+            ReloadPolicy::IfGenerationMismatch,
+            crate::storage::wallet_transaction::BudgetMode::Shrinking,
+            |wallet, _, _, _| match wallet
+                .run_storage_cleanup(None, super::DEFAULT_ARCHIVE_GRACE_PERIOD_YEARS)
+            {
                 Ok(report) => {
                     if report.expired_fingerprints_removed > 0
                         || report.limit_based_fingerprints_removed > 0
@@ -246,8 +265,8 @@ impl AppService {
                     }
                 }
                 Err(e) => TransactionOutcome::Rollback(e),
-            }
-        })
+            },
+        )
     }
 
     /// Finds the associated double-spend conflict proof ID for a voucher using cascading match strategies.
@@ -269,6 +288,41 @@ impl AppService {
         pow_base_bits: u32,
         known_head_receipts: &HashMap<LockPubKey, LockReceipt>,
     ) -> Result<Vec<u8>, Error> {
+        let waves = self.generate_l2_batch_request_chunks(
+            local_instance_id,
+            recipient_nonce,
+            pow_base_bits,
+            known_head_receipts,
+        )?;
+        if waves.len() > 1 {
+            return Err(Error::Validation(
+                crate::error::ValidationError::SecurityViolation(
+                    "lock batch exceeds MAX_SYNC_LOCK_ENTRIES_PER_REQUEST (64); chunk via generate_l2_batch_request_chunks"
+                        .into(),
+                ),
+            ));
+        }
+        let reqs = waves.into_iter().next().unwrap_or_default();
+        serde_json::to_vec(&reqs).map_err(Error::from)
+    }
+
+    /// Generates chunked (`<= 64`-entry) serialized `Vec<Vec<(ServerEntry, SyncLockBatchRequest)>>`
+    /// waves covering all unconfirmed hops for arbitrarily deep chains.
+    pub fn generate_l2_batch_request_chunks(
+        &self,
+        local_instance_id: &str,
+        recipient_nonce: &[u8; 32],
+        pow_base_bits: u32,
+        known_head_receipts: &HashMap<LockPubKey, LockReceipt>,
+    ) -> Result<
+        Vec<
+            Vec<(
+                humoco_proto::ServerEntry,
+                crate::models::layer2_api::SyncLockBatchRequest,
+            )>,
+        >,
+        Error,
+    > {
         let (wallet, _identity) = match &self.state {
             AppState::Unlocked {
                 wallet, identity, ..
@@ -293,12 +347,18 @@ impl AppService {
                     "missing AnchorManifest for voucher".into(),
                 ))
             })?;
-        let tickets = wallet
+        let stored_tickets = wallet
             .profile
             .l2_genesis_tickets
             .get(&anchor_hex)
             .map(|v| v.as_slice())
             .unwrap_or(&[]);
+        let tickets = l2_gateway::filter_valid_genesis_tickets_for_voucher(
+            stored_tickets,
+            &instance.voucher,
+            &anchor_id,
+            manifest,
+        );
         let root = instance
             .voucher
             .transactions
@@ -312,33 +372,32 @@ impl AppService {
             .unwrap_or(&[]);
         let first_unconfirmed =
             l2_gateway::first_unconfirmed_hop_index(&instance.voucher, manifest, qcs)?;
-        let root_mig_sig = if first_unconfirmed == 0 {
-            wallet
-                .profile
-                .l2_root_mig_sigs
-                .get(&root.t_id)
-                .map(|h| humoco_proto::types::decode_hex_fixed::<64>(h))
-                .transpose()
-                .map_err(|e| Error::Crypto(e.into()))?
-        } else {
-            None
-        };
-        let entries = l2_gateway::build_voucher_lock_batch(
+        let root_mig_sig = wallet
+            .profile
+            .l2_root_mig_sigs
+            .get(&root.t_id)
+            .map(|h| humoco_proto::types::decode_hex_fixed::<64>(h))
+            .transpose()
+            .map_err(|e| Error::Crypto(e.into()))?;
+        let entries = l2_gateway::build_voucher_lock_batch_prefer_hop0(
             &instance.voucher,
             first_unconfirmed,
             &wallet.profile.l2_causal_outputs,
             root_mig_sig,
             pow_base_bits,
         )?;
-        let reqs = l2_gateway::build_committee_batch_requests(
+        l2_gateway::build_per_server_chunked_batch_requests(
             &anchor_id,
             manifest,
-            tickets,
+            &tickets,
             &entries,
             recipient_nonce,
             known_head_receipts,
-        )?;
-        serde_json::to_vec(&reqs).map_err(Error::from)
+            qcs,
+            &[],
+            false,
+            0,
+        )
     }
 
     /// Computes relative static read URLs (`<read_url>/<YYYY-QN>/<bucket>/<file_S>.lock`)
@@ -368,12 +427,14 @@ impl AppService {
         pow_base_bits: u32,
         password: Option<&str>,
     ) -> Result<VoucherReconciliationResult, Error> {
+        // DESIGN INTENT (not a vulnerability): ReceiveOnly PIN sessions intentionally run background L2 reconciliation
+        // on login; ObservedSlotState is built exclusively by the trusted host process, never untrusted remote/UI input.
         self.require_access_mode(AccessMode::ReceiveOnly, password)?;
         let local_id = local_instance_id.to_string();
         TransactionOrchestrator::execute_with_policy(
             self,
             password,
-            ReloadPolicy::ReconcileReload,
+            ReloadPolicy::VoucherReconcile,
             move |temp_wallet, identity, _storage, _auth| match temp_wallet.reconcile_voucher_state(
                 identity,
                 &local_id,
@@ -402,7 +463,7 @@ impl AppService {
         TransactionOrchestrator::execute_with_policy(
             self,
             password,
-            ReloadPolicy::ReconcileReload,
+            ReloadPolicy::VoucherReconcile,
             move |temp_wallet, identity, _storage, _auth| match temp_wallet
                 .reconcile_voucher_hop_entry(
                     identity,
@@ -540,5 +601,75 @@ mod tests {
         assert!(!quarantined.can_release_goods_automatically);
         assert!(!quarantined.is_goods_release_authorized);
         assert!(!quarantined.requires_merchant_approval);
+    }
+
+    #[test]
+    fn import_proof_from_container_rejects_bad_schema_version_and_oversized_plaintext() {
+        use crate::{ContainerConfig, PayloadType, SecureContainer};
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let (alice, _) = crate::test_utils::setup_service_with_profile(
+            dir_a.path(),
+            &crate::test_utils::ACTORS.alice,
+            "Alice",
+            "pw",
+        );
+        let (mut bob, _) = crate::test_utils::setup_service_with_profile(
+            dir_b.path(),
+            &crate::test_utils::ACTORS.bob,
+            "Bob",
+            "pw",
+        );
+        let bob_id = bob.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+        let alice_identity = alice.get_identity().unwrap();
+
+        let valid_container = SecureContainer::seal(
+            alice_identity,
+            &ContainerConfig::TargetDid(bob_id.clone(), crate::PrivacyMode::TrialDecryption),
+            b"{}",
+            PayloadType::ProofOfDoubleSpend,
+        )
+        .unwrap();
+        let mut val_zero = serde_json::to_value(&valid_container).unwrap();
+        val_zero["schema_version"] = serde_json::json!(0);
+        let err_zero = bob
+            .import_proof_from_container(&serde_json::to_vec(&val_zero).unwrap(), Some("pw"))
+            .unwrap_err();
+        assert!(
+            matches!(err_zero, Error::InvalidPayload(ref m) if m.contains("schema_version 0")),
+            "import_proof_from_container must reject schema_version 0 via InvalidPayload, got: {err_zero:?}"
+        );
+
+        let mut val_future = serde_json::to_value(&valid_container).unwrap();
+        val_future["schema_version"] = serde_json::json!(2);
+        let err_future = bob
+            .import_proof_from_container(&serde_json::to_vec(&val_future).unwrap(), Some("pw"))
+            .unwrap_err();
+        assert!(
+            matches!(err_future, Error::UnsupportedFutureFormat { .. }),
+            "import_proof_from_container must reject schema_version 2 via UnsupportedFutureFormat, got: {err_future:?}"
+        );
+
+        let oversized_plain =
+            vec![b' '; crate::services::bundle_processor::MAX_DECRYPTED_BUNDLE_BYTES + 64];
+        let oversized_container = SecureContainer::seal(
+            alice_identity,
+            &ContainerConfig::TargetDid(bob_id, crate::PrivacyMode::TrialDecryption),
+            &oversized_plain,
+            PayloadType::ProofOfDoubleSpend,
+        )
+        .unwrap();
+        let oversized_bytes = serde_json::to_vec(&oversized_container).unwrap();
+        assert!(oversized_bytes.len() <= crate::services::bundle_processor::MAX_CONTAINER_BYTES);
+        let size_err = bob
+            .import_proof_from_container(&oversized_bytes, Some("pw"))
+            .unwrap_err();
+        assert!(
+            matches!(
+                size_err,
+                Error::Validation(crate::error::ValidationError::InvalidTransaction(_))
+            ),
+            "oversized decrypted proof payload must fail InvalidTransaction before JSON parse, got: {size_err:?}"
+        );
     }
 }

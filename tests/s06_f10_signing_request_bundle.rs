@@ -10,7 +10,7 @@ use human_money_core::Error;
 use human_money_core::app_service::AppService;
 use human_money_core::error::ValidationError;
 use human_money_core::humoco_proto::{
-    AnchorAuthority, AnchorManifest, NominatedBy, ServerEntry, encode_quarter,
+    AnchorAuthority, AnchorManifest, NominatedBy, encode_quarter,
 };
 use human_money_core::models::profile::PublicProfile;
 use human_money_core::models::secure_container::{
@@ -36,25 +36,25 @@ fn make_manifest(seed_base: u8, url_tag: &str) -> (AnchorManifest, [u8; 32], Str
         revision: 1,
         threshold: 2,
         servers: vec![
-            ServerEntry {
-                write_url: format!("https://{}-a.example/sync.php", url_tag),
-                read_url: format!("https://{}-a.example/d", url_tag),
-                admin_pub: s1_sk.verifying_key().to_bytes(),
-                lock_pub: s1_sk.verifying_key().to_bytes(),
-                nominated_by: NominatedBy::Creator,
-            },
-            ServerEntry {
-                write_url: format!("https://{}-b.example/sync.php", url_tag),
-                read_url: format!("https://{}-b.example/d", url_tag),
-                admin_pub: s2_sk.verifying_key().to_bytes(),
-                lock_pub: s2_sk.verifying_key().to_bytes(),
-                nominated_by: NominatedBy::Guarantor(0),
-            },
+            human_money_core::test_utils::signed_server_entry(
+                format!("https://{}-a.example/sync.php", url_tag),
+                format!("https://{}-a.example/d", url_tag),
+                &s1_sk,
+                s1_sk.verifying_key().to_bytes(),
+                NominatedBy::Creator,
+            ),
+            human_money_core::test_utils::signed_server_entry(
+                format!("https://{}-b.example/sync.php", url_tag),
+                format!("https://{}-b.example/d", url_tag),
+                &s2_sk,
+                s2_sk.verifying_key().to_bytes(),
+                NominatedBy::Cosigner(0),
+            ),
         ],
         successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub,
-            guarantor_mig_pubs: vec![guar_mig_sk.verifying_key().to_bytes()],
+            cosigner_mig_pubs: vec![guar_mig_sk.verifying_key().to_bytes()],
         },
         migration_chain: vec![],
         issued_at_ms: 1_760_000_000_000,

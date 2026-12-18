@@ -61,6 +61,9 @@ pub const ANONYMOUS_ID: &str = "anonymous";
 
 pub const MAX_PATH_DEPTH: usize = 256;
 pub const CONSOLIDATION_ZONE_THRESHOLD: usize = 128;
+/// Post-expiry grace period (in days) during which full-balance `redeem` back to the voucher
+/// creator remains accepted before expiring completely.
+pub const COURTESY_REDEEM_GRACE_DAYS: i64 = 180;
 
 /// Defines the standard to which a voucher belongs.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
@@ -182,87 +185,43 @@ impl Address {
 
 /// Data for the identity trap (fraud detection).
 ///
-/// # V4 Protocol (Shared-Signature Trap / SST)
-/// A transaction stores only its *shard* of a shared Schnorr signature
-/// $\sigma = (R_{sig}, s_{sig})$ over the spend input:
+/// # V5 Protocol (Publicly Verifiable Pedersen-VRF Sigma Proof)
+/// A spend transaction stores a publicly verifiable Pedersen-VRF Sigma proof
+/// linking `E = (x + h) * G`, `C = x * G + h * B`, and `P_i = x * (G + tau_i * H_mu)`:
 ///
-/// - `trap_r` = $R_i = R_{sig} + \tau_i \cdot M_R$ (32 bytes, Base58)
-/// - `trap_s` = $s_i = s_{sig} + \tau_i \cdot m_s \pmod q$ (32 bytes, Base58)
+/// - `commitment_c` = $C$ (32 bytes, compressed point, Base58)
+/// - `trap_p` = $P_i$ (32 bytes, compressed point, Base58)
+/// - `sigma_c`, `sigma_z_x`, `sigma_z_h` = compact 96-byte Sigma proof scalars (Base58)
 ///
-/// where $\tau_i = H(\text{"HMC\_TAU\_V1"} \parallel ds\_tag \parallel t\_id)$
-/// and $(M_R, m_s)$ are masking values derived exclusively from the sender's
-/// long-term key. Before a collision each shard is information-theoretically
-/// anonymous (4 unknowns); two colliding shards reconstruct the underlying
-/// Schnorr signature and mathematically reveal the offender's `did:key`
-/// identity with EUF-CMA security (no framing possible).
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+/// where $\tau_i = H(\text{"HMC\_SST\_V5\_TAU"} \parallel ds\_tag \parallel t\_id)$.
+/// Before a collision each transaction is zero-knowledge (privacy under DDH);
+/// two colliding spends sharing `(ds_tag, E, C)` with distinct `t_id`s expose
+/// the offender's permanent `did:key` autonomously without any `VictimWitnessDisclosure`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
 #[serde(deny_unknown_fields)]
 pub struct TrapData {
     pub ds_tag: String,
-    /// The spend-specific commitment shard $R_i$ (compressed point, Base58).
-    #[serde(default)]
-    pub trap_r: String,
-    /// The spend-specific response shard $s_i$ (canonical scalar, Base58).
-    #[serde(default)]
-    pub trap_s: String,
-}
-
-/// The private trap witness handed to the payment recipient at L1.
-///
-/// Contains everything needed to verify the trap shard locally:
-/// the underlying Schnorr signature $(R_{sig}, s_{sig})$, the masking
-/// values $(M_R, m_s)$, the VRF point $K_{trap}$, and the Chaum-Pedersen
-/// DLEQ proof $(c_{dleq}, s_{dleq})$ binding $K_{trap}$ to the payer's identity.
-/// All fields are Base58-encoded 32-byte values.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
-pub struct TrapWitness {
-    /// Opening of the spent identity-bound output; private until a confirmed conflict.
-    pub input_seed: String,
-    /// The Schnorr commitment $R_{sig}$ over the spend input.
-    pub r_sig: String,
-    /// The Schnorr response $s_{sig}$ over the spend input.
-    pub s_sig: String,
-    /// The masking point $M_R$ (compressed, Base58).
-    pub m_r: String,
-    /// The masking scalar $m_s$ (canonical scalar, Base58).
-    pub m_s: String,
-    /// The VRF point $K_{trap} = x \cdot H_\mu$ (compressed point, Base58).
-    pub k_trap: String,
-    /// The Chaum-Pedersen DLEQ challenge $c_{dleq}$ (canonical scalar, Base58).
-    pub dleq_c: String,
-    /// The Chaum-Pedersen DLEQ response $s_{dleq}$ (canonical scalar, Base58).
-    pub dleq_s: String,
+    /// Pedersen commitment $C = X + h \cdot B$ (compressed canonical point, Base58, 32B raw).
+    pub commitment_c: String,
+    /// SST V5 trap evaluation point $P_i = x \cdot (G + \tau_i \cdot H_\mu)$ (compressed canonical point, Base58, 32B raw).
+    pub trap_p: String,
+    /// Sigma-proof Fiat-Shamir challenge scalar $c$ (canonical scalar, Base58, 32B raw).
+    pub sigma_c: String,
+    /// Sigma-proof response scalar $z_x = k_x + c \cdot x$ (canonical scalar, Base58, 32B raw).
+    pub sigma_z_x: String,
+    /// Sigma-proof response scalar $z_h = k_h + c \cdot h$ (canonical scalar, Base58, 32B raw).
+    pub sigma_z_h: String,
 }
 
 /// The decrypted payload of the privacy guard.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default, Zeroize, ZeroizeOnDrop)]
 pub struct RecipientPayload {
-    /// The sender's full composite DID.
+    /// The sender's canonical DID.
     pub sender_permanent_did: String,
-    /// The target prefix (e.g. "creator:fY7") for validation.
-    pub target_prefix: String,
     /// Timestamp of creation.
     pub timestamp: u64,
     /// The seed for the next ephemeral key.
     pub next_key_seed: String,
-    /// The public point K of the identity trap derived from sender_permanent_key.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub trap_k_point: Option<String>,
-    /// Challenge c component of the DLEQ proof.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub dleq_c: Option<String>,
-    /// Response s component of the DLEQ proof.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub dleq_s: Option<String>,
-    /// Private base signature and mask parameters for handover verification.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trap_r_sig: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trap_s_sig: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trap_m_r: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trap_m_s: Option<String>,
     /// Opening of the spent input's identity-bound key (private handover only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_key_seed: Option<String>,
@@ -286,10 +245,13 @@ pub struct Transaction {
 
     /// The hash of the recipient's ephemeral public key (private key).
     /// ALWAYS exists, even if recipient_id is public.
-    /// Option only for backward compatibility or init special cases,
-    /// but now mandatory in the standard flow.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receiver_ephemeral_pub_hash: Option<String>,
+
+    /// SHA3-256 hash of the recipient's Pedersen commitment $C = X + h \cdot B$.
+    /// Required on every output including `init`, and bound into `t_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receiver_commitment_hash: Option<String>,
 
     // --- SOCIAL LAYER (Layer 1 - Dependent on Privacy Mode) ---
     /// ID of the transaction sender.
@@ -318,6 +280,21 @@ pub struct Transaction {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change_ephemeral_pub_hash: Option<String>, // The anchor hash for change amount
+
+    /// SHA3-256 hash of the change Pedersen commitment $C_{chg}$ (`Some` iff `t_type == "split"`).
+    /// Bound into `t_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_commitment_hash: Option<String>,
+
+    /// Public blinding scalar $h_0$ for `t_type == "init"` (canonical scalar, Base58).
+    /// Present iff `t_type == "init"`, and bound into `t_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub genesis_blinding_scalar: Option<String>,
+
+    /// Public blinding scalar $h$ for non-`init` transactions with public `sender_id` (canonical scalar, Base58).
+    /// Present iff `t_type != "init" && sender_id.is_some()`, and bound into `t_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_blinding_scalar: Option<String>,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub privacy_guard: Option<String>,
@@ -444,29 +421,6 @@ impl Default for Voucher {
     }
 }
 
-impl ValueDefinition {
-    /// Validates that the scale/precision of `amount` does not exceed the allowed decimal places of this value.
-    pub fn validate_precision(&self, amount: &Decimal) -> Result<(), VoucherCoreError> {
-        let allowed = Decimal::from_str(&self.amount)?.scale();
-        if amount.scale() > allowed {
-            Err(VoucherCoreError::AmountPrecisionExceeded {
-                allowed,
-                found: amount.scale(),
-            })
-        } else {
-            Ok(())
-        }
-    }
-
-    /// Formats the given `amount` with the canonical decimal places of this value definition.
-    pub fn format_amount(&self, amount: &Decimal) -> String {
-        let allowed = Decimal::from_str(&self.amount)
-            .map(|d| d.scale())
-            .unwrap_or(0);
-        format!("{:.1$}", amount, allowed as usize)
-    }
-}
-
 impl Voucher {
     pub fn hop_depth(&self) -> usize {
         self.transactions.len().saturating_sub(1)
@@ -550,7 +504,7 @@ impl Voucher {
                 .issuance_minimum_validity_duration,
         );
 
-        if let Some(min_duration_str) = min_duration_opt
+        let min_required_end_dt = if let Some(min_duration_str) = min_duration_opt
             && !min_duration_str.is_empty()
         {
             let required_end_dt =
@@ -562,7 +516,10 @@ impl Voucher {
                     required_end_dt.to_rfc3339()
                 )));
             }
-        }
+            Some(required_end_dt)
+        } else {
+            None
+        };
 
         if let Some(min_duration_str) = verified_standard
             .immutable
@@ -607,13 +564,26 @@ impl Voucher {
         } else {
             initial_valid_until_dt
         };
+        if final_valid_until_dt <= creation_dt {
+            return Err(VoucherCoreError::InvalidValidityDuration(format!(
+                "Final validity ({}) must be strictly after creation_date ({}).",
+                final_valid_until_dt.to_rfc3339(),
+                creation_dt.to_rfc3339()
+            )));
+        }
+        if let Some(required_end_dt) = min_required_end_dt
+            && final_valid_until_dt <= required_end_dt
+        {
+            return Err(VoucherCoreError::InvalidValidityDuration(format!(
+                "Final validity ({}) must exceed the required minimum issuance validity ({}) to allow spending.",
+                final_valid_until_dt.to_rfc3339(),
+                required_end_dt.to_rfc3339()
+            )));
+        }
         let mut final_nominal_value = data.nominal_value;
         final_nominal_value.unit = verified_standard.immutable.blueprint.unit.clone();
-
-        if final_nominal_value.abbreviation.is_none() {
-            final_nominal_value.abbreviation =
-                Some(verified_standard.display_abbreviation().to_string());
-        }
+        final_nominal_value.abbreviation =
+            Some(verified_standard.display_abbreviation().to_string());
 
         let final_collateral = data.collateral.map(|user_collateral| Collateral {
             value: user_collateral.value,
@@ -684,6 +654,7 @@ impl Voucher {
             amount: "".to_string(),
             sender_remaining_amount: None,
             receiver_ephemeral_pub_hash: None,
+            receiver_commitment_hash: None,
             sender_ephemeral_pub: None,
             privacy_guard: None,
             trap_data: None,
@@ -696,6 +667,9 @@ impl Voucher {
                 .to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
             ),
             change_ephemeral_pub_hash: None,
+            change_commitment_hash: None,
+            genesis_blinding_scalar: None,
+            sender_blinding_scalar: None,
             sender_identity_signature: None,
         };
 
@@ -713,12 +687,10 @@ impl Voucher {
         }
         init_transaction.amount = format!("{:.1$}", initial_amount, decimal_places as usize);
 
-        let creator_prefix = crate::services::crypto::get_prefix_from_user_id(&creator_id);
         let (genesis_secret, genesis_public) = crate::services::crypto::derive_ephemeral_key_pair(
             creator_signing_key,
             &nonce_bytes,
             "genesis",
-            creator_prefix,
         )?;
         let genesis_pub_str = bs58::encode(genesis_public.to_bytes()).into_string();
         init_transaction.sender_ephemeral_pub = Some(genesis_pub_str.clone());
@@ -726,11 +698,15 @@ impl Voucher {
         let holder = crate::services::crypto::derive_holder_ephemeral_key(
             creator_signing_key,
             &nonce_bytes,
-            creator_prefix,
         )?;
         let holder_anchor_hash =
             crate::services::crypto::get_hash(holder.verifying_key().to_bytes());
+        let holder_commit_hash = crate::services::crypto::get_hash(holder.commitment_bytes()?);
+        let holder_h0 = holder.blinding_scalar()?;
         init_transaction.receiver_ephemeral_pub_hash = Some(holder_anchor_hash);
+        init_transaction.receiver_commitment_hash = Some(holder_commit_hash);
+        init_transaction.genesis_blinding_scalar =
+            Some(bs58::encode(holder_h0.to_bytes()).into_string());
 
         let tx_json_for_id = crate::services::utils::to_canonical_json(&init_transaction)?;
         let init_t_id = crate::services::crypto::get_hash(tx_json_for_id);
@@ -755,18 +731,25 @@ impl Voucher {
             &sender_pub_32,
             crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER,
             crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER,
+            crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER,
+            crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER,
+            crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER,
             encrypted_timestamp,
             created_at_ms,
             init_transaction.deletable_at.as_deref(),
             "",
+            temp_voucher.non_redeemable_test_voucher,
         );
 
         let l2_sig_bytes = crate::services::crypto::sign_ed25519(&genesis_secret, &payload_hash);
         init_transaction.layer2_signature =
             Some(bs58::encode(l2_sig_bytes.to_bytes()).into_string());
 
-        let identity_sig_bytes =
-            crate::services::crypto::sign_ed25519(creator_signing_key, &t_id_32);
+        let identity_sig_bytes = crate::services::crypto::sign_ed25519_domain(
+            creator_signing_key,
+            crate::services::crypto::SIG_DOMAIN_TX_SENDER,
+            &t_id_32,
+        );
         init_transaction.sender_identity_signature =
             Some(bs58::encode(identity_sig_bytes.to_bytes()).into_string());
 
@@ -790,8 +773,9 @@ impl Voucher {
         };
 
         creator_sig_obj.signature_id = creator_sig_obj.calculate_signature_id(&init_tx_hash)?;
-        let creator_signature = crate::services::crypto::sign_ed25519(
+        let creator_signature = crate::services::crypto::sign_ed25519_domain(
             creator_signing_key,
+            crate::services::crypto::SIG_DOMAIN_VOUCHER_SIG,
             creator_sig_obj.signature_id.as_bytes(),
         );
         creator_sig_obj.signature = bs58::encode(creator_signature.to_bytes()).into_string();
@@ -1000,8 +984,6 @@ impl Voucher {
         let sender_id = validated_sender.as_str();
         let recipient_id = validated_recipient.as_str();
 
-        self.validate_issuance_firewall(standard, sender_id, recipient_id)?;
-
         let decimal_places = standard.immutable.features.amount_decimal_places as u32;
 
         let revealed_pub_bytes = sender_ephemeral_key.verifying_key().to_bytes();
@@ -1033,10 +1015,13 @@ impl Voucher {
             });
         }
 
+        // DESIGN INTENT (not a vulnerability): Comparing raw immutable L1 DIDs (`creator_profile.id`)
+        // is intentional; identity key rotation uses ADR-09 (`humoco-wot`) off-voucher attestations
+        // so sovereign Layer-1 `voucher_id` and historical `ProofChain` signatures remain invariant.
         let is_to_creator = self.is_to_creator(recipient_id);
 
-        let in_consolidation_zone =
-            self.transactions.len() >= crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD;
+        let enters_consolidation_zone =
+            self.transactions.len() + 1 >= crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD;
 
         let mut t_time = crate::services::utils::get_current_timestamp();
         let mut t_time_dt = chrono::DateTime::parse_from_rfc3339(&t_time)
@@ -1046,6 +1031,9 @@ impl Voucher {
                 })
             })?
             .with_timezone(&chrono::Utc);
+        // DESIGN INTENT (not a vulnerability): Advancing local `t_time` by +1 ms when a device
+        // clock trails `prev_tx.t_time` preserves intra-chain monotonicity locally without affecting
+        // physical consensus or wall-clock fraud resolution (where Earliest-Wins compares timestamps).
         if monotonic_after_prev
             && let Some(prev_last) = self.transactions.last()
             && let Ok(prev_dt) = crate::services::voucher_validation::parse_rfc3339_instant(
@@ -1083,12 +1071,14 @@ impl Voucher {
             false
         };
 
+        // Post-expiry `redeem` back to the voucher creator remains valid only within the
+        // `COURTESY_REDEEM_GRACE_DAYS` (180d) grace window (unlike transfers/splits/claims which
+        // freeze strictly at `valid_until`).
         let is_post_expiry = chrono::DateTime::parse_from_rfc3339(&self.valid_until)
             .ok()
-            .is_some_and(|vu| vu.with_timezone(&chrono::Utc) <= t_time_dt);
+            .is_none_or(|vu| vu.with_timezone(&chrono::Utc) <= t_time_dt);
 
-        let auto_redeem =
-            is_to_creator && (in_consolidation_zone || is_expired_issuance || is_post_expiry);
+        let auto_redeem = is_to_creator && (enters_consolidation_zone || is_expired_issuance);
 
         let (t_type, sender_remaining_amount) = match explicit_t_type {
             Some("redeem") => {
@@ -1111,6 +1101,15 @@ impl Voucher {
                 ("redeem".to_string(), None)
             }
             Some("claim") => {
+                if self.is_to_creator(sender_id) {
+                    return Err(crate::error::ValidationError::CreatorClaimForbidden.into());
+                }
+                if sender_id == recipient_id {
+                    return Err(crate::error::ValidationError::InvalidClaimRecipient {
+                        recipient: recipient_id.to_string(),
+                    }
+                    .into());
+                }
                 if !self.is_guarantor_user_id(recipient_id) {
                     return Err(crate::error::ValidationError::InvalidClaimRecipient {
                         recipient: recipient_id.to_string(),
@@ -1172,6 +1171,52 @@ impl Voucher {
             }
         };
 
+        if matches!(t_type.as_str(), "transfer" | "split") {
+            if self.transactions.len() >= crate::models::voucher::MAX_PATH_DEPTH {
+                return Err(crate::error::ValidationError::HopLimitExceeded {
+                    depth: self.transactions.len(),
+                    max: crate::models::voucher::MAX_PATH_DEPTH,
+                }
+                .into());
+            }
+            self.validate_issuance_firewall(standard, sender_id, recipient_id)?;
+            if is_to_creator {
+                if enters_consolidation_zone {
+                    return Err(
+                        crate::error::ValidationError::RedeemRequiredInConsolidationZone {
+                            depth: self.transactions.len(),
+                            threshold: crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD,
+                        }
+                        .into(),
+                    );
+                }
+                if is_expired_issuance {
+                    let min_required =
+                        crate::services::utils::add_iso8601_duration(t_time_dt, min_duration_str)?;
+                    return Err(
+                        crate::error::ValidationError::RedeemRequiredForExpiredIssuance {
+                            valid_until: self.valid_until.clone(),
+                            min_required: min_required.to_rfc3339(),
+                        }
+                        .into(),
+                    );
+                }
+            }
+        }
+
+        let is_expired_for_type = if t_type == "redeem" {
+            self.is_past_courtesy_redeem_grace(Some(&t_time))
+        } else {
+            is_post_expiry
+        };
+        if is_expired_for_type {
+            return Err(crate::error::ValidationError::VoucherExpired {
+                valid_until: self.valid_until.clone(),
+                tx_time: t_time,
+            }
+            .into());
+        }
+
         if !standard
             .immutable
             .features
@@ -1189,15 +1234,14 @@ impl Voucher {
             .transactions
             .last()
             .ok_or_else(|| crate::Error::Wallet(crate::error::WalletError::MissingTransactions))?;
-        let prev_hash =
-            crate::services::crypto::get_hash(crate::services::utils::to_canonical_json(last_tx)?);
+        let prev_hash = last_tx.t_id.clone();
 
         let (final_sender_id, recipient_id_check) = match standard.immutable.features.privacy_mode {
             crate::models::voucher_standard_definition::PrivacyMode::Stealth => {
                 (None, ANONYMOUS_ID.to_string())
             }
             crate::models::voucher_standard_definition::PrivacyMode::Flexible => {
-                let actually_private = use_privacy_mode.unwrap_or(false);
+                let actually_private = use_privacy_mode.unwrap_or(true);
                 let s_id = if actually_private {
                     None
                 } else {
@@ -1240,38 +1284,45 @@ impl Voucher {
         OsRng.fill_bytes(&mut *recipient_seed);
 
         let recipient_ed_pk = *validated_recipient.public_key();
-        let p_eph = crate::services::crypto::derive_stealth_ephemeral_point(
-            &recipient_ed_pk,
-            &recipient_seed,
-        )?;
+        // Step 1: Derive receiver (E_recv, C_recv) and optional split-change (E_chg, C_chg).
+        let (p_eph, c_eph) =
+            crate::services::crypto::derive_stealth_output_pair(&recipient_ed_pk, &recipient_seed)?;
         let receiver_ephemeral_pub_hash = Some(crate::services::crypto::get_hash(
             p_eph.compress().as_bytes(),
         ));
+        let receiver_commitment_hash = Some(crate::services::crypto::get_hash(
+            c_eph.compress().as_bytes(),
+        ));
 
-        let (change_ephemeral_pub_hash, change_key_seed_opt) = if t_type == "split" {
-            let change_signing_key = crate::services::crypto::derive_deterministic_change_key(
-                sender_permanent_key,
-                sender_id,
-                &prev_hash,
-            )?;
-            let change_pub = change_signing_key.verifying_key();
-            let change_hash = crate::services::crypto::get_hash(change_pub.to_bytes());
-            let change_seed = zeroize::Zeroizing::new(change_signing_key.input_seed()?);
-            (
-                Some(change_hash),
-                Some(bs58::encode(&*change_seed).into_string()),
-            )
-        } else {
-            (None, None)
-        };
+        let (change_ephemeral_pub_hash, change_commitment_hash, change_key_seed_opt) =
+            if t_type == "split" {
+                let change_signing_key = crate::services::crypto::derive_deterministic_change_key(
+                    sender_permanent_key,
+                    &prev_hash,
+                )?;
+                let change_pub = change_signing_key.verifying_key();
+                let change_hash = crate::services::crypto::get_hash(change_pub.to_bytes());
+                let change_commit_hash =
+                    crate::services::crypto::get_hash(change_signing_key.commitment_bytes()?);
+                let change_seed = zeroize::Zeroizing::new(change_signing_key.input_seed()?);
+                (
+                    Some(change_hash),
+                    Some(change_commit_hash),
+                    Some(bs58::encode(&*change_seed).into_string()),
+                )
+            } else {
+                (None, None, None)
+            };
 
         let ds_tag = crate::services::crypto::get_ds_tag(&prev_hash, &sender_ephemeral_pub)?;
         let amount_str = format!("{:.1$}", amount_to_send, decimal_places as usize);
-
-        let eph_pub_32 = crate::services::crypto::decode_bs58_fixed::<32>(
-            &sender_ephemeral_pub,
-            "sender_ephemeral_pub",
-        )?;
+        let sender_input_seed = zeroize::Zeroizing::new(sender_ephemeral_key.input_seed()?);
+        let sender_blinding_h = sender_ephemeral_key.blinding_scalar()?;
+        let sender_e_point = sender_ephemeral_key.public_point()?;
+        let sender_c_point = sender_ephemeral_key.commitment_point()?;
+        let sender_blinding_scalar = final_sender_id
+            .as_ref()
+            .map(|_| bs58::encode(sender_blinding_h.to_bytes()).into_string());
 
         let mut new_transaction = Transaction {
             t_id: "".to_string(),
@@ -1283,66 +1334,43 @@ impl Voucher {
             amount: amount_str,
             sender_remaining_amount,
             receiver_ephemeral_pub_hash,
+            receiver_commitment_hash,
             sender_ephemeral_pub: Some(sender_ephemeral_pub.clone()),
             privacy_guard: None,
             trap_data: None,
             layer2_signature: None,
             deletable_at: None,
             change_ephemeral_pub_hash,
+            change_commitment_hash,
+            genesis_blinding_scalar: None,
+            sender_blinding_scalar,
             sender_identity_signature: None,
         };
 
+        // Step 2: Compute canonical transaction ID t_id (binds all output E/C anchors & public blinding scalar; excludes trap_data & privacy_guard).
         let tx_json_for_id = crate::services::utils::to_canonical_json(&new_transaction)?;
         new_transaction.t_id = crate::services::crypto::get_hash(tx_json_for_id);
 
-        let sender_input_seed = zeroize::Zeroizing::new(sender_ephemeral_key.input_seed()?);
-        let (_, sst_witness) = crate::services::trap_manager::generate_sst_trap(
-            sender_permanent_key,
-            &ds_tag,
-            &eph_pub_32,
-            &new_transaction.t_id,
-            "",
-            &sender_input_seed,
-        )?;
-        crate::services::trap_manager::verify_input_owner(
-            sender_id,
-            &sst_witness.input_seed,
-            &eph_pub_32,
-        )?;
+        let encoded_input_seed =
+            zeroize::Zeroizing::new(bs58::encode(&*sender_input_seed).into_string());
 
         let encoded_recipient_seed =
             zeroize::Zeroizing::new(bs58::encode(&*recipient_seed).into_string());
 
+        // Step 3: Encrypt lean RecipientPayload -> privacy_guard and compute guard_hash.
         let privacy_guard = if recipient_id.contains(":z") {
-            let target_prefix = recipient_id
-                .split(':')
-                .next()
-                .unwrap_or("unknown")
-                .to_string();
-
             let payload = RecipientPayload {
                 sender_permanent_did: sender_id.to_string(),
-                target_prefix,
                 timestamp: created_at_ms / 1000,
                 next_key_seed: (*encoded_recipient_seed).clone(),
-                trap_k_point: Some(sst_witness.k_trap.clone()),
-                dleq_c: Some(sst_witness.dleq_c.clone()),
-                dleq_s: Some(sst_witness.dleq_s.clone()),
-                input_key_seed: Some(sst_witness.input_seed.clone()),
-                trap_r_sig: Some(sst_witness.r_sig.clone()),
-                trap_s_sig: Some(sst_witness.s_sig.clone()),
-                trap_m_r: Some(sst_witness.m_r.clone()),
-                trap_m_s: Some(sst_witness.m_s.clone()),
+                input_key_seed: Some((*encoded_input_seed).clone()),
             };
 
             let (ephemeral_pk, ephemeral_sk) =
                 crate::services::crypto::generate_ephemeral_x25519_keypair();
             let recipient_x_pk = crate::services::crypto::ed25519_pub_to_x25519(&recipient_ed_pk);
-            let shared_secret = crate::services::crypto::perform_diffie_hellman(
-                ephemeral_sk,
-                &recipient_x_pk,
-                recipient_id,
-            )?;
+            let shared_secret =
+                crate::services::crypto::perform_diffie_hellman(ephemeral_sk, &recipient_x_pk)?;
             let payload_json =
                 zeroize::Zeroizing::new(crate::services::utils::to_canonical_json(&payload)?);
             let encrypted_bytes =
@@ -1359,14 +1387,14 @@ impl Voucher {
         let guard_hash = crate::services::l2_gateway::privacy_guard_commitment(
             new_transaction.privacy_guard.as_deref(),
         );
-        let identity_point = crate::services::crypto::ed25519_pk_to_curve_point(
-            &sender_permanent_key.verifying_key(),
-        )?;
-        new_transaction.trap_data = Some(crate::services::trap_manager::shard_from_witness(
-            &sst_witness,
-            &identity_point,
+
+        // Step 4: Generate publicly verifiable SST V5 Pedersen-VRF Sigma proof (strictly constant-time).
+        new_transaction.trap_data = Some(crate::services::trap_manager::generate_sst_v5_proof(
+            sender_permanent_key,
+            &sender_blinding_h,
+            &sender_e_point,
+            &sender_c_point,
             &ds_tag,
-            &eph_pub_32,
             &new_transaction.t_id,
             &guard_hash,
         )?);
@@ -1386,20 +1414,22 @@ impl Voucher {
             crate::services::conflict_manager::encrypt_transaction_timestamp(&new_transaction)?;
         let l2_voucher_id = crate::services::l2_gateway::extract_layer2_voucher_id(self)?;
 
+        // Step 5: Sign HMC_TX_AUTH_V5 digest binding the full 5-part SST V5 Sigma proof.
         let payload_hash = crate::services::l2_gateway::calculate_l2_payload_hash_raw(
             &l2_voucher_id,
             &challenge_ds_tag,
             &t_id_32,
             &sender_pub_32,
-            &trap.trap_r,
-            &trap.trap_s,
+            &trap.commitment_c,
+            &trap.trap_p,
+            &trap.sigma_c,
+            &trap.sigma_z_x,
+            &trap.sigma_z_h,
             encrypted_timestamp,
             created_at_ms,
             new_transaction.deletable_at.as_deref(),
-            crate::services::l2_gateway::privacy_guard_commitment(
-                new_transaction.privacy_guard.as_deref(),
-            )
-            .as_str(),
+            &guard_hash,
+            self.non_redeemable_test_voucher,
         );
 
         let l2_sig_bytes = sender_ephemeral_key.sign(&payload_hash);
@@ -1407,8 +1437,11 @@ impl Voucher {
             Some(bs58::encode(l2_sig_bytes.to_bytes()).into_string());
 
         if new_transaction.sender_id.is_some() {
-            let identity_sig_bytes =
-                crate::services::crypto::sign_ed25519(sender_permanent_key, &t_id_32);
+            let identity_sig_bytes = crate::services::crypto::sign_ed25519_domain(
+                sender_permanent_key,
+                crate::services::crypto::SIG_DOMAIN_TX_SENDER,
+                &t_id_32,
+            );
             new_transaction.sender_identity_signature =
                 Some(bs58::encode(identity_sig_bytes.to_bytes()).into_string());
         }
@@ -1434,7 +1467,7 @@ impl Voucher {
         &self,
         standard: &VoucherStandardDefinition,
         sender_id: &str,
-        recipient_id: &str,
+        _recipient_id: &str,
     ) -> Result<(), VoucherCoreError> {
         let min_duration_str = match Some(
             &standard
@@ -1446,17 +1479,10 @@ impl Voucher {
             _ => return Ok(()),
         };
 
-        if self.creator_profile.id.is_none() || !self.is_to_creator(sender_id) {
+        if self.creator_profile.id.is_none()
+            || (self.transactions.len() > 1 && !self.is_to_creator(sender_id))
+        {
             return Ok(());
-        }
-
-        if recipient_id.contains(':') {
-            let sender_pk = crate::services::crypto::get_pubkey_from_user_id(sender_id)?;
-            let recipient_pk = crate::services::crypto::get_pubkey_from_user_id(recipient_id)?;
-
-            if sender_pk == recipient_pk {
-                return Ok(());
-            }
         }
 
         let now_str = crate::services::utils::get_current_timestamp();
@@ -1542,7 +1568,6 @@ impl Voucher {
                     crate::services::crypto::decrypt_recipient_payload(
                         guard_base64,
                         &id.signing_key,
-                        &id.user_id,
                     )
                 && let Ok(payload) =
                     serde_json::from_slice::<RecipientPayload>(&decrypted_payload_bytes)
@@ -1552,22 +1577,24 @@ impl Voucher {
                 )
                 .map(zeroize::Zeroizing::new)
             {
-                if let Ok(p_eph) = crate::services::crypto::derive_stealth_ephemeral_point(
-                    &id.public_key,
-                    &seed_arr,
-                ) {
+                if let Ok((p_eph, c_eph)) =
+                    crate::services::crypto::derive_stealth_output_pair(&id.public_key, &seed_arr)
+                {
                     let candidate_hash =
                         crate::services::crypto::get_hash(p_eph.compress().as_bytes());
-                    if Some(&candidate_hash) == last_tx.receiver_ephemeral_pub_hash.as_ref() {
+                    let candidate_commit_hash =
+                        crate::services::crypto::get_hash(c_eph.compress().as_bytes());
+                    if Some(&candidate_hash) == last_tx.receiver_ephemeral_pub_hash.as_ref()
+                        && Some(&candidate_commit_hash) == last_tx.receiver_commitment_hash.as_ref()
+                    {
                         holder_match = true;
                     }
                 }
             }
 
-            // B) Check the identity-bound change key
+            // B) Check the deterministic change key
             if let Ok(candidate_key) = crate::services::crypto::derive_deterministic_change_key(
                 &id.signing_key,
-                &id.user_id,
                 &last_tx.prev_hash,
             ) {
                 let candidate_hash =
@@ -1577,19 +1604,7 @@ impl Voucher {
                 }
             }
 
-            let is_same_identity = |a: &str, b: &str| -> bool {
-                if a == b {
-                    true
-                } else {
-                    match (
-                        crate::services::crypto::get_pubkey_from_user_id(a),
-                        crate::services::crypto::get_pubkey_from_user_id(b),
-                    ) {
-                        (Ok(pk_a), Ok(pk_b)) => pk_a == pk_b,
-                        _ => false,
-                    }
-                }
-            };
+            let is_same_identity = |a: &str, b: &str| -> bool { a.trim() == b.trim() };
 
             // C) Init transaction check for creator
             if last_tx.t_type == "init"
@@ -1666,19 +1681,6 @@ impl Voucher {
             .ok_or_else(|| crate::Error::Wallet(crate::error::WalletError::MissingTransactions))?;
         let decimal_places = standard.immutable.features.amount_decimal_places as u32;
 
-        let is_same_user_id = |a: &str, b: &str| -> bool {
-            if a == b {
-                true
-            } else {
-                match (
-                    crate::services::crypto::get_pubkey_from_user_id(a),
-                    crate::services::crypto::get_pubkey_from_user_id(b),
-                ) {
-                    (Ok(pk_a), Ok(pk_b)) => pk_a == pk_b,
-                    _ => false,
-                }
-            }
-        };
         let balance_str = if let Some(hash) = current_holder_pub_hash {
             if Some(hash) == last_tx.receiver_ephemeral_pub_hash.as_deref() {
                 &last_tx.amount
@@ -1688,7 +1690,7 @@ impl Voucher {
                 "0"
             }
         } else {
-            if last_tx.t_type == "init" && is_same_user_id(&last_tx.recipient_id, user_id) {
+            if last_tx.t_type == "init" && last_tx.recipient_id == user_id {
                 &last_tx.amount
             } else if last_tx.t_type == "init" {
                 "0"
@@ -1705,68 +1707,89 @@ impl Voucher {
         Ok(balance.round_dp(decimal_places))
     }
 
+    fn resolve_utc_now(current_time: Option<&str>) -> Option<chrono::DateTime<chrono::Utc>> {
+        if let Some(ct) = current_time {
+            chrono::DateTime::parse_from_rfc3339(ct)
+                .ok()
+                .map(|dt| dt.with_timezone(&chrono::Utc))
+        } else {
+            Some(
+                chrono::DateTime::parse_from_rfc3339(
+                    &crate::services::utils::get_current_timestamp(),
+                )
+                .map(|dt| dt.with_timezone(&chrono::Utc))
+                .unwrap_or_else(|_| chrono::Utc::now()),
+            )
+        }
+    }
+
+    /// Returns the exclusive UTC cutoff (`valid_until + COURTESY_REDEEM_GRACE_DAYS`) after which
+    /// post-expiry creator courtesy `redeem`s are rejected, or `None` on malformed/overflowing dates.
+    pub fn courtesy_redeem_deadline(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        let vu = chrono::DateTime::parse_from_rfc3339(&self.valid_until)
+            .ok()?
+            .with_timezone(&chrono::Utc);
+        vu.checked_add_signed(chrono::Duration::days(COURTESY_REDEEM_GRACE_DAYS))
+    }
+
+    /// Checks whether `current_time` (or now if `None`) is at or past the courtesy redeem deadline.
+    /// Fail-closed: malformed `valid_until` or `current_time` returns `true`.
+    pub fn is_past_courtesy_redeem_grace(&self, current_time: Option<&str>) -> bool {
+        let Some(now_dt) = Self::resolve_utc_now(current_time) else {
+            return true;
+        };
+        let Some(deadline) = self.courtesy_redeem_deadline() else {
+            return true;
+        };
+        now_dt >= deadline
+    }
+
     /// Checks whether this voucher is expired relative to `current_time` (or now if `None`).
     ///
     /// SECURITY (AUDIT-00-WILDCARD-19 + AUDIT-00-WILDCARD-03): Malformed `valid_until`
     /// or `current_time` is treated as expired (fail-closed).
     pub fn is_expired(&self, current_time: Option<&str>) -> bool {
-        let now_dt = if let Some(ct) = current_time {
-            match chrono::DateTime::parse_from_rfc3339(ct) {
-                Ok(dt) => dt.with_timezone(&chrono::Utc),
-                Err(_) => return true, // Fail-closed: unparseable current_time is treated as expired
-            }
-        } else {
-            chrono::Utc::now()
+        let Some(now_dt) = Self::resolve_utc_now(current_time) else {
+            return true; // Fail-closed: unparseable current_time is treated as expired
         };
 
         if let Ok(valid_until_dt) = chrono::DateTime::parse_from_rfc3339(&self.valid_until) {
-            now_dt > valid_until_dt.with_timezone(&chrono::Utc)
+            now_dt >= valid_until_dt.with_timezone(&chrono::Utc)
         } else {
             // Fail-closed: unparseable valid_until => treat as expired
             true
         }
     }
 
-    /// Checks if a recipient ID belongs to the voucher creator (prefix/SAI-tolerant).
+    /// Checks if a recipient ID matches the voucher creator.
     pub fn is_to_creator(&self, recipient_id: &str) -> bool {
-        if let Some(creator_id) = &self.creator_profile.id {
-            if recipient_id == creator_id {
-                true
-            } else if recipient_id.contains(':') && creator_id.contains(':') {
-                matches!(
-                    (
-                        crate::services::crypto::get_pubkey_from_user_id(recipient_id),
-                        crate::services::crypto::get_pubkey_from_user_id(creator_id),
-                    ),
-                    (Ok(a), Ok(b)) if a == b
-                )
-            } else {
-                false
-            }
-        } else {
-            false
-        }
+        self.creator_profile.id.as_deref() == Some(recipient_id)
     }
 
-    /// Checks whether `user_id` matches any signed guarantor on this voucher (prefix/SAI-tolerant).
+    /// Checks whether `user_id` matches any signed guarantor on this voucher.
     pub fn is_guarantor_user_id(&self, user_id: &str) -> bool {
         self.signatures.iter().any(|sig| {
-            let allows_claim = crate::models::signature::KnownSignatureRole::parse(&sig.role)
-                .is_some_and(|r| r.allows_claim());
-            if !allows_claim {
-                return false;
-            }
-            if sig.signer_id == user_id {
-                return true;
-            }
-            match (
-                crate::services::crypto::get_pubkey_from_user_id(&sig.signer_id),
-                crate::services::crypto::get_pubkey_from_user_id(user_id),
-            ) {
-                (Ok(a), Ok(b)) => a == b,
-                _ => false,
-            }
+            crate::models::signature::KnownSignatureRole::parse(&sig.role)
+                .is_some_and(|r| r.allows_claim())
+                && sig.signer_id == user_id
         })
+    }
+
+    /// Returns `true` when this voucher is a genuine incoming guarantor `claim`
+    /// addressed to `recipient_id` from a non-creator `bundle_sender_id` (#11a).
+    pub fn is_incoming_guarantor_claim_for(
+        &self,
+        recipient_id: &str,
+        bundle_sender_id: &str,
+    ) -> bool {
+        self.transactions.len() >= 3
+            && self
+                .transactions
+                .last()
+                .is_some_and(|tx| tx.t_type == "claim")
+            && !self.is_to_creator(bundle_sender_id)
+            && bundle_sender_id != recipient_id
+            && self.is_guarantor_user_id(recipient_id)
     }
 
     /// Serializes this voucher to pretty JSON.
@@ -1822,53 +1845,6 @@ mod tests {
     use crate::models::profile::PublicProfile;
     use crate::test_utils::ACTORS;
     use rust_decimal_macros::dec;
-
-    #[test]
-    fn test_value_definition_precision_and_formatting() {
-        let val_def = ValueDefinition {
-            unit: "MIN".to_string(),
-            amount: "100.00".to_string(),
-            abbreviation: Some("M".to_string()),
-            description: None,
-        };
-
-        // Precision checks
-        assert!(val_def.validate_precision(&dec!(50.00)).is_ok());
-        assert!(val_def.validate_precision(&dec!(50.5)).is_ok());
-        assert!(val_def.validate_precision(&dec!(50)).is_ok());
-        let err_precision = val_def
-            .validate_precision(&dec!(50.001))
-            .expect_err("3 decimal places must fail against 2-decimal ValueDefinition");
-        assert!(
-            matches!(
-                err_precision,
-                VoucherCoreError::AmountPrecisionExceeded {
-                    allowed: 2,
-                    found: 3
-                }
-            ),
-            "Expected AmountPrecisionExceeded(2, 3), got {err_precision:?}"
-        );
-
-        // Malformed definition amount fails closed (H-02-01)
-        let malformed_val_def = ValueDefinition {
-            unit: "MIN".to_string(),
-            amount: "invalid-num".to_string(),
-            abbreviation: None,
-            description: None,
-        };
-        let err_malformed = malformed_val_def
-            .validate_precision(&dec!(50.00))
-            .expect_err("malformed ValueDefinition amount must fail closed");
-        assert!(
-            matches!(err_malformed, VoucherCoreError::AmountConversion(ref msg) if !msg.is_empty()),
-            "Expected AmountConversion error, got {err_malformed:?}"
-        );
-
-        // Formatting checks
-        assert_eq!(val_def.format_amount(&dec!(50)), "50.00");
-        assert_eq!(val_def.format_amount(&dec!(50.5)), "50.50");
-    }
 
     #[test]
     fn test_voucher_expiration() {
@@ -1927,7 +1903,6 @@ mod tests {
         use zeroize::{Zeroize, ZeroizeOnDrop};
         fn assert_z<T: ZeroizeOnDrop + Zeroize>() {}
         assert_z::<TransactionSecrets>();
-        assert_z::<TrapWitness>();
         assert_z::<RecipientPayload>();
 
         let mut sec = TransactionSecrets {
@@ -2066,5 +2041,78 @@ mod tests {
             &silver_std,
         )
         .expect("silver voucher must satisfy CEL rule");
+    }
+
+    #[test]
+    fn test_18a_flexible_privacy_mode_defaults_to_private_on_none() {
+        use crate::models::profile::PublicProfile;
+        use crate::models::voucher_standard_definition::PrivacyMode;
+        use crate::test_utils::{
+            ACTORS, REGULAR_TEST_STANDARD, create_custom_standard, derive_holder_key,
+        };
+
+        let alice = &ACTORS.alice.identity;
+        let bob = &ACTORS.bob.identity;
+        let (flex_std, flex_hash) = create_custom_standard(&REGULAR_TEST_STANDARD.0, |s| {
+            s.immutable.features.privacy_mode = PrivacyMode::Flexible;
+        });
+
+        let voucher = Voucher::create_with_key(
+            NewVoucherData {
+                creator_profile: PublicProfile {
+                    id: Some(alice.user_id.clone()),
+                    ..Default::default()
+                },
+                nominal_value: ValueDefinition {
+                    unit: flex_std.immutable.blueprint.unit.clone(),
+                    amount: "50.00".into(),
+                    ..Default::default()
+                },
+                validity_duration: Some("P2Y".into()),
+                non_redeemable_test_voucher: true,
+                ..Default::default()
+            },
+            &flex_std,
+            &flex_hash,
+            &alice.signing_key,
+        )
+        .unwrap();
+        let hk = derive_holder_key(&voucher, &alice.signing_key);
+
+        let (tx_voucher, _) = Voucher::create_transaction(
+            &voucher,
+            &flex_std,
+            &alice.user_id,
+            &alice.signing_key,
+            &hk,
+            &bob.user_id,
+            "50.00",
+            None, // use_privacy_mode == None MUST default to private on PrivacyMode::Flexible
+        )
+        .unwrap();
+        let last_tx = tx_voucher.transactions.last().unwrap();
+        assert!(
+            last_tx.sender_id.is_none(),
+            "PrivacyMode::Flexible with use_privacy_mode=None must default to private (sender_id=None)"
+        );
+        assert!(
+            last_tx.privacy_guard.is_some(),
+            "PrivacyMode::Flexible with use_privacy_mode=None must encrypt privacy_guard"
+        );
+    }
+
+    #[test]
+    fn e1_is_past_courtesy_redeem_grace_fails_closed_on_malformed_timestamps() {
+        let mut v = Voucher {
+            valid_until: "2030-01-01T00:00:00Z".into(),
+            ..Default::default()
+        };
+        assert!(!v.is_past_courtesy_redeem_grace(Some("2030-06-29T23:59:59Z")));
+        assert!(v.is_past_courtesy_redeem_grace(Some("2030-06-30T00:00:00Z")));
+        assert!(v.is_past_courtesy_redeem_grace(Some("not-a-timestamp")));
+
+        v.valid_until = "not-a-timestamp".into();
+        assert_eq!(v.courtesy_redeem_deadline(), None);
+        assert!(v.is_past_courtesy_redeem_grace(Some("2020-01-01T00:00:00Z")));
     }
 }

@@ -339,12 +339,20 @@ pub enum TxCommand {
         privacy_mode: Option<bool>,
 
         /// Create bundle with Sync Lock send intents (using specified PoW base bits, default 8).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "offline_only")]
         with_l2_intents: Option<u32>,
+
+        /// Send strictly offline without staging Sync Lock intents even for L2-anchored vouchers.
+        #[arg(long)]
+        offline_only: bool,
 
         /// Extra standard files to load and verify alongside discovered standards.
         #[arg(long)]
         standard_file: Vec<PathBuf>,
+
+        /// Restrict coin selection strictly to non-redeemable test vouchers.
+        #[arg(long)]
+        test_voucher: bool,
     },
 
     /// Receive and process an incoming transfer bundle.
@@ -452,10 +460,16 @@ pub fn handle_voucher(ctx: &CliContext, cmd: VoucherCommand) -> Result<()> {
                 let s_lower = status_req.to_lowercase();
                 if !matches!(
                     s_lower.as_str(),
-                    "active" | "incomplete" | "quarantined" | "archived" | "endorsed" | "expired"
+                    "active"
+                        | "pending_reconciliation"
+                        | "incomplete"
+                        | "quarantined"
+                        | "archived"
+                        | "endorsed"
+                        | "expired"
                 ) {
                     bail!(
-                        "Invalid status filter '{}'. Valid statuses: active, incomplete, quarantined, archived, endorsed, expired",
+                        "Invalid status filter '{}'. Valid statuses: active, pending_reconciliation, incomplete, quarantined, archived, endorsed, expired",
                         status_req
                     );
                 }
@@ -467,6 +481,9 @@ pub fn handle_voucher(ctx: &CliContext, cmd: VoucherCommand) -> Result<()> {
                     .into_iter()
                     .filter(|s| match s_lower.as_str() {
                         "active" => matches!(s.status, VoucherStatus::Active),
+                        "pending_reconciliation" => {
+                            matches!(s.status, VoucherStatus::PendingReconciliation { .. })
+                        }
                         "incomplete" => matches!(s.status, VoucherStatus::Incomplete { .. }),
                         "quarantined" => matches!(s.status, VoucherStatus::Quarantined { .. }),
                         "archived" => matches!(s.status, VoucherStatus::Archived),
@@ -500,6 +517,13 @@ pub fn handle_voucher(ctx: &CliContext, cmd: VoucherCommand) -> Result<()> {
                         VoucherStatus::Quarantined { .. } => "Quarantined".to_string(),
                         VoucherStatus::Endorsed { role } => format!("Endorsed ({role})"),
                         VoucherStatus::Expired => "Expired".to_string(),
+                        VoucherStatus::PendingReconciliation { has_l2_anchor, .. } => {
+                            if *has_l2_anchor {
+                                "PendingL2Check".to_string()
+                            } else {
+                                "PendingConfirm".to_string()
+                            }
+                        }
                     };
                     let display_id = truncate_str(&v.local_instance_id, 14);
                     let display_std = truncate_str(&v.display_standard_name, 16);
@@ -970,7 +994,8 @@ pub fn handle_sign(ctx: &CliContext, cmd: SignCommand) -> Result<()> {
                 })?
                 .ok_or_else(|| anyhow!("Voucher '{}' not found in wallet", voucher))?;
 
-            app.remove_voucher_signature(&local_instance_id, &signature_id, Some(&pwd))
+            let standards = ctx.load_standards_toml_map(&[])?;
+            app.remove_voucher_signature(&local_instance_id, &signature_id, &standards, Some(&pwd))
                 .with_context(|| {
                     format!(
                         "Failed to remove signature '{}' from voucher '{}'",
@@ -1009,7 +1034,9 @@ pub fn handle_tx(ctx: &CliContext, cmd: TxCommand) -> Result<()> {
             recipient_password,
             privacy_mode,
             with_l2_intents,
+            offline_only,
             standard_file,
+            test_voucher,
             ..
         } => {
             let (mut app, profile_info, pwd) = ctx.unlock_profile(&profile)?;
@@ -1056,30 +1083,12 @@ pub fn handle_tx(ctx: &CliContext, cmd: TxCommand) -> Result<()> {
                 }
 
                 let std_def = ctx.resolve_standard(std_spec, &standard_file)?;
-
-                let summaries = app.with_wallet_and_identity(|w, id| {
-                    w.list_vouchers(
-                        Some(id),
-                        Some(std::slice::from_ref(&std_def.uuid)),
-                        Some(&[VoucherStatus::Active]),
-                        None,
-                    )
-                })?;
-
-                let mut candidates: Vec<(String, Decimal)> = Vec::new();
-                for s in summaries {
-                    if let Ok(d) = Decimal::from_str(&s.current_amount) {
-                        if d > Decimal::ZERO {
-                            candidates.push((s.local_instance_id, d));
-                        }
-                    }
-                }
-
-                crate::context::select_source_transfers(
-                    candidates,
+                crate::context::select_sources_via_v8(
+                    &app,
+                    &std_def,
                     target,
-                    std_def.allow_partial_transfers,
-                    &std_def.name,
+                    &recipient_id,
+                    Some(test_voucher),
                 )?
             };
 
@@ -1094,7 +1103,25 @@ pub fn handle_tx(ctx: &CliContext, cmd: TxCommand) -> Result<()> {
                 contact_card_json: None,
             };
 
-            let create_res = match with_l2_intents {
+            let has_anchored_source = app
+                .with_wallet(|w| {
+                    request.sources.iter().any(|s| {
+                        w.voucher_store
+                            .vouchers
+                            .get(&s.local_instance_id)
+                            .is_some_and(|v| v.voucher.layer2_anchor.is_some())
+                    })
+                })
+                .unwrap_or(false);
+            let effective_pow = match (with_l2_intents, offline_only, has_anchored_source) {
+                (Some(bits), _, _) => Some(bits),
+                (None, false, true) => {
+                    Some(human_money_core::services::l2_gateway::DEFAULT_LOCK_POW_BASE_BITS)
+                }
+                _ => None,
+            };
+
+            let create_res = match effective_pow {
                 Some(pow_base_bits) => app
                     .create_transfer_bundle_with_l2_intents(
                         request,
@@ -1228,4 +1255,253 @@ pub fn handle_tx(ctx: &CliContext, cmd: TxCommand) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TxCommand;
+    use clap::{Parser, error::ErrorKind};
+
+    #[derive(Debug, Parser)]
+    struct TestTxCli {
+        #[command(subcommand)]
+        cmd: TxCommand,
+    }
+
+    #[test]
+    fn e8_wallet_cli_send_rejects_conflicting_with_l2_intents_and_offline_only() {
+        let ok_cli = TestTxCli::try_parse_from([
+            "wallet-cli",
+            "send",
+            "--profile",
+            "Alice",
+            "--to",
+            "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH",
+            "--out",
+            "/tmp/out.bundle",
+            "--amount",
+            "10.00",
+        ])
+        .expect("default send flags without conflict must parse");
+        match ok_cli.cmd {
+            TxCommand::Send {
+                with_l2_intents,
+                offline_only,
+                ..
+            } => {
+                assert_eq!(with_l2_intents, None);
+                assert!(!offline_only);
+            }
+            other => panic!("expected Send subcommand, got {other:?}"),
+        }
+
+        let err = TestTxCli::try_parse_from([
+            "wallet-cli",
+            "send",
+            "--profile",
+            "Alice",
+            "--to",
+            "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH",
+            "--out",
+            "/tmp/out.bundle",
+            "--amount",
+            "10.00",
+            "--with-l2-intents",
+            "8",
+            "--offline-only",
+        ])
+        .expect_err("E8: --with-l2-intents and --offline-only together must be rejected");
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn m7f_voucher_list_accepts_pending_reconciliation_status_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("wallets");
+        let std_dir = dir.path().join("standards");
+        std::fs::create_dir_all(&std_dir).unwrap();
+        let pw = "pw-cli-m7f";
+        let (mut svc, folder) = human_money_core::test_utils::setup_service_with_profile(
+            &data_dir,
+            &human_money_core::test_utils::ACTORS.alice,
+            "AliceCli",
+            pw,
+        );
+        svc.logout();
+
+        let ctx = crate::context::CliContext::from_args(
+            Some(data_dir),
+            Some(std_dir),
+            Some(pw.to_string()),
+            None,
+            true,
+            false,
+        );
+        let ok_res = super::handle_voucher(
+            &ctx,
+            super::VoucherCommand::List {
+                profile: folder.folder_name.clone(),
+                status: Some("pending_reconciliation".to_string()),
+                standard: None,
+            },
+        );
+        assert!(
+            ok_res.is_ok(),
+            "M7f: --status pending_reconciliation must be accepted by voucher list, got: {ok_res:?}"
+        );
+        let bad_err = super::handle_voucher(
+            &ctx,
+            super::VoucherCommand::List {
+                profile: folder.folder_name,
+                status: Some("bogus_status".to_string()),
+                standard: None,
+            },
+        )
+        .expect_err("unknown status filter must be rejected");
+        assert!(bad_err.to_string().contains("Invalid status filter"));
+    }
+
+    #[test]
+    fn r2_2_cli_tx_send_default_selects_live_despite_unsolicited_test_voucher() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("wallets");
+        let std_dir = dir.path().join("standards");
+        std::fs::create_dir_all(&std_dir).unwrap();
+        std::fs::write(
+            std_dir.join("freetaler.toml"),
+            human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML.as_str(),
+        )
+        .unwrap();
+
+        let pw = "pw-cli-r2-2";
+        let (mut alice, folder) = human_money_core::test_utils::setup_service_with_profile(
+            &data_dir,
+            &human_money_core::test_utils::ACTORS.alice,
+            "AliceR22",
+            pw,
+        );
+        let standards = std::collections::HashMap::from([(
+            human_money_core::test_utils::REGULAR_TEST_STANDARD
+                .0
+                .immutable
+                .identity
+                .uuid
+                .clone(),
+            human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML.clone(),
+        )]);
+        let gw = human_money_core::test_utils::setup_in_memory_wallet(
+            &human_money_core::test_utils::ACTORS.male_guarantor.identity,
+        );
+        let uid = alice.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+        for (amt, is_test) in [("20.00", false), ("50.00", true)] {
+            let v = alice
+                .create_new_voucher(
+                    &human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML,
+                    human_money_core::models::voucher::NewVoucherData {
+                        creator_profile: human_money_core::models::profile::PublicProfile {
+                            id: Some(uid.clone()),
+                            ..Default::default()
+                        },
+                        nominal_value: human_money_core::models::voucher::ValueDefinition {
+                            amount: amt.into(),
+                            ..Default::default()
+                        },
+                        validity_duration: Some("P2Y".into()),
+                        non_redeemable_test_voucher: is_test,
+                        ..Default::default()
+                    },
+                    Some(pw),
+                )
+                .unwrap();
+            let gsig = human_money_core::test_utils::create_guarantor_signature_with_time(
+                &v,
+                &human_money_core::test_utils::ACTORS.male_guarantor.identity,
+                "Martin",
+                "guarantor",
+                "1",
+                &v.creation_date,
+            );
+            let bytes = gw
+                .create_detached_signature_response(
+                    &human_money_core::test_utils::ACTORS.male_guarantor.identity,
+                    &v,
+                    human_money_core::models::signature::DetachedSignature::new(gsig),
+                    None,
+                    human_money_core::ContainerConfig::Cleartext,
+                )
+                .unwrap();
+            alice
+                .process_and_attach_signature(&bytes, &standards, None, Some(pw))
+                .unwrap();
+        }
+        alice.logout();
+
+        let ctx = crate::context::CliContext::from_args(
+            Some(data_dir),
+            Some(std_dir),
+            Some(pw.to_string()),
+            None,
+            true,
+            false,
+        );
+        let std_uuid = human_money_core::test_utils::REGULAR_TEST_STANDARD
+            .0
+            .immutable
+            .identity
+            .uuid
+            .clone();
+
+        // Sending 50.00 WITHOUT --test-voucher must FAIL (only 20.00 Live exists; 50.00 Test is isolated).
+        let out_live_50 = dir.path().join("live50.bundle");
+        let send_50_err = super::handle_tx(
+            &ctx,
+            super::TxCommand::Send {
+                profile: folder.folder_name.clone(),
+                to: human_money_core::test_utils::ACTORS.bob.user_id.clone(),
+                out: out_live_50.clone(),
+                standard: Some(std_uuid.clone()),
+                amount: Some("50.00".into()),
+                source: vec![],
+                notes: None,
+                recipient_password: None,
+                privacy_mode: None,
+                with_l2_intents: None,
+                offline_only: true,
+                standard_file: vec![],
+                test_voucher: false,
+            },
+        )
+        .expect_err("R2-2: CLI tx send without --test-voucher must not spend Test vouchers");
+        assert!(
+            !out_live_50.exists(),
+            "failed default send must not emit Test bundle (err={send_50_err})"
+        );
+        assert!(
+            send_50_err.to_string().contains("Insufficient funds"),
+            "R2-2: default tx send without --test-voucher must ignore Test 50.00 and fail strictly with Insufficient funds for Live 20.00, got: {send_50_err}"
+        );
+
+        // Sending 50.00 WITH --test-voucher = true must still succeed.
+        let out_test_50 = dir.path().join("test50.bundle");
+        super::handle_tx(
+            &ctx,
+            super::TxCommand::Send {
+                profile: folder.folder_name,
+                to: human_money_core::test_utils::ACTORS.bob.user_id.clone(),
+                out: out_test_50.clone(),
+                standard: Some(std_uuid),
+                amount: Some("50.00".into()),
+                source: vec![],
+                notes: None,
+                recipient_password: None,
+                privacy_mode: None,
+                with_l2_intents: None,
+                offline_only: true,
+                standard_file: vec![],
+                test_voucher: true,
+            },
+        )
+        .expect("explicit --test-voucher must still allow spending the 50.00 Test voucher");
+        assert!(out_test_50.exists());
+    }
 }

@@ -485,7 +485,11 @@ impl SecureContainer {
         container.i = get_hash(container_json_for_id);
 
         // Sign the container_id
-        let signature = crypto::sign_ed25519(&sender_identity.signing_key, container.i.as_bytes());
+        let signature = crypto::sign_ed25519_domain(
+            &sender_identity.signing_key,
+            crypto::SIG_DOMAIN_CONTAINER,
+            container.i.as_bytes(),
+        );
         container.signature = encode_base64(&signature.to_bytes());
 
         Ok(container)
@@ -524,7 +528,12 @@ impl SecureContainer {
         let signature_bytes = decode_base64(&self.signature)?;
         let signature = ed25519_dalek::Signature::from_slice(&signature_bytes)?;
 
-        if !crypto::verify_ed25519(sender_pubkey_ed, self.i.as_bytes(), &signature) {
+        if !crypto::verify_ed25519_domain(
+            sender_pubkey_ed,
+            crypto::SIG_DOMAIN_CONTAINER,
+            self.i.as_bytes(),
+            &signature,
+        ) {
             return Err(crate::error::ValidationError::InvalidContainerSignature.into());
         }
 
@@ -866,7 +875,7 @@ mod tests {
         use crate::services::crypto::{create_user_id, generate_ed25519_keypair_for_tests};
 
         let (sender_pub, sender_sk) = generate_ed25519_keypair_for_tests(Some("max_recip_sender"));
-        let sender_did = create_user_id(&sender_pub, Some("sender")).unwrap();
+        let sender_did = create_user_id(&sender_pub).unwrap();
         let sender = UserIdentity {
             user_id: sender_did,
             signing_key: sender_sk,
@@ -878,7 +887,7 @@ mod tests {
 
         // Positive baseline: 1-recipient seal + open succeeds before hitting recipient cap.
         let (recip_pub, recip_sk) = generate_ed25519_keypair_for_tests(Some("max_recip_valid"));
-        let recip_did = create_user_id(&recip_pub, Some("recip")).unwrap();
+        let recip_did = create_user_id(&recip_pub).unwrap();
         let recip = UserIdentity {
             user_id: recip_did.clone(),
             signing_key: recip_sk,
@@ -988,7 +997,7 @@ mod tests {
         use crate::services::crypto::{create_user_id, generate_ed25519_keypair_for_tests};
 
         let (sender_pub, sender_sk) = generate_ed25519_keypair_for_tests(Some("wot_ta_sender"));
-        let sender_did = create_user_id(&sender_pub, None).unwrap();
+        let sender_did = create_user_id(&sender_pub).unwrap();
         let sender = UserIdentity {
             user_id: sender_did,
             signing_key: sender_sk,
@@ -1006,7 +1015,7 @@ mod tests {
         for i in 0..RECIPIENT_COUNT {
             let seed = format!("wot_ta_recipient_{}", i);
             let (pub_k, sign_k) = generate_ed25519_keypair_for_tests(Some(&seed));
-            let did = create_user_id(&pub_k, None).unwrap();
+            let did = create_user_id(&pub_k).unwrap();
             recipients.push(UserIdentity {
                 user_id: did.clone(),
                 signing_key: sign_k,
@@ -1020,7 +1029,7 @@ mod tests {
 
         // Unauthorized identity
         let (unauth_pub, unauth_sk) = generate_ed25519_keypair_for_tests(Some("wot_ta_unauth"));
-        let unauth_did = create_user_id(&unauth_pub, None).unwrap();
+        let unauth_did = create_user_id(&unauth_pub).unwrap();
         let unauth = UserIdentity {
             user_id: unauth_did,
             signing_key: unauth_sk,
@@ -1086,7 +1095,7 @@ mod tests {
         for i in 0..MAX_RECIPIENTS {
             let seed = format!("wot_dunbar_rec_{}", i);
             let (pub_k, sign_k) = generate_ed25519_keypair_for_tests(Some(&seed));
-            let did = create_user_id(&pub_k, None).unwrap();
+            let did = create_user_id(&pub_k).unwrap();
             dunbar_recipients.push(UserIdentity {
                 user_id: did.clone(),
                 signing_key: sign_k,

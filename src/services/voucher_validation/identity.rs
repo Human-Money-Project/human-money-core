@@ -83,6 +83,9 @@ pub fn verify_voucher_hash(voucher: &Voucher) -> Result<(), VoucherCoreError> {
     let mut voucher_to_hash = voucher.clone();
     voucher_to_hash.voucher_id = "".to_string();
     voucher_to_hash.transactions.clear();
+    // DESIGN INTENT (not a vulnerability): Voucher.signatures is intentionally not hashed into voucher_id or tx_1.
+    // Forging real guarantors is impossible (Ed25519), unknown Sybil signatures yield 0% WoT trust, and stripping
+    // real guarantors only degrades the holder's own acceptance (also enables offline detached co-signing).
     voucher_to_hash.signatures.clear();
 
     let calculated_hash = get_hash(to_canonical_json(&voucher_to_hash)?);
@@ -105,6 +108,18 @@ pub fn verify_anti_spoofing(voucher: &Voucher) -> Result<(), VoucherCoreError> {
             }.into());
         }
 
+        if let Some(ref abbr) = voucher.nominal_value.abbreviation
+            && abbr.trim_start().to_uppercase().starts_with("TEST")
+        {
+            return Err(ValidationError::DeceptiveNaming {
+                reason: format!(
+                    "Currency abbreviation '{}' starts with 'TEST' but voucher is NOT marked as test voucher.",
+                    abbr
+                ),
+            }
+            .into());
+        }
+
         if standard_upper.starts_with("TEST") {
             return Err(ValidationError::DeceptiveNaming {
                 reason: format!("Standard name '{}' starts with 'TEST' but voucher is NOT marked as test voucher.", voucher.voucher_standard.name)
@@ -122,6 +137,26 @@ pub fn verify_nominal_value(
         return Err(ValidationError::NominalUnitMismatch {
             expected: standard.immutable.blueprint.unit.clone(),
             found: voucher.nominal_value.unit.clone(),
+        }
+        .into());
+    }
+    let expected_abbr = standard.display_abbreviation();
+    if voucher.nominal_value.abbreviation.as_deref() != Some(expected_abbr) {
+        return Err(ValidationError::FieldValueMismatch {
+            field: "nominal_value.abbreviation".to_string(),
+            expected: serde_json::json!(expected_abbr),
+            found: serde_json::json!(voucher.nominal_value.abbreviation),
+        }
+        .into());
+    }
+    if let Some(ref collateral) = voucher.collateral
+        && collateral.collateral_type.as_deref()
+            != standard.immutable.blueprint.collateral_type.as_deref()
+    {
+        return Err(ValidationError::FieldValueMismatch {
+            field: "collateral.collateral_type".to_string(),
+            expected: serde_json::json!(standard.immutable.blueprint.collateral_type),
+            found: serde_json::json!(collateral.collateral_type),
         }
         .into());
     }
@@ -242,6 +277,7 @@ mod tests {
     fn test_verify_nominal_value_success() {
         let mut voucher = Voucher::default();
         voucher.nominal_value.unit = "Minuten".to_string();
+        voucher.nominal_value.abbreviation = Some("Minuten".to_string());
 
         let mut standard = VoucherStandardDefinition::default();
         standard.immutable.blueprint.unit = "Minuten".to_string();
@@ -255,6 +291,7 @@ mod tests {
     fn test_verify_nominal_value_mismatch() {
         let mut voucher = Voucher::default();
         voucher.nominal_value.unit = "Minuten".to_string();
+        voucher.nominal_value.abbreviation = Some("Minuten".to_string());
 
         let mut standard = VoucherStandardDefinition::default();
         standard.immutable.blueprint.unit = "Minuten".to_string();
@@ -303,5 +340,105 @@ mod tests {
             Err(VoucherCoreError::Validation(ValidationError::ValidityDurationTooShort)) => {}
             other => panic!("Expected ValidityDurationTooShort, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_10_create_with_key_overwrites_abbreviation_and_verify_nominal_value_rejects_mismatch() {
+        use crate::models::voucher::{Collateral, NewVoucherData, ValueDefinition};
+        use crate::test_utils::{ACTORS, REGULAR_TEST_STANDARD, create_custom_standard};
+
+        let alice = &ACTORS.alice.identity;
+        let (mut std_def, std_hash) = create_custom_standard(&REGULAR_TEST_STANDARD.0, |s| {
+            s.immutable.blueprint.unit = "Minuto".to_string();
+            s.immutable.blueprint.abbreviation = Some("Min".to_string());
+            s.immutable.blueprint.collateral_type = Some("personal_guarantee".to_string());
+        });
+        let std_toml = toml::to_string(&std_def).unwrap();
+        let (_, computed_hash) =
+            VoucherStandardDefinition::from_toml(&std_toml).unwrap_or_else(|_| {
+                // create_custom_standard clears signature; compute logic hash directly
+                let h = std_def.compute_logic_hash().unwrap();
+                (std_def.clone(), h)
+            });
+        let _ = std_hash;
+        std_def.immutable.identity.name = REGULAR_TEST_STANDARD.0.immutable.identity.name.clone();
+
+        let created = Voucher::create_with_key(
+            NewVoucherData {
+                creator_profile: crate::models::profile::PublicProfile {
+                    id: Some(alice.user_id.clone()),
+                    ..Default::default()
+                },
+                nominal_value: ValueDefinition {
+                    unit: "Minuto".into(),
+                    amount: "50".into(),
+                    abbreviation: Some("EUR".into()), // user-supplied spoofed abbreviation
+                    description: None,
+                },
+                validity_duration: Some("P2Y".into()),
+                non_redeemable_test_voucher: true,
+                ..Default::default()
+            },
+            &std_def,
+            &computed_hash,
+            &alice.signing_key,
+        )
+        .expect("create_with_key must succeed");
+
+        assert_eq!(
+            created.nominal_value.abbreviation.as_deref(),
+            Some("Min"),
+            "Voucher::create_with_key must unconditionally overwrite abbreviation from standard"
+        );
+        verify_nominal_value(&created, &std_def)
+            .expect("created voucher with matching abbreviation must validate");
+
+        // Spoofed abbreviation on an incoming voucher must be rejected.
+        let mut spoofed_abbr = created.clone();
+        spoofed_abbr.nominal_value.abbreviation = Some("EUR".to_string());
+        let err_abbr = verify_nominal_value(&spoofed_abbr, &std_def).unwrap_err();
+        assert!(
+            matches!(
+                err_abbr,
+                VoucherCoreError::Validation(ValidationError::FieldValueMismatch { ref field, .. })
+                    if field == "nominal_value.abbreviation"
+            ),
+            "Mismatched nominal_value.abbreviation must fail, got: {err_abbr:?}"
+        );
+
+        // Spoofed collateral_type must also be rejected.
+        let mut spoofed_col = created.clone();
+        spoofed_col.collateral = Some(Collateral {
+            value: ValueDefinition::default(),
+            collateral_type: Some("gold_bullion".to_string()),
+            redeem_condition: None,
+        });
+        let err_col = verify_nominal_value(&spoofed_col, &std_def).unwrap_err();
+        assert!(
+            matches!(
+                err_col,
+                VoucherCoreError::Validation(ValidationError::FieldValueMismatch { ref field, .. })
+                    if field == "collateral.collateral_type"
+            ),
+            "Mismatched collateral.collateral_type must fail, got: {err_col:?}"
+        );
+    }
+
+    #[test]
+    fn test_10_anti_spoofing_rejects_test_prefixed_abbreviation_on_live_voucher() {
+        let mut voucher = Voucher::default();
+        voucher.non_redeemable_test_voucher = false;
+        voucher.nominal_value.unit = "Minuto".to_string();
+        voucher.nominal_value.abbreviation = Some("  test-min".to_string());
+        voucher.voucher_standard.name = "Local Minuto".to_string();
+
+        let err = verify_anti_spoofing(&voucher).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                VoucherCoreError::Validation(ValidationError::DeceptiveNaming { .. })
+            ),
+            "TEST-prefixed abbreviation on non-test voucher must fail with DeceptiveNaming, got: {err:?}"
+        );
     }
 }

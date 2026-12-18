@@ -120,20 +120,17 @@ mod tests {
 
         let mut payload = RecipientPayload::default();
         payload.sender_permanent_did = mallory_id.to_string(); // SPOOFED!
-        payload.target_prefix = bob.identity.user_id.to_owned();
         payload.timestamp = 0;
         payload.next_key_seed = bs58::encode([0u8; 32]).into_string();
         let spoofed_guard = encrypt_recipient_payload(
             &serde_json::to_vec(&payload).unwrap(),
             &bob.identity.public_key,
-            &bob.identity.user_id,
         )
         .unwrap();
 
         let mut tx = voucher_spoofed.transactions[1].to_owned();
         tx.privacy_guard = Some(spoofed_guard);
         let ds_tag_str = tx.trap_data.as_ref().unwrap().ds_tag.to_owned();
-        let eph_pub_32 = holder_key.verifying_key().to_bytes();
         let guard_hash = human_money_core::services::l2_gateway::privacy_guard_commitment(
             tx.privacy_guard.as_deref(),
         );
@@ -144,14 +141,14 @@ mod tests {
         tx_for_id.layer2_signature = None;
         tx_for_id.sender_identity_signature = None;
         let new_tx_id = get_hash(to_canonical_json(&tx_for_id).unwrap());
-        let input_seed = holder_key.input_seed().unwrap();
-        let (new_trap, _) = human_money_core::services::trap_manager::generate_sst_trap(
+        let new_trap = human_money_core::services::trap_manager::generate_sst_v5_proof(
             &alice.identity.signing_key,
+            &holder_key.blinding_scalar().unwrap(),
+            &holder_key.public_point().unwrap(),
+            &holder_key.commitment_point().unwrap(),
             &ds_tag_str,
-            &eph_pub_32,
             &new_tx_id,
             &guard_hash,
-            &input_seed,
         )
         .unwrap();
         tx.trap_data = Some(new_trap);
@@ -235,7 +232,7 @@ mod tests {
             }],
             notes: None,
             sender_profile_name: Some("Alice".to_string()),
-            use_privacy_mode: None,
+            use_privacy_mode: Some(false),
             wot_sync_json: None,
             contact_card_json: None,
         };
@@ -262,7 +259,7 @@ mod tests {
             }],
             notes: None,
             sender_profile_name: Some("Bob".to_string()),
-            use_privacy_mode: None,
+            use_privacy_mode: Some(false),
             wot_sync_json: None,
             contact_card_json: None,
         };

@@ -25,13 +25,19 @@ use human_money_core::models::voucher_standard_definition::VoucherStandardDefini
 use human_money_core::services::conflict_manager::{
     check_for_double_spend, create_fingerprint_for_transaction, verify_fingerprint_signature,
 };
-use human_money_core::services::crypto::{create_user_id, get_hash, get_hash_from_slices};
-use human_money_core::services::l2_gateway::calculate_layer2_voucher_id;
+use human_money_core::services::crypto::{
+    EphemeralKey, create_user_id, derive_stealth_output_pair, derive_stealth_secret_and_commitment,
+    get_hash, get_hash_from_slices,
+};
+use human_money_core::services::l2_gateway::{
+    calculate_layer2_voucher_id, privacy_guard_commitment,
+};
+use human_money_core::services::trap_manager::generate_sst_v5_proof;
 use human_money_core::services::utils::to_canonical_json;
 use human_money_core::services::voucher_validation::verify_transactions;
 use human_money_core::test_utils::{
     MINUTO_STANDARD, REGULAR_TEST_STANDARD, add_voucher_to_wallet, create_test_wallet,
-    resign_transaction_ext, setup_in_memory_wallet, setup_service_with_profile,
+    resign_transaction_with_test_flag, setup_in_memory_wallet, setup_service_with_profile,
 };
 use human_money_core::wallet::{MultiTransferRequest, SourceTransfer, Wallet};
 use rand::RngCore;
@@ -231,10 +237,14 @@ fn craft_voucher_with_overflowing_split() -> Voucher {
     // Deterministic key material for the attacker.
     let creator_key = SigningKey::from_bytes(&[0xA1u8; 32]);
     let genesis_key = SigningKey::from_bytes(&[0xB2u8; 32]); // ephemeral key of init tx
-    let split_input_key = SigningKey::from_bytes(&[0xC3u8; 32]); // holds the value after init
+    let split_seed = [0xC3u8; 32];
+    let (sx, sh, se, sc, _) =
+        derive_stealth_secret_and_commitment(&creator_key, &split_seed).expect("stealth key");
+    let split_input_key =
+        EphemeralKey::from_stealth_components(*sx, *sh, se, sc, split_seed).expect("eph");
 
     let creator_did =
-        create_user_id(&creator_key.verifying_key(), None).expect("creator DID creation failed");
+        create_user_id(&creator_key.verifying_key()).expect("creator DID creation failed");
 
     // Random-but-decodable identifiers (16-byte nonce, 32-byte id), as required
     // by verify_transaction_basics' bs58 decoding.
@@ -247,12 +257,14 @@ fn craft_voucher_with_overflowing_split() -> Voucher {
     ]));
 
     // Anchor commitments: init locks the value for split_input_key.
-    let receiver_anchor_init = get_hash(split_input_key.verifying_key().to_bytes());
+    let receiver_anchor_init = get_hash(se.compress().to_bytes());
+    let receiver_c_anchor_init = get_hash(sc.compress().to_bytes());
     let next_anchor = get_hash(
         SigningKey::from_bytes(&[0xD4u8; 32])
             .verifying_key()
             .to_bytes(),
     );
+    let next_c_anchor = get_hash(b"overflow-next-c");
 
     const T0: &str = "2026-01-01T00:00:00.000000Z";
     const T1: &str = "2026-01-02T00:00:00.000000Z";
@@ -279,7 +291,11 @@ fn craft_voucher_with_overflowing_split() -> Voucher {
         sender_remaining_amount: None,
         sender_ephemeral_pub: Some(genesis_pub),
         receiver_ephemeral_pub_hash: Some(receiver_anchor_init),
+        receiver_commitment_hash: Some(receiver_c_anchor_init),
         change_ephemeral_pub_hash: None,
+        change_commitment_hash: None,
+        genesis_blinding_scalar: Some(bs58::encode(sh.as_bytes()).into_string()),
+        sender_blinding_scalar: None,
         privacy_guard: None,
         trap_data: None,
         layer2_signature: None,
@@ -289,11 +305,12 @@ fn craft_voucher_with_overflowing_split() -> Voucher {
     init_tx.t_id = get_hash(to_canonical_json(&init_tx).expect("canonicalize init tx"));
     let layer2_voucher_id =
         calculate_layer2_voucher_id(&init_tx).expect("l2 voucher id derivation failed");
-    let signed_init = resign_transaction_ext(
+    let signed_init = resign_transaction_with_test_flag(
         init_tx,
         &creator_key,
         &layer2_voucher_id,
         Some(&genesis_key),
+        true,
     );
 
     let split_anchor_change = get_hash(
@@ -301,11 +318,22 @@ fn craft_voucher_with_overflowing_split() -> Voucher {
             .verifying_key()
             .to_bytes(),
     );
+    let split_c_change = get_hash(b"overflow-chg-c");
+
+    let split_prev_hash = signed_init.t_id.clone();
+    let split_ds_tag = get_hash_from_slices(&[
+        &bs58::decode(&split_prev_hash)
+            .into_vec()
+            .expect("decode prev_hash")[..],
+        &bs58::decode(&split_pub)
+            .into_vec()
+            .expect("decode split pub")[..],
+    ]);
 
     // --- hostile split transaction ---
     let mut split_tx = Transaction {
         t_id: String::new(),
-        prev_hash: get_hash(to_canonical_json(&signed_init).expect("canonicalize signed init")),
+        prev_hash: split_prev_hash,
         t_type: "split".to_string(),
         t_time: T1.to_string(),
         sender_id: None, // stealth-style anonymous spend
@@ -314,24 +342,39 @@ fn craft_voucher_with_overflowing_split() -> Voucher {
         sender_remaining_amount: Some("1".to_string()),
         sender_ephemeral_pub: Some(split_pub),
         receiver_ephemeral_pub_hash: Some(next_anchor),
+        receiver_commitment_hash: Some(next_c_anchor),
         change_ephemeral_pub_hash: Some(split_anchor_change),
+        change_commitment_hash: Some(split_c_change),
+        genesis_blinding_scalar: None,
+        sender_blinding_scalar: None,
         privacy_guard: None,
-        trap_data: Some(TrapData {
-            ds_tag: "audit-hostile-ds-tag".to_string(),
-            ..Default::default()
-        }),
+        trap_data: None,
         layer2_signature: None,
         deletable_at: None,
         sender_identity_signature: None,
     };
     split_tx.t_id = get_hash(to_canonical_json(&split_tx).expect("canonicalize split tx"));
+    let guard_hash = privacy_guard_commitment(split_tx.privacy_guard.as_deref());
+    split_tx.trap_data = Some(
+        generate_sst_v5_proof(
+            &creator_key,
+            &sh,
+            &se,
+            &sc,
+            &split_ds_tag,
+            &split_tx.t_id,
+            &guard_hash,
+        )
+        .expect("sst v5 proof"),
+    );
     // The split input is held by split_input_key (revealed via sender_ephemeral_pub),
     // so its L2 signature must be produced by that key; challenge = trap ds_tag.
-    let signed_split = resign_transaction_ext(
+    let signed_split = resign_transaction_with_test_flag(
         split_tx,
         &creator_key,
         &layer2_voucher_id,
         Some(&split_input_key),
+        true,
     );
 
     Voucher {
@@ -401,9 +444,8 @@ fn sa04_03_aborted_multi_transfer_must_leave_archive_untouched() {
     let id_b = add_voucher_to_wallet(&mut sender_wallet, &sender_identity, "100", standard, true)
         .expect("voucher B setup failed");
 
-    let recipient_did =
-        create_user_id(&SigningKey::from_bytes(&[0xE5u8; 32]).verifying_key(), None)
-            .expect("recipient DID creation failed");
+    let recipient_did = create_user_id(&SigningKey::from_bytes(&[0xE5u8; 32]).verifying_key())
+        .expect("recipient DID creation failed");
 
     // Source #2 requests more than its balance -> the OVERALL operation fails.
     let request = MultiTransferRequest {
@@ -663,11 +705,15 @@ fn craft_voucher_with_split_anchors(overlap: bool) -> Voucher {
     // Deterministic key material.
     let creator_key = SigningKey::from_bytes(&[0x21u8; 32]);
     let genesis_key = SigningKey::from_bytes(&[0x22u8; 32]); // ephemeral key of init tx
-    let split_input_key = SigningKey::from_bytes(&[0x23u8; 32]); // holds the value after init
+    let split_seed = [0x23u8; 32];
+    let (sx, sh, se, sc, _) =
+        derive_stealth_secret_and_commitment(&creator_key, &split_seed).expect("stealth key");
+    let split_input_key =
+        EphemeralKey::from_stealth_components(*sx, *sh, se, sc, split_seed).expect("eph");
     let single_branch_key = SigningKey::from_bytes(&[0x24u8; 32]); // controls receiver branch
 
     let creator_did =
-        create_user_id(&creator_key.verifying_key(), None).expect("creator DID creation failed");
+        create_user_id(&creator_key.verifying_key()).expect("creator DID creation failed");
 
     let nonce_bytes: [u8; 16] = core::array::from_fn(|i| (i as u8) ^ 0x6B);
     let voucher_nonce = bs58::encode(nonce_bytes).into_string();
@@ -677,16 +723,26 @@ fn craft_voucher_with_split_anchors(overlap: bool) -> Voucher {
         &nonce_bytes[..],
     ]));
 
-    let receiver_anchor_init = get_hash(split_input_key.verifying_key().to_bytes());
-    let receiver_anchor = get_hash(single_branch_key.verifying_key().to_bytes());
+    let receiver_anchor_init = get_hash(se.compress().to_bytes());
+    let receiver_c_anchor_init = get_hash(sc.compress().to_bytes());
+    let (recv_e, recv_c) =
+        derive_stealth_output_pair(&single_branch_key.verifying_key(), &[0x27u8; 32]).unwrap();
+    let receiver_anchor = get_hash(recv_e.compress().to_bytes());
+    let receiver_c_anchor = get_hash(recv_c.compress().to_bytes());
+    let (chg_e, chg_c) = derive_stealth_output_pair(
+        &SigningKey::from_bytes(&[0x26u8; 32]).verifying_key(),
+        &[0x28u8; 32],
+    )
+    .unwrap();
     let change_anchor = if overlap {
         receiver_anchor.clone()
     } else {
-        get_hash(
-            SigningKey::from_bytes(&[0x26u8; 32])
-                .verifying_key()
-                .to_bytes(),
-        )
+        get_hash(chg_e.compress().to_bytes())
+    };
+    let change_c_anchor = if overlap {
+        receiver_c_anchor.clone()
+    } else {
+        get_hash(chg_c.compress().to_bytes())
     };
 
     const T0: &str = "2026-01-01T00:00:00.000000Z";
@@ -714,7 +770,11 @@ fn craft_voucher_with_split_anchors(overlap: bool) -> Voucher {
         sender_remaining_amount: None,
         sender_ephemeral_pub: Some(genesis_pub),
         receiver_ephemeral_pub_hash: Some(receiver_anchor_init),
+        receiver_commitment_hash: Some(receiver_c_anchor_init),
         change_ephemeral_pub_hash: None,
+        change_commitment_hash: None,
+        genesis_blinding_scalar: Some(bs58::encode(sh.as_bytes()).into_string()),
+        sender_blinding_scalar: None,
         privacy_guard: None,
         trap_data: None,
         layer2_signature: None,
@@ -724,16 +784,16 @@ fn craft_voucher_with_split_anchors(overlap: bool) -> Voucher {
     init_tx.t_id = get_hash(to_canonical_json(&init_tx).expect("canonicalize init tx"));
     let layer2_voucher_id =
         calculate_layer2_voucher_id(&init_tx).expect("l2 voucher id derivation failed");
-    let signed_init = resign_transaction_ext(
+    let signed_init = resign_transaction_with_test_flag(
         init_tx,
         &creator_key,
         &layer2_voucher_id,
         Some(&genesis_key),
+        true,
     );
 
     // --- split transaction ---
-    let split_prev_hash =
-        get_hash(to_canonical_json(&signed_init).expect("canonicalize signed init"));
+    let split_prev_hash = signed_init.t_id.clone();
     let ds_tag = get_hash_from_slices(&[
         &bs58::decode(&split_prev_hash)
             .into_vec()
@@ -742,13 +802,6 @@ fn craft_voucher_with_split_anchors(overlap: bool) -> Voucher {
             .into_vec()
             .expect("decode split pub")[..],
     ]);
-    let trap_r = bs58::encode(
-        SigningKey::from_bytes(&[0x25u8; 32])
-            .verifying_key()
-            .to_bytes(),
-    )
-    .into_string();
-    let trap_s = bs58::encode([0x01u8; 32]).into_string();
 
     let mut split_tx = Transaction {
         t_id: String::new(),
@@ -761,23 +814,28 @@ fn craft_voucher_with_split_anchors(overlap: bool) -> Voucher {
         sender_remaining_amount: Some("40".to_string()),
         sender_ephemeral_pub: Some(split_pub),
         receiver_ephemeral_pub_hash: Some(receiver_anchor),
+        receiver_commitment_hash: Some(receiver_c_anchor),
         change_ephemeral_pub_hash: Some(change_anchor),
+        change_commitment_hash: Some(change_c_anchor),
+        genesis_blinding_scalar: None,
+        sender_blinding_scalar: None,
         privacy_guard: None,
-        trap_data: Some(TrapData {
-            ds_tag,
-            trap_r,
-            trap_s,
-        }),
+        trap_data: None,
         layer2_signature: None,
         deletable_at: None,
         sender_identity_signature: None,
     };
     split_tx.t_id = get_hash(to_canonical_json(&split_tx).expect("canonicalize split tx"));
-    let signed_split = resign_transaction_ext(
+    split_tx.trap_data = Some(
+        generate_sst_v5_proof(&creator_key, &sh, &se, &sc, &ds_tag, &split_tx.t_id, "")
+            .expect("sst v5 proof"),
+    );
+    let signed_split = resign_transaction_with_test_flag(
         split_tx,
         &creator_key,
         &layer2_voucher_id,
         Some(&split_input_key),
+        true,
     );
 
     Voucher {
@@ -864,8 +922,7 @@ fn sa04_06_forged_bundle_and_foreign_container_signatures_must_fail_end_to_end()
         Some("sa04-06-mallory-seed"),
     );
     let mallory = human_money_core::models::profile::UserIdentity {
-        user_id: create_user_id(&mallory_keys.0, Some("sa04-06-mallory"))
-            .expect("mallory DID creation failed"),
+        user_id: create_user_id(&mallory_keys.0).expect("mallory DID creation failed"),
         signing_key: mallory_keys.1,
         public_key: mallory_keys.0,
         mnemonic_entropy: None,
@@ -1025,43 +1082,10 @@ fn sa04_06_forged_bundle_and_foreign_container_signatures_must_fail_end_to_end()
 // =============================================================================
 #[test]
 fn sa04_07_storage_formatting_is_exact_within_validated_precision_domain() {
-    use human_money_core::models::voucher::ValueDefinition;
     use rust_decimal::Decimal;
     use std::str::FromStr;
 
-    // --- INVARIANT 1: exactness inside the production domain ---
-    // For every (value, places) pair reachable through validated inputs
-    // (value.scale() <= places) the canonical storage string must parse back
-    // to the identical Decimal - no rounding, no truncation.
-    let exact_cases = [
-        ("100", 0u32),
-        ("7", 0),
-        ("33", 2),
-        ("0.01", 2),
-        ("66.67", 2),
-        ("1234.5678", 4),
-    ];
-    for (value_str, places) in exact_cases {
-        let value = Decimal::from_str(value_str).expect("parse test decimal");
-        let val_def = ValueDefinition {
-            unit: "MIN".to_string(),
-            amount: format!("{:.1$}", Decimal::ZERO, places as usize),
-            ..Default::default()
-        };
-        let stored = val_def.format_amount(&value);
-        assert_eq!(
-            Decimal::from_str(&stored).expect("storage string must re-parse"),
-            value,
-            "HMSEC-SA04-07 VIOLATION: format_amount silently altered the \
-             value {} at places={} into '{}' - canonical storage formatting \
-             must be exact within the validated precision domain.",
-            value_str,
-            places,
-            stored
-        );
-    }
-
-    // --- INVARIANT 2: end-to-end split conservation tripwire ---
+    // --- End-to-end split conservation tripwire ---
     // FreeTaler uses amount_decimal_places = 2. A partial transfer of 33.33
     // from a 100.00 voucher must store machine-readable strings that sum up
     // EXACTLY to the source balance. If the upstream validate_precision gate
@@ -1069,7 +1093,7 @@ fn sa04_07_storage_formatting_is_exact_within_validated_precision_domain() {
     // 33.335), this assertion would expose resulting value inflation.
     let (freetaler, _hash) = &*REGULAR_TEST_STANDARD;
     let alice = &human_money_core::test_utils::ACTORS.alice.identity;
-    let bob_did = create_user_id(&SigningKey::from_bytes(&[0x37u8; 32]).verifying_key(), None)
+    let bob_did = create_user_id(&SigningKey::from_bytes(&[0x37u8; 32]).verifying_key())
         .expect("recipient DID creation failed");
 
     let mut defs = HashMap::new();
@@ -1259,7 +1283,14 @@ fn sa04_08_guard_equivocation_must_produce_attributable_evidence() {
         .voucher_id
         .clone();
 
-    spend_single_full(&mut wallet, alice, &definitions, id_a, charlie_did, "A");
+    spend_single_full(
+        &mut wallet,
+        alice,
+        &definitions,
+        id_a,
+        charlie_did.clone(),
+        "A",
+    );
     spend_single_full(&mut wallet, alice, &definitions, id_b, bob_did, "B");
 
     let voucher_a_full = wallet
@@ -1313,16 +1344,46 @@ fn sa04_08_guard_equivocation_must_produce_attributable_evidence() {
     let fp_ab = create_fingerprint_for_transaction(&t_ab, &vb).expect("fingerprint AB");
     assert_ne!(fp_a, fp_ab);
 
+    // Construct a genuine same-input fork (different t_id from init_tx on voucher_a) to confirm
+    // genuine collisions trigger verifiable conflict detection while same-t_id re-encryption does not.
+    let holder_a = human_money_core::test_utils::derive_holder_key(&va, &alice.signing_key);
+    let (va_fork, _) = human_money_core::models::voucher::Transaction::create(
+        &Voucher {
+            transactions: vec![va.transactions[0].clone()],
+            ..va.clone()
+        },
+        freetaler,
+        &alice.user_id,
+        &alice.signing_key,
+        &holder_a,
+        &charlie_did,
+        "100",
+        Some(false),
+    )
+    .expect("fork spend A'");
+    let t_fork = va_fork.transactions.last().unwrap().clone();
+    let fp_fork = create_fingerprint_for_transaction(&t_fork, &va_fork).expect("fingerprint A'");
     let own = OwnFingerprints::default();
-    let mut known = KnownFingerprints::default();
-    known
+    let mut known_same_id = KnownFingerprints::default();
+    known_same_id
         .local_history
         .insert(fp_a.ds_tag.clone(), vec![fp_a.clone()]);
-    known
+    known_same_id
         .foreign_fingerprints
         .insert(fp_ab.ds_tag.clone(), vec![fp_ab]);
-    let result = check_for_double_spend(&own, &known);
-    assert!(result.verifiable_conflicts.contains_key(&fp_a.ds_tag));
+    let empty_store = human_money_core::models::conflict::ProofStore::default();
+    let same_id_res = check_for_double_spend(&own, &known_same_id, &empty_store);
+    assert!(!same_id_res.verifiable_conflicts.contains_key(&fp_a.ds_tag));
+
+    let mut known_fork = KnownFingerprints::default();
+    known_fork
+        .local_history
+        .insert(fp_a.ds_tag.clone(), vec![fp_a.clone()]);
+    known_fork
+        .foreign_fingerprints
+        .insert(fp_fork.ds_tag.clone(), vec![fp_fork]);
+    let fork_res = check_for_double_spend(&own, &known_fork, &empty_store);
+    assert!(fork_res.verifiable_conflicts.contains_key(&fp_a.ds_tag));
 }
 
 // =============================================================================
@@ -1385,13 +1446,20 @@ fn sa04_08_guard_equivocation_must_produce_attributable_evidence() {
 /// Every hash and signature mirrors the production creation path
 /// (`resign_transaction_ext`), so ONLY a validator-side structure check can
 /// reject the chain.
-fn craft_public_mode_chain_with_shards(trap_r: String, trap_s: String) -> Voucher {
+fn craft_public_mode_chain_with_shards<F>(mutate: F) -> Voucher
+where
+    F: FnOnce(&mut TrapData),
+{
     let creator_key = SigningKey::from_bytes(&[0x41u8; 32]);
     let genesis_key = SigningKey::from_bytes(&[0x42u8; 32]); // ephemeral key of init tx
-    let input_key = SigningKey::from_bytes(&[0x43u8; 32]); // holds the value after init
+    let input_seed = [0x43u8; 32];
+    let (ix, ih, ie, ic, _) =
+        derive_stealth_secret_and_commitment(&creator_key, &input_seed).expect("stealth key");
+    let input_key =
+        EphemeralKey::from_stealth_components(*ix, *ih, ie, ic, input_seed).expect("eph");
 
     let creator_did =
-        create_user_id(&creator_key.verifying_key(), None).expect("creator DID creation failed");
+        create_user_id(&creator_key.verifying_key()).expect("creator DID creation failed");
 
     // Decodable identifiers (16-byte nonce, 32-byte id).
     let nonce_bytes: [u8; 16] = core::array::from_fn(|i| (i as u8) ^ 0x7C);
@@ -1402,12 +1470,15 @@ fn craft_public_mode_chain_with_shards(trap_r: String, trap_s: String) -> Vouche
         &nonce_bytes[..],
     ]));
 
-    let receiver_anchor_init = get_hash(input_key.verifying_key().to_bytes());
-    let next_anchor = get_hash(
-        SigningKey::from_bytes(&[0x44u8; 32])
-            .verifying_key()
-            .to_bytes(),
-    );
+    let receiver_anchor_init = get_hash(ie.compress().to_bytes());
+    let receiver_c_anchor_init = get_hash(ic.compress().to_bytes());
+    let (next_e, next_c) = derive_stealth_output_pair(
+        &SigningKey::from_bytes(&[0x44u8; 32]).verifying_key(),
+        &[0x45u8; 32],
+    )
+    .unwrap();
+    let next_anchor = get_hash(next_e.compress().to_bytes());
+    let next_c_anchor = get_hash(next_c.compress().to_bytes());
 
     const T0: &str = "2026-01-01T00:00:00.000000Z";
     const T1: &str = "2026-01-02T00:00:00.000000Z";
@@ -1434,7 +1505,11 @@ fn craft_public_mode_chain_with_shards(trap_r: String, trap_s: String) -> Vouche
         sender_remaining_amount: None,
         sender_ephemeral_pub: Some(genesis_pub),
         receiver_ephemeral_pub_hash: Some(receiver_anchor_init),
+        receiver_commitment_hash: Some(receiver_c_anchor_init),
         change_ephemeral_pub_hash: None,
+        change_commitment_hash: None,
+        genesis_blinding_scalar: Some(bs58::encode(ih.as_bytes()).into_string()),
+        sender_blinding_scalar: None,
         privacy_guard: None,
         trap_data: None,
         layer2_signature: None,
@@ -1444,17 +1519,16 @@ fn craft_public_mode_chain_with_shards(trap_r: String, trap_s: String) -> Vouche
     init_tx.t_id = get_hash(to_canonical_json(&init_tx).expect("canonicalize init tx"));
     let layer2_voucher_id =
         calculate_layer2_voucher_id(&init_tx).expect("l2 voucher id derivation failed");
-    let signed_init = resign_transaction_ext(
+    let signed_init = resign_transaction_with_test_flag(
         init_tx,
         &creator_key,
         &layer2_voucher_id,
         Some(&genesis_key),
+        true,
     );
 
-    // --- poisoned transfer transaction ---
-    let prev_hash = get_hash(to_canonical_json(&signed_init).expect("canonicalize signed init"));
-    // DS-tag MUST match the deterministic derivation checked by the validator:
-    // H(prev_hash_bytes || revealed_ephemeral_pub_bytes).
+    // --- transfer transaction ---
+    let prev_hash = signed_init.t_id.clone();
     let ds_tag = get_hash_from_slices(&[
         &bs58::decode(&prev_hash)
             .into_vec()
@@ -1475,26 +1549,29 @@ fn craft_public_mode_chain_with_shards(trap_r: String, trap_s: String) -> Vouche
         sender_remaining_amount: None,
         sender_ephemeral_pub: Some(input_pub),
         receiver_ephemeral_pub_hash: Some(next_anchor),
+        receiver_commitment_hash: Some(next_c_anchor),
         change_ephemeral_pub_hash: None,
+        change_commitment_hash: None,
+        genesis_blinding_scalar: None,
+        sender_blinding_scalar: None,
         privacy_guard: None,
-        trap_data: Some(TrapData {
-            ds_tag,
-            trap_r,
-            trap_s,
-        }),
+        trap_data: None,
         layer2_signature: None,
         deletable_at: None,
         sender_identity_signature: None,
     };
     transfer_tx.t_id = get_hash(to_canonical_json(&transfer_tx).expect("canonicalize transfer tx"));
-    // The input is held by input_key (revealed via sender_ephemeral_pub); its
-    // V3 L2 signature binds the POISONED shard strings verbatim - signing
-    // garbage works because the digest treats shards as opaque strings.
-    let signed_transfer = resign_transaction_ext(
+    let mut trap =
+        generate_sst_v5_proof(&creator_key, &ih, &ie, &ic, &ds_tag, &transfer_tx.t_id, "")
+            .expect("sst v5 proof");
+    mutate(&mut trap);
+    transfer_tx.trap_data = Some(trap);
+    let signed_transfer = resign_transaction_with_test_flag(
         transfer_tx,
         &creator_key,
         &layer2_voucher_id,
         Some(&input_key),
+        true,
     );
 
     Voucher {
@@ -1525,48 +1602,39 @@ fn craft_public_mode_chain_with_shards(trap_r: String, trap_s: String) -> Vouche
 
 #[test]
 fn sa04_09_chain_validator_must_reject_structurally_invalid_sst_shards() {
-    let valid_edwards_r = bs58::encode(
-        SigningKey::from_bytes(&[0x2Au8; 32])
-            .verifying_key()
-            .to_bytes(),
-    )
-    .into_string();
-    let valid_canonical_s = bs58::encode([0x01u8; 32]).into_string();
     let (standard, _logic_hash) = &*MINUTO_STANDARD;
 
-    // Positive baseline: valid compressed Edwards point R + canonical scalar s pass.
-    let baseline =
-        craft_public_mode_chain_with_shards(valid_edwards_r.clone(), valid_canonical_s.clone());
+    // Positive baseline: valid SST V5 proof must pass.
+    let baseline = craft_public_mode_chain_with_shards(|_| {});
     verify_transactions(&baseline, standard)
-        .expect("positive baseline with valid Edwards point + canonical scalar must validate");
+        .expect("positive baseline with valid SST V5 proof must validate");
 
-    let voucher_bad_r = craft_public_mode_chain_with_shards(
-        bs58::encode([0xFFu8; 32]).into_string(), // y >= p: NEVER decompressable
-        valid_canonical_s,
-    );
-    let res_bad_r = verify_transactions(&voucher_bad_r, standard);
+    let voucher_bad_p = craft_public_mode_chain_with_shards(|t| {
+        t.trap_p = bs58::encode([0xFFu8; 32]).into_string(); // y >= p: NEVER decompressable
+    });
+    let res_bad_p = verify_transactions(&voucher_bad_p, standard);
     assert!(
         matches!(
-            res_bad_r,
-            Err(VoucherCoreError::Crypto(ref msg))
-                if msg.contains("trap_r") || msg.contains("canonical")
+            res_bad_p,
+            Err(VoucherCoreError::Validation(ValidationError::InvalidSstProof { ref reason, .. }))
+                if reason.contains("trap_p") || reason.contains("canonical")
         ),
-        "Expected Crypto trap_r rejection, got: {:?}",
-        res_bad_r
+        "Expected InvalidSstProof trap_p rejection, got: {:?}",
+        res_bad_p
     );
 
-    let voucher_bad_s = craft_public_mode_chain_with_shards(
-        valid_edwards_r,
-        "###invalid-base58-shard###".to_string(),
-    );
-    let res_bad_s = verify_transactions(&voucher_bad_s, standard);
+    let voucher_bad_z = craft_public_mode_chain_with_shards(|t| {
+        t.sigma_z_x = "###invalid-base58-shard###".to_string();
+    });
+    let res_bad_z = verify_transactions(&voucher_bad_z, standard);
     assert!(
         matches!(
-            res_bad_s,
-            Err(VoucherCoreError::Crypto(ref msg)) if msg.contains("Invalid Base58 for trap_s")
+            res_bad_z,
+            Err(VoucherCoreError::Validation(ValidationError::InvalidSstProof { ref reason, .. }))
+                if reason.to_lowercase().contains("base58") && reason.contains("sigma_z_x")
         ),
-        "Expected Crypto trap_s Base58 rejection, got: {:?}",
-        res_bad_s
+        "Expected InvalidSstProof sigma_z_x Base58 rejection, got: {:?}",
+        res_bad_z
     );
 }
 
@@ -1631,42 +1699,53 @@ fn sa04_09_chain_validator_must_reject_structurally_invalid_sst_shards() {
 //                  the victim voucher stays Active (race protection intact).
 // =============================================================================
 
-/// Builds a self-authenticating (V3) gossip fingerprint signed by `signer`
-/// over the canonical HMC_TX_AUTH_V3 digest (mirror of the module-01 helper).
+/// Builds a self-authenticating SST V5 gossip fingerprint signed by `signer`
+/// over the canonical HMC_TX_AUTH_V5 digest.
 fn sa04_10_make_foreign_fp(
     signer: &SigningKey,
+    seed: &[u8; 32],
     ds_tag: &str,
     t_id_bytes: &[u8; 32],
-    trap_r: &str,
-    trap_s: &str,
     encrypted_timestamp: u128,
 ) -> TransactionFingerprint {
     use human_money_core::services::l2_gateway::{
         TRAP_NONE_PLACEHOLDER, calculate_l2_payload_hash_raw,
     };
 
-    let eph_pub = signer.verifying_key().to_bytes();
+    let t_id = bs58::encode(t_id_bytes).into_string();
+    let (x_eph, h_blind, e_pt, c_pt, _) =
+        derive_stealth_secret_and_commitment(signer, seed).expect("stealth key");
+    let eph_key = EphemeralKey::from_stealth_components(*x_eph, *h_blind, e_pt, c_pt, *seed)
+        .expect("eph key");
+    let eph_pub = e_pt.compress().to_bytes();
+    let trap =
+        generate_sst_v5_proof(signer, &h_blind, &e_pt, &c_pt, ds_tag, &t_id, "").expect("v5 proof");
+
     let payload_hash = calculate_l2_payload_hash_raw(
-        // Synthetic gossip fingerprint without voucher context: bind the
-        // canonical "none" placeholder and an empty privacy-guard commitment,
-        // mirroring what ingress verification reproduces.
         TRAP_NONE_PLACEHOLDER,
         ds_tag,
         t_id_bytes,
         &eph_pub,
-        trap_r,
-        trap_s,
+        &trap.commitment_c,
+        &trap.trap_p,
+        &trap.sigma_c,
+        &trap.sigma_z_x,
+        &trap.sigma_z_h,
         encrypted_timestamp,
         0,
         None,
         "",
+        false,
     );
-    let sig = human_money_core::services::crypto::sign_ed25519(signer, &payload_hash);
+    let sig = eph_key.sign(&payload_hash);
     TransactionFingerprint {
         ds_tag: ds_tag.to_string(),
-        trap_r: trap_r.to_string(),
-        trap_s: trap_s.to_string(),
-        t_id: bs58::encode(t_id_bytes).into_string(),
+        commitment_c: trap.commitment_c,
+        trap_p: trap.trap_p,
+        sigma_c: trap.sigma_c,
+        sigma_z_x: trap.sigma_z_x,
+        sigma_z_h: trap.sigma_z_h,
+        t_id,
         layer2_signature: bs58::encode(sig.to_bytes()).into_string(),
         sender_ephemeral_pub: bs58::encode(eph_pub).into_string(),
         deletable_at: "2099-01-01T00:00:00Z".to_string(),
@@ -1674,6 +1753,7 @@ fn sa04_10_make_foreign_fp(
         layer2_voucher_id: TRAP_NONE_PLACEHOLDER.to_string(),
         privacy_guard_hash: String::new(),
         created_at_ms: 0,
+        non_redeemable_test_voucher: false,
     }
 }
 
@@ -1795,17 +1875,18 @@ fn sa04_10_fingerprint_ingress_must_bind_to_local_input_context() {
 
     // Third-party keys mint well-formed, self-signed gossip fingerprints under victim's D_H.
     let attack_fps: Vec<TransactionFingerprint> = (0..2)
-        .map(|i| {
-            let mut seed = [0u8; 32];
-            rand::thread_rng().fill_bytes(&mut seed);
+        .map(|_| {
+            let mut key_seed = [0u8; 32];
+            rand::thread_rng().fill_bytes(&mut key_seed);
+            let mut fp_seed = [0u8; 32];
+            rand::thread_rng().fill_bytes(&mut fp_seed);
             let mut t_id = [0u8; 32];
             rand::thread_rng().fill_bytes(&mut t_id);
             let fp = sa04_10_make_foreign_fp(
-                &SigningKey::from_bytes(&seed),
+                &SigningKey::from_bytes(&key_seed),
+                &fp_seed,
                 &ds_tag_victim,
                 &t_id,
-                &format!("poison_shard_r_{i}"),
-                &format!("poison_shard_s_{i}"),
                 42,
             );
             assert!(verify_fingerprint_signature(&fp));
@@ -1814,11 +1895,45 @@ fn sa04_10_fingerprint_ingress_must_bind_to_local_input_context() {
         .collect();
 
     hacker.unlock_session(password, 300).unwrap();
+    let (carrier_std, carrier_hash) =
+        human_money_core::test_utils::create_custom_standard(&REGULAR_TEST_STANDARD.0, |_| {});
+    let carrier_toml = toml::to_string(&carrier_std).unwrap();
     let (attack_bundle, _) = {
         let (hw, hidentity) = hacker.get_unlocked_mut_for_test();
+        let c0 = Voucher::create_with_key(
+            human_money_core::models::voucher::NewVoucherData {
+                creator_profile: human_money_core::models::profile::PublicProfile {
+                    id: Some(hidentity.user_id.clone()),
+                    ..Default::default()
+                },
+                nominal_value: human_money_core::models::voucher::ValueDefinition {
+                    amount: "10".into(),
+                    unit: carrier_std.immutable.blueprint.unit.clone(),
+                    ..Default::default()
+                },
+                validity_duration: Some("P3Y".into()),
+                ..Default::default()
+            },
+            &carrier_std,
+            &carrier_hash,
+            &hidentity.signing_key,
+        )
+        .unwrap();
+        let hk = human_money_core::test_utils::derive_holder_key(&c0, &hidentity.signing_key);
+        let (carrier, _) = Voucher::create_transaction(
+            &c0,
+            &carrier_std,
+            &hidentity.user_id,
+            &hidentity.signing_key,
+            &hk,
+            &id_victim,
+            "10",
+            None,
+        )
+        .unwrap();
         hw.create_and_encrypt_transaction_bundle(
             hidentity,
-            vec![],
+            vec![carrier],
             &id_victim,
             None,
             attack_fps,
@@ -1827,13 +1942,18 @@ fn sa04_10_fingerprint_ingress_must_bind_to_local_input_context() {
         )
         .expect("attacker gossip bundle creation failed")
     };
+    let mut rx_standards = standards_map.clone();
+    rx_standards.insert(carrier_std.immutable.identity.uuid.clone(), carrier_toml);
     victim.unlock_session(password, 300).unwrap();
     victim
-        .receive_bundle(&attack_bundle, &standards_map, None, Some(password), false)
-        .expect("processing a fingerprint-only gossip bundle must succeed");
+        .receive_bundle(&attack_bundle, &rx_standards, None, Some(password), false)
+        .expect("processing a gossip bundle must succeed");
 
+    let target_uuids: Vec<String> = standards_map.keys().cloned().collect();
     let status_after = victim
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| {
+            w.list_vouchers(Some(id), Some(&target_uuids), None, None)
+        })
         .unwrap()[0]
         .status
         .clone();

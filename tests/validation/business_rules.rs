@@ -280,7 +280,7 @@ mod behavioral_rules {
                 id: Some(creator_identity.user_id.clone()),
                 ..Default::default()
             },
-            validity_duration: Some("P1Y".to_string()),
+            validity_duration: Some("P2Y".to_string()),
             nominal_value: ValueDefinition {
                 amount: "100.00".to_string(),
                 ..Default::default()
@@ -294,7 +294,7 @@ mod behavioral_rules {
             &creator_identity.signing_key,
         );
         SignatureBypassGuard::run(|| validate_voucher_against_standard(&voucher, &standard))
-            .expect("baseline P1Y voucher must pass validity check before extending");
+            .expect("baseline P2Y voucher must pass validity check before extending");
         let creation_dt = chrono::DateTime::parse_from_rfc3339(&voucher.creation_date).unwrap();
         let long_validity_dt = creation_dt + chrono::Duration::days(365 * 6);
         voucher.valid_until = long_validity_dt.to_rfc3339();
@@ -332,7 +332,7 @@ mod behavioral_rules {
                 id: Some(creator_identity.user_id.clone()),
                 ..Default::default()
             },
-            validity_duration: Some("P1Y".to_string()),
+            validity_duration: Some("P2Y".to_string()),
             nominal_value: ValueDefinition {
                 amount: "100.123".to_string(),
                 ..Default::default()
@@ -357,7 +357,7 @@ mod behavioral_rules {
                     id: Some(creator_identity.user_id.clone()),
                     ..Default::default()
                 },
-                validity_duration: Some("P1Y".to_string()),
+                validity_duration: Some("P2Y".to_string()),
                 nominal_value: ValueDefinition {
                     amount: "100.00".to_string(),
                     ..Default::default()
@@ -582,7 +582,6 @@ mod behavioral_rules {
         /// Sets up a test environment with the required actors and standards.
         struct TestSetup {
             creator_pc: &'static test_utils::TestUser,
-            creator_mobil: test_utils::TestUser,
             user_b: &'static test_utils::TestUser,
             user_c: &'static test_utils::TestUser,
             standard_a: (human_money_core::VoucherStandardDefinition, String), // P1Y Firewall
@@ -593,13 +592,6 @@ mod behavioral_rules {
             let creator_pc = &ACTORS.alice;
             let user_b = &ACTORS.bob;
             let user_c = &ACTORS.charlie;
-
-            // Creates a "mobile" actor with the same mnemonic (same PK), but different prefix.
-            let creator_mobil = test_utils::user_from_mnemonic_slow(
-                &creator_pc.mnemonic,
-                creator_pc.passphrase,
-                Some("am"), // "alice mobile"
-            );
 
             // Standard A: With 1-year firewall
             let (standard_a, hash_a) = create_custom_standard(&REGULAR_TEST_STANDARD.0, |s| {
@@ -617,7 +609,6 @@ mod behavioral_rules {
 
             TestSetup {
                 creator_pc,
-                creator_mobil,
                 user_b,
                 user_c,
                 standard_a: (standard_a, hash_a),
@@ -753,47 +744,6 @@ mod behavioral_rules {
         }
 
         #[test]
-        /// Tests Case 2: Transaction (creator -> creator) succeeds despite expired deadline (SAI exception).
-        fn test_firewall_allows_internal_creator_transfer_when_expired() {
-            let setup = setup();
-            let (standard_a, hash_a) = (&setup.standard_a.0, &setup.standard_a.1);
-            let voucher_data = create_voucher_data(setup.creator_pc, "P2Y");
-            let mut voucher = human_money_core::models::voucher::Voucher::create_with_key(
-                voucher_data,
-                standard_a,
-                hash_a,
-                &setup.creator_pc.signing_key,
-            )
-            .unwrap();
-
-            // Simulate passage of time
-            let now = chrono::Utc::now();
-            let six_months_from_now =
-                human_money_core::services::utils::add_iso8601_duration(now, "P6M").unwrap();
-            let eighteen_months_ago = now - chrono::Duration::days(540); // ~1.5 years
-            voucher.creation_date =
-                eighteen_months_ago.to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
-            voucher.valid_until =
-                six_months_from_now.to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
-            voucher = update_voucher_hashes_for_test(voucher);
-
-            // Action: Send to Creator_Mobil (same PK, different prefix)
-            let result = SignatureBypassGuard::run(|| {
-                human_money_core::models::voucher::Transaction::create(
-                    &voucher,
-                    standard_a,
-                    &setup.creator_pc.user_id,
-                    &setup.creator_pc.signing_key,
-                    derive_holder_key(&voucher, &setup.creator_pc.signing_key), // Init->Tx1
-                    &setup.creator_mobil.user_id,
-                    "100",
-                    None,
-                )
-            });
-            assert!(result.is_ok());
-        }
-
-        #[test]
         /// Tests Case 3: Transaction (non-creator -> third party) succeeds despite expired deadline.
         fn test_firewall_allows_non_creator_transfer_when_expired() {
             let setup = setup();
@@ -903,6 +853,84 @@ mod behavioral_rules {
             );
             assert!(result.is_ok());
         }
+
+        #[test]
+        /// Rejects zero-margin exact minimum validity creation so creators never mint unspendable vouchers.
+        fn test_gatekeeper_rejects_zero_margin_exact_minimum_validity() {
+            let setup = setup();
+            let (standard_a, hash_a) = (&setup.standard_a.0, &setup.standard_a.1);
+
+            // Positive baseline: duration strictly above minimum (P2Y > P1Y) succeeds and is spendable
+            let spendable = human_money_core::models::voucher::Voucher::create_with_key(
+                create_voucher_data(setup.creator_pc, "P2Y"),
+                standard_a,
+                hash_a,
+                &setup.creator_pc.signing_key,
+            )
+            .expect("P2Y > P1Y must succeed at creation");
+            let send_res = human_money_core::models::voucher::Transaction::create(
+                &spendable,
+                standard_a,
+                &setup.creator_pc.user_id,
+                &setup.creator_pc.signing_key,
+                derive_holder_key(&spendable, &setup.creator_pc.signing_key),
+                &setup.user_b.user_id,
+                "100",
+                None,
+            );
+            assert!(
+                send_res.is_ok(),
+                "P2Y voucher must pass issuance firewall immediately after creation: {:?}",
+                send_res.err()
+            );
+
+            // Attack / zero-margin boundary: exact P1Y without rounding leaves 0s margin after creation
+            let err = human_money_core::models::voucher::Voucher::create_with_key(
+                create_voucher_data(setup.creator_pc, "P1Y"),
+                standard_a,
+                hash_a,
+                &setup.creator_pc.signing_key,
+            )
+            .expect_err(
+                "exact P1Y without rounding must be rejected to avoid dead-on-arrival voucher",
+            );
+            assert!(
+                matches!(err, VoucherCoreError::InvalidValidityDuration(ref msg) if msg.contains("must exceed")),
+                "Expected zero-margin InvalidValidityDuration error, got: {:?}",
+                err
+            );
+
+            // Rounding control: on a year-end rounded standard, P1Y keeps positive margin in non-Dec31-end instants
+            let (rounded_std, rounded_hash) = create_custom_standard(standard_a, |s| {
+                s.immutable.issuance.round_up_validity_to = Some("P1Y".to_string());
+            });
+            let rounded_voucher = MockTimeGuard::run("2026-06-15T12:00:00Z".to_string(), || {
+                human_money_core::models::voucher::Voucher::create_with_key(
+                    create_voucher_data(setup.creator_pc, "P1Y"),
+                    &rounded_std,
+                    &rounded_hash,
+                    &setup.creator_pc.signing_key,
+                )
+            })
+            .expect("rounded P1Y away from year-end must have positive margin and succeed");
+            let rounded_send = MockTimeGuard::run("2026-06-15T12:00:01Z".to_string(), || {
+                human_money_core::models::voucher::Transaction::create(
+                    &rounded_voucher,
+                    &rounded_std,
+                    &setup.creator_pc.user_id,
+                    &setup.creator_pc.signing_key,
+                    derive_holder_key(&rounded_voucher, &setup.creator_pc.signing_key),
+                    &setup.user_b.user_id,
+                    "100",
+                    None,
+                )
+            });
+            assert!(
+                rounded_send.is_ok(),
+                "rounded P1Y voucher must pass issuance firewall: {:?}",
+                rounded_send.err()
+            );
+        }
     }
 
     /// Checks the new security features (Layer 2 Anchor).
@@ -974,8 +1002,11 @@ mod behavioral_rules {
                 "init transaction must carry sender_id for creator signature"
             );
             let t_id_raw = bs58::decode(&manual_tx.t_id).into_vec().unwrap();
-            let id_sig =
-                human_money_core::services::crypto::sign_ed25519(&creator.signing_key, &t_id_raw);
+            let id_sig = human_money_core::services::crypto::sign_ed25519_domain(
+                &creator.signing_key,
+                human_money_core::services::crypto::SIG_DOMAIN_TX_SENDER,
+                &t_id_raw,
+            );
             manual_tx.sender_identity_signature =
                 Some(bs58::encode(id_sig.to_bytes()).into_string());
 

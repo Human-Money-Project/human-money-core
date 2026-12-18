@@ -228,7 +228,31 @@ impl CliRunner {
         standard: &str,
         amount: &str,
     ) {
-        self.run_ok(&[
+        self.send_and_receive_with_mode(bundle_path, sender, recipient, standard, amount, false);
+    }
+
+    fn send_and_receive_test(
+        &self,
+        bundle_path: &Path,
+        sender: &str,
+        recipient: &str,
+        standard: &str,
+        amount: &str,
+    ) {
+        self.send_and_receive_with_mode(bundle_path, sender, recipient, standard, amount, true);
+    }
+
+    fn send_and_receive_with_mode(
+        &self,
+        bundle_path: &Path,
+        sender: &str,
+        recipient: &str,
+        standard: &str,
+        amount: &str,
+        test_voucher: bool,
+    ) {
+        let out_str = bundle_path.to_str().unwrap();
+        let mut args = vec![
             "tx",
             "send",
             "--profile",
@@ -240,16 +264,13 @@ impl CliRunner {
             "--amount",
             amount,
             "--out",
-            bundle_path.to_str().unwrap(),
-        ]);
-        self.run_ok(&[
-            "tx",
-            "receive",
-            "--profile",
-            recipient,
-            "--in",
-            bundle_path.to_str().unwrap(),
-        ]);
+            out_str,
+        ];
+        if test_voucher {
+            args.push("--test-voucher");
+        }
+        self.run_ok(&args);
+        self.run_ok(&["tx", "receive", "--profile", recipient, "--in", out_str]);
     }
 }
 
@@ -419,34 +440,47 @@ fn test_cli_snapshot_offline_double_spend_and_conflict_commands() {
     let tmp = TempDir::new().expect("create temp dir");
     let cli = CliRunner::new(tmp.path().to_path_buf());
 
-    // 1. Create Alice, Bob, Charlie, Dave
-    for name in &["Alice", "Bob", "Charlie", "Dave"] {
-        cli.create_simple_profile(name, "1");
+    // 1. Create Alice, Bob, Charlie, Dave + two gender-balanced Minuto guarantors
+    for (name, gender) in &[
+        ("Alice", "1"),
+        ("Bob", "1"),
+        ("Charlie", "1"),
+        ("Dave", "1"),
+        ("GuarantorM", "1"),
+        ("GuarantorF", "2"),
+    ] {
+        cli.create_simple_profile(name, gender);
     }
 
-    // 2. Alice creates a FreeTaler voucher (50.00, test-only enforced, immediately Active)
+    // 2. Alice creates a live Minuto voucher (50, endorsed to Active so KnownOffender applies)
     let created = cli.run_ok(&[
         "voucher",
         "create",
         "--profile",
         "Alice",
         "--standard",
-        "freetaler",
+        "minuto",
         "--amount",
-        "50.00",
+        "50",
         "--validity",
-        "P1Y",
-        "--test-voucher",
+        "P3Y",
     ]);
-    assert_eq!(created["status"], "Active");
+    let local_id = created["local_instance_id"]
+        .as_str()
+        .expect("local_instance_id")
+        .to_string();
+    cli.endorse_and_attach_guarantor(tmp.path(), "Alice", &local_id, "GuarantorM", "m");
+    let attached_f =
+        cli.endorse_and_attach_guarantor(tmp.path(), "Alice", &local_id, "GuarantorF", "f");
+    assert_eq!(attached_f["status"], "Active");
 
-    // Alice transfers 50.00 to Bob
+    // Alice transfers 50 Minuto to Bob
     let ab_bundle = tmp.path().join("ab.humoco");
-    cli.send_and_receive(&ab_bundle, "Alice", "Bob", "freetaler", "50.00");
+    cli.send_and_receive(&ab_bundle, "Alice", "Bob", "minuto", "50");
 
-    // Confirm Bob has 50.00 active balance
+    // Confirm Bob has 50 active balance
     let bob_bal1 = cli.run_ok(&["balance", "--profile", "Bob"]);
-    assert_eq!(bob_bal1[0]["total_amount"], "50.00");
+    assert_eq!(bob_bal1[0]["total_amount"], "50");
 
     // 3. Bob creates a snapshot before spending
     cli.run_ok(&[
@@ -458,12 +492,12 @@ fn test_cli_snapshot_offline_double_spend_and_conflict_commands() {
         "before_spend",
     ]);
 
-    // 4. Branch 1: Bob sends 50.00 to Charlie
+    // 4. Branch 1: Bob sends 50 to Charlie
     let tx1_path = tmp.path().join("tx1.humoco");
-    cli.send_and_receive(&tx1_path, "Bob", "Charlie", "freetaler", "50.00");
+    cli.send_and_receive(&tx1_path, "Bob", "Charlie", "minuto", "50");
 
     let charlie_bal1 = cli.run_ok(&["balance", "--profile", "Charlie"]);
-    assert_eq!(charlie_bal1[0]["total_amount"], "50.00");
+    assert_eq!(charlie_bal1[0]["total_amount"], "50");
 
     // 5. Restore Bob's state to before_spend snapshot
     cli.run_ok(&[
@@ -475,11 +509,11 @@ fn test_cli_snapshot_offline_double_spend_and_conflict_commands() {
         "before_spend",
     ]);
 
-    // Bob now has 50.00 active balance again
+    // Bob now has 50 active balance again
     let bob_bal2 = cli.run_ok(&["balance", "--profile", "Bob"]);
-    assert_eq!(bob_bal2[0]["total_amount"], "50.00");
+    assert_eq!(bob_bal2[0]["total_amount"], "50");
 
-    // 6. Branch 2 (Double Spend): Bob spends the same 50.00 voucher again to Charlie
+    // 6. Branch 2 (Double Spend): Bob spends the same 50 voucher again to Charlie
     let tx2_path = tmp.path().join("tx2.humoco");
     cli.run_ok(&[
         "tx",
@@ -489,9 +523,9 @@ fn test_cli_snapshot_offline_double_spend_and_conflict_commands() {
         "--to",
         "Charlie",
         "--standard",
-        "freetaler",
+        "minuto",
         "--amount",
-        "50.00",
+        "50",
         "--out",
         tx2_path.to_str().unwrap(),
     ]);
@@ -726,4 +760,87 @@ fn test_cli_freetaler_requires_test_voucher_flag() {
         "--test-voucher",
     ]);
     assert_eq!(ok_data["status"], "Active");
+}
+
+#[test]
+fn test_cli_tx_send_uses_v8_selection_prioritizing_boomerang_over_larger_neutral_voucher() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let cli = CliRunner::new(tmp.path().to_path_buf());
+    cli.create_simple_profile("Alice", "1");
+    cli.create_simple_profile("Bob", "1");
+    cli.create_simple_profile("Charlie", "1");
+
+    // 1. Charlie creates 80.00 (neutral) -> sends to Alice
+    let c80 = cli.run_ok(&[
+        "voucher",
+        "create",
+        "--profile",
+        "Charlie",
+        "--standard",
+        "freetaler",
+        "--amount",
+        "80.00",
+        "--validity",
+        "P1Y",
+        "--test-voucher",
+    ]);
+    let c_id = c80["local_instance_id"].as_str().unwrap().to_string();
+    let ca_bundle = tmp.path().join("ca.humoco");
+    cli.send_and_receive_test(&ca_bundle, "Charlie", "Alice", "freetaler", "80.00");
+
+    // 2. Bob creates 50.00 -> sends to Alice (boomerang source when Alice pays Bob)
+    cli.run_ok(&[
+        "voucher",
+        "create",
+        "--profile",
+        "Bob",
+        "--standard",
+        "freetaler",
+        "--amount",
+        "50.00",
+        "--validity",
+        "P1Y",
+        "--test-voucher",
+    ]);
+    let ba_bundle = tmp.path().join("ba.humoco");
+    cli.send_and_receive_test(&ba_bundle, "Bob", "Alice", "freetaler", "50.00");
+
+    let alice_before = cli.run_ok(&["voucher", "list", "--profile", "Alice"]);
+    let bob_boomerang_lid = alice_before
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["current_amount"] == "50.00")
+        .expect("50.00 Bob voucher at Alice")["local_instance_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let charlie_neutral_lid = alice_before
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["current_amount"] == "80.00")
+        .expect("80.00 Charlie voucher at Alice")["local_instance_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _ = c_id;
+
+    // 3. Alice pays Bob 40.00: V8 prefers the 50.00 Bob-creator/boomerang voucher (closing loop to creator),
+    // whereas naive descending amount sort (`select_source_transfers`) would grab 80.00 Charlie first!
+    let ab_pay = tmp.path().join("ab_pay.humoco");
+    cli.send_and_receive_test(&ab_pay, "Alice", "Bob", "freetaler", "40.00");
+
+    let alice_after = cli.run_ok(&["voucher", "list", "--profile", "Alice"]);
+    let active_after: Vec<String> = alice_after
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|v| v["status"] == "Active")
+        .map(|v| v["local_instance_id"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        active_after.contains(&charlie_neutral_lid),
+        "V8 coin selection must spare Charlie's 80.00 neutral voucher and spend Bob's 50.00 boomerang voucher first; active after: {active_after:?}, spent boomerang lid: {bob_boomerang_lid}"
+    );
 }

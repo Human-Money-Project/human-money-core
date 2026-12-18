@@ -177,38 +177,19 @@ fn test_validate_mnemonic() {
     println!("SUCCESS: Correctly identified a mnemonic with a bad checksum.");
 }
 
-/// Tests user ID creation for root accounts and prefix accounts.
-///
-/// A root account is defined by a missing (`None`) or empty (`Some("")`)
-/// prefix. In this case, the pure `did:key` is returned.
-/// This enables simple interoperability and a flat account model
-/// for users who do not require SAI separation.
+/// Tests canonical `did:key` user ID creation and validation.
 #[test]
-fn test_user_id_creation_supports_root_and_prefix() -> Result<(), Box<dyn std::error::Error>> {
+fn test_user_id_creation_canonical_did_key() -> Result<(), Box<dyn std::error::Error>> {
     let mnemonic = generate_mnemonic(24, MnemonicLanguage::English)?;
     let (ed_pub, _) = derive_ed25519_keypair(&mnemonic, None, MnemonicLanguage::English)?;
 
-    // 1. Test: `None` as prefix creates a root account (pure did:key)
-    let root_id_none = create_user_id(&ed_pub, None).unwrap();
-    assert!(!root_id_none.contains('@'));
-    assert!(root_id_none.starts_with("did:key:z"));
-    println!("Root ID (None): {}", root_id_none);
+    let user_id = create_user_id(&ed_pub).unwrap();
+    assert!(!user_id.contains('@'));
+    assert!(user_id.starts_with("did:key:z"));
+    println!("Canonical ID: {}", user_id);
 
-    // 2. Test: An empty string prefix also creates a root account
-    let root_id_empty = create_user_id(&ed_pub, Some("")).unwrap();
-    assert_eq!(root_id_none, root_id_empty);
-    println!("Root ID (empty string): {}", root_id_empty);
-
-    // 3. Test: A valid prefix creates a SAI ID with checksum
-    let prefix = "pc";
-    let user_id_with_prefix = create_user_id(&ed_pub, Some(prefix))?;
-    assert!(user_id_with_prefix.contains('@'));
-    assert!(user_id_with_prefix.starts_with("pc:"));
-    println!("User ID (prefix '{}'): {}", prefix, user_id_with_prefix);
-
-    // Validation for all formats
-    assert!(validate_user_id(&root_id_none));
-    assert!(validate_user_id(&user_id_with_prefix));
+    assert!(validate_user_id(&user_id));
+    assert!(!validate_user_id(&format!("pc:abc@{user_id}")));
 
     Ok(())
 }
@@ -238,9 +219,8 @@ fn test_ephemeral_dh_key_generation() {
         hex::encode(bob_dh_pub.to_bytes())
     );
 
-    let alice_shared =
-        perform_diffie_hellman(alice_dh_priv, &bob_dh_pub, "test-recipient").unwrap();
-    let bob_shared = perform_diffie_hellman(bob_dh_priv, &alice_dh_pub, "test-recipient").unwrap();
+    let alice_shared = perform_diffie_hellman(alice_dh_priv, &bob_dh_pub).unwrap();
+    let bob_shared = perform_diffie_hellman(bob_dh_priv, &alice_dh_pub).unwrap();
     assert_eq!(alice_shared.len(), 32);
     assert_eq!(bob_shared.len(), 32);
     println!("Alice's shared secret: {}", hex::encode(*alice_shared));
@@ -273,10 +253,9 @@ fn test_ed25519_signature() -> Result<(), Box<dyn std::error::Error>> {
 fn test_get_pubkey_from_user_id() -> Result<(), Box<dyn std::error::Error>> {
     let mnemonic = generate_mnemonic(24, MnemonicLanguage::English)?;
     let (ed_pub, ed_sk) = derive_ed25519_keypair(&mnemonic, None, MnemonicLanguage::English)?;
-    let prefix = "ID";
-    let user_id_with_prefix = create_user_id(&ed_pub, Some(prefix)).unwrap();
+    let user_id = create_user_id(&ed_pub).unwrap();
 
-    let recovered_ed_pub = get_pubkey_from_user_id(&user_id_with_prefix)?;
+    let recovered_ed_pub = get_pubkey_from_user_id(&user_id)?;
     assert_eq!(ed_pub.to_bytes(), recovered_ed_pub.to_bytes());
     println!("Recovered key matches original key.");
 

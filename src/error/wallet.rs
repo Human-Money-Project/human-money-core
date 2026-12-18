@@ -53,10 +53,6 @@ pub enum WalletError {
     #[error("Endorsement error: {reason}")]
     EndorsementError { reason: String },
 
-    /// JWS profile import/export error.
-    #[error("JWS error: {reason}")]
-    JwsError { reason: String },
-
     /// Missing `sender_ephemeral_pub` for L2 lock request.
     #[error("Missing sender_ephemeral_pub for L2 lock request")]
     MissingSenderEphemeralPub,
@@ -104,4 +100,8 @@ pub enum WalletError {
     /// Proof import failed with typed reason.
     #[error("Proof import error: {reason}")]
     ProofImportFailed { reason: String },
+
+    /// Sending a voucher transfer to the exact same sender `user_id` is forbidden.
+    #[error("Self-transfers to your exact own user ID are not permitted.")]
+    SelfTransferNotAllowed,
 }

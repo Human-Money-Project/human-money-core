@@ -28,7 +28,9 @@ use human_money_core::models::layer2_api::{
 use human_money_core::models::profile::PublicProfile;
 use human_money_core::models::voucher::{NewVoucherData, ValueDefinition, Voucher};
 use human_money_core::services::crypto::derive_ed25519_keypair;
-use human_money_core::services::l2_gateway::{detect_equivocation, evaluate_bundle_checkout};
+use human_money_core::services::l2_gateway::{
+    CheckoutTrustPolicy, detect_equivocation, evaluate_bundle_checkout,
+};
 use human_money_core::services::utils::current_unix_timestamp_ms;
 use human_money_core::test_utils::{self, ACTORS, REGULAR_TEST_STANDARD};
 use human_money_core::wallet::types::{MultiTransferRequest, SourceTransfer};
@@ -262,34 +264,60 @@ max_inodes = {max_inodes}
     }
 
     fn server_entry(&self, nominated_by: NominatedBy) -> ServerEntry {
-        ServerEntry {
-            write_url: self.write_url(),
-            read_url: self.read_url(),
-            admin_pub: self.admin_pub,
-            lock_pub: self.lock_pub,
+        human_money_core::test_utils::signed_server_entry(
+            self.write_url(),
+            self.read_url(),
+            &self.admin_sk,
+            self.lock_pub,
             nominated_by,
-        }
+        )
     }
 
     async fn fetch_pow_ticket(&self, anchor_id: [u8; 32], quarter: u16) -> reqwest::Response {
+        self.fetch_pow_ticket_with_slot(anchor_id, quarter, None)
+            .await
+    }
+
+    async fn fetch_pow_ticket_with_slot(
+        &self,
+        anchor_id: [u8; 32],
+        quarter: u16,
+        bound_root_slot: Option<[u8; 32]>,
+    ) -> reqwest::Response {
         let pow_ts = unix_now_secs();
         let pow_nonce = solve_ticket_pow(&anchor_id, quarter, pow_ts, POW_BITS, 0, 500_000)
             .expect("solve ticket PoW");
+        let mut body = serde_json::json!({
+            "anchor_id": hex::encode(anchor_id),
+            "retain_until_quarter": quarter,
+            "pow_timestamp": pow_ts,
+            "pow_nonce": pow_nonce,
+        });
+        if let Some(slot) = bound_root_slot {
+            body["bound_root_slot"] = serde_json::json!(hex::encode(slot));
+        }
         reqwest::Client::new()
             .post(format!("{}/sync.php?lock_ticket", self.base_url))
-            .json(&serde_json::json!({
-                "anchor_id": hex::encode(anchor_id),
-                "retain_until_quarter": quarter,
-                "pow_timestamp": pow_ts,
-                "pow_nonce": pow_nonce,
-            }))
+            .json(&body)
             .send()
             .await
             .expect("POST ?lock_ticket")
     }
 
     async fn acquire_ticket(&self, anchor_id: [u8; 32], quarter: u16) -> GenesisTicket {
-        let resp = self.fetch_pow_ticket(anchor_id, quarter).await;
+        self.acquire_ticket_with_slot(anchor_id, quarter, None)
+            .await
+    }
+
+    async fn acquire_ticket_with_slot(
+        &self,
+        anchor_id: [u8; 32],
+        quarter: u16,
+        bound_root_slot: Option<[u8; 32]>,
+    ) -> GenesisTicket {
+        let resp = self
+            .fetch_pow_ticket_with_slot(anchor_id, quarter, bound_root_slot)
+            .await;
         assert_eq!(resp.status().as_u16(), 200, "ticket issuance must succeed");
         let val: serde_json::Value = resp.json().await.unwrap();
         serde_json::from_value(val["ticket"].clone()).expect("GenesisTicket JSON")
@@ -362,7 +390,7 @@ async fn setup_committee_and_voucher(
             let role = if i == 0 {
                 NominatedBy::Creator
             } else {
-                NominatedBy::Guarantor(0)
+                NominatedBy::Cosigner(0)
             };
             n.server_entry(role)
         })
@@ -374,7 +402,7 @@ async fn setup_committee_and_voucher(
         successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub,
-            guarantor_mig_pubs: vec![g_mig_sk.verifying_key().to_bytes()],
+            cosigner_mig_pubs: vec![g_mig_sk.verifying_key().to_bytes()],
         },
         migration_chain: vec![],
         issued_at_ms: 1_760_000_000_000,
@@ -382,19 +410,19 @@ async fn setup_committee_and_voucher(
     };
     let anchor_id = manifest.rev1_anchor_id().unwrap();
 
-    let mut tickets = Vec::with_capacity(nodes.len());
-    for node in nodes {
-        tickets.push(node.acquire_ticket(anchor_id, retain_q).await);
-    }
-
     alice
-        .register_l2_anchor_template_with_nonce(manifest.clone(), tickets, Some(nonce), Some(pw_a))
+        .register_l2_anchor_template_with_nonce(
+            manifest.clone(),
+            Vec::new(),
+            Some(nonce),
+            Some(pw_a),
+        )
         .unwrap();
 
     let standards = freetaler_map();
     let toml = standards.values().next().unwrap();
     let alice_id = alice.with_wallet(|w| w.get_user_id().to_string()).unwrap();
-    let voucher = alice
+    let mut voucher = alice
         .create_new_voucher(
             toml,
             NewVoucherData {
@@ -413,6 +441,74 @@ async fn setup_committee_and_voucher(
             Some(pw_a),
         )
         .unwrap();
+    if nodes.len() > 1 {
+        let gsig = test_utils::create_guarantor_signature_with_time(
+            &voucher,
+            &ACTORS.male_guarantor.identity,
+            "Martin",
+            "guarantor",
+            "1",
+            &voucher.creation_date,
+        );
+        let detached = human_money_core::models::signature::DetachedSignature::new(gsig);
+        let gwallet = test_utils::setup_in_memory_wallet(&ACTORS.male_guarantor.identity);
+        let sig_bytes = gwallet
+            .create_detached_signature_response(
+                &ACTORS.male_guarantor.identity,
+                &voucher,
+                detached,
+                None,
+                human_money_core::ContainerConfig::Cleartext,
+            )
+            .unwrap();
+        alice
+            .process_and_attach_signature(&sig_bytes, &standards, None, Some(pw_a))
+            .unwrap();
+        voucher.signatures.push(
+            alice
+                .with_wallet(|w| {
+                    w.voucher_store
+                        .vouchers
+                        .values()
+                        .find(|v| v.voucher.voucher_id == voucher.voucher_id)
+                        .unwrap()
+                        .voucher
+                        .signatures
+                        .last()
+                        .unwrap()
+                        .clone()
+                })
+                .unwrap(),
+        );
+    }
+    let init_ds = bs58::decode(&voucher.transactions[0].t_id)
+        .into_vec()
+        .unwrap();
+    let init_ds_32: [u8; 32] = init_ds.try_into().unwrap();
+    let root_slot = derive_slot(&anchor_id, &init_ds_32);
+    let bound_slot = if manifest.authority.cosigner_mig_pubs.is_empty() {
+        None
+    } else {
+        Some(root_slot)
+    };
+    let is_expired = bucket_purge_after_secs(retain_q).is_ok_and(|p| unix_now_secs() >= p);
+    let mut tickets = Vec::with_capacity(nodes.len());
+    if !is_expired {
+        for node in nodes {
+            tickets.push(
+                node.acquire_ticket_with_slot(anchor_id, retain_q, bound_slot)
+                    .await,
+            );
+        }
+        alice
+            .register_l2_anchor_template_with_nonce(
+                manifest.clone(),
+                tickets,
+                Some(nonce),
+                Some(pw_a),
+            )
+            .unwrap();
+    }
     let local_id = alice
         .with_wallet(|w| {
             w.voucher_store
@@ -468,7 +564,6 @@ fn restore_wallet_from_diff(
             BackupRestoreCredentials::Mnemonic {
                 phrase: &ACTORS.alice.mnemonic,
                 passphrase: ACTORS.alice.passphrase,
-                prefix: ACTORS.alice.prefix,
                 language: MnemonicLanguage::English,
             },
             new_pw,
@@ -477,6 +572,18 @@ fn restore_wallet_from_diff(
         .unwrap();
     svc.login(&outcome.folder_name, new_pw, false, device_id.into())
         .unwrap();
+    for id in &outcome.voucher_ids_to_check {
+        assert_eq!(
+            svc.with_wallet(|w| w.get_voucher_instance(id).unwrap().status.clone())
+                .unwrap(),
+            human_money_core::wallet::instance::VoucherStatus::PendingReconciliation {
+                has_l2_anchor: true,
+                restore_status: human_money_core::wallet::instance::PendingRestoreStatus::Active,
+            }
+        );
+        svc.confirm_restored_voucher_unspent(id, Some(new_pw))
+            .unwrap();
+    }
     (svc, outcome)
 }
 
@@ -514,8 +621,9 @@ struct EquivocatingServer {
     port: u16,
     url: String,
     sk: SigningKey,
+    admin_sk: SigningKey,
     lock_pub: [u8; 32],
-    admin_pub: [u8; 32],
+    _admin_pub: [u8; 32],
     stop: Arc<AtomicBool>,
     handle: std::thread::JoinHandle<()>,
 }
@@ -524,9 +632,8 @@ impl EquivocatingServer {
     fn spawn(lock_seed: u8, admin_seed: u8, retain_q: u16) -> Self {
         let sk = SigningKey::from_bytes(&[lock_seed; 32]);
         let lock_pub = sk.verifying_key().to_bytes();
-        let admin_pub = SigningKey::from_bytes(&[admin_seed; 32])
-            .verifying_key()
-            .to_bytes();
+        let admin_sk = SigningKey::from_bytes(&[admin_seed; 32]);
+        let admin_pub = admin_sk.verifying_key().to_bytes();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_clone = stop.clone();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -569,6 +676,7 @@ impl EquivocatingServer {
                         child_lock: entry.child_lock,
                         entry_hash: eh,
                         retain_until_quarter: retain_q,
+                        manifest_revision: 1,
                         write_seq: 1,
                         bucket_head: eh,
                         recipient_nonce: nonce,
@@ -584,6 +692,7 @@ impl EquivocatingServer {
                         child_lock: [0xEE; 32],
                         entry_hash: [0xDD; 32],
                         retain_until_quarter: retain_q,
+                        manifest_revision: 1,
                         write_seq: 1,
                         bucket_head: [0xDD; 32],
                         recipient_nonce: nonce,
@@ -617,21 +726,22 @@ impl EquivocatingServer {
             port,
             url,
             sk,
+            admin_sk,
             lock_pub,
-            admin_pub,
+            _admin_pub: admin_pub,
             stop,
             handle,
         }
     }
 
     fn server_entry(&self, nominated_by: NominatedBy) -> ServerEntry {
-        ServerEntry {
-            write_url: self.url.clone(),
-            read_url: self.url.clone(),
-            admin_pub: self.admin_pub,
-            lock_pub: self.lock_pub,
+        human_money_core::test_utils::signed_server_entry(
+            self.url.clone(),
+            self.url.clone(),
+            &self.admin_sk,
+            self.lock_pub,
             nominated_by,
-        }
+        )
     }
 
     fn genesis_ticket(&self, anchor_id: [u8; 32], retain_q: u16) -> GenesisTicket {
@@ -640,6 +750,7 @@ impl EquivocatingServer {
             retain_until_quarter: retain_q,
             issued_at: 1_760_000_000,
             lock_pub: self.lock_pub,
+            bound_root_slot: None,
             sig: [0; 64],
         };
         ticket.sig = self.sk.sign(&ticket.digest()).to_bytes();
@@ -796,6 +907,7 @@ async fn a9_scenario_1_normal_purchase_2of3_and_3of4_with_leap_lock() {
     assert_eq!(target_receipts3.len(), 3);
 
     let trusted3 = vec![s1.lock_pub, s2.lock_pub, s3.lock_pub];
+    let guarantor_ids = [ACTORS.male_guarantor.identity.user_id.clone()];
     let completion3 = charlie
         .complete_checkout_purchase(
             "pos-1a",
@@ -803,6 +915,7 @@ async fn a9_scenario_1_normal_purchase_2of3_and_3of4_with_leap_lock() {
             &target_receipts3,
             &trusted3,
             &[],
+            &guarantor_ids,
             &standards,
             now_ms + 50,
             Some(pw),
@@ -815,7 +928,7 @@ async fn a9_scenario_1_normal_purchase_2of3_and_3of4_with_leap_lock() {
         L2ProcessingOutcome::Confirmed { .. }
     ));
 
-    // Verify static .lock reads (605 bytes) on real humoco-sync-server for hop 0
+    // Verify static .lock reads (LOCK_ENTRY_WIRE_LEN bytes) on real humoco-sync-server for hop 0
     let q_str = format_quarter(manifest3.retain_until_quarter).unwrap();
     let bucket1 = hex::encode(derive_bucket(&anchor3, &s1.lock_pub));
     let file1 = hex::encode(derive_slot_file_id(&hop0_entry.slot, &s1.lock_pub));
@@ -831,7 +944,10 @@ async fn a9_scenario_1_normal_purchase_2of3_and_3of4_with_leap_lock() {
         .await
         .unwrap();
     assert_eq!(static_resp.status().as_u16(), 200);
-    assert_eq!(static_resp.bytes().await.unwrap().len(), 605);
+    assert_eq!(
+        static_resp.bytes().await.unwrap().len(),
+        human_money_core::humoco_proto::causal::LOCK_ENTRY_WIRE_LEN
+    );
 
     // 1b: 3-of-4 committee with foreign merchant trusting guarantor-nominated [S2, S3, S4] (3 >= N-Q+1=2)
     let (_v4, local_a4, _manifest4, _anchor4) = setup_committee_and_voucher(
@@ -872,6 +988,7 @@ async fn a9_scenario_1_normal_purchase_2of3_and_3of4_with_leap_lock() {
             &target_receipts4,
             &trusted4,
             &[],
+            &guarantor_ids,
             &standards,
             now_ms + 150,
             Some(pw),
@@ -970,6 +1087,7 @@ async fn a9_scenario_2_parallel_double_spend_2to1_split_and_sst_v4_exposure() {
         .filter(|r| r.slot == ctx_b.target_slot)
         .collect();
     let trusted = vec![s1.lock_pub, s2.lock_pub, s3.lock_pub];
+    let guarantor_ids = [ACTORS.male_guarantor.identity.user_id.clone()];
     let win = bob
         .complete_checkout_purchase(
             "pos-bob",
@@ -977,6 +1095,7 @@ async fn a9_scenario_2_parallel_double_spend_2to1_split_and_sst_v4_exposure() {
             &target_b,
             &trusted,
             &[s1.lock_pub],
+            &guarantor_ids,
             &standards,
             now_ms + 20,
             Some(pw),
@@ -1001,6 +1120,7 @@ async fn a9_scenario_2_parallel_double_spend_2to1_split_and_sst_v4_exposure() {
             &all_c,
             &trusted,
             &[s1.lock_pub],
+            &guarantor_ids,
             &standards,
             now_ms + 40,
             Some(pw),
@@ -1130,11 +1250,17 @@ async fn a9_scenario_3_three_way_tie_1_1_1_hard_freeze() {
             &manifest,
             &ctx.target_slot,
             &ctx.target_child_lock,
+            &ctx.target_entry_hash,
             &ctx.recipient_nonce,
             &slot_r,
-            merchant_did,
-            &trusted,
-            &[],
+            CheckoutTrustPolicy {
+                merchant_id: merchant_did,
+                base_trusted_keys: &trusted,
+                independently_pinned_creator_keys: &[],
+                trusted_guarantor_ids: std::slice::from_ref(
+                    &ACTORS.male_guarantor.identity.user_id,
+                ),
+            },
         );
         assert!(
             matches!(outcome, L2ProcessingOutcome::Quarantined { .. }),
@@ -1165,13 +1291,13 @@ async fn a9_scenario_4_lying_server_equivocation_proof() {
         threshold: 2,
         servers: vec![
             s1.server_entry(NominatedBy::Creator),
-            s2.server_entry(NominatedBy::Guarantor(0)),
-            s3_fake.server_entry(NominatedBy::Guarantor(0)),
+            s2.server_entry(NominatedBy::Cosigner(0)),
+            s3_fake.server_entry(NominatedBy::Cosigner(0)),
         ],
         successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub: actor_mig_pub(&ACTORS.alice, anchor_nonce),
-            guarantor_mig_pubs: vec![[0x77; 32]],
+            cosigner_mig_pubs: vec![[0x77; 32]],
         },
         migration_chain: vec![],
         issued_at_ms: 1_760_000_000_000,
@@ -1240,11 +1366,15 @@ async fn a9_scenario_4_lying_server_equivocation_proof() {
         &manifest,
         &ctx.target_slot,
         &ctx.target_child_lock,
+        &ctx.target_entry_hash,
         &ctx.recipient_nonce,
         &target_r,
-        &bob_did,
-        &trusted,
-        &[],
+        CheckoutTrustPolicy {
+            merchant_id: &bob_did,
+            base_trusted_keys: &trusted,
+            independently_pinned_creator_keys: &[],
+            trusted_guarantor_ids: std::slice::from_ref(&ACTORS.male_guarantor.identity.user_id),
+        },
     );
     assert!(matches!(eval, L2ProcessingOutcome::Quarantined { .. }));
 
@@ -1284,6 +1414,7 @@ async fn verify_a9_s5_outage_green_phase(
             &target_r1,
             trusted,
             &[s1.lock_pub],
+            std::slice::from_ref(&ACTORS.male_guarantor.identity.user_id),
             standards,
             now_ms + 10,
             Some(pw),
@@ -1354,6 +1485,7 @@ async fn a9_scenario_5_outage_green_yellow_and_recovery_catchup() {
     let intent_before = alice.pending_l2_send_intent(&local_a2).unwrap();
     let target_slot = intent_before.entries.last().unwrap().slot;
     let target_child = intent_before.entries.last().unwrap().child_lock;
+    let target_eh = intent_before.entries.last().unwrap().entry_hash().unwrap();
 
     s2.stop();
     s3.stop();
@@ -1369,11 +1501,15 @@ async fn a9_scenario_5_outage_green_yellow_and_recovery_catchup() {
         &m2,
         &target_slot,
         &target_child,
+        &target_eh,
         &nonce_y,
         &target_r_outage,
-        &bob_did,
-        &trusted,
-        &[],
+        CheckoutTrustPolicy {
+            merchant_id: &bob_did,
+            base_trusted_keys: &trusted,
+            independently_pinned_creator_keys: &[],
+            trusted_guarantor_ids: std::slice::from_ref(&ACTORS.male_guarantor.identity.user_id),
+        },
     );
     assert!(matches!(eval_y, L2ProcessingOutcome::Yellow { .. }));
     let write_seq_s1 = target_r_outage[0].write_seq;
@@ -1383,7 +1519,7 @@ async fn a9_scenario_5_outage_green_yellow_and_recovery_catchup() {
             &local_a2,
             &nonce_y,
             &target_r_outage,
-            None,
+            &[],
             POW_BITS,
             now_ms + 50,
             Some(pw),
@@ -1415,7 +1551,7 @@ async fn a9_scenario_5_outage_green_yellow_and_recovery_catchup() {
             &local_a2,
             &nonce_rec,
             &target_r_rec,
-            None,
+            &[],
             POW_BITS,
             now_ms + 100,
             Some(pw),
@@ -1531,6 +1667,7 @@ async fn a9_scenario_6_mid_batch_abort_and_byte_identical_retry() {
     }
 
     let trusted = vec![s1.lock_pub, s2.lock_pub, s3.lock_pub];
+    let guarantor_ids = [ACTORS.male_guarantor.identity.user_id.clone()];
     let comp = charlie
         .complete_checkout_purchase(
             "pos-abort",
@@ -1538,6 +1675,7 @@ async fn a9_scenario_6_mid_batch_abort_and_byte_identical_retry() {
             &all_target_receipts,
             &trusted,
             &[],
+            &guarantor_ids,
             &standards,
             now_ms + 30,
             Some(pw),
@@ -1561,7 +1699,7 @@ async fn a9_scenario_7_simulated_hoster_rollback_triggers_self_freeze() {
         successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub: admin_mig_pub,
-            guarantor_mig_pubs: vec![],
+            cosigner_mig_pubs: vec![],
         },
         migration_chain: vec![],
         issued_at_ms: 1_760_000_000_000,
@@ -1622,6 +1760,7 @@ async fn a9_scenario_7_simulated_hoster_rollback_triggers_self_freeze() {
             manifest: Some(manifest.clone()),
             genesis_ticket: Some(ticket.clone()),
             known_head_receipt: None,
+            quorum_certificates: Vec::new(),
         })
         .await;
     assert_eq!(c1, 200);
@@ -1644,6 +1783,7 @@ async fn a9_scenario_7_simulated_hoster_rollback_triggers_self_freeze() {
             manifest: None,
             genesis_ticket: None,
             known_head_receipt: None,
+            quorum_certificates: Vec::new(),
         })
         .await;
     assert_eq!(c2, 200);
@@ -1667,6 +1807,7 @@ async fn a9_scenario_7_simulated_hoster_rollback_triggers_self_freeze() {
             manifest: None,
             genesis_ticket: None,
             known_head_receipt: Some(head_receipt_seq2),
+            quorum_certificates: Vec::new(),
         })
         .await;
     assert_eq!(c3, 409, "rollback must return HTTP 409: {body3}");
@@ -1685,6 +1826,7 @@ async fn a9_scenario_7_simulated_hoster_rollback_triggers_self_freeze() {
             manifest: None,
             genesis_ticket: None,
             known_head_receipt: None,
+            quorum_certificates: Vec::new(),
         })
         .await;
     assert_eq!(c4, 409);
@@ -1720,7 +1862,7 @@ async fn a9_scenario_8_retention_short_manifest_gc_and_account_immunity() {
         matches!(
             short_err,
             VoucherCoreError::Validation(ValidationError::SecurityViolation(ref msg))
-                if msg == "manifest retain_until_quarter does not cover init.deletable_at"
+                if msg == "manifest retain_until_quarter does not cover voucher.valid_until"
         ),
         "Expected exact short-retention SecurityViolation, got: {short_err:?}"
     );
@@ -1812,14 +1954,16 @@ async fn a9_scenario_8_retention_short_manifest_gc_and_account_immunity() {
     register_and_delete_open_account(&client, &s_quota, 83).await;
     let after_del_get = client.get(&q_static_url).send().await.unwrap();
     assert_eq!(after_del_get.status().as_u16(), 200);
-    assert_eq!(after_del_get.bytes().await.unwrap().len(), 605);
+    assert_eq!(
+        after_del_get.bytes().await.unwrap().len(),
+        human_money_core::humoco_proto::causal::LOCK_ENTRY_WIRE_LEN
+    );
 }
 
 #[tokio::test]
 async fn a9_server_url_relocation_preserves_anchor_id_and_receipt_verification() {
     use human_money_core::humoco_proto::{
-        AnchorAuthority, AnchorManifest, NominatedBy, ServerEntry, derive_bucket, derive_slot,
-        encode_quarter,
+        AnchorAuthority, AnchorManifest, NominatedBy, derive_bucket, derive_slot, encode_quarter,
     };
 
     let admin_sk = SigningKey::from_bytes(&[31u8; 32]);
@@ -1830,17 +1974,17 @@ async fn a9_server_url_relocation_preserves_anchor_id_and_receipt_verification()
     let m_old = AnchorManifest {
         revision: 1,
         threshold: 1,
-        servers: vec![ServerEntry {
-            write_url: "https://old-host.example/sync.php".into(),
-            read_url: "https://old-host.example/d-0001".into(),
-            admin_pub: admin_sk.verifying_key().to_bytes(),
-            lock_pub: lock_sk.verifying_key().to_bytes(),
-            nominated_by: NominatedBy::Creator,
-        }],
+        servers: vec![human_money_core::test_utils::signed_server_entry(
+            "https://old-host.example/sync.php",
+            "https://old-host.example/d-0001",
+            &admin_sk,
+            lock_sk.verifying_key().to_bytes(),
+            NominatedBy::Creator,
+        )],
         successors: Vec::new(),
         authority: AnchorAuthority {
             creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
-            guarantor_mig_pubs: Vec::new(),
+            cosigner_mig_pubs: Vec::new(),
         },
         migration_chain: Vec::new(),
         issued_at_ms: 1_794_916_800_000,
@@ -1848,8 +1992,13 @@ async fn a9_server_url_relocation_preserves_anchor_id_and_receipt_verification()
     };
 
     let mut m_relocated = m_old.clone();
-    m_relocated.servers[0].write_url = "https://new-host.example/sync.php".into();
-    m_relocated.servers[0].read_url = "https://new-host.example/d-0001".into();
+    m_relocated.servers = vec![human_money_core::test_utils::signed_server_entry(
+        "https://new-host.example/sync.php",
+        "https://new-host.example/d-0001",
+        &admin_sk,
+        lock_sk.verifying_key().to_bytes(),
+        NominatedBy::Creator,
+    )];
 
     let id_old = m_old.rev1_anchor_id().unwrap();
     let id_relocated = m_relocated.rev1_anchor_id().unwrap();

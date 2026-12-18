@@ -203,7 +203,7 @@ fn signature_statement_validation_bounds_bidi_and_tamper_binding() {
     )
     .unwrap();
 
-    let signed = DetachedSignature::Signature(VoucherSignature {
+    let signed = DetachedSignature::new(VoucherSignature {
         role: "approver".to_string(),
         statement: Some("Kontingent #7".to_string()),
         ..Default::default()
@@ -381,15 +381,20 @@ fn endorsement_overview_separates_roles_and_test_vouchers() {
         setup_service_with_profile(&dir.path().join("a"), &ACTORS.alice, "Alice", pw);
     let (mut charlie, _) =
         setup_service_with_profile(&dir.path().join("c"), &ACTORS.charlie, "Charlie", pw);
+    let (notary_std, _) = create_custom_standard(&REGULAR_TEST_STANDARD.0, |s| {
+        s.immutable.issuance.allowed_signature_roles =
+            vec!["guarantor".to_string(), "notary".to_string()];
+    });
+    let notary_std_toml = toml::to_string(&notary_std).unwrap();
     let std_map = HashMap::from([(
-        REGULAR_TEST_STANDARD.0.immutable.identity.uuid.clone(),
-        REGULAR_TEST_STANDARD_TOML.clone(),
+        notary_std.immutable.identity.uuid.clone(),
+        notary_std_toml.clone(),
     )]);
 
     // Charlie creates a TEST guarantor voucher for Alice
     let v_c_test = make_voucher_for_actor(
         &mut charlie,
-        &REGULAR_TEST_STANDARD_TOML,
+        &notary_std_toml,
         "500.00",
         "P2Y",
         true,
@@ -409,7 +414,7 @@ fn endorsement_overview_separates_roles_and_test_vouchers() {
     // Charlie creates a real notary voucher for Alice (non-liability role)
     let v_c_notary = make_voucher_for_actor(
         &mut charlie,
-        &REGULAR_TEST_STANDARD_TOML,
+        &notary_std_toml,
         "120.00",
         "P2Y",
         false,
@@ -549,6 +554,7 @@ fn endorsement_overview_deduplicates_splits_and_tracks_partial_vs_full_redeem() 
     };
 
     let redeemed_partial = redeem_to_alice(&mut charlie, &charlie_lid1, "40.00");
+    charlie.flush_wallet_and_seal_for_test(Some(pw)).unwrap();
     {
         let (w_a, _) = alice.get_unlocked_mut_for_test();
         w_a.add_voucher_instance(
@@ -557,6 +563,7 @@ fn endorsement_overview_deduplicates_splits_and_tracks_partial_vs_full_redeem() 
             VoucherStatus::Archived,
         );
     }
+    alice.flush_wallet_and_seal_for_test(Some(pw)).unwrap();
 
     let now = human_money_core::services::utils::get_current_timestamp();
     let after_partial = alice
@@ -583,6 +590,7 @@ fn endorsement_overview_deduplicates_splits_and_tracks_partial_vs_full_redeem() 
         .unwrap();
     let charlie_lid2 = send_and_recv(&mut alice, &mut charlie, alice_change_lid, "60.00");
     let redeemed_rest = redeem_to_alice(&mut charlie, &charlie_lid2, "60.00");
+    charlie.flush_wallet_and_seal_for_test(Some(pw)).unwrap();
     {
         let (w_a, _) = alice.get_unlocked_mut_for_test();
         w_a.add_voucher_instance(
@@ -591,6 +599,7 @@ fn endorsement_overview_deduplicates_splits_and_tracks_partial_vs_full_redeem() 
             VoucherStatus::Archived,
         );
     }
+    alice.flush_wallet_and_seal_for_test(Some(pw)).unwrap();
 
     let after_full = alice
         .with_wallet(|w| w.get_endorsement_overview(&now))
@@ -638,22 +647,12 @@ fn endorsement_overview_merges_sai_counterparties_and_classifies_expiry() {
         BTreeMap::new(),
         pw,
     );
-    let mut bob_prefixed_id = bob.get_unlocked_mut_for_test().1.clone();
-    bob_prefixed_id.user_id = human_money_core::crypto::create_user_id(
-        &bob_prefixed_id.signing_key.verifying_key(),
-        Some("alt"),
-    )
-    .unwrap();
-    let sig_prefixed = DetachedSignature::Signature(VoucherSignature {
+    let bob_id = bob.get_unlocked_mut_for_test().1.clone();
+    let sig2 = DetachedSignature::new(VoucherSignature {
         role: "guarantor".to_string(),
         ..Default::default()
     })
-    .complete_and_sign(
-        &bob_prefixed_id,
-        None,
-        &v2.voucher_id,
-        &v2.transactions[0].t_id,
-    )
+    .complete_and_sign(&bob_id, None, &v2.voucher_id, &v2.transactions[0].t_id)
     .unwrap();
     {
         let (w_a, _) = alice.get_unlocked_mut_for_test();
@@ -671,7 +670,7 @@ fn endorsement_overview_merges_sai_counterparties_and_classifies_expiry() {
             .unwrap()
             .voucher
             .signatures
-            .push(sig_prefixed.into_inner());
+            .push(sig2.into_inner());
         w_a.voucher_store.vouchers.get_mut(&lid2).unwrap().status = VoucherStatus::Active;
     }
 
@@ -686,7 +685,7 @@ fn endorsement_overview_merges_sai_counterparties_and_classifies_expiry() {
     assert_eq!(
         g.counterparties.len(),
         1,
-        "same 32-byte key with different SAI prefixes must merge into one counterparty"
+        "multiple endorsements from same guarantor must aggregate under one counterparty"
     );
 
     let expired_overview = alice
@@ -789,7 +788,7 @@ fn detached_signature_validate_rejects_untrimmed_bidi_and_tampered_statement() {
     let bob_id = &bob.get_unlocked_for_test().1;
     let init_tid = v.transactions[0].t_id.clone();
 
-    let valid = DetachedSignature::Signature(VoucherSignature {
+    let valid = DetachedSignature::new(VoucherSignature {
         role: "witness".to_string(),
         statement: Some("Confirmed in person".to_string()),
         ..Default::default()
@@ -799,7 +798,7 @@ fn detached_signature_validate_rejects_untrimmed_bidi_and_tampered_statement() {
     assert!(valid.validate(&init_tid).is_ok());
 
     let mut bidi_tampered = valid.clone();
-    let DetachedSignature::Signature(ref mut sig) = bidi_tampered;
+    let sig = &mut bidi_tampered.signature;
     sig.statement = Some("ok\u{202E}bad".to_string());
     let bidi_err = bidi_tampered
         .validate(&init_tid)
@@ -810,7 +809,7 @@ fn detached_signature_validate_rejects_untrimmed_bidi_and_tampered_statement() {
     ));
 
     let mut whitespace_tampered = valid;
-    let DetachedSignature::Signature(ref mut sig) = whitespace_tampered;
+    let sig = &mut whitespace_tampered.signature;
     sig.statement = Some("  Confirmed in person  ".to_string());
     let ws_err = whitespace_tampered
         .validate(&init_tid)
@@ -886,6 +885,7 @@ fn endorsement_overview_ignores_quarantined_redeem_and_deduplicates_multi_guaran
         quarantined.local_instance_id = "quarantined-losing-branch".to_string();
         quarantined.status = VoucherStatus::Quarantined {
             reason: "L2 double-spend losing branch".to_string(),
+            conflict_tx_id: None,
         };
         quarantined.voucher.transactions.push(Transaction {
             t_id: "tx-quarantined-redeem".to_string(),

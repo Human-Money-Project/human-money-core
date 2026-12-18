@@ -494,6 +494,12 @@ pub struct UserProfile {
     /// Verified Sync Lock `QuorumCertificate`s collected per voucher keyed by `init.t_id`.
     pub l2_quorum_certificates:
         std::collections::BTreeMap<String, Vec<humoco_proto::QuorumCertificate>>,
+    /// Locally Green-checkout-verified L2 finalized hops keyed by `init.t_id` -> (`slot_hex` -> `child_lock_hex`).
+    /// Strict Pool-2 finality store: populated ONLY after `evaluate_bundle_checkout` returns `Confirmed`
+    /// under the local wallet's trust policy (NEVER from transported bundle sidecars or `l2_quorum_certificates`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub l2_finalized_hops:
+        std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
 }
 
 // Implement `Default` for UserProfile to create an empty instance that is then populated.
@@ -504,9 +510,9 @@ impl UserProfile {
         let previous_len = self.l2_checkout_purchases.len();
         self.l2_checkout_purchases.retain(|_, purchase| {
             if purchase.completed {
-                purchase.context.root_valid_until_ms > now_ms
+                purchase.max_l2_deadline_ms() > now_ms
             } else {
-                purchase.expires_at_ms > now_ms && purchase.context.root_valid_until_ms > now_ms
+                purchase.expires_at_ms > now_ms && purchase.min_l2_deadline_ms() > now_ms
             }
         });
         previous_len != self.l2_checkout_purchases.len()
@@ -518,7 +524,7 @@ impl UserProfile {
             .filter(|purchase| {
                 !purchase.completed
                     && purchase.expires_at_ms > now_ms
-                    && purchase.context.root_valid_until_ms > now_ms
+                    && purchase.min_l2_deadline_ms() > now_ms
             })
             .count()
     }
@@ -574,13 +580,14 @@ mod tests {
     use crate::app_service::checkout::{CheckoutChallengeContext, CheckoutPurchase};
     use humoco_proto::{AnchorAuthority, AnchorManifest};
 
-    fn dummy_ctx(root_valid_until_ms: u64) -> CheckoutChallengeContext {
+    fn dummy_ctx(l2_deadline_ms: u64) -> CheckoutChallengeContext {
         CheckoutChallengeContext {
             anchor_id: [1u8; 32],
             target_slot: [2u8; 32],
             target_child_lock: [3u8; 32],
+            target_entry_hash: [5u8; 32],
             recipient_nonce: [4u8; 32],
-            init_deletable_at_ms: root_valid_until_ms,
+            init_deletable_at_ms: l2_deadline_ms,
             manifest: AnchorManifest {
                 revision: 1,
                 threshold: 1,
@@ -588,13 +595,13 @@ mod tests {
                 successors: vec![],
                 authority: AnchorAuthority {
                     creator_mig_pub: [0u8; 32],
-                    guarantor_mig_pubs: vec![],
+                    cosigner_mig_pubs: vec![],
                 },
                 migration_chain: vec![],
                 issued_at_ms: 0,
                 retain_until_quarter: 0,
             },
-            root_valid_until_ms,
+            l2_deadline_ms,
         }
     }
 
@@ -605,30 +612,30 @@ mod tests {
             "completed-expired".into(),
             CheckoutPurchase {
                 bundle_hash: [1u8; 32],
-                context: dummy_ctx(1_000),
+                contexts: vec![dummy_ctx(1_000)],
                 expires_at_ms: 500,
                 completed: true,
-                imported_local_instance_id: Some("loc-1".into()),
+                imported_local_instance_ids: vec!["loc-1".into()],
             },
         );
         profile.l2_checkout_purchases.insert(
             "completed-valid".into(),
             CheckoutPurchase {
                 bundle_hash: [2u8; 32],
-                context: dummy_ctx(5_000),
+                contexts: vec![dummy_ctx(5_000)],
                 expires_at_ms: 500,
                 completed: true,
-                imported_local_instance_id: Some("loc-2".into()),
+                imported_local_instance_ids: vec!["loc-2".into()],
             },
         );
         profile.l2_checkout_purchases.insert(
             "pending-expired".into(),
             CheckoutPurchase {
                 bundle_hash: [3u8; 32],
-                context: dummy_ctx(5_000),
+                contexts: vec![dummy_ctx(5_000)],
                 expires_at_ms: 900,
                 completed: false,
-                imported_local_instance_id: None,
+                imported_local_instance_ids: Vec::new(),
             },
         );
 

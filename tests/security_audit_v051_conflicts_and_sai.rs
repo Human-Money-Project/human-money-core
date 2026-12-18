@@ -66,23 +66,21 @@ use human_money_core::models::conflict::{
     ConflictRole, ProofOfDoubleSpend, ProofStoreEntry, TransactionFingerprint, TrustStatus,
 };
 use human_money_core::models::profile::TransactionBundleHeader;
-use human_money_core::models::voucher::{Transaction, TrapData, ValueDefinition, Voucher};
+use human_money_core::models::voucher::{Transaction, ValueDefinition, Voucher};
 use human_money_core::models::voucher_standard_definition::{
     PrivacyMode, VoucherStandardDefinition,
 };
 use human_money_core::services::conflict_manager::{
     self, create_and_sign_resolution_endorsement, derive_proof_id,
 };
-use human_money_core::services::crypto::{self, create_user_id, sign_ed25519};
+use human_money_core::services::crypto;
 use human_money_core::services::l2_gateway;
-use human_money_core::services::trap_manager::generate_sst_trap;
+use human_money_core::services::trap_manager::generate_sst_v5_proof;
 use human_money_core::services::utils::{self, to_canonical_json};
 use human_money_core::test_utils::{
     self, ACTORS, REGULAR_TEST_STANDARD, setup_in_memory_wallet, sign_proof_fingerprints,
 };
-use human_money_core::wallet::types::{CreateBundleResult, MultiTransferRequest, SourceTransfer};
 use human_money_core::{NewVoucherData, UserIdentity, VoucherStatus};
-use rust_decimal::Decimal;
 use std::collections::HashMap;
 
 // =============================================================================
@@ -94,26 +92,37 @@ fn build_test_proof(
     txs: Vec<Transaction>,
 ) -> ProofOfDoubleSpend {
     let reporter = &ACTORS.charlie;
-    let proof_id = derive_proof_id(offender_id, fork_point_prev_hash).unwrap();
-    let signature = sign_ed25519(&reporter.signing_key, proof_id.as_bytes());
-
-    ProofOfDoubleSpend {
+    let ds_tag = txs
+        .iter()
+        .find_map(|tx| tx.trap_data.as_ref().map(|t| t.ds_tag.clone()))
+        .or_else(|| {
+            txs.iter().find_map(|tx| {
+                tx.sender_ephemeral_pub.as_deref().and_then(|e| {
+                    human_money_core::services::crypto::get_ds_tag(fork_point_prev_hash, e).ok()
+                })
+            })
+        })
+        .unwrap_or_else(|| fork_point_prev_hash.to_string());
+    let proof_id = derive_proof_id(offender_id, &ds_tag, false).unwrap();
+    let mut proof = ProofOfDoubleSpend {
         fingerprints: Vec::new(),
-        victim_witnesses: Vec::new(),
+        relay_evidence: None,
         proof_id,
         offender_id: offender_id.to_string(),
-        suspected_identity: None,
         fork_point_prev_hash: fork_point_prev_hash.to_string(),
+        ds_tag,
         conflicting_transactions: txs,
         deletable_at: (Utc::now() + Duration::days(90)).to_rfc3339(),
         reporter_id: reporter.user_id.clone(),
-        report_timestamp: Utc::now().to_rfc3339(),
-        reporter_signature: bs58::encode(signature.to_bytes()).into_string(),
+        report_timestamp: String::new(),
+        reporter_signature: String::new(),
         affected_voucher_name: None,
         voucher_standard_uuid: None,
         resolutions: None,
         non_redeemable_test_voucher: false,
-    }
+    };
+    conflict_manager::resign_proof_of_double_spend(&mut proof, &reporter.identity).unwrap();
+    proof
 }
 
 fn create_test_voucher(identity: &UserIdentity) -> Voucher {
@@ -178,169 +187,7 @@ fn setup_public_standard() -> (
     (standard_def, standard_hash, standards_map)
 }
 
-// =============================================================================
-// [VULNERABILITY 1] AUDIT-01-V051-01: SAI Prefix vs. Bare Root DID Desynchronization
-// =============================================================================
-
-#[test]
-fn test_v051_01_derive_proof_id_matches_bare_root_did_and_prefixed_sai() {
-    let mallory = &ACTORS.hacker;
-    let bare_did = create_user_id(&mallory.public_key, None).unwrap();
-    let prefixed_sai_1 = create_user_id(&mallory.public_key, Some("mallory")).unwrap();
-    let prefixed_sai_2 = create_user_id(&mallory.public_key, Some("mallory-shop")).unwrap();
-
-    let fork_prev = bs58::encode([42u8; 32]).into_string();
-
-    let id_bare = derive_proof_id(&bare_did, &fork_prev).unwrap();
-    let id_prefix_1 = derive_proof_id(&prefixed_sai_1, &fork_prev).unwrap();
-    let id_prefix_2 = derive_proof_id(&prefixed_sai_2, &fork_prev).unwrap();
-
-    assert_eq!(
-        id_bare, id_prefix_1,
-        "derive_proof_id for bare DID and prefixed SAI must produce identical 34-byte multicodec hash"
-    );
-    assert_eq!(
-        id_prefix_1, id_prefix_2,
-        "derive_proof_id across different SAI aliases of the same key must produce identical hash"
-    );
-}
-
-#[test]
-fn test_v051_01_check_reputation_detects_offender_via_prefixed_sai_alias() {
-    let alice = &ACTORS.alice;
-    let mut wallet = setup_in_memory_wallet(alice);
-
-    let mallory = &ACTORS.hacker;
-    let bare_mallory_did = create_user_id(&mallory.public_key, None).unwrap();
-    let prefixed_mallory_sai = create_user_id(&mallory.public_key, Some("mallory")).unwrap();
-
-    let fork = bs58::encode([99u8; 32]).into_string();
-    let proof = build_test_proof(&bare_mallory_did, &fork, Vec::new());
-    let proof_id = proof.proof_id.clone();
-
-    wallet.proof_store.proofs.insert(
-        proof_id.clone(),
-        ProofStoreEntry {
-            proof,
-            local_override: false,
-            local_note: None,
-            conflict_role: ConflictRole::Witness,
-        },
-    );
-
-    // Querying with bare DID must identify KnownOffender
-    let status_bare = wallet.check_reputation(&bare_mallory_did);
-    assert_eq!(
-        status_bare,
-        TrustStatus::KnownOffender(proof_id.clone()),
-        "Bare DID must match stored proof"
-    );
-
-    // Querying with prefixed SAI MUST also identify KnownOffender!
-    let status_prefixed = wallet.check_reputation(&prefixed_mallory_sai);
-    assert_eq!(
-        status_prefixed,
-        TrustStatus::KnownOffender(proof_id),
-        "Prefixed SAI alias must resolve to the same underlying public key and block offender"
-    );
-}
-
-#[test]
-fn test_v051_01_spendable_balance_matches_prefixed_sai_and_bare_did() {
-    let (standard_def, _standard_hash, standards_map) = setup_public_standard();
-
-    let mut alice_wallet = test_utils::setup_in_memory_wallet(&ACTORS.alice.identity);
-
-    // Alice creates voucher of 100 in public mode
-    let local_id = test_utils::add_voucher_to_wallet(
-        &mut alice_wallet,
-        &ACTORS.alice.identity,
-        "100",
-        &standard_def,
-        true,
-    )
-    .expect("Voucher creation failed");
-
-    let pub_init_voucher = alice_wallet
-        .voucher_store
-        .vouchers
-        .get(&local_id)
-        .unwrap()
-        .voucher
-        .clone();
-
-    // Alice transfers 40 to Bob's prefixed SAI (bo:xxx@did:key:z6MkBob...)
-    let mut bob_wallet = test_utils::setup_in_memory_wallet(&ACTORS.bob.identity);
-
-    let CreateBundleResult { bundle_bytes, .. } = alice_wallet
-        .execute_multi_transfer_and_bundle(
-            &ACTORS.alice.identity,
-            &standards_map,
-            MultiTransferRequest {
-                recipient_id: ACTORS.bob.user_id.clone(),
-                sources: vec![SourceTransfer {
-                    local_instance_id: local_id,
-                    amount_to_send: "40".to_string(),
-                }],
-                notes: None,
-                sender_profile_name: None,
-                use_privacy_mode: Some(false),
-                wot_sync_json: None,
-                contact_card_json: None,
-            },
-            None,
-        )
-        .expect("Alice transfer to Bob failed");
-
-    bob_wallet
-        .process_encrypted_transaction_bundle(
-            &ACTORS.bob.identity,
-            &bundle_bytes,
-            None,
-            &standards_map,
-        )
-        .unwrap();
-
-    let bare_alice_did = create_user_id(&ACTORS.alice.public_key, None).unwrap();
-    assert_eq!(
-        pub_init_voucher
-            .spendable_balance_for_user(&bare_alice_did, &standard_def, None)
-            .unwrap(),
-        Decimal::new(10000, 2),
-        "Init creator balance must resolve across prefixed SAI and bare root DID"
-    );
-    assert_eq!(
-        pub_init_voucher
-            .spendable_balance_for_user("ephemeral:attacker", &standard_def, None)
-            .unwrap(),
-        Decimal::ZERO,
-        "Non-DID colon strings must never collide via Option::None == Option::None"
-    );
-
-    let bob_voucher = &bob_wallet
-        .voucher_store
-        .vouchers
-        .values()
-        .next()
-        .unwrap()
-        .voucher;
-    let bare_bob_did = create_user_id(&ACTORS.bob.public_key, None).unwrap();
-
-    // Querying Bob's spendable balance using his prefixed SAI succeeds, while Root sub-account stays isolated (SAI design invariant)
-    let bal_with_prefixed_sai = bob_voucher
-        .spendable_balance_for_user(&ACTORS.bob.user_id, &standard_def, None)
-        .expect("balance query should succeed");
-    assert_eq!(bal_with_prefixed_sai, Decimal::new(4000, 2));
-
-    let bal_with_bare_did = bob_voucher
-        .spendable_balance_for_user(&bare_bob_did, &standard_def, None)
-        .expect("balance query should succeed");
-    assert_eq!(
-        bal_with_bare_did,
-        Decimal::ZERO,
-        "SAI sub-accounts remain isolated for spendable balances while sharing person-level reputation"
-    );
-}
+// (AUDIT-01-V051-01 SAI alias tests removed along with subaccount prefix system.)
 
 // =============================================================================
 // [VULNERABILITY 2] AUDIT-01-V051-02: Missing Victim Authorization in add_resolution_endorsement
@@ -373,6 +220,7 @@ fn test_v051_02_offender_cannot_self_forgive_via_resolution_endorsement() {
             local_override: false,
             local_note: None,
             conflict_role: ConflictRole::Witness,
+            origin: Default::default(),
         },
     );
 
@@ -434,6 +282,7 @@ fn test_v051_02_third_party_endorsement_never_auto_resolves_reputation() {
             local_override: false,
             local_note: None,
             conflict_role: ConflictRole::Witness,
+            origin: Default::default(),
         },
     );
 
@@ -484,6 +333,7 @@ fn test_v051_02_legitimate_victim_endorsement_requires_local_override_for_resolv
             local_override: false,
             local_note: None,
             conflict_role: ConflictRole::Witness,
+            origin: Default::default(),
         },
     );
 
@@ -570,26 +420,52 @@ fn resign_spend_timestamp(
     tx.t_id = crypto::get_hash(to_canonical_json(&tx_for_tid).unwrap());
 
     let t_id_raw = crypto::decode_bs58_fixed::<32>(&tx.t_id, "t_id").unwrap();
-    tx.sender_identity_signature =
-        Some(bs58::encode(sign_ed25519(&owner.signing_key, &t_id_raw).to_bytes()).into_string());
+    tx.sender_identity_signature = Some(
+        bs58::encode(
+            crypto::sign_ed25519_domain(
+                &owner.signing_key,
+                crypto::SIG_DOMAIN_TX_SENDER,
+                &t_id_raw,
+            )
+            .to_bytes(),
+        )
+        .into_string(),
+    );
 
     let eph_str = tx.sender_ephemeral_pub.clone().unwrap();
     let eph_bytes = crypto::decode_bs58_fixed::<32>(&eph_str, "sender_ephemeral_pub").unwrap();
+    let old_ds_tag = tx.trap_data.as_ref().unwrap().ds_tag.clone();
+    let guard = l2_gateway::privacy_guard_commitment(tx.privacy_guard.as_deref());
+    tx.trap_data = Some(
+        generate_sst_v5_proof(
+            &owner.signing_key,
+            &holder.blinding_scalar().unwrap(),
+            &holder.public_point().unwrap(),
+            &holder.commitment_point().unwrap(),
+            &old_ds_tag,
+            &tx.t_id,
+            &guard,
+        )
+        .unwrap(),
+    );
     let trap = tx.trap_data.as_ref().unwrap();
     let enc_ts = conflict_manager::encrypt_transaction_timestamp(&tx).unwrap();
     let created_at_ms = utils::parse_timestamp_ms(&tx.t_time).unwrap();
-    let guard = l2_gateway::privacy_guard_commitment(tx.privacy_guard.as_deref());
     let l2_hash = l2_gateway::calculate_l2_payload_hash_raw(
         &vid,
         &trap.ds_tag,
         &t_id_raw,
         &eph_bytes,
-        &trap.trap_r,
-        &trap.trap_s,
+        &trap.commitment_c,
+        &trap.trap_p,
+        &trap.sigma_c,
+        &trap.sigma_z_x,
+        &trap.sigma_z_h,
         enc_ts,
         created_at_ms,
         None,
         &guard,
+        branch.non_redeemable_test_voucher,
     );
     tx.layer2_signature = Some(bs58::encode(holder.sign(&l2_hash).to_bytes()).into_string());
 
@@ -653,6 +529,7 @@ fn test_v051_03_import_proof_never_resurrects_quarantined_or_archived_voucher() 
         branch_early.clone(),
         VoucherStatus::Quarantined {
             reason: "Prior Layer 2 Conflict Verdict".to_string(),
+            conflict_tx_id: None,
         },
     );
     let archived_winner_id = "inst_archived_winner".to_string();
@@ -670,14 +547,16 @@ fn test_v051_03_import_proof_never_resurrects_quarantined_or_archived_voucher() 
     let active_loser_id = "inst_active_loser".to_string();
     wallet.add_voucher_instance(active_loser_id.clone(), branch_late, VoucherStatus::Active);
 
-    let eph_pub = tx_early.sender_ephemeral_pub.clone().unwrap();
+    let offender_pt =
+        human_money_core::services::trap_manager::extract_sst_v5_identity(&fp_early, &fp_late)
+            .unwrap();
+    let offender_pk =
+        ed25519_dalek::VerifyingKey::from_bytes(&offender_pt.compress().to_bytes()).unwrap();
+    let offender_did = crypto::create_user_id(&offender_pk).unwrap();
     let fork_prev = tx_early.prev_hash.clone();
-    let mut proof = build_test_proof(
-        &format!("ephemeral:{eph_pub}"),
-        &fork_prev,
-        vec![tx_early, tx_late],
-    );
+    let mut proof = build_test_proof(&offender_did, &fork_prev, vec![tx_early, tx_late.clone()]);
     proof.fingerprints = vec![fp_early, fp_late];
+    conflict_manager::resign_proof_of_double_spend(&mut proof, &ACTORS.charlie.identity).unwrap();
 
     wallet
         .import_proof(proof)
@@ -692,6 +571,7 @@ fn test_v051_03_import_proof_never_resurrects_quarantined_or_archived_voucher() 
             .status,
         VoucherStatus::Quarantined {
             reason: "Prior Layer 2 Conflict Verdict".to_string(),
+            conflict_tx_id: None,
         },
         "Importing proof MUST NEVER resurrect a Quarantined voucher back to Active!"
     );
@@ -724,6 +604,7 @@ fn test_v051_03_import_proof_never_resurrects_quarantined_or_archived_voucher() 
             .status,
         VoucherStatus::Quarantined {
             reason: "Lost race in imported proof".to_string(),
+            conflict_tx_id: Some(tx_late.t_id.clone()),
         },
         "Positive baseline: Active losing branch must be quarantined when FullyVerified runs"
     );
@@ -805,12 +686,20 @@ fn test_v051_03_import_proof_disqualifies_epoch_backdated_transaction() {
         VoucherStatus::Active,
     );
 
-    let eph_str = tx_honest.sender_ephemeral_pub.clone().unwrap();
-    let offender = format!("ephemeral:{eph_str}");
+    let offender_pt = human_money_core::services::trap_manager::extract_sst_v5_identity(
+        &fp_honest,
+        &fp_backdated,
+    )
+    .unwrap();
+    let offender_pk =
+        ed25519_dalek::VerifyingKey::from_bytes(&offender_pt.compress().to_bytes()).unwrap();
+    let offender = crypto::create_user_id(&offender_pk).unwrap();
     let fork_prev = tx_honest.prev_hash.clone();
     let mut backdated_proof =
         build_test_proof(&offender, &fork_prev, vec![tx_honest.clone(), tx_backdated]);
     backdated_proof.fingerprints = vec![fp_honest.clone(), fp_backdated];
+    conflict_manager::resign_proof_of_double_spend(&mut backdated_proof, &ACTORS.charlie.identity)
+        .unwrap();
 
     wallet
         .import_proof(backdated_proof)
@@ -830,9 +719,12 @@ fn test_v051_03_import_proof_disqualifies_epoch_backdated_transaction() {
     // Positive baseline: a valid earlier sibling >= predecessor floor DOES quarantine the honest branch.
     let mut control_wallet = setup_in_memory_wallet(alice);
     control_wallet.add_voucher_instance(instance_id.clone(), branch_honest, VoucherStatus::Active);
+    let tx_honest_tid = tx_honest.t_id.clone();
     let mut earlier_proof =
         build_test_proof(&offender, &fork_prev, vec![tx_honest, tx_valid_earlier]);
     earlier_proof.fingerprints = vec![fp_honest, fp_valid_earlier];
+    conflict_manager::resign_proof_of_double_spend(&mut earlier_proof, &ACTORS.charlie.identity)
+        .unwrap();
     control_wallet
         .import_proof(earlier_proof)
         .expect("control proof import must succeed");
@@ -845,6 +737,7 @@ fn test_v051_03_import_proof_disqualifies_epoch_backdated_transaction() {
             .status,
         VoucherStatus::Quarantined {
             reason: "Lost race in imported proof".to_string(),
+            conflict_tx_id: Some(tx_honest_tid),
         },
         "Positive baseline: non-backdated earlier sibling >= predecessor floor must quarantine honest branch"
     );
@@ -883,57 +776,82 @@ fn test_v051_04_proof_store_eviction_protects_known_offender_against_ephemeral_s
             proof: legit_proof,
             local_override: false,
             local_note: None,
-            conflict_role: ConflictRole::Witness,
+            conflict_role: ConflictRole::Victim,
+            origin: Default::default(),
         },
     );
 
-    let eph_key = crypto::derive_owned_ephemeral_key(&ACTORS.hacker.signing_key, &[90u8; 32])
+    let flood_offender = &ACTORS.bob;
+    let eph_key = crypto::derive_owned_ephemeral_key(&flood_offender.signing_key, &[90u8; 32])
         .expect("ephemeral key derivation failed");
     let eph_str = bs58::encode(eph_key.verifying_key().to_bytes()).into_string();
-    let fake_eph_offender = format!("ephemeral:{eph_str}");
 
-    let make_signed_soft_proof = |tag: &str, report_timestamp: String| {
+    let make_signed_witness_proof = |tag: &str, report_timestamp: String| {
         let fork_i = crypto::get_hash(format!("flood_fork_{tag}").as_bytes());
+        let tid1 = crypto::get_hash(format!("flood_tx1_{tag}").as_bytes());
+        let tid2 = crypto::get_hash(format!("flood_tx2_{tag}").as_bytes());
+        let trap1 = generate_sst_v5_proof(
+            &flood_offender.signing_key,
+            &eph_key.blinding_scalar().unwrap(),
+            &eph_key.public_point().unwrap(),
+            &eph_key.commitment_point().unwrap(),
+            &fork_i,
+            &tid1,
+            "",
+        )
+        .unwrap();
+        let trap2 = generate_sst_v5_proof(
+            &flood_offender.signing_key,
+            &eph_key.blinding_scalar().unwrap(),
+            &eph_key.public_point().unwrap(),
+            &eph_key.commitment_point().unwrap(),
+            &fork_i,
+            &tid2,
+            "",
+        )
+        .unwrap();
         let mut txs = vec![
             Transaction {
-                t_id: crypto::get_hash(format!("flood_tx1_{tag}").as_bytes()),
+                t_id: tid1,
                 t_type: "gossip_soft_placeholder".to_string(),
                 prev_hash: fork_i.clone(),
                 sender_ephemeral_pub: Some(eph_str.clone()),
-                trap_data: Some(TrapData {
-                    ds_tag: fork_i.clone(),
-                    trap_r: bs58::encode([1u8; 32]).into_string(),
-                    trap_s: bs58::encode([2u8; 32]).into_string(),
-                }),
+                trap_data: Some(trap1),
                 ..Default::default()
             },
             Transaction {
-                t_id: crypto::get_hash(format!("flood_tx2_{tag}").as_bytes()),
+                t_id: tid2,
                 t_type: "gossip_soft_placeholder".to_string(),
                 prev_hash: fork_i.clone(),
                 sender_ephemeral_pub: Some(eph_str.clone()),
-                trap_data: Some(TrapData {
-                    ds_tag: fork_i.clone(),
-                    trap_r: bs58::encode([3u8; 32]).into_string(),
-                    trap_s: bs58::encode([4u8; 32]).into_string(),
-                }),
+                trap_data: Some(trap2),
                 ..Default::default()
             },
         ];
         let fps = sign_proof_fingerprints(&mut txs, &eph_key);
-        let mut soft_proof = build_test_proof(&fake_eph_offender, &fork_i, txs);
+        let mut soft_proof = build_test_proof(&flood_offender.user_id, &fork_i, txs);
         soft_proof.fingerprints = fps;
         soft_proof.report_timestamp = report_timestamp;
+        let digest = conflict_manager::compute_proof_reporter_digest(&soft_proof).unwrap();
+        let sig = crypto::sign_ed25519_domain(
+            &ACTORS.charlie.signing_key,
+            crypto::SIG_DOMAIN_CONFLICT_PROOF,
+            digest.as_bytes(),
+        );
+        soft_proof.reporter_signature = bs58::encode(sig.to_bytes()).into_string();
         soft_proof
     };
 
-    // Fill the proof store past MAX_PROOFS (1000) using signed ephemeral soft proofs
-    // carrying future timestamps ("9999-12-31T23:59:59Z")
+    // Fill the proof store past MAX_PROOFS (1000) using lower-tier witness proofs.
+    let ts_base = Utc::now();
     for i in 0..1005u32 {
-        let soft_proof = make_signed_soft_proof(&i.to_string(), "9999-12-31T23:59:59Z".to_string());
+        let witness_proof = make_signed_witness_proof(
+            &i.to_string(),
+            (ts_base - Duration::seconds(2000 - i64::from(i))).to_rfc3339(),
+        );
         wallet
-            .import_proof(soft_proof)
-            .expect("signed ephemeral soft proof must be imported");
+            .import_proof(witness_proof)
+            .expect("signed witness proof must be imported");
     }
 
     assert_eq!(
@@ -942,16 +860,16 @@ fn test_v051_04_proof_store_eviction_protects_known_offender_against_ephemeral_s
         "ProofStore must reach and remain capped at MAX_PROOFS (1000)"
     );
 
-    // Boundary check: a valid older tier-0 soft proof must not evict a newer tier-0 proof.
-    let ancient_soft_proof =
-        make_signed_soft_proof("ancient", (Utc::now() - Duration::hours(2)).to_rfc3339());
-    let ancient_id = ancient_soft_proof.proof_id.clone();
+    // Boundary check: a valid older tier-3 witness proof must not evict a newer tier-3 entry.
+    let ancient_witness_proof =
+        make_signed_witness_proof("ancient", (Utc::now() - Duration::hours(2)).to_rfc3339());
+    let ancient_id = ancient_witness_proof.proof_id.clone();
     wallet
-        .import_proof(ancient_soft_proof)
-        .expect("valid ancient soft proof import must return Ok(())");
+        .import_proof(ancient_witness_proof)
+        .expect("valid ancient witness proof import must return Ok(())");
     assert!(
         !wallet.proof_store.proofs.contains_key(&ancient_id),
-        "Older same-tier soft proof must not displace newer tier-0 entries"
+        "Older same-tier proof must not displace newer tier-3 entries"
     );
 
     // Assert the legitimate permanent-DID KnownOffender proof was NOT evicted!
@@ -976,51 +894,85 @@ fn test_v051_04_import_proof_clamps_future_report_timestamp() {
     let eph_str = bs58::encode(eph_key.verifying_key().to_bytes()).into_string();
     let ds_tag = crypto::get_ds_tag(&fork, &eph_str).unwrap();
 
-    let mut txs = vec![
-        Transaction {
-            t_id: bs58::encode([107u8; 32]).into_string(),
-            prev_hash: fork.clone(),
-            sender_ephemeral_pub: Some(eph_str.clone()),
-            trap_data: Some(TrapData {
-                ds_tag: ds_tag.clone(),
-                trap_r: bs58::encode([11u8; 32]).into_string(),
-                trap_s: bs58::encode([12u8; 32]).into_string(),
-            }),
-            ..Default::default()
-        },
-        Transaction {
-            t_id: bs58::encode([108u8; 32]).into_string(),
-            prev_hash: fork.clone(),
-            sender_ephemeral_pub: Some(eph_str.clone()),
-            trap_data: Some(TrapData {
-                ds_tag,
-                trap_r: bs58::encode([13u8; 32]).into_string(),
-                trap_s: bs58::encode([14u8; 32]).into_string(),
-            }),
-            ..Default::default()
-        },
-    ];
+    let mut txs = ["10.00", "11.00"]
+        .into_iter()
+        .map(|amt| {
+            let mut tx = Transaction {
+                t_id: String::new(),
+                t_type: "transfer".to_string(),
+                prev_hash: fork.clone(),
+                sender_ephemeral_pub: Some(eph_str.clone()),
+                t_time: "2026-08-24T12:00:00Z".to_string(),
+                amount: amt.to_string(),
+                recipient_id: "did:key:zSomeRecipient".to_string(),
+                ..Default::default()
+            };
+            tx.t_id = crypto::get_hash(
+                human_money_core::services::utils::to_canonical_json(&tx).unwrap(),
+            );
+            tx.trap_data = Some(
+                generate_sst_v5_proof(
+                    &ACTORS.bob.signing_key,
+                    &eph_key.blinding_scalar().unwrap(),
+                    &eph_key.public_point().unwrap(),
+                    &eph_key.commitment_point().unwrap(),
+                    &ds_tag,
+                    &tx.t_id,
+                    "",
+                )
+                .unwrap(),
+            );
+            tx
+        })
+        .collect::<Vec<_>>();
     let fps = sign_proof_fingerprints(&mut txs, &eph_key);
 
-    let mut proof = build_test_proof(&format!("ephemeral:{eph_str}"), &fork, txs);
+    let mut proof = build_test_proof(&ACTORS.bob.user_id, &fork, txs);
     proof.fingerprints = fps;
     proof.report_timestamp = "9999-12-31T23:59:59Z".to_string();
-    let proof_id = proof.proof_id.clone();
+    let digest_future = conflict_manager::compute_proof_reporter_digest(&proof).unwrap();
+    proof.reporter_signature = bs58::encode(
+        crypto::sign_ed25519_domain(
+            &ACTORS.charlie.signing_key,
+            crypto::SIG_DOMAIN_CONFLICT_PROOF,
+            digest_future.as_bytes(),
+        )
+        .to_bytes(),
+    )
+    .into_string();
 
-    wallet.import_proof(proof).unwrap();
-
-    let stored = wallet.get_proof_of_double_spend(&proof_id).unwrap();
-    assert_ne!(
-        stored.report_timestamp, "9999-12-31T23:59:59Z",
-        "Future report_timestamp must be clamped on import"
+    // #17b: report_timestamp > now + 5m is rejected fail-closed instead of being silently overwritten.
+    let err = wallet.import_proof(proof.clone()).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            VoucherCoreError::ProofImport(ref msg)
+                if msg.contains("report_timestamp is too far in the future")
+        ),
+        "#17b: expected future report_timestamp rejection, got {err:?}"
     );
 
-    let parsed = chrono::DateTime::parse_from_rfc3339(&stored.report_timestamp)
-        .expect("Clamped timestamp must be valid RFC3339");
-    let now = Utc::now();
-    assert!(
-        parsed <= now + Duration::minutes(5),
-        "Clamped timestamp must not exceed current wall clock"
+    // Positive control: timestamp within now + 5m allowance imports cleanly.
+    let valid_ts = (Utc::now() + Duration::minutes(2)).to_rfc3339();
+    proof.report_timestamp = valid_ts.clone();
+    let digest_ok = conflict_manager::compute_proof_reporter_digest(&proof).unwrap();
+    proof.reporter_signature = bs58::encode(
+        crypto::sign_ed25519_domain(
+            &ACTORS.charlie.signing_key,
+            crypto::SIG_DOMAIN_CONFLICT_PROOF,
+            digest_ok.as_bytes(),
+        )
+        .to_bytes(),
+    )
+    .into_string();
+    let proof_id = proof.proof_id.clone();
+    wallet.import_proof(proof).unwrap();
+    assert_eq!(
+        wallet
+            .get_proof_of_double_spend(&proof_id)
+            .unwrap()
+            .report_timestamp,
+        valid_ts
     );
 }
 
@@ -1043,8 +995,26 @@ fn test_v051_05_quarantine_pairs_ingress_deduplicates_across_time_and_respects_b
     let id1 = crypto::get_hash(b"test_spend_1");
     let id2 = crypto::get_hash(b"test_spend_2");
 
-    let (trap1, _) = generate_sst_trap(&sender.signing_key, &tag, &eph, &id1, "", &seed).unwrap();
-    let (trap2, _) = generate_sst_trap(&sender.signing_key, &tag, &eph, &id2, "", &seed).unwrap();
+    let trap1 = generate_sst_v5_proof(
+        &sender.signing_key,
+        &input.blinding_scalar().unwrap(),
+        &input.public_point().unwrap(),
+        &input.commitment_point().unwrap(),
+        &tag,
+        &id1,
+        "",
+    )
+    .unwrap();
+    let trap2 = generate_sst_v5_proof(
+        &sender.signing_key,
+        &input.blinding_scalar().unwrap(),
+        &input.public_point().unwrap(),
+        &input.commitment_point().unwrap(),
+        &tag,
+        &id2,
+        "",
+    )
+    .unwrap();
 
     let mut txs = vec![
         Transaction {
@@ -1129,23 +1099,45 @@ fn test_v051_05_quarantine_pairs_ingress_deduplicates_across_time_and_respects_b
 
     // Deliver 100 distinct validly signed pairs (200 entries) to hit MAX_FOREIGN_BUCKET_CAP (150)
     for i in 0..100usize {
+        let bulk_id_a = crypto::get_hash(format!("bulk_spend_{i}_a").as_bytes());
+        let bulk_id_b = crypto::get_hash(format!("bulk_spend_{i}_b").as_bytes());
+        let bulk_trap_a = generate_sst_v5_proof(
+            &sender.signing_key,
+            &input.blinding_scalar().unwrap(),
+            &input.public_point().unwrap(),
+            &input.commitment_point().unwrap(),
+            &tag,
+            &bulk_id_a,
+            "",
+        )
+        .unwrap();
+        let bulk_trap_b = generate_sst_v5_proof(
+            &sender.signing_key,
+            &input.blinding_scalar().unwrap(),
+            &input.public_point().unwrap(),
+            &input.commitment_point().unwrap(),
+            &tag,
+            &bulk_id_b,
+            "",
+        )
+        .unwrap();
         let mut bulk_txs = vec![
             Transaction {
-                t_id: crypto::get_hash(format!("bulk_spend_{i}_a").as_bytes()),
+                t_id: bulk_id_a,
                 prev_hash: tag.clone(),
                 t_type: "gossip_soft_placeholder".into(),
                 t_time: "2026-01-03T00:00:00Z".into(),
                 sender_ephemeral_pub: Some(eph_str.clone()),
-                trap_data: Some(trap1.clone()),
+                trap_data: Some(bulk_trap_a),
                 ..Default::default()
             },
             Transaction {
-                t_id: crypto::get_hash(format!("bulk_spend_{i}_b").as_bytes()),
+                t_id: bulk_id_b,
                 prev_hash: tag.clone(),
                 t_type: "gossip_soft_placeholder".into(),
                 t_time: "2026-01-04T00:00:00Z".into(),
                 sender_ephemeral_pub: Some(eph_str.clone()),
-                trap_data: Some(trap2.clone()),
+                trap_data: Some(bulk_trap_b),
                 ..Default::default()
             },
         ];
@@ -1190,10 +1182,14 @@ fn test_v051_06b_scan_and_rebuild_fingerprints_preserves_same_id_equivocation() 
     fp2.t_id = "same_tx_id".to_string();
     fp2.privacy_guard_hash = "guard_B".to_string();
 
+    let mut fp3 = TransactionFingerprint::default();
+    fp3.t_id = "distinct_tx_id".to_string();
+    fp3.privacy_guard_hash = "guard_C".to_string();
+
     wallet
         .known_fingerprints
         .local_history
-        .insert(hash_key.clone(), vec![fp1.clone(), fp2.clone()]);
+        .insert(hash_key.clone(), vec![fp1, fp2, fp3]);
 
     wallet
         .scan_and_rebuild_fingerprints()
@@ -1205,9 +1201,11 @@ fn test_v051_06b_scan_and_rebuild_fingerprints_preserves_same_id_equivocation() 
         .get(&hash_key)
         .expect("local_history entry must be preserved");
 
+    // SST V5 re-encryption neutrality: identical (ds_tag, E, t_id) deduplicates cleanly
+    // across guard re-encryption (fp1/fp2 -> 1 entry) while distinct t_ids stay preserved (2 total).
     assert_eq!(
         preserved.len(),
         2,
-        "scan_and_rebuild_fingerprints must preserve both Same-ID Equivocation fingerprints!"
+        "scan_and_rebuild_fingerprints must deduplicate same-t_id guard re-encryption while preserving distinct spends!"
     );
 }

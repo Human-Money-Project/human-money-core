@@ -79,6 +79,43 @@ const MANIFEST_FORMAT_ID_V2: &str = "hmc-archive-manifest-v2";
 /// Maximum archive file size read into memory (matches storage file limit).
 const MAX_ARCHIVE_FILE_BYTES: usize = MAX_STORAGE_FILE_BYTES;
 
+/// Prefix for temporary staging directories used during atomic first-record
+/// publication in [`FileVoucherArchive::archive_voucher`].
+const STAGING_DIR_PREFIX: &str = ".staging-";
+const PENDING_RECORD_PREFIX: &str = ".pending-";
+const PENDING_RECORD_SUFFIX: &str = ".sealed";
+
+fn pending_record_id(name: &std::ffi::OsStr) -> Option<&str> {
+    name.to_str()
+        .and_then(|s| {
+            s.strip_prefix(PENDING_RECORD_PREFIX)?
+                .strip_suffix(PENDING_RECORD_SUFFIX)
+        })
+        .filter(|id| !id.is_empty())
+}
+
+fn pending_record_path(voucher_dir: &Path, t_id: &str) -> PathBuf {
+    voucher_dir.join(format!(
+        "{PENDING_RECORD_PREFIX}{t_id}{PENDING_RECORD_SUFFIX}"
+    ))
+}
+
+fn is_staging_dir_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|s| s.starts_with(STAGING_DIR_PREFIX))
+}
+
+#[cfg(all(not(target_arch = "wasm32"), unix))]
+fn fsync_dir(dir: &Path) -> Result<(), StorageError> {
+    fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+#[cfg(not(all(not(target_arch = "wasm32"), unix)))]
+fn fsync_dir(_dir: &Path) -> Result<(), StorageError> {
+    Ok(())
+}
+
 /// Reads an archive file strictly from a non-symlink regular file with an
 /// explicit upper size bound so symlinks or oversized files cannot exhaust memory.
 fn read_archive_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, StorageError> {
@@ -427,25 +464,18 @@ impl FileVoucherArchive {
         }
     }
 
-    /// Reads, verifies and decrypts a single archive record from disk.
-    ///
-    /// Beyond AEAD verification (via [`Self::open_envelope`]) this enforces
-    /// the whole-record LOCATION binding (HMSEC-SA05-09): the decrypted
-    /// voucher's `voucher_id` must match the directory context it was loaded
-    /// from, so relocated or smuggled envelopes can never be attributed to
-    /// another voucher.
-    fn read_record(&self, path: &Path) -> Result<Voucher, StorageError> {
-        let bytes = read_archive_file_bounded(path, MAX_ARCHIVE_FILE_BYTES)?;
-        self.decode_record(&bytes, path)
-    }
-
     /// Decodes and verifies a single archived voucher from raw envelope bytes.
     ///
     /// Beyond AEAD verification (via [`Self::open_envelope`]) this enforces
-    /// both directory location binding (`voucher_id`) and filename binding
-    /// (`<last_t_id>.json`), so relocated or substituted envelopes can never
+    /// both directory location binding (`voucher_id`) and transaction ID binding
+    /// (`expected_t_id`), so relocated or substituted envelopes can never
     /// be misattributed.
-    fn decode_record(&self, bytes: &[u8], path: &Path) -> Result<Voucher, StorageError> {
+    fn decode_record(
+        &self,
+        bytes: &[u8],
+        path: &Path,
+        expected_t_id: &str,
+    ) -> Result<Voucher, StorageError> {
         let plaintext = self.open_envelope(bytes, path)?;
 
         // The AEAD tag already authenticates this plaintext; deserialization
@@ -483,14 +513,9 @@ impl FileVoucherArchive {
             )));
         }
 
-        // Filename stem binding: each archived state file must be named after
-        // the final transaction ID in its sealed voucher state.
-        let file_stem = path.file_stem().and_then(|s| s.to_str()).ok_or_else(|| {
-            StorageError::IntegrityViolation(format!(
-                "Archive record {} has no resolvable transaction filename stem.",
-                path.display()
-            ))
-        })?;
+        // Record ID binding: each archived state file must correspond to the
+        // final transaction ID in its sealed voucher state.
+        let file_stem = expected_t_id;
         let last_t_id = voucher
             .transactions
             .last()
@@ -679,7 +704,6 @@ impl FileVoucherArchive {
     /// * Shrunken or mixed divergence (records vanished while the manifest
     ///   was intact): refuses to rewrite.
     fn sync_manifest(&self, voucher_dir: &Path) -> Result<(), StorageError> {
-        let actual = Self::collect_record_ids(voucher_dir)?;
         let manifest_path = voucher_dir.join(MANIFEST_FILE_NAME);
 
         let manifest_exists = match fs::symlink_metadata(&manifest_path) {
@@ -695,29 +719,82 @@ impl FileVoucherArchive {
         };
 
         if !manifest_exists {
-            if actual.len() <= 1 {
-                for id in &actual {
-                    let path = voucher_dir.join(format!("{}.json", id));
-                    self.read_record(&path)?;
-                }
-                return self
-                    .write_manifest(voucher_dir, Self::collect_manifest_entries(voucher_dir)?);
-            }
             return Err(StorageError::IntegrityViolation(format!(
-                "Refusing to bootstrap archive manifest for {}: directory \
-                 holds multiple records but no manifest; deletion of records \
-                 and manifest cannot be ruled out.",
+                "Refusing to update archive manifest for {}: sealed manifest is missing; \
+                 deletion of records and manifest cannot be ruled out.",
                 voucher_dir.display()
             )));
         }
 
         let expected = self.read_manifest(voucher_dir)?;
+        let expected_map: std::collections::HashMap<&str, &str> = expected
+            .iter()
+            .map(|e| (e.id.as_str(), e.sha3.as_str()))
+            .collect();
+
+        // Promote manifest-pinned crash-pending envelopes before collecting `*.json`,
+        // and clean up any unmanifested `.pending-*.sealed` orphans (rejecting symlinks).
+        for entry in fs::read_dir(voucher_dir)? {
+            let entry = entry?;
+            let ft = entry.file_type()?;
+            let entry_path = entry.path();
+            if ft.is_symlink() {
+                return Err(StorageError::IntegrityViolation(format!(
+                    "Refusing symlink inside archive voucher directory at {}.",
+                    entry_path.display()
+                )));
+            }
+            if ft.is_file()
+                && let Some(pending_id) = pending_record_id(&entry.file_name())
+            {
+                if let Some(&expected_sha3) = expected_map.get(pending_id) {
+                    let final_path = voucher_dir.join(format!("{pending_id}.json"));
+                    match fs::symlink_metadata(&final_path) {
+                        Ok(meta) if meta.file_type().is_file() => {
+                            let bytes =
+                                read_archive_file_bounded(&final_path, MAX_ARCHIVE_FILE_BYTES)?;
+                            if crate::services::crypto::get_hash(&bytes) != expected_sha3 {
+                                return Err(StorageError::IntegrityViolation(format!(
+                                    "Archive record {} does not match its sealed manifest entry.",
+                                    final_path.display()
+                                )));
+                            }
+                            let _ = fs::remove_file(&entry_path);
+                        }
+                        Ok(_) => {
+                            return Err(StorageError::IntegrityViolation(format!(
+                                "Archive record path {} is a symlink or non-regular file.",
+                                final_path.display()
+                            )));
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                            let bytes =
+                                read_archive_file_bounded(&entry_path, MAX_ARCHIVE_FILE_BYTES)?;
+                            if crate::services::crypto::get_hash(&bytes) != expected_sha3 {
+                                return Err(StorageError::IntegrityViolation(format!(
+                                    "Pending archive record {} does not match its sealed manifest entry.",
+                                    entry_path.display()
+                                )));
+                            }
+                            fs::rename(&entry_path, &final_path)?;
+                            fsync_dir(voucher_dir)?;
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                } else {
+                    fs::remove_file(&entry_path)?;
+                    fsync_dir(voucher_dir)?;
+                }
+            }
+        }
+
+        let actual = Self::collect_record_ids(voucher_dir)?;
         let expected_ids: std::collections::HashSet<&str> =
             expected.iter().map(|e| e.id.as_str()).collect();
         let actual_set: std::collections::HashSet<&str> =
             actual.iter().map(String::as_str).collect();
 
-        if !actual_set.is_superset(&expected_ids) {
+        if actual_set != expected_ids {
             return Err(StorageError::IntegrityViolation(format!(
                 "Refusing to update archive manifest for {}: record set diverged \
                  from the sealed manifest (deletion and/or substitution); possible \
@@ -726,9 +803,7 @@ impl FileVoucherArchive {
             )));
         }
 
-        // Always verify every previously manifest-pinned record's SHA-3 hash BEFORE
-        // returning or rewriting the manifest so content substitution can never be
-        // laundered into a rewritten manifest.
+        // Verify every manifest-pinned record's SHA-3 hash before accepting disk state.
         for entry in &expected {
             let path = voucher_dir.join(format!("{}.json", entry.id));
             let bytes = read_archive_file_bounded(&path, MAX_ARCHIVE_FILE_BYTES)?;
@@ -742,17 +817,7 @@ impl FileVoucherArchive {
             }
         }
 
-        if actual_set == expected_ids {
-            return Ok(());
-        }
-
-        // Grow-only: adopt ONLY authentic crash residue. Every unknown file must
-        // decrypt and pass location + filename binding as a record of THIS voucher.
-        for extra in actual_set.difference(&expected_ids) {
-            let path = voucher_dir.join(format!("{}.json", extra));
-            self.read_record(&path)?;
-        }
-        self.write_manifest(voucher_dir, Self::collect_manifest_entries(voucher_dir)?)
+        Ok(())
     }
 
     // TODO: Implement a cleanup function (`purge_deep_archive`)
@@ -805,6 +870,46 @@ fn validate_archive_id(id: &str, field_name: &str) -> Result<(), StorageError> {
 }
 
 impl FileVoucherArchive {
+    /// Atomically publishes a voucher's first archived state together with its
+    /// initial sealed manifest so no unmanifested voucher directory can ever be
+    /// observed on disk, even across a crash.
+    fn publish_first_record_atomically(
+        &self,
+        voucher_dir: &Path,
+        t_id: &str,
+        envelope_bytes: &[u8],
+    ) -> Result<(), StorageError> {
+        create_dir_all_restricted(&self.archive_directory)?;
+
+        let mut nonce = [0u8; 16];
+        OsRng.fill_bytes(&mut nonce);
+        let staging_name = format!(
+            "{}{}",
+            STAGING_DIR_PREFIX,
+            nonce
+                .iter()
+                .map(|b| format!("{:02x}", b))
+                .collect::<String>()
+        );
+        let staging_dir = self.archive_directory.join(staging_name);
+        create_dir_all_restricted(&staging_dir)?;
+
+        let publish = (|| -> Result<(), StorageError> {
+            let staged_file = staging_dir.join(format!("{}.json", t_id));
+            write_atomic_archive(&staged_file, envelope_bytes)?;
+            self.write_manifest(&staging_dir, Self::collect_manifest_entries(&staging_dir)?)?;
+            fsync_dir(&staging_dir)?;
+            fs::rename(&staging_dir, voucher_dir)?;
+            fsync_dir(&self.archive_directory)?;
+            Ok(())
+        })();
+
+        if publish.is_err() {
+            let _ = fs::remove_dir_all(&staging_dir);
+        }
+        publish
+    }
+
     pub fn archive_voucher(
         &self,
         voucher: &Voucher,
@@ -850,12 +955,10 @@ impl FileVoucherArchive {
             match fs::symlink_metadata(&manifest_path) {
                 Ok(_) => self.sync_manifest(&voucher_dir)?,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    if !Self::collect_record_ids(&voucher_dir)?.is_empty() {
-                        return Err(StorageError::IntegrityViolation(format!(
-                            "Refusing to archive into {}: directory already contains records without a sealed manifest; deletion of records and manifest cannot be ruled out.",
-                            voucher_dir.display()
-                        )));
-                    }
+                    return Err(StorageError::IntegrityViolation(format!(
+                        "Refusing to archive into {}: directory already contains records without a sealed manifest; deletion of records and manifest cannot be ruled out.",
+                        voucher_dir.display()
+                    )));
                 }
                 Err(e) => return Err(e.into()),
             }
@@ -884,24 +987,33 @@ impl FileVoucherArchive {
         let envelope_bytes = serde_json::to_vec(&envelope)?;
 
         if !dir_existed {
-            create_dir_all_restricted(&voucher_dir)?;
-            #[cfg(all(not(target_arch = "wasm32"), unix))]
-            fs::File::open(&self.archive_directory)?.sync_all()?;
+            return self.publish_first_record_atomically(
+                &voucher_dir,
+                &last_tx.t_id,
+                &envelope_bytes,
+            );
         }
 
+        let pending_path = pending_record_path(&voucher_dir, &last_tx.t_id);
         let file_path = voucher_dir.join(format!("{}.json", &last_tx.t_id));
+        let new_hash = crate::services::crypto::get_hash(&envelope_bytes);
 
-        // Atomic write with random nonce + O_EXCL + 0o600 + fsync (AUDIT-00-WILDCARD-07)
-        if let Err(e) = write_atomic_archive(&file_path, &envelope_bytes) {
-            if !dir_existed {
-                let _ = fs::remove_dir(&voucher_dir);
-            }
-            return Err(e);
-        }
+        // Crash-safe manifest-first commit: stage to `.pending-<t_id>.sealed`, commit
+        // `archive_manifest.sealed` atomically, then rename `.pending-*` to `<t_id>.json`.
+        write_atomic_archive(&pending_path, &envelope_bytes)?;
+        fsync_dir(&voucher_dir)?;
 
-        // Manifest bookkeeping (HMSEC-SA05-09): keep the sealed record list and
-        // per-record SHA-3 hashes in sync with disk contents.
-        self.sync_manifest(&voucher_dir)?;
+        let mut entries: Vec<(String, String)> = self
+            .read_manifest(&voucher_dir)?
+            .into_iter()
+            .map(|e| (e.id, e.sha3))
+            .collect();
+        entries.push((last_tx.t_id.clone(), new_hash));
+        self.write_manifest(&voucher_dir, entries)?;
+        fsync_dir(&voucher_dir)?;
+
+        fs::rename(&pending_path, &file_path)?;
+        fsync_dir(&voucher_dir)?;
 
         Ok(())
     }
@@ -948,47 +1060,61 @@ impl FileVoucherArchive {
         }
 
         let expected_entries = self.read_manifest(voucher_dir)?;
-        let mut expected: Vec<String> = expected_entries.iter().map(|e| e.id.clone()).collect();
-        expected.sort();
+        let expected_ids: std::collections::HashSet<&str> =
+            expected_entries.iter().map(|e| e.id.as_str()).collect();
         let actual = Self::collect_record_ids(voucher_dir)?;
-        if actual != expected {
+        if actual.iter().any(|id| !expected_ids.contains(id.as_str())) {
             return Err(StorageError::IntegrityViolation(format!(
-                "Archive record set mismatch for {}: manifest lists {} \
-                 record(s), found {} on disk; whole-record deletion or \
-                 injection detected.",
+                "Archive record set mismatch for {}: unexpected unmanifested record on disk; \
+                 injection or tampering detected.",
                 voucher_dir.display(),
-                expected.len(),
-                actual.len()
             )));
         }
 
-        // SECURITY (AUDIT-W4-STO-001): per-record freshness binding via SHA-3 of
-        // each record's envelope bytes.
-        let hash_by_id: std::collections::HashMap<&str, &str> = expected_entries
-            .iter()
-            .map(|e| (e.id.as_str(), e.sha3.as_str()))
-            .collect();
-
-        let mut states = Vec::with_capacity(actual.len());
-        for id in &actual {
-            let path = voucher_dir.join(format!("{id}.json"));
-            let bytes = read_archive_file_bounded(&path, MAX_ARCHIVE_FILE_BYTES)?;
-            let expected_hash = hash_by_id.get(id.as_str()).ok_or_else(|| {
-                StorageError::IntegrityViolation(format!(
-                    "Archive record {} is missing from the manifest hash table.",
-                    path.display()
-                ))
-            })?;
+        let mut states = Vec::with_capacity(expected_entries.len());
+        for entry in &expected_entries {
+            let final_path = voucher_dir.join(format!("{}.json", entry.id));
+            let load_path = match fs::symlink_metadata(&final_path) {
+                Ok(meta) if meta.file_type().is_file() => final_path,
+                Ok(_) => {
+                    return Err(StorageError::IntegrityViolation(format!(
+                        "Archive record path {} is a symlink or non-regular file.",
+                        final_path.display()
+                    )));
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    let pending = pending_record_path(voucher_dir, &entry.id);
+                    match fs::symlink_metadata(&pending) {
+                        Ok(meta) if meta.file_type().is_file() => pending,
+                        Ok(_) => {
+                            return Err(StorageError::IntegrityViolation(format!(
+                                "Pending archive record path {} is a symlink or non-regular file.",
+                                pending.display()
+                            )));
+                        }
+                        Err(pe) if pe.kind() == io::ErrorKind::NotFound => {
+                            return Err(StorageError::IntegrityViolation(format!(
+                                "Archive record set mismatch for {}: manifest record {} is missing on disk; whole-record deletion detected.",
+                                voucher_dir.display(),
+                                entry.id
+                            )));
+                        }
+                        Err(pe) => return Err(pe.into()),
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let bytes = read_archive_file_bounded(&load_path, MAX_ARCHIVE_FILE_BYTES)?;
             let actual_hash = crate::services::crypto::get_hash(&bytes);
-            if actual_hash != *expected_hash {
+            if actual_hash != entry.sha3 {
                 return Err(StorageError::IntegrityViolation(format!(
                     "Archive record {} does not match its sealed \
                      manifest entry (content substituted or rolled \
                      back).",
-                    path.display()
+                    load_path.display()
                 )));
             }
-            states.push(self.decode_record(&bytes, &path)?);
+            states.push(self.decode_record(&bytes, &load_path, &entry.id)?);
         }
 
         // The newest state is the one with the longest transaction chain;
@@ -1027,10 +1153,7 @@ impl FileVoucherArchive {
         states.pop().ok_or(StorageError::NotFound)
     }
 
-    pub fn find_transaction_by_id(
-        &self,
-        t_id: &str,
-    ) -> Result<Option<(Voucher, Transaction)>, StorageError> {
+    fn list_archive_voucher_dirs(&self) -> Result<Option<Vec<PathBuf>>, StorageError> {
         // Non-existent archive directory simply holds no archived transactions.
         match fs::symlink_metadata(&self.archive_directory) {
             Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
@@ -1047,6 +1170,9 @@ impl FileVoucherArchive {
         let mut voucher_dir_paths = Vec::new();
         for entry in fs::read_dir(&self.archive_directory)? {
             let entry = entry?;
+            if is_staging_dir_name(&entry.file_name()) {
+                continue;
+            }
             let ft = entry.file_type()?;
             let path = entry.path();
             if ft.is_symlink() {
@@ -1060,6 +1186,16 @@ impl FileVoucherArchive {
             }
         }
         voucher_dir_paths.sort();
+        Ok(Some(voucher_dir_paths))
+    }
+
+    pub fn find_transaction_by_id(
+        &self,
+        t_id: &str,
+    ) -> Result<Option<(Voucher, Transaction)>, StorageError> {
+        let Some(voucher_dir_paths) = self.list_archive_voucher_dirs()? else {
+            return Ok(None);
+        };
 
         // Verify every voucher directory through the same manifest + SHA-3 +
         // envelope + location + stem checks as `get_archived_voucher`.
@@ -1072,6 +1208,38 @@ impl FileVoucherArchive {
             }
         }
         Ok(None)
+    }
+
+    /// Single-pass batch lookup across archived voucher records for a set of transaction IDs.
+    pub fn find_transactions_by_ids(
+        &self,
+        t_ids: &[&str],
+    ) -> Result<std::collections::HashMap<String, (Voucher, Transaction)>, StorageError> {
+        let mut found = std::collections::HashMap::new();
+        let targets: std::collections::HashSet<&str> = t_ids.iter().copied().collect();
+        if targets.is_empty() {
+            return Ok(found);
+        }
+        let Some(voucher_dir_paths) = self.list_archive_voucher_dirs()? else {
+            return Ok(found);
+        };
+
+        for voucher_dir_path in voucher_dir_paths {
+            let states = self.load_verified_voucher_states(&voucher_dir_path)?;
+            for voucher in states.into_iter().rev() {
+                for tx in &voucher.transactions {
+                    if targets.contains(tx.t_id.as_str()) {
+                        found
+                            .entry(tx.t_id.clone())
+                            .or_insert_with(|| (voucher.clone(), tx.clone()));
+                    }
+                }
+                if found.len() == targets.len() {
+                    return Ok(found);
+                }
+            }
+        }
+        Ok(found)
     }
 
     pub fn find_voucher_by_tx_id(&self, t_id: &str) -> Result<Option<Voucher>, StorageError> {
@@ -1108,5 +1276,79 @@ mod tests {
             ArchiveKeySource::Password(s) => assert!(s.is_empty()),
             ArchiveKeySource::RawKey(_) => unreachable!(),
         }
+    }
+
+    #[test]
+    fn empty_voucher_dir_without_manifest_is_rejected_and_staging_dirs_are_ignored() {
+        use crate::models::profile::PublicProfile;
+        use crate::models::voucher::{NewVoucherData, ValueDefinition, Voucher};
+        use crate::test_utils::{ACTORS, REGULAR_TEST_STANDARD};
+
+        let dir = tempfile::tempdir().unwrap();
+        let archive = super::FileVoucherArchive::with_key(dir.path(), [0x42u8; 32]);
+        let voucher = Voucher::create_with_key(
+            NewVoucherData {
+                creator_profile: PublicProfile {
+                    id: Some(ACTORS.alice.identity.user_id.clone()),
+                    ..Default::default()
+                },
+                nominal_value: ValueDefinition {
+                    amount: "10".into(),
+                    unit: REGULAR_TEST_STANDARD.0.immutable.blueprint.unit.clone(),
+                    ..Default::default()
+                },
+                validity_duration: Some("P3Y".into()),
+                ..Default::default()
+            },
+            &REGULAR_TEST_STANDARD.0,
+            &REGULAR_TEST_STANDARD.1,
+            &ACTORS.alice.identity.signing_key,
+        )
+        .unwrap();
+
+        // Pre-create an empty voucher_dir with NO manifest -> must fail closed!
+        let voucher_dir = dir.path().join(&voucher.voucher_id);
+        std::fs::create_dir_all(&voucher_dir).unwrap();
+        let err = archive
+            .archive_voucher(
+                &voucher,
+                &ACTORS.alice.identity.user_id,
+                &REGULAR_TEST_STANDARD.0,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, crate::storage::StorageError::IntegrityViolation(ref m) if m.contains("directory already contains records without a sealed manifest")),
+            "empty pre-existing voucher_dir without manifest must fail closed, got: {err:?}"
+        );
+
+        // Remove the tampered empty dir, then archive legitimately -> atomic publish creates dir + record + manifest.
+        std::fs::remove_dir(&voucher_dir).unwrap();
+        archive
+            .archive_voucher(
+                &voucher,
+                &ACTORS.alice.identity.user_id,
+                &REGULAR_TEST_STANDARD.0,
+            )
+            .unwrap();
+        assert!(voucher_dir.join(super::MANIFEST_FILE_NAME).exists());
+
+        // Leftover `.staging-*` dir inside archive root must be ignored by find_transaction_by_id.
+        let leftover_staging = dir.path().join(".staging-abandoned-123");
+        std::fs::create_dir_all(&leftover_staging).unwrap();
+        let (found_v, found_tx) = archive
+            .find_transaction_by_id(&voucher.transactions.last().unwrap().t_id)
+            .expect("leftover staging dir must not break find_transaction_by_id")
+            .expect("archived voucher transaction must still be found");
+        assert_eq!(found_v.voucher_id, voucher.voucher_id);
+        assert_eq!(found_tx.t_id, voucher.transactions.last().unwrap().t_id);
+
+        // Single-pass batch lookup finds present t_ids and ignores missing ones.
+        let last_tid = voucher.transactions.last().unwrap().t_id.as_str();
+        let batch = archive
+            .find_transactions_by_ids(&[last_tid, "nonexistent-tx-id"])
+            .expect("find_transactions_by_ids must succeed");
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[last_tid].0.voucher_id, voucher.voucher_id);
+        assert_eq!(batch[last_tid].1.t_id, last_tid);
     }
 }

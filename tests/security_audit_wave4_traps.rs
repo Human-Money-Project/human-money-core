@@ -117,10 +117,11 @@ use human_money_core::services::conflict_manager::{
     create_fingerprint_for_transaction, derive_proof_id, import_foreign_fingerprints,
     is_init_fingerprint,
 };
-use human_money_core::services::crypto::identity::get_prefix_from_user_id;
-use human_money_core::services::crypto::keys::derive_ephemeral_key_pair;
-use human_money_core::services::crypto::sign_ed25519;
-use human_money_core::services::trap_manager::generate_sst_trap;
+use human_money_core::services::crypto::keys::{
+    derive_ephemeral_key_pair, derive_stealth_secret_and_commitment,
+};
+use human_money_core::services::l2_gateway::calculate_l2_payload_hash_raw;
+use human_money_core::services::trap_manager::generate_sst_v5_proof;
 use human_money_core::services::voucher_validation::validate_voucher_against_standard;
 use human_money_core::test_utils::{ACTORS, create_test_wallet};
 use rand::RngCore;
@@ -172,8 +173,9 @@ fn wh4_01_201_import_rejects_unverified_ephemeral_offender_claims() {
         rand::thread_rng().fill_bytes(&mut s);
         (bs58::encode(r).into_string(), bs58::encode(s).into_string())
     };
+    let shared_c = random_b58_32();
     let make_tx = |t_id: String| {
-        let (trap_r, trap_s) = forge_shard();
+        let (_trap_r, _trap_s) = forge_shard();
         let mut tx = human_money_core::models::voucher::Transaction::default();
         tx.t_type = "gossip_soft_placeholder".to_string();
         tx.t_id = t_id;
@@ -183,8 +185,11 @@ fn wh4_01_201_import_rejects_unverified_ephemeral_offender_claims() {
         tx.amount = "0.00 (Gossip)".to_string();
         tx.trap_data = Some(TrapData {
             ds_tag: ds_tag.clone(),
-            trap_r,
-            trap_s,
+            commitment_c: shared_c.clone(),
+            trap_p: random_b58_32(),
+            sigma_c: random_b58_32(),
+            sigma_z_x: random_b58_32(),
+            sigma_z_h: random_b58_32(),
         });
         tx
     };
@@ -192,26 +197,29 @@ fn wh4_01_201_import_rejects_unverified_ephemeral_offender_claims() {
 
     // Reporter authentication is genuinely signed BY THE ATTACKER — every
     // structural/reporter gate passes; only evidence-authenticity is missing.
-    let proof_id = derive_proof_id(&offender_claim, &ds_tag).expect("proof_id");
-    let reporter_sig = sign_ed25519(&attacker.signing_key, proof_id.as_bytes());
-
-    let forged = ProofOfDoubleSpend {
+    let proof_id = derive_proof_id(&offender_claim, &ds_tag, false).expect("proof_id");
+    let mut forged = ProofOfDoubleSpend {
         fingerprints: Vec::new(),
-        victim_witnesses: Vec::new(),
+        relay_evidence: None,
         proof_id,
         offender_id: offender_claim.clone(),
-        suspected_identity: None,
-        fork_point_prev_hash: ds_tag,
+        fork_point_prev_hash: ds_tag.clone(),
+        ds_tag,
         conflicting_transactions,
         deletable_at: "2099-01-01T00:00:00Z".to_string(),
         reporter_id: attacker.user_id.clone(),
-        report_timestamp: chrono::Utc::now().to_rfc3339(),
-        reporter_signature: bs58::encode(reporter_sig.to_bytes()).into_string(),
+        report_timestamp: String::new(),
+        reporter_signature: String::new(),
         affected_voucher_name: None,
         voucher_standard_uuid: None,
         resolutions: None,
         non_redeemable_test_voucher: false,
     };
+    human_money_core::services::conflict_manager::resign_proof_of_double_spend(
+        &mut forged,
+        attacker,
+    )
+    .unwrap();
 
     let import_result = wallet.import_proof(forged);
     let reputation = wallet.check_reputation(&offender_claim);
@@ -273,14 +281,9 @@ fn wh4_01_202_trap_bearing_init_must_not_classify_as_spend_claim() {
     let nonce_bytes = bs58::decode(&voucher.voucher_nonce)
         .into_vec()
         .expect("nonce b58");
-    let creator_prefix = get_prefix_from_user_id(&ACTORS.alice.user_id);
-    let (genesis_sk, _) = derive_ephemeral_key_pair(
-        &ACTORS.alice.identity.signing_key,
-        &nonce_bytes,
-        "genesis",
-        creator_prefix,
-    )
-    .expect("genesis key derivation");
+    let (genesis_sk, _) =
+        derive_ephemeral_key_pair(&ACTORS.alice.identity.signing_key, &nonce_bytes, "genesis")
+            .expect("genesis key derivation");
 
     // Attack: embed genuine (well-formed) SST shards under an ATTACKER-chosen
     // ds_tag into the INIT transaction. The t_id preimage excludes trap_data,
@@ -288,17 +291,19 @@ fn wh4_01_202_trap_bearing_init_must_not_classify_as_spend_claim() {
     // renewed (challenge tag = t_id for init, shards bound verbatim).
     let attacker_ds_tag = random_b58_32();
     let throwaway = fresh_key();
-    let eph_bytes = human_money_core::test_utils::bound_test_point(&throwaway);
+    let (_, h, e_pt, c_pt, _) =
+        derive_stealth_secret_and_commitment(&throwaway, &[0x11u8; 32]).expect("stealth");
     let init_t_id = voucher.transactions[0].t_id.clone();
-    let (trap, _) = generate_sst_trap(
+    let trap = generate_sst_v5_proof(
         &throwaway,
+        &h,
+        &e_pt,
+        &c_pt,
         &attacker_ds_tag,
-        &eph_bytes,
         &init_t_id,
         "",
-        &[0u8; 32],
     )
-    .expect("genuine shard pair");
+    .expect("genuine V5 trap");
     voucher.transactions[0].trap_data = Some(trap);
 
     let resigned = human_money_core::test_utils::resign_transaction_ext(
@@ -317,7 +322,7 @@ fn wh4_01_202_trap_bearing_init_must_not_classify_as_spend_claim() {
     // init transactions AND fingerprint derivation forces init classification.
     match validate_voucher_against_standard(&voucher, standard_def) {
         Err(VoucherCoreError::Validation(ValidationError::InvalidTransaction(ref msg)))
-            if msg.contains("must not contain non-trivial trap_data") => {}
+            if msg.contains("must not carry trap_data") => {}
         other => panic!(
             "AUDIT-W4-TRAP-202: expected InvalidTransaction rejecting non-trivial init trap_data, got: {:?}",
             other
@@ -339,7 +344,7 @@ fn wh4_01_202_trap_bearing_init_must_not_classify_as_spend_claim() {
 
 #[test]
 fn wh4_01_203_foreign_ingress_admission_must_be_capacity_bounded() {
-    const N: usize = 2000;
+    const N: usize = 500;
 
     let (mut wallet, _identity) =
         create_test_wallet("wave4-203", "w4-203".to_string()).expect("fresh receiving wallet");
@@ -350,6 +355,19 @@ fn wh4_01_203_foreign_ingress_admission_must_be_capacity_bounded() {
     // (signing via the library's own V3 fixture signer so the test stays
     // independent of the digest's internal field layout).
     let ds_tag = random_b58_32();
+    let signer_sk = fresh_key();
+    let (_, h, e_pt, c_pt, _) =
+        derive_stealth_secret_and_commitment(&signer_sk, &[0x22u8; 32]).expect("stealth");
+    let eph_key = human_money_core::services::crypto::EphemeralKey::from_stealth_components(
+        human_money_core::services::crypto::get_secret_scalar(&signer_sk) + *h,
+        *h,
+        e_pt,
+        c_pt,
+        [0x22u8; 32],
+    )
+    .expect("ephemeral key");
+    let eph_bytes = e_pt.compress().to_bytes();
+    let eph_b58 = bs58::encode(eph_bytes).into_string();
 
     let mut fps = Vec::with_capacity(N);
     for i in 0..N {
@@ -359,20 +377,43 @@ fn wh4_01_203_foreign_ingress_admission_must_be_capacity_bounded() {
         t_id_bytes[..8].copy_from_slice(&(i as u64).to_le_bytes());
         let t_id = bs58::encode(t_id_bytes).into_string();
 
-        let mut r = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut r);
-        let mut s = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut s);
-
-        let mut fp = TransactionFingerprint {
+        let trap = generate_sst_v5_proof(&signer_sk, &h, &e_pt, &c_pt, &ds_tag, &t_id, "")
+            .expect("v5 trap");
+        let enc_ts = 0xdead_beef_u128 + i as u128;
+        let payload = calculate_l2_payload_hash_raw(
+            "none",
+            &ds_tag,
+            &t_id_bytes,
+            &eph_bytes,
+            &trap.commitment_c,
+            &trap.trap_p,
+            &trap.sigma_c,
+            &trap.sigma_z_x,
+            &trap.sigma_z_h,
+            enc_ts,
+            0,
+            None,
+            "",
+            false,
+        );
+        let sig = eph_key.sign(&payload);
+        let fp = TransactionFingerprint {
             ds_tag: ds_tag.clone(),
             t_id,
-            trap_r: bs58::encode(r).into_string(),
-            trap_s: bs58::encode(s).into_string(),
-            encrypted_timestamp: 0xdead_beef_u128 + i as u128,
-            ..Default::default()
+            commitment_c: trap.commitment_c,
+            trap_p: trap.trap_p,
+            sigma_c: trap.sigma_c,
+            sigma_z_x: trap.sigma_z_x,
+            sigma_z_h: trap.sigma_z_h,
+            encrypted_timestamp: enc_ts,
+            sender_ephemeral_pub: eph_b58.clone(),
+            layer2_signature: bs58::encode(sig.to_bytes()).into_string(),
+            deletable_at: "2099-01-01T00:00:00Z".to_string(),
+            layer2_voucher_id: "none".to_string(),
+            privacy_guard_hash: String::new(),
+            created_at_ms: 0,
+            non_redeemable_test_voucher: false,
         };
-        human_money_core::test_utils::sign_fingerprint_in_place(&mut fp);
         fps.push(fp);
     }
 

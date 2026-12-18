@@ -178,7 +178,11 @@ impl AppService {
                                 .to_string(),
                         )));
                     }
-                    (None, None) => Ok(crate::models::storage_integrity::IntegrityReport::Valid), // Migration
+                    (None, None) => {
+                        return Err(Error::Storage(crate::StorageError::IntegrityViolation(
+                            "Both storage_integrity.json and seal.enc are missing".to_string(),
+                        )));
+                    }
                 }
             }
             AppState::Locked => Err(Error::WalletLocked),
@@ -198,7 +202,7 @@ impl AppService {
         match &mut self.state {
             AppState::Unlocked {
                 storage,
-                wallet: _,
+                wallet,
                 identity,
                 session_cache,
                 base_access_mode,
@@ -211,6 +215,15 @@ impl AppService {
                     storage,
                 )?;
                 let _guard = crate::storage::WalletLockGuard::new(storage)?;
+
+                // 0. Settle any interrupted journal or orphaned .tmp.* files before signing hashes,
+                //    and refresh in-memory wallet if recovery modified disk state.
+                if storage.recover_wallet_transaction(&auth)? {
+                    let local_instance_id = wallet.local_instance_id.clone();
+                    let (fresh_wallet, _) =
+                        crate::wallet::Wallet::load(storage, &auth, local_instance_id)?;
+                    *wallet = fresh_wallet;
+                }
 
                 // 1. Load current seal (base point for the integrity record)
                 let record = storage.load_seal(&auth)?.ok_or_else(|| {
@@ -329,12 +342,58 @@ impl AppService {
                         if current_hash != uploaded {
                             return Err(Error::SealSyncRaceCondition);
                         }
+                        record.pin_backup_hash(uploaded);
                         record.sync_status = SyncStatus::Synced;
                         storage.save_seal(auth, &record)?;
                         Ok(())
                     }
                     None => Err(Error::RequiresSealRecovery),
                 }
+            },
+        )
+    }
+
+    /// Pins `seal_hash` in the local `LocalSealRecord` before uploading or writing a backup so
+    /// lagging cloud mirrors or USB backups (> `MAX_RECENT_SEALS` behind) remain `LocalIsNewer`.
+    pub fn pin_backup_seal_hash(
+        &mut self,
+        seal_hash: &str,
+        password: Option<&str>,
+    ) -> Result<(), Error> {
+        self.require_access_mode(AccessMode::ReceiveOnly, password)?;
+        let target = seal_hash.to_string();
+        TransactionOrchestrator::execute_seal_only(
+            self,
+            password,
+            |storage, auth, _wallet, _identity| {
+                let mut record = storage
+                    .load_seal(auth)?
+                    .ok_or(Error::RequiresSealRecovery)?;
+                let mut is_known = record.seal.compute_hash()? == target;
+                if !is_known {
+                    for s in &record.recent_seals {
+                        if s.compute_hash()? == target {
+                            is_known = true;
+                            break;
+                        }
+                    }
+                }
+                if !is_known {
+                    return Err(Error::ValidationFailed(
+                        "Requested backup seal hash is not present in local seal history"
+                            .to_string(),
+                    ));
+                }
+                if record
+                    .pinned_backup_hashes
+                    .last()
+                    .is_some_and(|h| h == &target)
+                {
+                    return Ok(());
+                }
+                record.pin_backup_hash(target);
+                storage.save_seal(auth, &record)?;
+                Ok(())
             },
         )
     }
@@ -398,15 +457,10 @@ impl AppService {
                     None => return Err(Error::App(crate::error::AppError::MissingLocalSeal)),
                 };
 
-                let sync_state = match remote_chain_owned.as_deref() {
-                    Some(chain) => WalletSeal::compare_seals_with_chain(
-                        &record.seal,
-                        &record.recent_seals,
-                        &remote_seal,
-                        chain,
-                    ),
-                    None => record.seal.compare_with(&remote_seal),
-                };
+                let sync_state = record.compare_with_remote(
+                    &remote_seal,
+                    remote_chain_owned.as_deref().unwrap_or(&[]),
+                );
 
                 let wrote_lock = if sync_state == SealSyncState::ForkDetected {
                     let mut locked_record = record;
@@ -473,18 +527,87 @@ impl AppService {
         }
     }
 
-    /// Explicitly archives a voucher and marks the state for debounced anchor update.
+    /// Explicitly archives an `Active` or `Expired` voucher under `BudgetMode::Recovery`.
+    /// Fails closed on missing instances or protected statuses (`Quarantined`, `Endorsed`,
+    /// `PendingReconciliation`, `Incomplete`), and is a no-op if already `Archived`.
     pub fn archive_voucher(
         &mut self,
         local_instance_id: &str,
         password: Option<&str>,
     ) -> Result<(), Error> {
-        self.require_access_mode(AccessMode::DailyPay, password)?;
+        self.require_access_mode(AccessMode::Full, password)?;
         let local_id = local_instance_id.to_string();
-        self.with_transactional_mut(password, |temp_wallet, _, _, _| {
-            temp_wallet
-                .update_voucher_status(&local_id, crate::wallet::instance::VoucherStatus::Archived);
-            TransactionOutcome::Commit(())
+        super::orchestrator::TransactionOrchestrator::execute_with_policy_and_budget(
+            self,
+            password,
+            super::orchestrator::ReloadPolicy::IfGenerationMismatch,
+            crate::storage::wallet_transaction::BudgetMode::Recovery,
+            |temp_wallet, _, _, _| {
+                let Some(inst) = temp_wallet.voucher_store.vouchers.get(&local_id) else {
+                    return TransactionOutcome::Rollback(Error::VoucherNotFound(local_id));
+                };
+                match &inst.status {
+                    crate::wallet::instance::VoucherStatus::Archived => {
+                        TransactionOutcome::Abort(())
+                    }
+                    crate::wallet::instance::VoucherStatus::Active
+                    | crate::wallet::instance::VoucherStatus::Expired => {
+                        temp_wallet.update_voucher_status(
+                            &local_id,
+                            crate::wallet::instance::VoucherStatus::Archived,
+                        );
+                        TransactionOutcome::Commit(())
+                    }
+                    other => TransactionOutcome::Rollback(Error::VoucherNotActive(other.clone())),
+                }
+            },
+        )
+    }
+
+    /// Confirms an unspent restored/rollback-recovered voucher manually (escape hatch for
+    /// offline `N=0` vouchers or unreachable L2 committees) and unlocks it (`Active`, or
+    /// `Expired` if its validity period already elapsed). Requires full unlock credentials.
+    pub fn confirm_restored_voucher_unspent(
+        &mut self,
+        local_instance_id: &str,
+        password: Option<&str>,
+    ) -> Result<crate::wallet::instance::VoucherStatus, Error> {
+        self.require_access_mode(AccessMode::Full, password)?;
+        let local_id = local_instance_id.to_string();
+        self.with_transactional_mut(password, |temp_wallet, identity, _, _| {
+            let Some(inst) = temp_wallet.voucher_store.vouchers.get(&local_id).cloned() else {
+                return TransactionOutcome::Rollback(Error::VoucherNotFound(local_id));
+            };
+            let crate::wallet::instance::VoucherStatus::PendingReconciliation {
+                restore_status,
+                ..
+            } = inst.status
+            else {
+                return TransactionOutcome::Rollback(Error::VoucherNotActive(inst.status));
+            };
+            match temp_wallet.find_verified_own_spend_evidence(&inst.voucher, identity) {
+                Ok(Some(_)) => {
+                    temp_wallet.update_voucher_status(
+                        &local_id,
+                        crate::wallet::instance::VoucherStatus::Quarantined {
+                            reason:
+                                "Verified own prior spend evidence detected on restored voucher."
+                                    .to_string(),
+                            conflict_tx_id: None,
+                        },
+                    );
+                    return TransactionOutcome::CommitAndReturnError(
+                        Error::DoubleSpendAttemptBlocked {
+                            local_instance_id: local_id,
+                        },
+                    );
+                }
+                Ok(None) => {}
+                Err(e) => return TransactionOutcome::Rollback(e),
+            }
+            let next_status = restore_status.resolve_for_voucher(&inst.voucher);
+            temp_wallet.update_voucher_status(&local_id, next_status.clone());
+            TransactionOutcome::Commit(next_status)
         })
     }
 
@@ -499,17 +622,8 @@ impl AppService {
         })
     }
 
-    /// Reconciles local wallet state after an L2 rollback is detected.
-    ///
-    /// Scans vouchers, quarantines/archives already-spent vouchers on L2, retains unspent
-    /// vouchers, advances local nonce to match L2 reality, and consolidates the state hash.
-    pub fn reconcile_rollback(
-        &mut self,
-    ) -> Result<crate::models::seal::RollbackReconciliationReport, Error> {
-        self.reconcile_rollback_with_diagnostics(&[], None, None)
-    }
-
     /// Reconciles local wallet state with explicit diagnostics / spent voucher list and remote nonce.
+    /// Any remaining active vouchers are locked in `PendingReconciliation` until verified unspent.
     pub fn reconcile_rollback_with_diagnostics(
         &mut self,
         spent_voucher_ids: &[String],
@@ -532,18 +646,30 @@ impl AppService {
                         crate::wallet::instance::VoucherStatus::Quarantined { .. }
                     ) {
                         quarantined.push(id.clone());
+                    } else if matches!(
+                        instance.status,
+                        crate::wallet::instance::VoucherStatus::Endorsed { .. }
+                    ) {
+                        // Preserve guarantor endorsement audit records across rollback reconciliation.
                     } else if spent_ids.contains(id)
                         || spent_ids.contains(&instance.voucher.voucher_id)
                     {
                         instance.status = crate::wallet::instance::VoucherStatus::Archived;
                         archived.push(id.clone());
-                    } else if matches!(
-                        instance.status,
-                        crate::wallet::instance::VoucherStatus::Active
-                    ) {
+                    } else if let Some(restore_status) =
+                        crate::wallet::instance::PendingRestoreStatus::from_restorable_status(
+                            &instance.status,
+                        )
+                    {
+                        instance.status =
+                            crate::wallet::instance::VoucherStatus::PendingReconciliation {
+                                has_l2_anchor: instance.voucher.layer2_anchor.is_some(),
+                                restore_status,
+                            };
                         retained.push(id.clone());
                     }
                 }
+                temp_wallet.clear_pending_l2_recovery_state();
 
                 // Load existing seal and initiate a fresh recovery epoch (`epoch + 1`) so
                 // reconciled rollback states are unmistakably separated from normal epochs.
@@ -585,11 +711,16 @@ impl AppService {
                     .as_ref()
                     .map(|r| r.recent_seals.clone())
                     .unwrap_or_default();
+                let pinned_backup_hashes = record_opt
+                    .as_ref()
+                    .map(|r| r.pinned_backup_hashes.clone())
+                    .unwrap_or_default();
                 let mut new_record = crate::models::seal::LocalSealRecord {
                     seal: updated_seal.clone(),
                     sync_status: SyncStatus::PendingUpload,
                     lock_reason: None,
                     recent_seals: Vec::new(),
+                    pinned_backup_hashes,
                 };
                 new_record.recent_seals = std::mem::take(&mut recent_seals);
                 if new_record.recent_seals.is_empty()
@@ -669,6 +800,7 @@ impl AppService {
         storage: &FileStorage,
         auth: &AuthMethod<'_>,
         local_instance_id: &str,
+        wallet: &crate::wallet::Wallet,
     ) -> Result<(), Error> {
         let record = storage
             .load_seal(auth)?
@@ -694,12 +826,11 @@ impl AppService {
             crate::models::seal::SealValidationResult::DeviceMismatch { expected, actual } => {
                 let err_msg = format!(
                     "Device Mismatch: This wallet is bound to device '{}', but you are on '{}'. \
-                    To prevent double-spending and permanent reputation loss, a wallet profile (specific User Prefix) \
+                    To prevent double-spending and permanent reputation loss, a wallet profile \
                     must only be active on ONE device at a time.\n\n\
                     - OPTION A (Move): Perform a 'Device Handover' to permanently move the wallet here. \
                     IMPORTANT: Once handed over, you MUST NOT use this profile on the old device anymore. Please delete the wallet folder on the old device to prevent accidental usage.\n\
-                    - OPTION B (Concurrent): Create a NEW profile on this device \
-                    with the same Seed Phrase but a DIFFERENT 'User Prefix', then transfer vouchers between them.",
+                    - OPTION B (Concurrent): Create a NEW independent profile (separate seed phrase or distinct BIP-39 passphrase) on this device, then transfer vouchers between them.",
                     expected, actual
                 );
                 return Err(Error::App(crate::error::AppError::DeviceMismatch {
@@ -714,7 +845,49 @@ impl AppService {
         }
 
         Self::verify_raw_state_matches_seal(storage, auth, &record.seal)?;
+        if !wallet.needs_lifecycle_persist {
+            crate::storage::seal_service::SealService::verify_state_matches_seal(
+                storage, auth, wallet,
+            )?;
+        }
         Ok(())
+    }
+
+    /// Test-only helper persisting direct in-memory `wallet` mutations alongside seal,
+    /// integrity record, and generation advance without triggering the strict `prepare()` seal gate.
+    #[cfg(feature = "test-utils")]
+    pub fn flush_wallet_and_seal_for_test(&mut self, password: Option<&str>) -> Result<(), Error> {
+        let old_state = std::mem::replace(&mut self.state, AppState::Locked);
+        let AppState::Unlocked {
+            mut storage,
+            mut wallet,
+            identity,
+            session_cache,
+            base_access_mode,
+        } = old_state
+        else {
+            self.state = old_state;
+            return Err(Error::WalletLocked);
+        };
+        let res = (|| -> Result<(), Error> {
+            let _guard = WalletLockGuard::new(&storage)?;
+            let auth = Self::resolve_auth_method_for_state(
+                password,
+                &session_cache,
+                base_access_mode,
+                &storage,
+            )?;
+            storage.commit_wallet_atomic(&mut wallet, &identity, &auth)?;
+            crate::storage::seal_service::SealService::persist_seal_for_wallet_state(
+                &mut storage,
+                &identity,
+                &auth,
+                &wallet,
+            )?;
+            Ok(())
+        })();
+        self.state = AppState::unlocked(storage, wallet, identity, session_cache, base_access_mode);
+        res
     }
 
     pub fn update_seal_after_state_change(&mut self, password: Option<&str>) -> Result<(), Error> {
@@ -1051,6 +1224,8 @@ impl AppService {
         items: &[(&str, &[u8])],
         password: Option<&str>,
     ) -> Result<(), Error> {
+        // DESIGN INTENT (not a vulnerability): ReceiveOnly sessions must persist companion state for incoming
+        // payments, inbox sync, WoT, and L2 probe caches; blob deletions strictly require AccessMode::DailyPay.
         self.require_access_mode(AccessMode::ReceiveOnly, password)?;
         if tier == StorageTier::Sealed {
             return self.commit_sealed_changes(items, &[], password);
@@ -1198,6 +1373,8 @@ impl AppService {
         deletes: &[&str],
         password: Option<&str>,
     ) -> Result<(), Error> {
+        // DESIGN INTENT (not a vulnerability): ReceiveOnly sessions must persist companion state for incoming
+        // payments, inbox sync, WoT, and L2 probe caches; blob deletions strictly require AccessMode::DailyPay.
         let required = if deletes.is_empty() {
             AccessMode::ReceiveOnly
         } else {
@@ -1311,7 +1488,7 @@ impl AppService {
         }
 
         let identity = self.get_identity()?;
-        let container: SecureContainer = serde_json::from_slice(container_bytes)?;
+        let container = SecureContainer::from_json_bytes(container_bytes)?;
 
         if container.c != PayloadType::TrustAssertion {
             return Err(Error::InvalidPayloadType);
@@ -1324,6 +1501,15 @@ impl AppService {
         container.verify_integrity()?;
 
         let plaintext = container.open(Some(identity), password)?;
+        if plaintext.len() > crate::services::bundle_processor::MAX_DECRYPTED_BUNDLE_BYTES {
+            return Err(Error::Validation(
+                crate::error::ValidationError::InvalidTransaction(format!(
+                    "Decrypted trust container exceeds maximum allowed size ({} > {} bytes)",
+                    plaintext.len(),
+                    crate::services::bundle_processor::MAX_DECRYPTED_BUNDLE_BYTES
+                )),
+            ));
+        }
 
         let sender_id = extract_sender_id(&plaintext)?;
 
@@ -1353,11 +1539,11 @@ mod tests {
             "Test Profile",
             mnemonic,
             None,
-            Some("test"),
             "password123",
             MnemonicLanguage::English,
             "device-id".to_string(),
             true,
+            crate::ProfileCreationOrigin::Fresh,
         )
         .unwrap();
         app.unlock_session("password123", 3600).unwrap();
@@ -1377,7 +1563,7 @@ schema_version = 1
 [immutable.identity]
 uuid = "test-standard-uuid-12345"
 name = "Test Currency Standard"
-issuer_id = "0:riw@did:key:z6Mki8QqVMb66hjtTwcceVXbZuSHTk61jqiprRvEhuotZmSA"
+issuer_id = "did:key:z6Mki8QqVMb66hjtTwcceVXbZuSHTk61jqiprRvEhuotZmSA"
 
 [immutable.blueprint]
 unit = "TestUnit"
@@ -1692,11 +1878,11 @@ signature = "placeholder"
             "Bob Profile",
             bob_mnemonic,
             None,
-            Some("bob"),
             "password123",
             MnemonicLanguage::English,
             "device-bob".to_string(),
             true,
+            crate::ProfileCreationOrigin::Fresh,
         )
         .unwrap();
 
@@ -1734,11 +1920,11 @@ signature = "placeholder"
             "Bob Profile",
             bob_mnemonic,
             None,
-            Some("bob"),
             "password123",
             MnemonicLanguage::English,
             "device-bob".to_string(),
             true,
+            crate::ProfileCreationOrigin::Fresh,
         )
         .unwrap();
 
@@ -1784,11 +1970,11 @@ signature = "placeholder"
             "Bob Profile",
             bob_mnemonic,
             None,
-            Some("bob"),
             "password123",
             MnemonicLanguage::English,
             "device-bob".to_string(),
             true,
+            crate::ProfileCreationOrigin::Fresh,
         )
         .unwrap();
 
@@ -2379,5 +2565,493 @@ signature = "placeholder"
         assert!(!target_standards_dir.join(&uuid).exists());
         let updated_disk = fs::read_to_string(builtin_dir.join("standard.toml")).unwrap();
         assert_eq!(updated_disk, rev2_toml);
+    }
+
+    #[test]
+    fn open_trust_container_rejects_bad_schema_version_and_oversized_plaintext() {
+        use crate::PrivacyMode;
+        use crate::test_utils::ACTORS;
+        use tempfile::tempdir;
+        let dir_a = tempdir().unwrap();
+        let dir_b = tempdir().unwrap();
+        let (alice, _) = crate::test_utils::setup_service_with_profile(
+            dir_a.path(),
+            &ACTORS.alice,
+            "Alice",
+            "pw",
+        );
+        let (bob, _) =
+            crate::test_utils::setup_service_with_profile(dir_b.path(), &ACTORS.bob, "Bob", "pw");
+        let alice_id = alice.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+
+        let sealed = alice
+            .seal_trust_container(
+                b"hello",
+                ContainerConfig::TargetDid(
+                    bob.with_wallet(|w| w.get_user_id().to_string()).unwrap(),
+                    PrivacyMode::TrialDecryption,
+                ),
+                Some("pw"),
+            )
+            .unwrap();
+        let mut val_zero: serde_json::Value = serde_json::from_slice(&sealed).unwrap();
+        val_zero["schema_version"] = serde_json::json!(0);
+        let err_zero = bob
+            .open_trust_container(&serde_json::to_vec(&val_zero).unwrap(), None, |_| {
+                Ok(alice_id.clone())
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err_zero, Error::InvalidPayload(ref m) if m.contains("schema_version 0")),
+            "open_trust_container must reject schema_version 0 via InvalidPayload, got: {err_zero:?}"
+        );
+
+        let mut val_future: serde_json::Value = serde_json::from_slice(&sealed).unwrap();
+        val_future["schema_version"] = serde_json::json!(2);
+        let err_future = bob
+            .open_trust_container(&serde_json::to_vec(&val_future).unwrap(), None, |_| {
+                Ok(alice_id.clone())
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err_future, Error::UnsupportedFutureFormat { .. }),
+            "open_trust_container must reject schema_version 2 via UnsupportedFutureFormat, got: {err_future:?}"
+        );
+
+        // Exact plaintext boundary MAX_DECRYPTED_BUNDLE_BYTES succeeds, +1 fails.
+        let exact_plain = vec![b'y'; crate::services::bundle_processor::MAX_DECRYPTED_BUNDLE_BYTES];
+        let exact_plain_container = alice
+            .seal_trust_container(
+                &exact_plain,
+                ContainerConfig::Password("pw-exact".into()),
+                Some("pw"),
+            )
+            .unwrap();
+        assert_eq!(
+            bob.open_trust_container(&exact_plain_container, Some("pw-exact"), |_| Ok(
+                alice_id.clone()
+            ))
+            .unwrap()
+            .len(),
+            crate::services::bundle_processor::MAX_DECRYPTED_BUNDLE_BYTES
+        );
+
+        // Exact outer container boundary MAX_CONTAINER_BYTES succeeds, +1 fails before decryption.
+        let mut padded_ok = sealed.clone();
+        padded_ok.resize(crate::services::bundle_processor::MAX_CONTAINER_BYTES, b' ');
+        assert_eq!(
+            bob.open_trust_container(&padded_ok, None, |_| Ok(alice_id.clone()))
+                .unwrap(),
+            b"hello"
+        );
+        let mut padded_too_big = padded_ok;
+        padded_too_big.push(b' ');
+        let container_cap_err = bob
+            .open_trust_container(&padded_too_big, None, |_| Ok(alice_id.clone()))
+            .unwrap_err();
+        assert!(matches!(
+            container_cap_err,
+            Error::Validation(crate::error::ValidationError::InvalidTransaction(_))
+        ));
+
+        // Plaintext > MAX_DECRYPTED_BUNDLE_BYTES (2 MiB) whose encrypted JSON container is still < MAX_CONTAINER_BYTES (3 MiB)
+        let oversized_plain =
+            vec![b'x'; crate::services::bundle_processor::MAX_DECRYPTED_BUNDLE_BYTES + 1];
+        let oversized_container = alice
+            .seal_trust_container(
+                &oversized_plain,
+                ContainerConfig::Password("pw-cap".into()),
+                Some("pw"),
+            )
+            .unwrap();
+        assert!(
+            oversized_container.len() <= crate::services::bundle_processor::MAX_CONTAINER_BYTES
+        );
+        let mut invoked_extractor = false;
+        let size_err = bob
+            .open_trust_container(&oversized_container, Some("pw-cap"), |_| {
+                invoked_extractor = true;
+                Ok(alice_id.clone())
+            })
+            .unwrap_err();
+        assert!(
+            !invoked_extractor,
+            "extract_sender_id must not run on oversized plaintext"
+        );
+        assert!(
+            matches!(
+                size_err,
+                Error::Validation(crate::error::ValidationError::InvalidTransaction(_))
+            ),
+            "oversized decrypted trust payload must fail InvalidTransaction, got: {size_err:?}"
+        );
+    }
+
+    #[test]
+    fn test_repair_integrity_runs_recovery_cleans_temps_and_reloads_wallet() {
+        let (mut app, temp_dir) = setup_test_app();
+        let folder = app.active_profile_folder_name().unwrap();
+        let profile_dir = temp_dir.path().join(&folder);
+        let auth = crate::storage::AuthMethod::Password("password123");
+
+        // Record baseline folder-free wallet state via an uncommitted journal + leftover temp file.
+        let storage = FileStorage::new(profile_dir.clone());
+        let tx = storage.begin_wallet_transaction(&auth).unwrap();
+        assert!(profile_dir.join(".wallet.undo.enc").exists());
+        drop(tx);
+        let orphan_tmp = profile_dir.join("vouchers.enc.tmp.0123456789abcdef0123456789abcdef");
+        std::fs::write(&orphan_tmp, b"partial-write").unwrap();
+        std::fs::write(profile_dir.join("vouchers.enc"), b"corrupt-partial").unwrap();
+
+        // repair_integrity must run recover_wallet_transaction BEFORE hashing disk items:
+        // that cleans vouchers.enc.tmp.* AND restores valid vouchers.enc instead of signing corrupt bytes.
+        app.repair_integrity(Some("password123")).unwrap();
+        assert!(
+            !orphan_tmp.exists(),
+            "repair_integrity must clean up orphaned .tmp.* files via recover_wallet_transaction"
+        );
+        assert!(
+            !profile_dir.join(".wallet.undo.enc").exists(),
+            "repair_integrity must settle pending undo journal"
+        );
+        assert_eq!(
+            app.check_integrity(Some("password123")).unwrap(),
+            crate::models::storage_integrity::IntegrityReport::Valid
+        );
+        app.logout();
+        app.login(&folder, "password123", false, "device-id".to_string())
+            .expect("recovered & repaired wallet must still unlock cleanly");
+    }
+
+    fn setup_active_l2_voucher_and_spend_fp(
+        owner: &crate::models::profile::UserIdentity,
+        recipient: &crate::models::profile::UserIdentity,
+    ) -> (
+        crate::models::voucher_standard_definition::VoucherStandardDefinition,
+        std::collections::HashMap<String, String>,
+        crate::models::voucher::Voucher,
+        String,
+        crate::models::conflict::TransactionFingerprint,
+    ) {
+        let (custom_std, std_hash) = (*crate::test_utils::REGULAR_TEST_STANDARD).clone();
+        let std_toml = toml::to_string(&custom_std).unwrap();
+        let mut standards = std::collections::HashMap::new();
+        standards.insert(custom_std.immutable.identity.uuid.clone(), std_toml);
+
+        let voucher = crate::test_utils::create_voucher_for_manipulation(
+            crate::NewVoucherData {
+                validity_duration: Some("P2Y".to_string()),
+                layer2_anchor: Some([0x77u8; 32]),
+                creator_profile: crate::models::profile::PublicProfile {
+                    id: Some(owner.user_id.clone()),
+                    ..Default::default()
+                },
+                nominal_value: crate::models::voucher::ValueDefinition {
+                    amount: "50".to_string(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            &custom_std,
+            &std_hash,
+            &owner.signing_key,
+        );
+        let local_id =
+            crate::wallet::Wallet::calculate_local_instance_id(&voucher, &owner.user_id).unwrap();
+
+        let mut shadow = crate::test_utils::setup_in_memory_wallet(owner);
+        shadow.voucher_store.vouchers.insert(
+            local_id.clone(),
+            crate::wallet::instance::VoucherInstance {
+                voucher: voucher.clone(),
+                status: crate::wallet::instance::VoucherStatus::Active,
+                local_instance_id: local_id.clone(),
+            },
+        );
+        let _spent = shadow
+            ._execute_single_transfer(
+                owner,
+                &custom_std,
+                &local_id,
+                &recipient.user_id,
+                "50",
+                Some(false),
+                None,
+                None,
+            )
+            .unwrap();
+        let real_fp = shadow
+            .own_fingerprints
+            .history
+            .values()
+            .flatten()
+            .next()
+            .expect("shadow transfer must emit own spend fingerprint")
+            .clone();
+        assert!(crate::services::conflict_manager::verify_fingerprint_signature(&real_fp));
+        (custom_std, standards, voucher, local_id, real_fp)
+    }
+
+    #[test]
+    fn test_13c_foreign_spend_evidence_blocks_spend_confirm_and_reconcile_while_fake_key_does_not()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let alice = &crate::test_utils::ACTORS.alice.identity;
+        let bob = &crate::test_utils::ACTORS.bob.identity;
+        let pw = "pw-13c";
+        let (custom_std, standards, voucher, local_id, real_fp) =
+            setup_active_l2_voucher_and_spend_fp(alice, bob);
+
+        let (mut restored, _) = crate::test_utils::setup_service_with_profile(
+            dir.path(),
+            &crate::test_utils::ACTORS.alice,
+            "Restored13c",
+            pw,
+        );
+        restored
+            .with_transactional_mut(Some(pw), |w, _, _, _| {
+                w.voucher_store.vouchers.insert(
+                    local_id.clone(),
+                    crate::wallet::instance::VoucherInstance {
+                        voucher: voucher.clone(),
+                        status: crate::wallet::instance::VoucherStatus::Active,
+                        local_instance_id: local_id.clone(),
+                    },
+                );
+                w.known_fingerprints
+                    .foreign_fingerprints
+                    .entry(real_fp.ds_tag.clone())
+                    .or_default()
+                    .push(real_fp.clone());
+                TransactionOutcome::Commit(())
+            })
+            .unwrap();
+
+        // 1. Offline transfer must fail closed with DoubleSpendAttemptBlocked.
+        let tx_err = restored
+            .create_transfer_bundle(
+                crate::wallet::MultiTransferRequest {
+                    recipient_id: bob.user_id.clone(),
+                    sources: vec![crate::wallet::SourceTransfer {
+                        local_instance_id: local_id.clone(),
+                        amount_to_send: "50".to_string(),
+                    }],
+                    notes: None,
+                    sender_profile_name: None,
+                    use_privacy_mode: Some(false),
+                    wot_sync_json: None,
+                    contact_card_json: None,
+                },
+                &standards,
+                None,
+                Some(pw),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(tx_err, Error::DoubleSpendAttemptBlocked { .. }),
+            "verified own spend in foreign_fingerprints must block transfer, got: {tx_err:?}"
+        );
+
+        // 2. ConfirmedEmpty reconciliation must detect verified own spend -> AlreadySpent.
+        restored
+            .with_transactional_mut(Some(pw), |w, id, _, _| {
+                w.voucher_store.vouchers.insert(
+                    local_id.clone(),
+                    crate::wallet::instance::VoucherInstance {
+                        voucher: voucher.clone(),
+                        status: crate::wallet::instance::VoucherStatus::PendingReconciliation {
+                            has_l2_anchor: true,
+                            restore_status: crate::wallet::instance::PendingRestoreStatus::Active,
+                        },
+                        local_instance_id: local_id.clone(),
+                    },
+                );
+                let rec = w
+                    .reconcile_voucher_state(
+                        id,
+                        &local_id,
+                        crate::ObservedSlotState::ConfirmedEmpty {
+                            responded_404: 3,
+                            total_servers: 3,
+                            threshold: 2,
+                        },
+                        None,
+                        0,
+                    )
+                    .unwrap();
+                assert!(
+                    matches!(rec, crate::VoucherReconciliationResult::AlreadySpent { ref successor_t_id } if successor_t_id == &real_fp.t_id),
+                    "ConfirmedEmpty must resolve to AlreadySpent on verified own spend evidence, got: {rec:?}"
+                );
+                TransactionOutcome::Commit(())
+            })
+            .unwrap();
+
+        // 3. confirm_restored_voucher_unspent must block with DoubleSpendAttemptBlocked.
+        restored
+            .with_transactional_mut(Some(pw), |w, _, _, _| {
+                w.voucher_store.vouchers.insert(
+                    local_id.clone(),
+                    crate::wallet::instance::VoucherInstance {
+                        voucher: voucher.clone(),
+                        status: crate::wallet::instance::VoucherStatus::PendingReconciliation {
+                            has_l2_anchor: false,
+                            restore_status: crate::wallet::instance::PendingRestoreStatus::Active,
+                        },
+                        local_instance_id: local_id.clone(),
+                    },
+                );
+                TransactionOutcome::Commit(())
+            })
+            .unwrap();
+        let confirm_err = restored
+            .confirm_restored_voucher_unspent(&local_id, Some(pw))
+            .unwrap_err();
+        assert!(
+            matches!(confirm_err, Error::DoubleSpendAttemptBlocked { .. }),
+            "confirm_restored_voucher_unspent must fail closed on verified own spend evidence, got: {confirm_err:?}"
+        );
+
+        // 4. Negative control: forged fingerprint with wrong signature/key MUST NOT falsely block spend!
+        let mut forged = crate::test_utils::setup_in_memory_wallet(alice);
+        forged.voucher_store.vouchers.insert(
+            local_id.clone(),
+            crate::wallet::instance::VoucherInstance {
+                voucher: voucher.clone(),
+                status: crate::wallet::instance::VoucherStatus::Active,
+                local_instance_id: local_id.clone(),
+            },
+        );
+        let mut fake_fp = real_fp;
+        fake_fp.layer2_signature = bs58::encode([0xAAu8; 64]).into_string();
+        forged
+            .known_fingerprints
+            .foreign_fingerprints
+            .insert(fake_fp.ds_tag.clone(), vec![fake_fp]);
+        forged
+            ._execute_single_transfer(
+                alice,
+                &custom_std,
+                &local_id,
+                &bob.user_id,
+                "50",
+                Some(false),
+                None,
+                None,
+            )
+            .expect("forged foreign fingerprint must not block honest owner");
+    }
+
+    #[test]
+    fn test_p1_op_01_self_offender_proof_quarantines_without_self_incriminating_proof_entry() {
+        let alice = &crate::test_utils::ACTORS.alice.identity;
+        let bob = &crate::test_utils::ACTORS.bob.identity;
+        let charlie = &crate::test_utils::ACTORS.charlie.identity;
+        let (custom_std, _standards, voucher, local_id, _) =
+            setup_active_l2_voucher_and_spend_fp(alice, bob);
+
+        let mut w1 = crate::test_utils::setup_in_memory_wallet(alice);
+        w1.voucher_store.vouchers.insert(
+            local_id.clone(),
+            crate::wallet::instance::VoucherInstance {
+                voucher: voucher.clone(),
+                status: crate::wallet::instance::VoucherStatus::Active,
+                local_instance_id: local_id.clone(),
+            },
+        );
+        let v_bob = w1
+            ._execute_single_transfer(
+                alice,
+                &custom_std,
+                &local_id,
+                &bob.user_id,
+                "50",
+                Some(false),
+                None,
+                None,
+            )
+            .unwrap();
+        let fp_bob = w1
+            .own_fingerprints
+            .history
+            .values()
+            .flatten()
+            .next()
+            .unwrap()
+            .clone();
+        let tx_bob = v_bob.transactions.last().unwrap().clone();
+
+        let mut w2 = crate::test_utils::setup_in_memory_wallet(alice);
+        w2.voucher_store.vouchers.insert(
+            local_id.clone(),
+            crate::wallet::instance::VoucherInstance {
+                voucher: voucher.clone(),
+                status: crate::wallet::instance::VoucherStatus::Active,
+                local_instance_id: local_id.clone(),
+            },
+        );
+        let v_charlie = w2
+            ._execute_single_transfer(
+                alice,
+                &custom_std,
+                &local_id,
+                &charlie.user_id,
+                "50",
+                Some(false),
+                None,
+                None,
+            )
+            .unwrap();
+        let fp_charlie = w2
+            .own_fingerprints
+            .history
+            .values()
+            .flatten()
+            .next()
+            .unwrap()
+            .clone();
+        let tx_charlie = v_charlie.transactions.last().unwrap().clone();
+
+        let proof = crate::services::conflict_manager::create_proof_of_double_spend(
+            alice.user_id.clone(),
+            tx_bob.prev_hash.clone(),
+            tx_bob.trap_data.as_ref().unwrap().ds_tag.clone(),
+            vec![tx_bob.clone(), tx_charlie],
+            "2030-01-01T00:00:00Z".to_string(),
+            charlie,
+            false,
+        )
+        .unwrap();
+        let mut proof_with_fps = proof;
+        proof_with_fps.fingerprints = vec![fp_bob.clone(), fp_charlie];
+        crate::services::conflict_manager::resign_proof_of_double_spend(
+            &mut proof_with_fps,
+            charlie,
+        )
+        .unwrap();
+
+        let mut alice_wallet = crate::test_utils::setup_in_memory_wallet(alice);
+        alice_wallet.voucher_store.vouchers.insert(
+            local_id.clone(),
+            crate::wallet::instance::VoucherInstance {
+                voucher: v_bob,
+                status: crate::wallet::instance::VoucherStatus::Active,
+                local_instance_id: local_id,
+            },
+        );
+        alice_wallet
+            .import_proof_with_priority(proof_with_fps, |_| false)
+            .unwrap();
+        assert!(
+            alice_wallet.proof_store.proofs.is_empty(),
+            "P1-OP-01: self-offender proof must NOT create a self-incriminating ProofStoreEntry"
+        );
+        assert!(
+            alice_wallet
+                .known_fingerprints
+                .foreign_fingerprints
+                .contains_key(&fp_bob.ds_tag),
+            "P1-OP-01: verified fingerprints from self-offender proof must still be retained"
+        );
     }
 }

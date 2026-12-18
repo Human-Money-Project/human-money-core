@@ -97,7 +97,7 @@ These methods modify the wallet state and require authentication.
 * **Auth:** Requires `password: Option<&str>`.
 
 #### `pub fn create_transfer_bundle(...) -> Result<CreateBundleResult, String>`
-* **Description:** The primary function for **sending** value. It bundles one or more voucher `sources` into an encrypted `SecureContainer` (returned as `bundle_bytes: Vec<u8>`) for the recipient.
+* **Description:** Strictly **offline-only (`L2TransferMode::Offline`)** value transfer: bundles one or more voucher `sources` into an encrypted `SecureContainer` (`bundle_bytes: Vec<u8>`) without staging durable Layer-2 Sync Lock intents even when `layer2_anchor.is_some()`. L2-anchored hosts and CLIs MUST call `create_transfer_bundle_with_l2_intents` or `create_transfer_bundle_with_l2_intents_and_companions`.
 * **Payload Piggybacking (`MultiTransferRequest`):**
     * `wot_sync_json`: Optional serialized Web of Trust sync package (max 64 KiB, `MAX_WOT_SYNC_BYTES`).
     * `contact_card_json`: Optional serialized contact card JSON for marketplace piggybacking (max 8 KiB, `MAX_CONTACT_CARD_JSON_BYTES`). Opaque transport payload not interpreted by core. Exceeding 8192 bytes fails creation with `ValidationError::InvalidTransaction`.
@@ -153,18 +153,19 @@ Methods for handling multi-role signatures (e.g., guarantors, notaries).
 * **Status Behavior:** If this signature fulfills the last missing requirement, status transitions to `Active`.
 * **Auth:** Requires `wallet_password: Option<&str>`.
 
-#### `pub fn remove_voucher_signature(local_instance_id: &str, signature_id: &str, wallet_password: Option<&str>) -> Result<(), String>`
-* **Description:** Removes an additional signature (e.g., from a guarantor or witness) from a voucher. This operation can only be performed by the voucher creator and only while the voucher is not yet in circulation (i.e., has only the initial `init` transaction).
+#### `pub fn remove_voucher_signature(&mut self, local_instance_id: &str, signature_id: &str, standard_definitions_toml: &HashMap<String, String>, wallet_password: Option<&str>) -> Result<(), Error>`
+* **Description:** Removes an additional signature (e.g., from a guarantor or witness) from a voucher and re-evaluates its status against the verified voucher standard. This operation can only be performed by the voucher creator and only while the voucher is not yet in circulation (i.e., has only the initial `init` transaction).
 * **Parameters:**
     * `local_instance_id`: The local ID of the voucher in the wallet.
     * `signature_id`: The unique ID of the signature to remove.
+    * `standard_definitions_toml`: Map of `standard_uuid -> standard_toml_content` used to revalidate the voucher after signature removal.
     * `wallet_password`: Optional password to unlock the wallet for saving changes.
 * **Business Rules:**
     * Only the voucher creator can remove signatures.
     * Signatures can only be removed if the voucher has exactly one transaction (the `init` transaction).
     * The creator's signature (role `"creator"`) cannot be removed.
-    * The voucher must be in `Active` or `Incomplete` status.
-* **Status Behavior:** After removal, the voucher status is set to `Incomplete` to trigger re-validation against the standard.
+    * The voucher must be in `Incomplete` status.
+* **Status Behavior:** Revalidates against the standard and updates the status to `Active` (if all remaining rules/signatures pass) or `Incomplete` (if requirements are still missing).
 * **Auth:** Requires `wallet_password: Option<&str>`.
 
 ---
@@ -253,18 +254,18 @@ These helper functions can be called at any time, even when the service is `Lock
 
 ---
 
-## Cryptographic Protocol (V4 SST)
+## Cryptographic Protocol (SST V5)
 
-V4 uses **`HMC_TX_AUTH_V4`** and intentionally rejects prior signatures/key derivations. See [the protocol and regression report](../../docs/security/sst_v4_regression_hardening.md).
+SST V5 uses **`HMC_TX_AUTH_V5`** and intentionally rejects prior V4 signatures, witnesses, and unverified trap shards.
 
-* **Input ownership:** all holder, recipient, and change keys use `E = X + H(domain, seed, X)G`. Raw recipient seeds are blinding openings, not Ed25519 private keys. The existing wallet recovery API returns `EphemeralKey`.
-* **Public trap:** `TrapData { ds_tag, trap_r, trap_s }` still contains a 32-byte Edwards point and a canonical 32-byte scalar. Both masks derive from the base Schnorr signature and input message. The nonce derives from the permanent secret, never from the disclosed `K_trap`.
-* **Evaluation:** `tau = H(HMC_TAU_V4, ds_tag, t_id, privacy_guard_hash)`. This supports same-ID guard equivocation without adding historical proofs to L1.
-* **Fingerprint:** the existing fields remain `ds_tag`, `t_id`, `sender_ephemeral_pub`, `trap_r`, `trap_s`, `layer2_signature`, `encrypted_timestamp`, `created_at_ms`, `layer2_voucher_id`, `privacy_guard_hash`, and local retention metadata.
-* **Authorization digest:** length-prefixed `HMC_TX_AUTH_V4`, voucher ID, challenge tag, transaction ID, E, trap point, trap scalar, encrypted timestamp (LE u128), creation time (LE u64), deletable-at, guard commitment. Spend signatures omit raw retention metadata as in the existing adapter contract.
-* **Attribution:** interpolation authenticates a signature identity candidate. A definitive owner DID additionally requires a **`VictimWitnessDisclosure`** and two conflicting E-signed fingerprints. The second shard may be junk. Bare gossip keeps an `ephemeral:E` offender until the ownership receipt is disclosed.
-* **Privacy:** input openings and witnesses stay inside the encrypted `RecipientPayload` during normal handovers. Conflict-only disclosures and complete authenticated fingerprints are carried in `ProofOfDoubleSpend`, never as historical L1 certificates. Single-shard hiding is computational.
-* **Import:** every disclosed receipt is checked against its signed collision. Synthetic fingerprint evidence can establish attribution, but its placeholder IDs/timestamps cannot authorize local transaction-state changes.
+* **Input ownership:** all holder, recipient, and change outputs commit to $(E, C) = (X + h \cdot G,\; X + h \cdot B)$ with $h = H(\text{HMC\_STEALTH\_BLIND\_V5}, \text{seed}, X)$ and an independent nothing-up-my-sleeve generator $B = H(\text{HMC\_PEDERSEN\_B\_V5})$. Raw recipient seeds are blinding openings, not Ed25519 private keys; genesis `init` discloses scalar $h_0$ so $(E_0, C_0)$ are publicly verifiable against $X_{\text{Creator}}$.
+* **Public trap:** `TrapData { ds_tag, commitment_c, trap_p, sigma_c, sigma_z_x, sigma_z_h }` carries a 160-byte publicly verifiable Pedersen-VRF Sigma proof for $\exists (x, h): E = (x+h)G \land C = xG + hB \land P_i = x(G + \tau_i H_\mu)$. Verified on every hop `1..=k` in zero knowledge.
+* **Evaluation:** $\tau_i = H(\text{HMC\_SST\_V5\_TAU}, ds\_tag, t\_id)$ intentionally excludes `privacy_guard_hash` (so re-encrypting an honest transaction keeps $P_i$ unchanged and prevents synthetic self-exposure) and rejects $\tau_i = 0$.
+* **Fingerprint:** `TransactionFingerprint` carries `ds_tag`, `t_id`, `sender_ephemeral_pub`, `commitment_c`, `trap_p`, `sigma_c`, `sigma_z_x`, `sigma_z_h`, `layer2_signature`, `encrypted_timestamp`, `created_at_ms`, `layer2_voucher_id`, `privacy_guard_hash`, and local retention metadata.
+* **Authorization digest:** length-prefixed `HMC_TX_AUTH_V5`, voucher ID, challenge tag, transaction ID, $E$, all 5 trap proof fields (`commitment_c`, `trap_p`, `sigma_c`, `sigma_z_x`, `sigma_z_h`), encrypted timestamp (LE u128), creation time (LE u64), deletable-at, and guard commitment.
+* **Attribution:** two conflicting spend fingerprints on the same $(ds\_tag, E, C)$ with distinct `t_id`s and valid Sigma proofs + `HMC_TX_AUTH_V5` signatures allow any third party (without any secret disclosure) to recover $X = P_1 - \tau_1 (P_1 - P_2)(\tau_1 - \tau_2)^{-1}$ via Lagrange extraction.
+* **Privacy:** input openings stay inside the encrypted `RecipientPayload` (`input_key_seed`, `next_key_seed`) during normal handovers; single spends remain hiding under DDH.
+* **Gossip & Proof Import:** incoming vouchers enqueue the tip and up to $K = 8$ unseen non-`init` predecessors per voucher (capped at 32 per bundle) into `direct_queue` (**Baustein A**). Every imported `did:key` `ProofOfDoubleSpend` is verified autonomously via SST V5 extraction over fingerprints matching `conflicting_transactions`.
 
 
 ---

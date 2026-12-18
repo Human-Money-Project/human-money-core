@@ -11,6 +11,7 @@ use crate::models::{
     profile::{BundleMetadataStore, UserIdentity, UserProfile, VoucherStore},
     voucher::NewVoucherData,
 };
+use crate::services::conflict_manager;
 use crate::services::crypto::create_user_id;
 use crate::services::voucher_validation;
 use crate::storage::{AuthMethod, FileStorage, StorageError};
@@ -56,7 +57,6 @@ impl Wallet {
     pub fn new_from_mnemonic(
         mnemonic_phrase: &str,
         passphrase: Option<&str>,
-        user_prefix: Option<&str>,
         language: crate::services::mnemonic::MnemonicLanguage,
         local_instance_id: String,
         retain_mnemonic: bool,
@@ -64,8 +64,8 @@ impl Wallet {
         let (public_key, signing_key) =
             crate::services::crypto::derive_ed25519_keypair(mnemonic_phrase, passphrase, language)?;
 
-        let user_id = create_user_id(&public_key, user_prefix)
-            .map_err(|e| VoucherCoreError::Crypto(e.to_string()))?;
+        let user_id =
+            create_user_id(&public_key).map_err(|e| VoucherCoreError::Crypto(e.to_string()))?;
 
         let (mnemonic_entropy, mnemonic_language) = if retain_mnemonic {
             let entropy = crate::services::mnemonic::MnemonicProcessor::to_entropy(
@@ -111,6 +111,7 @@ impl Wallet {
             l2_genesis_tickets: std::collections::BTreeMap::new(),
             l2_root_mig_sigs: std::collections::BTreeMap::new(),
             l2_quorum_certificates: std::collections::BTreeMap::new(),
+            l2_finalized_hops: std::collections::BTreeMap::new(),
         };
 
         let voucher_store = VoucherStore::default();
@@ -131,6 +132,8 @@ impl Wallet {
             local_instance_id,
             pending_events: Vec::new(),
             loaded_generation: 0,
+            needs_lifecycle_persist: false,
+            clock_drift_detected: false,
         };
 
         Ok((wallet, identity))
@@ -178,6 +181,8 @@ impl Wallet {
             local_instance_id,
             pending_events: Vec::new(),
             loaded_generation,
+            needs_lifecycle_persist: false,
+            clock_drift_detected: false,
         };
 
         // --- EXPIRATION SWEEP ---
@@ -191,21 +196,23 @@ impl Wallet {
         let now_str = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
 
         // Sanity-check system time against existing seal to prevent clock drift from
-        // irreversibly invalidating active vouchers.
+        // irreversibly invalidating active vouchers or triggering premature cleanup.
+        const MAX_FORWARD_CLOCK_DRIFT_DAYS: i64 = 365 * 5;
         let mut skip_expiration_sweep = false;
         if let Some(record) = &seal_record {
             if let Ok(seal_dt) =
                 chrono::DateTime::parse_from_rfc3339(&record.seal.payload.timestamp)
             {
                 let seal_utc = seal_dt.with_timezone(&chrono::Utc);
-                let thirty_days = chrono::Duration::days(30);
-                if now < seal_utc || now > seal_utc + thirty_days {
+                let max_forward_drift = chrono::Duration::days(MAX_FORWARD_CLOCK_DRIFT_DAYS);
+                if now < seal_utc || now > seal_utc + max_forward_drift {
                     log::warn!(
-                        "System clock drift detected; skipping voucher expiration sweep to prevent irreversible voucher invalidation (seal ts: {}, current ts: {})",
+                        "System clock drift detected; skipping voucher expiration sweep and cleanup to prevent irreversible invalidation (seal ts: {}, current ts: {})",
                         record.seal.payload.timestamp,
                         now_str
                     );
                     skip_expiration_sweep = true;
+                    wallet.clock_drift_detected = true;
                 }
             }
         }
@@ -218,10 +225,8 @@ impl Wallet {
             )> = {
                 let mut expired = Vec::new();
                 for instance in wallet.voucher_store.vouchers.values() {
-                    if matches!(
-                        instance.status,
-                        VoucherStatus::Active | VoucherStatus::Incomplete { .. }
-                    ) && instance.voucher.is_expired(Some(&now_str))
+                    if matches!(instance.status, VoucherStatus::Active)
+                        && instance.voucher.is_expired(Some(&now_str))
                     {
                         let bff_data = crate::models::wallet_event::EventBffData {
                             display_currency: crate::wallet::format_bff_name(
@@ -233,7 +238,12 @@ impl Wallet {
                                     .unwrap_or(&instance.voucher.nominal_value.unit),
                                 instance.voucher.non_redeemable_test_voucher,
                             ),
-                            amount: instance.voucher.nominal_value.amount.clone(),
+                            amount: wallet
+                                .resolve_last_tx_spendable_amount(
+                                    Some(&identity),
+                                    &instance.voucher,
+                                )
+                                .unwrap_or_else(|| "0".to_string()),
                             is_test_voucher: instance.voucher.non_redeemable_test_voucher,
                             counterparty_id: None,
                             counterparty_name: None,
@@ -251,6 +261,7 @@ impl Wallet {
             for (local_id, voucher_id, bff_data) in expired_local_ids {
                 if let Some(instance) = wallet.voucher_store.vouchers.get_mut(&local_id) {
                     instance.status = VoucherStatus::Expired;
+                    wallet.needs_lifecycle_persist = true;
                 }
                 wallet.emit_event(
                     crate::models::wallet_event::WalletEventType::VoucherExpired,
@@ -265,7 +276,7 @@ impl Wallet {
         // --- PROTOCOL-EPOCH SWEEP (WH3-00-901) ---
         // DESIGN DECISION (documented per design-intent triage): instances
         // whose chain fails the CURRENT protocol's transaction authentication
-        // (V4 t_id preimage + HMC_TX_AUTH_V4 digest — every pre-V4 legacy
+        // (V5 t_id preimage + HMC_TX_AUTH_V5 digest — every pre-V5 legacy
         // chain fails here) are marked distinctly NON-SPENDABLE
         // (`Incomplete` + reason) instead of hard-failing the whole load.
         // Rationale: this is offline cash — bricking the entire wallet login
@@ -291,6 +302,7 @@ impl Wallet {
                 crate::services::voucher_validation::verify_transaction_integrity_and_signature(
                     tx,
                     &layer2_voucher_id,
+                    instance.voucher.non_redeemable_test_voucher,
                 )
                 .is_err()
             });
@@ -310,11 +322,14 @@ impl Wallet {
                             .to_string(),
                     }],
                 };
+                wallet.needs_lifecycle_persist = true;
             }
         }
         // --- END PROTOCOL-EPOCH SWEEP ---
 
-        wallet.rebuild_derived_stores()?;
+        crate::services::conflict_manager::purge_unauthenticated_foreign_fingerprints(
+            &mut wallet.known_fingerprints.foreign_fingerprints,
+        );
         Ok((wallet, identity))
     }
 
@@ -330,7 +345,9 @@ impl Wallet {
         identity: &UserIdentity,
         auth: &AuthMethod,
     ) -> Result<(), StorageError> {
-        storage.commit_wallet_atomic(self, identity, auth)
+        storage.commit_wallet_atomic(self, identity, auth)?;
+        self.needs_lifecycle_persist = false;
+        Ok(())
     }
 
     /// Resets the password for a wallet in a `Storage` backend.
@@ -407,12 +424,10 @@ impl Wallet {
             &new_voucher.voucher_nonce,
             "voucher_nonce",
         )?;
-        let prefix = crate::services::crypto::get_prefix_from_user_id(&identity.user_id);
         let (key, _) = crate::services::crypto::derive_ephemeral_key_pair(
             &identity.signing_key,
             &nonce,
             "genesis",
-            prefix,
         )?;
         let proof = crate::services::l2_causality::create_output_proof(&new_voucher, &key)?;
         let init_t_id = new_voucher.transactions[0].t_id.clone();
@@ -480,8 +495,35 @@ impl Wallet {
             bff_data,
         );
 
-        // 5. IMPORTANT: Rebuild the derived stores (fingerprints, metadata).
-        self.rebuild_derived_stores()?;
+        // 5. Persist the genesis init fingerprint incrementally without rebuilding the whole store.
+        if let Some(init_tx) = new_voucher.transactions.first() {
+            let fp = conflict_manager::create_fingerprint_for_transaction(init_tx, &new_voucher)?;
+            let own_bucket = self
+                .own_fingerprints
+                .history
+                .entry(fp.ds_tag.clone())
+                .or_default();
+            if !own_bucket
+                .iter()
+                .any(|e| conflict_manager::same_spend_evidence(e, &fp))
+            {
+                own_bucket.push(fp.clone());
+            }
+            conflict_manager::sort_and_dedup_fingerprints(own_bucket);
+
+            let local_bucket = self
+                .known_fingerprints
+                .local_history
+                .entry(fp.ds_tag.clone())
+                .or_default();
+            if !local_bucket
+                .iter()
+                .any(|e| conflict_manager::same_spend_evidence(e, &fp))
+            {
+                local_bucket.push(fp);
+            }
+            conflict_manager::sort_and_dedup_fingerprints(local_bucket);
+        }
 
         Ok(new_voucher)
     }
@@ -498,10 +540,9 @@ impl Wallet {
     ) -> Result<crate::models::seal::WalletSeal, VoucherCoreError> {
         let merkle_root =
             crate::models::seal::calculate_voucher_merkle_root(&self.voucher_store.vouchers);
-        let own_fp_hash = {
-            let canonical = crate::services::utils::to_canonical_json(&self.own_fingerprints)?;
-            crate::services::crypto::get_hash(canonical.as_bytes())
-        };
+        let own_fp_hash = crate::storage::seal_service::SealService::calculate_state_hash(
+            &self.own_fingerprints,
+        )?;
         let next_epoch = old_seal.map_or(1, |s| (s.payload.epoch as u64) + 1);
         let next_nonce = 0;
         let comp_hash =
@@ -561,7 +602,34 @@ impl Wallet {
             ));
         }
 
+        let init_cleanup_info = instance.voucher.transactions.first().map(|tx| {
+            let ds = crate::services::crypto::get_ds_tag(
+                &tx.prev_hash,
+                tx.sender_ephemeral_pub.as_deref().unwrap_or(""),
+            )
+            .ok();
+            (tx.t_id.clone(), ds)
+        });
+
         self.voucher_store.vouchers.remove(local_instance_id);
+        if let Some((init_t_id, init_ds_tag)) = init_cleanup_info {
+            self.profile.l2_causal_outputs.remove(&init_t_id);
+            self.profile.l2_root_mig_sigs.remove(&init_t_id);
+            if let Some(ds_tag) = init_ds_tag {
+                if let Some(bucket) = self.own_fingerprints.history.get_mut(&ds_tag) {
+                    bucket.retain(|fp| fp.t_id != init_t_id);
+                    if bucket.is_empty() {
+                        self.own_fingerprints.history.remove(&ds_tag);
+                    }
+                }
+                if let Some(bucket) = self.known_fingerprints.local_history.get_mut(&ds_tag) {
+                    bucket.retain(|fp| fp.t_id != init_t_id);
+                    if bucket.is_empty() {
+                        self.known_fingerprints.local_history.remove(&ds_tag);
+                    }
+                }
+            }
+        }
         self.scan_and_rebuild_fingerprints()?;
         Ok(())
     }

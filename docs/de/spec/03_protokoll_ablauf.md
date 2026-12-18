@@ -8,6 +8,8 @@ tags:
 ---
 # 03. Protokoll-Ablauf & Verkettung
 
+> **Archiv-Hinweis (Stand v0.6.0):** Diese frühe Gesamtspezifikation (Februar 2026) ist in Teilen überholt: `context_prefix`-Beispiele (`minuto:bth@did:...`) wurden in `v0.6.0` (`CORE-029`) vollständig entfernt (alle Konten nutzen reine `did:key`), und Double-Spend-Fallen verwenden heute **SST V5 (`HMC_TX_AUTH_V5`)**. Maßgebliche aktuelle Ablauf-Referenz: [`src/models/readme_de.md`](../../../src/models/readme_de.md).
+
 **Kontext:** Teil 3 der Human Money Core Spezifikation.
 
 ## 1. Architektur: Die P2PKH-Verkettung (Layer 2 Details)

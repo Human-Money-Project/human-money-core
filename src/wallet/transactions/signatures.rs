@@ -45,6 +45,9 @@ impl Wallet {
         ) {
             return Err(VoucherCoreError::VoucherNotActive(instance.status.clone()));
         }
+        crate::services::voucher_validation::verify_signing_request_voucher_integrity(
+            &instance.voucher,
+        )?;
 
         let delegations =
             crate::models::signature::normalize_anchor_delegations_json(anchor_delegations_json)?;
@@ -85,6 +88,15 @@ impl Wallet {
         bundle.validate_and_normalize()?;
 
         let payload = to_canonical_json(&bundle)?;
+        if payload.len() > crate::services::bundle_processor::MAX_DECRYPTED_BUNDLE_BYTES {
+            return Err(VoucherCoreError::Validation(
+                ValidationError::InvalidTransaction(format!(
+                    "Signing request payload exceeds maximum size ({} > {} bytes)",
+                    payload.len(),
+                    crate::services::bundle_processor::MAX_DECRYPTED_BUNDLE_BYTES
+                )),
+            ));
+        }
 
         let container = SecureContainer::seal(
             identity,
@@ -92,8 +104,18 @@ impl Wallet {
             payload.as_bytes(),
             PayloadType::VoucherForSigning,
         )?;
+        let container_bytes = serde_json::to_vec(&container)?;
+        if container_bytes.len() > crate::services::bundle_processor::MAX_CONTAINER_BYTES {
+            return Err(VoucherCoreError::Validation(
+                ValidationError::InvalidTransaction(format!(
+                    "Signing request container exceeds maximum size ({} > {} bytes)",
+                    container_bytes.len(),
+                    crate::services::bundle_processor::MAX_CONTAINER_BYTES
+                )),
+            ));
+        }
 
-        Ok(serde_json::to_vec(&container)?)
+        Ok(container_bytes)
     }
 
     /// Creates a `DetachedSignature` for a voucher and packages it in a
@@ -126,6 +148,46 @@ impl Wallet {
         Ok(bytes)
     }
 
+    /// Validates attached `GenesisTicket`s for a `DetachedSignature` against the
+    /// voucher's optional Layer-2 `anchor_id` and `root_slot`.
+    pub(crate) fn validate_detached_genesis_tickets(
+        tickets: &[humoco_proto::GenesisTicket],
+        layer2_anchor: Option<[u8; 32]>,
+        init_t_id: &str,
+    ) -> Result<(), VoucherCoreError> {
+        if tickets.is_empty() {
+            return Ok(());
+        }
+        crate::models::signature::validate_ticket_committee_bounds(tickets)?;
+        let Some(anchor_id) = layer2_anchor else {
+            return Err(VoucherCoreError::Validation(
+                ValidationError::SecurityViolation(
+                    "Cannot attach GenesisTickets to an unanchored (N=0) voucher".into(),
+                ),
+            ));
+        };
+        let ds = crate::services::crypto::decode_bs58_fixed::<32>(init_t_id, "init.t_id")?;
+        let expected_root_slot = humoco_proto::derive_slot(&anchor_id, &ds);
+        for ticket in tickets {
+            if ticket.anchor_id != anchor_id {
+                return Err(VoucherCoreError::Validation(
+                    ValidationError::SecurityViolation(
+                        "DetachedSignature GenesisTicket anchor_id mismatches voucher".into(),
+                    ),
+                ));
+            }
+            if ticket.bound_root_slot != Some(expected_root_slot) {
+                return Err(VoucherCoreError::Validation(
+                    ValidationError::SecurityViolation(
+                        "DetachedSignature GenesisTicket must bind strictly to voucher root_slot"
+                            .into(),
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn create_detached_signature_response_inner(
         &self,
         identity: &UserIdentity,
@@ -137,6 +199,15 @@ impl Wallet {
         self.assert_not_known_offender(&identity.user_id)?;
         if let Some(creator_id) = voucher_to_sign.creator_profile.id.as_deref() {
             self.assert_not_known_offender(creator_id)?;
+        }
+        crate::services::voucher_validation::verify_signing_request_voucher_integrity(
+            voucher_to_sign,
+        )?;
+        if voucher_to_sign.is_to_creator(&identity.user_id) {
+            return Err(ValidationError::DuplicateIdentityDetected {
+                signer_id: identity.user_id.clone(),
+            }
+            .into());
         }
 
         // Normalize caller-selected profile details (clears redundant id, drops empty payloads).
@@ -152,6 +223,12 @@ impl Wallet {
             .ok_or_else(|| VoucherCoreError::Validation(ValidationError::VoucherHasNoTransactions))?
             .t_id;
 
+        Self::validate_detached_genesis_tickets(
+            &signature_data.genesis_tickets,
+            voucher_to_sign.layer2_anchor,
+            init_t_id,
+        )?;
+
         let signed_signature = signature_data.complete_and_sign(
             identity,
             details,
@@ -160,6 +237,15 @@ impl Wallet {
         )?;
 
         let payload = to_canonical_json(&signed_signature)?;
+        if payload.len() > crate::services::bundle_processor::MAX_DECRYPTED_BUNDLE_BYTES {
+            return Err(VoucherCoreError::Validation(
+                ValidationError::InvalidTransaction(format!(
+                    "Detached signature payload exceeds maximum size ({} > {} bytes)",
+                    payload.len(),
+                    crate::services::bundle_processor::MAX_DECRYPTED_BUNDLE_BYTES
+                )),
+            ));
+        }
 
         let container = SecureContainer::seal(
             identity,
@@ -167,11 +253,18 @@ impl Wallet {
             payload.as_bytes(),
             PayloadType::DetachedSignature,
         )?;
+        let container_bytes = serde_json::to_vec(&container)?;
+        if container_bytes.len() > crate::services::bundle_processor::MAX_CONTAINER_BYTES {
+            return Err(VoucherCoreError::Validation(
+                ValidationError::InvalidTransaction(format!(
+                    "Detached signature container exceeds maximum size ({} > {} bytes)",
+                    container_bytes.len(),
+                    crate::services::bundle_processor::MAX_CONTAINER_BYTES
+                )),
+            ));
+        }
 
-        Ok((
-            serde_json::to_vec(&container)?,
-            signed_signature.into_inner(),
-        ))
+        Ok((container_bytes, signed_signature.into_inner()))
     }
 
     /// Processes a `SecureContainer` containing a `DetachedSignature`
@@ -204,6 +297,15 @@ impl Wallet {
         }
         let container = SecureContainer::from_json_bytes(container_bytes)?;
         let payload = container.open(Some(identity), password)?;
+        if payload.len() > crate::services::bundle_processor::MAX_DECRYPTED_BUNDLE_BYTES {
+            return Err(VoucherCoreError::Validation(
+                ValidationError::InvalidTransaction(format!(
+                    "Detached signature payload exceeds maximum size ({} > {} bytes)",
+                    payload.len(),
+                    crate::services::bundle_processor::MAX_DECRYPTED_BUNDLE_BYTES
+                )),
+            ));
+        }
 
         // HMSEC-SA06-09: Rebind the integrity id `i` to the received bytes
         // before acting on the payload. Placed AFTER decryption so AEAD
@@ -228,6 +330,7 @@ impl Wallet {
             ));
         }
         container.verify_container_signature(&signature_obj_inner.signer_id)?;
+        self.assert_not_known_offender(&signature_obj_inner.signer_id)?;
 
         // SECURITY (AUDIT-00-WILDCARD-21): voucher_id alone is NOT a unique
         // instance key — after a split the same voucher_id exists twice
@@ -235,7 +338,7 @@ impl Wallet {
         // local_instance_ids. HashMap iteration order is randomized, so
         // deterministically select and guard the receiving candidate BEFORE
         // reading `transactions[0]` and validating `init_t_id`.
-        let target_instance = {
+        let (target_local_id, voucher_layer2_anchor, init_t_id) = {
             let mut candidates: Vec<&mut crate::wallet::instance::VoucherInstance> = self
                 .voucher_store
                 .vouchers
@@ -280,39 +383,125 @@ impl Wallet {
             }
             // HMC-SEC-06-04: Graceful error instead of an index panic if the
             // stored voucher has an empty transaction chain.
-            let init_t_id = &best
+            let init_t_id = best
                 .voucher
                 .transactions
                 .first()
                 .ok_or_else(|| {
                     VoucherCoreError::Validation(ValidationError::VoucherHasNoTransactions)
                 })?
-                .t_id;
-            signature.validate(init_t_id)?;
-            best
+                .t_id
+                .clone();
+            signature.validate(&init_t_id)?;
+            (
+                best.local_instance_id.clone(),
+                best.voucher.layer2_anchor,
+                init_t_id,
+            )
         };
 
-        let signature_obj = signature.into_inner();
+        let mut incoming_tickets = signature.genesis_tickets.clone();
+        if !incoming_tickets.is_empty() {
+            Self::validate_detached_genesis_tickets(
+                &incoming_tickets,
+                voucher_layer2_anchor,
+                &init_t_id,
+            )?;
+            let anchor_id = voucher_layer2_anchor.ok_or_else(|| {
+                VoucherCoreError::Validation(ValidationError::SecurityViolation(
+                    "Cannot attach GenesisTickets to an unanchored (N=0) voucher".into(),
+                ))
+            })?;
+            let anchor_hex = hex::encode(anchor_id);
+            let manifest_opt = self.profile.l2_anchor_manifests.get(&anchor_hex);
+            let committees_opt = manifest_opt.and_then(|m| m.verified_committees().ok());
 
-        // (Optional, but recommended) Check if signature is already present
-        if target_instance
+            for ticket in &incoming_tickets {
+                if manifest_opt.is_some() {
+                    let in_any_committee = committees_opt
+                        .as_ref()
+                        .is_some_and(|cs| cs.iter().any(|c| c.members.contains(&ticket.lock_pub)));
+                    if !in_any_committee {
+                        return Err(VoucherCoreError::Validation(
+                            ValidationError::SecurityViolation(
+                                "DetachedSignature GenesisTicket lock_pub is not in voucher committee"
+                                    .into(),
+                            ),
+                        ));
+                    }
+                }
+            }
+            if let Some(manifest) = manifest_opt
+                && manifest.verify_anchor_id(&anchor_id).is_ok()
+            {
+                let ds = crate::services::crypto::decode_bs58_fixed::<32>(&init_t_id, "init.t_id")?;
+                let root_slot = humoco_proto::derive_slot(&anchor_id, &ds);
+                incoming_tickets.retain(|ticket| {
+                    crate::services::l2_gateway::is_valid_genesis_ticket_for_manifest_and_slots(
+                        ticket,
+                        &anchor_id,
+                        manifest,
+                        &[root_slot],
+                    )
+                });
+            } else {
+                // Offline L1 fallback: without a verified local AnchorManifest, never persist
+                // unverified GenesisTickets into profile.enc while still attaching the L1 signature.
+                incoming_tickets.clear();
+            }
+        }
+
+        let signature_obj = signature.into_inner();
+        let target_instance = self
+            .voucher_store
+            .vouchers
+            .get_mut(&target_local_id)
+            .ok_or_else(|| VoucherCoreError::VoucherNotFound(target_local_id.clone()))?;
+
+        let already_attached = target_instance
             .voucher
             .signatures
             .iter()
-            .any(|sig| sig.signature_id == signature_obj.signature_id)
-        {
-            // Silently ignore or return error
-            return Err(VoucherCoreError::MismatchedSignatureData(format!(
-                "Signature {} already attached to voucher {} [LOCAL_ID:{}]",
-                signature_obj.signature_id,
-                signature_obj.voucher_id,
-                target_instance.local_instance_id
-            )));
+            .any(|sig| sig.signature_id == signature_obj.signature_id);
+
+        if already_attached {
+            if incoming_tickets.is_empty() {
+                return Err(VoucherCoreError::MismatchedSignatureData(format!(
+                    "Signature {} already attached to voucher {} [LOCAL_ID:{}]",
+                    signature_obj.signature_id,
+                    signature_obj.voucher_id,
+                    target_instance.local_instance_id
+                )));
+            }
+        } else {
+            target_instance.voucher.signatures.push(signature_obj);
         }
 
-        target_instance.voucher.signatures.push(signature_obj);
+        if let Some(anchor_id) = voucher_layer2_anchor
+            && !incoming_tickets.is_empty()
+        {
+            let anchor_hex = hex::encode(anchor_id);
+            let stored = self
+                .profile
+                .l2_genesis_tickets
+                .entry(anchor_hex)
+                .or_default();
+            for ticket in incoming_tickets {
+                if let Some(existing) = stored.iter_mut().find(|e| {
+                    e.anchor_id == ticket.anchor_id
+                        && e.lock_pub == ticket.lock_pub
+                        && e.bound_root_slot == ticket.bound_root_slot
+                }) {
+                    if ticket.issued_at >= existing.issued_at {
+                        *existing = ticket;
+                    }
+                } else {
+                    stored.push(ticket);
+                }
+            }
+        }
 
-        Ok(target_instance.local_instance_id.clone())
+        Ok(target_local_id)
     }
 
     /// Removes an additional signature (e.g. from guarantors or witnesses) from a voucher.
@@ -370,10 +559,10 @@ impl Wallet {
             .as_ref()
             .ok_or_else(|| crate::Error::Wallet(crate::error::WalletError::MissingCreatorId))?;
         let is_creator = match (
-            crate::services::crypto::ValidatedUserId::parse(&identity.user_id),
-            crate::services::crypto::ValidatedUserId::parse(creator_id),
+            crate::services::crypto::ValidatedUserId::parse_exact(&identity.user_id),
+            crate::services::crypto::ValidatedUserId::parse_exact(creator_id),
         ) {
-            (Ok(vi), Ok(vc)) => vi.same_root_identity(&vc),
+            (Ok(vi), Ok(vc)) => vi.as_str() == vc.as_str(),
             _ => false,
         };
         if !is_creator {
@@ -409,5 +598,219 @@ impl Wallet {
         // (`Incomplete` status is already enforced in step 1 above.)
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::models::secure_container::{ContainerConfig, PrivacyMode};
+    use crate::models::signature::DetachedSignature;
+    use crate::models::voucher::{ValueDefinition, VoucherSignature};
+    use crate::test_utils::{
+        ACTORS, MINUTO_STANDARD, create_voucher_for_manipulation, setup_in_memory_wallet,
+    };
+    use crate::{Error, NewVoucherData, ValidationError, VoucherInstance, VoucherStatus, Wallet};
+    use ed25519_dalek::{Signer, SigningKey};
+
+    fn make_anchored_voucher_in_wallet(
+        wallet: &mut Wallet,
+        identity: &crate::models::profile::UserIdentity,
+        anchor_id: [u8; 32],
+    ) -> (crate::models::voucher::Voucher, String, [u8; 32]) {
+        let voucher = create_voucher_for_manipulation(
+            NewVoucherData {
+                validity_duration: Some("P3Y".to_string()),
+                non_redeemable_test_voucher: true,
+                layer2_anchor: Some(anchor_id),
+                creator_profile: crate::models::profile::PublicProfile {
+                    id: Some(identity.user_id.clone()),
+                    ..Default::default()
+                },
+                nominal_value: ValueDefinition {
+                    amount: "60".to_string(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            &MINUTO_STANDARD.0,
+            &MINUTO_STANDARD.1,
+            &identity.signing_key,
+        );
+        let init_t_id = voucher.transactions[0].t_id.clone();
+        let ds = crate::services::crypto::decode_bs58_fixed::<32>(&init_t_id, "init.t_id").unwrap();
+        let root_slot = humoco_proto::derive_slot(&anchor_id, &ds);
+        let local_id = Wallet::calculate_local_instance_id(&voucher, &identity.user_id).unwrap();
+        wallet.voucher_store.vouchers.insert(
+            local_id.clone(),
+            VoucherInstance {
+                voucher: voucher.clone(),
+                status: VoucherStatus::Incomplete { reasons: vec![] },
+                local_instance_id: local_id.clone(),
+            },
+        );
+        (voucher, local_id, root_slot)
+    }
+
+    fn sign_ticket(
+        anchor_id: [u8; 32],
+        root_slot: [u8; 32],
+        lock_seed: u8,
+    ) -> humoco_proto::GenesisTicket {
+        let sk = SigningKey::from_bytes(&[lock_seed; 32]);
+        let mut ticket = humoco_proto::GenesisTicket {
+            anchor_id,
+            retain_until_quarter: humoco_proto::encode_quarter(2030, 1).unwrap(),
+            issued_at: 1_700_000_000,
+            lock_pub: sk.verifying_key().to_bytes(),
+            bound_root_slot: Some(root_slot),
+            sig: [0u8; 64],
+        };
+        let digest = ticket.digest();
+        ticket.sig = sk.sign(&digest).to_bytes();
+        assert!(ticket.verify());
+        ticket
+    }
+
+    fn make_guarantor_detached(tickets: Vec<humoco_proto::GenesisTicket>) -> DetachedSignature {
+        DetachedSignature::new(VoucherSignature {
+            role: "guarantor".to_string(),
+            ..Default::default()
+        })
+        .with_genesis_tickets(tickets)
+    }
+
+    #[test]
+    fn test_process_and_attach_signature_drops_tickets_without_local_manifest_and_rejects_oversized_tickets()
+     {
+        let alice = &ACTORS.alice.identity;
+        let bob = &ACTORS.bob.identity;
+        let anchor_id = [0x42u8; 32];
+
+        let mut alice_wallet = setup_in_memory_wallet(alice);
+        let (voucher, _local_id, root_slot) =
+            make_anchored_voucher_in_wallet(&mut alice_wallet, alice, anchor_id);
+        let bob_wallet = setup_in_memory_wallet(bob);
+        let cfg = ContainerConfig::TargetDid(alice.user_id.clone(), PrivacyMode::TrialDecryption);
+
+        // 1. Single cryptographically valid GenesisTicket when Alice has NO l2_anchor_manifests entry:
+        //    L1 signature succeeds offline, but unverified ticket must NOT be stored into profile.enc.
+        let valid_ticket = sign_ticket(anchor_id, root_slot, 7);
+        let detached = make_guarantor_detached(vec![valid_ticket]);
+        let container_bytes = bob_wallet
+            .create_detached_signature_response(bob, &voucher, detached, None, cfg.clone())
+            .unwrap();
+        alice_wallet
+            .process_and_attach_signature(alice, &container_bytes, None)
+            .expect("L1 signature must attach even without local AnchorManifest");
+        assert!(
+            alice_wallet.profile.l2_genesis_tickets.is_empty(),
+            "unverified genesis_tickets must be dropped when local AnchorManifest is missing"
+        );
+
+        // 2. More than MAX_COMMITTEE_SIZE (5) tickets must fail closed with SecurityViolation.
+        let too_many = make_guarantor_detached(
+            (1u8..=6)
+                .map(|seed| sign_ticket(anchor_id, root_slot, seed))
+                .collect(),
+        );
+        let err = bob_wallet
+            .create_detached_signature_response(bob, &voucher, too_many, None, cfg.clone())
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::Validation(ValidationError::SecurityViolation(_))
+            ),
+            "more than MAX_COMMITTEE_SIZE tickets must fail SecurityViolation, got: {err:?}"
+        );
+
+        // 3. Duplicate lock_pub across tickets must fail closed with SecurityViolation.
+        let dup_ticket = sign_ticket(anchor_id, root_slot, 9);
+        let dup = make_guarantor_detached(vec![dup_ticket.clone(), dup_ticket]);
+        let err_dup = bob_wallet
+            .create_detached_signature_response(bob, &voucher, dup, None, cfg.clone())
+            .unwrap_err();
+        assert!(
+            matches!(
+                err_dup,
+                Error::Validation(ValidationError::SecurityViolation(_))
+            ),
+            "duplicate lock_pub tickets must fail SecurityViolation, got: {err_dup:?}"
+        );
+
+        // 4. Decrypted DetachedSignature payload > MAX_DECRYPTED_BUNDLE_BYTES whose compressed
+        //    container stays <= MAX_CONTAINER_BYTES must be rejected cleanly.
+        let oversized_plain =
+            vec![b' '; crate::services::bundle_processor::MAX_DECRYPTED_BUNDLE_BYTES + 128];
+        let oversized_container = crate::models::secure_container::SecureContainer::seal(
+            bob,
+            &cfg,
+            &oversized_plain,
+            crate::models::secure_container::PayloadType::DetachedSignature,
+        )
+        .unwrap();
+        let oversized_bytes = serde_json::to_vec(&oversized_container).unwrap();
+        assert!(oversized_bytes.len() <= crate::services::bundle_processor::MAX_CONTAINER_BYTES);
+        let size_err = alice_wallet
+            .process_and_attach_signature(alice, &oversized_bytes, None)
+            .unwrap_err();
+        assert!(
+            matches!(
+                size_err,
+                Error::Validation(ValidationError::InvalidTransaction(_))
+            ),
+            "oversized decrypted DetachedSignature payload must fail InvalidTransaction before JSON parse, got: {size_err:?}"
+        );
+    }
+
+    #[test]
+    fn test_11c_detached_signature_rejects_known_offender_signer() {
+        let alice = &ACTORS.alice.identity;
+        let bob = &ACTORS.bob.identity;
+        let anchor_id = [0x43u8; 32];
+
+        let mut alice_wallet = setup_in_memory_wallet(alice);
+        let (voucher, _local_id, root_slot) =
+            make_anchored_voucher_in_wallet(&mut alice_wallet, alice, anchor_id);
+        let bob_wallet = setup_in_memory_wallet(bob);
+        let cfg = ContainerConfig::TargetDid(alice.user_id.clone(), PrivacyMode::TrialDecryption);
+
+        let detached = make_guarantor_detached(vec![sign_ticket(anchor_id, root_slot, 1)]);
+        let container_bytes = bob_wallet
+            .create_detached_signature_response(bob, &voucher, detached, None, cfg)
+            .unwrap();
+
+        // Now mark Bob (detached signer) as a KnownOffender in Alice's wallet BEFORE attaching.
+        let proof_pair =
+            crate::test_utils::make_conflicting_fingerprint_pair(&bob.signing_key, 991, 1, 2);
+        let proof = alice_wallet
+            .verify_and_create_proof(alice, &proof_pair, None)
+            .unwrap()
+            .unwrap();
+        let proof_id = proof.proof_id.clone();
+        alice_wallet
+            .insert_or_merge_local_proof(
+                crate::models::conflict::ProofStoreEntry {
+                    proof,
+                    local_override: false,
+                    local_note: None,
+                    conflict_role: crate::models::conflict::ConflictRole::Witness,
+                    origin: crate::models::conflict::ProofOrigin::Local,
+                },
+                Some(alice),
+            )
+            .unwrap();
+
+        let err = alice_wallet
+            .process_and_attach_signature(alice, &container_bytes, None)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::KnownOffenderTransactionBlocked { ref id, ref proof_id }
+                    if id == &bob.user_id && !proof_id.is_empty()
+            ),
+            "KnownOffender detached signer must be rejected, got: {err:?} (expected proof {proof_id})"
+        );
     }
 }

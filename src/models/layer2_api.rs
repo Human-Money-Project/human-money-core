@@ -19,6 +19,71 @@ pub struct SyncLockBatchRequest {
     pub manifest: Option<AnchorManifest>,
     pub genesis_ticket: Option<GenesisTicket>,
     pub known_head_receipt: Option<LockReceipt>,
+    /// Optional predecessor/conflict `QuorumCertificate`s enabling lagging-server self-healing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quorum_certificates: Vec<QuorumCertificate>,
+}
+
+/// Wire payload sent to `POST ?lock_ticket` (`SPEC.md` §6.5).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct SyncLockTicketRequest {
+    #[serde(with = "humoco_proto::types::serde_hex_32")]
+    pub anchor_id: [u8; 32],
+    pub retain_until_quarter: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pow_timestamp: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pow_nonce: Option<u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "humoco_proto::types::serde_hex_opt_32"
+    )]
+    pub bound_root_slot: Option<[u8; 32]>,
+}
+
+/// Lock-channel policy fields advertised by a Sync Lock server under `GET ?info` (`lock`).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct SyncLockServerInfo {
+    #[serde(default)]
+    pub pow_base_bits: u32,
+    #[serde(default)]
+    pub max_entries_per_bucket: Option<u32>,
+    #[serde(default)]
+    pub max_entries_per_bound_bucket: Option<u32>,
+    #[serde(default)]
+    pub allow_pow_tickets: bool,
+    #[serde(default)]
+    pub ticket_pow_bits: Option<u32>,
+    #[serde(default)]
+    pub max_retention_quarter: Option<u16>,
+    #[serde(default)]
+    pub inode_warning: bool,
+}
+
+/// Returns `true` iff an HTTP response is a canonical Sync Lock `410 retention_expired`
+/// (strictly distinct from `410` signed server `SyncRevocationNotice`).
+pub fn is_retention_expired_response(status: u16, body: &[u8]) -> bool {
+    if status != 410 {
+        return false;
+    }
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return false;
+    };
+    let is_expired_err = val.get("error").and_then(|e| e.as_str()) == Some("retention_expired");
+    let has_revocation = val.get("revocation").is_some_and(|r| !r.is_null());
+    is_expired_err && !has_revocation
+}
+
+/// Returns `true` iff an HTTP response reports `507 bucket_entry_limit_reached`.
+pub fn is_bucket_entry_limit_response(status: u16, body: &[u8]) -> bool {
+    if status != 507 {
+        return false;
+    }
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return false;
+    };
+    val.get("error").and_then(|e| e.as_str()) == Some("bucket_entry_limit_reached")
 }
 
 /// Conflict structure returned in `POST ?lock` responses when a slot already holds a spend (`SPEC.md` §6.6).
@@ -149,8 +214,11 @@ impl CheckoutReleaseVerdict {
 /// Observed committee state for one Sync Lock slot read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObservedSlotState<'a> {
-    /// A 605-byte `LockEntry` returned by a committee server.
+    /// A 701-byte `LockEntry` returned by a committee server.
     Entry(&'a LockEntry),
+    // DESIGN INTENT (not a vulnerability): Core performs zero network I/O (DESIGN_INTENT_TRIAGE #6) and static
+    // PHP hosting cannot sign HTTP 404s; the trusted in-process host supplies observed 404 counts while Core
+    // validates committee quorum-intersection geometry against the verified AnchorManifest.
     /// Committee 404 responses observed with explicit coverage metadata.
     ConfirmedEmpty {
         responded_404: usize,
@@ -180,20 +248,59 @@ impl ObservedSlotState<'_> {
         }
         Ok(())
     }
+
+    /// Verifies strict N-of-N 404 coverage across the entire committee (`responded_404 == total_servers`).
+    /// Required when unlocking unverified restored/rollback vouchers so no single unreachable server
+    /// could hide an already-executed L2 LockEntry.
+    pub fn verify_full_committee_404_coverage(
+        responded_404: usize,
+        total_servers: usize,
+        threshold: u16,
+    ) -> Result<(), String> {
+        if total_servers == 0 || threshold == 0 || (threshold as usize) > total_servers {
+            return Err(format!(
+                "invalid committee geometry (total_servers={total_servers}, threshold={threshold})"
+            ));
+        }
+        if responded_404 != total_servers {
+            return Err(format!(
+                "incomplete 404 coverage for restore reconciliation: {responded_404}/{total_servers} responded (need all {total_servers})"
+            ));
+        }
+        Ok(())
+    }
 }
 
-/// Outcome of reconciling an individual voucher output against stored 605-byte Sync Lock entries.
+/// Outcome of reconciling an individual voucher output against stored 701-byte Sync Lock entries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::large_enum_variant)]
 pub enum VoucherReconciliationResult {
     /// Quorum-covering 404 responses confirmed no child lock exists on the committee. Output is safe to use.
     UnspentSafe,
-    /// A valid competing/successor 605-byte `LockEntry` exists on the committee; voucher marked `Archived`.
+    /// A valid competing/successor 701-byte `LockEntry` exists on the committee; voucher marked `Archived`.
     AlreadySpent { successor_t_id: String },
     /// A conflicting spend was verified and quarantined.
     ConflictDetected { conflicting_entry: LockEntry },
     /// Committee coverage was insufficient or ambiguous; keep spend locks active.
     Inconclusive { reason: String },
+}
+
+/// Per-voucher Green checkout receipts + local trust policy evaluated atomically inside
+/// `AppService::receive_bundle_with_companions` to establish Pool-2 finality BEFORE conflict
+/// detection runs.
+#[derive(Debug)]
+pub struct ReceiveGreenCheckout<'a> {
+    pub voucher_init_t_id: &'a str,
+    pub voucher_tip_t_id: &'a str,
+    pub manifest: &'a AnchorManifest,
+    pub target_slot: &'a [u8; 32],
+    pub target_child_lock: &'a [u8; 32],
+    pub target_entry_hash: &'a [u8; 32],
+    pub expected_recipient_nonce: &'a [u8; 32],
+    pub receipts: &'a [LockReceipt],
+    pub base_trusted_servers: &'a [LockPubKey],
+    pub independently_pinned_creator_keys: &'a [LockPubKey],
+    pub trusted_guarantor_ids: &'a [String],
 }
 
 /// Verified Layer-2 Sync Lock evidence supplied to an atomic bundle receive commit.
@@ -202,4 +309,43 @@ pub struct ReceiveL2Evidence<'a> {
     pub quorum_certificates: &'a [(String, Vec<QuorumCertificate>)],
     /// Verified competing `LockEntry` items paired with the corresponding committee's `pow_base_bits`.
     pub competing_entries: &'a [(LockEntry, u32)],
+    /// Outgoing slot `k+1` observations for pre-epoch incoming vouchers, keyed by `local_instance_id`.
+    pub outgoing_slot_states: &'a [(String, ObservedSlotState<'a>)],
+    /// Online Green-checkout evidence evaluated under local trust policy prior to ingress conflict detection.
+    pub green_checkouts: &'a [ReceiveGreenCheckout<'a>],
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_retention_expired_response_distinguishes_revocation() {
+        let expired_body = br#"{"error":"retention_expired","detail":"bucket purged"}"#;
+        assert!(is_retention_expired_response(410, expired_body));
+        assert!(!is_retention_expired_response(404, expired_body));
+
+        let revoked_body =
+            br#"{"error":"retention_expired","revocation":{"admin_pub":"00","sig":"11"}}"#;
+        assert!(!is_retention_expired_response(410, revoked_body));
+
+        let pure_revoked = br#"{"error":"server_revoked","revocation":{"admin_pub":"00"}}"#;
+        assert!(!is_retention_expired_response(410, pure_revoked));
+    }
+
+    #[test]
+    fn test_is_bucket_entry_limit_response_exact_code() {
+        assert!(is_bucket_entry_limit_response(
+            507,
+            br#"{"error":"bucket_entry_limit_reached"}"#
+        ));
+        assert!(!is_bucket_entry_limit_response(
+            507,
+            br#"{"error":"quota_exceeded"}"#
+        ));
+        assert!(!is_bucket_entry_limit_response(
+            409,
+            br#"{"error":"bucket_entry_limit_reached"}"#
+        ));
+    }
 }

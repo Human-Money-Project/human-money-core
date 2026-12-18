@@ -18,17 +18,20 @@ use human_money_core::models::voucher::{
     Transaction, ValueDefinition, Voucher, VoucherSignature, VoucherStandard,
 };
 use human_money_core::services::crypto::{
-    create_user_id, get_hash, get_hash_from_slices, sign_ed25519,
+    EphemeralKey, create_user_id, derive_stealth_output_pair, derive_stealth_secret_and_commitment,
+    get_hash, get_hash_from_slices,
 };
-use human_money_core::services::l2_gateway::calculate_layer2_voucher_id;
-use human_money_core::services::trap_manager::generate_sst_trap;
+use human_money_core::services::l2_gateway::{
+    calculate_layer2_voucher_id, privacy_guard_commitment,
+};
+use human_money_core::services::trap_manager::generate_sst_v5_proof;
 use human_money_core::services::utils::to_canonical_json;
 use human_money_core::services::voucher_validation::{
     validate_voucher_against_standard, verify_transactions,
 };
 use human_money_core::test_utils::{
     MINUTO_STANDARD, REGULAR_TEST_STANDARD, add_voucher_to_wallet, create_test_wallet,
-    resign_transaction_ext,
+    resign_transaction_with_test_flag,
 };
 use human_money_core::wallet::{MultiTransferRequest, SourceTransfer};
 use human_money_core::{StorageError, VoucherCoreError};
@@ -93,12 +96,11 @@ fn wh4_04_501_init_without_attributed_creator_must_fail_validation() {
     // --- Attacker key material (deterministic) ---
     let attacker_key = SigningKey::from_bytes(&[0x51u8; 32]); // permanent key
     let genesis_key = SigningKey::from_bytes(&[0x52u8; 32]); // ephemeral init key
-    let holder_key = SigningKey::from_bytes(&[0x53u8; 32]); // future owner anchor
     let male_guarantor_key = SigningKey::from_bytes(&[0x54u8; 32]);
     let female_guarantor_key = SigningKey::from_bytes(&[0x55u8; 32]);
 
     let attacker_did =
-        create_user_id(&attacker_key.verifying_key(), None).expect("attacker DID creation failed");
+        create_user_id(&attacker_key.verifying_key()).expect("attacker DID creation failed");
 
     // --- Decodable identifiers (16-byte nonce) ---
     let nonce_bytes: [u8; 16] = core::array::from_fn(|i| (i as u8) ^ 0x41);
@@ -151,6 +153,9 @@ fn wh4_04_501_init_without_attributed_creator_must_fail_validation() {
         .into_vec()
         .expect("decode voucher_id");
 
+    let (_h_x, h0, e0, c0, _) =
+        derive_stealth_secret_and_commitment(&attacker_key, &[0x13u8; 32]).unwrap();
+
     // --- init transaction: attacker is sender AND recipient ---
     let mut init_tx = Transaction {
         t_id: String::new(),
@@ -164,8 +169,12 @@ fn wh4_04_501_init_without_attributed_creator_must_fail_validation() {
         sender_ephemeral_pub: Some(
             bs58::encode(genesis_key.verifying_key().to_bytes()).into_string(),
         ),
-        receiver_ephemeral_pub_hash: Some(get_hash(holder_key.verifying_key().to_bytes())),
+        receiver_ephemeral_pub_hash: Some(get_hash(e0.compress().to_bytes())),
+        receiver_commitment_hash: Some(get_hash(c0.compress().to_bytes())),
         change_ephemeral_pub_hash: None,
+        change_commitment_hash: None,
+        genesis_blinding_scalar: Some(bs58::encode(h0.as_bytes()).into_string()),
+        sender_blinding_scalar: None,
         privacy_guard: None,
         trap_data: None,
         layer2_signature: None,
@@ -180,11 +189,12 @@ fn wh4_04_501_init_without_attributed_creator_must_fail_validation() {
     // L2 signature computed EXACTLY like production creation.rs / the shared
     // test helper resign_transaction_ext (V3 digest, genesis placeholders
     // "none"/"none"); identity signature over t_id by the attacker key.
-    let signed_init = resign_transaction_ext(
+    let signed_init = resign_transaction_with_test_flag(
         init_tx,
         &attacker_key,
         &layer2_voucher_id,
         Some(&genesis_key),
+        true,
     );
 
     voucher.transactions.push(signed_init);
@@ -194,7 +204,7 @@ fn wh4_04_501_init_without_attributed_creator_must_fail_validation() {
     // none of them is bound to any issuer identity.
     for (key, gender) in [(&male_guarantor_key, "1"), (&female_guarantor_key, "2")] {
         let guarantor_did =
-            create_user_id(&key.verifying_key(), None).expect("guarantor DID creation failed");
+            create_user_id(&key.verifying_key()).expect("guarantor DID creation failed");
         let mut sig = VoucherSignature {
             voucher_id: voucher.voucher_id.clone(),
             signature_id: String::new(),
@@ -214,8 +224,15 @@ fn wh4_04_501_init_without_attributed_creator_must_fail_validation() {
                 .as_bytes(),
             voucher.transactions[0].t_id.as_bytes(),
         ]);
-        sig.signature =
-            bs58::encode(sign_ed25519(key, sig.signature_id.as_bytes()).to_bytes()).into_string();
+        sig.signature = bs58::encode(
+            human_money_core::services::crypto::sign_ed25519_domain(
+                key,
+                human_money_core::services::crypto::SIG_DOMAIN_VOUCHER_SIG,
+                sig.signature_id.as_bytes(),
+            )
+            .to_bytes(),
+        )
+        .into_string();
         voucher.signatures.push(sig);
     }
 
@@ -297,7 +314,7 @@ fn build_wh4_502_two_tx_voucher(t_init: &str, t_transfer: &str) -> Voucher {
     let next_output_key = SigningKey::from_bytes(&[0x63u8; 32]); // transfer output anchor
 
     let attacker_did =
-        create_user_id(&attacker_key.verifying_key(), None).expect("attacker DID creation failed");
+        create_user_id(&attacker_key.verifying_key()).expect("attacker DID creation failed");
 
     // --- Decodable identifiers ---
     let nonce_bytes: [u8; 16] = core::array::from_fn(|i| (i as u8) ^ 0x72);
@@ -340,7 +357,10 @@ fn build_wh4_502_two_tx_voucher(t_init: &str, t_transfer: &str) -> Voucher {
         .into_vec()
         .expect("decode voucher_id");
 
-    let holder_key = human_money_core::test_utils::bound_test_key(&attacker_key);
+    let init_seed = [0x44u8; 32];
+    let (h_x, h0, e0, c0, _) =
+        derive_stealth_secret_and_commitment(&attacker_key, &init_seed).unwrap();
+    let holder_key = EphemeralKey::from_stealth_components(*h_x, *h0, e0, c0, init_seed).unwrap();
 
     // --- init transaction (fully consistent, honest shape) ---
     let mut init_tx = Transaction {
@@ -355,8 +375,12 @@ fn build_wh4_502_two_tx_voucher(t_init: &str, t_transfer: &str) -> Voucher {
         sender_ephemeral_pub: Some(
             bs58::encode(genesis_key.verifying_key().to_bytes()).into_string(),
         ),
-        receiver_ephemeral_pub_hash: Some(get_hash(holder_key.verifying_key().to_bytes())),
+        receiver_ephemeral_pub_hash: Some(get_hash(e0.compress().to_bytes())),
+        receiver_commitment_hash: Some(get_hash(c0.compress().to_bytes())),
         change_ephemeral_pub_hash: None,
+        change_commitment_hash: None,
+        genesis_blinding_scalar: Some(bs58::encode(h0.as_bytes()).into_string()),
+        sender_blinding_scalar: None,
         privacy_guard: None,
         trap_data: None,
         layer2_signature: None,
@@ -368,17 +392,19 @@ fn build_wh4_502_two_tx_voucher(t_init: &str, t_transfer: &str) -> Voucher {
 
     let layer2_voucher_id =
         calculate_layer2_voucher_id(&init_tx).expect("l2 voucher id derivation failed");
-    let signed_init = resign_transaction_ext(
+    let signed_init = resign_transaction_with_test_flag(
         init_tx,
         &attacker_key,
         &layer2_voucher_id,
         Some(&genesis_key),
+        true,
     );
 
     // --- transfer transaction with caller-specified t_time ---
-    let transfer_prev_hash =
-        get_hash(to_canonical_json(&signed_init).expect("canonicalize signed init"));
+    let transfer_prev_hash = signed_init.t_id.clone();
     let input_pub_bytes = holder_key.verifying_key().to_bytes();
+    let (next_e, next_c) =
+        derive_stealth_output_pair(&next_output_key.verifying_key(), &[0x55u8; 32]).unwrap();
 
     let mut transfer_tx = Transaction {
         t_id: String::new(),
@@ -390,44 +416,48 @@ fn build_wh4_502_two_tx_voucher(t_init: &str, t_transfer: &str) -> Voucher {
         amount: "100.00".to_string(), // full-balance transfer
         sender_remaining_amount: None,
         sender_ephemeral_pub: Some(bs58::encode(input_pub_bytes).into_string()),
-        receiver_ephemeral_pub_hash: Some(get_hash(next_output_key.verifying_key().to_bytes())),
+        receiver_ephemeral_pub_hash: Some(get_hash(next_e.compress().to_bytes())),
+        receiver_commitment_hash: Some(get_hash(next_c.compress().to_bytes())),
         change_ephemeral_pub_hash: None,
+        change_commitment_hash: None,
+        genesis_blinding_scalar: None,
+        sender_blinding_scalar: None,
         privacy_guard: None,
         trap_data: None,
         layer2_signature: None,
         deletable_at: None,
         sender_identity_signature: None,
     };
-    // t_id preimage excludes trap_data (V3 rule) -> compute id first...
     transfer_tx.t_id = get_hash(to_canonical_json(&transfer_tx).expect("canonicalize transfer tx"));
 
-    // ...then attach structurally valid SST shards for THIS spend
-    // (ds_tag = H(prev_hash || revealed eph pub), tau depends on t_id).
     let ds_tag = get_hash_from_slices(&[
         &bs58::decode(&transfer_prev_hash)
             .into_vec()
             .expect("decode prev_hash")[..],
         &input_pub_bytes[..],
     ]);
-    let (trap, _witness) = generate_sst_trap(
+    let guard_hash = privacy_guard_commitment(transfer_tx.privacy_guard.as_deref());
+    let trap = generate_sst_v5_proof(
         &attacker_key,
+        &h0,
+        &e0,
+        &c0,
         &ds_tag,
-        &input_pub_bytes,
         &transfer_tx.t_id,
-        "",
-        &[0u8; 32],
+        &guard_hash,
     )
-    .expect("SST trap generation failed");
+    .expect("SST V5 trap generation failed");
     transfer_tx.trap_data = Some(trap);
 
     // L2 signature recomputed over the final tx (challenge = trap ds_tag,
     // shards + encrypted timestamp bound); resign_transaction_ext re-derives
     // t_id identically because trap_data is excluded from the preimage.
-    let signed_transfer = resign_transaction_ext(
+    let signed_transfer = resign_transaction_with_test_flag(
         transfer_tx,
         &attacker_key,
         &layer2_voucher_id,
         Some(&holder_key),
+        true,
     );
 
     voucher.transactions.push(signed_init);
@@ -546,7 +576,6 @@ fn wh4_04_k4_committed_multi_send_must_not_silently_lose_forensics() {
 
     let recipient_did = human_money_core::services::crypto::create_user_id(
         &SigningKey::from_bytes(&[0x7Au8; 32]).verifying_key(),
-        None,
     )
     .expect("recipient DID creation failed");
 

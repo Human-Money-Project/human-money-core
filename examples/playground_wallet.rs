@@ -16,9 +16,9 @@ use human_money_core::wallet::Wallet;
 use human_money_core::{NewVoucherData, Voucher, VoucherStatus};
 
 /// Helper function to create a deterministic UserIdentity for tests.
-fn create_test_identity(seed: &str, prefix: &str) -> UserIdentity {
+fn create_test_identity(seed: &str) -> UserIdentity {
     let (public_key, signing_key) = crypto::generate_ed25519_keypair_for_tests(Some(seed));
-    let user_id = crypto::create_user_id(&public_key, Some(prefix)).unwrap();
+    let user_id = crypto::create_user_id(&public_key).unwrap();
     UserIdentity {
         signing_key,
         public_key,
@@ -36,8 +36,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("\n--- SCHRITT 1: Erstelle Identitäten, Wallet und einen initialen Gutschein ---");
 
     // Create identities for Alice (sender) and Bob (recipient)
-    let alice_identity = create_test_identity("alice", "al");
-    let bob_identity = create_test_identity("bob", "bo");
+    let alice_identity = create_test_identity("alice");
+    let bob_identity = create_test_identity("bob");
     println!(
         "✅ Identitäten für Alice ({}) und Bob ({}) erstellt.",
         alice_identity.user_id, bob_identity.user_id

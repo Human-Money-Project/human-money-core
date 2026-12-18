@@ -52,8 +52,6 @@ pub enum ScenarioStep {
     CreateProfile {
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        prefix: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         password: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mnemonic: Option<String>,
@@ -329,7 +327,6 @@ fn execute_step(
     match step {
         ScenarioStep::CreateProfile {
             name,
-            prefix,
             password,
             mnemonic,
             gender,
@@ -357,11 +354,11 @@ fn execute_step(
                 &name,
                 &phrase,
                 None,
-                prefix.as_deref(),
                 &pwd,
                 MnemonicLanguage::English,
                 device_id,
                 true,
+                human_money_core::ProfileCreationOrigin::Fresh,
             )?;
 
             if first_name.is_some() || last_name.is_some() || gender.is_some() {
@@ -600,34 +597,15 @@ fn execute_step(
             let toml_map = ctx.load_standards_toml_map(&[])?;
             let needed = Decimal::from_str(&amount).context("Invalid transfer amount")?;
 
-            // Greedy coin selection from sender's active vouchers
+            // V8 gravitational coin selection from sender's active vouchers
             let sources = {
                 let from_actor = get_or_unlock_actor(actors, known_actors, ctx, &from)?;
-                let summaries = from_actor
-                    .app
-                    .with_wallet_and_identity(|wallet, identity| {
-                        wallet.list_vouchers(
-                            Some(identity),
-                            Some(std::slice::from_ref(&std_info.uuid)),
-                            Some(&[VoucherStatus::Active]),
-                            None,
-                        )
-                    })?;
-
-                let mut available = Vec::new();
-                for s in summaries {
-                    if let Ok(val) = Decimal::from_str(&s.current_amount) {
-                        if val > Decimal::ZERO {
-                            available.push((s.local_instance_id, val));
-                        }
-                    }
-                }
-
-                crate::context::select_source_transfers(
-                    available,
+                crate::context::select_sources_via_v8(
+                    &from_actor.app,
+                    &std_info,
                     needed,
-                    std_info.allow_partial_transfers,
-                    &std_info.name,
+                    &recipient_id,
+                    None,
                 )?
             };
 
@@ -870,7 +848,6 @@ fn print_schema(ctx: &CliContext) -> Result<()> {
         steps: vec![
             ScenarioStep::CreateProfile {
                 name: "Alice".to_string(),
-                prefix: Some("issuer".to_string()),
                 password: Some("alice-pass-123".to_string()),
                 mnemonic: None,
                 gender: Some("female".to_string()),
@@ -879,7 +856,6 @@ fn print_schema(ctx: &CliContext) -> Result<()> {
             },
             ScenarioStep::CreateProfile {
                 name: "Bob".to_string(),
-                prefix: Some("trader".to_string()),
                 password: Some("bob-pass-123".to_string()),
                 mnemonic: None,
                 gender: Some("male".to_string()),
@@ -888,7 +864,6 @@ fn print_schema(ctx: &CliContext) -> Result<()> {
             },
             ScenarioStep::CreateProfile {
                 name: "GuarantorCharlie".to_string(),
-                prefix: Some("guarantor".to_string()),
                 password: Some("charlie-pass-123".to_string()),
                 mnemonic: None,
                 gender: Some("male".to_string()),

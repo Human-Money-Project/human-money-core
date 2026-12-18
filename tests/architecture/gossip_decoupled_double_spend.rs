@@ -124,8 +124,7 @@ mod tests {
         let (mut u1, p1, u1_id) = make_user(root_dir, &ACTORS.bob, "User1-Attacker", PASSWORD);
         let (mut u2, p2, u2_id) = make_user(root_dir, &ACTORS.charlie, "User2-LegitRecv", PASSWORD);
         let (mut u3, p3, u3_id) = make_user(root_dir, &ACTORS.david, "User3-ForkRecv", PASSWORD);
-        let actor4 =
-            actors::user_from_mnemonic_fast(&actors::generate_valid_mnemonic(), Some("u4"));
+        let actor4 = actors::user_from_mnemonic_fast(&actors::generate_valid_mnemonic());
         let (mut u4, p4, u4_id) = make_user(root_dir, &actor4, "User4-Observer", PASSWORD);
         let stds = standards_map();
         // Step 1: User 0 issues Voucher A and sends to User 1
@@ -195,18 +194,16 @@ mod tests {
         let proof_doc = u4
             .get_proof_of_double_spend(&row.proof_id)
             .expect("full proof must be retrievable");
-        let hint_did = proof_doc
-            .suspected_identity
-            .expect("suspected_identity must carry the extraction result");
-        let recovered_pk = human_money_core::services::crypto::get_pubkey_from_user_id(&hint_did)
-            .expect("Failed to extract pubkey from suspected_identity");
+        let recovered_pk =
+            human_money_core::services::crypto::get_pubkey_from_user_id(&proof_doc.offender_id)
+                .expect("Failed to extract pubkey from autonomously recovered offender_id");
         let attacker_pk = human_money_core::services::crypto::get_pubkey_from_user_id(&u1_id)
             .expect("Failed to extract pubkey from user1_id");
         assert_ne!(row.offender_id, "", "offender_id must never be empty");
         assert_eq!(
             recovered_pk.as_bytes(),
             attacker_pk.as_bytes(),
-            "Recovered pubkey in suspected_identity must match User 1"
+            "Autonomously recovered pubkey in offender_id must match User 1"
         );
         u4.logout();
     }

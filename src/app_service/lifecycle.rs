@@ -79,18 +79,78 @@ impl AppService {
             f()
         }
     }
+    fn is_storage_integrity_valid(
+        storage: &FileStorage,
+        auth: &AuthMethod<'_>,
+        user_id: &str,
+    ) -> bool {
+        match (
+            storage.load_integrity(),
+            storage.load_seal(auth),
+            storage.get_all_item_hashes(),
+        ) {
+            (Ok(Some(ir)), Ok(Some(ref s)), Ok(hashes)) => matches!(
+                ir.verify(&s.seal, hashes, user_id),
+                Ok(crate::models::storage_integrity::IntegrityReport::Valid)
+            ),
+            _ => false,
+        }
+    }
+
+    fn flush_pending_events_and_cleanup_if_intact(
+        storage: &mut FileStorage,
+        wallet: &mut Wallet,
+        identity: &crate::models::profile::UserIdentity,
+        auth: &AuthMethod<'_>,
+        cleanup_on_login: bool,
+    ) -> Result<(), Error> {
+        if !Self::is_storage_integrity_valid(storage, auth, &identity.user_id) {
+            log::warn!(
+                "Skipping login event flush and storage cleanup because storage integrity is compromised."
+            );
+            return Ok(());
+        }
+
+        let mut cleanup_removed = false;
+        if cleanup_on_login && !wallet.clock_drift_detected {
+            let report =
+                wallet.run_storage_cleanup(None, super::DEFAULT_ARCHIVE_GRACE_PERIOD_YEARS)?;
+            cleanup_removed = report.expired_fingerprints_removed > 0
+                || report.limit_based_fingerprints_removed > 0
+                || report.archived_items_removed > 0;
+        }
+
+        if !wallet.pending_events.is_empty() || wallet.needs_lifecycle_persist || cleanup_removed {
+            Self::persist_lifecycle_wallet_and_seal(storage, wallet, identity, auth)?;
+        }
+        Ok(())
+    }
+
     fn persist_lifecycle_wallet_and_seal(
         storage: &mut FileStorage,
         wallet: &mut Wallet,
         identity: &crate::models::profile::UserIdentity,
         auth: &AuthMethod<'_>,
     ) -> Result<(), Error> {
-        let tx = storage.begin_wallet_transaction(auth)?;
+        let event_months: std::collections::BTreeSet<String> = wallet
+            .pending_events
+            .iter()
+            .map(|ev| ev.timestamp.format("%Y_%m").to_string())
+            .collect();
+        let scope = crate::storage::wallet_transaction::TransactionScope::FullWallet {
+            event_months,
+            companion_writes: Vec::new(),
+            companion_deletes: Vec::new(),
+        };
+        let budget = crate::storage::wallet_transaction::BudgetMode::Recovery;
+        let tx = storage.begin_wallet_transaction_scoped(auth, &scope, budget)?;
+        let pre_budget = tx.pre_budget_snapshot();
         let res = (|| -> Result<(), Error> {
             wallet.save(storage, identity, auth)?;
             crate::storage::seal_service::SealService::persist_seal_for_wallet_state(
                 storage, identity, auth, wallet,
             )?;
+            storage.verify_scope_snapshot_budget(&scope, budget, pre_budget)?;
             tx.commit(storage)?;
             Ok(())
         })();
@@ -103,25 +163,6 @@ impl AppService {
     }
 
     // --- Lifecycle Management ---
-
-    /// Replaces `self.state` with a newly unlocked profile state without letting the previous
-    /// `FileStorage::drop` unlink the live `.wallet.lock` when re-authenticating the same profile.
-    fn install_unlocked_state(&mut self, new_state: AppState) {
-        let new_lock_path = match &new_state {
-            AppState::Unlocked { storage, .. } => Some(storage.get_lock_file_path().clone()),
-            AppState::Locked => None,
-        };
-        if let AppState::Unlocked {
-            storage: old_storage,
-            ..
-        } = &self.state
-        {
-            if new_lock_path.as_ref() == Some(old_storage.get_lock_file_path()) {
-                old_storage.disarm_session_lock();
-            }
-        }
-        self.state = new_state;
-    }
 
     /// Initializes a new `AppService` in the `Locked` state.
     ///
@@ -213,7 +254,6 @@ impl AppService {
     /// * `profile_name` - The human-readable name for the new profile. Must be unique.
     /// * `mnemonic` - The BIP-39 mnemonic phrase for generating master keys.
     /// * `passphrase` - An optional additional passphrase for the mnemonic.
-    /// * `user_prefix` - An optional prefix for the `did:key`-based user ID.
     /// * `password` - The password used to encrypt the new wallet.
     #[allow(clippy::too_many_arguments)]
     pub fn create_profile(
@@ -221,11 +261,11 @@ impl AppService {
         profile_name: &str,
         mnemonic: &str,
         passphrase: Option<&str>,
-        user_prefix: Option<&str>,
         password: &str,
         language: MnemonicLanguage,
         local_instance_id: String,
         retain_mnemonic: bool,
+        origin: crate::models::seal::ProfileCreationOrigin,
     ) -> Result<(), Error> {
         if password.is_empty() {
             return Err(crate::storage::StorageError::EmptyPassword.into());
@@ -244,13 +284,15 @@ impl AppService {
             )));
         }
 
-        let folder_name = Self::derive_folder_name(mnemonic, passphrase, user_prefix);
+        let folder_name = Self::derive_folder_name(mnemonic, passphrase);
         let profile_path = self.base_storage_path.join(&folder_name);
 
         // --- SECURITY GUARD: Detect bad instance_id storage ---
         self.check_instance_id_trap(&profile_path)?;
 
-        if profile_path.exists() {
+        let has_creating_sentinel = fs::symlink_metadata(profile_path.join(".creating"))
+            .is_ok_and(|m| m.file_type().is_file());
+        if profile_path.exists() && !has_creating_sentinel {
             return Err(Error::ProfileAlreadyExists(
                 "A profile with these secrets already exists (folder collision).".to_string(),
             ));
@@ -259,19 +301,28 @@ impl AppService {
         let (mut wallet, identity) = Wallet::new_from_mnemonic(
             mnemonic,
             passphrase,
-            user_prefix,
             language,
             local_instance_id.clone(),
             retain_mnemonic,
         )?;
 
-        let mut storage = FileStorage::new(profile_path.clone());
-        let mut create_guard = crate::storage::WalletLockGuard::new(&storage)?;
+        let staging_path = self.base_storage_path.join(format!(
+            ".{}.create_tmp.{}",
+            folder_name,
+            uuid::Uuid::new_v4().simple()
+        ));
+        crate::storage::file_storage::create_dir_all_restricted(&staging_path)?;
+        let mut storage = FileStorage::new(staging_path.clone());
 
-        let persist_res = (|| -> Result<(), Error> {
+        let persist_res = (|| -> Result<FileStorage, Error> {
+            storage.write_atomic(".creating", b"creating")?;
             wallet.save(&mut storage, &identity, &AuthMethod::Password(password))?;
 
-            // --- WALLET SEAL: Create initial seal (Epoch 0) ---
+            // --- WALLET SEAL: Create initial seal (Epoch 0 for Fresh, Epoch 1 for SeedOnlyRecovery) ---
+            let initial_epoch = match origin {
+                crate::models::seal::ProfileCreationOrigin::Fresh => 0,
+                crate::models::seal::ProfileCreationOrigin::SeedOnlyRecovery => 1,
+            };
             let merkle_root =
                 crate::models::seal::calculate_voucher_merkle_root(&wallet.voucher_store.vouchers);
             let own_fp_hash = crate::storage::seal_service::SealService::calculate_state_hash(
@@ -279,23 +330,34 @@ impl AppService {
             )?;
             let genesis_hash =
                 crate::storage::seal_service::SealService::calculate_comprehensive_state_hash(
-                    0,
+                    initial_epoch,
                     0,
                     &merkle_root,
                     &own_fp_hash,
                 );
-            let initial_seal = WalletSeal::create_initial(
-                &identity.user_id,
-                &identity,
-                &genesis_hash,
-                &local_instance_id,
-            )?;
+            let initial_seal = match origin {
+                crate::models::seal::ProfileCreationOrigin::Fresh => WalletSeal::create_initial(
+                    &identity.user_id,
+                    &identity,
+                    &genesis_hash,
+                    &local_instance_id,
+                )?,
+                crate::models::seal::ProfileCreationOrigin::SeedOnlyRecovery => {
+                    WalletSeal::create_seed_recovery_initial(
+                        &identity.user_id,
+                        &identity,
+                        &genesis_hash,
+                        &local_instance_id,
+                    )?
+                }
+            };
 
             let seal_record = LocalSealRecord {
                 seal: initial_seal.clone(),
                 sync_status: SyncStatus::PendingUpload,
                 lock_reason: None,
                 recent_seals: vec![initial_seal],
+                pinned_backup_hashes: Vec::new(),
             };
             storage.save_seal(&AuthMethod::Password(password), &seal_record)?;
             let initial_hashes = storage.get_all_item_hashes()?;
@@ -305,9 +367,10 @@ impl AppService {
                 initial_hashes,
             )?;
             storage.save_integrity(&initial_integrity)?;
+            storage.sync_directory(&staging_path)?;
             // --- WALLET SEAL END ---
 
-            // Add the new profile to the index file under the profiles index lock.
+            // Atomically promote staging folder & commit profiles.json under index lock.
             self.with_profiles_index_lock(|| {
                 let mut current_profiles = self.list_profiles()?;
                 if current_profiles
@@ -319,6 +382,27 @@ impl AppService {
                         profile_name
                     )));
                 }
+                if profile_path.exists() {
+                    let can_cleanup_orphan = !current_profiles
+                        .iter()
+                        .any(|p| p.folder_name == folder_name)
+                        && fs::symlink_metadata(profile_path.join(".creating"))
+                            .is_ok_and(|m| m.file_type().is_file());
+                    if can_cleanup_orphan {
+                        fs::remove_dir_all(&profile_path)?;
+                    } else {
+                        return Err(Error::ProfileAlreadyExists(
+                            "A profile with these secrets already exists (folder collision)."
+                                .to_string(),
+                        ));
+                    }
+                }
+
+                fs::rename(&staging_path, &profile_path)?;
+                let committed_storage = FileStorage::new(profile_path.clone());
+                committed_storage.sync_directory(&self.base_storage_path)?;
+                committed_storage.lock()?;
+
                 current_profiles.push(ProfileInfo {
                     profile_name: profile_name.to_string(),
                     folder_name,
@@ -326,32 +410,28 @@ impl AppService {
                 let updated_index = serde_json::to_string_pretty(&current_profiles)?;
                 FileStorage::new(self.base_storage_path.clone())
                     .write_atomic(PROFILES_INDEX_FILE, updated_index.as_bytes())?;
-                Ok(())
-            })?;
 
-            Ok(())
+                committed_storage.remove_durable(".creating")?;
+                Ok(committed_storage)
+            })
         })();
 
-        if let Err(err) = persist_res {
-            drop(create_guard);
-            drop(storage);
-            let _ = fs::remove_dir_all(&profile_path);
-            return Err(err);
-        }
+        let committed_storage = match persist_res {
+            Ok(s) => s,
+            Err(err) => {
+                drop(storage);
+                let _ = fs::remove_dir_all(&staging_path);
+                if fs::symlink_metadata(profile_path.join(".creating"))
+                    .is_ok_and(|m| m.file_type().is_file())
+                {
+                    let _ = fs::remove_dir_all(&profile_path);
+                }
+                return Err(err);
+            }
+        };
 
-        // Acquire lock
-        storage.lock()?;
-        create_guard.keep_session_lock();
-        storage.adopt_session_lock();
-        drop(create_guard);
-
-        self.install_unlocked_state(AppState::Unlocked {
-            storage,
-            wallet,
-            identity,
-            session_cache: None,
-            base_access_mode: AccessMode::Full,
-        });
+        self.state =
+            AppState::unlocked(committed_storage, wallet, identity, None, AccessMode::Full);
 
         Ok(())
     }
@@ -402,61 +482,30 @@ impl AppService {
 
         // Lock before recovery, authentication gates, or wallet reads.
         let mut login_guard = crate::storage::WalletLockGuard::new(&storage)?;
+        // Recover interrupted wallet transactions (including password-rotation journals)
+        // BEFORE deriving the session key from on-disk `profile.enc`.
+        storage.recover_wallet_transaction(&AuthMethod::Password(password))?;
         let derived_pk = zeroize::Zeroizing::new(
             storage
                 .derive_key_for_session(password)
                 .map_err(|e| Error::Crypto(format!("Login failed (check password): {}", e)))?,
         );
         let auth = AuthMethod::SessionKey(*derived_pk);
-        storage.recover_wallet_transaction(&auth)?;
 
         let (mut wallet, identity) = Wallet::load(&storage, &auth, local_instance_id.clone())
             .map_err(|e| Error::Crypto(format!("Login failed (check password): {}", e)))?;
 
-        // --- WALLET SEAL: Load seal and verify RAW state hash ---
-        Self::verify_seal_on_login_with_auth(&storage, &auth, &local_instance_id)?;
+        // --- WALLET SEAL: Load seal and verify RAW state hash & loaded wallet state ---
+        Self::verify_seal_on_login_with_auth(&storage, &auth, &local_instance_id, &wallet)?;
         // --- WALLET SEAL: Pre-Check END ---
 
-        // --- EVENT FLUSH ---
-        if !wallet.pending_events.is_empty() {
-            Self::persist_lifecycle_wallet_and_seal(&mut storage, &mut wallet, &identity, &auth)?;
-        }
-
-        if cleanup_on_login {
-            // Before cleaning up, verify integrity fail-closed.
-            let is_valid = match (
-                storage.load_integrity(),
-                storage.load_seal(&auth),
-                storage.get_all_item_hashes(),
-            ) {
-                (Ok(Some(ir)), Ok(Some(ref s)), Ok(hashes)) => matches!(
-                    ir.verify(&s.seal, hashes, &identity.user_id),
-                    Ok(crate::models::storage_integrity::IntegrityReport::Valid)
-                ),
-                _ => false,
-            };
-
-            if is_valid {
-                let report =
-                    wallet.run_storage_cleanup(None, super::DEFAULT_ARCHIVE_GRACE_PERIOD_YEARS)?;
-
-                if report.expired_fingerprints_removed > 0
-                    || report.limit_based_fingerprints_removed > 0
-                    || report.archived_items_removed > 0
-                {
-                    Self::persist_lifecycle_wallet_and_seal(
-                        &mut storage,
-                        &mut wallet,
-                        &identity,
-                        &auth,
-                    )?;
-                }
-            } else {
-                eprintln!(
-                    "Skipping storage cleanup during login because integrity is compromised."
-                );
-            }
-        }
+        Self::flush_pending_events_and_cleanup_if_intact(
+            &mut storage,
+            &mut wallet,
+            &identity,
+            &auth,
+            cleanup_on_login,
+        )?;
 
         // Acquire lock
         storage.lock()?;
@@ -464,25 +513,23 @@ impl AppService {
         storage.adopt_session_lock();
         drop(login_guard);
 
-        self.install_unlocked_state(AppState::Unlocked {
-            storage,
-            wallet,
-            identity,
-            session_cache: None,
-            base_access_mode: AccessMode::Full,
-        });
+        self.state = AppState::unlocked(storage, wallet, identity, None, AccessMode::Full);
 
         Ok(())
     }
 
-    /// Recovers a wallet using the mnemonic phrase and sets a new password, clearing any lock reason
-    /// and advancing the seal epoch.
+    /// Recovers a wallet using the mnemonic phrase and sets a new password, lifting `ForkDetected`
+    /// (or recovering a missing/unlocked seal) and advancing the seal epoch.
+    /// Hard-locks (`SupersededByHandover`, `ConcurrentCloneDetected`) fail closed and require
+    /// backup restore / full seed recovery.
     ///
     /// # Arguments
     /// * `folder_name` - The anonymous folder name of the profile to recover.
     /// * `mnemonic` - The mnemonic phrase for wallet recovery.
     /// * `passphrase` - Optional passphrase used during creation.
     /// * `new_password` - The new password with which to encrypt the wallet.
+    /// * `expected_user_id` - Optional canonical user ID verifying the recovered profile identity.
+    #[allow(clippy::too_many_arguments)]
     pub fn recover_wallet_and_set_new_password(
         &mut self,
         folder_name: &str,
@@ -491,15 +538,16 @@ impl AppService {
         new_password: &str,
         language: MnemonicLanguage,
         local_instance_id: String,
+        expected_user_id: Option<&str>,
     ) -> Result<(), Error> {
-        self.recover_wallet_and_set_new_password_inner(
+        let recovery_auth = AuthMethod::Mnemonic(mnemonic, passphrase, language);
+        self.recover_wallet_and_set_new_password_with_auth_inner(
             folder_name,
-            mnemonic,
-            passphrase,
+            &recovery_auth,
             new_password,
-            language,
             local_instance_id,
             false,
+            expected_user_id,
         )
         .map(|_| ())
     }
@@ -510,6 +558,7 @@ impl AppService {
     ///
     /// Returns `Ok(Some(lock_reason))` if a pre-existing seal lock was preserved on disk, or
     /// `Ok(None)` if no lock existed (in which case the profile is recovered and unlocked).
+    #[allow(clippy::too_many_arguments)]
     pub fn reset_local_password_with_mnemonic(
         &mut self,
         folder_name: &str,
@@ -518,28 +567,28 @@ impl AppService {
         new_password: &str,
         language: MnemonicLanguage,
         local_instance_id: String,
+        expected_user_id: Option<&str>,
     ) -> Result<Option<crate::models::seal::SealLockReason>, Error> {
-        self.recover_wallet_and_set_new_password_inner(
+        let recovery_auth = AuthMethod::Mnemonic(mnemonic, passphrase, language);
+        self.recover_wallet_and_set_new_password_with_auth_inner(
             folder_name,
-            mnemonic,
-            passphrase,
+            &recovery_auth,
             new_password,
-            language,
             local_instance_id,
             true,
+            expected_user_id,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn recover_wallet_and_set_new_password_inner(
+    pub(super) fn recover_wallet_and_set_new_password_with_auth_inner(
         &mut self,
         folder_name: &str,
-        mnemonic: &str,
-        passphrase: Option<&str>,
+        auth_method: &AuthMethod<'_>,
         new_password: &str,
-        language: MnemonicLanguage,
         local_instance_id: String,
         preserve_lock_reason: bool,
+        expected_user_id: Option<&str>,
     ) -> Result<Option<crate::models::seal::SealLockReason>, Error> {
         Self::validate_profile_folder_name(folder_name)?;
         let profile_path = self.base_storage_path.join(folder_name);
@@ -555,48 +604,180 @@ impl AppService {
         let mut storage = FileStorage::new(profile_path);
 
         let mut recovery_guard = crate::storage::WalletLockGuard::new(&storage)?;
-        let recovery_auth = AuthMethod::Mnemonic(mnemonic, passphrase, language);
-        storage.recover_wallet_transaction(&recovery_auth)?;
+        storage.recover_wallet_transaction(auth_method)?;
 
-        // 1. Load the wallet with the mnemonic phrase (opens the "second lock").
-        let auth_method = AuthMethod::Mnemonic(mnemonic, passphrase, language);
-        let (mut wallet, identity) =
-            Wallet::load(&storage, &auth_method, local_instance_id.clone()).map_err(|e| {
+        // 1. Load the wallet with the recovery credential (opens the "second lock").
+        let (mut wallet, identity) = Wallet::load(&storage, auth_method, local_instance_id.clone())
+            .map_err(|e| {
                 Error::Crypto(format!(
                     "Recovery failed (check mnemonic phrase and passphrase): {}",
                     e
                 ))
             })?;
 
-        // 2. Load any pre-existing seal fail-closed BEFORE mutating password/profile so a corrupt
-        // or tampered seal.enc cannot silently reset the epoch counter or drop a seal lock.
-        let existing_seal = storage.load_seal(&auth_method)?;
+        if let Some(exp) = expected_user_id
+            && identity.user_id != exp
+        {
+            return Err(Error::ValidationFailed(
+                "Target profile identity does not match recovery user ID".to_string(),
+            ));
+        }
+
+        // 2. Load the pre-existing seal and integrity record fail-closed BEFORE mutating disk state.
+        let existing_record = storage
+            .load_seal(auth_method)?
+            .ok_or(Error::App(crate::error::AppError::MissingLocalSeal))?;
+
+        if preserve_lock_reason {
+            match existing_record.seal.verify_integrity(
+                &identity.user_id,
+                &identity.user_id,
+                &local_instance_id,
+            )? {
+                crate::models::seal::SealValidationResult::Valid => {}
+                crate::models::seal::SealValidationResult::DeviceMismatch { expected, actual } => {
+                    return Err(Error::App(crate::error::AppError::DeviceMismatch {
+                        message: format!(
+                            "Device Mismatch: wallet is bound to '{}', cannot reset local password from '{}'.",
+                            expected, actual
+                        ),
+                    }));
+                }
+                other => {
+                    return Err(Error::App(crate::error::AppError::SealIntegrityFailed {
+                        details: format!("{:?}", other),
+                    }));
+                }
+            }
+            Self::verify_raw_state_matches_seal(&storage, auth_method, &existing_record.seal)?;
+            if !wallet.needs_lifecycle_persist {
+                crate::storage::seal_service::SealService::verify_state_matches_seal(
+                    &storage,
+                    auth_method,
+                    &wallet,
+                )?;
+            }
+            super::orchestrator::verify_storage_integrity_for_storage(
+                &storage,
+                Some(&existing_record.seal),
+                &identity.user_id,
+            )?;
+        } else {
+            if let Some(reason) = &existing_record.lock_reason
+                && !matches!(reason, crate::models::seal::SealLockReason::ForkDetected)
+            {
+                return Err(reason.to_error());
+            }
+            match existing_record.seal.verify_integrity(
+                &identity.user_id,
+                &identity.user_id,
+                &existing_record.seal.payload.instance_id,
+            )? {
+                crate::models::seal::SealValidationResult::Valid => {}
+                other => {
+                    return Err(Error::App(crate::error::AppError::SealIntegrityFailed {
+                        details: format!("{:?}", other),
+                    }));
+                }
+            }
+            super::orchestrator::verify_storage_integrity_for_storage(
+                &storage,
+                Some(&existing_record.seal),
+                &identity.user_id,
+            )?;
+            let _ = wallet.prepare_for_recovery_restore();
+        }
+
         let preserved_lock_reason = if preserve_lock_reason {
-            existing_seal.as_ref().and_then(|r| r.lock_reason.clone())
+            existing_record.lock_reason.clone()
         } else {
             None
         };
+        let is_locked_reset = preserve_lock_reason && existing_record.is_locked();
 
-        // 3. Wrap multi-file password reset, seal update, and integrity update in an
-        // undo-journaled WalletTransaction.
+        // 3. Wrap conditional wallet save, password reset, seal update, and integrity update in a
+        // scoped undo-journaled WalletTransaction.
         let initial_gen = storage.read_generation()?;
-        let tx = storage.begin_wallet_transaction(&auth_method)?;
+        let needs_wallet_save = !preserve_lock_reason
+            || (!is_locked_reset
+                && (!wallet.pending_events.is_empty() || wallet.needs_lifecycle_persist));
+        let scope = if needs_wallet_save {
+            let event_months: std::collections::BTreeSet<String> = wallet
+                .pending_events
+                .iter()
+                .map(|ev| ev.timestamp.format("%Y_%m").to_string())
+                .collect();
+            crate::storage::wallet_transaction::TransactionScope::FullWallet {
+                event_months,
+                companion_writes: Vec::new(),
+                companion_deletes: Vec::new(),
+            }
+        } else {
+            crate::storage::wallet_transaction::TransactionScope::CompanionOnly {
+                writes: Vec::new(),
+                deletes: Vec::new(),
+            }
+        };
+        let budget = crate::storage::wallet_transaction::BudgetMode::Recovery;
+        let tx = storage.begin_wallet_transaction_scoped(auth_method, &scope, budget)?;
+        let pre_budget = tx.pre_budget_snapshot();
         let recovery_res = (|| -> Result<(), Error> {
-            if !wallet.pending_events.is_empty() {
-                wallet.save(&mut storage, &identity, &auth_method)?;
+            if needs_wallet_save {
+                wallet.save(&mut storage, &identity, auth_method)?;
             }
 
             Wallet::reset_password(&mut storage, &identity, new_password)?;
 
             let auth_for_seal = AuthMethod::Password(new_password);
-            let sealed_record = if preserved_lock_reason.is_some() {
-                // Keep the locked seal, epoch, recent_seals, and lock_reason completely intact,
-                // re-encrypted under the new password within the same atomic transaction.
-                let existing_record = existing_seal
-                    .as_ref()
-                    .expect("preserved_lock_reason implies existing_seal");
-                storage.save_seal(&auth_for_seal, existing_record)?;
+            let sealed_record = if is_locked_reset {
+                // Keep the locked seal, epoch, recent_seals, pinned_backup_hashes, and lock_reason
+                // intact, re-encrypted under the new password within the same atomic transaction.
+                storage.save_seal(&auth_for_seal, &existing_record)?;
                 existing_record.seal.clone()
+            } else if preserve_lock_reason {
+                if needs_wallet_save {
+                    let merkle_root = crate::models::seal::calculate_voucher_merkle_root(
+                        &wallet.voucher_store.vouchers,
+                    );
+                    let own_fp_hash =
+                        crate::storage::seal_service::SealService::calculate_state_hash(
+                            &wallet.own_fingerprints,
+                        )?;
+                    let next_epoch = existing_record.seal.payload.epoch as u64;
+                    let next_nonce = existing_record
+                        .seal
+                        .payload
+                        .tx_nonce
+                        .checked_add(1)
+                        .ok_or_else(|| {
+                            Error::Storage(crate::StorageError::IntegrityViolation(
+                                "Seal tx_nonce overflow during password reset".to_string(),
+                            ))
+                        })?;
+                    let comp_hash =
+                        crate::storage::seal_service::SealService::calculate_comprehensive_state_hash(
+                            next_epoch,
+                            next_nonce,
+                            &merkle_root,
+                            &own_fp_hash,
+                        );
+                    let updated_seal =
+                        existing_record
+                            .seal
+                            .update(&identity, &comp_hash, &local_instance_id)?;
+                    let mut new_record = existing_record.clone();
+                    if new_record.recent_seals.is_empty() {
+                        new_record.push_seal(existing_record.seal.clone());
+                    }
+                    new_record.push_seal(updated_seal.clone());
+                    new_record.seal = updated_seal.clone();
+                    new_record.sync_status = SyncStatus::PendingUpload;
+                    storage.save_seal(&auth_for_seal, &new_record)?;
+                    updated_seal
+                } else {
+                    storage.save_seal(&auth_for_seal, &existing_record)?;
+                    existing_record.seal.clone()
+                }
             } else {
                 let merkle_root = crate::models::seal::calculate_voucher_merkle_root(
                     &wallet.voucher_store.vouchers,
@@ -604,9 +785,7 @@ impl AppService {
                 let own_fp_hash = crate::storage::seal_service::SealService::calculate_state_hash(
                     &wallet.own_fingerprints,
                 )?;
-                let next_epoch = existing_seal
-                    .as_ref()
-                    .map_or(1, |r| (r.seal.payload.epoch as u64) + 1);
+                let next_epoch = (existing_record.seal.payload.epoch as u64) + 1;
                 let comp_hash =
                     crate::storage::seal_service::SealService::calculate_comprehensive_state_hash(
                         next_epoch,
@@ -616,28 +795,21 @@ impl AppService {
                     );
 
                 let recovered_seal = WalletSeal::recover_epoch(
-                    existing_seal.as_ref().map(|r| &r.seal),
+                    Some(&existing_record.seal),
                     &identity.user_id,
                     &identity,
                     &comp_hash,
                     &local_instance_id,
                 )?;
-                let mut recent_seals = existing_seal
-                    .as_ref()
-                    .map(|r| r.recent_seals.clone())
-                    .unwrap_or_default();
-
                 let mut new_record = LocalSealRecord {
                     seal: recovered_seal.clone(),
                     sync_status: SyncStatus::PendingUpload,
-                    lock_reason: None, // Explicit recovery lifts any fork/lock reason!
-                    recent_seals: Vec::new(),
+                    lock_reason: None, // Explicit fork recovery lifts ForkDetected.
+                    recent_seals: existing_record.recent_seals.clone(),
+                    pinned_backup_hashes: existing_record.pinned_backup_hashes.clone(),
                 };
-                new_record.recent_seals = std::mem::take(&mut recent_seals);
-                if new_record.recent_seals.is_empty()
-                    && let Some(prev) = existing_seal.as_ref()
-                {
-                    new_record.push_seal(prev.seal.clone());
+                if new_record.recent_seals.is_empty() {
+                    new_record.push_seal(existing_record.seal.clone());
                 }
                 new_record.push_seal(recovered_seal.clone());
                 storage.save_seal(&auth_for_seal, &new_record)?;
@@ -654,6 +826,7 @@ impl AppService {
                 let new_gen = storage.advance_generation(initial_gen)?;
                 wallet.loaded_generation = new_gen;
             }
+            storage.verify_scope_snapshot_budget(&scope, budget, pre_budget)?;
             tx.commit(&storage)?;
             Ok(())
         })();
@@ -676,13 +849,7 @@ impl AppService {
         storage.adopt_session_lock();
         drop(recovery_guard);
 
-        self.install_unlocked_state(AppState::Unlocked {
-            storage,
-            wallet,
-            identity,
-            session_cache: None,
-            base_access_mode: AccessMode::Full,
-        });
+        self.state = AppState::unlocked(storage, wallet, identity, None, AccessMode::Full);
 
         Ok(None)
     }
@@ -772,9 +939,6 @@ impl AppService {
                     &identity.user_id,
                 )?;
                 let granted_mode = AccessMode::from(scope);
-                if *base_access_mode != AccessMode::Full {
-                    identity.clear_mnemonic_cache();
-                }
                 if duration_seconds == 0 {
                     *session_cache = None;
                 } else {
@@ -929,62 +1093,25 @@ impl AppService {
         let (mut wallet, identity) = Wallet::load(&storage, &auth, local_instance_id.clone())
             .map_err(|e| Error::Crypto(format!("Secondary login failed: {}", e)))?;
 
-        Self::verify_seal_on_login_with_auth(&storage, &auth, &local_instance_id)?;
+        Self::verify_seal_on_login_with_auth(&storage, &auth, &local_instance_id, &wallet)?;
 
         let scope = storage.load_secondary_scope(&auth, &identity.user_id)?;
         let granted_mode = AccessMode::from(scope);
 
-        if !wallet.pending_events.is_empty() {
-            Self::persist_lifecycle_wallet_and_seal(&mut storage, &mut wallet, &identity, &auth)?;
-        }
-
-        if cleanup_on_login {
-            let is_valid = match (
-                storage.load_integrity(),
-                storage.load_seal(&auth),
-                storage.get_all_item_hashes(),
-            ) {
-                (Ok(Some(ir)), Ok(Some(ref s)), Ok(hashes)) => matches!(
-                    ir.verify(&s.seal, hashes, &identity.user_id),
-                    Ok(crate::models::storage_integrity::IntegrityReport::Valid)
-                ),
-                _ => false,
-            };
-
-            if is_valid {
-                let report =
-                    wallet.run_storage_cleanup(None, super::DEFAULT_ARCHIVE_GRACE_PERIOD_YEARS)?;
-
-                if report.expired_fingerprints_removed > 0
-                    || report.limit_based_fingerprints_removed > 0
-                    || report.archived_items_removed > 0
-                {
-                    Self::persist_lifecycle_wallet_and_seal(
-                        &mut storage,
-                        &mut wallet,
-                        &identity,
-                        &auth,
-                    )?;
-                }
-            } else {
-                eprintln!(
-                    "Skipping storage cleanup during secondary login because integrity is compromised."
-                );
-            }
-        }
+        Self::flush_pending_events_and_cleanup_if_intact(
+            &mut storage,
+            &mut wallet,
+            &identity,
+            &auth,
+            cleanup_on_login,
+        )?;
 
         storage.lock()?;
         login_guard.keep_session_lock();
         storage.adopt_session_lock();
         drop(login_guard);
 
-        self.install_unlocked_state(AppState::Unlocked {
-            storage,
-            wallet,
-            identity,
-            session_cache: None,
-            base_access_mode: granted_mode,
-        });
+        self.state = AppState::unlocked(storage, wallet, identity, None, granted_mode);
 
         Ok(granted_mode)
     }
@@ -1003,15 +1130,10 @@ impl AppService {
         match &mut self.state {
             AppState::Unlocked {
                 storage,
-                identity,
                 session_cache,
-                base_access_mode,
                 ..
             } => {
                 storage.verify_password(master_password)?;
-                if *base_access_mode != AccessMode::Full {
-                    identity.clear_mnemonic_cache();
-                }
 
                 if duration_seconds > 0 {
                     let session_key = storage.derive_key_for_session(master_password)?;
@@ -1036,17 +1158,8 @@ impl AppService {
     /// `AppService` remains `Unlocked` (read access works), demotes any temporary `Full` step-up back to
     /// `base_access_mode`, and clears any cached mnemonic entropy on secondary sessions.
     pub fn lock_session(&mut self) {
-        if let AppState::Unlocked {
-            session_cache,
-            identity,
-            base_access_mode,
-            ..
-        } = &mut self.state
-        {
+        if let AppState::Unlocked { session_cache, .. } = &mut self.state {
             *session_cache = None;
-            if *base_access_mode != AccessMode::Full {
-                identity.clear_mnemonic_cache();
-            }
         }
     }
 
@@ -1058,22 +1171,13 @@ impl AppService {
     /// * `Ok(())` - If the session was active and was successfully extended.
     /// * `Err(...)` - If the session was already expired (will be locked), no session is active, or wallet is locked.
     pub fn refresh_session_activity(&mut self) -> Result<(), Error> {
-        if let AppState::Unlocked {
-            session_cache,
-            identity,
-            base_access_mode,
-            ..
-        } = &mut self.state
-        {
+        if let AppState::Unlocked { session_cache, .. } = &mut self.state {
             // Check if a session exists at all
             if let Some(cache) = session_cache {
                 // BUGFIX: Validate if the session is physically expired
                 if cache.is_expired() {
-                    // Session expired: Clear cache, wipe any secondary mnemonic cache, and return error
+                    // Session expired: Clear cache and return error
                     *session_cache = None;
-                    if *base_access_mode != AccessMode::Full {
-                        identity.clear_mnemonic_cache();
-                    }
                     return Err(Error::SessionExpired("Session expired.".to_string()));
                 } else {
                     // Session valid: Renew timer.
@@ -1138,13 +1242,43 @@ impl AppService {
             }
         }
         Self::verify_raw_state_matches_seal(&storage, &auth, &old_record.seal)?;
+        if !wallet.needs_lifecycle_persist {
+            crate::storage::seal_service::SealService::verify_state_matches_seal(
+                &storage, &auth, &wallet,
+            )?;
+        }
+        super::orchestrator::verify_storage_integrity_for_storage(
+            &storage,
+            Some(&old_record.seal),
+            &identity.user_id,
+        )?;
 
-        // 2. Wrap conditional pending_events flush, handover seal, and integrity update in an
+        // 2. Wrap conditional pending_events flush, handover seal, and integrity update in a scoped
         // undo-journaled WalletTransaction.
         let initial_gen = storage.read_generation()?;
-        let tx = storage.begin_wallet_transaction(&auth)?;
+        let needs_wallet_save = !wallet.pending_events.is_empty() || wallet.needs_lifecycle_persist;
+        let scope = if needs_wallet_save {
+            let event_months: std::collections::BTreeSet<String> = wallet
+                .pending_events
+                .iter()
+                .map(|ev| ev.timestamp.format("%Y_%m").to_string())
+                .collect();
+            crate::storage::wallet_transaction::TransactionScope::FullWallet {
+                event_months,
+                companion_writes: Vec::new(),
+                companion_deletes: Vec::new(),
+            }
+        } else {
+            crate::storage::wallet_transaction::TransactionScope::CompanionOnly {
+                writes: Vec::new(),
+                deletes: Vec::new(),
+            }
+        };
+        let budget = crate::storage::wallet_transaction::BudgetMode::Recovery;
+        let tx = storage.begin_wallet_transaction_scoped(&auth, &scope, budget)?;
+        let pre_budget = tx.pre_budget_snapshot();
         let handover_res = (|| -> Result<(), Error> {
-            if !wallet.pending_events.is_empty() {
+            if needs_wallet_save {
                 wallet.save(&mut storage, &identity, &auth)?;
             }
 
@@ -1155,6 +1289,7 @@ impl AppService {
                 sync_status: SyncStatus::PendingUpload,
                 lock_reason: None,
                 recent_seals: old_record.recent_seals.clone(),
+                pinned_backup_hashes: old_record.pinned_backup_hashes.clone(),
             };
             if new_record.recent_seals.is_empty() {
                 new_record.push_seal(old_record.seal.clone());
@@ -1173,6 +1308,7 @@ impl AppService {
                 let new_gen = storage.advance_generation(initial_gen)?;
                 wallet.loaded_generation = new_gen;
             }
+            storage.verify_scope_snapshot_budget(&scope, budget, pre_budget)?;
             tx.commit(&storage)?;
             Ok(())
         })();
@@ -1189,13 +1325,7 @@ impl AppService {
         storage.adopt_session_lock();
         drop(handover_guard);
 
-        self.install_unlocked_state(AppState::Unlocked {
-            storage,
-            wallet,
-            identity,
-            session_cache: None,
-            base_access_mode: AccessMode::Full,
-        });
+        self.state = AppState::unlocked(storage, wallet, identity, None, AccessMode::Full);
 
         Ok(())
     }
@@ -1741,11 +1871,11 @@ mod tests {
                 "Bob",
                 &ACTORS.bob.mnemonic,
                 None,
-                Some("bo"),
                 "pw456",
                 MnemonicLanguage::English,
                 "test-id".to_string(),
                 true,
+                crate::ProfileCreationOrigin::Fresh,
             )
             .unwrap();
         drop(bob_app);
@@ -1832,11 +1962,11 @@ mod tests {
                 "Beta",
                 &ACTORS.bob.mnemonic,
                 None,
-                Some("bo"),
                 "pw456",
                 MnemonicLanguage::English,
                 "test-id".to_string(),
                 true,
+                crate::ProfileCreationOrigin::Fresh,
             )
             .unwrap();
 
@@ -1890,5 +2020,72 @@ mod tests {
                 .iter()
                 .any(|p| p.folder_name == folder_b && p.profile_name == "Beta-9")
         );
+    }
+
+    #[test]
+    fn test_derive_folder_name_canonicalizes_mnemonic_whitespace() {
+        let dir = tempdir().unwrap();
+        let mut app = AppService::new(dir.path()).unwrap();
+        let canonical = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        let spaced = "  abandon   abandon\tabandon\nabandon abandon abandon abandon abandon abandon abandon abandon about  ";
+
+        app.create_profile(
+            "NormOne",
+            canonical,
+            None,
+            "pw123",
+            MnemonicLanguage::English,
+            "dev-1".to_string(),
+            false,
+            crate::ProfileCreationOrigin::Fresh,
+        )
+        .unwrap();
+        app.logout();
+
+        let err = app
+            .create_profile(
+                "NormTwo",
+                spaced,
+                None,
+                "pw123",
+                MnemonicLanguage::English,
+                "dev-1".to_string(),
+                false,
+                crate::ProfileCreationOrigin::Fresh,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::ProfileAlreadyExists(ref m) if m.contains("folder collision")),
+            "whitespace-equivalent mnemonic must map to same folder and fail with folder collision, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_create_profile_recovers_from_abandoned_creating_sentinel() {
+        let dir = tempdir().unwrap();
+        let mut app = AppService::new(dir.path()).unwrap();
+        let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        let folder = AppService::derive_folder_name(mnemonic, None);
+        let orphan_dir = dir.path().join(&folder);
+        fs::create_dir_all(&orphan_dir).unwrap();
+        fs::write(orphan_dir.join("profile.enc"), b"partial").unwrap();
+        fs::write(orphan_dir.join(".creating"), b"").unwrap();
+
+        app.create_profile(
+            "RecoveredCreate",
+            mnemonic,
+            None,
+            "pw123",
+            MnemonicLanguage::English,
+            "dev-1".to_string(),
+            false,
+            crate::ProfileCreationOrigin::Fresh,
+        )
+        .expect("create_profile must clean up abandoned .creating staging remnant");
+        assert!(
+            !orphan_dir.join(".creating").exists(),
+            ".creating sentinel must be removed once profile is committed"
+        );
+        assert_eq!(app.list_profiles().unwrap().len(), 1);
     }
 }

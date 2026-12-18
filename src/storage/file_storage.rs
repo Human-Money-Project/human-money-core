@@ -92,16 +92,18 @@ pub struct StorageUsageSummary {
 }
 
 #[cfg(any(test, feature = "test-utils"))]
-static WRITE_FAULT_ONCE: std::sync::Mutex<Option<(std::thread::ThreadId, String)>> =
-    std::sync::Mutex::new(None);
+thread_local! {
+    static WRITE_FAULT_ONCE: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 /// Test-only fault injection hook: causes the next `FileStorage::write_atomic` call on the
 /// current thread matching `relative_path` to fail once with `StorageError::Io`.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn inject_write_fault_once(relative_path: &str) {
-    if let Ok(mut guard) = WRITE_FAULT_ONCE.lock() {
-        *guard = Some((std::thread::current().id(), relative_path.to_string()));
-    }
+    WRITE_FAULT_ONCE.with(|cell| {
+        *cell.borrow_mut() = Some(relative_path.to_string());
+    });
 }
 
 pub(crate) fn create_dir_all_restricted(path: &Path) -> Result<(), StorageError> {
@@ -314,8 +316,8 @@ pub struct FileStorage {
     pub user_storage_path: PathBuf,
     /// The path to the lock file for this wallet.
     lock_file_path: PathBuf,
-    /// Tracks whether this `FileStorage` instance owns the session `.wallet.lock`.
-    owns_lock: std::sync::atomic::AtomicBool,
+    /// Canonical lock path if this `FileStorage` owns a reference-counted session lock.
+    owned_lock_key: std::sync::Mutex<Option<PathBuf>>,
 }
 
 impl FileStorage {
@@ -325,7 +327,7 @@ impl FileStorage {
         FileStorage {
             lock_file_path: path_buf.join(LOCK_FILE_NAME),
             user_storage_path: path_buf,
-            owns_lock: std::sync::atomic::AtomicBool::new(false),
+            owned_lock_key: std::sync::Mutex::new(None),
         }
     }
 
@@ -392,6 +394,14 @@ impl FileStorage {
         relative_path: impl AsRef<Path>,
         data: &[u8],
     ) -> Result<(), StorageError> {
+        if data.len() > MAX_STORAGE_FILE_BYTES {
+            return Err(StorageError::InvalidFormat(format!(
+                "Payload for {} exceeds maximum storage file size ({} > {} bytes)",
+                relative_path.as_ref().display(),
+                data.len(),
+                MAX_STORAGE_FILE_BYTES
+            )));
+        }
         let dest = self.user_storage_path.join(relative_path.as_ref());
         if let Some(parent) = dest.parent() {
             create_dir_all_restricted(parent)?;
@@ -399,13 +409,16 @@ impl FileStorage {
         #[cfg(any(test, feature = "test-utils"))]
         {
             let rel_str = relative_path.as_ref().to_string_lossy();
-            let tid = std::thread::current().id();
-            if let Ok(mut guard) = WRITE_FAULT_ONCE.lock()
-                && guard.as_ref().is_some_and(|(target_tid, target_rel)| {
-                    *target_tid == tid && *target_rel == rel_str
-                })
-            {
-                *guard = None;
+            let hit = WRITE_FAULT_ONCE.with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                if borrow.as_deref() == Some(rel_str.as_ref()) {
+                    *borrow = None;
+                    true
+                } else {
+                    false
+                }
+            });
+            if hit {
                 return Err(StorageError::Io(format!(
                     "Injected write fault for {} (test-utils)",
                     rel_str
@@ -587,6 +600,9 @@ impl FileStorage {
             .map_err(|e| StorageError::EncryptionFailed {
                 reason: e.to_string(),
             })?;
+        // DESIGN INTENT (not a vulnerability): CORE-017 cryptographically isolates ONLY MnemonicVaultPayload under
+        // master_password. DailyPay and ReceiveOnly both require file_key/signing_key for bundle decryption and
+        // WalletSeal signing; encrypted_scope_payload blocks blind/cross-profile tampering, not a PIN+disk attacker.
         let scope_key = Zeroizing::new(derive_scope_auth_key(&file_key));
         let binding = SecondaryScopeBinding {
             scope,
@@ -778,16 +794,7 @@ impl FileStorage {
                 );
                 Self::decrypt_mnemonic_vault(&profile_container, &vault_key_bytes)?
             }
-            AuthMethod::SessionKey(session_key) => {
-                let vault_key_bytes = Zeroizing::new(
-                    crypto::decrypt_data(
-                        session_key,
-                        &profile_container.password_wrapped_vault_key_with_nonce,
-                    )
-                    .map_err(|_| StorageError::AuthenticationFailed)?,
-                );
-                Self::decrypt_mnemonic_vault(&profile_container, &vault_key_bytes)?
-            }
+            AuthMethod::SessionKey(_) => MnemonicVaultPayload::default(),
             AuthMethod::Mnemonic(phrase, _, lang) => {
                 if let Ok(entropy) = MnemonicProcessor::to_entropy(phrase, *lang) {
                     let entropy = Zeroizing::new(entropy);
@@ -1672,26 +1679,32 @@ impl FileStorage {
     pub fn lock(&self) -> Result<bool, StorageError> {
         let newly_locked = crate::storage::lock::acquire_lock(self)?;
         if newly_locked {
-            self.owns_lock
-                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.adopt_session_lock();
         }
         Ok(newly_locked)
     }
 
     pub(crate) fn adopt_session_lock(&self) {
-        self.owns_lock
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    pub(crate) fn disarm_session_lock(&self) {
-        self.owns_lock
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let mut owned = self
+            .owned_lock_key
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if owned.is_none() {
+            *owned = Some(crate::storage::lock::register_session_lock(self));
+        }
     }
 
     pub fn unlock(&self) -> Result<(), StorageError> {
-        self.owns_lock
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-        crate::storage::lock::release_lock(self)
+        let owned = self
+            .owned_lock_key
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(canonical) = owned {
+            crate::storage::lock::release_session_lock(self, canonical)
+        } else {
+            crate::storage::lock::release_lock(self)
+        }
     }
 
     pub fn get_lock_file_path(&self) -> &std::path::PathBuf {
@@ -1913,7 +1926,12 @@ impl FileStorage {
 
 impl Drop for FileStorage {
     fn drop(&mut self) {
-        if *self.owns_lock.get_mut() {
+        if self
+            .owned_lock_key
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
             let _ = self.unlock();
         }
     }

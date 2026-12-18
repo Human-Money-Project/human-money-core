@@ -26,7 +26,6 @@ pub mod forced_double_spend_stealth_vulnerability;
 mod identity_trap_audit;
 mod privacy_evasion;
 pub mod privacy_mode_compliance;
-mod root_account;
 mod standard_validation;
 mod state_and_collaboration;
 mod trap_verification;

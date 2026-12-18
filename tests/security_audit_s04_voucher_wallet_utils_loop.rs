@@ -25,15 +25,15 @@ use human_money_core::models::voucher::{
 use human_money_core::services::bundle_processor::MAX_CONTAINER_BYTES;
 use human_money_core::services::conflict_manager::encrypt_transaction_timestamp;
 use human_money_core::services::crypto::{
-    EphemeralKey, decode_bs58_fixed, derive_stealth_ephemeral_point, derive_stealth_secret_key,
-    ed25519_pk_to_curve_point, ed25519_pub_to_x25519, encode_base64, encrypt_data,
-    generate_ephemeral_x25519_keypair, get_ds_tag, get_hash, perform_diffie_hellman, sign_ed25519,
+    EphemeralKey, decode_bs58_fixed, derive_stealth_output_pair,
+    derive_stealth_secret_and_commitment, ed25519_pub_to_x25519, encode_base64, encrypt_data,
+    generate_ephemeral_x25519_keypair, get_ds_tag, get_hash, perform_diffie_hellman,
 };
 use human_money_core::services::l2_gateway::{
     calculate_l2_payload_hash_raw, derive_anchor_mig_signing_key, derive_challenge_tag_bytes,
     extract_layer2_voucher_id, privacy_guard_commitment,
 };
-use human_money_core::services::trap_manager::{generate_sst_trap, shard_from_witness};
+use human_money_core::services::trap_manager::generate_sst_v5_proof;
 use human_money_core::services::utils::{
     add_iso8601_duration, parse_timestamp_ms, round_up_date, set_mock_time, to_canonical_json,
 };
@@ -45,9 +45,7 @@ use human_money_core::test_utils::{
 use human_money_core::wallet::coin_selection::{rank_vouchers_with_context, score_voucher};
 use human_money_core::wallet::instance::VoucherStatus;
 use human_money_core::wallet::types::{MultiTransferRequest, SourceTransfer};
-use humoco_proto::{
-    AnchorAuthority, NominatedBy, ServerEntry, derive_bucket, derive_slot, encode_quarter,
-};
+use humoco_proto::{AnchorAuthority, NominatedBy, derive_bucket, derive_slot, encode_quarter};
 use rust_decimal_macros::dec;
 use tempfile::tempdir;
 
@@ -75,15 +73,16 @@ fn append_flexible_transfer_hop(
     t_time: String,
 ) -> EphemeralKey {
     let last_tx = voucher.transactions.last().unwrap().clone();
-    let prev_hash = get_hash(to_canonical_json(&last_tx).unwrap());
+    let prev_hash = last_tx.t_id.clone();
     let sender_ephemeral_pub = bs58::encode(sender_eph.verifying_key().to_bytes()).into_string();
 
     let mut recipient_seed = [0u8; 32];
     recipient_seed[0..8].copy_from_slice(&(voucher.transactions.len() as u64).to_le_bytes());
     recipient_seed[8] = 0x5A;
     let recipient_ed_pk = recipient.public_key;
-    let p_eph = derive_stealth_ephemeral_point(&recipient_ed_pk, &recipient_seed).unwrap();
+    let (p_eph, c_eph) = derive_stealth_output_pair(&recipient_ed_pk, &recipient_seed).unwrap();
     let receiver_ephemeral_pub_hash = Some(get_hash(p_eph.compress().as_bytes()));
+    let receiver_commitment_hash = Some(get_hash(c_eph.compress().as_bytes()));
 
     let ds_tag = get_ds_tag(&prev_hash, &sender_ephemeral_pub).unwrap();
     let eph_pub_32 =
@@ -99,45 +98,34 @@ fn append_flexible_transfer_hop(
         amount: amount_str.to_string(),
         sender_remaining_amount: None,
         receiver_ephemeral_pub_hash,
+        receiver_commitment_hash,
         sender_ephemeral_pub: Some(sender_ephemeral_pub.clone()),
         privacy_guard: None,
         trap_data: None,
         layer2_signature: None,
         deletable_at: None,
         change_ephemeral_pub_hash: None,
+        change_commitment_hash: None,
+        genesis_blinding_scalar: None,
+        sender_blinding_scalar: Some(
+            bs58::encode(sender_eph.blinding_scalar().unwrap().to_bytes()).into_string(),
+        ),
         sender_identity_signature: None,
     };
     new_tx.t_id = get_hash(to_canonical_json(&new_tx).unwrap());
 
-    let (_, sst_witness) = generate_sst_trap(
-        &sender.signing_key,
-        &ds_tag,
-        &eph_pub_32,
-        &new_tx.t_id,
-        "",
-        &sender_eph.input_seed().unwrap(),
-    )
-    .unwrap();
-
     let encoded_recipient_seed = bs58::encode(recipient_seed).into_string();
+    let encoded_input_seed = bs58::encode(sender_eph.input_seed().unwrap()).into_string();
     let created_at_ms = parse_timestamp_ms(&t_time).unwrap();
     let payload = RecipientPayload {
         sender_permanent_did: sender.user_id.clone(),
-        target_prefix: recipient.user_id.split(':').next().unwrap().to_string(),
         timestamp: created_at_ms / 1000,
         next_key_seed: encoded_recipient_seed,
-        trap_k_point: Some(sst_witness.k_trap.clone()),
-        dleq_c: Some(sst_witness.dleq_c.clone()),
-        dleq_s: Some(sst_witness.dleq_s.clone()),
-        input_key_seed: Some(sst_witness.input_seed.clone()),
-        trap_r_sig: Some(sst_witness.r_sig.clone()),
-        trap_s_sig: Some(sst_witness.s_sig.clone()),
-        trap_m_r: Some(sst_witness.m_r.clone()),
-        trap_m_s: Some(sst_witness.m_s.clone()),
+        input_key_seed: Some(encoded_input_seed),
     };
     let (epk, esk) = generate_ephemeral_x25519_keypair();
     let rec_x_pk = ed25519_pub_to_x25519(&recipient_ed_pk);
-    let shared = perform_diffie_hellman(esk, &rec_x_pk, &recipient.user_id).unwrap();
+    let shared = perform_diffie_hellman(esk, &rec_x_pk).unwrap();
     let enc = encrypt_data(&shared, to_canonical_json(&payload).unwrap().as_bytes()).unwrap();
     let mut pg = Vec::with_capacity(32 + enc.len());
     pg.extend_from_slice(epk.as_bytes());
@@ -145,13 +133,13 @@ fn append_flexible_transfer_hop(
     new_tx.privacy_guard = Some(encode_base64(&pg));
 
     let guard_hash = privacy_guard_commitment(new_tx.privacy_guard.as_deref());
-    let id_point = ed25519_pk_to_curve_point(&sender.public_key).unwrap();
     new_tx.trap_data = Some(
-        shard_from_witness(
-            &sst_witness,
-            &id_point,
+        generate_sst_v5_proof(
+            &sender.signing_key,
+            &sender_eph.blinding_scalar().unwrap(),
+            &sender_eph.public_point().unwrap(),
+            &sender_eph.commitment_point().unwrap(),
             &ds_tag,
-            &eph_pub_32,
             &new_tx.t_id,
             &guard_hash,
         )
@@ -167,28 +155,36 @@ fn append_flexible_transfer_hop(
         &ds_tag,
         &t_id_32,
         &eph_pub_32,
-        &trap.trap_r,
-        &trap.trap_s,
+        &trap.commitment_c,
+        &trap.trap_p,
+        &trap.sigma_c,
+        &trap.sigma_z_x,
+        &trap.sigma_z_h,
         enc_ts,
         created_at_ms,
         new_tx.deletable_at.as_deref(),
         &guard_hash,
+        voucher.non_redeemable_test_voucher,
     );
     new_tx.layer2_signature =
         Some(bs58::encode(sender_eph.sign(&payload_hash).to_bytes()).into_string());
-    new_tx.sender_identity_signature =
-        Some(bs58::encode(sign_ed25519(&sender.signing_key, &t_id_32).to_bytes()).into_string());
+    new_tx.sender_identity_signature = Some(
+        bs58::encode(
+            human_money_core::services::crypto::sign_ed25519_domain(
+                &sender.signing_key,
+                human_money_core::services::crypto::SIG_DOMAIN_TX_SENDER,
+                &t_id_32,
+            )
+            .to_bytes(),
+        )
+        .into_string(),
+    );
 
     voucher.transactions.push(new_tx);
 
-    let (x_eph, p_eph2, vk) =
-        derive_stealth_secret_key(&recipient.signing_key, &recipient_seed).unwrap();
-    EphemeralKey::Stealth {
-        secret_scalar: x_eph,
-        public_point: p_eph2,
-        verifying_key: vk,
-        input_seed: recipient_seed,
-    }
+    let (x_eph, h_eph, p_eph2, c_eph2, _vk) =
+        derive_stealth_secret_and_commitment(&recipient.signing_key, &recipient_seed).unwrap();
+    EphemeralKey::from_stealth_components(*x_eph, *h_eph, p_eph2, c_eph2, recipient_seed).unwrap()
 }
 
 fn build_test_committee(
@@ -200,32 +196,32 @@ fn build_test_committee(
         revision: 1,
         threshold: 2,
         servers: vec![
-            ServerEntry {
-                write_url: "https://s1.example/sync.php".into(),
-                read_url: "https://s1.example/locks".into(),
-                admin_pub: server_keys[0].verifying_key().to_bytes(),
-                lock_pub: server_keys[0].verifying_key().to_bytes(),
-                nominated_by: NominatedBy::Creator,
-            },
-            ServerEntry {
-                write_url: "https://s2.example/sync.php".into(),
-                read_url: "https://s2.example/locks".into(),
-                admin_pub: server_keys[1].verifying_key().to_bytes(),
-                lock_pub: server_keys[1].verifying_key().to_bytes(),
-                nominated_by: NominatedBy::Guarantor(0),
-            },
-            ServerEntry {
-                write_url: "https://s3.example/sync.php".into(),
-                read_url: "https://s3.example/locks".into(),
-                admin_pub: server_keys[2].verifying_key().to_bytes(),
-                lock_pub: server_keys[2].verifying_key().to_bytes(),
-                nominated_by: NominatedBy::Guarantor(0),
-            },
+            human_money_core::test_utils::signed_server_entry(
+                "https://s1.example/sync.php",
+                "https://s1.example/locks",
+                &server_keys[0],
+                server_keys[0].verifying_key().to_bytes(),
+                NominatedBy::Creator,
+            ),
+            human_money_core::test_utils::signed_server_entry(
+                "https://s2.example/sync.php",
+                "https://s2.example/locks",
+                &server_keys[1],
+                server_keys[1].verifying_key().to_bytes(),
+                NominatedBy::Cosigner(0),
+            ),
+            human_money_core::test_utils::signed_server_entry(
+                "https://s3.example/sync.php",
+                "https://s3.example/locks",
+                &server_keys[2],
+                server_keys[2].verifying_key().to_bytes(),
+                NominatedBy::Cosigner(0),
+            ),
         ],
         successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub,
-            guarantor_mig_pubs: vec![SigningKey::from_bytes(&[99; 32]).verifying_key().to_bytes()],
+            cosigner_mig_pubs: vec![SigningKey::from_bytes(&[99; 32]).verifying_key().to_bytes()],
         },
         migration_chain: vec![],
         issued_at_ms: 1_760_000_000_000,
@@ -250,6 +246,7 @@ fn sign_genesis_tickets(
                 retain_until_quarter,
                 issued_at,
                 lock_pub: sk.verifying_key().to_bytes(),
+                bound_root_slot: None,
                 sig: [0; 64],
             };
             ticket.sig = sk.sign(&ticket.digest()).to_bytes();
@@ -423,7 +420,7 @@ fn s04_f2_issuance_firewall_rejects_malformed_option_eq_and_deletable_at_fails_c
     .expect("valid freetaler voucher creation");
 
     // 1. Both IDs carry colons and fail DID parsing (None == None previously returned true).
-    voucher.valid_until = "2020-01-01T00:00:00.000000Z".to_string();
+    voucher.valid_until = "2099-01-01T00:00:00.000000Z".to_string();
     voucher.creator_profile.id = Some("bad:1".to_string());
     let fw_res = voucher.validate_issuance_firewall(standard, "bad:2", &bob.user_id);
     assert!(
@@ -594,13 +591,9 @@ fn s04_f2_mock_time_expired_issuance_auto_selects_redeem() {
         .unwrap()
         .try_into()
         .unwrap();
-    let (bx, bp, bvk) = derive_stealth_secret_key(&bob.signing_key, &bob_seed).unwrap();
-    let bob_eph = EphemeralKey::Stealth {
-        secret_scalar: bx,
-        public_point: bp,
-        verifying_key: bvk,
-        input_seed: bob_seed,
-    };
+    let (bx, bh, bp, bc, _bvk) =
+        derive_stealth_secret_and_commitment(&bob.signing_key, &bob_seed).unwrap();
+    let bob_eph = EphemeralKey::from_stealth_components(*bx, *bh, bp, bc, bob_seed).unwrap();
 
     let vu_dt = chrono::DateTime::parse_from_rfc3339(&v_at_bob.valid_until)
         .unwrap()
@@ -702,7 +695,7 @@ fn setup_endorsed_victim_for_s04_f3(
         )
         .unwrap();
 
-    let sig_data = DetachedSignature::Signature(VoucherSignature {
+    let sig_data = DetachedSignature::new(VoucherSignature {
         voucher_id: phantom.voucher_id.clone(),
         signer_id: third_signer.user_id.clone(),
         role: "guarantor".to_string(),
@@ -823,7 +816,7 @@ fn s04_f3_detached_signature_preserves_endorsed_status_and_rolls_back_duplicate_
     bad_sig.signature_id = bad_sig
         .calculate_signature_id(&phantom.transactions[0].t_id)
         .unwrap();
-    let bad_detached = DetachedSignature::Signature(bad_sig)
+    let bad_detached = DetachedSignature::new(bad_sig)
         .complete_and_sign(
             minter,
             None,
@@ -1207,6 +1200,7 @@ fn s04_f5_same_anchor_qc_scoped_strictly_by_slot() {
                 child_lock,
                 entry_hash: [0x44; 32],
                 retain_until_quarter: retain_q,
+                manifest_revision: 1,
                 write_seq: 1,
                 bucket_head: [0x22; 32],
                 recipient_nonce: [0x51; 32],
@@ -1287,21 +1281,38 @@ fn s04_q5_multi_anchor_bundle_delivers_all_manifests_tickets_sigs_and_qcs() {
     let retain_q = encode_quarter(2035, 4).unwrap();
     let mig_sk_a = derive_anchor_mig_signing_key(alice, b"s04-q5-a").unwrap();
     let mig_sk_b = derive_anchor_mig_signing_key(alice, b"s04-q5-b").unwrap();
-    let (manifest_a, tickets_a, anchor_a) =
+    let (manifest_a, _, anchor_a) =
         build_test_committee(mig_sk_a.verifying_key().to_bytes(), &srv_keys, retain_q);
     let (mut manifest_b, _, _) =
         build_test_committee(mig_sk_b.verifying_key().to_bytes(), &srv_keys, retain_q);
     manifest_b.issued_at_ms += 1000;
     let anchor_b = manifest_b.rev1_anchor_id().unwrap();
-    let tickets_b = sign_genesis_tickets(
-        &srv_keys,
-        anchor_b,
-        retain_q,
-        manifest_b.issued_at_ms / 1000,
-    );
 
     let v_a = create_ft_voucher(alice, "20.00", "P2Y", Some(anchor_a));
     let v_b = create_ft_voucher(alice, "30.00", "P2Y", Some(anchor_b));
+    let sign_bound = |anchor: [u8; 32], v: &Voucher, issued_at: u64| -> Vec<GenesisTicket> {
+        let slot = derive_slot(
+            &anchor,
+            &derive_challenge_tag_bytes(&v.transactions[0]).unwrap(),
+        );
+        srv_keys
+            .iter()
+            .map(|sk| {
+                let mut t = GenesisTicket {
+                    anchor_id: anchor,
+                    retain_until_quarter: retain_q,
+                    issued_at,
+                    lock_pub: sk.verifying_key().to_bytes(),
+                    bound_root_slot: Some(slot),
+                    sig: [0; 64],
+                };
+                t.sig = sk.sign(&t.digest()).to_bytes();
+                t
+            })
+            .collect()
+    };
+    let tickets_a = sign_bound(anchor_a, &v_a, 1_760_000_000);
+    let tickets_b = sign_bound(anchor_b, &v_b, manifest_b.issued_at_ms / 1000);
 
     let mut alice_w = setup_in_memory_wallet(alice);
     alice_w
@@ -1457,7 +1468,7 @@ fn s04_f6_coin_selection_overflow_guard_and_unspendable_exclusion() {
                 successors: vec![],
                 authority: AnchorAuthority {
                     creator_mig_pub: [1; 32],
-                    guarantor_mig_pubs: vec![],
+                    cosigner_mig_pubs: vec![],
                 },
                 migration_chain: vec![],
                 issued_at_ms: 0,
@@ -1475,7 +1486,16 @@ fn s04_f6_coin_selection_overflow_guard_and_unspendable_exclusion() {
 
     // 4. Unresolved Victim double-spend proof must exclude v_victim.
     let mut v_victim = create_ft_voucher(alice, "10.00", "P2Y", None);
+    let victim_eph = bs58::encode([0x42u8; 32]).into_string();
+    v_victim.creation_date = "2025-12-01T00:00:00Z".into();
     v_victim.transactions[0].t_id = "victim-conflicting-tx".into();
+    v_victim.transactions[0].t_time = "2026-01-02T00:00:00Z".into();
+    v_victim.transactions[0].sender_ephemeral_pub = Some(victim_eph.clone());
+    v_victim.transactions[0].trap_data = Some(human_money_core::models::voucher::TrapData {
+        ds_tag: "ds-victim".into(),
+        commitment_c: "c-victim".into(),
+        ..Default::default()
+    });
     wallet.add_voucher_instance("v_victim".into(), v_victim, VoucherStatus::Active);
     wallet.proof_store.proofs.insert(
         "proof-victim".into(),
@@ -1483,17 +1503,37 @@ fn s04_f6_coin_selection_overflow_guard_and_unspendable_exclusion() {
             proof: ProofOfDoubleSpend {
                 proof_id: "proof-victim".into(),
                 offender_id: charlie.user_id.clone(),
-                suspected_identity: None,
                 fork_point_prev_hash: "prev".into(),
-                conflicting_transactions: vec![Transaction {
-                    t_id: "victim-conflicting-tx".into(),
-                    ..Default::default()
-                }],
+                ds_tag: "ds-victim".into(),
+                conflicting_transactions: vec![
+                    Transaction {
+                        t_id: "victim-conflicting-tx".into(),
+                        t_time: "2026-01-02T00:00:00Z".into(),
+                        sender_ephemeral_pub: Some(victim_eph.clone()),
+                        trap_data: Some(human_money_core::models::voucher::TrapData {
+                            ds_tag: "ds-victim".into(),
+                            commitment_c: "c-victim".into(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    Transaction {
+                        t_id: "earlier-winner-tx".into(),
+                        t_time: "2026-01-01T00:00:00Z".into(),
+                        sender_ephemeral_pub: Some(victim_eph),
+                        trap_data: Some(human_money_core::models::voucher::TrapData {
+                            ds_tag: "ds-victim".into(),
+                            commitment_c: "c-victim".into(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                ],
                 fingerprints: vec![],
-                victim_witnesses: vec![],
+                relay_evidence: None,
                 deletable_at: "2099-01-01T00:00:00Z".into(),
                 reporter_id: alice.user_id.clone(),
-                report_timestamp: "2026-01-01T00:00:00Z".into(),
+                report_timestamp: "2026-01-02T00:00:00Z".into(),
                 reporter_signature: "sig".into(),
                 affected_voucher_name: None,
                 voucher_standard_uuid: None,
@@ -1503,6 +1543,7 @@ fn s04_f6_coin_selection_overflow_guard_and_unspendable_exclusion() {
             local_override: false,
             local_note: None,
             conflict_role: ConflictRole::Victim,
+            origin: Default::default(),
         },
     );
 

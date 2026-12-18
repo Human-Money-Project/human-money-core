@@ -14,13 +14,14 @@ use human_money_core::models::profile::PublicProfile;
 use human_money_core::models::seal::calculate_voucher_merkle_root;
 use human_money_core::models::voucher::{NewVoucherData, ValueDefinition, Voucher};
 use human_money_core::services::l2_gateway::{
-    build_hop_lock_entry, evaluate_bundle_checkout, is_l2_success_http_status, sign_root_mig_auth,
+    CheckoutTrustPolicy, build_hop_lock_entry, evaluate_bundle_checkout, is_l2_success_http_status,
+    sign_root_mig_auth,
 };
 use human_money_core::test_utils::{self, ACTORS, REGULAR_TEST_STANDARD};
 use human_money_core::wallet::instance::VoucherStatus;
 use humoco_proto::{
-    AnchorAuthority, AnchorManifest, LockReceipt, LockReceiptKind, NominatedBy, ServerEntry,
-    derive_bucket, derive_slot, encode_quarter,
+    AnchorAuthority, AnchorManifest, LockReceipt, LockReceiptKind, NominatedBy, derive_bucket,
+    derive_slot, encode_quarter,
 };
 
 fn make_manifest() -> (
@@ -39,32 +40,32 @@ fn make_manifest() -> (
         revision: 1,
         threshold: 2,
         servers: vec![
-            ServerEntry {
-                write_url: "https://s1.example/sync.php".into(),
-                read_url: "https://s1.example/locks".into(),
-                admin_pub: s1.verifying_key().to_bytes(),
-                lock_pub: s1.verifying_key().to_bytes(),
-                nominated_by: NominatedBy::Guarantor(0),
-            },
-            ServerEntry {
-                write_url: "https://s2.example/sync.php".into(),
-                read_url: "https://s2.example/locks".into(),
-                admin_pub: s2.verifying_key().to_bytes(),
-                lock_pub: s2.verifying_key().to_bytes(),
-                nominated_by: NominatedBy::Guarantor(0),
-            },
-            ServerEntry {
-                write_url: "https://s3.example/sync.php".into(),
-                read_url: "https://s3.example/locks".into(),
-                admin_pub: s3.verifying_key().to_bytes(),
-                lock_pub: s3.verifying_key().to_bytes(),
-                nominated_by: NominatedBy::Creator,
-            },
+            human_money_core::test_utils::signed_server_entry(
+                "https://s1.example/sync.php",
+                "https://s1.example/locks",
+                &s1,
+                s1.verifying_key().to_bytes(),
+                NominatedBy::Cosigner(0),
+            ),
+            human_money_core::test_utils::signed_server_entry(
+                "https://s2.example/sync.php",
+                "https://s2.example/locks",
+                &s2,
+                s2.verifying_key().to_bytes(),
+                NominatedBy::Cosigner(0),
+            ),
+            human_money_core::test_utils::signed_server_entry(
+                "https://s3.example/sync.php",
+                "https://s3.example/locks",
+                &s3,
+                s3.verifying_key().to_bytes(),
+                NominatedBy::Creator,
+            ),
         ],
         successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub: creator_mig.verifying_key().to_bytes(),
-            guarantor_mig_pubs: vec![g_mig.verifying_key().to_bytes()],
+            cosigner_mig_pubs: vec![g_mig.verifying_key().to_bytes()],
         },
         migration_chain: vec![],
         issued_at_ms: 1_760_000_000_000,
@@ -83,7 +84,7 @@ fn test_gateway_retry_preserves_identical_payload_and_handles_200_and_201() {
 
     let (mut wallet, identity) =
         test_utils::create_test_wallet("retry-seed", "device-retry".into()).unwrap();
-    let v0 = Voucher::create_with_key(
+    let mut v0 = Voucher::create_with_key(
         NewVoucherData {
             creator_profile: PublicProfile {
                 id: Some(identity.user_id.clone()),
@@ -102,6 +103,15 @@ fn test_gateway_retry_preserves_identical_payload_and_handles_200_and_201() {
         &identity.signing_key,
     )
     .unwrap();
+    let gsig = test_utils::create_guarantor_signature_with_time(
+        &v0,
+        &ACTORS.male_guarantor.identity,
+        "Martin",
+        "guarantor",
+        "1",
+        &v0.creation_date,
+    );
+    v0.signatures.push(gsig);
     let local_id =
         human_money_core::wallet::Wallet::calculate_local_instance_id(&v0, &identity.user_id)
             .unwrap();
@@ -153,6 +163,7 @@ fn test_gateway_retry_preserves_identical_payload_and_handles_200_and_201() {
             child_lock: entry1.child_lock,
             entry_hash: eh,
             retain_until_quarter: manifest.retain_until_quarter,
+            manifest_revision: manifest.revision,
             write_seq: 1,
             bucket_head: [0x11; 32],
             recipient_nonce: nonce,
@@ -166,16 +177,21 @@ fn test_gateway_retry_preserves_identical_payload_and_handles_200_and_201() {
         s2.verifying_key().to_bytes(),
         s3.verifying_key().to_bytes(),
     ];
+    let guarantor_ids = [ACTORS.male_guarantor.identity.user_id.clone()];
     let verdict = evaluate_bundle_checkout(
         &spent,
         &manifest,
         &entry1.slot,
         &entry1.child_lock,
+        &eh,
         &nonce,
         &receipts,
-        &ACTORS.bob.identity.user_id,
-        &trusted,
-        &[],
+        CheckoutTrustPolicy {
+            merchant_id: &ACTORS.bob.identity.user_id,
+            base_trusted_keys: &trusted,
+            independently_pinned_creator_keys: &[],
+            trusted_guarantor_ids: &guarantor_ids,
+        },
     );
     match verdict {
         L2ProcessingOutcome::Confirmed {
@@ -205,7 +221,7 @@ fn test_wallet_backup_restore_reconciles_already_spent_voucher_via_status_query(
         .l2_anchor_manifests
         .insert(hex::encode(anchor_id), manifest.clone());
 
-    let v0 = Voucher::create_with_key(
+    let mut v0 = Voucher::create_with_key(
         NewVoucherData {
             creator_profile: PublicProfile {
                 id: Some(identity.user_id.clone()),
@@ -224,6 +240,15 @@ fn test_wallet_backup_restore_reconciles_already_spent_voucher_via_status_query(
         &identity.signing_key,
     )
     .unwrap();
+    let gsig = test_utils::create_guarantor_signature_with_time(
+        &v0,
+        &ACTORS.male_guarantor.identity,
+        "Martin",
+        "guarantor",
+        "1",
+        &v0.creation_date,
+    );
+    v0.signatures.push(gsig);
     let local_id =
         human_money_core::wallet::Wallet::calculate_local_instance_id(&v0, &identity.user_id)
             .unwrap();
@@ -309,7 +334,7 @@ fn test_wallet_prevents_accidental_double_spend_after_status_detects_successor()
 
     let (mut wallet, identity) =
         test_utils::create_test_wallet("safety-seed", "device-local".to_string()).unwrap();
-    let v0 = Voucher::create_with_key(
+    let mut v0 = Voucher::create_with_key(
         NewVoucherData {
             creator_profile: PublicProfile {
                 id: Some(identity.user_id.clone()),
@@ -328,6 +353,15 @@ fn test_wallet_prevents_accidental_double_spend_after_status_detects_successor()
         &identity.signing_key,
     )
     .unwrap();
+    let gsig = test_utils::create_guarantor_signature_with_time(
+        &v0,
+        &ACTORS.male_guarantor.identity,
+        "Martin",
+        "guarantor",
+        "1",
+        &v0.creation_date,
+    );
+    v0.signatures.push(gsig);
     let local_id =
         human_money_core::wallet::Wallet::calculate_local_instance_id(&v0, &identity.user_id)
             .unwrap();
@@ -395,7 +429,7 @@ fn test_wallet_prevents_accidental_double_spend_after_status_detects_successor()
 fn test_incoming_bundle_same_revision_does_not_overwrite_cached_manifest() {
     human_money_core::set_signature_bypass(false);
 
-    let (manifest, _s1, _s2, _s3, _creator_mig) = make_manifest();
+    let (manifest, s1, _s2, _s3, _creator_mig) = make_manifest();
     let anchor_id = manifest.rev1_anchor_id().unwrap();
     let anchor_hex = hex::encode(anchor_id);
     let (std_def, std_hash) = (*REGULAR_TEST_STANDARD).clone();
@@ -436,13 +470,34 @@ fn test_incoming_bundle_same_revision_does_not_overwrite_cached_manifest() {
             .unwrap();
     alice_wallet.add_voucher_instance(local_id.clone(), v0.clone(), VoucherStatus::Active);
 
-    let mut evil_manifest = manifest.clone();
-    evil_manifest.servers[0].read_url = "https://evil-404.example/locks".into();
-    assert_eq!(evil_manifest.rev1_anchor_id().unwrap(), anchor_id);
+    // 1) Unsigned URL tamper fails manifest validation cleanly (#7b)
+    let mut unsigned_tamper = manifest.clone();
+    unsigned_tamper.servers[0].read_url = "https://evil-404.example/locks".into();
+    assert_eq!(
+        unsigned_tamper.rev1_anchor_id(),
+        Err("invalid server locator_sig delegation signature")
+    );
+
+    // 2) Signed older relocation at same revision must NOT downgrade Bob's fresher cached manifest URLs
+    let mut stale_signed_manifest = manifest.clone();
+    let older_ia = manifest.servers[0].locator_issued_at - 10;
+    let s1_lp = s1.verifying_key().to_bytes();
+    let stale_msg = humoco_proto::format_lock_delegate_message(
+        &s1_lp,
+        &s1_lp,
+        &stale_signed_manifest.servers[0].write_url,
+        "https://stale-older.example/locks",
+        older_ia,
+    );
+    stale_signed_manifest.servers[0].read_url = "https://stale-older.example/locks".into();
+    stale_signed_manifest.servers[0].locator_issued_at = older_ia;
+    stale_signed_manifest.servers[0].locator_sig =
+        ed25519_dalek::Signer::sign(&s1, stale_msg.as_bytes()).to_bytes();
+    assert_eq!(stale_signed_manifest.rev1_anchor_id().unwrap(), anchor_id);
     alice_wallet
         .profile
         .l2_anchor_manifests
-        .insert(anchor_hex.clone(), evil_manifest);
+        .insert(anchor_hex.clone(), stale_signed_manifest);
 
     let spent = alice_wallet
         ._execute_single_transfer(

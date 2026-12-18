@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use ed25519_dalek::{Signer, SigningKey};
 use hkdf::Hkdf;
-use human_money_core::error::{AppError, ValidationError, VoucherCoreError, WalletError};
+use human_money_core::error::{AppError, ValidationError, VoucherCoreError};
 use human_money_core::models::layer2_api::{
     AnchorManifest, GenesisTicket, LockReceipt, LockReceiptKind, QuorumCertificate,
     ReceiveL2Evidence,
@@ -19,23 +19,20 @@ use human_money_core::services::bundle_processor::{
 };
 use human_money_core::services::crypto::{
     create_user_id, ed25519_pub_to_x25519, encode_base64, encrypt_data, encrypt_data_with_aad,
-    generate_ed25519_keypair_for_tests, get_hash, sign_ed25519,
-};
-use human_money_core::services::jws_profile_service::{
-    export_profile_as_jws, verify_and_import_jws_profile,
+    generate_ed25519_keypair_for_tests, get_hash,
 };
 use human_money_core::services::utils::to_canonical_json;
 use human_money_core::storage::{AccessMode, SecondaryScope};
 use human_money_core::test_utils::{ACTORS, REGULAR_TEST_STANDARD, setup_service_with_profile};
 use human_money_core::wallet::types::{MultiTransferRequest, SourceTransfer};
 use human_money_core::{Error, MnemonicLanguage};
-use humoco_proto::{AnchorAuthority, NominatedBy, ServerEntry, derive_bucket, encode_quarter};
+use humoco_proto::{AnchorAuthority, NominatedBy, derive_bucket, encode_quarter};
 use sha2::Sha256;
 use tempfile::TempDir;
 
-fn test_identity(seed: &str, prefix: Option<&str>) -> UserIdentity {
+fn test_identity(seed: &str) -> UserIdentity {
     let (public_key, signing_key) = generate_ed25519_keypair_for_tests(Some(seed));
-    let user_id = create_user_id(&public_key, prefix).expect("create user_id");
+    let user_id = create_user_id(&public_key).expect("create user_id");
     UserIdentity {
         user_id,
         signing_key,
@@ -98,15 +95,19 @@ fn build_forged_jwe_with_header(
         c: content_type,
     };
     c.i = get_hash(to_canonical_json(&c).unwrap());
-    let sig = sign_ed25519(&sender.signing_key, c.i.as_bytes());
+    let sig = human_money_core::services::crypto::sign_ed25519_domain(
+        &sender.signing_key,
+        human_money_core::services::crypto::SIG_DOMAIN_CONTAINER,
+        c.i.as_bytes(),
+    );
     c.signature = encode_base64(&sig.to_bytes());
     c
 }
 
 #[test]
 fn s05_f1_container_open_validates_payload_type_jwe_headers_and_plaintext_financial_rejection() {
-    let alice = test_identity("s05-f1-alice", Some("minuto"));
-    let bob = test_identity("s05-f1-bob", Some("minuto"));
+    let alice = test_identity("s05-f1-alice");
+    let bob = test_identity("s05-f1-bob");
 
     // 1. Hand-crafted EncryptionType::None + TransactionBundle must be rejected on open()
     let mut plaintext_bundle = SecureContainer::seal(
@@ -175,8 +176,8 @@ fn s05_f1_container_open_validates_payload_type_jwe_headers_and_plaintext_financ
 
 #[test]
 fn s05_f2_container_signature_integrity_and_bounds_and_debug_redaction() {
-    let alice = test_identity("s05-f2-alice", Some("minuto"));
-    let bob = test_identity("s05-f2-bob", Some("minuto"));
+    let alice = test_identity("s05-f2-alice");
+    let bob = test_identity("s05-f2-bob");
 
     // 1. ContainerConfig::Password Debug redaction
     let cfg = ContainerConfig::Password("super-secret-password-123".to_string());
@@ -260,8 +261,8 @@ fn s05_f2_container_signature_integrity_and_bounds_and_debug_redaction() {
 
 #[test]
 fn s05_f3_bundle_processor_caps_tickets_qcs_and_requires_container_sig_on_non_anonymous_bundle() {
-    let alice = test_identity("s05-f3-alice", Some("minuto"));
-    let bob = test_identity("s05-f3-bob", Some("minuto"));
+    let alice = test_identity("s05-f3-alice");
+    let bob = test_identity("s05-f3-bob");
 
     // 1. Send-side cap: > 5 genesis_tickets rejected
     let dummy_ticket = GenesisTicket {
@@ -269,6 +270,7 @@ fn s05_f3_bundle_processor_caps_tickets_qcs_and_requires_container_sig_on_non_an
         retain_until_quarter: encode_quarter(2035, 1).unwrap(),
         issued_at: 1_760_000_000,
         lock_pub: [2u8; 32],
+        bound_root_slot: None,
         sig: [3u8; 64],
     };
     let err = create_and_encrypt_bundle_with_sync_locks(
@@ -329,82 +331,6 @@ fn s05_f3_bundle_processor_caps_tickets_qcs_and_requires_container_sig_on_non_an
     );
 }
 
-#[test]
-fn s05_f4_jws_profile_bounds_strict_header_and_exact_did_key() {
-    let alice = test_identity("s05-f4-alice", None);
-    let profile = PublicProfile {
-        id: Some(alice.user_id.clone()),
-        first_name: Some("Alice".to_string()),
-        ..Default::default()
-    };
-
-    // Valid roundtrip still works
-    let valid_jws = export_profile_as_jws(&alice.signing_key, &profile).unwrap();
-    verify_and_import_jws_profile(&valid_jws).expect("valid JWS imports cleanly");
-
-    let sign_parts = |header_json: serde_json::Value, prof: &PublicProfile| -> String {
-        let h_b64 = encode_base64(serde_json::to_string(&header_json).unwrap().as_bytes());
-        let p_b64 = encode_base64(serde_json::to_string(prof).unwrap().as_bytes());
-        let signing_input = format!("{h_b64}.{p_b64}");
-        let sig = sign_ed25519(&alice.signing_key, signing_input.as_bytes());
-        let s_b64 = encode_base64(&sig.to_bytes());
-        format!("{signing_input}.{s_b64}")
-    };
-
-    // 1. Unknown header field (e.g. "crit") rejected by deny_unknown_fields
-    let unknown_hdr = sign_parts(
-        serde_json::json!({ "alg": "EdDSA", "cty": "application/json", "typ": "JWT", "crit": ["b64"] }),
-        &profile,
-    );
-    let err_unknown = verify_and_import_jws_profile(&unknown_hdr);
-    assert!(
-        matches!(err_unknown, Err(VoucherCoreError::Json(ref msg)) if msg.contains("unknown field")),
-        "unknown JWS header field must be rejected by deny_unknown_fields, got: {err_unknown:?}"
-    );
-
-    // 2. Wrong cty rejected
-    let wrong_cty = sign_parts(
-        serde_json::json!({ "alg": "EdDSA", "cty": "text/plain", "typ": "JWT" }),
-        &profile,
-    );
-    let err_cty = verify_and_import_jws_profile(&wrong_cty);
-    assert!(
-        matches!(
-            err_cty,
-            Err(VoucherCoreError::Crypto(ref msg)) if msg.contains("Unsupported content-type header")
-        ),
-        "wrong JWS cty must be rejected with Crypto error, got: {err_cty:?}"
-    );
-
-    // 3. Whitespace-padded did:key rejected by ValidatedUserId::parse_exact
-    let mut padded_profile = profile.clone();
-    padded_profile.id = Some(format!(" {} ", alice.user_id));
-    let padded_did_jws = sign_parts(
-        serde_json::json!({ "alg": "EdDSA", "cty": "application/json", "typ": "JWT" }),
-        &padded_profile,
-    );
-    let err_padded = verify_and_import_jws_profile(&padded_did_jws);
-    assert!(
-        matches!(
-            err_padded,
-            Err(VoucherCoreError::KeyOrId(ref msg)) if msg.to_lowercase().contains("whitespace")
-        ),
-        "whitespace-padded did:key must be rejected with KeyOrId whitespace error, got: {err_padded:?}"
-    );
-
-    // 4. Oversized JWS rejected (> 65_536)
-    let huge_jws = format!("a.b.{}", "c".repeat(65_540));
-    let err_huge = verify_and_import_jws_profile(&huge_jws);
-    assert!(
-        matches!(
-            err_huge,
-            Err(VoucherCoreError::Wallet(WalletError::JwsError { ref reason }))
-                if reason.contains("exceeds maximum size")
-        ),
-        "oversized JWS must be rejected with WalletError::JwsError, got: {err_huge:?}"
-    );
-}
-
 fn create_ft_voucher(
     svc: &mut human_money_core::app_service::AppService,
     toml_str: &str,
@@ -457,7 +383,6 @@ fn s05_f5_receive_bundle_access_mode_detached_sig_gating_and_fail_closed_seal() 
     // Alice creates an unsigned voucher and sends a signing request -> Bob signs (creates DetachedSignature)
     let toml_str = standards.values().next().unwrap().clone();
     let voucher = create_ft_voucher(&mut alice, &toml_str, alice_pw);
-    let alice_did = alice.with_wallet(|w| w.get_user_id().to_string()).unwrap();
     let alice_local = alice
         .with_wallet(|w| w.voucher_store.vouchers.keys().next().unwrap().clone())
         .unwrap();
@@ -500,6 +425,8 @@ fn s05_f5_receive_bundle_access_mode_detached_sig_gating_and_fail_closed_seal() 
     let bad_ev = ReceiveL2Evidence {
         quorum_certificates: &qcs_slice,
         competing_entries: &[],
+        outgoing_slot_states: &[],
+        ..Default::default()
     };
     let err = alice
         .receive_bundle_with_companions(
@@ -549,7 +476,7 @@ fn s05_f5_receive_bundle_access_mode_detached_sig_gating_and_fail_closed_seal() 
     let transfer_bytes = alice
         .create_transfer_bundle(
             MultiTransferRequest {
-                recipient_id: alice_did,
+                recipient_id: bob_did.clone(),
                 sources: vec![SourceTransfer {
                     local_instance_id: alice_local,
                     amount_to_send: "10.00".into(),
@@ -605,7 +532,7 @@ fn s05_f6_open_voucher_signing_request_requires_non_empty_container_signature() 
         anchor_delegations_json: None,
     };
     let mut cleartext = SecureContainer::seal(
-        &test_identity("unsigned-cleartext", Some("minuto")),
+        &test_identity("unsigned-cleartext"),
         &ContainerConfig::Cleartext,
         serde_json::to_string(&sign_req_bundle).unwrap().as_bytes(),
         PayloadType::VoucherForSigning,
@@ -638,16 +565,18 @@ fn make_test_manifest_and_tickets(
     let servers = server_keys
         .iter()
         .enumerate()
-        .map(|(i, sk)| ServerEntry {
-            write_url: format!("https://s{i}.{host_suffix}/sync.php"),
-            read_url: format!("https://s{i}.{host_suffix}/locks"),
-            admin_pub: sk.verifying_key().to_bytes(),
-            lock_pub: sk.verifying_key().to_bytes(),
-            nominated_by: if i == 0 {
-                NominatedBy::Creator
-            } else {
-                NominatedBy::Guarantor(0)
-            },
+        .map(|(i, sk)| {
+            human_money_core::test_utils::signed_server_entry(
+                format!("https://s{i}.{host_suffix}/sync.php"),
+                format!("https://s{i}.{host_suffix}/locks"),
+                sk,
+                sk.verifying_key().to_bytes(),
+                if i == 0 {
+                    NominatedBy::Creator
+                } else {
+                    NominatedBy::Cosigner(0)
+                },
+            )
         })
         .collect();
     let manifest = AnchorManifest {
@@ -657,7 +586,7 @@ fn make_test_manifest_and_tickets(
         successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub,
-            guarantor_mig_pubs: vec![guarantor_mig_pub],
+            cosigner_mig_pubs: vec![guarantor_mig_pub],
         },
         migration_chain: vec![],
         issued_at_ms: 1_760_000_000_000,
@@ -672,6 +601,7 @@ fn make_test_manifest_and_tickets(
                 retain_until_quarter: retain_q,
                 issued_at: 1_760_000_000,
                 lock_pub: sk.verifying_key().to_bytes(),
+                bound_root_slot: None,
                 sig: [0u8; 64],
             };
             t.sig = sk.sign(&t.digest()).to_bytes();
@@ -690,7 +620,13 @@ fn build_signed_rev2_manifest(
     ts_secs: u64,
 ) -> AnchorManifest {
     let mut servers_b = prev.servers.clone();
-    servers_b[0].write_url = format!("https://s0.rot{ts_secs}/sync.php");
+    servers_b[0] = human_money_core::test_utils::signed_server_entry(
+        format!("https://s0.rot{ts_secs}/sync.php"),
+        servers_b[0].read_url.clone(),
+        &server_keys[0],
+        servers_b[0].lock_pub,
+        servers_b[0].nominated_by,
+    );
     let proposal = human_money_core::services::l2_rotation::build_creator_rotation_proposal(
         anchor_id,
         prev,
@@ -703,7 +639,8 @@ fn build_signed_rev2_manifest(
     .unwrap();
     let prop_hash = proposal.core_digest().unwrap();
     let empty_state_hash =
-        humoco_proto::compute_import_union_state_hash(&anchor_id, 2, &Default::default()).unwrap();
+        humoco_proto::compute_import_union_state_hash(&anchor_id, 2, None, &Default::default())
+            .unwrap();
     let acks: Vec<humoco_proto::ImportAck> = server_keys
         .iter()
         .map(|sk| {
@@ -790,6 +727,7 @@ fn s05_f7_l2_qc_verification_and_anchor_manifest_conflict_at_same_revision() {
             child_lock: [0x22; 32],
             entry_hash: [0x33; 32],
             retain_until_quarter: retain_q,
+            manifest_revision: 1,
             write_seq: 1,
             bucket_head: [0x44; 32],
             recipient_nonce: [0x55; 32],
@@ -870,16 +808,18 @@ fn s05_q1_access_mode_gates_and_root_mig_sig_verification() {
     let servers = srv_keys
         .iter()
         .enumerate()
-        .map(|(i, sk)| ServerEntry {
-            write_url: format!("https://s{i}.example/sync.php"),
-            read_url: format!("https://s{i}.example/locks"),
-            admin_pub: sk.verifying_key().to_bytes(),
-            lock_pub: sk.verifying_key().to_bytes(),
-            nominated_by: if i == 0 {
-                NominatedBy::Creator
-            } else {
-                NominatedBy::Guarantor(0)
-            },
+        .map(|(i, sk)| {
+            human_money_core::test_utils::signed_server_entry(
+                format!("https://s{i}.example/sync.php"),
+                format!("https://s{i}.example/locks"),
+                sk,
+                sk.verifying_key().to_bytes(),
+                if i == 0 {
+                    NominatedBy::Creator
+                } else {
+                    NominatedBy::Cosigner(0)
+                },
+            )
         })
         .collect();
     let manifest = AnchorManifest {
@@ -889,7 +829,7 @@ fn s05_q1_access_mode_gates_and_root_mig_sig_verification() {
         successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub: mig_sk.verifying_key().to_bytes(),
-            guarantor_mig_pubs: vec![SigningKey::from_bytes(&[85; 32]).verifying_key().to_bytes()],
+            cosigner_mig_pubs: vec![SigningKey::from_bytes(&[85; 32]).verifying_key().to_bytes()],
         },
         migration_chain: vec![],
         issued_at_ms: 1_760_000_000_000,
@@ -904,6 +844,7 @@ fn s05_q1_access_mode_gates_and_root_mig_sig_verification() {
                 retain_until_quarter: retain_q,
                 issued_at: 1_760_000_000,
                 lock_pub: sk.verifying_key().to_bytes(),
+                bound_root_slot: None,
                 sig: [0; 64],
             };
             t.sig = sk.sign(&t.digest()).to_bytes();
@@ -979,9 +920,9 @@ fn s05_q1_access_mode_gates_and_root_mig_sig_verification() {
 
 #[test]
 fn s05_q3_secure_container_kek_binds_epk_and_recipient_transcript() {
-    let alice = test_identity("s05-q3-alice", None);
-    let bob = test_identity("s05-q3-bob", None);
-    let carol = test_identity("s05-q3-carol", None);
+    let alice = test_identity("s05-q3-alice");
+    let bob = test_identity("s05-q3-bob");
+    let carol = test_identity("s05-q3-carol");
 
     let honest = SecureContainer::seal(
         &alice,
@@ -1041,8 +982,14 @@ fn s05_q3_secure_container_kek_binds_epk_and_recipient_transcript() {
     };
     let canon = to_canonical_json(&crafted).unwrap();
     crafted.i = get_hash(canon);
-    crafted.signature =
-        encode_base64(&sign_ed25519(&alice.signing_key, crafted.i.as_bytes()).to_bytes());
+    crafted.signature = encode_base64(
+        &human_money_core::services::crypto::sign_ed25519_domain(
+            &alice.signing_key,
+            human_money_core::services::crypto::SIG_DOMAIN_CONTAINER,
+            crafted.i.as_bytes(),
+        )
+        .to_bytes(),
+    );
 
     let err = crafted
         .open(Some(&bob), None)

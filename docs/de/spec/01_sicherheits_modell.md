@@ -8,6 +8,8 @@ tags:
 ---
 # 01. Sicherheitsmodell & Philosophie
 
+> **Archiv-Hinweis (Stand v0.6.0):** Diese frühe Gesamtspezifikation (Februar 2026) ist in Teilen überholt: Das frühere Subaccount-/Präfix-Modell (SAI / `prefix:did:key`) wurde in `v0.6.0` (`CORE-029`) vollständig entfernt, und das Betrugserkennungs-Protokoll nutzt heute **SST V5 (`HMC_TX_AUTH_V5`)** sowie Sync-Lock-Komitees (`humoco-sync`). Maßgebliche aktuelle Dokumentation: [`src/models/readme_de.md`](../../../src/models/readme_de.md) und [`AGENTS.md`](../../../AGENTS.md).
+
 **Kontext:** Teil 1 der Human Money Core Spezifikation.
 
 ## 1. Einführung und Design-Philosophie

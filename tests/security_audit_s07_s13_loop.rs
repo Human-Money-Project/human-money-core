@@ -125,9 +125,13 @@ fn s08_f4_calculate_layer2_voucher_id_rejects_malformed_receiver_hash() {
 fn s08_f5_hop_plaintext_to_bytes_enforces_invariants() {
     let mut pt = HopPlaintextPayload {
         is_genesis: false,
+        non_redeemable_test_voucher: false,
         l2_voucher_id: [1u8; 32],
-        trap_r: [0u8; 32],
-        trap_s: [2u8; 32],
+        commitment_c: [0u8; 32],
+        trap_p: [2u8; 32],
+        sigma_c: [2u8; 32],
+        sigma_z_x: [2u8; 32],
+        sigma_z_h: [2u8; 32],
         privacy_guard_hash: None,
         encrypted_timestamp: 1,
         created_at_ms: 2,
@@ -139,12 +143,12 @@ fn s08_f5_hop_plaintext_to_bytes_enforces_invariants() {
         matches!(
             err_traps,
             Error::Validation(ValidationError::SecurityViolation(ref msg))
-                if msg.contains("non-zero traps")
+                if msg.contains("non-zero")
         ),
-        "non-genesis zero trap_r must fail with SecurityViolation, got: {err_traps:?}"
+        "non-genesis zero commitment_c must fail with SecurityViolation, got: {err_traps:?}"
     );
 
-    pt.trap_r = [4u8; 32];
+    pt.commitment_c = [4u8; 32];
     pt.privacy_guard_hash = Some([0u8; 32]);
     let err_guard = pt.to_bytes().unwrap_err();
     assert!(
@@ -169,8 +173,43 @@ fn s08_f5_hop_plaintext_to_bytes_enforces_invariants() {
     );
 
     pt.deletable_at_ms = Some(1000);
+    let err_non_genesis_del = pt.to_bytes().unwrap_err();
+    assert!(
+        matches!(
+            err_non_genesis_del,
+            Error::Validation(ValidationError::SecurityViolation(ref msg))
+                if msg.contains("non-genesis hop plaintext must not carry deletable_at_ms")
+        ),
+        "non-genesis Some(1000) deletable_at_ms must fail with SecurityViolation, got: {err_non_genesis_del:?}"
+    );
+
+    pt.deletable_at_ms = None;
     let bytes = pt.to_bytes().unwrap();
     assert_eq!(bytes.len(), HOP_PLAINTEXT_LEN);
+    let decoded_spend = HopPlaintextPayload::from_bytes(&bytes).unwrap();
+    assert!(!decoded_spend.is_genesis);
+    assert_eq!(decoded_spend.deletable_at_ms, None);
+
+    let genesis_pt = HopPlaintextPayload {
+        is_genesis: true,
+        non_redeemable_test_voucher: false,
+        l2_voucher_id: pt.l2_voucher_id,
+        commitment_c: [0u8; 32],
+        trap_p: [0u8; 32],
+        sigma_c: [0u8; 32],
+        sigma_z_x: [0u8; 32],
+        sigma_z_h: [0u8; 32],
+        privacy_guard_hash: None,
+        encrypted_timestamp: pt.encrypted_timestamp,
+        created_at_ms: pt.created_at_ms,
+        deletable_at_ms: Some(1000),
+        layer2_signature: pt.layer2_signature,
+    };
+    let genesis_bytes = genesis_pt.to_bytes().unwrap();
+    assert_eq!(genesis_bytes.len(), HOP_PLAINTEXT_LEN);
+    let decoded_genesis = HopPlaintextPayload::from_bytes(&genesis_bytes).unwrap();
+    assert!(decoded_genesis.is_genesis);
+    assert_eq!(decoded_genesis.deletable_at_ms, Some(1000));
 }
 
 #[test]
@@ -207,7 +246,6 @@ fn s10_f1_terminal_redeem_and_claim_excluded_from_active_balance() {
     let mut wallet = Wallet::new_from_mnemonic(
         "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
         None,
-        Some("0"),
         human_money_core::MnemonicLanguage::English,
         "inst-1".to_string(),
         false,
@@ -279,12 +317,8 @@ fn s12_f1_and_f3_and_f4_wasm_cel_zeroize_and_privacy_fixture() {
             .len(),
         32
     );
-    let decrypted = crypto::decrypt_recipient_payload(
-        guard,
-        &ACTORS.bob.identity.signing_key,
-        &ACTORS.bob.user_id,
-    )
-    .unwrap();
+    let decrypted =
+        crypto::decrypt_recipient_payload(guard, &ACTORS.bob.identity.signing_key).unwrap();
     let payload: human_money_core::models::voucher::RecipientPayload =
         serde_json::from_slice(&decrypted).unwrap();
     let seed_bytes = bs58::decode(&payload.next_key_seed).into_vec().unwrap();
@@ -310,9 +344,7 @@ mod s07_s13_open_points_regressions {
     use human_money_core::services::l2_gateway::sign_root_mig_auth;
     use human_money_core::test_utils::{REGULAR_TEST_STANDARD, setup_service_with_profile};
     use human_money_core::wallet::types::{MultiTransferRequest, SourceTransfer};
-    use humoco_proto::{
-        AnchorAuthority, NominatedBy, ServerEntry, derive_bucket, derive_slot, encode_quarter,
-    };
+    use humoco_proto::{AnchorAuthority, NominatedBy, derive_bucket, derive_slot, encode_quarter};
     use std::collections::HashMap;
     use std::fs::File;
     use std::path::Path;
@@ -641,32 +673,32 @@ mod s07_s13_open_points_regressions {
                 revision: 1,
                 threshold: 2,
                 servers: vec![
-                    ServerEntry {
-                        write_url: "https://s1.example/sync.php".into(),
-                        read_url: "https://s1.example/locks".into(),
-                        admin_pub: keys[0].verifying_key().to_bytes(),
-                        lock_pub: keys[0].verifying_key().to_bytes(),
-                        nominated_by: NominatedBy::Creator,
-                    },
-                    ServerEntry {
-                        write_url: "https://s2.example/sync.php".into(),
-                        read_url: "https://s2.example/locks".into(),
-                        admin_pub: keys[1].verifying_key().to_bytes(),
-                        lock_pub: keys[1].verifying_key().to_bytes(),
-                        nominated_by: NominatedBy::Guarantor(0),
-                    },
-                    ServerEntry {
-                        write_url: "https://s3.example/sync.php".into(),
-                        read_url: "https://s3.example/locks".into(),
-                        admin_pub: keys[2].verifying_key().to_bytes(),
-                        lock_pub: keys[2].verifying_key().to_bytes(),
-                        nominated_by: NominatedBy::Guarantor(0),
-                    },
+                    human_money_core::test_utils::signed_server_entry(
+                        "https://s1.example/sync.php",
+                        "https://s1.example/locks",
+                        &keys[0],
+                        keys[0].verifying_key().to_bytes(),
+                        NominatedBy::Creator,
+                    ),
+                    human_money_core::test_utils::signed_server_entry(
+                        "https://s2.example/sync.php",
+                        "https://s2.example/locks",
+                        &keys[1],
+                        keys[1].verifying_key().to_bytes(),
+                        NominatedBy::Cosigner(0),
+                    ),
+                    human_money_core::test_utils::signed_server_entry(
+                        "https://s3.example/sync.php",
+                        "https://s3.example/locks",
+                        &keys[2],
+                        keys[2].verifying_key().to_bytes(),
+                        NominatedBy::Cosigner(0),
+                    ),
                 ],
                 successors: vec![],
                 authority: AnchorAuthority {
                     creator_mig_pub: cmig.verifying_key().to_bytes(),
-                    guarantor_mig_pubs: vec![gmig.verifying_key().to_bytes()],
+                    cosigner_mig_pubs: vec![gmig.verifying_key().to_bytes()],
                 },
                 migration_chain: vec![],
                 issued_at_ms: 1_760_000_000_000,
@@ -681,6 +713,7 @@ mod s07_s13_open_points_regressions {
                         retain_until_quarter: retain_q,
                         issued_at: 1_760_000_000,
                         lock_pub: sk.verifying_key().to_bytes(),
+                        bound_root_slot: None,
                         sig: [0; 64],
                     };
                     t.sig = sk.sign(&t.digest()).to_bytes();
@@ -849,8 +882,9 @@ mod s07_s13_open_points_regressions {
                     bucket: derive_bucket(&ctx.anchor_id, &lp),
                     slot: ctx.target_slot,
                     child_lock: ctx.target_child_lock,
-                    entry_hash: [0x44; 32],
+                    entry_hash: ctx.target_entry_hash,
                     retain_until_quarter: ctx.manifest.retain_until_quarter,
+                    manifest_revision: ctx.manifest.revision,
                     write_seq: 1,
                     bucket_head: [0x33; 32],
                     recipient_nonce: ctx.recipient_nonce,
@@ -866,6 +900,7 @@ mod s07_s13_open_points_regressions {
                 &redeem_bytes,
                 &receipts,
                 &trusted,
+                &[],
                 &[],
                 &fx.standards,
                 now + 50,
@@ -1057,7 +1092,7 @@ mod s07_s13_open_points_regressions {
                         successors: vec![],
                         authority: AnchorAuthority {
                             creator_mig_pub: [0u8; 32],
-                            guarantor_mig_pubs: vec![],
+                            cosigner_mig_pubs: vec![],
                         },
                         migration_chain: vec![],
                         issued_at_ms: 0,
@@ -1113,11 +1148,11 @@ mod s07_s13_open_points_regressions {
                 proof: ProofOfDoubleSpend {
                     proof_id: id.into(),
                     offender_id: ACTORS.bob.user_id.clone(),
-                    suspected_identity: None,
                     fork_point_prev_hash: "fp".into(),
+                    ds_tag: "ds".into(),
                     conflicting_transactions: vec![],
                     fingerprints: vec![],
-                    victim_witnesses: vec![],
+                    relay_evidence: None,
                     deletable_at: "2030-01-01T00:00:00Z".into(),
                     reporter_id: ACTORS.alice.user_id.clone(),
                     report_timestamp: "2026-01-01T00:00:00Z".into(),
@@ -1130,6 +1165,7 @@ mod s07_s13_open_points_regressions {
                 local_override: true,
                 local_note: None,
                 conflict_role: ConflictRole::Witness,
+                origin: Default::default(),
             };
             wallet
                 .proof_store

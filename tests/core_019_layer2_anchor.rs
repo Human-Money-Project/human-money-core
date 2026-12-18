@@ -1,6 +1,5 @@
 use human_money_core::error::{ValidationError, VoucherCoreError};
 use human_money_core::models::profile::PublicProfile;
-use human_money_core::models::signature::DetachedSignature;
 use human_money_core::models::voucher::{Address, NewVoucherData, ValueDefinition, Voucher};
 use human_money_core::services::crypto::get_hash;
 use human_money_core::services::utils::to_canonical_json;
@@ -34,15 +33,11 @@ fn build_signed_minuto_voucher(layer2_anchor: Option<[u8; 32]>) -> Voucher {
         create_guarantor_signature_data(&ACTORS.guarantor1.identity, "1", &voucher.voucher_id);
     let sig_data2 =
         create_guarantor_signature_data(&ACTORS.guarantor2.identity, "2", &voucher.voucher_id);
-    let details1 = match &sig_data1 {
-        DetachedSignature::Signature(s) => s.details.clone(),
-    };
-    let details2 = match &sig_data2 {
-        DetachedSignature::Signature(s) => s.details.clone(),
-    };
+    let details1 = sig_data1.signature.details.clone();
+    let details2 = sig_data2.signature.details.clone();
     let init_t_id = &voucher.transactions[0].t_id;
 
-    let DetachedSignature::Signature(s1) = sig_data1
+    let s1 = sig_data1
         .complete_and_sign(
             &ACTORS.guarantor1.identity,
             details1,
@@ -50,7 +45,7 @@ fn build_signed_minuto_voucher(layer2_anchor: Option<[u8; 32]>) -> Voucher {
             init_t_id,
         )
         .expect("signing guarantor 1 signature must succeed");
-    let DetachedSignature::Signature(s2) = sig_data2
+    let s2 = sig_data2
         .complete_and_sign(
             &ACTORS.guarantor2.identity,
             details2,
@@ -59,8 +54,8 @@ fn build_signed_minuto_voucher(layer2_anchor: Option<[u8; 32]>) -> Voucher {
         )
         .expect("signing guarantor 2 signature must succeed");
 
-    voucher.signatures.push(s1);
-    voucher.signatures.push(s2);
+    voucher.signatures.push(s1.into_inner());
+    voucher.signatures.push(s2.into_inner());
 
     validate_voucher_against_standard(&voucher, standard)
         .expect("freshly created and guarantor-signed Minuto voucher must validate");
@@ -269,12 +264,10 @@ fn test_layer2_anchor_mutation_breaks_voucher_id_and_guarantor_signatures() {
     let nonce_bytes = bs58::decode(&mutated_a_to_b.voucher_nonce)
         .into_vec()
         .unwrap();
-    let prefix = human_money_core::services::crypto::get_prefix_from_user_id(&creator.user_id);
     let (genesis_sk, _) = human_money_core::services::crypto::derive_ephemeral_key_pair(
         &creator.signing_key,
         &nonce_bytes,
         "genesis",
-        prefix,
     )
     .unwrap();
     let mut forged_init = mutated_a_to_b.transactions[0].to_owned();
@@ -286,12 +279,14 @@ fn test_layer2_anchor_mutation_breaks_voucher_id_and_guarantor_signatures() {
         .unwrap(),
         &nonce_bytes,
     ]);
-    mutated_a_to_b.transactions[0] = human_money_core::test_utils::resign_transaction_ext(
-        forged_init,
-        &creator.signing_key,
-        "",
-        Some(&genesis_sk),
-    );
+    mutated_a_to_b.transactions[0] =
+        human_money_core::test_utils::resign_transaction_with_test_flag(
+            forged_init,
+            &creator.signing_key,
+            "",
+            Some(&genesis_sk),
+            mutated_a_to_b.non_redeemable_test_voucher,
+        );
     let err_forged_init = validate_voucher_against_standard(&mutated_a_to_b, standard);
     assert!(
         matches!(

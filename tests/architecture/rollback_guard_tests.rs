@@ -9,7 +9,6 @@ mod tests {
     use human_money_core::services::bundle_processor::create_and_encrypt_bundle;
     use human_money_core::services::crypto::{
         decode_bs58_fixed, derive_ephemeral_key_pair, get_hash, get_hash_from_slices,
-        get_prefix_from_user_id, sign_ed25519,
     };
     use human_money_core::services::utils::to_canonical_json;
     use human_money_core::services::voucher_validation::validate_voucher_against_standard;
@@ -230,13 +229,8 @@ mod tests {
         voucher.voucher_id = get_hash(to_canonical_json(&header).unwrap());
 
         let nonce_bytes = bs58::decode(&voucher.voucher_nonce).into_vec().unwrap();
-        let (genesis_sk, _) = derive_ephemeral_key_pair(
-            &ACTORS.alice.signing_key,
-            &nonce_bytes,
-            "genesis",
-            get_prefix_from_user_id(alice_id),
-        )
-        .unwrap();
+        let (genesis_sk, _) =
+            derive_ephemeral_key_pair(&ACTORS.alice.signing_key, &nonce_bytes, "genesis").unwrap();
 
         let mut init_tx = voucher.transactions[0].to_owned();
         init_tx.t_time = t_init.to_owned();
@@ -262,8 +256,9 @@ mod tests {
             statement: None,
         };
         creator_sig.signature_id = creator_sig.calculate_signature_id(&init_tx_hash).unwrap();
-        let csig_bytes = sign_ed25519(
+        let csig_bytes = human_money_core::services::crypto::sign_ed25519_domain(
             &ACTORS.alice.signing_key,
+            human_money_core::services::crypto::SIG_DOMAIN_VOUCHER_SIG,
             creator_sig.signature_id.as_bytes(),
         );
         creator_sig.signature = bs58::encode(csig_bytes.to_bytes()).into_string();
@@ -284,7 +279,6 @@ mod tests {
         let mut tx1 = spent.transactions[1].to_owned();
         tx1.t_time = t_spend;
         let ds_tag_str = tx1.trap_data.as_ref().unwrap().ds_tag.to_owned();
-        let eph_pub_32 = holder_key.verifying_key().to_bytes();
         let guard_hash = human_money_core::services::l2_gateway::privacy_guard_commitment(
             tx1.privacy_guard.as_deref(),
         );
@@ -295,14 +289,14 @@ mod tests {
         tx1_for_id.layer2_signature = None;
         tx1_for_id.sender_identity_signature = None;
         let new_tx1_id = get_hash(to_canonical_json(&tx1_for_id).unwrap());
-        let input_seed = holder_key.input_seed().unwrap();
-        let (new_trap, _) = human_money_core::services::trap_manager::generate_sst_trap(
+        let new_trap = human_money_core::services::trap_manager::generate_sst_v5_proof(
             &ACTORS.alice.signing_key,
+            &holder_key.blinding_scalar().unwrap(),
+            &holder_key.public_point().unwrap(),
+            &holder_key.commitment_point().unwrap(),
             &ds_tag_str,
-            &eph_pub_32,
             &new_tx1_id,
             &guard_hash,
-            &input_seed,
         )
         .unwrap();
         tx1.trap_data = Some(new_trap);

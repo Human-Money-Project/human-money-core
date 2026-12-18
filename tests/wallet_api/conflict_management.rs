@@ -26,6 +26,7 @@ fn insert_witness_proof(wallet: &mut Wallet, proof: ProofOfDoubleSpend) {
             local_override: false,
             local_note: None,
             conflict_role: ConflictRole::Witness,
+            origin: Default::default(),
         },
     );
 }
@@ -34,15 +35,19 @@ fn create_mock_proof(offender_id: &str) -> ProofOfDoubleSpend {
     let reporter = &ACTORS.victim;
     let fork_point_prev_hash = "fork_hash_123".to_string();
     let proof_id = crypto::get_hash(format!("{}{}", offender_id, fork_point_prev_hash));
-    let signature = crypto::sign_ed25519(&reporter.signing_key, proof_id.as_bytes());
+    let signature = crypto::sign_ed25519_domain(
+        &reporter.signing_key,
+        crypto::SIG_DOMAIN_CONFLICT_PROOF,
+        proof_id.as_bytes(),
+    );
 
     ProofOfDoubleSpend {
         fingerprints: Vec::new(),
-        victim_witnesses: Vec::new(),
+        relay_evidence: None,
         proof_id,
         offender_id: offender_id.to_string(),
-        suspected_identity: None,
-        fork_point_prev_hash,
+        fork_point_prev_hash: fork_point_prev_hash.clone(),
+        ds_tag: fork_point_prev_hash,
         conflicting_transactions: vec![
             human_money_core::models::voucher::Transaction {
                 recipient_id: reporter.user_id.clone(),
@@ -77,6 +82,7 @@ fn test_wallet_list_and_get_conflicts() {
             local_override: false,
             local_note: None,
             conflict_role: ConflictRole::Witness,
+            origin: Default::default(),
         },
     );
     wallet.proof_store.proofs.insert(
@@ -86,6 +92,7 @@ fn test_wallet_list_and_get_conflicts() {
             local_override: false,
             local_note: None,
             conflict_role: ConflictRole::Witness,
+            origin: Default::default(),
         },
     );
 
@@ -110,6 +117,7 @@ fn test_wallet_add_resolution_endorsement() {
             local_override: false,
             local_note: None,
             conflict_role: ConflictRole::Witness,
+            origin: Default::default(),
         },
     );
 
@@ -154,6 +162,7 @@ fn test_endorsement_replay_onto_foreign_proof_is_rejected() {
             local_override: false,
             local_note: None,
             conflict_role: ConflictRole::Witness,
+            origin: Default::default(),
         },
     );
     wallet.proof_store.proofs.insert(
@@ -163,6 +172,7 @@ fn test_endorsement_replay_onto_foreign_proof_is_rejected() {
             local_override: false,
             local_note: None,
             conflict_role: ConflictRole::Witness,
+            origin: Default::default(),
         },
     );
 
@@ -186,6 +196,7 @@ fn test_endorsement_replay_onto_foreign_proof_is_rejected() {
                 local_override: false,
                 local_note: None,
                 conflict_role: ConflictRole::Witness,
+                origin: Default::default(),
             },
         );
         wallet_control
@@ -244,6 +255,7 @@ fn test_cleanup_proofs_removes_expired_only() {
             local_override: false,
             local_note: None,
             conflict_role: ConflictRole::Witness,
+            origin: Default::default(),
         },
     );
     wallet.proof_store.proofs.insert(
@@ -253,6 +265,7 @@ fn test_cleanup_proofs_removes_expired_only() {
             local_override: false,
             local_note: None,
             conflict_role: ConflictRole::Witness,
+            origin: Default::default(),
         },
     );
 
@@ -266,34 +279,42 @@ fn test_cleanup_proofs_removes_expired_only() {
 fn test_conflict_override_persistence() {
     let dir = tempdir().unwrap();
     let mut service = AppService::new(dir.path()).unwrap();
-    service.create_profile("PersistTest", "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about", None, Some("al"), "pwd123", MnemonicLanguage::English, "test-id".to_string(), true).unwrap();
+    service.create_profile("PersistTest", "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about", None, "pwd123", MnemonicLanguage::English, "test-id".to_string(), true, human_money_core::ProfileCreationOrigin::Fresh).unwrap();
 
     // Import a proof directly. SECURITY: imports must be properly signed and
     // structurally valid (import_proof enforces the gates).
     let fork_point_prev_hash = bs58::encode([4u8; 32]).into_string();
-    let eph_sk = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
-    let eph_pub_32 = eph_sk.verifying_key().to_bytes();
+    let owner_sk = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+    let stealth = crypto::derive_owned_ephemeral_key(&owner_sk, &[0x19u8; 32]).unwrap();
+    let eph_pub_32 = stealth.verifying_key().to_bytes();
     let ephemeral_pub = bs58::encode(eph_pub_32).into_string();
     let ds_tag = crypto::get_ds_tag(&fork_point_prev_hash, &ephemeral_pub).unwrap();
     let mk_tx = |seed: u8| {
-        let t_id_32 = [seed; 32];
-        let trap_r = format!("r_{seed}");
-        let trap_s = format!("s_{seed}");
         let mut tx = Transaction {
-            t_id: bs58::encode(t_id_32).into_string(),
+            t_id: String::new(),
             t_type: "transfer".to_string(),
             prev_hash: fork_point_prev_hash.clone(),
             sender_ephemeral_pub: Some(ephemeral_pub.clone()),
             t_time: "2026-08-24T12:00:00Z".to_string(),
-            amount: "5.00".to_string(),
+            amount: format!("{seed}.00"),
             recipient_id: "did:key:zSomeRecipient".to_string(),
-            trap_data: Some(human_money_core::models::voucher::TrapData {
-                ds_tag: ds_tag.clone(),
-                trap_r: trap_r.clone(),
-                trap_s: trap_s.clone(),
-            }),
             ..Default::default()
         };
+        let t_id =
+            crypto::get_hash(human_money_core::services::utils::to_canonical_json(&tx).unwrap());
+        let t_id_32: [u8; 32] = bs58::decode(&t_id).into_vec().unwrap().try_into().unwrap();
+        let trap = human_money_core::services::trap_manager::generate_sst_v5_proof(
+            &owner_sk,
+            &stealth.blinding_scalar().unwrap(),
+            &stealth.public_point().unwrap(),
+            &stealth.commitment_point().unwrap(),
+            &ds_tag,
+            &t_id,
+            "",
+        )
+        .unwrap();
+        tx.t_id = t_id;
+        tx.trap_data = Some(trap.clone());
         let enc_ts =
             human_money_core::services::conflict_manager::encrypt_transaction_timestamp(&tx)
                 .unwrap();
@@ -303,25 +324,44 @@ fn test_conflict_override_persistence() {
             &ds_tag,
             &t_id_32,
             &eph_pub_32,
-            &trap_r,
-            &trap_s,
+            &trap.commitment_c,
+            &trap.trap_p,
+            &trap.sigma_c,
+            &trap.sigma_z_x,
+            &trap.sigma_z_h,
             enc_ts,
             created_ms,
             None,
             "",
+            false,
         );
         tx.layer2_signature = Some(
-            bs58::encode(crypto::sign_ed25519(&eph_sk, &payload_hash).to_bytes()).into_string(),
+            bs58::encode(ed25519_dalek::Signer::sign(&stealth, &payload_hash).to_bytes())
+                .into_string(),
         );
         tx
     };
-    let genuine_proof = human_money_core::services::conflict_manager::create_proof_of_double_spend(
-        format!("ephemeral:{ephemeral_pub}"),
-        fork_point_prev_hash.clone(),
-        vec![mk_tx(0x41), mk_tx(0x42)],
-        "2050-01-01T00:00:00Z".to_string(),
+    let ds_tag =
+        human_money_core::services::crypto::get_ds_tag(&fork_point_prev_hash, &ephemeral_pub)
+            .unwrap();
+    let owner_did = crypto::create_user_id(&owner_sk.verifying_key()).unwrap();
+    let mut txs = vec![mk_tx(0x41), mk_tx(0x42)];
+    let fps = human_money_core::test_utils::sign_proof_fingerprints(&mut txs, &stealth);
+    let mut genuine_proof =
+        human_money_core::services::conflict_manager::create_proof_of_double_spend(
+            owner_did,
+            fork_point_prev_hash.clone(),
+            ds_tag,
+            txs,
+            "2050-01-01T00:00:00Z".to_string(),
+            &ACTORS.bob.identity,
+            false,
+        )
+        .unwrap();
+    genuine_proof.fingerprints = fps;
+    human_money_core::services::conflict_manager::resign_proof_of_double_spend(
+        &mut genuine_proof,
         &ACTORS.bob.identity,
-        false,
     )
     .unwrap();
     let persist_proof_id = genuine_proof.proof_id.clone();
@@ -381,21 +421,40 @@ fn test_get_proof_id_for_voucher_all_heuristics() {
                 voucher: v,
                 status: VoucherStatus::Quarantined {
                     reason: "test".to_string(),
+                    conflict_tx_id: None,
                 },
                 local_instance_id: local_id.to_string(),
             },
         );
     };
 
-    // Test Case 1: Match 1 (Direct t_id match)
+    let eph = bs58::encode([0x44u8; 32]).into_string();
+    let fork_b58 = bs58::encode([0x33u8; 32]).into_string();
+    let derived_ds = human_money_core::services::crypto::get_ds_tag(&fork_b58, &eph).unwrap();
+
+    // Test Case 1: Match 1 (Direct t_id + fork match)
     {
+        use human_money_core::models::voucher::TrapData;
         let mut v = voucher.clone();
         v.transactions[0].t_id = "tx_match_1".to_string();
+        v.transactions[0].sender_ephemeral_pub = Some(eph.clone());
+        v.transactions[0].trap_data = Some(TrapData {
+            ds_tag: "tag_match_1".to_string(),
+            commitment_c: "c_shared".to_string(),
+            ..Default::default()
+        });
         reset_wallet(&mut wallet, v);
 
         let mut proof = create_mock_proof("offender1");
         proof.proof_id = "proof_case_1".to_string();
+        proof.ds_tag = "tag_match_1".to_string();
         proof.conflicting_transactions[0].t_id = "tx_match_1".to_string();
+        proof.conflicting_transactions[0].sender_ephemeral_pub = Some(eph.clone());
+        proof.conflicting_transactions[0].trap_data = Some(TrapData {
+            ds_tag: "tag_match_1".to_string(),
+            commitment_c: "c_shared".to_string(),
+            ..Default::default()
+        });
 
         insert_witness_proof(&mut wallet, proof);
 
@@ -405,20 +464,25 @@ fn test_get_proof_id_for_voucher_all_heuristics() {
         );
     }
 
-    // Test Case 2: Match 2 (DS-Tag match)
+    // Test Case 2: Match 2 (DS-Tag + ephemeral pub match)
     {
         use human_money_core::models::voucher::TrapData;
         let mut v = voucher.clone();
+        v.transactions[0].sender_ephemeral_pub = Some(eph.clone());
         v.transactions[0].trap_data = Some(TrapData {
             ds_tag: "tag_match_2".to_string(),
+            commitment_c: "c_shared".to_string(),
             ..Default::default()
         });
         reset_wallet(&mut wallet, v);
 
         let mut proof = create_mock_proof("offender2");
         proof.proof_id = "proof_case_2".to_string();
+        proof.ds_tag = "tag_match_2".to_string();
+        proof.conflicting_transactions[0].sender_ephemeral_pub = Some(eph.clone());
         proof.conflicting_transactions[0].trap_data = Some(TrapData {
             ds_tag: "tag_match_2".to_string(),
+            commitment_c: "c_shared".to_string(),
             ..Default::default()
         });
 
@@ -430,15 +494,29 @@ fn test_get_proof_id_for_voucher_all_heuristics() {
         );
     }
 
-    // Test Case 3: Match 3 (Deep Fork Point match)
+    // Test Case 3: Deep Fork Point match via get_ds_tag(prev_hash, eph) when trap_data.ds_tag is omitted
     {
+        use human_money_core::models::voucher::TrapData;
         let mut v = voucher.clone();
-        v.transactions[0].prev_hash = "fork_hash_3".to_string();
+        v.transactions[0].prev_hash = fork_b58.clone();
+        v.transactions[0].sender_ephemeral_pub = Some(eph.clone());
+        v.transactions[0].trap_data = Some(TrapData {
+            ds_tag: String::new(),
+            commitment_c: "c_shared".to_string(),
+            ..Default::default()
+        });
         reset_wallet(&mut wallet, v);
 
         let mut proof = create_mock_proof("offender3");
         proof.proof_id = "proof_case_3".to_string();
-        proof.fork_point_prev_hash = "fork_hash_3".to_string();
+        proof.fork_point_prev_hash = fork_b58.clone();
+        proof.ds_tag = derived_ds.clone();
+        proof.conflicting_transactions[0].sender_ephemeral_pub = Some(eph.clone());
+        proof.conflicting_transactions[0].trap_data = Some(TrapData {
+            ds_tag: derived_ds.clone(),
+            commitment_c: "c_shared".to_string(),
+            ..Default::default()
+        });
 
         insert_witness_proof(&mut wallet, proof);
 
@@ -448,17 +526,44 @@ fn test_get_proof_id_for_voucher_all_heuristics() {
         );
     }
 
-    // Test Case 4: Match 3b (Fork Point linked to ancestor transaction t_id)
+    // Test Case 4: Bare fork_point_prev_hash WITHOUT matching ephemeral key does NOT false-link (#4),
+    // while child hop sharing (prev_hash == fork, sender_ephemeral_pub == eph, commitment_c) DOES link cleanly.
     {
-        let mut v = voucher.clone();
-        v.transactions[0].t_id = "fork_hash_123".to_string();
-        reset_wallet(&mut wallet, v);
+        use human_money_core::models::voucher::TrapData;
+        let mut v_bare = voucher.clone();
+        v_bare.transactions[0].t_id = fork_b58.clone();
+        reset_wallet(&mut wallet, v_bare);
 
         let mut proof = create_mock_proof("offender4");
         proof.proof_id = "proof_case_4".to_string();
+        proof.fork_point_prev_hash = fork_b58.clone();
+        proof.ds_tag = derived_ds.clone();
+        proof.conflicting_transactions[0].sender_ephemeral_pub = Some(eph.clone());
+        proof.conflicting_transactions[0].trap_data = Some(TrapData {
+            ds_tag: derived_ds.clone(),
+            commitment_c: "c_shared".to_string(),
+            ..Default::default()
+        });
+        insert_witness_proof(&mut wallet, proof.clone());
+        assert_eq!(wallet.get_proof_id_for_voucher(local_id), None);
 
+        let mut v_bound = voucher.clone();
+        v_bound.transactions[0].t_id = fork_b58.clone();
+        v_bound
+            .transactions
+            .push(human_money_core::models::voucher::Transaction {
+                t_id: "child_hop".to_string(),
+                prev_hash: fork_b58,
+                sender_ephemeral_pub: Some(eph),
+                trap_data: Some(TrapData {
+                    ds_tag: derived_ds,
+                    commitment_c: "c_shared".to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+        reset_wallet(&mut wallet, v_bound);
         insert_witness_proof(&mut wallet, proof);
-
         assert_eq!(
             wallet.get_proof_id_for_voucher(local_id),
             Some("proof_case_4".to_string())

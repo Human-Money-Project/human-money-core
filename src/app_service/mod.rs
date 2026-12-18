@@ -29,7 +29,7 @@
 //!
 //! // 2. Create a new profile (this unlocks the wallet).
 //! let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
-//! app.create_profile("My Wallet", &mnemonic, None, Some("user"), "secure-password-123", MnemonicLanguage::English, "device-id".to_string(), true)
+//! app.create_profile("My Wallet", &mnemonic, None, "secure-password-123", MnemonicLanguage::English, "device-id".to_string(), true, human_money_core::ProfileCreationOrigin::Fresh)
 //!    .expect("Profile could not be created.");
 //!
 //! // 3. Perform an action (e.g., check balance).
@@ -63,7 +63,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-pub const DEFAULT_ARCHIVE_GRACE_PERIOD_YEARS: i64 = 2;
+pub const DEFAULT_ARCHIVE_GRACE_PERIOD_YEARS: i64 = 1;
 
 pub use crate::error::Error as AppFacadeError;
 
@@ -139,6 +139,27 @@ pub enum AppState {
     },
 }
 
+impl AppState {
+    /// Constructs `AppState::Unlocked` while unconditionally wiping plaintext mnemonic
+    /// entropy from RAM (`M3` zero-entropy-in-RAM invariant).
+    pub(super) fn unlocked(
+        storage: FileStorage,
+        wallet: Wallet,
+        mut identity: UserIdentity,
+        session_cache: Option<SessionCache>,
+        base_access_mode: AccessMode,
+    ) -> Self {
+        identity.clear_mnemonic_cache();
+        Self::Unlocked {
+            storage,
+            wallet,
+            identity,
+            session_cache,
+            base_access_mode,
+        }
+    }
+}
+
 /// The `AppService` facade.
 ///
 /// Serves as the primary interface for client applications. It simplifies
@@ -194,23 +215,39 @@ impl AppService {
     ///
     /// This method encapsulates the logic for generating a cryptographically secure,
     /// anonymous, and unique folder name for a new profile.
-    fn derive_folder_name(
-        mnemonic: &str,
-        passphrase: Option<&str>,
-        prefix: Option<&str>,
-    ) -> String {
-        // 1. Create the unique, secret string for this account with domain separation.
-        let secret_string = format!(
-            "{}\0{}\0{}",
-            mnemonic,
-            passphrase.unwrap_or(""),
-            prefix.unwrap_or("")
-        );
+    fn derive_folder_name(mnemonic: &str, passphrase: Option<&str>) -> String {
+        // 1. Canonicalize whitespace so extra spaces/tabs/newlines map identically,
+        //    and wrap sensitive string buffers in Zeroizing.
+        let canonical_mnemonic =
+            zeroize::Zeroizing::new(mnemonic.split_whitespace().collect::<Vec<_>>().join(" "));
+        let secret_string = zeroize::Zeroizing::new(format!(
+            "{}\0{}",
+            &*canonical_mnemonic,
+            passphrase.unwrap_or("")
+        ));
 
         // 2. Use Argon2id key stretching for the anonymous folder name (Mobile/WASM tuned).
         // This provides significantly higher protection against brute-force attacks on the folder name.
         crypto::derive_argon2_id(secret_string.as_bytes(), ARGON2_PROFILE_FOLDER_SALT)
             .unwrap_or_else(|_| crypto::get_hash(secret_string.as_bytes()))
+    }
+
+    /// Returns the anonymous local directory name of the currently unlocked profile.
+    pub fn active_profile_folder_name(&self) -> Result<String, crate::Error> {
+        let AppState::Unlocked { storage, .. } = &self.state else {
+            return Err(crate::Error::WalletLocked);
+        };
+        storage
+            .user_storage_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| {
+                crate::Error::App(crate::error::AppError::InvariantViolation {
+                    message: "Active profile storage path has no valid folder name".to_string(),
+                })
+            })
     }
 
     /// Computes the effective access mode from the immutable login `base_access_mode`
@@ -240,6 +277,11 @@ impl AppService {
     ) -> Result<crate::storage::AuthMethod<'a>, crate::Error> {
         match password {
             Some(pwd) => {
+                if pwd.is_empty() {
+                    return Err(crate::Error::Storage(
+                        crate::storage::StorageError::EmptyPassword,
+                    ));
+                }
                 if base_access_mode == AccessMode::Full || storage.verify_password(pwd).is_ok() {
                     Ok(crate::storage::AuthMethod::Password(pwd))
                 } else {
@@ -294,7 +336,12 @@ impl AppService {
             AppState::Locked => return Err(crate::Error::WalletLocked),
         };
 
-        if let Some(pwd) = secret_override.filter(|p| !p.is_empty()) {
+        if let Some(pwd) = secret_override {
+            if pwd.is_empty() {
+                return Err(crate::Error::Storage(
+                    crate::storage::StorageError::EmptyPassword,
+                ));
+            }
             if storage.verify_password(pwd).is_ok() {
                 return Ok(());
             }
@@ -422,6 +469,8 @@ impl AppService {
         self.with_unlocked_ref(|wallet, _, _| Ok(f(wallet)))
     }
 
+    // DESIGN INTENT (not a vulnerability): Read-only host accessor required for stealth balance queries and
+    // L2 read-target derivation in ReceiveOnly sessions; privileged signing must use with_authorized_identity.
     /// Provides safe, read-only access to both the internal `Wallet` and `UserIdentity` instances.
     pub fn with_wallet_and_identity<F, R>(&self, f: F) -> Result<R, crate::Error>
     where
@@ -522,7 +571,7 @@ impl AppService {
         F: FnOnce(
             &mut Wallet,
             &UserIdentity,
-            &mut FileStorage,
+            &FileStorage,
             &crate::storage::AuthMethod,
         ) -> TransactionOutcome<R, crate::Error>,
     {
@@ -535,18 +584,10 @@ impl AppService {
         &mut self,
     ) -> Result<crate::storage::AuthMethod<'static>, crate::Error> {
         match &mut self.state {
-            AppState::Unlocked {
-                session_cache,
-                identity,
-                base_access_mode,
-                ..
-            } => {
+            AppState::Unlocked { session_cache, .. } => {
                 if let Some(cache) = session_cache {
                     if cache.is_expired() {
                         *session_cache = None;
-                        if *base_access_mode != AccessMode::Full {
-                            identity.clear_mnemonic_cache();
-                        }
                         Err(crate::Error::SessionExpired(
                             "Session timed out. Please provide password.".to_string(),
                         ))

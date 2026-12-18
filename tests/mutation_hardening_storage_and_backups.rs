@@ -59,6 +59,7 @@ struct Undo {
     generation: u64,
     previous_commit: Option<String>,
     files: BTreeMap<String, SavedFile>,
+    untouched_files: std::collections::BTreeSet<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -227,18 +228,17 @@ fn test_inspect_backup_sync_state_strictly_matches_unlocked_user() {
         "Alice",
         PHRASE_ALICE,
         None,
-        Some("sa"),
         PASSWORD,
         MnemonicLanguage::English,
         "dev-a".into(),
         true,
+        human_money_core::ProfileCreationOrigin::Fresh,
     )
     .expect("create alice");
 
     let alice_cred = BackupRestoreCredentials::Mnemonic {
         phrase: PHRASE_ALICE,
         passphrase: None,
-        prefix: Some("sa"),
         language: MnemonicLanguage::English,
     };
 
@@ -264,18 +264,17 @@ fn test_inspect_backup_sync_state_strictly_matches_unlocked_user() {
             "Bob",
             PHRASE_BOB,
             None,
-            Some("sb"),
             PASSWORD,
             MnemonicLanguage::English,
             "dev-b".into(),
             true,
+            human_money_core::ProfileCreationOrigin::Fresh,
         )
         .expect("create bob");
 
     let bob_cred = BackupRestoreCredentials::Mnemonic {
         phrase: PHRASE_BOB,
         passphrase: None,
-        prefix: Some("sb"),
         language: MnemonicLanguage::English,
     };
 
@@ -314,11 +313,11 @@ fn test_wallet_transaction_validate_header_field_boundaries() {
         "HeaderTest",
         PHRASE_ALICE,
         None,
-        Some("ht"),
         PASSWORD,
         MnemonicLanguage::English,
         "dev-1".into(),
         true,
+        human_money_core::ProfileCreationOrigin::Fresh,
     )
     .expect("create profile");
 
@@ -337,15 +336,16 @@ fn test_wallet_transaction_validate_header_field_boundaries() {
         map
     };
 
-    // Case 2a: Version != 1 alone must trigger "foreign or invalid undo journal"
+    // Case 2a: Version != 2 alone must trigger "foreign or invalid undo journal"
     {
         let undo = Undo {
-            version: 2, // invalid
+            version: 1, // invalid
             wallet_path: canonical_path.clone(),
             id: uuid::Uuid::new_v4().to_string(),
             generation: current_gen,
             previous_commit: None,
             files: base_files.clone(),
+            untouched_files: std::collections::BTreeSet::new(),
         };
         let msg = run_undo_login_expect_state_conflict(
             dir.path(),
@@ -354,7 +354,7 @@ fn test_wallet_transaction_validate_header_field_boundaries() {
             &master_key,
             &key_profile,
             &undo,
-            "Version != 1",
+            "Version != 2",
         );
         assert!(
             msg.contains("foreign or invalid undo journal"),
@@ -365,12 +365,13 @@ fn test_wallet_transaction_validate_header_field_boundaries() {
     // Case 2b: Foreign wallet_path alone must trigger "foreign or invalid undo journal"
     {
         let undo = Undo {
-            version: 1,
+            version: 2,
             wallet_path: "/foreign/nonexistent/wallet/path".to_string(), // invalid
             id: uuid::Uuid::new_v4().to_string(),
             generation: current_gen,
             previous_commit: None,
             files: base_files.clone(),
+            untouched_files: std::collections::BTreeSet::new(),
         };
         let msg = run_undo_login_expect_state_conflict(
             dir.path(),
@@ -399,12 +400,13 @@ fn test_wallet_transaction_validate_header_field_boundaries() {
         }
         assert_eq!(oversized_files.len(), 4097);
         let undo = Undo {
-            version: 1,
+            version: 2,
             wallet_path: canonical_path.clone(),
             id: uuid::Uuid::new_v4().to_string(),
             generation: current_gen,
             previous_commit: None,
             files: oversized_files,
+            untouched_files: std::collections::BTreeSet::new(),
         };
         let msg = run_undo_login_expect_state_conflict(
             dir.path(),
@@ -433,12 +435,13 @@ fn test_wallet_transaction_validate_header_field_boundaries() {
         }
         assert_eq!(max_files.len(), 4096);
         let undo = Undo {
-            version: 1,
+            version: 2,
             wallet_path: canonical_path.clone(),
             id: uuid::Uuid::new_v4().to_string(),
             generation: current_gen,
             previous_commit: None,
             files: max_files,
+            untouched_files: std::collections::BTreeSet::new(),
         };
         assert_undo_login_missing_seal(
             dir.path(),
@@ -454,12 +457,13 @@ fn test_wallet_transaction_validate_header_field_boundaries() {
     // Case 2e: id.len() != 36 alone must trigger "foreign or invalid undo journal"
     {
         let undo = Undo {
-            version: 1,
+            version: 2,
             wallet_path: canonical_path.clone(),
             id: "short-uuid-too-short".to_string(), // length != 36
             generation: current_gen,
             previous_commit: None,
             files: base_files.clone(),
+            untouched_files: std::collections::BTreeSet::new(),
         };
         let msg = run_undo_login_expect_state_conflict(
             dir.path(),
@@ -488,11 +492,11 @@ fn test_wallet_transaction_validate_file_entry_bounds_and_paths() {
         "EntryTest",
         PHRASE_ALICE,
         None,
-        Some("et"),
         PASSWORD,
         MnemonicLanguage::English,
         "dev-1".into(),
         true,
+        human_money_core::ProfileCreationOrigin::Fresh,
     )
     .expect("create profile");
 
@@ -514,12 +518,13 @@ fn test_wallet_transaction_validate_file_entry_bounds_and_paths() {
             SavedFile(b"#!/bin/sh".to_vec()),
         );
         let undo = Undo {
-            version: 1,
+            version: 2,
             wallet_path: canonical_path.clone(),
             id: uuid::Uuid::new_v4().to_string(),
             generation: current_gen,
             previous_commit: None,
             files,
+            untouched_files: std::collections::BTreeSet::new(),
         };
         let msg = run_undo_login_expect_state_conflict(
             dir.path(),
@@ -543,12 +548,13 @@ fn test_wallet_transaction_validate_file_entry_bounds_and_paths() {
             SavedFile(vec![0u8; max_plus_one]),
         );
         let undo = Undo {
-            version: 1,
+            version: 2,
             wallet_path: canonical_path.clone(),
             id: uuid::Uuid::new_v4().to_string(),
             generation: current_gen,
             previous_commit: None,
             files,
+            untouched_files: std::collections::BTreeSet::new(),
         };
         let msg = run_undo_login_expect_state_conflict(
             dir.path(),
@@ -574,12 +580,13 @@ fn test_wallet_transaction_validate_file_entry_bounds_and_paths() {
             SavedFile(vec![0x42; 1024 * 1024]),
         );
         let undo = Undo {
-            version: 1,
+            version: 2,
             wallet_path: canonical_path.clone(),
             id: uuid::Uuid::new_v4().to_string(),
             generation: current_gen,
             previous_commit: None,
             files,
+            untouched_files: std::collections::BTreeSet::new(),
         };
         assert_undo_login_missing_seal(
             dir.path(),
@@ -602,12 +609,13 @@ fn test_wallet_transaction_validate_file_entry_bounds_and_paths() {
             SavedFile(key_profile.clone()),
         );
         let undo = Undo {
-            version: 1,
+            version: 2,
             wallet_path: canonical_path.clone(),
             id: uuid::Uuid::new_v4().to_string(),
             generation: current_gen,
             previous_commit: None,
             files,
+            untouched_files: std::collections::BTreeSet::new(),
         };
         let msg = run_undo_login_expect_state_conflict(
             dir.path(),
@@ -633,11 +641,11 @@ fn test_wallet_transaction_recover_refuses_restoring_unlocked_seal_over_active_f
         "ForkLockTest",
         PHRASE_ALICE,
         None,
-        Some("fl"),
         PASSWORD,
         MnemonicLanguage::English,
         "dev-1".into(),
         true,
+        human_money_core::ProfileCreationOrigin::Fresh,
     )
     .expect("create profile");
 
@@ -691,12 +699,13 @@ fn test_wallet_transaction_recover_refuses_restoring_unlocked_seal_over_active_f
         SavedFile(unlocked_seal_bytes.clone()),
     );
     let undo = Undo {
-        version: 1,
+        version: 2,
         wallet_path: canonical_path.clone(),
         id: uuid::Uuid::new_v4().to_string(),
         generation: current_gen,
         previous_commit: None,
         files,
+        untouched_files: std::collections::BTreeSet::new(),
     };
     let msg = run_undo_login_expect_state_conflict(
         dir.path(),
@@ -736,11 +745,11 @@ fn test_wallet_transaction_recover_idempotent_commit_invariants() {
         "IdempotentTest",
         PHRASE_ALICE,
         None,
-        Some("it"),
         PASSWORD,
         MnemonicLanguage::English,
         "dev-1".into(),
         true,
+        human_money_core::ProfileCreationOrigin::Fresh,
     )
     .expect("create profile");
 
@@ -766,12 +775,13 @@ fn test_wallet_transaction_recover_idempotent_commit_invariants() {
     {
         write_generation(&wallet_path, current_gen + 1);
         let undo = Undo {
-            version: 1,
+            version: 2,
             wallet_path: canonical_path.clone(),
             id: tx_id.clone(),
             generation: current_gen,
             previous_commit: None,
             files: base_files.clone(),
+            untouched_files: std::collections::BTreeSet::new(),
         };
         let commit = Commit {
             version: 1,
@@ -802,12 +812,13 @@ fn test_wallet_transaction_recover_idempotent_commit_invariants() {
     {
         write_generation(&wallet_path, current_gen); // storage generation NOT bumped
         let undo = Undo {
-            version: 1,
+            version: 2,
             wallet_path: canonical_path.clone(),
             id: tx_id.clone(),
             generation: current_gen,
             previous_commit: None,
             files: base_files.clone(),
+            untouched_files: std::collections::BTreeSet::new(),
         };
         let commit = Commit {
             version: 1,
@@ -837,12 +848,13 @@ fn test_wallet_transaction_recover_idempotent_commit_invariants() {
     {
         write_generation(&wallet_path, current_gen + 1);
         let undo = Undo {
-            version: 1,
+            version: 2,
             wallet_path: canonical_path.clone(),
             id: tx_id.clone(),
             generation: current_gen,
             previous_commit: None,
             files: base_files.clone(),
+            untouched_files: std::collections::BTreeSet::new(),
         };
         let commit = Commit {
             version: 1,

@@ -9,7 +9,7 @@ use human_money_core::services::l2_gateway::extract_layer2_voucher_id;
 use human_money_core::services::voucher_validation::validate_voucher_against_standard;
 use human_money_core::test_utils::{
     ACTORS, MINUTO_STANDARD as BASE_STANDARD, create_custom_standard, create_minuto_voucher_data,
-    derive_holder_key, derive_recipient_holder_key, resign_transaction_ext,
+    derive_holder_key, derive_recipient_holder_key, resign_transaction_with_test_flag,
 };
 
 // --- Helper: Signed Standard and Valid 1-Hop / 2-Hop Chains ---
@@ -169,22 +169,23 @@ fn prevent_trapezoidal_identity_leak() {
     let l2_vid = extract_layer2_voucher_id(&voucher).unwrap();
 
     let mut tx = voucher.transactions.pop().unwrap();
-    tx.trap_data.as_mut().unwrap().trap_s = "creator:fY7@did:key:z6Mk...".to_string();
-    voucher.transactions.push(resign_transaction_ext(
+    tx.trap_data.as_mut().unwrap().sigma_c = "creator:fY7@did:key:z6Mk...".to_string();
+    voucher.transactions.push(resign_transaction_with_test_flag(
         tx,
         &ACTORS.issuer.signing_key,
         &l2_vid,
         Some(&holder_key),
+        voucher.non_redeemable_test_voucher,
     ));
 
     let err = validate_voucher_against_standard(&voucher, &standard)
-        .expect_err("Validator must reject cleartext DID markers inside trap shard fields");
+        .expect_err("Validator must reject cleartext DID markers inside trap proof fields");
     assert!(
         matches!(
             err,
-            VoucherCoreError::Validation(ValidationError::TrapDataInvalid { .. })
+            VoucherCoreError::Validation(ValidationError::InvalidSstProof { .. })
         ),
-        "Expected TrapDataInvalid, got {:?}",
+        "Expected InvalidSstProof, got {:?}",
         err
     );
 }
@@ -223,11 +224,12 @@ fn prevent_trap_data_replay() {
     let tx1_trap = voucher.transactions[1].trap_data.clone().unwrap();
     let mut tx2 = voucher.transactions.pop().unwrap();
     tx2.trap_data = Some(tx1_trap);
-    voucher.transactions.push(resign_transaction_ext(
+    voucher.transactions.push(resign_transaction_with_test_flag(
         tx2,
         &ACTORS.bob.signing_key,
         &l2_vid,
         Some(&bob_eph),
+        voucher.non_redeemable_test_voucher,
     ));
 
     let err = validate_voucher_against_standard(&voucher, &standard)
@@ -254,11 +256,12 @@ fn enforce_ephemeral_key_uniqueness() {
     let tx1_eph_pub = voucher.transactions[1].sender_ephemeral_pub.clone();
     let mut tx2 = voucher.transactions.pop().unwrap();
     tx2.sender_ephemeral_pub = tx1_eph_pub;
-    voucher.transactions.push(resign_transaction_ext(
+    voucher.transactions.push(resign_transaction_with_test_flag(
         tx2,
         &ACTORS.issuer.signing_key,
         &l2_vid,
         Some(&issuer_eph),
+        voucher.non_redeemable_test_voucher,
     ));
 
     let err = validate_voucher_against_standard(&voucher, &standard)

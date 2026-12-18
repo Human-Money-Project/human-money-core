@@ -15,7 +15,7 @@
 
 use crate::error::VoucherCoreError;
 use crate::models::profile::UserIdentity;
-use crate::services::crypto::{get_hash, get_pubkey_from_user_id, sign_ed25519, verify_ed25519};
+use crate::services::crypto::{get_hash, get_pubkey_from_user_id};
 use crate::services::utils::{get_current_timestamp, to_canonical_json};
 use serde::{Deserialize, Serialize};
 
@@ -34,6 +34,16 @@ pub struct WalletSeal {
     pub signature: String,
 }
 
+/// Distinguishes a brand-new identity creation from a seed-only mnemonic recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileCreationOrigin {
+    /// Brand-new identity/mnemonic generated or newly initialized at epoch 0.
+    Fresh,
+    /// Identity reconstructed exclusively from an existing seed/mnemonic without local backup,
+    /// starting at epoch 1 so pre-recovery incoming bundles hit tolerance-zone checks.
+    SeedOnlyRecovery,
+}
+
 impl WalletSeal {
     /// Creates the very first seal for a brand-new wallet (Epoch 0).
     ///
@@ -44,7 +54,7 @@ impl WalletSeal {
     /// - `epoch_start_time = now()`
     ///
     /// # Arguments
-    /// * `user_id` - The full user ID (incl. SAI prefix).
+    /// * `user_id` - The canonical `did:key` user ID.
     /// * `identity` - The cryptographic identity for signing.
     /// * `initial_state_hash` - Hash of the initial OwnFingerprints store.
     /// * `local_instance_id` - Unique ID of the local device.
@@ -53,6 +63,26 @@ impl WalletSeal {
         identity: &UserIdentity,
         initial_state_hash: &str,
         local_instance_id: &str,
+    ) -> Result<Self, VoucherCoreError> {
+        Self::create_with_epoch(user_id, identity, initial_state_hash, local_instance_id, 0)
+    }
+
+    /// Creates an initial WalletSeal for a seed-only recovery (Epoch 1, `tx_nonce = 0`).
+    pub fn create_seed_recovery_initial(
+        user_id: &str,
+        identity: &UserIdentity,
+        initial_state_hash: &str,
+        local_instance_id: &str,
+    ) -> Result<Self, VoucherCoreError> {
+        Self::create_with_epoch(user_id, identity, initial_state_hash, local_instance_id, 1)
+    }
+
+    fn create_with_epoch(
+        user_id: &str,
+        identity: &UserIdentity,
+        initial_state_hash: &str,
+        local_instance_id: &str,
+        epoch: u32,
     ) -> Result<Self, VoucherCoreError> {
         if local_instance_id.trim().is_empty() {
             return Err(VoucherCoreError::Validation(
@@ -67,7 +97,7 @@ impl WalletSeal {
         let payload = SealPayload {
             version: CURRENT_SEAL_VERSION,
             user_id: user_id.to_string(),
-            epoch: 0,
+            epoch,
             epoch_start_time: now.clone(),
             tx_nonce: 0,
             prev_seal_hash: get_hash(""), // Deterministic genesis hash
@@ -199,7 +229,12 @@ impl WalletSeal {
 
         let signature = ed25519_dalek::Signature::from_bytes(&signature_bytes);
 
-        if !verify_ed25519(&pubkey, payload_hash.as_bytes(), &signature) {
+        if !crate::services::crypto::verify_ed25519_domain(
+            &pubkey,
+            crate::services::crypto::SIG_DOMAIN_SEAL,
+            payload_hash.as_bytes(),
+            &signature,
+        ) {
             return Ok(SealValidationResult::InvalidSignature);
         }
 
@@ -344,7 +379,12 @@ impl WalletSeal {
             return SealSyncState::ForkDetected;
         }
 
-        // Same epoch: Nonce-based comparison with hash chain check
+        // Same epoch: distinct instance IDs in the same epoch are an instant fork signal.
+        if local.payload.instance_id != remote.payload.instance_id {
+            return SealSyncState::ForkDetected;
+        }
+
+        // Same epoch & instance: Nonce-based comparison with hash chain check
         // SECURITY (AUDIT-00-WILDCARD-19 / Appendix 02-H2): gap>1 heuristic
         // removed — nonce gaps >1 without a verifiable hash chain must be
         // ForkDetected (fail-closed). The heuristic `gap>1 => Newer` bypassed
@@ -523,7 +563,11 @@ impl WalletSeal {
     ) -> Result<Self, VoucherCoreError> {
         let payload_canonical = to_canonical_json(&payload)?;
         let payload_hash = get_hash(payload_canonical.as_bytes());
-        let signature = sign_ed25519(&identity.signing_key, payload_hash.as_bytes());
+        let signature = crate::services::crypto::sign_ed25519_domain(
+            &identity.signing_key,
+            crate::services::crypto::SIG_DOMAIN_SEAL,
+            payload_hash.as_bytes(),
+        );
         let signature_str = bs58::encode(signature.to_bytes()).into_string();
 
         Ok(Self {
@@ -541,7 +585,7 @@ impl WalletSeal {
 pub struct SealPayload {
     /// Schema version (currently 1). Allows future migration.
     pub version: u32,
-    /// The full user ID (incl. SAI prefix), e.g. `pc:aB3@did:key:z...`
+    /// The canonical `did:key` user ID, e.g. `did:key:z...`
     pub user_id: String,
     /// Epoch of the seal: 0 = Initial (new wallet), +1 on each recovery.
     /// Strictly incremented and never reset.
@@ -603,6 +647,10 @@ impl SealLockReason {
 /// Maximum number of signed seals retained in `LocalSealRecord` / backup manifests.
 pub const MAX_RECENT_SEALS: usize = 256;
 
+/// Maximum number of backup-pinned seal hashes retained in `LocalSealRecord` so
+/// mirrors or USB folders can lag > `MAX_RECENT_SEALS` offline steps without false fork locks.
+pub const MAX_PINNED_BACKUP_HASHES: usize = 64;
+
 /// The local storage wrapper for disk (storage format).
 ///
 /// Contains the pure cryptographic seal plus local metadata that
@@ -617,6 +665,8 @@ pub struct LocalSealRecord {
     pub lock_reason: Option<SealLockReason>,
     /// Linear history of recent signed seals (bounded to `MAX_RECENT_SEALS`).
     pub recent_seals: Vec<WalletSeal>,
+    /// Local backup-pinned ancestor seal hashes (FIFO-bounded to `MAX_PINNED_BACKUP_HASHES`).
+    pub pinned_backup_hashes: Vec<String>,
 }
 
 impl LocalSealRecord {
@@ -633,6 +683,60 @@ impl LocalSealRecord {
             let excess = self.recent_seals.len() - MAX_RECENT_SEALS;
             self.recent_seals.drain(0..excess);
         }
+    }
+
+    /// Pins a verified historical seal hash as a legitimate local ancestor for backup sync.
+    pub fn pin_backup_hash(&mut self, hash: String) {
+        if hash.is_empty() {
+            return;
+        }
+        self.pinned_backup_hashes.retain(|h| h != &hash);
+        self.pinned_backup_hashes.push(hash);
+        if self.pinned_backup_hashes.len() > MAX_PINNED_BACKUP_HASHES {
+            let excess = self.pinned_backup_hashes.len() - MAX_PINNED_BACKUP_HASHES;
+            self.pinned_backup_hashes.drain(0..excess);
+        }
+    }
+
+    /// Unified remote seal comparison using signed chain proof and local pinned backup anchors.
+    pub fn compare_with_remote(
+        &self,
+        remote: &WalletSeal,
+        remote_chain: &[WalletSeal],
+    ) -> SealSyncState {
+        if self.seal.payload == remote.payload {
+            return SealSyncState::Synchronized;
+        }
+        if self.seal.payload.epoch == remote.payload.epoch
+            && self.seal.payload.instance_id != remote.payload.instance_id
+        {
+            return SealSyncState::ForkDetected;
+        }
+        let base = WalletSeal::compare_seals_with_chain(
+            &self.seal,
+            &self.recent_seals,
+            remote,
+            remote_chain,
+        );
+        if base != SealSyncState::ForkDetected {
+            return base;
+        }
+        if (self.seal.payload.epoch, self.seal.payload.tx_nonce)
+            > (remote.payload.epoch, remote.payload.tx_nonce)
+            && remote
+                .verify_integrity(
+                    &self.seal.payload.user_id,
+                    &self.seal.payload.user_id,
+                    &remote.payload.instance_id,
+                )
+                .is_ok_and(|r| r == SealValidationResult::Valid)
+            && remote
+                .compute_hash()
+                .is_ok_and(|h| self.pinned_backup_hashes.contains(&h))
+        {
+            return SealSyncState::LocalIsNewer;
+        }
+        SealSyncState::ForkDetected
     }
 }
 
@@ -754,7 +858,7 @@ mod tests {
 
     fn test_identity() -> UserIdentity {
         let (public_key, signing_key) = generate_ed25519_keypair_for_tests(Some("seal_test_seed"));
-        let user_id = create_user_id(&public_key, Some("test")).unwrap();
+        let user_id = create_user_id(&public_key).unwrap();
         UserIdentity {
             signing_key,
             public_key,
@@ -1212,5 +1316,27 @@ mod tests {
                 crate::error::WalletError::InvariantViolation { .. }
             ))
         ));
+    }
+
+    #[test]
+    fn test_s3_13_4_same_epoch_instance_id_mismatch_is_fork_detected() {
+        let identity = test_identity();
+        let remote =
+            WalletSeal::create_initial(&identity.user_id, &identity, &get_hash("init"), "device-a")
+                .unwrap();
+        let local = remote
+            .update(&identity, &get_hash("step1"), "device-b")
+            .unwrap();
+        assert_eq!(local.payload.epoch, remote.payload.epoch);
+        assert_eq!(local.payload.tx_nonce, remote.payload.tx_nonce + 1);
+        assert_eq!(
+            WalletSeal::compare_seals(&local, &remote),
+            SealSyncState::ForkDetected,
+            "two distinct instance_ids advancing in the same epoch must be classified ForkDetected"
+        );
+        assert_eq!(
+            WalletSeal::compare_seals(&remote, &local),
+            SealSyncState::ForkDetected
+        );
     }
 }

@@ -30,61 +30,44 @@ fn resign_role_transaction(
     let input = input.unwrap();
     let seed = [31u8; 32];
     let recipient = crypto::get_pubkey_from_user_id(recipient_id).unwrap();
-    tx.receiver_ephemeral_pub_hash = Some(crypto::get_hash(
-        crypto::derive_stealth_ephemeral_point(&recipient, &seed)
-            .unwrap()
-            .compress()
-            .as_bytes(),
-    ));
+    let (eph_pt, commit_pt) = crypto::derive_stealth_output_pair(&recipient, &seed).unwrap();
+    tx.receiver_ephemeral_pub_hash = Some(crypto::get_hash(eph_pt.compress().as_bytes()));
+    tx.receiver_commitment_hash = Some(crypto::get_hash(commit_pt.compress().as_bytes()));
     tx.trap_data = None;
     tx.privacy_guard = None;
+    if tx.t_type != "init" && tx.sender_id.is_some() && tx.sender_blinding_scalar.is_none() {
+        tx.sender_blinding_scalar = input
+            .blinding_scalar()
+            .ok()
+            .map(|s| bs58::encode(s.to_bytes()).into_string());
+    }
     tx.t_id.clear();
     tx.layer2_signature = None;
     tx.sender_identity_signature = None;
     tx.t_id = crypto::get_hash(human_money_core::services::utils::to_canonical_json(&tx).unwrap());
-    let eph = input.verifying_key().to_bytes();
     let tag =
         crypto::get_ds_tag(&tx.prev_hash, tx.sender_ephemeral_pub.as_deref().unwrap()).unwrap();
-    let (_, witness) = human_money_core::services::trap_manager::generate_sst_trap(
-        owner,
-        &tag,
-        &eph,
-        &tx.t_id,
-        "",
-        &input.input_seed().unwrap(),
-    )
-    .unwrap();
     let mut payload = human_money_core::models::voucher::RecipientPayload::default();
     payload.sender_permanent_did = tx
         .sender_id
         .clone()
-        .unwrap_or_else(|| crypto::create_user_id(&owner.verifying_key(), None).unwrap());
+        .unwrap_or_else(|| crypto::create_user_id(&owner.verifying_key()).unwrap());
     payload.next_key_seed = bs58::encode(seed).into_string();
-    payload.trap_k_point = Some(witness.k_trap.clone());
-    payload.dleq_c = Some(witness.dleq_c.clone());
-    payload.dleq_s = Some(witness.dleq_s.clone());
-    payload.trap_r_sig = Some(witness.r_sig.clone());
-    payload.trap_s_sig = Some(witness.s_sig.clone());
-    payload.trap_m_r = Some(witness.m_r.clone());
-    payload.trap_m_s = Some(witness.m_s.clone());
-    payload.input_key_seed = Some(witness.input_seed.clone());
+    payload.input_key_seed = Some(bs58::encode(input.input_seed().unwrap()).into_string());
     tx.privacy_guard = Some(
-        crypto::encrypt_recipient_payload(
-            &serde_json::to_vec(&payload).unwrap(),
-            &recipient,
-            recipient_id,
-        )
-        .unwrap(),
+        crypto::encrypt_recipient_payload(&serde_json::to_vec(&payload).unwrap(), &recipient)
+            .unwrap(),
     );
     let guard = human_money_core::services::l2_gateway::privacy_guard_commitment(
         tx.privacy_guard.as_deref(),
     );
     tx.trap_data = Some(
-        human_money_core::services::trap_manager::shard_from_witness(
-            &witness,
-            &crypto::ed25519_pk_to_curve_point(&owner.verifying_key()).unwrap(),
+        human_money_core::services::trap_manager::generate_sst_v5_proof(
+            owner,
+            &input.blinding_scalar().unwrap(),
+            &input.public_point().unwrap(),
+            &input.commitment_point().unwrap(),
             &tag,
-            &eph,
             &tx.t_id,
             &guard,
         )
@@ -176,8 +159,8 @@ fn attach_proof_evidence(
     voucher_base: &human_money_core::models::voucher::Voucher,
     tx_early: &Transaction,
     tx_late: &Transaction,
-    owner: &human_money_core::models::profile::UserIdentity,
-    holder_key: &crypto::EphemeralKey,
+    _owner: &human_money_core::models::profile::UserIdentity,
+    _holder_key: &crypto::EphemeralKey,
 ) {
     let mut v_early = voucher_base.clone();
     v_early.transactions.push(tx_early.clone());
@@ -193,8 +176,6 @@ fn attach_proof_evidence(
         )
         .unwrap(),
     ];
-    let seed = holder_key.input_seed().unwrap();
-    test_utils::disclose_proof_receipt(proof, owner, &seed, 0);
 }
 
 /// Tests whether a user is correctly identified as a VICTIM.
@@ -203,63 +184,23 @@ fn attach_proof_evidence(
 #[test]
 fn test_integration_detects_victim_role() {
     // --- 1. Setup ---
-    let dir_alice = tempdir().unwrap();
-    let alice = &ACTORS.alice;
-    let (mut service_alice, _) =
-        test_utils::setup_service_with_profile(dir_alice.path(), alice, "Alice", "pwd");
-    service_alice.unlock_session("pwd", 60).unwrap();
-    let id_alice = service_alice
-        .with_wallet(|w| w.get_user_id().to_string())
-        .unwrap();
+    let (
+        _dir_alice,
+        _dir_bob,
+        mut service_alice,
+        mut service_bob,
+        id_alice,
+        id_bob,
+        standards_map,
+        voucher_base,
+    ) = setup_alice_and_bob_with_bob_voucher();
 
-    let freetaler_toml = human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML.clone();
-    let (standard, _) = (&REGULAR_TEST_STANDARD.0, &REGULAR_TEST_STANDARD.1);
-    let mut standards_map = HashMap::new();
-    standards_map.insert(
-        standard.immutable.identity.uuid.clone(),
-        freetaler_toml.clone(),
-    );
-
-    // --- 2. Alice receives a voucher (V1) ---
-    service_alice
-        .create_new_voucher(
-            &freetaler_toml,
-            NewVoucherData {
-                nominal_value: ValueDefinition {
-                    amount: "100".to_string(),
-                    ..Default::default()
-                },
-                creator_profile: PublicProfile {
-                    id: Some(id_alice.clone()),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            Some("pwd"),
-        )
-        .unwrap();
-
-    let alice_v_id = service_alice
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
-        .unwrap()[0]
-        .local_instance_id
-        .clone();
-
-    // Retrieve data for the proof
-    let (wallet_alice, identity_alice) = service_alice.get_unlocked_mut_for_test();
-    let voucher_base = wallet_alice
-        .voucher_store
-        .vouchers
-        .get(&alice_v_id)
-        .unwrap()
-        .voucher
-        .clone();
+    // Retrieve data for the proof (Bob is the creator/double-spender; Alice is the victim)
+    let identity_bob = service_bob.get_unlocked_mut_for_test().1;
     let prev_tx = voucher_base.transactions.last().unwrap();
-    let prev_tx_hash =
-        crypto::get_hash(human_money_core::services::utils::to_canonical_json(prev_tx).unwrap());
-    let alice_holder_key =
-        test_utils::derive_holder_key(&voucher_base, &identity_alice.signing_key);
-    let alice_holder_pub = bs58::encode(alice_holder_key.verifying_key().to_bytes()).into_string();
+    let prev_tx_hash = prev_tx.t_id.clone();
+    let bob_holder_key = test_utils::derive_holder_key(&voucher_base, &identity_bob.signing_key);
+    let bob_holder_pub = bs58::encode(bob_holder_key.verifying_key().to_bytes()).into_string();
 
     // --- 3. Simulate proof of an EARLIER transfer to Charlie ---
     let time_early = (Utc::now() - Duration::hours(1)).to_rfc3339();
@@ -267,10 +208,10 @@ fn test_integration_detects_victim_role() {
         prev_hash: prev_tx_hash.clone(),
         t_type: "transfer".to_string(),
         t_time: time_early,
-        sender_id: Some(id_alice.clone()),
+        sender_id: Some(id_bob.clone()),
         recipient_id: human_money_core::models::voucher::ANONYMOUS_ID.to_string(),
         amount: "100".to_string(),
-        sender_ephemeral_pub: Some(alice_holder_pub.clone()),
+        sender_ephemeral_pub: Some(bob_holder_pub.clone()),
         ..Default::default()
     };
     let v_id = human_money_core::services::l2_gateway::calculate_layer2_voucher_id(
@@ -278,41 +219,57 @@ fn test_integration_detects_victim_role() {
     )
     .unwrap();
     // Fixture hardening (AUDIT-01-F05): attach valid SST shards bound to the
-    // claimed offender (Alice) BEFORE signing, so the proof passes both the
+    // claimed offender (Bob) BEFORE signing, so the proof passes both the
     // layer2 digest check and the attribution verification.
     let tx_early = resign_role_transaction(
         tx_early_raw,
-        &identity_alice.signing_key,
+        &identity_bob.signing_key,
         &v_id,
-        Some(&alice_holder_key),
+        Some(&bob_holder_key),
         &ACTORS.charlie.user_id.clone(), // Use a real actor for valid DID format
     );
 
-    // Build the LOSING fork transaction (late spend by Alice).
+    // Build the LOSING fork transaction (late spend by Bob to Alice).
     let tx_late_raw = Transaction {
         prev_hash: prev_tx_hash.clone(),
         t_type: "transfer".to_string(),
         t_time: Utc::now().to_rfc3339(),
-        sender_id: Some(id_alice.clone()),
+        sender_id: Some(id_bob.clone()),
         recipient_id: human_money_core::models::voucher::ANONYMOUS_ID.to_string(),
         amount: "100".to_string(),
-        sender_ephemeral_pub: Some(alice_holder_pub.clone()),
+        sender_ephemeral_pub: Some(bob_holder_pub.clone()),
         ..Default::default()
     };
     let tx_late = resign_role_transaction(
         tx_late_raw,
-        &identity_alice.signing_key,
+        &identity_bob.signing_key,
         &v_id,
-        Some(&alice_holder_key),
-        &ACTORS.charlie.user_id.clone(),
+        Some(&bob_holder_key),
+        &id_alice,
     );
+
+    // Deliver losing spend to Alice first.
+    let mut v_late = voucher_base.clone();
+    v_late.transactions.push(tx_late.clone());
+    let bundle_late =
+        test_utils::create_test_bundle(identity_bob, vec![v_late], &id_alice, None).unwrap();
+    service_alice
+        .receive_bundle(&bundle_late, &standards_map, None, Some("pwd"), false)
+        .unwrap();
+    let alice_v_id = service_alice
+        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .unwrap()[0]
+        .local_instance_id
+        .clone();
 
     // SECURITY: proofs must be properly signed and internally consistent
     // (import_proof enforces structure, reporter signature and proof-id).
+    let ds_tag = tx_early.trap_data.as_ref().unwrap().ds_tag.clone();
     let mut genuine_proof =
         human_money_core::services::conflict_manager::create_proof_of_double_spend(
-            id_alice.clone(),
+            id_bob.clone(),
             prev_tx_hash.clone(),
+            ds_tag,
             vec![tx_early.clone(), tx_late.clone()],
             (Utc::now() + Duration::days(1)).to_rfc3339(),
             &ACTORS.charlie.identity,
@@ -324,20 +281,28 @@ fn test_integration_detects_victim_role() {
         &voucher_base,
         &tx_early,
         &tx_late,
-        service_alice.get_unlocked_mut_for_test().1,
-        &alice_holder_key,
+        service_bob.get_unlocked_mut_for_test().1,
+        &bob_holder_key,
     );
+    human_money_core::services::conflict_manager::resign_proof_of_double_spend(
+        &mut genuine_proof,
+        &ACTORS.charlie.identity,
+    )
+    .unwrap();
     let test_proof_id = genuine_proof.proof_id.clone();
 
-    // --- 4. Alice must first have the losing transaction locally (quarantined), so import_proof identifies Victim ---
+    // --- 4. Mark Alice's losing branch locally Quarantined before import_proof ---
     {
         let (wallet, _) = service_alice.get_unlocked_mut_for_test();
         let instance = wallet.voucher_store.vouchers.get_mut(&alice_v_id).unwrap();
-        instance.voucher.transactions.push(tx_late);
         instance.status = VoucherStatus::Quarantined {
             reason: "test".to_string(),
+            conflict_tx_id: None,
         };
     }
+    service_alice
+        .flush_wallet_and_seal_for_test(Some("pwd"))
+        .unwrap();
 
     // --- 5. Import proof ---
     service_alice
@@ -376,8 +341,7 @@ fn test_integration_detects_victim_role_and_keeps_active_survivor_on_split_win()
 
     // --- 3. Bob creates two competing paths to Alice ---
     let prev_tx = voucher_base.transactions.last().unwrap();
-    let prev_tx_hash =
-        crypto::get_hash(human_money_core::services::utils::to_canonical_json(prev_tx).unwrap());
+    let prev_tx_hash = prev_tx.t_id.clone();
     let bob_holder_key = test_utils::derive_holder_key(&voucher_base, &identity_bob.signing_key);
     let bob_holder_pub = bs58::encode(bob_holder_key.verifying_key().to_bytes()).into_string();
 
@@ -475,7 +439,11 @@ fn test_integration_detects_victim_role_and_keeps_active_survivor_on_split_win()
                 })
                 .collect();
             assert_eq!(active.len(), 1, "expected 1 Active Earliest-Wins survivor");
-            assert_eq!(quarantined.len(), 1, "expected 1 Quarantined duplicate branch");
+            assert_eq!(
+                quarantined.len(),
+                1,
+                "expected 1 Quarantined duplicate branch"
+            );
             w.assert_no_upstream_conflict(&active[0].voucher)
                 .expect("Active Earliest-Wins survivor must remain spendable");
             assert!(
@@ -508,8 +476,7 @@ fn test_integration_detects_victim_role_on_loser_only() {
 
     // Retrieve cryptographic data
     let prev_tx = voucher_base.transactions.last().unwrap();
-    let prev_tx_hash =
-        crypto::get_hash(human_money_core::services::utils::to_canonical_json(prev_tx).unwrap());
+    let prev_tx_hash = prev_tx.t_id.clone();
     let bob_holder_key = test_utils::derive_holder_key(&voucher_base, &identity_bob.signing_key);
     let bob_holder_pub = bs58::encode(bob_holder_key.verifying_key().to_bytes()).into_string();
     let v_id = human_money_core::services::l2_gateway::calculate_layer2_voucher_id(
@@ -585,10 +552,12 @@ fn test_integration_detects_victim_role_on_loser_only() {
     }
 
     // --- 5. Build proof (properly signed by an honest third party) ---
+    let ds_tag = tx_early.trap_data.as_ref().unwrap().ds_tag.clone();
     let mut genuine_proof =
         human_money_core::services::conflict_manager::create_proof_of_double_spend(
             id_bob.clone(),
             prev_tx_hash.clone(),
+            ds_tag,
             vec![tx_early.clone(), tx_late.clone()],
             (Utc::now() + Duration::days(1)).to_rfc3339(),
             &ACTORS.charlie.identity,
@@ -603,6 +572,11 @@ fn test_integration_detects_victim_role_on_loser_only() {
         service_bob.get_unlocked_mut_for_test().1,
         &bob_holder_key,
     );
+    human_money_core::services::conflict_manager::resign_proof_of_double_spend(
+        &mut genuine_proof,
+        &ACTORS.charlie.identity,
+    )
+    .unwrap();
     let test_proof_id = genuine_proof.proof_id.clone();
 
     // --- 6. Import proof into Alice ---

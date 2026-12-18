@@ -5,8 +5,6 @@ use crate::models::profile::UserIdentity;
 use crate::models::voucher::Voucher;
 use crate::models::voucher_standard_definition::VoucherStandardDefinition;
 use crate::services::conflict_manager;
-use crate::services::crypto::get_hash;
-use crate::services::utils::to_canonical_json;
 use crate::wallet::Wallet;
 use crate::wallet::instance::VoucherStatus;
 use crate::wallet::types::{CreateBundleResult, MultiTransferRequest};
@@ -31,6 +29,31 @@ impl Wallet {
         counterparty_id: Option<String>,
         counterparty_name: Option<String>,
     ) -> Result<Voucher, VoucherCoreError> {
+        self._execute_single_transfer_internal(
+            identity,
+            standard_definition,
+            local_instance_id,
+            recipient_id,
+            amount_to_send,
+            use_privacy_mode,
+            counterparty_id,
+            counterparty_name,
+        )
+        .map(|(voucher, _)| voucher)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn _execute_single_transfer_internal(
+        &mut self,
+        identity: &UserIdentity,
+        standard_definition: &VoucherStandardDefinition,
+        local_instance_id: &str,
+        recipient_id: &str,
+        amount_to_send: &str,
+        use_privacy_mode: Option<bool>,
+        counterparty_id: Option<String>,
+        counterparty_name: Option<String>,
+    ) -> Result<(Voucher, Option<String>), VoucherCoreError> {
         let instance = self
             .voucher_store
             .vouchers
@@ -65,8 +88,18 @@ impl Wallet {
                 }
             };
 
-        if is_expired && !instance.voucher.is_to_creator(validated_recipient.as_str()) {
+        if is_expired
+            && (!instance.voucher.is_to_creator(validated_recipient.as_str())
+                || instance.voucher.is_past_courtesy_redeem_grace(None))
+        {
             return Err(VoucherCoreError::VoucherNotActive(VoucherStatus::Expired));
+        }
+
+        // Reject self-transfers to own `user_id`.
+        if validated_recipient.as_str() == identity.user_id {
+            return Err(crate::Error::Wallet(
+                crate::error::WalletError::SelfTransferNotAllowed,
+            ));
         }
 
         let voucher_to_spend = instance.voucher.clone();
@@ -75,27 +108,175 @@ impl Wallet {
             .transactions
             .last()
             .ok_or_else(|| crate::Error::Wallet(crate::error::WalletError::MissingTransactions))?;
-        let prev_hash = get_hash(to_canonical_json(last_tx)?);
-
-        // Privacy Key Logic: RE-DERIVATION (Stateless)
-        // We derive the seed directly from Voucher + Identity instead of storing it.
-        // IMPORTANT: We must do this BEFORE the double-spend check to know the ephemeral key.
-        let sender_ephemeral_key = self.rederive_secret_seed(&voucher_to_spend, identity)?;
-        let ephem_pub_str =
-            bs58::encode(sender_ephemeral_key.verifying_key().to_bytes()).into_string();
+        let prev_hash = last_tx.t_id.clone();
 
         // CHECK AGAINST ALL KNOWN FINGERPRINTS:
-        // We use the 'ds_tag', which is calculated identically in voucher_math
-        // (now independent of prefix).
-        // This makes proactive checking 100% consistent with the mathematical trap.
-        let ds_tag = crate::services::crypto::get_ds_tag(&prev_hash, &ephem_pub_str)?;
-
-        if self.own_fingerprints.history.contains_key(&ds_tag) {
+        // Reuses `find_verified_own_spend_evidence` covering own_fingerprints, local_history,
+        // and verified foreign_fingerprints signed under our derived ephemeral key.
+        if self
+            .find_verified_own_spend_evidence(&voucher_to_spend, identity)?
+            .is_some()
+        {
             // SELF-HEALING: Return the ID of the voucher that caused the inconsistency.
             // The calling AppService can then move this voucher to quarantine.
             return Err(VoucherCoreError::DoubleSpendAttemptBlocked {
                 local_instance_id: local_instance_id.to_string(),
             });
+        }
+        let sender_ephemeral_key = self.rederive_secret_seed(&voucher_to_spend, identity)?;
+
+        let revealed_pub_hash =
+            crate::services::crypto::get_hash(sender_ephemeral_key.verifying_key().to_bytes());
+        let spendable_balance = voucher_to_spend.spendable_balance_for_user(
+            &identity.user_id,
+            standard_definition,
+            Some(&revealed_pub_hash),
+        )?;
+        let amount_dec = <rust_decimal::Decimal as std::str::FromStr>::from_str(amount_to_send)?;
+        let min_duration_str = &standard_definition
+            .immutable
+            .issuance
+            .issuance_minimum_validity_duration;
+        let effective_now_str = {
+            let now_str = crate::services::utils::get_current_timestamp();
+            let now_dt = chrono::DateTime::parse_from_rfc3339(&now_str)
+                .map(|dt| dt.with_timezone(&chrono::Utc));
+            let prev_dt = crate::services::voucher_validation::parse_rfc3339_instant(
+                &last_tx.t_time,
+                "Transaction",
+                &last_tx.t_id,
+            )
+            .map(|dt| dt.with_timezone(&chrono::Utc));
+            match (now_dt, prev_dt) {
+                (Ok(n), Ok(p)) if n <= p => (p + chrono::Duration::milliseconds(1))
+                    .format("%Y-%m-%dT%H:%M:%S%.6fZ")
+                    .to_string(),
+                _ => now_str,
+            }
+        };
+        let in_time_firewall = !min_duration_str.is_empty()
+            && crate::services::voucher_validation::check_min_issuance_validity(
+                &effective_now_str,
+                &prev_hash,
+                &voucher_to_spend.valid_until,
+                &voucher_to_spend.creation_date,
+                min_duration_str,
+            )?
+            .is_some();
+        let enters_consolidation_on_next_tx = voucher_to_spend.transactions.len() + 1
+            >= crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD;
+        let needs_two_hop_self_split_redeem = !is_expired
+            && voucher_to_spend.is_to_creator(validated_recipient.as_str())
+            && voucher_to_spend.transactions.len()
+                < crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD
+            && amount_dec > rust_decimal::Decimal::ZERO
+            && amount_dec < spendable_balance
+            && (in_time_firewall || enters_consolidation_on_next_tx);
+
+        let bff_data = |voucher: &Voucher| crate::models::wallet_event::EventBffData {
+            display_currency: crate::wallet::format_bff_name(
+                voucher
+                    .nominal_value
+                    .abbreviation
+                    .as_deref()
+                    .unwrap_or(&voucher.nominal_value.unit),
+                voucher.non_redeemable_test_voucher,
+            ),
+            amount: amount_to_send.to_string(),
+            is_test_voucher: voucher.non_redeemable_test_voucher,
+            counterparty_id,
+            counterparty_name,
+        };
+
+        if needs_two_hop_self_split_redeem {
+            // #15a Opt B2: Partial return to creator inside Time-Firewall splits change back
+            // to self first, then appends an explicit `redeem` for the creator's slice so L1
+            // stays acyclic/non-ghost-balanced while the sender keeps Active change.
+            let (split_voucher, split_secrets) = voucher_to_spend.create_transaction_monotonic(
+                standard_definition,
+                &identity.user_id,
+                &identity.signing_key,
+                &sender_ephemeral_key,
+                &identity.user_id,
+                amount_to_send,
+                use_privacy_mode,
+            )?;
+            let split_proof = crate::services::l2_causality::create_output_proof(
+                &split_voucher,
+                &sender_ephemeral_key,
+            )?;
+            let split_tx = split_voucher.transactions.last().ok_or_else(|| {
+                VoucherCoreError::Validation(crate::error::ValidationError::SecurityViolation(
+                    "self-split output transaction missing".into(),
+                ))
+            })?;
+            let split_output_id = split_tx.t_id.clone();
+            let split_fp =
+                conflict_manager::create_fingerprint_for_transaction(split_tx, &split_voucher)?;
+            let change_local_id =
+                Self::calculate_local_instance_id(&split_voucher, &identity.user_id)?;
+
+            let seed_arr =
+                zeroize::Zeroizing::new(crate::services::crypto::decode_bs58_fixed::<32>(
+                    &split_secrets.recipient_seed,
+                    "split_secrets.recipient_seed",
+                )?);
+            let redeem_ephem_key = crate::services::crypto::derive_owned_ephemeral_key(
+                &identity.signing_key,
+                &seed_arr,
+            )?;
+
+            let (redeemed, _) = split_voucher.create_redeem_transaction_monotonic(
+                standard_definition,
+                &identity.user_id,
+                &identity.signing_key,
+                &redeem_ephem_key,
+                validated_recipient.as_str(),
+                amount_to_send,
+                use_privacy_mode,
+            )?;
+            let redeem_proof =
+                crate::services::l2_causality::create_output_proof(&redeemed, &redeem_ephem_key)?;
+            let redeem_tx = redeemed.transactions.last().ok_or_else(|| {
+                VoucherCoreError::Validation(crate::error::ValidationError::SecurityViolation(
+                    "redeem output transaction missing".into(),
+                ))
+            })?;
+            let redeem_output_id = redeem_tx.t_id.clone();
+            let redeem_fp =
+                conflict_manager::create_fingerprint_for_transaction(redeem_tx, &redeemed)?;
+            let redeemed_local_id =
+                Self::calculate_local_instance_id(&redeemed, &identity.user_id)?;
+            let event_bff = bff_data(&redeemed);
+
+            // --- ATOMIC RAM COMMIT SECTION (infallible) ---
+            self.profile
+                .l2_causal_outputs
+                .insert(split_output_id, split_proof);
+            self.profile
+                .l2_causal_outputs
+                .insert(redeem_output_id, redeem_proof);
+            self.voucher_store.vouchers.remove(local_instance_id);
+            self.add_voucher_instance(
+                change_local_id.clone(),
+                split_voucher,
+                VoucherStatus::Active,
+            );
+            self.add_voucher_instance(
+                redeemed_local_id.clone(),
+                redeemed.clone(),
+                VoucherStatus::Archived,
+            );
+            for fp in [split_fp, redeem_fp] {
+                self.record_own_spend_fingerprint(fp);
+            }
+            self.emit_event(
+                crate::models::wallet_event::WalletEventType::TransferSent,
+                &redeemed_local_id,
+                &redeemed.voucher_id,
+                event_bff,
+            );
+            return Ok((redeemed, Some(change_local_id)));
         }
 
         let (new_voucher_state, _secrets) = if is_expired {
@@ -145,20 +326,7 @@ impl Wallet {
             Self::calculate_local_instance_id(&new_voucher_state, &identity.user_id)?;
         let fingerprint =
             conflict_manager::create_fingerprint_for_transaction(created_tx, &new_voucher_state)?;
-        let bff_data = crate::models::wallet_event::EventBffData {
-            display_currency: crate::wallet::format_bff_name(
-                new_voucher_state
-                    .nominal_value
-                    .abbreviation
-                    .as_deref()
-                    .unwrap_or(&new_voucher_state.nominal_value.unit),
-                new_voucher_state.non_redeemable_test_voucher,
-            ),
-            amount: amount_to_send.to_string(),
-            is_test_voucher: new_voucher_state.non_redeemable_test_voucher,
-            counterparty_id,
-            counterparty_name,
-        };
+        let event_bff = bff_data(&new_voucher_state);
 
         // --- ATOMIC RAM COMMIT SECTION (infallible) ---
         self.profile
@@ -171,14 +339,7 @@ impl Wallet {
         // a temporary wallet clone inside a simulated transaction; archiving is
         // a side effect that cannot be rolled back and therefore happens in
         // `execute_multi_transfer_and_bundle` only AFTER the commit succeeded.
-        let history_entry = self
-            .own_fingerprints
-            .history
-            .entry(fingerprint.ds_tag.clone())
-            .or_default();
-        if !history_entry.contains(&fingerprint) {
-            history_entry.push(fingerprint);
-        }
+        self.record_own_spend_fingerprint(fingerprint);
 
         // Generate TransferSent event for UI history.
         // ARCHITECTURAL DESIGN REQUIREMENT (Offline Forensics & Hop-by-Hop Traceability):
@@ -192,11 +353,42 @@ impl Wallet {
             crate::models::wallet_event::WalletEventType::TransferSent,
             &new_local_id,
             &new_voucher_state.voucher_id,
-            bff_data,
+            event_bff,
         );
 
         // IMPORTANT: NO BUNDLE, ONLY THE MUTATED VOUCHER IS RETURNED
-        Ok(new_voucher_state)
+        Ok((new_voucher_state, None))
+    }
+
+    fn record_own_spend_fingerprint(
+        &mut self,
+        fingerprint: crate::models::conflict::TransactionFingerprint,
+    ) {
+        let known_entry = self
+            .known_fingerprints
+            .local_history
+            .entry(fingerprint.ds_tag.clone())
+            .or_default();
+        if !known_entry
+            .iter()
+            .any(|e| conflict_manager::same_spend_evidence(e, &fingerprint))
+        {
+            known_entry.push(fingerprint.clone());
+        }
+        conflict_manager::sort_and_dedup_fingerprints(known_entry);
+
+        let history_entry = self
+            .own_fingerprints
+            .history
+            .entry(fingerprint.ds_tag.clone())
+            .or_default();
+        if !history_entry
+            .iter()
+            .any(|e| conflict_manager::same_spend_evidence(e, &fingerprint))
+        {
+            history_entry.push(fingerprint);
+        }
+        conflict_manager::sort_and_dedup_fingerprints(history_entry);
     }
 
     /// Performs a 1-to-N transaction (multi-transfer) and creates a single bundle.
@@ -317,11 +509,20 @@ impl Wallet {
         //    initially performed on this copy.
         let mut temp_wallet = self.clone();
         let canonical_recipient = if request.sources.is_empty() {
-            crate::services::crypto::ValidatedUserId::parse(&request.recipient_id)?
-                .as_str()
-                .to_string()
+            let parsed = crate::services::crypto::ValidatedUserId::parse(&request.recipient_id)?;
+            if parsed.as_str() == identity.user_id {
+                return Err(crate::Error::Wallet(
+                    crate::error::WalletError::SelfTransferNotAllowed,
+                ));
+            }
+            parsed.as_str().to_string()
         } else if let Ok(v) = crate::services::crypto::ValidatedUserId::parse(&request.recipient_id)
         {
+            if v.as_str() == identity.user_id {
+                return Err(crate::Error::Wallet(
+                    crate::error::WalletError::SelfTransferNotAllowed,
+                ));
+            }
             v.as_str().to_string()
         } else {
             // Non-empty sources validate voucher status/expiry inside `_execute_single_transfer`
@@ -331,7 +532,7 @@ impl Wallet {
         temp_wallet.assert_not_known_offender(&canonical_recipient)?;
         let mut vouchers_for_bundle: Vec<Voucher> = Vec::new();
         let mut ephemeral_intents: Vec<crate::models::l2_intent::L2SendIntent> = Vec::new();
-        // NEW: Initialize list for source details
+        let mut skipped_l2_past_retention = false;
         let mut involved_sources_details: Vec<super::types::InvolvedVoucherInfo> = Vec::new();
 
         // 2. **Orchestration:** Execute `_execute_single_transfer` for each source on the copy.
@@ -360,6 +561,7 @@ impl Wallet {
             involved_sources_details.push(super::types::InvolvedVoucherInfo {
                 local_instance_id: source.local_instance_id.clone(),
                 voucher_id: instance.voucher.voucher_id.clone(),
+                standard_uuid: standard_uuid.clone(),
                 standard_name: standard_definition.immutable.identity.name.clone(),
                 unit: instance.voucher.nominal_value.unit.clone(),
                 amount: source.amount_to_send.clone(),
@@ -386,45 +588,67 @@ impl Wallet {
             });
 
             // Execute the core operation on the temporary wallet instance.
-            let new_voucher = temp_wallet._execute_single_transfer(
-                identity,
-                standard_definition,
-                &source.local_instance_id,
-                &canonical_recipient,
-                &source.amount_to_send,
-                request.use_privacy_mode,
-                Some(canonical_recipient.to_string()),
-                None,
-            )?;
+            let (new_voucher, explicit_change_local_id) = temp_wallet
+                ._execute_single_transfer_internal(
+                    identity,
+                    standard_definition,
+                    &source.local_instance_id,
+                    &canonical_recipient,
+                    &source.amount_to_send,
+                    request.use_privacy_mode,
+                    Some(canonical_recipient.to_string()),
+                    None,
+                )?;
 
             match mode {
                 L2TransferMode::Offline => {}
                 L2TransferMode::DurableIntent(pow_base_bits) => {
-                    if new_voucher.layer2_anchor.is_some() {
-                        // The input local ID is the durable transport handle. It stays
-                        // bound to the exact spent branch, independently of split change.
-                        let mut staged = temp_wallet.stage_l2_send_intent(
-                            &source.local_instance_id,
-                            &new_voucher,
-                            pow_base_bits,
-                        )?;
-                        if let Some(last_tx) = new_voucher.transactions.last() {
-                            if last_tx.sender_remaining_amount.is_some() {
-                                let change_id = Self::calculate_local_instance_id(
-                                    &new_voucher,
-                                    &identity.user_id,
-                                )?;
-                                if let Some(intent_mut) = temp_wallet
-                                    .profile
-                                    .l2_send_intents
-                                    .get_mut(&source.local_instance_id)
-                                {
-                                    intent_mut.created_change_local_id = Some(change_id.clone());
-                                }
-                                staged.created_change_local_id = Some(change_id);
-                            }
+                    if let Some(anchor_id) = new_voucher.layer2_anchor {
+                        // #14b: Courtesy `redeem` past bucket retention skips staging an L2 intent
+                        // because Sync Lock servers legitimately return `410 retention_expired`.
+                        let is_past_retention_redeem = if explicit_change_local_id.is_none()
+                            && let Some(last_tx) = new_voucher.transactions.last()
+                            && last_tx.t_type == "redeem"
+                            && let Some(manifest) = temp_wallet
+                                .profile
+                                .l2_anchor_manifests
+                                .get(&hex::encode(anchor_id))
+                            && let Ok(purge_secs) =
+                                humoco_proto::bucket_purge_after_secs(manifest.retain_until_quarter)
+                        {
+                            let tx_secs =
+                                crate::services::utils::parse_timestamp_ms(&last_tx.t_time)?
+                                    / 1_000;
+                            tx_secs >= purge_secs
+                        } else {
+                            false
+                        };
+                        if is_past_retention_redeem {
+                            skipped_l2_past_retention = true;
+                        } else {
+                            // The input local ID is the durable transport handle. It stays
+                            // bound to the exact spent branch, independently of split change.
+                            let resolved_change_id = explicit_change_local_id.or_else(|| {
+                                new_voucher
+                                    .transactions
+                                    .last()
+                                    .filter(|last_tx| last_tx.sender_remaining_amount.is_some())
+                                    .and_then(|_| {
+                                        Self::calculate_local_instance_id(
+                                            &new_voucher,
+                                            &identity.user_id,
+                                        )
+                                        .ok()
+                                    })
+                            });
+                            let staged = temp_wallet.stage_l2_send_intent_with_change(
+                                &source.local_instance_id,
+                                &new_voucher,
+                                pow_base_bits,
+                                resolved_change_id,
+                            )?;
+                            ephemeral_intents.push(staged);
                         }
-                        ephemeral_intents.push(staged);
                     }
                 }
             }
@@ -486,6 +710,7 @@ impl Wallet {
                 bundle_id: header.bundle_id,
                 involved_sources_details,
                 forensic_archive_incomplete: Vec::new(),
+                skipped_l2_past_retention,
             },
             ephemeral_intents,
             transferred_states,
@@ -506,13 +731,21 @@ impl Wallet {
             .last()
             .ok_or_else(|| crate::Error::Wallet(crate::error::WalletError::MissingTransactions))?;
 
-        // 1. Check if we are the SENDER (change) via crypto matching
-        // We attempt to derive the change key deterministically and compare the hash.
+        // 1. Check if we are the SENDER (change) via crypto matching (E and C anchors)
         let prev_hash = &last_tx.prev_hash;
         if let Ok(candidate_key) = derive_deterministic_change_key(identity, prev_hash) {
             let candidate_hash =
                 crate::services::crypto::get_hash(candidate_key.verifying_key().to_bytes());
-            if Some(&candidate_hash) == last_tx.change_ephemeral_pub_hash.as_ref() {
+            let commit_match = last_tx
+                .change_commitment_hash
+                .as_deref()
+                .is_some_and(|exp| {
+                    candidate_key
+                        .commitment_bytes()
+                        .map(|c| crate::services::crypto::get_hash(c) == exp)
+                        .unwrap_or(false)
+                });
+            if Some(&candidate_hash) == last_tx.change_ephemeral_pub_hash.as_ref() && commit_match {
                 return Ok(candidate_key);
             }
         }
@@ -522,7 +755,6 @@ impl Wallet {
             && let Ok(decrypted_payload_bytes) = crate::services::crypto::decrypt_recipient_payload(
                 guard_base64,
                 &identity.signing_key,
-                &identity.user_id,
             )
             && let Ok(payload) = serde_json::from_slice::<crate::models::voucher::RecipientPayload>(
                 &decrypted_payload_bytes,
@@ -532,30 +764,36 @@ impl Wallet {
                 "next_key_seed",
             )
             .map(zeroize::Zeroizing::new)
+            && let Ok(candidate_key) = crate::services::crypto::derive_owned_ephemeral_key(
+                &identity.signing_key,
+                &seed_arr,
+            )
         {
-            if let Ok((x_eph, p_eph, vk)) =
-                crate::services::crypto::derive_stealth_secret_key(&identity.signing_key, &seed_arr)
+            let candidate_hash =
+                crate::services::crypto::get_hash(candidate_key.verifying_key().to_bytes());
+            let commit_match = last_tx
+                .receiver_commitment_hash
+                .as_deref()
+                .is_some_and(|exp| {
+                    candidate_key
+                        .commitment_bytes()
+                        .map(|c| crate::services::crypto::get_hash(c) == exp)
+                        .unwrap_or(false)
+                });
+            if Some(&candidate_hash) == last_tx.receiver_ephemeral_pub_hash.as_ref() && commit_match
             {
-                let candidate_hash = crate::services::crypto::get_hash(p_eph.compress().as_bytes());
-                if Some(&candidate_hash) == last_tx.receiver_ephemeral_pub_hash.as_ref() {
-                    return Ok(crate::services::crypto::EphemeralKey::Stealth {
-                        secret_scalar: x_eph,
-                        public_point: p_eph,
-                        verifying_key: vk,
-                        input_seed: *seed_arr,
-                    });
-                }
+                return Ok(candidate_key);
             }
         }
 
-        // Case C: Init (creator)
+        // Case C: Init (creator) — canonical user_id match
         let is_init_creator = if last_tx.t_type == "init" {
             if let Some(ref sender_id) = last_tx.sender_id {
                 match (
                     crate::services::crypto::ValidatedUserId::parse(sender_id),
                     crate::services::crypto::ValidatedUserId::parse(&identity.user_id),
                 ) {
-                    (Ok(vs), Ok(vi)) => vs.same_root_identity(&vi),
+                    (Ok(vs), Ok(vi)) => vs.as_str() == vi.as_str(),
                     _ => false,
                 }
             } else {
@@ -574,13 +812,9 @@ impl Wallet {
                     })
                 })?;
 
-            let id_for_prefix = last_tx.sender_id.as_deref().unwrap_or(&identity.user_id);
-            let sender_id_prefix = crate::services::crypto::get_prefix_from_user_id(id_for_prefix);
-
             let holder_secret = crate::services::crypto::derive_holder_ephemeral_key(
                 &identity.signing_key,
                 &nonce_bytes,
-                sender_id_prefix,
             )?;
             return Ok(holder_secret);
         }
@@ -607,7 +841,6 @@ impl Wallet {
             && let Ok(decrypted_payload_bytes) = crate::services::crypto::decrypt_recipient_payload(
                 guard_base64,
                 &identity.signing_key,
-                &identity.user_id,
             )
             && let Ok(payload) = serde_json::from_slice::<crate::models::voucher::RecipientPayload>(
                 &decrypted_payload_bytes,

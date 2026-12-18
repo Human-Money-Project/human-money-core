@@ -147,8 +147,7 @@ use human_money_core::services::crypto::{
     sign_ed25519, validate_user_id, verify_ed25519,
 };
 use human_money_core::services::trap_manager::{
-    TrapWitness, compute_sst_challenge, compute_tau, compute_trap_message_mu, extract_sst_identity,
-    generate_sst_trap, hash_to_scalar, verify_sst_witness,
+    compute_tau_v5, extract_sst_v5_identity, generate_sst_v5_proof, verify_sst_v5_proof,
 };
 use human_money_core::services::voucher_validation::verify_signatures;
 use human_money_core::{
@@ -178,14 +177,11 @@ mod security_audit_module_02 {
         // --- Setup: legitimate sender -> recipient channel ---
         let (recipient_pk, recipient_sk) =
             generate_ed25519_keypair_for_tests(Some("audit-02-01-recipient"));
-        let recipient_id =
-            create_user_id(&recipient_pk, None).expect("Root user id creation must succeed");
 
         // Sanity: the honest roundtrip works before we forge anything.
-        let honest_guard =
-            encrypt_recipient_payload(recipient_plaintext, &recipient_pk, &recipient_id)
-                .expect("Honest encryption must succeed");
-        let honest_opened = decrypt_recipient_payload(&honest_guard, &recipient_sk, &recipient_id)
+        let honest_guard = encrypt_recipient_payload(recipient_plaintext, &recipient_pk)
+            .expect("Honest encryption must succeed");
+        let honest_opened = decrypt_recipient_payload(&honest_guard, &recipient_sk)
             .expect("Honest decryption must succeed");
         assert_eq!(honest_opened.as_slice(), recipient_plaintext);
 
@@ -203,12 +199,10 @@ mod security_audit_module_02 {
             "Precondition broken: zero-point DH did not collapse to the neutral element"
         );
 
-        // Mirror build_hkdf_info exactly: LABEL | recipient_id | sorted(pk_a, pk_b).
+        // Mirror build_hkdf_info exactly: LABEL | sorted(pk_a, pk_b).
         let recipient_x = ed25519_pub_to_x25519(&recipient_pk);
         let mut info: Vec<u8> = Vec::new();
         info.extend_from_slice(HKDF_X25519_EXCHANGE_LABEL);
-        info.extend_from_slice(b"|");
-        info.extend_from_slice(recipient_id.as_bytes());
         info.extend_from_slice(b"|");
         let (key_a, key_b) = if recipient_x.as_bytes() < zero_pk.as_bytes() {
             (recipient_x.as_bytes(), zero_pk.as_bytes())
@@ -233,7 +227,7 @@ mod security_audit_module_02 {
         let forged_guard = encode_base64(&forged_guard_bytes);
 
         // --- SOLL-VERHALTEN: the forged guard MUST be rejected ---
-        match decrypt_recipient_payload(&forged_guard, &recipient_sk, &recipient_id) {
+        match decrypt_recipient_payload(&forged_guard, &recipient_sk) {
             Ok(poisoned) => panic!(
                 "SECURITY VIOLATION HMC-SEC-02-01: decrypt_recipient_payload accepted a \
                  privacy_guard derived from a NON-CONTRIBUTORY (low-order) DH exchange. \
@@ -260,7 +254,7 @@ mod security_audit_module_02 {
 
         let (attacker_pk, attacker_sk) =
             generate_ed25519_keypair_for_tests(Some("audit-02-02-attacker"));
-        let did_key = create_user_id(&attacker_pk, None).expect("Root did:key must be creatable");
+        let did_key = create_user_id(&attacker_pk).expect("Root did:key must be creatable");
 
         // Alias representation that the system itself considers INVALID...
         let malformed_signer_id = format!("evil@evil@{}", did_key);
@@ -274,9 +268,9 @@ mod security_audit_module_02 {
         assert!(
             matches!(
                 human_money_core::services::crypto::get_pubkey_from_user_id(&malformed_signer_id),
-                Err(human_money_core::services::crypto::GetPubkeyError::InvalidPrefix)
+                Err(human_money_core::services::crypto::GetPubkeyError::InvalidDidFormat)
             ),
-            "non-canonical double-'@' signer_id must fail with InvalidPrefix"
+            "non-canonical double-'@' signer_id must fail with InvalidDidFormat"
         );
 
         // Build a fully VALID detached-style signature bound to the alias string.
@@ -296,7 +290,11 @@ mod security_audit_module_02 {
                 .as_bytes(),
             INIT_T_ID.as_bytes(),
         ]);
-        let digital_sig = sign_ed25519(&attacker_sk, sig.signature_id.as_bytes());
+        let digital_sig = human_money_core::services::crypto::sign_ed25519_domain(
+            &attacker_sk,
+            human_money_core::services::crypto::SIG_DOMAIN_VOUCHER_SIG,
+            sig.signature_id.as_bytes(),
+        );
         sig.signature = bs58::encode(digital_sig.to_bytes()).into_string();
 
         let voucher = Voucher {
@@ -395,13 +393,12 @@ mod security_audit_module_02 {
         const VOUCHER_ID: &str = "audit_02_04_voucher_id";
 
         let (victim_pk, _) = generate_ed25519_keypair_for_tests(Some("audit-02-04-victim"));
-        let victim_did =
-            create_user_id(&victim_pk, None).expect("Victim root did:key must be creatable");
+        let victim_did = create_user_id(&victim_pk).expect("Victim root did:key must be creatable");
 
         let (attacker_pk, attacker_sk) =
             generate_ed25519_keypair_for_tests(Some("audit-02-04-attacker"));
         let attacker_did =
-            create_user_id(&attacker_pk, None).expect("Attacker root did:key must be creatable");
+            create_user_id(&attacker_pk).expect("Attacker root did:key must be creatable");
 
         assert_ne!(
             victim_pk.as_bytes(),
@@ -426,7 +423,11 @@ mod security_audit_module_02 {
                 .as_bytes(),
             INIT_T_ID.as_bytes(),
         ]);
-        let digital_sig = sign_ed25519(&attacker_sk, sig.signature_id.as_bytes());
+        let digital_sig = human_money_core::services::crypto::sign_ed25519_domain(
+            &attacker_sk,
+            human_money_core::services::crypto::SIG_DOMAIN_VOUCHER_SIG,
+            sig.signature_id.as_bytes(),
+        );
         sig.signature = bs58::encode(digital_sig.to_bytes()).into_string();
 
         // ...embedded in a voucher whose creator PROFILE names the VICTIM.
@@ -480,7 +481,7 @@ mod security_audit_module_02 {
     /// Builds a deterministic test identity for seal scenarios.
     fn audit_02_05_identity(seed: &str) -> UserIdentity {
         let (public_key, signing_key) = generate_ed25519_keypair_for_tests(Some(seed));
-        let user_id = create_user_id(&public_key, None).expect("Root did:key must be creatable");
+        let user_id = create_user_id(&public_key).expect("Root did:key must be creatable");
         UserIdentity {
             signing_key,
             public_key,
@@ -612,128 +613,40 @@ mod security_audit_module_02 {
     #[test]
     fn audit_02_06_empty_prefix_and_separator_less_aliases_must_be_rejected() {
         let (pk, _) = generate_ed25519_keypair_for_tests(Some("audit-02-06-forge"));
-        let did = create_user_id(&pk, None).expect("Root did:key must be creatable");
+        let did = create_user_id(&pk).expect("Root did:key must be creatable");
         assert!(
             validate_user_id(&did),
             "Precondition broken: root id must validate"
         );
 
-        // Mirror the checksum derivation exactly: last 3 base58 chars of
-        // SHA3-256(prefix || did_key_part). For both attack forms prefix = "",
-        // so any third party can compute a matching checksum.
         let hash = get_hash(did.as_bytes());
         let checksum = &hash[hash.len() - 3..];
 
-        // Attack form A: empty-prefix form ':checksum@did:key:...'
         let empty_prefix_form = format!(":{}@{}", checksum, did);
-
-        // Attack form B: separator-less form 'checksum@did:key:...' claiming an
-        // arbitrary prefix name under a checksum derived from the EMPTY prefix.
         let separator_less_form = format!("{}@{}", checksum, did);
+        let prefixed_form = format!("audit-context:{}@{}", checksum, did);
 
-        // Documented aliasing effect of form A on the UNPATCHED code path basis:
-        // get_prefix_from_user_id treats it as a root-equivalent identity.
-        assert_eq!(
-            human_money_core::services::crypto::identity::get_prefix_from_user_id(
-                &empty_prefix_form
-            ),
-            None,
-            "Precondition: the empty-prefix form resolves as a root alias"
-        );
-
-        // --- SOLL-VERHALTEN: neither alias form MAY pass validation ---
+        // --- SOLL-VERHALTEN: no '@' prefix form MAY pass validation ---
         assert!(
             !validate_user_id(&empty_prefix_form),
-            "SECURITY VIOLATION HMC-SEC-02-06: validate_user_id accepted the \
-             empty-prefix form '{}'. It bypasses the canonical grammar (no valid \
-             prefix exists that could produce it) and aliases to the ROOT identity.",
+            "SECURITY VIOLATION HMC-SEC-02-06: validate_user_id accepted empty-prefix form '{}'",
             empty_prefix_form
         );
         assert!(
             !validate_user_id(&separator_less_form),
-            "SECURITY VIOLATION HMC-SEC-02-06: validate_user_id accepted the \
-             separator-less form '{}' which claims an arbitrary prefix name under \
-             a checksum computed against the empty prefix.",
+            "SECURITY VIOLATION HMC-SEC-02-06: validate_user_id accepted separator-less form '{}'",
             separator_less_form
         );
-
-        // Positive control: the honestly produced prefixed ID still validates.
-        let honest =
-            create_user_id(&pk, Some("audit-context")).expect("Prefix id must be creatable");
         assert!(
-            validate_user_id(&honest),
-            "Honest prefixed id must remain valid"
+            !validate_user_id(&prefixed_form),
+            "validate_user_id must reject any '@'-prefixed form '{}'",
+            prefixed_form
         );
     }
 
-    // ===========================================================================
-    // HMC-SEC-02-07 — Mutation-gap regression guards (expected to PASS)
-    // ===========================================================================
-
-    /// ```text
-    /// Finding-ID:     HMC-SEC-02-07 (regression guards / mutant killers)
-    /// Title:          Identity grammar, HKDF SAI-binding and short-hash index
-    ///                 logic lack behavioral pinning (surviving mutants)
-    /// Severity:       MEDIUM
-    /// CWE:            CWE-345 (Insufficient Verification of Data Authenticity)
-    /// Target:         src/services/crypto_identity.rs::validate_user_id
-    ///                 src/services/crypto_dh.rs::build_hkdf_info
-    ///                 src/services/crypto_utils.rs::get_short_hash_from_user_id
-    /// Threat Model:   Mutation analysis reports surviving mutants in three
-    ///                 clusters: (a) inverted/skipped prefix grammar checks in
-    ///                 validate_user_id, (b) removed recipient_id binding or
-    ///                 broken pk canonical ordering in build_hkdf_info (would
-    ///                 enable cross-SAI key reuse), (c) corrupted tail-copy
-    ///                 index logic in get_short_hash_from_user_id silently
-    ///                 collapsing peer heuristics to constant values.
-    /// Impact:         Without behavioral pins, security-relevant refactors can
-    ///                 silently disable the canonical identity firewall, the
-    ///                 SAI separation of DH-derived keys, or deterministic peer
-    ///                 tracking without any failing test.
-    /// Root Cause:     Test gap, not a code defect: no assertions existed that
-    ///                 fail when these checks are mutated away.
-    /// Remediation:    Pin the secure behavior with deterministic invariant
-    ///                 assertions so every listed mutant class is killed.
-    /// Test Semantics: Control/regression suite asserting the SECURE baseline.
-    ///                 Expected to PASS on correct code; any failure indicates
-    ///                 a regression introduced by refactoring.
-    /// ```
     #[test]
     fn audit_02_07_identity_hkdf_and_short_hash_invariants_are_pinned() {
-        // --- (a) Canonical grammar negation class: validate_user_id ---
-        let (pk, _) = generate_ed25519_keypair_for_tests(Some("audit-02-07-grammar"));
-        let honest_prefixed =
-            create_user_id(&pk, Some("audit-context")).expect("Prefixed id must be creatable");
-
-        // Uppercase prefixes are unproducible (create_user_id lowercases input)
-        // and MUST be rejected by the validator.
-        let uppercased = {
-            let at = honest_prefixed.find('@').expect("'@' separator must exist");
-            format!(
-                "{}{}",
-                honest_prefixed[..at].to_uppercase(),
-                &honest_prefixed[at..]
-            )
-        };
-        assert!(
-            !validate_user_id(&uppercased),
-            "REGRESSION HMC-SEC-02-07a: validate_user_id accepted an uppercase \
-             prefix, which create_user_id can never produce."
-        );
-
-        // A checksum computed over a DIFFERENT did part must not validate for a
-        // substituted key (did/checksum swap attack).
-        let (other_pk, _) = generate_ed25519_keypair_for_tests(Some("audit-02-07-other"));
-        let other_did = create_user_id(&other_pk, None).expect("Root did:key must be creatable");
-        let at = honest_prefixed.find('@').unwrap();
-        let swapped_did = format!("{}@{}", &honest_prefixed[..at], other_did);
-        assert!(
-            !validate_user_id(&swapped_did),
-            "REGRESSION HMC-SEC-02-07a: validate_user_id accepted an id whose \
-             checksum was not derived from its did:key payload."
-        );
-
-        // --- (b) HKDF info SAI-binding and canonical key ordering ---
+        // --- (a) Canonical key ordering in build_hkdf_info & AEAD roundtrip ---
         let (ed_a, sk_a) = generate_ed25519_keypair_for_tests(Some("audit-02-07-hkdf-a"));
         let (ed_b, _) = generate_ed25519_keypair_for_tests(Some("audit-02-07-hkdf-b"));
         let x_a = ed25519_pub_to_x25519(&ed_a);
@@ -741,41 +654,25 @@ mod security_audit_module_02 {
 
         // Symmetry: sender and receiver must derive identical context strings.
         assert_eq!(
-            human_money_core::services::crypto::build_hkdf_info(&x_a, &x_b, "sai:one"),
-            human_money_core::services::crypto::build_hkdf_info(&x_b, &x_a, "sai:one"),
+            human_money_core::services::crypto::build_hkdf_info(&x_a, &x_b),
+            human_money_core::services::crypto::build_hkdf_info(&x_b, &x_a),
             "REGRESSION HMC-SEC-02-07b: build_hkdf_info lost argument-order symmetry"
         );
-        // Sensitivity: different SAI contexts MUST produce different info strings,
-        // otherwise keys derived for one account alias are reused across SAIs.
-        assert_ne!(
-            human_money_core::services::crypto::build_hkdf_info(&x_a, &x_b, "sai:one"),
-            human_money_core::services::crypto::build_hkdf_info(&x_a, &x_b, "sai:two"),
-            "REGRESSION HMC-SEC-02-07b: build_hkdf_info ignored the recipient_id \
-             (SAI-binding removed)"
-        );
 
-        // End-to-end: decrypting under a WRONG recipient_id must fail closed.
+        // End-to-end: encrypt & decrypt round-trip works cleanly.
         let plaintext = b"{\"next_key_seed\":\"audit-02-07\"}";
-        let guard = encrypt_recipient_payload(plaintext, &ed_a, "sai:correct")
-            .expect("Honest encryption must succeed");
-        assert!(
-            matches!(
-                decrypt_recipient_payload(&guard, &sk_a, "sai:wrong"),
-                Err(VoucherCoreError::SymmetricEncryption(_))
-            ),
-            "REGRESSION HMC-SEC-02-07b: decrypt_recipient_payload succeeded or failed wrong gate with differing SAI binding"
-        );
-        // Honest control: correct recipient_id still round-trips.
+        let guard =
+            encrypt_recipient_payload(plaintext, &ed_a).expect("Honest encryption must succeed");
         assert_eq!(
-            decrypt_recipient_payload(&guard, &sk_a, "sai:correct")
+            decrypt_recipient_payload(&guard, &sk_a)
                 .expect("Honest decryption must succeed")
                 .as_slice(),
             plaintext,
-            "Honest round-trip broke while wrong-id rejection is pinned"
+            "Honest round-trip failed"
         );
 
-        // --- (c) Short-hash index logic pinned against a reference computation ---
-        let user_id = "audit-context:some-checksum@did:key:zAudit0207Peer";
+        // --- (b) Short-hash index logic pinned against a reference computation ---
+        let user_id = "did:key:zAudit0207Peer";
         let short_hash = human_money_core::services::crypto::get_short_hash_from_user_id(user_id);
 
         // Reference: SHA3-256 -> Base58 string -> decode -> LAST 4 bytes.
@@ -896,22 +793,41 @@ mod security_audit_module_02 {
 
         let (_payer_pk, payer_sk) =
             generate_ed25519_keypair_for_tests(Some("audit-02-08-junk-spender"));
+        let input = human_money_core::services::crypto::derive_owned_ephemeral_key(
+            &payer_sk,
+            &[0x08u8; 32],
+        )
+        .unwrap();
+        let eph = input.verifying_key().to_bytes();
+        let eph_b58 = bs58::encode(eph).into_string();
         let ds_tag = get_hash("audit-02-08-input-state");
-        let eph: [u8; 32] = human_money_core::test_utils::bound_test_point(&payer_sk);
+        let c_b58 = bs58::encode(input.commitment_bytes().unwrap()).into_string();
 
         // Honest fork A generated with the REAL spend routine.
         let t_id_a = get_hash("audit-02-08-tid-a");
-        let (trap_a, _) = generate_sst_trap(&payer_sk, &ds_tag, &eph, &t_id_a, "", &[0u8; 32])
-            .expect("Honest trap generation must succeed");
-        let fp_a = TransactionFingerprint {
-            ds_tag: ds_tag.clone(),
+        let trap_a = generate_sst_v5_proof(
+            &payer_sk,
+            &input.blinding_scalar().unwrap(),
+            &input.public_point().unwrap(),
+            &input.commitment_point().unwrap(),
+            &ds_tag,
+            &t_id_a,
+            "",
+        )
+        .expect("Honest trap generation must succeed");
+        let mut txs_a = [Transaction {
             t_id: t_id_a,
-            trap_r: trap_a.trap_r.clone(),
-            trap_s: trap_a.trap_s.clone(),
+            prev_hash: ds_tag.clone(),
+            t_type: "gossip_soft_placeholder".into(),
+            trap_data: Some(trap_a.clone()),
             ..Default::default()
-        };
+        }];
+        let fp_a = human_money_core::test_utils::sign_proof_fingerprints(&mut txs_a, &input)
+            .into_iter()
+            .next()
+            .unwrap();
 
-        let (junk_r_point, junk_r_b58) = audit_02_08_find_torsion_point();
+        let (junk_p_point, junk_p_b58) = audit_02_08_find_torsion_point();
 
         // Canonical scalar encoding (< group order), e.g. 0x0101...01.
         let junk_s_bytes = [0x01u8; 32];
@@ -921,118 +837,110 @@ mod security_audit_module_02 {
                 .is_some(),
             "Precondition broken: junk scalar fixture is not canonical"
         );
+        let junk_s_b58 = bs58::encode(junk_s_bytes).into_string();
 
         let fp_b = TransactionFingerprint {
             ds_tag: ds_tag.clone(),
             t_id: get_hash("audit-02-08-tid-b"),
-            trap_r: junk_r_b58,
-            trap_s: bs58::encode(junk_s_bytes).into_string(),
+            sender_ephemeral_pub: eph_b58,
+            commitment_c: c_b58,
+            trap_p: junk_p_b58,
+            sigma_c: junk_s_b58.clone(),
+            sigma_z_x: junk_s_b58.clone(),
+            sigma_z_h: junk_s_b58,
             ..Default::default()
         };
 
         // Sanity: both fingerprints claim the same collision context.
-        assert_ne!(fp_a.trap_r, fp_b.trap_r);
+        assert_ne!(fp_a.trap_p, fp_b.trap_p);
 
         // --- SOLL-VERHALTEN: the junk collision MUST NOT yield a usable identity ---
-        let err = extract_sst_identity(&ds_tag, &eph, &fp_a, &fp_b)
-            .expect_err("torsion-carrying shard collision must be rejected fail-closed");
+        let err = extract_sst_v5_identity(&fp_a, &fp_b)
+            .expect_err("torsion-carrying proof collision must be rejected fail-closed");
         assert!(
-            matches!(err, VoucherCoreError::Crypto(_)),
-            "expected VoucherCoreError::Crypto rejecting torsion point (torsion-free={}), got {err:?}",
-            junk_r_point.is_torsion_free()
+            matches!(
+                err,
+                VoucherCoreError::Validation(
+                    human_money_core::error::ValidationError::InvalidSstProof { .. }
+                )
+            ),
+            "expected InvalidSstProof rejecting torsion point (torsion-free={}), got {err:?}",
+            junk_p_point.is_torsion_free()
         );
 
-        // Document the primitive precondition used by the remediation: honest
-        // shard points are ALWAYS torsion-free (subgroup-closed arithmetic), so
-        // the subgroup guard cannot break legitimate collisions.
-        let honest_r_bytes: [u8; 32] = bs58::decode(&trap_a.trap_r)
+        // Document the primitive precondition: honest proof points are ALWAYS torsion-free.
+        let honest_p_bytes: [u8; 32] = bs58::decode(&trap_a.trap_p)
             .into_vec()
-            .expect("Honest shard must be valid Base58")
+            .expect("Honest trap_p must be valid Base58")
             .try_into()
-            .expect("Honest shard point must be 32 bytes");
-        let honest_point = CompressedEdwardsY::from_slice(&honest_r_bytes)
+            .expect("Honest trap_p point must be 32 bytes");
+        let honest_point = CompressedEdwardsY::from_slice(&honest_p_bytes)
             .expect("32 bytes are a valid encoding length")
             .decompress()
-            .expect("Honest shard point must decompress");
+            .expect("Honest trap_p point must decompress");
         assert!(
             honest_point.is_torsion_free(),
-            "Honest shard points must remain torsion-free for the subgroup guard"
+            "Honest trap_p points must remain torsion-free for the subgroup guard"
         );
     }
 
-    /// PENDING PROTOCOL DECISION (do not silently delete): a modified-client
-    /// double-spender can fabricate a fork whose line carries a VALID Schnorr
-    /// signature under their own (payer) key plus freshly solved masking values.
-    /// verify_sst_witness verifies signature validity + internal shard
-    /// consistency, but CANNOT check the deterministic derivation of M_R/m_s
-    /// (those bind to the private key x). Consequently the L1 handover accepts
-    /// the fabricated line and gossip extraction yields a junk identity that the
-    /// current conflict handler still promotes to a definitive offender did:key.
-    /// Closing this requires a protocol-level corroboration policy (e.g. n>=3
-    /// full-set consistency before definitive attribution, or documented
-    /// downgrade semantics) — beyond primitive-level hardening.
+    /// SST V5 closes HMC-SEC-02-08 completely: an attacker cannot fabricate an off-line
+    /// trap evaluation point P_i without knowing (x, h) opening (E, C) and passing the
+    /// Pedersen-VRF Sigma proof on every hop.
     #[test]
     fn audit_02_08_schnorr_valid_offline_line_passes_l1_witness_and_poisons_attribution() {
-        use human_money_core::services::crypto::{get_hash, get_secret_scalar};
+        use human_money_core::services::crypto::get_hash;
 
-        let (payer_pk, payer_sk) =
+        let (_payer_pk, payer_sk) =
             generate_ed25519_keypair_for_tests(Some("audit-02-08-schnorr-spender"));
-        let payer_did = create_user_id(&payer_pk, None).expect("Root did:key must be creatable");
+        let input = human_money_core::services::crypto::derive_owned_ephemeral_key(
+            &payer_sk,
+            &[0x09u8; 32],
+        )
+        .unwrap();
         let ds_tag = get_hash("audit-02-08-input-state-s");
-        let eph: [u8; 32] = human_money_core::test_utils::bound_test_point(&payer_sk);
-        let mu = compute_trap_message_mu(&ds_tag, &eph);
+        let eph: [u8; 32] = input.verifying_key().to_bytes();
 
-        // Honest fork A.
         let t_id_a = get_hash("audit-02-08-tid-a-s");
-        let (trap_a, _) = generate_sst_trap(&payer_sk, &ds_tag, &eph, &t_id_a, "", &[0u8; 32])
-            .expect("Honest trap generation must succeed");
-        let _ = trap_a;
+        let trap_a = generate_sst_v5_proof(
+            &payer_sk,
+            &input.blinding_scalar().unwrap(),
+            &input.public_point().unwrap(),
+            &input.commitment_point().unwrap(),
+            &ds_tag,
+            &t_id_a,
+            "",
+        )
+        .expect("Honest proof generation must succeed");
+        verify_sst_v5_proof(&trap_a, &eph, &ds_tag, &t_id_a, "")
+            .expect("Positive baseline: honest SST V5 proof must verify");
 
-        // Fully fabricated fork B carrying a VALID Schnorr signature under the
-        // attacker's own key:
+        // Attempt to swap trap_p for an off-line point without recomputing a valid Sigma proof.
         let t_id_b = get_hash("audit-02-08-tid-b-s");
-        let x = get_secret_scalar(&payer_sk);
-        let tau_b = compute_tau(&ds_tag, &t_id_b, "");
-
-        let r_star = hash_to_scalar(b"audit-02-08 fresh nonce r*");
-        let r_sig_star = r_star * ED25519_BASEPOINT_POINT;
-        let c_star = compute_sst_challenge(&mu, &r_sig_star);
-        let s_sig_star = r_star + c_star * x;
-
-        // Choose the published shard on the main subgroup so every reconstructed
-        // value stays torsion-free (defeats subgroup guards by design).
-        let k = hash_to_scalar(b"audit-02-08 shard selector k");
-        let r_b = k * ED25519_BASEPOINT_POINT;
-        let s_b = hash_to_scalar(b"audit-02-08 shard response s_b");
-
-        let m_r_star = (r_b - r_sig_star) * tau_b.invert();
-        let m_s_star = (s_b - s_sig_star) * tau_b.invert();
-
-        let mut witness_b = TrapWitness::default();
-        witness_b.r_sig = bs58::encode(r_sig_star.compress().as_bytes()).into_string();
-        witness_b.s_sig = bs58::encode(s_sig_star.as_bytes()).into_string();
-        witness_b.m_r = bs58::encode(m_r_star.compress().as_bytes()).into_string();
-        witness_b.m_s = bs58::encode(m_s_star.as_bytes()).into_string();
-        witness_b.input_seed = bs58::encode([0u8; 32]).into_string();
-        let trap_b = TrapData {
+        let off_line_p = (CurveScalar::from(1234567u64) * ED25519_BASEPOINT_POINT)
+            .compress()
+            .to_bytes();
+        let forged = TrapData {
             ds_tag: ds_tag.clone(),
-            trap_r: bs58::encode(r_b.compress().as_bytes()).into_string(),
-            trap_s: bs58::encode(s_b.as_bytes()).into_string(),
+            commitment_c: bs58::encode(input.commitment_bytes().unwrap()).into_string(),
+            trap_p: bs58::encode(off_line_p).into_string(),
+            sigma_c: trap_a.sigma_c,
+            sigma_z_x: trap_a.sigma_z_x,
+            sigma_z_h: trap_a.sigma_z_h,
         };
+        let tau_b = compute_tau_v5(&ds_tag, &t_id_b).unwrap();
+        assert_ne!(tau_b, CurveScalar::ZERO);
 
-        // --- SOLL-VERHALTEN: the L1 handover MUST reject the fabricated line ---
-        match verify_sst_witness(&witness_b, &trap_b, &payer_did, &ds_tag, &eph, &t_id_b, "") {
-            Ok(()) => panic!(
-                "SECURITY VIOLATION HMC-SEC-02-08: verify_sst_witness accepted an \
-                 OFF-LINE FABRICATED trap line whose masking values were solved from \
-                 arbitrary shard choices. The recipient's fraud-prevention gate (R5) \
-                 cannot distinguish it from an honest line, enabling attribution \
-                 evasion via junk-extraction poisoning."
+        let err = verify_sst_v5_proof(&forged, &eph, &ds_tag, &t_id_b, "");
+        assert!(
+            matches!(
+                err,
+                Err(VoucherCoreError::Validation(
+                    human_money_core::error::ValidationError::InvalidSstProof { .. }
+                ))
             ),
-            Err(_) => {
-                // Secure behavior after the protocol-level corroboration fix.
-            }
-        }
+            "HMC-SEC-02-08 CLOSED in SST V5: fabricated off-line P_i must fail InvalidSstProof, got {err:?}"
+        );
     }
 
     // =======================================================================
@@ -1091,7 +999,6 @@ mod security_audit_module_02 {
         use human_money_core::ValueDefinition;
         use human_money_core::models::profile::PublicProfile;
         use human_money_core::services::conflict_manager::encrypt_transaction_timestamp;
-        use human_money_core::services::crypto::identity::get_prefix_from_user_id;
         use human_money_core::services::l2_gateway::{
             calculate_l2_payload_hash_raw, extract_layer2_voucher_id, privacy_guard_commitment,
         };
@@ -1191,8 +1098,11 @@ mod security_audit_module_02 {
         let mut stripped = honest_spend;
         {
             let t = stripped.trap_data.as_mut().unwrap();
-            t.trap_r = String::new();
-            t.trap_s = String::new();
+            t.commitment_c = String::new();
+            t.trap_p = String::new();
+            t.sigma_c = String::new();
+            t.sigma_z_x = String::new();
+            t.sigma_z_h = String::new();
         }
         let eph_b58 = stripped
             .sender_ephemeral_pub
@@ -1219,17 +1129,20 @@ mod security_audit_module_02 {
             &eph_bytes,
             "",
             "",
+            "",
+            "",
+            "",
             encrypted_timestamp,
             created_at_ms,
             stripped.deletable_at.as_deref(),
             &privacy_guard_commitment(stripped.privacy_guard.as_deref()),
+            voucher.non_redeemable_test_voucher,
         );
 
         let nonce_bytes = bs58::decode(&voucher.voucher_nonce).into_vec().unwrap();
         let input_secret = human_money_core::services::crypto::derive_holder_ephemeral_key(
             &ACTORS.alice.identity.signing_key,
             &nonce_bytes,
-            get_prefix_from_user_id(&id_alice),
         )
         .unwrap();
         assert_eq!(
@@ -1244,9 +1157,9 @@ mod security_audit_module_02 {
         (voucher, attacked, standard_def)
     }
 
-    /// Attack invariant: stripping `trap_r`/`trap_s` via `#[serde(default)]` and re-signing
-    /// the V3/V4 digest fails `validate_voucher_against_standard` (`Crypto`) and never
-    /// causes `is_init_fingerprint` to classify the spend as genesis.
+    /// Attack invariant: stripping TrapData fields in JSON fails deserialization (no serde default),
+    /// and empty strings re-signed under HMC_TX_AUTH_V5 fail chain validation (`InvalidSstProof`)
+    /// without ever classifying the spend as genesis (`!is_init_fingerprint`).
     #[test]
     fn audit_02_09_stripped_shard_spend_passes_chain_validation_and_masquerades_as_init() {
         use human_money_core::services::conflict_manager::{
@@ -1257,21 +1170,34 @@ mod security_audit_module_02 {
         let honest_spend = voucher.transactions.last().unwrap();
         let ds_tag = honest_spend.trap_data.as_ref().unwrap().ds_tag.clone();
 
-        // Serde-default desync primitive: missing trap_r/trap_s deserialize as empty strings.
-        let striped: TrapData =
-            serde_json::from_str(&format!(r#"{{"ds_tag":"{}"}}"#, ds_tag)).expect("deser");
-        assert!(striped.trap_r.is_empty() && striped.trap_s.is_empty());
+        // No serde(default) on TrapData: partial JSON {"ds_tag":"..."} must fail deserialization.
+        let deser_res: Result<TrapData, _> =
+            serde_json::from_str(&format!(r#"{{"ds_tag":"{}"}}"#, ds_tag));
+        match deser_res {
+            Err(e) => assert!(
+                e.to_string().contains("missing field"),
+                "expected missing field serde error, got: {e}"
+            ),
+            Ok(parsed) => {
+                panic!("TrapData without serde(default) must reject partial JSON, got {parsed:?}")
+            }
+        }
 
         // Control: the HONEST chain validates.
         human_money_core::validate_voucher_against_standard(&voucher, standard_def)
             .expect("Precondition broken: honest voucher must validate");
 
-        // --- SOLL-VERHALTEN A: stripped spend MUST fail shard structure check ---
+        // --- SOLL-VERHALTEN A: stripped spend MUST fail SST V5 verification ---
         let err = human_money_core::validate_voucher_against_standard(&attacked, standard_def)
-            .expect_err("shard-less spend must be rejected at L1");
+            .expect_err("proof-less spend must be rejected at L1");
         assert!(
-            matches!(err, VoucherCoreError::InvalidHashFormat(ref m) if m.contains("trap_r")),
-            "expected InvalidHashFormat('trap_r ...'), got {err:?}"
+            matches!(
+                err,
+                VoucherCoreError::Validation(
+                    human_money_core::error::ValidationError::InvalidSstProof { .. }
+                )
+            ),
+            "expected InvalidSstProof for stripped proof fields, got {err:?}"
         );
 
         // --- SOLL-VERHALTEN B: stripped spend MUST NOT classify as init ---
@@ -1401,7 +1327,7 @@ mod security_audit_module_02 {
         let victim_identity = UserIdentity {
             signing_key: victim_sk,
             public_key: victim_pk,
-            user_id: create_user_id(&victim_pk, None).expect("victim did"),
+            user_id: create_user_id(&victim_pk).expect("victim did"),
             mnemonic_entropy: None,
             mnemonic_language: None,
             has_bip39_passphrase: false,
@@ -1486,7 +1412,7 @@ mod security_audit_module_02 {
     #[test]
     fn audit_02_11_lock_entry_signature_without_voucher_binding_must_not_quarantine_foreign_voucher()
      {
-        use ed25519_dalek::{Signature as EdSig, Signer, SigningKey, VerifyingKey};
+        use ed25519_dalek::{Signature as EdSig, SigningKey, VerifyingKey};
         use human_money_core::services::crypto::get_hash_from_slices;
         use human_money_core::services::l2_gateway::{
             HopPlaintextPayload, calculate_l2_payload_hash_raw, encrypt_hop_payload,
@@ -1496,14 +1422,20 @@ mod security_audit_module_02 {
 
         human_money_core::set_signature_bypass(false);
 
-        let spender_sk = SigningKey::from_bytes(&{
+        let owner_sk = SigningKey::from_bytes(&{
             let mut s = [0u8; 32];
             s[..16].copy_from_slice(b"audit-02-11-spen");
             s
         });
-        let spender_pk = spender_sk.verifying_key().to_bytes();
+        let spender_stealth = human_money_core::services::crypto::derive_owned_ephemeral_key(
+            &owner_sk,
+            &[0x11u8; 32],
+        )
+        .unwrap();
+        let spender_pk = spender_stealth.verifying_key().to_bytes();
         let t_id_bytes: [u8; 32] =
             human_money_core::services::crypto::get_raw_hash_from_slices(&[b"audit-02-11-tid"]);
+        let t_id_bs58 = bs58::encode(t_id_bytes).into_string();
         let ds_tag_str = get_hash_from_slices(&[b"audit-02-11", b"prev-hash-input"]);
         let ds_tag_bytes =
             human_money_core::services::crypto::decode_bs58_fixed::<32>(&ds_tag_str, "ds").unwrap();
@@ -1511,10 +1443,31 @@ mod security_audit_module_02 {
         let slot = derive_slot(&anchor_id, &ds_tag_bytes);
         let parent_slot = derive_slot(&anchor_id, &[0x01; 32]);
 
-        let trap_r_bytes = [0x11u8; 32];
-        let trap_s_bytes = [0x22u8; 32];
-        let trap_r = bs58::encode(trap_r_bytes).into_string();
-        let trap_s = bs58::encode(trap_s_bytes).into_string();
+        let trap = generate_sst_v5_proof(
+            &owner_sk,
+            &spender_stealth.blinding_scalar().unwrap(),
+            &spender_stealth.public_point().unwrap(),
+            &spender_stealth.commitment_point().unwrap(),
+            &ds_tag_str,
+            &t_id_bs58,
+            "",
+        )
+        .unwrap();
+        let commitment_c_bytes =
+            human_money_core::services::crypto::decode_bs58_fixed::<32>(&trap.commitment_c, "c")
+                .unwrap();
+        let trap_p_bytes =
+            human_money_core::services::crypto::decode_bs58_fixed::<32>(&trap.trap_p, "p").unwrap();
+        let sigma_c_bytes =
+            human_money_core::services::crypto::decode_bs58_fixed::<32>(&trap.sigma_c, "sc")
+                .unwrap();
+        let sigma_z_x_bytes =
+            human_money_core::services::crypto::decode_bs58_fixed::<32>(&trap.sigma_z_x, "zx")
+                .unwrap();
+        let sigma_z_h_bytes =
+            human_money_core::services::crypto::decode_bs58_fixed::<32>(&trap.sigma_z_h, "zh")
+                .unwrap();
+        let expected_commit_hash = human_money_core::services::crypto::get_hash(commitment_c_bytes);
         let encrypted_timestamp: u128 = 0xdead_beef_u128;
 
         let voucher_a_hex = hex::encode([0xA1u8; 32]);
@@ -1524,14 +1477,18 @@ mod security_audit_module_02 {
             &ds_tag_str,
             &t_id_bytes,
             &spender_pk,
-            &trap_r,
-            &trap_s,
+            &trap.commitment_c,
+            &trap.trap_p,
+            &trap.sigma_c,
+            &trap.sigma_z_x,
+            &trap.sigma_z_h,
             encrypted_timestamp,
             0,
             None,
             "",
+            false,
         );
-        let l2_signature = spender_sk.sign(&payload_hash).to_bytes();
+        let l2_signature = spender_stealth.sign(&payload_hash).to_bytes();
         let vk = VerifyingKey::from_bytes(&spender_pk).expect("spender pk");
         assert!(verify_ed25519(
             &vk,
@@ -1551,13 +1508,17 @@ mod security_audit_module_02 {
             change_pubkey_hash: None,
             causal_sig: [0; 64],
         };
-        proof.causal_sig = spender_sk.sign(&proof.digest().unwrap()).to_bytes();
+        proof.causal_sig = spender_stealth.sign(&proof.digest().unwrap()).to_bytes();
 
         let pt = HopPlaintextPayload {
             is_genesis: false,
+            non_redeemable_test_voucher: false,
             l2_voucher_id: [0xA1u8; 32],
-            trap_r: trap_r_bytes,
-            trap_s: trap_s_bytes,
+            commitment_c: commitment_c_bytes,
+            trap_p: trap_p_bytes,
+            sigma_c: sigma_c_bytes,
+            sigma_z_x: sigma_z_x_bytes,
+            sigma_z_h: sigma_z_h_bytes,
             privacy_guard_hash: None,
             encrypted_timestamp,
             created_at_ms: 0,
@@ -1600,6 +1561,8 @@ mod security_audit_module_02 {
                 Some(&spender_pk),
                 0,
                 None,
+                Some(&expected_commit_hash),
+                false,
             )
             .is_ok()
         );
@@ -1614,6 +1577,8 @@ mod security_audit_module_02 {
             Some(&spender_pk),
             0,
             None,
+            Some(&expected_commit_hash),
+            false,
         )
         .expect_err("transplanted LockEntry must fail for foreign voucher");
         assert!(

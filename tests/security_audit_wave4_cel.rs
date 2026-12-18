@@ -177,7 +177,7 @@ use human_money_core::models::profile::UserIdentity;
 use human_money_core::models::voucher_standard_definition::{
     SignatureBlock, VoucherStandardDefinition,
 };
-use human_money_core::services::crypto::{get_hash, sign_ed25519};
+use human_money_core::services::crypto::get_hash;
 use human_money_core::services::dynamic_policy_engine::{DynamicPolicyEngine, PolicyEngineError};
 use human_money_core::services::utils::to_canonical_json;
 use human_money_core::services::voucher_validation::{
@@ -197,7 +197,6 @@ fn audit_issuer() -> UserIdentity {
     user_from_mnemonic_fast(
         "abandon abandon abandon abandon abandon abandon abandon abandon \
          abandon abandon abandon about",
-        Some("test"),
     )
     .identity
 }
@@ -208,7 +207,6 @@ fn audit_attacker() -> UserIdentity {
     user_from_mnemonic_fast(
         "legal winner thank year wave sausage worth useful legal winner \
          thank yellow",
-        Some("attacker"),
     )
     .identity
 }
@@ -270,7 +268,11 @@ fn sign_and_serialize(
     definition.signature = None;
     let canonical_json = to_canonical_json(&definition).expect("canonicalization failed");
     let signature_hash = get_hash(canonical_json.as_bytes());
-    let signature = sign_ed25519(&signer.signing_key, signature_hash.as_bytes());
+    let signature = human_money_core::services::crypto::sign_ed25519_domain(
+        &signer.signing_key,
+        human_money_core::services::crypto::SIG_DOMAIN_STANDARD,
+        signature_hash.as_bytes(),
+    );
     definition.signature = Some(SignatureBlock {
         signature: bs58::encode(signature.to_bytes()).into_string(),
     });

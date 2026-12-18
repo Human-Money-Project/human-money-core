@@ -243,11 +243,11 @@ mod tests {
             "Invalid Mnemonic Profile",
             invalid_mnemonic,
             None,
-            Some("test"),
             PASSWORD,
             MnemonicLanguage::English,
             "test-id".to_string(),
             true,
+            human_money_core::ProfileCreationOrigin::Fresh,
         );
         assert!(matches!(
             create_err,
@@ -268,7 +268,6 @@ mod tests {
         let (_, id1) = Wallet::new_from_mnemonic(
             mnemonic,
             None,
-            Some("test"),
             MnemonicLanguage::English,
             "test-id".to_string(),
             true,
@@ -277,7 +276,6 @@ mod tests {
         let (_, id2) = Wallet::new_from_mnemonic(
             mnemonic,
             Some("secret-passphrase"),
-            Some("test"),
             MnemonicLanguage::English,
             "test-id".to_string(),
             true,
@@ -378,6 +376,7 @@ mod tests {
                 "new_password",
                 MnemonicLanguage::English,
                 "test-id".to_string(),
+                None,
             )
             .expect("Recovery should succeed");
 
@@ -421,6 +420,7 @@ mod tests {
                 "new_password_unlocked",
                 MnemonicLanguage::English,
                 "test-id".to_string(),
+                None,
             )
             .expect("unlocked password reset must succeed");
         assert_eq!(unlocked_res, None);
@@ -463,6 +463,7 @@ mod tests {
                 "new_password_locked",
                 MnemonicLanguage::English,
                 "test-id".to_string(),
+                None,
             )
             .expect("lock-preserving password reset must persist new password and return lock");
         assert_eq!(
@@ -856,4 +857,206 @@ mod tests {
     }
 
     /* END: New test section */
+
+    #[test]
+    fn test_e2_recover_wallet_rejects_superseded_by_handover_without_mutating_disk() {
+        let dir = tempdir().unwrap();
+        let (mut service, profile) =
+            test_utils::setup_service_with_profile(dir.path(), &ACTORS.alice, "E2Super", PASSWORD);
+        service
+            .persist_seal_lock_reason(
+                human_money_core::models::seal::SealLockReason::SupersededByHandover {
+                    target_epoch: 3,
+                    is_seed_recovery: false,
+                    detected_at: "2026-06-01T00:00:00Z".into(),
+                },
+                Some(PASSWORD),
+            )
+            .unwrap();
+        let storage =
+            human_money_core::storage::FileStorage::new(dir.path().join(&profile.folder_name));
+        let epoch_before = storage
+            .load_seal(&human_money_core::storage::AuthMethod::Password(PASSWORD))
+            .unwrap()
+            .unwrap()
+            .seal
+            .payload
+            .epoch;
+        service.logout();
+
+        let err = service
+            .recover_wallet_and_set_new_password(
+                &profile.folder_name,
+                &ACTORS.alice.mnemonic,
+                ACTORS.alice.passphrase,
+                "new-password-should-not-stick",
+                MnemonicLanguage::English,
+                "device-e2".to_string(),
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::WalletSupersededByHandover {
+                    target_epoch: 3,
+                    is_seed_recovery: false
+                }
+            ),
+            "E2: SupersededByHandover must fail closed on recover_wallet_and_set_new_password, got: {err:?}"
+        );
+        assert!(
+            !service.is_wallet_unlocked(),
+            "E2: service must stay locked after rejected recovery"
+        );
+        let seal_after = storage
+            .load_seal(&human_money_core::storage::AuthMethod::Password(PASSWORD))
+            .unwrap()
+            .expect("old password must still decrypt seal.enc");
+        assert_eq!(seal_after.seal.payload.epoch, epoch_before);
+        assert!(matches!(
+            seal_after.lock_reason,
+            Some(
+                human_money_core::models::seal::SealLockReason::SupersededByHandover {
+                    target_epoch: 3,
+                    is_seed_recovery: false,
+                    ..
+                }
+            )
+        ));
+    }
+
+    #[test]
+    fn test_e2_recover_wallet_rejects_concurrent_clone_without_mutating_disk() {
+        let dir = tempdir().unwrap();
+        let (mut service, profile) =
+            test_utils::setup_service_with_profile(dir.path(), &ACTORS.bob, "E2Clone", PASSWORD);
+        service
+            .persist_seal_lock_reason(
+                human_money_core::models::seal::SealLockReason::ConcurrentCloneDetected {
+                    detected_at: "2026-06-01T00:00:00Z".into(),
+                },
+                Some(PASSWORD),
+            )
+            .unwrap();
+        let storage =
+            human_money_core::storage::FileStorage::new(dir.path().join(&profile.folder_name));
+        let epoch_before = storage
+            .load_seal(&human_money_core::storage::AuthMethod::Password(PASSWORD))
+            .unwrap()
+            .unwrap()
+            .seal
+            .payload
+            .epoch;
+        service.logout();
+
+        let err = service
+            .recover_wallet_and_set_new_password(
+                &profile.folder_name,
+                &ACTORS.bob.mnemonic,
+                ACTORS.bob.passphrase,
+                "new-password-should-not-stick",
+                MnemonicLanguage::English,
+                "device-e2".to_string(),
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::WalletConcurrentCloneDetected),
+            "E2: ConcurrentCloneDetected must fail closed on recover_wallet_and_set_new_password, got: {err:?}"
+        );
+        assert!(
+            !service.is_wallet_unlocked(),
+            "E2: service must stay locked after rejected recovery"
+        );
+        let seal_after = storage
+            .load_seal(&human_money_core::storage::AuthMethod::Password(PASSWORD))
+            .unwrap()
+            .expect("old password must still decrypt seal.enc");
+        assert_eq!(seal_after.seal.payload.epoch, epoch_before);
+        assert!(matches!(
+            seal_after.lock_reason,
+            Some(human_money_core::models::seal::SealLockReason::ConcurrentCloneDetected { .. })
+        ));
+    }
+
+    #[test]
+    fn test_e2_recover_wallet_allows_fork_detected_and_missing_seal() {
+        let dir = tempdir().unwrap();
+
+        // Positive control 1: ForkDetected lifts lock, advances epoch, and unlocks cleanly.
+        let fork_dir = dir.path().join("fork");
+        let (mut fork_svc, fork_profile) =
+            test_utils::setup_service_with_profile(&fork_dir, &ACTORS.alice, "E2Fork", PASSWORD);
+        fork_svc
+            .persist_seal_lock_reason(
+                human_money_core::models::seal::SealLockReason::ForkDetected,
+                Some(PASSWORD),
+            )
+            .unwrap();
+        let fork_storage =
+            human_money_core::storage::FileStorage::new(fork_dir.join(&fork_profile.folder_name));
+        let epoch_before = fork_storage
+            .load_seal(&human_money_core::storage::AuthMethod::Password(PASSWORD))
+            .unwrap()
+            .unwrap()
+            .seal
+            .payload
+            .epoch;
+        fork_svc.logout();
+
+        fork_svc
+            .recover_wallet_and_set_new_password(
+                &fork_profile.folder_name,
+                &ACTORS.alice.mnemonic,
+                ACTORS.alice.passphrase,
+                "recovered-fork-pw",
+                MnemonicLanguage::English,
+                "device-fork".to_string(),
+                None,
+            )
+            .expect("E2: ForkDetected recovery must remain allowed");
+        assert!(fork_svc.is_wallet_unlocked());
+        let seal_after_fork = fork_storage
+            .load_seal(&human_money_core::storage::AuthMethod::Password(
+                "recovered-fork-pw",
+            ))
+            .unwrap()
+            .unwrap();
+        assert_eq!(seal_after_fork.lock_reason, None);
+        assert!(seal_after_fork.seal.payload.epoch > epoch_before);
+        assert_eq!(
+            fork_svc.check_integrity(Some("recovered-fork-pw")).unwrap(),
+            human_money_core::models::storage_integrity::IntegrityReport::Valid
+        );
+
+        // Negative control (#5): Deleting seal.enc must FAIL CLOSED with MissingLocalSeal so
+        // deleting seal.enc can never bypass SupersededByHandover / ConcurrentCloneDetected locks.
+        let missing_dir = dir.path().join("missing_seal");
+        let (mut miss_svc, miss_profile) =
+            test_utils::setup_service_with_profile(&missing_dir, &ACTORS.bob, "E2Miss", PASSWORD);
+        miss_svc.logout();
+        let miss_seal_path = missing_dir.join(&miss_profile.folder_name).join("seal.enc");
+        std::fs::remove_file(&miss_seal_path).unwrap();
+
+        let err = miss_svc
+            .recover_wallet_and_set_new_password(
+                &miss_profile.folder_name,
+                &ACTORS.bob.mnemonic,
+                ACTORS.bob.passphrase,
+                "recovered-missing-pw",
+                MnemonicLanguage::English,
+                "device-missing".to_string(),
+                None,
+            )
+            .expect_err("Missing seal.enc must fail closed instead of minting epoch 1");
+        assert!(
+            matches!(
+                err,
+                Error::App(human_money_core::error::AppError::MissingLocalSeal)
+            ),
+            "expected AppError::MissingLocalSeal, got: {err:?}"
+        );
+        assert!(!miss_svc.is_wallet_unlocked());
+    }
 }

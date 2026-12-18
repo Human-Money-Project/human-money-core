@@ -3,7 +3,7 @@ schema_version = 1
 [immutable.identity]
 uuid = "SIG-DESC-TEST-V1-2025"
 name = "Signature Description Standard"
-issuer_id = "0:8mp@did:key:z6Mkea1UhGgahJn59UEhv6CvYDPzYTofk32wbQcGjnDsNBsE"
+issuer_id = "did:key:z6MkvRbEPKKVHmhKacp7KaXwxoHqHE45cedCcXj6s6om2A8N"
 [immutable.blueprint]
 unit = "Unit"
 abbreviation = "SDT"
@@ -24,7 +24,7 @@ allowed_signature_roles = ["Official Approval 2025", "guarantor"]
 
 
 [immutable.custom_rules.bob_approval]
-expression = "Voucher.signatures.exists(s, s.signer_id == 'issuer:1oB@did:key:z6Mkoim7ZGcaKdoeD41USV5gmxfiVXXiPDeYt4T9rnEB5zfM' && s.role == 'Official Approval 2025')"
+expression = "Voucher.signatures.exists(s, s.signer_id == 'did:key:z6Mkoim7ZGcaKdoeD41USV5gmxfiVXXiPDeYt4T9rnEB5zfM' && s.role == 'Official Approval 2025')"
 message = "Official Approval 2025 by Bob is required"
 
 [mutable]
@@ -42,4 +42,4 @@ description = "Signature Description Test"
 
 [signature]
 # The final Base58-encoded Ed25519 signature bound to immutable.identity.issuer_id.
-signature = "5PrN8C1VGBzyXB8prrKFB9cvfqDRfiPhY2QMru6ernaQHyVd86sBJev9qZQUxXuUJxfhukwEpKk9citZjimNhrpp"
+signature = "2rLs2G3r65LMPKGt1DqoXWs8JijcJEx9X4zgXkv8RweevtUUpmjFmFA2roWWD1UASSCzjysj3Zwe6avXhuTAb6Kd"

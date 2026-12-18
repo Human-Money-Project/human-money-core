@@ -22,10 +22,10 @@ export interface WasmBridge {
   error: string | null;
   generateMnemonic: (wordCount?: number) => Promise<string>;
   validateMnemonic: (phrase: string) => Promise<boolean>;
-  deriveIssuerId: (mnemonic: string, prefix?: string) => Promise<string>;
+  deriveIssuerId: (mnemonic: string) => Promise<string>;
   validateCelExpression: (expression: string) => { valid: boolean; error?: string };
   toTomlPreview: (standard: VoucherStandardDefinition) => Promise<string>;
-  signStandard: (standard: VoucherStandardDefinition, mnemonic: string, prefix?: string) => Promise<SignResult>;
+  signStandard: (standard: VoucherStandardDefinition, mnemonic: string) => Promise<SignResult>;
   verifyStandard: (tomlContent: string) => Promise<VerifyResult>;
   parseAndDiagnoseStandard: (rawInput: string) => Promise<StandardDiagnosticResult>;
   sanitizeMarkdownToml: (rawInput: string) => string;
@@ -77,9 +77,9 @@ export function useWasmBridge(): WasmBridge {
   );
 
   const deriveIssuerId = useCallback(
-    async (mnemonic: string, prefix = '0'): Promise<string> => {
+    async (mnemonic: string): Promise<string> => {
       if (!isReady) throw new Error('WASM module not ready');
-      return derive_issuer_id(mnemonic, prefix);
+      return derive_issuer_id(mnemonic);
     },
     [isReady]
   );
@@ -107,10 +107,10 @@ export function useWasmBridge(): WasmBridge {
   );
 
   const signStandard = useCallback(
-    async (standard: VoucherStandardDefinition, mnemonic: string, prefix = '0'): Promise<SignResult> => {
+    async (standard: VoucherStandardDefinition, mnemonic: string): Promise<SignResult> => {
       if (!isReady) throw new Error('WASM module not ready');
       const json = JSON.stringify(standard);
-      const resJson = sign_standard(json, mnemonic, prefix);
+      const resJson = sign_standard(json, mnemonic);
       return JSON.parse(resJson) as SignResult;
     },
     [isReady]

@@ -2,13 +2,15 @@
 
 > **Gültigkeitsstand:** V3 SST (`HMC_TX_AUTH_V3`), `human_money_core` ≥ 2026-08-26. V2-Begriffe (`u`, `blinded_id`, `proof`, `HMC_TX_AUTH_V2`) sind obsolet und werden beim Laden hart abgewiesen.
 
+> **Hinweis (Stand v0.6.0):** Das hier dargestellte Tag-/Shard-Grundprinzip wurde in `human_money_core` zu **SST V5 (`HMC_TX_AUTH_V5`, Pedersen-VRF-Sigma-Beweise)** weiterentwickelt; außerdem wurden Unterkonto-Präfixe komplett entfernt (jedes Konto nutzt direkt eine kanonische `did:key`). Die aktuelle Referenz liegt in [`src/models/readme_de.md`](../../src/models/readme_de.md).
+
 ## 1. Motivation: Vouchertypen und ihre „Verfassung“
 
 Ein Gutschein-Standard (`standard.toml`) ist die Verfassung einer Community-Währung (z. B. Minuto, Regionalgeld, Zeitgutschein). Er trennt unveränderliche Konsensregeln (`[immutable]`, Logic-Hash-gebunden) von flexiblen Präsentationsdaten (`[mutable]`, signiert aber nicht Logic-Hash-relevant) – vgl. `spec/06_standard_definition.md`. Die kryptographische Durchsetzung von Double-Spending-Schutz, Identitätsbindung und Gossip-Authentifizierung erfolgt jedoch **immer** nach dem hier beschriebenen V3-Protokoll.
 
-## 2. Double-Spend-Tag (ds_tag) – Präfixunabhängig an den Einmalschlüssel gebunden
+## 2. Double-Spend-Tag (ds_tag) – Direkt an den Einmalschlüssel gebunden
 
-**Definition (V3):**
+**Definition:**
 
 ```
 ds_tag = hash(prev_hash || sender_ephemeral_pub)
@@ -18,7 +20,7 @@ ds_tag = hash(prev_hash || sender_ephemeral_pub)
 - `prev_hash` = Hash der Vorgängertransaktion (bzw. `hash(voucher_id || nonce)` für `init`).
 - `sender_ephemeral_pub` = der in der Transaktion **enthüllte Einmalschlüssel** (32 Byte, Base58).
 
-Der Tag hängt **ausschließlich** von den Input-Daten ab und ist **präfixunabhängig**. Unterschiedliche logische Präfixe (`creator:fY7@did:key:z...` vs. `mobile:abc@did:key:z...`) leiten bereits per HKDF unterschiedliche ephemere Schlüssel ab – das Präfix zusätzlich in den Tag aufzunehmen wäre redundant und würde Identity-Hopping (gleicher ephemerer Schlüssel unter anderem Präfix wiederverwendet) ermöglichen. Validierung in `voucher_validation/chain.rs` prüft exakt diese Rekonstruktion und weist Abweichungen als Kontext-Mismatch ab. Die `ds_tag`-Zeichenkette selbst wird vor Dekodierung auf maximal 64 Base58-Zeichen (32 Byte ≈ 44 Zeichen) begrenzt und als 32-Byte-Hash verifiziert.
+Der Tag hängt **ausschließlich** von den Input-Daten ab (Präfix-Systeme existieren nicht). Validierung in `voucher_validation/chain.rs` prüft exakt diese Rekonstruktion und weist Abweichungen als Kontext-Mismatch ab. Die `ds_tag`-Zeichenkette selbst wird vor Dekodierung auf maximal 64 Base58-Zeichen (32 Byte ≈ 44 Zeichen) begrenzt und als 32-Byte-Hash verifiziert.
 
 Beim Split verzweigt ein Gutschein in zwei Anker (`receiver_ephemeral_pub_hash` und `change_ephemeral_pub_hash`); beide Zweige erhalten über ihre unterschiedlichen Einmalschlüssel automatisch unterschiedliche `ds_tag`s.
 

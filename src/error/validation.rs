@@ -166,6 +166,12 @@ pub enum ValidationError {
     )]
     MixedPrivacyModesInBundleForbidden,
 
+    /// Mixed test and live vouchers in transaction bundle or selection plan are forbidden.
+    #[error(
+        "Mixed test and live vouchers in transaction bundle are forbidden: a bundle cannot mix non-redeemable test vouchers with live vouchers."
+    )]
+    MixedTestAndLiveVouchersInBundleForbidden,
+
     /// Error during signature decoding (e.g. Base58).
     #[error("Failed to decode signature: {0}")]
     SignatureDecodeError(String),
@@ -281,25 +287,6 @@ pub enum ValidationError {
     )]
     TestVoucherRequiredForStandard { standard_name: String, uuid: String },
 
-    // --- User ID & Identity validation errors ---
-    /// The prefix is too long (maximum 63 characters allowed).
-    #[error("Prefix is too long: {0} characters (maximum is 63).")]
-    PrefixTooLong(usize),
-
-    /// The prefix contains invalid characters.
-    #[error(
-        "Prefix contains invalid characters. Only lowercase letters (a-z), numbers (0-9), and hyphens (-) are allowed."
-    )]
-    InvalidPrefixChars,
-
-    /// The prefix must not start or end with a hyphen.
-    #[error("Prefix must not start or end with a hyphen.")]
-    InvalidPrefixStartEnd,
-
-    /// The prefix must not contain two consecutive hyphens.
-    #[error("Prefix contains consecutive separators (- or :)")]
-    PrefixHasConsecutiveSeparators,
-
     // --- Phase 4: Typed transaction / chain errors ---
     /// Voucher has no transactions.
     #[error("Voucher has no transactions")]
@@ -394,6 +381,9 @@ pub enum ValidationError {
     #[error("Invalid claim recipient: '{recipient}' is not a voucher guarantor.")]
     InvalidClaimRecipient { recipient: String },
 
+    #[error("Creator cannot invoke a guarantor claim against their own voucher.")]
+    CreatorClaimForbidden,
+
     #[error(
         "Consolidation zone: Transaction at depth {depth} (threshold: {threshold}) to creator must be of type 'redeem'."
     )]
@@ -403,6 +393,14 @@ pub enum ValidationError {
         "Expired issuance: Transfer to creator with valid_until '{valid_until}' (min required: '{min_required}') must be of type 'redeem'."
     )]
     RedeemRequiredForExpiredIssuance {
+        valid_until: String,
+        min_required: String,
+    },
+
+    #[error(
+        "Issuance minimum validity violated: Transaction from creator requires valid_until >= '{min_required}', got '{valid_until}'."
+    )]
+    IssuanceMinimumValidityViolated {
         valid_until: String,
         min_required: String,
     },
@@ -418,6 +416,42 @@ pub enum ValidationError {
     /// A `VoucherSignature.statement` exceeds bounds, contains forbidden control/BiDi characters, or is unnormalized.
     #[error("Invalid signature statement: {0}")]
     InvalidSignatureStatement(String),
+
+    #[error("Transaction {t_id} is missing mandatory receiver_commitment_hash.")]
+    MissingReceiverCommitmentHash { t_id: String },
+
+    #[error("Transaction {t_id} change commitment hash invariant violated: {reason}")]
+    ChangeCommitmentHashMismatch { t_id: String, reason: String },
+
+    #[error("Transaction {t_id} genesis blinding scalar invalid: {reason}")]
+    InvalidGenesisBlindingScalar { t_id: String, reason: String },
+
+    #[error("Transaction {t_id} Pedersen commitment hash mismatch: {reason}")]
+    CommitmentHashMismatch { t_id: String, reason: String },
+
+    #[error("Transaction {t_id} failed SST V5 proof verification: {reason}")]
+    InvalidSstProof { t_id: String, reason: String },
+
+    #[error("Transaction {t_id} yielded zero SST V5 evaluation point tau == 0.")]
+    ZeroTrapEvaluationPoint { t_id: String },
+
+    #[error(
+        "Double-spend extraction failed for {ds_tag}: conflicting fingerprints do not commit to the same C."
+    )]
+    CommitmentMismatchInConflict { ds_tag: String },
+
+    /// A voucher signature uses a role not permitted by the standard's `allowed_signature_roles`.
+    #[error("Signature role '{role}' is not permitted by the voucher standard.")]
+    DisallowedSignatureRole { role: String },
+
+    /// A transaction occurred at or after the voucher's validity / courtesy-redeem grace cutoff.
+    #[error(
+        "Voucher expired at '{valid_until}'; transaction timestamp '{tx_time}' is at or after expiry."
+    )]
+    VoucherExpired {
+        valid_until: String,
+        tx_time: String,
+    },
 }
 
 impl From<GetPubkeyError> for ValidationError {

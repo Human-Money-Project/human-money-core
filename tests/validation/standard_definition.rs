@@ -98,7 +98,11 @@ mod parsing_and_verification {
         standard.immutable.features.min_transfer_amount = Some("0.50".to_string());
         standard.signature = None;
         let hash_to_sign = crypto::get_hash(utils::to_canonical_json(&standard).unwrap());
-        let sig = TEST_ISSUER.signing_key.sign(hash_to_sign.as_bytes());
+        let sig = crypto::sign_ed25519_domain(
+            &TEST_ISSUER.signing_key,
+            crypto::SIG_DOMAIN_STANDARD,
+            hash_to_sign.as_bytes(),
+        );
         standard.signature = Some(
             human_money_core::models::voucher_standard_definition::SignatureBlock {
                 signature: bs58::encode(sig.to_bytes()).into_string(),
@@ -115,7 +119,11 @@ mod parsing_and_verification {
         standard.immutable.features.min_transfer_amount = Some("abc".to_string());
         standard.signature = None;
         let hash_to_sign = crypto::get_hash(utils::to_canonical_json(&standard).unwrap());
-        let sig = TEST_ISSUER.signing_key.sign(hash_to_sign.as_bytes());
+        let sig = crypto::sign_ed25519_domain(
+            &TEST_ISSUER.signing_key,
+            crypto::SIG_DOMAIN_STANDARD,
+            hash_to_sign.as_bytes(),
+        );
         standard.signature = Some(
             human_money_core::models::voucher_standard_definition::SignatureBlock {
                 signature: bs58::encode(sig.to_bytes()).into_string(),
@@ -136,7 +144,11 @@ mod parsing_and_verification {
             standard.immutable.features.min_transfer_amount = Some(invalid_amt.to_string());
             standard.signature = None;
             let hash_to_sign = crypto::get_hash(utils::to_canonical_json(&standard).unwrap());
-            let sig = TEST_ISSUER.signing_key.sign(hash_to_sign.as_bytes());
+            let sig = crypto::sign_ed25519_domain(
+                &TEST_ISSUER.signing_key,
+                crypto::SIG_DOMAIN_STANDARD,
+                hash_to_sign.as_bytes(),
+            );
             standard.signature = Some(
                 human_money_core::models::voucher_standard_definition::SignatureBlock {
                     signature: bs58::encode(sig.to_bytes()).into_string(),
@@ -158,7 +170,11 @@ mod parsing_and_verification {
         standard.immutable.features.min_transfer_amount = Some("0.001".to_string()); // scale 3 > 2
         standard.signature = None;
         let hash_to_sign = crypto::get_hash(utils::to_canonical_json(&standard).unwrap());
-        let sig = TEST_ISSUER.signing_key.sign(hash_to_sign.as_bytes());
+        let sig = crypto::sign_ed25519_domain(
+            &TEST_ISSUER.signing_key,
+            crypto::SIG_DOMAIN_STANDARD,
+            hash_to_sign.as_bytes(),
+        );
         standard.signature = Some(
             human_money_core::models::voucher_standard_definition::SignatureBlock {
                 signature: bs58::encode(sig.to_bytes()).into_string(),
@@ -253,7 +269,11 @@ mod parsing_and_verification {
         standard.immutable.features.amount_decimal_places = 19;
         standard.signature = None;
         let hash_to_sign = crypto::get_hash(utils::to_canonical_json(&standard).unwrap());
-        let sig = TEST_ISSUER.signing_key.sign(hash_to_sign.as_bytes());
+        let sig = crypto::sign_ed25519_domain(
+            &TEST_ISSUER.signing_key,
+            crypto::SIG_DOMAIN_STANDARD,
+            hash_to_sign.as_bytes(),
+        );
         standard.signature = Some(
             human_money_core::models::voucher_standard_definition::SignatureBlock {
                 signature: bs58::encode(sig.to_bytes()).into_string(),
@@ -273,7 +293,11 @@ mod parsing_and_verification {
         standard.immutable.identity.uuid = "custom::standard::uuid".to_string();
         standard.signature = None;
         let hash_to_sign = crypto::get_hash(utils::to_canonical_json(&standard).unwrap());
-        let sig = TEST_ISSUER.signing_key.sign(hash_to_sign.as_bytes());
+        let sig = crypto::sign_ed25519_domain(
+            &TEST_ISSUER.signing_key,
+            crypto::SIG_DOMAIN_STANDARD,
+            hash_to_sign.as_bytes(),
+        );
         standard.signature = Some(
             human_money_core::models::voucher_standard_definition::SignatureBlock {
                 signature: bs58::encode(sig.to_bytes()).into_string(),
@@ -730,10 +754,11 @@ mod specific_parameter_constraints {
         assert!(
             matches!(
                 result,
-                Err(VoucherCoreError::Validation(ValidationError::BusinessRuleViolated(ref msg)))
-                    if msg.contains("is not an allowed signature role")
+                Err(VoucherCoreError::Validation(
+                    ValidationError::DisallowedSignatureRole { ref role }
+                )) if role == "Hacker"
             ),
-            "Signature with role 'Hacker' should be rejected with BusinessRuleViolated, got: {result:?}"
+            "Signature with role 'Hacker' should be rejected with DisallowedSignatureRole, got: {result:?}"
         );
     }
 
@@ -1045,5 +1070,50 @@ mod specific_parameter_constraints {
             rule_std.resolve_rule_message("r_fallback", "de-AT"),
             Some("Default custom rule fallback")
         );
+    }
+
+    #[test]
+    fn validate_invariants_and_draft_reject_invalid_schema_versions() {
+        let mut std_zero = FREETALER_STANDARD.0.clone();
+        std_zero.schema_version = 0;
+        assert!(matches!(
+            std_zero.validate_invariants().unwrap_err(),
+            human_money_core::error::VoucherCoreError::InvalidPayload(_)
+        ));
+        assert!(matches!(
+            std_zero.validate_draft_invariants().unwrap_err(),
+            human_money_core::error::VoucherCoreError::InvalidPayload(_)
+        ));
+
+        for bad_version in [2u32, u32::MAX] {
+            let mut std_def = FREETALER_STANDARD.0.clone();
+            std_def.schema_version = bad_version;
+
+            let full_err = std_def.validate_invariants().unwrap_err();
+            assert!(
+                matches!(
+                    full_err,
+                    human_money_core::error::VoucherCoreError::UnsupportedFutureFormat {
+                        ref component,
+                        found,
+                        max_supported: 1,
+                    } if component == "voucher_standard" && found == bad_version
+                ),
+                "validate_invariants must reject schema_version {bad_version}, got: {full_err:?}"
+            );
+
+            let draft_err = std_def.validate_draft_invariants().unwrap_err();
+            assert!(
+                matches!(
+                    draft_err,
+                    human_money_core::error::VoucherCoreError::UnsupportedFutureFormat {
+                        ref component,
+                        found,
+                        max_supported: 1,
+                    } if component == "voucher_standard" && found == bad_version
+                ),
+                "validate_draft_invariants must reject schema_version {bad_version}, got: {draft_err:?}"
+            );
+        }
     }
 }

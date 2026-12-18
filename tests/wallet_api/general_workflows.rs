@@ -187,7 +187,7 @@ fn api_app_service_lifecycle_with_passphrase() {
     let original_user_id = service
         .with_wallet(|w| w.get_user_id().to_string())
         .unwrap();
-    assert!(original_user_id.starts_with(actor_with_passphrase.prefix.unwrap()));
+    assert!(original_user_id.starts_with("did:key:z"));
     service.logout();
 
     // --- 3. Recovery without passphrase (must fail) ---
@@ -199,6 +199,7 @@ fn api_app_service_lifecycle_with_passphrase() {
             "any-new-password",
             MnemonicLanguage::English,
             "test-id".to_string(),
+            None,
         )
         .expect_err(
             "Recovery with mnemonic only (when passphrase was used for creation) should fail.",
@@ -302,6 +303,7 @@ fn api_app_service_password_recovery() {
             new_password,
             MnemonicLanguage::English,
             "test-id".to_string(),
+            None,
         )
         .expect_err("Recovery with wrong mnemonic must fail");
     assert!(
@@ -325,6 +327,7 @@ fn api_app_service_password_recovery() {
             new_password,
             MnemonicLanguage::English,
             "test-id".to_string(),
+            None,
         )
         .expect("Recovery with correct mnemonic should succeed");
     assert!(
@@ -386,6 +389,7 @@ fn api_app_service_password_recovery_with_passphrase() {
             new_password,
             MnemonicLanguage::English,
             "test-id".to_string(),
+            None,
         )
         .expect_err("Recovery without the correct passphrase should fail");
     assert!(
@@ -402,6 +406,7 @@ fn api_app_service_password_recovery_with_passphrase() {
             new_password,
             MnemonicLanguage::English,
             "test-id".to_string(),
+            None,
         )
         .expect("Recovery with correct passphrase should succeed");
 
@@ -437,7 +442,6 @@ fn api_wallet_lifecycle() {
     let (mut wallet_a, identity_a) = Wallet::new_from_mnemonic(
         &test_user.mnemonic,
         test_user.passphrase,
-        test_user.prefix,
         MnemonicLanguage::English,
         "test-id".to_string(),
         true,
@@ -446,10 +450,9 @@ fn api_wallet_lifecycle() {
     let original_user_id = wallet_a.profile.user_id.clone();
     let folder_name = {
         let secret_string = format!(
-            "{}{}{}",
+            "{}{}",
             &test_user.mnemonic,
-            test_user.passphrase.unwrap_or(""),
-            test_user.prefix.unwrap_or("")
+            test_user.passphrase.unwrap_or("")
         );
         human_money_core::services::crypto::get_hash(secret_string.as_bytes())
     };
@@ -733,6 +736,7 @@ fn api_wallet_transfer_inactive_voucher() {
         .unwrap();
     instance.status = VoucherStatus::Quarantined {
         reason: "test".to_string(),
+        conflict_tx_id: None,
     };
 
     let request = human_money_core::wallet::MultiTransferRequest {
@@ -931,6 +935,7 @@ fn api_wallet_query_total_balance() {
         "200",
         VoucherStatus::Quarantined {
             reason: "test".to_string(),
+            conflict_tx_id: None,
         },
         minuto_standard,
     ); // Ignored
@@ -1111,11 +1116,11 @@ fn api_app_service_get_voucher_details_returns_correct_data() {
             "Alice Details",
             &mnemonic,
             None,
-            Some("alice"),
             "password",
             MnemonicLanguage::English,
             "test-id".to_string(),
             true,
+            human_money_core::ProfileCreationOrigin::Fresh,
         )
         .expect("Alice profile creation failed");
 
@@ -1468,7 +1473,7 @@ fn test_app_service_receive_oversized_contact_card_succeeds_and_drops_field() {
     use human_money_core::models::secure_container::{
         ContainerConfig, PayloadType, PrivacyMode, SecureContainer,
     };
-    use human_money_core::services::crypto::{get_hash, sign_ed25519};
+    use human_money_core::services::crypto::get_hash;
     use human_money_core::services::utils::to_canonical_json;
 
     let freetaler_standard_toml = human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML.clone();
@@ -1555,7 +1560,11 @@ fn test_app_service_receive_oversized_contact_card_succeeds_and_drops_field() {
             bundle.bundle_id = String::new();
             bundle.sender_signature = String::new();
             bundle.bundle_id = get_hash(to_canonical_json(&bundle).unwrap());
-            let sig = sign_ed25519(&alice_id.signing_key, bundle.bundle_id.as_bytes());
+            let sig = human_money_core::services::crypto::sign_ed25519_domain(
+                &alice_id.signing_key,
+                human_money_core::services::crypto::SIG_DOMAIN_BUNDLE,
+                bundle.bundle_id.as_bytes(),
+            );
             bundle.sender_signature = bs58::encode(sig.to_bytes()).into_string();
 
             let bundle_bytes = serde_json::to_vec(&bundle).unwrap();

@@ -82,11 +82,12 @@ fn test_audit_07_05b_reconcile_rollback_preserves_quarantined_vouchers() {
         let instance = wallet_mut.voucher_store.vouchers.get_mut(&v_id1).unwrap();
         instance.status = VoucherStatus::Quarantined {
             reason: "Double spend conflict on L2".to_string(),
+            conflict_tx_id: None,
         };
     }
 
     // Persist seal and state
-    app.update_seal_after_state_change(Some(PASSWORD)).unwrap();
+    app.flush_wallet_and_seal_for_test(Some(PASSWORD)).unwrap();
 
     // Reconcile rollback where v_id1 is reported in spent_voucher_ids
     let report = app
@@ -116,7 +117,13 @@ fn test_audit_07_05b_reconcile_rollback_preserves_quarantined_vouchers() {
         inst1.status
     );
     let inst2 = wallet.voucher_store.vouchers.get(&v_id2).unwrap();
-    assert_eq!(inst2.status, VoucherStatus::Active);
+    assert_eq!(
+        inst2.status,
+        VoucherStatus::PendingReconciliation {
+            has_l2_anchor: false,
+            restore_status: human_money_core::wallet::instance::PendingRestoreStatus::Active,
+        }
+    );
 }
 
 // ---------------------------------------------------------------------------

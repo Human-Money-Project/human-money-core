@@ -19,7 +19,6 @@ use human_money_core::models::voucher::{
 use human_money_core::services::bundle_processor::create_and_encrypt_bundle_with_sync_locks;
 use human_money_core::services::crypto::{
     decode_bs58_fixed, derive_ephemeral_key_pair, get_hash, get_hash_from_slices,
-    get_prefix_from_user_id,
 };
 use human_money_core::services::l2_causality::create_output_proof;
 use human_money_core::services::l2_gateway::{build_hop_lock_entry, sign_root_mig_auth};
@@ -31,9 +30,7 @@ use human_money_core::wallet::{MultiTransferRequest, SourceTransfer};
 use human_money_core::{
     AccessMode, Error, SecondaryScope, StorageError, VoucherCoreError, test_utils,
 };
-use humoco_proto::{
-    AnchorAuthority, NominatedBy, ServerEntry, derive_bucket, derive_slot, encode_quarter,
-};
+use humoco_proto::{AnchorAuthority, NominatedBy, derive_bucket, derive_slot, encode_quarter};
 use tempfile::tempdir;
 
 const PW: &str = "wave1-regression-pw-123";
@@ -57,32 +54,32 @@ fn make_l2_fixture() -> (
         revision: 1,
         threshold: 2,
         servers: vec![
-            ServerEntry {
-                write_url: "https://s1.example/sync.php".into(),
-                read_url: "https://s1.example/locks".into(),
-                admin_pub: keys[0].verifying_key().to_bytes(),
-                lock_pub: keys[0].verifying_key().to_bytes(),
-                nominated_by: NominatedBy::Creator,
-            },
-            ServerEntry {
-                write_url: "https://s2.example/sync.php".into(),
-                read_url: "https://s2.example/locks".into(),
-                admin_pub: keys[1].verifying_key().to_bytes(),
-                lock_pub: keys[1].verifying_key().to_bytes(),
-                nominated_by: NominatedBy::Guarantor(0),
-            },
-            ServerEntry {
-                write_url: "https://s3.example/sync.php".into(),
-                read_url: "https://s3.example/locks".into(),
-                admin_pub: keys[2].verifying_key().to_bytes(),
-                lock_pub: keys[2].verifying_key().to_bytes(),
-                nominated_by: NominatedBy::Guarantor(0),
-            },
+            human_money_core::test_utils::signed_server_entry(
+                "https://s1.example/sync.php",
+                "https://s1.example/locks",
+                &keys[0],
+                keys[0].verifying_key().to_bytes(),
+                NominatedBy::Creator,
+            ),
+            human_money_core::test_utils::signed_server_entry(
+                "https://s2.example/sync.php",
+                "https://s2.example/locks",
+                &keys[1],
+                keys[1].verifying_key().to_bytes(),
+                NominatedBy::Cosigner(0),
+            ),
+            human_money_core::test_utils::signed_server_entry(
+                "https://s3.example/sync.php",
+                "https://s3.example/locks",
+                &keys[2],
+                keys[2].verifying_key().to_bytes(),
+                NominatedBy::Cosigner(0),
+            ),
         ],
         successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub: creator_mig.verifying_key().to_bytes(),
-            guarantor_mig_pubs: vec![g_mig.verifying_key().to_bytes()],
+            cosigner_mig_pubs: vec![g_mig.verifying_key().to_bytes()],
         },
         migration_chain: vec![],
         issued_at_ms: 1_760_000_000_000,
@@ -97,6 +94,7 @@ fn make_l2_fixture() -> (
                 retain_until_quarter: retain_q,
                 issued_at: 1_760_000_000,
                 lock_pub: sk.verifying_key().to_bytes(),
+                bound_root_slot: None,
                 sig: [0; 64],
             };
             t.sig = sk.sign(&t.digest()).to_bytes();
@@ -114,7 +112,7 @@ fn seal_detached_sig_container(
     role: &str,
     t_id: &str,
 ) -> Vec<u8> {
-    let detached = DetachedSignature::Signature(VoucherSignature {
+    let detached = DetachedSignature::new(VoucherSignature {
         voucher_id: voucher_id.to_owned(),
         signer_id: signer_id.to_owned(),
         role: role.to_owned(),
@@ -412,13 +410,9 @@ fn test_k6_amount_precision_uses_normalized_scale_and_f9_is_to_creator_invalid_i
         "2",
         &v.voucher_id,
     );
-    let d1 = match &sig1_data {
-        DetachedSignature::Signature(s) => s.details.clone(),
-    };
-    let d2 = match &sig2_data {
-        DetachedSignature::Signature(s) => s.details.clone(),
-    };
-    let DetachedSignature::Signature(s1) = sig1_data
+    let d1 = sig1_data.signature.details.clone();
+    let d2 = sig2_data.signature.details.clone();
+    let s1 = sig1_data
         .complete_and_sign(
             &test_utils::ACTORS.guarantor1.identity,
             d1,
@@ -426,7 +420,7 @@ fn test_k6_amount_precision_uses_normalized_scale_and_f9_is_to_creator_invalid_i
             &v.transactions[0].t_id,
         )
         .unwrap();
-    let DetachedSignature::Signature(s2) = sig2_data
+    let s2 = sig2_data
         .complete_and_sign(
             &test_utils::ACTORS.guarantor2.identity,
             d2,
@@ -434,8 +428,8 @@ fn test_k6_amount_precision_uses_normalized_scale_and_f9_is_to_creator_invalid_i
             &v.transactions[0].t_id,
         )
         .unwrap();
-    v.signatures.push(s1);
-    v.signatures.push(s2);
+    v.signatures.push(s1.into_inner());
+    v.signatures.push(s2.into_inner());
 
     let genesis_key = test_utils::derive_holder_key(&v, &creator.signing_key);
 
@@ -489,22 +483,22 @@ fn test_k9_lock_lifecycle_drop_same_profile_relogin_and_handover() {
         "Alice",
         alice_m,
         test_utils::ACTORS.alice.passphrase,
-        test_utils::ACTORS.alice.prefix,
         PW,
         MnemonicLanguage::English,
         "dev-1".into(),
         true,
+        human_money_core::ProfileCreationOrigin::Fresh,
     )
     .unwrap();
     app.create_profile(
         "Bob",
         bob_m,
         test_utils::ACTORS.bob.passphrase,
-        test_utils::ACTORS.bob.prefix,
         PW,
         MnemonicLanguage::English,
         "dev-1".into(),
         true,
+        human_money_core::ProfileCreationOrigin::Fresh,
     )
     .unwrap();
     let profiles = app.list_profiles().unwrap();
@@ -652,6 +646,7 @@ fn test_h7_register_l2_anchor_template_rejects_foreign_and_duplicate_tickets() {
         retain_until_quarter: retain_q,
         issued_at: 1_760_000_000,
         lock_pub: rogue_sk.verifying_key().to_bytes(),
+        bound_root_slot: None,
         sig: [0; 64],
     };
     rogue_ticket.sig = rogue_sk.sign(&rogue_ticket.digest()).to_bytes();
@@ -675,6 +670,7 @@ fn test_h7_register_l2_anchor_template_rejects_foreign_and_duplicate_tickets() {
         retain_until_quarter: retain_q,
         issued_at: 1_760_000_000,
         lock_pub: keys[0].verifying_key().to_bytes(),
+        bound_root_slot: None,
         sig: [0; 64],
     };
     dup_ticket.sig = keys[0].sign(&dup_ticket.digest()).to_bytes();
@@ -736,12 +732,10 @@ fn build_backdated_anchored_spent_bundle(
     voucher.voucher_id = get_hash(to_canonical_json(&header).unwrap());
 
     let nonce_bytes = bs58::decode(&voucher.voucher_nonce).into_vec().unwrap();
-    let alice_prefix = get_prefix_from_user_id(sender_id);
     let (genesis_sk, _) = derive_ephemeral_key_pair(
         &test_utils::ACTORS.alice.identity.signing_key,
         &nonce_bytes,
         "genesis",
-        alice_prefix,
     )
     .unwrap();
 
@@ -758,6 +752,8 @@ fn build_backdated_anchored_spent_bundle(
         Some(&genesis_sk),
     );
     let init_tx_hash = get_hash(to_canonical_json(&voucher.transactions[0]).unwrap());
+    let t_sig = (chrono::Utc::now() - chrono::Duration::minutes(170))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let mut creator_sig = VoucherSignature {
         voucher_id: voucher.voucher_id.to_owned(),
         signature_id: String::new(),
@@ -769,12 +765,21 @@ fn build_backdated_anchored_spent_bundle(
         statement: None,
     };
     creator_sig.signature_id = creator_sig.calculate_signature_id(&init_tx_hash).unwrap();
-    let csig_bytes = human_money_core::services::crypto::sign_ed25519(
+    let csig_bytes = human_money_core::services::crypto::sign_ed25519_domain(
         &test_utils::ACTORS.alice.identity.signing_key,
+        human_money_core::services::crypto::SIG_DOMAIN_VOUCHER_SIG,
         creator_sig.signature_id.as_bytes(),
     );
     creator_sig.signature = bs58::encode(csig_bytes.to_bytes()).into_string();
-    voucher.signatures = vec![creator_sig];
+    let guarantor_sig = test_utils::create_guarantor_signature_with_time(
+        &voucher,
+        &test_utils::ACTORS.male_guarantor.identity,
+        "Martin",
+        "guarantor",
+        "1",
+        &t_sig,
+    );
+    voucher.signatures = vec![creator_sig, guarantor_sig];
 
     let init_proof = create_output_proof(&voucher, &genesis_sk).unwrap();
     let holder_key =
@@ -795,7 +800,6 @@ fn build_backdated_anchored_spent_bundle(
     let mut tx1 = spent.transactions[1].to_owned();
     tx1.t_time = t_spend;
     let ds_tag_str = tx1.trap_data.as_ref().unwrap().ds_tag.to_owned();
-    let eph_pub_32 = holder_key.verifying_key().to_bytes();
     let guard_hash = human_money_core::services::l2_gateway::privacy_guard_commitment(
         tx1.privacy_guard.as_deref(),
     );
@@ -806,14 +810,14 @@ fn build_backdated_anchored_spent_bundle(
     tx1_for_id.layer2_signature = None;
     tx1_for_id.sender_identity_signature = None;
     let new_tx1_id = get_hash(to_canonical_json(&tx1_for_id).unwrap());
-    let input_seed = holder_key.input_seed().unwrap();
-    let (new_trap, _) = human_money_core::services::trap_manager::generate_sst_trap(
+    let new_trap = human_money_core::services::trap_manager::generate_sst_v5_proof(
         &test_utils::ACTORS.alice.identity.signing_key,
+        &holder_key.blinding_scalar().unwrap(),
+        &holder_key.public_point().unwrap(),
+        &holder_key.commitment_point().unwrap(),
         &ds_tag_str,
-        &eph_pub_32,
         &new_tx1_id,
         &guard_hash,
-        &input_seed,
     )
     .unwrap();
     tx1.trap_data = Some(new_trap);
@@ -947,8 +951,9 @@ fn test_h12_complete_checkout_with_companions_honors_force_accept_tolerance_bund
                 bucket: derive_bucket(&ctx.anchor_id, &lp),
                 slot: ctx.target_slot,
                 child_lock: ctx.target_child_lock,
-                entry_hash: [0x55; 32],
+                entry_hash: ctx.target_entry_hash,
                 retain_until_quarter: ctx.manifest.retain_until_quarter,
+                manifest_revision: ctx.manifest.revision,
                 write_seq: 1,
                 bucket_head: [0x66; 32],
                 recipient_nonce: ctx.recipient_nonce,
@@ -960,21 +965,35 @@ fn test_h12_complete_checkout_with_companions_honors_force_accept_tolerance_bund
         .collect();
 
     // 1. Without force_accept_tolerance_bundle -> MUST fail with BundleInRecoveryToleranceZone.
+    let guarantor_ids = [test_utils::ACTORS.male_guarantor.identity.user_id.clone()];
     let err = restored.complete_checkout_purchase_with_companions(
         "p-tol-1",
         &bundle_bytes,
         &receipts,
         &trusted,
         &[],
+        &guarantor_ids,
         &standards,
         now_ms + 50,
         false,
+        &[],
         Some(PW),
         |_, _| Ok(Vec::new()),
     );
     assert!(matches!(err, Err(Error::BundleInRecoveryToleranceZone)));
 
-    // 2. With force_accept_tolerance_bundle = true -> MUST commit with Green verdict + companion blob!
+    // 2. With force_accept_tolerance_bundle = true + N/N outgoing 404 observation -> MUST commit with Green verdict + companion blob!
+    let outgoing_target = restored
+        .inspect_incoming_bundle_outgoing_targets(&bundle_bytes)
+        .unwrap();
+    let outgoing_obs = [(
+        outgoing_target[0].0.clone(),
+        human_money_core::ObservedSlotState::ConfirmedEmpty {
+            responded_404: 3,
+            total_servers: 3,
+            threshold: 2,
+        },
+    )];
     let completion = restored
         .complete_checkout_purchase_with_companions(
             "p-tol-1",
@@ -982,9 +1001,11 @@ fn test_h12_complete_checkout_with_companions_honors_force_accept_tolerance_bund
             &receipts,
             &trusted,
             &[],
+            &guarantor_ids,
             &standards,
             now_ms + 60,
             true,
+            &outgoing_obs,
             Some(PW),
             |_, _| Ok(vec![("tx_history".to_string(), b"hist-ok".to_vec())]),
         )
@@ -1000,5 +1021,39 @@ fn test_h12_complete_checkout_with_companions_honors_force_accept_tolerance_bund
             )
             .unwrap(),
         b"hist-ok"
+    );
+}
+
+#[test]
+fn overlapping_session_storages_keep_wallet_lock_alive_until_last_drop() {
+    let dir = tempdir().unwrap();
+    let (mut app1, profile) = test_utils::setup_service_with_profile(
+        dir.path(),
+        &test_utils::ACTORS.alice,
+        "AliceLock",
+        PW,
+    );
+    let folder = profile.folder_name;
+    let lock_path = dir.path().join(&folder).join(".wallet.lock");
+    assert!(lock_path.exists(), "login must establish .wallet.lock");
+
+    // Second in-process AppService opens the same profile while app1 stays unlocked.
+    let mut app2 = AppService::new(dir.path()).unwrap();
+    app2.login(&folder, PW, false, "test-id".to_string())
+        .unwrap();
+    assert!(lock_path.exists());
+
+    // Dropping/logging out app1 while app2 still holds an active session MUST preserve .wallet.lock!
+    app1.logout();
+    assert!(
+        lock_path.exists(),
+        ".wallet.lock must remain on disk while another FileStorage session owns the lock"
+    );
+
+    // Once app2 also releases the lock, .wallet.lock is removed cleanly.
+    app2.logout();
+    assert!(
+        !lock_path.exists(),
+        ".wallet.lock must be unlinked once the last owning session drops/logs out"
     );
 }

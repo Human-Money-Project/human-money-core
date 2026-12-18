@@ -8,5 +8,4 @@ pub mod bypass;
 pub mod crypto;
 pub mod crypto_properties;
 pub mod flexible_encryption;
-pub mod jws_profile;
 pub mod utils;

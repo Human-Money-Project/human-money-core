@@ -29,9 +29,7 @@ use human_money_core::models::signature::DetachedSignature;
 use human_money_core::models::voucher::{
     Transaction, TrapData, ValueDefinition, Voucher, VoucherSignature,
 };
-use human_money_core::services::crypto::{
-    derive_ephemeral_key_pair, get_hash, get_prefix_from_user_id,
-};
+use human_money_core::services::crypto::{derive_ephemeral_key_pair, get_hash};
 use human_money_core::services::mnemonic::MnemonicLanguage;
 use human_money_core::services::utils::to_canonical_json;
 use human_money_core::test_utils::{
@@ -142,6 +140,67 @@ fn endorse_via_signing_workflow(
     );
 }
 
+/// Verifies front-door `#2` rejection of a malformed/poisoned signing request, then seeds the
+/// poisoned `Endorsed` copy directly into the sealed wallet store so the downstream defense-in-depth
+/// containment tests (`Wallet::load`, `rebuild_derived_stores`, `process_and_attach_signature`)
+/// continue exercising the stored-poison invariant.
+fn seed_poisoned_endorsed_after_frontdoor_reject(
+    service_victim: &mut AppService,
+    victim_did: &str,
+    attacker: &UserIdentity,
+    voucher: &Voucher,
+) {
+    let bytes = wrap_voucher_for_signing(attacker, victim_did, voucher);
+    let open_err = service_victim
+        .open_voucher_signing_request(&bytes, None)
+        .expect_err("PLAN-01 #2: malformed/hostile signing request must be rejected at preview");
+    assert!(
+        matches!(
+            open_err,
+            VoucherCoreError::Validation(_) | VoucherCoreError::VoucherAlreadyInCirculation
+        ),
+        "unexpected front-door preview error: {open_err:?}"
+    );
+    let sign_err = service_victim
+        .create_detached_signature_response_bundle(
+            voucher,
+            "guarantor",
+            None,
+            None,
+            ContainerConfig::TargetDid(attacker.user_id.clone(), PrivacyMode::TrialDecryption),
+            Some(PASSWORD),
+        )
+        .expect_err(
+            "PLAN-01 #2: detached signature response must reject malformed/hostile voucher",
+        );
+    assert!(
+        matches!(
+            sign_err,
+            VoucherCoreError::Validation(_) | VoucherCoreError::VoucherAlreadyInCirculation
+        ),
+        "unexpected front-door response error: {sign_err:?}"
+    );
+
+    let local_id = human_money_core::services::crypto::get_hash_from_slices(&[
+        voucher.voucher_id.as_bytes(),
+        victim_did.as_bytes(),
+        b"guarantor",
+    ]);
+    {
+        let (wallet_mut, _) = service_victim.get_unlocked_mut_for_test();
+        wallet_mut.add_voucher_instance(
+            local_id,
+            voucher.clone(),
+            VoucherStatus::Endorsed {
+                role: "guarantor".to_string(),
+            },
+        );
+    }
+    service_victim
+        .flush_wallet_and_seal_for_test(Some(PASSWORD))
+        .expect("persist poisoned Endorsed instance for defense-in-depth check");
+}
+
 /// Finds the wallet instance carrying the given global voucher id.
 fn find_instance_by_voucher_id<'a>(
     service: &'a AppService,
@@ -224,7 +283,12 @@ fn w4_wc_001_poisoned_endorsed_voucher_must_not_brick_login() {
     let mut hostile = attacker_minted_voucher(&ACTORS.alice.identity);
     hostile.valid_until = "not-a-date".to_string();
 
-    endorse_via_signing_workflow(&mut service, &victim_did, &ACTORS.alice.identity, &hostile);
+    seed_poisoned_endorsed_after_frontdoor_reject(
+        &mut service,
+        &victim_did,
+        &ACTORS.alice.identity,
+        &hostile,
+    );
 
     // Precondition: the poison is stored as Endorsed audit log.
     let inst = find_instance_by_voucher_id(&service, &hostile.voucher_id);
@@ -269,7 +333,12 @@ fn w4_wc_001_poisoned_endorsed_voucher_must_not_brick_mnemonic_recovery() {
     let mut hostile = attacker_minted_voucher(&ACTORS.bob.identity);
     hostile.valid_until = "not-a-date".to_string();
 
-    endorse_via_signing_workflow(&mut service, &victim_did, &ACTORS.bob.identity, &hostile);
+    seed_poisoned_endorsed_after_frontdoor_reject(
+        &mut service,
+        &victim_did,
+        &ACTORS.bob.identity,
+        &hostile,
+    );
 
     drop(service);
     let mut relaunched = AppService::new(dir.path()).expect("fresh AppService");
@@ -282,6 +351,7 @@ fn w4_wc_001_poisoned_endorsed_voucher_must_not_brick_mnemonic_recovery() {
         RECOVERY_PASSWORD,
         MnemonicLanguage::English,
         INSTANCE_ID.to_string(),
+        None,
     );
     assert!(
         recovered.is_ok(),
@@ -369,7 +439,7 @@ fn w4_wc_002_endorsed_voucher_must_not_pollute_own_fingerprints_at_load_rebuild(
         t_id: String::new(),
         t_type: "transfer".to_string(),
         t_time: next_time,
-        prev_hash: get_hash(to_canonical_json(&hostile.transactions[0]).expect("canonical init")),
+        prev_hash: hostile.transactions[0].t_id.clone(),
         sender_id: Some(victim_did.clone()),
         recipient_id: attacker.user_id.clone(),
         amount: "1.00".to_string(),
@@ -378,11 +448,18 @@ fn w4_wc_002_endorsed_voucher_must_not_pollute_own_fingerprints_at_load_rebuild(
         receiver_ephemeral_pub_hash: None,
         sender_ephemeral_pub: Some(bs58::encode(eph_key.verifying_key().to_bytes()).into_string()),
         change_ephemeral_pub_hash: None,
+        change_commitment_hash: None,
+        receiver_commitment_hash: Some(get_hash(b"wildcard-recv-c")),
+        genesis_blinding_scalar: None,
+        sender_blinding_scalar: None,
         privacy_guard: None,
         trap_data: Some(TrapData {
             ds_tag: ATTACKER_DS_TAG_002.to_string(),
-            trap_r: bs58::encode([9u8; 32]).into_string(),
-            trap_s: bs58::encode([10u8; 32]).into_string(),
+            commitment_c: bs58::encode([9u8; 32]).into_string(),
+            trap_p: bs58::encode([10u8; 32]).into_string(),
+            sigma_c: bs58::encode([11u8; 32]).into_string(),
+            sigma_z_x: bs58::encode([12u8; 32]).into_string(),
+            sigma_z_h: bs58::encode([13u8; 32]).into_string(),
         }),
         layer2_signature: None,
         deletable_at: None,
@@ -391,7 +468,7 @@ fn w4_wc_002_endorsed_voucher_must_not_pollute_own_fingerprints_at_load_rebuild(
     let signed_tx2 = resign_transaction_ext(tx2, &attacker.signing_key, "", Some(&eph_key));
     hostile.transactions.push(signed_tx2);
 
-    endorse_via_signing_workflow(&mut service, &victim_did, attacker, &hostile);
+    seed_poisoned_endorsed_after_frontdoor_reject(&mut service, &victim_did, attacker, &hostile);
 
     // CONTROL (receive-time scan): Endorsed vouchers are excluded pre-reload.
     {
@@ -508,9 +585,8 @@ fn stage1_store_phantom_as_endorsed(
         let nonce_bytes = bs58::decode(&phantom.voucher_nonce)
             .into_vec()
             .expect("decode voucher_nonce");
-        let prefix = get_prefix_from_user_id(&minter.user_id);
         let (genesis_secret, _) =
-            derive_ephemeral_key_pair(&minter.signing_key, &nonce_bytes, "genesis", prefix)
+            derive_ephemeral_key_pair(&minter.signing_key, &nonce_bytes, "genesis")
                 .expect("derive genesis key");
         let mut tx = phantom.transactions[0].clone();
         tx.t_time = poisoned.to_string();
@@ -518,7 +594,11 @@ fn stage1_store_phantom_as_endorsed(
             resign_transaction_ext(tx, &minter.signing_key, "", Some(&genesis_secret));
     }
 
-    endorse_via_signing_workflow(&mut service, &victim_did, minter, &phantom);
+    if t_time_override.is_some() {
+        seed_poisoned_endorsed_after_frontdoor_reject(&mut service, &victim_did, minter, &phantom);
+    } else {
+        endorse_via_signing_workflow(&mut service, &victim_did, minter, &phantom);
+    }
 
     (service, profile, dir, phantom, victim_did)
 }
@@ -532,7 +612,7 @@ fn stage2_attach_attacker_signature_raw(
     phantom: &Voucher,
 ) -> Result<String, human_money_core::app_service::AppFacadeError> {
     let attacker = &ACTORS.alice.identity;
-    let sig_data = DetachedSignature::Signature(VoucherSignature {
+    let sig_data = DetachedSignature::new(VoucherSignature {
         voucher_id: phantom.voucher_id.clone(),
         signer_id: attacker.user_id.clone(),
         role: "guarantor".to_string(),

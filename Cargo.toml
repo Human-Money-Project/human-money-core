@@ -1,6 +1,6 @@
 [package]
 name = "human_money_core"
-version = "0.5.7"
+version = "0.6.1"
 edition = "2024"
 
 [workspace]
@@ -49,8 +49,7 @@ clap = { version = "4.5", features = ["derive"] }
 regex = "1.10.4"
 uuid = { version = "1.8.0", features = ["v4", "serde"] }
 lazy_static = "1.4.0"
-cel-interpreter = "0.10.0"
-cel-parser = "0.10"
+cel = "0.12"
 log = "0.4"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
@@ -86,7 +85,7 @@ path = "src/bin/wallet_cli/main.rs"
 proptest = "1.11"
 aes-gcm = "0.10.3"
 rand = "0.8"
-human_money_core = { version = "0.5.7", path = ".", features = ["test-utils"] }
+human_money_core = { version = "0.6.1", path = ".", features = ["test-utils"] }
 regex = "1.10.4"
 tempfile = "3.10.1"
 lazy_static = "1.4.0"
@@ -135,6 +134,14 @@ opt-level = 1
 opt-level = 2
 
 [profile.test.package."*"]
+opt-level = 2
+
+[profile.mutants]
+inherits = "test"
+debug = 0
+opt-level = 0
+
+[profile.mutants.package."*"]
 opt-level = 2
 
 

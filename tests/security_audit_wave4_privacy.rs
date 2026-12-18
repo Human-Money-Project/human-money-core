@@ -150,11 +150,8 @@ fn wh4_06_701_received_notes_must_be_sanitized_and_bounded_in_bundle_history() {
         Some("wh4_701_mallory"),
     );
     let mallory = human_money_core::models::profile::UserIdentity {
-        user_id: human_money_core::services::crypto::identity::create_user_id(
-            &mallory_kp.0,
-            Some("mallory"),
-        )
-        .unwrap(),
+        user_id: human_money_core::services::crypto::identity::create_user_id(&mallory_kp.0)
+            .unwrap(),
         signing_key: mallory_kp.1,
         public_key: mallory_kp.0,
         mnemonic_entropy: None,

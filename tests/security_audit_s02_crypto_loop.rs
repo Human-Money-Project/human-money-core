@@ -22,9 +22,9 @@ use human_money_core::models::voucher_standard_definition::{
 use human_money_core::services::crypto::{
     EphemeralKey, GetPubkeyError, ValidatedUserId, create_user_id, decrypt_recipient_payload,
     decrypt_symmetric_password, derive_ed25519_keypair, derive_owned_ephemeral_key,
-    derive_stealth_ephemeral_point, ed25519_pk_to_curve_point, encrypt_data,
+    derive_stealth_output_pair, ed25519_pk_to_curve_point, encrypt_data,
     encrypt_symmetric_password, generate_ed25519_keypair_for_tests, get_ds_tag,
-    get_pubkey_from_user_id, sign_ed25519, sign_ed25519_scalar, validate_user_id, verify_ed25519,
+    get_pubkey_from_user_id, sign_ed25519_scalar, validate_user_id, verify_ed25519,
 };
 use human_money_core::services::mnemonic::{MnemonicLanguage, MnemonicProcessor};
 use human_money_core::services::voucher_validation::{
@@ -198,7 +198,11 @@ fn sign_detached_raw(
     init_t_id: &str,
 ) -> VoucherSignature {
     sig.signature_id = sig.calculate_signature_id(init_t_id).unwrap();
-    let raw = sign_ed25519(sk, sig.signature_id.as_bytes());
+    let raw = human_money_core::services::crypto::sign_ed25519_domain(
+        sk,
+        human_money_core::services::crypto::SIG_DOMAIN_VOUCHER_SIG,
+        sig.signature_id.as_bytes(),
+    );
     sig.signature = bs58::encode(raw.to_bytes()).into_string();
     sig
 }
@@ -326,7 +330,7 @@ fn s02_f3_detached_signature_rejects_non_canonical_signer_and_creator_role() {
     let init_t_id = voucher.transactions[0].t_id.clone();
 
     // Positive control: canonical signer and permitted non-'creator' role must sign & validate.
-    let valid_sig = DetachedSignature::Signature(VoucherSignature {
+    let valid_sig = DetachedSignature::new(VoucherSignature {
         role: "guarantor".to_string(),
         ..Default::default()
     })
@@ -337,12 +341,17 @@ fn s02_f3_detached_signature_rejects_non_canonical_signer_and_creator_role() {
         "valid guarantor detached signature must validate"
     );
 
-    let bob_root_did = bob.user_id.split('@').next_back().unwrap();
+    let bob_root_did = &bob.user_id;
     for (bad_signer, expected_err_substr) in [
-        (format!("evil@evil@{}", bob.user_id), "Invalid prefix"),
-        (format!("bad:000@{}", bob.user_id), "Invalid prefix"),
-        (format!("bad:000@{}", bob_root_did), "checksum"),
-        (format!(" {}\n", bob.user_id), "whitespace"),
+        (
+            format!("evil@evil@{}", bob_root_did),
+            "Invalid user ID format",
+        ),
+        (
+            format!("bad:000@{}", bob_root_did),
+            "Invalid user ID format",
+        ),
+        (format!(" {}\n", bob_root_did), "whitespace"),
     ] {
         let sig = sign_detached_raw(
             VoucherSignature {
@@ -358,7 +367,7 @@ fn s02_f3_detached_signature_rejects_non_canonical_signer_and_creator_role() {
             &bob.signing_key,
             &init_t_id,
         );
-        let detached = DetachedSignature::Signature(sig);
+        let detached = DetachedSignature::new(sig);
         let val_res = detached.validate(&init_t_id);
         assert!(
             matches!(
@@ -371,7 +380,7 @@ fn s02_f3_detached_signature_rejects_non_canonical_signer_and_creator_role() {
 
     // Forbidden roles: "creator" and empty/whitespace
     for bad_role in ["creator", "", "   "] {
-        let sig_for_sign = DetachedSignature::Signature(VoucherSignature {
+        let sig_for_sign = DetachedSignature::new(VoucherSignature {
             role: bad_role.to_string(),
             ..Default::default()
         });
@@ -399,7 +408,7 @@ fn s02_f3_detached_signature_rejects_non_canonical_signer_and_creator_role() {
             &bob.signing_key,
             &init_t_id,
         );
-        let val_role_res = DetachedSignature::Signature(crafted).validate(&init_t_id);
+        let val_role_res = DetachedSignature::new(crafted).validate(&init_t_id);
         assert!(
             matches!(
                 val_role_res,
@@ -417,7 +426,7 @@ fn s02_f3_complete_and_sign_merges_all_public_profile_fields() {
     let bob = &ACTORS.bob.identity;
     let init_t_id = voucher.transactions[0].t_id.clone();
 
-    let initial = DetachedSignature::Signature(VoucherSignature {
+    let initial = DetachedSignature::new(VoucherSignature {
         role: "guarantor".to_string(),
         details: Some(PublicProfile {
             protocol_version: Some("v0".to_string()),
@@ -485,7 +494,7 @@ fn s02_f4_ephemeral_key_debug_redacts_secret_scalar_and_input_seed() {
         "S02-F4: EphemeralKey::Stealth Debug leaked input_seed array: {dbg_stealth}"
     );
 
-    let std_key = EphemeralKey::Standard(owner_sk);
+    let std_key = EphemeralKey::from_signing_key(owner_sk);
     let dbg_std = format!("{:?}", std_key);
     assert!(
         dbg_std.contains("REDACTED"),
@@ -542,15 +551,15 @@ fn s02_f5_curve_point_firewall_rejects_identity_and_torsion_keys() {
             ),
             "S02-F5: ed25519_pk_to_curve_point must reject {label} point, got: {curve_res:?}"
         );
-        let stealth_res = derive_stealth_ephemeral_point(&weak_pk, &[7u8; 32]);
+        let stealth_res = derive_stealth_output_pair(&weak_pk, &[7u8; 32]);
         assert!(
             matches!(
                 stealth_res,
                 Err(VoucherCoreError::Crypto(ref msg)) if msg.contains("prime-order")
             ),
-            "S02-F5: derive_stealth_ephemeral_point must reject {label} point, got: {stealth_res:?}"
+            "S02-F5: derive_stealth_output_pair must reject {label} point, got: {stealth_res:?}"
         );
-        let uid_res = create_user_id(&weak_pk, None);
+        let uid_res = create_user_id(&weak_pk);
         assert!(
             matches!(
                 uid_res,
@@ -563,32 +572,47 @@ fn s02_f5_curve_point_firewall_rejects_identity_and_torsion_keys() {
 
 #[test]
 fn s02_f5_from_stealth_scalar_rejects_mismatched_and_zero_scalar() {
-    let zero_res =
-        EphemeralKey::from_stealth_scalar(Scalar::ZERO, ED25519_BASEPOINT_POINT, [1u8; 32]);
+    let blind = Scalar::ONE;
+    let commit = ED25519_BASEPOINT_POINT;
+    let zero_res = EphemeralKey::from_stealth_components(
+        Scalar::ZERO,
+        blind,
+        ED25519_BASEPOINT_POINT,
+        commit,
+        [1u8; 32],
+    );
     assert!(
         matches!(
             zero_res,
-            Err(VoucherCoreError::Crypto(ref msg)) if msg.contains("Invalid stealth scalar")
+            Err(VoucherCoreError::Crypto(ref msg)) if msg.contains("Invalid stealth scalars")
         ),
-        "S02-F5: from_stealth_scalar must reject Scalar::ZERO, got: {zero_res:?}"
+        "S02-F5: from_stealth_components must reject Scalar::ZERO, got: {zero_res:?}"
     );
-    let mismatch_res =
-        EphemeralKey::from_stealth_scalar(Scalar::from(2u64), ED25519_BASEPOINT_POINT, [1u8; 32]);
+    let mismatch_res = EphemeralKey::from_stealth_components(
+        Scalar::from(2u64),
+        blind,
+        ED25519_BASEPOINT_POINT,
+        commit,
+        [1u8; 32],
+    );
     assert!(
         matches!(
             mismatch_res,
-            Err(VoucherCoreError::Crypto(ref msg)) if msg.contains("Invalid stealth scalar")
+            Err(VoucherCoreError::Crypto(ref msg)) if msg.contains("Invalid stealth scalars")
         ),
-        "S02-F5: from_stealth_scalar must reject mismatched scalar and public_point, got: {mismatch_res:?}"
+        "S02-F5: from_stealth_components must reject mismatched scalar and public_point, got: {mismatch_res:?}"
+    );
+    let valid_res = EphemeralKey::from_stealth_components(
+        Scalar::from(2u64),
+        blind,
+        Scalar::from(2u64) * ED25519_BASEPOINT_POINT,
+        commit,
+        [1u8; 32],
     );
     assert!(
-        EphemeralKey::from_stealth_scalar(
-            Scalar::from(2u64),
-            Scalar::from(2u64) * ED25519_BASEPOINT_POINT,
-            [1u8; 32],
-        )
-        .is_ok(),
-        "Positive control: matching prime-order stealth scalar and point must succeed"
+        valid_res.is_ok(),
+        "Positive control: matching prime-order stealth scalar, blinding scalar, and points must succeed: {:?}",
+        valid_res.err()
     );
 }
 
@@ -639,9 +663,8 @@ fn s02_f6_pre_decode_dos_guards_reject_oversized_inputs() {
         "S02-F6: get_ds_tag must reject oversized Base58 inputs, got: {res_ds:?}"
     );
 
-    let (pk, sk) = generate_ed25519_keypair_for_tests(Some("s02-f6-recipient"));
-    let uid = create_user_id(&pk, None).unwrap();
-    let res_guard = decrypt_recipient_payload(&"A".repeat(100_000), &sk, &uid);
+    let (_pk, sk) = generate_ed25519_keypair_for_tests(Some("s02-f6-recipient"));
+    let res_guard = decrypt_recipient_payload(&"A".repeat(100_000), &sk);
     assert!(
         matches!(
             res_guard,
@@ -786,7 +809,7 @@ fn s02_f8_secure_container_open_optional_identity_enforces_asymmetric_guard() {
     //    must fail closed when opened without an unlocked identity (`None`).
     let zero_seed_sk = SigningKey::from_bytes(&[0u8; 32]);
     let zero_seed_uid =
-        create_user_id(&zero_seed_sk.verifying_key(), None).expect("Zero-seed DID must build");
+        create_user_id(&zero_seed_sk.verifying_key()).expect("Zero-seed DID must build");
     let asym = SecureContainer::seal(
         alice,
         &ContainerConfig::TargetDid(zero_seed_uid, PrivacyMode::TrialDecryption),
@@ -807,38 +830,29 @@ fn s02_f8_secure_container_open_optional_identity_enforces_asymmetric_guard() {
 #[test]
 fn s02_f9_get_pubkey_from_user_id_enforces_strict_canonical_validation() {
     let (pk, _) = generate_ed25519_keypair_for_tests(Some("s02-f9-key"));
-    let root_id = create_user_id(&pk, None).expect("Root DID creation must succeed");
-    let sai_id = create_user_id(&pk, Some("alice-phone")).expect("SAI creation must succeed");
+    let root_id = create_user_id(&pk).expect("Root DID creation must succeed");
 
-    // 1. Canonical root and prefixed SAIs (including outer paste whitespace) resolve cleanly.
+    // 1. Canonical did:key (including outer paste whitespace) resolves cleanly.
     assert_eq!(
         get_pubkey_from_user_id(&format!("  {}\t\n", root_id)).unwrap(),
         pk
     );
-    assert_eq!(
-        get_pubkey_from_user_id(&format!("\n {} ", sai_id)).unwrap(),
-        pk
-    );
 
-    // 2. Hostile / non-canonical encodings must all be rejected with exact variants.
+    // 2. Hostile / non-canonical encodings (including any '@' prefixes) must be rejected.
     assert!(matches!(
         get_pubkey_from_user_id(&format!("evil@evil@{}", root_id)),
-        Err(GetPubkeyError::InvalidPrefix)
+        Err(GetPubkeyError::InvalidDidFormat)
     ));
     assert!(matches!(
         get_pubkey_from_user_id(&format!("alice@{}", root_id)),
-        Err(GetPubkeyError::InvalidPrefix)
+        Err(GetPubkeyError::InvalidDidFormat)
     ));
     assert!(matches!(
         get_pubkey_from_user_id(&format!("alice:BAD@{}", root_id)),
-        Err(GetPubkeyError::InvalidChecksum)
+        Err(GetPubkeyError::InvalidDidFormat)
     ));
     assert!(matches!(
         get_pubkey_from_user_id(&format!("{}\n{}", &root_id[..12], &root_id[12..])),
-        Err(GetPubkeyError::UnexpectedWhitespace)
-    ));
-    assert!(matches!(
-        get_pubkey_from_user_id(&format!("alice-phone:BAD {}", sai_id)),
         Err(GetPubkeyError::UnexpectedWhitespace)
     ));
 }

@@ -106,7 +106,7 @@ use human_money_core::models::secure_container::{
 use human_money_core::services::crypto::dh::ed25519_pub_to_x25519;
 use human_money_core::services::crypto::symmetric::{encrypt_data, encrypt_data_with_aad};
 use human_money_core::services::crypto::{
-    create_user_id, encode_base64, generate_ed25519_keypair_for_tests, get_hash, sign_ed25519,
+    create_user_id, encode_base64, generate_ed25519_keypair_for_tests, get_hash,
 };
 use human_money_core::to_canonical_json;
 use sha2::Sha256;
@@ -115,7 +115,7 @@ use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
 /// Builds a deterministic test identity for the Wave 4 scenarios.
 fn wave4_identity(seed: &str) -> UserIdentity {
     let (public_key, signing_key) = generate_ed25519_keypair_for_tests(Some(seed));
-    let user_id = create_user_id(&public_key, None).expect("Root did:key must be creatable");
+    let user_id = create_user_id(&public_key).expect("Root did:key must be creatable");
     UserIdentity {
         user_id,
         signing_key,
@@ -278,7 +278,11 @@ mod security_audit_wave4_crypto {
         // signature provides no trust anchor — mirrors honest envelopes.
         let canonical = to_canonical_json(&forged).expect("Canonical JSON must serialize");
         forged.i = get_hash(canonical.as_bytes());
-        let attacker_sig = sign_ed25519(&attacker.signing_key, forged.i.as_bytes());
+        let attacker_sig = human_money_core::services::crypto::sign_ed25519_domain(
+            &attacker.signing_key,
+            human_money_core::services::crypto::SIG_DOMAIN_CONTAINER,
+            forged.i.as_bytes(),
+        );
         forged.signature = encode_base64(&attacker_sig.to_bytes());
 
         // --- SOLL-VERHALTEN: the forged low-order-epk container MUST be rejected ---
