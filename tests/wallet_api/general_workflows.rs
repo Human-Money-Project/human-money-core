@@ -123,6 +123,7 @@ fn api_app_service_full_lifecycle() {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
     let mut standards_toml = std::collections::HashMap::new();
     standards_toml.insert(
@@ -205,14 +206,17 @@ fn api_app_service_lifecycle_with_passphrase() {
             "Recovery with mnemonic only (when passphrase was used for creation) should fail.",
         );
     assert!(
-        matches!(recovery_err, human_money_core::Error::Crypto(_)),
-        "Expected Crypto recovery failure without passphrase, got: {recovery_err:?}"
+        matches!(
+            recovery_err,
+            human_money_core::Error::Storage(human_money_core::StorageError::AuthenticationFailed)
+        ),
+        "Expected AuthenticationFailed recovery failure without passphrase, got: {recovery_err:?}"
     );
     assert!(
         recovery_err
             .to_string()
             .to_lowercase()
-            .contains("recovery failed"),
+            .contains("authentication"),
         "Unexpected recovery error message: {recovery_err}"
     );
 
@@ -307,8 +311,13 @@ fn api_app_service_password_recovery() {
         )
         .expect_err("Recovery with wrong mnemonic must fail");
     assert!(
-        matches!(wrong_recovery_err, human_money_core::Error::Crypto(ref msg) if msg.contains("Recovery failed")),
-        "Expected Recovery failed Crypto error, got: {wrong_recovery_err:?}"
+        matches!(
+            wrong_recovery_err,
+            human_money_core::Error::Storage(
+                human_money_core::StorageError::KeyDerivationFailed { .. }
+            )
+        ),
+        "Expected KeyDerivationFailed storage error, got: {wrong_recovery_err:?}"
     );
     let still_locked_err = service
         .with_wallet(|w| w.get_user_id().to_string())
@@ -345,8 +354,11 @@ fn api_app_service_password_recovery() {
         )
         .expect_err("Login with old password should fail after recovery");
     assert!(
-        matches!(old_pw_err, human_money_core::Error::Crypto(ref msg) if msg.contains("Login failed")),
-        "Expected Login failed Crypto error for old password, got: {old_pw_err:?}"
+        matches!(
+            old_pw_err,
+            human_money_core::Error::Storage(human_money_core::StorageError::AuthenticationFailed)
+        ),
+        "Expected AuthenticationFailed storage error for old password, got: {old_pw_err:?}"
     );
     assert!(
         service
@@ -393,8 +405,11 @@ fn api_app_service_password_recovery_with_passphrase() {
         )
         .expect_err("Recovery without the correct passphrase should fail");
     assert!(
-        matches!(recovery_fail_err, human_money_core::Error::Crypto(ref msg) if msg.contains("Recovery failed")),
-        "Expected Recovery failed Crypto error without passphrase, got: {recovery_fail_err:?}"
+        matches!(
+            recovery_fail_err,
+            human_money_core::Error::Storage(human_money_core::StorageError::AuthenticationFailed)
+        ),
+        "Expected AuthenticationFailed storage error without passphrase, got: {recovery_fail_err:?}"
     );
 
     // 3. Recovery WITH correct passphrase (must succeed)
@@ -511,6 +526,7 @@ fn api_wallet_transfer_full_amount() {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
 
     let mut standards = std::collections::HashMap::new();
@@ -588,6 +604,7 @@ fn api_wallet_transfer_split_amount() {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
 
     let mut standards = std::collections::HashMap::new();
@@ -660,6 +677,7 @@ fn api_wallet_transfer_invalid_amount() {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
 
     let mut standards = std::collections::HashMap::new();
@@ -692,6 +710,7 @@ fn api_wallet_transfer_invalid_amount() {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
 
     let mut standards = std::collections::HashMap::new();
@@ -750,6 +769,7 @@ fn api_wallet_transfer_inactive_voucher() {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
 
     let mut standards = std::collections::HashMap::new();
@@ -802,6 +822,7 @@ fn api_wallet_proactive_double_spend_prevention() {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
 
     let mut standards = std::collections::HashMap::new();
@@ -825,6 +846,7 @@ fn api_wallet_proactive_double_spend_prevention() {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
 
     let mut standards = std::collections::HashMap::new();
@@ -1244,6 +1266,7 @@ fn api_wallet_transfer_multi_source() {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
 
     let mut standards = std::collections::HashMap::new();
@@ -1361,6 +1384,7 @@ fn test_app_service_transfer_with_contact_card_roundtrip() {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: Some(card_json.clone()),
+        allow_known_offender_recipient: false,
     };
 
     let mut standards_toml = std::collections::HashMap::new();
@@ -1443,6 +1467,7 @@ fn test_app_service_transfer_with_oversized_contact_card_fails_creation() {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: Some(oversized_card),
+        allow_known_offender_recipient: false,
     };
 
     let mut standards_toml = std::collections::HashMap::new();
@@ -1529,6 +1554,7 @@ fn test_app_service_receive_oversized_contact_card_succeeds_and_drops_field() {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
 
     let mut standards_toml = std::collections::HashMap::new();

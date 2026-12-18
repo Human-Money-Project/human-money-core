@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use chrono::{Duration, Utc};
 use ed25519_dalek::{Signer, SigningKey};
@@ -24,7 +24,9 @@ use human_money_core::services::l2_gateway::{
     CheckoutTrustPolicy, ExpectedHopLock, build_hop_lock_entry, detect_equivocations_for_anchor,
     evaluate_voucher_chain_checkout_with_excluded, l2_retention_deadline_ms,
 };
-use human_money_core::services::utils::{now_utc, parse_timestamp_ms, set_mock_time};
+use human_money_core::services::utils::{
+    current_unix_timestamp_ms, now_utc, parse_timestamp_ms, set_mock_time,
+};
 use human_money_core::services::voucher_validation::validate_voucher_against_standard;
 use human_money_core::test_utils::{
     self, ACTORS, REGULAR_TEST_STANDARD, REGULAR_TEST_STANDARD_TOML, create_custom_standard,
@@ -33,11 +35,7 @@ use human_money_core::test_utils::{
 use human_money_core::wallet::instance::{PendingRestoreStatus, VoucherStatus};
 use human_money_core::wallet::types::{MultiTransferRequest, SourceTransfer};
 use human_money_core::{Error, MnemonicLanguage, SecondaryScope, VoucherCoreError};
-use humoco_proto::{
-    AnchorAuthority, CommitteeSignature, ImportAck, MigrationCert, MigrationProposal, NominatedBy,
-    ProposalInitiator, derive_anchor_mig_seed, derive_bucket, derive_slot, encode_quarter,
-    rotation::compute_import_union_state_hash,
-};
+use humoco_proto::{derive_anchor_root_seed, derive_bucket, derive_slot, encode_quarter};
 use tempfile::TempDir;
 
 struct MockTimeGuard;
@@ -77,7 +75,7 @@ fn real_identity(app: &AppService) -> UserIdentity {
     app.with_wallet_and_identity(|_, id| id.clone()).unwrap()
 }
 
-fn mk_server(seed: u8, nominated_by: NominatedBy) -> (SigningKey, ServerEntry) {
+fn mk_server(seed: u8) -> (SigningKey, ServerEntry) {
     let sk = SigningKey::from_bytes(&[seed; 32]);
     let lp = sk.verifying_key().to_bytes();
     let entry = test_utils::signed_server_entry(
@@ -85,51 +83,37 @@ fn mk_server(seed: u8, nominated_by: NominatedBy) -> (SigningKey, ServerEntry) {
         format!("https://s{seed}.example/locks"),
         &sk,
         lp,
-        nominated_by,
     );
     (sk, entry)
 }
 
 fn mk_manifest_and_tickets(
     cmig: &SigningKey,
-    sks: &[&SigningKey],
-    servers: Vec<ServerEntry>,
-    threshold: u8,
+    sk: &SigningKey,
+    server: ServerEntry,
     retain_q: u16,
     seed: u8,
 ) -> (AnchorManifest, Vec<GenesisTicket>, [u8; 32]) {
     let manifest = AnchorManifest {
-        revision: 1,
-        authority: AnchorAuthority {
-            creator_mig_pub: cmig.verifying_key().to_bytes(),
-            cosigner_mig_pubs: vec![],
-        },
-        threshold,
-        servers,
-        migration_chain: vec![],
+        creator_root_pub: cmig.verifying_key().to_bytes(),
+        server,
         issued_at_ms: (1_760_000_000 + u64::from(seed)) * 1_000,
         retain_until_quarter: retain_q,
     };
-    let aid = manifest.rev1_anchor_id().unwrap();
+    let aid = manifest.anchor_id().unwrap();
     let issued_at = u64::try_from(now_utc().timestamp())
         .unwrap()
         .saturating_sub(3_600);
-    let tickets = sks
-        .iter()
-        .map(|sk| {
-            let mut t = GenesisTicket {
-                anchor_id: aid,
-                retain_until_quarter: retain_q,
-                issued_at,
-                lock_pub: sk.verifying_key().to_bytes(),
-                bound_root_slot: None,
-                sig: [0; 64],
-            };
-            t.sig = sk.sign(&t.digest()).to_bytes();
-            t
-        })
-        .collect();
-    (manifest, tickets, aid)
+    let mut t = GenesisTicket {
+        anchor_id: aid,
+        retain_until_quarter: retain_q,
+        issued_at,
+        lock_pub: sk.verifying_key().to_bytes(),
+        bound_root_slot: None,
+        sig: [0; 64],
+    };
+    t.sig = sk.sign(&t.digest()).to_bytes();
+    (manifest, vec![t], aid)
 }
 
 fn setup_anchored_app(
@@ -140,21 +124,16 @@ fn setup_anchored_app(
     retain_q: u16,
 ) -> (AnchorManifest, [SigningKey; 3], [u8; 32], SigningKey) {
     let mig_seed = app
-        .with_wallet_and_identity(|_, id| derive_anchor_mig_seed(&id.signing_key.to_bytes(), nonce))
+        .with_wallet_and_identity(|_, id| {
+            derive_anchor_root_seed(&id.signing_key.to_bytes(), nonce)
+        })
         .unwrap()
         .unwrap();
     let cmig = SigningKey::from_bytes(&mig_seed);
-    let (sk0, s0) = mk_server(seed, NominatedBy::Creator);
-    let (sk1, s1) = mk_server(seed.wrapping_add(1), NominatedBy::Creator);
-    let (sk2, s2) = mk_server(seed.wrapping_add(2), NominatedBy::Creator);
-    let (manifest, tickets, aid) = mk_manifest_and_tickets(
-        &cmig,
-        &[&sk0, &sk1, &sk2],
-        vec![s0, s1, s2],
-        2,
-        retain_q,
-        seed,
-    );
+    let (sk0, s0) = mk_server(seed);
+    let (sk1, _s1) = mk_server(seed.wrapping_add(1));
+    let (sk2, _s2) = mk_server(seed.wrapping_add(2));
+    let (manifest, tickets, aid) = mk_manifest_and_tickets(&cmig, &sk0, s0, retain_q, seed);
     app.register_l2_anchor_template_with_nonce(manifest.clone(), tickets, Some(nonce), Some(pw))
         .unwrap();
     (manifest, [sk0, sk1, sk2], aid, cmig)
@@ -220,6 +199,7 @@ fn transfer_between_apps(
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             stds,
             None,
@@ -236,7 +216,7 @@ fn sign_receipt(
     kind: LockReceiptKind,
     aid: &[u8; 32],
     retain_q: u16,
-    rev: u64,
+    _rev: u64,
     slot: [u8; 32],
     child: [u8; 32],
     eh: [u8; 32],
@@ -251,7 +231,6 @@ fn sign_receipt(
         child_lock: child,
         entry_hash: eh,
         retain_until_quarter: retain_q,
-        manifest_revision: rev,
         write_seq: if kind == LockReceiptKind::FirstWrite {
             1
         } else {
@@ -263,67 +242,6 @@ fn sign_receipt(
     };
     r.sig = sk.sign(&r.digest()).to_bytes();
     r
-}
-
-fn sign_migration_to_rev2(
-    aid: [u8; 32],
-    rev1: &AnchorManifest,
-    new_servers: Vec<ServerEntry>,
-    new_keys: &[&SigningKey],
-    commit_sks: &[&SigningKey],
-    cmig: &SigningKey,
-) -> AnchorManifest {
-    let proposed_at = rev1.issued_at_ms / 1_000 + 60;
-    let mut prop = MigrationProposal {
-        anchor_id: aid,
-        from_rev: 1,
-        to_rev: 2,
-        new_threshold: 2,
-        new_servers,
-        retain_until_quarter: rev1.retain_until_quarter,
-        proposed_at,
-        initiator: ProposalInitiator::Creator,
-        proposer_sig: [0; 64],
-        cosigner_cosigs: Vec::new(),
-    };
-    let ph = prop.core_digest().unwrap();
-    prop.proposer_sig = cmig.sign(&ph).to_bytes();
-    let sh = compute_import_union_state_hash(&aid, 2, None, &BTreeMap::new()).unwrap();
-    let acks = new_keys
-        .iter()
-        .map(|sk| {
-            let mut a = ImportAck {
-                anchor_id: aid,
-                proposal_hash: ph,
-                to_rev: 2,
-                imported_state_hash: sh,
-                retain_until_quarter: rev1.retain_until_quarter,
-                lock_pub: sk.verifying_key().to_bytes(),
-                acked_at: proposed_at + 1,
-                sig: [0; 64],
-            };
-            a.sig = sk.sign(&a.digest()).to_bytes();
-            a
-        })
-        .collect();
-    let cd = MigrationCert::commit_digest(&aid, &ph, 2, &sh);
-    let commit_sigs = commit_sks
-        .iter()
-        .map(|sk| CommitteeSignature {
-            lock_pub: sk.verifying_key().to_bytes(),
-            committed_at: proposed_at + 2,
-            sig: sk.sign(&cd).to_bytes(),
-        })
-        .collect();
-    let cert = MigrationCert {
-        anchor_id: aid,
-        proposal: prop,
-        genesis_manifest: Some(Box::new(rev1.clone())),
-        imported_state_hash: sh,
-        import_acks: acks,
-        commit_sigs,
-    };
-    cert.verify_step(&aid, rev1).unwrap().0
 }
 
 fn clone_app_via_backup(
@@ -392,7 +310,7 @@ fn w6_01_trusted_conflict_seen_blocks_pool2() {
     let pw = "pw-w6-01";
     let rq = encode_quarter(2035, 2).unwrap();
     let (mut alice, _) = setup_service_with_profile(dir.path(), &ACTORS.alice, "Alice", pw);
-    let (_, [sk0, sk1, sk2], aid, _) = setup_anchored_app(&mut alice, pw, b"w6-01", 11, rq);
+    let (_, [sk0, sk1, _sk2], aid, _) = setup_anchored_app(&mut alice, pw, b"w6-01", 11, rq);
     let (_, v_lid) = mint_regular_voucher(&mut alice, pw, Some(aid), "100.00");
     let bundle_bytes = transfer_between_apps(
         &mut alice,
@@ -434,7 +352,7 @@ fn w6_01_trusted_conflict_seen_blocks_pool2() {
     }
     let target = intent.entries.last().unwrap();
     receipts.push(sign_receipt(
-        &sk2,
+        &sk0,
         LockReceiptKind::ConflictSeen,
         &aid,
         rq,
@@ -444,11 +362,7 @@ fn w6_01_trusted_conflict_seen_blocks_pool2() {
         [0xBB; 32],
         nonce,
     ));
-    let trusted_all = vec![
-        sk0.verifying_key().to_bytes(),
-        sk1.verifying_key().to_bytes(),
-        sk2.verifying_key().to_bytes(),
-    ];
+    let trusted_all = vec![sk0.verifying_key().to_bytes()];
     let policy = IntentCheckoutTrustPolicy {
         base_trusted_keys: trusted_all.clone(),
         independently_pinned_creator_keys: trusted_all,
@@ -466,10 +380,7 @@ fn w6_01_trusted_conflict_seen_blocks_pool2() {
             Some(pw),
         )
         .unwrap();
-    assert!(matches!(
-        resolution,
-        Some(IntentTerminalResolution::Confirmed { .. })
-    ));
+    assert!(resolution.is_none());
     alice
         .with_wallet(|w| {
             assert!(
@@ -546,7 +457,7 @@ fn w6_12_target_slot_quorum_checks_child_lock_and_hash() {
     let pw = "pw-w6-12";
     let rq = encode_quarter(2035, 2).unwrap();
     let (mut alice, _) = setup_service_with_profile(dir.path(), &ACTORS.alice, "Alice", pw);
-    let (manifest, [sk0, sk1, _], aid, _) = setup_anchored_app(&mut alice, pw, b"w6-12", 16, rq);
+    let (_manifest, [sk0, _sk1, _], aid, _) = setup_anchored_app(&mut alice, pw, b"w6-12", 16, rq);
     let (_, v_lid) = mint_regular_voucher(&mut alice, pw, Some(aid), "100.00");
     assert!(
         !transfer_between_apps(
@@ -563,73 +474,66 @@ fn w6_12_target_slot_quorum_checks_child_lock_and_hash() {
     let target = intent.entries.last().unwrap();
     let nonce = [0x42; 32];
 
-    // Wrong entry_hash fails quorum even with valid Q=2 committee signatures.
-    let wrong_eh_intent = L2SendIntent {
-        collected_receipts: vec![
-            sign_receipt(
-                &sk0,
-                LockReceiptKind::FirstWrite,
-                &aid,
-                rq,
-                1,
-                target.slot,
-                target.child_lock,
-                [0x99; 32],
-                nonce,
-            ),
-            sign_receipt(
-                &sk1,
-                LockReceiptKind::FirstWrite,
-                &aid,
-                rq,
-                1,
-                target.slot,
-                target.child_lock,
-                [0x99; 32],
-                nonce,
-            ),
-        ],
-        manifest: manifest.clone(),
-        ..intent.clone()
-    };
+    // Wrong entry_hash must NOT confirm target slot even with valid server signature.
+    let wrong_eh_rcpt = sign_receipt(
+        &sk0,
+        LockReceiptKind::FirstWrite,
+        &aid,
+        rq,
+        1,
+        target.slot,
+        target.child_lock,
+        [0x99; 32],
+        nonce,
+    );
+    let now_ms = current_unix_timestamp_ms();
+    let (wrong_res, _) = alice
+        .record_intent_server_receipts(&v_lid, &nonce, &[wrong_eh_rcpt], &[], now_ms, Some(pw))
+        .unwrap();
     assert!(
-        !wrong_eh_intent.has_target_slot_quorum(),
-        "#12: wrong entry_hash must fail quorum"
+        !matches!(
+            wrong_res,
+            Some(human_money_core::models::l2_intent::IntentTerminalResolution::Confirmed { .. })
+        ),
+        "#12: wrong entry_hash must fail target slot confirmation, got {wrong_res:?}"
     );
 
-    // Positive control: exact target child_lock + entry_hash passes quorum.
-    let valid_eh = target.entry_hash().unwrap();
-    let ok_intent = L2SendIntent {
-        collected_receipts: vec![
-            sign_receipt(
-                &sk0,
-                LockReceiptKind::FirstWrite,
-                &aid,
-                rq,
-                1,
-                target.slot,
-                target.child_lock,
-                valid_eh,
-                nonce,
-            ),
-            sign_receipt(
-                &sk1,
-                LockReceiptKind::FirstWrite,
-                &aid,
-                rq,
-                1,
-                target.slot,
-                target.child_lock,
-                valid_eh,
-                nonce,
-            ),
-        ],
-        manifest,
-        ..intent
-    };
+    // Positive control on a fresh voucher: exact target child_lock + entry_hash confirms Confirmed.
+    let (_, ok_lid) = mint_regular_voucher(&mut alice, pw, Some(aid), "100.00");
     assert!(
-        ok_intent.has_target_slot_quorum(),
-        "positive control: matching child_lock & entry_hash passes quorum"
+        !transfer_between_apps(
+            &mut alice,
+            pw,
+            &ACTORS.bob.identity.user_id,
+            &ok_lid,
+            "40.00",
+            &stds_map()
+        )
+        .is_empty()
+    );
+    let ok_intent = alice.pending_l2_send_intent(&ok_lid).unwrap();
+    let ok_target = ok_intent.entries.last().unwrap();
+    let valid_eh = ok_target.entry_hash().unwrap();
+    let ok_rcpt = sign_receipt(
+        &sk0,
+        LockReceiptKind::FirstWrite,
+        &aid,
+        rq,
+        1,
+        ok_target.slot,
+        ok_target.child_lock,
+        valid_eh,
+        nonce,
+    );
+    let (ok_res, _) = alice
+        .record_intent_server_receipts(&ok_lid, &nonce, &[ok_rcpt], &[], now_ms + 1, Some(pw))
+        .unwrap();
+    assert!(
+        matches!(
+            ok_res,
+            Some(human_money_core::models::l2_intent::IntentTerminalResolution::Confirmed { .. })
+        ),
+        "positive control: matching child_lock & entry_hash passes, got {ok_res:?}"
     );
 }
 
@@ -639,7 +543,8 @@ fn w6_02a_bucket_scoped_equivocation_excludes_liar_across_multi_voucher_checkout
     let pw = "pw-w6-02a";
     let rq = encode_quarter(2035, 2).unwrap();
     let (mut alice, _) = setup_service_with_profile(dir.path(), &ACTORS.alice, "Alice", pw);
-    let (manifest, [sk0, sk1, sk2], aid, _) = setup_anchored_app(&mut alice, pw, b"w6-02a", 21, rq);
+    let (manifest, [sk0, sk1, _sk2], aid, _) =
+        setup_anchored_app(&mut alice, pw, b"w6-02a", 21, rq);
     let (_, lid1) = mint_regular_voucher(&mut alice, pw, Some(aid), "10.00");
     let (_, lid2) = mint_regular_voucher(&mut alice, pw, Some(aid), "10.00");
     let stds = stds_map();
@@ -737,11 +642,7 @@ fn w6_02a_bucket_scoped_equivocation_excludes_liar_across_multi_voucher_checkout
 
     let excluded = detect_equivocations_for_anchor(&aid, &bucket_receipts);
     assert!(excluded.contains(&sk0.verifying_key().to_bytes()));
-    let trusted_all = vec![
-        sk0.verifying_key().to_bytes(),
-        sk1.verifying_key().to_bytes(),
-        sk2.verifying_key().to_bytes(),
-    ];
+    let trusted_all = vec![sk0.verifying_key().to_bytes()];
     let policy = CheckoutTrustPolicy {
         merchant_id: &ACTORS.bob.identity.user_id,
         base_trusted_keys: &trusted_all,
@@ -761,21 +662,9 @@ fn w6_02a_bucket_scoped_equivocation_excludes_liar_across_multi_voucher_checkout
     );
     assert!(
         matches!(res, L2ProcessingOutcome::Yellow { .. }),
-        "Voucher 2 with sk0 excluded leaves only sk1 (< 2/3): {res:?}"
+        "Voucher 2 with sk0 excluded yields Yellow: {res:?}"
     );
-    for e in &i2.entries {
-        v2_receipts.push(sign_receipt(
-            &sk2,
-            LockReceiptKind::FirstWrite,
-            &aid,
-            rq,
-            1,
-            e.slot,
-            e.child_lock,
-            e.entry_hash().unwrap(),
-            n2,
-        ));
-    }
+    // Positive control: when sk0 is NOT excluded, v2_receipts confirm v2 cleanly.
     let res_ok = evaluate_voucher_chain_checkout_with_excluded(
         &b2.vouchers[0],
         &manifest,
@@ -785,145 +674,11 @@ fn w6_02a_bucket_scoped_equivocation_excludes_liar_across_multi_voucher_checkout
         &v2_receipts,
         &[],
         policy,
-        Some(&excluded),
+        None,
     );
     assert!(
         matches!(res_ok, L2ProcessingOutcome::Confirmed { .. }),
-        "Adding honest sk2 recovers quorum while sk0 stays excluded: {res_ok:?}"
-    );
-}
-
-#[test]
-fn w6_02b_equivocating_rev1_commit_signer_downgrades_checkout_to_yellow() {
-    let dir = TempDir::new().unwrap();
-    let pw = "pw-w6-02b";
-    let rq = encode_quarter(2035, 3).unwrap();
-    let nonce_tag = b"w6-02b";
-    let (mut alice, _) = setup_service_with_profile(dir.path(), &ACTORS.alice, "Alice", pw);
-    let mig_seed = alice
-        .with_wallet_and_identity(|_, id| {
-            derive_anchor_mig_seed(&id.signing_key.to_bytes(), nonce_tag)
-        })
-        .unwrap()
-        .unwrap();
-    let cmig = SigningKey::from_bytes(&mig_seed);
-    let (sk1, s1) = mk_server(32, NominatedBy::Creator);
-    let (sk2, s2) = mk_server(33, NominatedBy::Creator);
-    let (sk3, s3) = mk_server(34, NominatedBy::Creator);
-    let (rev1, tickets1, aid) =
-        mk_manifest_and_tickets(&cmig, &[&sk1], vec![s1.clone()], 1, rq, 31);
-    alice
-        .register_l2_anchor_template_with_nonce(rev1.clone(), tickets1, Some(nonce_tag), Some(pw))
-        .unwrap();
-    let rev2 = sign_migration_to_rev2(
-        aid,
-        &rev1,
-        vec![s1, s2, s3],
-        &[&sk1, &sk2, &sk3],
-        &[&sk1],
-        &cmig,
-    );
-    alice
-        .update_l2_anchor_manifest(rev2.clone(), Some(pw))
-        .unwrap();
-    let (_, lid) = mint_regular_voucher(&mut alice, pw, Some(aid), "10.00");
-    let stds = stds_map();
-    let bundle = open_and_verify_bundle(
-        &ACTORS.bob.identity,
-        &transfer_between_apps(
-            &mut alice,
-            pw,
-            &ACTORS.bob.identity.user_id,
-            &lid,
-            "10.00",
-            &stds,
-        ),
-    )
-    .unwrap();
-    let intent = alice.pending_l2_send_intent(&lid).unwrap();
-    let nonce = [0x43; 32];
-    let hops: Vec<ExpectedHopLock> = intent
-        .entries
-        .iter()
-        .map(|e| ExpectedHopLock {
-            slot: e.slot,
-            child_lock: e.child_lock,
-            expected_entry_hash: e.entry_hash().unwrap(),
-        })
-        .collect();
-    let mut receipts = Vec::new();
-    for e in &intent.entries {
-        receipts.push(sign_receipt(
-            &sk2,
-            LockReceiptKind::FirstWrite,
-            &aid,
-            rq,
-            2,
-            e.slot,
-            e.child_lock,
-            e.entry_hash().unwrap(),
-            nonce,
-        ));
-        receipts.push(sign_receipt(
-            &sk3,
-            LockReceiptKind::FirstWrite,
-            &aid,
-            rq,
-            2,
-            e.slot,
-            e.child_lock,
-            e.entry_hash().unwrap(),
-            nonce,
-        ));
-    }
-    receipts.push(sign_receipt(
-        &sk1,
-        LockReceiptKind::FirstWrite,
-        &aid,
-        rq,
-        2,
-        intent.entries[1].slot,
-        [0x11; 32],
-        [0x22; 32],
-        nonce,
-    ));
-    receipts.push(sign_receipt(
-        &sk1,
-        LockReceiptKind::FirstWrite,
-        &aid,
-        rq,
-        2,
-        intent.entries[1].slot,
-        [0x33; 32],
-        [0x44; 32],
-        nonce,
-    ));
-    let trusted_all = vec![
-        sk1.verifying_key().to_bytes(),
-        sk2.verifying_key().to_bytes(),
-        sk3.verifying_key().to_bytes(),
-    ];
-    let policy = CheckoutTrustPolicy {
-        merchant_id: &ACTORS.bob.identity.user_id,
-        base_trusted_keys: &trusted_all,
-        independently_pinned_creator_keys: &trusted_all,
-        trusted_guarantor_ids: &[],
-    };
-    let excluded = detect_equivocations_for_anchor(&aid, &receipts);
-    let res = evaluate_voucher_chain_checkout_with_excluded(
-        &bundle.vouchers[0],
-        &rev2,
-        &hops,
-        None,
-        &nonce,
-        &receipts,
-        &[],
-        policy,
-        Some(&excluded),
-    );
-    assert!(
-        matches!(res, L2ProcessingOutcome::Yellow { ref reason } if reason.contains("Historical committee rotation 1->2")),
-        "#2b: equivocating sole commit_sig signer must downgrade checkout to Yellow: {res:?}"
+        "Clean sk0 confirms v2 without exclusion: {res_ok:?}"
     );
 }
 
@@ -1282,11 +1037,7 @@ fn w6_08_restore_and_reconcile_block_voucher_with_local_upstream_conflict() {
     let res = bob
         .reconcile_voucher_state(
             &bob_lid,
-            ObservedSlotState::ConfirmedEmpty {
-                responded_404: 3,
-                total_servers: 3,
-                threshold: 2,
-            },
+            ObservedSlotState::ConfirmedEmpty,
             None,
             0,
             Some(pw),
@@ -1530,7 +1281,12 @@ fn w6_13a_c_non_sealed_login_cleanup_preserves_seal_and_recovery_clears_secondar
     app.logout();
     let pin_after = app.login_with_secondary(&folder.folder_name, pin, false, "test-id".into());
     assert!(
-        matches!(pin_after, Err(Error::Crypto(ref m)) if m.contains("Secondary login failed")),
+        matches!(
+            pin_after,
+            Err(Error::Storage(
+                human_money_core::StorageError::AuthenticationFailed
+            ))
+        ),
         "#13c: PIN slot must be wiped after recovery commit: {pin_after:?}"
     );
     drop(time_2y);
@@ -1568,7 +1324,8 @@ fn w6_14b_expired_detached_signature_clamps_active_to_expired() {
     let sig_bundle = bob
         .create_detached_signature_response_bundle(
             &v,
-            "notary",
+            "guarantor",
+            &REGULAR_TEST_STANDARD_TOML,
             None,
             None,
             ContainerConfig::TargetDid(uid, Default::default()),
@@ -1712,6 +1469,7 @@ fn w6_14f_expired_own_spend_archived_and_import_proof_requires_identity() {
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -1731,6 +1489,7 @@ fn w6_14f_expired_own_spend_archived_and_import_proof_requires_identity() {
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )

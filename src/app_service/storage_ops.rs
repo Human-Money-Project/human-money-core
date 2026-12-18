@@ -429,7 +429,7 @@ impl AppService {
         remote_seal_bytes: &[u8],
         password: Option<&str>,
     ) -> Result<SealSyncState, Error> {
-        let remote_seal: WalletSeal = serde_json::from_slice(remote_seal_bytes)?;
+        let remote_seal = WalletSeal::from_json_bytes(remote_seal_bytes)?;
         self.compare_remote_seal_inner(&remote_seal, None, password)
     }
 
@@ -625,7 +625,7 @@ impl AppService {
             };
             match temp_wallet.find_verified_own_spend_fingerprint(&inst.voucher, identity) {
                 Ok(Some(_)) => {
-                    super::transactions::quarantine_self_healing_instance(
+                    super::transactions::reconcile_self_healing_instance(
                         temp_wallet,
                         identity,
                         &local_id,
@@ -925,15 +925,6 @@ impl AppService {
         container_bytes: &[u8],
         password: Option<&str>,
     ) -> Result<VoucherStandardDefinition, Error> {
-        if container_bytes.len() > crate::services::bundle_processor::MAX_CONTAINER_BYTES {
-            return Err(Error::Validation(
-                crate::error::ValidationError::InvalidTransaction(format!(
-                    "Container exceeds maximum size ({} > {} bytes)",
-                    container_bytes.len(),
-                    crate::services::bundle_processor::MAX_CONTAINER_BYTES
-                )),
-            ));
-        }
         let toml_str = match SecureContainer::from_json_bytes(container_bytes) {
             Ok(container) => {
                 if container.c != PayloadType::VoucherStandardDefinition {
@@ -957,7 +948,9 @@ impl AppService {
                     })
                 })?
             }
-            Err(e @ Error::UnsupportedFutureFormat { .. }) | Err(e @ Error::InvalidPayload(_)) => {
+            Err(e @ Error::UnsupportedFutureFormat { .. })
+            | Err(e @ Error::InvalidPayload(_))
+            | Err(e @ Error::Validation(_)) => {
                 return Err(e);
             }
             Err(_) => String::from_utf8(container_bytes.to_vec()).map_err(|e| {
@@ -994,15 +987,6 @@ impl AppService {
                 ),
             ));
         }
-        if container_bytes.len() > crate::services::bundle_processor::MAX_CONTAINER_BYTES {
-            return Err(Error::Validation(
-                crate::error::ValidationError::InvalidTransaction(format!(
-                    "Container exceeds maximum size ({} > {} bytes)",
-                    container_bytes.len(),
-                    crate::services::bundle_processor::MAX_CONTAINER_BYTES
-                )),
-            ));
-        }
         let toml_str = match SecureContainer::from_json_bytes(container_bytes) {
             Ok(container) => {
                 if container.c != PayloadType::VoucherStandardDefinition {
@@ -1026,7 +1010,9 @@ impl AppService {
                     })
                 })?
             }
-            Err(e @ Error::UnsupportedFutureFormat { .. }) | Err(e @ Error::InvalidPayload(_)) => {
+            Err(e @ Error::UnsupportedFutureFormat { .. })
+            | Err(e @ Error::InvalidPayload(_))
+            | Err(e @ Error::Validation(_)) => {
                 return Err(e);
             }
             Err(_) => String::from_utf8(container_bytes.to_vec()).map_err(|e| {
@@ -2148,6 +2134,44 @@ signature = "placeholder"
     }
 
     #[test]
+    fn test_update_public_profile_enforces_iso_5218_gender() {
+        let (mut app, _temp_dir) = setup_test_app();
+        let base_profile = app.with_wallet(|w| w.profile.to_public_profile()).unwrap();
+
+        // Valid ISO 5218 codes and whitespace-trimmed empty -> None are accepted
+        for (input, expected) in [
+            (Some("1".to_string()), Some("1")),
+            (Some(" 2 ".to_string()), Some("2")),
+            (Some("9".to_string()), Some("9")),
+            (Some("0".to_string()), Some("0")),
+            (Some("   ".to_string()), None),
+            (None, None),
+        ] {
+            let mut p = base_profile.clone();
+            p.gender = input;
+            app.update_public_profile(p, None).unwrap();
+            assert_eq!(
+                app.with_wallet(|w| w.profile.gender.clone())
+                    .unwrap()
+                    .as_deref(),
+                expected
+            );
+        }
+
+        // Arbitrary text must be rejected with ValidationError::InvalidGender
+        let mut invalid = base_profile;
+        invalid.gender = Some("weiblich".to_string());
+        let err = app.update_public_profile(invalid, None).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::Validation(crate::error::ValidationError::InvalidGender(ref v)) if v == "weiblich"
+            ),
+            "expected InvalidGender('weiblich'), got {err:?}"
+        );
+    }
+
+    #[test]
     fn test_save_blob_rolls_back_on_seal_failure() {
         let (mut app, temp_dir) = setup_test_app();
         app.save_blob(StorageTier::Sealed, "alpha", b"v1", None)
@@ -2834,6 +2858,7 @@ signature = "placeholder"
                     use_privacy_mode: Some(false),
                     wot_sync_json: None,
                     contact_card_json: None,
+                    allow_known_offender_recipient: false,
                 },
                 &standards,
                 None,
@@ -2863,11 +2888,7 @@ signature = "placeholder"
                     .reconcile_voucher_state(
                         id,
                         &local_id,
-                        crate::ObservedSlotState::ConfirmedEmpty {
-                            responded_404: 3,
-                            total_servers: 3,
-                            threshold: 2,
-                        },
+                        crate::ObservedSlotState::ConfirmedEmpty,
                         None,
                         0,
                     )

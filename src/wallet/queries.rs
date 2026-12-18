@@ -40,6 +40,7 @@ impl Wallet {
         status_filter: Option<&[VoucherStatus]>,
         test_filter: Option<bool>,
     ) -> Vec<VoucherSummary> {
+        let now = crate::services::utils::now_utc();
         self.voucher_store
             .vouchers
             .iter()
@@ -134,9 +135,98 @@ impl Wallet {
                         &voucher.voucher_standard.name,
                         voucher.non_redeemable_test_voucher,
                     ),
+                    parent_l2_intent_pending: self.has_pending_parent_l2_intent(local_id),
+                    unspendable_reason: self
+                        .diagnose_unspendable_reason(local_id, instance, identity, now),
                 }
             })
             .collect()
+    }
+
+    fn diagnose_unspendable_reason(
+        &self,
+        local_id: &str,
+        inst: &crate::wallet::instance::VoucherInstance,
+        identity: &crate::models::profile::UserIdentity,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Option<super::types::UnspendableReason> {
+        use super::types::UnspendableReason;
+        let now_str = now.to_rfc3339();
+        match inst.effective_status(Some(&now_str)) {
+            VoucherStatus::Expired => return Some(UnspendableReason::Expired),
+            VoucherStatus::Active => {}
+            _ => return Some(UnspendableReason::InactiveStatus),
+        }
+        if inst
+            .voucher
+            .transactions
+            .iter()
+            .any(|tx| tx.t_type == "redeem" || tx.t_type == "claim")
+        {
+            return Some(UnspendableReason::InactiveStatus);
+        }
+        if let Some(intent) = self.profile.l2_send_intents.get(local_id) {
+            if matches!(
+                intent.terminal_resolution,
+                Some(crate::models::l2_intent::IntentTerminalResolution::Conflicted { .. })
+            ) {
+                return Some(UnspendableReason::ConflictedL2Intent);
+            }
+            if intent.terminal_resolution.is_none() {
+                return Some(UnspendableReason::PendingL2Intent);
+            }
+        }
+        if self.assert_no_blocking_l2_intent(local_id).is_err() {
+            return Some(UnspendableReason::ConflictedL2Intent);
+        }
+        if self.assert_no_upstream_conflict(&inst.voucher).is_err() {
+            return Some(UnspendableReason::UpstreamConflict);
+        }
+        if self
+            .find_verified_own_spend_evidence(&inst.voucher, identity)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return Some(UnspendableReason::AlreadySpentLocally);
+        }
+        if inst
+            .voucher
+            .creator_profile
+            .id
+            .as_deref()
+            .is_some_and(|cid| {
+                matches!(
+                    self.check_reputation(cid),
+                    crate::models::conflict::TrustStatus::KnownOffender(_)
+                )
+            })
+        {
+            return Some(UnspendableReason::CreatorKnownOffender);
+        }
+        if inst.voucher.hop_depth() >= crate::models::voucher::MAX_PATH_DEPTH {
+            return Some(UnspendableReason::MaxPathDepthReached);
+        }
+        let Ok(vu) = crate::services::utils::parse_rfc3339_utc(&inst.voucher.valid_until) else {
+            return Some(UnspendableReason::Expired);
+        };
+        if vu <= now {
+            return Some(UnspendableReason::Expired);
+        }
+        if let Some(last_tx) = inst.voucher.transactions.last()
+            && let Ok(last_tx_dt) = crate::services::voucher_validation::parse_rfc3339_instant(
+                &last_tx.t_time,
+                "Transaction",
+                &last_tx.t_id,
+            )
+            && last_tx_dt.with_timezone(&chrono::Utc)
+                > now + chrono::Duration::seconds(crate::wallet::MAX_BACKWARD_NTP_DRIFT_SECS)
+        {
+            return Some(UnspendableReason::TimeLockedUntil {
+                until: last_tx.t_time.clone(),
+            });
+        }
+        None
     }
 
     /// Retrieves a detailed view for a single voucher by its local ID.
@@ -362,7 +452,7 @@ impl Wallet {
         rule: Option<&crate::wallet::coin_selection::StandardSelectionRules>,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Option<SpendabilityEvaluation> {
-        let now_str = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let now_str = now.to_rfc3339();
         if !matches!(inst.effective_status(Some(&now_str)), VoucherStatus::Active) {
             return None;
         }
@@ -384,19 +474,19 @@ impl Wallet {
         {
             return None;
         }
-        // DESIGN INTENT (#13 deferred): CreatorKnownOffender is intentionally excluded from spendability
-        // queries (red/blocked), while direct manual `_execute_single_transfer_internal` leaves recipient/redemption checks explicit.
-        if inst
-            .voucher
-            .creator_profile
-            .id
-            .as_deref()
-            .is_some_and(|cid| {
-                matches!(
-                    self.check_reputation(cid),
-                    crate::models::conflict::TrustStatus::KnownOffender(_)
-                )
-            })
+        let is_redeem_to_creator = recipient_id.is_some_and(|rid| inst.voucher.is_to_creator(rid));
+        if !is_redeem_to_creator
+            && inst
+                .voucher
+                .creator_profile
+                .id
+                .as_deref()
+                .is_some_and(|cid| {
+                    matches!(
+                        self.check_reputation(cid),
+                        crate::models::conflict::TrustStatus::KnownOffender(_)
+                    )
+                })
         {
             return None;
         }
@@ -425,7 +515,8 @@ impl Wallet {
         )
         .ok()?
         .with_timezone(&chrono::Utc);
-        if last_tx_dt > now {
+        if last_tx_dt > now + chrono::Duration::seconds(crate::wallet::MAX_BACKWARD_NTP_DRIFT_SECS)
+        {
             return None;
         }
 
@@ -463,6 +554,73 @@ impl Wallet {
             is_eigen,
             in_firewall,
         })
+    }
+
+    /// Returns `true` when `inst` is eligible for an explicit full-balance courtesy `redeem`
+    /// directly back to the creator under the same structural guards as `transfer.rs` (`F18`).
+    pub fn can_courtesy_redeem_voucher(
+        &self,
+        local_id: &str,
+        inst: &crate::wallet::instance::VoucherInstance,
+        identity: &crate::models::profile::UserIdentity,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> bool {
+        if !matches!(
+            inst.status,
+            crate::wallet::instance::VoucherStatus::Active
+                | crate::wallet::instance::VoucherStatus::Expired
+        ) {
+            return false;
+        }
+        let now_str = now.to_rfc3339();
+        let is_expired = matches!(inst.status, crate::wallet::instance::VoucherStatus::Expired)
+            || inst.voucher.is_expired(Some(&now_str));
+        if !is_expired || inst.voucher.is_past_courtesy_redeem_grace(Some(&now_str)) {
+            return false;
+        }
+        if inst.voucher.is_to_creator(&identity.user_id) {
+            return false;
+        }
+        if inst
+            .voucher
+            .transactions
+            .iter()
+            .any(|tx| tx.t_type == "redeem" || tx.t_type == "claim")
+        {
+            return false;
+        }
+        if inst.voucher.hop_depth() >= crate::models::voucher::MAX_PATH_DEPTH {
+            return false;
+        }
+        if self.assert_no_blocking_l2_intent(local_id).is_err()
+            || self.assert_no_upstream_conflict(&inst.voucher).is_err()
+            || self
+                .find_verified_own_spend_evidence(&inst.voucher, identity)
+                .ok()
+                .flatten()
+                .is_some()
+        {
+            return false;
+        }
+        let Some(last_tx) = inst.voucher.transactions.last() else {
+            return false;
+        };
+        let Ok(last_tx_dt) = crate::services::voucher_validation::parse_rfc3339_instant(
+            &last_tx.t_time,
+            "Transaction",
+            &last_tx.t_id,
+        ) else {
+            return false;
+        };
+        if last_tx_dt.with_timezone(&chrono::Utc) > now {
+            return false;
+        }
+        let Some(amount_str) = self.resolve_last_tx_spendable_amount(identity, &inst.voucher)
+        else {
+            return false;
+        };
+        crate::services::voucher_validation::parse_canonical_decimal_amount(&amount_str)
+            .is_ok_and(|amount| amount > Decimal::ZERO)
     }
 
     /// Aggregates the spendable balances of all active vouchers, grouped by currency/unit.
@@ -1493,6 +1651,7 @@ mod block_3d2_tests {
 
         let proof_id = "proof-test-voucher-17a".to_string();
         let proof = ProofOfDoubleSpend {
+            schema_version: crate::models::conflict::CURRENT_PROOF_SCHEMA_VERSION,
             proof_id: proof_id.clone(),
             offender_id: bob.user_id.clone(),
             fork_point_prev_hash: "prev".into(),
@@ -1855,5 +2014,237 @@ mod block_3d2_tests {
             "6-year forward clock drift (> 5Y) MUST skip cleanup_on_login to protect valid data"
         );
         svc_6y.logout();
+    }
+
+    #[test]
+    fn f18_can_courtesy_redeem_voucher_mirrors_transfer_guards() {
+        let alice = &crate::test_utils::ACTORS.alice.identity;
+        let bob = &crate::test_utils::ACTORS.bob.identity;
+        let mut bob_wallet = crate::test_utils::setup_in_memory_wallet(bob);
+        let (std_def, std_hash) = crate::test_utils::create_custom_standard(
+            &crate::test_utils::REGULAR_TEST_STANDARD.0,
+            |s| {
+                s.immutable.issuance.additional_signatures_range = vec![0, 5];
+                s.immutable.features.privacy_mode =
+                    crate::models::voucher_standard_definition::PrivacyMode::Public;
+            },
+        );
+        let alice_wallet = crate::test_utils::setup_in_memory_wallet(alice);
+        let mut voucher = crate::test_utils::create_voucher_for_manipulation(
+            crate::NewVoucherData {
+                creator_profile: crate::models::profile::PublicProfile {
+                    id: Some(alice.user_id.clone()),
+                    ..Default::default()
+                },
+                nominal_value: crate::models::voucher::ValueDefinition {
+                    amount: "20.00".into(),
+                    ..Default::default()
+                },
+                validity_duration: Some("P1Y".into()),
+                non_redeemable_test_voucher: true,
+                ..Default::default()
+            },
+            &std_def,
+            &std_hash,
+            &alice.signing_key,
+        );
+        let eph = crate::test_utils::derive_holder_key(&voucher, &alice.signing_key);
+        let (transferred_voucher, _) = crate::Voucher::create_transaction(
+            &voucher,
+            &std_def,
+            &alice.user_id,
+            &alice.signing_key,
+            eph,
+            &bob.user_id,
+            "20.00",
+            None,
+        )
+        .unwrap();
+        voucher = transferred_voucher;
+        let lid = crate::Wallet::calculate_local_instance_id(&voucher, &bob.user_id).unwrap();
+        let inst = crate::VoucherInstance {
+            voucher: voucher.clone(),
+            status: VoucherStatus::Active,
+            local_instance_id: lid.clone(),
+        };
+        bob_wallet
+            .voucher_store
+            .vouchers
+            .insert(lid.clone(), inst.clone());
+        let vu = chrono::DateTime::parse_from_rfc3339(&voucher.valid_until)
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+
+        // Before expiry: false (not expired yet).
+        assert!(!bob_wallet.can_courtesy_redeem_voucher(
+            &lid,
+            &inst,
+            bob,
+            vu - chrono::Duration::days(1),
+        ));
+        // After expiry within grace: true!
+        assert!(bob_wallet.can_courtesy_redeem_voucher(
+            &lid,
+            &inst,
+            bob,
+            vu + chrono::Duration::days(1),
+        ));
+        // Past courtesy grace (> 90d default / > MAX): false!
+        assert!(!bob_wallet.can_courtesy_redeem_voucher(
+            &lid,
+            &inst,
+            bob,
+            vu + chrono::Duration::days(400),
+        ));
+        // Creator self: false!
+        assert!(!alice_wallet.can_courtesy_redeem_voucher(
+            &lid,
+            &inst,
+            alice,
+            vu + chrono::Duration::days(1),
+        ));
+    }
+
+    #[test]
+    fn test_evaluate_voucher_spendability_consolidation_32_boundary_and_6_split_voucher() {
+        let alice = &crate::test_utils::ACTORS.alice.identity;
+        let bob = &crate::test_utils::ACTORS.bob.identity;
+        let (std_def, std_hash) = crate::test_utils::create_custom_standard(
+            &crate::test_utils::REGULAR_TEST_STANDARD.0,
+            |s| {
+                s.immutable.features.privacy_mode =
+                    crate::models::voucher_standard_definition::PrivacyMode::Public;
+            },
+        );
+        let v_base = crate::test_utils::create_voucher_for_manipulation(
+            crate::NewVoucherData {
+                creator_profile: crate::models::profile::PublicProfile {
+                    id: Some(alice.user_id.clone()),
+                    ..Default::default()
+                },
+                nominal_value: crate::models::voucher::ValueDefinition {
+                    amount: "50.00".into(),
+                    ..Default::default()
+                },
+                validity_duration: Some("P2Y".into()),
+                non_redeemable_test_voucher: true,
+                ..Default::default()
+            },
+            &std_def,
+            &std_hash,
+            &alice.signing_key,
+        );
+        let eph = crate::test_utils::derive_holder_key(&v_base, &alice.signing_key);
+        let (v_transferred, s_bob) = crate::Voucher::create_transaction(
+            &v_base,
+            &std_def,
+            &alice.user_id,
+            &alice.signing_key,
+            eph,
+            &bob.user_id,
+            "50.00",
+            None,
+        )
+        .unwrap();
+        let bob_seed =
+            crate::services::crypto::decode_bs58_fixed::<32>(&s_bob.recipient_seed, "seed")
+                .unwrap();
+        let bob_eph =
+            crate::services::crypto::derive_owned_ephemeral_key(&bob.signing_key, &bob_seed)
+                .unwrap();
+        let (mut v_eigen, _) = crate::Voucher::create_transaction(
+            &v_transferred,
+            &std_def,
+            &bob.user_id,
+            &bob.signing_key,
+            bob_eph,
+            &alice.user_id,
+            "50.00",
+            None,
+        )
+        .unwrap();
+        // Set up creator's own voucher at len == 31 (< CONSOLIDATION_ZONE_THRESHOLD = 32) vs len == 32.
+        let last_tx = v_transferred.transactions.last().unwrap().clone();
+        while v_eigen.transactions.len() < crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD - 1
+        {
+            let mut pad = last_tx.clone();
+            pad.t_type = "transfer".to_string();
+            v_eigen.transactions.insert(1, pad);
+        }
+        assert_eq!(
+            v_eigen.transactions.len(),
+            crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD - 1
+        );
+
+        let now = chrono::Utc::now();
+        let mut alice_wallet = crate::test_utils::setup_in_memory_wallet(alice);
+        let a_lid = "eigen-31".to_string();
+        let a_inst_31 = crate::VoucherInstance {
+            voucher: v_eigen.clone(),
+            status: VoucherStatus::Active,
+            local_instance_id: a_lid.clone(),
+        };
+        alice_wallet
+            .voucher_store
+            .vouchers
+            .insert(a_lid.clone(), a_inst_31.clone());
+        let eval_31 = alice_wallet
+            .evaluate_voucher_spendability(&a_lid, &a_inst_31, alice, None, None, now)
+            .expect("Creator voucher at len=31 (< 32) must remain spendable");
+        assert!(eval_31.is_eigen);
+        assert!(!eval_31.in_firewall);
+
+        v_eigen.transactions.insert(1, last_tx.clone());
+        assert_eq!(
+            v_eigen.transactions.len(),
+            crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD
+        );
+        let a_inst_32 = crate::VoucherInstance {
+            voucher: v_eigen,
+            status: VoucherStatus::Active,
+            local_instance_id: a_lid.clone(),
+        };
+        assert!(
+            alice_wallet
+                .evaluate_voucher_spendability(&a_lid, &a_inst_32, alice, None, None, now)
+                .is_none(),
+            "Creator voucher at len=32 (>= CONSOLIDATION_ZONE_THRESHOLD) must be blocked by firewall"
+        );
+
+        // Non-creator voucher at len == 32 and with 6 splits MUST remain spendable for Bob.
+        let mut v_bob = v_transferred;
+        for idx in 0..crate::models::voucher::MAX_SPLITS_PER_PATH {
+            let mut stx = last_tx.clone();
+            stx.t_type = "split".to_string();
+            stx.t_id = format!("split-{idx}");
+            v_bob.transactions.insert(1, stx);
+        }
+        while v_bob.transactions.len() < crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD {
+            let mut pad = last_tx.clone();
+            pad.t_type = "transfer".to_string();
+            v_bob.transactions.insert(1, pad);
+        }
+        assert!(v_bob.transactions.len() >= crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD);
+        assert_eq!(
+            v_bob.split_count(),
+            crate::models::voucher::MAX_SPLITS_PER_PATH
+        );
+        let mut bob_wallet = crate::test_utils::setup_in_memory_wallet(bob);
+        let b_lid = "bob-32-6splits".to_string();
+        let b_inst = crate::VoucherInstance {
+            voucher: v_bob,
+            status: VoucherStatus::Active,
+            local_instance_id: b_lid.clone(),
+        };
+        bob_wallet
+            .voucher_store
+            .vouchers
+            .insert(b_lid.clone(), b_inst.clone());
+        let eval_bob = bob_wallet
+            .evaluate_voucher_spendability(&b_lid, &b_inst, bob, None, None, now)
+            .expect("Non-creator voucher at len >= 32 with 6 splits must remain spendable");
+        assert!(!eval_bob.is_eigen);
+        assert!(eval_bob.in_firewall);
+        assert_eq!(eval_bob.amount, rust_decimal::Decimal::from(50));
     }
 }

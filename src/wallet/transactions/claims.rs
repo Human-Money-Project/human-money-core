@@ -107,7 +107,6 @@ impl Wallet {
             }
             .into());
         }
-        temp_wallet.assert_not_known_offender(guarantor_id)?;
 
         let voucher_to_spend = instance.voucher.clone();
         if !voucher_to_spend.is_guarantor_user_id(guarantor_id) {
@@ -781,6 +780,7 @@ mod block_3d1_tests {
             .create_detached_signature_response(
                 guarantor,
                 &v_base,
+                std_def,
                 crate::models::signature::DetachedSignature::new(sig),
                 None,
                 cfg,
@@ -1026,6 +1026,245 @@ mod block_3d1_tests {
                 VoucherCoreError::Validation(ValidationError::InvalidClaimRecipient { .. })
             ),
             "Guarantor self-claim must fail InvalidClaimRecipient, got: {self_err:?}"
+        );
+    }
+
+    #[test]
+    fn test_partial_creator_return_at_depth_40_two_hop_and_rejects_when_6_splits_exhausted() {
+        let alice = &ACTORS.alice.identity;
+        let bob = &ACTORS.bob.identity;
+        let charlie = &ACTORS.charlie.identity;
+        let (std_def, std_hash) = (&REGULAR_TEST_STANDARD.0, &REGULAR_TEST_STANDARD.1);
+
+        // Positive baseline: depth 39 (transactions.len() == 40, between 32 and 128) allows partial return via 2-hop self-split+redeem.
+        let (v_40, _) = build_chain_to_depth(alice, bob, charlie, std_def, std_hash, 39);
+        assert_eq!(v_40.transactions.len(), 40);
+        let mut bob_wallet = setup_in_memory_wallet(bob);
+        let lid_40 = crate::Wallet::calculate_local_instance_id(&v_40, &bob.user_id).unwrap();
+        bob_wallet.voucher_store.vouchers.insert(
+            lid_40.clone(),
+            VoucherInstance {
+                voucher: v_40,
+                status: VoucherStatus::Active,
+                local_instance_id: lid_40.clone(),
+            },
+        );
+        let standards = HashMap::from([(std_def.immutable.identity.uuid.clone(), std_def.clone())]);
+        let req_40 = MultiTransferRequest::new(
+            alice.user_id.clone(),
+            vec![SourceTransfer {
+                local_instance_id: lid_40.clone(),
+                amount_to_send: "30.00".into(),
+            }],
+        );
+        let (bundle_res, _, _) = bob_wallet
+            .execute_multi_transfer_and_bundle_deferring_archive(
+                bob,
+                &standards,
+                req_40,
+                L2TransferMode::Offline,
+            )
+            .expect(
+                "Partial creator return at len=40 (< 128) must succeed via 2-hop self-split+redeem",
+            );
+        let opened = crate::services::bundle_processor::open_and_verify_bundle(
+            alice,
+            &bundle_res.bundle_bytes,
+        )
+        .unwrap();
+        assert_eq!(
+            opened.vouchers[0].transactions.last().unwrap().t_type,
+            "redeem"
+        );
+        validate_voucher_against_standard(&opened.vouchers[0], std_def).unwrap();
+
+        // Negative boundary: build a chain with 6 splits and len == 40; partial return must fail with SplitLimitExceeded(7, 6) without mutating wallet.
+        let mut v_exhausted = create_voucher_for_manipulation(
+            NewVoucherData {
+                validity_duration: Some("P5Y".into()),
+                creator_profile: PublicProfile {
+                    id: Some(alice.user_id.clone()),
+                    ..Default::default()
+                },
+                nominal_value: ValueDefinition {
+                    amount: "100.00".into(),
+                    unit: std_def.immutable.blueprint.unit.clone(),
+                    abbreviation: std_def.immutable.blueprint.abbreviation.clone(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            std_def,
+            std_hash,
+            &alice.signing_key,
+        );
+        let mut cur_eph = initial_holder_key(alice, &v_exhausted);
+        let mut cur_id = alice;
+        let mut cur_balance = rust_decimal::Decimal::from(100);
+        for hop in 1..=39 {
+            let next_id = if hop == 39 || hop % 2 == 1 {
+                bob
+            } else {
+                charlie
+            };
+            let send_amt = if hop <= crate::models::voucher::MAX_SPLITS_PER_PATH {
+                cur_balance -= rust_decimal::Decimal::from(5);
+                format!("{}.00", cur_balance)
+            } else {
+                format!("{}.00", cur_balance)
+            };
+            let (next_v, secrets) = v_exhausted
+                .create_transaction_monotonic(
+                    std_def,
+                    &cur_id.user_id,
+                    &cur_id.signing_key,
+                    &cur_eph,
+                    &next_id.user_id,
+                    &send_amt,
+                    None,
+                )
+                .unwrap();
+            let rec_seed =
+                crypto::decode_bs58_fixed::<32>(secrets.recipient_seed.as_str(), "seed").unwrap();
+            cur_eph = derive_owned_ephemeral_key(&next_id.signing_key, &rec_seed).unwrap();
+            cur_id = next_id;
+            v_exhausted = next_v;
+        }
+        assert_eq!(v_exhausted.transactions.len(), 40);
+        assert_eq!(
+            v_exhausted.split_count(),
+            crate::models::voucher::MAX_SPLITS_PER_PATH
+        );
+
+        let mut bob_wallet_ex = setup_in_memory_wallet(bob);
+        let lid_ex =
+            crate::Wallet::calculate_local_instance_id(&v_exhausted, &bob.user_id).unwrap();
+        bob_wallet_ex.voucher_store.vouchers.insert(
+            lid_ex.clone(),
+            VoucherInstance {
+                voucher: v_exhausted,
+                status: VoucherStatus::Active,
+                local_instance_id: lid_ex.clone(),
+            },
+        );
+        let req_ex = MultiTransferRequest::new(
+            alice.user_id.clone(),
+            vec![SourceTransfer {
+                local_instance_id: lid_ex.clone(),
+                amount_to_send: "20.00".into(),
+            }],
+        );
+        let err_ex = bob_wallet_ex
+            .execute_multi_transfer_and_bundle_deferring_archive(
+                bob,
+                &standards,
+                req_ex,
+                L2TransferMode::Offline,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err_ex,
+                VoucherCoreError::Validation(ValidationError::SplitLimitExceeded {
+                    splits: 7,
+                    max: 6
+                })
+            ),
+            "Partial creator return on 6-split voucher must fail with SplitLimitExceeded(7, 6), got: {err_ex:?}"
+        );
+        assert!(
+            bob_wallet_ex.voucher_store.vouchers.contains_key(&lid_ex),
+            "Failed 2-hop split must leave wallet voucher store unmodified"
+        );
+    }
+
+    #[test]
+    fn test_partial_non_creator_transfer_at_40_splits_directly_and_creator_partial_at_128_requires_redeem()
+     {
+        let alice = &ACTORS.alice.identity;
+        let bob = &ACTORS.bob.identity;
+        let charlie = &ACTORS.charlie.identity;
+        let (std_def, std_hash) = (&REGULAR_TEST_STANDARD.0, &REGULAR_TEST_STANDARD.1);
+        let standards = HashMap::from([(std_def.immutable.identity.uuid.clone(), std_def.clone())]);
+
+        // 1. Non-creator partial transfer at len == 40 (>= 32, < 128) must perform a normal 1-hop split to Charlie (not 2-hop self-split+redeem).
+        let (v_40, _) = build_chain_to_depth(alice, bob, charlie, std_def, std_hash, 39);
+        assert_eq!(v_40.transactions.len(), 40);
+        let mut bob_wallet_40 = setup_in_memory_wallet(bob);
+        let lid_40 = crate::Wallet::calculate_local_instance_id(&v_40, &bob.user_id).unwrap();
+        bob_wallet_40.voucher_store.vouchers.insert(
+            lid_40.clone(),
+            VoucherInstance {
+                voucher: v_40,
+                status: VoucherStatus::Active,
+                local_instance_id: lid_40.clone(),
+            },
+        );
+        let req_charlie = MultiTransferRequest::new(
+            charlie.user_id.clone(),
+            vec![SourceTransfer {
+                local_instance_id: lid_40,
+                amount_to_send: "30.00".into(),
+            }],
+        );
+        let (bundle_res, _, _) = bob_wallet_40
+            .execute_multi_transfer_and_bundle_deferring_archive(
+                bob,
+                &standards,
+                req_charlie,
+                L2TransferMode::Offline,
+            )
+            .expect("Partial transfer to non-creator at len=40 must succeed as normal 1-hop split");
+        let opened = crate::services::bundle_processor::open_and_verify_bundle(
+            charlie,
+            &bundle_res.bundle_bytes,
+        )
+        .unwrap();
+        assert_eq!(
+            opened.vouchers[0].transactions.last().unwrap().t_type,
+            "split"
+        );
+        assert_eq!(opened.vouchers[0].transactions.len(), 41);
+        validate_voucher_against_standard(&opened.vouchers[0], std_def).unwrap();
+
+        // 2. Partial return to creator at len == 128 (exact SPLIT_CONSOLIDATION_DEPTH_THRESHOLD) must NOT enter 2-hop self-split,
+        //    failing with RedeemRequiredInConsolidationZone (not SplitForbiddenInConsolidationZone).
+        let (v_128, _) = build_chain_to_depth(alice, bob, charlie, std_def, std_hash, 127);
+        assert_eq!(v_128.transactions.len(), 128);
+        let mut bob_wallet_128 = setup_in_memory_wallet(bob);
+        let lid_128 = crate::Wallet::calculate_local_instance_id(&v_128, &bob.user_id).unwrap();
+        bob_wallet_128.voucher_store.vouchers.insert(
+            lid_128.clone(),
+            VoucherInstance {
+                voucher: v_128,
+                status: VoucherStatus::Active,
+                local_instance_id: lid_128.clone(),
+            },
+        );
+        let req_alice_128 = MultiTransferRequest::new(
+            alice.user_id.clone(),
+            vec![SourceTransfer {
+                local_instance_id: lid_128,
+                amount_to_send: "30.00".into(),
+            }],
+        );
+        let err_128 = bob_wallet_128
+            .execute_multi_transfer_and_bundle_deferring_archive(
+                bob,
+                &standards,
+                req_alice_128,
+                L2TransferMode::Offline,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err_128,
+                VoucherCoreError::Validation(ValidationError::RedeemRequiredInConsolidationZone {
+                    depth: 128,
+                    threshold: 32
+                })
+            ),
+            "Partial creator return at len=128 must bypass 2-hop self-split and fail with RedeemRequiredInConsolidationZone(128, 32), got: {err_128:?}"
         );
     }
 }

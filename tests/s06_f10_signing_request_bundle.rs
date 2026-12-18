@@ -9,9 +9,7 @@ use ed25519_dalek::SigningKey;
 use human_money_core::Error;
 use human_money_core::app_service::AppService;
 use human_money_core::error::ValidationError;
-use human_money_core::humoco_proto::{
-    AnchorAuthority, AnchorManifest, NominatedBy, encode_quarter,
-};
+use human_money_core::humoco_proto::{AnchorManifest, encode_quarter};
 use human_money_core::models::profile::PublicProfile;
 use human_money_core::models::secure_container::{
     ContainerConfig, PayloadType, PrivacyMode, SecureContainer,
@@ -28,38 +26,21 @@ fn freetaler_toml() -> String {
 
 fn make_manifest(seed_base: u8, url_tag: &str) -> (AnchorManifest, [u8; 32], String) {
     let s1_sk = SigningKey::from_bytes(&[seed_base; 32]);
-    let s2_sk = SigningKey::from_bytes(&[seed_base + 1; 32]);
     let creator_mig_sk = SigningKey::from_bytes(&[seed_base + 2; 32]);
-    let guar_mig_sk = SigningKey::from_bytes(&[seed_base + 3; 32]);
+    let _guar_mig_sk = SigningKey::from_bytes(&[seed_base + 3; 32]);
     let creator_mig_pub = creator_mig_sk.verifying_key().to_bytes();
     let manifest = AnchorManifest {
-        revision: 1,
-        threshold: 2,
-        servers: vec![
-            human_money_core::test_utils::signed_server_entry(
-                format!("https://{}-a.example/sync.php", url_tag),
-                format!("https://{}-a.example/d", url_tag),
-                &s1_sk,
-                s1_sk.verifying_key().to_bytes(),
-                NominatedBy::Creator,
-            ),
-            human_money_core::test_utils::signed_server_entry(
-                format!("https://{}-b.example/sync.php", url_tag),
-                format!("https://{}-b.example/d", url_tag),
-                &s2_sk,
-                s2_sk.verifying_key().to_bytes(),
-                NominatedBy::Cosigner(0),
-            ),
-        ],
-        authority: AnchorAuthority {
-            creator_mig_pub,
-            cosigner_mig_pubs: vec![guar_mig_sk.verifying_key().to_bytes()],
-        },
-        migration_chain: vec![],
+        server: human_money_core::test_utils::signed_server_entry(
+            format!("https://{}-a.example/sync.php", url_tag),
+            format!("https://{}-a.example/d", url_tag),
+            &s1_sk,
+            s1_sk.verifying_key().to_bytes(),
+        ),
+        creator_root_pub: creator_mig_pub,
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: encode_quarter(2035, 4).unwrap(),
     };
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let anchor_id = manifest.anchor_id().unwrap();
     (manifest, anchor_id, hex::encode(creator_mig_pub))
 }
 
@@ -272,6 +253,7 @@ fn s06_f10_n0_voucher_rejects_anchor_metadata_on_create_and_open() {
     // Manually crafted signed SigningRequestBundle with anchor_manifest on N=0 MUST fail closed on open
     let alice_id = alice.with_wallet_and_identity(|_, id| id.clone()).unwrap();
     let bad_manifest_bundle = SigningRequestBundle {
+        schema_version: human_money_core::models::signature::CURRENT_SIGNING_REQUEST_SCHEMA_VERSION,
         voucher: n0_voucher.clone(),
         anchor_manifest: Some(manifest),
         anchor_delegations_json: None,
@@ -296,6 +278,7 @@ fn s06_f10_n0_voucher_rejects_anchor_metadata_on_create_and_open() {
 
     // Manually crafted signed SigningRequestBundle with anchor_delegations_json on N=0 MUST fail closed on open
     let bad_del_bundle = SigningRequestBundle {
+        schema_version: human_money_core::models::signature::CURRENT_SIGNING_REQUEST_SCHEMA_VERSION,
         voucher: n0_voucher,
         anchor_manifest: None,
         anchor_delegations_json: Some("[{\"lock_pub\":\"bb\"}]".to_string()),
@@ -365,6 +348,7 @@ fn s06_f10_fail_closed_on_tampering_and_manifest_mismatch() {
     // 2. Mismatched anchor_manifest for different anchor_id fails closed on open
     let alice_id = alice.with_wallet_and_identity(|_, id| id.clone()).unwrap();
     let mismatched_bundle = SigningRequestBundle {
+        schema_version: human_money_core::models::signature::CURRENT_SIGNING_REQUEST_SCHEMA_VERSION,
         voucher: voucher_a.clone(),
         anchor_manifest: Some(manifest_b.clone()),
         anchor_delegations_json: None,
@@ -405,7 +389,7 @@ fn s06_f10_fail_closed_on_tampering_and_manifest_mismatch() {
         matches!(
             err_mismatch_create,
             Err(Error::Validation(ValidationError::SecurityViolation(ref msg)))
-                if msg.contains("rev1_anchor_id mismatches expected anchor_id")
+                if msg.contains("manifest anchor_id mismatch")
         ),
         "Corrupted local manifest failing verify_anchor_id must fail closed on create, got: {err_mismatch_create:?}"
     );
@@ -468,6 +452,7 @@ fn s06_f10_fail_closed_on_oversize_legacy_and_outer_keys() {
         "Oversized whitespace anchor_delegations_json must fail closed on create, got: {err_oversized_ws_create:?}"
     );
     let oversized_bundle = SigningRequestBundle {
+        schema_version: human_money_core::models::signature::CURRENT_SIGNING_REQUEST_SCHEMA_VERSION,
         voucher: voucher_a.clone(),
         anchor_manifest: Some(manifest_a.clone()),
         anchor_delegations_json: Some(oversized),

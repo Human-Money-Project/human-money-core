@@ -1,12 +1,30 @@
 ---
 project: human-money-core
-version: "0.6.1"
+version: "0.8.0"
 phase: "active-development"
 health: "green"
-last_updated: "2026-12-08"
+last_updated: "2026-12-15"
 blocks: []
 blocked_by: []
 priority_tasks:
+  - id: "CORE-034"
+    title: "Split Path Cap (`MAX_SPLITS_PER_PATH = 6`), Consolidation Threshold (`32`), & Midpoint Split Selection (`aed0876`)"
+    status: "completed"
+    priority: "high"
+    depends_on: ["CORE-033"]
+    description: "Enforced `MAX_SPLITS_PER_PATH = 6` aligned with HMNN v2+ `branch_allowance` math, lowered creator `CONSOLIDATION_ZONE_THRESHOLD` to `32`, and added midpoint split selection (`aed0876` + `09acc78` fmt/Cargo.lock sync)."
+  - id: "CORE-033"
+    title: "Pre-v1.0 KISS Simplification to Strict N = 1 Sync-Lock Anchor (`zero-compat`)"
+    status: "completed"
+    priority: "critical"
+    depends_on: ["CORE-032", "PROTO-011", "SYNC-010"]
+    description: "Simplified Sync-Lock client & storage from `N = 1..=5` committees/quorum certificates to strictly `N = 1` (`AnchorManifest.server`, `LockReceipt`, `ObservedSlotState::Entry | ConfirmedEmpty`, `build_intent_lock_requests`, direct `revoke_l2_finality_for_offending_servers`). Surfaced `ProcessBundleResult.detected_equivocation_proofs` (Equivocation Gap B), hardened `detect_proven_chain_conflict` with signature verification + false-quarantine guard for bare `ConflictSeen` without verified competing `LockEntry`, moved self-equivocation in `evaluate_voucher_chain_checkout_with_excluded` to server exclusion (`Yellow`), and added English Phase-1 cooperative guardrail comment in `src/services/l2_gateway/mod.rs`."
+  - id: "CORE-032"
+    title: "Static, Pubkey-Pinned Sync-Locks without Rotation (`v0.8.0` / WASM `v0.6.0`, Plan B)"
+    status: "completed"
+    priority: "critical"
+    depends_on: ["CORE-031", "PROTO-010"]
+    description: "Removed 3-phase committee rotation (`src/services/l2_rotation.rs`, `manifest_revision`, `AnchorAuthority`, `NominatedBy`, `reduced_guarantor_protection`, `quorum_certificates` in `SyncLockBatchRequest`, `ConflictProvenance`) under `zero-compat` + `humoco-proto v0.3.0`; preserved full `N = 1..=5` static committees (first-class `N = 1` neutral regional server support) and pubkey-based domain relocation (`merge_verified_locators`, locator-timestamp future-skew guard in `verify_incoming_manifest_not_future` and `begin_checkout_purchase`). Verified with `cargo fmt`, `clippy --workspace --all-targets --offline -- -D warnings`, `wasm32-unknown-unknown`, and 1670/1670 `cargo nextest` tests passing."
   - id: "CORE-031"
     title: "v1.0 Core Stabilization Packages 1–3 (`CORE_STABILITY_SPEC.md` Laws 1–4)"
     status: "completed"
@@ -198,6 +216,10 @@ priority_tasks:
 # Human Money Core — Status
 
 ## Current Focus
+
+**`CORE-033` Completed (2026-12-14) — Strict `N = 1` Sync-Lock Simplification (`zero-compat`):**
+- Removed `LockCommittee`, `QuorumCertificate`, partial-quorum collection, and minority catchup across `services/l2_gateway/`, `wallet/`, `app_service/`, `bundle_processor`, `wallet-cli`, `bindings/wasm/`, and `fuzz/`.
+- Surfaced `ProcessBundleResult.detected_equivocation_proofs` on incoming bundles and enforced signature verification + bare `ConflictSeen` false-quarantine guard in `l2_intents.rs` & `l2_gateway/verify.rs`.
 
 **v0.6.1 / `CORE-031` Completed (2026-12-08) — `v1.0` Core Stabilization (Laws 1–4, Packages 1–3) & Hard Core Audit Stop:**
 - **Law 1 (`e50dd12`):** Replaced 5 legacy gossip queues and sealed `foreign_fingerprints` with Ein-Topf `OfflineGossipCache` (`Cache`), `WitnessProofStore` (`DeviceState`), compiler-enforced `ForkKey`, and `l2_finalized_hops` including `entry_hash` (with `unverifiable_warnings` and `latency_router.rs` removed).

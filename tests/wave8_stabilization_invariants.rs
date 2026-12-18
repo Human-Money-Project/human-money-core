@@ -3,23 +3,19 @@
 //! One focused test per invariant, independent spec expectations, exact error variants,
 //! and explicit positive baselines proving the guarded paths execute.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::str::FromStr;
 
 use chrono::{Duration, Utc};
-use ed25519_dalek::{Signer, SigningKey};
+use ed25519_dalek::SigningKey;
 use human_money_core::IntegrityReport;
 use human_money_core::app_service::AppService;
 use human_money_core::archive::file_archive::FileVoucherArchive;
 use human_money_core::error::{Error, StorageError, ValidationError, VoucherCoreError};
-use human_money_core::humoco_proto::rotation::compute_import_union_state_hash;
 use human_money_core::humoco_proto::{
-    AnchorAuthority, AnchorManifest, CommitteeSignature, GenesisTicket, ImportAck, LockEntry,
-    LockReceipt, LockReceiptKind, MigrationCert, MigrationProposal, NominatedBy, ProposalInitiator,
-    ServerEntry, derive_anchor_mig_seed, derive_bucket, derive_slot, encode_quarter,
+    AnchorManifest, LockEntry, ServerEntry, derive_slot, encode_quarter,
 };
 use human_money_core::models::conflict::{ConflictRole, ProofStoreEntry};
-use human_money_core::models::l2_intent::IntentTerminalResolution;
 use human_money_core::models::profile::PublicProfile;
 use human_money_core::models::seal::{SealLockReason, calculate_voucher_merkle_root};
 use human_money_core::models::secure_container::{ContainerConfig, PrivacyMode, SecureContainer};
@@ -32,7 +28,7 @@ use human_money_core::services::conflict_manager::{
 };
 use human_money_core::services::crypto::get_hash;
 use human_money_core::services::l2_gateway::{compute_l2_deadline_ms, verify_lock_entry_proof};
-use human_money_core::services::utils::{now_utc, set_mock_time};
+use human_money_core::services::utils::set_mock_time;
 use human_money_core::services::voucher_validation::{
     exact_add_nonneg_decimal, exact_sub_nonneg_decimal, parse_and_validate_standard_amount,
 };
@@ -64,13 +60,6 @@ impl Drop for MockTimeGuard {
     }
 }
 
-fn stds_map() -> HashMap<String, String> {
-    HashMap::from([(
-        REGULAR_TEST_STANDARD.0.immutable.identity.uuid.clone(),
-        REGULAR_TEST_STANDARD_TOML.clone(),
-    )])
-}
-
 fn minuto_toml_and_map() -> (String, HashMap<String, String>) {
     let toml_str = include_str!("../voucher_standards/minuto_v1/standard.toml").to_string();
     let map = HashMap::from([(
@@ -80,128 +69,15 @@ fn minuto_toml_and_map() -> (String, HashMap<String, String>) {
     (toml_str, map)
 }
 
-fn mk_server(seed: u8, role: NominatedBy) -> (SigningKey, ServerEntry) {
+fn mk_server(seed: u8) -> (SigningKey, ServerEntry) {
     let sk = SigningKey::from_bytes(&[seed; 32]);
     let entry = signed_server_entry(
         format!("https://s{seed}.example/sync.php"),
         format!("https://s{seed}.example/locks"),
         &sk,
         sk.verifying_key().to_bytes(),
-        role,
     );
     (sk, entry)
-}
-
-fn mk_anchored_3(
-    app: &mut AppService,
-    pw: &str,
-    nonce: &[u8],
-    seed: u8,
-    retain_q: u16,
-) -> (AnchorManifest, [SigningKey; 3], [u8; 32], SigningKey) {
-    let mig_seed = app
-        .with_wallet_and_identity(|_, id| derive_anchor_mig_seed(&id.signing_key.to_bytes(), nonce))
-        .unwrap()
-        .unwrap();
-    let cmig = SigningKey::from_bytes(&mig_seed);
-    let (sk0, s0) = mk_server(seed, NominatedBy::Creator);
-    let (sk1, s1) = mk_server(seed.wrapping_add(1), NominatedBy::Creator);
-    let (sk2, s2) = mk_server(seed.wrapping_add(2), NominatedBy::Creator);
-    let manifest = AnchorManifest {
-        revision: 1,
-        threshold: 2,
-        servers: vec![s0, s1, s2],
-        authority: AnchorAuthority {
-            creator_mig_pub: cmig.verifying_key().to_bytes(),
-            cosigner_mig_pubs: vec![],
-        },
-        migration_chain: vec![],
-        issued_at_ms: 1_760_000_000_000 + u64::from(seed),
-        retain_until_quarter: retain_q,
-    };
-    let aid = manifest.rev1_anchor_id().unwrap();
-    let issued_at = u64::try_from(now_utc().timestamp())
-        .unwrap()
-        .saturating_sub(3_600);
-    let tickets = [&sk0, &sk1, &sk2]
-        .iter()
-        .map(|sk| {
-            let mut t = GenesisTicket {
-                anchor_id: aid,
-                retain_until_quarter: retain_q,
-                issued_at,
-                lock_pub: sk.verifying_key().to_bytes(),
-                bound_root_slot: None,
-                sig: [0; 64],
-            };
-            t.sig = sk.sign(&t.digest()).to_bytes();
-            t
-        })
-        .collect();
-    app.register_l2_anchor_template_with_nonce(manifest.clone(), tickets, Some(nonce), Some(pw))
-        .unwrap();
-    (manifest, [sk0, sk1, sk2], aid, cmig)
-}
-
-fn sign_migration_to_rev2(
-    aid: [u8; 32],
-    rev1: &AnchorManifest,
-    new_servers: Vec<ServerEntry>,
-    new_keys: &[&SigningKey],
-    commit_sks: &[&SigningKey],
-    cmig: &SigningKey,
-) -> AnchorManifest {
-    let proposed_at = rev1.issued_at_ms / 1_000 + 60;
-    let mut prop = MigrationProposal {
-        anchor_id: aid,
-        from_rev: 1,
-        to_rev: 2,
-        new_threshold: 2,
-        new_servers,
-        retain_until_quarter: rev1.retain_until_quarter,
-        proposed_at,
-        initiator: ProposalInitiator::Creator,
-        proposer_sig: [0; 64],
-        cosigner_cosigs: Vec::new(),
-    };
-    let ph = prop.core_digest().unwrap();
-    prop.proposer_sig = cmig.sign(&ph).to_bytes();
-    let sh = compute_import_union_state_hash(&aid, 2, None, &BTreeMap::new()).unwrap();
-    let acks = new_keys
-        .iter()
-        .map(|sk| {
-            let mut a = ImportAck {
-                anchor_id: aid,
-                proposal_hash: ph,
-                to_rev: 2,
-                imported_state_hash: sh,
-                retain_until_quarter: rev1.retain_until_quarter,
-                lock_pub: sk.verifying_key().to_bytes(),
-                acked_at: proposed_at + 1,
-                sig: [0; 64],
-            };
-            a.sig = sk.sign(&a.digest()).to_bytes();
-            a
-        })
-        .collect();
-    let cd = MigrationCert::commit_digest(&aid, &ph, 2, &sh);
-    let commit_sigs = commit_sks
-        .iter()
-        .map(|sk| CommitteeSignature {
-            lock_pub: sk.verifying_key().to_bytes(),
-            committed_at: proposed_at + 2,
-            sig: sk.sign(&cd).to_bytes(),
-        })
-        .collect();
-    let cert = MigrationCert {
-        anchor_id: aid,
-        proposal: prop,
-        genesis_manifest: Some(Box::new(rev1.clone())),
-        imported_state_hash: sh,
-        import_acks: acks,
-        commit_sigs,
-    };
-    cert.verify_step(&aid, rev1).unwrap().0
 }
 
 struct MinutoFixture {
@@ -269,6 +145,7 @@ fn setup_minuto_held_by_bob(base: chrono::DateTime<Utc>, clock: &MockTimeGuard) 
             .create_detached_signature_response_bundle(
                 &v_draft,
                 "guarantor",
+                &stds[&v_draft.voucher_standard.uuid],
                 None,
                 Some(PublicProfile {
                     first_name: Some(name.into()),
@@ -402,21 +279,15 @@ fn w8_04_guarantor_claim_72h_auto_grace_180d_ceiling_and_l2_deadline() {
     let mut claimed_anchored = opened.vouchers[0].clone();
     assert_eq!(claimed_anchored.transactions.len(), 4);
     let retain_q = encode_quarter(2034, 1).unwrap();
-    let (_, s0) = mk_server(61, NominatedBy::Creator);
+    let (_, s0) = mk_server(61);
     let cmig_04 = SigningKey::from_bytes(&[0x61; 32]);
     let manifest = AnchorManifest {
-        revision: 1,
-        threshold: 1,
-        servers: vec![s0],
-        authority: AnchorAuthority {
-            creator_mig_pub: cmig_04.verifying_key().to_bytes(),
-            cosigner_mig_pubs: vec![],
-        },
-        migration_chain: vec![],
+        server: s0,
+        creator_root_pub: cmig_04.verifying_key().to_bytes(),
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: retain_q,
     };
-    claimed_anchored.layer2_anchor = Some(manifest.rev1_anchor_id().unwrap());
+    claimed_anchored.layer2_anchor = Some(manifest.anchor_id().unwrap());
     let expected_180d_ms = (fx.valid_until_dt + Duration::days(180)).timestamp_millis() as u64;
     assert_eq!(
         compute_l2_deadline_ms(&claimed_anchored, &fx.g1_id, Some(&manifest)).unwrap(),
@@ -637,7 +508,7 @@ fn w8_13c_partial_guarantor_claim_archives_split_and_claim_inside_core() {
     let mut fx = setup_minuto_held_by_bob(base, &clock);
 
     let archive_dir = tempdir().unwrap();
-    let archive = FileVoucherArchive::new_secure(archive_dir.path().to_path_buf(), fx.pw);
+    let archive = FileVoucherArchive::with_key(archive_dir.path().to_path_buf(), [0x42u8; 32]);
     let (claim_res, _) = fx
         .bob
         .create_guarantor_claim_bundle(
@@ -711,6 +582,7 @@ fn w8_13c_offline_cosign_is_idempotent_and_rejects_already_attached_signer() {
         .create_detached_signature_response_bundle(
             &v_draft,
             "guarantor",
+            &stds[&v_draft.voucher_standard.uuid],
             None,
             g1_profile.clone(),
             ContainerConfig::TargetDid(alice_id.clone(), PrivacyMode::TrialDecryption),
@@ -721,6 +593,7 @@ fn w8_13c_offline_cosign_is_idempotent_and_rejects_already_attached_signer() {
         .create_detached_signature_response_bundle(
             &v_draft,
             "guarantor",
+            &stds[&v_draft.voucher_standard.uuid],
             None,
             g1_profile,
             ContainerConfig::TargetDid(alice_id, PrivacyMode::TrialDecryption),
@@ -753,6 +626,7 @@ fn w8_13c_offline_cosign_is_idempotent_and_rejects_already_attached_signer() {
         .create_detached_signature_response_bundle(
             &v_with_g1,
             "guarantor",
+            &stds[&v_with_g1.voucher_standard.uuid],
             None,
             None,
             ContainerConfig::Cleartext,
@@ -935,7 +809,10 @@ fn w8_06_secondary_auth_salt_rekey_invalidates_stolen_slot_and_preserves_full_se
     let err1 = app
         .login_with_secondary(&profile.folder_name, "111111", false, "test-id".into())
         .unwrap_err();
-    assert!(matches!(err1, Error::Crypto(_)));
+    assert!(matches!(
+        err1,
+        Error::Storage(human_money_core::StorageError::AuthenticationFailed)
+    ));
 
     // Positive baseline: slot 2 logs in as ReceiveOnly.
     std::fs::write(wallet_dir.join(".secondary_auth.json"), &stolen_slot_2).unwrap();
@@ -958,7 +835,10 @@ fn w8_06_secondary_auth_salt_rekey_invalidates_stolen_slot_and_preserves_full_se
     let err2 = app
         .login_with_secondary(&profile.folder_name, "222222", false, "test-id".into())
         .unwrap_err();
-    assert!(matches!(err2, Error::Crypto(_)));
+    assert!(matches!(
+        err2,
+        Error::Storage(human_money_core::StorageError::AuthenticationFailed)
+    ));
 }
 
 #[test]
@@ -1120,166 +1000,4 @@ fn w8_13b_endorsement_merge_strictly_binds_proof_id_and_verifies_signatures() {
     let merged_res = existing.resolutions.unwrap();
     assert_eq!(merged_res.len(), 1);
     assert_eq!(merged_res[0].endorsement_id, valid_end.endorsement_id);
-}
-
-#[test]
-fn w8_12b_confirmed_intent_preserves_rev1_receipts_across_manifest_rotation() {
-    let dir = tempdir().unwrap();
-    let pw = "pw-w8-12b";
-    let retain_q = encode_quarter(2032, 1).unwrap();
-    let (mut app, _) = setup_service_with_profile(dir.path(), &ACTORS.alice, "Alice12b", pw);
-    let (rev1, keys1, aid, cmig) = mk_anchored_3(&mut app, pw, b"w8-12b-nonce", 41, retain_q);
-    let (sk3, s3) = mk_server(44, NominatedBy::Creator);
-    let (std_def, _) = &*REGULAR_TEST_STANDARD;
-    let stds = stds_map();
-
-    let alice_id = app.with_wallet(|w| w.profile.user_id.clone()).unwrap();
-    app.create_new_voucher(
-        &REGULAR_TEST_STANDARD_TOML,
-        NewVoucherData {
-            creator_profile: PublicProfile {
-                id: Some(alice_id),
-                ..Default::default()
-            },
-            nominal_value: ValueDefinition {
-                unit: std_def.immutable.blueprint.unit.clone(),
-                amount: "50.00".into(),
-                abbreviation: std_def.immutable.blueprint.abbreviation.clone(),
-                description: None,
-            },
-            validity_duration: Some("P1Y".into()),
-            layer2_anchor: Some(aid),
-            ..Default::default()
-        },
-        Some(pw),
-    )
-    .unwrap();
-    let lid = app
-        .with_wallet(|w| w.voucher_store.vouchers.keys().next().unwrap().clone())
-        .unwrap();
-    app.create_transfer_bundle_with_l2_intents(
-        MultiTransferRequest::new(
-            ACTORS.bob.identity.user_id.clone(),
-            vec![SourceTransfer {
-                local_instance_id: lid.clone(),
-                amount_to_send: "20.00".into(),
-            }],
-        ),
-        &stds,
-        None,
-        Some(pw),
-        0,
-    )
-    .unwrap();
-
-    let intent = app.pending_l2_send_intent(&lid).unwrap();
-    let target = intent.entries.last().unwrap().clone();
-    let eh = target.entry_hash().unwrap();
-    let nonce = [0x99u8; 32];
-    let rcpts: Vec<LockReceipt> = [&keys1[0], &keys1[1]]
-        .iter()
-        .map(|sk| {
-            let lp = sk.verifying_key().to_bytes();
-            let mut r = LockReceipt {
-                kind: LockReceiptKind::FirstWrite,
-                lock_pub: lp,
-                bucket: derive_bucket(&aid, &lp),
-                slot: target.slot,
-                child_lock: target.child_lock,
-                entry_hash: eh,
-                retain_until_quarter: retain_q,
-                manifest_revision: 1,
-                write_seq: 1,
-                bucket_head: [0x11; 32],
-                recipient_nonce: nonce,
-                sig: [0; 64],
-            };
-            r.sig = sk.sign(&r.digest()).to_bytes();
-            r
-        })
-        .collect();
-    let (term, _) = app
-        .record_intent_server_receipts(&lid, &nonce, &rcpts, &[], 1_760_000_000_000, Some(pw))
-        .unwrap();
-    assert!(matches!(
-        term,
-        Some(IntentTerminalResolution::Confirmed { .. })
-    ));
-
-    let rev2 = sign_migration_to_rev2(
-        aid,
-        &rev1,
-        vec![s3, rev1.servers[1].clone(), rev1.servers[2].clone()],
-        &[&sk3, &keys1[1], &keys1[2]],
-        &[&keys1[0], &keys1[1]],
-        &cmig,
-    );
-
-    app.update_l2_anchor_manifest(rev2, Some(pw)).unwrap();
-    app.with_wallet(|w| {
-        let stored = &w.profile.l2_send_intents[&lid];
-        assert_eq!(stored.manifest.revision, 1);
-        assert_eq!(
-            stored.collected_receipts.len(),
-            2,
-            "W8-#12b: Confirmed intent must preserve its rev-1 collected_receipts across rotation"
-        );
-    })
-    .unwrap();
-
-    // Multi-wave post-rotation competing FirstWrite quorum (2 separate per-server calls) must
-    // accumulate mismatched_first_write_receipts under rev-2 and escalate Confirmed -> Conflicted!
-    let alt_child = [0xCCu8; 32];
-    let alt_eh = [0xDDu8; 32];
-    let nonce2 = [0x88u8; 32];
-    let mk_comp = |sk: &SigningKey| -> LockReceipt {
-        let lp = sk.verifying_key().to_bytes();
-        let mut r = LockReceipt {
-            kind: LockReceiptKind::FirstWrite,
-            lock_pub: lp,
-            bucket: derive_bucket(&aid, &lp),
-            slot: target.slot,
-            child_lock: alt_child,
-            entry_hash: alt_eh,
-            retain_until_quarter: retain_q,
-            manifest_revision: 2,
-            write_seq: 1,
-            bucket_head: [0x22; 32],
-            recipient_nonce: nonce2,
-            sig: [0; 64],
-        };
-        r.sig = sk.sign(&r.digest()).to_bytes();
-        r
-    };
-    let (term_wave1, _) = app
-        .record_intent_server_receipts(
-            &lid,
-            &nonce2,
-            &[mk_comp(&sk3)],
-            &[],
-            1_760_000_001_000,
-            Some(pw),
-        )
-        .unwrap();
-    assert!(matches!(
-        term_wave1,
-        Some(IntentTerminalResolution::Confirmed { .. })
-    ));
-    let (term_wave2, _) = app
-        .record_intent_server_receipts(
-            &lid,
-            &nonce2,
-            &[mk_comp(&keys1[2])],
-            &[],
-            1_760_000_002_000,
-            Some(pw),
-        )
-        .unwrap();
-    assert!(
-        matches!(
-            term_wave2,
-            Some(IntentTerminalResolution::Conflicted { .. })
-        ),
-        "W8-#12a: multi-wave post-rotation competing FirstWrite quorum must escalate Confirmed -> Conflicted, got {term_wave2:?}"
-    );
 }

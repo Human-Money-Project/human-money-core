@@ -149,6 +149,10 @@ impl Wallet {
             selected_pairs.push([neutralize(&pair[0]), neutralize(&pair[1])]);
         }
 
+        // Mix own local offline tips with foreign traces so local tips never sit
+        // deterministically at indices 0..3 as a sender timing/origin side-channel.
+        selected.shuffle(&mut rng);
+
         Ok((selected, selected_pairs))
     }
 }

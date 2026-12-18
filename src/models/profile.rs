@@ -81,6 +81,9 @@ pub struct TransactionBundleHeader {
     /// Optional profile name of the sender.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_profile_name: Option<String>,
+    /// Maximum `valid_until` across the bundle's vouchers so expired `Received` headers can be pruned safely.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_valid_until: Option<String>,
 }
 
 /// Current canonical schema version for `TransactionBundle` envelopes.
@@ -138,9 +141,9 @@ pub struct TransactionBundle {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub root_mig_sigs: std::collections::BTreeMap<String, String>,
 
-    /// Verified hop `QuorumCertificate`s carried along offline/online transfers (`0..m`).
+    /// Verified hop `LockReceipt`s carried along offline/online transfers (`0..m`).
     #[serde(default)]
-    pub quorum_certificates: Vec<humoco_proto::QuorumCertificate>,
+    pub lock_receipts: Vec<humoco_proto::LockReceipt>,
 
     /// Optional profile name of the sender.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -173,7 +176,7 @@ impl Default for TransactionBundle {
             anchor_manifests: std::collections::BTreeMap::new(),
             genesis_tickets: Vec::new(),
             root_mig_sigs: std::collections::BTreeMap::new(),
-            quorum_certificates: Vec::new(),
+            lock_receipts: Vec::new(),
             sender_profile_name: None,
             wot_sync_json: None,
             contact_card_json: None,
@@ -218,6 +221,12 @@ impl TransactionBundle {
             sender_signature: self.sender_signature.clone(),
             direction,
             sender_profile_name: self.sender_profile_name.clone(),
+            max_valid_until: self
+                .vouchers
+                .iter()
+                .map(|v| v.valid_until.as_str())
+                .max()
+                .map(str::to_string),
         }
     }
 
@@ -301,6 +310,7 @@ impl BundleMetadataStore {
 /// A standardized public profile that can be reused in signatures and
 /// in the creator field.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
 pub struct PublicProfile {
     /// Protocol version string (e.g. "v1")
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -360,6 +370,17 @@ impl PublicProfile {
     /// Validates `geo` entries (at most 3 unique canonical `lat:lon:radius_km` circles).
     pub fn validate_geo(&self) -> Result<(), crate::error::ValidationError> {
         crate::services::geo::validate_geo_list(&self.geo)
+    }
+
+    /// Validates `gender` against ISO/IEC 5218 (`"0"` = not known, `"1"` = male, `"2"` = female, `"9"` = not applicable).
+    /// `None` is valid; empty strings, surrounding whitespace, or arbitrary text are rejected.
+    pub fn validate_gender(&self) -> Result<(), crate::error::ValidationError> {
+        if let Some(ref g) = self.gender {
+            if !matches!(g.as_str(), "0" | "1" | "2" | "9") {
+                return Err(crate::error::ValidationError::InvalidGender(g.clone()));
+            }
+        }
+        Ok(())
     }
 
     /// Normalizes a caller-supplied `PublicProfile` for embedding inside a detached
@@ -499,12 +520,11 @@ pub struct UserProfile {
     pub l2_genesis_tickets: std::collections::BTreeMap<String, Vec<humoco_proto::GenesisTicket>>,
     /// Creator offline root migration signatures (`128-hex`) keyed by `init.t_id`.
     pub l2_root_mig_sigs: std::collections::BTreeMap<String, String>,
-    /// Verified Sync Lock `QuorumCertificate`s collected per voucher keyed by `init.t_id`.
-    pub l2_quorum_certificates:
-        std::collections::BTreeMap<String, Vec<humoco_proto::QuorumCertificate>>,
+    /// Verified Sync Lock `LockReceipt`s collected per voucher keyed by `init.t_id`.
+    pub l2_lock_receipts: std::collections::BTreeMap<String, Vec<humoco_proto::LockReceipt>>,
     /// Locally Green-checkout-verified L2 finalized hops keyed by `init.t_id` -> (`slot_hex` -> `FinalizedHopEntry`).
     /// Strict Pool-2 finality store: populated ONLY after `evaluate_voucher_chain_checkout` returns `Confirmed`
-    /// under the local wallet's trust policy (NEVER from transported bundle sidecars or `l2_quorum_certificates`).
+    /// under the local wallet's trust policy (NEVER from transported bundle sidecars or `l2_lock_receipts`).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub l2_finalized_hops:
         std::collections::BTreeMap<String, std::collections::BTreeMap<String, FinalizedHopEntry>>,
@@ -586,7 +606,7 @@ impl From<&UserProfile> for PublicProfile {
 mod tests {
     use super::UserProfile;
     use crate::app_service::checkout::{CheckoutChallengeContext, CheckoutPurchase};
-    use humoco_proto::{AnchorAuthority, AnchorManifest};
+    use humoco_proto::AnchorManifest;
 
     fn dummy_ctx(l2_deadline_ms: u64) -> CheckoutChallengeContext {
         CheckoutChallengeContext {
@@ -597,14 +617,15 @@ mod tests {
             recipient_nonce: [4u8; 32],
             init_deletable_at_ms: l2_deadline_ms,
             manifest: AnchorManifest {
-                revision: 1,
-                threshold: 1,
-                servers: vec![],
-                authority: AnchorAuthority {
-                    creator_mig_pub: [0u8; 32],
-                    cosigner_mig_pubs: vec![],
+                server: humoco_proto::ServerEntry {
+                    write_url: "https://sync.example/sync.php".into(),
+                    read_url: "https://sync.example/data".into(),
+                    admin_pub: [0u8; 32],
+                    lock_pub: [0u8; 32],
+                    locator_issued_at: 0,
+                    locator_sig: [0u8; 64],
                 },
-                migration_chain: vec![],
+                creator_root_pub: [0u8; 32],
                 issued_at_ms: 0,
                 retain_until_quarter: 0,
             },
@@ -619,7 +640,7 @@ mod tests {
             "completed-expired".into(),
             CheckoutPurchase {
                 bundle_hash: [1u8; 32],
-                contexts: vec![dummy_ctx(1_000)],
+                contexts: vec![Some(dummy_ctx(1_000))],
                 expires_at_ms: 500,
                 completed: true,
                 imported_local_instance_ids: vec!["loc-1".into()],
@@ -629,7 +650,7 @@ mod tests {
             "completed-valid".into(),
             CheckoutPurchase {
                 bundle_hash: [2u8; 32],
-                contexts: vec![dummy_ctx(5_000)],
+                contexts: vec![Some(dummy_ctx(5_000))],
                 expires_at_ms: 500,
                 completed: true,
                 imported_local_instance_ids: vec!["loc-2".into()],
@@ -639,7 +660,7 @@ mod tests {
             "pending-expired".into(),
             CheckoutPurchase {
                 bundle_hash: [3u8; 32],
-                contexts: vec![dummy_ctx(5_000)],
+                contexts: vec![Some(dummy_ctx(5_000))],
                 expires_at_ms: 900,
                 completed: false,
                 imported_local_instance_ids: Vec::new(),
@@ -838,6 +859,39 @@ mod tests {
                 .normalized_non_empty()
                 .unwrap_or_else(|| panic!("single-component Address ({label}) must remain Some"));
             assert_eq!(normalized.full_address, *expected, "mismatch for {label}");
+        }
+    }
+
+    #[test]
+    fn validate_gender_accepts_iso_5218_and_none() {
+        use super::PublicProfile;
+        for valid in [None, Some("0"), Some("1"), Some("2"), Some("9")] {
+            let profile = PublicProfile {
+                gender: valid.map(str::to_string),
+                ..Default::default()
+            };
+            assert!(
+                profile.validate_gender().is_ok(),
+                "expected ISO 5218 gender {valid:?} to be valid"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_gender_rejects_non_iso_values() {
+        use super::PublicProfile;
+        for invalid in ["", " ", " 1 ", "weiblich", "male", "female", "3", "99", "x"] {
+            let profile = PublicProfile {
+                gender: Some(invalid.to_string()),
+                ..Default::default()
+            };
+            let err = profile
+                .validate_gender()
+                .expect_err(&format!("expected non-ISO gender {invalid:?} to fail"));
+            assert_eq!(
+                err,
+                crate::error::ValidationError::InvalidGender(invalid.to_string())
+            );
         }
     }
 }

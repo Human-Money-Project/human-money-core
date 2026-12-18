@@ -31,7 +31,7 @@ use human_money_core::test_utils::{
     create_test_bundle, derive_holder_key, setup_in_memory_wallet,
 };
 use human_money_core::wallet::types::{MultiTransferRequest, SourceTransfer};
-use humoco_proto::{AnchorAuthority, NominatedBy, derive_anchor_mig_seed, encode_quarter};
+use humoco_proto::{derive_anchor_root_seed, encode_quarter};
 use std::collections::HashMap;
 use tempfile::TempDir;
 
@@ -142,7 +142,6 @@ fn resign_tx_with_key(voucher: &mut Voucher, tx_idx: usize, key: &EphemeralKey) 
     let t_id_32 = decode_bs58_fixed::<32>(&tx.t_id, "t_id").unwrap();
     let eph_pub_32 = key.verifying_key().to_bytes();
     let enc_ts = encrypt_transaction_timestamp(tx).unwrap();
-    let created_ms = parse_timestamp_ms(&tx.t_time).unwrap();
     let guard_hash = privacy_guard_commitment(tx.privacy_guard.as_deref());
 
     let (c, p, sc, zx, zh) = if is_init {
@@ -163,8 +162,16 @@ fn resign_tx_with_key(voucher: &mut Voucher, tx_idx: usize, key: &EphemeralKey) 
             trap.sigma_z_h.clone(),
         )
     };
+    let hop_binding = if is_init {
+        "none".to_string()
+    } else {
+        l2_gateway::calculate_voucher_hop_binding(
+            &l2_voucher_id,
+            &tx.trap_data.as_ref().unwrap().ds_tag,
+        )
+    };
     let payload_hash = calculate_l2_payload_hash_raw(
-        if is_init { "none" } else { &l2_voucher_id },
+        &hop_binding,
         if is_init {
             "none"
         } else {
@@ -178,7 +185,6 @@ fn resign_tx_with_key(voucher: &mut Voucher, tx_idx: usize, key: &EphemeralKey) 
         &zx,
         &zh,
         enc_ts,
-        created_ms,
         if is_init {
             tx.deletable_at.as_deref()
         } else {
@@ -216,9 +222,9 @@ fn setup_l2_committee_for_alice(
     )
     .unwrap();
     let nonce = b"sst-v5-test-nonce";
-    let mig_seed = derive_anchor_mig_seed(&alice_sk.to_bytes(), nonce).unwrap();
+    let mig_seed = derive_anchor_root_seed(&alice_sk.to_bytes(), nonce).unwrap();
     let creator_mig_pub = SigningKey::from_bytes(&mig_seed).verifying_key().to_bytes();
-    let g_mig_pub = SigningKey::from_bytes(&[99u8; 32])
+    let _g_mig_pub = SigningKey::from_bytes(&[99u8; 32])
         .verifying_key()
         .to_bytes();
 
@@ -226,24 +232,17 @@ fn setup_l2_committee_for_alice(
     let retain_q = encode_quarter(2035, 4).unwrap();
 
     let manifest = AnchorManifest {
-        revision: 1,
-        threshold: 1,
-        servers: vec![human_money_core::test_utils::signed_server_entry(
+        server: human_money_core::test_utils::signed_server_entry(
             "https://l2.invalid/sync.php",
             "https://l2.invalid/humoco_sync_data",
             &admin_sk,
             lock_sk.verifying_key().to_bytes(),
-            NominatedBy::Creator,
-        )],
-        authority: AnchorAuthority {
-            creator_mig_pub,
-            cosigner_mig_pubs: vec![g_mig_pub],
-        },
-        migration_chain: vec![],
+        ),
+        creator_root_pub: creator_mig_pub,
         issued_at_ms: now_secs * 1000,
         retain_until_quarter: retain_q,
     };
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let anchor_id = manifest.anchor_id().unwrap();
     let mut ticket = GenesisTicket {
         anchor_id,
         retain_until_quarter: retain_q,
@@ -778,6 +777,7 @@ fn test_v5_honest_l2_send_removes_spent_input_produces_byte_identical_entries_an
                 use_privacy_mode: Some(true),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             &toml_map,
             None,
@@ -814,10 +814,10 @@ fn test_v5_honest_l2_send_removes_spent_input_produces_byte_identical_entries_an
     }
     let nonce_a = [0x11u8; 32];
     let reqs_1 = alice_svc
-        .build_intent_committee_requests(&local_id, &nonce_a, &HashMap::new(), false)
+        .build_intent_lock_requests(&local_id, &nonce_a, None, false)
         .expect("reqs_1");
     let reqs_2 = alice_svc
-        .build_intent_committee_requests(&local_id, &nonce_a, &HashMap::new(), false)
+        .build_intent_lock_requests(&local_id, &nonce_a, None, false)
         .expect("reqs_2");
     assert_eq!(reqs_1.len(), reqs_2.len());
     assert_eq!(
@@ -839,6 +839,7 @@ fn test_v5_honest_l2_send_removes_spent_input_produces_byte_identical_entries_an
                 use_privacy_mode: Some(true),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             &toml_map,
             None,
@@ -1202,6 +1203,7 @@ fn test_v5_import_proof_rejects_cross_fork_replay() {
     )
     .unwrap();
     let mut valid_proof = ProofOfDoubleSpend {
+        schema_version: human_money_core::models::conflict::CURRENT_PROOF_SCHEMA_VERSION,
         proof_id: valid_proof_id.clone(),
         offender_id: bob.user_id.clone(),
         fork_point_prev_hash: tx_a1.prev_hash.clone(),
@@ -1234,6 +1236,7 @@ fn test_v5_import_proof_rejects_cross_fork_replay() {
 
     // Cross-fork replay: splice tx_a1 (voucher A) with tx_b1 (voucher B) under voucher A's fork_point_prev_hash
     let mut replay_proof = ProofOfDoubleSpend {
+        schema_version: human_money_core::models::conflict::CURRENT_PROOF_SCHEMA_VERSION,
         proof_id: valid_proof_id,
         offender_id: bob.user_id.clone(),
         fork_point_prev_hash: tx_a1.prev_hash.clone(),
@@ -1279,6 +1282,7 @@ fn test_v5_relay_evidence_envelope_serde_roundtrip() {
     let v = mint_alice_voucher(None);
     let tx = v.transactions[0].clone();
     let proof_none = ProofOfDoubleSpend {
+        schema_version: human_money_core::models::conflict::CURRENT_PROOF_SCHEMA_VERSION,
         proof_id: "p1".to_string(),
         offender_id: ACTORS.bob.identity.user_id.clone(),
         fork_point_prev_hash: tx.prev_hash.clone(),
@@ -1511,7 +1515,6 @@ fn craft_depth0_spoof_entry_for_spend_slot(
     let bogus_child_lock = [0x99u8; 32];
     let bogus_recv_hash = [0x88u8; 32];
     let enc_ts = encrypt_transaction_timestamp(spend_tx).unwrap();
-    let created_ms = parse_timestamp_ms(&spend_tx.t_time).unwrap();
     let del_ms = parse_timestamp_ms(genesis_del_str).unwrap();
 
     // Creator signs L2_TX_AUTH_V5 claiming is_genesis == true ("none" proof) + valid root_mig_sig + causal_sig
@@ -1527,16 +1530,19 @@ fn craft_depth0_spoof_entry_for_spend_slot(
         "none",
         "none",
         enc_ts,
-        created_ms,
         Some(genesis_del_str),
         "",
         false,
     );
     let l2_sig = holder_key.sign(&payload_hash).to_bytes();
+    let voucher_hop_binding = l2_gateway::calculate_voucher_hop_binding_bytes(
+        &bs58::encode(l2_voucher_id).into_string(),
+        &bs58::encode(ds_tag).into_string(),
+    );
     let pt = l2_gateway::HopPlaintextPayload {
         is_genesis: true,
         non_redeemable_test_voucher: false,
-        l2_voucher_id,
+        voucher_hop_binding,
         commitment_c: [0u8; 32],
         trap_p: [0u8; 32],
         sigma_c: [0u8; 32],
@@ -1544,7 +1550,6 @@ fn craft_depth0_spoof_entry_for_spend_slot(
         sigma_z_h: [0u8; 32],
         privacy_guard_hash: None,
         encrypted_timestamp: enc_ts,
-        created_at_ms: created_ms,
         deletable_at_ms: Some(del_ms),
         layer2_signature: l2_sig,
     };
@@ -1675,7 +1680,7 @@ fn test_v5_l2_competing_entry_rejects_depth0_genesis_spoof_on_spend_slot() {
         &ds_tag_1,
         genuine_batch.last().unwrap(),
         &v_to_bob,
-        Some(&manifest.authority.creator_mig_pub),
+        Some(&manifest.creator_root_pub),
         0,
     )
     .expect("positive baseline: depth 1 competing entry verifies");
@@ -1687,7 +1692,7 @@ fn test_v5_l2_competing_entry_rejects_depth0_genesis_spoof_on_spend_slot() {
         MnemonicLanguage::English,
     )
     .unwrap();
-    let mig_seed = derive_anchor_mig_seed(&alice_sk.to_bytes(), b"sst-v5-test-nonce").unwrap();
+    let mig_seed = derive_anchor_root_seed(&alice_sk.to_bytes(), b"sst-v5-test-nonce").unwrap();
     let creator_mig_sk = SigningKey::from_bytes(&mig_seed);
     let l2_vid = l2_gateway::extract_layer2_voucher_id_bytes(&v_to_bob).unwrap();
     let v_secret = l2_gateway::extract_hop_aead_secret(&v_to_bob).unwrap();
@@ -1707,7 +1712,7 @@ fn test_v5_l2_competing_entry_rejects_depth0_genesis_spoof_on_spend_slot() {
         &ds_tag_1,
         &spoofed_entry,
         &v_to_bob,
-        Some(&manifest.authority.creator_mig_pub),
+        Some(&manifest.creator_root_pub),
         0,
     )
     .expect_err("depth 0 spoof on hop_idx=1 must be rejected");
@@ -1728,7 +1733,7 @@ fn test_v5_l2_competing_entry_rejects_depth0_genesis_spoof_on_spend_slot() {
         &v_secret,
         &ds_tag_1,
         &hex::encode(l2_vid),
-        Some(&manifest.authority.creator_mig_pub),
+        Some(&manifest.creator_root_pub),
         Some(&alice_k0.verifying_key().to_bytes()),
         0,
         Some(gen_del),
@@ -1836,7 +1841,7 @@ fn test_v5_reconcile_voucher_state_rejects_wrong_depth_and_swapped_branch() {
     )
     .unwrap();
     let creator_mig_sk = SigningKey::from_bytes(
-        &derive_anchor_mig_seed(&alice_sk.to_bytes(), b"sst-v5-test-nonce").unwrap(),
+        &derive_anchor_root_seed(&alice_sk.to_bytes(), b"sst-v5-test-nonce").unwrap(),
     );
     let l2_vid = l2_gateway::extract_layer2_voucher_id_bytes(&v0).unwrap();
     let v_secret = l2_gateway::extract_hop_aead_secret(&v0).unwrap();
@@ -1966,7 +1971,7 @@ fn test_v5_reconcile_voucher_hop_entry_rejects_depth0_spoof_on_spend_hop() {
     )
     .unwrap();
     let creator_mig_sk = SigningKey::from_bytes(
-        &derive_anchor_mig_seed(&alice_sk.to_bytes(), b"sst-v5-test-nonce").unwrap(),
+        &derive_anchor_root_seed(&alice_sk.to_bytes(), b"sst-v5-test-nonce").unwrap(),
     );
     let l2_vid = l2_gateway::extract_layer2_voucher_id_bytes(&v_at_bob).unwrap();
     let v_secret = l2_gateway::extract_hop_aead_secret(&v_at_bob).unwrap();

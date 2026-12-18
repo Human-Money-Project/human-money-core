@@ -247,14 +247,19 @@ impl AppService {
     }
 
     /// Returns Core's conservative Law-4 cleanup timestamp (`min(now_utc, last_seal_timestamp)`)
-    /// in Unix seconds, or `None` if locked or if clock drift has been detected (`#4` systemic guard).
-    pub fn conservative_cleanup_now_secs(&mut self) -> Option<u64> {
+    /// as a UTC `DateTime`, or `None` if locked or if clock drift has been detected (`F19`).
+    pub fn conservative_cleanup_now_utc(&mut self) -> Option<chrono::DateTime<chrono::Utc>> {
         match &mut self.state {
-            AppState::Unlocked { wallet, .. } => wallet
-                .conservative_cleanup_now()
-                .map(|dt| dt.timestamp().max(0) as u64),
+            AppState::Unlocked { wallet, .. } => wallet.conservative_cleanup_now(),
             AppState::Locked => None,
         }
+    }
+
+    /// Returns Core's conservative Law-4 cleanup timestamp (`min(now_utc, last_seal_timestamp)`)
+    /// in Unix seconds, or `None` if locked or if clock drift has been detected (`#4` systemic guard).
+    pub fn conservative_cleanup_now_secs(&mut self) -> Option<u64> {
+        self.conservative_cleanup_now_utc()
+            .map(|dt| dt.timestamp().max(0) as u64)
     }
 
     /// Explicitly confirms a forward system-clock advance (e.g. wallet dormant >5 years or >90d
@@ -580,15 +585,10 @@ impl AppService {
         // Recover interrupted wallet transactions (including password-rotation journals)
         // BEFORE deriving the session key from on-disk `profile.enc`.
         storage.recover_wallet_transaction(&AuthMethod::Password(password))?;
-        let derived_pk = zeroize::Zeroizing::new(
-            storage
-                .derive_key_for_session(password)
-                .map_err(|e| Error::Crypto(format!("Login failed (check password): {}", e)))?,
-        );
+        let derived_pk = zeroize::Zeroizing::new(storage.derive_key_for_session(password)?);
         let auth = AuthMethod::SessionKey(*derived_pk);
 
-        let (mut wallet, identity) = Wallet::load(&storage, &auth, local_instance_id.clone())
-            .map_err(|e| Error::Crypto(format!("Login failed (check password): {}", e)))?;
+        let (mut wallet, identity) = Wallet::load(&storage, &auth, local_instance_id.clone())?;
 
         // --- WALLET SEAL: Load seal and verify RAW state hash & loaded wallet state ---
         let own_seal =
@@ -709,13 +709,8 @@ impl AppService {
         storage.recover_wallet_transaction(auth_method)?;
 
         // 1. Load the wallet with the recovery credential (opens the "second lock").
-        let (mut wallet, identity) = Wallet::load(&storage, auth_method, local_instance_id.clone())
-            .map_err(|e| {
-                Error::Crypto(format!(
-                    "Recovery failed (check mnemonic phrase and passphrase): {}",
-                    e
-                ))
-            })?;
+        let (mut wallet, identity) =
+            Wallet::load(&storage, auth_method, local_instance_id.clone())?;
 
         if let Some(exp) = expected_user_id
             && identity.user_id != exp
@@ -1192,16 +1187,12 @@ impl AppService {
 
         let mut storage = FileStorage::new(profile_path);
         let mut login_guard = crate::storage::WalletLockGuard::new(&storage)?;
-        let derived_sk = zeroize::Zeroizing::new(
-            storage
-                .derive_secondary_key_for_session(secondary_secret)
-                .map_err(|e| Error::Crypto(format!("Secondary login failed: {}", e)))?,
-        );
+        let derived_sk =
+            zeroize::Zeroizing::new(storage.derive_secondary_key_for_session(secondary_secret)?);
         let auth = AuthMethod::SecondarySessionKey(*derived_sk);
         storage.recover_wallet_transaction(&auth)?;
 
-        let (mut wallet, identity) = Wallet::load(&storage, &auth, local_instance_id.clone())
-            .map_err(|e| Error::Crypto(format!("Secondary login failed: {}", e)))?;
+        let (mut wallet, identity) = Wallet::load(&storage, &auth, local_instance_id.clone())?;
 
         let own_seal =
             Self::verify_seal_on_login_with_auth(&storage, &auth, &local_instance_id, &wallet)?;
@@ -1598,12 +1589,10 @@ impl AppService {
         storage.recover_wallet_transaction(&auth)?;
 
         // 1. Load and verify wallet & existing seal fail-closed BEFORE any mutations.
-        let (mut wallet, identity) = Wallet::load(&storage, &auth, local_instance_id.clone())
-            .map_err(|e| Error::Crypto(format!("Loading for handover failed: {}", e)))?;
+        let (mut wallet, identity) = Wallet::load(&storage, &auth, local_instance_id.clone())?;
 
         let old_record = storage
-            .load_seal(&auth)
-            .map_err(|e| Error::Crypto(format!("Loading seal for handover failed: {}", e)))?
+            .load_seal(&auth)?
             .ok_or(Error::RequiresSealRecovery)?;
         self.assert_no_newer_same_identity_sibling(folder_name, &identity, &old_record.seal)?;
         if old_record.is_locked() {
@@ -1785,12 +1774,7 @@ impl AppService {
 
         // 2. Verify password against encrypted profile container only (#5: allow deleting a
         // profile whose non-profile wallet files are corrupt while remaining fail-closed on auth).
-        let _ = storage.load_profile_user_id(&auth).map_err(|e| {
-            Error::Crypto(format!(
-                "Password verification failed (check password): {}",
-                e
-            ))
-        })?;
+        let _ = storage.load_profile_user_id(&auth)?;
 
         // 3. Remove profile from the index (profiles.json) atomically under the index lock.
         self.with_profiles_index_lock(|| {
@@ -1811,14 +1795,27 @@ impl AppService {
         })?;
 
         // 4. Physically delete directory while holding lock (Windows drops handle before dir removal).
+        Self::remove_profile_directory(&profile_path, wallet_lock)?;
+
+        if was_active {
+            self.state = AppState::Locked;
+        }
+
+        Ok(())
+    }
+
+    fn remove_profile_directory(
+        profile_path: &Path,
+        wallet_lock: WalletLockGuard,
+    ) -> Result<(), Error> {
         #[cfg(not(windows))]
         {
-            fs::remove_dir_all(&profile_path).map_err(Error::from)?;
+            fs::remove_dir_all(profile_path).map_err(Error::from)?;
             drop(wallet_lock);
         }
         #[cfg(windows)]
         {
-            for entry in fs::read_dir(&profile_path).map_err(Error::from)? {
+            for entry in fs::read_dir(profile_path).map_err(Error::from)? {
                 let entry = entry.map_err(Error::from)?;
                 if entry.file_name() == ".wallet.transaction.lock" {
                     continue;
@@ -1831,14 +1828,149 @@ impl AppService {
                 }
             }
             drop(wallet_lock);
-            fs::remove_dir_all(&profile_path).map_err(Error::from)?;
+            fs::remove_dir_all(profile_path).map_err(Error::from)?;
         }
-
-        if was_active {
-            self.state = AppState::Locked;
-        }
-
         Ok(())
+    }
+
+    /// Replaces `old_folder` in `profiles.json` with the currently active `Full` profile after
+    /// acquiring `WalletLockGuard` on `old_folder` and cryptographically verifying ownership via its
+    /// `WalletSeal` or `StorageIntegrityRecord` signature (`F24`). Adopts `old_folder`'s display
+    /// name when not taken by another profile and deletes `old_folder` from disk.
+    pub fn replace_profile_with_active(&self, old_folder: &str) -> Result<String, Error> {
+        Self::validate_profile_folder_name(old_folder)?;
+        let (storage, identity, base_access_mode) = match &self.state {
+            AppState::Unlocked {
+                storage,
+                identity,
+                base_access_mode,
+                ..
+            } => (storage, identity, *base_access_mode),
+            AppState::Locked => return Err(Error::WalletLocked),
+        };
+        if base_access_mode != AccessMode::Full {
+            return Err(Error::App(crate::error::AppError::InsufficientAccessMode {
+                required: AccessMode::Full.as_str().to_string(),
+                current: base_access_mode.as_str().to_string(),
+            }));
+        }
+        let active_seal_opt = storage
+            .load_seal(&AuthMethod::RecoveryIdentity(identity))
+            .ok()
+            .flatten();
+        let new_folder = self.active_profile_folder_name()?;
+
+        if old_folder == new_folder {
+            let name = self
+                .list_profiles()?
+                .into_iter()
+                .find(|p| p.folder_name == new_folder)
+                .map(|p| p.profile_name)
+                .unwrap_or(new_folder);
+            return Ok(name);
+        }
+
+        let old_dir = self.base_storage_path.join(old_folder);
+        if !old_dir.exists() {
+            return Err(Error::ProfileNotFound(
+                "Profile directory not found.".to_string(),
+            ));
+        }
+
+        let old_storage = FileStorage::new(old_dir.clone());
+        let old_wallet_lock = WalletLockGuard::new(&old_storage)?;
+        let old_seal_opt = old_storage
+            .load_seal(&AuthMethod::RecoveryIdentity(identity))
+            .ok()
+            .flatten();
+        if old_seal_opt
+            .as_ref()
+            .is_some_and(|rec| rec.seal.payload.user_id != identity.user_id)
+        {
+            return Err(Error::ValidationFailed(format!(
+                "Refusing to replace folder '{}': sealed user_id belongs to a different profile.",
+                old_folder
+            )));
+        }
+        if let Some(active_rec) = &active_seal_opt
+            && let Some(reason) = &active_rec.lock_reason
+        {
+            return Err(reason.to_error());
+        }
+        if let Some(old_rec) = &old_seal_opt {
+            if let Some(active_rec) = &active_seal_opt
+                && old_rec.seal.payload.epoch > active_rec.seal.payload.epoch
+            {
+                return Err(Error::ValidationFailed(format!(
+                    "Refusing to replace folder '{}': old profile holds newer seal epoch {} than active profile epoch {}.",
+                    old_folder, old_rec.seal.payload.epoch, active_rec.seal.payload.epoch
+                )));
+            }
+            if let Some(reason) = &old_rec.lock_reason {
+                let allowed_superseded = matches!(
+                    reason,
+                    crate::models::seal::SealLockReason::SupersededByHandover { target_epoch, .. }
+                        if active_seal_opt
+                            .as_ref()
+                            .is_some_and(|a| a.seal.payload.epoch >= *target_epoch)
+                );
+                if !allowed_superseded {
+                    return Err(reason.to_error());
+                }
+            }
+        }
+        let seal_matches =
+            old_seal_opt.is_some_and(|rec| rec.seal.payload.user_id == identity.user_id);
+        let integrity_matches = old_storage
+            .load_integrity()
+            .ok()
+            .flatten()
+            .is_some_and(|ir| ir.verify_signature(&identity.user_id).unwrap_or(false));
+        if !(seal_matches || integrity_matches) {
+            return Err(Error::ValidationFailed(format!(
+                "Refusing to replace folder '{}': cryptographic ownership could not be verified.",
+                old_folder
+            )));
+        }
+
+        let final_name = self.with_profiles_index_lock(|| {
+            let mut profiles = self.list_profiles()?;
+            let clean_old_name = profiles
+                .iter()
+                .find(|p| p.folder_name == old_folder)
+                .map(|p| p.profile_name.clone());
+            let old_len = profiles.len();
+            profiles.retain(|p| p.folder_name != old_folder);
+            if profiles.len() == old_len {
+                return Err(Error::ProfileNotFound(
+                    "Profile not found in index.".to_string(),
+                ));
+            }
+            let mut final_name = profiles
+                .iter()
+                .find(|p| p.folder_name == new_folder)
+                .map(|p| p.profile_name.clone())
+                .unwrap_or_else(|| new_folder.clone());
+            if let Some(old_name) = clean_old_name {
+                let name_taken_by_other = profiles
+                    .iter()
+                    .any(|p| p.folder_name != new_folder && p.profile_name == old_name);
+                if !name_taken_by_other
+                    && let Some(new_entry) =
+                        profiles.iter_mut().find(|p| p.folder_name == new_folder)
+                {
+                    new_entry.profile_name = old_name.clone();
+                    final_name = old_name;
+                }
+            }
+            let updated_index = serde_json::to_string_pretty(&profiles)?;
+            FileStorage::new(self.base_storage_path.clone())
+                .write_atomic(PROFILES_INDEX_FILE, updated_index.as_bytes())?;
+            Ok(final_name)
+        })?;
+
+        Self::remove_profile_directory(&old_dir, old_wallet_lock)?;
+        Ok(final_name)
     }
 
     /// Renames a local profile display name in `profiles.json` without changing its
@@ -1912,9 +2044,7 @@ impl AppService {
         let auth = AuthMethod::Password(password);
 
         // Decrypt only `profile.enc` to verify credentials and obtain the identity ID (#5).
-        storage
-            .load_profile_user_id(&auth)
-            .map_err(|e| Error::Crypto(format!("Password verification failed: {}", e)))
+        storage.load_profile_user_id(&auth).map_err(Into::into)
     }
 
     /// Loads the event history of the wallet (BFF query).
@@ -1975,11 +2105,16 @@ impl AppService {
     /// inside a single undo-journaled transaction and seal update.
     pub fn update_public_profile_with_companions(
         &mut self,
-        profile: PublicProfile,
+        mut profile: PublicProfile,
         companion_blobs: Vec<(String, Vec<u8>)>,
         password: Option<&str>,
     ) -> Result<(), AppFacadeError> {
+        profile.gender = profile
+            .gender
+            .map(|g| g.trim().to_string())
+            .filter(|g| !g.is_empty());
         profile.validate_geo().map_err(crate::Error::Validation)?;
+        profile.validate_gender().map_err(crate::Error::Validation)?;
         self.require_access_mode(AccessMode::Full, password)?;
         self.with_transactional_mut(password, |temp_wallet, _, _, _| {
             temp_wallet.profile.first_name = profile.first_name;
@@ -2012,12 +2147,17 @@ impl AppService {
     /// encrypted blobs inside a single undo-journaled transaction and seal update.
     pub fn update_profile_with_coordinates_and_companions(
         &mut self,
-        profile: PublicProfile,
+        mut profile: PublicProfile,
         coordinates: Option<String>,
         companion_blobs: Vec<(String, Vec<u8>)>,
         password: Option<&str>,
     ) -> Result<(), AppFacadeError> {
+        profile.gender = profile
+            .gender
+            .map(|g| g.trim().to_string())
+            .filter(|g| !g.is_empty());
         profile.validate_geo().map_err(crate::Error::Validation)?;
+        profile.validate_gender().map_err(crate::Error::Validation)?;
         self.require_access_mode(AccessMode::Full, password)?;
         self.with_transactional_mut(password, |temp_wallet, _, _, _| {
             temp_wallet.profile.first_name = profile.first_name;
@@ -2264,8 +2404,11 @@ mod tests {
             .login_with_secondary(&folder, "sec-pin-wrong", true, device_id)
             .expect_err("wrong secondary credential must fail closed");
         assert!(
-            matches!(&err, Error::Crypto(msg) if msg.contains("Secondary login failed")),
-            "Expected Secondary login failed Crypto error, got: {err:?}"
+            matches!(
+                &err,
+                Error::Storage(crate::StorageError::AuthenticationFailed)
+            ),
+            "Expected typed AuthenticationFailed storage error, got: {err:?}"
         );
         assert!(matches!(app.state, AppState::Locked));
     }
@@ -2618,5 +2761,118 @@ mod tests {
             disk_witness_count, 1,
             "M1: non-sealed witness_proofs on disk must NOT be modified when lifecycle tx aborts before commit"
         );
+    }
+
+    #[test]
+    fn replace_profile_with_active_replaces_same_identity_and_adopts_display_name() {
+        let dir = tempdir().unwrap();
+        let old_pw = "pw-replace-old";
+        let new_pw = "pw-replace-new";
+        let (mut old_app, _) =
+            setup_service_with_profile(dir.path(), &ACTORS.alice, "Alice Original", old_pw);
+        let old_folder = old_app.active_profile_folder_name().unwrap();
+        let backup = old_app
+            .create_differential_backup(
+                None,
+                crate::models::backup::BackupProtection::MnemonicOnly,
+                Some(old_pw),
+            )
+            .unwrap();
+        drop(old_app);
+
+        // Restore into a second folder for the same identity with a different local password.
+        let mut new_app = AppService::new(dir.path()).unwrap();
+        let outcome = new_app
+            .restore_backup(
+                &backup.encrypted_manifest_bytes,
+                &backup.put_blobs,
+                crate::models::backup::BackupRestoreCredentials::Mnemonic {
+                    phrase: &ACTORS.alice.mnemonic,
+                    passphrase: None,
+                    language: crate::MnemonicLanguage::English,
+                },
+                new_pw,
+                "device-replace-test".to_string(),
+            )
+            .unwrap();
+        let new_folder = outcome.folder_name;
+        assert_ne!(old_folder, new_folder);
+        assert!(dir.path().join(&old_folder).exists());
+
+        let adopted_name = new_app.replace_profile_with_active(&old_folder).unwrap();
+        assert_eq!(adopted_name, "Alice Original");
+        assert!(
+            !dir.path().join(&old_folder).exists(),
+            "old folder must be deleted from disk"
+        );
+        assert!(
+            dir.path().join(&new_folder).exists(),
+            "new folder must remain intact"
+        );
+        let profiles = new_app.list_profiles().unwrap();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].folder_name, new_folder);
+        assert_eq!(profiles[0].profile_name, "Alice Original");
+    }
+
+    #[test]
+    fn replace_profile_with_active_rejects_foreign_profile_even_without_metadata() {
+        let dir = tempdir().unwrap();
+        let alice_pw = "pw-alice";
+        let bob_pw = "pw-bob";
+        let (alice_app, _) =
+            setup_service_with_profile(dir.path(), &ACTORS.alice, "Alice Primary", alice_pw);
+
+        let (bob_app, _) =
+            setup_service_with_profile(dir.path(), &ACTORS.bob, "Bob Foreign", bob_pw);
+        let bob_folder = bob_app.active_profile_folder_name().unwrap();
+        drop(bob_app);
+
+        // Remove plaintext metadata so only cryptographic seal / integrity protects Bob's folder.
+        let meta_path = dir.path().join(&bob_folder).join("profile_metadata.json");
+        if meta_path.exists() {
+            fs::remove_file(&meta_path).unwrap();
+        }
+
+        let err = alice_app
+            .replace_profile_with_active(&bob_folder)
+            .expect_err("foreign profile folder must be rejected");
+        assert!(
+            matches!(err, Error::ValidationFailed(_)),
+            "expected ValidationFailed, got {err:?}"
+        );
+        assert!(
+            dir.path().join(&bob_folder).exists(),
+            "foreign folder must not be deleted"
+        );
+        let profiles = alice_app.list_profiles().unwrap();
+        assert!(
+            profiles.iter().any(|p| p.folder_name == bob_folder),
+            "foreign profile must remain in profiles.json"
+        );
+    }
+
+    #[test]
+    fn f19_conservative_cleanup_now_utc_clamps_to_seal_and_blocks_drift() {
+        let dir = tempdir().unwrap();
+        let pw = "pw-f19";
+        let t0 = crate::services::utils::now_utc();
+        let (mut app, folder) = setup_service_with_profile(dir.path(), &ACTORS.alice, "F19", pw);
+        let seal_ts = app.with_wallet(|w| w.last_seal_timestamp).unwrap().unwrap();
+        let cleanup_dt = app
+            .conservative_cleanup_now_utc()
+            .expect("unlocked clean wallet must yield conservative cleanup utc");
+        assert!(cleanup_dt >= seal_ts.min(t0));
+
+        app.with_transactional_mut(Some(pw), |w, _, _, _| {
+            w.clock_drift_detected = true;
+            crate::app_service::TransactionOutcome::Commit(())
+        })
+        .unwrap();
+        assert!(
+            app.conservative_cleanup_now_utc().is_none(),
+            "F19: clock drift must suppress conservative_cleanup_now_utc"
+        );
+        let _ = folder;
     }
 }

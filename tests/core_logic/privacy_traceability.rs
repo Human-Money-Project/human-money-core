@@ -235,6 +235,7 @@ mod tests {
             use_privacy_mode: Some(false),
             wot_sync_json: None,
             contact_card_json: None,
+            allow_known_offender_recipient: false,
         };
         let bundle = alice_wallet
             .execute_multi_transfer_and_bundle(&alice.identity, &standards, request, None)
@@ -262,6 +263,7 @@ mod tests {
             use_privacy_mode: Some(false),
             wot_sync_json: None,
             contact_card_json: None,
+            allow_known_offender_recipient: false,
         };
         bob_wallet
             .execute_multi_transfer_and_bundle(&bob.identity, &standards, request, None)
@@ -321,6 +323,7 @@ mod tests {
             use_privacy_mode: Some(true),
             wot_sync_json: None,
             contact_card_json: None,
+            allow_known_offender_recipient: false,
         };
         let bundle = alice_wallet
             .execute_multi_transfer_and_bundle(&alice.identity, &standards, request, None)
@@ -347,6 +350,7 @@ mod tests {
             use_privacy_mode: Some(true),
             wot_sync_json: None,
             contact_card_json: None,
+            allow_known_offender_recipient: false,
         };
         let bundle = bob_wallet
             .execute_multi_transfer_and_bundle(&bob.identity, &standards, request, None)
@@ -417,6 +421,7 @@ mod tests {
             use_privacy_mode: Some(true), // <<--- TOGGLE PRIVACY ON
             wot_sync_json: None,
             contact_card_json: None,
+            allow_known_offender_recipient: false,
         };
 
         let bundle = alice_wallet
@@ -491,6 +496,7 @@ mod tests {
             use_privacy_mode: Some(true),
             wot_sync_json: None,
             contact_card_json: None,
+            allow_known_offender_recipient: false,
         };
 
         let result = alice_wallet.execute_multi_transfer_and_bundle(

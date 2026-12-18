@@ -28,7 +28,7 @@ fn test_voucher_archiving_on_full_spend() {
 
     // Create Alice's archive in the temporary directory.
     let temp_dir = tempdir().unwrap();
-    let archive = FileVoucherArchive::new_secure(temp_dir.path(), "audit-test-pw");
+    let archive = FileVoucherArchive::with_key(temp_dir.path(), [0x42u8; 32]);
     // Use the predefined standard signed at runtime.
     let (standard, standard_hash) = (&REGULAR_TEST_STANDARD.0, &REGULAR_TEST_STANDARD.1);
 
@@ -85,6 +85,7 @@ fn test_voucher_archiving_on_full_spend() {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
 
     let mut standards = std::collections::HashMap::new();
@@ -114,12 +115,13 @@ fn test_voucher_archiving_on_full_spend() {
     // 3. VERIFICATION
     // Check if the archive system created the correct file in the correct subdirectory.
     let last_tx = transferred_voucher_state.transactions.last().unwrap();
-    let expected_file_path = temp_dir
-        .path()
-        .join(&voucher_id)
-        .join(format!("{}.json", &last_tx.t_id));
+    let expected_file_path = archive.test_obfuscated_record_path(&voucher_id, &last_tx.t_id);
 
     assert!(expected_file_path.exists(), "Archive file was not created.");
+    assert!(
+        !temp_dir.path().join(&voucher_id).exists(),
+        "B6: cleartext voucher_id archive directory must not exist on disk"
+    );
 
     // Load the archived voucher through the archive API. The record on disk is
     // encrypted at rest, so raw disk access can no longer yield the plaintext

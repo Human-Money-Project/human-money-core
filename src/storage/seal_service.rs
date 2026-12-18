@@ -18,7 +18,6 @@ use chrono::{DateTime, Duration, SecondsFormat, Utc};
 
 const IMMEDIATE_SEAL_ADVANCE_SECS: i64 = 3600; // 1 hour
 const SEAL_ADVANCE_CONFIRM_SOAK_SECS: i64 = 86_400; // 24 hours
-const SEAL_ADVANCE_CONFIRM_MAX_LAG_DAYS: i64 = 90;
 
 /// Stateless service for cryptographic wallet seals.
 pub struct SealService;
@@ -93,14 +92,13 @@ fn advance_monotonic_seal_timestamp(
     }
 
     // Moderate forward jump (`1h < delta <= 5y`): require a second commit >= 24h later
-    // (within 90d of the first observation) before advancing `seal.payload.timestamp`.
+    // before advancing `seal.payload.timestamp` (no arbitrary max lag expiry, `A11`).
     let soak_min = Duration::seconds(SEAL_ADVANCE_CONFIRM_SOAK_SECS);
-    let soak_max = Duration::days(SEAL_ADVANCE_CONFIRM_MAX_LAG_DAYS);
     if let Some(pending_str) = pending_clock_advance
         && let Ok(pending_utc) = parse_rfc3339_utc(pending_str)
         && pending_utc > prev_utc
     {
-        if now >= pending_utc + soak_min && now <= pending_utc + soak_max {
+        if now >= pending_utc + soak_min {
             return Ok((format_utc(now), None, false));
         }
         if now >= pending_utc && now < pending_utc + soak_min {
@@ -175,8 +173,7 @@ struct SealedL2ProfileState<'a> {
     l2_anchor_nonces: &'a std::collections::BTreeMap<String, String>,
     l2_genesis_tickets: &'a std::collections::BTreeMap<String, Vec<humoco_proto::GenesisTicket>>,
     l2_root_mig_sigs: &'a std::collections::BTreeMap<String, String>,
-    l2_quorum_certificates:
-        &'a std::collections::BTreeMap<String, Vec<humoco_proto::QuorumCertificate>>,
+    l2_lock_receipts: &'a std::collections::BTreeMap<String, Vec<humoco_proto::LockReceipt>>,
     l2_finalized_hops: &'a std::collections::BTreeMap<
         String,
         std::collections::BTreeMap<String, crate::models::profile::FinalizedHopEntry>,
@@ -222,7 +219,7 @@ impl SealService {
             l2_anchor_nonces: &profile.l2_anchor_nonces,
             l2_genesis_tickets: &profile.l2_genesis_tickets,
             l2_root_mig_sigs: &profile.l2_root_mig_sigs,
-            l2_quorum_certificates: &profile.l2_quorum_certificates,
+            l2_lock_receipts: &profile.l2_lock_receipts,
             l2_finalized_hops: &profile.l2_finalized_hops,
         };
         let canonical = to_canonical_json(&view)?;

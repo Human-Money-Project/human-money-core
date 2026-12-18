@@ -111,7 +111,6 @@ fn audit_00_wildcard_19_unbounded_foreign_ingress_must_be_bounded() {
             &trap.sigma_z_x,
             &trap.sigma_z_h,
             encrypted_ts,
-            0,
             None,
             "",
             false,
@@ -129,9 +128,8 @@ fn audit_00_wildcard_19_unbounded_foreign_ingress_must_be_bounded() {
             sender_ephemeral_pub: eph_b58,
             deletable_at: "2099-01-01T00:00:00Z".to_string(),
             encrypted_timestamp: encrypted_ts,
-            layer2_voucher_id: TRAP_NONE_PLACEHOLDER.to_string(),
+            voucher_hop_binding: TRAP_NONE_PLACEHOLDER.to_string(),
             privacy_guard_hash: String::new(),
-            created_at_ms: 0,
             non_redeemable_test_voucher: false,
         };
         blob.entry(ds_tag).or_default().push(fp);
@@ -576,8 +574,11 @@ fn w23_build_signed_sibling(
         ..Default::default()
     };
     let enc_ts = encrypt_transaction_timestamp(&sib_tx).expect("encrypt_transaction_timestamp");
-    let created_at_ms = human_money_core::services::utils::parse_timestamp_ms(sibling_t_time)
-        .unwrap_or(1_700_000_000_000);
+    let hop_binding = if l2_voucher_id == TRAP_NONE_PLACEHOLDER || l2_voucher_id.is_empty() {
+        TRAP_NONE_PLACEHOLDER.to_string()
+    } else {
+        human_money_core::services::l2_gateway::calculate_voucher_hop_binding(l2_voucher_id, ds_tag)
+    };
     let e_pt = eph_sk.public_point().unwrap();
     let c_pt = eph_sk.commitment_point().unwrap();
     let h_blind = eph_sk.blinding_scalar().unwrap();
@@ -587,7 +588,7 @@ fn w23_build_signed_sibling(
         trap_manager::generate_sst_v5_proof(owner_sk, &h_blind, &e_pt, &c_pt, ds_tag, &t_id, "")
             .unwrap();
     let digest = calculate_l2_payload_hash_raw(
-        l2_voucher_id,
+        &hop_binding,
         ds_tag,
         &[seed; 32],
         &eph_pub_bytes,
@@ -597,7 +598,6 @@ fn w23_build_signed_sibling(
         &trap.sigma_z_x,
         &trap.sigma_z_h,
         enc_ts,
-        created_at_ms,
         None,
         "",
         false,
@@ -605,9 +605,8 @@ fn w23_build_signed_sibling(
     let fp = TransactionFingerprint {
         ds_tag: ds_tag.to_string(),
         t_id,
-        layer2_voucher_id: l2_voucher_id.to_string(),
+        voucher_hop_binding: hop_binding,
         encrypted_timestamp: enc_ts,
-        created_at_ms,
         deletable_at: "2099-01-01T00:00:00Z".to_string(),
         layer2_signature: bs58::encode(eph_sk.sign(&digest).to_bytes()).into_string(),
         sender_ephemeral_pub: eph_b58,
@@ -684,6 +683,7 @@ fn w23_run_sibling_scenario(
             use_privacy_mode: None,
             wot_sync_json: None,
             contact_card_json: None,
+            allow_known_offender_recipient: false,
         };
         w.execute_multi_transfer_and_bundle(&alice_id, &defs, req, None)
             .expect("send bundle")
@@ -839,6 +839,7 @@ fn audit_00_wildcard_24_future_locked_tip_must_not_grief_recipient() {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
 
     // 1. Positive baseline (no bypass): normal current-time voucher transfers cleanly.

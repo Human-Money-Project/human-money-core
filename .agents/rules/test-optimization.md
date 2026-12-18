@@ -32,8 +32,8 @@ To save time, machine resources, and context tokens, follow these strict rules r
 - Run the full test suite (`cargo nextest run --status-level fail`) only once when the task is complete, or when preparing for a commit/release.
 
 ## 5. Diff-Scoped Mutation Verification (Security & Logic Fixes)
-- When `cargo-mutants` is installed, verify security/logic diffs against test-slop using diff-scoped mutation testing instead of whole-repo runs:
+- When `cargo-mutants` is installed, verify security/logic diffs against test-slop using single-job targeted `--in-place` mutation testing instead of whole-repo runs or `/tmp` diff files (see `../.agents/skills/review/SKILL.md` Phase 2.B for checksum backup & 2-way triage):
   ```bash
-  git diff HEAD > /tmp/changes.diff && cargo mutants --in-diff /tmp/changes.diff --offline && rm -f /tmp/changes.diff
+  chrt -i 0 ionice -c 3 cargo mutants --in-place --baseline skip --profile mutants --file <src> --re "<fn>" --timeout 20 -- --test <bin> <test>
   ```
-- Never run full-repository `cargo mutants` during normal feature/bugfix tasks unless explicitly requested.
+- Never run full-repository or parallel (`-j 2+`) `cargo mutants` during normal feature/bugfix tasks unless explicitly requested.

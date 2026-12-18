@@ -461,7 +461,7 @@ fn audit_4_non_canonical_scalar_is_rejected_instead_of_misattributing() {
             sigma_c: trap.sigma_c.clone(),
             sigma_z_x: trap.sigma_z_x.clone(),
             sigma_z_h: trap.sigma_z_h.clone(),
-            layer2_voucher_id: "none".to_string(),
+            voucher_hop_binding: "none".to_string(),
             ..Default::default()
         };
         human_money_core::test_utils::sign_fingerprint_with_key(&mut f, &eph_key);
@@ -574,6 +574,7 @@ fn audit_5_forged_proof_import_is_rejected_and_victim_stays_active() {
     fake_loser.t_time = "2026-01-01T00:00:00Z".to_string();
 
     let forged_proof = ProofOfDoubleSpend {
+        schema_version: human_money_core::models::conflict::CURRENT_PROOF_SCHEMA_VERSION,
         fingerprints: Vec::new(),
         relay_evidence: None,
         proof_id: "FORGED_PROOF_ID".to_string(),

@@ -8,7 +8,7 @@ use human_money_core::error::{Error, ValidationError, VoucherCoreError};
 use human_money_core::models::conflict::{ConflictRole, ProofOrigin, ProofStoreEntry, TrustStatus};
 use human_money_core::models::layer2_api::{
     AnchorManifest, LockEntry, LockReceipt, LockReceiptKind, ObservedSlotState,
-    ReceiveGreenCheckout, ReceiveL2Evidence, VoucherReconciliationResult,
+    VoucherReconciliationResult,
 };
 use human_money_core::models::profile::{FinalizedHopEntry, PublicProfile, TransactionBundle};
 use human_money_core::models::secure_container::{ContainerConfig, PayloadType, SecureContainer};
@@ -28,9 +28,6 @@ use human_money_core::services::l2_gateway::{
     self, build_hop_lock_entry, derive_challenge_tag_bytes, merge_verified_voucher_l2_sidecars,
     sign_root_mig_auth,
 };
-use human_money_core::services::l2_rotation::{
-    assemble_migrated_manifest, build_creator_rotation_proposal, cosign_proposal_as_cosigner,
-};
 use human_money_core::services::utils::{current_unix_timestamp_ms, to_canonical_json};
 use human_money_core::test_utils::{
     self, ACTORS, REGULAR_TEST_STANDARD, REGULAR_TEST_STANDARD_TOML,
@@ -40,11 +37,7 @@ use human_money_core::test_utils::{
 use human_money_core::wallet::instance::{VoucherInstance, VoucherStatus};
 use human_money_core::wallet::types::{MultiTransferRequest, SourceTransfer};
 use humoco_proto::causal::CausalOutputProof;
-use humoco_proto::{
-    AnchorAuthority, CommitteeSignature, ImportAck, MigrationCert, MigrationProposal, NominatedBy,
-    ProposalInitiator, QuorumCertificate, derive_bucket, derive_slot, encode_quarter,
-    rotation::compute_import_union_state_hash,
-};
+use humoco_proto::{derive_bucket, derive_slot, encode_quarter};
 use std::collections::{BTreeMap, HashMap};
 use tempfile::TempDir;
 
@@ -131,8 +124,8 @@ fn forward_voucher_with_secrets(
 fn make_3_server_manifest_with_cosigners(
     seed: u8,
     creator_mig_pub: [u8; 32],
-    cosigner_pubs: Vec<[u8; 32]>,
-    threshold: u8,
+    _cosigner_pubs: Vec<[u8; 32]>,
+    _threshold: u8,
     retain_q: u16,
 ) -> (AnchorManifest, [SigningKey; 3], [u8; 32]) {
     let keys = [
@@ -140,50 +133,19 @@ fn make_3_server_manifest_with_cosigners(
         SigningKey::from_bytes(&[seed + 1; 32]),
         SigningKey::from_bytes(&[seed + 2; 32]),
     ];
-    let nobs = match cosigner_pubs.len() {
-        0 => [
-            NominatedBy::Creator,
-            NominatedBy::Creator,
-            NominatedBy::Creator,
-        ],
-        1 => [
-            NominatedBy::Creator,
-            NominatedBy::Cosigner(0),
-            NominatedBy::Cosigner(0),
-        ],
-        _ => [
-            NominatedBy::Creator,
-            NominatedBy::Cosigner(0),
-            NominatedBy::Cosigner(1),
-        ],
-    };
-    let servers = keys
-        .iter()
-        .zip(nobs)
-        .enumerate()
-        .map(|(i, (sk, nom))| {
-            signed_server_entry(
-                format!("https://s{seed}-{i}.example/sync.php"),
-                format!("https://s{seed}-{i}.example/locks"),
-                sk,
-                sk.verifying_key().to_bytes(),
-                nom,
-            )
-        })
-        .collect();
+    let server = signed_server_entry(
+        format!("https://s{seed}-0.example/sync.php"),
+        format!("https://s{seed}-0.example/locks"),
+        &keys[0],
+        keys[0].verifying_key().to_bytes(),
+    );
     let manifest = AnchorManifest {
-        revision: 1,
-        threshold,
-        servers,
-        authority: AnchorAuthority {
-            creator_mig_pub,
-            cosigner_mig_pubs: cosigner_pubs,
-        },
-        migration_chain: vec![],
+        server,
+        creator_root_pub: creator_mig_pub,
         issued_at_ms: 1_760_000_000_000 + u64::from(seed),
         retain_until_quarter: retain_q,
     };
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let anchor_id = manifest.anchor_id().unwrap();
     (manifest, keys, anchor_id)
 }
 
@@ -193,7 +155,7 @@ fn sign_receipt(
     kind: LockReceiptKind,
     anchor_id: &[u8; 32],
     retain_q: u16,
-    rev: u64,
+    _rev: u64,
     slot: [u8; 32],
     child_lock: [u8; 32],
     entry_hash: [u8; 32],
@@ -208,7 +170,6 @@ fn sign_receipt(
         child_lock,
         entry_hash,
         retain_until_quarter: retain_q,
-        manifest_revision: rev,
         write_seq: 1,
         bucket_head: [0x44; 32],
         recipient_nonce: nonce,
@@ -238,7 +199,7 @@ fn seal_handcrafted_bundle(
         anchor_manifests: BTreeMap::new(),
         genesis_tickets: vec![],
         root_mig_sigs: BTreeMap::new(),
-        quorum_certificates: vec![],
+        lock_receipts: vec![],
         sender_profile_name: None,
         wot_sync_json: None,
         contact_card_json: None,
@@ -1112,234 +1073,6 @@ fn b_09_override_purges_witness_allows_repeat_offender_and_caps_sybils() {
 }
 
 #[test]
-fn b_10a_multi_cosigner_incremental_cosign_succeeds_before_unanimity() {
-    let cmig = SigningKey::from_bytes(&[41u8; 32]);
-    let g0 = SigningKey::from_bytes(&[42u8; 32]);
-    let g1 = SigningKey::from_bytes(&[43u8; 32]);
-    let new_g0_srv_sk = SigningKey::from_bytes(&[44u8; 32]);
-    let new_g1_srv_sk = SigningKey::from_bytes(&[45u8; 32]);
-    let q = encode_quarter(2035, 4).unwrap();
-    let (rev1, keys, anchor_id) = make_3_server_manifest_with_cosigners(
-        40,
-        cmig.verifying_key().to_bytes(),
-        vec![g0.verifying_key().to_bytes(), g1.verifying_key().to_bytes()],
-        2,
-        q,
-    );
-    let s1_keep = rev1.servers[0].clone();
-    let s2_new = signed_server_entry(
-        "https://s2-new.example/sync.php",
-        "https://s2-new.example/locks",
-        &new_g0_srv_sk,
-        new_g0_srv_sk.verifying_key().to_bytes(),
-        NominatedBy::Cosigner(0),
-    );
-    let s3_new = signed_server_entry(
-        "https://s3-new.example/sync.php",
-        "https://s3-new.example/locks",
-        &new_g1_srv_sk,
-        new_g1_srv_sk.verifying_key().to_bytes(),
-        NominatedBy::Cosigner(1),
-    );
-    let mut draft = MigrationProposal {
-        anchor_id,
-        from_rev: 1,
-        to_rev: 2,
-        new_threshold: 2,
-        new_servers: vec![s1_keep, s2_new, s3_new],
-        retain_until_quarter: q,
-        proposed_at: 1_760_000_500,
-        initiator: ProposalInitiator::Creator,
-        proposer_sig: [0; 64],
-        cosigner_cosigs: vec![],
-    };
-    let dig = draft.core_digest().unwrap();
-    draft.proposer_sig = cmig.sign(&dig).to_bytes();
-
-    // Incremental co-sign #1 (only cosigner 0 signed so far; cosigner 1 has NOT signed yet).
-    cosign_proposal_as_cosigner(&mut draft, &rev1, 0, &g0).expect(
-        "#10a: incremental first co-sign on 2-cosigner draft MUST succeed before unanimity",
-    );
-    assert_eq!(draft.cosigner_cosigs.len(), 1);
-    cosign_proposal_as_cosigner(&mut draft, &rev1, 1, &g1)
-        .expect("#10a: second co-sign completes unanimity");
-    assert_eq!(draft.cosigner_cosigs.len(), 2);
-    assert!(draft.verify_against_manifest(&anchor_id, &rev1).is_ok());
-    let _ = keys;
-}
-
-fn rotate_manifest_rev2(
-    anchor_id: [u8; 32],
-    rev1: &AnchorManifest,
-    keys: &[SigningKey; 3],
-    cmig: &SigningKey,
-    gmig: &SigningKey,
-    new_threshold: u8,
-) -> AnchorManifest {
-    let mut prop = build_creator_rotation_proposal(
-        anchor_id,
-        rev1,
-        2,
-        vec![
-            rev1.servers[0].clone(),
-            rev1.servers[1].clone(),
-            rev1.servers[2].clone(),
-        ],
-        1_760_000_200,
-        cmig,
-    )
-    .unwrap();
-    if new_threshold != rev1.threshold {
-        prop.new_threshold = new_threshold;
-        let dig = prop.core_digest().unwrap();
-        prop.proposer_sig = cmig.sign(&dig).to_bytes();
-    }
-    cosign_proposal_as_cosigner(&mut prop, rev1, 0, gmig).unwrap();
-    let prop_hash = prop.core_digest().unwrap();
-    let ish = compute_import_union_state_hash(&anchor_id, 2, None, &BTreeMap::new()).unwrap();
-    let acks: Vec<ImportAck> = keys
-        .iter()
-        .map(|sk| {
-            let mut a = ImportAck {
-                anchor_id,
-                proposal_hash: prop_hash,
-                to_rev: 2,
-                imported_state_hash: ish,
-                retain_until_quarter: rev1.retain_until_quarter,
-                lock_pub: sk.verifying_key().to_bytes(),
-                acked_at: 1_760_000_201,
-                sig: [0; 64],
-            };
-            a.sig = sk.sign(&a.digest()).to_bytes();
-            a
-        })
-        .collect();
-    let commit_sigs: Vec<CommitteeSignature> = keys[..usize::from(rev1.threshold)]
-        .iter()
-        .map(|sk| CommitteeSignature {
-            lock_pub: sk.verifying_key().to_bytes(),
-            committed_at: 1_760_000_202,
-            sig: sk
-                .sign(&MigrationCert::commit_digest(
-                    &anchor_id, &prop_hash, 2, &ish,
-                ))
-                .to_bytes(),
-        })
-        .collect();
-    assemble_migrated_manifest(rev1, &anchor_id, prop, ish, acks, commit_sigs)
-        .unwrap()
-        .0
-}
-
-#[test]
-fn b_11_receive_bundle_merges_bundle_manifest_before_green_receipt_eval() {
-    let dir = TempDir::new().unwrap();
-    let alice = &ACTORS.alice.identity;
-    let bob = &ACTORS.bob.identity;
-    let (mut bob_app, _) = setup_service_with_profile(dir.path(), &ACTORS.bob, "Bob", "pw");
-    let bob_app_did = bob_app
-        .with_wallet(|w| w.get_user_id().to_string())
-        .unwrap();
-    let stds = freetaler_standards();
-    let (v0, rev1, keys, anchor_id, mut causal_map, rms) = setup_anchored_init_for_hop0(60);
-    let hk = derive_holder_key(&v0, &alice.signing_key);
-    let (v1, _) = Voucher::create_transaction(
-        &v0,
-        &REGULAR_TEST_STANDARD.0,
-        &alice.user_id,
-        &alice.signing_key,
-        &hk,
-        &bob_app_did,
-        "50.00",
-        Some(false),
-    )
-    .unwrap();
-    let p1 = create_output_proof(&v1, &hk).unwrap();
-    causal_map.insert(v1.transactions[1].t_id.clone(), p1);
-    let cmig = SigningKey::from_bytes(&[90u8; 32]);
-    let gmig = SigningKey::from_bytes(&[100u8; 32]);
-    let rev2 = rotate_manifest_rev2(anchor_id, &rev1, &keys, &cmig, &gmig, rev1.threshold);
-
-    let manifests = BTreeMap::from([(hex::encode(anchor_id), rev2)]);
-    let (bundle_bytes, _) = create_and_encrypt_bundle_with_sync_locks(
-        alice,
-        vec![v1.clone()],
-        &bob_app_did,
-        None,
-        vec![],
-        vec![],
-        None,
-        causal_map.clone(),
-        manifests,
-        vec![],
-        BTreeMap::from([(v1.transactions[0].t_id.clone(), hex::encode(rms))]),
-        vec![],
-        None,
-        None,
-    )
-    .unwrap();
-
-    let nonce = [0x33; 32];
-    let slot0 = derive_slot(
-        &anchor_id,
-        &derive_challenge_tag_bytes(&v1.transactions[0]).unwrap(),
-    );
-    let c0 = decode_bs58_fixed::<32>(&v1.transactions[0].t_id, "c0").unwrap();
-    let eh0 = l2_gateway::compute_expected_hop_lock(&v1, 0, &causal_map, Some(rms)).unwrap();
-    let r_stale_1 = sign_receipt(
-        &keys[1],
-        LockReceiptKind::FirstWrite,
-        &anchor_id,
-        rev1.retain_until_quarter,
-        1,
-        slot0,
-        c0,
-        eh0.expected_entry_hash,
-        nonce,
-    );
-    let r_stale_2 = sign_receipt(
-        &keys[2],
-        LockReceiptKind::FirstWrite,
-        &anchor_id,
-        rev1.retain_until_quarter,
-        1,
-        slot0,
-        c0,
-        eh0.expected_entry_hash,
-        nonce,
-    );
-    let gc = ReceiveGreenCheckout {
-        voucher_init_t_id: &v1.transactions[0].t_id,
-        voucher_tip_t_id: &v1.transactions[1].t_id,
-        manifest: &rev1,
-        expected_recipient_nonce: &nonce,
-        receipts: &[r_stale_1, r_stale_2],
-        base_trusted_servers: &[],
-        independently_pinned_creator_keys: &[],
-        trusted_guarantor_ids: &[],
-        extra_excluded_pubs: &[],
-    };
-    let ev = ReceiveL2Evidence {
-        green_checkouts: &[gc],
-        ..Default::default()
-    };
-
-    let err = bob_app
-        .receive_bundle_with_companions(&bundle_bytes, &stds, None, Some("pw"), false, Some(&ev), |_, _| Ok(Vec::new()))
-        .expect_err("#11: stale Rev-1 green checkout MUST fail once bundle's Rev-2 manifest is merged first");
-    assert!(
-        matches!(err, Error::Validation(ValidationError::InvalidL2Proof)),
-        "expected InvalidL2Proof, got {err:?}"
-    );
-    assert!(
-        bob_app
-            .with_wallet(|w| w.profile.l2_finalized_hops.is_empty())
-            .unwrap()
-    );
-    let _ = bob;
-}
-
-#[test]
 fn b_12_receive_bundle_rejects_detached_signature_with_invalid_payload_type() {
     let dir = TempDir::new().unwrap();
     let alice = &ACTORS.alice.identity;
@@ -1415,23 +1148,9 @@ fn b_14_unsigned_fake_receipt_no_false_equivocation() {
         eh0.expected_entry_hash,
         [0x55; 32],
     );
-    let r_valid_2 = sign_receipt(
-        &keys[1],
-        LockReceiptKind::FirstWrite,
-        &anchor_id,
-        manifest.retain_until_quarter,
-        1,
-        slot0,
-        c0,
-        eh0.expected_entry_hash,
-        [0x55; 32],
-    );
     let mut r_fake_1 = r_valid_1.clone();
     r_fake_1.child_lock = [0xAA; 32];
     r_fake_1.sig = [0; 64];
-    let mut r_fake_2 = r_valid_2.clone();
-    r_fake_2.child_lock = [0xAA; 32];
-    r_fake_2.sig = [0; 64];
 
     let bundle = TransactionBundle {
         schema_version: 1,
@@ -1448,26 +1167,15 @@ fn b_14_unsigned_fake_receipt_no_false_equivocation() {
         anchor_manifests: BTreeMap::from([(hex::encode(anchor_id), manifest.clone())]),
         genesis_tickets: vec![],
         root_mig_sigs: BTreeMap::from([(v1.transactions[0].t_id.clone(), hex::encode(rms))]),
-        quorum_certificates: vec![
-            QuorumCertificate {
-                slot: slot0,
-                child_lock: c0,
-                receipts: vec![r_valid_1, r_valid_2],
-            },
-            QuorumCertificate {
-                slot: slot0,
-                child_lock: [0xAA; 32],
-                receipts: vec![r_fake_1, r_fake_2],
-            },
-        ],
+        lock_receipts: vec![r_valid_1, r_fake_1],
         sender_profile_name: None,
         wot_sync_json: None,
         contact_card_json: None,
     };
     let sidecars = merge_verified_voucher_l2_sidecars(&v1, &anchor_id, &manifest, &bundle, None);
     assert!(
-        !sidecars.dual_qc_conflict_detected,
-        "#14: unsigned fake receipt in sidecars must NOT trigger false Dual-QC abort"
+        !sidecars.equivocation_detected,
+        "#14: unsigned fake receipt in sidecars must NOT trigger false equivocation abort"
     );
 }
 
@@ -1489,7 +1197,7 @@ fn b_15a_single_byzantine_batch_receipt_does_not_rollback_honest_quorum() {
         2,
         retain_q,
     );
-    let tickets: Vec<humoco_proto::GenesisTicket> = keys
+    let tickets: Vec<humoco_proto::GenesisTicket> = keys[..1]
         .iter()
         .map(|sk| {
             let mut t = humoco_proto::GenesisTicket {
@@ -1556,37 +1264,25 @@ fn b_15a_single_byzantine_batch_receipt_does_not_rollback_honest_quorum() {
     .unwrap();
     let intent = app.pending_l2_send_intent(&lid).unwrap();
     let target = intent.entries.last().unwrap();
-    let t_eh = target.entry_hash().unwrap();
+    let _t_eh = target.entry_hash().unwrap();
     let send_nonce = [0x66; 32];
-    let mut batch = Vec::new();
-    let mut r_bad_sig = sign_receipt(
-        &keys[0],
+    let mut r_fake_other_key = sign_receipt(
+        &keys[1],
         LockReceiptKind::FirstWrite,
         &anchor_id,
         manifest.retain_until_quarter,
         1,
         target.slot,
-        target.child_lock,
-        t_eh,
+        [0xAA; 32],
+        [0xBB; 32],
         send_nonce,
     );
-    r_bad_sig.sig[0] ^= 0xFF;
-    batch.push(r_bad_sig);
+    r_fake_other_key.sig[0] ^= 0xFF;
+    let mut batch = vec![r_fake_other_key];
     for entry in &intent.entries {
         let eh = entry.entry_hash().unwrap();
         batch.push(sign_receipt(
-            &keys[1],
-            LockReceiptKind::FirstWrite,
-            &anchor_id,
-            manifest.retain_until_quarter,
-            1,
-            entry.slot,
-            entry.child_lock,
-            eh,
-            send_nonce,
-        ));
-        batch.push(sign_receipt(
-            &keys[2],
+            &keys[0],
             LockReceiptKind::FirstWrite,
             &anchor_id,
             manifest.retain_until_quarter,
@@ -1627,123 +1323,15 @@ fn b_15a_single_byzantine_batch_receipt_does_not_rollback_honest_quorum() {
     let updated_intent = app.pending_l2_send_intent(&lid).unwrap();
     assert_eq!(
         updated_intent.collected_receipts.len(),
-        intent.entries.len() * 2,
-        "#15a: honest receipts from keys[1] and keys[2] must be persisted while forged keys[0] is dropped"
+        intent.entries.len(),
+        "#15a: honest receipts from keys[0] must be persisted while forged non-anchor receipt is dropped"
     );
-    let bad_pub = keys[0].verifying_key().to_bytes();
+    let bad_pub = keys[1].verifying_key().to_bytes();
     assert!(
         updated_intent
             .collected_receipts
             .iter()
             .all(|r| r.lock_pub != bad_pub)
-    );
-}
-
-#[test]
-fn b_15b_reconciliation_merges_local_newer_manifest_before_empty_unlock() {
-    let bob = &ACTORS.bob.identity;
-    let (v0, rev1, keys, _, _, _) = setup_anchored_init_for_hop0(80);
-    let cmig = SigningKey::from_bytes(&[110u8; 32]);
-    let rev1_1srv = AnchorManifest {
-        revision: 1,
-        threshold: 1,
-        servers: vec![rev1.servers[0].clone()],
-        authority: AnchorAuthority {
-            creator_mig_pub: cmig.verifying_key().to_bytes(),
-            cosigner_mig_pubs: vec![],
-        },
-        migration_chain: vec![],
-        issued_at_ms: rev1.issued_at_ms,
-        retain_until_quarter: rev1.retain_until_quarter,
-    };
-    let aid_thr1 = rev1_1srv.rev1_anchor_id().unwrap();
-    let ish = compute_import_union_state_hash(&aid_thr1, 2, None, &BTreeMap::new()).unwrap();
-    let mut prop2 = build_creator_rotation_proposal(
-        aid_thr1,
-        &rev1_1srv,
-        2,
-        vec![
-            rev1.servers[0].clone(),
-            signed_server_entry(
-                "https://s80-1b.example/sync.php",
-                "https://s80-1b.example/locks",
-                &keys[1],
-                keys[1].verifying_key().to_bytes(),
-                NominatedBy::Creator,
-            ),
-            signed_server_entry(
-                "https://s80-2b.example/sync.php",
-                "https://s80-2b.example/locks",
-                &keys[2],
-                keys[2].verifying_key().to_bytes(),
-                NominatedBy::Creator,
-            ),
-        ],
-        1_760_000_200,
-        &cmig,
-    )
-    .unwrap();
-    prop2.new_threshold = 2;
-    prop2.proposer_sig = cmig.sign(&prop2.core_digest().unwrap()).to_bytes();
-    let ph2 = prop2.core_digest().unwrap();
-    let acks2: Vec<ImportAck> = keys
-        .iter()
-        .map(|sk| {
-            let mut a = ImportAck {
-                anchor_id: aid_thr1,
-                proposal_hash: ph2,
-                to_rev: 2,
-                imported_state_hash: ish,
-                retain_until_quarter: rev1_1srv.retain_until_quarter,
-                lock_pub: sk.verifying_key().to_bytes(),
-                acked_at: 1_760_000_201,
-                sig: [0; 64],
-            };
-            a.sig = sk.sign(&a.digest()).to_bytes();
-            a
-        })
-        .collect();
-    let c2 = CommitteeSignature {
-        lock_pub: keys[0].verifying_key().to_bytes(),
-        committed_at: 1_760_000_202,
-        sig: keys[0]
-            .sign(&MigrationCert::commit_digest(&aid_thr1, &ph2, 2, &ish))
-            .to_bytes(),
-    };
-    let (rev2_thr2, _) =
-        assemble_migrated_manifest(&rev1_1srv, &aid_thr1, prop2, ish, acks2, vec![c2]).unwrap();
-
-    let mut w = setup_in_memory_wallet(bob);
-    let mut v_thr = v0;
-    v_thr.layer2_anchor = Some(aid_thr1);
-    w.profile
-        .l2_anchor_manifests
-        .insert(hex::encode(aid_thr1), rev2_thr2);
-    w.voucher_store.vouchers.insert(
-        "lid_15b".into(),
-        VoucherInstance {
-            voucher: v_thr,
-            status: VoucherStatus::Active,
-            local_instance_id: "lid_15b".into(),
-        },
-    );
-    let res_15b = w
-        .reconcile_voucher_hop_entry(
-            bob,
-            "lid_15b",
-            0,
-            ObservedSlotState::ConfirmedEmpty {
-                responded_404: 1,
-                total_servers: 1,
-                threshold: 1,
-            },
-            Some(&rev1_1srv),
-            0,
-        )
-        .unwrap();
-    assert!(
-        matches!(res_15b, VoucherReconciliationResult::Inconclusive { .. }),
-        "#15b: stale passed rev1 must not bypass local rev2 threshold=2, got {res_15b:?}"
     );
 }
 
@@ -2138,7 +1726,8 @@ fn b_18c_self_healing_quarantine_stamps_conflict_tx_id() {
         })
         .unwrap();
     assert!(
-        matches!(healed_status, VoucherStatus::Quarantined { conflict_tx_id: Some(ref tid), .. } if tid == &expected_own_spend_tid),
-        "W8-#11a: self-healing quarantine must stamp conflict_tx_id = Some(fp.t_id) (outgoing tip spend), got {healed_status:?}"
+        matches!(healed_status, VoucherStatus::Archived),
+        "A10: honest stale own-spend self-healing must transition directly to Archived, got {healed_status:?}"
     );
+    let _ = expected_own_spend_tid;
 }

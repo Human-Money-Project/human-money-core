@@ -126,6 +126,7 @@ fn sa04_01_receive_bundle_must_not_panic_on_amount_sum_overflow() {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
 
     let bundle_result = attacker_wallet
@@ -465,13 +466,14 @@ fn sa04_03_aborted_multi_transfer_must_leave_archive_untouched() {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
 
     let mut definitions = HashMap::new();
     definitions.insert(standard.immutable.identity.uuid.clone(), standard.clone());
 
     let archive_dir = tempfile::tempdir().expect("tempdir creation failed");
-    let archive = FileVoucherArchive::new_secure(archive_dir.path(), "audit-test-pw");
+    let archive = FileVoucherArchive::with_key(archive_dir.path(), [0x42u8; 32]);
 
     let result = sender_wallet.execute_multi_transfer_and_bundle(
         &sender_identity,
@@ -587,6 +589,7 @@ fn sa04_04_failed_multi_voucher_receive_must_not_partially_commit() {
                 use_privacy_mode: None,
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -606,6 +609,7 @@ fn sa04_04_failed_multi_voucher_receive_must_not_partially_commit() {
                 use_privacy_mode: None,
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -716,6 +720,7 @@ fn c5_bundle_processor_rejects_mixed_standards_on_egress_and_ingress() {
                     use_privacy_mode: None,
                     wot_sync_json: None,
                     contact_card_json: None,
+                    allow_known_offender_recipient: false,
                 },
                 None,
             )
@@ -740,6 +745,7 @@ fn c5_bundle_processor_rejects_mixed_standards_on_egress_and_ingress() {
                     use_privacy_mode: None,
                     wot_sync_json: None,
                     contact_card_json: None,
+                    allow_known_offender_recipient: false,
                 },
                 None,
             )
@@ -1124,6 +1130,7 @@ fn sa04_06_forged_bundle_and_foreign_container_signatures_must_fail_end_to_end()
                 use_privacy_mode: None,
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -1182,20 +1189,25 @@ fn sa04_06_forged_bundle_and_foreign_container_signatures_must_fail_end_to_end()
         ),
     }
 
-    // --- PART B: foreign ENVELOPE signature over authentic content (kills
-    //     the verify_container_signature -> Ok(()) survivor mutant). ---
-    // Mallory re-wraps Alice's AUTHENTIC bundle payload in her own freshly
-    // encrypted container. Integrity ID and decryption hold; only the
-    // envelope signature check (verified against the CLAIMED sender from the
-    // decrypted bundle, i.e. Alice) can reject the foreign wrapper.
+    // --- PART B: A2 outer envelope invariance + non-empty outer sig injection rejected. ---
+    // Under A2, `TransactionBundle` seals an empty outer `container.signature` so relays see zero
+    // sender identity metadata; any non-empty outer `container.signature` MUST be rejected.
     let attack_bytes = {
-        let attack_container = SecureContainer::seal(
+        let mut attack_container = SecureContainer::seal(
             &mallory,
             &ContainerConfig::TargetDid(bob.user_id.clone(), PrivacyMode::TrialDecryption),
             &authentic_payload,
             PayloadType::TransactionBundle,
         )
         .expect("attacker container creation failed");
+        assert!(
+            attack_container.signature.is_empty(),
+            "A2: TransactionBundle seal must leave outer envelope signature empty"
+        );
+        attack_container.signature = bs58::encode([0x55u8; 64]).into_string();
+        attack_container.i = String::new();
+        attack_container.i =
+            get_hash(to_canonical_json(&attack_container).expect("canonicalize container"));
         serde_json::to_vec(&attack_container).expect("serialize container")
     };
 
@@ -1203,9 +1215,8 @@ fn sa04_06_forged_bundle_and_foreign_container_signatures_must_fail_end_to_end()
     match outcome_b {
         Err(VoucherCoreError::Validation(ValidationError::InvalidContainerSignature)) => {}
         other => panic!(
-            "HMSEC-SA04-06 VIOLATION (part B): a container whose envelope \
-             signature was produced by a THIRD PARTY (mallory) but whose \
-             decrypted bundle claims alice as sender must be rejected with \
+            "HMSEC-SA04-06 VIOLATION (part B): a TransactionBundle container carrying a \
+             non-empty outer envelope signature must be rejected with \
              InvalidContainerSignature. Got: {:?}",
             other.map(|_| "Ok(bundle)")
         ),
@@ -1288,6 +1299,7 @@ fn sa04_07_storage_formatting_is_exact_within_validated_precision_domain() {
                 use_privacy_mode: None,
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -1412,6 +1424,7 @@ fn spend_single_full(
                 use_privacy_mode: None,
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -1901,7 +1914,6 @@ fn sa04_10_make_foreign_fp(
         &trap.sigma_z_x,
         &trap.sigma_z_h,
         encrypted_timestamp,
-        0,
         None,
         "",
         false,
@@ -1919,9 +1931,8 @@ fn sa04_10_make_foreign_fp(
         sender_ephemeral_pub: bs58::encode(eph_pub).into_string(),
         deletable_at: "2099-01-01T00:00:00Z".to_string(),
         encrypted_timestamp,
-        layer2_voucher_id: TRAP_NONE_PLACEHOLDER.to_string(),
+        voucher_hop_binding: TRAP_NONE_PLACEHOLDER.to_string(),
         privacy_guard_hash: String::new(),
-        created_at_ms: 0,
         non_redeemable_test_voucher: false,
     }
 }
@@ -2005,6 +2016,7 @@ fn setup_sa04_10_victim_with_active_freetaler(
                 use_privacy_mode: None,
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             &standards_map,
             None,

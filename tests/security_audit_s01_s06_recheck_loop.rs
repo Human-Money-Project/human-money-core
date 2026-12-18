@@ -14,7 +14,6 @@ use human_money_core::models::conflict::{
 use human_money_core::models::l2_intent::IntentTerminalResolution;
 use human_money_core::models::layer2_api::{
     AnchorManifest, GenesisTicket, LockReceipt, LockReceiptKind, ObservedSlotState,
-    QuorumCertificate,
 };
 use human_money_core::models::profile::{PublicProfile, TransactionBundleHeader};
 use human_money_core::models::seal::SyncStatus;
@@ -51,7 +50,7 @@ use human_money_core::wallet::types::{MultiTransferRequest, SourceTransfer};
 use human_money_core::{
     Error, MnemonicLanguage, NewVoucherData, StorageError, UserIdentity, VoucherCoreError, Wallet,
 };
-use humoco_proto::{AnchorAuthority, NominatedBy, derive_bucket, derive_slot, encode_quarter};
+use humoco_proto::{derive_bucket, derive_slot, encode_quarter};
 use std::collections::{BTreeMap, HashMap};
 use tempfile::tempdir;
 
@@ -316,7 +315,7 @@ fn setup_anchored_alice(
     let (mut alice, _) = setup_service_with_profile(dir, &ACTORS.alice, "Alice", pw);
     let anchor_nonce = b"recheck-anchor-nonce";
     let seed =
-        humoco_proto::derive_anchor_mig_seed(&ACTORS.alice.signing_key.to_bytes(), anchor_nonce)
+        humoco_proto::derive_anchor_root_seed(&ACTORS.alice.signing_key.to_bytes(), anchor_nonce)
             .unwrap();
     let creator_mig_pub = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
     let server_keys = [
@@ -324,44 +323,21 @@ fn setup_anchored_alice(
         SigningKey::from_bytes(&[22; 32]),
         SigningKey::from_bytes(&[23; 32]),
     ];
-    let g_mig_sk = SigningKey::from_bytes(&[88; 32]);
+    let _g_mig_sk = SigningKey::from_bytes(&[88; 32]);
     let retain_q = encode_quarter(2035, 4).unwrap();
     let manifest = AnchorManifest {
-        revision: 1,
-        threshold: 2,
-        servers: vec![
-            human_money_core::test_utils::signed_server_entry(
-                "https://s1.example/sync.php",
-                "https://s1.example/locks",
-                &server_keys[0],
-                server_keys[0].verifying_key().to_bytes(),
-                NominatedBy::Creator,
-            ),
-            human_money_core::test_utils::signed_server_entry(
-                "https://s2.example/sync.php",
-                "https://s2.example/locks",
-                &server_keys[1],
-                server_keys[1].verifying_key().to_bytes(),
-                NominatedBy::Cosigner(0),
-            ),
-            human_money_core::test_utils::signed_server_entry(
-                "https://s3.example/sync.php",
-                "https://s3.example/locks",
-                &server_keys[2],
-                server_keys[2].verifying_key().to_bytes(),
-                NominatedBy::Cosigner(0),
-            ),
-        ],
-        authority: AnchorAuthority {
-            creator_mig_pub,
-            cosigner_mig_pubs: vec![g_mig_sk.verifying_key().to_bytes()],
-        },
-        migration_chain: vec![],
+        server: human_money_core::test_utils::signed_server_entry(
+            "https://s1.example/sync.php",
+            "https://s1.example/locks",
+            &server_keys[0],
+            server_keys[0].verifying_key().to_bytes(),
+        ),
+        creator_root_pub: creator_mig_pub,
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: retain_q,
     };
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
-    let tickets: Vec<GenesisTicket> = server_keys
+    let anchor_id = manifest.anchor_id().unwrap();
+    let tickets: Vec<GenesisTicket> = server_keys[..1]
         .iter()
         .map(|sk| {
             let mut t = GenesisTicket {
@@ -673,7 +649,6 @@ fn make_conflict_receipt(
         child_lock: competing_entry.child_lock,
         entry_hash: competing_entry.entry_hash().unwrap(),
         retain_until_quarter: manifest.retain_until_quarter,
-        manifest_revision: manifest.revision,
         write_seq: 1,
         bucket_head,
         recipient_nonce: nonce,
@@ -702,7 +677,7 @@ fn s01_r2_genesis_competing_entry_builds_valid_fingerprint() {
     let mut init_outputs = BTreeMap::new();
     init_outputs.insert(voucher.transactions[0].t_id.clone(), ip);
 
-    let seed = humoco_proto::derive_anchor_mig_seed(
+    let seed = humoco_proto::derive_anchor_root_seed(
         &ACTORS.alice.signing_key.to_bytes(),
         b"recheck-anchor-nonce",
     )
@@ -734,7 +709,7 @@ fn s01_r2_genesis_competing_entry_builds_valid_fingerprint() {
         &gen_ds,
         &gen_entry,
         &voucher,
-        Some(&manifest.authority.creator_mig_pub),
+        Some(&manifest.creator_root_pub),
         0,
     );
     assert!(
@@ -749,9 +724,6 @@ fn s01_r2_genesis_competing_entry_builds_valid_fingerprint() {
     // #7a invariant: depth == 0 LockEntry with child_lock != ds_tag MUST be rejected fail-closed!
     let forged_child = [0xAB; 32];
     let del_str = voucher.transactions[0].deletable_at.as_deref().unwrap();
-    let created_ms =
-        human_money_core::services::utils::parse_timestamp_ms(&voucher.transactions[0].t_time)
-            .unwrap();
     let del_ms = human_money_core::services::utils::parse_timestamp_ms(del_str).unwrap();
     let payload_hash = l2_gateway::calculate_l2_payload_hash_raw(
         "none",
@@ -764,7 +736,6 @@ fn s01_r2_genesis_competing_entry_builds_valid_fingerprint() {
         "none",
         "none",
         123,
-        created_ms,
         Some(del_str),
         "",
         voucher.non_redeemable_test_voucher,
@@ -773,7 +744,7 @@ fn s01_r2_genesis_competing_entry_builds_valid_fingerprint() {
     let pt = l2_gateway::HopPlaintextPayload {
         is_genesis: true,
         non_redeemable_test_voucher: voucher.non_redeemable_test_voucher,
-        l2_voucher_id: l2_gateway::extract_layer2_voucher_id_bytes(&voucher).unwrap(),
+        voucher_hop_binding: l2_gateway::extract_layer2_voucher_id_bytes(&voucher).unwrap(),
         commitment_c: [0u8; 32],
         trap_p: [0u8; 32],
         sigma_c: [0u8; 32],
@@ -781,7 +752,6 @@ fn s01_r2_genesis_competing_entry_builds_valid_fingerprint() {
         sigma_z_h: [0u8; 32],
         privacy_guard_hash: None,
         encrypted_timestamp: 123,
-        created_at_ms: created_ms,
         deletable_at_ms: Some(del_ms),
         layer2_signature: l2_sig,
     };
@@ -832,7 +802,7 @@ fn s01_r2_genesis_competing_entry_builds_valid_fingerprint() {
         &gen_ds,
         &forged_gen_entry,
         &voucher,
-        Some(&manifest.authority.creator_mig_pub),
+        Some(&manifest.creator_root_pub),
         0,
     );
     assert!(
@@ -874,7 +844,7 @@ fn s01_r2_hop1_competing_entry_builds_valid_fingerprint() {
         &hop1_ds,
         &competing_hop1,
         &v_bob,
-        Some(&manifest.authority.creator_mig_pub),
+        Some(&manifest.creator_root_pub),
         0,
     )
     .expect("valid competing depth == 1 entry must build verified ConflictFingerprint");
@@ -922,6 +892,7 @@ fn s01_r2_l2_upstream_conflict_proof_roundtrips_peer_import_and_preserves_local_
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             &standards,
             None,
@@ -950,6 +921,7 @@ fn s01_r2_l2_upstream_conflict_proof_roundtrips_peer_import_and_preserves_local_
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             &standards,
             None,
@@ -1054,6 +1026,7 @@ fn s01_r3_record_intent_server_receipts_quarantines_full_transfer_and_upstream_c
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             &standards,
             None,
@@ -1082,6 +1055,7 @@ fn s01_r3_record_intent_server_receipts_quarantines_full_transfer_and_upstream_c
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             &standards,
             None,
@@ -1325,6 +1299,8 @@ fn s01_r5_get_proof_id_for_voucher_prioritizes_tx_id_over_recipient_id() {
             weak_id.clone(),
             ProofStoreEntry {
                 proof: human_money_core::models::conflict::ProofOfDoubleSpend {
+                    schema_version:
+                        human_money_core::models::conflict::CURRENT_PROOF_SCHEMA_VERSION,
                     fingerprints: Vec::new(),
                     relay_evidence: None,
                     proof_id: weak_id,
@@ -1355,6 +1331,8 @@ fn s01_r5_get_proof_id_for_voucher_prioritizes_tx_id_over_recipient_id() {
             strong_id.clone(),
             ProofStoreEntry {
                 proof: human_money_core::models::conflict::ProofOfDoubleSpend {
+                    schema_version:
+                        human_money_core::models::conflict::CURRENT_PROOF_SCHEMA_VERSION,
                     fingerprints: Vec::new(),
                     relay_evidence: None,
                     proof_id: strong_id.clone(),
@@ -1474,9 +1452,8 @@ fn s01_r6_minor_parity_and_access_mode() {
         sigma_c: "sc".into(),
         sigma_z_x: "zx".into(),
         sigma_z_h: "zh".into(),
-        layer2_voucher_id: "v".into(),
+        voucher_hop_binding: "v".into(),
         privacy_guard_hash: String::new(),
-        created_at_ms: 1,
         non_redeemable_test_voucher: false,
     };
     let res = wallet.process_received_fingerprints(
@@ -1506,41 +1483,18 @@ fn build_committee_for_pass2(
     retain_q: u16,
 ) -> (AnchorManifest, Vec<GenesisTicket>, [u8; 32]) {
     let manifest = AnchorManifest {
-        revision: 1,
-        threshold: 2,
-        servers: vec![
-            human_money_core::test_utils::signed_server_entry(
-                "https://s1.example/sync.php",
-                "https://s1.example/locks",
-                &server_keys[0],
-                server_keys[0].verifying_key().to_bytes(),
-                NominatedBy::Creator,
-            ),
-            human_money_core::test_utils::signed_server_entry(
-                "https://s2.example/sync.php",
-                "https://s2.example/locks",
-                &server_keys[1],
-                server_keys[1].verifying_key().to_bytes(),
-                NominatedBy::Cosigner(0),
-            ),
-            human_money_core::test_utils::signed_server_entry(
-                "https://s3.example/sync.php",
-                "https://s3.example/locks",
-                &server_keys[2],
-                server_keys[2].verifying_key().to_bytes(),
-                NominatedBy::Cosigner(0),
-            ),
-        ],
-        authority: AnchorAuthority {
-            creator_mig_pub,
-            cosigner_mig_pubs: vec![SigningKey::from_bytes(&[99; 32]).verifying_key().to_bytes()],
-        },
-        migration_chain: vec![],
+        server: human_money_core::test_utils::signed_server_entry(
+            "https://s1.example/sync.php",
+            "https://s1.example/locks",
+            &server_keys[0],
+            server_keys[0].verifying_key().to_bytes(),
+        ),
+        creator_root_pub: creator_mig_pub,
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: retain_q,
     };
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
-    let tickets = server_keys
+    let anchor_id = manifest.anchor_id().unwrap();
+    let tickets = server_keys[..1]
         .iter()
         .map(|sk| {
             let mut ticket = GenesisTicket {
@@ -1617,7 +1571,7 @@ fn setup_anchored_alice_and_send_to_bob(
     alice_w
         .profile
         .l2_genesis_tickets
-        .insert(anchor_hex, vec![tickets[1].clone()]);
+        .insert(anchor_hex, vec![tickets[0].clone()]);
     alice_w
         .profile
         .l2_root_mig_sigs
@@ -1640,6 +1594,7 @@ fn setup_anchored_alice_and_send_to_bob(
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -1746,7 +1701,6 @@ fn s04_r1_bundle_l2_sidecar_staging_ticket_committee_check_and_non_destructive_m
         t
     };
     let t0_bound = sign_bound(&srv_keys[0]);
-    let t1_bound = sign_bound(&srv_keys[1]);
     let (bundle_with_rogue, _) = create_and_encrypt_bundle_with_sync_locks(
         &alice.identity,
         opened.vouchers,
@@ -1757,15 +1711,15 @@ fn s04_r1_bundle_l2_sidecar_staging_ticket_committee_check_and_non_destructive_m
         None,
         opened.causal_outputs,
         opened.anchor_manifests,
-        vec![t1_bound.clone(), rogue_ticket],
+        vec![rogue_ticket],
         opened.root_mig_sigs,
-        opened.quorum_certificates,
+        opened.lock_receipts,
         None,
         None,
     )
     .unwrap();
 
-    // (c) Pre-seed tickets[0]; receiving bundle carrying tickets[1] MUST preserve tickets[0] and reject rogue_ticket.
+    // (c) Pre-seed t0_bound; receiving bundle carrying rogue_ticket MUST preserve t0_bound and reject rogue_ticket.
     let mut bob_w = memory_wallet(bob);
     bob_w
         .profile
@@ -1782,16 +1736,13 @@ fn s04_r1_bundle_l2_sidecar_staging_ticket_committee_check_and_non_destructive_m
     let stored_tickets = &bob_w.profile.l2_genesis_tickets[&anchor_hex];
     assert!(
         !stored_tickets.iter().any(|t| t.lock_pub == rogue_pub),
-        "Non-committee GenesisTicket must never be admitted into l2_genesis_tickets"
+        "Non-server GenesisTicket must never be admitted into l2_genesis_tickets"
     );
     assert!(
         stored_tickets
             .iter()
-            .any(|t| t.lock_pub == t0_bound.lock_pub)
-            && stored_tickets
-                .iter()
-                .any(|t| t.lock_pub == t1_bound.lock_pub),
-        "Existing GenesisTickets must merge cleanly instead of being overwritten by a subset bundle"
+            .any(|t| t.lock_pub == t0_bound.lock_pub),
+        "Existing GenesisTicket must be preserved cleanly: {stored_tickets:?}"
     );
 }
 
@@ -1834,38 +1785,28 @@ fn s04_r2_outbound_bundle_filters_and_deduplicates_qcs_by_voucher_slots() {
     );
     let foreign_slot = [0xFE; 32];
     let child_lock = [0x12; 32];
-    let make_qc = |slot: [u8; 32]| {
-        let receipts = srv_keys[..2]
-            .iter()
-            .map(|sk| {
-                let lock_pub = sk.verifying_key().to_bytes();
-                let mut r = LockReceipt {
-                    kind: LockReceiptKind::FirstWrite,
-                    lock_pub,
-                    bucket: derive_bucket(&anchor_id, &lock_pub),
-                    slot,
-                    child_lock,
-                    entry_hash: [0x22; 32],
-                    retain_until_quarter: retain_q,
-                    manifest_revision: 1,
-                    write_seq: 1,
-                    bucket_head: [0x33; 32],
-                    recipient_nonce: [0x44; 32],
-                    sig: [0; 64],
-                };
-                r.sig = sk.sign(&r.digest()).to_bytes();
-                r
-            })
-            .collect();
-        QuorumCertificate {
+    let make_rcpt = |slot: [u8; 32]| {
+        let sk = &srv_keys[0];
+        let lock_pub = sk.verifying_key().to_bytes();
+        let mut r = LockReceipt {
+            kind: LockReceiptKind::FirstWrite,
+            lock_pub,
+            bucket: derive_bucket(&anchor_id, &lock_pub),
             slot,
             child_lock,
-            receipts,
-        }
+            entry_hash: [0x22; 32],
+            retain_until_quarter: retain_q,
+            write_seq: 1,
+            bucket_head: [0x33; 32],
+            recipient_nonce: [0x44; 32],
+            sig: [0; 64],
+        };
+        r.sig = sk.sign(&r.digest()).to_bytes();
+        r
     };
 
-    let qc_valid = make_qc(v1_slot);
-    let qc_foreign_branch = make_qc(foreign_slot);
+    let rcpt_valid = make_rcpt(v1_slot);
+    let rcpt_foreign_branch = make_rcpt(foreign_slot);
 
     let mut alice_w = memory_wallet(alice);
     alice_w
@@ -1876,9 +1817,9 @@ fn s04_r2_outbound_bundle_filters_and_deduplicates_qcs_by_voucher_slots() {
         .profile
         .l2_genesis_tickets
         .insert(anchor_hex, tickets);
-    alice_w.profile.l2_quorum_certificates.insert(
+    alice_w.profile.l2_lock_receipts.insert(
         v1_init.t_id.clone(),
-        vec![qc_valid.clone(), qc_valid, qc_foreign_branch],
+        vec![rcpt_valid.clone(), rcpt_valid, rcpt_foreign_branch],
     );
 
     let (bytes, _) = alice_w
@@ -1898,13 +1839,13 @@ fn s04_r2_outbound_bundle_filters_and_deduplicates_qcs_by_voucher_slots() {
         human_money_core::services::bundle_processor::open_and_verify_bundle(&bob.identity, &bytes)
             .unwrap();
     assert_eq!(
-        opened.quorum_certificates.len(),
+        opened.lock_receipts.len(),
         1,
-        "Outbound bundle must filter out non-matching branch slots and deduplicate QCs"
+        "Outbound bundle must filter out non-matching branch slots and deduplicate receipts"
     );
-    assert_eq!(opened.quorum_certificates[0].slot, v1_slot);
+    assert_eq!(opened.lock_receipts[0].slot, v1_slot);
 
-    // Offline N=0 voucher must never emit root_mig_sigs or quorum_certificates.
+    // Offline N=0 voucher must never emit root_mig_sigs or lock_receipts.
     let v0 = Voucher::create(
         &alice.identity,
         standard,
@@ -1927,8 +1868,8 @@ fn s04_r2_outbound_bundle_filters_and_deduplicates_qcs_by_voucher_slots() {
         .insert(v0_init_tid.clone(), hex::encode([0xAA; 64]));
     alice_w
         .profile
-        .l2_quorum_certificates
-        .insert(v0_init_tid, vec![make_qc(v1_slot)]);
+        .l2_lock_receipts
+        .insert(v0_init_tid, vec![make_rcpt(v1_slot)]);
     let (v0_bytes, _) = alice_w
         .create_and_encrypt_transaction_bundle_with_wot(
             &alice.identity,
@@ -1948,7 +1889,7 @@ fn s04_r2_outbound_bundle_filters_and_deduplicates_qcs_by_voucher_slots() {
     )
     .unwrap();
     assert!(opened_v0.root_mig_sigs.is_empty());
-    assert!(opened_v0.quorum_certificates.is_empty());
+    assert!(opened_v0.lock_receipts.is_empty());
 }
 
 #[test]
@@ -2111,6 +2052,7 @@ fn s04_r4_multi_transfer_canonical_recipient_and_deterministic_sig_attach() {
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -2149,6 +2091,7 @@ fn s04_r4_multi_transfer_canonical_recipient_and_deterministic_sig_attach() {
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -2175,6 +2118,7 @@ fn s04_r4_multi_transfer_canonical_recipient_and_deterministic_sig_attach() {
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -2295,6 +2239,7 @@ fn s05_r1_companion_blob_encrypted_size_and_snapshot_budget_enforced_pre_commit(
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             &standards,
             None,
@@ -2540,7 +2485,8 @@ mod open_points_and_removals {
     use human_money_core::error::AppError;
     use human_money_core::models::layer2_api::VoucherReconciliationResult;
     use human_money_core::models::voucher::{
-        CONSOLIDATION_ZONE_THRESHOLD, MAX_PATH_DEPTH, Voucher,
+        CONSOLIDATION_ZONE_THRESHOLD, MAX_PATH_DEPTH, MAX_SPLITS_PER_PATH,
+        SPLIT_CONSOLIDATION_DEPTH_THRESHOLD, Voucher,
     };
     use human_money_core::models::voucher_standard_definition::PrivacyMode as StdPrivacyMode;
     use human_money_core::models::wallet_event::WalletEventType;
@@ -2592,6 +2538,7 @@ mod open_points_and_removals {
                     use_privacy_mode: Some(false),
                     wot_sync_json: None,
                     contact_card_json: None,
+                    allow_known_offender_recipient: false,
                 },
                 &standards,
                 None,
@@ -2693,6 +2640,7 @@ mod open_points_and_removals {
             .create_detached_signature_response_bundle(
                 &foreign_v,
                 "guarantor",
+                &human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML,
                 None,
                 None,
                 ContainerConfig::TargetDid(
@@ -2816,6 +2764,8 @@ mod open_points_and_removals {
         let mut missing_creator_v = created.clone();
         missing_creator_v.creator_profile.id = None;
         let bad_req = SigningRequestBundle {
+            schema_version:
+                human_money_core::models::signature::CURRENT_SIGNING_REQUEST_SCHEMA_VERSION,
             voucher: missing_creator_v,
             anchor_manifest: None,
             anchor_delegations_json: None,
@@ -2906,7 +2856,9 @@ mod open_points_and_removals {
     fn op_chain_limits_128_256_cel_and_draft_standard_invariants() {
         human_money_core::set_signature_bypass(false);
 
-        assert_eq!(CONSOLIDATION_ZONE_THRESHOLD, 128);
+        assert_eq!(CONSOLIDATION_ZONE_THRESHOLD, 32);
+        assert_eq!(SPLIT_CONSOLIDATION_DEPTH_THRESHOLD, 128);
+        assert_eq!(MAX_SPLITS_PER_PATH, 6);
         assert_eq!(MAX_PATH_DEPTH, 256);
 
         let full_txs: Vec<serde_json::Value> = (0..=MAX_PATH_DEPTH)
@@ -2981,11 +2933,19 @@ mod open_points_and_removals {
     fn op_qc_bundle_scaling_and_public_partial_guarantor_claim() {
         human_money_core::set_signature_bypass(false);
 
-        // P2-OP-02: QC bundle scaling per voucher (1 voucher max 257 QCs; 2 vouchers allow 300 <= 514)
-        let dummy_qc = QuorumCertificate {
+        // P2-OP-02: LockReceipt bundle scaling per voucher (1 voucher max 257 receipts; 2 vouchers allow 300 <= 514)
+        let dummy_rcpt = LockReceipt {
+            kind: LockReceiptKind::FirstWrite,
+            lock_pub: [0u8; 32],
+            bucket: [0u8; 32],
             slot: [1u8; 32],
             child_lock: [2u8; 32],
-            receipts: Vec::new(),
+            entry_hash: [3u8; 32],
+            retain_until_quarter: 0,
+            write_seq: 1,
+            bucket_head: [4u8; 32],
+            recipient_nonce: [5u8; 32],
+            sig: [0u8; 64],
         };
         let err_qc = create_and_encrypt_bundle_with_sync_locks(
             &ACTORS.alice.identity,
@@ -2999,11 +2959,11 @@ mod open_points_and_removals {
             BTreeMap::new(),
             Vec::new(),
             BTreeMap::new(),
-            vec![dummy_qc.clone(); MAX_PATH_DEPTH + 2],
+            vec![dummy_rcpt.clone(); MAX_PATH_DEPTH + 2],
             None,
             None,
         )
-        .expect_err("1 voucher carrying > 257 QCs must be rejected");
+        .expect_err("1 voucher carrying > 257 receipts must be rejected");
         assert!(matches!(
             err_qc,
             VoucherCoreError::Validation(ValidationError::InvalidL2Proof)
@@ -3028,7 +2988,7 @@ mod open_points_and_removals {
             BTreeMap::new(),
             Vec::new(),
             BTreeMap::new(),
-            vec![dummy_qc; 300],
+            vec![dummy_rcpt; 300],
             None,
             None,
         );
@@ -3267,11 +3227,7 @@ mod open_points_and_removals {
         assert!(matches!(
             alice.reconcile_voucher_state(
                 "missing",
-                ObservedSlotState::ConfirmedEmpty {
-                    responded_404: 0,
-                    total_servers: 1,
-                    threshold: 1,
-                },
+                ObservedSlotState::ConfirmedEmpty,
                 None,
                 0,
                 Some("wrong-secret"),
@@ -3282,11 +3238,7 @@ mod open_points_and_removals {
             alice.reconcile_voucher_hop_entry(
                 "missing",
                 0,
-                ObservedSlotState::ConfirmedEmpty {
-                    responded_404: 0,
-                    total_servers: 1,
-                    threshold: 1,
-                },
+                ObservedSlotState::ConfirmedEmpty,
                 None,
                 0,
                 Some("wrong-secret"),
@@ -3348,22 +3300,16 @@ mod open_points_and_removals {
         let mismatch_res = alice
             .reconcile_voucher_state(
                 &local_id,
-                ObservedSlotState::ConfirmedEmpty {
-                    responded_404: 2,
-                    total_servers: 2,
-                    threshold: 2,
-                },
+                ObservedSlotState::ConfirmedEmpty,
                 None,
                 0,
                 Some(pw),
             )
             .unwrap();
-        assert!(
-            matches!(
-                mismatch_res,
-                VoucherReconciliationResult::Inconclusive { .. }
-            ),
-            "P2-OP-06(3): ConfirmedEmpty (2,2) must be rejected as Inconclusive against N=3,Q=2 AnchorManifest, got {mismatch_res:?}"
+        assert_eq!(
+            mismatch_res,
+            VoucherReconciliationResult::UnspentSafe,
+            "ConfirmedEmpty on unspent N=1 anchored voucher must report UnspentSafe, got {mismatch_res:?}"
         );
 
         let seal_before = FileStorage::new(dir.path().join("a").join(&prof_a.folder_name))
@@ -3468,7 +3414,7 @@ mod open_points_and_removals {
         assert!(
             matches!(
                 login_res,
-                Err(Error::Crypto(ref m)) if m.contains("Authentication failed")
+                Err(Error::Storage(StorageError::AuthenticationFailed))
             ),
             "P2-OP-06(2): Failed password recovery must not leave new password active, got {login_res:?}"
         );

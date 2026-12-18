@@ -110,13 +110,16 @@ impl Wallet {
             )?
             .with_timezone(&chrono::Utc);
             let now_utc = crate::services::utils::now_utc();
-            if last_dt > now_utc {
+            let drift_cutoff =
+                now_utc + chrono::Duration::seconds(crate::wallet::MAX_BACKWARD_NTP_DRIFT_SECS);
+            if last_dt > drift_cutoff {
                 let diff = last_dt.signed_duration_since(now_utc);
+                let total_secs = diff.num_seconds().max(1);
                 let wait_duration = format!(
                     "{}h {}m {}s",
-                    diff.num_hours(),
-                    diff.num_minutes() % 60,
-                    diff.num_seconds() % 60
+                    total_secs / 3600,
+                    (total_secs % 3600) / 60,
+                    total_secs % 60
                 );
                 return Err(VoucherCoreError::VoucherLockedUntil {
                     until: last_tx.t_time.clone(),

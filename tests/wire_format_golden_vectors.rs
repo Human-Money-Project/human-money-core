@@ -17,11 +17,11 @@ use human_money_core::test_utils::{ACTORS, REGULAR_TEST_STANDARD};
 use human_money_core::{ValidationError, Voucher, VoucherCoreError};
 use serde_json::json;
 
-const FROZEN_VOUCHER_V1_JSON: &str = r#"{"schema_version":1,"voucher_standard":{"name":"RegularTaler","uuid":"REGULAR-TEST-V1","standard_definition_hash":"2s3oesLciBERpziuibkaZZw6WR3wBkBPKDB3YC3B1GKy"},"voucher_id":"DoHuL42E1Pe7BcLYWBHVmiYF2kUSotVMqrw86gebphXe","voucher_nonce":"PRXvnrhXJjDudJUzNx9WWc","creation_date":"2026-12-04T22:57:01.156368Z","valid_until":"2031-12-04T22:57:01.156368Z","non_redeemable_test_voucher":false,"layer2_anchor":null,"nominal_value":{"unit":"Taler","amount":"25.00","abbreviation":"Taler"},"creator":{"id":"did:key:z6MkfMmYqupbmVvxSJaKrXgfj4WhVgwNHk63zSaMaMYgZ3LH"},"transactions":[{"t_id":"9JEQH9K6jXwU1iakhoQYLi6DHeTsbakDsGktV1RstRL8","t_type":"init","t_time":"2026-12-04T22:57:01.156368Z","prev_hash":"CR1oetR9zAq2v9debannPC9TYfRJs5dBWoLRuo7L1Z2X","receiver_ephemeral_pub_hash":"FMc41bxePBaNJ9MdqfpS1HQ4jK2UWArk2BKYuzoBJ8Qc","receiver_commitment_hash":"2Sft5dPtcoZezr5LeUBQzwcdSvsUuSsLSFFQoKTfEemU","sender_id":"did:key:z6MkfMmYqupbmVvxSJaKrXgfj4WhVgwNHk63zSaMaMYgZ3LH","sender_identity_signature":"3Ydz1kEA9ZxzkCg58JdE8XvSsoecxc1oFgXkKfuu4U8drpUjzffpjiE6sbXotPA2xJ8HgXZQZsjGBWVv3eEqeyXn","recipient_id":"did:key:z6MkfMmYqupbmVvxSJaKrXgfj4WhVgwNHk63zSaMaMYgZ3LH","amount":"25.00","sender_ephemeral_pub":"CYYr4QJWBWWU8PGy9KPDUrciXoX5qsvNyK51rh5fH55X","genesis_blinding_scalar":"GkUKFLXV4X3BdoV65dWpT7GNEKHc6U2Th78q6XkMfsDt","layer2_signature":"5RE3567ohn9rJxhoD7bkSpbUtuv4mMuePv8iNTDqZPs6wssdJ96TpGi4PhYHvXFvdB8jcny47CinPM3JZWNLdcNg","deletable_at":"2032-03-04T22:57:01.156368Z"}],"signatures":[{"voucher_id":"DoHuL42E1Pe7BcLYWBHVmiYF2kUSotVMqrw86gebphXe","signature_id":"4N6R3AuDogDxqCWfdyzMFQh3WoV6C2t6k91sYWpQ48NR","signer_id":"did:key:z6MkfMmYqupbmVvxSJaKrXgfj4WhVgwNHk63zSaMaMYgZ3LH","signature":"3rHNrEkupjV4E8JYNsr7khRH5SXtFbFDjmpbWXcscUT8sXbgLobzAKEG38rrGTqaot8Epx3sZ8BVHNpQz9E7VpmG","signature_time":"2026-12-04T22:57:01.156368Z","role":"creator"}]}"#;
+const FROZEN_VOUCHER_V1_JSON: &str = r#"{"schema_version":1,"voucher_standard":{"name":"RegularTaler","uuid":"REGULAR-TEST-V1","standard_definition_hash":"2s3oesLciBERpziuibkaZZw6WR3wBkBPKDB3YC3B1GKy"},"voucher_id":"aAtFxJywWSWn33CbtyCVzJWPw3yH6MftjHdLaN4y79u","voucher_nonce":"DXmAQXHWtmj2Q74Sp5CXBk","creation_date":"2026-12-17T19:26:41.608274Z","valid_until":"2031-12-17T19:26:41.608274Z","non_redeemable_test_voucher":false,"layer2_anchor":null,"nominal_value":{"unit":"Taler","amount":"25.00","abbreviation":"Taler"},"creator":{"id":"did:key:z6MkfMmYqupbmVvxSJaKrXgfj4WhVgwNHk63zSaMaMYgZ3LH"},"transactions":[{"t_id":"48umU8tfZf3SwKx83QsnDaJdKT8N4gVZTUrk4vBWSLvw","t_type":"init","t_time":"2026-12-17T19:26:41.608274Z","prev_hash":"6yEWd6ZTHRpYsE8CR1PA9KyQWL57v5dv4dQk96S54uT6","receiver_ephemeral_pub_hash":"AB5nNvCgSTQkbxxuV12oQuyr8ozuQwmLeepFTCBriSrX","receiver_commitment_hash":"EofHPab4e12iWzMR4Te1aU2KAFGoGfHhkwXtEsshaVRB","sender_id":"did:key:z6MkfMmYqupbmVvxSJaKrXgfj4WhVgwNHk63zSaMaMYgZ3LH","sender_identity_signature":"2pUH7TjHGNj44kuS6ppoLK3TpsvdRFmiLDn8bf5na6FYGqx6c8Pda72cdGQr11V8tx12UgNqhdyEV1LhTYyWeMSs","recipient_id":"did:key:z6MkfMmYqupbmVvxSJaKrXgfj4WhVgwNHk63zSaMaMYgZ3LH","amount":"25.00","sender_ephemeral_pub":"9WbCLA2ZzFAccWUT2Q6sRqovuzxw9G86in9cHsBDvgKL","genesis_blinding_scalar":"AhaMLeHdf1B4mhsshWaMwPKsgy1aDLFsGcKGoUvUpqnh","layer2_signature":"125bspATQK3WDxpuUXhNTwfSwxgBnCsLuAocCW4sKJw64JvHRMFHUPKaqgDWW7VM68zUhEyoEZwCpxUtxgoLHKyf","deletable_at":"2031-12-17T19:26:41.608274Z"}],"signatures":[{"voucher_id":"aAtFxJywWSWn33CbtyCVzJWPw3yH6MftjHdLaN4y79u","signature_id":"75eervJCgeDK6VVt6sS6Fd8rEfvXHmdpaBKjipvw3qMJ","signer_id":"did:key:z6MkfMmYqupbmVvxSJaKrXgfj4WhVgwNHk63zSaMaMYgZ3LH","signature":"3Ksf6cXyLkoSPT8s83TA1rFizWjWiXVxEZeLWaGBPMQJUXBcZDdLshGJM9m3Mr3RN1D7SfLwZJENtEEQJJgbe7d7","signature_time":"2026-12-17T19:26:41.608274Z","role":"creator"}]}"#;
 
-const FROZEN_BUNDLE_V1_JSON: &str = r#"{"schema_version":1,"bundle_id":"golden-bundle-v1","sender_id":"did:key:z6MkfMmYqupbmVvxSJaKrXgfj4WhVgwNHk63zSaMaMYgZ3LH","recipient_id":"did:key:z6MkvARmXmTXnwyJz9uXbzJjEVKVb9PegegGZMqiuQQCHzo2","vouchers":[{"schema_version":1,"voucher_standard":{"name":"RegularTaler","uuid":"REGULAR-TEST-V1","standard_definition_hash":"2s3oesLciBERpziuibkaZZw6WR3wBkBPKDB3YC3B1GKy"},"voucher_id":"DoHuL42E1Pe7BcLYWBHVmiYF2kUSotVMqrw86gebphXe","voucher_nonce":"PRXvnrhXJjDudJUzNx9WWc","creation_date":"2026-12-04T22:57:01.156368Z","valid_until":"2031-12-04T22:57:01.156368Z","non_redeemable_test_voucher":false,"layer2_anchor":null,"nominal_value":{"unit":"Taler","amount":"25.00","abbreviation":"Taler"},"creator":{"id":"did:key:z6MkfMmYqupbmVvxSJaKrXgfj4WhVgwNHk63zSaMaMYgZ3LH"},"transactions":[{"t_id":"9JEQH9K6jXwU1iakhoQYLi6DHeTsbakDsGktV1RstRL8","t_type":"init","t_time":"2026-12-04T22:57:01.156368Z","prev_hash":"CR1oetR9zAq2v9debannPC9TYfRJs5dBWoLRuo7L1Z2X","receiver_ephemeral_pub_hash":"FMc41bxePBaNJ9MdqfpS1HQ4jK2UWArk2BKYuzoBJ8Qc","receiver_commitment_hash":"2Sft5dPtcoZezr5LeUBQzwcdSvsUuSsLSFFQoKTfEemU","sender_id":"did:key:z6MkfMmYqupbmVvxSJaKrXgfj4WhVgwNHk63zSaMaMYgZ3LH","sender_identity_signature":"3Ydz1kEA9ZxzkCg58JdE8XvSsoecxc1oFgXkKfuu4U8drpUjzffpjiE6sbXotPA2xJ8HgXZQZsjGBWVv3eEqeyXn","recipient_id":"did:key:z6MkfMmYqupbmVvxSJaKrXgfj4WhVgwNHk63zSaMaMYgZ3LH","amount":"25.00","sender_ephemeral_pub":"CYYr4QJWBWWU8PGy9KPDUrciXoX5qsvNyK51rh5fH55X","genesis_blinding_scalar":"GkUKFLXV4X3BdoV65dWpT7GNEKHc6U2Th78q6XkMfsDt","layer2_signature":"5RE3567ohn9rJxhoD7bkSpbUtuv4mMuePv8iNTDqZPs6wssdJ96TpGi4PhYHvXFvdB8jcny47CinPM3JZWNLdcNg","deletable_at":"2032-03-04T22:57:01.156368Z"}],"signatures":[{"voucher_id":"DoHuL42E1Pe7BcLYWBHVmiYF2kUSotVMqrw86gebphXe","signature_id":"4N6R3AuDogDxqCWfdyzMFQh3WoV6C2t6k91sYWpQ48NR","signer_id":"did:key:z6MkfMmYqupbmVvxSJaKrXgfj4WhVgwNHk63zSaMaMYgZ3LH","signature":"3rHNrEkupjV4E8JYNsr7khRH5SXtFbFDjmpbWXcscUT8sXbgLobzAKEG38rrGTqaot8Epx3sZ8BVHNpQz9E7VpmG","signature_time":"2026-12-04T22:57:01.156368Z","role":"creator"}]}],"timestamp":"2026-11-28T00:00:00.000000Z","notes":null,"sender_signature":"","forwarded_fingerprints":[],"quarantine_pairs":[],"genesis_tickets":[],"quorum_certificates":[],"sender_profile_name":"Issuer"}"#;
+const FROZEN_BUNDLE_V1_JSON: &str = r#"{"schema_version":1,"bundle_id":"golden-bundle-v1","sender_id":"did:key:z6MkfMmYqupbmVvxSJaKrXgfj4WhVgwNHk63zSaMaMYgZ3LH","recipient_id":"did:key:z6MkvARmXmTXnwyJz9uXbzJjEVKVb9PegegGZMqiuQQCHzo2","vouchers":[{"schema_version":1,"voucher_standard":{"name":"RegularTaler","uuid":"REGULAR-TEST-V1","standard_definition_hash":"2s3oesLciBERpziuibkaZZw6WR3wBkBPKDB3YC3B1GKy"},"voucher_id":"aAtFxJywWSWn33CbtyCVzJWPw3yH6MftjHdLaN4y79u","voucher_nonce":"DXmAQXHWtmj2Q74Sp5CXBk","creation_date":"2026-12-17T19:26:41.608274Z","valid_until":"2031-12-17T19:26:41.608274Z","non_redeemable_test_voucher":false,"layer2_anchor":null,"nominal_value":{"unit":"Taler","amount":"25.00","abbreviation":"Taler"},"creator":{"id":"did:key:z6MkfMmYqupbmVvxSJaKrXgfj4WhVgwNHk63zSaMaMYgZ3LH"},"transactions":[{"t_id":"48umU8tfZf3SwKx83QsnDaJdKT8N4gVZTUrk4vBWSLvw","t_type":"init","t_time":"2026-12-17T19:26:41.608274Z","prev_hash":"6yEWd6ZTHRpYsE8CR1PA9KyQWL57v5dv4dQk96S54uT6","receiver_ephemeral_pub_hash":"AB5nNvCgSTQkbxxuV12oQuyr8ozuQwmLeepFTCBriSrX","receiver_commitment_hash":"EofHPab4e12iWzMR4Te1aU2KAFGoGfHhkwXtEsshaVRB","sender_id":"did:key:z6MkfMmYqupbmVvxSJaKrXgfj4WhVgwNHk63zSaMaMYgZ3LH","sender_identity_signature":"2pUH7TjHGNj44kuS6ppoLK3TpsvdRFmiLDn8bf5na6FYGqx6c8Pda72cdGQr11V8tx12UgNqhdyEV1LhTYyWeMSs","recipient_id":"did:key:z6MkfMmYqupbmVvxSJaKrXgfj4WhVgwNHk63zSaMaMYgZ3LH","amount":"25.00","sender_ephemeral_pub":"9WbCLA2ZzFAccWUT2Q6sRqovuzxw9G86in9cHsBDvgKL","genesis_blinding_scalar":"AhaMLeHdf1B4mhsshWaMwPKsgy1aDLFsGcKGoUvUpqnh","layer2_signature":"125bspATQK3WDxpuUXhNTwfSwxgBnCsLuAocCW4sKJw64JvHRMFHUPKaqgDWW7VM68zUhEyoEZwCpxUtxgoLHKyf","deletable_at":"2031-12-17T19:26:41.608274Z"}],"signatures":[{"voucher_id":"aAtFxJywWSWn33CbtyCVzJWPw3yH6MftjHdLaN4y79u","signature_id":"75eervJCgeDK6VVt6sS6Fd8rEfvXHmdpaBKjipvw3qMJ","signer_id":"did:key:z6MkfMmYqupbmVvxSJaKrXgfj4WhVgwNHk63zSaMaMYgZ3LH","signature":"3Ksf6cXyLkoSPT8s83TA1rFizWjWiXVxEZeLWaGBPMQJUXBcZDdLshGJM9m3Mr3RN1D7SfLwZJENtEEQJJgbe7d7","signature_time":"2026-12-17T19:26:41.608274Z","role":"creator"}]}],"timestamp":"2026-11-28T00:00:00.000000Z","notes":null,"sender_signature":"","forwarded_fingerprints":[],"quarantine_pairs":[],"genesis_tickets":[],"lock_receipts":[],"sender_profile_name":"Issuer"}"#;
 
-const FROZEN_CONTAINER_V1_JSON: &str = r#"{"schema_version":1,"protected":"eyJhbGciOiJFQ0RILUVTK0EyNTZLVyIsImVuYyI6IkMyMFAiLCJlcGsiOiJDWG1qZTk3Z2dvVnhFUTVnYXNIaW9ldUZiRUh6NTFlQ2lva2lMNGk1ZGhJIiwidHlwIjoiaHR0cHM6Ly9naXRodWIuY29tL21pbnV0b2dpdC9odW1hbi1tb25leS1jb3JlL3RyZWUvbWFpbi9wcm90b2NvbHMvZ2VuZXJpYy8xLjAvZ29sZGVuLXZlY3Rvci5tZCJ9","recipients":[{"header":{"kid":"did:key:z6MkvARmXmTXnwyJz9uXbzJjEVKVb9PegegGZMqiuQQCHzo2"},"encrypted_key":"Bielc2pQgLu_lJ1MG9rQ-0SG3MEInO9mR0x4bM1ii82UH3YbLPN_JpKVs-sqBPrpARHzfQCkBgCeWDLW"},{"header":{"kid":"did:key:z6MkfMmYqupbmVvxSJaKrXgfj4WhVgwNHk63zSaMaMYgZ3LH","sender":true},"encrypted_key":"6BpYvMJ8MRJIRWLaliS6TWc3SN4aUh_Ju6uyquVwgfeChg97KzE04-N-JT9-mkKXZ0_vlIc4OgsWD5oD"}],"iv":"N2eQbd_wX6le9i6t","ciphertext":"J8pxjtv1cLBumcuAO05BDy-ihr-dqLrnhBE0L-g","tag":"kWd2aGRtPQ6fC-QVN5SsYg","signature":"pOAe1R6eozPR1KE3OqfOoF_j3yLiVtbLBtRatOCaGStsO6eSqCbybJ-yTTSzxJdLHPmsUOmJe9CAUdxNHn3LCw","et":"asymmetric","i":"5ELzjzbmqvWyR3dDtPEUH5prMbhT91UcEmgLjQAKACJD","c":{"Generic":"golden-vector"}}"#;
+const FROZEN_CONTAINER_V1_JSON: &str = r#"{"schema_version":1,"protected":"eyJhbGciOiJFQ0RILUVTK0EyNTZLVyIsImVuYyI6IkMyMFAiLCJlcGsiOiJxWl9VcmZSbkMyQXZORDJ5Rk1oRmJ0bllPWUpZQWZlQ0FpZklWY3pvaEVvIiwidHlwIjoiaHR0cHM6Ly9naXRodWIuY29tL0h1bWFuLU1vbmV5LVByb2plY3QvaHVtYW4tbW9uZXktY29yZS90cmVlL21haW4vcHJvdG9jb2xzL2dlbmVyaWMvMS4wL2dvbGRlbi12ZWN0b3IubWQifQ","recipients":[{"encrypted_key":"cjdIk3quQ7AXy2_Ax_wdq_0oGPT3JDlf5z-VD1ZXGruOHGEii-3tuUP-hfHzU1qUpzx76K-aXLMLMAi_"},{"encrypted_key":"KntHAabPpSfY-q21u0Qon1avynaEdU2f7cEaF0qWVk6xryQzpIVk3TD3cPNqrK8qlOBVIcyM8mA7V8tX"}],"iv":"dpdUhtnp-f_1SV0W","ciphertext":"O6GumX1qFojbyeJOqYBNIfeZZLTS0syC2YA3Q-s","tag":"-q89aSnQ2_eTTqe2XdKGbA","signature":"lVjFVwOl2z7mJK46gKsTW63R5fJ9NuNC6Cip-B9Sr2VJZvLsZUV7D6Ngy1rwjVEXn8cmuCODNanRMYI1LQApAg","et":"asymmetric","i":"8oy6E9uUGacZB3PABHCNKWgr1LQzGL4yLynFxs5rPDUk","c":{"Generic":"golden-vector"}}"#;
 
 const FROZEN_SEAL_V1_JSON: &str = r#"{"payload":{"version":1,"user_id":"did:key:z6MkfMmYqupbmVvxSJaKrXgfj4WhVgwNHk63zSaMaMYgZ3LH","epoch":0,"epoch_start_time":"2026-12-04T22:57:01.157128Z","tx_nonce":0,"prev_seal_hash":"CJoJBSg8E3aV6YxYs1DRZae79AFjt97nLHpPL8rHA4MF","state_hash":"H9bnSQ5VvBY3p2SmUjSJobPyo6ukeZSsVTwhTyyqYa5Z","timestamp":"2026-12-04T22:57:01.157128Z","instance_id":"golden-instance-01"},"signature":"3TqpQ53XBMyrG5r8J3xY89Dc4VMuDiNMuy3kjhRVo6GHwtTFUXDPNM8h5NHVrzy8AAaHibDgwUYhWSYKeeM2oECy"}"#;
 
@@ -368,4 +368,78 @@ fn public_spend_carries_and_verifies_sender_blinding_scalar() {
     let decoded = Voucher::from_json_str(&json).unwrap();
     validate_voucher_against_standard(&decoded, &REGULAR_TEST_STANDARD.0)
         .expect("round-tripped public spend with sender_blinding_scalar must validate");
+}
+
+#[test]
+fn class1_substructs_deny_unknown_fields() {
+    use human_money_core::models::profile::PublicProfile;
+    use human_money_core::models::seal::SealPayload;
+    use human_money_core::models::signature::DetachedSignature;
+    use human_money_core::models::voucher::{Address, Collateral, ValueDefinition};
+
+    fn assert_denies_extra<T>(val: serde_json::Value, label: &str)
+    where
+        T: serde::de::DeserializeOwned + std::fmt::Debug,
+    {
+        serde_json::from_value::<T>(val.clone())
+            .unwrap_or_else(|e| panic!("{label} baseline deserialize failed: {e}"));
+        let mut bad = val;
+        bad.as_object_mut()
+            .unwrap()
+            .insert("unknown_extra_field".to_string(), serde_json::json!(1));
+        let err = serde_json::from_value::<T>(bad).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("unknown field `unknown_extra_field`"),
+            "{label} must fail closed on unknown field, got: {err}"
+        );
+    }
+
+    assert_denies_extra::<PublicProfile>(
+        serde_json::to_value(PublicProfile {
+            first_name: Some("Alice".to_string()),
+            ..Default::default()
+        })
+        .unwrap(),
+        "PublicProfile",
+    );
+
+    assert_denies_extra::<Address>(serde_json::to_value(Address::default()).unwrap(), "Address");
+
+    let collateral = Collateral {
+        value: ValueDefinition {
+            unit: "EUR".to_string(),
+            amount: "10.00".to_string(),
+            abbreviation: Some("EUR".to_string()),
+            description: None,
+        },
+        collateral_type: Some("goods".to_string()),
+        redeem_condition: None,
+    };
+    let collateral_json = serde_json::to_value(&collateral).unwrap();
+    let roundtrip_collateral: Collateral = serde_json::from_value(collateral_json.clone()).unwrap();
+    assert_eq!(roundtrip_collateral, collateral);
+    assert_denies_extra::<Collateral>(collateral_json, "Collateral");
+
+    let seal: WalletSeal = serde_json::from_str(FROZEN_SEAL_V1_JSON).unwrap();
+    assert_denies_extra::<WalletSeal>(serde_json::to_value(&seal).unwrap(), "WalletSeal");
+    assert_denies_extra::<SealPayload>(serde_json::to_value(&seal.payload).unwrap(), "SealPayload");
+
+    let voucher = Voucher::from_json_str(FROZEN_VOUCHER_V1_JSON).unwrap();
+    let req = SigningRequestBundle {
+        schema_version: human_money_core::models::signature::CURRENT_SIGNING_REQUEST_SCHEMA_VERSION,
+        voucher,
+        anchor_manifest: None,
+        anchor_delegations_json: None,
+    };
+    assert_denies_extra::<SigningRequestBundle>(
+        serde_json::to_value(&req).unwrap(),
+        "SigningRequestBundle",
+    );
+
+    let detached = DetachedSignature::new(human_money_core::VoucherSignature::default());
+    assert_denies_extra::<DetachedSignature>(
+        serde_json::to_value(&detached).unwrap(),
+        "DetachedSignature",
+    );
 }

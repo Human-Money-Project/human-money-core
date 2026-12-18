@@ -11,7 +11,7 @@ use human_money_core::error::{ValidationError, VoucherCoreError, WalletError};
 use human_money_core::models::conflict::{ConflictRole, ProofOfDoubleSpend, ProofStoreEntry};
 use human_money_core::models::l2_intent::L2SendIntent;
 use human_money_core::models::layer2_api::{
-    AnchorManifest, GenesisTicket, LockReceipt, LockReceiptKind, QuorumCertificate,
+    AnchorManifest, GenesisTicket, LockReceipt, LockReceiptKind,
 };
 use human_money_core::models::profile::{PublicProfile, TransactionBundle};
 use human_money_core::models::secure_container::{
@@ -30,7 +30,7 @@ use human_money_core::services::crypto::{
     generate_ephemeral_x25519_keypair, get_ds_tag, get_hash, perform_diffie_hellman,
 };
 use human_money_core::services::l2_gateway::{
-    calculate_l2_payload_hash_raw, derive_anchor_mig_signing_key, derive_challenge_tag_bytes,
+    calculate_l2_payload_hash_raw, derive_anchor_root_signing_key, derive_challenge_tag_bytes,
     extract_layer2_voucher_id, privacy_guard_commitment,
 };
 use human_money_core::services::trap_manager::generate_sst_v5_proof;
@@ -45,7 +45,7 @@ use human_money_core::test_utils::{
 use human_money_core::wallet::coin_selection::{rank_vouchers_with_context, score_voucher};
 use human_money_core::wallet::instance::VoucherStatus;
 use human_money_core::wallet::types::{MultiTransferRequest, SourceTransfer};
-use humoco_proto::{AnchorAuthority, NominatedBy, derive_bucket, derive_slot, encode_quarter};
+use humoco_proto::{derive_bucket, derive_slot, encode_quarter};
 use rust_decimal_macros::dec;
 use tempfile::tempdir;
 
@@ -150,8 +150,10 @@ fn append_flexible_transfer_hop(
     let enc_ts = encrypt_transaction_timestamp(&new_tx).unwrap();
     let l2_vid = extract_layer2_voucher_id(voucher).unwrap();
     let trap = new_tx.trap_data.as_ref().unwrap();
+    let hop_binding =
+        human_money_core::services::l2_gateway::calculate_voucher_hop_binding(&l2_vid, &ds_tag);
     let payload_hash = calculate_l2_payload_hash_raw(
-        &l2_vid,
+        &hop_binding,
         &ds_tag,
         &t_id_32,
         &eph_pub_32,
@@ -161,7 +163,6 @@ fn append_flexible_transfer_hop(
         &trap.sigma_z_x,
         &trap.sigma_z_h,
         enc_ts,
-        created_at_ms,
         new_tx.deletable_at.as_deref(),
         &guard_hash,
         voucher.non_redeemable_test_voucher,
@@ -193,40 +194,17 @@ fn build_test_committee(
     retain_until_quarter: u16,
 ) -> (AnchorManifest, Vec<GenesisTicket>, [u8; 32]) {
     let manifest = AnchorManifest {
-        revision: 1,
-        threshold: 2,
-        servers: vec![
-            human_money_core::test_utils::signed_server_entry(
-                "https://s1.example/sync.php",
-                "https://s1.example/locks",
-                &server_keys[0],
-                server_keys[0].verifying_key().to_bytes(),
-                NominatedBy::Creator,
-            ),
-            human_money_core::test_utils::signed_server_entry(
-                "https://s2.example/sync.php",
-                "https://s2.example/locks",
-                &server_keys[1],
-                server_keys[1].verifying_key().to_bytes(),
-                NominatedBy::Cosigner(0),
-            ),
-            human_money_core::test_utils::signed_server_entry(
-                "https://s3.example/sync.php",
-                "https://s3.example/locks",
-                &server_keys[2],
-                server_keys[2].verifying_key().to_bytes(),
-                NominatedBy::Cosigner(0),
-            ),
-        ],
-        authority: AnchorAuthority {
-            creator_mig_pub,
-            cosigner_mig_pubs: vec![SigningKey::from_bytes(&[99; 32]).verifying_key().to_bytes()],
-        },
-        migration_chain: vec![],
+        server: human_money_core::test_utils::signed_server_entry(
+            "https://s1.example/sync.php",
+            "https://s1.example/locks",
+            &server_keys[0],
+            server_keys[0].verifying_key().to_bytes(),
+        ),
+        creator_root_pub: creator_mig_pub,
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter,
     };
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let anchor_id = manifest.anchor_id().unwrap();
     let tickets = sign_genesis_tickets(server_keys, anchor_id, retain_until_quarter, 1_760_000_000);
     (manifest, tickets, anchor_id)
 }
@@ -304,6 +282,7 @@ fn single_voucher_bundle(
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -668,6 +647,7 @@ fn setup_endorsed_victim_for_s04_f3(
     );
 
     let sign_req_bundle = human_money_core::SigningRequestBundle {
+        schema_version: human_money_core::models::signature::CURRENT_SIGNING_REQUEST_SCHEMA_VERSION,
         voucher: phantom.clone(),
         anchor_manifest: None,
         anchor_delegations_json: None,
@@ -687,6 +667,7 @@ fn setup_endorsed_victim_for_s04_f3(
         .create_detached_signature_response_bundle(
             &phantom,
             "guarantor",
+            &human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML,
             None,
             None,
             ContainerConfig::TargetDid(minter.user_id.clone(), PrivacyMode::TrialDecryption),
@@ -926,6 +907,7 @@ fn s04_q2_swap_note_never_auto_archives_active_voucher_and_offline_return_works(
                     use_privacy_mode: Some(false),
                     wot_sync_json: None,
                     contact_card_json: None,
+                    allow_known_offender_recipient: false,
                 },
                 None,
             )
@@ -973,6 +955,7 @@ fn s04_q2_swap_note_never_auto_archives_active_voucher_and_offline_return_works(
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -1016,7 +999,7 @@ fn s04_f5_heterogeneous_mixed_bundle_accepted_and_foreign_manifest_rejected() {
         SigningKey::from_bytes(&[12; 32]),
         SigningKey::from_bytes(&[13; 32]),
     ];
-    let mig_pub = derive_anchor_mig_signing_key(alice, b"s04-f5-nonce")
+    let mig_pub = derive_anchor_root_signing_key(alice, b"s04-f5-nonce")
         .unwrap()
         .verifying_key()
         .to_bytes();
@@ -1061,6 +1044,7 @@ fn s04_f5_heterogeneous_mixed_bundle_accepted_and_foreign_manifest_rejected() {
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -1075,7 +1059,7 @@ fn s04_f5_heterogeneous_mixed_bundle_accepted_and_foreign_manifest_rejected() {
     // Control: unrelated manifest matching 0 vouchers in bundle must still be rejected.
     let (mut foreign_manifest, _, _) = build_test_committee([0x77; 32], &srv_keys, retain_q);
     foreign_manifest.issued_at_ms += 1;
-    let foreign_anchor_hex = hex::encode(foreign_manifest.rev1_anchor_id().unwrap());
+    let foreign_anchor_hex = hex::encode(foreign_manifest.anchor_id().unwrap());
     let mut bundle_bad_m = human_money_core::services::bundle_processor::open_and_verify_bundle(
         bob,
         &mixed_res.bundle_bytes,
@@ -1128,7 +1112,7 @@ fn s04_f5_same_anchor_qc_scoped_strictly_by_slot() {
         SigningKey::from_bytes(&[12; 32]),
         SigningKey::from_bytes(&[13; 32]),
     ];
-    let mig_pub = derive_anchor_mig_signing_key(alice, b"s04-f5-nonce")
+    let mig_pub = derive_anchor_root_signing_key(alice, b"s04-f5-nonce")
         .unwrap()
         .verifying_key()
         .to_bytes();
@@ -1175,6 +1159,7 @@ fn s04_f5_same_anchor_qc_scoped_strictly_by_slot() {
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -1202,7 +1187,6 @@ fn s04_f5_same_anchor_qc_scoped_strictly_by_slot() {
                 child_lock,
                 entry_hash: [0x44; 32],
                 retain_until_quarter: retain_q,
-                manifest_revision: 1,
                 write_seq: 1,
                 bucket_head: [0x22; 32],
                 recipient_nonce: [0x51; 32],
@@ -1212,11 +1196,7 @@ fn s04_f5_same_anchor_qc_scoped_strictly_by_slot() {
             r
         })
         .collect();
-    bundle_obj.quorum_certificates = vec![QuorumCertificate {
-        slot: v1a_slot,
-        child_lock,
-        receipts,
-    }];
+    bundle_obj.lock_receipts = receipts;
     let re_sealed =
         human_money_core::services::bundle_processor::create_and_encrypt_bundle_with_sync_locks(
             alice,
@@ -1230,7 +1210,7 @@ fn s04_f5_same_anchor_qc_scoped_strictly_by_slot() {
             bundle_obj.anchor_manifests,
             bundle_obj.genesis_tickets,
             bundle_obj.root_mig_sigs,
-            bundle_obj.quorum_certificates,
+            bundle_obj.lock_receipts,
             None,
             None,
         )
@@ -1244,7 +1224,7 @@ fn s04_f5_same_anchor_qc_scoped_strictly_by_slot() {
     assert_eq!(
         bob_w2
             .profile
-            .l2_quorum_certificates
+            .l2_lock_receipts
             .get(&v1a_init)
             .map(|v| v.len())
             .unwrap_or(0),
@@ -1253,17 +1233,17 @@ fn s04_f5_same_anchor_qc_scoped_strictly_by_slot() {
     assert!(
         bob_w2
             .profile
-            .l2_quorum_certificates
+            .l2_lock_receipts
             .get(&v1b_init)
             .is_none_or(|v| v.is_empty()),
-        "S04-F5 FAIL: v1a's QC leaked into v1b's l2_quorum_certificates"
+        "S04-F5 FAIL: v1a's LockReceipt leaked into v1b's l2_lock_receipts"
     );
 }
 
 #[test]
 fn s04_q5_multi_anchor_bundle_delivers_all_manifests_tickets_sigs_and_qcs() {
     use human_money_core::services::l2_gateway::{
-        derive_anchor_mig_signing_key, derive_challenge_tag_bytes, sign_root_mig_auth,
+        derive_anchor_root_signing_key, derive_challenge_tag_bytes, sign_root_mig_auth,
     };
 
     human_money_core::set_signature_bypass(false);
@@ -1281,14 +1261,14 @@ fn s04_q5_multi_anchor_bundle_delivers_all_manifests_tickets_sigs_and_qcs() {
         SigningKey::from_bytes(&[73u8; 32]),
     ];
     let retain_q = encode_quarter(2035, 4).unwrap();
-    let mig_sk_a = derive_anchor_mig_signing_key(alice, b"s04-q5-a").unwrap();
-    let mig_sk_b = derive_anchor_mig_signing_key(alice, b"s04-q5-b").unwrap();
+    let mig_sk_a = derive_anchor_root_signing_key(alice, b"s04-q5-a").unwrap();
+    let mig_sk_b = derive_anchor_root_signing_key(alice, b"s04-q5-b").unwrap();
     let (manifest_a, _, anchor_a) =
         build_test_committee(mig_sk_a.verifying_key().to_bytes(), &srv_keys, retain_q);
     let (mut manifest_b, _, _) =
         build_test_committee(mig_sk_b.verifying_key().to_bytes(), &srv_keys, retain_q);
     manifest_b.issued_at_ms += 1000;
-    let anchor_b = manifest_b.rev1_anchor_id().unwrap();
+    let anchor_b = manifest_b.anchor_id().unwrap();
 
     let v_a = create_ft_voucher(alice, "20.00", "P2Y", Some(anchor_a));
     let v_b = create_ft_voucher(alice, "30.00", "P2Y", Some(anchor_b));
@@ -1372,6 +1352,7 @@ fn s04_q5_multi_anchor_bundle_delivers_all_manifests_tickets_sigs_and_qcs() {
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -1464,14 +1445,15 @@ fn s04_f6_coin_selection_overflow_guard_and_unspendable_exclusion() {
             anchor_id: [1; 32],
             entries: vec![],
             manifest: AnchorManifest {
-                revision: 1,
-                threshold: 1,
-                servers: vec![],
-                authority: AnchorAuthority {
-                    creator_mig_pub: [1; 32],
-                    cosigner_mig_pubs: vec![],
+                server: human_money_core::humoco_proto::ServerEntry {
+                    admin_pub: [0; 32],
+                    lock_pub: [0; 32],
+                    write_url: String::new(),
+                    read_url: String::new(),
+                    locator_issued_at: 0,
+                    locator_sig: [0; 64],
                 },
-                migration_chain: vec![],
+                creator_root_pub: [1; 32],
                 issued_at_ms: 0,
                 retain_until_quarter: 0,
             },
@@ -1484,7 +1466,12 @@ fn s04_f6_coin_selection_overflow_guard_and_unspendable_exclusion() {
             created_change_local_id: Some("v_l2_change".into()),
             excluded_equivocating_pubs: vec![],
             conflict_seen_receipts: vec![],
-            terminal_resolution: None,
+            terminal_resolution: Some(
+                human_money_core::models::l2_intent::IntentTerminalResolution::Conflicted {
+                    observed_child: "conflicting-tx".into(),
+                    resolved_at_ms: 1,
+                },
+            ),
         },
     );
 
@@ -1505,6 +1492,7 @@ fn s04_f6_coin_selection_overflow_guard_and_unspendable_exclusion() {
         "proof-victim".into(),
         ProofStoreEntry {
             proof: ProofOfDoubleSpend {
+                schema_version: human_money_core::models::conflict::CURRENT_PROOF_SCHEMA_VERSION,
                 proof_id: "proof-victim".into(),
                 offender_id: charlie.user_id.clone(),
                 fork_point_prev_hash: "prev".into(),

@@ -111,7 +111,7 @@ impl Wallet {
             l2_anchor_nonces: std::collections::BTreeMap::new(),
             l2_genesis_tickets: std::collections::BTreeMap::new(),
             l2_root_mig_sigs: std::collections::BTreeMap::new(),
-            l2_quorum_certificates: std::collections::BTreeMap::new(),
+            l2_lock_receipts: std::collections::BTreeMap::new(),
             l2_finalized_hops: std::collections::BTreeMap::new(),
         };
 
@@ -485,11 +485,11 @@ impl Wallet {
                 resolved_manifest.as_ref(),
             ) {
                 if let Ok(nonce_bytes) = hex::decode(nonce_hex) {
-                    let mig_sk = crate::services::l2_gateway::derive_anchor_mig_signing_key(
+                    let mig_sk = crate::services::l2_gateway::derive_anchor_root_signing_key(
                         identity,
                         &nonce_bytes,
                     )?;
-                    if mig_sk.verifying_key().to_bytes() == manifest.authority.creator_mig_pub {
+                    if mig_sk.verifying_key().to_bytes() == manifest.creator_root_pub {
                         let ds_tag = crate::services::crypto::decode_bs58_fixed::<32>(
                             &init_t_id,
                             "init.t_id",

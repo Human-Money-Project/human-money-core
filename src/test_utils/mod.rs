@@ -13,13 +13,12 @@ pub fn signed_server_entry(
     read_url: impl Into<String>,
     admin_sk: &ed25519_dalek::SigningKey,
     lock_pub: [u8; 32],
-    nominated_by: humoco_proto::NominatedBy,
 ) -> humoco_proto::ServerEntry {
     use ed25519_dalek::Signer;
     let write_url = write_url.into();
     let read_url = read_url.into();
     let admin_pub = admin_sk.verifying_key().to_bytes();
-    let locator_issued_at = 1_794_916_800u64;
+    let locator_issued_at = 1_760_000_000u64;
     let msg = humoco_proto::format_lock_delegate_message(
         &admin_pub,
         &lock_pub,
@@ -35,7 +34,6 @@ pub fn signed_server_entry(
         lock_pub,
         locator_issued_at,
         locator_sig,
-        nominated_by,
     }
 }
 

@@ -366,6 +366,9 @@ pub enum ValidationError {
         max_split_depth: usize,
     },
 
+    #[error("Split limit exceeded: path has {splits} splits, exceeding maximum allowed {max}.")]
+    SplitLimitExceeded { splits: usize, max: usize },
+
     #[error(
         "Issuer recirculation forbidden: issuer re-entry at depth {depth} exceeds threshold {threshold}."
     )]
@@ -426,6 +429,10 @@ pub enum ValidationError {
     #[error("Invalid geo field: {0}")]
     InvalidGeo(String),
 
+    /// A `PublicProfile.gender` value is not a valid ISO/IEC 5218 code (`"0"`, `"1"`, `"2"`, or `"9"`).
+    #[error("Invalid ISO 5218 gender code: '{0}' (expected \"0\", \"1\", \"2\", or \"9\")")]
+    InvalidGender(String),
+
     /// Per-voucher `required_signatures` violates the standard's allowed roles or signature bounds.
     #[error("Invalid required_signatures configuration: {0}")]
     InvalidRequiredSignatures(String),
@@ -468,6 +475,17 @@ pub enum ValidationError {
     VoucherExpired {
         valid_until: String,
         tx_time: String,
+    },
+
+    /// A voucher's Layer-2 `AnchorManifest` sidecar is missing from both the bundle and local store.
+    #[error("bundle missing AnchorManifest sidecar")]
+    MissingAnchorManifest,
+
+    /// Outbound transaction bundle exceeds the hard transport size budget.
+    #[error("Transaction bundle size {actual_bytes} bytes exceeds hard cap of {max_bytes} bytes.")]
+    BundleSizeExceeded {
+        actual_bytes: usize,
+        max_bytes: usize,
     },
 }
 

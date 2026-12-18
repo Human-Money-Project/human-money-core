@@ -116,12 +116,22 @@ fn test_change_password_happy_path_unicode_rekeys_both_keys_and_wipes_secondary(
     app.logout();
     let old_login_err = app.login(&folder, old_pw, false, "dev-alice".into());
     assert!(
-        matches!(old_login_err, Err(Error::Crypto(ref m)) if m.contains("Login failed")),
+        matches!(
+            old_login_err,
+            Err(Error::Storage(
+                human_money_core::StorageError::AuthenticationFailed
+            ))
+        ),
         "old password login must fail after change_password, got: {old_login_err:?}"
     );
     let sec_login_err = app.login_with_secondary(&folder, pin, false, "dev-alice".into());
     assert!(
-        matches!(sec_login_err, Err(Error::Crypto(ref m)) if m.contains("Secondary login failed")),
+        matches!(
+            sec_login_err,
+            Err(Error::Storage(
+                human_money_core::StorageError::AuthenticationFailed
+            ))
+        ),
         "secondary login must fail after wipe on password change, got: {sec_login_err:?}"
     );
     app.login(&folder, new_pw, false, "dev-alice".into())
@@ -294,7 +304,12 @@ fn test_change_password_fails_closed_on_fork_detected_and_integrity_violation() 
     app_a.logout();
     let new_pw_login_err = app_a.login(&folder_a, new_pw, false, "dev-fork".into());
     assert!(
-        matches!(new_pw_login_err, Err(Error::Crypto(ref m)) if m.contains("Login failed")),
+        matches!(
+            new_pw_login_err,
+            Err(Error::Storage(
+                human_money_core::StorageError::AuthenticationFailed
+            ))
+        ),
         "ForkDetected failed change_password must not accept new password, got: {new_pw_login_err:?}"
     );
     let old_pw_fork_err = app_a.login(&folder_a, pw, false, "dev-fork".into());

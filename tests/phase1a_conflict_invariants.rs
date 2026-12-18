@@ -102,6 +102,7 @@ fn build_signed_proof(
     let fork_prev = txs[0].prev_hash.clone();
     let proof_id = derive_proof_id(&offender.user_id, &ds_tag, eph, comm_c, false).unwrap();
     let mut proof = ProofOfDoubleSpend {
+        schema_version: human_money_core::models::conflict::CURRENT_PROOF_SCHEMA_VERSION,
         fingerprints,
         relay_evidence: None,
         proof_id,
@@ -619,9 +620,10 @@ fn resign_spend_timestamp(
     let trap = tx.trap_data.as_ref().unwrap();
     let enc_ts =
         human_money_core::services::conflict_manager::encrypt_transaction_timestamp(&tx).unwrap();
-    let created_at_ms = human_money_core::services::utils::parse_timestamp_ms(&tx.t_time).unwrap();
+    let hop_binding =
+        human_money_core::services::l2_gateway::calculate_voucher_hop_binding(&vid, &trap.ds_tag);
     let l2_hash = human_money_core::services::l2_gateway::calculate_l2_payload_hash_raw(
-        &vid,
+        &hop_binding,
         &trap.ds_tag,
         &t_id_raw,
         &eph_bytes,
@@ -631,7 +633,6 @@ fn resign_spend_timestamp(
         &trap.sigma_z_x,
         &trap.sigma_z_h,
         enc_ts,
-        created_at_ms,
         None,
         &guard,
         branch.non_redeemable_test_voucher,
@@ -888,7 +889,7 @@ fn malleated_winner_fingerprint_after_dedup_never_quarantines_real_winner() {
         crypto::decode_bs58_fixed::<32>(&fp_win_malleated.sender_ephemeral_pub, "eph").unwrap();
     let tid_bytes = crypto::decode_bs58_fixed::<32>(&tx_win.t_id, "tid").unwrap();
     let sig_digest = human_money_core::services::l2_gateway::calculate_l2_payload_hash_raw(
-        &fp_win_malleated.layer2_voucher_id,
+        &fp_win_malleated.voucher_hop_binding,
         &fp_win_malleated.ds_tag,
         &tid_bytes,
         &eph_pub_bytes,
@@ -898,7 +899,6 @@ fn malleated_winner_fingerprint_after_dedup_never_quarantines_real_winner() {
         &fp_win_malleated.sigma_z_x,
         &fp_win_malleated.sigma_z_h,
         fp_win_malleated.encrypted_timestamp,
-        fp_win_malleated.created_at_ms,
         None,
         &fp_win_malleated.privacy_guard_hash,
         fp_win_malleated.non_redeemable_test_voucher,

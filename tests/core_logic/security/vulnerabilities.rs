@@ -247,7 +247,7 @@ fn create_hacked_bundle_and_container(
         anchor_manifests: Default::default(),
         genesis_tickets: Vec::new(),
         root_mig_sigs: Default::default(),
-        quorum_certificates: Vec::new(),
+        lock_receipts: Vec::new(),
     };
     let bundle_json_for_id = to_canonical_json(&bundle).unwrap();
     bundle.bundle_id = get_hash(bundle_json_for_id);
@@ -343,11 +343,17 @@ fn create_hacked_tx(
     let encrypted_timestamp =
         human_money_core::services::conflict_manager::encrypt_transaction_timestamp(&hacked_tx)
             .unwrap_or(0);
-    let created_at_ms =
-        human_money_core::services::utils::parse_timestamp_ms(&hacked_tx.t_time).unwrap_or(0);
+    let voucher_hop_binding = if hacked_tx.trap_data.is_some() {
+        human_money_core::services::l2_gateway::calculate_voucher_hop_binding(
+            v_id,
+            &challenge_ds_tag,
+        )
+    } else {
+        human_money_core::services::l2_gateway::TRAP_NONE_PLACEHOLDER.to_string()
+    };
 
     let payload_hash = human_money_core::services::l2_gateway::calculate_l2_payload_hash_raw(
-        v_id,
+        &voucher_hop_binding,
         &challenge_ds_tag,
         &to_32(t_id_raw.clone()),
         &to_32(sender_pub_raw),
@@ -357,7 +363,6 @@ fn create_hacked_tx(
         zx_str,
         zh_str,
         encrypted_timestamp,
-        created_at_ms,
         hacked_tx.deletable_at.as_deref(),
         &human_money_core::services::l2_gateway::privacy_guard_commitment(
             hacked_tx.privacy_guard.as_deref(),
@@ -505,6 +510,7 @@ fn setup_hacker_owned_voucher_with_guarantor() -> (Wallet, Voucher) {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
 
     let mut standards = std::collections::HashMap::new();
@@ -541,6 +547,7 @@ fn setup_hacker_owned_voucher_with_guarantor() -> (Wallet, Voucher) {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
     let victim_bundle = hacker_wallet
         .execute_multi_transfer_and_bundle(&ACTORS.hacker, &standards, victim_request, None)
@@ -688,6 +695,7 @@ fn test_attack_tamper_transaction_history() {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
 
     let mut standards = std::collections::HashMap::new();
@@ -806,6 +814,7 @@ fn test_attack_create_inconsistent_transaction() {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
 
     let mut standards = std::collections::HashMap::new();

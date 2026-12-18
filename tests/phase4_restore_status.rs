@@ -21,7 +21,7 @@ use human_money_core::wallet::Wallet;
 use human_money_core::wallet::instance::ValidationFailureReason;
 use human_money_core::wallet::types::{MultiTransferRequest, SourceTransfer};
 use human_money_core::{Error, PayloadType, VoucherReconciliationResult, VoucherStatus};
-use humoco_proto::{AnchorAuthority, AnchorManifest, GenesisTicket, NominatedBy, encode_quarter};
+use humoco_proto::{AnchorManifest, GenesisTicket, encode_quarter};
 use std::collections::{BTreeMap, HashMap};
 use tempfile::tempdir;
 
@@ -34,44 +34,21 @@ fn make_l2_fixture() -> (AnchorManifest, [u8; 32], Vec<GenesisTicket>) {
         SigningKey::from_bytes(&[93; 32]),
     ];
     let creator_mig = SigningKey::from_bytes(&[94; 32]);
-    let g_mig = SigningKey::from_bytes(&[95; 32]);
+    let _g_mig = SigningKey::from_bytes(&[95; 32]);
     let retain_q = encode_quarter(2035, 4).unwrap();
     let manifest = AnchorManifest {
-        revision: 1,
-        threshold: 2,
-        servers: vec![
-            test_utils::signed_server_entry(
-                "https://s1.example/sync.php",
-                "https://s1.example/locks",
-                &keys[0],
-                keys[0].verifying_key().to_bytes(),
-                NominatedBy::Creator,
-            ),
-            test_utils::signed_server_entry(
-                "https://s2.example/sync.php",
-                "https://s2.example/locks",
-                &keys[1],
-                keys[1].verifying_key().to_bytes(),
-                NominatedBy::Cosigner(0),
-            ),
-            test_utils::signed_server_entry(
-                "https://s3.example/sync.php",
-                "https://s3.example/locks",
-                &keys[2],
-                keys[2].verifying_key().to_bytes(),
-                NominatedBy::Cosigner(0),
-            ),
-        ],
-        authority: AnchorAuthority {
-            creator_mig_pub: creator_mig.verifying_key().to_bytes(),
-            cosigner_mig_pubs: vec![g_mig.verifying_key().to_bytes()],
-        },
-        migration_chain: vec![],
+        server: test_utils::signed_server_entry(
+            "https://s1.example/sync.php",
+            "https://s1.example/locks",
+            &keys[0],
+            keys[0].verifying_key().to_bytes(),
+        ),
+        creator_root_pub: creator_mig.verifying_key().to_bytes(),
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: retain_q,
     };
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
-    let tickets = keys
+    let anchor_id = manifest.anchor_id().unwrap();
+    let tickets = keys[..1]
         .iter()
         .map(|sk| {
             let mut t = GenesisTicket {
@@ -350,11 +327,7 @@ fn p4_10c_restore_locks_expired_and_incomplete_and_unlock_preserves_status() {
             .dst
             .reconcile_voucher_state(
                 lid,
-                ObservedSlotState::ConfirmedEmpty {
-                    responded_404: 3,
-                    total_servers: 3,
-                    threshold: 2,
-                },
+                ObservedSlotState::ConfirmedEmpty,
                 Some(&f.manifest),
                 0,
                 Some(PW),
@@ -599,7 +572,7 @@ fn p4_10c_restore_backup_includes_preexisting_pending_anchored_voucher_ids() {
     use human_money_core::models::backup::{BackupProtection, BackupRestoreCredentials};
     use human_money_core::test_utils::signed_server_entry;
     use human_money_core::wallet::instance::PendingRestoreStatus;
-    use humoco_proto::{AnchorAuthority, AnchorManifest, NominatedBy, encode_quarter};
+    use humoco_proto::{AnchorManifest, encode_quarter};
 
     human_money_core::set_signature_bypass(false);
     let dir = tempfile::tempdir().unwrap();
@@ -625,20 +598,13 @@ fn p4_10c_restore_backup_includes_preexisting_pending_anchored_voucher_ids() {
     .unwrap();
     let sk_srv = ed25519_dalek::SigningKey::from_bytes(&[71u8; 32]);
     let manifest = AnchorManifest {
-        revision: 1,
-        threshold: 1,
-        servers: vec![signed_server_entry(
+        server: signed_server_entry(
             "https://s0.example/sync.php",
             "https://s0.example/locks",
             &sk_srv,
             sk_srv.verifying_key().to_bytes(),
-            NominatedBy::Creator,
-        )],
-        authority: AnchorAuthority {
-            creator_mig_pub: sk_srv.verifying_key().to_bytes(),
-            cosigner_mig_pubs: Vec::new(),
-        },
-        migration_chain: Vec::new(),
+        ),
+        creator_root_pub: sk_srv.verifying_key().to_bytes(),
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: encode_quarter(2035, 4).unwrap(),
     };
@@ -646,7 +612,7 @@ fn p4_10c_restore_backup_includes_preexisting_pending_anchored_voucher_ids() {
         let (w, _) = src.get_unlocked_mut_for_test();
         let (lid, inst) = w.voucher_store.vouchers.iter_mut().next().unwrap();
         let id_clone = lid.clone();
-        inst.voucher.layer2_anchor = Some(manifest.rev1_anchor_id().unwrap());
+        inst.voucher.layer2_anchor = Some(manifest.anchor_id().unwrap());
         inst.status = VoucherStatus::PendingReconciliation {
             has_l2_anchor: true,
             restore_status: PendingRestoreStatus::Active,

@@ -89,6 +89,7 @@ fn wrap_voucher_for_signing(
     voucher: &Voucher,
 ) -> Vec<u8> {
     let bundle = human_money_core::SigningRequestBundle {
+        schema_version: human_money_core::models::signature::CURRENT_SIGNING_REQUEST_SCHEMA_VERSION,
         voucher: voucher.clone(),
         anchor_manifest: None,
         anchor_delegations_json: None,
@@ -125,6 +126,7 @@ fn endorse_via_signing_workflow(
     let response = service_victim.create_detached_signature_response_bundle(
         voucher,
         "guarantor",
+        &human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML,
         None,
         None,
         ContainerConfig::TargetDid(attacker.user_id.clone(), PrivacyMode::TrialDecryption),
@@ -165,6 +167,7 @@ fn seed_poisoned_endorsed_after_frontdoor_reject(
         .create_detached_signature_response_bundle(
             voucher,
             "guarantor",
+            &human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML,
             None,
             None,
             ContainerConfig::TargetDid(attacker.user_id.clone(), PrivacyMode::TrialDecryption),
@@ -758,6 +761,7 @@ fn w4_wc_003_spending_garbage_ttime_voucher_must_fail_gracefully_regression_guar
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
     let mut standards_toml = HashMap::new();
     standards_toml.insert(

@@ -45,7 +45,7 @@ use human_money_core::test_utils::{
 use human_money_core::wallet::coin_selection;
 use human_money_core::wallet::types::{MultiTransferRequest, SourceTransfer};
 use human_money_core::{UserIdentity, VoucherStatus};
-use humoco_proto::{AnchorAuthority, NominatedBy, derive_bucket, derive_slot, encode_quarter};
+use humoco_proto::{derive_bucket, derive_slot, encode_quarter};
 use rust_decimal::Decimal;
 use tempfile::TempDir;
 
@@ -146,6 +146,7 @@ fn build_signed_proof(
     let fork_prev = txs[0].prev_hash.clone();
     let proof_id = derive_proof_id(&offender.user_id, &ds_tag, eph, comm_c, false).unwrap();
     let mut proof = ProofOfDoubleSpend {
+        schema_version: human_money_core::models::conflict::CURRENT_PROOF_SCHEMA_VERSION,
         fingerprints,
         relay_evidence: None,
         proof_id,
@@ -197,44 +198,21 @@ fn build_l2_committee_env(
         SigningKey::from_bytes(&[63; 32]),
     ];
     let cmig = SigningKey::from_bytes(&[64; 32]);
-    let gmig = SigningKey::from_bytes(&[65; 32]);
+    let _gmig = SigningKey::from_bytes(&[65; 32]);
     let retain_q = encode_quarter(2035, 4).unwrap();
     let manifest = AnchorManifest {
-        revision: 1,
-        threshold: 2,
-        servers: vec![
-            test_utils::signed_server_entry(
-                "https://s1.example/sync.php",
-                "https://s1.example/locks",
-                &keys[0],
-                keys[0].verifying_key().to_bytes(),
-                NominatedBy::Creator,
-            ),
-            test_utils::signed_server_entry(
-                "https://s2.example/sync.php",
-                "https://s2.example/locks",
-                &keys[1],
-                keys[1].verifying_key().to_bytes(),
-                NominatedBy::Cosigner(0),
-            ),
-            test_utils::signed_server_entry(
-                "https://s3.example/sync.php",
-                "https://s3.example/locks",
-                &keys[2],
-                keys[2].verifying_key().to_bytes(),
-                NominatedBy::Cosigner(0),
-            ),
-        ],
-        authority: AnchorAuthority {
-            creator_mig_pub: cmig.verifying_key().to_bytes(),
-            cosigner_mig_pubs: vec![gmig.verifying_key().to_bytes()],
-        },
-        migration_chain: vec![],
+        server: test_utils::signed_server_entry(
+            "https://s1.example/sync.php",
+            "https://s1.example/locks",
+            &keys[0],
+            keys[0].verifying_key().to_bytes(),
+        ),
+        creator_root_pub: cmig.verifying_key().to_bytes(),
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: retain_q,
     };
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
-    let tickets: Vec<GenesisTicket> = keys
+    let anchor_id = manifest.anchor_id().unwrap();
+    let tickets: Vec<GenesisTicket> = keys[..1]
         .iter()
         .map(|sk| {
             let mut t = GenesisTicket {
@@ -273,7 +251,7 @@ fn sign_checkout_receipts(
     for entry_hex in entries {
         let entry = human_money_core::humoco_proto::LockEntry::from_wire_hex(entry_hex).unwrap();
         let entry_hash = entry.entry_hash().unwrap();
-        for sk in &keys[1..3] {
+        for sk in &keys[..1] {
             let lp = sk.verifying_key().to_bytes();
             let mut r = LockReceipt {
                 kind: LockReceiptKind::FirstWrite,
@@ -283,7 +261,6 @@ fn sign_checkout_receipts(
                 child_lock: entry.child_lock,
                 entry_hash,
                 retain_until_quarter: ctx.manifest.retain_until_quarter,
-                manifest_revision: ctx.manifest.revision,
                 write_seq: 1,
                 bucket_head: [0x77; 32],
                 recipient_nonce: ctx.recipient_nonce,
@@ -346,6 +323,11 @@ fn mint_and_transfer_l2_pair(
         .create_detached_signature_response(
             &ACTORS.male_guarantor.identity,
             &v0,
+            &human_money_core::VoucherStandardDefinition::from_toml(
+                &standards[&v0.voucher_standard.uuid],
+            )
+            .unwrap()
+            .0,
             detached,
             None,
             human_money_core::ContainerConfig::Cleartext,
@@ -441,6 +423,7 @@ fn mint_and_transfer_l2_pair(
                 use_privacy_mode: privacy,
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             standards,
             None,
@@ -465,6 +448,7 @@ fn mint_and_transfer_l2_pair(
                 use_privacy_mode: privacy,
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             standards,
             None,
@@ -787,6 +771,7 @@ fn test_3b_honest_l2_qc_winner_survives_competing_conflict_and_stays_spendable()
                     use_privacy_mode: Some(true),
                     wot_sync_json: None,
                     contact_card_json: None,
+                    allow_known_offender_recipient: false,
                 },
                 &standards,
                 None,
@@ -947,7 +932,7 @@ fn make_framed_fp(
     let tid_b = decode_bs58_fixed::<32>(victim_tid, "tid").unwrap();
     let eph_b = decode_bs58_fixed::<32>(&forged.sender_ephemeral_pub, "eph").unwrap();
     let digest = l2_gateway::calculate_l2_payload_hash_raw(
-        &forged.layer2_voucher_id,
+        &forged.voucher_hop_binding,
         &forged.ds_tag,
         &tid_b,
         &eph_b,
@@ -957,7 +942,6 @@ fn make_framed_fp(
         &forged.sigma_z_x,
         &forged.sigma_z_h,
         forged.encrypted_timestamp,
-        forged.created_at_ms,
         None,
         &forged.privacy_guard_hash,
         forged.non_redeemable_test_voucher,
@@ -1224,6 +1208,7 @@ fn single_sided_offline_witness_proof_blocks_until_local_override() {
         proof_id.clone(),
         human_money_core::models::conflict::ProofStoreEntry {
             proof: ProofOfDoubleSpend {
+                schema_version: human_money_core::models::conflict::CURRENT_PROOF_SCHEMA_VERSION,
                 proof_id: proof_id.clone(),
                 offender_id: "ephemeral:dummy".into(),
                 fork_point_prev_hash: last_tx.prev_hash.clone(),
@@ -1354,6 +1339,7 @@ fn setup_h1_split_hop_quarantine_wallet(
         "proof-hop1".into(),
         human_money_core::models::conflict::ProofStoreEntry {
             proof: ProofOfDoubleSpend {
+                schema_version: human_money_core::models::conflict::CURRENT_PROOF_SCHEMA_VERSION,
                 proof_id: "proof-hop1".into(),
                 offender_id: creator.user_id.clone(),
                 fork_point_prev_hash: hop1_win_tx.prev_hash.clone(),

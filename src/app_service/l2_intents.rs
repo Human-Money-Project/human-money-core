@@ -8,7 +8,7 @@ use crate::{
     services::l2_gateway,
 };
 use humoco_proto::{EquivocationProof, derive_bucket, derive_slot};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 pub use crate::models::l2_intent::{IntentTerminalResolution, L2SendIntent};
 
@@ -79,44 +79,42 @@ impl AppService {
         Ok(intents)
     }
 
-    /// Builds exact per-server `SyncLockBatchRequest` payloads (up to `64` entries per packet
-    /// starting at each server's earliest unconfirmed hop) for committee servers not yet
-    /// confirmed at the target slot (or all `N`).
-    pub fn build_intent_committee_requests(
+    /// Builds exact single-server `SyncLockBatchRequest` payloads (up to `64` entries).
+    pub fn build_intent_lock_requests(
         &self,
         local_id: &str,
         recipient_nonce: &[u8; 32],
-        known_head_receipts: &HashMap<LockPubKey, LockReceipt>,
-        only_missing_servers: bool,
+        known_head_receipt: Option<&LockReceipt>,
+        skip_if_target_confirmed: bool,
     ) -> Result<Vec<(ServerEntry, SyncLockBatchRequest)>, Error> {
-        let waves = self.build_intent_committee_request_chunks(
+        let waves = self.build_intent_lock_request_chunks(
             local_id,
             recipient_nonce,
-            known_head_receipts,
-            only_missing_servers,
+            known_head_receipt,
+            skip_if_target_confirmed,
             0,
         )?;
         if waves.len() > 1 {
             return Err(Error::Validation(
                 crate::error::ValidationError::InvalidTransaction(
-                    "multi-wave LockEntry batch exceeds single-request limit; use build_intent_committee_request_chunks"
+                    "multi-wave LockEntry batch exceeds single-request limit; use build_intent_lock_request_chunks"
                         .into(),
                 ),
             ));
         }
-        Ok(waves.into_iter().next().unwrap_or_default())
+        Ok(waves)
     }
 
-    /// Builds ordered `<= 64`-entry request waves per server covering all remaining unconfirmed
-    /// hops (supports offline chains up to `MAX_PATH_DEPTH + 1 = 257` within PHP packet limits).
-    pub fn build_intent_committee_request_chunks(
+    /// Builds ordered `<= 64`-entry request waves for the single pinned server covering all remaining
+    /// unconfirmed hops (supports offline chains up to `MAX_PATH_DEPTH + 1 = 257` within PHP packet limits).
+    pub fn build_intent_lock_request_chunks(
         &self,
         local_id: &str,
         recipient_nonce: &[u8; 32],
-        known_head_receipts: &HashMap<LockPubKey, LockReceipt>,
-        only_missing_servers: bool,
+        known_head_receipt: Option<&LockReceipt>,
+        skip_if_target_confirmed: bool,
         min_pow_base_bits: u32,
-    ) -> Result<Vec<Vec<(ServerEntry, SyncLockBatchRequest)>>, Error> {
+    ) -> Result<Vec<(ServerEntry, SyncLockBatchRequest)>, Error> {
         let wallet = self.get_wallet()?;
         let mut intent = wallet
             .profile
@@ -165,21 +163,21 @@ impl AppService {
             }
         }
 
-        let heal_qcs = l2_gateway::collect_verified_intent_heal_qcs(
+        let heal_receipts = l2_gateway::collect_verified_intent_heal_receipts(
             &intent,
-            &wallet.profile.l2_quorum_certificates,
+            &wallet.profile.l2_lock_receipts,
         );
 
-        l2_gateway::build_per_server_chunked_batch_requests(
+        l2_gateway::build_chunked_batch_requests(
             &intent.anchor_id,
             &intent.manifest,
             &intent.genesis_tickets,
             &intent.entries,
             recipient_nonce,
-            known_head_receipts,
-            &heal_qcs,
+            known_head_receipt,
+            &heal_receipts,
             &intent.collected_receipts,
-            only_missing_servers,
+            skip_if_target_confirmed,
             min_pow_base_bits,
         )
     }
@@ -261,7 +259,7 @@ impl AppService {
                     }
                     intent_snapshot.manifest.clone()
                 } else {
-                    match humoco_proto::AnchorManifest::merge_verified_pair(
+                    match humoco_proto::AnchorManifest::merge_verified_locators(
                         &intent_snapshot.anchor_id,
                         Some(&intent_snapshot.manifest),
                         Some(cached),
@@ -278,10 +276,7 @@ impl AppService {
             } else {
                 intent_snapshot.manifest.clone()
             };
-            let committee = match eval_manifest.committee() {
-                Ok(c) => c,
-                Err(e) => return TransactionOutcome::Rollback(invalid(e)),
-            };
+            let server_pub = eval_manifest.server.lock_pub;
             let target_entry = match intent_snapshot.entries.last() {
                 Some(e) => e.clone(),
                 None => return TransactionOutcome::Rollback(invalid("intent missing LockEntry")),
@@ -340,12 +335,11 @@ impl AppService {
                 let Some(&(expected_child, expected_hash)) = expected_by_slot.get(&r.slot) else {
                     continue;
                 };
-                if !committee.contains(&r.lock_pub)
+                if r.lock_pub != server_pub
                     || r.bucket != derive_bucket(&intent_snapshot.anchor_id, &r.lock_pub)
                     || r.recipient_nonce != *expected_nonce
                     || (r.kind == LockReceiptKind::FirstWrite && r.write_seq == 0)
                     || r.retain_until_quarter != eval_manifest.retain_until_quarter
-                    || r.manifest_revision != eval_manifest.revision
                     || !r.verify_signature()
                 {
                     continue;
@@ -373,9 +367,8 @@ impl AppService {
                 .chain(valid_incoming.iter())
             {
                 if r.kind == LockReceiptKind::ConflictSeen
-                    && r.manifest_revision == eval_manifest.revision
                     && r.retain_until_quarter == eval_manifest.retain_until_quarter
-                    && committee.contains(&r.lock_pub)
+                    && r.lock_pub == server_pub
                     && r.bucket == derive_bucket(&intent_snapshot.anchor_id, &r.lock_pub)
                     && expected_by_slot.contains_key(&r.slot)
                     && r.verify_signature()
@@ -409,17 +402,15 @@ impl AppService {
 
             let mut equiv_scan_receipts = combined.clone();
             if let Some(ref init_t_id) = init_t_id_for_qc
-                && let Some(qcs) = wallet.profile.l2_quorum_certificates.get(init_t_id)
+                && let Some(stored_rs) = wallet.profile.l2_lock_receipts.get(init_t_id)
             {
-                for qc in qcs {
-                    equiv_scan_receipts.extend(qc.receipts.iter().cloned());
-                }
+                equiv_scan_receipts.extend(stored_rs.iter().cloned());
             }
 
             // Keep cross-retry equivocation detection intact to return EquivocationProofs to the host
             // (so the app can ban offending servers), while never quarantining the honest sender's
             // change or mark the intent Conflicted unless a real L1 competing entry verifies.
-            // #M5 / #2: Scan both intent receipts and stored QCs for bucket-scoped equivocations.
+            // #M5 / #2: Scan both intent receipts and stored receipts for bucket-scoped equivocations.
             let equiv_proofs = l2_gateway::collect_equivocation_proofs_for_anchor(
                 &intent_snapshot.anchor_id,
                 &equiv_scan_receipts,
@@ -432,75 +423,6 @@ impl AppService {
             for proof in &equiv_proofs {
                 equivocating_pubs.insert(proof.receipt_a.lock_pub);
             }
-
-            let ancestor_hop_is_confirmed_for_intent =
-                |wallet: &crate::wallet::Wallet,
-                 verification_voucher: &crate::models::voucher::Voucher,
-                 hop_pos: usize,
-                 slot: &[u8; 32],
-                 expected_child_tid: &str,
-                 intent_snapshot: &L2SendIntent,
-                 committee: &humoco_proto::LockCommittee,
-                 equivocating_pubs: &HashSet<humoco_proto::LockPubKey>,
-                 conflict_receipts: &[LockReceipt]|
-                 -> bool {
-                    if wallet.is_hop_locally_final(verification_voucher, hop_pos) {
-                        return true;
-                    }
-                    if committee.threshold < 2 {
-                        return false;
-                    }
-                    let Ok(expected_child) = crate::services::crypto::decode_bs58_fixed::<32>(
-                        expected_child_tid,
-                        "hop_tx.t_id",
-                    ) else {
-                        return false;
-                    };
-                    let expected_eh_opt = expected_by_slot.get(slot).map(|(_, eh)| *eh);
-                    wallet.profile.l2_send_intents.values().any(|prior| {
-                        if prior.anchor_id != intent_snapshot.anchor_id
-                            || matches!(
-                                prior.terminal_resolution,
-                                Some(IntentTerminalResolution::Conflicted { .. })
-                            )
-                        {
-                            return false;
-                        }
-                        let Some(last) = prior.entries.last() else {
-                            return false;
-                        };
-                        let Ok(last_eh) = last.entry_hash() else {
-                            return false;
-                        };
-                        if last.slot != *slot
-                            || last.child_lock != expected_child
-                            || expected_eh_opt.is_some_and(|exp| exp != last_eh)
-                        {
-                            return false;
-                        }
-                        let valid_pubs: HashSet<LockPubKey> = prior
-                            .collected_receipts
-                            .iter()
-                            .filter(|r| {
-                                r.kind == LockReceiptKind::FirstWrite
-                                    && r.slot == *slot
-                                    && r.child_lock == expected_child
-                                    && r.entry_hash == last_eh
-                                    && r.manifest_revision == intent_snapshot.manifest.revision
-                                    && r.retain_until_quarter
-                                        == intent_snapshot.manifest.retain_until_quarter
-                                    && committee.contains(&r.lock_pub)
-                                    && !equivocating_pubs.contains(&r.lock_pub)
-                                    && !conflict_receipts
-                                        .iter()
-                                        .any(|cr| cr.slot == *slot && cr.lock_pub == r.lock_pub)
-                                    && r.verify_signature()
-                            })
-                            .map(|r| r.lock_pub)
-                            .collect();
-                        valid_pubs.len() >= usize::from(committee.threshold)
-                    })
-                };
 
             let mut verified_conflicts: Vec<(
                 LockReceipt,
@@ -535,17 +457,7 @@ impl AppService {
                         continue;
                     }
                     if hop_tx.t_id != target_child_b58
-                        && ancestor_hop_is_confirmed_for_intent(
-                            wallet,
-                            verification_voucher,
-                            hop_pos,
-                            &comp.slot,
-                            &hop_tx.t_id,
-                            &intent_snapshot,
-                            &committee,
-                            &equivocating_pubs,
-                            &conflict_receipts,
-                        )
+                        && wallet.is_hop_locally_final(verification_voucher, hop_pos)
                     {
                         continue;
                     }
@@ -559,7 +471,7 @@ impl AppService {
                                 comp,
                                 verification_voucher,
                                 expected_local_eh.as_ref(),
-                                Some(&intent_snapshot.manifest.authority.creator_mig_pub),
+                                Some(&intent_snapshot.manifest.creator_root_pub),
                                 0,
                             )
                             .is_ok()
@@ -604,7 +516,7 @@ impl AppService {
                     });
                 let mut all_proven_receipts: Vec<LockReceipt> = equiv_scan_receipts
                     .iter()
-                    .filter(|r| expected_by_slot.contains_key(&r.slot))
+                    .filter(|r| expected_by_slot.contains_key(&r.slot) && r.verify_signature())
                     .cloned()
                     .collect();
                 all_proven_receipts.extend(
@@ -617,14 +529,19 @@ impl AppService {
                     .as_deref()
                     .and_then(|id| wallet.profile.l2_finalized_hops.get(id));
                 init_del_ms_opt.and_then(|init_del_ms| {
+                    // Sender intent completion only triggers Conflicted without a verified competing
+                    // LockEntry when locally Green-finalized Pool-2 hops mismatch (server_trusted=false),
+                    // preventing bare ConflictSeen or uncorroborated mismatched FirstWrite receipts
+                    // from falsely quarantining honest sender change.
                     l2_gateway::detect_proven_chain_conflict(
                         &expected_hops_vec,
                         &eval_manifest,
                         init_del_ms,
                         &all_proven_receipts,
                         finalized_map,
+                        false,
                         &equivocating_pubs,
-                        true,
+                        false,
                     )
                     .map(|(hop_idx, obs_child, reason)| {
                         let slot = expected_hops_vec[hop_idx].slot;
@@ -690,58 +607,27 @@ impl AppService {
                             // #19: Never overwrite locally Online-Green-finalized hop.
                             return;
                         }
-                        let effective_tid = if hop_pos_opt.is_some() {
-                            Some(hop_tid)
+                        let (effective_tid, scope) = if hop_pos_opt.is_some() {
+                            (
+                                Some(hop_tid),
+                                crate::wallet::transactions::conflicts::QuarantineScope::IncludeArchivedIfHopPresent,
+                            )
                         } else if allow_pre_spend_without_hop
                             && !matches!(
                                 inst.status,
                                 crate::wallet::instance::VoucherStatus::Archived
                             )
                         {
-                            None
+                            (
+                                None,
+                                crate::wallet::transactions::conflicts::QuarantineScope::ConflictStatusGuard,
+                            )
                         } else {
                             // Never stamp a nonexistent child `conflict_tx_id` onto an Archived
                             // pre-spend parent or unrelated sibling (#19).
                             return;
                         };
-                        let mut emitted_event = None;
-                        if let Some(inst_mut) = wallet.voucher_store.vouchers.get_mut(lid) {
-                            let transitioned = crate::wallet::transactions::conflicts::quarantine_instance_preserving_earliest_hop(
-                                inst_mut,
-                                reason,
-                                effective_tid,
-                            );
-                            if transitioned {
-                                let bff_data = crate::models::wallet_event::EventBffData {
-                                    display_currency: crate::wallet::format_bff_name(
-                                        inst_mut
-                                            .voucher
-                                            .nominal_value
-                                            .abbreviation
-                                            .as_deref()
-                                            .unwrap_or(&inst_mut.voucher.nominal_value.unit),
-                                        inst_mut.voucher.non_redeemable_test_voucher,
-                                    ),
-                                    amount: inst_mut.voucher.nominal_value.amount.clone(),
-                                    is_test_voucher: inst_mut.voucher.non_redeemable_test_voucher,
-                                    counterparty_id: None,
-                                    counterparty_name: None,
-                                };
-                                emitted_event = Some((
-                                    inst_mut.local_instance_id.clone(),
-                                    inst_mut.voucher.voucher_id.clone(),
-                                    bff_data,
-                                ));
-                            }
-                        }
-                        if let Some((elid, evid, bff)) = emitted_event {
-                            wallet.emit_event(
-                                crate::models::wallet_event::WalletEventType::VoucherQuarantined,
-                                &elid,
-                                &evid,
-                                bff,
-                            );
-                        }
+                        wallet.quarantine_voucher(lid, reason, effective_tid, scope);
                     };
 
                 // #12a: Always revoke any tainted Pool-2 finality BEFORE running either conflict
@@ -749,9 +635,8 @@ impl AppService {
                 // bypasses finality revocation and leaves split-change Active.
                 if let Some((conflict_slot, _, _, _)) = &proven_conflict
                     && let Some(ref init_t_id) = init_t_id_for_qc
-                    && let Some(fin_map) = wallet.profile.l2_finalized_hops.get_mut(init_t_id)
                 {
-                    fin_map.remove(&hex::encode(conflict_slot));
+                    wallet.revoke_l2_finalized_hop(init_t_id, &hex::encode(conflict_slot));
                 }
 
                 if !verified_conflicts.is_empty() {
@@ -791,22 +676,14 @@ impl AppService {
                             &comp_entry,
                             &hop_tx,
                             &verification_voucher,
-                            Some(&eval_manifest.authority.creator_mig_pub),
+                            Some(&eval_manifest.creator_root_pub),
                             0,
                             &q_reason,
                             Some(local_id),
                             identity,
                         );
                     }
-                } else if let Some((conflict_slot, hop_tid, _, q_reason)) = proven_conflict {
-                    // #12a: Committee equivocation / proven quorum conflict revokes any tainted
-                    // Pool-2 finality on `conflict_slot` before quarantining local_id, change_id,
-                    // and any non-archived descendants sharing `hop_tid`.
-                    if let Some(ref init_t_id) = init_t_id_for_qc
-                        && let Some(fin_map) = wallet.profile.l2_finalized_hops.get_mut(init_t_id)
-                    {
-                        fin_map.remove(&hex::encode(conflict_slot));
-                    }
+                } else if let Some((_, hop_tid, _, q_reason)) = proven_conflict {
                     quarantine_for_conflict(wallet, local_id, &hop_tid, q_reason.clone(), true);
                     if let Some(inst) = &resolved_inst_opt
                         && inst.local_instance_id != local_id
@@ -828,19 +705,7 @@ impl AppService {
                             false,
                         );
                     }
-                    let affected_ids: Vec<String> = wallet
-                        .voucher_store
-                        .vouchers
-                        .values()
-                        .filter(|inst| {
-                            !matches!(inst.status, crate::wallet::instance::VoucherStatus::Archived)
-                                && inst.voucher.transactions.iter().any(|t| t.t_id == hop_tid)
-                        })
-                        .map(|inst| inst.local_instance_id.clone())
-                        .collect();
-                    for lid in affected_ids {
-                        quarantine_for_conflict(wallet, &lid, &hop_tid, q_reason.clone(), false);
-                    }
+                    wallet.quarantine_non_archived_hop_siblings(&hop_tid, &q_reason, None);
                 }
                 // #11: Never leave an unfinalized split-change voucher `Active` on a Conflicted
                 // intent when its status was neither Quarantined nor Archived.
@@ -874,40 +739,32 @@ impl AppService {
             // FirstWrite receipts can never leak into `Confirmed`, while preserving mismatched
             // FirstWrite receipts against `eval_manifest.revision` (#8 / W8-#12a) so multi-wave
             // post-rotation competing quorums accumulate cleanly on already-Confirmed intents.
-            let active_revision = intent_snapshot.manifest.revision;
-            let eval_revision = eval_manifest.revision;
             let intent_slots: HashSet<[u8; 32]> = expected_by_slot.keys().copied().collect();
             let mut deduped: Vec<LockReceipt> = Vec::new();
             let mut retained_mismatched: Vec<LockReceipt> = Vec::new();
             let mut seen_pub_slots = HashSet::new();
             let mut seen_mismatched_pub_slots = HashSet::new();
-            let mut target_seen_pubs = HashSet::new();
+            let mut target_confirmed = false;
             for r in combined {
                 if r.kind == LockReceiptKind::FirstWrite
-                    && committee.contains(&r.lock_pub)
+                    && r.lock_pub == server_pub
                     && !equivocating_pubs.contains(&r.lock_pub)
                     && let Some(&(cl, eh)) = expected_by_slot.get(&r.slot)
                 {
-                    if r.manifest_revision == active_revision
-                        && r.child_lock == cl
-                        && r.entry_hash == eh
-                    {
+                    if r.child_lock == cl && r.entry_hash == eh {
                         if seen_pub_slots.insert((r.lock_pub, r.slot)) {
                             if r.slot == target_entry.slot {
-                                target_seen_pubs.insert(r.lock_pub);
+                                target_confirmed = true;
                             }
                             deduped.push(r);
                         }
-                    } else if r.manifest_revision == eval_revision
-                        && (r.child_lock != cl || r.entry_hash != eh)
-                        && seen_mismatched_pub_slots.insert((r.lock_pub, r.slot))
-                    {
+                    } else if seen_mismatched_pub_slots.insert((r.lock_pub, r.slot)) {
                         retained_mismatched.push(r);
                     }
                 }
             }
 
-            let terminal = if target_seen_pubs.len() >= usize::from(committee.threshold) {
+            let terminal = if target_confirmed && retained_conflict_seen.is_empty() {
                 Some(
                     match intent_snapshot.terminal_resolution {
                         Some(IntentTerminalResolution::Confirmed { resolved_at_ms }) => {
@@ -1008,10 +865,8 @@ impl AppService {
                 equivocating_pubs.into_iter().collect();
             excluded_sorted.sort_unstable();
             if let Some(intent_mut) = wallet.profile.l2_send_intents.get_mut(local_id) {
-                if !was_confirmed || eval_manifest.revision == intent_snapshot.manifest.revision {
-                    intent_mut.manifest = eval_manifest;
-                    intent_mut.collected_receipts = deduped;
-                }
+                intent_mut.manifest = eval_manifest;
+                intent_mut.collected_receipts = deduped;
                 intent_mut.mismatched_first_write_receipts = retained_mismatched;
                 intent_mut.conflict_seen_receipts = retained_conflict_seen;
                 intent_mut.excluded_equivocating_pubs = excluded_sorted;
@@ -1119,8 +974,8 @@ impl AppService {
     }
 
     /// Explicitly marks an unconflicted pending L2 send intent as abandoned by the user
-    /// when the Sync-Lock committee quorum is permanently unreachable, unblocking split change.
-    pub fn abandon_dead_quorum_l2_intent(
+    /// when the Sync Lock server is permanently unreachable, unblocking split change.
+    pub fn abandon_unreachable_l2_intent(
         &mut self,
         local_id: &str,
         now_ms: u64,
@@ -1156,10 +1011,11 @@ mod tests {
         models::voucher::{NewVoucherData, ValueDefinition},
         test_utils::{ACTORS, FREETALER_STANDARD, setup_service_with_profile},
     };
+    use std::collections::HashMap;
+
     use ed25519_dalek::{Signer, SigningKey};
     use humoco_proto::{
-        AnchorAuthority, AnchorManifest, GenesisTicket, LockReceiptKind, NominatedBy,
-        derive_bucket, derive_slot, encode_quarter,
+        AnchorManifest, GenesisTicket, LockReceiptKind, derive_bucket, derive_slot, encode_quarter,
     };
     use tempfile::tempdir;
 
@@ -1188,59 +1044,30 @@ mod tests {
             SigningKey::from_bytes(&[3; 32]),
         ];
         let creator_mig_sk = SigningKey::from_bytes(&[9; 32]);
-        let g_mig_sk = SigningKey::from_bytes(&[10; 32]);
+        let _g_mig_sk = SigningKey::from_bytes(&[10; 32]);
         let retain_q = encode_quarter(2035, 4).unwrap();
         let manifest = AnchorManifest {
-            revision: 1,
-            threshold: 2,
-            servers: vec![
-                crate::test_utils::signed_server_entry(
-                    "https://s1.example/sync.php",
-                    "https://s1.example/locks",
-                    &keys[0],
-                    keys[0].verifying_key().to_bytes(),
-                    NominatedBy::Creator,
-                ),
-                crate::test_utils::signed_server_entry(
-                    "https://s2.example/sync.php",
-                    "https://s2.example/locks",
-                    &keys[1],
-                    keys[1].verifying_key().to_bytes(),
-                    NominatedBy::Cosigner(0),
-                ),
-                crate::test_utils::signed_server_entry(
-                    "https://s3.example/sync.php",
-                    "https://s3.example/locks",
-                    &keys[2],
-                    keys[2].verifying_key().to_bytes(),
-                    NominatedBy::Cosigner(0),
-                ),
-            ],
-            authority: AnchorAuthority {
-                creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
-                cosigner_mig_pubs: vec![g_mig_sk.verifying_key().to_bytes()],
-            },
-            migration_chain: vec![],
+            server: crate::test_utils::signed_server_entry(
+                "https://s1.example/sync.php",
+                "https://s1.example/locks",
+                &keys[0],
+                keys[0].verifying_key().to_bytes(),
+            ),
+            creator_root_pub: creator_mig_sk.verifying_key().to_bytes(),
             issued_at_ms: 1_760_000_000_000,
             retain_until_quarter: retain_q,
         };
-        let anchor_id = manifest.rev1_anchor_id().unwrap();
-        let tickets: Vec<GenesisTicket> = keys
-            .iter()
-            .map(|sk| {
-                let mut t = GenesisTicket {
-                    anchor_id,
-                    retain_until_quarter: retain_q,
-                    issued_at: 1_760_000_000,
-                    lock_pub: sk.verifying_key().to_bytes(),
-                    bound_root_slot: None,
-                    sig: [0; 64],
-                };
-                t.sig = sk.sign(&t.digest()).to_bytes();
-                t
-            })
-            .collect();
-        app.register_l2_anchor_template(manifest.clone(), tickets, Some("pw"))
+        let anchor_id = manifest.anchor_id().unwrap();
+        let mut ticket = GenesisTicket {
+            anchor_id,
+            retain_until_quarter: retain_q,
+            issued_at: 1_760_000_000,
+            lock_pub: keys[0].verifying_key().to_bytes(),
+            bound_root_slot: None,
+            sig: [0; 64],
+        };
+        ticket.sig = keys[0].sign(&ticket.digest()).to_bytes();
+        app.register_l2_anchor_template(manifest.clone(), vec![ticket], Some("pw"))
             .unwrap();
         let toml_str = standards.values().next().unwrap().clone();
         let v = app
@@ -1297,7 +1124,6 @@ mod tests {
             child_lock: child,
             entry_hash: eh,
             retain_until_quarter: intent.manifest.retain_until_quarter,
-            manifest_revision: intent.manifest.revision,
             write_seq: 1,
             bucket_head: [0x11; 32],
             recipient_nonce: nonce,
@@ -1329,6 +1155,7 @@ mod tests {
                     use_privacy_mode: Some(false),
                     wot_sync_json: None,
                     contact_card_json: None,
+                    allow_known_offender_recipient: false,
                 },
                 &standards,
                 None,
@@ -1342,7 +1169,7 @@ mod tests {
         let now_ms = crate::services::utils::current_unix_timestamp_ms();
         let nonce1 = [0xAA; 32];
 
-        // 1/3 receipt only (< Q=2): stays unresolved until quorum Q completes!
+        // Under N = 1, the single server receipt confirms immediately.
         let r0 = make_receipt(
             &keys[0],
             &intent,
@@ -1354,41 +1181,26 @@ mod tests {
         let (term1, eq1) = app
             .record_intent_server_receipts(&local_id, &nonce1, &[r0], &[], now_ms, Some("pw"))
             .unwrap();
-        assert!(term1.is_none());
-        assert!(eq1.is_empty());
-        assert_eq!(app.unresolved_l2_send_intents().unwrap().len(), 1);
-
-        // Missing server requests returns S1 and S2; 2nd server reaches quorum Q=2 -> Confirmed!
-        let nonce2 = [0xBB; 32];
-        let remaining = app
-            .build_intent_committee_requests(&local_id, &nonce2, &HashMap::new(), true)
-            .unwrap();
-        assert_eq!(remaining.len(), 2);
-
-        let r1 = make_receipt(
-            &keys[1],
-            &intent,
-            LockReceiptKind::FirstWrite,
-            entry.child_lock,
-            eh,
-            nonce2,
-        );
-        let (term2, eq2) = app
-            .record_intent_server_receipts(&local_id, &nonce2, &[r1], &[], now_ms + 1, Some("pw"))
-            .unwrap();
         assert!(matches!(
-            term2,
+            term1,
             Some(IntentTerminalResolution::Confirmed { .. })
         ));
-        assert!(eq2.is_empty());
+        assert!(eq1.is_empty());
         assert!(app.unresolved_l2_send_intents().unwrap().is_empty());
 
-        // Remaining server S2 is still selectable if best-effort delivery continues.
-        let rem_after = app
-            .build_intent_committee_requests(&local_id, &nonce2, &HashMap::new(), true)
+        // When skip_if_target_confirmed = true, confirmed intents need no further requests;
+        // when false, the single anchor server request can still be built.
+        let nonce2 = [0xBB; 32];
+        assert!(
+            app.build_intent_lock_requests(&local_id, &nonce2, None, true)
+                .unwrap()
+                .is_empty()
+        );
+        let forced = app
+            .build_intent_lock_requests(&local_id, &nonce2, None, false)
             .unwrap();
-        assert_eq!(rem_after.len(), 1);
-        assert_eq!(rem_after[0].0.lock_pub, keys[2].verifying_key().to_bytes());
+        assert_eq!(forced.len(), 1);
+        assert_eq!(forced[0].0.lock_pub, keys[0].verifying_key().to_bytes());
     }
 
     #[test]
@@ -1411,6 +1223,7 @@ mod tests {
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             &standards,
             None,
@@ -1432,26 +1245,55 @@ mod tests {
             eh,
             n1,
         );
-        app.record_intent_server_receipts(&local_id, &n1, &[r0_good], &[], 100, Some("pw"))
-            .unwrap();
-
         let r0_evil = make_receipt(
             &keys[0],
             &intent,
             LockReceiptKind::FirstWrite,
             [0xEE; 32],
             [0xFE; 32],
-            n2,
+            n1,
         );
         let (term, eq) = app
-            .record_intent_server_receipts(&local_id, &n2, &[r0_evil], &[], 200, Some("pw"))
+            .record_intent_server_receipts(
+                &local_id,
+                &n1,
+                &[r0_good, r0_evil],
+                &[],
+                100,
+                Some("pw"),
+            )
             .unwrap();
         assert!(
             term.is_none(),
-            "lying server equivocation without competing L1 entry must not mark intent Conflicted"
+            "lying server equivocation without competing L1 entry must neither confirm nor mark intent Conflicted"
         );
         assert_eq!(eq.len(), 1, "must return EquivocationProof");
         assert_eq!(eq[0].verify().unwrap(), keys[0].verifying_key().to_bytes());
+
+        // Persisted excluded_equivocating_pubs continues blocking confirmation on retries without Conflicted.
+        let r0_evil2 = make_receipt(
+            &keys[0],
+            &intent,
+            LockReceiptKind::FirstWrite,
+            [0xDD; 32],
+            [0xFD; 32],
+            n2,
+        );
+        let (term2, eq2) = app
+            .record_intent_server_receipts(&local_id, &n2, &[r0_evil2], &[], 200, Some("pw"))
+            .unwrap();
+        assert!(
+            !matches!(term2, Some(IntentTerminalResolution::Conflicted { .. })) && term2.is_none(),
+            "excluded equivocating server must neither confirm nor trigger Conflicted without L1 proof, got: {term2:?}"
+        );
+        assert!(eq2.is_empty());
+        let stored_excl = app.pending_l2_send_intent(&local_id).unwrap();
+        assert!(
+            stored_excl
+                .excluded_equivocating_pubs
+                .contains(&keys[0].verifying_key().to_bytes()),
+            "equivocating server pubkey must stay persisted in excluded_equivocating_pubs"
+        );
     }
 
     #[test]
@@ -1514,6 +1356,7 @@ mod tests {
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             &standards,
             None,
@@ -1546,7 +1389,7 @@ mod tests {
         String,
         String,
     ) {
-        let anchor_id = manifest.rev1_anchor_id().unwrap();
+        let anchor_id = manifest.anchor_id().unwrap();
 
         let dir_g = tempdir().unwrap();
         let (mut app_g, _) =
@@ -1584,6 +1427,7 @@ mod tests {
             .create_detached_signature_response_bundle(
                 &v_init,
                 "guarantor",
+                &standards[&v_init.voucher_standard.uuid],
                 None,
                 Some(guarantor_details),
                 crate::models::secure_container::ContainerConfig::TargetDid(
@@ -1611,6 +1455,7 @@ mod tests {
                     use_privacy_mode: Some(false),
                     wot_sync_json: None,
                     contact_card_json: None,
+                    allow_known_offender_recipient: false,
                 },
                 standards,
                 None,
@@ -1637,44 +1482,34 @@ mod tests {
             .unwrap();
         let _ = root_mig_sig;
 
-        // Build valid QuorumCertificates for hop 0 (init) and hop 1 (transfer)
+        // Build valid LockReceipts for hop 0 (init) and hop 1 (transfer)
         let qc_nonce = [0x61; 32];
-        let qcs: Vec<humoco_proto::QuorumCertificate> = alice_intent
+        let receipts: Vec<LockReceipt> = alice_intent
             .entries
             .iter()
             .map(|entry| {
                 let eh = entry.entry_hash().unwrap();
-                let receipts = keys[..2]
-                    .iter()
-                    .map(|sk| {
-                        let lock_pub = sk.verifying_key().to_bytes();
-                        let mut r = LockReceipt {
-                            kind: LockReceiptKind::FirstWrite,
-                            lock_pub,
-                            bucket: derive_bucket(&anchor_id, &lock_pub),
-                            slot: entry.slot,
-                            child_lock: entry.child_lock,
-                            entry_hash: eh,
-                            retain_until_quarter: manifest.retain_until_quarter,
-                            manifest_revision: manifest.revision,
-                            write_seq: 1,
-                            bucket_head: [0x11; 32],
-                            recipient_nonce: qc_nonce,
-                            sig: [0; 64],
-                        };
-                        r.sig = sk.sign(&r.digest()).to_bytes();
-                        r
-                    })
-                    .collect();
-                humoco_proto::QuorumCertificate {
+                let sk = &keys[0];
+                let lock_pub = sk.verifying_key().to_bytes();
+                let mut r = LockReceipt {
+                    kind: LockReceiptKind::FirstWrite,
+                    lock_pub,
+                    bucket: derive_bucket(&anchor_id, &lock_pub),
                     slot: entry.slot,
                     child_lock: entry.child_lock,
-                    receipts,
-                }
+                    entry_hash: eh,
+                    retain_until_quarter: manifest.retain_until_quarter,
+                    write_seq: 1,
+                    bucket_head: [0x11; 32],
+                    recipient_nonce: qc_nonce,
+                    sig: [0; 64],
+                };
+                r.sig = sk.sign(&r.digest()).to_bytes();
+                r
             })
             .collect();
         app_bob
-            .record_l2_quorum_certificates(&init_t_id, qcs, Some("pw"))
+            .record_l2_lock_receipts(&init_t_id, receipts, Some("pw"))
             .unwrap();
 
         let recv = app_bob
@@ -1737,62 +1572,27 @@ mod tests {
             "self-contained partial claim intent must cover init..=claim hops (0..=3)"
         );
         let claim_reqs = app_bob
-            .build_intent_committee_requests(
-                &claim_intent.local_instance_id,
-                &[0x44; 32],
-                &HashMap::new(),
-                true,
-            )
+            .build_intent_lock_requests(&claim_intent.local_instance_id, &[0x44; 32], None, true)
             .unwrap();
+        assert_eq!(claim_reqs.len(), 1);
         assert_eq!(
             claim_reqs[0].1.entries.len(),
             2,
-            "Q-server S1 gets split + claim"
-        );
-        assert_eq!(
-            claim_reqs[1].1.entries.len(),
-            2,
-            "Q-server S2 gets split + claim"
-        );
-        assert_eq!(
-            claim_reqs[2].1.entries.len(),
-            4,
-            "lagging server S3 gets full 0..=3 catchup"
+            "S1 already confirmed 0..1 via stored receipts, gets split + claim"
         );
         let change_id = claim_intent
             .created_change_local_id
             .clone()
             .expect("partial guarantor claim intent must track created change local ID");
 
-        // Spending the split change must be blocked while the partial claim L2 intent is pending!
-        let blocked_err = app_bob
-            .create_transfer_bundle_with_l2_intents(
-                crate::wallet::types::MultiTransferRequest {
-                    recipient_id: ACTORS.charlie.identity.user_id.clone(),
-                    sources: vec![crate::wallet::types::SourceTransfer {
-                        local_instance_id: change_id.clone(),
-                        amount_to_send: "20.00".into(),
-                    }],
-                    notes: None,
-                    sender_profile_name: None,
-                    use_privacy_mode: Some(false),
-                    wot_sync_json: None,
-                    contact_card_json: None,
-                },
-                &standards,
-                None,
-                Some("pw"),
-                0,
-            )
-            .unwrap_err();
-        assert!(
-            matches!(
-                blocked_err,
-                Error::Validation(crate::error::ValidationError::SecurityViolation(ref msg))
-                    if msg == "Split change voucher is blocked by unresolved or conflicted parent intent"
-            ),
-            "Expected exact blocked split-change SecurityViolation, got: {blocked_err:?}"
-        );
+        // B4: Split change stays spendable offline while the partial claim L2 intent is unconflicted pending.
+        app_bob
+            .with_wallet(|w| {
+                assert!(w.has_pending_parent_l2_intent(&change_id));
+                w.assert_no_blocking_l2_intent(&change_id)
+            })
+            .unwrap()
+            .expect("B4: pending unconflicted split change must remain spendable offline");
 
         // Server reports ConflictSeen on the split entry (entries[2].slot) with real competing LockEntry!
         let _split_entry = &claim_intent.entries[2];
@@ -1807,7 +1607,6 @@ mod tests {
             child_lock: comp_entry.child_lock,
             entry_hash: comp_entry.entry_hash().unwrap(),
             retain_until_quarter: claim_intent.manifest.retain_until_quarter,
-            manifest_revision: claim_intent.manifest.revision,
             write_seq: 2,
             bucket_head: [0x22; 32],
             recipient_nonce: nonce,
@@ -1864,8 +1663,7 @@ mod tests {
     }
 
     #[test]
-    fn plan03_split_change_unblocks_at_target_slot_quorum_while_intent_stays_active_for_nth_server()
-    {
+    fn plan03_split_change_unblocks_on_single_server_first_write() {
         let dir = tempdir().unwrap();
         let (mut app, keys, _manifest, standards) = intent_fixture(dir.path());
         let local_id = app
@@ -1886,6 +1684,7 @@ mod tests {
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             &standards,
             None,
@@ -1899,9 +1698,16 @@ mod tests {
             .created_change_local_id
             .clone()
             .expect("split must populate created_change_local_id");
-        assert!(!intent.has_target_slot_quorum());
+        assert!(intent.terminal_resolution.is_none());
 
-        // 1/3 receipts (< threshold=2) MUST keep change blocked
+        // B4: Split change stays spendable offline before FirstWrite receipt (UI flag true).
+        app.with_wallet(|w| {
+            assert!(w.has_pending_parent_l2_intent(&change_id));
+            w.assert_no_blocking_l2_intent(&change_id)
+        })
+        .unwrap()
+        .expect("B4: split change must remain spendable offline while parent intent is unconflicted pending");
+
         let entry = intent.entries.last().unwrap().clone();
         let eh = entry.entry_hash().unwrap();
         let nonce1 = [0x41; 32];
@@ -1914,80 +1720,22 @@ mod tests {
             eh,
             nonce1,
         );
-        let (term1, eq1) = app
-            .record_intent_server_receipts(&local_id, &nonce1, &[r0], &[], now_ms, Some("pw"))
-            .unwrap();
-        assert!(term1.is_none());
-        assert!(eq1.is_empty());
-        assert!(
-            !app.pending_l2_send_intent(&local_id)
-                .unwrap()
-                .has_target_slot_quorum()
-        );
-
-        let blocked_err = app
-            .create_transfer_bundle_with_l2_intents(
-                crate::wallet::types::MultiTransferRequest {
-                    recipient_id: ACTORS.charlie.identity.user_id.clone(),
-                    sources: vec![crate::wallet::types::SourceTransfer {
-                        local_instance_id: change_id.clone(),
-                        amount_to_send: "60.00".into(),
-                    }],
-                    notes: None,
-                    sender_profile_name: None,
-                    use_privacy_mode: Some(false),
-                    wot_sync_json: None,
-                    contact_card_json: None,
-                },
-                &standards,
-                None,
-                Some("pw"),
-                0,
-            )
-            .unwrap_err();
-        assert!(
-            matches!(
-                blocked_err,
-                Error::Validation(crate::error::ValidationError::SecurityViolation(ref msg))
-                    if msg == "Split change voucher is blocked by unresolved or conflicted parent intent"
-            ),
-            "Expected blocked split-change error below quorum, got: {blocked_err:?}"
-        );
-
-        // 2/3 receipts (== threshold=2) confirm intent AND unblock change spend while S3 can still receive QC!
-        let r1 = make_receipt(
-            &keys[1],
-            &intent,
-            LockReceiptKind::FirstWrite,
-            entry.child_lock,
-            eh,
-            nonce1,
-        );
-        let (term2, eq2) = app
-            .record_intent_server_receipts(&local_id, &nonce1, &[r1], &[], now_ms + 10, Some("pw"))
+        let (term, eq) = app
+            .record_intent_server_receipts(&local_id, &nonce1, &[r0], &[], now_ms + 10, Some("pw"))
             .unwrap();
         assert!(
-            matches!(term2, Some(IntentTerminalResolution::Confirmed { .. })),
-            "2/3 quorum must confirm intent: {term2:?}"
+            matches!(term, Some(IntentTerminalResolution::Confirmed { .. })),
+            "N = 1 FirstWrite receipt must confirm intent: {term:?}"
         );
-        assert!(eq2.is_empty());
-        assert!(
-            app.pending_l2_send_intent(&local_id)
-                .unwrap()
-                .has_target_slot_quorum()
-        );
+        assert!(eq.is_empty());
         assert!(app.unresolved_l2_send_intents().unwrap().is_empty());
+        assert!(
+            app.build_intent_lock_requests(&local_id, &[0x42; 32], None, true)
+                .unwrap()
+                .is_empty()
+        );
 
-        // Remaining request for S3 MUST also carry the synthesized QuorumCertificate from S1+S2
-        let rem_reqs = app
-            .build_intent_committee_requests(&local_id, &[0x42; 32], &HashMap::new(), true)
-            .unwrap();
-        assert_eq!(rem_reqs.len(), 1);
-        assert_eq!(rem_reqs[0].0.lock_pub, keys[2].verifying_key().to_bytes());
-        assert_eq!(rem_reqs[0].1.quorum_certificates.len(), 1);
-        assert_eq!(rem_reqs[0].1.quorum_certificates[0].slot, entry.slot);
-
-        // Spending change_id now SUCCEEDS at Q/N!
+        // Spending change_id now SUCCEEDS!
         let spend_res = app
             .create_transfer_bundle_with_l2_intents(
                 crate::wallet::types::MultiTransferRequest {
@@ -2001,6 +1749,7 @@ mod tests {
                     use_privacy_mode: Some(false),
                     wot_sync_json: None,
                     contact_card_json: None,
+                    allow_known_offender_recipient: false,
                 },
                 &standards,
                 None,
@@ -2033,6 +1782,7 @@ mod tests {
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             &standards,
             None,
@@ -2125,89 +1875,6 @@ mod tests {
     }
 
     #[test]
-    fn test_build_intent_committee_request_chunks_attaches_heal_qcs_to_later_waves() {
-        let dir = tempdir().unwrap();
-        let (mut app, keys, manifest, standards) = intent_fixture(dir.path());
-        let local_id = app
-            .with_wallet(|w| w.voucher_store.vouchers.keys().next().cloned())
-            .unwrap()
-            .unwrap();
-
-        app.create_transfer_bundle_with_l2_intents(
-            crate::wallet::types::MultiTransferRequest {
-                recipient_id: ACTORS.bob.identity.user_id.clone(),
-                sources: vec![crate::wallet::types::SourceTransfer {
-                    local_instance_id: local_id.clone(),
-                    amount_to_send: "40.00".into(),
-                }],
-                notes: None,
-                sender_profile_name: None,
-                use_privacy_mode: Some(false),
-                wot_sync_json: None,
-                contact_card_json: None,
-            },
-            &standards,
-            None,
-            Some("pw"),
-            0,
-        )
-        .unwrap();
-
-        // Extend the intent entries to 66 entries so chunking yields wave 0 (64) + wave 1 (2),
-        // and place a valid QuorumCertificate specifically on entry #65 (in wave 1) from S1+S2.
-        let mut wave1_slot = [0u8; 32];
-        app.with_transactional_mut(Some("pw"), |wallet, _, _, _| {
-            let intent = wallet.profile.l2_send_intents.get_mut(&local_id).unwrap();
-            let base = intent.entries[0].clone();
-            while intent.entries.len() < 66 {
-                let mut e = base.clone();
-                let idx = intent.entries.len() as u8;
-                e.slot[0] ^= idx;
-                e.slot[31] = idx;
-                intent.entries.push(e);
-            }
-            let target = &intent.entries[65];
-            wave1_slot = target.slot;
-            let nonce = [0x99; 32];
-            for sk in [&keys[0], &keys[1]] {
-                let bucket = humoco_proto::derive_bucket(
-                    &manifest.rev1_anchor_id().unwrap(),
-                    sk.verifying_key().as_bytes(),
-                );
-                let mut r = LockReceipt {
-                    kind: LockReceiptKind::FirstWrite,
-                    lock_pub: sk.verifying_key().to_bytes(),
-                    bucket,
-                    slot: target.slot,
-                    child_lock: target.child_lock,
-                    entry_hash: target.entry_hash().unwrap(),
-                    retain_until_quarter: manifest.retain_until_quarter,
-                    manifest_revision: manifest.revision,
-                    write_seq: 1,
-                    bucket_head: [0x11; 32],
-                    recipient_nonce: nonce,
-                    sig: [0; 64],
-                };
-                r.sig = sk.sign(&r.digest()).to_bytes();
-                intent.collected_receipts.push(r);
-            }
-            TransactionOutcome::Commit(())
-        })
-        .unwrap();
-
-        let waves = app
-            .build_intent_committee_request_chunks(&local_id, &[0x55; 32], &HashMap::new(), true, 0)
-            .unwrap();
-        assert_eq!(waves.len(), 2, "66 entries must split into 2 waves");
-        assert!(
-            waves[0][0].1.quorum_certificates.is_empty(),
-            "wave 0 must not carry wave 1 QCs"
-        );
-        assert_eq!(waves[1][0].1.quorum_certificates.len(), 1);
-        assert_eq!(waves[1][0].1.quorum_certificates[0].slot, wave1_slot);
-    }
-
-    #[test]
     fn record_intent_server_receipts_accepts_verified_conflict_seen_with_write_seq_zero() {
         let dir = tempdir().unwrap();
         let (mut app, keys, manifest, standards) = intent_fixture(dir.path());
@@ -2257,7 +1924,6 @@ mod tests {
             child_lock: comp_entry.child_lock,
             entry_hash: comp_entry.entry_hash().unwrap(),
             retain_until_quarter: manifest.retain_until_quarter,
-            manifest_revision: manifest.revision,
             write_seq: 0,
             bucket_head: [0x11; 32],
             recipient_nonce: nonce,
@@ -2345,10 +2011,10 @@ mod tests {
         let intent1 = app.pending_l2_send_intent(&local_id).unwrap();
         let change_id_1 = intent1.created_change_local_id.clone().unwrap();
 
-        // Record Q=2/3 FirstWrite receipts from S1 & S2 (unblocking change_id_1 while S3 lags)
+        // Record FirstWrite receipt from S0 (unblocking change_id_1 while no trust policy finalizes Pool 2)
         let nonce = [0x61; 32];
         let mut q_receipts = Vec::new();
-        for sk in &keys[0..2] {
+        for sk in &keys[0..1] {
             let lp = sk.verifying_key().to_bytes();
             let mut r = LockReceipt {
                 kind: LockReceiptKind::FirstWrite,
@@ -2358,7 +2024,6 @@ mod tests {
                 child_lock: intent1.entries.last().unwrap().child_lock,
                 entry_hash: intent1.entries.last().unwrap().entry_hash().unwrap(),
                 retain_until_quarter: manifest.retain_until_quarter,
-                manifest_revision: manifest.revision,
                 write_seq: 1,
                 bucket_head: [0x11; 32],
                 recipient_nonce: nonce,
@@ -2404,28 +2069,27 @@ mod tests {
             None,
             &standards,
         );
-        let lp2 = keys[2].verifying_key().to_bytes();
-        let mut s3_conflict = LockReceipt {
+        let lp0 = keys[0].verifying_key().to_bytes();
+        let mut s1_conflict = LockReceipt {
             kind: LockReceiptKind::ConflictSeen,
-            lock_pub: lp2,
-            bucket: derive_bucket(&intent1.anchor_id, &lp2),
+            lock_pub: lp0,
+            bucket: derive_bucket(&intent1.anchor_id, &lp0),
             slot: comp_entry.slot,
             child_lock: comp_entry.child_lock,
             entry_hash: comp_entry.entry_hash().unwrap(),
             retain_until_quarter: manifest.retain_until_quarter,
-            manifest_revision: manifest.revision,
             write_seq: 1,
             bucket_head: [0x22; 32],
             recipient_nonce: nonce,
             sig: [0; 64],
         };
-        s3_conflict.sig = keys[2].sign(&s3_conflict.digest()).to_bytes();
+        s1_conflict.sig = keys[0].sign(&s1_conflict.digest()).to_bytes();
 
         let (term, _) = app
             .record_intent_server_receipts(
                 &local_id,
                 &nonce,
-                &[s3_conflict],
+                &[s1_conflict],
                 std::slice::from_ref(&comp_entry),
                 200,
                 Some("pw"),
@@ -2491,7 +2155,6 @@ mod tests {
             child_lock: target.child_lock,
             entry_hash: target.entry_hash().unwrap(),
             retain_until_quarter: manifest.retain_until_quarter,
-            manifest_revision: manifest.revision,
             write_seq: 1,
             bucket_head: [0x11; 32],
             recipient_nonce: nonce,
@@ -2499,24 +2162,22 @@ mod tests {
         };
         fw0.sig = keys[0].sign(&fw0.digest()).to_bytes();
 
-        let lp2 = keys[2].verifying_key().to_bytes();
         let mut rogue_cs = LockReceipt {
             kind: LockReceiptKind::ConflictSeen,
-            lock_pub: lp2,
-            bucket: derive_bucket(&intent.anchor_id, &lp2),
+            lock_pub: lp0,
+            bucket: derive_bucket(&intent.anchor_id, &lp0),
             slot: target.slot,
             child_lock: [0xAA; 32],
             entry_hash: [0xBB; 32],
             retain_until_quarter: manifest.retain_until_quarter,
-            manifest_revision: manifest.revision,
             write_seq: 0,
             bucket_head: [0x33; 32],
             recipient_nonce: nonce,
             sig: [0; 64],
         };
-        rogue_cs.sig = keys[2].sign(&rogue_cs.digest()).to_bytes();
+        rogue_cs.sig = keys[0].sign(&rogue_cs.digest()).to_bytes();
 
-        // Case (a): conflicting_entries = [] -> MUST preserve fw0, NOT resolve Conflicted, NOT quarantine change_id!
+        // Case (a): conflicting_entries = [] -> MUST preserve fw0, NOT confirm, NOT resolve Conflicted, NOT quarantine change_id!
         let (term_a, equiv_a) = app
             .record_intent_server_receipts(
                 &local_id,
@@ -2529,7 +2190,7 @@ mod tests {
             .unwrap();
         assert!(
             term_a.is_none() && equiv_a.is_empty(),
-            "#12: Unverified ConflictSeen must not resolve Conflicted"
+            "#12: Unverified ConflictSeen must not resolve Confirmed or Conflicted"
         );
         app.with_wallet(|w| {
             assert_eq!(
@@ -2546,34 +2207,18 @@ mod tests {
         })
         .unwrap();
 
-        // Case (b): forged conflicting_entry -> MUST NOT rollback, MUST preserve fw1, MUST remain Active!
+        // Case (b): forged conflicting_entry -> MUST NOT rollback, MUST preserve fw0, MUST remain Active!
         let nonce_b = [0x72; 32];
-        let lp1 = keys[1].verifying_key().to_bytes();
-        let mut fw1 = LockReceipt {
-            kind: LockReceiptKind::FirstWrite,
-            lock_pub: lp1,
-            bucket: derive_bucket(&intent.anchor_id, &lp1),
-            slot: target.slot,
-            child_lock: target.child_lock,
-            entry_hash: target.entry_hash().unwrap(),
-            retain_until_quarter: manifest.retain_until_quarter,
-            manifest_revision: manifest.revision,
-            write_seq: 1,
-            bucket_head: [0x11; 32],
-            recipient_nonce: nonce_b,
-            sig: [0; 64],
-        };
-        fw1.sig = keys[1].sign(&fw1.digest()).to_bytes();
         let mut rogue_cs_b = rogue_cs;
         rogue_cs_b.recipient_nonce = nonce_b;
-        rogue_cs_b.sig = keys[2].sign(&rogue_cs_b.digest()).to_bytes();
+        rogue_cs_b.sig = keys[0].sign(&rogue_cs_b.digest()).to_bytes();
         let mut forged_entry = target.clone();
         forged_entry.child_lock = [0xAA; 32];
         let (term_b, equiv_b) = app
             .record_intent_server_receipts(
                 &local_id,
                 &nonce_b,
-                &[fw1, rogue_cs_b],
+                &[rogue_cs_b],
                 std::slice::from_ref(&forged_entry),
                 310,
                 Some("pw"),
@@ -2593,8 +2238,8 @@ mod tests {
                 w.profile.l2_send_intents[&local_id]
                     .collected_receipts
                     .iter()
-                    .any(|r| r.lock_pub == lp1 && r.kind == LockReceiptKind::FirstWrite),
-                "#12(b): Honest FirstWrite from S1 must not be rolled back by forged competing entry"
+                    .any(|r| r.lock_pub == lp0 && r.kind == LockReceiptKind::FirstWrite),
+                "#12(b): Honest FirstWrite from S0 must not be rolled back by forged competing entry"
             );
         })
         .unwrap();
@@ -2638,43 +2283,40 @@ mod tests {
         .unwrap();
         let intent = app.pending_l2_send_intent(&local_id).unwrap();
         let nonce = [0x73; 32];
-        let lp1 = keys[1].verifying_key().to_bytes();
+        let lp0 = keys[0].verifying_key().to_bytes();
         let mut rogue_s1 = LockReceipt {
             kind: LockReceiptKind::ConflictSeen,
-            lock_pub: lp1,
-            bucket: derive_bucket(&intent.anchor_id, &lp1),
+            lock_pub: lp0,
+            bucket: derive_bucket(&intent.anchor_id, &lp0),
             slot: comp_entry.slot,
             child_lock: [0x99; 32],
             entry_hash: [0x88; 32],
             retain_until_quarter: manifest.retain_until_quarter,
-            manifest_revision: manifest.revision,
             write_seq: 0,
             bucket_head: [0x22; 32],
             recipient_nonce: nonce,
             sig: [0; 64],
         };
-        rogue_s1.sig = keys[1].sign(&rogue_s1.digest()).to_bytes();
-        let lp2 = keys[2].verifying_key().to_bytes();
-        let mut real_s2 = LockReceipt {
+        rogue_s1.sig = keys[0].sign(&rogue_s1.digest()).to_bytes();
+        let mut real_s1 = LockReceipt {
             kind: LockReceiptKind::ConflictSeen,
-            lock_pub: lp2,
-            bucket: derive_bucket(&intent.anchor_id, &lp2),
+            lock_pub: lp0,
+            bucket: derive_bucket(&intent.anchor_id, &lp0),
             slot: comp_entry.slot,
             child_lock: comp_entry.child_lock,
             entry_hash: comp_entry.entry_hash().unwrap(),
             retain_until_quarter: manifest.retain_until_quarter,
-            manifest_revision: manifest.revision,
             write_seq: 1,
             bucket_head: [0x33; 32],
             recipient_nonce: nonce,
             sig: [0; 64],
         };
-        real_s2.sig = keys[2].sign(&real_s2.digest()).to_bytes();
+        real_s1.sig = keys[0].sign(&real_s1.digest()).to_bytes();
         let (term, _) = app
             .record_intent_server_receipts(
                 &local_id,
                 &nonce,
-                &[rogue_s1, real_s2],
+                &[rogue_s1, real_s1],
                 std::slice::from_ref(&comp_entry),
                 320,
                 Some("pw"),
@@ -2723,22 +2365,20 @@ mod tests {
             child_lock: target.child_lock,
             entry_hash: target.entry_hash().unwrap(),
             retain_until_quarter: manifest.retain_until_quarter,
-            manifest_revision: manifest.revision,
             write_seq: 1,
             bucket_head: [0x11; 32],
             recipient_nonce: nonce,
             sig: [0; 64],
         };
-        let lp1 = keys[1].verifying_key().to_bytes();
+        let lp0 = keys[0].verifying_key().to_bytes();
         let mismatched_fw = LockReceipt {
             kind: LockReceiptKind::FirstWrite,
-            lock_pub: lp1,
-            bucket: derive_bucket(&intent.anchor_id, &lp1),
+            lock_pub: lp0,
+            bucket: derive_bucket(&intent.anchor_id, &lp0),
             slot: target.slot,
             child_lock: [0xEE; 32],
             entry_hash: [0xFF; 32],
             retain_until_quarter: manifest.retain_until_quarter,
-            manifest_revision: manifest.revision,
             write_seq: 1,
             bucket_head: [0x11; 32],
             recipient_nonce: nonce,
@@ -2753,8 +2393,25 @@ mod tests {
             .collected_receipts = vec![stale_non_committee, mismatched_fw];
         app.flush_wallet_and_seal_for_test(Some("pw")).unwrap();
 
-        // Feed ONLY S0's valid FirstWrite receipt (1/3 real + 2 rogue in collected_receipts).
-        let lp0 = keys[0].verifying_key().to_bytes();
+        // Pass 1: empty valid receipts -> dedup must drop BOTH stale non-anchor & mismatched receipts.
+        let (term_empty, _) = app
+            .record_intent_server_receipts(&local_id, &nonce, &[], &[], 399, Some("pw"))
+            .unwrap();
+        assert!(
+            term_empty.is_none(),
+            "#12: Stale non-anchor and mismatched FirstWrite receipts must be dropped instead of confirming (got {term_empty:?})"
+        );
+        app.with_wallet(|w| {
+            assert!(
+                w.profile.l2_send_intents[&local_id]
+                    .collected_receipts
+                    .is_empty(),
+                "dedup must drop both invalid pre-seeded receipts"
+            );
+        })
+        .unwrap();
+
+        // Pass 2: Feed valid S0 FirstWrite -> reaches Confirmed with 1 valid receipt.
         let mut r0 = LockReceipt {
             kind: LockReceiptKind::FirstWrite,
             lock_pub: lp0,
@@ -2763,7 +2420,6 @@ mod tests {
             child_lock: target.child_lock,
             entry_hash: target.entry_hash().unwrap(),
             retain_until_quarter: manifest.retain_until_quarter,
-            manifest_revision: manifest.revision,
             write_seq: 1,
             bucket_head: [0x11; 32],
             recipient_nonce: nonce,
@@ -2775,15 +2431,15 @@ mod tests {
             .record_intent_server_receipts(&local_id, &nonce, &[r0], &[], 400, Some("pw"))
             .unwrap();
         assert!(
-            term.is_none(),
-            "#12: Stale non-committee and mismatched FirstWrite receipts must be dropped by dedup instead of reaching Confirmed (got {term:?})"
+            matches!(term, Some(IntentTerminalResolution::Confirmed { .. })),
+            "#12: Valid S0 FirstWrite receipt must confirm (got {term:?})"
         );
         app.with_wallet(|w| {
             let deduped = &w.profile.l2_send_intents[&local_id].collected_receipts;
             assert_eq!(
                 deduped.len(),
                 1,
-                "only the 1 valid committee FirstWrite receipt may remain"
+                "only the 1 valid anchor server FirstWrite receipt may remain"
             );
         })
         .unwrap();
@@ -2806,7 +2462,6 @@ mod tests {
             child_lock: entry.child_lock,
             entry_hash: entry.entry_hash().unwrap(),
             retain_until_quarter: manifest.retain_until_quarter,
-            manifest_revision: manifest.revision,
             write_seq: 1,
             bucket_head: [0x11; 32],
             recipient_nonce: nonce,
@@ -2844,7 +2499,7 @@ mod tests {
 
         let nonce = [0x61; 32];
         let last1 = intent1.entries.last().unwrap();
-        let q_receipts: Vec<LockReceipt> = keys[0..2]
+        let q_receipts: Vec<LockReceipt> = keys[0..1]
             .iter()
             .map(|sk| {
                 make_intent_receipt(
@@ -2914,8 +2569,8 @@ mod tests {
             None,
             &standards,
         );
-        let s3_conflict = make_intent_receipt(
-            &keys[2],
+        let s1_conflict = make_intent_receipt(
+            &keys[0],
             LockReceiptKind::ConflictSeen,
             intent1.anchor_id,
             &comp_entry,
@@ -2927,7 +2582,7 @@ mod tests {
             .record_intent_server_receipts(
                 &local_id,
                 &nonce,
-                &[s3_conflict],
+                &[s1_conflict],
                 std::slice::from_ref(&comp_entry),
                 200,
                 Some("pw"),
@@ -2980,32 +2635,39 @@ mod tests {
         let split1_entry = intent1.entries.last().unwrap().clone();
         let change_1 = intent1.created_change_local_id.clone().unwrap();
 
-        // Confirm Q=2/3 on split1 so split1 has a valid QuorumCertificate in the wallet
+        // Confirm full chain 0..=1 on split1 with trusted policy so split1 is promoted to Pool 2 (`l2_finalized_hops`).
         let nonce1 = [0x71; 32];
-        let q1: Vec<LockReceipt> = keys[0..2]
+        let sk0 = &keys[0];
+        let lp0 = sk0.verifying_key().to_bytes();
+        let q1: Vec<LockReceipt> = intent1
+            .entries
             .iter()
-            .map(|sk| {
-                let lp = sk.verifying_key().to_bytes();
-                let mut r = LockReceipt {
-                    kind: LockReceiptKind::FirstWrite,
-                    lock_pub: lp,
-                    bucket: derive_bucket(&intent1.anchor_id, &lp),
-                    slot: split1_entry.slot,
-                    child_lock: split1_entry.child_lock,
-                    entry_hash: split1_entry.entry_hash().unwrap(),
-                    retain_until_quarter: manifest.retain_until_quarter,
-                    manifest_revision: manifest.revision,
-                    write_seq: 1,
-                    bucket_head: [0x11; 32],
-                    recipient_nonce: nonce1,
-                    sig: [0; 64],
-                };
-                r.sig = sk.sign(&r.digest()).to_bytes();
-                r
+            .map(|e| {
+                make_intent_receipt(
+                    sk0,
+                    LockReceiptKind::FirstWrite,
+                    intent1.anchor_id,
+                    e,
+                    &manifest,
+                    nonce1,
+                )
             })
             .collect();
-        app.record_intent_server_receipts(&local_id, &nonce1, &q1, &[], 100, Some("pw"))
-            .unwrap();
+        let tp = crate::models::l2_intent::IntentCheckoutTrustPolicy {
+            base_trusted_keys: vec![lp0],
+            independently_pinned_creator_keys: vec![lp0],
+            trusted_guarantor_ids: Vec::new(),
+        };
+        app.record_intent_server_receipts_with_trust_policy(
+            &local_id,
+            &nonce1,
+            &q1,
+            &[],
+            Some(tp),
+            100,
+            Some("pw"),
+        )
+        .unwrap();
 
         // Re-spend change_1 -> 20 Charlie + 40 change_2; ensure split1_entry is also present in
         // intent2.entries (e.g. ancestor batch entry sent to a lagging server).
@@ -3050,28 +2712,27 @@ mod tests {
             &standards,
         );
         let nonce2 = [0x72; 32];
-        let lp2 = keys[2].verifying_key().to_bytes();
-        let mut s3_anc_conflict = LockReceipt {
+        let lp0 = keys[0].verifying_key().to_bytes();
+        let mut s1_anc_conflict = LockReceipt {
             kind: LockReceiptKind::ConflictSeen,
-            lock_pub: lp2,
-            bucket: derive_bucket(&intent1.anchor_id, &lp2),
+            lock_pub: lp0,
+            bucket: derive_bucket(&intent1.anchor_id, &lp0),
             slot: comp_entry.slot,
             child_lock: comp_entry.child_lock,
             entry_hash: comp_entry.entry_hash().unwrap(),
             retain_until_quarter: manifest.retain_until_quarter,
-            manifest_revision: manifest.revision,
             write_seq: 1,
             bucket_head: [0x22; 32],
             recipient_nonce: nonce2,
             sig: [0; 64],
         };
-        s3_anc_conflict.sig = keys[2].sign(&s3_anc_conflict.digest()).to_bytes();
+        s1_anc_conflict.sig = keys[0].sign(&s1_anc_conflict.digest()).to_bytes();
 
         let (term2, _) = app
             .record_intent_server_receipts(
                 &change_1,
                 &nonce2,
-                &[s3_anc_conflict],
+                &[s1_anc_conflict],
                 std::slice::from_ref(&comp_entry),
                 300,
                 Some("pw"),
@@ -3091,174 +2752,6 @@ mod tests {
         .unwrap();
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn build_test_migration_step(
-        aid: [u8; 32],
-        from: &AnchorManifest,
-        from_rev: u64,
-        to_rev: u64,
-        creator_sk: &SigningKey,
-        cosigner_sk: Option<&SigningKey>,
-        new_servers: Vec<humoco_proto::ServerEntry>,
-        ack_keys: &[&SigningKey],
-        commit_keys: &[&SigningKey],
-        retain_q: u16,
-        ts: u64,
-        include_genesis: bool,
-    ) -> AnchorManifest {
-        let mut prop = humoco_proto::MigrationProposal {
-            anchor_id: aid,
-            from_rev,
-            to_rev,
-            new_threshold: 2,
-            new_servers,
-            retain_until_quarter: retain_q,
-            proposed_at: ts,
-            initiator: humoco_proto::ProposalInitiator::Creator,
-            proposer_sig: [0u8; 64],
-            cosigner_cosigs: vec![],
-        };
-        let pd = prop.core_digest().unwrap();
-        prop.proposer_sig = creator_sk.sign(&pd).to_bytes();
-        if let Some(g_sk) = cosigner_sk {
-            prop.cosigner_cosigs = vec![humoco_proto::CosignerCosig {
-                cosigner_index: 0,
-                sig: g_sk.sign(&pd).to_bytes(),
-            }];
-        }
-        let sh =
-            humoco_proto::compute_import_union_state_hash(&aid, to_rev, None, &Default::default())
-                .unwrap();
-        let acks = ack_keys
-            .iter()
-            .map(|sk| {
-                let mut a = humoco_proto::ImportAck {
-                    anchor_id: aid,
-                    proposal_hash: pd,
-                    to_rev,
-                    imported_state_hash: sh,
-                    retain_until_quarter: retain_q,
-                    acked_at: ts + 10,
-                    lock_pub: sk.verifying_key().to_bytes(),
-                    sig: [0; 64],
-                };
-                a.sig = sk.sign(&a.digest()).to_bytes();
-                a
-            })
-            .collect();
-        let cd = humoco_proto::MigrationCert::commit_digest(&aid, &pd, to_rev, &sh);
-        let cert = humoco_proto::MigrationCert {
-            anchor_id: aid,
-            proposal: prop,
-            genesis_manifest: include_genesis.then(|| Box::new(from.clone())),
-            imported_state_hash: sh,
-            import_acks: acks,
-            commit_sigs: commit_keys
-                .iter()
-                .map(|sk| humoco_proto::CommitteeSignature {
-                    lock_pub: sk.verifying_key().to_bytes(),
-                    committed_at: ts + 20,
-                    sig: sk.sign(&cd).to_bytes(),
-                })
-                .collect(),
-        };
-        cert.verify_step(&aid, from).unwrap().0
-    }
-
-    #[test]
-    fn test_5b_propagate_manifest_rejects_forked_migration_chain() {
-        let mut wallet = crate::test_utils::setup_in_memory_wallet(&ACTORS.alice.identity);
-        let creator_sk = SigningKey::from_bytes(&[0x71; 32]);
-        let g_sk = SigningKey::from_bytes(&[0x72; 32]);
-        let s1_sk = SigningKey::from_bytes(&[0x73; 32]);
-        let s2_sk = SigningKey::from_bytes(&[0x74; 32]);
-        let s3_sk = SigningKey::from_bytes(&[0x75; 32]);
-        let s4_sk = SigningKey::from_bytes(&[0x76; 32]);
-        let q = encode_quarter(2035, 1).unwrap();
-        let mk_s = |sk: &SigningKey, url: &str, nom| {
-            crate::test_utils::signed_server_entry(url, url, sk, sk.verifying_key().to_bytes(), nom)
-        };
-        let rev1 = AnchorManifest {
-            revision: 1,
-            threshold: 2,
-            servers: vec![
-                mk_s(&s1_sk, "https://s1.example/a", NominatedBy::Creator),
-                mk_s(&s2_sk, "https://s2.example/b", NominatedBy::Cosigner(0)),
-            ],
-            authority: AnchorAuthority {
-                creator_mig_pub: creator_sk.verifying_key().to_bytes(),
-                cosigner_mig_pubs: vec![g_sk.verifying_key().to_bytes()],
-            },
-            migration_chain: vec![],
-            issued_at_ms: 1_760_000_000_000,
-            retain_until_quarter: q,
-        };
-        let aid = rev1.rev1_anchor_id().unwrap();
-        wallet
-            .propagate_l2_anchor_manifest(aid, rev1.clone())
-            .unwrap();
-
-        let rev2_a = build_test_migration_step(
-            aid,
-            &rev1,
-            1,
-            2,
-            &creator_sk,
-            Some(&g_sk),
-            vec![
-                rev1.servers[0].clone(),
-                rev1.servers[1].clone(),
-                mk_s(&s3_sk, "https://s3a.example/c", NominatedBy::Creator),
-            ],
-            &[&s1_sk, &s2_sk, &s3_sk],
-            &[&s1_sk, &s2_sk],
-            q,
-            1_760_050_000,
-            true,
-        );
-        let rev2_b = build_test_migration_step(
-            aid,
-            &rev1,
-            1,
-            2,
-            &creator_sk,
-            Some(&g_sk),
-            vec![
-                rev1.servers[0].clone(),
-                rev1.servers[1].clone(),
-                mk_s(&s4_sk, "https://s3b.example/d", NominatedBy::Creator),
-            ],
-            &[&s1_sk, &s2_sk, &s4_sk],
-            &[&s1_sk, &s2_sk],
-            q,
-            1_760_060_000,
-            true,
-        );
-        let rev3_b = build_test_migration_step(
-            aid,
-            &rev2_b,
-            2,
-            3,
-            &creator_sk,
-            None,
-            rev2_b.servers.clone(),
-            &[&s1_sk, &s2_sk, &s4_sk],
-            &[&s1_sk, &s2_sk],
-            q,
-            1_760_070_000,
-            false,
-        );
-
-        wallet.propagate_l2_anchor_manifest(aid, rev2_a).unwrap();
-        let err = wallet
-            .propagate_l2_anchor_manifest(aid, rev3_b)
-            .unwrap_err();
-        assert!(
-            matches!(err, crate::Error::Validation(crate::error::ValidationError::SecurityViolation(ref msg)) if msg.contains("fork")),
-            "#5b: Higher-revision forked manifest MUST be rejected, got: {err:?}"
-        );
-    }
-
     #[test]
     fn test_20c_fail_closed_multiwave_requests_and_unverified_root_mig_sig() {
         let dir = tempdir().unwrap();
@@ -3275,7 +2768,7 @@ mod tests {
             "#20c: register_l2_root_mig_sig must fail closed without voucher/manifest, got: {err_sig:?}"
         );
 
-        let aid = manifest.rev1_anchor_id().unwrap();
+        let aid = manifest.anchor_id().unwrap();
         app.with_transactional_mut(Some("pw"), |w, _, _, _| {
             let mut fake_entries = Vec::new();
             for i in 0..65usize {
@@ -3318,14 +2811,14 @@ mod tests {
         .unwrap();
 
         let err_wave = app
-            .build_intent_committee_requests("big-intent", &[0x55; 32], &HashMap::new(), true)
+            .build_intent_lock_requests("big-intent", &[0x55; 32], None, true)
             .unwrap_err();
         assert!(
             matches!(
                 err_wave,
                 crate::Error::Validation(crate::error::ValidationError::InvalidTransaction(_))
             ),
-            "#20c: build_intent_committee_requests must fail closed when >1 wave is needed, got: {err_wave:?}"
+            "#20c: build_intent_lock_requests must fail closed when >1 wave is needed, got: {err_wave:?}"
         );
     }
 
@@ -3333,7 +2826,7 @@ mod tests {
     fn test_s3_9_register_l2_genesis_tickets_refreshes_pending_intent() {
         let dir = tempdir().unwrap();
         let (mut app, keys, manifest, standards) = intent_fixture(dir.path());
-        let aid = manifest.rev1_anchor_id().unwrap();
+        let aid = manifest.anchor_id().unwrap();
         let bob = &ACTORS.bob.identity;
 
         let local_id = app
@@ -3374,7 +2867,7 @@ mod tests {
         assert_eq!(registered, 1);
 
         let reqs = app
-            .build_intent_committee_requests(&local_id, &[0x44; 32], &HashMap::new(), false)
+            .build_intent_lock_requests(&local_id, &[0x44; 32], None, false)
             .unwrap();
         assert!(
             reqs.iter().any(|(_, req)| {
@@ -3384,116 +2877,6 @@ mod tests {
             }),
             "S3-9: register_l2_genesis_tickets must refresh genesis_tickets on pending intents"
         );
-    }
-
-    #[test]
-    fn h2_record_intent_server_receipts_upgrades_lagging_intent_manifest_from_profile() {
-        let dir = tempdir().unwrap();
-        let (mut app, keys, rev1, standards) = intent_fixture(dir.path());
-        let aid = rev1.rev1_anchor_id().unwrap();
-        let bob_id = ACTORS.bob.identity.user_id.clone();
-        let local_id = app
-            .with_wallet(|w| w.voucher_store.vouchers.keys().next().unwrap().clone())
-            .unwrap();
-        app.create_transfer_bundle_with_l2_intents(
-            crate::wallet::MultiTransferRequest {
-                recipient_id: bob_id,
-                sources: vec![crate::wallet::SourceTransfer {
-                    local_instance_id: local_id.clone(),
-                    amount_to_send: "50.00".into(),
-                }],
-                use_privacy_mode: Some(false),
-                ..Default::default()
-            },
-            &standards,
-            None,
-            Some("pw"),
-            0,
-        )
-        .unwrap();
-
-        let rev2 = build_test_migration_step(
-            aid,
-            &rev1,
-            1,
-            2,
-            &SigningKey::from_bytes(&[9; 32]),
-            Some(&SigningKey::from_bytes(&[10; 32])),
-            rev1.servers.clone(),
-            &[&keys[0], &keys[1], &keys[2]],
-            &[&keys[0], &keys[1]],
-            rev1.retain_until_quarter,
-            1_760_050_000,
-            true,
-        );
-        // Simulate profile cache advancing to Rev 2 while intent.manifest lagged at Rev 1.
-        app.with_transactional_mut(Some("pw"), |wallet, _, _, _| {
-            wallet
-                .profile
-                .l2_anchor_manifests
-                .insert(hex::encode(aid), rev2.clone());
-            TransactionOutcome::Commit(())
-        })
-        .unwrap();
-
-        let intent_rev1 = app.pending_l2_send_intent(&local_id).unwrap();
-        assert_eq!(intent_rev1.manifest.revision, 1);
-        let entry = intent_rev1.entries.last().unwrap();
-        let nonce = [0x77; 32];
-        let mut stale_rev1_receipt = make_receipt(
-            &keys[0],
-            &intent_rev1,
-            LockReceiptKind::FirstWrite,
-            entry.child_lock,
-            entry.entry_hash().unwrap(),
-            nonce,
-        );
-        stale_rev1_receipt.manifest_revision = 1;
-        stale_rev1_receipt.sig = keys[0].sign(&stale_rev1_receipt.digest()).to_bytes();
-
-        let rev2_receipts: Vec<LockReceipt> = keys
-            .iter()
-            .map(|sk| {
-                let mut r = make_receipt(
-                    sk,
-                    &intent_rev1,
-                    LockReceiptKind::FirstWrite,
-                    entry.child_lock,
-                    entry.entry_hash().unwrap(),
-                    nonce,
-                );
-                r.manifest_revision = 2;
-                r.sig = sk.sign(&r.digest()).to_bytes();
-                r
-            })
-            .collect();
-
-        // Negative control: stale Rev-1 receipt must be rejected once profile holds Rev 2.
-        let stale_err = app
-            .record_intent_server_receipts(
-                &local_id,
-                &nonce,
-                &[stale_rev1_receipt],
-                &[],
-                100,
-                Some("pw"),
-            )
-            .unwrap_err();
-        assert!(matches!(
-            stale_err,
-            Error::Validation(crate::error::ValidationError::SecurityViolation(_))
-        ));
-
-        let (term, eq) = app
-            .record_intent_server_receipts(&local_id, &nonce, &rev2_receipts, &[], 200, Some("pw"))
-            .unwrap();
-        assert!(eq.is_empty());
-        assert!(matches!(
-            term,
-            Some(IntentTerminalResolution::Confirmed { .. })
-        ));
-        let updated = app.pending_l2_send_intent(&local_id).unwrap();
-        assert_eq!(updated.manifest.revision, 2);
     }
 
     #[test]
@@ -3542,7 +2925,7 @@ mod tests {
         let intent1_id = app
             .with_wallet(|w| w.profile.l2_send_intents.keys().next().unwrap().clone())
             .unwrap();
-        app.abandon_dead_quorum_l2_intent(&intent1_id, 50, Some("pw"))
+        app.abandon_unreachable_l2_intent(&intent1_id, 50, Some("pw"))
             .unwrap();
 
         // Spend from `change1_lid` (`60 -> 20 to Charlie`), keeping a pre-spend copy as an unfinalized sibling
@@ -3591,7 +2974,7 @@ mod tests {
         );
         comp_entry.encrypted_payload[0] ^= 0xFF;
         let poisoned_co = humoco_proto::CausalOutputProof {
-            anchor_id: manifest.rev1_anchor_id().unwrap(),
+            anchor_id: manifest.anchor_id().unwrap(),
             slot: comp_entry.slot,
             parent_slot: comp_entry.parent_slot,
             output_branch: comp_entry.output_branch,
@@ -3612,12 +2995,11 @@ mod tests {
         let mut c0 = LockReceipt {
             kind: LockReceiptKind::ConflictSeen,
             lock_pub: lp0,
-            bucket: derive_bucket(&manifest.rev1_anchor_id().unwrap(), &lp0),
+            bucket: derive_bucket(&manifest.anchor_id().unwrap(), &lp0),
             slot: comp_entry.slot,
             child_lock: comp_entry.child_lock,
             entry_hash: comp_entry.entry_hash().unwrap(),
             retain_until_quarter: manifest.retain_until_quarter,
-            manifest_revision: manifest.revision,
             write_seq: 0,
             bucket_head: [0x11; 32],
             recipient_nonce: nonce,
@@ -3690,7 +3072,7 @@ mod tests {
         let intent1_id = app
             .with_wallet(|w| w.profile.l2_send_intents.keys().next().unwrap().clone())
             .unwrap();
-        app.abandon_dead_quorum_l2_intent(&intent1_id, 50, Some("pw"))
+        app.abandon_unreachable_l2_intent(&intent1_id, 50, Some("pw"))
             .unwrap();
 
         let change1_v = app
@@ -3711,7 +3093,7 @@ mod tests {
         );
         comp_entry.encrypted_payload[0] ^= 0xFF;
         let poisoned_co = humoco_proto::CausalOutputProof {
-            anchor_id: manifest.rev1_anchor_id().unwrap(),
+            anchor_id: manifest.anchor_id().unwrap(),
             slot: comp_entry.slot,
             parent_slot: comp_entry.parent_slot,
             output_branch: comp_entry.output_branch,
@@ -3774,12 +3156,11 @@ mod tests {
         let mut c0 = LockReceipt {
             kind: LockReceiptKind::ConflictSeen,
             lock_pub: lp0,
-            bucket: derive_bucket(&manifest.rev1_anchor_id().unwrap(), &lp0),
+            bucket: derive_bucket(&manifest.anchor_id().unwrap(), &lp0),
             slot: comp_entry.slot,
             child_lock: comp_entry.child_lock,
             entry_hash: comp_entry.entry_hash().unwrap(),
             retain_until_quarter: manifest.retain_until_quarter,
-            manifest_revision: manifest.revision,
             write_seq: 0,
             bucket_head: [0x11; 32],
             recipient_nonce: nonce,
@@ -3822,12 +3203,16 @@ mod tests {
     }
 
     #[test]
-    fn m5_self_equivocating_server_excluded_while_remaining_honest_quorum_confirms() {
+    fn n1_bare_conflict_seen_without_competing_entry_blocks_confirmation_without_quarantining_sender()
+     {
         let dir = tempdir().unwrap();
         let (mut app, keys, _manifest, standards) = intent_fixture(dir.path());
         let local_id = app
             .with_wallet(|w| w.voucher_store.vouchers.keys().next().cloned())
             .unwrap()
+            .unwrap();
+        let root_v = app
+            .with_wallet(|w| w.voucher_store.vouchers[&local_id].voucher.clone())
             .unwrap();
         app.create_transfer_bundle_with_l2_intents(
             crate::wallet::types::MultiTransferRequest::new(
@@ -3844,73 +3229,107 @@ mod tests {
         )
         .unwrap();
         let intent = app.pending_l2_send_intent(&local_id).unwrap();
+        let change_id = intent
+            .created_change_local_id
+            .clone()
+            .expect("split must track created change");
         let entry = intent.entries.last().unwrap();
         let eh = entry.entry_hash().unwrap();
         let nonce = [0x44; 32];
 
-        // Keys[0] & keys[1] sign honest matching FirstWrite (2-of-3 threshold satisfied).
-        let honest_r0 = make_receipt(
+        let mut competing_hash = eh;
+        competing_hash[0] ^= 0xFF;
+        let mut conflicting_lock = entry.child_lock;
+        conflicting_lock[0] ^= 0xFF;
+        let bare_conflict = make_receipt(
             &keys[0],
             &intent,
-            LockReceiptKind::FirstWrite,
-            entry.child_lock,
-            eh,
-            nonce,
-        );
-        let honest_r1 = make_receipt(
-            &keys[1],
-            &intent,
-            LockReceiptKind::FirstWrite,
-            entry.child_lock,
-            eh,
-            nonce,
-        );
-        // Keys[2] self-equivocates on the same (slot, manifest_revision) with matching + mismatched entry_hash.
-        let bad_r2_a = make_receipt(
-            &keys[2],
-            &intent,
-            LockReceiptKind::FirstWrite,
-            entry.child_lock,
-            eh,
-            nonce,
-        );
-        let mut alt_eh = eh;
-        alt_eh[0] ^= 0xFF;
-        let bad_r2_b = make_receipt(
-            &keys[2],
-            &intent,
-            LockReceiptKind::FirstWrite,
-            entry.child_lock,
-            alt_eh,
+            LockReceiptKind::ConflictSeen,
+            conflicting_lock,
+            competing_hash,
             nonce,
         );
 
-        let (term, eq_opt) = app
+        // Bare ConflictSeen WITHOUT a verified competing LockEntry blocks confirmation
+        // but must NOT quarantine sender's split change (no proven double-spend).
+        let (term, eq) = app
             .record_intent_server_receipts(
                 &local_id,
                 &nonce,
-                &[honest_r0, honest_r1, bad_r2_a, bad_r2_b],
+                &[bare_conflict],
                 &[],
                 500,
                 Some("pw"),
             )
             .unwrap();
         assert!(
-            !eq_opt.is_empty(),
-            "M5: self-equivocation proof for malicious server keys[2] must still be returned"
+            term.is_none(),
+            "bare ConflictSeen must block confirmation (must not confirm), got: {term:?}"
         );
-        assert!(
-            matches!(term, Some(IntentTerminalResolution::Confirmed { .. })),
-            "M5: honest 2-of-3 quorum must confirm intent despite keys[2] self-equivocating, got: {term:?}"
+        assert!(eq.is_empty());
+        assert_eq!(
+            app.unresolved_l2_send_intents().unwrap().len(),
+            1,
+            "intent must stay unresolved until proven competing LockEntry arrives or abandoned"
         );
-        let stored = app.pending_l2_send_intent(&local_id).unwrap();
-        let k2_pub = keys[2].verifying_key().to_bytes();
+        let stored_intent = app.pending_l2_send_intent(&local_id).unwrap();
+        assert_eq!(stored_intent.conflict_seen_receipts.len(), 1);
         assert!(
-            stored
-                .collected_receipts
-                .iter()
-                .all(|r| r.lock_pub != k2_pub),
-            "M5: self-equivocating server key must be excluded from collected_receipts"
+            !app.with_wallet(|w| w
+                .voucher_store
+                .vouchers
+                .values()
+                .any(|v| matches!(v.status, crate::VoucherStatus::Quarantined { .. })))
+                .unwrap(),
+            "INVARIANT: bare ConflictSeen without competing LockEntry must never quarantine sender vouchers"
+        );
+        let init_tid = app
+            .with_wallet(|w| {
+                w.voucher_store.vouchers[&change_id].voucher.transactions[0]
+                    .t_id
+                    .clone()
+            })
+            .unwrap();
+        assert!(
+            app.with_wallet(|w| w.profile.l2_finalized_hops.get(&init_tid).cloned())
+                .unwrap()
+                .is_none_or(|hops| !hops.contains_key(&hex::encode(entry.slot))),
+            "bare ConflictSeen must never promote slot into Pool-2 l2_finalized_hops"
+        );
+
+        // Positive control: verified competing LockEntry on the same slot DOES trigger proven conflict & quarantine.
+        let root_hk =
+            crate::test_utils::derive_holder_key(&root_v, &ACTORS.alice.identity.signing_key);
+        let comp_entry = build_valid_competing_entry_for_slot(
+            &root_v,
+            1,
+            &root_hk,
+            &ACTORS.alice.identity,
+            "55.00",
+            None,
+            &standards,
+        );
+        let proven_conflict = make_receipt(
+            &keys[0],
+            &intent,
+            LockReceiptKind::ConflictSeen,
+            comp_entry.child_lock,
+            comp_entry.entry_hash().unwrap(),
+            nonce,
+        );
+        let (term2, _) = app
+            .record_intent_server_receipts(
+                &local_id,
+                &nonce,
+                &[proven_conflict],
+                &[comp_entry],
+                600,
+                Some("pw"),
+            )
+            .unwrap();
+        assert!(
+            matches!(term2, Some(IntentTerminalResolution::Conflicted { .. })),
+            "verified competing LockEntry must resolve Conflicted, got: {term2:?}"
         );
     }
 }

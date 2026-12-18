@@ -16,14 +16,14 @@ use std::collections::HashMap;
 const MAX_ACTIVE_CHECKOUT_PURCHASES: usize = 256;
 const CHECKOUT_CHALLENGE_TTL_MS: u64 = 30_000;
 
-/// Single wave of per-server `SyncLockBatchRequest` payloads (each bounded to `<= 64` entries).
-pub type CheckoutRequestWave = Vec<(ServerEntry, SyncLockBatchRequest)>;
+/// Single wave of `SyncLockBatchRequest` payload for the pinned Sync Lock server (bounded to `<= 64` entries).
+pub type CheckoutRequestWave = (ServerEntry, SyncLockBatchRequest);
 
 struct PreparedCheckoutEntries {
     context: CheckoutChallengeContext,
     genesis_tickets: Vec<humoco_proto::GenesisTicket>,
     entries: Vec<humoco_proto::LockEntry>,
-    merged_qcs: Vec<humoco_proto::QuorumCertificate>,
+    merged_receipts: Vec<humoco_proto::LockReceipt>,
 }
 
 /// Authoritative recipient-owned Sync Lock challenge context (`CORE-020`).
@@ -49,7 +49,7 @@ pub struct CheckoutChallengeContext {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CheckoutPurchase {
     pub bundle_hash: [u8; 32],
-    pub contexts: Vec<CheckoutChallengeContext>,
+    pub contexts: Vec<Option<CheckoutChallengeContext>>,
     pub expires_at_ms: u64,
     pub completed: bool,
     pub imported_local_instance_ids: Vec<String>,
@@ -59,6 +59,7 @@ impl CheckoutPurchase {
     pub fn min_l2_deadline_ms(&self) -> u64 {
         self.contexts
             .iter()
+            .flatten()
             .map(|c| c.l2_deadline_ms)
             .min()
             .unwrap_or(0)
@@ -67,6 +68,7 @@ impl CheckoutPurchase {
     pub fn max_l2_deadline_ms(&self) -> u64 {
         self.contexts
             .iter()
+            .flatten()
             .map(|c| c.l2_deadline_ms)
             .max()
             .unwrap_or(0)
@@ -110,19 +112,29 @@ fn generate_recipient_nonce(previous: Option<[u8; 32]>) -> Result<[u8; 32], Erro
     }
 }
 
-fn completed_checkout_completion(purchase_id: &str) -> CheckoutCompletion {
+fn completed_checkout_completion(
+    purchase_id: &str,
+    has_offline_vouchers: bool,
+) -> CheckoutCompletion {
+    let outcome = if has_offline_vouchers {
+        L2ProcessingOutcome::Yellow {
+            reason: "Mixed Tier-2 bundle contains unanchored offline (N=0) voucher(s); L2-anchored vouchers verified.".into(),
+        }
+    } else {
+        L2ProcessingOutcome::Confirmed {
+            receipts: Vec::new(),
+        }
+    };
     CheckoutCompletion {
         purchase_id: purchase_id.into(),
         newly_committed: false,
-        verdict: CheckoutReleaseVerdict::new(
-            L2ProcessingOutcome::Confirmed {
-                quorum_certificates: Vec::new(),
-            },
-            false,
-        )
-        .with_durable_purchase_binding(DurablePurchaseBinding::backend_verified()),
+        verdict: CheckoutReleaseVerdict::new(outcome, false)
+            .with_durable_purchase_binding(DurablePurchaseBinding::backend_verified()),
     }
 }
+
+/// Prepared request waves for a single L2-anchored voucher in a multi-voucher bundle.
+pub type PreparedVoucherRequestChunks = (CheckoutChallengeContext, Vec<CheckoutRequestWave>);
 
 impl AppService {
     /// Checks if a purchase ID has already been completed with the specified bundle.
@@ -177,7 +189,11 @@ impl AppService {
                     }) {
                         return Err(invalid("imported purchase voucher was quarantined"));
                     }
-                    return Ok(Some(completed_checkout_completion(purchase_id)));
+                    let has_offline = purchase.contexts.iter().any(Option::is_none);
+                    return Ok(Some(completed_checkout_completion(
+                        purchase_id,
+                        has_offline,
+                    )));
                 }
             }
             Ok(None)
@@ -200,18 +216,21 @@ impl AppService {
                 "automatic checkout requires one voucher addressed to this recipient",
             ));
         }
-        Ok(contexts.remove(0))
+        contexts
+            .remove(0)
+            .ok_or_else(|| invalid("offline voucher (N=0) cannot use automatic online checkout"))
     }
 
     /// Creates and durably installs unpredictable recipient challenges bound to all
-    /// vouchers (`1..=N`) in an encrypted L1 bundle, their manifests, and purchase ID.
+    /// vouchers (`1..=N`) in an encrypted L1 bundle (`None` for offline `N=0` vouchers in a
+    /// Tier-2 mixed bundle), their manifests, and purchase ID.
     pub fn begin_multi_checkout_purchase(
         &mut self,
         purchase_id: &str,
         bundle_data: &[u8],
         now_ms: u64,
         password: Option<&str>,
-    ) -> Result<Vec<CheckoutChallengeContext>, Error> {
+    ) -> Result<Vec<Option<CheckoutChallengeContext>>, Error> {
         self.require_access_mode(crate::storage::AccessMode::ReceiveOnly, password)?;
         if purchase_id.is_empty()
             || purchase_id.len() > 128
@@ -238,16 +257,15 @@ impl AppService {
                     }
                     let mut contexts = purchase.contexts;
                     let mut upgraded_any = false;
-                    for ctx in &mut contexts {
+                    for ctx in contexts.iter_mut().flatten() {
                         let anchor_hex = hex::encode(ctx.anchor_id);
                         let cached_manifest = wallet
                             .profile
                             .l2_anchor_manifests
                             .get(&anchor_hex)
-                            .filter(|m| m.verify_anchor_id(&ctx.anchor_id).is_ok())
                             .cloned();
                         if let Some(cached) = cached_manifest {
-                            let merged = AnchorManifest::merge_verified_pair(
+                            let merged = AnchorManifest::merge_verified_locators(
                                 &ctx.anchor_id,
                                 Some(&ctx.manifest),
                                 Some(&cached),
@@ -262,6 +280,7 @@ impl AppService {
 
                     let min_deadline = contexts
                         .iter()
+                        .flatten()
                         .map(|c| c.l2_deadline_ms)
                         .min()
                         .unwrap_or(0);
@@ -280,7 +299,7 @@ impl AppService {
                     if now_ms >= min_deadline {
                         return Err(invalid("purchase root expired"));
                     }
-                    for ctx in &mut contexts {
+                    for ctx in contexts.iter_mut().flatten() {
                         ctx.recipient_nonce = generate_recipient_nonce(Some(ctx.recipient_nonce))?;
                     }
                     let expires_at_ms = now_ms
@@ -319,8 +338,15 @@ impl AppService {
                     });
                 }
 
+                let has_online_voucher = bundle.vouchers.iter().any(|v| v.layer2_anchor.is_some());
+                if !has_online_voucher {
+                    return Err(invalid(
+                        "offline voucher (N=0) cannot use automatic online checkout",
+                    ));
+                }
                 let mut causal_indices = Vec::with_capacity(bundle.vouchers.len());
                 let mut manifests_by_anchor: HashMap<[u8; 32], AnchorManifest> = HashMap::new();
+                let mut missing_manifest = false;
                 for voucher in &bundle.vouchers {
                     // DESIGN INTENT (not a vulnerability): Like ingress, checkout hard-blocks KnownOffender
                     // sender/creator while leaving secondary guarantor reputation as a social WoT warning.
@@ -335,9 +361,12 @@ impl AppService {
                             proof_id,
                         });
                     }
-                    let anchor_id = voucher.layer2_anchor.ok_or_else(|| {
-                        invalid("offline voucher (N=0) cannot use automatic online checkout")
-                    })?;
+                    let Some(anchor_id) = voucher.layer2_anchor else {
+                        causal_indices.push(crate::services::l2_causality::VoucherCausalIndex::new(
+                            voucher,
+                        )?);
+                        continue;
+                    };
                     let anchor_hex = hex::encode(anchor_id);
                     if bundle.anchor_manifests.contains_key(&anchor_hex)
                         && bundle.anchor_manifest_for(&anchor_id).is_none()
@@ -356,11 +385,11 @@ impl AppService {
                         if purchase.completed {
                             continue;
                         }
-                        for ctx in &purchase.contexts {
+                        for ctx in purchase.contexts.iter().flatten() {
                             if ctx.anchor_id == anchor_id
                                 && ctx.manifest.verify_anchor_id(&anchor_id).is_ok()
                             {
-                                best_known = AnchorManifest::merge_verified_pair(
+                                best_known = AnchorManifest::merge_verified_locators(
                                     &anchor_id,
                                     best_known.as_ref(),
                                     Some(&ctx.manifest),
@@ -369,36 +398,29 @@ impl AppService {
                             }
                         }
                     }
-                    let merged = best_known
-                        .ok_or_else(|| invalid("bundle missing AnchorManifest sidecar"))?;
-                    if let Some(prev) = manifests_by_anchor.get(&anchor_id) {
-                        let combined = AnchorManifest::merge_verified_pair(
-                            &anchor_id,
-                            Some(prev),
-                            Some(&merged),
-                        )
-                        .map_err(|e| invalid(&format!("conflicting AnchorManifest: {e}")))?
-                        .unwrap_or(merged);
-                        manifests_by_anchor.insert(anchor_id, combined);
+                    if let Some(merged) = best_known {
+                        if let Some(prev) = manifests_by_anchor.get(&anchor_id) {
+                            let combined = AnchorManifest::merge_verified_locators(
+                                &anchor_id,
+                                Some(prev),
+                                Some(&merged),
+                            )
+                            .map_err(|e| invalid(&format!("conflicting AnchorManifest: {e}")))?
+                            .unwrap_or(merged);
+                            manifests_by_anchor.insert(anchor_id, combined);
+                        } else {
+                            manifests_by_anchor.insert(anchor_id, merged);
+                        }
                     } else {
-                        manifests_by_anchor.insert(anchor_id, merged);
+                        missing_manifest = true;
                     }
                     causal_indices.push(crate::services::l2_causality::VoucherCausalIndex::new(
                         voucher,
                     )?);
                 }
 
-                // Validate every QuorumCertificate in the bundle against at least one voucher's anchor manifest.
-                for qc in &bundle.quorum_certificates {
-                    if !manifests_by_anchor.iter().any(|(aid, manifest)| {
-                        qc.verify_for_historical_revision(manifest, aid).is_ok()
-                    }) {
-                        return Err(invalid(
-                            "QuorumCertificate invalid for declared committee revision",
-                        ));
-                    }
-                }
-                // Validate every CausalOutputProof in the bundle against at least one voucher.
+                // Validate every CausalOutputProof in the bundle against at least one voucher before
+                // asking callers for any missing AnchorManifest (`F13`).
                 for (t_id, proof) in &bundle.causal_outputs {
                     let mut validated = false;
                     for causal_index in &causal_indices {
@@ -412,10 +434,34 @@ impl AppService {
                     }
                 }
 
+                if missing_manifest {
+                    return Err(Error::Validation(
+                        crate::error::ValidationError::MissingAnchorManifest,
+                    ));
+                }
+
+                // Validate every LockReceipt in the bundle against at least one voucher's anchor manifest.
+                for r in &bundle.lock_receipts {
+                    if !manifests_by_anchor.iter().any(|(aid, manifest)| {
+                        r.kind == humoco_proto::LockReceiptKind::FirstWrite
+                            && r.lock_pub == manifest.server.lock_pub
+                            && r.bucket == humoco_proto::derive_bucket(aid, &r.lock_pub)
+                            && r.retain_until_quarter == manifest.retain_until_quarter
+                            && r.write_seq > 0
+                            && r.recipient_nonce != [0u8; 32]
+                            && r.verify_signature()
+                    }) {
+                        return Err(invalid("LockReceipt invalid for declared Sync Lock server"));
+                    }
+                }
+
                 let mut contexts = Vec::with_capacity(bundle.vouchers.len());
                 let mut tracked_propagations: HashMap<[u8; 32], AnchorManifest> = HashMap::new();
                 for (voucher, causal_index) in bundle.vouchers.iter().zip(causal_indices.iter()) {
-                    let anchor_id = voucher.layer2_anchor.expect("checked above");
+                    let Some(anchor_id) = voucher.layer2_anchor else {
+                        contexts.push(None);
+                        continue;
+                    };
                     let manifest = manifests_by_anchor[&anchor_id].clone();
                     l2_gateway::verify_voucher_l2_retention_coverage(voucher, &manifest)?;
                     let init = voucher
@@ -505,9 +551,9 @@ impl AppService {
                         if purchase.completed {
                             continue;
                         }
-                        for ctx in &mut purchase.contexts {
+                        for ctx in purchase.contexts.iter_mut().flatten() {
                             if ctx.anchor_id == anchor_id
-                                && let Ok(Some(upgraded)) = AnchorManifest::merge_verified_pair(
+                                && let Ok(Some(upgraded)) = AnchorManifest::merge_verified_locators(
                                     &anchor_id,
                                     Some(&ctx.manifest),
                                     Some(&context.manifest),
@@ -517,7 +563,7 @@ impl AppService {
                             }
                         }
                     }
-                    contexts.push(context);
+                    contexts.push(Some(context));
                 }
 
                 for (anchor_id, prop_manifest) in tracked_propagations {
@@ -525,6 +571,7 @@ impl AppService {
                 }
                 let min_deadline = contexts
                     .iter()
+                    .flatten()
                     .map(|c| c.l2_deadline_ms)
                     .min()
                     .unwrap_or(0);
@@ -563,7 +610,7 @@ impl AppService {
         pow_base_bits: u32,
         now_ms: u64,
         password: Option<&str>,
-    ) -> Result<Vec<PreparedCheckoutEntries>, Error> {
+    ) -> Result<Vec<Option<PreparedCheckoutEntries>>, Error> {
         self.require_access_mode(crate::storage::AccessMode::ReceiveOnly, password)?;
         let contexts =
             self.begin_multi_checkout_purchase(purchase_id, bundle_data, now_ms, password)?;
@@ -572,11 +619,9 @@ impl AppService {
             if bundle.vouchers.len() != contexts.len() {
                 return Err(invalid("purchase context count mismatch"));
             }
-            let sidecars: Vec<_> = bundle
-                .vouchers
-                .iter()
-                .zip(contexts.iter())
-                .map(|(voucher, context)| {
+            let mut sidecars = Vec::with_capacity(contexts.len());
+            for (voucher, ctx_opt) in bundle.vouchers.iter().zip(contexts.iter()) {
+                sidecars.push(ctx_opt.as_ref().map(|context| {
                     l2_gateway::merge_verified_voucher_l2_sidecars(
                         voucher,
                         &context.anchor_id,
@@ -584,18 +629,19 @@ impl AppService {
                         &bundle,
                         Some(&wallet.profile),
                     )
-                })
-                .collect();
+                }));
+            }
             Ok((bundle, sidecars))
         })?;
         let (bundle, sidecars_list) = prepared_sidecars;
-        let mut out = Vec::with_capacity(bundle.vouchers.len());
-        for ((voucher, context), sidecars) in bundle
-            .vouchers
-            .iter()
-            .zip(contexts.into_iter())
-            .zip(sidecars_list.into_iter())
+        let mut out = Vec::with_capacity(contexts.len());
+        for ((voucher, ctx_opt), sidecars_opt) in
+            bundle.vouchers.iter().zip(contexts).zip(sidecars_list)
         {
+            let (Some(context), Some(sidecars)) = (ctx_opt, sidecars_opt) else {
+                out.push(None);
+                continue;
+            };
             let entries = l2_gateway::build_voucher_lock_batch(
                 voucher,
                 0,
@@ -603,18 +649,18 @@ impl AppService {
                 sidecars.init_mig_sig,
                 pow_base_bits,
             )?;
-            out.push(PreparedCheckoutEntries {
+            out.push(Some(PreparedCheckoutEntries {
                 context,
                 genesis_tickets: sidecars.genesis_tickets,
                 entries,
-                merged_qcs: sidecars.quorum_certificates,
-            });
+                merged_receipts: sidecars.lock_receipts,
+            }));
         }
         Ok(out)
     }
 
-    /// Prepares per-server `SyncLockBatchRequest` payloads (starting at hop 0 for lagging servers
-    /// or `m` when confirmed via verified ancestor QCs) bound to `CheckoutChallengeContext`.
+    /// Prepares `SyncLockBatchRequest` payloads (starting at hop 0 or earliest unconfirmed hop)
+    /// bound to `CheckoutChallengeContext`.
     pub fn prepare_checkout_requests(
         &mut self,
         purchase_id: &str,
@@ -643,10 +689,10 @@ impl AppService {
                 "lock batch exceeds MAX_SYNC_LOCK_ENTRIES_PER_REQUEST (64); chunk via prepare_checkout_request_chunks",
             ));
         }
-        Ok((context, waves.into_iter().next().unwrap_or_default()))
+        Ok((context, waves))
     }
 
-    /// Prepares sequential `<= 64`-entry `SyncLockBatchRequest` waves per server for deep offline
+    /// Prepares sequential `<= 64`-entry `SyncLockBatchRequest` waves for deep offline
     /// chains exceeding one single HTTP batch packet (`SPEC.md` §6.6).
     pub fn prepare_checkout_request_chunks(
         &mut self,
@@ -657,6 +703,8 @@ impl AppService {
         known_head_receipts: &HashMap<LockPubKey, LockReceipt>,
         password: Option<&str>,
     ) -> Result<(CheckoutChallengeContext, Vec<CheckoutRequestWave>), Error> {
+        let _single_ctx =
+            self.begin_checkout_purchase(purchase_id, bundle_data, now_ms, password)?;
         let prepared_list = self.prepare_multi_checkout_entries(
             purchase_id,
             bundle_data,
@@ -669,15 +717,20 @@ impl AppService {
                 "automatic checkout requires one voucher addressed to this recipient",
             ));
         }
-        let prepared = prepared_list.into_iter().next().expect("len checked == 1");
-        let waves = l2_gateway::build_per_server_chunked_batch_requests(
+        let prepared = prepared_list
+            .into_iter()
+            .next()
+            .expect("len checked == 1")
+            .ok_or_else(|| invalid("offline voucher (N=0) cannot use automatic online checkout"))?;
+        let known_head = known_head_receipts.get(&prepared.context.manifest.server.lock_pub);
+        let waves = l2_gateway::build_chunked_batch_requests(
             &prepared.context.anchor_id,
             &prepared.context.manifest,
             &prepared.genesis_tickets,
             &prepared.entries,
             &prepared.context.recipient_nonce,
-            known_head_receipts,
-            &prepared.merged_qcs,
+            known_head,
+            &prepared.merged_receipts,
             &[],
             false,
             0,
@@ -686,7 +739,7 @@ impl AppService {
     }
 
     /// Prepares sequential `<= 64`-entry `SyncLockBatchRequest` waves for every voucher (`1..=N`)
-    /// in an encrypted bundle, preserving per-voucher order and `CheckoutChallengeContext`.
+    /// in an encrypted bundle, preserving 1:1 per-voucher order (`None` for offline `N=0` vouchers).
     pub fn prepare_multi_checkout_request_chunks(
         &mut self,
         purchase_id: &str,
@@ -695,7 +748,7 @@ impl AppService {
         now_ms: u64,
         known_head_receipts_by_anchor: &HashMap<[u8; 32], HashMap<LockPubKey, LockReceipt>>,
         password: Option<&str>,
-    ) -> Result<Vec<(CheckoutChallengeContext, Vec<CheckoutRequestWave>)>, Error> {
+    ) -> Result<Vec<Option<PreparedVoucherRequestChunks>>, Error> {
         let prepared_list = self.prepare_multi_checkout_entries(
             purchase_id,
             bundle_data,
@@ -705,23 +758,28 @@ impl AppService {
         )?;
         let empty_heads = HashMap::new();
         let mut out = Vec::with_capacity(prepared_list.len());
-        for prepared in prepared_list {
+        for prepared_opt in prepared_list {
+            let Some(prepared) = prepared_opt else {
+                out.push(None);
+                continue;
+            };
             let known_heads = known_head_receipts_by_anchor
                 .get(&prepared.context.anchor_id)
                 .unwrap_or(&empty_heads);
-            let waves = l2_gateway::build_per_server_chunked_batch_requests(
+            let known_head = known_heads.get(&prepared.context.manifest.server.lock_pub);
+            let waves = l2_gateway::build_chunked_batch_requests(
                 &prepared.context.anchor_id,
                 &prepared.context.manifest,
                 &prepared.genesis_tickets,
                 &prepared.entries,
                 &prepared.context.recipient_nonce,
-                known_heads,
-                &prepared.merged_qcs,
+                known_head,
+                &prepared.merged_receipts,
                 &[],
                 false,
                 0,
             )?;
-            out.push((prepared.context, waves));
+            out.push(Some((prepared.context, waves)));
         }
         Ok(out)
     }
@@ -914,6 +972,15 @@ impl AppService {
                 if purchase.contexts.len() != bundle.vouchers.len() {
                     return TransactionOutcome::Rollback(invalid("purchase context count mismatch"));
                 }
+                if bundle
+                    .vouchers
+                    .iter()
+                    .zip(purchase.contexts.iter())
+                    .any(|(v, c)| v.layer2_anchor.is_some() != c.is_some())
+                {
+                    return TransactionOutcome::Rollback(invalid("purchase context L2 anchor mismatch"));
+                }
+                let has_offline_vouchers = purchase.contexts.iter().any(Option::is_none);
                 if purchase.completed {
                     if purchase.imported_local_instance_ids.iter().any(|local_id| {
                         wallet
@@ -931,19 +998,23 @@ impl AppService {
                             "imported purchase voucher was quarantined",
                         ));
                     }
-                    return TransactionOutcome::Abort((
-                        false,
+                    let replay_outcome = if has_offline_vouchers {
+                        L2ProcessingOutcome::Yellow {
+                            reason: "Mixed Tier-2 bundle contains unanchored offline (N=0) voucher(s); L2-anchored vouchers verified.".into(),
+                        }
+                    } else {
                         L2ProcessingOutcome::Confirmed {
-                            quorum_certificates: Vec::new(),
-                        },
-                    ));
+                            receipts: Vec::new(),
+                        }
+                    };
+                    return TransactionOutcome::Abort((false, replay_outcome));
                 }
                 if now_ms >= purchase.expires_at_ms || now_ms >= purchase.min_l2_deadline_ms() {
                     return TransactionOutcome::Rollback(invalid("purchase challenge expired"));
                 }
 
-                let mut all_new_qcs = Vec::new();
-                let mut new_qcs_by_tip: HashMap<String, Vec<humoco_proto::QuorumCertificate>> =
+                let mut all_new_receipts = Vec::new();
+                let mut new_receipts_by_tip: HashMap<String, Vec<humoco_proto::LockReceipt>> =
                     HashMap::with_capacity(purchase.contexts.len());
                 let mut extra_finalized: std::collections::BTreeMap<
                     String,
@@ -957,12 +1028,15 @@ impl AppService {
                 // equivocations on sibling vouchers/slots exclude the equivocator across the bundle.
                 let mut raw_receipts_by_anchor: HashMap<[u8; 32], Vec<LockReceipt>> =
                     HashMap::new();
-                for ((voucher_for_eval, ctx), _) in bundle
+                for ((voucher_for_eval, ctx_opt), _) in bundle
                     .vouchers
                     .iter()
                     .zip(purchase.contexts.iter())
                     .zip(voucher_trust_policies.iter())
                 {
+                    let Some(ctx) = ctx_opt else {
+                        continue;
+                    };
                     if let Ok(Some(resolved_manifest)) = wallet.resolve_and_verify_voucher_manifest(
                         voucher_for_eval,
                         Some(&ctx.manifest),
@@ -979,9 +1053,7 @@ impl AppService {
                             Some(&wallet.profile),
                         );
                         anchor_receipts.extend(sc.all_slot_receipts);
-                        for qc in sc.quorum_certificates {
-                            anchor_receipts.extend(qc.receipts);
-                        }
+                        anchor_receipts.extend(sc.lock_receipts);
                     }
                 }
                 let excluded_by_anchor: HashMap<[u8; 32], std::collections::HashSet<humoco_proto::LockPubKey>> =
@@ -990,12 +1062,15 @@ impl AppService {
                         .map(|(aid, rs)| (*aid, l2_gateway::detect_equivocations_for_anchor(aid, rs)))
                         .collect();
 
-                for ((voucher_for_eval, ctx), v_policy) in bundle
+                for ((voucher_for_eval, ctx_opt), v_policy) in bundle
                     .vouchers
                     .iter()
                     .zip(purchase.contexts.iter())
                     .zip(voucher_trust_policies.iter())
                 {
+                    let Some(ctx) = ctx_opt else {
+                        continue;
+                    };
                     let resolved_manifest = match wallet.resolve_and_verify_voucher_manifest(
                         voucher_for_eval,
                         Some(&ctx.manifest),
@@ -1026,9 +1101,9 @@ impl AppService {
                         &bundle,
                         Some(&wallet.profile),
                     );
-                    if sidecars.dual_qc_conflict_detected {
+                    if sidecars.equivocation_detected {
                         return TransactionOutcome::Rollback(invalid(
-                            "conflicting L2 quorum certificates detected in voucher sidecars",
+                            "conflicting L2 lock receipts detected in voucher sidecars",
                         ));
                     }
                     let expected_hops = match l2_gateway::compute_voucher_expected_hop_locks(
@@ -1056,9 +1131,7 @@ impl AppService {
                         .cloned()
                         .collect();
                     eval_receipts.extend(sidecars.all_slot_receipts);
-                    for qc in sidecars.quorum_certificates {
-                        eval_receipts.extend(qc.receipts);
-                    }
+                    eval_receipts.extend(sidecars.lock_receipts);
 
                     let init_t_id = voucher_for_eval
                         .transactions
@@ -1085,10 +1158,8 @@ impl AppService {
                         policy,
                         excluded_by_anchor.get(&ctx.anchor_id),
                     );
-                    let new_qcs = match eval_outcome {
-                        L2ProcessingOutcome::Confirmed {
-                            quorum_certificates,
-                        } => quorum_certificates,
+                    let new_receipts = match eval_outcome {
+                        L2ProcessingOutcome::Confirmed { receipts } => receipts,
                         L2ProcessingOutcome::Yellow { reason }
                         | L2ProcessingOutcome::Quarantined { reason } => {
                             return TransactionOutcome::Rollback(invalid(&reason));
@@ -1099,8 +1170,8 @@ impl AppService {
                             ));
                         }
                     };
-                    all_new_qcs.extend(new_qcs.clone());
-                    new_qcs_by_tip.insert(tip_tid, new_qcs);
+                    all_new_receipts.extend(new_receipts.clone());
+                    new_receipts_by_tip.insert(tip_tid, new_receipts);
                     if let Some(init_t_id) = init_t_id {
                         let hop_map = l2_gateway::expected_hops_to_finalized_map(&expected_hops);
                         if !hop_map.is_empty() {
@@ -1127,7 +1198,7 @@ impl AppService {
                     epoch_start_time.as_deref(),
                     epoch,
                     force_accept_tolerance_bundle,
-                    &all_new_qcs,
+                    &all_new_receipts,
                     (!extra_finalized.is_empty()).then_some(&extra_finalized),
                     &[],
                 ) {
@@ -1183,13 +1254,13 @@ impl AppService {
                     return TransactionOutcome::Rollback(e);
                 }
 
-                type QcMergeItem = (
+                type ReceiptMergeItem = (
                     String,
                     AnchorManifest,
                     [u8; 32],
-                    Vec<humoco_proto::QuorumCertificate>,
+                    Vec<humoco_proto::LockReceipt>,
                 );
-                let mut qc_merges: Vec<QcMergeItem> = Vec::new();
+                let mut receipt_merges: Vec<ReceiptMergeItem> = Vec::new();
                 for imported_id in &outcome.involved_vouchers {
                     let Some(voucher_instance) = wallet.voucher_store.vouchers.get(imported_id)
                     else {
@@ -1220,22 +1291,23 @@ impl AppService {
                         && let Some(tip_tid) = tip_tid_opt
                         && let Some(ctx) = context_by_tip.get(tip_tid)
                     {
-                        let voucher_qcs =
-                            new_qcs_by_tip.get(tip_tid).cloned().unwrap_or_default();
-                        qc_merges.push((
+                        let voucher_receipts =
+                            new_receipts_by_tip.get(tip_tid).cloned().unwrap_or_default();
+                        receipt_merges.push((
                             init_tx.t_id.clone(),
                             ctx.manifest.clone(),
                             ctx.anchor_id,
-                            voucher_qcs,
+                            voucher_receipts,
                         ));
                     }
                 }
-                for (init_t_id, manifest, anchor_id, voucher_qcs) in qc_merges {
-                    if let Err(err) = wallet.merge_and_prune_l2_qcs(
+                for (init_t_id, manifest, anchor_id, voucher_receipts) in receipt_merges {
+                    if let Err(err) = wallet.merge_and_prune_l2_receipts(
                         &init_t_id,
-                        &voucher_qcs,
+                        &voucher_receipts,
                         &manifest,
                         &anchor_id,
+                        None,
                     ) {
                         return TransactionOutcome::Rollback(err);
                     }
@@ -1250,8 +1322,14 @@ impl AppService {
                     purchase_mut.imported_local_instance_ids = outcome.involved_vouchers.clone();
                 }
 
-                let final_outcome = L2ProcessingOutcome::Confirmed {
-                    quorum_certificates: all_new_qcs,
+                let final_outcome = if has_offline_vouchers {
+                    L2ProcessingOutcome::Yellow {
+                        reason: "Mixed Tier-2 bundle contains unanchored offline (N=0) voucher(s); L2-anchored vouchers verified.".into(),
+                    }
+                } else {
+                    L2ProcessingOutcome::Confirmed {
+                        receipts: all_new_receipts,
+                    }
                 };
                 match build_companions(&outcome, wallet) {
                     Ok(companions) if companions.is_empty() => {
@@ -1313,8 +1391,7 @@ mod tests {
     };
     use ed25519_dalek::{Signer, SigningKey};
     use humoco_proto::{
-        AnchorAuthority, AnchorManifest, GenesisTicket, LockReceiptKind, NominatedBy, derive_slot,
-        encode_quarter,
+        AnchorManifest, GenesisTicket, LockReceiptKind, derive_slot, encode_quarter,
     };
     use tempfile::tempdir;
 
@@ -1382,58 +1459,29 @@ mod tests {
             SigningKey::from_bytes(&[33; 32]),
         ];
         let creator_mig_sk = SigningKey::from_bytes(&[41; 32]);
-        let g_mig_sk = SigningKey::from_bytes(&[42; 32]);
         let retain_q = encode_quarter(2035, 4).unwrap();
         let manifest = AnchorManifest {
-            revision: 1,
-            threshold: 2,
-            servers: vec![
-                crate::test_utils::signed_server_entry(
-                    "https://s1.example/sync.php",
-                    "https://s1.example/locks",
-                    &server_keys[0],
-                    server_keys[0].verifying_key().to_bytes(),
-                    NominatedBy::Creator,
-                ),
-                crate::test_utils::signed_server_entry(
-                    "https://s2.example/sync.php",
-                    "https://s2.example/locks",
-                    &server_keys[1],
-                    server_keys[1].verifying_key().to_bytes(),
-                    NominatedBy::Cosigner(0),
-                ),
-                crate::test_utils::signed_server_entry(
-                    "https://s3.example/sync.php",
-                    "https://s3.example/locks",
-                    &server_keys[2],
-                    server_keys[2].verifying_key().to_bytes(),
-                    NominatedBy::Cosigner(0),
-                ),
-            ],
-            authority: AnchorAuthority {
-                creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
-                cosigner_mig_pubs: vec![g_mig_sk.verifying_key().to_bytes()],
-            },
-            migration_chain: vec![],
+            server: crate::test_utils::signed_server_entry(
+                "https://s1.example/sync.php",
+                "https://s1.example/locks",
+                &server_keys[0],
+                server_keys[0].verifying_key().to_bytes(),
+            ),
+            creator_root_pub: creator_mig_sk.verifying_key().to_bytes(),
             issued_at_ms: 1_760_000_000_000,
             retain_until_quarter: retain_q,
         };
-        let anchor_id = manifest.rev1_anchor_id().unwrap();
-        let tickets: Vec<GenesisTicket> = server_keys
-            .iter()
-            .map(|sk| {
-                let mut t = GenesisTicket {
-                    anchor_id,
-                    retain_until_quarter: retain_q,
-                    issued_at: 1_760_000_000,
-                    lock_pub: sk.verifying_key().to_bytes(),
-                    bound_root_slot: None,
-                    sig: [0; 64],
-                };
-                t.sig = sk.sign(&t.digest()).to_bytes();
-                t
-            })
-            .collect();
+        let anchor_id = manifest.anchor_id().unwrap();
+        let mut t = GenesisTicket {
+            anchor_id,
+            retain_until_quarter: retain_q,
+            issued_at: 1_760_000_000,
+            lock_pub: server_keys[0].verifying_key().to_bytes(),
+            bound_root_slot: None,
+            sig: [0; 64],
+        };
+        t.sig = server_keys[0].sign(&t.digest()).to_bytes();
+        let tickets = vec![t];
 
         sender
             .register_l2_anchor_template(manifest.clone(), tickets.clone(), Some(sender_pw))
@@ -1474,6 +1522,7 @@ mod tests {
             .create_detached_signature_response_bundle(
                 voucher,
                 "guarantor",
+                &fix.standards[&voucher.voucher_standard.uuid],
                 None,
                 Some(g_details),
                 crate::models::secure_container::ContainerConfig::TargetDid(
@@ -1549,6 +1598,7 @@ mod tests {
             use_privacy_mode: Some(false),
             wot_sync_json: None,
             contact_card_json: None,
+            allow_known_offender_recipient: false,
         };
         fix.sender
             .create_transfer_bundle_with_l2_intents(
@@ -1588,53 +1638,46 @@ mod tests {
             })
             .unwrap();
         let mut out = Vec::new();
+        let sk = &fix.server_keys[0];
+        let lock_pub = sk.verifying_key().to_bytes();
         for hop in &expected_hops {
-            for sk in &fix.server_keys[1..3] {
-                let lock_pub = sk.verifying_key().to_bytes();
-                let mut r = LockReceipt {
-                    kind: LockReceiptKind::FirstWrite,
-                    lock_pub,
-                    bucket: humoco_proto::derive_bucket(&ctx.anchor_id, &lock_pub),
-                    slot: hop.slot,
-                    child_lock: hop.child_lock,
-                    entry_hash: hop.expected_entry_hash,
-                    retain_until_quarter: ctx.manifest.retain_until_quarter,
-                    manifest_revision: ctx.manifest.revision,
-                    write_seq: 1,
-                    bucket_head: [0x66; 32],
-                    recipient_nonce: ctx.recipient_nonce,
-                    sig: [0; 64],
-                };
-                r.sig = sk.sign(&r.digest()).to_bytes();
-                out.push(r);
-            }
+            let mut r = LockReceipt {
+                kind: LockReceiptKind::FirstWrite,
+                lock_pub,
+                bucket: humoco_proto::derive_bucket(&ctx.anchor_id, &lock_pub),
+                slot: hop.slot,
+                child_lock: hop.child_lock,
+                entry_hash: hop.expected_entry_hash,
+                retain_until_quarter: ctx.manifest.retain_until_quarter,
+                write_seq: 1,
+                bucket_head: [0x66; 32],
+                recipient_nonce: ctx.recipient_nonce,
+                sig: [0; 64],
+            };
+            r.sig = sk.sign(&r.digest()).to_bytes();
+            out.push(r);
         }
         out
     }
 
     fn sign_receipts(fix: &CheckoutFixture, ctx: &CheckoutChallengeContext) -> Vec<LockReceipt> {
-        fix.server_keys[1..3]
-            .iter()
-            .map(|sk| {
-                let lock_pub = sk.verifying_key().to_bytes();
-                let mut r = LockReceipt {
-                    kind: LockReceiptKind::FirstWrite,
-                    lock_pub,
-                    bucket: humoco_proto::derive_bucket(&ctx.anchor_id, &lock_pub),
-                    slot: ctx.target_slot,
-                    child_lock: ctx.target_child_lock,
-                    entry_hash: ctx.target_entry_hash,
-                    retain_until_quarter: ctx.manifest.retain_until_quarter,
-                    manifest_revision: ctx.manifest.revision,
-                    write_seq: 1,
-                    bucket_head: [0x66; 32],
-                    recipient_nonce: ctx.recipient_nonce,
-                    sig: [0; 64],
-                };
-                r.sig = sk.sign(&r.digest()).to_bytes();
-                r
-            })
-            .collect()
+        let sk = &fix.server_keys[0];
+        let lock_pub = sk.verifying_key().to_bytes();
+        let mut r = LockReceipt {
+            kind: LockReceiptKind::FirstWrite,
+            lock_pub,
+            bucket: humoco_proto::derive_bucket(&ctx.anchor_id, &lock_pub),
+            slot: ctx.target_slot,
+            child_lock: ctx.target_child_lock,
+            entry_hash: ctx.target_entry_hash,
+            retain_until_quarter: ctx.manifest.retain_until_quarter,
+            write_seq: 1,
+            bucket_head: [0x66; 32],
+            recipient_nonce: ctx.recipient_nonce,
+            sig: [0; 64],
+        };
+        r.sig = sk.sign(&r.digest()).to_bytes();
+        vec![r]
     }
 
     #[test]
@@ -1642,13 +1685,9 @@ mod tests {
         let mut fix = checkout_fixture();
         let bundle = create_anchored_bundle(&mut fix);
         let now_ms = crate::services::utils::current_unix_timestamp_ms();
-        let all_trusted: Vec<LockPubKey> = fix
-            .server_keys
-            .iter()
-            .map(|k| k.verifying_key().to_bytes())
-            .collect();
+        let all_trusted = vec![fix.server_keys[0].verifying_key().to_bytes()];
 
-        // Creator-nominated s0 + Guarantor s1: for foreign merchant Bob, s0 is excluded under LÜCKE-03 -> fails Yellow!
+        // Unpinned creator server without a trusted guarantor fails Yellow under LÜCKE-03 / M1.
         let (ctx, batch_reqs) = fix
             .receiver
             .prepare_checkout_requests(
@@ -1660,51 +1699,29 @@ mod tests {
                 Some(fix.receiver_pw),
             )
             .unwrap();
-        assert_eq!(batch_reqs.len(), 3);
-        let s0_and_s1: Vec<LockReceipt> = fix.server_keys[0..2]
-            .iter()
-            .map(|sk| {
-                let lock_pub = sk.verifying_key().to_bytes();
-                let mut r = LockReceipt {
-                    kind: LockReceiptKind::FirstWrite,
-                    lock_pub,
-                    bucket: humoco_proto::derive_bucket(&ctx.anchor_id, &lock_pub),
-                    slot: ctx.target_slot,
-                    child_lock: ctx.target_child_lock,
-                    entry_hash: ctx.target_entry_hash,
-                    retain_until_quarter: ctx.manifest.retain_until_quarter,
-                    manifest_revision: ctx.manifest.revision,
-                    write_seq: 1,
-                    bucket_head: [0x66; 32],
-                    recipient_nonce: ctx.recipient_nonce,
-                    sig: [0; 64],
-                };
-                r.sig = sk.sign(&r.digest()).to_bytes();
-                r
-            })
-            .collect();
+        assert_eq!(batch_reqs.len(), 1);
+        let valid_receipts = sign_chain_receipts_for_app(&fix, &fix.receiver, &bundle, 0, &ctx);
         match fix.receiver.complete_checkout_purchase(
             "purchase-0",
             &bundle,
-            &s0_and_s1,
+            &valid_receipts,
             &[],
             &all_trusted,
             &[],
-            std::slice::from_ref(&fix.guarantor_id),
+            &[],
             &fix.standards,
             now_ms + 100,
             Some(fix.receiver_pw),
         ) {
             Err(Error::Validation(crate::error::ValidationError::SecurityViolation(ref msg)))
-                if msg.contains("trusted server") => {}
+                if msg.contains("trusted") => {}
             other => panic!(
                 "Expected SecurityViolation trusted server check, got: {:?}",
                 other
             ),
         }
 
-        // s1 + s2 (both Guarantor-nominated) across all hops 0..=k -> Green, atomically commits & lifts Z01!
-        let valid_receipts = sign_chain_receipts_for_app(&fix, &fix.receiver, &bundle, 0, &ctx);
+        // With trusted guarantor across all hops 0..=k -> Green, atomically commits & lifts Z01!
         let comp = fix
             .receiver
             .complete_checkout_purchase(
@@ -1848,6 +1865,7 @@ mod tests {
                     use_privacy_mode: Some(false),
                     wot_sync_json: None,
                     contact_card_json: None,
+                    allow_known_offender_recipient: false,
                 },
                 &fix.standards,
                 None,
@@ -2068,7 +2086,7 @@ mod tests {
         bogus_entry.slot = [0xAA; 32];
         let bogus_competing = [(bogus_entry, 0)];
         let bogus_ev = crate::models::layer2_api::ReceiveL2Evidence {
-            quorum_certificates: &[],
+            lock_receipts: &[],
             competing_entries: &bogus_competing,
             outgoing_slot_states: &[],
             ..Default::default()
@@ -2111,7 +2129,7 @@ mod tests {
         // 2. Receive with competing L2 evidence commits Quarantined + Proof + Companion atomically (never Active).
         let competing = [(competing_entry, 0)];
         let ev = crate::models::layer2_api::ReceiveL2Evidence {
-            quorum_certificates: &[],
+            lock_receipts: &[],
             competing_entries: &competing,
             outgoing_slot_states: &[],
             ..Default::default()
@@ -2154,8 +2172,41 @@ mod tests {
         );
     }
 
+    fn setup_recorded_receipts_for_bind_test(
+        fix: &mut CheckoutFixture,
+        entries: &[LockEntry],
+        init_t_id: &str,
+    ) {
+        let sk = &fix.server_keys[0];
+        let lp = sk.verifying_key().to_bytes();
+        let receipts_sender: Vec<LockReceipt> = entries
+            .iter()
+            .map(|e| {
+                let eh = e.entry_hash().unwrap();
+                let mut r = LockReceipt {
+                    kind: LockReceiptKind::FirstWrite,
+                    lock_pub: lp,
+                    bucket: humoco_proto::derive_bucket(&fix.anchor_id, &lp),
+                    slot: e.slot,
+                    child_lock: e.child_lock,
+                    entry_hash: eh,
+                    retain_until_quarter: fix.manifest.retain_until_quarter,
+                    write_seq: 1,
+                    bucket_head: [0x11; 32],
+                    recipient_nonce: [0x21; 32],
+                    sig: [0; 64],
+                };
+                r.sig = sk.sign(&r.digest()).to_bytes();
+                r
+            })
+            .collect();
+        fix.sender
+            .record_l2_lock_receipts(init_t_id, receipts_sender, Some(fix.sender_pw))
+            .unwrap();
+    }
+
     #[test]
-    fn complete_checkout_purchase_binds_target_entry_hash_and_heals_ancestor_via_bundle_qc() {
+    fn complete_checkout_purchase_binds_target_entry_hash_and_rejects_mismatch() {
         let mut fix = checkout_fixture();
         let tx_res1 = create_anchored_bundle(&mut fix);
         let intent = fix
@@ -2164,8 +2215,6 @@ mod tests {
             .unwrap()
             .pop()
             .unwrap();
-        let e0 = intent.entries[0].clone();
-        let e1 = intent.entries[1].clone();
         let init_t_id = fix
             .sender
             .with_wallet(|w| {
@@ -2180,40 +2229,7 @@ mod tests {
                     .clone()
             })
             .unwrap();
-        let mut qcs_sender = Vec::new();
-        for e in [&e0, &e1] {
-            let eh = e.entry_hash().unwrap();
-            let rs: Vec<LockReceipt> = fix.server_keys[1..3]
-                .iter()
-                .map(|sk| {
-                    let lp = sk.verifying_key().to_bytes();
-                    let mut r = LockReceipt {
-                        kind: LockReceiptKind::FirstWrite,
-                        lock_pub: lp,
-                        bucket: humoco_proto::derive_bucket(&fix.anchor_id, &lp),
-                        slot: e.slot,
-                        child_lock: e.child_lock,
-                        entry_hash: eh,
-                        retain_until_quarter: fix.manifest.retain_until_quarter,
-                        manifest_revision: fix.manifest.revision,
-                        write_seq: 1,
-                        bucket_head: [0x11; 32],
-                        recipient_nonce: [0x21; 32],
-                        sig: [0; 64],
-                    };
-                    r.sig = sk.sign(&r.digest()).to_bytes();
-                    r
-                })
-                .collect();
-            qcs_sender.push(humoco_proto::QuorumCertificate {
-                slot: e.slot,
-                child_lock: e.child_lock,
-                receipts: rs,
-            });
-        }
-        fix.sender
-            .record_l2_quorum_certificates(&init_t_id, qcs_sender, Some(fix.sender_pw))
-            .unwrap();
+        setup_recorded_receipts_for_bind_test(&mut fix, &intent.entries[..2], &init_t_id);
 
         let rec1 = fix
             .receiver
@@ -2264,14 +2280,10 @@ mod tests {
             "target_entry_hash must be PoW-invariant"
         );
 
-        let all_trusted: Vec<LockPubKey> = fix
-            .server_keys
-            .iter()
-            .map(|k| k.verifying_key().to_bytes())
-            .collect();
+        let all_trusted = vec![fix.server_keys[0].verifying_key().to_bytes()];
         let mut wrong_eh = sign_receipts(&fix, &ctx_pow0);
         wrong_eh[0].entry_hash = [0x99; 32];
-        wrong_eh[0].sig = fix.server_keys[1].sign(&wrong_eh[0].digest()).to_bytes();
+        wrong_eh[0].sig = fix.server_keys[0].sign(&wrong_eh[0].digest()).to_bytes();
         assert!(matches!(
             fix.sender.complete_checkout_purchase(
                 "p-bind-0",
@@ -2290,33 +2302,14 @@ mod tests {
             ))
         ));
 
-        // Add minority server (s0) ancestor ConflictSeen on e1.slot alongside valid s1+s2 Green receipts
-        // across the chain; heals via active-revision Green QC on e1!
-        let mut with_healed_conflict = sign_receipts(&fix, &ctx_pow0);
-        let sk0 = &fix.server_keys[0];
-        let lp0 = sk0.verifying_key().to_bytes();
-        let mut anc_c = LockReceipt {
-            kind: LockReceiptKind::ConflictSeen,
-            lock_pub: lp0,
-            bucket: humoco_proto::derive_bucket(&fix.anchor_id, &lp0),
-            slot: e1.slot,
-            child_lock: [0xFE; 32],
-            entry_hash: [0xFD; 32],
-            retain_until_quarter: fix.manifest.retain_until_quarter,
-            manifest_revision: fix.manifest.revision,
-            write_seq: 2,
-            bucket_head: [0x77; 32],
-            recipient_nonce: ctx_pow0.recipient_nonce,
-            sig: [0; 64],
-        };
-        anc_c.sig = sk0.sign(&anc_c.digest()).to_bytes();
-        with_healed_conflict.push(anc_c);
+        let full_chain_receipts =
+            sign_chain_receipts_for_app(&fix, &fix.sender, &tx_res2.bundle_bytes, 0, &ctx_pow0);
         let comp = fix
             .sender
             .complete_checkout_purchase(
                 "p-bind-0",
                 &tx_res2.bundle_bytes,
-                &with_healed_conflict,
+                &full_chain_receipts,
                 &[],
                 &all_trusted,
                 &[],
@@ -2325,7 +2318,7 @@ mod tests {
                 now_ms + 60,
                 Some(fix.sender_pw),
             )
-            .expect("healed ancestor ConflictSeen backed by bundle QC must succeed");
+            .expect("full-chain valid N=1 receipts must commit cleanly");
         assert!(comp.newly_committed);
     }
 
@@ -2380,7 +2373,7 @@ mod tests {
                 &ds1,
                 &competing_entry,
                 v_win,
-                Some(&fix.manifest.authority.creator_mig_pub),
+                Some(&fix.manifest.creator_root_pub),
                 0,
             )
             .unwrap();
@@ -2391,6 +2384,7 @@ mod tests {
         .unwrap();
 
         let proof = crate::models::conflict::ProofOfDoubleSpend {
+            schema_version: crate::models::conflict::CURRENT_PROOF_SCHEMA_VERSION,
             proof_id: "loser-proof-14c".into(),
             offender_id: format!("ephemeral:{}", win_fp.sender_ephemeral_pub),
             fork_point_prev_hash: v_win.transactions[1].prev_hash.clone(),
@@ -2540,6 +2534,7 @@ mod tests {
             use_privacy_mode: Some(false),
             wot_sync_json: None,
             contact_card_json: None,
+            allow_known_offender_recipient: false,
         };
         fix.sender
             .create_transfer_bundle_with_l2_intents(
@@ -2570,15 +2565,16 @@ mod tests {
             )
             .unwrap();
         assert_eq!(prepared.len(), 2);
-        assert_ne!(prepared[0].0.recipient_nonce, prepared[1].0.recipient_nonce);
-        let mut receipts =
-            sign_chain_receipts_for_app(&fix, &fix.receiver, &bundle, 0, &prepared[0].0);
+        let p0 = prepared[0].as_ref().unwrap();
+        let p1 = prepared[1].as_ref().unwrap();
+        assert_ne!(p0.0.recipient_nonce, p1.0.recipient_nonce);
+        let mut receipts = sign_chain_receipts_for_app(&fix, &fix.receiver, &bundle, 0, &p0.0);
         receipts.extend(sign_chain_receipts_for_app(
             &fix,
             &fix.receiver,
             &bundle,
             1,
-            &prepared[1].0,
+            &p1.0,
         ));
         let trusted: Vec<LockPubKey> = fix
             .server_keys
@@ -2651,7 +2647,13 @@ mod tests {
             .unwrap();
         assert_eq!(contexts.len(), 2);
         // Only voucher #0 has quorum receipts; voucher #1 stays unconfirmed -> ALL must roll back.
-        let receipts = sign_chain_receipts_for_app(&fix, &fix.receiver, &bundle, 0, &contexts[0]);
+        let receipts = sign_chain_receipts_for_app(
+            &fix,
+            &fix.receiver,
+            &bundle,
+            0,
+            contexts[0].as_ref().expect("anchored voucher context"),
+        );
         let trusted: Vec<LockPubKey> = fix
             .server_keys
             .iter()
@@ -2718,14 +2720,15 @@ mod tests {
             )
             .unwrap();
         assert_eq!(prepared.len(), 2);
-        let mut receipts =
-            sign_chain_receipts_for_app(&fix, &fix.receiver, &bundle, 0, &prepared[0].0);
+        let p0 = prepared[0].as_ref().unwrap();
+        let p1 = prepared[1].as_ref().unwrap();
+        let mut receipts = sign_chain_receipts_for_app(&fix, &fix.receiver, &bundle, 0, &p0.0);
         receipts.extend(sign_chain_receipts_for_app(
             &fix,
             &fix.receiver,
             &bundle,
             1,
-            &prepared[1].0,
+            &p1.0,
         ));
         let trusted: Vec<LockPubKey> = fix
             .server_keys
@@ -2778,18 +2781,18 @@ mod tests {
                             derive_slot(&anchor_id, &ds)
                         })
                         .collect();
-                    let stored_qcs = w
+                    let stored_receipts = w
                         .profile
-                        .l2_quorum_certificates
+                        .l2_lock_receipts
                         .get(init_t_id)
-                        .expect("stored QCs for voucher");
+                        .expect("stored lock receipts for voucher");
                     let stored_slots: std::collections::BTreeSet<[u8; 32]> =
-                        stored_qcs.iter().map(|qc| qc.slot).collect();
+                        stored_receipts.iter().map(|r| r.slot).collect();
                     assert_eq!(
                         stored_slots, expected_slots,
-                        "voucher {init_t_id} must store only its own slot QCs without sibling cross-pollination"
+                        "voucher {init_t_id} must store only its own slot receipts without sibling cross-pollination"
                     );
-                    assert_eq!(stored_qcs.len(), expected_slots.len());
+                    assert_eq!(stored_receipts.len(), expected_slots.len());
                 }
             })
             .unwrap();
@@ -2910,7 +2913,7 @@ mod tests {
             .bundle_bytes;
         // Unlock the sender's remaining 50.00 split change cleanly so a second real transfer sharing `init` can be sent.
         fix.sender
-            .abandon_dead_quorum_l2_intent(
+            .abandon_unreachable_l2_intent(
                 &local_id,
                 crate::services::utils::current_unix_timestamp_ms(),
                 Some(fix.sender_pw),
@@ -3212,6 +3215,121 @@ mod tests {
         assert!(
             remaining,
             "M3: clock drift must prevent begin_multi_checkout_purchase from pruning stored purchases"
+        );
+    }
+
+    #[test]
+    fn f13_multi_checkout_reports_known_offender_before_missing_manifest() {
+        let mut fix = checkout_fixture();
+        let bundle_bytes_0 = create_anchored_bundle(&mut fix);
+        let bundle_bytes_1 = create_anchored_bundle(&mut fix);
+
+        // Open both real distinct bundles on receiver, combine them so Voucher 0 has no local
+        // or sidecar manifest and Voucher 1 lists Charlie as creator.
+        fix.receiver
+            .with_transactional_mut(Some(fix.receiver_pw), |wallet, _, _, _| {
+                wallet.profile.l2_anchor_manifests.clear();
+                TransactionOutcome::Commit(())
+            })
+            .unwrap();
+        let mut opened = fix
+            .receiver
+            .with_unlocked_ref(|_, id, _| {
+                crate::services::bundle_processor::open_and_verify_bundle(id, &bundle_bytes_0)
+            })
+            .unwrap();
+        let opened_1 = fix
+            .receiver
+            .with_unlocked_ref(|_, id, _| {
+                crate::services::bundle_processor::open_and_verify_bundle(id, &bundle_bytes_1)
+            })
+            .unwrap();
+        let mut v1 = opened_1.vouchers[0].clone();
+        v1.creator_profile.id = Some(ACTORS.charlie.user_id.clone());
+        opened.vouchers.push(v1);
+        for (k, v) in opened_1.causal_outputs {
+            opened.causal_outputs.insert(k, v);
+        }
+        opened.anchor_manifests.clear();
+        opened.bundle_id = String::new();
+        opened.sender_signature = String::new();
+        opened.bundle_id = crate::services::crypto::get_hash(
+            crate::services::utils::to_canonical_json(&opened).unwrap(),
+        );
+        {
+            let sig = crate::services::crypto::sign_ed25519_domain(
+                &fix.sender.get_unlocked_for_test().1.signing_key,
+                crate::services::crypto::SIG_DOMAIN_BUNDLE,
+                opened.bundle_id.as_bytes(),
+            );
+            opened.sender_signature = bs58::encode(sig.to_bytes()).into_string();
+        }
+
+        let raw_json = serde_json::to_vec(&opened).unwrap();
+        let resealed = crate::models::secure_container::SecureContainer::seal(
+            &fix.sender.get_unlocked_for_test().1.clone(),
+            &crate::models::secure_container::ContainerConfig::TargetDid(
+                fix.receiver_id.clone(),
+                crate::models::secure_container::PrivacyMode::TrialDecryption,
+            ),
+            &raw_json,
+            crate::models::secure_container::PayloadType::TransactionBundle,
+        )
+        .unwrap();
+        let tampered_bytes = serde_json::to_vec(&resealed).unwrap();
+
+        let err_missing = fix
+            .receiver
+            .begin_multi_checkout_purchase(
+                "p-missing",
+                &tampered_bytes,
+                1_800_000_000_000,
+                Some(fix.receiver_pw),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err_missing,
+                Error::Validation(crate::error::ValidationError::MissingAnchorManifest)
+            ),
+            "clean missing-manifest bundle must yield MissingAnchorManifest, got: {err_missing:?}"
+        );
+
+        // Now mark Charlie (creator of Voucher 1) as KnownOffender while Alice (sender) stays clean:
+        // Voucher 0's missing manifest MUST NOT mask Voucher 1's KnownOffender!
+        let proof = crate::test_utils::make_conflicting_fingerprint_pair(
+            &ACTORS.charlie.identity.signing_key,
+            999,
+            1,
+            2,
+        );
+        let ds_proof = fix
+            .receiver
+            .with_wallet_and_identity(|w, id| {
+                w.verify_and_create_proof(id, &proof, None)
+                    .unwrap()
+                    .unwrap()
+            })
+            .unwrap();
+        fix.receiver
+            .import_proof(ds_proof, Some(fix.receiver_pw))
+            .unwrap();
+        let err_off = fix
+            .receiver
+            .begin_multi_checkout_purchase(
+                "p-off",
+                &tampered_bytes,
+                1_800_000_000_000,
+                Some(fix.receiver_pw),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err_off,
+                Error::KnownOffenderTransactionBlocked { ref id, .. }
+                    if id == &ACTORS.charlie.user_id
+            ),
+            "KnownOffender on Voucher 1 must preempt MissingAnchorManifest on Voucher 0, got: {err_off:?}"
         );
     }
 }

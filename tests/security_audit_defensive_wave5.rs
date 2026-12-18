@@ -46,8 +46,6 @@ fn build_signed_v5_fingerprint(
     dummy_tx.prev_hash = random_b58_32();
     dummy_tx.t_time = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
     let enc_ts = conflict_manager::encrypt_transaction_timestamp(&dummy_tx).unwrap();
-    let created_at_ms =
-        human_money_core::services::utils::parse_timestamp_ms(&dummy_tx.t_time).unwrap();
 
     let payload = human_money_core::services::l2_gateway::calculate_l2_payload_hash_raw(
         "none",
@@ -60,7 +58,6 @@ fn build_signed_v5_fingerprint(
         &trap.sigma_z_x,
         &trap.sigma_z_h,
         enc_ts,
-        created_at_ms,
         None,
         privacy_guard_hash,
         false,
@@ -78,9 +75,8 @@ fn build_signed_v5_fingerprint(
         sigma_c: trap.sigma_c.clone(),
         sigma_z_x: trap.sigma_z_x.clone(),
         sigma_z_h: trap.sigma_z_h.clone(),
-        layer2_voucher_id: "none".to_string(),
+        voucher_hop_binding: "none".to_string(),
         privacy_guard_hash: privacy_guard_hash.to_string(),
-        created_at_ms,
         non_redeemable_test_voucher: false,
     }
 }
@@ -370,6 +366,7 @@ fn wave5_bundle_receive_atomicity_on_unknown_standard() {
                 use_privacy_mode: None,
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             &standards,
             None,

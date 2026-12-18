@@ -60,7 +60,12 @@ pub struct TransactionSecrets {
 pub const ANONYMOUS_ID: &str = "anonymous";
 
 pub const MAX_PATH_DEPTH: usize = 256;
-pub const CONSOLIDATION_ZONE_THRESHOLD: usize = 128;
+/// Depth threshold from which returns to the creator enforce terminal `redeem` and forbid creator recirculation.
+pub const CONSOLIDATION_ZONE_THRESHOLD: usize = 32;
+/// Depth threshold from which splitting is forbidden for all holders.
+pub const SPLIT_CONSOLIDATION_DEPTH_THRESHOLD: usize = 128;
+/// Maximum number of `"split"` transactions permitted along a single voucher transaction path.
+pub const MAX_SPLITS_PER_PATH: usize = 6;
 /// Post-expiry grace period (in days) during which full-balance `redeem` back to the voucher
 /// creator remains accepted before expiring completely.
 pub const COURTESY_REDEEM_GRACE_DAYS: i64 = 180;
@@ -98,7 +103,7 @@ pub struct ValueDefinition {
 /// For standards using `collateral_type = "personal_guarantee"` (e.g. Minuto), this object remains
 /// `None` by default, as the backing is natively represented via the cryptographic signatures
 /// of guarantors (`signatures`).
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Serialize, Debug, Clone, PartialEq, Eq, Default)]
 pub struct Collateral {
     /// The fields 'unit', 'amount', 'abbreviation', 'description'
     /// are embedded directly from ValueDefinition.
@@ -112,8 +117,43 @@ pub struct Collateral {
     pub redeem_condition: Option<String>,
 }
 
+impl<'de> Deserialize<'de> for Collateral {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RawCollateral {
+            unit: String,
+            amount: String,
+            #[serde(default)]
+            abbreviation: Option<String>,
+            #[serde(default)]
+            description: Option<String>,
+            #[serde(rename = "type", default)]
+            collateral_type: Option<String>,
+            #[serde(default)]
+            redeem_condition: Option<String>,
+        }
+
+        let raw = RawCollateral::deserialize(deserializer)?;
+        Ok(Self {
+            value: ValueDefinition {
+                unit: raw.unit,
+                amount: raw.amount,
+                abbreviation: raw.abbreviation,
+                description: raw.description,
+            },
+            collateral_type: raw.collateral_type,
+            redeem_condition: raw.redeem_condition,
+        })
+    }
+}
+
 /// Detailed address information.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
 pub struct Address {
     /// Street.
     pub street: String,
@@ -426,6 +466,22 @@ impl Voucher {
         self.transactions.len().saturating_sub(1)
     }
 
+    /// Counts `"split"` transactions along the voucher's transaction chain.
+    pub fn split_count(&self) -> usize {
+        self.transactions
+            .iter()
+            .filter(|tx| tx.t_type == "split")
+            .count()
+    }
+
+    /// Returns `true` when appending another `"split"` transaction is within both the
+    /// general split depth ceiling (`SPLIT_CONSOLIDATION_DEPTH_THRESHOLD`) and the
+    /// per-path split limit (`MAX_SPLITS_PER_PATH`).
+    pub fn can_append_split(&self) -> bool {
+        self.transactions.len() < SPLIT_CONSOLIDATION_DEPTH_THRESHOLD
+            && self.split_count() < MAX_SPLITS_PER_PATH
+    }
+
     /// Creates a new `Voucher` using the given identity.
     pub fn create(
         identity: &UserIdentity,
@@ -461,6 +517,7 @@ impl Voucher {
             );
         }
         data.creator_profile.validate_geo()?;
+        data.creator_profile.validate_gender()?;
 
         crate::services::voucher_validation::validate_required_signatures_policy(
             &data.required_signatures,
@@ -744,7 +801,6 @@ impl Voucher {
 
         let encrypted_timestamp =
             crate::services::conflict_manager::encrypt_transaction_timestamp(&init_transaction)?;
-        let created_at_ms = crate::services::utils::parse_timestamp_ms(&init_transaction.t_time)?;
 
         let payload_hash = crate::services::l2_gateway::calculate_l2_payload_hash_raw(
             crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER,
@@ -757,7 +813,6 @@ impl Voucher {
             crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER,
             crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER,
             encrypted_timestamp,
-            created_at_ms,
             init_transaction.deletable_at.as_deref(),
             "",
             temp_voucher.non_redeemable_test_voucher,
@@ -1235,7 +1290,7 @@ impl Voucher {
                     .into(),
                 );
             }
-            self.validate_issuance_firewall(standard, sender_id, recipient_id)?;
+            self.validate_issuance_firewall_at(standard, sender_id, recipient_id, t_time_dt)?;
             if is_to_creator {
                 if enters_consolidation_zone {
                     return Err(
@@ -1473,10 +1528,14 @@ impl Voucher {
         let encrypted_timestamp =
             crate::services::conflict_manager::encrypt_transaction_timestamp(&new_transaction)?;
         let l2_voucher_id = crate::services::l2_gateway::extract_layer2_voucher_id(self)?;
+        let hop_binding = crate::services::l2_gateway::calculate_voucher_hop_binding(
+            &l2_voucher_id,
+            &challenge_ds_tag,
+        );
 
         // Step 5: Sign HMC_TX_AUTH_V5 digest binding the full 5-part SST V5 Sigma proof.
         let payload_hash = crate::services::l2_gateway::calculate_l2_payload_hash_raw(
-            &l2_voucher_id,
+            &hop_binding,
             &challenge_ds_tag,
             &t_id_32,
             &sender_pub_32,
@@ -1486,7 +1545,6 @@ impl Voucher {
             &trap.sigma_z_x,
             &trap.sigma_z_h,
             encrypted_timestamp,
-            created_at_ms,
             new_transaction.deletable_at.as_deref(),
             &guard_hash,
             self.non_redeemable_test_voucher,
@@ -1527,7 +1585,26 @@ impl Voucher {
         &self,
         standard: &VoucherStandardDefinition,
         sender_id: &str,
+        recipient_id: &str,
+    ) -> Result<(), VoucherCoreError> {
+        let now_str = crate::services::utils::get_current_timestamp();
+        let now = chrono::DateTime::parse_from_rfc3339(&now_str)
+            .map_err(|e| {
+                crate::Error::Wallet(crate::error::WalletError::InvalidVoucherDate {
+                    field: "now".to_string(),
+                    reason: format!("Failed to parse now date: {}", e),
+                })
+            })?
+            .with_timezone(&chrono::Utc);
+        self.validate_issuance_firewall_at(standard, sender_id, recipient_id, now)
+    }
+
+    pub(crate) fn validate_issuance_firewall_at(
+        &self,
+        standard: &VoucherStandardDefinition,
+        sender_id: &str,
         _recipient_id: &str,
+        now: chrono::DateTime<chrono::Utc>,
     ) -> Result<(), VoucherCoreError> {
         let min_duration_str = match Some(
             &standard
@@ -1544,16 +1621,6 @@ impl Voucher {
         {
             return Ok(());
         }
-
-        let now_str = crate::services::utils::get_current_timestamp();
-        let now = chrono::DateTime::parse_from_rfc3339(&now_str)
-            .map_err(|e| {
-                crate::Error::Wallet(crate::error::WalletError::InvalidVoucherDate {
-                    field: "now".to_string(),
-                    reason: format!("Failed to parse now date: {}", e),
-                })
-            })?
-            .with_timezone(&chrono::Utc);
 
         let valid_until_dt = chrono::DateTime::parse_from_rfc3339(&self.valid_until)
             .map_err(|e| {

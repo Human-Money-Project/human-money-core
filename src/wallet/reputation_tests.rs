@@ -191,7 +191,6 @@ mod tests {
                 tx.trap_data = Some(trap.clone());
                 let enc_ts =
                     crate::services::conflict_manager::encrypt_transaction_timestamp(&tx).unwrap();
-                let created_ms = crate::services::utils::parse_timestamp_ms(&tx.t_time).unwrap();
                 let payload_hash = crate::services::l2_gateway::calculate_l2_payload_hash_raw(
                     "",
                     &ds_tag,
@@ -203,7 +202,6 @@ mod tests {
                     &trap.sigma_z_x,
                     &trap.sigma_z_h,
                     enc_ts,
-                    created_ms,
                     None,
                     "",
                     false,
@@ -816,13 +814,13 @@ mod tests {
     fn test_gossip_cache_foreign_traces_capped_at_2000_via_random_eviction() {
         let identity = &ACTORS.alice;
         let mut wallet = setup_in_memory_wallet(identity);
-        let header = TransactionBundleHeader {
-            sender_id: "sender".to_string(),
-            ..Default::default()
-        };
 
-        // Feed 2,200 distinct foreign Live traces in batches of 8
+        // Feed 2,200 distinct foreign Live traces across distinct senders (<= 64 per sender)
         for batch in 0..275 {
+            let header = TransactionBundleHeader {
+                sender_id: format!("sender_{}", batch / 4),
+                ..Default::default()
+            };
             let fps: Vec<TransactionFingerprint> = (0..8)
                 .map(|j| {
                     let idx = batch * 8 + j;
@@ -1111,7 +1109,6 @@ mod tests {
         let foreign_fp = TransactionFingerprint {
             t_id: foreign_t_id.clone(),
             encrypted_timestamp: foreign_enc_ts,
-            created_at_ms: 0,
             ds_tag,
             commitment_c: "c".to_string(),
             trap_p: "p".to_string(),
@@ -1121,7 +1118,7 @@ mod tests {
             layer2_signature: "sig".to_string(),
             deletable_at: "2099-01-01T00:00:00Z".to_string(),
             sender_ephemeral_pub: eph_pub,
-            layer2_voucher_id: String::new(),
+            voucher_hop_binding: String::new(),
             privacy_guard_hash: String::new(),
             non_redeemable_test_voucher: false,
         };
@@ -1401,7 +1398,7 @@ mod tests {
         };
         use crate::test_utils::{ACTORS, REGULAR_TEST_STANDARD};
         use ed25519_dalek::{Signer, SigningKey};
-        use humoco_proto::{AnchorAuthority, NominatedBy, encode_quarter};
+        use humoco_proto::encode_quarter;
         use std::collections::BTreeMap;
 
         let alice = &ACTORS.alice.identity;
@@ -1409,52 +1406,29 @@ mod tests {
         let charlie = &ACTORS.charlie.identity;
         let (std_def, std_hash) = (&REGULAR_TEST_STANDARD.0, &REGULAR_TEST_STANDARD.1);
 
-        let srv_keys = [
-            SigningKey::from_bytes(&[71; 32]),
-            SigningKey::from_bytes(&[72; 32]),
-            SigningKey::from_bytes(&[73; 32]),
-        ];
+        let srv_key = SigningKey::from_bytes(&[71; 32]);
         let retain_q = encode_quarter(2035, 4).unwrap();
         let manifest = AnchorManifest {
-            revision: 1,
-            threshold: 2,
-            servers: srv_keys
-                .iter()
-                .enumerate()
-                .map(|(i, sk)| {
-                    crate::test_utils::signed_server_entry(
-                        format!("https://s{i}.example/sync.php"),
-                        format!("https://s{i}.example/locks"),
-                        sk,
-                        sk.verifying_key().to_bytes(),
-                        if i == 0 {
-                            NominatedBy::Creator
-                        } else {
-                            NominatedBy::Cosigner(0)
-                        },
-                    )
-                })
-                .collect(),
-            authority: AnchorAuthority {
-                creator_mig_pub: SigningKey::from_bytes(&[74; 32]).verifying_key().to_bytes(),
-                cosigner_mig_pubs: vec![
-                    SigningKey::from_bytes(&[75; 32]).verifying_key().to_bytes(),
-                ],
-            },
-            migration_chain: vec![],
+            server: crate::test_utils::signed_server_entry(
+                "https://s0.example/sync.php",
+                "https://s0.example/locks",
+                &srv_key,
+                srv_key.verifying_key().to_bytes(),
+            ),
+            creator_root_pub: SigningKey::from_bytes(&[74; 32]).verifying_key().to_bytes(),
             issued_at_ms: 1_760_000_000_000,
             retain_until_quarter: retain_q,
         };
-        let anchor_id = manifest.rev1_anchor_id().unwrap();
+        let anchor_id = manifest.anchor_id().unwrap();
         let mut ticket = GenesisTicket {
             anchor_id,
             retain_until_quarter: retain_q,
             issued_at: 1_760_000_000,
-            lock_pub: srv_keys[0].verifying_key().to_bytes(),
+            lock_pub: srv_key.verifying_key().to_bytes(),
             bound_root_slot: None,
             sig: [0; 64],
         };
-        ticket.sig = srv_keys[0].sign(&ticket.digest()).to_bytes();
+        ticket.sig = srv_key.sign(&ticket.digest()).to_bytes();
 
         let v = Voucher::create(
             alice,
@@ -1559,12 +1533,12 @@ mod tests {
     #[test]
     fn test_gossip_cache_deduplicates_replay_without_eviction() {
         let mut wallet = setup_in_memory_wallet(&ACTORS.alice.identity);
-        let header = TransactionBundleHeader {
-            sender_id: "sender".to_string(),
-            ..Default::default()
-        };
-        // Seed 2,000 distinct entries using 250 batches of 8 traces.
+        // Seed 2,000 distinct entries using 250 batches of 8 traces across distinct senders (<= 64 per sender).
         for batch in 0..250 {
+            let header = TransactionBundleHeader {
+                sender_id: format!("sender_{}", batch / 4),
+                ..Default::default()
+            };
             let fps: Vec<TransactionFingerprint> = (0..8)
                 .map(|j| {
                     let idx = batch * 8 + j;
@@ -1588,10 +1562,14 @@ mod tests {
         let existing_fp = wallet.gossip_cache.foreign_traces[0].clone();
 
         // Replay the same fingerprint 400 times -> MUST deduplicate with zero evictions!
+        let replay_header = TransactionBundleHeader {
+            sender_id: "sender_0".to_string(),
+            ..Default::default()
+        };
         let dup_fps = vec![existing_fp; 8];
         for _ in 0..50 {
             wallet
-                .process_received_fingerprints(&header, &[Voucher::default()], &dup_fps, &[])
+                .process_received_fingerprints(&replay_header, &[Voucher::default()], &dup_fps, &[])
                 .unwrap();
         }
         assert_eq!(
@@ -1909,6 +1887,7 @@ mod tests {
                         report_ts: chrono::DateTime<chrono::Utc>,
                         del_at: String| ProofStoreEntry {
             proof: ProofOfDoubleSpend {
+                schema_version: crate::models::conflict::CURRENT_PROOF_SCHEMA_VERSION,
                 proof_id: id.to_string(),
                 offender_id: offender_id.to_string(),
                 fork_point_prev_hash: "fork".to_string(),

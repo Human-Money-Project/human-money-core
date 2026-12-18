@@ -841,8 +841,6 @@ impl Wallet {
                     let guard_commitment = crate::services::l2_gateway::privacy_guard_commitment(
                         tx.privacy_guard.as_deref(),
                     );
-                    let created_at_ms =
-                        crate::services::utils::parse_timestamp_ms(&tx.t_time).unwrap_or(0);
 
                     if let Some(trap) = &tx.trap_data {
                         crate::services::trap_manager::verify_sst_v5_proof(
@@ -861,7 +859,14 @@ impl Wallet {
                         })?;
                     }
 
-                    let candidates = ["", "none"];
+                    let mut candidates: Vec<&str> = vec!["", "none"];
+                    for fp in &proof.fingerprints {
+                        if (fp.t_id == tx.t_id || fp.ds_tag == challenge_ds_tag)
+                            && !candidates.contains(&fp.voucher_hop_binding.as_str())
+                        {
+                            candidates.push(fp.voucher_hop_binding.as_str());
+                        }
+                    }
                     let valid = candidates.iter().any(|&vid| {
                         let payload_hash =
                             crate::services::l2_gateway::calculate_l2_payload_hash_raw(
@@ -875,7 +880,6 @@ impl Wallet {
                                 zx_str,
                                 zh_str,
                                 encrypted_timestamp,
-                                created_at_ms,
                                 deletable_at,
                                 &guard_commitment,
                                 proof.non_redeemable_test_voucher,
@@ -1181,6 +1185,7 @@ impl Wallet {
                 };
 
                 if equivocated_finality {
+                    let mut to_revoke = Vec::new();
                     for instance in self.voucher_store.vouchers.values() {
                         let v_test = instance.voucher.non_redeemable_test_voucher;
                         if qc_protected_lids.contains(&instance.local_instance_id)
@@ -1198,15 +1203,15 @@ impl Wallet {
                         {
                             let slot_hex =
                                 hex::encode(humoco_proto::derive_slot(&anchor_id, &ds_tag));
-                            if let Some(map) = self.profile.l2_finalized_hops.get_mut(&init.t_id) {
-                                map.remove(&slot_hex);
-                            }
+                            to_revoke.push((init.t_id.clone(), slot_hex));
                         }
                     }
+                    self.revoke_l2_finalized_hops(to_revoke);
                 }
 
                 if equivocated_finality || winner_tx_id.is_some() {
-                    for instance in self.voucher_store.vouchers.values_mut() {
+                    let mut targets: Vec<(String, String)> = Vec::new();
+                    for instance in self.voucher_store.vouchers.values() {
                         let v_test = instance.voucher.non_redeemable_test_voucher;
                         if let Some(tx) = instance
                             .voucher
@@ -1215,7 +1220,6 @@ impl Wallet {
                             .find(|tx| matches_local_tx_or_fork(tx, v_test))
                         {
                             let tx_tid = tx.t_id.clone();
-                            let prev_status = instance.status.clone();
                             let is_winner = !equivocated_finality
                                 && winner_tx_id.as_deref().is_some_and(|w| tx_tid == w);
                             let protected = !equivocated_finality
@@ -1224,60 +1228,37 @@ impl Wallet {
                             if !is_winner
                                 && !protected
                                 && (!existing_local_override || equivocated_finality)
-                                && (matches!(
-                                    prev_status,
-                                    VoucherStatus::Active
-                                        | VoucherStatus::Expired
-                                        | VoucherStatus::Endorsed { .. }
-                                        | VoucherStatus::PendingReconciliation { .. }
-                                        | VoucherStatus::Quarantined { .. }
-                                ) || (matches!(prev_status, VoucherStatus::Archived)
-                                    && is_terminal_settlement(&instance.voucher)))
                             {
-                                let transitioned = crate::wallet::transactions::conflicts::quarantine_instance_preserving_earliest_hop(
-                                    instance,
-                                    lose_reason.to_string(),
-                                    Some(&tx_tid),
-                                );
-                                if transitioned {
-                                    let bff_data = crate::models::wallet_event::EventBffData {
-                                        display_currency: super::super::format_bff_name(
-                                            instance
-                                                .voucher
-                                                .nominal_value
-                                                .abbreviation
-                                                .as_deref()
-                                                .unwrap_or(&instance.voucher.nominal_value.unit),
-                                            instance.voucher.non_redeemable_test_voucher,
-                                        ),
-                                        amount: instance.voucher.nominal_value.amount.clone(),
-                                        is_test_voucher: instance
-                                            .voucher
-                                            .non_redeemable_test_voucher,
-                                        counterparty_id: None,
-                                        counterparty_name: None,
-                                    };
-                                    quarantined_events.push((
-                                        instance.local_instance_id.clone(),
-                                        instance.voucher.voucher_id.clone(),
-                                        bff_data,
-                                    ));
-                                }
+                                targets.push((instance.local_instance_id.clone(), tx_tid));
                             }
                         }
+                    }
+                    for (lid, tx_tid) in targets {
+                        self.quarantine_voucher(
+                            &lid,
+                            lose_reason.to_string(),
+                            Some(&tx_tid),
+                            crate::wallet::transactions::conflicts::QuarantineScope::ConflictStatusGuard,
+                        );
                     }
                 }
             }
             VerificationOutcome::FingerprintOnly => {
                 let mut fp_candidates = proof.fingerprints.clone();
                 if fp_candidates.is_empty() {
-                    let resolved_vid = layer2_voucher_id.clone().unwrap_or_else(|| {
-                        crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER.to_string()
-                    });
                     for tx in &proof.conflicting_transactions {
+                        let binding = match (layer2_voucher_id.as_deref(), &tx.trap_data) {
+                            (Some(vid), Some(trap)) if tx.t_type != "init" => {
+                                crate::services::l2_gateway::calculate_voucher_hop_binding(
+                                    vid,
+                                    &trap.ds_tag,
+                                )
+                            }
+                            _ => crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER.to_string(),
+                        };
                         if let Some(fp) = conflict_manager::synthesize_fingerprint_from_tx(
                             tx,
-                            resolved_vid.clone(),
+                            binding,
                             proof.deletable_at.clone(),
                             proof.non_redeemable_test_voucher,
                         ) {
@@ -1311,11 +1292,7 @@ impl Wallet {
                     &mut quarantined_events,
                     existing_local_override,
                 );
-                for (init_t_id, slot_hex) in equivocated_slots {
-                    if let Some(map) = self.profile.l2_finalized_hops.get_mut(&init_t_id) {
-                        map.remove(&slot_hex);
-                    }
-                }
+                self.revoke_l2_finalized_hops(equivocated_slots);
             }
             VerificationOutcome::NoLocalContext => {}
         }
@@ -1608,7 +1585,7 @@ impl Wallet {
                     conflict_manager::decrypt_transaction_timestamp(&synth, fp.encrypted_timestamp)
                         .ok()
                 } else {
-                    (fp.created_at_ms > 0).then(|| u128::from(fp.created_at_ms) * 1_000_000)
+                    None
                 }
             };
             selected.sort_by(|a, b| {
@@ -2077,6 +2054,13 @@ impl Wallet {
                 }
             }
         }
+        let protected_tids = self.collect_protected_local_history_tids();
+        conflict_manager::enforce_local_history_cap(
+            &mut self.known_fingerprints,
+            &self.own_fingerprints,
+            &protected_tids,
+            conflict_manager::MAX_LOCAL_HISTORY_FINGERPRINTS,
+        );
 
         // --- Phase 2: Foreign Gossip Traces -> disposable OfflineGossipCache (Live-only, 1/ForkKey) ---
         let local_input_bindings = self.collect_local_input_bindings();
@@ -2133,8 +2117,11 @@ impl Wallet {
                 continue;
             }
 
-            match conflict_manager::insert_foreign_gossip_trace(&mut self.gossip_cache, fp_admitted)
-            {
+            match conflict_manager::insert_foreign_gossip_trace_for_sender(
+                &mut self.gossip_cache,
+                fp_admitted,
+                Some(&bundle_header.sender_id),
+            ) {
                 conflict_manager::ForeignGossipOutcome::Inserted => {
                     newly_added_keys.insert(fk);
                 }
@@ -2219,13 +2206,6 @@ impl Wallet {
             sender_id: bundle_header.sender_id.clone(),
         })
     }
-}
-
-fn is_terminal_settlement(voucher: &Voucher) -> bool {
-    voucher
-        .transactions
-        .iter()
-        .any(|tx| tx.t_type == "redeem" || tx.t_type == "claim")
 }
 
 /// Encapsulated offline conflict resolution via "Earliest Wins" heuristic.
@@ -2547,17 +2527,10 @@ pub(crate) fn resolve_conflict_offline_with_protected_mode(
                     if is_winner {
                         continue;
                     }
-                    let terminal_archived = matches!(instance.status, VoucherStatus::Archived)
-                        && is_terminal_settlement(&instance.voucher);
-                    if matches!(
-                        instance.status,
-                        VoucherStatus::Active
-                            | VoucherStatus::Expired
-                            | VoucherStatus::PendingReconciliation { .. }
-                            | VoucherStatus::Endorsed { .. }
-                            | VoucherStatus::Quarantined { .. }
-                    ) || terminal_archived
-                    {
+                    if crate::wallet::transactions::conflicts::is_quarantinable_status_for_conflict(
+                        &instance.status,
+                        &instance.voucher,
+                    ) {
                         let _ = crate::wallet::transactions::conflicts::quarantine_instance_preserving_earliest_hop(
                             instance,
                             lose_reason.to_string(),
@@ -2658,10 +2631,11 @@ mod block_3c_tests {
         .unwrap();
         spend_tx.trap_data = Some(trap);
         let enc_ts = conflict_manager::encrypt_transaction_timestamp(&spend_tx).unwrap();
-        let created_ms = crate::services::utils::parse_timestamp_ms(&spend_tx.t_time).unwrap();
         let l2_vid = crate::services::l2_gateway::extract_layer2_voucher_id(&v).unwrap();
+        let hop_binding =
+            crate::services::l2_gateway::calculate_voucher_hop_binding(&l2_vid, &ds_tag);
         let payload_hash = crate::services::l2_gateway::calculate_l2_payload_hash_raw(
-            &l2_vid,
+            &hop_binding,
             &ds_tag,
             &t_id_bytes,
             &eph_key.verifying_key().to_bytes(),
@@ -2671,7 +2645,6 @@ mod block_3c_tests {
             &spend_tx.trap_data.as_ref().unwrap().sigma_z_x,
             &spend_tx.trap_data.as_ref().unwrap().sigma_z_h,
             enc_ts,
-            created_ms,
             None,
             &pg_commit,
             false,
@@ -2728,7 +2701,6 @@ mod block_3c_tests {
         } else {
             conflict_manager::encrypt_transaction_timestamp(&dummy_tx).unwrap()
         };
-        let created_ms = (ts_nanos / 1_000_000) as u64;
         let payload_hash = crate::services::l2_gateway::calculate_l2_payload_hash_raw(
             crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER,
             ds_tag,
@@ -2740,7 +2712,6 @@ mod block_3c_tests {
             &trap.sigma_z_x,
             &trap.sigma_z_h,
             enc_ts,
-            created_ms,
             None,
             &pg_commit,
             false,
@@ -2758,9 +2729,8 @@ mod block_3c_tests {
             sigma_c: trap.sigma_c,
             sigma_z_x: trap.sigma_z_x,
             sigma_z_h: trap.sigma_z_h,
-            layer2_voucher_id: crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER.to_string(),
+            voucher_hop_binding: crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER.to_string(),
             privacy_guard_hash: pg_commit,
-            created_at_ms: created_ms,
             non_redeemable_test_voucher: false,
         };
         assert!(
@@ -3375,7 +3345,7 @@ mod block_3f_tests {
         )
         .unwrap();
         let mut extra_fp = fp2.clone();
-        extra_fp.created_at_ms += 1;
+        extra_fp.encrypted_timestamp += 1;
         proof_dup_fp.fingerprints = vec![fp1.clone(), fp2.clone(), extra_fp];
         let err_bij = conflict_manager::verify_proof_structure(&proof_dup_fp).unwrap_err();
         assert!(
@@ -3761,14 +3731,17 @@ mod block_3f_tests {
             }
         }
 
-        // 120 distinct Live did:key offenders -> 2-tier FIFO capped at MAX_WITNESS_PROOFS (100).
-        for idx in 1..=120u16 {
+        // Distinct Live did:key offenders beyond MAX_WITNESS_PROOFS (512) -> 2-tier FIFO capped.
+        for idx in 1..=(crate::models::conflict::MAX_WITNESS_PROOFS as u16 + 20) {
             let mut sk_bytes = [0u8; 32];
             sk_bytes[..2].copy_from_slice(&idx.to_le_bytes());
             sk_bytes[31] = 0x55;
             let sk = ed25519_dalek::SigningKey::from_bytes(&sk_bytes);
             let did = crate::services::crypto::create_user_id(&sk.verifying_key()).unwrap();
-            let ds = bs58::encode([idx as u8; 32]).into_string();
+            let mut ds_bytes = [0u8; 32];
+            ds_bytes[..2].copy_from_slice(&idx.to_le_bytes());
+            ds_bytes[31] = 0x66;
+            let ds = bs58::encode(ds_bytes).into_string();
             let p1 = crate::services::conflict_manager::create_proof_of_double_spend(
                 did,
                 bs58::encode([0x20; 32]).into_string(),

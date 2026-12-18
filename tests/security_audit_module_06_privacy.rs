@@ -128,6 +128,7 @@ fn send_bundle(
                 use_privacy_mode,
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -285,7 +286,7 @@ fn sa06_02_received_bundle_content_must_match_signed_bundle_id() {
         anchor_manifests: Default::default(),
         genesis_tickets: Vec::new(),
         root_mig_sigs: Default::default(),
-        quorum_certificates: Vec::new(),
+        lock_receipts: Vec::new(),
     };
 
     // Step 3a: Bob wraps the poisoned content in his OWN freshly encrypted
@@ -407,7 +408,7 @@ fn sa06_03_cleartext_financial_containers_must_be_rejected_on_receipt() {
         anchor_manifests: Default::default(),
         genesis_tickets: Vec::new(),
         root_mig_sigs: Default::default(),
-        quorum_certificates: Vec::new(),
+        lock_receipts: Vec::new(),
     };
     bundle.bundle_id = get_hash(to_canonical_json(&bundle).unwrap());
     let bundle_sig = human_money_core::services::crypto::sign_ed25519_domain(
@@ -503,6 +504,7 @@ fn sa06_04_malformed_signing_request_must_not_panic_signer() {
     let result = guarantor_wallet.create_detached_signature_response(
         guarantor,
         &empty_voucher,
+        &REGULAR_TEST_STANDARD.0,
         signature_data,
         None,
         ContainerConfig::Cleartext,
@@ -823,6 +825,7 @@ fn sa06_08_mixed_visibility_bundle_must_not_carry_permanent_key_envelope_signatu
             use_privacy_mode: None,
             wot_sync_json: None,
             contact_card_json: None,
+            allow_known_offender_recipient: false,
         },
         None,
     );
@@ -877,7 +880,7 @@ fn sa06_08_mixed_visibility_bundle_must_not_carry_permanent_key_envelope_signatu
         anchor_manifests: Default::default(),
         genesis_tickets: Vec::new(),
         root_mig_sigs: Default::default(),
-        quorum_certificates: Vec::new(),
+        lock_receipts: Vec::new(),
     };
     let bundle_canonical =
         human_money_core::services::utils::to_canonical_json(&crafted_bundle).unwrap();
@@ -1079,6 +1082,7 @@ fn sa06_09b_detached_signature_must_rebind_container_integrity_id() {
         .create_detached_signature_response(
             bob,
             &voucher_a,
+            &REGULAR_TEST_STANDARD.0,
             sig_metadata(),
             Some(bob_details.clone()),
             ContainerConfig::TargetDid(
@@ -1091,6 +1095,7 @@ fn sa06_09b_detached_signature_must_rebind_container_integrity_id() {
         .create_detached_signature_response(
             bob,
             &voucher_b,
+            &REGULAR_TEST_STANDARD.0,
             sig_metadata(),
             Some(bob_details),
             ContainerConfig::TargetDid(
@@ -1225,6 +1230,7 @@ fn sa06_10_received_display_name_must_be_sanitized_and_bounded() {
                 use_privacy_mode: None,
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -1299,6 +1305,7 @@ fn sa06_10_received_display_name_must_be_sanitized_and_bounded() {
                 use_privacy_mode: None,
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -1416,6 +1423,7 @@ fn sa06_11_placeholder_shard_spend_must_fail_reception_validation() {
                 use_privacy_mode: None,
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -1476,8 +1484,6 @@ fn sa06_11_placeholder_shard_spend_must_fail_reception_validation() {
         let guard_commitment = human_money_core::services::l2_gateway::privacy_guard_commitment(
             spend.privacy_guard.as_deref(),
         );
-        let created_at_ms = human_money_core::services::utils::parse_timestamp_ms(&spend.t_time)
-            .expect("parse t_time");
         let t_id_bytes: [u8; 32] = bs58::decode(&spend.t_id)
             .into_vec()
             .expect("t_id base58")
@@ -1493,8 +1499,12 @@ fn sa06_11_placeholder_shard_spend_must_fail_reception_validation() {
         trap.commitment_c = TRAP_NONE_PLACEHOLDER.to_string();
         trap.trap_p = TRAP_NONE_PLACEHOLDER.to_string();
 
-        let payload_hash = calculate_l2_payload_hash_raw(
+        let hop_binding = human_money_core::services::l2_gateway::calculate_voucher_hop_binding(
             &layer2_voucher_id,
+            &ds_tag,
+        );
+        let payload_hash = calculate_l2_payload_hash_raw(
+            &hop_binding,
             &ds_tag,
             &t_id_bytes,
             &eph_bytes,
@@ -1504,7 +1514,6 @@ fn sa06_11_placeholder_shard_spend_must_fail_reception_validation() {
             &trap.sigma_z_x,
             &trap.sigma_z_h,
             encrypted_timestamp,
-            created_at_ms,
             spend.deletable_at.as_deref(),
             guard_commitment.as_str(),
             attacked_is_test,
@@ -1828,7 +1837,7 @@ fn sa06_14_l2_lock_request_anchors_must_be_absent_or_digest_bound() {
     let pt = HopPlaintextPayload {
         is_genesis: false,
         non_redeemable_test_voucher: false,
-        l2_voucher_id: [0x11u8; 32],
+        voucher_hop_binding: [0x11u8; 32],
         commitment_c: [0x01u8; 32],
         trap_p: [0x02u8; 32],
         sigma_c: [0x03u8; 32],
@@ -1836,7 +1845,6 @@ fn sa06_14_l2_lock_request_anchors_must_be_absent_or_digest_bound() {
         sigma_z_h: [0x05u8; 32],
         privacy_guard_hash: None,
         encrypted_timestamp: 12345,
-        created_at_ms: 1_760_000_000_000,
         deletable_at_ms: None,
         layer2_signature: [0xAAu8; 64],
     };
@@ -1855,7 +1863,7 @@ fn sa06_14_l2_lock_request_anchors_must_be_absent_or_digest_bound() {
     assert!(
         !blob
             .windows(32)
-            .any(|w| w == recv_anchor || w == change_anchor || w == pt.l2_voucher_id),
+            .any(|w| w == recv_anchor || w == change_anchor || w == pt.voucher_hop_binding),
         "Encrypted hop payload must not leak raw anchor or voucher bytes"
     );
 
@@ -1948,6 +1956,7 @@ fn sa06_15_gossip_wireformat_must_not_link_family_spends_via_deletable_at() {
                 use_privacy_mode: None,
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -1981,6 +1990,7 @@ fn sa06_15_gossip_wireformat_must_not_link_family_spends_via_deletable_at() {
                 use_privacy_mode: None,
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )

@@ -57,22 +57,23 @@ impl Wallet {
         let validated_recipient = crate::services::crypto::ValidatedUserId::parse(recipient_id)?;
         let recipient_id = validated_recipient.as_str();
 
-        let causal_outputs = vouchers
-            .iter()
-            .flat_map(|voucher| voucher.transactions.iter())
-            .filter_map(|tx| {
-                self.profile
-                    .l2_causal_outputs
-                    .get(&tx.t_id)
-                    .cloned()
-                    .map(|proof| (tx.t_id.clone(), proof))
-            })
-            .collect();
+        let causal_outputs: std::collections::BTreeMap<String, humoco_proto::CausalOutputProof> =
+            vouchers
+                .iter()
+                .flat_map(|voucher| voucher.transactions.iter())
+                .filter_map(|tx| {
+                    self.profile
+                        .l2_causal_outputs
+                        .get(&tx.t_id)
+                        .cloned()
+                        .map(|proof| (tx.t_id.clone(), proof))
+                })
+                .collect();
         let mut anchor_manifests = std::collections::BTreeMap::new();
         let mut genesis_tickets = Vec::new();
         let mut root_mig_sigs = std::collections::BTreeMap::new();
-        let mut quorum_certificates = Vec::new();
-        let mut seen_qcs = std::collections::HashSet::new();
+        let mut lock_receipts = Vec::new();
+        let mut seen_receipts = std::collections::HashSet::new();
         let mut slots_by_anchor: std::collections::BTreeMap<[u8; 32], Vec<[u8; 32]>> =
             std::collections::BTreeMap::new();
         for v in &vouchers {
@@ -90,7 +91,7 @@ impl Wallet {
                     {
                         root_mig_sigs.insert(init.t_id.clone(), sig_hex.clone());
                     }
-                    if let Some(qcs) = self.profile.l2_quorum_certificates.get(&init.t_id) {
+                    if let Some(receipts) = self.profile.l2_lock_receipts.get(&init.t_id) {
                         let voucher_slots: std::collections::HashSet<[u8; 32]> = v
                             .transactions
                             .iter()
@@ -101,20 +102,20 @@ impl Wallet {
                             })
                             .collect();
                         if let Some(manifest) = self.profile.l2_anchor_manifests.get(&anchor_hex) {
-                            let _ = crate::services::l2_gateway::merge_existing_quorum_certificates(
-                                &mut quorum_certificates,
-                                qcs,
+                            let _ = crate::services::l2_gateway::merge_lock_receipts(
+                                &mut lock_receipts,
+                                receipts,
                                 manifest,
                                 &aid,
                                 Some(&voucher_slots),
                                 usize::MAX,
                             );
                         } else {
-                            for qc in qcs {
-                                if voucher_slots.contains(&qc.slot)
-                                    && seen_qcs.insert((qc.slot, qc.child_lock))
+                            for r in receipts {
+                                if voucher_slots.contains(&r.slot)
+                                    && seen_receipts.insert((r.slot, r.child_lock, r.entry_hash))
                                 {
-                                    quorum_certificates.push(qc.clone());
+                                    lock_receipts.push(r.clone());
                                 }
                             }
                         }
@@ -137,23 +138,61 @@ impl Wallet {
                 );
             }
         }
-        let (container_bytes, bundle) =
+        let make_bundle = |receipts_to_use: Vec<humoco_proto::LockReceipt>| {
             bundle_processor::create_and_encrypt_bundle_with_sync_locks(
                 identity,
                 vouchers.clone(),
                 recipient_id,
-                notes,
-                forwarded_fingerprints,
-                quarantine_pairs,
-                sender_profile_name,
-                causal_outputs,
-                anchor_manifests,
-                genesis_tickets,
-                root_mig_sigs,
-                quorum_certificates,
-                wot_sync_json,
-                contact_card_json,
-            )?;
+                notes.clone(),
+                forwarded_fingerprints.clone(),
+                quarantine_pairs.clone(),
+                sender_profile_name.clone(),
+                causal_outputs.clone(),
+                anchor_manifests.clone(),
+                genesis_tickets.clone(),
+                root_mig_sigs.clone(),
+                receipts_to_use,
+                wot_sync_json.clone(),
+                contact_card_json.clone(),
+            )
+        };
+        let (container_bytes, bundle) = match make_bundle(lock_receipts.clone()) {
+            Ok(res) => res,
+            Err(VoucherCoreError::Validation(
+                crate::error::ValidationError::BundleSizeExceeded {
+                    actual_bytes,
+                    max_bytes,
+                },
+            )) if !lock_receipts.is_empty() => {
+                // Strip optional non-tip LockReceipts first to free space within the 2 MiB budget (`A9`).
+                let tip_slots: std::collections::HashSet<[u8; 32]> = vouchers
+                    .iter()
+                    .filter_map(|v| {
+                        let aid = v.layer2_anchor?;
+                        let tx = v.transactions.last()?;
+                        let ds =
+                            crate::services::l2_gateway::derive_challenge_tag_bytes(tx).ok()?;
+                        Some(humoco_proto::derive_slot(&aid, &ds))
+                    })
+                    .collect();
+                let original_len = lock_receipts.len();
+                let tip_only_receipts: Vec<humoco_proto::LockReceipt> = lock_receipts
+                    .into_iter()
+                    .filter(|r| tip_slots.contains(&r.slot))
+                    .collect();
+                if tip_only_receipts.len() < original_len {
+                    make_bundle(tip_only_receipts)?
+                } else {
+                    return Err(VoucherCoreError::Validation(
+                        crate::error::ValidationError::BundleSizeExceeded {
+                            actual_bytes,
+                            max_bytes,
+                        },
+                    ));
+                }
+            }
+            Err(other) => return Err(other),
+        };
 
         let header = bundle.to_header(TransactionDirection::Sent);
         self.bundle_meta_store.insert(header.clone());

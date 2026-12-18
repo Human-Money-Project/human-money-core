@@ -101,10 +101,14 @@ These methods modify the wallet state and require authentication.
 * **Payload Piggybacking (`MultiTransferRequest`):**
     * `wot_sync_json`: Optional serialized Web of Trust sync package (max 64 KiB, `MAX_WOT_SYNC_BYTES`).
     * `contact_card_json`: Optional serialized contact card JSON for marketplace piggybacking (max 8 KiB, `MAX_CONTACT_CARD_JSON_BYTES`). Opaque transport payload not interpreted by core. Exceeding 8192 bytes fails creation with `ValidationError::InvalidTransaction`.
+    * `allow_known_offender_recipient`: Optional boolean (`false` by default) permitting a single outgoing payment to a `KnownOffender` recipient without enabling a global conflict override (`redeem` to creator and guarantor `claim` remain permitted by default).
+* **Spend & Archive Guards:**
+    * Unfinalized split-change remains spendable offline (`parent_l2_intent_pending` is exposed diagnostically on `VoucherSummary` rather than blocking offline use; only an active unfinalized parent L2 send intent blocks).
+    * `Archived` vouchers keep hot storage bounded via automatic 30-day (or immediate `>75%` hot-watermark) cold offloading into `FileVoucherArchive::with_key` (obfuscated HMAC paths + location binding + `purge_expired`), while `known_fingerprints.local_history` is capped at `4096` entries (protecting own touchpoints).
 * **Auth:** Requires `password: Option<&str>`.
 
 #### `pub fn receive_bundle(...) -> Result<ProcessBundleResult, String>`
-* **Description:** The primary function for **receiving** value. It processes a `bundle_data` blob. It validates the transaction, checks for double-spending, and adds the new value to the wallet.
+* **Description:** The primary function for **receiving** value. It processes a `bundle_data` blob (enforcing `UnsupportedFutureFormat` pre-parse schema checks, `TransactionBundle` unprotected-header rejection without redundant container signatures, `<= 60s` backward clock tolerance, L2 future-manifest graceful `Yellow` degradation, and Tier-2 mixed online+offline checkout with `Yellow` verdict). Also attempts self-healing reconciliation on `Archived` historical siblings when matching conflicts arrive (`ProcessBundleResult` / `Archived` copy recovery).
 * **Payload Piggybacking (`ProcessBundleResult`):**
     * `wot_sync_json`: Extracted Web of Trust sync package, if present.
     * `contact_card_json`: Extracted contact card JSON, if present. If received `contact_card_json` exceeds `MAX_CONTACT_CARD_JSON_BYTES` (8192 bytes), it is safely dropped (`None`) after signature verification; the payment and voucher transfer are **never** rejected due to an oversized contact card.
@@ -132,11 +136,12 @@ Methods for handling multi-role signatures (e.g., guarantors, notaries).
     * `password`: Optional password if the container was symmetrically encrypted.
 * **Auth:** Read-only, no password needed.
 
-#### `pub fn create_detached_signature_response_bundle(voucher_to_sign: &Voucher, role: &str, statement: Option<&str>, signer_details: Option<PublicProfile>, config: ContainerConfig, password: Option<&str>) -> Result<Vec<u8>, Error>`
-* **Description:** (Called by the signer). Creates an encrypted response bundle containing only the detached signature. Additionally, stores the endorsed voucher in the signer's wallet with status `Endorsed` as a legal record.
+#### `pub fn create_detached_signature_response_bundle(voucher_to_sign: &Voucher, role: &str, standard_toml_content: &str, statement: Option<&str>, signer_details: Option<PublicProfile>, config: ContainerConfig, password: Option<&str>) -> Result<Vec<u8>, Error>`
+* **Description:** (Called by the signer). Validates the voucher draft and requested role/bounds against `standard_toml_content` and creates an encrypted response bundle containing only the detached signature. Additionally, stores the endorsed voucher in the signer's wallet with status `Endorsed` as a legal record.
 * **Parameters:**
     * `voucher_to_sign`: The voucher object received in the signing request.
     * `role`: The semantic role of the signer (e.g., `"guarantor"`, `"notary"`).
+    * `standard_toml_content`: Raw TOML definition of the voucher's standard (used to enforce allowed roles, max additional signatures, and draft structure).
     * `statement`: Optional short public statement (max 200 chars / 256 UTF-8 bytes).
     * `signer_details`: Optional caller-selected `PublicProfile` fields to embed (normalized; empty profiles collapse to `None`).
     * `config`: Encryption configuration for the response (usually returning to the requester).
@@ -216,7 +221,7 @@ Methods for handling double-spend conflicts.
 * **Auth:** Requires `AccessMode::Full` (active `Full` session or master `password: Some(...)`).
 
 #### `pub fn import_resolution_endorsement(&mut self, endorsement: ResolutionEndorsement, password: Option<&str>) -> Result<(), Error>`
-* **Description:** Imports a signed `ResolutionEndorsement` from another participant into an existing conflict proof as an advisory note (at most one First-Seen-Immutable endorsement per Ed25519 signer pubkey, up to `MAX_RESOLUTION_ENDORSEMENTS = 32`).
+* **Description:** Imports a signed `ResolutionEndorsement` from another participant into an existing conflict proof as an advisory note (at most one First-Seen-Immutable endorsement per Ed25519 signer pubkey, up to `MAX_RESOLUTION_ENDORSEMENTS = 32`). Foreign endorsements remain in local `WitnessProofStore` (`DeviceState`), keeping `Sealed` cloud backups strictly reserved for own victim cases and own actions/overrides (`Law 1`).
 * **Auth:** Requires `AccessMode::ReceiveOnly` and `password: Option<&str>`.
 
 #### `pub fn import_proof_with_trust_check<F>(&mut self, proof: ProofOfDoubleSpend, is_trusted: F, password: Option<&str>) -> Result<ProofImportOutcome, Error>`
@@ -261,8 +266,8 @@ SST V5 uses **`HMC_TX_AUTH_V5`** and intentionally rejects prior V4 signatures, 
 * **Input ownership:** all holder, recipient, and change outputs commit to $(E, C) = (X + h \cdot G,\; X + h \cdot B)$ with $h = H(\text{HMC\_STEALTH\_BLIND\_V5}, \text{seed}, X)$ and an independent nothing-up-my-sleeve generator $B = H(\text{HMC\_PEDERSEN\_B\_V5})$. Raw recipient seeds are blinding openings, not Ed25519 private keys; genesis `init` discloses scalar $h_0$ so $(E_0, C_0)$ are publicly verifiable against $X_{\text{Creator}}$.
 * **Public trap:** `TrapData { ds_tag, commitment_c, trap_p, sigma_c, sigma_z_x, sigma_z_h }` carries a 160-byte publicly verifiable Pedersen-VRF Sigma proof for $\exists (x, h): E = (x+h)G \land C = xG + hB \land P_i = x(G + \tau_i H_\mu)$. Verified on every hop `1..=k` in zero knowledge.
 * **Evaluation:** $\tau_i = H(\text{HMC\_SST\_V5\_TAU}, ds\_tag, t\_id)$ intentionally excludes `privacy_guard_hash` (so re-encrypting an honest transaction keeps $P_i$ unchanged and prevents synthetic self-exposure) and rejects $\tau_i = 0$.
-* **Fingerprint:** `TransactionFingerprint` carries `ds_tag`, `t_id`, `sender_ephemeral_pub`, `commitment_c`, `trap_p`, `sigma_c`, `sigma_z_x`, `sigma_z_h`, `layer2_signature`, `encrypted_timestamp`, `created_at_ms`, `layer2_voucher_id`, `privacy_guard_hash`, and local retention metadata.
-* **Authorization digest:** length-prefixed `HMC_TX_AUTH_V5`, voucher ID, challenge tag, transaction ID, $E$, all 5 trap proof fields (`commitment_c`, `trap_p`, `sigma_c`, `sigma_z_x`, `sigma_z_h`), encrypted timestamp (LE u128), creation time (LE u64), deletable-at, and guard commitment.
+* **Fingerprint:** `TransactionFingerprint` carries `ds_tag`, `t_id`, `sender_ephemeral_pub`, `commitment_c`, `trap_p`, `sigma_c`, `sigma_z_x`, `sigma_z_h`, `layer2_signature`, `encrypted_timestamp`, `voucher_hop_binding`, `privacy_guard_hash`, `non_redeemable_test_voucher`, and local `deletable_at` retention metadata (no cleartext `created_at_ms` in L2/fingerprint payloads).
+* **Authorization digest:** length-prefixed `HMC_TX_AUTH_V5`, voucher ID, challenge tag, transaction ID, $E$, all 5 trap proof fields (`commitment_c`, `trap_p`, `sigma_c`, `sigma_z_x`, `sigma_z_h`), encrypted timestamp (LE u128), creation time (LE u64), deletable-at, per-hop `voucher_hop_binding`, and guard commitment.
 * **Attribution:** two conflicting spend fingerprints on the same $(ds\_tag, E, C)$ with distinct `t_id`s and valid Sigma proofs + `HMC_TX_AUTH_V5` signatures allow any third party (without any secret disclosure) to recover $X = P_1 - \tau_1 (P_1 - P_2)(\tau_1 - \tau_2)^{-1}$ via Lagrange extraction.
 * **Privacy:** input openings stay inside the encrypted `RecipientPayload` (`input_key_seed`, `next_key_seed`) during normal handovers; single spends remain hiding under DDH.
 * **Gossip & Proof Import:** incoming vouchers enqueue the tip and up to $K = 8$ unseen non-`init` predecessors per voucher (capped at 32 per bundle) into `direct_queue` (**Baustein A**). Every imported `did:key` `ProofOfDoubleSpend` is verified autonomously via SST V5 extraction over fingerprints matching `conflicting_transactions`.

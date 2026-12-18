@@ -51,8 +51,7 @@ use human_money_core::test_utils::{
 use human_money_core::wallet::instance::VoucherStatus;
 use human_money_core::wallet::types::{EndorsementStatus, MultiTransferRequest, SourceTransfer};
 use humoco_proto::{
-    AnchorAuthority, AnchorManifest, GenesisTicket, LockReceipt, LockReceiptKind, NominatedBy,
-    derive_bucket, encode_quarter,
+    AnchorManifest, GenesisTicket, LockReceipt, LockReceiptKind, derive_bucket, encode_quarter,
 };
 use tempfile::TempDir;
 
@@ -150,29 +149,22 @@ fn mk_test_manifest(
     let anchor_nonce = [seed; 32];
     let cmig = match owner_sk {
         Some(sk) => SigningKey::from_bytes(
-            &humoco_proto::derive_anchor_mig_seed(&sk.to_bytes(), &anchor_nonce).unwrap(),
+            &humoco_proto::derive_anchor_root_seed(&sk.to_bytes(), &anchor_nonce).unwrap(),
         ),
         None => SigningKey::from_bytes(&[seed.wrapping_add(10); 32]),
     };
     let manifest = AnchorManifest {
-        revision: 1,
-        authority: AnchorAuthority {
-            creator_mig_pub: cmig.verifying_key().to_bytes(),
-            cosigner_mig_pubs: vec![],
-        },
-        servers: vec![signed_server_entry(
+        creator_root_pub: cmig.verifying_key().to_bytes(),
+        server: signed_server_entry(
             format!("https://s-{seed}.example/s"),
             format!("https://s-{seed}.example/l"),
             lock_sk,
             lock_sk.verifying_key().to_bytes(),
-            NominatedBy::Creator,
-        )],
-        migration_chain: vec![],
+        ),
         issued_at_ms: 1_760_000_000_000 + u64::from(seed),
-        threshold: 1,
         retain_until_quarter: retain_q,
     };
-    let aid = manifest.rev1_anchor_id().unwrap();
+    let aid = manifest.anchor_id().unwrap();
     (manifest, aid, anchor_nonce, retain_q)
 }
 
@@ -628,7 +620,6 @@ fn k3_07_checkout_manifest_unbloat_l2_gc_and_16_32_mib_recovery_shrink() {
                     child_lock: entry.child_lock,
                     entry_hash: entry.entry_hash().unwrap(),
                     retain_until_quarter: retain_q,
-                    manifest_revision: 1,
                     write_seq: 1,
                     bucket_head: [7; 32],
                     recipient_nonce: ctx.recipient_nonce,
@@ -661,7 +652,7 @@ fn k3_07_checkout_manifest_unbloat_l2_gc_and_16_32_mib_recovery_shrink() {
         let exp_sk = SigningKey::from_bytes(&[0x31; 32]);
         let mut exp_manifest = mk_test_manifest(3, None, &exp_sk).0;
         exp_manifest.retain_until_quarter = encode_quarter(2020, 1).unwrap();
-        let exp_aid = hex::encode(exp_manifest.rev1_anchor_id().unwrap());
+        let exp_aid = hex::encode(exp_manifest.anchor_id().unwrap());
         {
             let (w, _) = buyer.get_unlocked_mut_for_test();
             w.profile
@@ -814,10 +805,11 @@ fn k3_11_restore_backup_locks_same_identity_siblings_and_archive_pending_crash_r
             .unwrap();
 
         let t2_id = v2.transactions.last().unwrap().t_id.clone();
-        let v_dir = arch_dir.join(&v1.voucher_id);
+        let v_dir = archive.test_obfuscated_voucher_dir(&v1.voucher_id);
+        let t2_stem = archive.test_obfuscated_record_stem(&t2_id);
         fs::rename(
-            v_dir.join(format!("{t2_id}.json")),
-            v_dir.join(format!(".pending-{t2_id}.sealed")),
+            v_dir.join(format!("{t2_stem}.enc")),
+            v_dir.join(format!(".pending-{t2_stem}.sealed")),
         )
         .unwrap();
         assert_eq!(
@@ -846,18 +838,19 @@ fn k3_11_restore_backup_locks_same_identity_siblings_and_archive_pending_crash_r
         archive
             .archive_voucher(&v3, &alice_id.user_id, &REGULAR_TEST_STANDARD.0)
             .unwrap();
-        assert!(v_dir.join(format!("{t2_id}.json")).is_file());
-        assert!(!v_dir.join(format!(".pending-{t2_id}.sealed")).exists());
+        assert!(
+            archive
+                .test_obfuscated_record_path(&v1.voucher_id, &t2_id)
+                .is_file()
+        );
+        assert!(!v_dir.join(format!(".pending-{t2_stem}.sealed")).exists());
 
         // Corrupt archive error propagates during LOCAL conflict proof creation.
         let bad_arch_dir = dir.path().join("corrupt_arch");
-        fs::create_dir_all(bad_arch_dir.join(&v1.voucher_id)).unwrap();
-        fs::write(
-            bad_arch_dir.join(&v1.voucher_id).join("broken.json"),
-            b"bad",
-        )
-        .unwrap();
         let bad_archive = FileVoucherArchive::with_key(&bad_arch_dir, [0x44; 32]);
+        let bad_vdir = bad_archive.test_obfuscated_voucher_dir(&v1.voucher_id);
+        fs::create_dir_all(&bad_vdir).unwrap();
+        fs::write(bad_vdir.join("broken.enc"), b"bad").unwrap();
         let mut alice_w = setup_in_memory_wallet(&alice_id);
         let fp1 = create_fingerprint_for_transaction(&v2.transactions[1], &v2).unwrap();
         alice_w

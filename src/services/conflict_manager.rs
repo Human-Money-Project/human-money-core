@@ -81,7 +81,17 @@ pub enum ForeignGossipOutcome {
 ///   for the newest ~50 window.
 pub fn insert_foreign_gossip_trace(
     gossip_cache: &mut OfflineGossipCache,
+    fp: TransactionFingerprint,
+) -> ForeignGossipOutcome {
+    insert_foreign_gossip_trace_for_sender(gossip_cache, fp, None)
+}
+
+/// Admits a verified foreign Live trace into `OfflineGossipCache`, enforcing
+/// `MAX_FOREIGN_TRACES_PER_SENDER` when `sender_id` is supplied (`B5`).
+pub fn insert_foreign_gossip_trace_for_sender(
+    gossip_cache: &mut OfflineGossipCache,
     mut fp: TransactionFingerprint,
+    sender_id: Option<&str>,
 ) -> ForeignGossipOutcome {
     if fp.non_redeemable_test_voucher || is_init_fingerprint(&fp) {
         return ForeignGossipOutcome::Rejected;
@@ -107,10 +117,29 @@ pub fn insert_foreign_gossip_trace(
         };
     }
 
+    if let Some(sid) = sender_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let keys = gossip_cache
+            .foreign_trace_senders
+            .entry(sid.to_string())
+            .or_default();
+        while keys.len() >= crate::models::conflict::MAX_FOREIGN_TRACES_PER_SENDER {
+            let evicted_fk = keys.remove(0);
+            gossip_cache
+                .foreign_traces
+                .retain(|existing| ForkKey::from_fingerprint(existing) != evicted_fk);
+        }
+        keys.push(key.clone());
+    }
+
     if gossip_cache.foreign_traces.len() >= MAX_FOREIGN_GOSSIP_CACHE {
         let mut rng = rand::thread_rng();
         let evict_idx = rng.gen_range(0..gossip_cache.foreign_traces.len());
-        gossip_cache.foreign_traces.remove(evict_idx);
+        let evicted = gossip_cache.foreign_traces.remove(evict_idx);
+        let evicted_fk = ForkKey::from_fingerprint(&evicted);
+        gossip_cache.foreign_trace_senders.retain(|_, fks| {
+            fks.retain(|k| k != &evicted_fk);
+            !fks.is_empty()
+        });
     }
     gossip_cache.foreign_traces.push(fp);
     ForeignGossipOutcome::Inserted
@@ -211,14 +240,12 @@ pub fn create_fingerprint_for_transaction(
         valid_until_rounded
     };
 
-    let fp_layer2_voucher_id = if transaction.t_type == "init" {
+    let fp_voucher_hop_binding = if transaction.t_type == "init" {
         crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER.to_string()
     } else {
-        crate::services::l2_gateway::extract_layer2_voucher_id(voucher)?
+        let l2_vid = crate::services::l2_gateway::extract_layer2_voucher_id(voucher)?;
+        crate::services::l2_gateway::calculate_voucher_hop_binding(&l2_vid, &tag)
     };
-
-    let created_at_ms =
-        crate::services::utils::parse_timestamp_ms(&transaction.t_time).unwrap_or(0);
 
     Ok(TransactionFingerprint {
         ds_tag: tag,
@@ -232,11 +259,10 @@ pub fn create_fingerprint_for_transaction(
         sigma_c,
         sigma_z_x,
         sigma_z_h,
-        layer2_voucher_id: fp_layer2_voucher_id,
+        voucher_hop_binding: fp_voucher_hop_binding,
         privacy_guard_hash: crate::services::l2_gateway::privacy_guard_commitment(
             transaction.privacy_guard.as_deref(),
         ),
-        created_at_ms,
         non_redeemable_test_voucher: voucher.non_redeemable_test_voucher,
     })
 }
@@ -293,7 +319,7 @@ pub(crate) fn verify_fingerprint_l2_signature(fp: &TransactionFingerprint) -> bo
     };
 
     let payload_hash = crate::services::l2_gateway::calculate_l2_payload_hash_raw(
-        &fp.layer2_voucher_id,
+        &fp.voucher_hop_binding,
         &challenge_tag,
         &t_id_bytes,
         &ephem_pub_bytes,
@@ -303,7 +329,6 @@ pub(crate) fn verify_fingerprint_l2_signature(fp: &TransactionFingerprint) -> bo
         &fp.sigma_z_x,
         &fp.sigma_z_h,
         fp.encrypted_timestamp,
-        fp.created_at_ms,
         deletable_at,
         &fp.privacy_guard_hash,
         fp.non_redeemable_test_voucher,
@@ -369,7 +394,7 @@ pub fn verify_fingerprint_signature(fp: &TransactionFingerprint) -> bool {
 }
 
 /// Canonical marker for genesis ('init') fingerprints, which carry no SST V5 proof
-/// (`"none"` across all 5 proof fields and `layer2_voucher_id`) and never circulate in gossip.
+/// (`"none"` across all 5 proof fields and `voucher_hop_binding`) and never circulate in gossip.
 pub fn is_init_fingerprint(fp: &TransactionFingerprint) -> bool {
     let none = crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER;
     fp.commitment_c == none
@@ -682,8 +707,7 @@ pub(crate) fn sort_and_dedup_fingerprints(fingerprints: &mut Vec<TransactionFing
                 a.sigma_z_x.as_str(),
                 a.sigma_z_h.as_str(),
                 a.encrypted_timestamp,
-                a.created_at_ms,
-                a.layer2_voucher_id.as_str(),
+                a.voucher_hop_binding.as_str(),
                 a.privacy_guard_hash.as_str(),
                 a.layer2_signature.as_str(),
                 a.deletable_at.as_str(),
@@ -703,8 +727,7 @@ pub(crate) fn sort_and_dedup_fingerprints(fingerprints: &mut Vec<TransactionFing
                     b.sigma_z_x.as_str(),
                     b.sigma_z_h.as_str(),
                     b.encrypted_timestamp,
-                    b.created_at_ms,
-                    b.layer2_voucher_id.as_str(),
+                    b.voucher_hop_binding.as_str(),
                     b.privacy_guard_hash.as_str(),
                     b.layer2_signature.as_str(),
                     b.deletable_at.as_str(),
@@ -718,7 +741,7 @@ pub(crate) fn sort_and_dedup_fingerprints(fingerprints: &mut Vec<TransactionFing
 /// encrypted timestamp formatting (`u128` literal or RFC3339 encryption) rather than falling back to `0`.
 pub(crate) fn synthesize_fingerprint_from_tx(
     tx: &Transaction,
-    layer2_voucher_id: String,
+    voucher_hop_binding: String,
     deletable_at: String,
     non_redeemable_test_voucher: bool,
 ) -> Option<TransactionFingerprint> {
@@ -735,7 +758,6 @@ pub(crate) fn synthesize_fingerprint_from_tx(
         .ok()
         .or_else(|| encrypt_transaction_timestamp(tx).ok())
         .unwrap_or(0);
-    let created_at_ms = crate::services::utils::parse_timestamp_ms(&tx.t_time).unwrap_or(0);
     Some(TransactionFingerprint {
         ds_tag: trap.ds_tag.clone(),
         t_id: tx.t_id.clone(),
@@ -749,9 +771,8 @@ pub(crate) fn synthesize_fingerprint_from_tx(
         privacy_guard_hash: crate::services::l2_gateway::privacy_guard_commitment(
             tx.privacy_guard.as_deref(),
         ),
-        layer2_voucher_id,
+        voucher_hop_binding,
         encrypted_timestamp,
-        created_at_ms,
         deletable_at,
         non_redeemable_test_voucher,
     })
@@ -836,17 +857,17 @@ pub fn check_for_double_spend_with_witnesses(
                     let Some(trap) = &tx.trap_data else {
                         continue;
                     };
-                    let inferred_vid = known_fingerprints
+                    let inferred_binding = known_fingerprints
                         .local_history
                         .get(&trap.ds_tag)
                         .and_then(|v| v.first())
-                        .map(|f| f.layer2_voucher_id.clone())
+                        .map(|f| f.voucher_hop_binding.clone())
                         .unwrap_or_else(|| {
                             crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER.to_string()
                         });
                     if let Some(fp) = synthesize_fingerprint_from_tx(
                         tx,
-                        inferred_vid,
+                        inferred_binding,
                         proof.deletable_at.clone(),
                         proof.non_redeemable_test_voucher,
                     ) {
@@ -984,7 +1005,16 @@ pub(crate) fn extract_sst_v5_did_from_proof_traps(
     let mut candidates: Vec<TransactionFingerprint> = proof.fingerprints.clone();
     for tx in &proof.conflicting_transactions {
         if !candidates.iter().any(|fp| fp.t_id == tx.t_id) {
-            for vid in ["none", ""] {
+            let tx_ds_tag = tx.trap_data.as_ref().map(|t| t.ds_tag.as_str());
+            let mut bindings: Vec<&str> = vec!["none", ""];
+            for fp in &proof.fingerprints {
+                if tx_ds_tag == Some(fp.ds_tag.as_str())
+                    && !bindings.contains(&fp.voucher_hop_binding.as_str())
+                {
+                    bindings.push(fp.voucher_hop_binding.as_str());
+                }
+            }
+            for vid in bindings {
                 if let Some(fp) = synthesize_fingerprint_from_tx(
                     tx,
                     vid.to_string(),
@@ -1426,6 +1456,7 @@ pub fn create_proof_of_double_spend(
         non_redeemable_test_voucher,
     )?;
     let mut proof = ProofOfDoubleSpend {
+        schema_version: crate::models::conflict::CURRENT_PROOF_SCHEMA_VERSION,
         fingerprints: Vec::new(),
         relay_evidence: None,
         proof_id,
@@ -1630,7 +1661,7 @@ pub fn merge_proof_of_double_spend(
                         };
                         decrypt_transaction_timestamp(&synth, fp.encrypted_timestamp).ok()
                     } else {
-                        (fp.created_at_ms > 0).then(|| u128::from(fp.created_at_ms) * 1_000_000)
+                        None
                     }
                 })
             }
@@ -2090,6 +2121,15 @@ pub fn cleanup_gossip_cache(
     gossip_cache.proven_live_pairs.retain(|pair| {
         is_within_grace(&pair[0].deletable_at) || is_within_grace(&pair[1].deletable_at)
     });
+    let live_fks: std::collections::HashSet<ForkKey> = gossip_cache
+        .foreign_traces
+        .iter()
+        .map(ForkKey::from_fingerprint)
+        .collect();
+    gossip_cache.foreign_trace_senders.retain(|_, fks| {
+        fks.retain(|k| live_fks.contains(k));
+        !fks.is_empty()
+    });
     before.saturating_sub(
         gossip_cache.foreign_traces.len()
             + gossip_cache.local_tips.len()
@@ -2139,6 +2179,83 @@ pub fn cleanup_expired_histories(
         !fps.is_empty()
     });
     count
+}
+
+/// Fixed sealed storage cap for `known_fingerprints.local_history`.
+/// Deep foreign hops are evicted oldest-first once exceeded, while own spend
+/// touchpoints (`own_fingerprints`), live voucher `init`/`tip` entries, and
+/// `Quarantined`/`PendingReconciliation` vouchers remain protected.
+pub const MAX_LOCAL_HISTORY_FINGERPRINTS: usize = 4_096;
+
+/// Enforces `cap` across `known_fingerprints.local_history`, evicting the oldest
+/// unprotected deep foreign hops first and keeping `protected_tids` intact.
+pub fn enforce_local_history_cap(
+    known_fingerprints: &mut KnownFingerprints,
+    own_fingerprints: &OwnFingerprints,
+    protected_tids: &std::collections::HashSet<String>,
+    cap: usize,
+) -> usize {
+    let total: usize = known_fingerprints
+        .local_history
+        .values()
+        .map(Vec::len)
+        .sum();
+    if total <= cap {
+        return 0;
+    }
+
+    let own_tids: std::collections::HashSet<&str> = own_fingerprints
+        .history
+        .values()
+        .flatten()
+        .map(|fp| fp.t_id.as_str())
+        .collect();
+
+    let mut evictable: Vec<(Option<DateTime<chrono::Utc>>, usize, String, String)> = Vec::new();
+    for (ds_tag, fps) in &known_fingerprints.local_history {
+        for (idx, fp) in fps.iter().enumerate() {
+            if protected_tids.contains(&fp.t_id) || own_tids.contains(fp.t_id.as_str()) {
+                continue;
+            }
+            let deletable = DateTime::parse_from_rfc3339(&fp.deletable_at)
+                .ok()
+                .map(|dt| dt.with_timezone(&chrono::Utc));
+            evictable.push((deletable, idx, ds_tag.clone(), fp.t_id.clone()));
+        }
+    }
+
+    let excess = total - cap;
+    evictable.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+
+    let to_remove: std::collections::HashSet<(String, usize)> = evictable
+        .into_iter()
+        .take(excess)
+        .map(|(_, idx, ds_tag, _)| (ds_tag, idx))
+        .collect();
+
+    if to_remove.is_empty() {
+        return 0;
+    }
+
+    let mut removed = 0usize;
+    known_fingerprints.local_history.retain(|ds_tag, fps| {
+        let mut idx = 0usize;
+        fps.retain(|_| {
+            let keep = !to_remove.contains(&(ds_tag.clone(), idx));
+            idx += 1;
+            if !keep {
+                removed += 1;
+            }
+            keep
+        });
+        !fps.is_empty()
+    });
+    removed
 }
 
 /// SECURITY (HMSEC-SA06-15): Neutral wire marker that replaces the
@@ -2329,6 +2446,7 @@ mod law1_gossip_and_fork_key_tests {
                     use_privacy_mode: Some(false),
                     wot_sync_json: None,
                     contact_card_json: None,
+                    allow_known_offender_recipient: false,
                 },
                 None,
             )

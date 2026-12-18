@@ -30,7 +30,7 @@ use human_money_core::wallet::{MultiTransferRequest, SourceTransfer};
 use human_money_core::{
     AccessMode, Error, SecondaryScope, StorageError, VoucherCoreError, test_utils,
 };
-use humoco_proto::{AnchorAuthority, NominatedBy, derive_bucket, derive_slot, encode_quarter};
+use humoco_proto::{derive_bucket, derive_slot, encode_quarter};
 use tempfile::tempdir;
 
 const PW: &str = "wave1-regression-pw-123";
@@ -48,44 +48,21 @@ fn make_l2_fixture() -> (
         SigningKey::from_bytes(&[73; 32]),
     ];
     let creator_mig = SigningKey::from_bytes(&[74; 32]);
-    let g_mig = SigningKey::from_bytes(&[75; 32]);
+    let _g_mig = SigningKey::from_bytes(&[75; 32]);
     let retain_q = encode_quarter(2035, 4).unwrap();
     let manifest = AnchorManifest {
-        revision: 1,
-        threshold: 2,
-        servers: vec![
-            human_money_core::test_utils::signed_server_entry(
-                "https://s1.example/sync.php",
-                "https://s1.example/locks",
-                &keys[0],
-                keys[0].verifying_key().to_bytes(),
-                NominatedBy::Creator,
-            ),
-            human_money_core::test_utils::signed_server_entry(
-                "https://s2.example/sync.php",
-                "https://s2.example/locks",
-                &keys[1],
-                keys[1].verifying_key().to_bytes(),
-                NominatedBy::Cosigner(0),
-            ),
-            human_money_core::test_utils::signed_server_entry(
-                "https://s3.example/sync.php",
-                "https://s3.example/locks",
-                &keys[2],
-                keys[2].verifying_key().to_bytes(),
-                NominatedBy::Cosigner(0),
-            ),
-        ],
-        authority: AnchorAuthority {
-            creator_mig_pub: creator_mig.verifying_key().to_bytes(),
-            cosigner_mig_pubs: vec![g_mig.verifying_key().to_bytes()],
-        },
-        migration_chain: vec![],
+        server: human_money_core::test_utils::signed_server_entry(
+            "https://s1.example/sync.php",
+            "https://s1.example/locks",
+            &keys[0],
+            keys[0].verifying_key().to_bytes(),
+        ),
+        creator_root_pub: creator_mig.verifying_key().to_bytes(),
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: retain_q,
     };
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
-    let tickets = keys
+    let anchor_id = manifest.anchor_id().unwrap();
+    let tickets = keys[..1]
         .iter()
         .map(|sk| {
             let mut t = GenesisTicket {
@@ -245,6 +222,7 @@ fn test_k1_attach_signature_rejects_circulated_and_never_quarantines_active() {
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             &standards,
             None,
@@ -566,9 +544,11 @@ fn test_k9_lock_lifecycle_drop_same_profile_relogin_and_handover() {
     assert!(
         matches!(
             err_wrong_pw,
-            Err(Error::Crypto(ref msg)) if msg.contains("Authentication failed")
+            Err(Error::Storage(
+                human_money_core::StorageError::AuthenticationFailed
+            ))
         ),
-        "Wrong password during handover must fail with Authentication failed, got {err_wrong_pw:?}"
+        "Wrong password during handover must fail with AuthenticationFailed, got {err_wrong_pw:?}"
     );
     assert!(
         lock_a.exists(),
@@ -673,7 +653,7 @@ fn test_h7_register_l2_anchor_template_rejects_foreign_and_duplicate_tickets() {
         sig: [0; 64],
     };
     dup_ticket.sig = keys[0].sign(&dup_ticket.digest()).to_bytes();
-    tickets[1] = dup_ticket;
+    tickets.push(dup_ticket);
     let err_dup = app.register_l2_anchor_template_with_nonce(manifest, tickets, None, Some(PW));
     assert!(
         matches!(
@@ -951,7 +931,7 @@ fn test_h12_complete_checkout_with_companions_honors_force_accept_tolerance_bund
     for entry_hex in &reqs[0].1.entries {
         let entry = human_money_core::humoco_proto::LockEntry::from_wire_hex(entry_hex).unwrap();
         let entry_hash = entry.entry_hash().unwrap();
-        for sk in &server_keys[1..3] {
+        for sk in &server_keys[0..1] {
             let lp = sk.verifying_key().to_bytes();
             let mut r = LockReceipt {
                 kind: LockReceiptKind::FirstWrite,
@@ -961,7 +941,6 @@ fn test_h12_complete_checkout_with_companions_honors_force_accept_tolerance_bund
                 child_lock: entry.child_lock,
                 entry_hash,
                 retain_until_quarter: ctx.manifest.retain_until_quarter,
-                manifest_revision: ctx.manifest.revision,
                 write_seq: 1,
                 bucket_head: [0x66; 32],
                 recipient_nonce: ctx.recipient_nonce,
@@ -997,11 +976,7 @@ fn test_h12_complete_checkout_with_companions_honors_force_accept_tolerance_bund
         .unwrap();
     let outgoing_obs = [(
         outgoing_target[0].0.clone(),
-        human_money_core::ObservedSlotState::ConfirmedEmpty {
-            responded_404: 3,
-            total_servers: 3,
-            threshold: 2,
-        },
+        human_money_core::ObservedSlotState::ConfirmedEmpty,
     )];
     let completion = restored
         .complete_checkout_purchase_with_companions(

@@ -9,8 +9,7 @@ use human_money_core::VoucherStatus;
 use human_money_core::app_service::AppService;
 use human_money_core::error::{ValidationError, VoucherCoreError};
 use human_money_core::humoco_proto::{
-    AnchorAuthority, AnchorManifest, NominatedBy, ServerEntry, encode_quarter,
-    format_lock_delegate_message,
+    AnchorManifest, ServerEntry, encode_quarter, format_lock_delegate_message,
 };
 use human_money_core::models::profile::PublicProfile;
 use human_money_core::models::secure_container::{ContainerConfig, PrivacyMode};
@@ -34,7 +33,7 @@ impl Drop for MockTimeGuard {
     }
 }
 
-fn signed_server(sk: &SigningKey, url: &str, nominated_by: NominatedBy) -> ServerEntry {
+fn signed_server(sk: &SigningKey, url: &str) -> ServerEntry {
     let pub_bytes = sk.verifying_key().to_bytes();
     let write_url = format!("{url}/sync.php");
     let read_url = format!("{url}/d");
@@ -49,7 +48,6 @@ fn signed_server(sk: &SigningKey, url: &str, nominated_by: NominatedBy) -> Serve
         lock_pub: pub_bytes,
         locator_issued_at: issued_at,
         locator_sig: sig,
-        nominated_by,
     }
 }
 
@@ -375,7 +373,7 @@ fn m7b_fail_closed_spendable_amount_and_balance_excludes_intent_blocked_vouchers
     let mut split_req = MultiTransferRequest::new(
         ACTORS.bob.user_id.clone(),
         vec![SourceTransfer {
-            local_instance_id: lid_anchored,
+            local_instance_id: lid_anchored.clone(),
             amount_to_send: "10.00".into(),
         }],
     );
@@ -384,14 +382,34 @@ fn m7b_fail_closed_spendable_amount_and_balance_excludes_intent_blocked_vouchers
         .create_transfer_bundle_with_l2_intents(split_req, &stds, None, Some(pw), 0)
         .unwrap();
 
-    // Total spendable balance must count ONLY the unblocked 50.00 voucher, NOT the intent-blocked 20.00 change!
+    // B4: Offline-pending split change stays spendable in dead zones (50 + 20 = 70).
     let bal_after = alice
         .with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(id))
         .unwrap();
     assert_eq!(
         Decimal::from_str(&bal_after[0].total_amount).unwrap(),
+        Decimal::from(70),
+        "B4: offline-pending split change must remain spendable in total balance"
+    );
+
+    // Once the parent L2 intent is marked Conflicted, the 20.00 split change MUST be excluded (50).
+    {
+        let (w, _) = alice.get_unlocked_mut_for_test();
+        let intent = w.profile.l2_send_intents.get_mut(&lid_anchored).unwrap();
+        intent.terminal_resolution = Some(
+            human_money_core::models::l2_intent::IntentTerminalResolution::Conflicted {
+                observed_child: "conflicting-tx".into(),
+                resolved_at_ms: 1_700_000_000_000,
+            },
+        );
+    }
+    let bal_conflicted = alice
+        .with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(id))
+        .unwrap();
+    assert_eq!(
+        Decimal::from_str(&bal_conflicted[0].total_amount).unwrap(),
         Decimal::from(50),
-        "M7b: get_total_balance_by_currency must exclude Active vouchers blocked by an unresolved L2 send intent"
+        "M7b: get_total_balance_by_currency must exclude Active split change when parent intent is Conflicted"
     );
 }
 
@@ -406,25 +424,22 @@ fn register_single_server_anchor(
     let anchor_nonce = [seed; 32];
     let creator_mig_pub = creator
         .with_wallet_and_identity(|_, id| {
-            human_money_core::services::l2_gateway::derive_anchor_mig_signing_key(id, &anchor_nonce)
-                .unwrap()
-                .verifying_key()
-                .to_bytes()
+            human_money_core::services::l2_gateway::derive_anchor_root_signing_key(
+                id,
+                &anchor_nonce,
+            )
+            .unwrap()
+            .verifying_key()
+            .to_bytes()
         })
         .unwrap();
     let manifest = AnchorManifest {
-        revision: 1,
-        threshold: 1,
-        servers: vec![signed_server(&srv_sk, url, NominatedBy::Creator)],
-        authority: AnchorAuthority {
-            creator_mig_pub,
-            cosigner_mig_pubs: vec![],
-        },
-        migration_chain: vec![],
+        server: signed_server(&srv_sk, url),
+        creator_root_pub: creator_mig_pub,
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: encode_quarter(2035, 4).unwrap(),
     };
-    let aid = manifest.rev1_anchor_id().unwrap();
+    let aid = manifest.anchor_id().unwrap();
     let mut ticket = human_money_core::humoco_proto::GenesisTicket {
         anchor_id: aid,
         retain_until_quarter: manifest.retain_until_quarter,
@@ -508,6 +523,7 @@ fn m7c_guarantor_claim_stages_l2_intent_under_input_local_instance_id() {
         .create_detached_signature_response_bundle(
             &cur_v,
             "guarantor",
+            &stds[&cur_v.voucher_standard.uuid],
             None,
             Some(PublicProfile {
                 first_name: Some("Guarantor".into()),

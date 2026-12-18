@@ -530,7 +530,7 @@ fn import_proof(
                     )
                 })?;
         } else {
-            match serde_json::from_slice::<ProofOfDoubleSpend>(&bytes) {
+            match ProofOfDoubleSpend::from_json_bytes(&bytes) {
                 Ok(proof) => {
                     app.import_proof(proof, Some(&pwd))
                         .context("Failed to import proof into wallet")?;
@@ -545,7 +545,7 @@ fn import_proof(
                     };
                     match bs58::decode(trimmed).into_vec() {
                         Ok(decoded_bytes) => {
-                            let proof: ProofOfDoubleSpend = serde_json::from_slice(&decoded_bytes)
+                            let proof = ProofOfDoubleSpend::from_json_bytes(&decoded_bytes)
                                 .with_context(|| {
                                     format!(
                                         "Failed to parse decoded Base58 bytes as ProofOfDoubleSpend from '{}'",
@@ -915,10 +915,10 @@ fn sync_l2(ctx: &CliContext, profile: &str, local_id: &str) -> Result<()> {
     let intent = app
         .prepare_l2_send_intent(local_id, l2_gateway::DEFAULT_LOCK_POW_BASE_BITS, Some(&pwd))
         .with_context(|| format!("Failed to prepare Sync Lock intent for '{local_id}'"))?;
-    let waves = app.build_intent_committee_request_chunks(
+    let waves = app.build_intent_lock_request_chunks(
         local_id,
         &nonce,
-        &HashMap::new(),
+        None,
         true,
         l2_gateway::DEFAULT_LOCK_POW_BASE_BITS,
     )?;
@@ -926,7 +926,7 @@ fn sync_l2(ctx: &CliContext, profile: &str, local_id: &str) -> Result<()> {
         let out = SyncOutput {
             local_instance_id: local_id.to_string(),
             outcome: L2ProcessingOutcome::Yellow {
-                reason: "No unsynced committee waves to dispatch (L2 state unchanged)".into(),
+                reason: "No unsynced Sync Lock waves to dispatch (L2 state unchanged)".into(),
             },
         };
         return ctx.output(&out, |o| {
@@ -944,69 +944,67 @@ fn sync_l2(ctx: &CliContext, profile: &str, local_id: &str) -> Result<()> {
     let mut collected = Vec::new();
     let mut competing = Vec::new();
     let mut server_errors = Vec::new();
-    for wave_reqs in waves {
-        for (srv, batch_req) in wave_reqs {
-            let (clean_base, pinned) = match validate_and_pin_cli_sync_url(&srv.write_url) {
-                Ok(v) => v,
-                Err(e) => {
-                    server_errors.push(format!("{}: {e:#}", srv.write_url));
-                    continue;
-                }
-            };
-            let mut client_builder = reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(std::time::Duration::from_secs(30));
-            #[cfg(target_os = "android")]
+    for (srv, batch_req) in waves {
+        let (clean_base, pinned) = match validate_and_pin_cli_sync_url(&srv.write_url) {
+            Ok(v) => v,
+            Err(e) => {
+                server_errors.push(format!("{}: {e:#}", srv.write_url));
+                continue;
+            }
+        };
+        let mut client_builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(30));
+        #[cfg(target_os = "android")]
+        {
+            let roots: Vec<reqwest::Certificate> = webpki_root_certs::TLS_SERVER_ROOT_CERTS
+                .iter()
+                .filter_map(|c| reqwest::Certificate::from_der(c.as_ref()).ok())
+                .collect();
+            client_builder = client_builder.tls_certs_only(roots);
+        }
+        if let Some((host, addr)) = pinned {
+            client_builder = client_builder.resolve(&host, addr);
+        }
+        let client = match client_builder.build() {
+            Ok(c) => c,
+            Err(e) => {
+                server_errors.push(format!("{}: {e:#}", srv.write_url));
+                continue;
+            }
+        };
+        let url = format!("{clean_base}?lock");
+        let resp_res: anyhow::Result<SyncLockBatchResponse> = rt.block_on(async {
+            let mut r = client.post(&url).json(&batch_req).send().await?;
+            let status = r.status();
+            if let Some(len) = r.content_length()
+                && len > MAX_L2_RESPONSE_BYTES as u64
             {
-                let roots: Vec<reqwest::Certificate> = webpki_root_certs::TLS_SERVER_ROOT_CERTS
-                    .iter()
-                    .filter_map(|c| reqwest::Certificate::from_der(c.as_ref()).ok())
-                    .collect();
-                client_builder = client_builder.tls_certs_only(roots);
+                bail!("Server {} response exceeds max size ({} bytes)", url, len);
             }
-            if let Some((host, addr)) = pinned {
-                client_builder = client_builder.resolve(&host, addr);
+            let mut body = Vec::new();
+            while let Some(chunk) = r.chunk().await? {
+                if body.len().saturating_add(chunk.len()) > MAX_L2_RESPONSE_BYTES {
+                    bail!(
+                        "Server {} response body exceeds {} bytes",
+                        url,
+                        MAX_L2_RESPONSE_BYTES
+                    );
+                }
+                body.extend_from_slice(&chunk);
             }
-            let client = match client_builder.build() {
-                Ok(c) => c,
-                Err(e) => {
-                    server_errors.push(format!("{}: {e:#}", srv.write_url));
-                    continue;
-                }
-            };
-            let url = format!("{clean_base}?lock");
-            let resp_res: anyhow::Result<SyncLockBatchResponse> = rt.block_on(async {
-                let mut r = client.post(&url).json(&batch_req).send().await?;
-                let status = r.status();
-                if let Some(len) = r.content_length()
-                    && len > MAX_L2_RESPONSE_BYTES as u64
-                {
-                    bail!("Server {} response exceeds max size ({} bytes)", url, len);
-                }
-                let mut body = Vec::new();
-                while let Some(chunk) = r.chunk().await? {
-                    if body.len().saturating_add(chunk.len()) > MAX_L2_RESPONSE_BYTES {
-                        bail!(
-                            "Server {} response body exceeds {} bytes",
-                            url,
-                            MAX_L2_RESPONSE_BYTES
-                        );
-                    }
-                    body.extend_from_slice(&chunk);
-                }
-                if !status.is_success() {
-                    let text = String::from_utf8_lossy(&body);
-                    bail!("Server {} returned HTTP {}: {}", url, status, text);
-                }
-                Ok(serde_json::from_slice(&body)?)
-            });
-            match resp_res {
-                Ok(resp) => {
-                    collect_batch_response_receipts(resp, &mut collected, &mut competing);
-                }
-                Err(e) => {
-                    server_errors.push(format!("{url}: {e:#}"));
-                }
+            if !status.is_success() {
+                let text = String::from_utf8_lossy(&body);
+                bail!("Server {} returned HTTP {}: {}", url, status, text);
+            }
+            Ok(serde_json::from_slice(&body)?)
+        });
+        match resp_res {
+            Ok(resp) => {
+                collect_batch_response_receipts(resp, &mut collected, &mut competing);
+            }
+            Err(e) => {
+                server_errors.push(format!("{url}: {e:#}"));
             }
         }
     }
@@ -1042,10 +1040,11 @@ fn sync_l2(ctx: &CliContext, profile: &str, local_id: &str) -> Result<()> {
         Some(human_money_core::models::l2_intent::IntentTerminalResolution::Confirmed {
             ..
         }) => L2ProcessingOutcome::Confirmed {
-            quorum_certificates: Vec::new(),
+            receipts: Vec::new(),
         },
         _ => L2ProcessingOutcome::Yellow {
-            reason: "L2 sync incomplete (awaiting committee quorum or conflict resolution)".into(),
+            reason: "L2 sync incomplete (awaiting server confirmation or conflict resolution)"
+                .into(),
         },
     };
     let _manifest: &AnchorManifest = &intent.manifest;
@@ -1109,7 +1108,6 @@ mod tests {
             child_lock: [0x33; 32],
             entry_hash: [0x44; 32],
             retain_until_quarter: 8159,
-            manifest_revision: 1,
             write_seq: 1,
             bucket_head: [0x55; 32],
             recipient_nonce: [0x66; 32],

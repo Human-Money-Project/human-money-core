@@ -11,8 +11,8 @@ use human_money_core::VoucherStatus;
 use human_money_core::app_service::AppService;
 use human_money_core::error::{AppError, Error, ValidationError};
 use human_money_core::humoco_proto::{
-    AnchorAuthority, AnchorManifest, GenesisTicket, LockReceipt, LockReceiptKind, NominatedBy,
-    ServerEntry, derive_bucket, derive_slot, encode_quarter, format_lock_delegate_message,
+    AnchorManifest, GenesisTicket, LockReceipt, LockReceiptKind, ServerEntry, derive_bucket,
+    derive_slot, encode_quarter, format_lock_delegate_message,
 };
 use human_money_core::models::backup::{BackupProtection, BackupRestoreCredentials};
 use human_money_core::models::l2_intent::IntentTerminalResolution;
@@ -83,7 +83,6 @@ fn make_signed_server(sk: &SigningKey, idx: usize) -> ServerEntry {
         lock_pub: lp,
         locator_issued_at: issued_at,
         locator_sig: sig,
-        nominated_by: NominatedBy::Creator,
     }
 }
 
@@ -108,23 +107,13 @@ fn setup_anchored_app(root: &std::path::Path, seed: u8) -> AnchoredAppFixture {
     let cmig = SigningKey::from_bytes(&[seed + 30; 32]);
     let retain_q = encode_quarter(2035, 4).unwrap();
     let manifest = AnchorManifest {
-        revision: 1,
-        threshold: 2,
-        servers: vec![
-            make_signed_server(&keys[0], 0),
-            make_signed_server(&keys[1], 1),
-            make_signed_server(&keys[2], 2),
-        ],
-        authority: AnchorAuthority {
-            creator_mig_pub: cmig.verifying_key().to_bytes(),
-            cosigner_mig_pubs: vec![],
-        },
-        migration_chain: vec![],
+        server: make_signed_server(&keys[0], 0),
+        creator_root_pub: cmig.verifying_key().to_bytes(),
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: retain_q,
     };
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
-    let tickets: Vec<GenesisTicket> = keys
+    let anchor_id = manifest.anchor_id().unwrap();
+    let tickets: Vec<GenesisTicket> = keys[..1]
         .iter()
         .map(|sk| {
             let mut t = GenesisTicket {
@@ -375,11 +364,7 @@ fn b_05_recovery_blocks_unlock_of_unfinalized_own_split_change_until_parent_hop_
         .reconcile_voucher_state(
             &ACTORS.bob.identity,
             &bob_lid,
-            ObservedSlotState::ConfirmedEmpty {
-                responded_404: 3,
-                total_servers: 3,
-                threshold: 2,
-            },
+            ObservedSlotState::ConfirmedEmpty,
             None,
             0,
         )
@@ -403,11 +388,7 @@ fn b_05_recovery_blocks_unlock_of_unfinalized_own_split_change_until_parent_hop_
         .reconcile_voucher_state(
             &ACTORS.alice.identity,
             &change_lid,
-            ObservedSlotState::ConfirmedEmpty {
-                responded_404: 3,
-                total_servers: 3,
-                threshold: 2,
-            },
+            ObservedSlotState::ConfirmedEmpty,
             None,
             0,
         )
@@ -422,108 +403,6 @@ fn b_05_recovery_blocks_unlock_of_unfinalized_own_split_change_until_parent_hop_
             VoucherStatus::PendingReconciliation { .. }
         ),
         "#5: split change status must remain PendingReconciliation until parent split hop is verified"
-    );
-}
-
-#[test]
-fn b_06a_intent_confirms_at_threshold_quorum_despite_dead_minority_server() {
-    let dir = TempDir::new().unwrap();
-    let (mut app, _folder, keys, cmig, manifest, anchor_id, stds) =
-        setup_anchored_app(dir.path(), 30);
-    let alice_did = app.with_wallet(|w| w.get_user_id().to_string()).unwrap();
-    let toml_str = stds.values().next().unwrap().clone();
-
-    let v0 = app
-        .create_new_voucher(
-            &toml_str,
-            NewVoucherData {
-                creator_profile: PublicProfile {
-                    id: Some(alice_did.clone()),
-                    ..Default::default()
-                },
-                nominal_value: ValueDefinition {
-                    amount: "50.00".into(),
-                    ..Default::default()
-                },
-                validity_duration: Some("P2Y".into()),
-                layer2_anchor: Some(anchor_id),
-                non_redeemable_test_voucher: true,
-                ..Default::default()
-            },
-            Some("pw"),
-        )
-        .unwrap();
-    let init = &v0.transactions[0];
-    let root_slot = derive_slot(
-        &anchor_id,
-        &human_money_core::services::crypto::decode_bs58_fixed::<32>(&init.t_id, "id").unwrap(),
-    );
-    let gen_pub = human_money_core::services::crypto::decode_bs58_fixed::<32>(
-        init.sender_ephemeral_pub.as_deref().unwrap(),
-        "gp",
-    )
-    .unwrap();
-    app.register_l2_root_mig_sig(
-        &init.t_id,
-        sign_root_mig_auth(&cmig, &anchor_id, &root_slot, &gen_pub),
-        Some("pw"),
-    )
-    .unwrap();
-    let lid = Wallet::calculate_local_instance_id(&v0, &alice_did).unwrap();
-
-    app.create_transfer_bundle_with_l2_intents(
-        MultiTransferRequest::new(
-            ACTORS.bob.user_id.clone(),
-            vec![SourceTransfer {
-                local_instance_id: lid.clone(),
-                amount_to_send: "20.00".into(),
-            }],
-        ),
-        &stds,
-        None,
-        Some("pw"),
-        0,
-    )
-    .unwrap();
-    let intent = app.pending_l2_send_intent(&lid).unwrap();
-    let nonce = [0x61; 32];
-    let mut receipts = Vec::new();
-    for entry in &intent.entries {
-        let eh = entry.entry_hash().unwrap();
-        for sk in &keys[1..] {
-            let lp = sk.verifying_key().to_bytes();
-            let mut r = LockReceipt {
-                kind: LockReceiptKind::FirstWrite,
-                lock_pub: lp,
-                bucket: derive_bucket(&anchor_id, &lp),
-                slot: entry.slot,
-                child_lock: entry.child_lock,
-                entry_hash: eh,
-                retain_until_quarter: manifest.retain_until_quarter,
-                manifest_revision: manifest.revision,
-                write_seq: 1,
-                bucket_head: [0x22; 32],
-                recipient_nonce: nonce,
-                sig: [0; 64],
-            };
-            r.sig = sk.sign(&r.digest()).to_bytes();
-            receipts.push(r);
-        }
-    }
-
-    let (term, _) = app
-        .record_intent_server_receipts(
-            &lid,
-            &nonce,
-            &receipts,
-            &[],
-            current_unix_timestamp_ms(),
-            Some("pw"),
-        )
-        .unwrap();
-    assert!(
-        matches!(term, Some(IntentTerminalResolution::Confirmed { .. })),
-        "#6: 2-of-3 quorum must resolve intent Confirmed even with server[0] permanently dead, got {term:?}"
     );
 }
 
@@ -593,28 +472,12 @@ fn b_06b_abandon_dead_quorum_unblocks_change() {
         .clone()
         .expect("split transfer must track change local_instance_id");
 
-    // Baseline: before abandoning dead quorum, spending change_lid MUST be blocked.
-    let blocked_err = app
-        .create_transfer_bundle_with_l2_intents(
-            MultiTransferRequest::new(
-                ACTORS.bob.user_id.clone(),
-                vec![SourceTransfer {
-                    local_instance_id: change_lid.clone(),
-                    amount_to_send: "10.00".into(),
-                }],
-            ),
-            &stds,
-            None,
-            Some("pw"),
-            0,
-        )
-        .expect_err("positive baseline: split change must be blocked before quorum or abandon");
+    // B4: Split change stays spendable offline while parent L2 intent is pending (info flag set),
+    // and is unblocked/cleared cleanly once dead quorum is abandoned.
     assert!(
-        matches!(
-            blocked_err,
-            Error::Validation(ValidationError::SecurityViolation(_))
-        ),
-        "expected SecurityViolation before abandon, got {blocked_err:?}"
+        app.with_wallet(|w| w.has_pending_parent_l2_intent(&change_lid))
+            .unwrap(),
+        "B4: split change must report pending parent L2 intent before quorum or abandon"
     );
 
     // ReceiveOnly unlock must NOT allow abandoning L2 send intent.
@@ -624,8 +487,8 @@ fn b_06b_abandon_dead_quorum_unblocks_change() {
     app.login_with_secondary(&folder, "sec-recv", false, "test-id".to_string())
         .unwrap();
     let ro_err = app
-        .abandon_dead_quorum_l2_intent(&lid, 999_000, Some("sec-recv"))
-        .expect_err("ReceiveOnly mode must forbid abandon_dead_quorum_l2_intent");
+        .abandon_unreachable_l2_intent(&lid, 999_000, Some("sec-recv"))
+        .expect_err("ReceiveOnly mode must forbid abandon_unreachable_l2_intent");
     assert!(matches!(
         ro_err,
         Error::App(AppError::InsufficientAccessMode { .. })
@@ -637,13 +500,18 @@ fn b_06b_abandon_dead_quorum_unblocks_change() {
     // Abandoning the unreachable dead-quorum intent marks it AbandonedByUser and unblocks change.
     let now_ms = current_unix_timestamp_ms();
     let res = app
-        .abandon_dead_quorum_l2_intent(&lid, now_ms, Some("pw"))
-        .expect("#6b: abandon_dead_quorum_l2_intent must resolve dead-quorum intent");
+        .abandon_unreachable_l2_intent(&lid, now_ms, Some("pw"))
+        .expect("#6b: abandon_unreachable_l2_intent must resolve unreachable intent");
     assert_eq!(
         res,
         IntentTerminalResolution::AbandonedByUser {
             resolved_at_ms: now_ms
         }
+    );
+    assert!(
+        !app.with_wallet(|w| w.has_pending_parent_l2_intent(&change_lid))
+            .unwrap(),
+        "B4: abandoned dead-quorum intent must clear pending parent L2 hint on change"
     );
     app.create_transfer_bundle_with_l2_intents(
         MultiTransferRequest::new(
@@ -756,7 +624,6 @@ fn b_06c_abandon_dead_quorum_refuses_conflicted_intent() {
         child_lock: comp_entry.child_lock,
         entry_hash: comp_entry.entry_hash().unwrap(),
         retain_until_quarter: manifest.retain_until_quarter,
-        manifest_revision: manifest.revision,
         write_seq: 1,
         bucket_head: [0x22; 32],
         recipient_nonce: nonce2,
@@ -778,8 +645,8 @@ fn b_06c_abandon_dead_quorum_refuses_conflicted_intent() {
         "test setup must resolve intent as Conflicted, got {term_conf:?}"
     );
     let conf_err = app2
-        .abandon_dead_quorum_l2_intent(&lid2, now_ms, Some("pw"))
-        .expect_err("#6b: conflicted intent MUST refuse abandon_dead_quorum_l2_intent");
+        .abandon_unreachable_l2_intent(&lid2, now_ms, Some("pw"))
+        .expect_err("#6b: conflicted intent MUST refuse abandon_unreachable_l2_intent");
     assert!(matches!(
         conf_err,
         Error::Validation(ValidationError::SecurityViolation(_))
@@ -1347,6 +1214,7 @@ fn b_18_consolidation_zone_oversized_filtered_and_l1_sig_time_le_valid_until() {
         .create_detached_signature_response(
             &ACTORS.guarantor2.identity,
             &v_sig,
+            std_def,
             sig_req_data,
             None,
             human_money_core::models::secure_container::ContainerConfig::TargetDid(
@@ -1533,7 +1401,13 @@ fn c_04_login_under_3y_forward_jump_preserves_seal_ts_and_heals_vouchers_when_cl
         &active_v.creation_date,
     );
     active_v.signatures.push(gsig);
+    let std_map = freetaler_map();
     let gsig_bytes = {
+        let std_def_ft = human_money_core::VoucherStandardDefinition::from_toml(
+            &std_map[&active_v.voucher_standard.uuid],
+        )
+        .unwrap()
+        .0;
         let gw = setup_in_memory_wallet(&ACTORS.male_guarantor.identity);
         let detached = human_money_core::models::signature::DetachedSignature::new(
             active_v.signatures.last().unwrap().clone(),
@@ -1541,13 +1415,13 @@ fn c_04_login_under_3y_forward_jump_preserves_seal_ts_and_heals_vouchers_when_cl
         gw.create_detached_signature_response(
             &ACTORS.male_guarantor.identity,
             &active_v,
+            &std_def_ft,
             detached,
             None,
             human_money_core::models::secure_container::ContainerConfig::Cleartext,
         )
         .unwrap()
     };
-    let std_map = freetaler_map();
     app.process_and_attach_signature(&gsig_bytes, &std_map, None, Some(pw))
         .unwrap();
     let initial_seal_ts = FileStorage::new(dir.path().join(&profile_info.folder_name))
@@ -1640,7 +1514,10 @@ fn c_05_corrupt_witness_corrupt_sibling_restore_and_corrupt_store_delete_profile
             "test-id".to_string(),
         )
         .expect_err("#5 security: wrong password must still fail closed");
-    assert!(matches!(wrong_pw_err, Error::Crypto(_)));
+    assert!(matches!(
+        wrong_pw_err,
+        Error::Storage(human_money_core::StorageError::AuthenticationFailed)
+    ));
     app.login(&profile_a.folder_name, pw, false, "test-id".to_string())
         .expect(
             "#5: corrupt witness_proofs.enc must reset on valid login instead of locking wallet",
@@ -1673,7 +1550,10 @@ fn c_05_corrupt_witness_corrupt_sibling_restore_and_corrupt_store_delete_profile
     let wrong_del = app
         .delete_profile(&profile_a.folder_name, "wrong-password")
         .expect_err("#5 security: delete_profile must fail closed on wrong password");
-    assert!(matches!(wrong_del, Error::Crypto(_)));
+    assert!(matches!(
+        wrong_del,
+        Error::Storage(human_money_core::StorageError::AuthenticationFailed)
+    ));
     app.delete_profile(&profile_a.folder_name, pw)
         .expect("#5 INVARIANT: delete_profile with valid password must succeed even with corrupt voucher_store.enc and seal.enc");
     assert!(!sib_dir.exists());

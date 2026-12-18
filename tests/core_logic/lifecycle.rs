@@ -1125,6 +1125,7 @@ fn test_secure_voucher_transfer_via_encrypted_bundle() {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
 
     let mut standards = std::collections::HashMap::new();
@@ -1260,6 +1261,7 @@ fn test_bundle_metadata_store_bounded_eviction() {
             sender_signature: "sig".to_string(),
             direction: human_money_core::models::profile::TransactionDirection::Sent,
             sender_profile_name: None,
+            max_valid_until: None,
         };
         store.insert(header);
     }

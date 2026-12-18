@@ -105,6 +105,7 @@ mod tests {
             .create_detached_signature_response_bundle(
                 &voucher_to_sign,
                 "guarantor",
+                &human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML,
                 None,
                 Some(bob_details),
                 ContainerConfig::TargetDid(
@@ -183,6 +184,7 @@ mod tests {
             .create_detached_signature_response_bundle(
                 &voucher_to_sign,
                 "guarantor",
+                &human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML,
                 None,
                 Some(bob_details),
                 ContainerConfig::TargetDid(
@@ -237,6 +239,7 @@ mod tests {
             .create_detached_signature_response_bundle(
                 &voucher_to_sign,
                 "guarantor",
+                &human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML,
                 None,
                 Some(bob_details),
                 ContainerConfig::TargetDid(

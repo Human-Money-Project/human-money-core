@@ -411,6 +411,7 @@ fn test_save_and_load_with_bundle_history() {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
 
     let mut standards = std::collections::HashMap::new();
@@ -697,11 +698,10 @@ fn dummy_fingerprint(key: &str) -> TransactionFingerprint {
         sigma_z_h: "zh_value".to_string(),
         t_id: "tid".to_string(),
         encrypted_timestamp: 0,
-        created_at_ms: 0,
         layer2_signature: "sig".to_string(),
         sender_ephemeral_pub: String::new(),
         deletable_at: "2099-01-01".to_string(),
-        layer2_voucher_id: String::new(),
+        voucher_hop_binding: String::new(),
         privacy_guard_hash: String::new(),
         non_redeemable_test_voucher: false,
     }

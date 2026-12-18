@@ -711,12 +711,12 @@ mod tests {
         guard_hash: &str,
         eph_key: Option<&crate::services::crypto::EphemeralKey>,
     ) -> TransactionFingerprint {
-        let l2_voucher_id = "01".repeat(32);
+        let voucher_hop_binding = "01".repeat(32);
         let ts_ms = 1_700_000_000_000u64;
         let layer2_signature = if let Some(key) = eph_key {
             let t_id_bytes: [u8; 32] = decode_bs58_fixed::<32>(t_id, "t_id").expect("32B t_id");
             let payload_hash = crate::services::l2_gateway::calculate_l2_payload_hash_raw(
-                &l2_voucher_id,
+                &voucher_hop_binding,
                 ds_tag,
                 &t_id_bytes,
                 eph_pub,
@@ -726,7 +726,6 @@ mod tests {
                 &trap.sigma_z_x,
                 &trap.sigma_z_h,
                 ts_ms as u128,
-                ts_ms,
                 None,
                 guard_hash,
                 false,
@@ -747,9 +746,8 @@ mod tests {
             sigma_c: trap.sigma_c.clone(),
             sigma_z_x: trap.sigma_z_x.clone(),
             sigma_z_h: trap.sigma_z_h.clone(),
-            layer2_voucher_id: l2_voucher_id,
+            voucher_hop_binding,
             privacy_guard_hash: guard_hash.to_string(),
-            created_at_ms: ts_ms,
             non_redeemable_test_voucher: false,
         }
     }

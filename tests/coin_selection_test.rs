@@ -655,3 +655,123 @@ fn test_wallet_rank_and_prepare_with_wot_facade() {
     assert_eq!(plan.selected[0].local_instance_id, "local-2");
     assert_eq!(plan.selected[0].breakdown.s_wot, 1200);
 }
+
+#[test]
+fn test_high_split_full_spend_priority_and_wot_dominance() {
+    let alice = &ACTORS.alice.identity;
+    let bob_id = ACTORS.bob.identity.user_id.clone();
+    let mut wallet = setup_in_memory_wallet(alice);
+    let std_uuid = "dddddddd-dddd-dddd-dddd-dddddddddddd";
+
+    // Identical amount (20.00) and creator; local-a has 0 splits, local-z has 6 splits (maxed out).
+    let v_fresh = make_voucher(
+        "vid-fresh",
+        std_uuid,
+        "Freetaler",
+        &bob_id,
+        "20.00",
+        vec![("t-fresh", &bob_id, Some("20.00"))],
+        "2024-01-01T00:00:00.000000Z",
+        alice,
+    );
+    let mut v_exhausted = make_voucher(
+        "vid-exhausted",
+        std_uuid,
+        "Freetaler",
+        &bob_id,
+        "20.00",
+        vec![
+            ("s-1", &bob_id, Some("20.00")),
+            ("s-2", &bob_id, Some("20.00")),
+            ("s-3", &bob_id, Some("20.00")),
+            ("s-4", &bob_id, Some("20.00")),
+            ("s-5", &bob_id, Some("20.00")),
+            ("s-6", &bob_id, Some("20.00")),
+        ],
+        "2024-01-01T00:00:00.000000Z",
+        alice,
+    );
+    for tx in &mut v_exhausted.transactions {
+        tx.t_type = "split".to_string();
+    }
+    assert_eq!(
+        v_exhausted.split_count(),
+        human_money_core::models::voucher::MAX_SPLITS_PER_PATH
+    );
+
+    let mut v_five = make_voucher(
+        "vid-five",
+        std_uuid,
+        "Freetaler",
+        &bob_id,
+        "20.00",
+        vec![
+            ("f-1", &bob_id, Some("20.00")),
+            ("f-2", &bob_id, Some("20.00")),
+            ("f-3", &bob_id, Some("20.00")),
+            ("f-4", &bob_id, Some("20.00")),
+            ("f-5", &bob_id, Some("20.00")),
+        ],
+        "2024-01-01T00:00:00.000000Z",
+        alice,
+    );
+    for tx in &mut v_five.transactions {
+        tx.t_type = "split".to_string();
+    }
+    assert_eq!(v_five.split_count(), 5);
+
+    insert_active(&mut wallet, "local-a-fresh", v_fresh);
+    insert_active(&mut wallet, "local-m-five", v_five);
+    insert_active(&mut wallet, "local-z-exhausted", v_exhausted);
+
+    // 1. Equal trust, full spend (20.00): maxed 6/6 voucher is spent first (+300), ahead of 5/6 (+200) and 0/6 (0)
+    let ranked_full = wallet
+        .rank_vouchers_with_context(alice, "20.00", Some(std_uuid), None, &bob_id, None)
+        .unwrap();
+    assert_eq!(ranked_full[0].local_instance_id, "local-z-exhausted");
+    assert_eq!(ranked_full[0].breakdown.s_chain, 300);
+    assert_eq!(ranked_full[1].local_instance_id, "local-m-five");
+    assert_eq!(ranked_full[1].breakdown.s_chain, 200);
+    assert_eq!(ranked_full[2].local_instance_id, "local-a-fresh");
+    assert_eq!(ranked_full[2].breakdown.s_chain, 0);
+
+    let plan = wallet
+        .prepare_transfer_with_context(alice, "20.00", Some(std_uuid), None, &bob_id, None)
+        .unwrap();
+    assert_eq!(plan.selected[0].local_instance_id, "local-z-exhausted");
+    assert_eq!(plan.selected[0].breakdown.s_chain, 300);
+
+    // 2. Partial target (10.00 < 20.00): 6/6 cannot split (excluded), and 5/6 gets 0 split bonus
+    let ranked_partial = wallet
+        .rank_vouchers_with_context(alice, "10.00", Some(std_uuid), None, &bob_id, None)
+        .unwrap();
+    assert!(
+        ranked_partial
+            .iter()
+            .all(|r| r.local_instance_id != "local-z-exhausted"),
+        "6/6 voucher must not be candidate for a partial split"
+    );
+    let five_partial = ranked_partial
+        .iter()
+        .find(|r| r.local_instance_id == "local-m-five")
+        .unwrap();
+    assert_eq!(five_partial.breakdown.s_chain, 0);
+
+    // 3. WoT trust dominance: trusted fresh voucher (s_wot = 1200) for a third-party merchant
+    // still beats 6/6 bonus (+300)
+    let charlie_id = ACTORS.charlie.identity.user_id.clone();
+    let mut bonuses = std::collections::HashMap::new();
+    bonuses.insert("local-a-fresh".to_string(), 1200);
+    let plan_trusted = wallet
+        .prepare_transfer_with_context(
+            alice,
+            "20.00",
+            Some(std_uuid),
+            None,
+            &charlie_id,
+            Some(&bonuses),
+        )
+        .unwrap();
+    assert_eq!(plan_trusted.selected[0].local_instance_id, "local-a-fresh");
+    assert_eq!(plan_trusted.selected[0].breakdown.s_wot, 1200);
+}

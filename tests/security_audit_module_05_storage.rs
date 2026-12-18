@@ -98,7 +98,7 @@ fn sa05_01_archived_voucher_states_must_be_encrypted_at_rest() {
     let (standard, _standard_hash, alice, _bob, voucher, _secrets) = setup_voucher_with_one_tx();
 
     let dir = tempdir().expect("tempdir creation failed");
-    let archive = FileVoucherArchive::new_secure(dir.path(), "audit-test-pw");
+    let archive = FileVoucherArchive::with_key(dir.path(), [0x42u8; 32]);
     archive
         .archive_voucher(&voucher, &alice.user_id, standard)
         .expect("archiving must succeed");
@@ -222,16 +222,17 @@ fn sa05_02_tampered_archive_record_must_be_detected_before_deserialization() {
         .expect("voucher has transactions");
 
     let dir = tempdir().expect("tempdir creation failed");
-    let archive = FileVoucherArchive::new_secure(dir.path(), "audit-test-pw");
+    let archive = FileVoucherArchive::with_key(dir.path(), [0x42u8; 32]);
     archive
         .archive_voucher(&voucher, &alice.user_id, standard)
         .expect("archiving must succeed");
 
-    let record_path = dir
-        .path()
-        .join(&voucher.voucher_id)
-        .join(format!("{}.json", last_tx.t_id));
-    assert!(record_path.exists(), "test setup: archive record missing");
+    let mut files = Vec::new();
+    collect_files(dir.path(), &mut files);
+    let record_path = files
+        .into_iter()
+        .find(|p| p.extension().and_then(|e| e.to_str()) == Some("enc"))
+        .expect("test setup: obfuscated archive .enc record missing");
 
     // Positive baseline: intact archive resolves both lookup paths cleanly.
     assert!(
@@ -542,16 +543,17 @@ fn sa05_05_plaintext_archive_record_must_be_rejected_as_integrity_violation() {
         .expect("voucher has transactions");
 
     let dir = tempdir().expect("tempdir creation failed");
-    let archive = FileVoucherArchive::new_secure(dir.path(), "audit-test-pw");
+    let archive = FileVoucherArchive::with_key(dir.path(), [0x42u8; 32]);
     archive
         .archive_voucher(&voucher, &alice.user_id, standard)
         .expect("archiving must succeed");
 
-    let record_path = dir
-        .path()
-        .join(&voucher.voucher_id)
-        .join(format!("{}.json", last_tx.t_id));
-    assert!(record_path.exists(), "test setup: archive record missing");
+    let mut files = Vec::new();
+    collect_files(dir.path(), &mut files);
+    let record_path = files
+        .into_iter()
+        .find(|p| p.extension().and_then(|e| e.to_str()) == Some("enc"))
+        .expect("test setup: obfuscated archive .enc record missing");
 
     // 2. ATTACK: replace the sealed envelope entirely with canonical
     //    PLAINTEXT voucher JSON carrying an inflated amount. This is the
@@ -948,7 +950,6 @@ fn sa05_08_setup_legacy_v2_store(
             ds_tag: "control-ds-tag".to_string(),
             t_id: "control-t-id".to_string(),
             encrypted_timestamp: 42,
-            created_at_ms: 0,
             layer2_signature: "control-l2-sig".to_string(),
             sender_ephemeral_pub: "control-ephemeral-pub".to_string(),
             deletable_at: "2030-01-01T00:00:00Z".to_string(),
@@ -957,7 +958,7 @@ fn sa05_08_setup_legacy_v2_store(
             sigma_c: "control-sigma-c".to_string(),
             sigma_z_x: "control-sigma-zx".to_string(),
             sigma_z_h: "control-sigma-zh".to_string(),
-            layer2_voucher_id: String::new(),
+            voucher_hop_binding: String::new(),
             privacy_guard_hash: String::new(),
             non_redeemable_test_voucher: false,
         }],
@@ -1141,7 +1142,7 @@ fn sa05_09_archive_record_deletion_and_relocation_must_be_detectable() {
 
     // --- Aspect (a): deleting the newest record silently rolls back history ---
     let dir_a = tempdir().expect("tempdir creation failed");
-    let archive_a = FileVoucherArchive::new_secure(dir_a.path(), "audit-test-pw");
+    let archive_a = FileVoucherArchive::with_key(dir_a.path(), [0x42u8; 32]);
     archive_a
         .archive_voucher(&voucher, &alice.user_id, standard)
         .expect("archiving state N must succeed");
@@ -1149,11 +1150,13 @@ fn sa05_09_archive_record_deletion_and_relocation_must_be_detectable() {
         .archive_voucher(&newer_state, &alice.user_id, standard)
         .expect("archiving state N+1 must succeed");
 
-    let newest_record = dir_a
-        .path()
-        .join(&voucher.voucher_id)
-        .join("sa05-09-newest-state-t-id.json");
-    assert!(newest_record.exists(), "test setup: newest record missing");
+    let mut a_files = Vec::new();
+    collect_files(dir_a.path(), &mut a_files);
+    let newest_record = a_files
+        .into_iter()
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("enc"))
+        .max_by_key(|p| fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+        .expect("test setup: newest archive .enc record missing");
 
     // Control: while intact, the newest state wins (longest chain).
     let before = archive_a
@@ -1179,7 +1182,7 @@ fn sa05_09_archive_record_deletion_and_relocation_must_be_detectable() {
 
     // --- Aspect (b): relocating a genuine envelope re-attributes history ---
     let dir_b = tempdir().expect("tempdir creation failed");
-    let archive_b = FileVoucherArchive::new_secure(dir_b.path(), "audit-test-pw");
+    let archive_b = FileVoucherArchive::with_key(dir_b.path(), [0x42u8; 32]);
 
     let mut victim_b = voucher.clone();
     victim_b.voucher_id = "Sa05_09_SwapVictimB000000000000000000".to_string();
@@ -1187,23 +1190,29 @@ fn sa05_09_archive_record_deletion_and_relocation_must_be_detectable() {
         .archive_voucher(&victim_b, &alice.user_id, standard)
         .expect("archiving victim B must succeed");
 
+    let mut before_a_files = Vec::new();
+    collect_files(dir_b.path(), &mut before_a_files);
+    let victim_dir = before_a_files
+        .iter()
+        .find(|p| p.extension().and_then(|e| e.to_str()) == Some("enc"))
+        .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+        .expect("victim B subdir missing");
+
     archive_b
         .archive_voucher(&newer_state, &alice.user_id, standard)
         .expect("archiving genuine A newest state must succeed");
 
-    let genuine_newest = dir_b
-        .path()
-        .join(&voucher.voucher_id)
-        .join("sa05-09-newest-state-t-id.json");
-    assert!(
-        genuine_newest.exists(),
-        "test setup: genuine A record missing"
-    );
+    let mut after_a_files = Vec::new();
+    collect_files(dir_b.path(), &mut after_a_files);
+    let genuine_newest = after_a_files
+        .into_iter()
+        .find(|p| {
+            p.extension().and_then(|e| e.to_str()) == Some("enc")
+                && p.parent() != Some(victim_dir.as_path())
+        })
+        .expect("test setup: genuine A record missing");
 
-    let smuggled_target = dir_b
-        .path()
-        .join(&victim_b.voucher_id)
-        .join("smuggled_state.json");
+    let smuggled_target = victim_dir.join("smuggled_state.enc");
     fs::copy(&genuine_newest, &smuggled_target).expect("attacker relocation must succeed");
 
     let reloc_err = archive_b
@@ -1248,22 +1257,22 @@ fn sa05_09_archive_record_deletion_and_relocation_must_be_detectable() {
 //                 the empty-password key).
 // =============================================================================
 #[test]
-fn sa05_10_archive_construction_with_empty_password_must_be_rejected() {
+fn sa05_10_archive_construction_with_degenerate_zero_key_must_be_rejected() {
     let (standard, _standard_hash, alice, _bob, voucher, _secrets) = setup_voucher_with_one_tx();
 
-    // Positive baseline: non-empty password archives cleanly.
+    // Positive baseline: non-zero key archives cleanly.
     let ok_dir = tempdir().expect("tempdir creation failed");
-    FileVoucherArchive::new_secure(ok_dir.path(), "valid-archive-pw")
+    FileVoucherArchive::with_key(ok_dir.path(), [0x42u8; 32])
         .archive_voucher(&voucher, &alice.user_id, standard)
-        .expect("non-empty password archive baseline must succeed");
+        .expect("non-zero archive key baseline must succeed");
 
     let dir = tempdir().expect("tempdir creation failed");
-    let archive = FileVoucherArchive::new_secure(dir.path(), "");
+    let archive = FileVoucherArchive::with_key(dir.path(), [0u8; 32]);
 
     let seal_result = archive.archive_voucher(&voucher, &alice.user_id, standard);
     assert!(
-        matches!(seal_result, Err(StorageError::EmptyPassword)),
-        "expected StorageError::EmptyPassword for empty archive password, got {seal_result:?}"
+        matches!(seal_result, Err(StorageError::InvariantViolation { .. })),
+        "expected StorageError::InvariantViolation for all-zero archive key, got {seal_result:?}"
     );
 
     // Guard completeness: despite the rejected seal, no readable record file

@@ -17,6 +17,7 @@ Operational guide for controlling `human_money_core` wallets via `wallet-cli` (s
    - **Never** create a file named `instance_id` inside or above `--data-dir`.
 4. **Build Once for Speed:** Run `cargo build --bin wallet-cli` and invoke `./target/debug/wallet-cli` directly (`~20–50ms` vs `cargo run` overhead).
 5. **Authoritative Flag Discovery:** Run `./target/debug/wallet-cli --help`, `wallet-cli <subcommand> --help`, or `wallet-cli scenario schema` for full flag schemas (`src/bin/wallet_cli/*.rs`).
+6. **Temp Hygiene:** Any `/tmp/*.hc` or `/tmp/*.json` examples below are manual scratch artifacts — clean them up right after the test run (or put them inside a `target/` scratch dir) so `/tmp` on Btrfs does not accumulate leftovers.
 
 ## 2. Key Commands & Options
 
@@ -47,7 +48,7 @@ Operational guide for controlling `human_money_core` wallets via `wallet-cli` (s
   - `scenario schema` · `scenario run <PLAYBOOK.json>` (single-process in-memory multi-actor runner)
 - **Conflicts & Sync-Locks L2 (`conflict`, `l2`):**
   - `conflict list|show|for-voucher|reputation|export|import|override|endorse-resolution|import-endorsement`
-  - `l2 lock-request|status-query|intents|sync -u "Alice" <LOCAL_ID>` (uses committee URLs from `AnchorManifest`; no `--url` or `apply-response` commands).
+  - `l2 lock-request|status-query|intents|sync -u "Alice" <LOCAL_ID>` (uses single-server URLs from `AnchorManifest`; no `--url` or `apply-response` commands).
 
 ## 3. Bundled Standard Highlights
 

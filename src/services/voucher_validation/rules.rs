@@ -33,10 +33,12 @@ pub fn get_failing_custom_rules(
         let mut sorted_rules: Vec<_> = standard.immutable.custom_rules.iter().collect();
         sorted_rules.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
 
+        let mut shared_budget = crate::services::dynamic_policy_engine::EvalBudget::new();
         for (rule_name, rule) in sorted_rules {
-            match crate::services::dynamic_policy_engine::DynamicPolicyEngine::evaluate_rule(
+            match crate::services::dynamic_policy_engine::DynamicPolicyEngine::evaluate_rule_with_budget(
                 &rule.expression,
                 &voucher_json,
+                &mut shared_budget,
             ) {
                 Ok(true) => {}
                 Ok(false) => failing.push(rule.message.clone()),

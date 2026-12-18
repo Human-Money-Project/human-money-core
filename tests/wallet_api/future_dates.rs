@@ -75,6 +75,7 @@ fn test_future_dated_voucher_soft_accept_and_lock() {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
     let bundle_result = alice_wallet
         .execute_multi_transfer_and_bundle(&alice.identity, &standards, request, None)
@@ -105,6 +106,7 @@ fn test_future_dated_voucher_soft_accept_and_lock() {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
 
     let spend_result = bob_wallet.execute_multi_transfer_and_bundle(
@@ -163,6 +165,7 @@ fn test_future_dated_voucher_hard_reject_beyond_grace() {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
 
     mock_guard.set(far_future_dt + Duration::minutes(1));

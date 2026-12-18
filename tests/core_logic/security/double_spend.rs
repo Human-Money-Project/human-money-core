@@ -56,11 +56,10 @@ fn new_dummy_fingerprint(t_id: &str) -> TransactionFingerprint {
         sigma_z_h: "".to_string(),
         t_id: t_id.to_string(),
         encrypted_timestamp: 0,
-        created_at_ms: 0,
         layer2_signature: "".to_string(),
         deletable_at: "2099-12-31T23:59:59.999999Z".to_string(),
         sender_ephemeral_pub: "shared_eph".to_string(),
-        layer2_voucher_id: String::new(),
+        voucher_hop_binding: String::new(),
         privacy_guard_hash: String::new(),
         non_redeemable_test_voucher: false,
     }
@@ -89,7 +88,7 @@ fn new_test_voucher_data(creator_id: String) -> NewVoucherData {
             phone: Some(String::new()),
             email: Some(String::new()),
             url: Some(String::new()),
-            gender: Some(String::new()),
+            gender: None,
             geo: Vec::new(),
             ..Default::default()
         },
@@ -113,6 +112,7 @@ fn single_transfer_req(
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     }
 }
 
@@ -534,8 +534,8 @@ fn test_proactive_double_spend_prevention_and_self_healing_in_appservice() {
         .find(|s| s.local_instance_id.contains(&initial_local_id))
         .expect("Quarantined voucher instance must remain visible");
     assert!(
-        matches!(quarantined.status, VoucherStatus::Quarantined { .. }),
-        "Inconsistent voucher must be self-healed to Quarantined, got: {:?}",
+        matches!(quarantined.status, VoucherStatus::Archived),
+        "Honest stale own spend without conflict must be self-healed cleanly to Archived, got: {:?}",
         quarantined.status
     );
 }
@@ -566,7 +566,7 @@ fn sole_last_tx_id(wallet: &Wallet) -> String {
 #[test]
 fn test_local_double_spend_detection_lifecycle() {
     let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
-    let archive = FileVoucherArchive::new_secure(temp_dir.path().join("archive"), "audit-test-pw");
+    let archive = FileVoucherArchive::with_key(temp_dir.path().join("archive"), [0x42u8; 32]);
 
     let (alice, bob, charlie, david) = (&ACTORS.alice, &ACTORS.bob, &ACTORS.charlie, &ACTORS.david);
     let mut alice_wallet = setup_in_memory_wallet(alice);

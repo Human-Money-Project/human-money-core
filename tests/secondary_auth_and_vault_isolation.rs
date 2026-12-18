@@ -205,6 +205,7 @@ fn test_receive_only_and_daily_pay_access_enforcement() {
                 use_privacy_mode: None,
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             &standards,
             None,
@@ -243,6 +244,7 @@ fn test_receive_only_and_daily_pay_access_enforcement() {
             use_privacy_mode: None,
             wot_sync_json: None,
             contact_card_json: None,
+            allow_known_offender_recipient: false,
         },
         &standards,
         None,
@@ -277,6 +279,7 @@ fn test_receive_only_and_daily_pay_access_enforcement() {
             use_privacy_mode: None,
             wot_sync_json: None,
             contact_card_json: None,
+            allow_known_offender_recipient: false,
         },
         &standards,
         None,
@@ -368,7 +371,7 @@ fn test_wipe_secondary_auth_slot_preserves_integrity_and_backups_exclude_seconda
     assert!(
         matches!(
             wiped_login_err,
-            Error::Crypto(ref msg) if msg.contains("Secondary login failed")
+            Error::Storage(human_money_core::StorageError::AuthenticationFailed)
         ),
         "login_with_secondary after wipe must fail closed, got: {wiped_login_err:?}"
     );

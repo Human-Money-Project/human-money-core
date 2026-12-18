@@ -94,7 +94,6 @@ fn craft_resplit_fingerprint(
         &td.sigma_z_x,
         &td.sigma_z_h,
         encrypted_timestamp,
-        1_767_225_600_000,
         None,
         &pg_hash,
         false,
@@ -112,8 +111,7 @@ fn craft_resplit_fingerprint(
         sigma_c: td.sigma_c,
         sigma_z_x: td.sigma_z_x,
         sigma_z_h: td.sigma_z_h,
-        layer2_voucher_id: l2_vid.to_string(),
-        created_at_ms: 1_767_225_600_000,
+        voucher_hop_binding: l2_vid.to_string(),
         deletable_at: (Utc::now() + Duration::days(180)).to_rfc3339(),
         privacy_guard_hash: pg_hash,
         non_redeemable_test_voucher: false,
@@ -160,6 +158,7 @@ fn build_signed_proof(
     )
     .unwrap();
     let mut proof = ProofOfDoubleSpend {
+        schema_version: human_money_core::models::conflict::CURRENT_PROOF_SCHEMA_VERSION,
         fingerprints: fps,
         relay_evidence: None,
         proof_id,
@@ -392,6 +391,7 @@ fn resplit_commitment_gossip_cannot_quarantine_or_evade_trap() {
         sender_signature: String::new(),
         direction: TransactionDirection::Received,
         sender_profile_name: None,
+        max_valid_until: None,
     };
     charlie_wallet
         .process_received_fingerprints(&header, std::slice::from_ref(&v2), &[fp_fake], &[])

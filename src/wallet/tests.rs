@@ -120,7 +120,6 @@ mod internal_logic {
         let fp_early = TransactionFingerprint {
             t_id: t_id_early,
             encrypted_timestamp: enc_early,
-            created_at_ms: 0,
             ds_tag: "tag".to_string(),
             commitment_c: "c".to_string(),
             trap_p: "p".to_string(),
@@ -130,14 +129,13 @@ mod internal_logic {
             layer2_signature: "sig".to_string(),
             deletable_at: "2099-01-01T00:00:00Z".to_string(),
             sender_ephemeral_pub: "eph".to_string(),
-            layer2_voucher_id: String::new(),
+            voucher_hop_binding: String::new(),
             privacy_guard_hash: String::new(),
             non_redeemable_test_voucher: false,
         };
         let fp_late = TransactionFingerprint {
             t_id: t_id_late,
             encrypted_timestamp: enc_late,
-            created_at_ms: 0,
             ds_tag: "tag".to_string(),
             commitment_c: "c".to_string(),
             trap_p: "p".to_string(),
@@ -147,7 +145,7 @@ mod internal_logic {
             layer2_signature: "sig".to_string(),
             deletable_at: "2099-01-01T00:00:00Z".to_string(),
             sender_ephemeral_pub: "eph".to_string(),
-            layer2_voucher_id: String::new(),
+            voucher_hop_binding: String::new(),
             privacy_guard_hash: String::new(),
             non_redeemable_test_voucher: false,
         };
@@ -208,7 +206,6 @@ mod internal_logic {
             TransactionFingerprint {
                 t_id: tx.t_id.clone(),
                 encrypted_timestamp: encrypt_transaction_timestamp(tx).unwrap(),
-                created_at_ms: 0,
                 ds_tag: "tag".to_string(),
                 commitment_c: "c".to_string(),
                 trap_p: "p".to_string(),
@@ -218,7 +215,7 @@ mod internal_logic {
                 layer2_signature: String::new(),
                 deletable_at: "2099-01-01T00:00:00Z".to_string(),
                 sender_ephemeral_pub: "eph".to_string(),
-                layer2_voucher_id: String::new(),
+                voucher_hop_binding: String::new(),
                 privacy_guard_hash: String::new(),
                 non_redeemable_test_voucher: false,
             }
@@ -429,7 +426,7 @@ mod internal_logic {
             mk_fp(t_c, &junk_trap),
         ];
         for fp in &mut fps {
-            fp.layer2_voucher_id = "none".into();
+            fp.voucher_hop_binding = "none".into();
             let id = crate::services::crypto::decode_bs58_fixed::<32>(&fp.t_id, "t_id").unwrap();
             let digest = crate::services::l2_gateway::calculate_l2_payload_hash_raw(
                 "none",
@@ -441,7 +438,6 @@ mod internal_logic {
                 &fp.sigma_c,
                 &fp.sigma_z_x,
                 &fp.sigma_z_h,
-                0,
                 0,
                 None,
                 "",
@@ -552,7 +548,6 @@ mod internal_logic {
         let fp_a = TransactionFingerprint {
             t_id: t_id_a.clone(),
             encrypted_timestamp: enc_a,
-            created_at_ms: 0,
             ds_tag: "tag".to_string(),
             commitment_c: "c".to_string(),
             trap_p: "p".to_string(),
@@ -562,14 +557,13 @@ mod internal_logic {
             layer2_signature: "sig".to_string(),
             deletable_at: "2099-01-01T00:00:00Z".to_string(),
             sender_ephemeral_pub: "eph".to_string(),
-            layer2_voucher_id: String::new(),
+            voucher_hop_binding: String::new(),
             privacy_guard_hash: String::new(),
             non_redeemable_test_voucher: false,
         };
         let fp_b = TransactionFingerprint {
             t_id: t_id_b.clone(),
             encrypted_timestamp: enc_b,
-            created_at_ms: 0,
             ds_tag: "tag".to_string(),
             commitment_c: "c".to_string(),
             trap_p: "p".to_string(),
@@ -579,7 +573,7 @@ mod internal_logic {
             layer2_signature: "sig".to_string(),
             deletable_at: "2099-01-01T00:00:00Z".to_string(),
             sender_ephemeral_pub: "eph".to_string(),
-            layer2_voucher_id: String::new(),
+            voucher_hop_binding: String::new(),
             privacy_guard_hash: String::new(),
             non_redeemable_test_voucher: false,
         };
@@ -751,14 +745,13 @@ mod internal_logic {
             sigma_c: trap_win.sigma_c.clone(),
             sigma_z_x: trap_win.sigma_z_x.clone(),
             sigma_z_h: trap_win.sigma_z_h.clone(),
-            layer2_voucher_id: "none".into(),
+            voucher_hop_binding: "none".into(),
             privacy_guard_hash: String::new(),
-            created_at_ms: 0,
             non_redeemable_test_voucher: false,
         };
         let mut fp_winner_verified = fp_winner_unverified.clone();
         let digest = calculate_l2_payload_hash_raw(
-            &fp_winner_verified.layer2_voucher_id,
+            &fp_winner_verified.voucher_hop_binding,
             &fp_winner_verified.ds_tag,
             &[0x21u8; 32],
             &eph_pub_32,
@@ -768,7 +761,6 @@ mod internal_logic {
             &fp_winner_verified.sigma_z_x,
             &fp_winner_verified.sigma_z_h,
             fp_winner_verified.encrypted_timestamp,
-            fp_winner_verified.created_at_ms,
             None,
             &fp_winner_verified.privacy_guard_hash,
             fp_winner_verified.non_redeemable_test_voucher,
@@ -789,9 +781,8 @@ mod internal_logic {
             sigma_c: "sc_loser".into(),
             sigma_z_x: "zx_loser".into(),
             sigma_z_h: "zh_loser".into(),
-            layer2_voucher_id: "none".into(),
+            voucher_hop_binding: "none".into(),
             privacy_guard_hash: String::new(),
-            created_at_ms: 0,
             non_redeemable_test_voucher: false,
         };
 
@@ -872,8 +863,10 @@ mod internal_logic {
                 ..Default::default()
             };
             let v_id = crate::services::l2_gateway::extract_layer2_voucher_id(&voucher).unwrap();
+            let hop_binding =
+                crate::services::l2_gateway::calculate_voucher_hop_binding(&v_id, &ds_tag);
             let digest = calculate_l2_payload_hash_raw(
-                &v_id,
+                &hop_binding,
                 &ds_tag,
                 &tid_bytes,
                 &eph_pub_32,
@@ -883,7 +876,6 @@ mod internal_logic {
                 &trap.sigma_z_x,
                 &trap.sigma_z_h,
                 enc_ts,
-                crate::services::utils::parse_timestamp_ms(&tx.t_time).unwrap_or(0),
                 None,
                 &guard_hash,
                 voucher.non_redeemable_test_voucher,
@@ -1053,8 +1045,10 @@ mod internal_logic {
             ..Default::default()
         };
         let v_id = crate::services::l2_gateway::extract_layer2_voucher_id(&voucher).unwrap();
+        let hop_binding =
+            crate::services::l2_gateway::calculate_voucher_hop_binding(&v_id, &ds_tag);
         let digest = crate::services::l2_gateway::calculate_l2_payload_hash_raw(
-            &v_id,
+            &hop_binding,
             &ds_tag,
             &[tid_byte; 32],
             &eph_pub_32,
@@ -1064,7 +1058,6 @@ mod internal_logic {
             &trap.sigma_z_x,
             &trap.sigma_z_h,
             enc_ts,
-            crate::services::utils::parse_timestamp_ms(&tx.t_time).unwrap_or(0),
             None,
             &guard_hash,
             voucher.non_redeemable_test_voucher,
@@ -1236,6 +1229,7 @@ fn test_prefixed_user_ids_rejected_at_transfer_claim_and_container_boundaries() 
                     use_privacy_mode: None,
                     wot_sync_json: None,
                     contact_card_json: None,
+                    allow_known_offender_recipient: false,
                 },
                 None,
             )
@@ -1350,6 +1344,7 @@ fn test_rederive_secret_seed_init_and_offline_conflict_without_self_accusation()
     // Offline conflict with own offender_id must quarantine/gossip WITHOUT self-accusing KnownOffender.
     let mut conflict_wallet = setup_in_memory_wallet(alice_id);
     let own_proof = crate::models::conflict::ProofOfDoubleSpend {
+        schema_version: crate::models::conflict::CURRENT_PROOF_SCHEMA_VERSION,
         proof_id: "p-own".to_string(),
         offender_id: create_user_id(&alice_id.public_key).unwrap(),
         ds_tag: "ds-1".to_string(),
@@ -1380,6 +1375,7 @@ fn test_rederive_secret_seed_init_and_offline_conflict_without_self_accusation()
 
     // Foreign offender MUST still be persisted into proof_store.
     let bob_proof = crate::models::conflict::ProofOfDoubleSpend {
+        schema_version: crate::models::conflict::CURRENT_PROOF_SCHEMA_VERSION,
         proof_id: "p-bob".to_string(),
         offender_id: ACTORS.bob.user_id.clone(),
         ds_tag: "ds-2".to_string(),

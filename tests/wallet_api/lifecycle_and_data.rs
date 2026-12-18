@@ -44,6 +44,7 @@ mod tests {
             use_privacy_mode: None,
             wot_sync_json: None,
             contact_card_json: None,
+            allow_known_offender_recipient: false,
         }
     }
 
@@ -306,9 +307,12 @@ mod tests {
             false,
             "test-id".to_string(),
         );
-        assert!(
-            matches!(login_err, Err(Error::Crypto(ref msg)) if msg.contains("Login failed (check password)"))
-        );
+        assert!(matches!(
+            login_err,
+            Err(Error::Storage(
+                human_money_core::StorageError::AuthenticationFailed
+            ))
+        ));
         assert!(matches!(
             service.with_wallet(|w| w.get_user_id().to_string()),
             Err(Error::WalletLocked)

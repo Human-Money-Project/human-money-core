@@ -233,13 +233,74 @@ fn validate(payload: &BackupManifestPayload, key: &[u8; 32]) -> Result<(), Error
     }
     Ok(())
 }
+fn probe_future_backup_payload_versions(plaintext: &[u8]) -> Result<(), Error> {
+    #[derive(serde::Deserialize)]
+    struct VersionOnly {
+        version: Option<u32>,
+    }
+    #[derive(serde::Deserialize)]
+    struct SealWrap {
+        payload: Option<VersionOnly>,
+    }
+    #[derive(serde::Deserialize)]
+    struct BackupPayloadVersionProbe {
+        format_version: Option<u32>,
+        seal: Option<SealWrap>,
+        integrity: Option<SealWrap>,
+        source_integrity: Option<SealWrap>,
+    }
+    let Ok(probe) = serde_json::from_slice::<BackupPayloadVersionProbe>(plaintext) else {
+        return Ok(());
+    };
+    if let Some(v) = probe.format_version
+        && v > crate::models::backup::CURRENT_BACKUP_FORMAT_VERSION
+    {
+        return Err(Error::UnsupportedFutureFormat {
+            component: "backup".to_string(),
+            found: v,
+            max_supported: crate::models::backup::CURRENT_BACKUP_FORMAT_VERSION,
+        });
+    }
+    if let Some(v) = probe.seal.and_then(|s| s.payload).and_then(|p| p.version)
+        && v > crate::models::seal::CURRENT_SEAL_VERSION
+    {
+        return Err(Error::UnsupportedFutureFormat {
+            component: "seal".to_string(),
+            found: v,
+            max_supported: crate::models::seal::CURRENT_SEAL_VERSION,
+        });
+    }
+    for integ in [probe.integrity, probe.source_integrity]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(v) = integ.payload.and_then(|p| p.version)
+            && v > crate::models::storage_integrity::CURRENT_STORAGE_INTEGRITY_VERSION
+        {
+            return Err(Error::UnsupportedFutureFormat {
+                component: "storage_integrity".to_string(),
+                found: v,
+                max_supported: crate::models::storage_integrity::CURRENT_STORAGE_INTEGRITY_VERSION,
+            });
+        }
+    }
+    Ok(())
+}
+
 fn open_with_key(bytes: &[u8], key: &[u8; 32]) -> Result<BackupManifestPayload, Error> {
     if bytes.len() > 4 * 1024 * 1024 {
         return Err(invalid("Backup manifest exceeds size limit"));
     }
     let header: EncryptedBackupManifest = serde_json::from_slice(bytes)?;
     validate_manifest_envelope_format(&header.format)?;
-    let payload = serde_json::from_slice(&decrypt(key, &decode(&header.ciphertext)?)?)?;
+    let plaintext = zeroize::Zeroizing::new(decrypt(key, &decode(&header.ciphertext)?)?);
+    let payload: BackupManifestPayload = match serde_json::from_slice(&plaintext) {
+        Ok(p) => p,
+        Err(orig_err) => {
+            probe_future_backup_payload_versions(&plaintext)?;
+            return Err(orig_err.into());
+        }
+    };
     validate(&payload, key)?;
     Ok(payload)
 }
@@ -1013,7 +1074,7 @@ impl AppService {
                             humoco_proto::types::decode_hex_fixed::<32>(&anchor_hex)
                         {
                             let existing = wallet.profile.l2_anchor_manifests.get(&anchor_hex);
-                            match humoco_proto::AnchorManifest::merge_verified_pair(
+                            match humoco_proto::AnchorManifest::merge_verified_locators(
                                 &anchor_id,
                                 existing,
                                 Some(&sib_manifest),
@@ -1981,14 +2042,15 @@ mod tests {
                     local_instance_id: "lid-old".to_string(),
                     anchor_id: [0x11; 32],
                     manifest: humoco_proto::AnchorManifest {
-                        revision: 1,
-                        threshold: 1,
-                        servers: vec![],
-                        authority: humoco_proto::AnchorAuthority {
-                            creator_mig_pub: dummy_sk.verifying_key().to_bytes(),
-                            cosigner_mig_pubs: vec![],
+                        server: humoco_proto::ServerEntry {
+                            write_url: "https://s0.example/sync.php".into(),
+                            read_url: "https://s0.example/d".into(),
+                            admin_pub: [0u8; 32],
+                            lock_pub: dummy_sk.verifying_key().to_bytes(),
+                            locator_issued_at: 0,
+                            locator_sig: [0u8; 64],
                         },
-                        migration_chain: vec![],
+                        creator_root_pub: dummy_sk.verifying_key().to_bytes(),
                         issued_at_ms: 1_760_000_000_000,
                         retain_until_quarter: humoco_proto::encode_quarter(2030, 1).unwrap(),
                     },
@@ -2164,7 +2226,7 @@ mod tests {
     ) {
         use crate::wallet::instance::{VoucherInstance, VoucherStatus};
         use ed25519_dalek::SigningKey;
-        use humoco_proto::{AnchorAuthority, AnchorManifest};
+        use humoco_proto::AnchorManifest;
 
         let (dir, mut app) = setup();
         let (std_def, std_hash) = (
@@ -2174,24 +2236,17 @@ mod tests {
         let creator_sk = SigningKey::from_bytes(&[0x51; 32]);
         let s1_sk = SigningKey::from_bytes(&[0x52; 32]);
         let manifest = AnchorManifest {
-            revision: 1,
-            threshold: 1,
-            servers: vec![crate::test_utils::signed_server_entry(
+            server: crate::test_utils::signed_server_entry(
                 "https://s1.example/sync.php",
                 "https://s1.example/d",
                 &s1_sk,
                 s1_sk.verifying_key().to_bytes(),
-                humoco_proto::NominatedBy::Creator,
-            )],
-            authority: AnchorAuthority {
-                creator_mig_pub: creator_sk.verifying_key().to_bytes(),
-                cosigner_mig_pubs: vec![],
-            },
-            migration_chain: vec![],
+            ),
+            creator_root_pub: creator_sk.verifying_key().to_bytes(),
             issued_at_ms: 1_760_000_000_000,
             retain_until_quarter: humoco_proto::encode_quarter(2028, 4).unwrap(),
         };
-        let aid = manifest.rev1_anchor_id().unwrap();
+        let aid = manifest.anchor_id().unwrap();
         let lid = "lid-e4-post-gc".to_string();
         let alice = &crate::test_utils::ACTORS.alice.identity;
         let voucher = crate::models::voucher::Voucher::create_with_key(
@@ -2286,11 +2341,7 @@ mod tests {
                     .reconcile_voucher_state(
                         id,
                         &lid,
-                        ObservedSlotState::ConfirmedEmpty {
-                            responded_404: 3,
-                            total_servers: 3,
-                            threshold: 2,
-                        },
+                        ObservedSlotState::ConfirmedEmpty,
                         Some(&manifest),
                         0,
                     )

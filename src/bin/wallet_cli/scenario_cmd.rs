@@ -524,12 +524,28 @@ fn execute_step(
 
             // 4. Signer reviews and creates detached signature response bundle
             let endorsement_role = role.as_deref().unwrap_or("guarantor");
+            let standards_map = match standard {
+                Some(ref s) => {
+                    let std_def = ctx.resolve_standard(s, &[])?;
+                    HashMap::from([(std_def.uuid, std_def.toml_content)])
+                }
+                None => ctx.load_standards_toml_map(&[])?,
+            };
             let response_bytes = {
                 let signer_actor = get_or_unlock_actor(actors, known_actors, ctx, &signer)?;
                 let bundle = signer_actor
                     .app
                     .open_voucher_signing_request(&request_bytes, None)?;
                 let voucher_to_sign = bundle.voucher;
+                let std_toml = standards_map
+                    .get(&voucher_to_sign.voucher_standard.uuid)
+                    .cloned()
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "No voucher standard found for UUID '{}'",
+                            voucher_to_sign.voucher_standard.uuid
+                        )
+                    })?;
                 let resp_config =
                     ContainerConfig::TargetDid(creator_user_id, PrivacyMode::TrialDecryption);
 
@@ -539,6 +555,7 @@ fn execute_step(
                 signer_actor.app.create_detached_signature_response_bundle(
                     &voucher_to_sign,
                     endorsement_role,
+                    &std_toml,
                     None,
                     Some(signer_details),
                     resp_config,
@@ -547,13 +564,7 @@ fn execute_step(
             };
 
             // 5. Creator attaches detached signature
-            let standards_map = match standard {
-                Some(s) => {
-                    let std_def = ctx.resolve_standard(&s, &[])?;
-                    HashMap::from([(std_def.uuid, std_def.toml_content)])
-                }
-                None => ctx.load_standards_toml_map(&[])?,
-            };
+            let _ = standard;
 
             let creator_actor = get_or_unlock_actor(actors, known_actors, ctx, &creator)?;
             let updated_id = creator_actor.app.process_and_attach_signature(
@@ -619,6 +630,7 @@ fn execute_step(
                 use_privacy_mode: None,
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             };
 
             let bundle_res = from_actor.app.create_transfer_bundle(
@@ -851,7 +863,7 @@ fn print_schema(ctx: &CliContext) -> Result<()> {
                 name: "Alice".to_string(),
                 password: Some("alice-pass-123".to_string()),
                 mnemonic: None,
-                gender: Some("female".to_string()),
+                gender: Some("2".to_string()),
                 first_name: Some("Alice".to_string()),
                 last_name: Some("Smith".to_string()),
             },
@@ -859,7 +871,7 @@ fn print_schema(ctx: &CliContext) -> Result<()> {
                 name: "Bob".to_string(),
                 password: Some("bob-pass-123".to_string()),
                 mnemonic: None,
-                gender: Some("male".to_string()),
+                gender: Some("1".to_string()),
                 first_name: Some("Bob".to_string()),
                 last_name: Some("Jones".to_string()),
             },
@@ -867,7 +879,7 @@ fn print_schema(ctx: &CliContext) -> Result<()> {
                 name: "GuarantorCharlie".to_string(),
                 password: Some("charlie-pass-123".to_string()),
                 mnemonic: None,
-                gender: Some("male".to_string()),
+                gender: Some("1".to_string()),
                 first_name: Some("Charlie".to_string()),
                 last_name: Some("Brown".to_string()),
             },

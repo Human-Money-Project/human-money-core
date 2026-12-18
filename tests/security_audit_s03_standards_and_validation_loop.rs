@@ -22,11 +22,11 @@ use human_money_core::services::crypto::{
 };
 use human_money_core::services::dynamic_policy_engine::{DynamicPolicyEngine, PolicyEngineError};
 use human_money_core::services::l2_gateway::{
-    TRAP_NONE_PLACEHOLDER, calculate_l2_payload_hash_raw, extract_layer2_voucher_id,
-    privacy_guard_commitment,
+    TRAP_NONE_PLACEHOLDER, calculate_l2_payload_hash_raw, calculate_voucher_hop_binding,
+    extract_layer2_voucher_id, privacy_guard_commitment,
 };
 use human_money_core::services::trap_manager::generate_sst_v5_proof;
-use human_money_core::services::utils::{parse_timestamp_ms, to_canonical_json};
+use human_money_core::services::utils::to_canonical_json;
 use human_money_core::services::voucher_validation::{
     StandardRegistry, ValidationPipeline, get_failing_custom_rules, validate_privacy_mode,
     validate_transaction_types, validate_voucher_against_standard, verify_anti_spoofing,
@@ -526,7 +526,6 @@ fn s03_f4_validation_rejects_spoofed_standard_name_and_whitespace_test_prefix() 
     let (genesis_secret, genesis_pub) =
         derive_ephemeral_key_pair(&creator.signing_key, &nonce_bytes, "genesis").unwrap();
     let enc_ts = encrypt_transaction_timestamp(&voucher.transactions[0]).unwrap();
-    let created_ms = parse_timestamp_ms(&voucher.transactions[0].t_time).unwrap();
     let l2_hash = calculate_l2_payload_hash_raw(
         TRAP_NONE_PLACEHOLDER,
         &voucher.transactions[0].t_id,
@@ -538,7 +537,6 @@ fn s03_f4_validation_rejects_spoofed_standard_name_and_whitespace_test_prefix() 
         TRAP_NONE_PLACEHOLDER,
         TRAP_NONE_PLACEHOLDER,
         enc_ts,
-        created_ms,
         voucher.transactions[0].deletable_at.as_deref(),
         "",
         voucher.non_redeemable_test_voucher,
@@ -740,9 +738,10 @@ fn build_signed_crafted_tx(
     tx.trap_data = Some(trap);
 
     let l2_vid = extract_layer2_voucher_id(voucher).unwrap();
+    let hop_binding = calculate_voucher_hop_binding(&l2_vid, &ds_tag);
     let trap = tx.trap_data.as_ref().unwrap();
     let payload_hash = calculate_l2_payload_hash_raw(
-        &l2_vid,
+        &hop_binding,
         &ds_tag,
         &t_id_32,
         &eph_pub_bytes,
@@ -752,7 +751,6 @@ fn build_signed_crafted_tx(
         &trap.sigma_z_x,
         &trap.sigma_z_h,
         encrypt_transaction_timestamp(&tx).unwrap(),
-        parse_timestamp_ms(&tx.t_time).unwrap(),
         tx.deletable_at.as_deref(),
         &guard_hash,
         voucher.non_redeemable_test_voucher,

@@ -15,8 +15,9 @@ struct StagedBundleL2Sidecars {
     manifests: std::collections::BTreeMap<[u8; 32], crate::models::layer2_api::AnchorManifest>,
     tickets: std::collections::BTreeMap<String, Vec<humoco_proto::GenesisTicket>>,
     rms: std::collections::BTreeMap<String, String>,
-    qcs: std::collections::BTreeMap<String, ([u8; 32], Vec<humoco_proto::QuorumCertificate>)>,
+    receipts: std::collections::BTreeMap<String, ([u8; 32], Vec<humoco_proto::LockReceipt>)>,
     tainted_finalized_slots: Vec<(String, String)>,
+    detected_equivocation_proofs: Vec<humoco_proto::EquivocationProof>,
 }
 
 impl Wallet {
@@ -135,7 +136,7 @@ impl Wallet {
     fn stage_validated_l2_sidecars(
         &self,
         bundle: &TransactionBundle,
-        extra_l2_qcs: &[humoco_proto::QuorumCertificate],
+        extra_l2_receipts: &[humoco_proto::LockReceipt],
     ) -> Result<StagedBundleL2Sidecars, VoucherCoreError> {
         // Sidecars are optional for legacy offline deeds. Supplied sidecars
         // must match the actual immutable L1 transaction, not just an owner claim.
@@ -183,7 +184,7 @@ impl Wallet {
             && (!bundle.anchor_manifests.is_empty()
                 || !bundle.genesis_tickets.is_empty()
                 || !bundle.root_mig_sigs.is_empty()
-                || !bundle.quorum_certificates.is_empty())
+                || !bundle.lock_receipts.is_empty())
         {
             return Err(VoucherCoreError::Validation(
                 ValidationError::SecurityViolation(
@@ -197,11 +198,14 @@ impl Wallet {
         let mut tickets: std::collections::BTreeMap<String, Vec<humoco_proto::GenesisTicket>> =
             std::collections::BTreeMap::new();
         let mut rms = std::collections::BTreeMap::new();
-        let mut qcs: std::collections::BTreeMap<
+        let mut receipts: std::collections::BTreeMap<
             String,
-            ([u8; 32], Vec<humoco_proto::QuorumCertificate>),
+            ([u8; 32], Vec<humoco_proto::LockReceipt>),
         > = std::collections::BTreeMap::new();
         let mut tainted_finalized_slots: Vec<(String, String)> = Vec::new();
+        let mut detected_equivocation_proofs: Vec<humoco_proto::EquivocationProof> = Vec::new();
+        let mut seen_equiv_keys: std::collections::HashSet<(humoco_proto::LockPubKey, [u8; 32])> =
+            std::collections::HashSet::new();
 
         let mut effective_manifests: std::collections::BTreeMap<
             [u8; 32],
@@ -209,7 +213,7 @@ impl Wallet {
         > = std::collections::BTreeMap::new();
 
         for (anchor_key, manifest) in &bundle.anchor_manifests {
-            let expected_anchor = manifest.effective_anchor_id().map_err(|e| {
+            let expected_anchor = manifest.anchor_id().map_err(|e| {
                 VoucherCoreError::Validation(crate::error::ValidationError::SecurityViolation(
                     format!("invalid AnchorManifest in bundle: {e}"),
                 ))
@@ -234,13 +238,27 @@ impl Wallet {
                     ),
                 ));
             }
-            let resolved = self
-                .admit_external_manifest(&expected_anchor, Some(manifest), None, false)?
-                .expect("incoming manifest argument is Some");
-            if self.profile.l2_anchor_manifests.get(&anchor_hex) != Some(&resolved) {
-                manifests.insert(expected_anchor, resolved.clone());
+            match self.admit_external_manifest(&expected_anchor, Some(manifest), None, false) {
+                Ok(Some(resolved)) => {
+                    if self.profile.l2_anchor_manifests.get(&anchor_hex) != Some(&resolved) {
+                        manifests.insert(expected_anchor, resolved.clone());
+                    }
+                    effective_manifests.insert(expected_anchor, std::borrow::Cow::Owned(resolved));
+                }
+                Ok(None) => {}
+                Err(VoucherCoreError::Validation(
+                    crate::error::ValidationError::FutureTimestampRejected {
+                        id, timestamp, ..
+                    },
+                )) => {
+                    log::warn!(
+                        "Skipping incoming AnchorManifest {} (ts={}) due to clock skew / future timestamp; degrading cleanly to Offline-Yellow.",
+                        id,
+                        timestamp
+                    );
+                }
+                Err(e) => return Err(e),
             }
-            effective_manifests.insert(expected_anchor, std::borrow::Cow::Owned(resolved));
         }
 
         // Resolve cached manifests from local profile for anchored vouchers whose bundles omitted
@@ -275,7 +293,7 @@ impl Wallet {
             && bundle.vouchers.iter().all(|v| v.layer2_anchor.is_none())
             && (!bundle.genesis_tickets.is_empty()
                 || !bundle.root_mig_sigs.is_empty()
-                || !bundle.quorum_certificates.is_empty())
+                || !bundle.lock_receipts.is_empty())
         {
             return Err(VoucherCoreError::Validation(
                 ValidationError::SecurityViolation(
@@ -336,7 +354,7 @@ impl Wallet {
                         expected_anchor,
                         &root_slot,
                         &sender_pub,
-                        &effective_manifest.authority.creator_mig_pub,
+                        &effective_manifest.creator_root_pub,
                         &rms_sig,
                     ) {
                         rms.insert(init.t_id.clone(), hex::encode(rms_sig));
@@ -344,7 +362,7 @@ impl Wallet {
                 }
             }
 
-            if !bundle.quorum_certificates.is_empty() || !extra_l2_qcs.is_empty() {
+            if !bundle.lock_receipts.is_empty() || !extra_l2_receipts.is_empty() {
                 let mut per_voucher_slots: Vec<(&str, std::collections::HashSet<[u8; 32]>)> =
                     Vec::new();
                 let mut anchor_slots: std::collections::HashSet<[u8; 32]> =
@@ -367,66 +385,79 @@ impl Wallet {
                     }
                 }
                 if !anchor_slots.is_empty() {
-                    let verified_qcs: Vec<humoco_proto::QuorumCertificate> = bundle
-                        .quorum_certificates
+                    let expected_lock_pub = effective_manifest.server.lock_pub;
+                    let expected_bucket =
+                        humoco_proto::derive_bucket(expected_anchor, &expected_lock_pub);
+                    let verified_receipts: Vec<humoco_proto::LockReceipt> = bundle
+                        .lock_receipts
                         .iter()
-                        .chain(extra_l2_qcs.iter())
-                        .filter(|qc| {
-                            anchor_slots.contains(&qc.slot)
-                                && qc
-                                    .verify_for_historical_revision(
-                                        effective_manifest,
-                                        expected_anchor,
-                                    )
-                                    .is_ok()
+                        .chain(extra_l2_receipts.iter())
+                        .filter(|r| {
+                            r.kind == humoco_proto::LockReceiptKind::FirstWrite
+                                && r.lock_pub == expected_lock_pub
+                                && r.bucket == expected_bucket
+                                && r.retain_until_quarter == effective_manifest.retain_until_quarter
+                                && r.write_seq > 0
+                                && r.recipient_nonce != [0u8; 32]
+                                && anchor_slots.contains(&r.slot)
+                                && r.verify_signature()
                         })
                         .cloned()
                         .collect();
-                    if !verified_qcs.is_empty() {
+                    if !verified_receipts.is_empty() {
                         for (init_t_id, voucher_slots) in per_voucher_slots {
                             let existing_stored = self
                                 .profile
-                                .l2_quorum_certificates
+                                .l2_lock_receipts
                                 .get(init_t_id)
                                 .cloned()
                                 .unwrap_or_default();
-                            let entry = qcs
+                            // Gap B fix: check stored + incoming receipts for server self-equivocation
+                            // on the voucher's slots so offline transfers surface EquivocationProofs.
+                            let mut combined_for_equiv: Vec<humoco_proto::LockReceipt> =
+                                existing_stored
+                                    .iter()
+                                    .filter(|r| voucher_slots.contains(&r.slot))
+                                    .cloned()
+                                    .collect();
+                            for r in &verified_receipts {
+                                if voucher_slots.contains(&r.slot) {
+                                    combined_for_equiv.push(r.clone());
+                                }
+                            }
+                            for proof in
+                                crate::services::l2_gateway::collect_equivocation_proofs_for_anchor(
+                                    expected_anchor,
+                                    &combined_for_equiv,
+                                )
+                            {
+                                if seen_equiv_keys
+                                    .insert((proof.receipt_a.lock_pub, proof.receipt_a.bucket))
+                                {
+                                    detected_equivocation_proofs.push(proof);
+                                }
+                            }
+
+                            let entry = receipts
                                 .entry(init_t_id.to_string())
                                 .or_insert_with(|| (*expected_anchor, existing_stored));
                             let finalized_map = self.profile.l2_finalized_hops.get(init_t_id);
                             let mut by_slot: std::collections::BTreeMap<
                                 [u8; 32],
-                                Vec<humoco_proto::QuorumCertificate>,
+                                Vec<humoco_proto::LockReceipt>,
                             > = std::collections::BTreeMap::new();
-                            for qc in &verified_qcs {
-                                if voucher_slots.contains(&qc.slot) {
-                                    by_slot.entry(qc.slot).or_default().push(qc.clone());
+                            for r in &verified_receipts {
+                                if voucher_slots.contains(&r.slot) {
+                                    by_slot.entry(r.slot).or_default().push(r.clone());
                                 }
                             }
-                            for (slot, mut slot_qcs) in by_slot {
+                            for (slot, slot_receipts) in by_slot {
                                 let slot_hex = hex::encode(slot);
-                                // Law 2 (#5): Never let historical-revision QCs overwrite or taint
-                                // an already finalized/active-revision slot in `l2_finalized_hops`.
-                                let slot_already_final_or_active = finalized_map
-                                    .is_some_and(|m| m.contains_key(&slot_hex))
-                                    || entry.1.iter().any(|eq| {
-                                        eq.slot == slot
-                                            && eq.manifest_revision()
-                                                == Ok(effective_manifest.revision)
-                                    });
-                                if slot_already_final_or_active {
-                                    slot_qcs.retain(|qc| {
-                                        qc.manifest_revision() == Ok(effective_manifest.revision)
-                                    });
-                                }
-                                if slot_qcs.is_empty() {
-                                    continue;
-                                }
                                 let finalized_hop = finalized_map.and_then(|m| m.get(&slot_hex));
                                 if Self::has_active_rev_slot_conflict(
                                     &entry.1,
                                     finalized_hop,
-                                    &slot_qcs,
+                                    &slot_receipts,
                                     slot,
                                     effective_manifest,
                                     expected_anchor,
@@ -438,9 +469,9 @@ impl Wallet {
                                 slot_set.insert(slot);
                                 let mut candidate = entry.1.clone();
                                 if let Err(err) =
-                                    crate::services::l2_gateway::merge_preverified_quorum_certificates(
+                                    crate::services::l2_gateway::merge_preverified_lock_receipts(
                                         &mut candidate,
-                                        &slot_qcs,
+                                        &slot_receipts,
                                         effective_manifest,
                                         expected_anchor,
                                         Some(&slot_set),
@@ -448,7 +479,7 @@ impl Wallet {
                                     )
                                 {
                                     log::warn!(
-                                        "stage_validated_l2_sidecars: rejecting conflicting QC on slot={} init_t_id={}: {:?}",
+                                        "stage_validated_l2_sidecars: rejecting conflicting receipt on slot={} init_t_id={}: {:?}",
                                         slot_hex,
                                         init_t_id,
                                         err
@@ -468,8 +499,9 @@ impl Wallet {
             manifests,
             tickets,
             rms,
-            qcs,
+            receipts,
             tainted_finalized_slots,
+            detected_equivocation_proofs,
         })
     }
 
@@ -558,41 +590,37 @@ impl Wallet {
     }
 
     fn has_active_rev_slot_conflict(
-        stored_qcs: &[humoco_proto::QuorumCertificate],
+        stored_receipts: &[humoco_proto::LockReceipt],
         finalized_hop: Option<&crate::models::profile::FinalizedHopEntry>,
-        incoming_slot_qcs: &[humoco_proto::QuorumCertificate],
+        incoming_slot_receipts: &[humoco_proto::LockReceipt],
         slot: [u8; 32],
         manifest: &humoco_proto::AnchorManifest,
         anchor_id: &[u8; 32],
     ) -> bool {
-        let active_rev = manifest.revision;
-        let active_incoming: Vec<humoco_proto::QuorumCertificate> = incoming_slot_qcs
+        let active_incoming: Vec<humoco_proto::LockReceipt> = incoming_slot_receipts
             .iter()
-            .filter(|qc| qc.slot == slot && qc.manifest_revision() == Ok(active_rev))
+            .filter(|r| r.slot == slot)
             .cloned()
             .collect();
         if active_incoming.is_empty() {
             return false;
         }
         if let Some(fh) = finalized_hop
-            && active_incoming.iter().any(|qc| {
-                hex::encode(qc.child_lock) != fh.child_lock
-                    || qc
-                        .receipts
-                        .iter()
-                        .any(|r| hex::encode(r.entry_hash) != fh.entry_hash)
+            && active_incoming.iter().any(|r| {
+                hex::encode(r.child_lock) != fh.child_lock
+                    || hex::encode(r.entry_hash) != fh.entry_hash
             })
         {
             return true;
         }
-        let mut active_stored: Vec<humoco_proto::QuorumCertificate> = stored_qcs
+        let mut active_stored: Vec<humoco_proto::LockReceipt> = stored_receipts
             .iter()
-            .filter(|qc| qc.slot == slot && qc.manifest_revision() == Ok(active_rev))
+            .filter(|r| r.slot == slot)
             .cloned()
             .collect();
         let mut slot_set = std::collections::HashSet::with_capacity(1);
         slot_set.insert(slot);
-        crate::services::l2_gateway::merge_preverified_quorum_certificates(
+        crate::services::l2_gateway::merge_preverified_lock_receipts(
             &mut active_stored,
             &active_incoming,
             manifest,
@@ -633,26 +661,24 @@ impl Wallet {
             }
         }
         for (init_t_id, slot_hex) in staged.tainted_finalized_slots {
-            if let Some(map) = self.profile.l2_finalized_hops.get_mut(&init_t_id) {
-                map.remove(&slot_hex);
-            }
+            self.revoke_l2_finalized_hop(&init_t_id, &slot_hex);
             tainted_slots.insert((init_t_id, slot_hex));
         }
-        for (init_t_id, (aid, qcs)) in staged.qcs {
+        for (init_t_id, (aid, receipts)) in staged.receipts {
             let anchor_hex = hex::encode(aid);
             if let Some(manifest) = self.profile.l2_anchor_manifests.get(&anchor_hex).cloned() {
                 let mut by_slot: std::collections::BTreeMap<
                     [u8; 32],
-                    Vec<humoco_proto::QuorumCertificate>,
+                    Vec<humoco_proto::LockReceipt>,
                 > = std::collections::BTreeMap::new();
-                for qc in qcs {
-                    by_slot.entry(qc.slot).or_default().push(qc);
+                for r in receipts {
+                    by_slot.entry(r.slot).or_default().push(r);
                 }
-                for (slot, slot_qcs) in by_slot {
+                for (slot, slot_receipts) in by_slot {
                     let slot_hex = hex::encode(slot);
                     let stored = self
                         .profile
-                        .l2_quorum_certificates
+                        .l2_lock_receipts
                         .get(&init_t_id)
                         .cloned()
                         .unwrap_or_default();
@@ -665,22 +691,24 @@ impl Wallet {
                     if Self::has_active_rev_slot_conflict(
                         &stored,
                         finalized_hop.as_ref(),
-                        &slot_qcs,
+                        &slot_receipts,
                         slot,
                         &manifest,
                         &aid,
                     ) {
-                        if let Some(map) = self.profile.l2_finalized_hops.get_mut(&init_t_id) {
-                            map.remove(&slot_hex);
-                        }
+                        self.revoke_l2_finalized_hop(&init_t_id, &slot_hex);
                         tainted_slots.insert((init_t_id.clone(), slot_hex));
                         continue;
                     }
-                    if let Err(err) =
-                        self.merge_and_prune_l2_qcs(&init_t_id, &slot_qcs, &manifest, &aid)
-                    {
+                    if let Err(err) = self.merge_and_prune_l2_receipts(
+                        &init_t_id,
+                        &slot_receipts,
+                        &manifest,
+                        &aid,
+                        None,
+                    ) {
                         log::warn!(
-                            "commit_staged_l2_sidecars: ignoring non-active conflicting QC on slot={} init_t_id={}: {:?}",
+                            "commit_staged_l2_sidecars: ignoring non-active conflicting receipt on slot={} init_t_id={}: {:?}",
                             slot_hex,
                             init_t_id,
                             err
@@ -949,6 +977,7 @@ impl Wallet {
             String,
             crate::models::wallet_event::EventBffData,
         )> = Vec::new();
+        let mut foreign_witness_inserted_this_bundle = false;
 
         for (fork_key, sub_fps) in check_result.verifiable_conflicts.clone() {
             // Only evaluate conflicts whose exact ForkKey was newly introduced or carried by a
@@ -980,25 +1009,33 @@ impl Wallet {
             }
             let relayed_via_sender =
                 (!self.has_local_fork_touch(&fork_key)).then_some(delta.sender_id.as_str());
-            let verified_proof = match self.verify_and_create_proof(identity, &sub_fps, archive) {
-                Ok(proof) => proof,
-                Err(e) => {
-                    log::warn!(
-                        "Conflict proof verification failed during transaction ingress for ds_tag={}: {:?}",
-                        fork_key.ds_tag,
-                        e
-                    );
-                    None
+            let skip_extra_foreign_witness =
+                relayed_via_sender.is_some() && foreign_witness_inserted_this_bundle;
+            let verified_proof = if skip_extra_foreign_witness {
+                None
+            } else {
+                match self.verify_and_create_proof(identity, &sub_fps, archive) {
+                    Ok(proof) => proof,
+                    Err(e) => {
+                        log::warn!(
+                            "Conflict proof verification failed during transaction ingress for ds_tag={}: {:?}",
+                            fork_key.ds_tag,
+                            e
+                        );
+                        None
+                    }
                 }
             };
 
-            self.handle_conflicts_and_quarantine_with_origin(
+            if self.handle_conflicts_and_quarantine_with_origin(
                 &sub_fps,
                 verified_proof,
                 relayed_via_sender,
                 Some(identity),
                 &mut quarantined_events,
-            );
+            ) {
+                foreign_witness_inserted_this_bundle = true;
+            }
         }
 
         // #3/#5 (Law 1): Immediately promote any verified own-spend fingerprints discovered across
@@ -1058,7 +1095,7 @@ impl Wallet {
         epoch_start_time: Option<&str>,
         epoch: u32,
         force_accept: bool,
-        extra_l2_qcs: &[humoco_proto::QuorumCertificate],
+        extra_l2_receipts: &[humoco_proto::LockReceipt],
         extra_finalized: Option<&super::conflicts::ExtraL2FinalizedMap>,
         extra_competing_entries: &[(crate::models::layer2_api::LockEntry, u32)],
     ) -> Result<ProcessBundleResult, VoucherCoreError> {
@@ -1089,7 +1126,8 @@ impl Wallet {
             epoch,
             force_accept,
         )?;
-        let staged_sidecars = self.stage_validated_l2_sidecars(&bundle, extra_l2_qcs)?;
+        let staged_sidecars = self.stage_validated_l2_sidecars(&bundle, extra_l2_receipts)?;
+        let detected_equivocation_proofs = staged_sidecars.detected_equivocation_proofs.clone();
         if let Some(extra) = extra_finalized
             && staged_sidecars
                 .tainted_finalized_slots
@@ -1220,6 +1258,7 @@ impl Wallet {
             involved_vouchers_details,
             wot_sync_json: bundle.wot_sync_json,
             contact_card_json: bundle.contact_card_json,
+            detected_equivocation_proofs,
         })
     }
 }
@@ -1343,10 +1382,10 @@ mod block_3c2_tests {
                 .unwrap();
         }
 
-        // 2. 250 distinct Sybil offender DIDs flooded via gossip pairs -> strictly routed into
-        //    separated witness_proof_store (FIFO cap = 100, 1 per offender DID), zero impact on proof_store.
+        // 2. 600 distinct Sybil offender DIDs flooded via gossip pairs -> strictly routed into
+        //    separated witness_proof_store (cap = 512), zero impact on proof_store.
         let unrelated = make_minimal_unrelated_voucher(1);
-        for s in 1..=250u64 {
+        for s in 1..=600u64 {
             let mut sk_bytes = [0u8; 32];
             sk_bytes[..8].copy_from_slice(&s.to_le_bytes());
             sk_bytes[31] = 0x22;
@@ -1383,7 +1422,143 @@ mod block_3c2_tests {
         assert_eq!(
             wallet.witness_proof_store.entries.len(),
             crate::models::conflict::MAX_WITNESS_PROOFS,
-            "Separated witness_proof_store must be strictly capped at MAX_WITNESS_PROOFS (100)"
+            "Separated witness_proof_store must be strictly capped at MAX_WITNESS_PROOFS (512)"
+        );
+    }
+
+    #[test]
+    fn offline_bundle_receive_extracts_equivocation_proof_against_stored_receipt() {
+        use ed25519_dalek::{Signer, SigningKey};
+        use humoco_proto::{
+            AnchorManifest, LockReceipt, LockReceiptKind, derive_bucket, derive_slot,
+            encode_quarter,
+        };
+
+        let alice = &ACTORS.alice.identity;
+        let bob = &ACTORS.bob.identity;
+        let creator_sk = SigningKey::from_bytes(&[0x61; 32]);
+        let s1_sk = SigningKey::from_bytes(&[0x62; 32]);
+        let future_q = encode_quarter(2035, 4).unwrap();
+        let manifest = AnchorManifest {
+            server: crate::test_utils::signed_server_entry(
+                "https://s1.example/sync.php",
+                "https://s1.example/locks",
+                &s1_sk,
+                s1_sk.verifying_key().to_bytes(),
+            ),
+            creator_root_pub: creator_sk.verifying_key().to_bytes(),
+            issued_at_ms: 1_760_000_000_000,
+            retain_until_quarter: future_q,
+        };
+        let aid = manifest.anchor_id().unwrap();
+        let (std_def, std_hash) = (*crate::test_utils::FREETALER_STANDARD).clone();
+        let mut stds = std::collections::HashMap::new();
+        stds.insert(std_def.immutable.identity.uuid.clone(), std_def.clone());
+
+        let v0 = Voucher::create_with_key(
+            crate::models::voucher::NewVoucherData {
+                creator_profile: crate::models::profile::PublicProfile {
+                    id: Some(alice.user_id.clone()),
+                    ..Default::default()
+                },
+                nominal_value: crate::models::voucher::ValueDefinition {
+                    unit: std_def.immutable.blueprint.unit.clone(),
+                    amount: "50.00".into(),
+                    ..Default::default()
+                },
+                validity_duration: Some("P2Y".into()),
+                non_redeemable_test_voucher: true,
+                layer2_anchor: Some(aid),
+                ..Default::default()
+            },
+            &std_def,
+            &std_hash,
+            &alice.signing_key,
+        )
+        .unwrap();
+        let hk = crate::test_utils::derive_holder_key(&v0, &alice.signing_key);
+        let (v1, secrets) = Voucher::create_transaction(
+            &v0,
+            &std_def,
+            &alice.user_id,
+            &alice.signing_key,
+            &hk,
+            &bob.user_id,
+            "50.00",
+            Some(false),
+        )
+        .unwrap();
+        let mut wallet = setup_in_memory_wallet(bob);
+        wallet
+            .profile
+            .l2_anchor_manifests
+            .insert(hex::encode(aid), manifest.clone());
+
+        let init_tid = v1.transactions[0].t_id.clone();
+        let ds0 =
+            crate::services::l2_gateway::derive_challenge_tag_bytes(&v1.transactions[0]).unwrap();
+        let slot0 = derive_slot(&aid, &ds0);
+        let child0 =
+            crate::services::crypto::decode_bs58_fixed::<32>(&init_tid, "init.t_id").unwrap();
+        let lock_pub = s1_sk.verifying_key().to_bytes();
+        let bucket = derive_bucket(&aid, &lock_pub);
+        let nonce = [0x44; 32];
+
+        let mut stored_r = LockReceipt {
+            kind: LockReceiptKind::FirstWrite,
+            lock_pub,
+            bucket,
+            slot: slot0,
+            child_lock: child0,
+            entry_hash: [0x11; 32],
+            retain_until_quarter: future_q,
+            write_seq: 1,
+            bucket_head: [0x22; 32],
+            recipient_nonce: nonce,
+            sig: [0; 64],
+        };
+        stored_r.sig = s1_sk.sign(&stored_r.digest()).to_bytes();
+        wallet
+            .profile
+            .l2_lock_receipts
+            .insert(init_tid.clone(), vec![stored_r.clone()]);
+
+        let mut incoming_r = stored_r;
+        incoming_r.entry_hash = [0x99; 32];
+        incoming_r.write_seq = 2;
+        incoming_r.sig = s1_sk.sign(&incoming_r.digest()).to_bytes();
+
+        let _ = secrets;
+        let (container_bytes, _) =
+            crate::services::bundle_processor::create_and_encrypt_bundle_with_sync_locks(
+                alice,
+                vec![v1],
+                &bob.user_id,
+                None,
+                vec![],
+                vec![],
+                None,
+                std::collections::BTreeMap::new(),
+                std::collections::BTreeMap::from([(hex::encode(aid), manifest)]),
+                vec![],
+                std::collections::BTreeMap::new(),
+                vec![incoming_r],
+                None,
+                None,
+            )
+            .unwrap();
+
+        let res = wallet
+            .process_encrypted_transaction_bundle(bob, &container_bytes, None, &stds)
+            .unwrap();
+        assert_eq!(
+            res.detected_equivocation_proofs.len(),
+            1,
+            "Gap B: offline bundle receive must surface EquivocationProof colliding with stored l2_lock_receipts"
+        );
+        assert_eq!(
+            res.detected_equivocation_proofs[0].verify().unwrap(),
+            lock_pub
         );
     }
 }

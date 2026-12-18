@@ -276,6 +276,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let response_bundle_from_g1 = service_g1.create_detached_signature_response_bundle(
         &created_voucher,
         "guarantor",
+        &standard_toml,
         None,
         Some(g1_details),
         ContainerConfig::TargetDid(creator_id.clone(), PrivacyMode::TrialDecryption),
@@ -319,6 +320,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let response_bundle_from_g2 = service_g2.create_detached_signature_response_bundle(
         &created_voucher,
         "guarantor",
+        &standard_toml,
         None,
         Some(g2_details),
         ContainerConfig::TargetDid(creator_id.clone(), PrivacyMode::TrialDecryption),
@@ -356,6 +358,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
     let mut standards_toml = std::collections::HashMap::new();
     standards_toml.insert(
@@ -421,6 +424,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
     let mut standards_toml = std::collections::HashMap::new();
     standards_toml.insert(

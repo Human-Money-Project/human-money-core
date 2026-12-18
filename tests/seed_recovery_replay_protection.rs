@@ -16,8 +16,8 @@ use ed25519_dalek::{Signer, SigningKey};
 use human_money_core::app_service::AppService;
 use human_money_core::error::{AppError, VoucherCoreError};
 use human_money_core::humoco_proto::{
-    AnchorAuthority, AnchorManifest, GenesisTicket, LockEntry, LockReceipt, LockReceiptKind,
-    NominatedBy, derive_anchor_mig_seed, derive_bucket, derive_slot, encode_quarter,
+    AnchorManifest, GenesisTicket, LockEntry, LockReceipt, LockReceiptKind,
+    derive_anchor_root_seed, derive_bucket, derive_slot, encode_quarter,
 };
 use human_money_core::models::layer2_api::{ObservedSlotState, ReceiveL2Evidence};
 use human_money_core::models::profile::PublicProfile;
@@ -147,49 +147,34 @@ fn create_offline_voucher_and_transfer(
 fn build_committee(
     creator_mig_pub: [u8; 32],
     server_keys: &[SigningKey],
-    threshold: u8,
+    _threshold: u8,
     retain_until_quarter: u16,
 ) -> (AnchorManifest, Vec<GenesisTicket>, [u8; 32]) {
+    let sk = &server_keys[0];
     let manifest = AnchorManifest {
-        revision: 1,
-        threshold,
-        servers: server_keys
-            .iter()
-            .enumerate()
-            .map(|(i, sk)| {
-                test_utils::signed_server_entry(
-                    format!("https://s{i}.example/sync.php"),
-                    format!("https://s{i}.example/locks"),
-                    sk,
-                    sk.verifying_key().to_bytes(),
-                    NominatedBy::Creator,
-                )
-            })
-            .collect(),
-        authority: AnchorAuthority {
-            creator_mig_pub,
-            cosigner_mig_pubs: vec![],
-        },
-        migration_chain: vec![],
+        server: test_utils::signed_server_entry(
+            "https://s0.example/sync.php",
+            "https://s0.example/locks",
+            sk,
+            sk.verifying_key().to_bytes(),
+        ),
+        creator_root_pub: creator_mig_pub,
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter,
     };
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
-    let tickets = server_keys
-        .iter()
-        .map(|sk| {
-            let mut ticket = GenesisTicket {
-                anchor_id,
-                retain_until_quarter,
-                issued_at: 1_760_000_000,
-                lock_pub: sk.verifying_key().to_bytes(),
-                bound_root_slot: None,
-                sig: [0; 64],
-            };
-            ticket.sig = sk.sign(&ticket.digest()).to_bytes();
-            ticket
-        })
-        .collect();
+    let anchor_id = manifest.anchor_id().unwrap();
+    let tickets = vec![{
+        let mut ticket = GenesisTicket {
+            anchor_id,
+            retain_until_quarter,
+            issued_at: 1_760_000_000,
+            lock_pub: sk.verifying_key().to_bytes(),
+            bound_root_slot: None,
+            sig: [0; 64],
+        };
+        ticket.sig = sk.sign(&ticket.digest()).to_bytes();
+        ticket
+    }];
     (manifest, tickets, anchor_id)
 }
 
@@ -203,7 +188,7 @@ fn mint_anchored_voucher_at(
     dt: chrono::DateTime<Utc>,
 ) -> (Voucher, String, AnchorManifest, [u8; 32]) {
     let mig_seed =
-        derive_anchor_mig_seed(&ACTORS.alice.identity.signing_key.to_bytes(), anchor_nonce)
+        derive_anchor_root_seed(&ACTORS.alice.identity.signing_key.to_bytes(), anchor_nonce)
             .unwrap();
     let mig_sk = SigningKey::from_bytes(&mig_seed);
     let retain_q = encode_quarter(2035, 4).unwrap();
@@ -310,7 +295,6 @@ fn sign_first_write_receipt(
     child_lock: [u8; 32],
     entry_hash: [u8; 32],
     retain_until_quarter: u16,
-    manifest_revision: u64,
     recipient_nonce: [u8; 32],
 ) -> LockReceipt {
     let lp = sk.verifying_key().to_bytes();
@@ -322,7 +306,6 @@ fn sign_first_write_receipt(
         child_lock,
         entry_hash,
         retain_until_quarter,
-        manifest_revision,
         write_seq: 1,
         bucket_head: [0x66; 32],
         recipient_nonce,
@@ -701,7 +684,6 @@ fn force_accept_tolerance_bundle_requires_full_access_mode() {
                     entry.child_lock,
                     entry_hash,
                     ctx.manifest.retain_until_quarter,
-                    ctx.manifest.revision,
                     ctx.recipient_nonce,
                 ));
             }
@@ -776,14 +758,7 @@ fn force_accept_tolerance_bundle_requires_full_access_mode() {
             .unwrap()[0]
             .0
             .clone();
-        let chk_outgoing = [(
-            chk_lid,
-            ObservedSlotState::ConfirmedEmpty {
-                responded_404: 3,
-                total_servers: 3,
-                threshold: 2,
-            },
-        )];
+        let chk_outgoing = [(chk_lid, ObservedSlotState::ConfirmedEmpty)];
         let chk_ok = bob
             .complete_checkout_purchase_with_companions(
                 "p-plan06-access",
@@ -907,9 +882,6 @@ fn outgoing_slot_spent_entry_hard_rejects_public_and_stealth_replay() {
                 targets[0].1.slot, outgoing_entry.slot,
                 "{mode}: inspect_incoming_bundle_outgoing_targets slot must match outgoing slot k+1"
             );
-            assert_eq!(targets[0].1.threshold, 2);
-            assert_eq!(targets[0].1.server_paths.len(), 3);
-
             let verified_child = bob_new
                 .verify_incoming_bundle_outgoing_entry(bundle_bytes, &expected_lid, &outgoing_entry)
                 .unwrap();
@@ -921,7 +893,7 @@ fn outgoing_slot_spent_entry_hard_rejects_public_and_stealth_replay() {
                 ObservedSlotState::Entry(&outgoing_entry),
             )];
             let ev = ReceiveL2Evidence {
-                quorum_certificates: &[],
+                lock_receipts: &[],
                 competing_entries: &[],
                 outgoing_slot_states: &outgoing,
                 ..Default::default()
@@ -998,20 +970,13 @@ fn l2_partial_or_missing_404_enters_pending_reconciliation_only_full_is_active()
             let bundle = send_anchored_voucher_at(
                 alice, &lid, &bob_id, &standards, pw, "11.00", false, t_send,
             );
-            let res = if let Some((responded_404, total_servers, threshold)) = obs {
+            let res = if obs.is_some() {
                 let vid = bob
                     .inspect_incoming_bundle_outgoing_targets(&bundle)
                     .unwrap()[0]
                     .0
                     .clone();
-                let states = [(
-                    vid,
-                    ObservedSlotState::ConfirmedEmpty {
-                        responded_404,
-                        total_servers,
-                        threshold,
-                    },
-                )];
+                let states = [(vid, ObservedSlotState::ConfirmedEmpty)];
                 let ev = ReceiveL2Evidence {
                     outgoing_slot_states: &states,
                     ..Default::default()
@@ -1047,15 +1012,8 @@ fn l2_partial_or_missing_404_enters_pending_reconciliation_only_full_is_active()
         };
 
         assert_eq!(
-            receive_l2(&mut bob, &mut alice, b"plan06-full-404", Some((3, 3, 2))),
+            receive_l2(&mut bob, &mut alice, b"plan06-full-404", Some((1, 1, 1))),
             VoucherStatus::Active
-        );
-        assert_eq!(
-            receive_l2(&mut bob, &mut alice, b"plan06-partial-404", Some((2, 3, 2))),
-            VoucherStatus::PendingReconciliation {
-                has_l2_anchor: true,
-                restore_status: human_money_core::wallet::instance::PendingRestoreStatus::Active,
-            }
         );
         assert_eq!(
             receive_l2(&mut bob, &mut alice, b"plan06-missing-obs", None),
@@ -1225,7 +1183,6 @@ fn multi_split_bundle_with_same_voucher_id_detects_second_spent_split() {
                     child_lock: e.child_lock,
                     entry_hash: eh,
                     retain_until_quarter: manifest.retain_until_quarter,
-                    manifest_revision: manifest.revision,
                     write_seq: 1,
                     bucket_head: [0x66; 32],
                     recipient_nonce: nonce1,
@@ -1334,14 +1291,7 @@ fn multi_split_bundle_with_same_voucher_id_detects_second_spent_split() {
         );
 
         let outgoing = [
-            (
-                targets[0].0.clone(),
-                ObservedSlotState::ConfirmedEmpty {
-                    responded_404: 3,
-                    total_servers: 3,
-                    threshold: 2,
-                },
-            ),
+            (targets[0].0.clone(), ObservedSlotState::ConfirmedEmpty),
             (
                 targets[1].0.clone(),
                 ObservedSlotState::Entry(&split2_outgoing_entry),
@@ -1464,7 +1414,6 @@ fn checkout_force_accept_enforces_outgoing_slot_and_missing_manifest_graceful_fa
                     entry.child_lock,
                     entry_hash,
                     ctx.manifest.retain_until_quarter,
-                    ctx.manifest.revision,
                     ctx.recipient_nonce,
                 ));
             }
@@ -1646,7 +1595,7 @@ fn outgoing_slot_entry_rejected_when_epoch_is_zero() {
         });
         let obs = [(spent_lid.clone(), ObservedSlotState::Entry(&spent_entry))];
         let ev = ReceiveL2Evidence {
-            quorum_certificates: &[],
+            lock_receipts: &[],
             competing_entries: &[],
             outgoing_slot_states: &obs,
             ..Default::default()
@@ -1740,18 +1689,11 @@ fn outgoing_slot_entry_rejected_when_preceded_by_confirmed_empty_for_same_local_
         });
         // Preceding ConfirmedEmpty for the same local_id must NOT shadow a following Entry!
         let obs = [
-            (
-                spent_lid.clone(),
-                ObservedSlotState::ConfirmedEmpty {
-                    responded_404: 3,
-                    total_servers: 3,
-                    threshold: 2,
-                },
-            ),
+            (spent_lid.clone(), ObservedSlotState::ConfirmedEmpty),
             (spent_lid, ObservedSlotState::Entry(&spent_entry)),
         ];
         let ev = ReceiveL2Evidence {
-            quorum_certificates: &[],
+            lock_receipts: &[],
             competing_entries: &[],
             outgoing_slot_states: &obs,
             ..Default::default()
@@ -1806,16 +1748,6 @@ fn outgoing_slot_entry_rejected_for_post_epoch_transaction_and_partial_404_stays
             .with_wallet(|w| w.get_user_id().to_string())
             .unwrap();
 
-        let mut bob = MockTimeGuard::at(t_epoch, || {
-            seed_recovery_profile(
-                &dir.path().join("bob"),
-                &ACTORS.bob,
-                "Bob",
-                pw,
-                ProfileCreationOrigin::SeedOnlyRecovery,
-            )
-        });
-
         let (_, lid, _, _) = mint_anchored_voucher_at(
             &mut alice,
             pw,
@@ -1845,42 +1777,7 @@ fn outgoing_slot_entry_rejected_for_post_epoch_transaction_and_partial_404_stays
             false,
         );
 
-        // Partial 404 on post-epoch tx stays Active (no false PendingReconciliation downgrade).
-        let partial_obs = [(
-            spent_lid.clone(),
-            ObservedSlotState::ConfirmedEmpty {
-                responded_404: 1,
-                total_servers: 3,
-                threshold: 2,
-            },
-        )];
-        let ev_partial = ReceiveL2Evidence {
-            quorum_certificates: &[],
-            competing_entries: &[],
-            outgoing_slot_states: &partial_obs,
-            ..Default::default()
-        };
-        let proc_ok = MockTimeGuard::at(t_epoch + Duration::minutes(4), || {
-            bob.receive_bundle_with_companions(
-                &bundle_bytes,
-                &standards,
-                None,
-                Some(pw),
-                false,
-                Some(&ev_partial),
-                |_, _| Ok(Vec::new()),
-            )
-            .unwrap()
-        });
-        assert_eq!(
-            bob.with_wallet(|w| w.voucher_store.vouchers[&proc_ok.involved_vouchers[0]]
-                .status
-                .clone())
-                .unwrap(),
-            VoucherStatus::Active
-        );
-
-        // Now second fresh recovered wallet receives same post-epoch bundle WITH spent Entry -> must reject!
+        // Second fresh recovered wallet receives same post-epoch bundle WITH spent Entry -> must reject!
         let mut bob2 = MockTimeGuard::at(t_epoch, || {
             seed_recovery_profile(
                 &dir.path().join("bob2"),
@@ -1892,7 +1789,7 @@ fn outgoing_slot_entry_rejected_for_post_epoch_transaction_and_partial_404_stays
         });
         let entry_obs = [(spent_lid, ObservedSlotState::Entry(&spent_entry))];
         let ev_spent = ReceiveL2Evidence {
-            quorum_certificates: &[],
+            lock_receipts: &[],
             competing_entries: &[],
             outgoing_slot_states: &entry_obs,
             ..Default::default()
@@ -1947,16 +1844,9 @@ fn unanchored_voucher_rejects_outgoing_slot_state_when_epoch_is_zero() {
         let local_id =
             human_money_core::Wallet::calculate_local_instance_id(&opened.vouchers[0], &bob_id)
                 .unwrap();
-        let obs = [(
-            local_id,
-            ObservedSlotState::ConfirmedEmpty {
-                responded_404: 3,
-                total_servers: 3,
-                threshold: 2,
-            },
-        )];
+        let obs = [(local_id, ObservedSlotState::ConfirmedEmpty)];
         let ev = ReceiveL2Evidence {
-            quorum_certificates: &[],
+            lock_receipts: &[],
             competing_entries: &[],
             outgoing_slot_states: &obs,
             ..Default::default()

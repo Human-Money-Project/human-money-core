@@ -685,6 +685,7 @@ fn make_bundle_header(bundle_id: &str, timestamp: &str) -> TransactionBundleHead
         sender_signature: "sig".to_string(),
         direction: TransactionDirection::Sent,
         sender_profile_name: None,
+        max_valid_until: None,
     }
 }
 

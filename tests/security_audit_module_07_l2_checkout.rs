@@ -21,7 +21,7 @@ use human_money_core::services::l2_gateway::{
 use human_money_core::test_utils::{self, ACTORS, REGULAR_TEST_STANDARD};
 use human_money_core::wallet::instance::VoucherStatus;
 use human_money_core::wallet::types::{MultiTransferRequest, SourceTransfer};
-use humoco_proto::{AnchorAuthority, NominatedBy, derive_bucket, derive_slot, encode_quarter};
+use humoco_proto::{derive_bucket, derive_slot, encode_quarter};
 
 struct TestPoSFixture {
     sender: AppService,
@@ -66,7 +66,6 @@ impl TestPoSFixture {
                     child_lock: entry.child_lock,
                     entry_hash: entry_eh,
                     retain_until_quarter: ctx.manifest.retain_until_quarter,
-                    manifest_revision: ctx.manifest.revision,
                     write_seq: 1,
                     bucket_head: [0x66; 32],
                     recipient_nonce: ctx.recipient_nonce,
@@ -92,7 +91,6 @@ impl TestPoSFixture {
                     child_lock: ctx.target_child_lock,
                     entry_hash: ctx.target_entry_hash,
                     retain_until_quarter: ctx.manifest.retain_until_quarter,
-                    manifest_revision: ctx.manifest.revision,
                     write_seq: 1,
                     bucket_head: [0x66; 32],
                     recipient_nonce: ctx.recipient_nonce,
@@ -133,44 +131,21 @@ fn setup_pos_fixture(dir: &Path) -> TestPoSFixture {
         SigningKey::from_bytes(&[53; 32]),
     ];
     let cmig = SigningKey::from_bytes(&[54; 32]);
-    let gmig = SigningKey::from_bytes(&[55; 32]);
+    let _gmig = SigningKey::from_bytes(&[55; 32]);
     let retain_q = encode_quarter(2035, 4).unwrap();
     let manifest = AnchorManifest {
-        revision: 1,
-        threshold: 2,
-        servers: vec![
-            human_money_core::test_utils::signed_server_entry(
-                "https://s1.example/sync.php",
-                "https://s1.example/locks",
-                &keys[0],
-                keys[0].verifying_key().to_bytes(),
-                NominatedBy::Creator,
-            ),
-            human_money_core::test_utils::signed_server_entry(
-                "https://s2.example/sync.php",
-                "https://s2.example/locks",
-                &keys[1],
-                keys[1].verifying_key().to_bytes(),
-                NominatedBy::Cosigner(0),
-            ),
-            human_money_core::test_utils::signed_server_entry(
-                "https://s3.example/sync.php",
-                "https://s3.example/locks",
-                &keys[2],
-                keys[2].verifying_key().to_bytes(),
-                NominatedBy::Cosigner(0),
-            ),
-        ],
-        authority: AnchorAuthority {
-            creator_mig_pub: cmig.verifying_key().to_bytes(),
-            cosigner_mig_pubs: vec![gmig.verifying_key().to_bytes()],
-        },
-        migration_chain: vec![],
+        server: human_money_core::test_utils::signed_server_entry(
+            "https://s1.example/sync.php",
+            "https://s1.example/locks",
+            &keys[0],
+            keys[0].verifying_key().to_bytes(),
+        ),
+        creator_root_pub: cmig.verifying_key().to_bytes(),
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: retain_q,
     };
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
-    let tickets: Vec<GenesisTicket> = keys
+    let anchor_id = manifest.anchor_id().unwrap();
+    let tickets: Vec<GenesisTicket> = keys[..1]
         .iter()
         .map(|sk| {
             let mut t = GenesisTicket {
@@ -229,6 +204,11 @@ fn setup_pos_fixture(dir: &Path) -> TestPoSFixture {
         .create_detached_signature_response(
             &ACTORS.male_guarantor.identity,
             &voucher,
+            &human_money_core::VoucherStandardDefinition::from_toml(
+                &standards[&voucher.voucher_standard.uuid],
+            )
+            .unwrap()
+            .0,
             detached,
             None,
             human_money_core::ContainerConfig::Cleartext,
@@ -276,6 +256,7 @@ fn setup_pos_fixture(dir: &Path) -> TestPoSFixture {
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             &standards,
             None,
@@ -428,7 +409,7 @@ fn audit_07_02_complete_checkout_fails_closed_when_l1_import_quarantines_double_
             Some(pos.receiver_pw),
         )
         .unwrap();
-    let receipts = pos.sign_chain_receipts(&reqs[0].1.entries, &ctx, &[1, 2]);
+    let receipts = pos.sign_chain_receipts(&reqs[0].1.entries, &ctx, &[0]);
     let trusted = pos.trusted_all();
     pos.receiver
         .complete_checkout_purchase(
@@ -457,7 +438,7 @@ fn audit_07_02_complete_checkout_fails_closed_when_l1_import_quarantines_double_
             Some(pos.receiver_pw),
         )
         .unwrap();
-    let receipts2 = pos.sign_chain_receipts(&reqs2[0].1.entries, &ctx2, &[1, 2]);
+    let receipts2 = pos.sign_chain_receipts(&reqs2[0].1.entries, &ctx2, &[0]);
     match pos.receiver.complete_checkout_purchase(
         "p-02-dup",
         &pos.bundle_bytes,
@@ -491,19 +472,18 @@ fn audit_07_03_zero_child_lock_rejected_split_change_quarantined_and_confirmed_s
     let nonce = [0xAA; 32];
     let mut zero_r = LockReceipt {
         kind: LockReceiptKind::FirstWrite,
-        lock_pub: pos.keys[1].verifying_key().to_bytes(),
-        bucket: derive_bucket(&pos.anchor_id, &pos.keys[1].verifying_key().to_bytes()),
+        lock_pub: pos.keys[0].verifying_key().to_bytes(),
+        bucket: derive_bucket(&pos.anchor_id, &pos.keys[0].verifying_key().to_bytes()),
         slot: entry.slot,
         child_lock: [0u8; 32],
         entry_hash: eh,
         retain_until_quarter: intent.manifest.retain_until_quarter,
-        manifest_revision: intent.manifest.revision,
         write_seq: 1,
         bucket_head: [0x12; 32],
         recipient_nonce: nonce,
         sig: [0; 64],
     };
-    zero_r.sig = pos.keys[1].sign(&zero_r.digest()).to_bytes();
+    zero_r.sig = pos.keys[0].sign(&zero_r.digest()).to_bytes();
     let (term, _) = pos
         .sender
         .record_intent_server_receipts(
@@ -562,7 +542,7 @@ fn audit_07_05_restored_backup_invalidates_inflight_checkout_challenges() {
         .receiver
         .begin_checkout_purchase("p-05", &pos.bundle_bytes, pos.now, Some(pos.receiver_pw))
         .unwrap();
-    let receipts = pos.sign_receipts(&ctx, &[1, 2]);
+    let receipts = pos.sign_receipts(&ctx, &[0]);
 
     let backup = pos
         .receiver
@@ -621,7 +601,7 @@ fn audit_07_06_sealed_verdict_and_gated_replay_checkout() {
             Some(pos.receiver_pw),
         )
         .unwrap();
-    let receipts = pos.sign_chain_receipts(&reqs[0].1.entries, &ctx, &[1, 2]);
+    let receipts = pos.sign_chain_receipts(&reqs[0].1.entries, &ctx, &[0]);
     let trusted = pos.trusted_all();
     let c1 = pos
         .receiver
@@ -763,7 +743,7 @@ fn test_prepare_checkout_requests_and_conflict_recording() {
             Some(pos.receiver_pw),
         )
         .unwrap();
-    assert_eq!(reqs.len(), 3);
+    assert_eq!(reqs.len(), 1);
     assert_eq!(reqs[0].1.entries.len(), 2); // init + transfer Leap-Lock!
     assert_eq!(reqs[0].1.recipient_nonce, ctx.recipient_nonce);
 }

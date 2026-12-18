@@ -40,7 +40,7 @@ use human_money_core::services::l2_gateway::{
 };
 use human_money_core::services::trap_manager::generate_sst_v5_proof;
 use human_money_core::services::utils::{
-    current_unix_timestamp_ms, parse_timestamp_ms, set_mock_time, to_canonical_json,
+    current_unix_timestamp_ms, set_mock_time, to_canonical_json,
 };
 use human_money_core::test_utils::{
     self, ACTORS, REGULAR_TEST_STANDARD, REGULAR_TEST_STANDARD_TOML, derive_holder_key,
@@ -50,8 +50,8 @@ use human_money_core::wallet::coin_selection::StandardSelectionRules;
 use human_money_core::wallet::instance::{VoucherInstance, VoucherStatus};
 use human_money_core::wallet::types::{MultiTransferRequest, SourceTransfer};
 use humoco_proto::{
-    AnchorAuthority, AnchorManifest, GenesisTicket, LockReceipt, LockReceiptKind, NominatedBy,
-    derive_bucket, derive_slot, encode_quarter,
+    AnchorManifest, GenesisTicket, LockReceipt, LockReceiptKind, derive_bucket, derive_slot,
+    encode_quarter,
 };
 use tempfile::TempDir;
 
@@ -138,7 +138,6 @@ fn mk_sst_branch(
     tx.t_id = t_id.clone();
     tx.trap_data = Some(trap.clone());
     let enc_ts = encrypt_transaction_timestamp(&tx).unwrap();
-    let created_ms = parse_timestamp_ms(t_time).unwrap();
     let payload_hash = calculate_l2_payload_hash_raw(
         TRAP_NONE_PLACEHOLDER,
         ds_tag,
@@ -150,7 +149,6 @@ fn mk_sst_branch(
         &trap.sigma_z_x,
         &trap.sigma_z_h,
         enc_ts,
-        created_ms,
         None,
         &guard,
         is_test,
@@ -168,9 +166,8 @@ fn mk_sst_branch(
         sender_ephemeral_pub: eph_pub,
         layer2_signature: sig,
         privacy_guard_hash: guard,
-        layer2_voucher_id: TRAP_NONE_PLACEHOLDER.into(),
+        voucher_hop_binding: TRAP_NONE_PLACEHOLDER.into(),
         encrypted_timestamp: enc_ts,
-        created_at_ms: created_ms,
         deletable_at: "2099-01-01T00:00:00Z".into(),
         non_redeemable_test_voucher: is_test,
     };
@@ -262,17 +259,23 @@ fn mint_standard_voucher(
         &v.creation_date,
     );
     let gwallet = setup_in_memory_wallet(&g.identity);
+    let ft_map = freetaler_map();
+    let ft_std =
+        human_money_core::VoucherStandardDefinition::from_toml(&ft_map[&v.voucher_standard.uuid])
+            .unwrap()
+            .0;
     let gbytes = gwallet
         .create_detached_signature_response(
             &g.identity,
             &v,
+            &ft_std,
             human_money_core::models::signature::DetachedSignature::new(gsig),
             None,
             human_money_core::ContainerConfig::Cleartext,
         )
         .unwrap();
     let lid = app
-        .process_and_attach_signature(&gbytes, &freetaler_map(), None, Some(pw))
+        .process_and_attach_signature(&gbytes, &ft_map, None, Some(pw))
         .unwrap();
     let updated = app
         .with_wallet(|w| w.voucher_store.vouchers[&lid].voucher.clone())
@@ -566,8 +569,8 @@ fn k2_04a_two_wave_gossip_never_escalates_to_tier3_or_floods_cache() {
             );
             assert_eq!(
                 w.witness_proof_store.entries.len(),
-                human_money_core::models::conflict::MAX_WITNESS_PROOFS_PER_OFFENDER,
-                "WitnessProofStore must admit at most MAX_WITNESS_PROOFS_PER_OFFENDER (5) distinct proofs per offender DID (hacker)"
+                4,
+                "B5 + WitnessProofStore: 4 wave-2 bundles admit at most 1 new foreign witness proof per bundle (and <= MAX_WITNESS_PROOFS_PER_OFFENDER)"
             );
             assert!(
                 seeded_ids
@@ -848,57 +851,38 @@ fn k2_13b_record_intent_server_receipts_processes_multiple_competing_entries() {
         let alice_real = real_identity(&ACTORS.alice);
         let anchor_nonce = b"k2-13b-nonce";
         let cmig = SigningKey::from_bytes(
-            &humoco_proto::derive_anchor_mig_seed(&alice_real.signing_key.to_bytes(), anchor_nonce)
-                .unwrap(),
+            &humoco_proto::derive_anchor_root_seed(
+                &alice_real.signing_key.to_bytes(),
+                anchor_nonce,
+            )
+            .unwrap(),
         );
-        let gmig = SigningKey::from_bytes(&[34; 32]);
+        let _gmig = SigningKey::from_bytes(&[34; 32]);
         let retain_q = encode_quarter(2035, 4).unwrap();
         let manifest = AnchorManifest {
-            revision: 1,
-            authority: AnchorAuthority {
-                creator_mig_pub: cmig.verifying_key().to_bytes(),
-                cosigner_mig_pubs: vec![gmig.verifying_key().to_bytes()],
-            },
-            servers: vec![
-                signed_server_entry(
-                    "https://s0.example/s",
-                    "https://s0.example/l",
-                    &sks[0],
-                    sks[0].verifying_key().to_bytes(),
-                    NominatedBy::Creator,
-                ),
-                signed_server_entry(
-                    "https://s1.example/s",
-                    "https://s1.example/l",
-                    &sks[1],
-                    sks[1].verifying_key().to_bytes(),
-                    NominatedBy::Cosigner(0),
-                ),
-            ],
-            migration_chain: vec![],
+            creator_root_pub: cmig.verifying_key().to_bytes(),
+            server: signed_server_entry(
+                "https://s0.example/s",
+                "https://s0.example/l",
+                &sks[0],
+                sks[0].verifying_key().to_bytes(),
+            ),
             issued_at_ms: 1_760_000_000_000,
-            threshold: 2,
             retain_until_quarter: retain_q,
         };
-        let anchor_id = manifest.rev1_anchor_id().unwrap();
-        let tickets: Vec<GenesisTicket> = sks
-            .iter()
-            .map(|sk| {
-                let mut t = GenesisTicket {
-                    anchor_id,
-                    retain_until_quarter: retain_q,
-                    issued_at: 1_760_000_000,
-                    lock_pub: sk.verifying_key().to_bytes(),
-                    bound_root_slot: None,
-                    sig: [0; 64],
-                };
-                t.sig = sk.sign(&t.digest()).to_bytes();
-                t
-            })
-            .collect();
+        let anchor_id = manifest.anchor_id().unwrap();
+        let mut ticket = GenesisTicket {
+            anchor_id,
+            retain_until_quarter: retain_q,
+            issued_at: 1_760_000_000,
+            lock_pub: sks[0].verifying_key().to_bytes(),
+            bound_root_slot: None,
+            sig: [0; 64],
+        };
+        ticket.sig = sks[0].sign(&ticket.digest()).to_bytes();
         app.register_l2_anchor_template_with_nonce(
             manifest.clone(),
-            tickets,
+            vec![ticket],
             Some(anchor_nonce),
             Some(pw),
         )
@@ -958,7 +942,6 @@ fn k2_13b_record_intent_server_receipts_processes_multiple_competing_entries() {
                 child_lock: e.child_lock,
                 entry_hash: e.entry_hash().unwrap(),
                 retain_until_quarter: retain_q,
-                manifest_revision: 1,
                 write_seq: 1,
                 bucket_head: [1; 32],
                 recipient_nonce: nonce,
@@ -971,7 +954,7 @@ fn k2_13b_record_intent_server_receipts_processes_multiple_competing_entries() {
             .record_intent_server_receipts(
                 &lid,
                 &nonce,
-                &[mk_cs(&sks[0], &comp1), mk_cs(&sks[1], &comp2)],
+                &[mk_cs(&sks[0], &comp1), mk_cs(&sks[0], &comp2)],
                 &[comp1, comp2],
                 current_unix_timestamp_ms(),
                 Some(pw),

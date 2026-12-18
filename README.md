@@ -1,102 +1,87 @@
-# Human Money Core
+# Human Money Core (`human_money_core`)
 
-## Overview
+**Version:** `0.8.0` · **WASM Bindings:** `0.6.0` · **Rust Edition:** `2024` · **License:** Apache-2.0
 
-**Human Money Core** (`human_money_core`) is the foundational Rust library powering the Human Money ecosystem. It is a library for managing and transferring self-issued, cryptographic value documents. It enables a decentralized value exchange that turns fundamental concepts of classical crypto systems upside down, putting humans back in the center.
+**Human Money Core** is the sovereign Layer-1 Rust engine powering the [Human Money (HuMoCo)](https://github.com/Human-Money-Project) ecosystem. It lets any desktop, mobile, CLI, or web client create, sign, verify, split, and settle human-backed value promises **100% offline** — putting real people and verifiable promises ahead of central servers or blockchains (*"Trust people, verify math"*).
 
-## Core Concepts
+---
 
-**1. Architecture: Autonomous Containers instead of a Global Ledger**
-The system deliberately avoids blockchains and requires no network consensus. Each value document is an isolated, portable JSON file. This file acts as an autonomous container, carrying its complete, cryptographically chained transaction history (signature chain) within itself. Transactions can occur asynchronously and offline through direct, P2P-based handover of the updated file.
+## Core Ideas
 
-**2. "Human Money": Identity, Reputation, and Trust**
-Why Human Money? Because the creation of value (like services, time, or goods) focuses on the human, not the technology. Transactions typically use known cryptographic identities (`did:key`). Security and acceptance of the money are therefore not based on an abstract algorithm, but primarily on the real reputation and trustworthiness of the acting individuals.
+1. **Self-Contained Vouchers Instead of a Global Ledger:** Every voucher is an autonomous JSON `ProofChain` carrying its own cryptographic signature history. Transfers happen asynchronously via any medium — no internet, no mining, no gas fees, and no central custody.
+2. **Offline Fraud Detection (`SST V5`) + Social Reconciliation:** Because Layer 1 works without online consensus, conflicting double-spends embed Pedersen-VRF Sigma proofs (`HMC_TX_AUTH_V5`) that mathematically expose the offender's canonical `did:key` offline when paths converge. Honest mistakes (such as an accidental stale restore) also preserve a transparent `ResolutionEndorsement` social reconciliation path.
+3. **Flexible Standards via CEL:** Communities define their own rules in TOML + Common Expression Language (CEL) — from zero-guarantor test vouchers (**FreeTaler**) to time-backed mutual credit with guarantor signatures (**Minuto**) or custom regional standards.
+4. **Optional Layer-2 Protection Without Lock-In:** Core integrates cleanly with both Launch v1.0 **Online-Postfach** (`humoco-sync`, strictly `N = 1` static pubkey-pinned Sync-Locks) and Phase-2 **Notar-Netz** (`human-money-node` HMNN v2+ notary cells with `MAX_SPLITS_PER_PATH = 6` midpoint split accounting). Layer 1 always stays sovereign and functional offline.
 
-**3. Security Paradigm: Fraud Detection over Fraud Prevention**
-Since there is no global consensus mechanism on Layer 1 to validate transactions before execution, the core architecture relies on deterministic fraud detection. The system guarantees that any fraud attempt (e.g., double-spending) leaves tamper-proof mathematical proofs in the signature chain through NIZK traps (Identity Traps), which mathematically expose the identity of the fraudster.
+---
 
-**4. Privacy vs. Traceability**
-The system allows transactions to be equipped with additional privacy layers (encryption, ephemeral keys). This is a deliberate trade-off: While user privacy increases, the resolution of fraud cases and Sybil identities becomes more complex, requiring manual, cryptographic tracing of the chain.
+## Key Capabilities
 
-**5. Scaling: Layer 2 for Global Fraud Prevention**
-While the Core (Layer 1) functions offline and primarily focuses on detection, the system can be expanded with an additional, optional online layer (Layer 2) for preventive fraud protection. Unlike blockchains, this Layer 2 requires no global consensus. It merely acts as a decentralized registry for cryptographic "locks". Clients can asynchronously check online whether a voucher fingerprint has already been marked as spent, creating a global, preventive protection against double-spending without compromising scalability.
+* **Canonical Identity & Access Modes:** Strictly `1 Account = 1 did:key:z...` derived from BIP-39 mnemonic + passphrase, with `MnemonicVaultPayload` isolation and `AccessMode` (`Full`, `DailyPay`, `ReceiveOnly` Cashier mode).
+* **Encrypted Persistence & Rollback Protection:** Native targets (`cfg(not(target_arch = "wasm32"))`) use `FileStorage` with atomic `WalletSeal` anti-rollback checks, OS file locking, and encrypted `.hmcbackup` archives; `wasm32` stays persistence-agnostic.
+* **Unified Offline Immune System (`OfflineGossipCache`):** Law-1 single-pot fingerprint cache + `WitnessProofStore` with indivisible `ForkKey` tracking.
+* **Web of Trust & Routing:** Host-agnostic `TrustProvider` trait, WoT/contact-card piggybacking on transfers, privacy-preserving `ManualGeo` coarse geohashes (`0..=3`), `V8_Firewall_Redeem` coin selection, and post-expiry courtesy `redeem`.
+* **Cross-Platform & Tooling:**
+  * [`bindings/wasm/`](bindings/wasm/) — `human_money_wasm` (`v0.6.0`) for `wasm32-unknown-unknown`
+  * **`wallet-cli`** & **`voucher-cli`** — Agent-native JSON CLI, scenario runner, and standard signing tools
+  * [`tools/standard-builder/`](tools/standard-builder/) — Browser-based WASM standard authoring tool
+  * [`fuzz/`](fuzz/) — 5 `cargo-fuzz` targets covering parsers, containers, bundles, backups, and SST V5 proofs
 
-## Technical Features
+---
 
-* **Concrete Encrypted Persistence:** Uses `FileStorage` directly (`cfg(not(target_arch = "wasm32"))`) with atomic `WalletSeal` + SHA3-256 integrity checks and OS file locking (`wasm32` targets stay persistence-agnostic).
-* **Canonical Single-Identity Accounts:** Every account maps 1:1 to a bare canonical `did:key:z...` derived from `(mnemonic, passphrase)` (no subaccount prefixes).
-* **Voucher Standards:** Supports flexible, TOML-defined standards for different types of vouchers (e.g., Minuto, FreeTaler, etc.).
-* **Robust Cryptography:** Implements secure cryptography using Ed25519 for signatures and X25519/ChaCha20-Poly1305 for encrypted data containers (`SecureContainer`).
+## Crate Layout
 
-## Architecture
+* `src/models/` — `Voucher`, `ProofChain`, `Transaction`, `VoucherStandardDefinition`, `WalletSeal`, `Backup`
+* `src/services/` — Stateless cryptography (`Ed25519`, `X25519`, `ChaCha20-Poly1305`, `SST V5`), CEL policy engine, conflict & gossip manager, `l2_gateway` (`N = 1` Sync-Lock client via [`humoco-proto`](https://github.com/Human-Money-Project/humoco-proto)), `ManualGeo`
+* `src/wallet/` — Stateful balance, coin selection, transfer/split/claim/redeem, reconciliation
+* `src/app_service/` — High-level session, profile, backup, multi-voucher checkout, and recovery facade for UI clients
+* `src/storage/` — Encrypted `FileStorage`, `WalletSeal`, and OS file locks (non-WASM)
 
-The library is structured into several key modules:
-
-* **`wallet`**: The central facade managing the user's state, voucher storage, and transaction history.
-* **`app_service`**: A high-level API wrapper designed for client applications (like Tauri apps). It handles locking/unlocking, profile management, and session security.
-* **`storage`**: Implements concrete encrypted `FileStorage`, `WalletSeal` rollback protection, and OS file locking (`cfg(not(target_arch = "wasm32"))`).
-* **`services`**: Contains the stateless business logic for cryptography, voucher validation, conflict management, and standard parsing.
+---
 
 ## Getting Started
 
-### Prerequisites
-
-* **Rust:** Ensure you have the latest stable version of Rust and Cargo installed.
-
-### Installation
-
-Clone the repository:
+`human-money-core` links sibling [`humoco-proto`](https://github.com/Human-Money-Project/humoco-proto) via relative path (`../humoco-proto`):
 
 ```bash
-git clone https://github.com/minutogit/human-money-core.git
+git clone https://github.com/Human-Money-Project/human-money-core.git
+git clone https://github.com/Human-Money-Project/humoco-proto.git
 cd human-money-core
+
+# Build & run unit/integration tests
+cargo test
+
+# Verify WASM portability
+cargo check --target wasm32-unknown-unknown
 ```
 
-## Running Examples (Playgrounds)
+### Interactive Playgrounds & Examples
 
-This repository includes several "playground" examples to help you understand the core concepts and APIs. You can run them directly using Cargo.
+Explore core workflows directly via Cargo (see [`examples/README.md`](examples/README.md)):
 
-1. **Basic Utils & Setup**  
-   Test basic utilities and configuration loading.
+```bash
+cargo run --example playground_utils
+cargo run --example playground_crypto_utils
+cargo run --example playground_voucher_lifecycle
+cargo run --example playground_wallet
+```
 
-   ```bash
-   cargo run --example playground_utils
-   ```
+---
 
-2. **Cryptography Playground**  
-   Explore how keys are derived, signatures are created, and data is encrypted.
+## Ecosystem Repositories
 
-   ```bash
-   cargo run --example playground_crypto_utils
-   ```
+- [`human-money-app`](https://github.com/Human-Money-Project/human-money-app) — Desktop & Mobile (Android) Tauri v2 client
+- [`humoco-proto`](https://github.com/Human-Money-Project/humoco-proto) — Shared `#![forbid(unsafe_code)]` L2 wire & verifier crate
+- [`humoco-web-of-trust`](https://github.com/Human-Money-Project/humoco-web-of-trust) — Standalone subjective Web of Trust crate (`humoco-wot`)
+- [`humoco-sync`](https://github.com/Human-Money-Project/humoco-sync) — Launch v1.0 comfort sync & `N = 1` lock server (PHP & Rust)
+- [`human-money-node`](https://github.com/Human-Money-Project/human-money-node) — Phase-2 cooperative notary cells & alliances (`2.0.0-alpha.1`)
 
-3. **Voucher Lifecycle**  
-   Simulate the creation, signing, and local validation of a voucher.
+See [`STATUS.md`](STATUS.md) for current milestones and [`docs/de/README.md`](docs/de/README.md) for German architectural docs.
 
-   ```bash
-   cargo run --example playground_voucher_lifecycle
-   ```
+## Contributing
 
-4. **Wallet Simulation**  
-   Run a full simulation of a wallet interaction, including profile creation and loading.
+Contributions are welcome! Fork the repository, create a feature branch (`git checkout -b feature/my-change`), verify `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`, and open a Pull Request.
 
-   ```bash
-   cargo run --example playground_wallet
-   ```
-Contributing
-We welcome contributions! Please see the CONTRIBUTING.md (if available) for guidelines.
+## License
 
-Fork the repository.
-
-Create a feature branch (git checkout -b feature/amazing-feature).
-
-Commit your changes (git commit -m 'Add some amazing feature').
-
-Push to the branch (git push origin feature/amazing-feature).
-
-Open a Pull Request.
-
-License
-
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
-
+This project is licensed under the **Apache License 2.0** — see [`LICENSE`](LICENSE) for details.

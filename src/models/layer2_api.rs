@@ -1,8 +1,8 @@
 //! Layer 2 Sync Lock DTOs, Z01/Z08 checkout release boundary, and reconciliation outcomes.
 
 pub use humoco_proto::{
-    AnchorManifest, CheckoutVerdict, EquivocationProof, GenesisTicket, LockCommittee, LockEntry,
-    LockPubKey, LockReceipt, LockReceiptKind, QuorumCertificate, ServerEntry,
+    AnchorManifest, CheckoutVerdict, EquivocationProof, GenesisTicket, LockEntry, LockPubKey,
+    LockReceipt, LockReceiptKind, ServerEntry,
 };
 use serde::{Deserialize, Serialize};
 
@@ -19,9 +19,6 @@ pub struct SyncLockBatchRequest {
     pub manifest: Option<AnchorManifest>,
     pub genesis_ticket: Option<GenesisTicket>,
     pub known_head_receipt: Option<LockReceipt>,
-    /// Optional predecessor/conflict `QuorumCertificate`s enabling lagging-server self-healing.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub quorum_certificates: Vec<QuorumCertificate>,
 }
 
 /// Wire payload sent to `POST ?lock_ticket` (`SPEC.md` §6.5).
@@ -112,15 +109,13 @@ pub struct SyncLockBatchResponse {
 pub enum L2ProcessingOutcome {
     /// Offline-only voucher (`layer2_anchor == None`); manual L1/WoT trust decision only.
     OfflineOnly,
-    /// Quorum not reached or fewer than `N - Q + 1` trusted receipts; manual trust decision only.
+    /// Single-server confirmation not reached or server is not locally trusted; manual trust decision only.
     Yellow { reason: String },
-    /// Quorum reached AND `>= N - Q + 1` trusted receipts verified AND retention covers `init.deletable_at`.
+    /// Trusted Sync Lock server receipts verified for `0..=k` AND retention covers `init.deletable_at`.
     ///
     /// # Z01 Fail-Closed Goods Release Boundary:
     /// Automatic release additionally requires a backend-verified [`DurablePurchaseBinding`] (Z08).
-    Confirmed {
-        quorum_certificates: Vec<QuorumCertificate>,
-    },
+    Confirmed { receipts: Vec<LockReceipt> },
     /// Double-spend conflict (`ConflictSeen`), equivocation, invalid anchor/manifest, or failed retention.
     Quarantined { reason: String },
 }
@@ -160,7 +155,7 @@ impl CheckoutReleaseVerdict {
                 true,
                 false,
                 Some(
-                    "Sync Lock committee quorum verified as observation. Automatic goods release requires backend durable purchase binding (Z01 fail-closed)."
+                    "Sync Lock receipt verified as observation. Automatic goods release requires backend durable purchase binding (Z01 fail-closed)."
                         .to_string(),
                 ),
             ),
@@ -211,85 +206,29 @@ impl CheckoutReleaseVerdict {
     }
 }
 
-/// Observed committee state for one Sync Lock slot read.
+/// Observed Sync Lock server state for one slot read (`N = 1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObservedSlotState<'a> {
-    /// A 701-byte `LockEntry` returned by a committee server.
+    /// A 701-byte `LockEntry` returned by the voucher's Sync Lock server.
     Entry(&'a LockEntry),
-    /// A matching 701-byte `LockEntry` confirmed uniformly across `responded_matching` of
-    /// `total_servers` active committee members (used to prove N-of-N finality for restored splits).
-    ConfirmedEntry {
-        entry: &'a LockEntry,
-        responded_matching: usize,
-        total_servers: usize,
-        threshold: u16,
-    },
     // DESIGN INTENT (not a vulnerability): Core performs zero network I/O (DESIGN_INTENT_TRIAGE #6) and static
-    // PHP hosting cannot sign HTTP 404s; the trusted in-process host supplies observed 404 counts while Core
-    // validates committee quorum-intersection geometry against the verified AnchorManifest.
-    /// Committee 404 responses observed with explicit coverage metadata.
-    ConfirmedEmpty {
-        responded_404: usize,
-        total_servers: usize,
-        threshold: u16,
-    },
-}
-
-impl ObservedSlotState<'_> {
-    /// Verifies that 404 coverage reaches the quorum-intersection threshold (`N - Q + 1`)
-    /// so no Q-quorum spend could exist on unreachable servers.
-    pub fn verify_quorum_404_coverage(
-        responded_404: usize,
-        total_servers: usize,
-        threshold: u16,
-    ) -> Result<(), String> {
-        if total_servers == 0 || threshold == 0 || (threshold as usize) > total_servers {
-            return Err(format!(
-                "invalid committee geometry (total_servers={total_servers}, threshold={threshold})"
-            ));
-        }
-        let required_404 = total_servers - (threshold as usize) + 1;
-        if responded_404 < required_404 {
-            return Err(format!(
-                "insufficient 404 coverage: {responded_404}/{total_servers} responded (need >= {required_404} for Q={threshold})"
-            ));
-        }
-        Ok(())
-    }
-
-    /// Verifies strict N-of-N 404 coverage across the entire committee (`responded_404 == total_servers`).
-    /// Required when unlocking unverified restored/rollback vouchers so no single unreachable server
-    /// could hide an already-executed L2 LockEntry.
-    pub fn verify_full_committee_404_coverage(
-        responded_404: usize,
-        total_servers: usize,
-        threshold: u16,
-    ) -> Result<(), String> {
-        if total_servers == 0 || threshold == 0 || (threshold as usize) > total_servers {
-            return Err(format!(
-                "invalid committee geometry (total_servers={total_servers}, threshold={threshold})"
-            ));
-        }
-        if responded_404 != total_servers {
-            return Err(format!(
-                "incomplete 404 coverage for restore reconciliation: {responded_404}/{total_servers} responded (need all {total_servers})"
-            ));
-        }
-        Ok(())
-    }
+    // PHP hosting cannot sign HTTP 404s; the trusted in-process host supplies the observed 404 from the
+    // voucher's single pinned Sync Lock server.
+    /// The pinned Sync Lock server returned HTTP 404 (no entry written at this slot).
+    ConfirmedEmpty,
 }
 
 /// Outcome of reconciling an individual voucher output against stored 701-byte Sync Lock entries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::large_enum_variant)]
 pub enum VoucherReconciliationResult {
-    /// Quorum-covering 404 responses confirmed no child lock exists on the committee. Output is safe to use.
+    /// HTTP 404 from the pinned Sync Lock server confirmed no child lock exists. Output is safe to use.
     UnspentSafe,
-    /// A valid competing/successor 701-byte `LockEntry` exists on the committee; voucher marked `Archived`.
+    /// A valid competing/successor 701-byte `LockEntry` exists on the Sync Lock server; voucher marked `Archived`.
     AlreadySpent { successor_t_id: String },
     /// A conflicting spend was verified and quarantined.
     ConflictDetected { conflicting_entry: LockEntry },
-    /// Committee coverage was insufficient or ambiguous; keep spend locks active.
+    /// Server response was missing or ambiguous; keep spend locks active.
     Inconclusive { reason: String },
 }
 
@@ -313,8 +252,8 @@ pub struct ReceiveGreenCheckout<'a> {
 /// Verified Layer-2 Sync Lock evidence supplied to an atomic bundle receive commit.
 #[derive(Debug, Default)]
 pub struct ReceiveL2Evidence<'a> {
-    pub quorum_certificates: &'a [(String, Vec<QuorumCertificate>)],
-    /// Verified competing `LockEntry` items paired with the corresponding committee's `pow_base_bits`.
+    pub lock_receipts: &'a [(String, Vec<LockReceipt>)],
+    /// Verified competing `LockEntry` items paired with the corresponding server's `pow_base_bits`.
     pub competing_entries: &'a [(LockEntry, u32)],
     /// Outgoing slot `k+1` observations for pre-epoch incoming vouchers, keyed by `local_instance_id`.
     pub outgoing_slot_states: &'a [(String, ObservedSlotState<'a>)],

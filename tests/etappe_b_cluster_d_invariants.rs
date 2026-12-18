@@ -98,6 +98,7 @@ fn d_09_detached_signature_5s_ahead_creator_clock_clamps_and_avoids_broken_cache
         .create_detached_signature_response_bundle_with_tickets(
             &draft,
             "guarantor",
+            &REGULAR_TEST_STANDARD_TOML,
             None,
             None,
             Vec::new(),
@@ -153,6 +154,7 @@ fn d_09_detached_signature_5s_ahead_creator_clock_clamps_and_avoids_broken_cache
         .create_detached_signature_response_bundle_with_tickets(
             &draft,
             "guarantor",
+            &REGULAR_TEST_STANDARD_TOML,
             None,
             None,
             Vec::new(),
@@ -226,6 +228,7 @@ fn d_09b_reusable_sig_valid_bounds_reached_with_nonempty_tickets() {
         .create_detached_signature_response_bundle_with_tickets(
             &draft,
             "guarantor",
+            &REGULAR_TEST_STANDARD_TOML,
             None,
             None,
             vec![ticket.clone()],
@@ -240,6 +243,7 @@ fn d_09b_reusable_sig_valid_bounds_reached_with_nonempty_tickets() {
         .create_detached_signature_response_bundle_with_tickets(
             &draft,
             "guarantor",
+            &REGULAR_TEST_STANDARD_TOML,
             None,
             None,
             vec![ticket],
@@ -281,7 +285,7 @@ fn d_15_expired_draft_rejected_and_public_l1_attach_enforces_creation_dup_creato
                 unit: std_def.immutable.blueprint.unit.clone(),
                 ..Default::default()
             },
-            validity_duration: Some("P1Y".into()),
+            validity_duration: Some("P3Y".into()),
             non_redeemable_test_voucher: true,
             ..Default::default()
         },
@@ -373,6 +377,7 @@ fn d_15_expired_draft_rejected_and_public_l1_attach_enforces_creation_dup_creato
         .create_detached_signature_response(
             &ACTORS.guarantor1.identity,
             &voucher,
+            std_def,
             valid_sig1,
             None,
             ContainerConfig::Cleartext,
@@ -389,6 +394,7 @@ fn d_15_expired_draft_rejected_and_public_l1_attach_enforces_creation_dup_creato
         .create_detached_signature_response(
             &ACTORS.guarantor1.identity,
             &voucher,
+            std_def,
             valid_sig1_dup,
             None,
             ContainerConfig::Cleartext,
@@ -422,7 +428,7 @@ fn d_15b_expired_draft_rejected_in_signing_request_and_response() {
                 unit: std_def.immutable.blueprint.unit.clone(),
                 ..Default::default()
             },
-            validity_duration: Some("P1Y".into()),
+            validity_duration: Some("P3Y".into()),
             non_redeemable_test_voucher: true,
             ..Default::default()
         },
@@ -458,7 +464,7 @@ fn d_15b_expired_draft_rejected_in_signing_request_and_response() {
     );
 
     // Advance clock past expiry: both signing request & detached response must fail.
-    set_mock_time(Some("2028-07-01T00:00:00Z".to_string()));
+    set_mock_time(Some("2030-07-01T00:00:00Z".to_string()));
     let err_req = alice_w
         .create_signing_request(
             &ACTORS.alice.identity,
@@ -475,6 +481,7 @@ fn d_15b_expired_draft_rejected_in_signing_request_and_response() {
         .create_detached_signature_response(
             &ACTORS.guarantor1.identity,
             &voucher,
+            std_def,
             create_guarantor_signature_data(&ACTORS.guarantor1.identity, "2", &voucher.voucher_id),
             None,
             ContainerConfig::Cleartext,
@@ -545,6 +552,7 @@ fn d_07_unspent_single_init_active_draft_allows_signature_removal_and_delete() {
             .create_detached_signature_response_bundle_with_tickets(
                 &draft,
                 "guarantor",
+                &stds[&draft.voucher_standard.uuid],
                 None,
                 Some(PublicProfile {
                     gender: Some(gender.to_string()),
@@ -642,7 +650,7 @@ fn d_06_mixed_standards_rejected_in_coin_selection_and_multi_transfer() {
                 unit: alt_std.immutable.blueprint.unit.clone(),
                 ..Default::default()
             },
-            validity_duration: Some("P1Y".into()),
+            validity_duration: Some("P3Y".into()),
             non_redeemable_test_voucher: true,
             ..Default::default()
         },
@@ -701,6 +709,7 @@ fn d_06_mixed_standards_rejected_in_coin_selection_and_multi_transfer() {
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -743,6 +752,7 @@ fn d_06_mixed_standards_rejected_in_coin_selection_and_multi_transfer() {
                     use_privacy_mode: Some(false),
                     wot_sync_json: None,
                     contact_card_json: None,
+                    allow_known_offender_recipient: false,
                 },
                 None,
             )
@@ -828,6 +838,7 @@ fn d_13_standard_allowed_t_types_validated_and_spendability_excludes_own_spent_t
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )

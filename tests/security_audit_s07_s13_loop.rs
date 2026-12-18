@@ -34,11 +34,8 @@ fn s07_f1_corrupt_seal_fails_closed_on_login() {
 
     let res = svc.login(&prof.folder_name, PW, false, "test-id".to_string());
     assert!(
-        matches!(
-            res,
-            Err(Error::Crypto(ref msg)) if msg.contains("Data is corrupted or has an invalid format")
-        ),
-        "corrupt seal.enc must fail closed on login with wrapped format error, got: {res:?}"
+        matches!(res, Err(Error::Storage(StorageError::InvalidFormat(_)))),
+        "corrupt seal.enc must fail closed on login with typed format error, got: {res:?}"
     );
 }
 
@@ -126,7 +123,7 @@ fn s08_f5_hop_plaintext_to_bytes_enforces_invariants() {
     let mut pt = HopPlaintextPayload {
         is_genesis: false,
         non_redeemable_test_voucher: false,
-        l2_voucher_id: [1u8; 32],
+        voucher_hop_binding: [1u8; 32],
         commitment_c: [0u8; 32],
         trap_p: [2u8; 32],
         sigma_c: [2u8; 32],
@@ -134,7 +131,6 @@ fn s08_f5_hop_plaintext_to_bytes_enforces_invariants() {
         sigma_z_h: [2u8; 32],
         privacy_guard_hash: None,
         encrypted_timestamp: 1,
-        created_at_ms: 2,
         deletable_at_ms: None,
         layer2_signature: [3u8; 64],
     };
@@ -193,7 +189,7 @@ fn s08_f5_hop_plaintext_to_bytes_enforces_invariants() {
     let genesis_pt = HopPlaintextPayload {
         is_genesis: true,
         non_redeemable_test_voucher: false,
-        l2_voucher_id: pt.l2_voucher_id,
+        voucher_hop_binding: pt.voucher_hop_binding,
         commitment_c: [0u8; 32],
         trap_p: [0u8; 32],
         sigma_c: [0u8; 32],
@@ -201,7 +197,6 @@ fn s08_f5_hop_plaintext_to_bytes_enforces_invariants() {
         sigma_z_h: [0u8; 32],
         privacy_guard_hash: None,
         encrypted_timestamp: pt.encrypted_timestamp,
-        created_at_ms: pt.created_at_ms,
         deletable_at_ms: Some(1000),
         layer2_signature: pt.layer2_signature,
     };
@@ -343,7 +338,7 @@ mod s07_s13_open_points_regressions {
     use human_money_core::services::l2_gateway::sign_root_mig_auth;
     use human_money_core::test_utils::{REGULAR_TEST_STANDARD, setup_service_with_profile};
     use human_money_core::wallet::types::{MultiTransferRequest, SourceTransfer};
-    use humoco_proto::{AnchorAuthority, NominatedBy, derive_bucket, derive_slot, encode_quarter};
+    use humoco_proto::{derive_bucket, derive_slot, encode_quarter};
     use std::collections::HashMap;
     use std::fs::File;
     use std::path::Path;
@@ -527,6 +522,7 @@ mod s07_s13_open_points_regressions {
                     use_privacy_mode: Some(false),
                     wot_sync_json: None,
                     contact_card_json: None,
+                    allow_known_offender_recipient: false,
                 },
                 &standards,
                 None,
@@ -563,6 +559,7 @@ mod s07_s13_open_points_regressions {
                     use_privacy_mode: Some(false),
                     wot_sync_json: None,
                     contact_card_json: None,
+                    allow_known_offender_recipient: false,
                 },
                 &standards,
                 None,
@@ -609,6 +606,7 @@ mod s07_s13_open_points_regressions {
                     use_privacy_mode: Some(false),
                     wot_sync_json: None,
                     contact_card_json: None,
+                    allow_known_offender_recipient: false,
                 },
                 &standards,
                 None,
@@ -664,46 +662,23 @@ mod s07_s13_open_points_regressions {
             SigningKey::from_bytes(&[63; 32]),
         ];
         let cmig = SigningKey::from_bytes(&[64; 32]);
-        let gmig = SigningKey::from_bytes(&[65; 32]);
+        let _gmig = SigningKey::from_bytes(&[65; 32]);
 
         let layer2_anchor = if with_anchor {
             let retain_q = encode_quarter(2035, 4).unwrap();
             let manifest = AnchorManifest {
-                revision: 1,
-                threshold: 2,
-                servers: vec![
-                    human_money_core::test_utils::signed_server_entry(
-                        "https://s1.example/sync.php",
-                        "https://s1.example/locks",
-                        &keys[0],
-                        keys[0].verifying_key().to_bytes(),
-                        NominatedBy::Creator,
-                    ),
-                    human_money_core::test_utils::signed_server_entry(
-                        "https://s2.example/sync.php",
-                        "https://s2.example/locks",
-                        &keys[1],
-                        keys[1].verifying_key().to_bytes(),
-                        NominatedBy::Cosigner(0),
-                    ),
-                    human_money_core::test_utils::signed_server_entry(
-                        "https://s3.example/sync.php",
-                        "https://s3.example/locks",
-                        &keys[2],
-                        keys[2].verifying_key().to_bytes(),
-                        NominatedBy::Cosigner(0),
-                    ),
-                ],
-                authority: AnchorAuthority {
-                    creator_mig_pub: cmig.verifying_key().to_bytes(),
-                    cosigner_mig_pubs: vec![gmig.verifying_key().to_bytes()],
-                },
-                migration_chain: vec![],
+                server: human_money_core::test_utils::signed_server_entry(
+                    "https://s1.example/sync.php",
+                    "https://s1.example/locks",
+                    &keys[0],
+                    keys[0].verifying_key().to_bytes(),
+                ),
+                creator_root_pub: cmig.verifying_key().to_bytes(),
                 issued_at_ms: 1_760_000_000_000,
                 retain_until_quarter: retain_q,
             };
-            let anchor_id = manifest.rev1_anchor_id().unwrap();
-            let tickets: Vec<GenesisTicket> = keys
+            let anchor_id = manifest.anchor_id().unwrap();
+            let tickets: Vec<GenesisTicket> = keys[..1]
                 .iter()
                 .map(|sk| {
                     let mut t = GenesisTicket {
@@ -793,6 +768,7 @@ mod s07_s13_open_points_regressions {
                     use_privacy_mode: Some(false),
                     wot_sync_json: None,
                     contact_card_json: None,
+                    allow_known_offender_recipient: false,
                 },
                 &standards,
                 None,
@@ -885,7 +861,6 @@ mod s07_s13_open_points_regressions {
                     child_lock: entry.child_lock,
                     entry_hash,
                     retain_until_quarter: ctx.manifest.retain_until_quarter,
-                    manifest_revision: ctx.manifest.revision,
                     write_seq: 1,
                     bucket_head: [0x33; 32],
                     recipient_nonce: ctx.recipient_nonce,
@@ -951,6 +926,7 @@ mod s07_s13_open_points_regressions {
                     use_privacy_mode: Some(false),
                     wot_sync_json: None,
                     contact_card_json: None,
+                    allow_known_offender_recipient: false,
                 },
                 &fx.standards,
                 None,
@@ -982,6 +958,7 @@ mod s07_s13_open_points_regressions {
                     use_privacy_mode: Some(false),
                     wot_sync_json: None,
                     contact_card_json: None,
+                    allow_known_offender_recipient: false,
                 },
                 &fx.standards,
                 None,
@@ -1088,14 +1065,15 @@ mod s07_s13_open_points_regressions {
                     anchor_id: [1u8; 32],
                     entries: vec![],
                     manifest: AnchorManifest {
-                        revision: 1,
-                        threshold: 1,
-                        servers: vec![],
-                        authority: AnchorAuthority {
-                            creator_mig_pub: [0u8; 32],
-                            cosigner_mig_pubs: vec![],
+                        server: human_money_core::humoco_proto::ServerEntry {
+                            admin_pub: [0u8; 32],
+                            lock_pub: [0u8; 32],
+                            write_url: "https://dummy.invalid/sync.php".into(),
+                            read_url: "https://dummy.invalid/locks".into(),
+                            locator_issued_at: 0,
+                            locator_sig: [0u8; 64],
                         },
-                        migration_chain: vec![],
+                        creator_root_pub: [0u8; 32],
                         issued_at_ms: 0,
                         retain_until_quarter: 0,
                     },
@@ -1150,6 +1128,8 @@ mod s07_s13_open_points_regressions {
             let (wallet, _) = svc2.get_unlocked_mut_for_test();
             let mk_entry = |id: &str| ProofStoreEntry {
                 proof: ProofOfDoubleSpend {
+                    schema_version:
+                        human_money_core::models::conflict::CURRENT_PROOF_SCHEMA_VERSION,
                     proof_id: id.into(),
                     offender_id: ACTORS.bob.user_id.clone(),
                     fork_point_prev_hash: "fp".into(),

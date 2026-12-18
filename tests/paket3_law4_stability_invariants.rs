@@ -23,8 +23,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use human_money_core::app_service::AppService;
 use human_money_core::error::{Error, ValidationError};
 use human_money_core::humoco_proto::{
-    AnchorAuthority, AnchorManifest, GenesisTicket, NominatedBy, ServerEntry, encode_quarter,
-    format_lock_delegate_message,
+    AnchorManifest, GenesisTicket, ServerEntry, encode_quarter, format_lock_delegate_message,
 };
 use human_money_core::models::backup::{BackupProtection, BackupRestoreCredentials};
 use human_money_core::models::profile::PublicProfile;
@@ -60,7 +59,7 @@ impl Drop for MockTimeGuard {
     }
 }
 
-fn signed_server(sk: &SigningKey, url: &str, nominated_by: NominatedBy) -> ServerEntry {
+fn signed_server(sk: &SigningKey, url: &str) -> ServerEntry {
     let pub_bytes = sk.verifying_key().to_bytes();
     let write_url = format!("{url}/sync.php");
     let read_url = format!("{url}/d");
@@ -75,7 +74,6 @@ fn signed_server(sk: &SigningKey, url: &str, nominated_by: NominatedBy) -> Serve
         lock_pub: pub_bytes,
         locator_issued_at: issued_at,
         locator_sig: sig,
-        nominated_by,
     }
 }
 
@@ -109,58 +107,41 @@ fn setup_active_guarantor_fixture() -> GuarantorFixture {
     let stds = HashMap::from([(std_def.immutable.identity.uuid.clone(), std_toml.clone())]);
     let alice_id = alice.with_wallet(|w| w.get_user_id().to_string()).unwrap();
 
-    let srv_creator = SigningKey::from_bytes(&[91u8; 32]);
+    let _srv_creator = SigningKey::from_bytes(&[91u8; 32]);
     let srv_g1 = SigningKey::from_bytes(&[92u8; 32]);
     let anchor_nonce = [93u8; 32];
     let creator_mig_pub = alice
         .with_wallet_and_identity(|_, id| {
-            human_money_core::services::l2_gateway::derive_anchor_mig_signing_key(id, &anchor_nonce)
-                .unwrap()
-                .verifying_key()
-                .to_bytes()
+            human_money_core::services::l2_gateway::derive_anchor_root_signing_key(
+                id,
+                &anchor_nonce,
+            )
+            .unwrap()
+            .verifying_key()
+            .to_bytes()
         })
         .unwrap();
-    let g1_mig_pub = g1
+    let _g1_mig_pub = g1
         .with_wallet_and_identity(|_, id| {
-            human_money_core::services::l2_gateway::derive_anchor_mig_signing_key(id, &anchor_nonce)
-                .unwrap()
-                .verifying_key()
-                .to_bytes()
+            human_money_core::services::l2_gateway::derive_anchor_root_signing_key(
+                id,
+                &anchor_nonce,
+            )
+            .unwrap()
+            .verifying_key()
+            .to_bytes()
         })
         .unwrap();
     let manifest = AnchorManifest {
-        revision: 1,
-        threshold: 2,
-        servers: vec![
-            signed_server(&srv_creator, "https://creator.l4", NominatedBy::Creator),
-            signed_server(&srv_g1, "https://g1.l4", NominatedBy::Cosigner(0)),
-        ],
-        authority: AnchorAuthority {
-            creator_mig_pub,
-            cosigner_mig_pubs: vec![g1_mig_pub],
-        },
-        migration_chain: vec![],
+        server: signed_server(&srv_g1, "https://g1.l4"),
+        creator_root_pub: creator_mig_pub,
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: encode_quarter(2035, 4).unwrap(),
     };
-    let aid = manifest.rev1_anchor_id().unwrap();
-    let mut ticket_creator = GenesisTicket {
-        anchor_id: aid,
-        retain_until_quarter: manifest.retain_until_quarter,
-        issued_at: 1_760_000_000,
-        lock_pub: srv_creator.verifying_key().to_bytes(),
-        sig: [0u8; 64],
-        bound_root_slot: None,
-    };
-    ticket_creator.sig = srv_creator.sign(&ticket_creator.digest()).to_bytes();
+    let aid = manifest.anchor_id().unwrap();
 
     alice
-        .register_l2_anchor_template_with_nonce(
-            manifest,
-            vec![ticket_creator],
-            Some(&anchor_nonce),
-            Some(pw),
-        )
+        .register_l2_anchor_template_with_nonce(manifest, vec![], Some(&anchor_nonce), Some(pw))
         .unwrap();
 
     let v = alice
@@ -200,6 +181,7 @@ fn setup_active_guarantor_fixture() -> GuarantorFixture {
         .create_detached_signature_response_bundle(
             &v,
             "guarantor",
+            &std_toml,
             None,
             None,
             ContainerConfig::TargetDid(alice_id.clone(), PrivacyMode::TrialDecryption),
@@ -551,6 +533,7 @@ fn law4_08_detached_signature_rejects_future_and_post_expiry_timestamps() {
         .create_detached_signature_response_bundle(
             &v,
             "guarantor",
+            &std_toml,
             None,
             None,
             ContainerConfig::TargetDid(alice_id.clone(), PrivacyMode::TrialDecryption),
@@ -576,6 +559,7 @@ fn law4_08_detached_signature_rejects_future_and_post_expiry_timestamps() {
         .create_detached_signature_response_bundle(
             &v,
             "guarantor",
+            &std_toml,
             None,
             None,
             ContainerConfig::TargetDid(alice_id.clone(), PrivacyMode::TrialDecryption),
@@ -624,6 +608,7 @@ fn law4_08_detached_signature_rejects_future_and_post_expiry_timestamps() {
         .create_detached_signature_response_bundle(
             &v,
             "guarantor",
+            &std_toml,
             None,
             None,
             ContainerConfig::TargetDid(alice_id, PrivacyMode::TrialDecryption),
@@ -659,6 +644,7 @@ fn law4_08_background_policy_rejects_new_signature_on_active_while_manual_import
         .create_detached_signature_response_bundle(
             &active_v,
             "guarantor",
+            &fx.stds[&active_v.voucher_standard.uuid],
             None,
             None,
             ContainerConfig::TargetDid(fx.alice_id.clone(), PrivacyMode::TrialDecryption),
@@ -762,7 +748,7 @@ fn law4_08_background_policy_allows_late_genesis_ticket_for_already_attached_sig
         })
         .unwrap();
     assert_eq!(
-        ticket_count, 2,
+        ticket_count, 1,
         "late GenesisTicket from G1 must be persisted"
     );
 }
@@ -1204,8 +1190,11 @@ fn law4_17_password_change_and_reset_cryptographically_invalidate_quick_pin() {
             "restored .secondary_auth.json must fail cryptographically after change_password",
         );
     assert!(
-        matches!(err_change, Error::Crypto(_)),
-        "expected Error::Crypto after change_password, got: {err_change:?}"
+        matches!(
+            err_change,
+            Error::Storage(human_money_core::StorageError::AuthenticationFailed)
+        ),
+        "expected StorageError::AuthenticationFailed after change_password, got: {err_change:?}"
     );
 
     // 2. Re-enable Quick-PIN under `pw2`, steal new file, then run `reset_local_password_with_mnemonic`.
@@ -1235,8 +1224,11 @@ fn law4_17_password_change_and_reset_cryptographically_invalidate_quick_pin() {
             "restored .secondary_auth.json must fail cryptographically after reset_password",
         );
     assert!(
-        matches!(err_reset, Error::Crypto(_)),
-        "expected Error::Crypto after reset_password, got: {err_reset:?}"
+        matches!(
+            err_reset,
+            Error::Storage(human_money_core::StorageError::AuthenticationFailed)
+        ),
+        "expected StorageError::AuthenticationFailed after reset_password, got: {err_reset:?}"
     );
 }
 

@@ -28,7 +28,6 @@ use human_money_core::archive::file_archive::FileVoucherArchive;
 use human_money_core::models::voucher::{Transaction, Voucher};
 use human_money_core::test_utils::setup_voucher_with_one_tx;
 use std::fs;
-use std::path::Path;
 use tempfile::tempdir;
 
 /// Raw-key mode avoids the per-record PBKDF2 cost; a non-zero key satisfies
@@ -56,13 +55,6 @@ fn successor_state(voucher: &Voucher, new_t_id: &str, recipient_id: &str) -> Vou
         ..Default::default()
     });
     next
-}
-
-/// Builds the on-disk record path `<archive>/<voucher_id>/<t_id>.json`.
-fn record_path(archive_root: &Path, voucher_id: &str, last_t_id: &str) -> std::path::PathBuf {
-    archive_root
-        .join(voucher_id)
-        .join(format!("{}.json", last_t_id))
 }
 
 // =============================================================================
@@ -144,8 +136,8 @@ fn wh4_05_001_record_substitution_within_directory_must_be_detected() {
         .archive_voucher(&state3, &alice.user_id, standard)
         .expect("archiving t3 must succeed");
 
-    let newest_record = record_path(dir_attack.path(), &vid, &t3_id);
-    let older_record = record_path(dir_attack.path(), &vid, &t2_id);
+    let newest_record = archive.test_obfuscated_record_path(&vid, &t3_id);
+    let older_record = archive.test_obfuscated_record_path(&vid, &t2_id);
     assert!(newest_record.exists(), "test setup: t3 record missing");
     assert!(older_record.exists(), "test setup: t2 record missing");
 
@@ -288,7 +280,7 @@ fn wh4_05_002a_manifest_sync_must_refuse_diverged_disk_state() {
         .archive_voucher(&state2, &alice.user_id, standard)
         .expect("archiving t2 must succeed");
 
-    let voucher_dir = dir.path().join(&vid);
+    let voucher_dir = archive.test_obfuscated_voucher_dir(&vid);
     let baseline = archive
         .get_archived_voucher(&vid)
         .expect("baseline read must succeed while intact");
@@ -298,11 +290,12 @@ fn wh4_05_002a_manifest_sync_must_refuse_diverged_disk_state() {
         "test setup: intact archive must serve the newest state"
     );
 
-    // 2. ATTACK: delete the newest record AND inject a junk `.json` file.
+    // 2. ATTACK: delete the newest record AND inject a junk `.enc` file.
     //    On-disk set {t1, junk} vs manifest {t1, t2}: equal size, not a subset
     //    — the shrinkage-only guard does not fire.
-    fs::remove_file(record_path(dir.path(), &vid, &t2_id)).expect("attacker deletion must succeed");
-    fs::write(voucher_dir.join("wh4-junk.json"), b"{}").expect("attacker injection must succeed");
+    fs::remove_file(archive.test_obfuscated_record_path(&vid, &t2_id))
+        .expect("attacker deletion must succeed");
+    fs::write(voucher_dir.join("wh4-junk.enc"), b"{}").expect("attacker injection must succeed");
 
     // 3. LEGITIMATE WRITE: the victim archives the next genuine state.
     let write_result = archive.archive_voucher(&state3, &alice.user_id, standard);
@@ -385,12 +378,12 @@ fn wh4_05_002b_missing_manifest_must_not_bootstrap_over_deleted_records() {
         .archive_voucher(&state2, &alice.user_id, standard)
         .expect("archiving t2 must succeed");
 
-    let voucher_dir = dir.path().join(&vid);
+    let voucher_dir = archive.test_obfuscated_voucher_dir(&vid);
 
     // 2. ATTACK: destroy the bookkeeping together with a genuine record.
     fs::remove_file(voucher_dir.join("archive_manifest.sealed"))
         .expect("attacker manifest deletion must succeed");
-    fs::remove_file(record_path(dir.path(), &vid, &t2_id))
+    fs::remove_file(archive.test_obfuscated_record_path(&vid, &t2_id))
         .expect("attacker record deletion must succeed");
 
     // 3. LEGITIMATE WRITE: must NOT silently bootstrap the bookkeeping over

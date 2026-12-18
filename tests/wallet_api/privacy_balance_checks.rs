@@ -70,6 +70,7 @@ fn send_stealth_step(
         use_privacy_mode: Some(true),
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
     let CreateBundleResult { bundle_bytes, .. } = sender
         .execute_multi_transfer_and_bundle(sender_id, standards_map, req, None)

@@ -16,38 +16,25 @@ impl Wallet {
     /// Single canonical wallet gatekeeper for external `AnchorManifest` admission enforcing:
     /// (a) `verify_anchor_id` on both cached and incoming manifests,
     /// (b) `verify_incoming_manifest_not_future` on `incoming` (via `validate_external_manifest`),
-    /// (c) `AnchorManifest::merge_verified_pair` against `self.profile.l2_anchor_manifests`
-    ///     (plus optional `reject_stale_incoming` revision monotonicity check),
+    /// (c) `AnchorManifest::merge_verified_locators` against `self.profile.l2_anchor_manifests`,
     /// (d) `verify_voucher_l2_retention_coverage` on the resolved manifest when `voucher` is `Some`.
     pub(crate) fn admit_external_manifest(
         &self,
         anchor_id: &[u8; 32],
         incoming: Option<&AnchorManifest>,
         voucher: Option<&Voucher>,
-        reject_stale_incoming: bool,
+        _reject_stale_incoming: bool,
     ) -> Result<Option<AnchorManifest>, Error> {
         let anchor_hex = hex::encode(anchor_id);
         let cached = self.profile.l2_anchor_manifests.get(&anchor_hex);
         if let Some(c) = cached {
-            c.verify_anchor_id(anchor_id).map_err(|e| {
-                invalid(&format!(
-                    "invalid cached AnchorManifest migration chain in wallet: {e}"
-                ))
-            })?;
+            c.verify_anchor_id(anchor_id)
+                .map_err(|e| invalid(&format!("invalid cached AnchorManifest in wallet: {e}")))?;
         }
         if let Some(inc) = incoming {
             l2_gateway::validate_external_manifest(anchor_id, inc, None)?;
         }
-        if reject_stale_incoming
-            && let (Some(c), Some(inc)) = (cached, incoming)
-            && inc.revision < c.revision
-        {
-            return Err(invalid(&format!(
-                "stale AnchorManifest revision {} rejected (wallet already knows revision {})",
-                inc.revision, c.revision
-            )));
-        }
-        let resolved = AnchorManifest::merge_verified_pair(anchor_id, cached, incoming)
+        let resolved = AnchorManifest::merge_verified_locators(anchor_id, cached, incoming)
             .map_err(|e| invalid(&format!("Conflicting AnchorManifest for {anchor_hex}: {e}")))?;
         if let (Some(v), Some(manifest)) = (voucher, resolved.as_ref()) {
             if v.layer2_anchor != Some(*anchor_id) {
@@ -78,8 +65,11 @@ impl Wallet {
         self.admit_external_manifest(&anchor_id, incoming, Some(voucher), reject_stale_incoming)
     }
 
-    /// Rejects operations on vouchers blocked by an unresolved or conflicted durable Sync Lock intent,
-    /// including split change branches created before their parent intent reached target-slot quorum.
+    /// Rejects operations on vouchers blocked by an unresolved/conflicted durable Sync Lock intent.
+    ///
+    /// Split change created for an offline-pending parent intent remains spendable in dead zones
+    /// (`B4`) and is blocked only when the parent intent or parent voucher shows a conflict or
+    /// suspicious state.
     pub fn assert_no_blocking_l2_intent(&self, local_instance_id: &str) -> Result<(), Error> {
         if let Some(intent) = self.profile.l2_send_intents.get(local_instance_id)
             && (intent.terminal_resolution.is_none()
@@ -91,17 +81,49 @@ impl Wallet {
             return Err(invalid("Output has an unresolved durable L2 send intent"));
         }
         if self.profile.l2_send_intents.values().any(|intent| {
-            intent.created_change_local_id.as_deref() == Some(local_instance_id)
-                && (matches!(
-                    intent.terminal_resolution,
-                    Some(crate::models::l2_intent::IntentTerminalResolution::Conflicted { .. })
-                ) || (intent.terminal_resolution.is_none() && !intent.has_target_slot_quorum()))
+            if intent.created_change_local_id.as_deref() != Some(local_instance_id) {
+                return false;
+            }
+            if matches!(
+                intent.terminal_resolution,
+                Some(crate::models::l2_intent::IntentTerminalResolution::Conflicted { .. })
+            ) {
+                return true;
+            }
+            if intent.terminal_resolution.is_none() {
+                if !intent.mismatched_first_write_receipts.is_empty()
+                    || !intent.conflict_seen_receipts.is_empty()
+                {
+                    return true;
+                }
+                if let Some(inst) = self
+                    .voucher_store
+                    .vouchers
+                    .get(&intent.local_instance_id)
+                    .or_else(|| self.voucher_store.vouchers.get(local_instance_id))
+                {
+                    return matches!(
+                        inst.status,
+                        crate::wallet::instance::VoucherStatus::Quarantined { .. }
+                    ) || self.assert_no_upstream_conflict(&inst.voucher).is_err();
+                }
+            }
+            false
         }) {
             return Err(invalid(
-                "Split change voucher is blocked by unresolved or conflicted parent intent",
+                "Split change voucher is blocked by conflicted or suspicious parent intent",
             ));
         }
         Ok(())
+    }
+
+    /// Returns `true` when `local_instance_id` is split change whose parent L2 send intent is
+    /// still waiting for online server confirmation (`B4` UI hint).
+    pub fn has_pending_parent_l2_intent(&self, local_instance_id: &str) -> bool {
+        self.profile.l2_send_intents.values().any(|intent| {
+            intent.created_change_local_id.as_deref() == Some(local_instance_id)
+                && intent.terminal_resolution.is_none()
+        })
     }
 
     /// Rejects interactions with identities flagged as `KnownOffender` in the local proof store.
@@ -171,7 +193,7 @@ impl Wallet {
             pow_base_bits,
         )?;
         let transaction_bytes = serde_json::to_vec(transaction)?;
-        if entries.len() > crate::services::bundle_processor::MAX_QUORUM_CERTIFICATES_PER_VOUCHER
+        if entries.len() > crate::services::bundle_processor::MAX_LOCK_RECEIPTS_PER_VOUCHER
             || transaction_bytes.len() > 131_072
         {
             return Err(invalid("pending intent byte budget exhausted"));
@@ -411,28 +433,28 @@ impl Wallet {
         (frontier_slots, non_archived_slots)
     }
 
-    /// Prunes stored `QuorumCertificate`s down to `cap` oldest-first while ensuring active
+    /// Prunes stored `LockReceipt`s down to `cap` oldest-first while ensuring active
     /// `frontier_slots` strictly outrank superseded incoming intermediate hops:
     /// 1) archived and not incoming, 2) non-frontier and not incoming,
     /// 3) non-frontier (even if incoming, e.g. superseded ancestor hops),
     /// 4) remaining entries not in `incoming_keys`, 5) oldest tail overflow.
-    fn prune_qcs_to_cap(
-        qcs: &mut Vec<humoco_proto::QuorumCertificate>,
+    fn prune_receipts_to_cap(
+        receipts: &mut Vec<humoco_proto::LockReceipt>,
         incoming_keys: &std::collections::HashSet<([u8; 32], [u8; 32])>,
         frontier_slots: &std::collections::HashSet<[u8; 32]>,
         non_archived_slots: &std::collections::HashSet<[u8; 32]>,
         cap: usize,
     ) -> bool {
-        if qcs.len() <= cap {
+        if receipts.len() <= cap {
             return false;
         }
-        let mut evict_where = |predicate: &dyn Fn(&humoco_proto::QuorumCertificate) -> bool| {
-            let mut excess = qcs.len().saturating_sub(cap);
+        let mut evict_where = |predicate: &dyn Fn(&humoco_proto::LockReceipt) -> bool| {
+            let mut excess = receipts.len().saturating_sub(cap);
             if excess == 0 {
                 return;
             }
-            qcs.retain(|qc| {
-                if excess > 0 && predicate(qc) {
+            receipts.retain(|r| {
+                if excess > 0 && predicate(r) {
                     excess -= 1;
                     false
                 } else {
@@ -441,67 +463,25 @@ impl Wallet {
             });
         };
 
-        evict_where(&|qc| {
-            !non_archived_slots.contains(&qc.slot)
-                && !incoming_keys.contains(&(qc.slot, qc.child_lock))
+        evict_where(&|r| {
+            !non_archived_slots.contains(&r.slot)
+                && !incoming_keys.contains(&(r.slot, r.child_lock))
         });
-        evict_where(&|qc| {
-            !frontier_slots.contains(&qc.slot) && !incoming_keys.contains(&(qc.slot, qc.child_lock))
+        evict_where(&|r| {
+            !frontier_slots.contains(&r.slot) && !incoming_keys.contains(&(r.slot, r.child_lock))
         });
-        evict_where(&|qc| !frontier_slots.contains(&qc.slot));
-        evict_where(&|qc| !incoming_keys.contains(&(qc.slot, qc.child_lock)));
+        evict_where(&|r| !frontier_slots.contains(&r.slot));
+        evict_where(&|r| !incoming_keys.contains(&(r.slot, r.child_lock)));
 
-        if qcs.len() > cap {
-            let overflow = qcs.len() - cap;
-            qcs.drain(..overflow);
+        if receipts.len() > cap {
+            let overflow = receipts.len() - cap;
+            receipts.drain(..overflow);
         }
         true
     }
 
-    /// Merges verified `QuorumCertificate`s for `init_t_id` and prunes superseded archived split
-    /// certificates so local profile storage stays within `MAX_QUORUM_CERTIFICATES_PER_VOUCHER`.
-    pub(crate) fn merge_and_prune_l2_qcs(
-        &mut self,
-        init_t_id: &str,
-        incoming_qcs: &[humoco_proto::QuorumCertificate],
-        manifest: &humoco_proto::AnchorManifest,
-        anchor_id: &[u8; 32],
-    ) -> Result<bool, crate::error::VoucherCoreError> {
-        let (frontier_slots, non_archived_slots) =
-            self.collect_protected_l2_qc_slots(init_t_id, anchor_id);
-        let incoming_keys: std::collections::HashSet<([u8; 32], [u8; 32])> = incoming_qcs
-            .iter()
-            .filter(|qc| {
-                qc.verify_for_historical_revision(manifest, anchor_id)
-                    .is_ok()
-            })
-            .map(|qc| (qc.slot, qc.child_lock))
-            .collect();
-        let entry = self
-            .profile
-            .l2_quorum_certificates
-            .entry(init_t_id.to_string())
-            .or_default();
-        let changed = l2_gateway::merge_existing_quorum_certificates(
-            entry,
-            incoming_qcs,
-            manifest,
-            anchor_id,
-            None,
-            usize::MAX,
-        )?;
-        let pruned = Self::prune_qcs_to_cap(
-            entry,
-            &incoming_keys,
-            &frontier_slots,
-            &non_archived_slots,
-            crate::services::bundle_processor::MAX_QUORUM_CERTIFICATES_PER_VOUCHER,
-        );
-        Ok(changed || pruned)
-    }
-
-    /// Merges verified `LockReceipt`s into `QuorumCertificate`s for `init_t_id` and prunes
-    /// superseded archived split certificates under `MAX_QUORUM_CERTIFICATES_PER_VOUCHER`.
+    /// Merges verified `LockReceipt`s for `init_t_id` and prunes superseded archived split
+    /// receipts so local profile storage stays within `MAX_LOCK_RECEIPTS_PER_VOUCHER`.
     pub(crate) fn merge_and_prune_l2_receipts(
         &mut self,
         init_t_id: &str,
@@ -514,19 +494,14 @@ impl Wallet {
             self.collect_protected_l2_qc_slots(init_t_id, anchor_id);
         let entry = self
             .profile
-            .l2_quorum_certificates
+            .l2_lock_receipts
             .entry(init_t_id.to_string())
             .or_default();
-        let before: std::collections::HashMap<([u8; 32], [u8; 32]), (u64, usize)> = entry
+        let before: std::collections::HashSet<([u8; 32], [u8; 32], [u8; 32])> = entry
             .iter()
-            .map(|qc| {
-                (
-                    (qc.slot, qc.child_lock),
-                    (qc.manifest_revision().unwrap_or(0), qc.receipts.len()),
-                )
-            })
+            .map(|r| (r.slot, r.child_lock, r.entry_hash))
             .collect();
-        let changed = l2_gateway::merge_quorum_certificates(
+        let changed = l2_gateway::merge_lock_receipts(
             entry,
             incoming_receipts,
             manifest,
@@ -536,25 +511,22 @@ impl Wallet {
         )?;
         let incoming_keys: std::collections::HashSet<([u8; 32], [u8; 32])> = entry
             .iter()
-            .filter(|qc| {
-                let state = (qc.manifest_revision().unwrap_or(0), qc.receipts.len());
-                before.get(&(qc.slot, qc.child_lock)) != Some(&state)
-            })
-            .map(|qc| (qc.slot, qc.child_lock))
+            .filter(|r| !before.contains(&(r.slot, r.child_lock, r.entry_hash)))
+            .map(|r| (r.slot, r.child_lock))
             .collect();
-        let pruned = Self::prune_qcs_to_cap(
+        let pruned = Self::prune_receipts_to_cap(
             entry,
             &incoming_keys,
             &frontier_slots,
             &non_archived_slots,
-            crate::services::bundle_processor::MAX_QUORUM_CERTIFICATES_PER_VOUCHER,
+            crate::services::bundle_processor::MAX_LOCK_RECEIPTS_PER_VOUCHER,
         );
         Ok(changed || pruned)
     }
 
-    /// Validates, caches, and propagates an `AnchorManifest` (including same-revision locator
-    /// additions) across cached manifests, incomplete checkout purchases, and unresolved L2 send
-    /// intents. Returns `Ok(true)` if any wallet state changed.
+    /// Validates, caches, and propagates an `AnchorManifest` (updating newer signed server
+    /// locators on domain relocation) across cached manifests, incomplete checkout purchases,
+    /// and unresolved L2 send intents. Returns `Ok(true)` if any wallet state changed.
     pub(crate) fn propagate_l2_anchor_manifest(
         &mut self,
         anchor_id: [u8; 32],
@@ -572,13 +544,13 @@ impl Wallet {
             changed = true;
         }
 
-        let _eff_committee = effective_manifest.committee().map_err(invalid)?;
+        let _ = 0; // Single server validated via admit_external_manifest.
 
         for purchase in self.profile.l2_checkout_purchases.values_mut() {
             if !purchase.completed {
-                for ctx in &mut purchase.contexts {
+                for ctx in purchase.contexts.iter_mut().flatten() {
                     if ctx.anchor_id == anchor_id {
-                        match AnchorManifest::merge_verified_pair(
+                        match AnchorManifest::merge_verified_locators(
                             &anchor_id,
                             Some(&ctx.manifest),
                             Some(&effective_manifest),
@@ -643,9 +615,7 @@ impl Wallet {
         Ok(changed)
     }
 
-    /// Canonical single manifest-sync helper for unresolved `L2SendIntent`s (`#12b`).
-    /// Preserves already-`Confirmed` intents' historical receipts untouched while keeping
-    /// unresolved intents' receipts (including `conflict_seen_receipts`) pruned to the active rev.
+    /// Canonical single manifest-locator sync helper for unresolved `L2SendIntent`s.
     pub(crate) fn sync_unresolved_intent_manifest(
         intent: &mut L2SendIntent,
         incoming: &AnchorManifest,
@@ -653,7 +623,7 @@ impl Wallet {
         if intent.terminal_resolution.is_some() {
             return Ok(false);
         }
-        let merged = match AnchorManifest::merge_verified_pair(
+        let merged = match AnchorManifest::merge_verified_locators(
             &intent.anchor_id,
             Some(&intent.manifest),
             Some(incoming),
@@ -670,18 +640,6 @@ impl Wallet {
         };
         if merged == intent.manifest {
             return Ok(false);
-        }
-        if merged.revision != intent.manifest.revision
-            && let Ok(eff_committee) = merged.committee()
-        {
-            let retain_fn = |r: &humoco_proto::LockReceipt| {
-                eff_committee.contains(&r.lock_pub)
-                    && r.manifest_revision == merged.revision
-                    && r.retain_until_quarter == merged.retain_until_quarter
-            };
-            intent.collected_receipts.retain(retain_fn);
-            intent.mismatched_first_write_receipts.retain(retain_fn);
-            intent.conflict_seen_receipts.retain(retain_fn);
         }
         intent.manifest = merged;
         Ok(true)

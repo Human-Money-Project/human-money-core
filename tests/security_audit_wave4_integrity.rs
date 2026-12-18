@@ -583,7 +583,7 @@ fn wh4_04_k4_committed_multi_send_must_not_silently_lose_forensics() {
     definitions.insert(standard.immutable.identity.uuid.clone(), standard.clone());
 
     let temp_dir = tempfile::tempdir().expect("tempdir failed");
-    let archive = FileVoucherArchive::new_secure(temp_dir.path(), "audit-test-pw");
+    let archive = FileVoucherArchive::with_key(temp_dir.path(), [0x42u8; 32]);
 
     // The forensic archive and the incompleteness report are keyed by the
     // domain-stable voucher_id, not by the wallet-local instance id.
@@ -601,7 +601,11 @@ fn wh4_04_k4_committed_multi_send_must_not_silently_lose_forensics() {
         .clone();
 
     // Create a regular file blocking the directory creation for voucher B, so archiving B fails
-    std::fs::write(temp_dir.path().join(&id_b_voucher_id), b"blocker").expect("write blocker file");
+    std::fs::write(
+        archive.test_obfuscated_voucher_dir(&id_b_voucher_id),
+        b"blocker",
+    )
+    .expect("write blocker file");
 
     let request = MultiTransferRequest {
         recipient_id: recipient_did,
@@ -620,6 +624,7 @@ fn wh4_04_k4_committed_multi_send_must_not_silently_lose_forensics() {
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     };
 
     let result = sender_wallet.execute_multi_transfer_and_bundle(

@@ -76,14 +76,17 @@ const MAX_REGEX_PATTERN_CHARS: usize = 128;
 /// Maximum compiled size in bytes for a regex in CEL `matches` (memory exhaustion prevention).
 const MAX_REGEX_COMPILED_SIZE_BYTES: usize = 2048;
 
+/// Maximum custom CEL rules allowed in a single voucher standard (`A11`).
+pub const MAX_CUSTOM_RULES: usize = 32;
+
 #[derive(Clone, Copy)]
-struct EvalBudget {
+pub(crate) struct EvalBudget {
     iter_remaining: usize,
     alloc_remaining: usize,
 }
 
 impl EvalBudget {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             iter_remaining: MAX_COMPREHENSION_ITERATIONS,
             alloc_remaining: MAX_CEL_TOTAL_ALLOC_BYTES,
@@ -186,6 +189,15 @@ impl DynamicPolicyEngine {
         expression: &str,
         voucher_state: &JsonValue,
     ) -> Result<bool, PolicyEngineError> {
+        let mut budget = EvalBudget::new();
+        Self::evaluate_rule_with_budget(expression, voucher_state, &mut budget)
+    }
+
+    pub(crate) fn evaluate_rule_with_budget(
+        expression: &str,
+        voucher_state: &JsonValue,
+        budget: &mut EvalBudget,
+    ) -> Result<bool, PolicyEngineError> {
         let program = Self::compile_and_validate_ast(expression)?;
 
         let env = AstEnv::Root {
@@ -194,8 +206,7 @@ impl DynamicPolicyEngine {
 
         // Evaluate the validated AST under strict recursion, memory, regex, and
         // comprehension-iteration budgets with deterministic fail-closed semantics.
-        let mut budget = EvalBudget::new();
-        let val = Self::eval_and_check_ast(program.expression(), &env, 0, &mut budget)?;
+        let val = Self::eval_and_check_ast(program.expression(), &env, 0, budget)?;
         match val.as_ref() {
             JsonValue::Bool(b) => Ok(*b),
             _ => Err(PolicyEngineError::TypeMismatch(

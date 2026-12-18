@@ -219,7 +219,7 @@ pub fn debug_open_container(
     let container: crate::models::secure_container::SecureContainer =
         serde_json::from_slice(container_bytes)?;
     let payload = container.open(Some(recipient_identity), None)?;
-    let bundle: crate::models::signature::SigningRequestBundle = serde_json::from_slice(&payload)?;
+    let bundle = crate::models::signature::SigningRequestBundle::from_json_bytes(&payload)?;
     Ok(bundle.voucher)
 }
 

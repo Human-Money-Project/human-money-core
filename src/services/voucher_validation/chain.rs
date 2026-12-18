@@ -439,6 +439,7 @@ pub fn verify_transactions(
 
     let mut valid_previous_outputs = vec![parse_canonical_decimal_amount(&init_tx.amount)?];
     let mut redeem_depth: Option<usize> = None;
+    let mut split_count: usize = 0;
 
     for (i, tx) in voucher.transactions.iter().enumerate().skip(1) {
         let prev_tx = &voucher.transactions[i - 1];
@@ -508,26 +509,36 @@ pub fn verify_transactions(
             }
         }
 
-        if i >= crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD {
-            if tx.t_type == "split" {
-                return Err(ValidationError::SplitForbiddenInConsolidationZone {
-                    depth: i,
-                    max_split_depth: crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD,
-                }
-                .into());
-            }
+        if i >= crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD
+            && tx
+                .sender_id
+                .as_deref()
+                .is_some_and(|sid| voucher.is_to_creator(sid))
+        {
             // DESIGN INTENT (not a vulnerability): Prior stealth-hop identities remain hidden (`None`)
             // to downstream verifiers (`#1b`): authenticity is enforced via per-hop SST V5 Sigma proofs
             // (`HMC_TX_AUTH_V5`), while immediate 1-hop sender identity is authenticated by the receiver
             // over the decrypted envelope/channel and logged locally for offline forensics.
-            if tx
-                .sender_id
-                .as_deref()
-                .is_some_and(|sid| voucher.is_to_creator(sid))
-            {
-                return Err(ValidationError::IssuerRecirculationForbidden {
+            return Err(ValidationError::IssuerRecirculationForbidden {
+                depth: i,
+                threshold: crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD,
+            }
+            .into());
+        }
+
+        if tx.t_type == "split" {
+            if i >= crate::models::voucher::SPLIT_CONSOLIDATION_DEPTH_THRESHOLD {
+                return Err(ValidationError::SplitForbiddenInConsolidationZone {
                     depth: i,
-                    threshold: crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD,
+                    max_split_depth: crate::models::voucher::SPLIT_CONSOLIDATION_DEPTH_THRESHOLD,
+                }
+                .into());
+            }
+            split_count += 1;
+            if split_count > crate::models::voucher::MAX_SPLITS_PER_PATH {
+                return Err(ValidationError::SplitLimitExceeded {
+                    splits: split_count,
+                    max: crate::models::voucher::MAX_SPLITS_PER_PATH,
                 }
                 .into());
             }
@@ -1562,19 +1573,22 @@ pub fn verify_transaction_integrity_and_signature(
             };
             let encrypted_timestamp =
                 crate::services::conflict_manager::encrypt_transaction_timestamp(transaction)?;
-            let created_at_ms = crate::services::utils::parse_timestamp_ms(&transaction.t_time)?;
 
             let effective_deletable_at = if transaction.t_type == "init" {
                 transaction.deletable_at.as_deref()
             } else {
                 None
             };
+            let payload_binding = if transaction.t_type == "init" {
+                crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER.to_string()
+            } else {
+                crate::services::l2_gateway::calculate_voucher_hop_binding(
+                    layer2_voucher_id,
+                    &challenge_ds_tag,
+                )
+            };
             let payload_hash = crate::services::l2_gateway::calculate_l2_payload_hash_raw(
-                if transaction.t_type == "init" {
-                    crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER
-                } else {
-                    layer2_voucher_id
-                },
+                &payload_binding,
                 &challenge_ds_tag,
                 &t_id_32,
                 &ephem_pub_32,
@@ -1584,7 +1598,6 @@ pub fn verify_transaction_integrity_and_signature(
                 zx_str,
                 zh_str,
                 encrypted_timestamp,
-                created_at_ms,
                 effective_deletable_at,
                 &crate::services::l2_gateway::privacy_guard_commitment(
                     transaction.privacy_guard.as_deref(),
@@ -1668,9 +1681,8 @@ mod block_3f_tests {
         .unwrap();
         let trap = tx.trap_data.as_ref().unwrap();
         let enc_ts = crate::services::conflict_manager::encrypt_transaction_timestamp(tx).unwrap();
-        let created_ms = crate::services::utils::parse_timestamp_ms(&tx.t_time).unwrap();
         let payload_hash = crate::services::l2_gateway::calculate_l2_payload_hash_raw(
-            voucher_id,
+            &crate::services::l2_gateway::calculate_voucher_hop_binding(voucher_id, &ds_tag),
             &ds_tag,
             &t_id_32,
             &ephem_32,
@@ -1680,7 +1692,6 @@ mod block_3f_tests {
             &trap.sigma_z_x,
             &trap.sigma_z_h,
             enc_ts,
-            created_ms,
             None,
             &guard_hash,
             false,
@@ -1852,7 +1863,7 @@ mod block_3f_tests {
             anchor_manifests: std::collections::BTreeMap::new(),
             genesis_tickets: vec![],
             causal_outputs: std::collections::BTreeMap::new(),
-            quorum_certificates: vec![],
+            lock_receipts: vec![],
             root_mig_sigs: std::collections::BTreeMap::new(),
             sender_profile_name: None,
             wot_sync_json: None,

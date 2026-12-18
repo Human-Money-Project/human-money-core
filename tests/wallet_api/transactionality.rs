@@ -96,6 +96,7 @@ fn build_request(
         use_privacy_mode: None,
         wot_sync_json: None,
         contact_card_json: None,
+        allow_known_offender_recipient: false,
     }
 }
 
@@ -131,6 +132,7 @@ fn create_detached_sig_for_voucher(
         .create_detached_signature_response_bundle(
             &req_bundle.voucher,
             "guarantor",
+            &human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML,
             None,
             Some(signer_details),
             ContainerConfig::TargetDid(id_creator.to_string(), PrivacyMode::TrialDecryption),
@@ -147,6 +149,7 @@ fn create_mock_proof_of_double_spend(
     resolutions: Option<Vec<ResolutionEndorsement>>,
 ) -> ProofOfDoubleSpend {
     ProofOfDoubleSpend {
+        schema_version: human_money_core::models::conflict::CURRENT_PROOF_SCHEMA_VERSION,
         fingerprints: Vec::new(),
         relay_evidence: None,
         proof_id: crypto::get_hash(offender_id),
@@ -863,6 +866,7 @@ fn test_balances_are_summable_behavior() {
                 use_privacy_mode: None,
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             &standards_map,
             None,
@@ -879,6 +883,7 @@ fn test_balances_are_summable_behavior() {
                 use_privacy_mode: None,
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             &standards_map,
             None,
@@ -1004,6 +1009,7 @@ fn test_process_and_attach_signature_selects_exact_standard_and_rolls_back_misma
         .create_detached_signature_response_bundle(
             &voucher,
             "guarantor",
+            &minuto_toml,
             None,
             Some(g1_details),
             ContainerConfig::TargetDid(creator_id, PrivacyMode::TrialDecryption),

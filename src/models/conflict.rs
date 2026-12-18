@@ -161,17 +161,13 @@ pub struct TransactionFingerprint {
     /// SST V5 Sigma-proof response scalar $z_h$ (32 bytes, Base58). Genesis fingerprints carry `"none"`.
     pub sigma_z_h: String,
 
-    /// The voucher container ID authenticated by `HMC_TX_AUTH_V5` (`"none"` for genesis).
+    /// Per-hop blinded voucher binding authenticated by `HMC_TX_AUTH_V5` (`"none"` for genesis).
     #[serde(default)]
-    pub layer2_voucher_id: String,
+    pub voucher_hop_binding: String,
 
     /// Canonical commitment of the transaction's `privacy_guard` (`HMC_TX_AUTH_V5` binding).
     #[serde(default)]
     pub privacy_guard_hash: String,
-
-    /// Layer-2 lock creation / transaction timestamp in milliseconds (`HMC_TX_AUTH_V5` binding).
-    #[serde(default)]
-    pub created_at_ms: u64,
 
     /// Cryptographic separation flag (`HMC_TX_AUTH_V5_TEST` vs `HMC_TX_AUTH_V5`) binding test vouchers.
     #[serde(default)]
@@ -206,6 +202,8 @@ pub struct OwnFingerprints {
 pub const MAX_LOCAL_OFFLINE_TIPS: usize = 20;
 /// Maximum foreign Live traces kept in `OfflineGossipCache` (1 entry per `ForkKey`, random eviction).
 pub const MAX_FOREIGN_GOSSIP_CACHE: usize = 2_000;
+/// Maximum foreign Live traces attributable to a single relay/sender DID (`B5`).
+pub const MAX_FOREIGN_TRACES_PER_SENDER: usize = 64;
 /// Maximum foreign gossip traces accepted per valid incoming payment bundle.
 pub const MAX_INCOMING_GOSSIP_PER_BUNDLE: usize = 8;
 /// Maximum total gossip traces attached to an outgoing payment bundle.
@@ -238,6 +236,9 @@ pub struct OfflineGossipCache {
     /// Small bounded ring of SST-V5-proven Live conflict pairs ready for attaching max 1 pair/payment.
     #[serde(default)]
     pub proven_live_pairs: Vec<[TransactionFingerprint; 2]>,
+    /// Per-sender FIFO index enforcing `MAX_FOREIGN_TRACES_PER_SENDER` (local `Cache` tier only).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub foreign_trace_senders: HashMap<String, Vec<ForkKey>>,
 }
 
 impl OfflineGossipCache {
@@ -312,9 +313,15 @@ pub struct RelayEvidenceEnvelope {
     pub payload_b64: String,
 }
 
+/// Current canonical schema version for `ProofOfDoubleSpend` payloads.
+pub const CURRENT_PROOF_SCHEMA_VERSION: u32 = 1;
+
 /// Portable signed conflict evidence with autonomously verifiable SST V5 attribution.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProofOfDoubleSpend {
+    /// Wire schema version (`1`).
+    pub schema_version: u32,
     /// The unique, deterministic ID of this conflict:
     /// `proof_id = hash(offender_id + ds_tag)`.
     pub proof_id: String,
@@ -438,11 +445,27 @@ pub struct ProofStore {
 }
 
 /// Maximum foreign witness proofs retained in `WitnessProofStore` (`StorageTier::DeviceState`).
-pub const MAX_WITNESS_PROOFS: usize = 100;
+pub const MAX_WITNESS_PROOFS: usize = 512;
 /// Maximum distinct `ForkKey` witness proofs retained per single `offender_id` (#9).
 pub const MAX_WITNESS_PROOFS_PER_OFFENDER: usize = 5;
 
 impl ProofOfDoubleSpend {
+    /// Deserializes a `ProofOfDoubleSpend` from JSON bytes, surfacing future schema versions.
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, crate::error::VoucherCoreError> {
+        crate::services::utils::deserialize_versioned_json(
+            bytes,
+            "double_spend_proof",
+            CURRENT_PROOF_SCHEMA_VERSION,
+            |proof: &ProofOfDoubleSpend| {
+                crate::services::utils::check_schema_version(
+                    "double_spend_proof",
+                    proof.schema_version,
+                    CURRENT_PROOF_SCHEMA_VERSION,
+                )
+            },
+        )
+    }
+
     /// Extracts all distinct valid `ForkKey`s evidenced by this proof's fingerprints or
     /// conflicting transactions.
     pub fn extract_fork_keys(&self) -> Vec<ForkKey> {
@@ -477,7 +500,7 @@ impl ProofOfDoubleSpend {
 /// - Persisted in `StorageTier::DeviceState` (`device/witness_proofs.enc`): survives "Clear Cache",
 ///   NEVER enters `Sealed` backups or `WalletSeal`, and can NEVER evict own Victim proofs or
 ///   manual `local_override` decisions in `ProofStore`.
-/// - Max `MAX_WITNESS_PROOFS` (100) entries total, max `MAX_WITNESS_PROOFS_PER_OFFENDER` (5)
+/// - Max `MAX_WITNESS_PROOFS` (512) entries total, max `MAX_WITNESS_PROOFS_PER_OFFENDER` (5)
 ///   distinct `ForkKey` entries per `offender_id`, with 2-tier FIFO eviction (oldest multi-entry
 ///   offender duplicate evicted before sole-offender proofs).
 #[derive(Serialize, Deserialize, Debug, Default, Clone)]
@@ -497,6 +520,16 @@ impl WitnessProofStore {
     /// Rejects Test proofs, non-DID (`ephemeral:...`) proofs, duplicate `proof_id`/`ForkKey`
     /// entries, and more than `MAX_WITNESS_PROOFS_PER_OFFENDER` entries for one offender.
     pub fn insert_live_witness(&mut self, proof: ProofOfDoubleSpend) -> bool {
+        self.insert_live_witness_protecting(proof, &std::collections::HashSet::new())
+    }
+
+    /// Inserts a verified Live foreign witness proof while protecting offenders in `protected_dids`
+    /// (locally known issuers, guarantors, and direct counterparties) during capacity eviction (`B5`).
+    pub fn insert_live_witness_protecting(
+        &mut self,
+        proof: ProofOfDoubleSpend,
+        protected_dids: &std::collections::HashSet<String>,
+    ) -> bool {
         if proof.non_redeemable_test_voucher
             || crate::services::crypto::get_pubkey_from_user_id(&proof.offender_id).is_err()
         {
@@ -529,7 +562,20 @@ impl WitnessProofStore {
             let evict_idx = self
                 .entries
                 .iter()
-                .position(|e| counts.get(e.offender_id.as_str()).copied().unwrap_or(0) > 1)
+                .position(|e| {
+                    !protected_dids.contains(e.offender_id.as_str())
+                        && counts.get(e.offender_id.as_str()).copied().unwrap_or(0) > 1
+                })
+                .or_else(|| {
+                    self.entries
+                        .iter()
+                        .position(|e| !protected_dids.contains(e.offender_id.as_str()))
+                })
+                .or_else(|| {
+                    self.entries
+                        .iter()
+                        .position(|e| counts.get(e.offender_id.as_str()).copied().unwrap_or(0) > 1)
+                })
                 .unwrap_or(0);
             self.entries.remove(evict_idx);
         }

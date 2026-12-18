@@ -446,9 +446,8 @@ fn poc_mixed_local_and_gossip_proof_omits_trap_data_and_fails_import() {
     );
     fp_from_syn.layer2_signature = synthetic_tx_b.layer2_signature.clone().unwrap();
     fp_from_syn.encrypted_timestamp = fp_b.encrypted_timestamp;
-    fp_from_syn.created_at_ms = fp_b.created_at_ms;
     fp_from_syn.deletable_at = fp_b.deletable_at;
-    fp_from_syn.layer2_voucher_id = fp_b.layer2_voucher_id;
+    fp_from_syn.voucher_hop_binding = fp_b.voucher_hop_binding;
     fp_from_syn.privacy_guard_hash = fp_b.privacy_guard_hash;
     let re_extracted = extract_sst_v5_identity(&fp_a, &fp_from_syn);
     assert_eq!(

@@ -298,7 +298,7 @@ fn build_signed_proof_from_txs(
         vec![tx_1.clone(), tx_2.clone()]
     };
 
-    fp1.layer2_voucher_id = fp2.layer2_voucher_id.clone();
+    fp1.voucher_hop_binding = fp2.voucher_hop_binding.clone();
     let mut proof = create_proof_of_double_spend(
         did,
         fork_point,
@@ -641,8 +641,6 @@ fn merged_ephemeral_proof_without_fingerprints_reimports_and_synthesizes_rfc3339
             let enc_ts =
                 human_money_core::services::conflict_manager::encrypt_transaction_timestamp(&tx)
                     .unwrap();
-            let created_ms =
-                human_money_core::services::utils::parse_timestamp_ms(&tx.t_time).unwrap();
             let payload_hash =
                 human_money_core::services::l2_gateway::calculate_l2_payload_hash_raw(
                     human_money_core::services::l2_gateway::TRAP_NONE_PLACEHOLDER,
@@ -655,7 +653,6 @@ fn merged_ephemeral_proof_without_fingerprints_reimports_and_synthesizes_rfc3339
                     &trap.sigma_z_x,
                     &trap.sigma_z_h,
                     enc_ts,
-                    created_ms,
                     None,
                     "",
                     false,
@@ -675,10 +672,9 @@ fn merged_ephemeral_proof_without_fingerprints_reimports_and_synthesizes_rfc3339
                 sender_ephemeral_pub: eph_pub.clone(),
                 layer2_signature: tx.layer2_signature.clone().unwrap(),
                 privacy_guard_hash: String::new(),
-                layer2_voucher_id: human_money_core::services::l2_gateway::TRAP_NONE_PLACEHOLDER
+                voucher_hop_binding: human_money_core::services::l2_gateway::TRAP_NONE_PLACEHOLDER
                     .to_string(),
                 encrypted_timestamp: enc_ts,
-                created_at_ms: created_ms,
                 deletable_at: "2099-01-01T00:00:00Z".to_string(),
                 non_redeemable_test_voucher: false,
             };

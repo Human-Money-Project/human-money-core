@@ -516,14 +516,14 @@ pub fn resign_transaction_with_test_flag(
     };
     let encrypted_timestamp =
         crate::services::conflict_manager::encrypt_transaction_timestamp(&tx).unwrap_or(0);
-    let created_at_ms = crate::services::utils::parse_timestamp_ms(&tx.t_time).unwrap_or(0);
+    let payload_binding = if tx.t_type == "init" {
+        crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER.to_string()
+    } else {
+        crate::services::l2_gateway::calculate_voucher_hop_binding(v_id, &challenge_ds_tag)
+    };
 
     let payload_hash = crate::services::l2_gateway::calculate_l2_payload_hash_raw(
-        if tx.t_type == "init" {
-            crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER
-        } else {
-            v_id
-        },
+        &payload_binding,
         &challenge_ds_tag,
         &to_32_bytes(t_id_raw.clone()),
         &to_32_bytes(sender_pub_raw),
@@ -533,7 +533,6 @@ pub fn resign_transaction_with_test_flag(
         zx_str,
         zh_str,
         encrypted_timestamp,
-        created_at_ms,
         tx.deletable_at.as_deref(),
         &crate::services::l2_gateway::privacy_guard_commitment(tx.privacy_guard.as_deref()),
         non_redeemable_test_voucher,
@@ -658,7 +657,6 @@ pub fn make_signed_fingerprint(
         &trap.sigma_z_x,
         &trap.sigma_z_h,
         encrypted_timestamp,
-        0,
         None,
         "",
         false,
@@ -677,9 +675,8 @@ pub fn make_signed_fingerprint(
         sigma_c: trap.sigma_c,
         sigma_z_x: trap.sigma_z_x,
         sigma_z_h: trap.sigma_z_h,
-        layer2_voucher_id: crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER.to_string(),
+        voucher_hop_binding: crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER.to_string(),
         privacy_guard_hash: String::new(),
-        created_at_ms: 0,
         non_redeemable_test_voucher: false,
     }
 }
@@ -708,10 +705,10 @@ pub fn sign_fingerprint_in_place(fp: &mut TransactionFingerprint) {
             b
         });
 
-    let effective_voucher_id = if fp.layer2_voucher_id.is_empty() && is_init_fingerprint(fp) {
+    let effective_voucher_id = if fp.voucher_hop_binding.is_empty() && is_init_fingerprint(fp) {
         crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER.to_string()
     } else {
-        fp.layer2_voucher_id.clone()
+        fp.voucher_hop_binding.clone()
     };
 
     if is_init_fingerprint(fp) {
@@ -730,7 +727,6 @@ pub fn sign_fingerprint_in_place(fp: &mut TransactionFingerprint) {
             &fp.sigma_z_x,
             &fp.sigma_z_h,
             fp.encrypted_timestamp,
-            fp.created_at_ms,
             Some(fp.deletable_at.as_str()),
             &fp.privacy_guard_hash,
             fp.non_redeemable_test_voucher,
@@ -773,7 +769,6 @@ pub fn sign_fingerprint_in_place(fp: &mut TransactionFingerprint) {
         &fp.sigma_z_x,
         &fp.sigma_z_h,
         fp.encrypted_timestamp,
-        fp.created_at_ms,
         None,
         &fp.privacy_guard_hash,
         fp.non_redeemable_test_voucher,
@@ -805,14 +800,10 @@ pub fn sign_proof_fingerprints(
             let pubkey = key.verifying_key().to_bytes();
             let guard =
                 crate::services::l2_gateway::privacy_guard_commitment(tx.privacy_guard.as_deref());
-            let (encrypted_timestamp, created_at_ms) = if tx.t_time.is_empty() {
-                (0u128, 0u64)
+            let encrypted_timestamp = if tx.t_time.is_empty() {
+                0u128
             } else {
-                (
-                    crate::services::conflict_manager::encrypt_transaction_timestamp(tx)
-                        .unwrap_or(0),
-                    crate::services::utils::parse_timestamp_ms(&tx.t_time).unwrap_or(0),
-                )
+                crate::services::conflict_manager::encrypt_transaction_timestamp(tx).unwrap_or(0)
             };
             let digest = crate::services::l2_gateway::calculate_l2_payload_hash_raw(
                 "none",
@@ -825,7 +816,6 @@ pub fn sign_proof_fingerprints(
                 &trap.sigma_z_x,
                 &trap.sigma_z_h,
                 encrypted_timestamp,
-                created_at_ms,
                 None,
                 &guard,
                 false,
@@ -843,9 +833,8 @@ pub fn sign_proof_fingerprints(
                 sender_ephemeral_pub: bs58::encode(pubkey).into_string(),
                 layer2_signature: signature,
                 privacy_guard_hash: guard,
-                layer2_voucher_id: "none".into(),
+                voucher_hop_binding: "none".into(),
                 encrypted_timestamp,
-                created_at_ms,
                 ..Default::default()
             }
         })
@@ -863,12 +852,12 @@ pub fn sign_fingerprint_with_key(fp: &mut TransactionFingerprint, key: &crypto::
     } else {
         None
     };
-    let effective_vid = if fp.layer2_voucher_id.is_empty() {
+    let effective_vid = if fp.voucher_hop_binding.is_empty() {
         crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER.to_string()
     } else {
-        fp.layer2_voucher_id.clone()
+        fp.voucher_hop_binding.clone()
     };
-    fp.layer2_voucher_id = effective_vid.clone();
+    fp.voucher_hop_binding = effective_vid.clone();
     fp.sender_ephemeral_pub = bs58::encode(eph_pub).into_string();
     let digest = crate::services::l2_gateway::calculate_l2_payload_hash_raw(
         &effective_vid,
@@ -881,7 +870,6 @@ pub fn sign_fingerprint_with_key(fp: &mut TransactionFingerprint, key: &crypto::
         &fp.sigma_z_x,
         &fp.sigma_z_h,
         fp.encrypted_timestamp,
-        fp.created_at_ms,
         deletable_at,
         &fp.privacy_guard_hash,
         fp.non_redeemable_test_voucher,
@@ -935,9 +923,8 @@ pub fn make_conflicting_fingerprint_pair(
             sigma_c: trap.sigma_c,
             sigma_z_x: trap.sigma_z_x,
             sigma_z_h: trap.sigma_z_h,
-            layer2_voucher_id: crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER.to_string(),
+            voucher_hop_binding: crate::services::l2_gateway::TRAP_NONE_PLACEHOLDER.to_string(),
             privacy_guard_hash: String::new(),
-            created_at_ms: 1_700_000_000_000 + branch,
             non_redeemable_test_voucher: false,
         };
         sign_fingerprint_with_key(&mut fp, &eph);

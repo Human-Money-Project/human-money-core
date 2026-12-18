@@ -81,6 +81,7 @@ fn send_transfer(
                 use_privacy_mode: Some(privacy),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             standards,
             None,

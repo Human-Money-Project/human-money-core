@@ -1960,6 +1960,13 @@ impl FileStorage {
         Ok(summary)
     }
 
+    /// Measures the current byte size of `Sealed` core storage files against the 16 MiB budget.
+    pub(crate) fn measure_hot_scope_bytes(&self) -> usize {
+        self.compute_storage_usage_summary()
+            .map(|s| usize::try_from(s.sealed_bytes).unwrap_or(usize::MAX))
+            .unwrap_or(0)
+    }
+
     pub fn test_session_key(&self, session_key: &[u8; 32]) -> Result<(), StorageError> {
         let profile_container = self.load_profile_container()?;
 
@@ -2161,7 +2168,11 @@ impl FileStorage {
         &self,
         auth: &AuthMethod,
     ) -> Result<Option<crate::models::seal::LocalSealRecord>, StorageError> {
-        self.load_encrypted_payload::<crate::models::seal::LocalSealRecord>(SEAL_FILE_NAME, auth)
+        let Some(plain) = super::encrypted_store::load_encrypted_bytes(self, SEAL_FILE_NAME, auth)?
+        else {
+            return Ok(None);
+        };
+        crate::models::seal::LocalSealRecord::from_json_bytes(&plain).map(Some)
     }
 
     pub fn get_item_hash(&self, name: &str) -> Result<String, StorageError> {

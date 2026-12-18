@@ -262,24 +262,17 @@ fn p3_9c_delete_incomplete_voucher_leaves_no_orphan_init_fp() {
     let s1 = ed25519_dalek::SigningKey::from_bytes(&[0x41; 32]);
     let cmig = ed25519_dalek::SigningKey::from_bytes(&[0x42; 32]);
     let manifest = humoco_proto::AnchorManifest {
-        revision: 1,
-        threshold: 1,
-        servers: vec![human_money_core::test_utils::signed_server_entry(
+        server: human_money_core::test_utils::signed_server_entry(
             "https://s1.example/sync.php",
             "https://s1.example/locks",
             &s1,
             s1.verifying_key().to_bytes(),
-            humoco_proto::NominatedBy::Creator,
-        )],
-        authority: humoco_proto::AnchorAuthority {
-            creator_mig_pub: cmig.verifying_key().to_bytes(),
-            cosigner_mig_pubs: vec![],
-        },
-        migration_chain: vec![],
+        ),
+        creator_root_pub: cmig.verifying_key().to_bytes(),
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: humoco_proto::encode_quarter(2035, 4).unwrap(),
     };
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let anchor_id = manifest.anchor_id().unwrap();
     svc.register_l2_anchor_template(manifest, vec![], Some(pw))
         .unwrap();
 
@@ -382,6 +375,7 @@ fn p3_proof_retention_overflow_retains_valid_proof_and_purges_corrupt() {
 
     let mut wallet = setup_in_memory_wallet(&ACTORS.alice);
     let make_proof = |id: &str, deletable_at: &str, report_timestamp: &str| ProofOfDoubleSpend {
+        schema_version: human_money_core::models::conflict::CURRENT_PROOF_SCHEMA_VERSION,
         proof_id: id.into(),
         offender_id: ACTORS.bob.user_id.clone(),
         fork_point_prev_hash: "prev".into(),

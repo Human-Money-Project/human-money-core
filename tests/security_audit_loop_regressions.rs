@@ -36,8 +36,6 @@ use human_money_core::services::l2_gateway::{
     CheckoutTrustPolicy, ExpectedHopLock, build_hop_lock_entry, calculate_l2_payload_hash_raw,
     evaluate_voucher_chain_checkout, sign_root_mig_auth,
 };
-use human_money_core::services::l2_rotation::evaluate_cosigner_veto_reason;
-use human_money_core::services::utils::parse_timestamp_ms;
 use human_money_core::services::voucher_validation::verify_transactions;
 use human_money_core::test_utils::{
     self, ACTORS, REGULAR_TEST_STANDARD, setup_in_memory_wallet, setup_service_with_profile,
@@ -45,10 +43,7 @@ use human_money_core::test_utils::{
 use human_money_core::wallet::coin_selection::SelectionReason;
 use human_money_core::wallet::instance::{VoucherInstance, VoucherStatus};
 use human_money_core::wallet::types::{MultiTransferRequest, SourceTransfer};
-use humoco_proto::{
-    AnchorAuthority, LockEntry, MigrationProposal, NominatedBy, ProposalInitiator, derive_bucket,
-    derive_slot, encode_quarter,
-};
+use humoco_proto::{LockEntry, derive_bucket, derive_slot, encode_quarter};
 use rust_decimal_macros::dec;
 use serde_json::json;
 use tempfile::tempdir;
@@ -87,44 +82,21 @@ fn make_test_committee_manifest(
         SigningKey::from_bytes(&[key_seeds[2]; 32]),
     ];
     let cmig = SigningKey::from_bytes(&[cmig_seed; 32]);
-    let gmig = SigningKey::from_bytes(&[gmig_seed; 32]);
+    let _gmig = SigningKey::from_bytes(&[gmig_seed; 32]);
     let retain_q = encode_quarter(2035, 4).unwrap();
     let manifest = AnchorManifest {
-        revision: 1,
-        threshold: 2,
-        servers: vec![
-            human_money_core::test_utils::signed_server_entry(
-                "https://s1.example/sync.php",
-                "https://s1.example/locks",
-                &keys[0],
-                keys[0].verifying_key().to_bytes(),
-                NominatedBy::Creator,
-            ),
-            human_money_core::test_utils::signed_server_entry(
-                "https://s2.example/sync.php",
-                "https://s2.example/locks",
-                &keys[1],
-                keys[1].verifying_key().to_bytes(),
-                NominatedBy::Cosigner(0),
-            ),
-            human_money_core::test_utils::signed_server_entry(
-                "https://s3.example/sync.php",
-                "https://s3.example/locks",
-                &keys[2],
-                keys[2].verifying_key().to_bytes(),
-                NominatedBy::Cosigner(0),
-            ),
-        ],
-        authority: AnchorAuthority {
-            creator_mig_pub: cmig.verifying_key().to_bytes(),
-            cosigner_mig_pubs: vec![gmig.verifying_key().to_bytes()],
-        },
-        migration_chain: vec![],
+        server: human_money_core::test_utils::signed_server_entry(
+            "https://s1.example/sync.php",
+            "https://s1.example/locks",
+            &keys[0],
+            keys[0].verifying_key().to_bytes(),
+        ),
+        creator_root_pub: cmig.verifying_key().to_bytes(),
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: retain_q,
     };
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
-    let tickets: Vec<GenesisTicket> = keys
+    let anchor_id = manifest.anchor_id().unwrap();
+    let tickets: Vec<GenesisTicket> = keys[..1]
         .iter()
         .map(|sk| {
             let mut t = GenesisTicket {
@@ -182,7 +154,7 @@ fn sign_first_write_receipts_for_entries(
     let mut receipts = Vec::new();
     for (idx, entry) in entries.iter().enumerate() {
         let eh = entry.entry_hash().unwrap();
-        for sk in keys {
+        for sk in &keys[..1] {
             let lock_pub = sk.verifying_key().to_bytes();
             let mut r = LockReceipt {
                 kind: LockReceiptKind::FirstWrite,
@@ -192,7 +164,6 @@ fn sign_first_write_receipts_for_entries(
                 child_lock: entry.child_lock,
                 entry_hash: eh,
                 retain_until_quarter,
-                manifest_revision: 1,
                 write_seq: start_write_seq + idx as u64,
                 bucket_head,
                 recipient_nonce,
@@ -243,7 +214,6 @@ impl LocalPoSFixture {
             child_lock,
             entry_hash: ctx.target_entry_hash,
             retain_until_quarter,
-            manifest_revision: ctx.manifest.revision,
             write_seq,
             bucket_head: [0x66; 32],
             recipient_nonce,
@@ -268,7 +238,7 @@ fn setup_local_pos_fixture(dir: &Path) -> LocalPoSFixture {
         .unwrap();
 
     let (manifest, tickets, keys, cmig) = make_test_committee_manifest([61, 62, 63], 64, 65);
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let anchor_id = manifest.anchor_id().unwrap();
     sender
         .register_l2_anchor_template(manifest.clone(), tickets, Some(sender_pw))
         .unwrap();
@@ -335,6 +305,7 @@ fn setup_local_pos_fixture(dir: &Path) -> LocalPoSFixture {
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             &standards,
             None,
@@ -400,7 +371,6 @@ fn build_signed_ephemeral_proof(
         tx.t_id = t_id;
         tx.trap_data = Some(trap.clone());
         let enc_ts = encrypt_transaction_timestamp(&tx).unwrap();
-        let created_ms = parse_timestamp_ms(&tx.t_time).unwrap();
         let payload_hash = calculate_l2_payload_hash_raw(
             "",
             &ds_tag,
@@ -412,7 +382,6 @@ fn build_signed_ephemeral_proof(
             &trap.sigma_z_x,
             &trap.sigma_z_h,
             enc_ts,
-            created_ms,
             None,
             "",
             false,
@@ -534,7 +503,6 @@ fn a1_2_cross_tag_tid_injection_immune() {
             &zx,
             &zh,
             ts,
-            0,
             None,
             "",
             false,
@@ -851,7 +819,6 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
             child_lock: hop0_child,
             entry_hash: hop0_eh,
             retain_until_quarter: pos.manifest.retain_until_quarter,
-            manifest_revision: pos.manifest.revision,
             write_seq: 1,
             bucket_head: [0x11; 32],
             recipient_nonce: ctx.recipient_nonce,
@@ -861,8 +828,7 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
         r
     };
     let h0_r0 = mk_hop0_r(0);
-    let h0_r1 = mk_hop0_r(1);
-    let h0_r2 = mk_hop0_r(2);
+    let _ = (&r1, &mk_hop0_r(1));
     let guarantor_ids = [ACTORS.male_guarantor.identity.user_id.clone()];
     // Positive baseline: valid receipts across hop 0 & hop 1 confirm.
     let base_ok = evaluate_voucher_chain_checkout(
@@ -871,20 +837,7 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
         &expected_hops,
         None,
         &ctx.recipient_nonce,
-        &[
-            h0_r1.clone(),
-            h0_r2.clone(),
-            r1.clone(),
-            pos.sign_receipt(
-                2,
-                &ctx,
-                LockReceiptKind::FirstWrite,
-                ctx.target_child_lock,
-                pos.manifest.retain_until_quarter,
-                ctx.recipient_nonce,
-                1,
-            ),
-        ],
+        &[h0_r0.clone(), r0.clone()],
         &[],
         CheckoutTrustPolicy {
             merchant_id: &rec_id,
@@ -904,8 +857,8 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
 
     // #1b: Cross-nonce ConflictSeen from an UNTRUSTED server (`independently_pinned_creator_keys: &[]`)
     // without a causal competing entry must NOT falsely Quarantine; from a TRUSTED server it Quarantines.
-    let conflict_r2 = pos.sign_receipt(
-        2,
+    let conflict_r0 = pos.sign_receipt(
+        0,
         &ctx,
         LockReceiptKind::ConflictSeen,
         ctx.target_child_lock,
@@ -919,19 +872,13 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
         &expected_hops,
         None,
         &ctx.recipient_nonce,
-        &[
-            h0_r1.clone(),
-            h0_r2.clone(),
-            r0.clone(),
-            r1.clone(),
-            conflict_r2.clone(),
-        ],
+        &[h0_r0.clone(), r0.clone(), conflict_r0.clone()],
         &[],
         CheckoutTrustPolicy {
             merchant_id: &rec_id,
             base_trusted_keys: &pos.trusted_all(),
             independently_pinned_creator_keys: &[],
-            trusted_guarantor_ids: &guarantor_ids,
+            trusted_guarantor_ids: &[],
         },
     );
     assert!(
@@ -944,21 +891,15 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
         &expected_hops,
         None,
         &ctx.recipient_nonce,
-        &[
-            h0_r1.clone(),
-            h0_r2.clone(),
-            r0.clone(),
-            r1.clone(),
-            conflict_r2,
-        ],
+        &[h0_r0.clone(), r0.clone(), conflict_r0],
         &[],
         pinned_trusted_policy,
     );
     assert!(matches!(out1, L2ProcessingOutcome::Quarantined { .. }));
 
     // Trusted cross-nonce wrong child_lock must Quarantine.
-    let wrong_child_r2 = pos.sign_receipt(
-        2,
+    let wrong_child_r0 = pos.sign_receipt(
+        0,
         &ctx,
         LockReceiptKind::FirstWrite,
         [0x99; 32],
@@ -972,22 +913,15 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
         &expected_hops,
         None,
         &ctx.recipient_nonce,
-        &[
-            h0_r1.clone(),
-            h0_r2.clone(),
-            r0.clone(),
-            r1.clone(),
-            wrong_child_r2,
-        ],
+        &[h0_r0.clone(), wrong_child_r0],
         &[],
         pinned_trusted_policy,
     );
     assert!(matches!(out2, L2ProcessingOutcome::Quarantined { .. }));
 
-    // #1a: Single-server retention mismatch (`retain_until_quarter - 1`) is excluded per-server
-    // so honest quorum (r0, r1) still confirms Confirmed.
-    let bad_ret_r2 = pos.sign_receipt(
-        2,
+    // #1a: Single-server retention mismatch (`retain_until_quarter - 1`) is ignored cleanly -> Yellow.
+    let bad_ret_r0 = pos.sign_receipt(
+        0,
         &ctx,
         LockReceiptKind::FirstWrite,
         ctx.target_child_lock,
@@ -1001,26 +935,18 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
         &expected_hops,
         None,
         &ctx.recipient_nonce,
-        &[
-            h0_r0.clone(),
-            h0_r1.clone(),
-            h0_r2.clone(),
-            r0.clone(),
-            r1.clone(),
-            bad_ret_r2,
-        ],
+        &[h0_r0.clone(), bad_ret_r0],
         &[],
         pinned_trusted_policy,
     );
     assert!(
-        matches!(out3, L2ProcessingOutcome::Confirmed { .. }),
-        "#1a: single bad-retention server must be excluded leaving honest quorum Confirmed: {out3:?}"
+        matches!(out3, L2ProcessingOutcome::Yellow { .. }),
+        "#1a: wrong retention receipt cannot confirm Confirmed: {out3:?}"
     );
 
-    // #1c: Cross-nonce server equivocation by key 1 (divergent entry_hash) excludes ONLY key 1
-    // instead of poisoning honest checkouts: with (r0) alone -> Yellow, with (r0, r2) -> Confirmed.
-    let mut eq_r1 = pos.sign_receipt(
-        1,
+    // #1c: Cross-nonce server equivocation by anchor server (divergent entry_hash) excludes server -> Yellow (never Quarantined!).
+    let mut eq_r0 = pos.sign_receipt(
+        0,
         &ctx,
         LockReceiptKind::FirstWrite,
         ctx.target_child_lock,
@@ -1028,51 +954,21 @@ fn a2_1_checkout_cross_nonce_equivocation_and_conflict_seen() {
         wrong_nonce,
         2,
     );
-    eq_r1.entry_hash = [0xAA; 32];
-    eq_r1.sig = pos.keys[1].sign(&eq_r1.digest()).to_bytes();
+    eq_r0.entry_hash = [0xAA; 32];
+    eq_r0.sig = pos.keys[0].sign(&eq_r0.digest()).to_bytes();
     let out4 = evaluate_voucher_chain_checkout(
         received_v,
         &pos.manifest,
         &expected_hops,
         None,
         &ctx.recipient_nonce,
-        &[
-            h0_r0.clone(),
-            h0_r1.clone(),
-            h0_r2.clone(),
-            r0.clone(),
-            r1.clone(),
-            eq_r1.clone(),
-        ],
+        &[h0_r0, r0, eq_r0],
         &[],
         pinned_trusted_policy,
     );
     assert!(
         matches!(out4, L2ProcessingOutcome::Yellow { .. }),
-        "#1c: excluding single equivocator key 1 with only r0 remaining must yield Yellow: {out4:?}"
-    );
-    let r2_ok = pos.sign_receipt(
-        2,
-        &ctx,
-        LockReceiptKind::FirstWrite,
-        ctx.target_child_lock,
-        pos.manifest.retain_until_quarter,
-        ctx.recipient_nonce,
-        1,
-    );
-    let out4_confirmed = evaluate_voucher_chain_checkout(
-        received_v,
-        &pos.manifest,
-        &expected_hops,
-        None,
-        &ctx.recipient_nonce,
-        &[h0_r0, h0_r1, h0_r2, r0, r1, eq_r1, r2_ok],
-        &[],
-        pinned_trusted_policy,
-    );
-    assert!(
-        matches!(out4_confirmed, L2ProcessingOutcome::Confirmed { .. }),
-        "#1c: excluding single equivocator key 1 allows honest r0+r2 to confirm Confirmed: {out4_confirmed:?}"
+        "#1c: excluding equivocator server yields Yellow without false quarantine: {out4:?}"
     );
 }
 
@@ -1160,7 +1056,7 @@ fn a2_3_self_clone_detected_in_reconciliation_without_own_fingerprints() {
         .with_wallet(|w| w.get_user_id().to_string())
         .unwrap();
     let (manifest, tickets, _, _) = make_test_committee_manifest([71, 72, 73], 74, 75);
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let anchor_id = manifest.anchor_id().unwrap();
     cafe_app
         .register_l2_anchor_template(manifest.clone(), tickets, Some(PW))
         .unwrap();
@@ -1268,65 +1164,6 @@ fn a2_3_self_clone_detected_in_reconciliation_without_own_fingerprints() {
 }
 
 #[test]
-fn a2_4_guarantor_veto_rejects_threshold_reduction() {
-    let keys: [SigningKey; 4] = [
-        SigningKey::from_bytes(&[81; 32]),
-        SigningKey::from_bytes(&[82; 32]),
-        SigningKey::from_bytes(&[83; 32]),
-        SigningKey::from_bytes(&[84; 32]),
-    ];
-    let cmig = SigningKey::from_bytes(&[85; 32]);
-    let gmig = SigningKey::from_bytes(&[86; 32]);
-    let retain_q = encode_quarter(2035, 4).unwrap();
-    let mk_srv = |idx: usize, nom: NominatedBy| {
-        human_money_core::test_utils::signed_server_entry(
-            format!("https://s{idx}.example/sync.php"),
-            format!("https://s{idx}.example/locks"),
-            &keys[idx],
-            keys[idx].verifying_key().to_bytes(),
-            nom,
-        )
-    };
-    let rev1 = AnchorManifest {
-        revision: 1,
-        threshold: 3,
-        servers: vec![
-            mk_srv(0, NominatedBy::Creator),
-            mk_srv(1, NominatedBy::Creator),
-            mk_srv(2, NominatedBy::Cosigner(0)),
-            mk_srv(3, NominatedBy::Cosigner(0)),
-        ],
-        authority: AnchorAuthority {
-            creator_mig_pub: cmig.verifying_key().to_bytes(),
-            cosigner_mig_pubs: vec![gmig.verifying_key().to_bytes()],
-        },
-        migration_chain: vec![],
-        issued_at_ms: 1_760_000_000_000,
-        retain_until_quarter: retain_q,
-    };
-    let anchor_id = rev1.rev1_anchor_id().unwrap();
-    let mut prop = MigrationProposal {
-        anchor_id,
-        from_rev: 1,
-        to_rev: 2,
-        new_threshold: 2, // Reduction below prev_manifest.threshold (3)
-        new_servers: rev1.servers.clone(),
-        retain_until_quarter: retain_q,
-        proposed_at: 1_760_000_100,
-        initiator: ProposalInitiator::Creator,
-        proposer_sig: [0u8; 64],
-        cosigner_cosigs: Vec::new(),
-    };
-    prop.proposer_sig = cmig.sign(&prop.core_digest().unwrap()).to_bytes();
-
-    let veto = evaluate_cosigner_veto_reason(&rev1, &prop, 0);
-    assert!(
-        veto.is_some_and(|r| r.contains("threshold")),
-        "Un-cosigned threshold reduction must trigger guarantor veto reason, got: {veto:?}"
-    );
-}
-
-#[test]
 fn a2_8_app_service_coin_selection_and_balance_on_stealth_split() {
     let dir = tempdir().unwrap();
     let (mut alice, _) =
@@ -1375,6 +1212,7 @@ fn a2_8_app_service_coin_selection_and_balance_on_stealth_split() {
                 use_privacy_mode: Some(true),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             &standards,
             None,
@@ -1642,7 +1480,6 @@ fn audit_p5_placeholder_proof_upgrades_to_full_proof_preserving_local_override()
             ..Default::default()
         };
         let enc_ts = encrypt_transaction_timestamp(&tx).unwrap();
-        let created_ms = parse_timestamp_ms(&tx.t_time).unwrap();
         let payload_hash = calculate_l2_payload_hash_raw(
             "",
             &ds_tag,
@@ -1654,7 +1491,6 @@ fn audit_p5_placeholder_proof_upgrades_to_full_proof_preserving_local_override()
             &trap.sigma_z_x,
             &trap.sigma_z_h,
             enc_ts,
-            created_ms,
             None,
             "",
             false,
@@ -2015,26 +1851,27 @@ fn audit_p10_reputation_provider_surfaces_new_offense_despite_local_resolved_ove
 fn audit_p1_l2_chunking_handles_over_64_offline_hops_within_256_depth() {
     use human_money_core::models::l2_intent::L2SendIntent;
     use human_money_core::services::l2_gateway::{
-        build_chunked_committee_batch_requests, build_committee_batch_requests,
+        build_chunked_batch_requests, build_server_batch_request,
     };
     use human_money_core::storage::{AuthMethod, FileStorage, seal_service::SealService};
     use human_money_core::wallet::Wallet;
     let dir = tempdir().unwrap();
     let (mut app, prof) = setup_service_with_profile(dir.path(), &ACTORS.alice, "P1", PW);
     let (manifest, _, keys, _) = make_test_committee_manifest([21, 22, 23], 29, 30);
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let anchor_id = manifest.anchor_id().unwrap();
 
     // Build 70 sequential entries (> 64 PHP request bound, well within MAX_PATH_DEPTH = 256).
     let entries = build_sequential_dummy_lock_entries(&anchor_id, 70);
 
     let nonce = [0x99; 32];
-    let err_over_cap = build_committee_batch_requests(
+    let err_over_cap = build_server_batch_request(
         &anchor_id,
         &manifest,
+        &manifest.server,
         &[],
         &entries,
         &nonce,
-        &HashMap::new(),
+        None,
     )
     .unwrap_err();
     assert!(
@@ -2045,18 +1882,22 @@ fn audit_p1_l2_chunking_handles_over_64_offline_hops_within_256_depth() {
         ),
         "Single packet > 64 entries must reject with SecurityViolation, got: {err_over_cap:?}"
     );
-    let waves = build_chunked_committee_batch_requests(
+    let waves = build_chunked_batch_requests(
         &anchor_id,
         &manifest,
         &[],
         &entries,
         &nonce,
-        &HashMap::new(),
+        None,
+        &[],
+        &[],
+        true,
+        0,
     )
     .unwrap();
     assert_eq!(waves.len(), 2);
-    assert_eq!(waves[0][0].1.entries.len(), 64);
-    assert_eq!(waves[1][0].1.entries.len(), 6);
+    assert_eq!(waves[0].1.entries.len(), 64);
+    assert_eq!(waves[1].1.entries.len(), 6);
 
     // Stage the 70-entry intent in wallet storage and verify sequential wave progression via AppService.
     app.logout();
@@ -2092,21 +1933,20 @@ fn audit_p1_l2_chunking_handles_over_64_offline_hops_within_256_depth() {
         .unwrap();
 
     let all_chunks = app
-        .build_intent_committee_request_chunks("deep-intent", &nonce, &HashMap::new(), true, 0)
+        .build_intent_lock_request_chunks("deep-intent", &nonce, None, true, 0)
         .unwrap();
     assert_eq!(all_chunks.len(), 2);
-    assert_eq!(all_chunks[0].len(), 3);
-    assert_eq!(all_chunks[0][0].1.entries.len(), 64);
-    assert_eq!(all_chunks[1][0].1.entries.len(), 6);
+    assert_eq!(all_chunks[0].1.entries.len(), 64);
+    assert_eq!(all_chunks[1].1.entries.len(), 6);
 
     // Execute Wave 1 (entries 0..64): receipt collection must keep intent non-terminal.
     let wave1 = app
-        .build_intent_committee_request_chunks("deep-intent", &nonce, &HashMap::new(), true, 0)
+        .build_intent_lock_request_chunks("deep-intent", &nonce, None, true, 0)
         .unwrap()
         .into_iter()
         .next()
         .unwrap();
-    assert_eq!(wave1[0].1.entries.len(), 64);
+    assert_eq!(wave1.1.entries.len(), 64);
     let wave1_receipts = sign_first_write_receipts_for_entries(
         &anchor_id,
         &keys,
@@ -2131,14 +1971,14 @@ fn audit_p1_l2_chunking_handles_over_64_offline_hops_within_256_depth() {
 
     // Execute Wave 2 (remaining entries 64..70): confirms target slot 69.
     let wave2 = app
-        .build_intent_committee_request_chunks("deep-intent", &nonce, &HashMap::new(), true, 0)
+        .build_intent_lock_request_chunks("deep-intent", &nonce, None, true, 0)
         .unwrap()
         .into_iter()
         .next()
         .unwrap();
-    assert_eq!(wave2[0].1.entries.len(), 6);
+    assert_eq!(wave2.1.entries.len(), 6);
     assert_eq!(
-        wave2[0].1.known_head_receipt.as_ref().map(|r| r.write_seq),
+        wave2.1.known_head_receipt.as_ref().map(|r| r.write_seq),
         Some(64)
     );
     let wave2_receipts = sign_first_write_receipts_for_entries(
@@ -2257,7 +2097,7 @@ fn setup_guarantor_claim_bundle(
         .unwrap();
 
     let (manifest, tickets, keys, cmig) = make_test_committee_manifest([41, 42, 43], 49, 50);
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let anchor_id = manifest.anchor_id().unwrap();
     alice
         .register_l2_anchor_template(manifest.clone(), tickets.clone(), Some(PW))
         .unwrap();
@@ -2308,6 +2148,7 @@ fn setup_guarantor_claim_bundle(
         .create_detached_signature_response_bundle(
             &v_init,
             "guarantor",
+            &standards[&v_init.voucher_standard.uuid],
             None,
             Some(charlie_details),
             ContainerConfig::TargetDid(alice_id, PrivacyMode::TrialDecryption),
@@ -2332,6 +2173,7 @@ fn setup_guarantor_claim_bundle(
                 use_privacy_mode: Some(false),
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             &standards,
             None,
@@ -2403,7 +2245,7 @@ fn audit_p9_checkout_accepts_archived_guarantor_claim() {
     let mut receipts = Vec::new();
     for entry in &decoded_entries {
         let eh = entry.entry_hash().unwrap();
-        for (idx, sk) in keys.iter().enumerate() {
+        for sk in &keys[..1] {
             let lock_pub = sk.verifying_key().to_bytes();
             let mut r = LockReceipt {
                 kind: LockReceiptKind::FirstWrite,
@@ -2413,8 +2255,7 @@ fn audit_p9_checkout_accepts_archived_guarantor_claim() {
                 child_lock: entry.child_lock,
                 entry_hash: eh,
                 retain_until_quarter: manifest.retain_until_quarter,
-                manifest_revision: manifest.revision,
-                write_seq: (idx + 1) as u64,
+                write_seq: 1,
                 bucket_head: [0x5A; 32],
                 recipient_nonce: ctx.recipient_nonce,
                 sig: [0; 64],

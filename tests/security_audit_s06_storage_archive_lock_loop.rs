@@ -73,9 +73,8 @@ fn s06_f1_archive_manifest_strict_format_filename_binding_and_anti_laundering() 
         .archive_voucher(&state2, &alice.user_id, standard)
         .unwrap();
 
-    let vdir = dir.path().join(&vid);
-    let t1_path = vdir.join(format!("{t1_id}.json"));
-    let t2_path = vdir.join(format!("{t2_id}.json"));
+    let t1_path = archive.test_obfuscated_record_path(&vid, &t1_id);
+    let t2_path = archive.test_obfuscated_record_path(&vid, &t2_id);
     fs::copy(&t1_path, &t2_path).unwrap();
 
     assert!(
@@ -99,17 +98,25 @@ fn s06_f1_archive_manifest_strict_format_filename_binding_and_anti_laundering() 
     archive_stem
         .archive_voucher(&state1, &alice.user_id, standard)
         .unwrap();
-    let vdir_stem = dir_stem.path().join(&vid);
-    let forged_name = vdir_stem.join("wrong_stem_tx_id.json");
-    fs::rename(vdir_stem.join(format!("{t1_id}.json")), &forged_name).unwrap();
-    // Seal a v2 manifest listing wrong_stem_tx_id with matching sha3
+    let vdir_stem = archive_stem.test_obfuscated_voucher_dir(&vid);
+    let forged_name = vdir_stem.join("wrong_stem_tx_id.enc");
+    fs::rename(
+        archive_stem.test_obfuscated_record_path(&vid, &t1_id),
+        &forged_name,
+    )
+    .unwrap();
+    // Seal a v2 manifest listing wrong_stem_tx_id with matching sha3 under the derived HKDF record key
+    let mut rec_key = [0u8; 32];
+    hkdf::Hkdf::<sha2::Sha256>::new(None, &AUDIT_KEY)
+        .expand(b"HMC_ARCHIVE_RECORD_KEY_V1", &mut rec_key)
+        .unwrap();
     let raw_bytes = fs::read(&forged_name).unwrap();
     let sha3 = human_money_core::services::crypto::get_hash(&raw_bytes);
     let manifest_payload = serde_json::json!({
         "format": "hmc-archive-manifest-v2",
         "records": [{ "id": "wrong_stem_tx_id", "sha3": sha3 }]
     });
-    let ct = encrypt_data(&AUDIT_KEY, manifest_payload.to_string().as_bytes()).unwrap();
+    let ct = encrypt_data(&rec_key, manifest_payload.to_string().as_bytes()).unwrap();
     let env = serde_json::json!({
         "format": "hmc-archive-v1",
         "kdf": "raw",
@@ -140,7 +147,7 @@ fn s06_f1_archive_manifest_strict_format_filename_binding_and_anti_laundering() 
             ]
         }),
     ] {
-        let ct = encrypt_data(&AUDIT_KEY, bad_manifest.to_string().as_bytes()).unwrap();
+        let ct = encrypt_data(&rec_key, bad_manifest.to_string().as_bytes()).unwrap();
         let env = serde_json::json!({
             "format": "hmc-archive-v1",
             "kdf": "raw",
@@ -379,10 +386,8 @@ fn s06_f6_storage_and_archive_reject_symlinks_oversized_and_bad_block_names() {
         archive
             .archive_voucher(&voucher, &ACTORS.alice.user_id, std_def)
             .unwrap();
-        let rec_path = arch_dir
-            .path()
-            .join(&voucher.voucher_id)
-            .join(format!("{}.json", voucher.transactions[0].t_id));
+        let rec_path =
+            archive.test_obfuscated_record_path(&voucher.voucher_id, &voucher.transactions[0].t_id);
         let arch_mode = fs::metadata(&rec_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(
             arch_mode, 0o600,

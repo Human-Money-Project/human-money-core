@@ -45,8 +45,7 @@ use human_money_core::test_utils::{
 use human_money_core::wallet::instance::{VoucherInstance, VoucherStatus};
 use human_money_core::wallet::types::{MultiTransferRequest, SourceTransfer};
 use humoco_proto::{
-    AnchorAuthority, AnchorManifest, GenesisTicket, NominatedBy, derive_anchor_mig_seed,
-    derive_slot, encode_quarter,
+    AnchorManifest, GenesisTicket, derive_anchor_root_seed, derive_slot, encode_quarter,
 };
 use sha3::{Digest, Sha3_256};
 use tempfile::tempdir;
@@ -551,9 +550,8 @@ fn build_signed_fp(
         sigma_c: trap.sigma_c,
         sigma_z_x: trap.sigma_z_x,
         sigma_z_h: trap.sigma_z_h,
-        layer2_voucher_id: "00".repeat(32),
+        voucher_hop_binding: "00".repeat(32),
         privacy_guard_hash: String::new(),
-        created_at_ms: 1_700_000_000_000,
         non_redeemable_test_voucher,
     };
     sign_fingerprint_with_key(&mut fp, &eph_key);
@@ -586,34 +584,27 @@ fn setup_l2_anchored_alice(
     )
     .unwrap();
     let nonce = b"e5a-l2-test-nonce";
-    let mig_seed = derive_anchor_mig_seed(&alice_sk.to_bytes(), nonce).unwrap();
+    let mig_seed = derive_anchor_root_seed(&alice_sk.to_bytes(), nonce).unwrap();
     let cmig_sk = SigningKey::from_bytes(&mig_seed);
     let creator_mig_pub = cmig_sk.verifying_key().to_bytes();
-    let g_mig_pub = SigningKey::from_bytes(&[99u8; 32])
+    let _g_mig_pub = SigningKey::from_bytes(&[99u8; 32])
         .verifying_key()
         .to_bytes();
 
     let now_secs = current_unix_timestamp_ms() / 1000;
     let retain_q = encode_quarter(2035, 4).unwrap();
     let manifest = AnchorManifest {
-        revision: 1,
-        threshold: 1,
-        servers: vec![test_utils::signed_server_entry(
+        server: test_utils::signed_server_entry(
             "https://l2.invalid/sync.php",
             "https://l2.invalid/humoco_sync_data",
             &admin_sk,
             lock_sk.verifying_key().to_bytes(),
-            NominatedBy::Creator,
-        )],
-        authority: AnchorAuthority {
-            creator_mig_pub,
-            cosigner_mig_pubs: vec![g_mig_pub],
-        },
-        migration_chain: vec![],
+        ),
+        creator_root_pub: creator_mig_pub,
         issued_at_ms: now_secs * 1000,
         retain_until_quarter: retain_q,
     };
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let anchor_id = manifest.anchor_id().unwrap();
     let mut ticket = GenesisTicket {
         anchor_id,
         retain_until_quarter: retain_q,
@@ -639,8 +630,7 @@ fn e5a_calculate_l2_payload_hash_raw_separates_live_and_test_domains() {
     let t_id_bytes = [0x11u8; 32];
     let sender_pub_bytes = [0x22u8; 32];
     let enc_ts = 123_456_789u128;
-    let created_ms = 1_700_000_000_000u64;
-    let l2_vid = "vid-e5a-kat";
+    let hop_binding = "hop-bind-e5a-kat";
     let ds_tag = "ds-e5a-kat";
     let c_str = "c-val";
     let p_str = "p-val";
@@ -651,7 +641,7 @@ fn e5a_calculate_l2_payload_hash_raw_separates_live_and_test_domains() {
     let guard_hash = "pg-e5a-kat";
 
     let digest_live = calculate_l2_payload_hash_raw(
-        l2_vid,
+        hop_binding,
         ds_tag,
         &t_id_bytes,
         &sender_pub_bytes,
@@ -661,13 +651,12 @@ fn e5a_calculate_l2_payload_hash_raw_separates_live_and_test_domains() {
         zx_str,
         zh_str,
         enc_ts,
-        created_ms,
         Some(deletable),
         guard_hash,
         false,
     );
     let digest_test = calculate_l2_payload_hash_raw(
-        l2_vid,
+        hop_binding,
         ds_tag,
         &t_id_bytes,
         &sender_pub_bytes,
@@ -677,7 +666,6 @@ fn e5a_calculate_l2_payload_hash_raw_separates_live_and_test_domains() {
         zx_str,
         zh_str,
         enc_ts,
-        created_ms,
         Some(deletable),
         guard_hash,
         true,
@@ -690,7 +678,7 @@ fn e5a_calculate_l2_payload_hash_raw_separates_live_and_test_domains() {
     assert_eq!(
         digest_test,
         calculate_l2_payload_hash_raw(
-            l2_vid,
+            hop_binding,
             ds_tag,
             &t_id_bytes,
             &sender_pub_bytes,
@@ -700,7 +688,6 @@ fn e5a_calculate_l2_payload_hash_raw_separates_live_and_test_domains() {
             zx_str,
             zh_str,
             enc_ts,
-            created_ms,
             Some(deletable),
             guard_hash,
             true,
@@ -709,10 +696,9 @@ fn e5a_calculate_l2_payload_hash_raw_separates_live_and_test_domains() {
 
     let independent_kat = |domain: &[u8]| -> [u8; 32] {
         let enc_le = enc_ts.to_le_bytes();
-        let ms_le = created_ms.to_le_bytes();
         let slices: &[&[u8]] = &[
             domain,
-            l2_vid.as_bytes(),
+            hop_binding.as_bytes(),
             ds_tag.as_bytes(),
             &t_id_bytes,
             &sender_pub_bytes,
@@ -722,7 +708,6 @@ fn e5a_calculate_l2_payload_hash_raw_separates_live_and_test_domains() {
             zx_str.as_bytes(),
             zh_str.as_bytes(),
             &enc_le,
-            &ms_le,
             deletable.as_bytes(),
             guard_hash.as_bytes(),
         ];
@@ -745,7 +730,7 @@ fn e5a_hop_plaintext_flag_0x04_roundtrip_and_unknown_0x08_rejected() {
     let base = HopPlaintextPayload {
         is_genesis: false,
         non_redeemable_test_voucher: true,
-        l2_voucher_id: [0x10u8; 32],
+        voucher_hop_binding: [0x10u8; 32],
         commitment_c: [0x21u8; 32],
         trap_p: [0x32u8; 32],
         sigma_c: [0x43u8; 32],
@@ -753,7 +738,6 @@ fn e5a_hop_plaintext_flag_0x04_roundtrip_and_unknown_0x08_rejected() {
         sigma_z_h: [0x65u8; 32],
         privacy_guard_hash: None,
         encrypted_timestamp: 9_876_543_210u128,
-        created_at_ms: 1_700_000_000_000u64,
         deletable_at_ms: None,
         layer2_signature: [0x76u8; 64],
     };
@@ -762,7 +746,7 @@ fn e5a_hop_plaintext_flag_0x04_roundtrip_and_unknown_0x08_rejected() {
     assert_ne!(buf_test[0] & 0x04, 0, "flag bit 0x04 must be set for test");
     let decoded_test = HopPlaintextPayload::from_bytes(&buf_test).expect("decode test");
     assert!(decoded_test.non_redeemable_test_voucher);
-    assert_eq!(decoded_test.l2_voucher_id, base.l2_voucher_id);
+    assert_eq!(decoded_test.voucher_hop_binding, base.voucher_hop_binding);
 
     let mut live_pt = base;
     live_pt.non_redeemable_test_voucher = false;
@@ -861,7 +845,7 @@ fn e5a_verify_lock_entry_proof_rejects_test_vs_live_mismatch() {
                 &v_secret,
                 &init_ds,
                 &l2_vid,
-                Some(&manifest.authority.creator_mig_pub),
+                Some(&manifest.creator_root_pub),
                 None,
                 0,
                 v.transactions[0].deletable_at.as_deref(),
@@ -880,7 +864,7 @@ fn e5a_verify_lock_entry_proof_rejects_test_vs_live_mismatch() {
                 &v_secret,
                 &init_ds,
                 &l2_vid,
-                Some(&manifest.authority.creator_mig_pub),
+                Some(&manifest.creator_root_pub),
                 None,
                 0,
                 v.transactions[0].deletable_at.as_deref(),
@@ -969,7 +953,6 @@ fn build_synthetic_ephemeral_tx(
     .unwrap();
     let t_id_32 = decode_bs58_fixed::<32>(&tx.t_id, "t_id").unwrap();
     let enc_ts = conflict_manager::encrypt_transaction_timestamp(&tx).unwrap();
-    let created_ms = human_money_core::services::utils::parse_timestamp_ms(&tx.t_time).unwrap();
     let payload_hash = calculate_l2_payload_hash_raw(
         "",
         ds_tag,
@@ -981,7 +964,6 @@ fn build_synthetic_ephemeral_tx(
         &trap.sigma_z_x,
         &trap.sigma_z_h,
         enc_ts,
-        created_ms,
         None,
         &guard_hash,
         for_test,

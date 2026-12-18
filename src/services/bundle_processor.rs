@@ -25,10 +25,10 @@ pub const MAX_FORWARDED_FINGERPRINTS_PER_BUNDLE: usize =
 /// Hard per-bundle cap for proven Live conflict pairs (Law 1).
 pub const MAX_QUARANTINE_PAIRS_PER_BUNDLE: usize =
     crate::models::conflict::MAX_PROVEN_PAIRS_PER_BUNDLE;
-pub const MAX_GENESIS_TICKETS_PER_BUNDLE: usize = humoco_proto::MAX_COMMITTEE_SIZE;
-pub const MAX_QUORUM_CERTIFICATES_PER_VOUCHER: usize = crate::models::voucher::MAX_PATH_DEPTH + 1;
-pub const MAX_QUORUM_CERTIFICATES_PER_BUNDLE: usize =
-    MAX_VOUCHERS_PER_BUNDLE * MAX_QUORUM_CERTIFICATES_PER_VOUCHER;
+pub const MAX_GENESIS_TICKETS_PER_BUNDLE: usize = 1;
+pub const MAX_LOCK_RECEIPTS_PER_VOUCHER: usize = crate::models::voucher::MAX_PATH_DEPTH + 1;
+pub const MAX_LOCK_RECEIPTS_PER_BUNDLE: usize =
+    MAX_VOUCHERS_PER_BUNDLE * MAX_LOCK_RECEIPTS_PER_VOUCHER;
 pub const MAX_WOT_SYNC_BYTES: usize = 65_536; // 64 KiB
 pub const MAX_CONTACT_CARD_JSON_BYTES: usize = 8192; // 8 KiB
 
@@ -156,7 +156,7 @@ pub fn create_and_encrypt_bundle_with_sync_locks(
     anchor_manifests: std::collections::BTreeMap<String, humoco_proto::AnchorManifest>,
     genesis_tickets: Vec<humoco_proto::GenesisTicket>,
     root_mig_sigs: std::collections::BTreeMap<String, String>,
-    quorum_certificates: Vec<humoco_proto::QuorumCertificate>,
+    lock_receipts: Vec<humoco_proto::LockReceipt>,
     wot_sync_json: Option<String>,
     contact_card_json: Option<String>,
 ) -> Result<(Vec<u8>, TransactionBundle), VoucherCoreError> {
@@ -202,7 +202,7 @@ pub fn create_and_encrypt_bundle_with_sync_locks(
     if anchor_manifests.len() > MAX_VOUCHERS_PER_BUNDLE
         || root_mig_sigs.len() > MAX_VOUCHERS_PER_BUNDLE
         || genesis_tickets.len() > vouchers.len().max(1) * MAX_GENESIS_TICKETS_PER_BUNDLE
-        || quorum_certificates.len() > vouchers.len().max(1) * MAX_QUORUM_CERTIFICATES_PER_VOUCHER
+        || lock_receipts.len() > vouchers.len().max(1) * MAX_LOCK_RECEIPTS_PER_VOUCHER
     {
         return Err(VoucherCoreError::Validation(
             ValidationError::InvalidL2Proof,
@@ -252,7 +252,7 @@ pub fn create_and_encrypt_bundle_with_sync_locks(
         anchor_manifests,
         genesis_tickets,
         root_mig_sigs,
-        quorum_certificates,
+        lock_receipts,
         wot_sync_json,
         contact_card_json,
     };
@@ -269,11 +269,10 @@ pub fn create_and_encrypt_bundle_with_sync_locks(
     let signed_bundle_bytes = Zeroizing::new(serde_json::to_vec(&bundle)?);
     if signed_bundle_bytes.len() > MAX_DECRYPTED_BUNDLE_BYTES {
         return Err(VoucherCoreError::Validation(
-            ValidationError::InvalidTransaction(format!(
-                "Transaction bundle exceeds maximum decrypted size ({} > {} bytes)",
-                signed_bundle_bytes.len(),
-                MAX_DECRYPTED_BUNDLE_BYTES
-            )),
+            ValidationError::BundleSizeExceeded {
+                actual_bytes: signed_bundle_bytes.len(),
+                max_bytes: MAX_DECRYPTED_BUNDLE_BYTES,
+            },
         ));
     }
 
@@ -287,24 +286,13 @@ pub fn create_and_encrypt_bundle_with_sync_locks(
         PayloadType::TransactionBundle, // content type
     )?;
 
-    // HMC-SEC-06-02 (Privacy): If the transferred transaction chain is fully
-    // anonymous, the envelope must not carry a plaintext Ed25519 signature
-    // made with the sender's PERMANENT identity key. Such a signature is
-    // publicly verifiable against `container.i` and turns every "anonymous"
-    // transfer into a de-anonymization oracle for anyone holding a candidate
-    // public key. `i` remains verifiable: it is hashed over the
-    // empty-signature form. Post-decryption authenticity is unaffected, as
-    // the inner bundle signature stays authoritative.
-    //
-    // HMSEC-SA06-08: The gate uses ANY semantics. A single anonymous chain is
-    // sufficient to establish the privacy context of the whole container:
-    // with ALL semantics, a mixed multi-standard transfer (e.g. one Public
-    // chain plus one Stealth chain) kept the permanent-key signature alive,
-    // publicly linking the co-transferred stealth sub-chain to the sender's
-    // identity (SA06-01 oracle regression).
-    if bundle_contains_anonymous_chain(&bundle) {
-        secure_container.signature = String::new();
-    }
+    // A2 (Zero-Knowledge Envelope): TransactionBundle envelopes MUST NEVER carry
+    // a plaintext Ed25519 signature made with the sender's permanent identity key,
+    // regardless of Public/Flexible/Stealth mode — otherwise any relay/server can
+    // distinguish Public vs Stealth and run an offline sender-identity oracle.
+    // `container.i` remains verifiable (hashed over the empty-signature form), and
+    // inner `bundle.sender_signature` guarantees sender authenticity after AEAD open.
+    secure_container.signature = String::new();
 
     let container_bytes = serde_json::to_vec(&secure_container)?;
     if container_bytes.len() > MAX_CONTAINER_BYTES {
@@ -363,35 +351,11 @@ fn validate_bundle_standard_homogeneity(vouchers: &[Voucher]) -> Result<(), Vali
     Ok(())
 }
 
-/// Determines whether a bundle contains at least one anonymous
-/// (privacy mode / stealth) transaction chain. HMSEC-SA06-08: ANY semantics —
-/// a single anonymous chain forces suppression of the permanent-key envelope
-/// signature, because a publicly verifiable signature over the container
-/// would de-anonymize every co-transferred stealth chain. A chain counts as
-/// anonymous when its latest transaction has no plaintext sender
-/// (`sender_id` absent) or an anonymous recipient.
-fn bundle_contains_anonymous_chain(bundle: &TransactionBundle) -> bool {
-    !bundle.vouchers.is_empty()
-        && bundle.vouchers.iter().any(|v| {
-            v.transactions.last().is_some_and(|tx| {
-                tx.sender_id.is_none() || tx.recipient_id == crate::models::voucher::ANONYMOUS_ID
-            })
-        })
-}
-
-/// Opens a `SecureContainer`, validates the content as `TransactionBundle` and
-/// verifies its digital signature.
-/// This function is stateless and does not modify any wallet.
-///
-/// # Returns
-/// The validated `TransactionBundle`.
 /// Maximum allowed decrypted `TransactionBundle` JSON payload size (2 MiB).
 pub const MAX_DECRYPTED_BUNDLE_BYTES: usize = 2 * 1024 * 1024;
 
-/// Maximum allowed `SecureContainer` size (3 MiB) to prevent OOM on
-/// unauthenticated `from_slice` before integrity verification while accommodating
-/// Base64url expansion of `MAX_DECRYPTED_BUNDLE_BYTES`.
-pub const MAX_CONTAINER_BYTES: usize = 3 * 1024 * 1024;
+/// Maximum allowed `SecureContainer` size (3 MiB), re-exported from [`crate::models::secure_container`].
+pub use crate::models::secure_container::MAX_CONTAINER_BYTES;
 
 /// Returns `true` iff live offline gossip (`forwarded_fingerprints` / `quarantine_pairs`) may travel
 /// in this bundle: non-empty voucher list with zero test vouchers (`#9`).
@@ -403,17 +367,6 @@ pub fn open_and_verify_bundle(
     identity: &UserIdentity,
     container_bytes: &[u8],
 ) -> Result<TransactionBundle, VoucherCoreError> {
-    // SECURITY (AUDIT-00-WILDCARD-24): Reject oversized containers before
-    // deserialization to prevent OOM DoS via unauthenticated from_slice.
-    if container_bytes.len() > MAX_CONTAINER_BYTES {
-        return Err(VoucherCoreError::Validation(
-            crate::error::ValidationError::InvalidTransaction(format!(
-                "Container exceeds maximum size ({} > {} bytes)",
-                container_bytes.len(),
-                MAX_CONTAINER_BYTES
-            )),
-        ));
-    }
     let container = SecureContainer::from_json_bytes(container_bytes)?;
 
     if container.c != PayloadType::TransactionBundle {
@@ -430,11 +383,15 @@ pub fn open_and_verify_bundle(
     }
 
     // HMC-SEC-06-01: Recompute the container integrity ID from the received
-    // bytes and require an exact match BEFORE any signature verification.
-    // Both `i` and `signature` are excluded exactly as during creation.
-    // Without this rebinding, any observer of a legitimate
-    // `(i, signature)` pair can graft it onto different container content.
+    // bytes before decryption. Both `i` and `signature` are excluded.
     container.verify_integrity()?;
+
+    // A2 (Uniform Zero-Knowledge Envelope): TransactionBundle containers MUST carry
+    // neither an outer permanent-key signature nor unprotected AEAD-exempt metadata,
+    // uniformly across Public, Flexible, and Stealth modes.
+    if !container.signature.is_empty() || container.unprotected.is_some() {
+        return Err(ValidationError::InvalidContainerSignature.into());
+    }
 
     let decrypted_bundle_bytes = Zeroizing::new(container.open(Some(identity), None)?);
     if decrypted_bundle_bytes.len() > MAX_DECRYPTED_BUNDLE_BYTES {
@@ -481,8 +438,7 @@ pub fn open_and_verify_bundle(
         || bundle.root_mig_sigs.len() > MAX_VOUCHERS_PER_BUNDLE
         || bundle.genesis_tickets.len()
             > bundle.vouchers.len().max(1) * MAX_GENESIS_TICKETS_PER_BUNDLE
-        || bundle.quorum_certificates.len()
-            > bundle.vouchers.len().max(1) * MAX_QUORUM_CERTIFICATES_PER_VOUCHER
+        || bundle.lock_receipts.len() > bundle.vouchers.len().max(1) * MAX_LOCK_RECEIPTS_PER_VOUCHER
     {
         return Err(VoucherCoreError::Validation(
             ValidationError::InvalidL2Proof,
@@ -536,27 +492,9 @@ pub fn open_and_verify_bundle(
         return Err(ValidationError::InvalidBundleSignature.into());
     }
 
-    // Cascaded verification:
-    // 1. First verify the signature of the *container*.
-    //    For this, we need the sender_id from the decrypted bundle.
-    //    HMC-SEC-06-02: Privacy-mode containers intentionally carry NO
-    //    envelope signature (de-anonymization oracle); authenticity is then
-    //    guaranteed exclusively by the inner bundle signature below. A
-    //    present signature is always verified against the claimed sender.
-    if !container.signature.is_empty() {
-        container.verify_container_signature(&bundle.sender_id)?;
-    }
-
-    // 2. Then verify the internal signature of the *bundle*.
+    // Inner bundle authenticity is verified solely via `bundle.sender_signature`
+    // (the outer envelope carries no signature for uniform Public/Stealth privacy).
     verify_bundle_signature(&bundle)?;
-
-    // S05-F3: Only privacy-mode bundles (containing at least one anonymous/stealth
-    // chain) may omit the container signature; all non-anonymous bundles MUST be
-    // envelope-signed. Checked after verify_bundle_signature so tampered unsigned
-    // bundles continue reporting InvalidBundleSignature.
-    if container.signature.is_empty() && !bundle_contains_anonymous_chain(&bundle) {
-        return Err(ValidationError::InvalidContainerSignature.into());
-    }
 
     // CORE-014: If contact_card_json exceeds MAX_CONTACT_CARD_JSON_BYTES, drop it (None)
     // after the signature and bundle_id have been verified so payment never fails because of an oversized card.
@@ -618,11 +556,23 @@ mod tests {
         let (pub_key2, _sign_key2) = generate_ed25519_keypair_for_tests(None);
         let id2_str = create_user_id(&pub_key2).unwrap();
 
+        let bundle_container = SecureContainer::seal(
+            &id1,
+            &ContainerConfig::TargetDid(id2_str.clone(), PrivacyMode::TrialDecryption),
+            b"test_payload",
+            PayloadType::TransactionBundle,
+        )
+        .unwrap();
+        assert!(
+            bundle_container.signature.is_empty(),
+            "A2: TransactionBundle outer envelope signature must stay empty"
+        );
+
         let mut container = SecureContainer::seal(
             &id1,
             &ContainerConfig::TargetDid(id2_str, PrivacyMode::TrialDecryption),
             b"test_payload",
-            PayloadType::TransactionBundle,
+            PayloadType::ProofOfDoubleSpend,
         )
         .unwrap();
 
@@ -671,7 +621,7 @@ mod tests {
             anchor_manifests: Default::default(),
             genesis_tickets: vec![],
             root_mig_sigs: Default::default(),
-            quorum_certificates: vec![],
+            lock_receipts: vec![],
         };
 
         let signature = sign_ed25519_domain(
@@ -891,7 +841,7 @@ mod tests {
             anchor_manifests: Default::default(),
             genesis_tickets: vec![],
             root_mig_sigs: Default::default(),
-            quorum_certificates: vec![],
+            lock_receipts: vec![],
         };
         bundle.bundle_id = get_hash(to_canonical_json(&bundle).unwrap());
         let sig = sign_ed25519_domain(
@@ -902,13 +852,14 @@ mod tests {
         bundle.sender_signature = bs58::encode(sig.to_bytes()).into_string();
         let bundle_bytes = serde_json::to_vec(&bundle).unwrap();
 
-        let container = SecureContainer::seal(
+        let mut container = SecureContainer::seal(
             &alice,
             &ContainerConfig::TargetDid(bob.user_id.clone(), PrivacyMode::TrialDecryption),
             &bundle_bytes,
             PayloadType::TransactionBundle,
         )
         .unwrap();
+        container.signature = String::new();
         let container_bytes = serde_json::to_vec(&container).unwrap();
 
         let open_err = open_and_verify_bundle(&bob, &container_bytes);
@@ -1089,7 +1040,7 @@ mod tests {
             anchor_manifests: Default::default(),
             genesis_tickets: vec![],
             root_mig_sigs: Default::default(),
-            quorum_certificates: vec![],
+            lock_receipts: vec![],
         };
         bundle.bundle_id = get_hash(to_canonical_json(&bundle).unwrap());
         let sig = sign_ed25519_domain(
@@ -1100,13 +1051,14 @@ mod tests {
         bundle.sender_signature = bs58::encode(sig.to_bytes()).into_string();
         let bundle_bytes = serde_json::to_vec(&bundle).unwrap();
 
-        let container = SecureContainer::seal(
+        let mut container = SecureContainer::seal(
             &alice,
             &ContainerConfig::TargetDid(bob.user_id.clone(), PrivacyMode::TrialDecryption),
             &bundle_bytes,
             PayloadType::TransactionBundle,
         )
         .unwrap();
+        container.signature = String::new();
         let container_bytes = serde_json::to_vec(&container).unwrap();
 
         // On receive: verification succeeds, payment is NOT rejected, but contact_card_json is None!
@@ -1204,7 +1156,7 @@ mod tests {
             anchor_manifests: Default::default(),
             genesis_tickets: vec![],
             root_mig_sigs: Default::default(),
-            quorum_certificates: vec![],
+            lock_receipts: vec![],
         };
         bundle.bundle_id = get_hash(to_canonical_json(&bundle).unwrap());
         let sig = sign_ed25519_domain(
@@ -1216,13 +1168,14 @@ mod tests {
 
         // 0. Positive baseline: unmodified signed bundle opens cleanly with exact card payload
         let valid_bytes = serde_json::to_vec(&bundle).unwrap();
-        let valid_container = SecureContainer::seal(
+        let mut valid_container = SecureContainer::seal(
             &alice,
             &ContainerConfig::TargetDid(bob.user_id.clone(), PrivacyMode::TrialDecryption),
             &valid_bytes,
             PayloadType::TransactionBundle,
         )
         .unwrap();
+        valid_container.signature = String::new();
         let opened_valid =
             open_and_verify_bundle(&bob, &serde_json::to_vec(&valid_container).unwrap())
                 .expect("Unmodified bundle with contact_card_json must verify");
@@ -1235,13 +1188,14 @@ mod tests {
         let mut tampered_bundle = bundle.clone();
         tampered_bundle.contact_card_json = Some(r#"{"name":"Eve Smith"}"#.to_string());
         let tampered_bytes = serde_json::to_vec(&tampered_bundle).unwrap();
-        let container = SecureContainer::seal(
+        let mut container = SecureContainer::seal(
             &alice,
             &ContainerConfig::TargetDid(bob.user_id.clone(), PrivacyMode::TrialDecryption),
             &tampered_bytes,
             PayloadType::TransactionBundle,
         )
         .unwrap();
+        container.signature = String::new();
         let res = open_and_verify_bundle(&bob, &serde_json::to_vec(&container).unwrap());
         assert!(matches!(
             res,
@@ -1254,13 +1208,14 @@ mod tests {
         let mut tampered_bundle2 = bundle.clone();
         tampered_bundle2.contact_card_json = None;
         let tampered_bytes2 = serde_json::to_vec(&tampered_bundle2).unwrap();
-        let container2 = SecureContainer::seal(
+        let mut container2 = SecureContainer::seal(
             &alice,
             &ContainerConfig::TargetDid(bob.user_id.clone(), PrivacyMode::TrialDecryption),
             &tampered_bytes2,
             PayloadType::TransactionBundle,
         )
         .unwrap();
+        container2.signature = String::new();
         let res2 = open_and_verify_bundle(&bob, &serde_json::to_vec(&container2).unwrap());
         assert!(matches!(
             res2,
@@ -1286,9 +1241,8 @@ mod tests {
             sigma_c: "sc".into(),
             sigma_z_x: "zx".into(),
             sigma_z_h: "zh".into(),
-            layer2_voucher_id: "v".into(),
+            voucher_hop_binding: "v".into(),
             privacy_guard_hash: String::new(),
-            created_at_ms: 1,
             non_redeemable_test_voucher: false,
         };
         let create_err = create_and_encrypt_bundle_with_sync_locks(
@@ -1334,7 +1288,7 @@ mod tests {
             anchor_manifests: std::collections::BTreeMap::new(),
             genesis_tickets: vec![],
             root_mig_sigs: std::collections::BTreeMap::new(),
-            quorum_certificates: vec![],
+            lock_receipts: vec![],
         };
         let mut signed = bundle;
         signed.bundle_id = get_hash(to_canonical_json(&signed).unwrap());
@@ -1344,13 +1298,14 @@ mod tests {
             signed.bundle_id.as_bytes(),
         );
         signed.sender_signature = bs58::encode(sig.to_bytes()).into_string();
-        let container = SecureContainer::seal(
+        let mut container = SecureContainer::seal(
             &alice,
             &ContainerConfig::TargetDid(bob.user_id.clone(), PrivacyMode::TrialDecryption),
             &serde_json::to_vec(&signed).unwrap(),
             PayloadType::TransactionBundle,
         )
         .unwrap();
+        container.signature = String::new();
         let open_err =
             open_and_verify_bundle(&bob, &serde_json::to_vec(&container).unwrap()).unwrap_err();
         assert!(
@@ -1378,9 +1333,8 @@ mod tests {
             sigma_c: "sc".into(),
             sigma_z_x: "zx".into(),
             sigma_z_h: "zh".into(),
-            layer2_voucher_id: "v".into(),
+            voucher_hop_binding: "v".into(),
             privacy_guard_hash: String::new(),
-            created_at_ms: 1,
             non_redeemable_test_voucher: false,
         };
         let create_err = create_and_encrypt_bundle_with_sync_locks(
@@ -1426,7 +1380,7 @@ mod tests {
             anchor_manifests: std::collections::BTreeMap::new(),
             genesis_tickets: vec![],
             root_mig_sigs: std::collections::BTreeMap::new(),
-            quorum_certificates: vec![],
+            lock_receipts: vec![],
         };
         signed.bundle_id = get_hash(to_canonical_json(&signed).unwrap());
         let sig = sign_ed25519_domain(
@@ -1435,13 +1389,14 @@ mod tests {
             signed.bundle_id.as_bytes(),
         );
         signed.sender_signature = bs58::encode(sig.to_bytes()).into_string();
-        let container = SecureContainer::seal(
+        let mut container = SecureContainer::seal(
             &alice,
             &ContainerConfig::TargetDid(bob.user_id.clone(), PrivacyMode::TrialDecryption),
             &serde_json::to_vec(&signed).unwrap(),
             PayloadType::TransactionBundle,
         )
         .unwrap();
+        container.signature = String::new();
         let open_err =
             open_and_verify_bundle(&bob, &serde_json::to_vec(&container).unwrap()).unwrap_err();
         assert!(

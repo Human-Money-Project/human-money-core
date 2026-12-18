@@ -14,9 +14,7 @@ use human_money_core::services::crypto::{
 use human_money_core::services::geo::{
     canonicalize_geo_circle, compute_geo_proximity, haversine_km, parse_geo_circle,
 };
-use human_money_core::services::utils::{
-    add_iso8601_duration, parse_timestamp_ms, to_canonical_json,
-};
+use human_money_core::services::utils::{add_iso8601_duration, to_canonical_json};
 use human_money_core::services::voucher_validation::{
     validate_voucher_against_standard, validate_voucher_structure, verify_signatures,
 };
@@ -206,6 +204,119 @@ fn test_public_profile_geo_validation_on_voucher_and_detached_signature() {
             "Expected InvalidGeo on DetachedSignature for {:?}, got {:?}",
             bad_geo,
             sig_err
+        );
+    }
+}
+
+#[test]
+fn test_public_profile_gender_validation_on_voucher_and_detached_signature() {
+    set_signature_bypass(false);
+    let alice = &ACTORS.alice.identity;
+    let bob = &ACTORS.bob.identity;
+    let (std_def, std_hash) = &*REGULAR_TEST_STANDARD;
+
+    let valid_data = NewVoucherData {
+        validity_duration: Some("P2Y".to_string()),
+        nominal_value: ValueDefinition {
+            amount: "100".to_string(),
+            unit: std_def.immutable.blueprint.unit.clone(),
+            abbreviation: std_def.immutable.blueprint.abbreviation.clone(),
+            description: None,
+        },
+        creator_profile: PublicProfile {
+            id: Some(alice.user_id.clone()),
+            gender: Some("2".to_string()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let valid_v = Voucher::create(alice, std_def, std_hash, valid_data)
+        .expect("valid ISO 5218 creator_profile.gender should succeed");
+    validate_voucher_against_standard(&valid_v, std_def)
+        .expect("valid ISO 5218 gender must pass L1 validation");
+
+    for bad_gender in ["weiblich", "male", "3", ""] {
+        let bad_data = NewVoucherData {
+            validity_duration: Some("P2Y".to_string()),
+            nominal_value: ValueDefinition {
+                amount: "100".to_string(),
+                unit: std_def.immutable.blueprint.unit.clone(),
+                abbreviation: std_def.immutable.blueprint.abbreviation.clone(),
+                description: None,
+            },
+            creator_profile: PublicProfile {
+                id: Some(alice.user_id.clone()),
+                gender: Some(bad_gender.to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let create_err = Voucher::create(alice, std_def, std_hash, bad_data)
+            .expect_err("invalid creator_profile.gender must fail Voucher::create");
+        assert!(
+            matches!(
+                create_err,
+                VoucherCoreError::Validation(ValidationError::InvalidGender(ref g)) if g == bad_gender
+            ),
+            "Expected InvalidGender({bad_gender:?}), got {create_err:?}"
+        );
+
+        let mut tampered_v = valid_v.clone();
+        tampered_v.transactions.clear();
+        tampered_v.signatures.clear();
+        tampered_v.voucher_id.clear();
+        tampered_v.creator_profile.gender = Some(bad_gender.to_string());
+        tampered_v.voucher_id = get_hash(to_canonical_json(&tampered_v).unwrap());
+        let val_err = validate_voucher_structure(&tampered_v, std_def).unwrap_err();
+        assert!(
+            matches!(
+                val_err,
+                VoucherCoreError::Validation(ValidationError::InvalidGender(ref g)) if g == bad_gender
+            ),
+            "Expected strict InvalidGender({bad_gender:?}) from validate_voucher_structure, got {val_err:?}"
+        );
+
+        let mut sig_tampered_v = valid_v.clone();
+        let mut bad_sig = sig_tampered_v.signatures[0].clone();
+        bad_sig.signer_id = bob.user_id.clone();
+        bad_sig.role = "guarantor".to_string();
+        bad_sig.details = Some(PublicProfile {
+            id: Some(bob.user_id.clone()),
+            gender: Some(bad_gender.to_string()),
+            ..Default::default()
+        });
+        sig_tampered_v.signatures.push(bad_sig);
+        let sig_val_err = verify_signatures(&sig_tampered_v, std_def).unwrap_err();
+        assert!(
+            matches!(
+                sig_val_err,
+                VoucherCoreError::Validation(ValidationError::InvalidGender(ref g)) if g == bad_gender
+            ),
+            "Expected strict InvalidGender({bad_gender:?}) from verify_signatures, got {sig_val_err:?}"
+        );
+
+        let detached = DetachedSignature::new(VoucherSignature {
+            role: "guarantor".to_string(),
+            ..Default::default()
+        });
+        let sig_err = detached
+            .complete_and_sign(
+                bob,
+                Some(PublicProfile {
+                    id: Some(bob.user_id.clone()),
+                    gender: Some(bad_gender.to_string()),
+                    ..Default::default()
+                }),
+                &valid_v.voucher_id,
+                &valid_v.transactions[0].t_id,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                sig_err,
+                VoucherCoreError::Validation(ValidationError::InvalidGender(ref g)) if g == bad_gender
+            ),
+            "Expected InvalidGender({bad_gender:?}) on DetachedSignature, got {sig_err:?}"
         );
     }
 }
@@ -1068,7 +1179,6 @@ fn create_backdated_signed_voucher(
     let enc_ts =
         human_money_core::services::conflict_manager::encrypt_transaction_timestamp(&init_tx)
             .unwrap();
-    let created_ms = parse_timestamp_ms(&init_tx.t_time).unwrap();
     let payload_hash = human_money_core::services::l2_gateway::calculate_l2_payload_hash_raw(
         human_money_core::services::l2_gateway::TRAP_NONE_PLACEHOLDER,
         &init_tx.t_id,
@@ -1080,7 +1190,6 @@ fn create_backdated_signed_voucher(
         human_money_core::services::l2_gateway::TRAP_NONE_PLACEHOLDER,
         human_money_core::services::l2_gateway::TRAP_NONE_PLACEHOLDER,
         enc_ts,
-        created_ms,
         init_tx.deletable_at.as_deref(),
         "",
         v.non_redeemable_test_voucher,
@@ -1272,6 +1381,7 @@ fn test_post_expiry_blocks_third_party_transfer_partial_split_and_guarantor_clai
                 use_privacy_mode: None,
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -1297,6 +1407,7 @@ fn test_post_expiry_blocks_third_party_transfer_partial_split_and_guarantor_clai
                 use_privacy_mode: None,
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -1353,6 +1464,7 @@ fn test_post_expiry_courtesy_redeem_succeeds_for_full_amount_to_creator() {
                     use_privacy_mode: None,
                     wot_sync_json: None,
                     contact_card_json: None,
+                    allow_known_offender_recipient: false,
                 },
                 None,
             )
@@ -1565,6 +1677,7 @@ fn test_wallet_partial_return_to_creator_in_time_firewall_uses_self_split_and_re
                 use_privacy_mode: None,
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -1617,6 +1730,7 @@ fn test_wallet_partial_return_to_creator_in_time_firewall_uses_self_split_and_re
                 use_privacy_mode: None,
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -1636,9 +1750,7 @@ struct TimeFirewallL2Fixture {
 fn setup_time_firewall_l2_fixture() -> TimeFirewallL2Fixture {
     use ed25519_dalek::{Signer, SigningKey};
     use human_money_core::test_utils::{self, setup_service_with_profile};
-    use humoco_proto::{
-        AnchorAuthority, AnchorManifest, GenesisTicket, NominatedBy, encode_quarter,
-    };
+    use humoco_proto::{AnchorManifest, GenesisTicket, encode_quarter};
 
     set_signature_bypass(false);
     let pw = "PwL2Firewall1!";
@@ -1674,38 +1786,41 @@ fn setup_time_firewall_l2_fixture() -> TimeFirewallL2Fixture {
     let anchor_nonce = b"test-firewall-l2-nonce";
     let srv_sk = SigningKey::from_bytes(&[71u8; 32]);
     let creator_mig = SigningKey::from_bytes(
-        &humoco_proto::derive_anchor_mig_seed(
+        &humoco_proto::derive_anchor_root_seed(
             &ACTORS.alice.identity.signing_key.to_bytes(),
             anchor_nonce,
         )
         .unwrap(),
     );
-    let g_mig = SigningKey::from_bytes(&[73u8; 32]);
+    let _g_mig = SigningKey::from_bytes(&[73u8; 32]);
     let retain_q = encode_quarter(2035, 4).unwrap();
+    let issued_secs = u64::try_from((now - Duration::days(3 * 365 + 180)).timestamp()).unwrap();
+    let mut srv_entry = test_utils::signed_server_entry(
+        "https://s1.example/sync.php",
+        "https://s1.example/locks",
+        &srv_sk,
+        srv_sk.verifying_key().to_bytes(),
+    );
+    srv_entry.locator_issued_at = issued_secs;
+    let loc_msg = humoco_proto::format_lock_delegate_message(
+        &srv_entry.admin_pub,
+        &srv_entry.lock_pub,
+        &srv_entry.write_url,
+        &srv_entry.read_url,
+        issued_secs,
+    );
+    srv_entry.locator_sig = srv_sk.sign(loc_msg.as_bytes()).to_bytes();
     let manifest = AnchorManifest {
-        revision: 1,
-        threshold: 1,
-        servers: vec![test_utils::signed_server_entry(
-            "https://s1.example/sync.php",
-            "https://s1.example/locks",
-            &srv_sk,
-            srv_sk.verifying_key().to_bytes(),
-            NominatedBy::Creator,
-        )],
-        authority: AnchorAuthority {
-            creator_mig_pub: creator_mig.verifying_key().to_bytes(),
-            cosigner_mig_pubs: vec![g_mig.verifying_key().to_bytes()],
-        },
-        migration_chain: vec![],
-        issued_at_ms: u64::try_from((now - Duration::days(3 * 365 + 180)).timestamp_millis())
-            .unwrap(),
+        server: srv_entry,
+        creator_root_pub: creator_mig.verifying_key().to_bytes(),
+        issued_at_ms: issued_secs.saturating_mul(1_000),
         retain_until_quarter: retain_q,
     };
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let anchor_id = manifest.anchor_id().unwrap();
     let mut ticket = GenesisTicket {
         anchor_id,
         retain_until_quarter: retain_q,
-        issued_at: u64::try_from((now - Duration::days(3 * 365 + 180)).timestamp()).unwrap(),
+        issued_at: issued_secs,
         lock_pub: srv_sk.verifying_key().to_bytes(),
         bound_root_slot: None,
         sig: [0; 64],
@@ -1873,6 +1988,7 @@ fn e1_courtesy_redeem_boundary_180d_exact_allowed_before_rejected_at_cutoff() {
                 use_privacy_mode: None,
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -1903,6 +2019,7 @@ fn e1_courtesy_redeem_boundary_180d_exact_allowed_before_rejected_at_cutoff() {
                 use_privacy_mode: None,
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
@@ -2006,6 +2123,7 @@ fn e1_backdated_courtesy_redeem_delivered_after_180d_rejected_at_ingress_while_h
                 use_privacy_mode: None,
                 wot_sync_json: None,
                 contact_card_json: None,
+                allow_known_offender_recipient: false,
             },
             None,
         )
