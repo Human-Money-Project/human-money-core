@@ -235,19 +235,21 @@ fn test_issuer() -> human_money_core::models::profile::UserIdentity {
 fn standard_body(uuid: &str, name: &str, amount_decimal_places: u32) -> String {
     format!(
         r#"
+schema_version = 1
+
 [immutable.identity]
 uuid = "{uuid}"
 name = "{name}"
-abbreviation = "TST"
 
 [immutable.blueprint]
 unit = "TestUnit"
-primary_redemption_type = "goods_or_services"
+abbreviation = "TST"
 collateral_type = "personal_guarantee"
 
 [immutable.features]
 allow_partial_transfers = true
 balances_are_summable = true
+test_only = false
 amount_decimal_places = {amount_decimal_places}
 privacy_mode = "public"
 allowed_t_types = ["init", "transfer"]
@@ -260,8 +262,14 @@ allowed_signature_roles = ["issuer"]
 
 [immutable.custom_rules]
 
+[mutable]
+revision = 1
+
 [mutable.metadata]
 issuer_name = "Test Issuer"
+
+[mutable.i18n.en]
+description = "Audit probe test standard"
 "#
     )
 }
@@ -531,11 +539,11 @@ fn finding04_import_same_uuid_divergent_content_must_not_overwrite_installed_sta
         matches!(
             result,
             Err(human_money_core::Error::App(
-                human_money_core::error::AppError::StandardAlreadyInstalled { ref uuid }
+                human_money_core::error::AppError::StandardImmutableConflict { ref uuid }
             )) if uuid == "audit-m03-0004-uuid"
         ),
         "AUDIT-M03-004 SILENT OVERWRITE: importing a divergent standard under an \
-         already-installed UUID must fail with StandardAlreadyInstalled; got {result:?}."
+         already-installed UUID must fail with StandardImmutableConflict; got {result:?}."
     );
     assert_eq!(
         fs::read_to_string(&installed_file).expect("installed standard still readable"),
@@ -546,10 +554,10 @@ fn finding04_import_same_uuid_divergent_content_must_not_overwrite_installed_sta
     );
 }
 
-/// CONTROL: re-importing BYTE-IDENTICAL content for an already-installed UUID
-/// remains a legitimate idempotent operation (must stay Ok after remediation).
+/// Re-importing BYTE-IDENTICAL content for an already-installed UUID
+/// must be rejected with `StandardAlreadyInstalled` without overwriting disk bytes.
 #[test]
-fn control_reimport_of_identical_standard_content_stays_allowed() {
+fn reimport_of_identical_standard_content_returns_already_installed() {
     let dir = tempfile::tempdir().expect("tempdir failed");
     let standards_dir = dir.path().join("voucher_standards");
     let app = AppService::new(dir.path()).expect("AppService::new failed");
@@ -561,10 +569,95 @@ fn control_reimport_of_identical_standard_content_stays_allowed() {
         .expect("initial import failed");
 
     let second = app.import_voucher_standard(toml_a.as_bytes(), None, None, &standards_dir);
+    assert!(
+        matches!(
+            second,
+            Err(human_money_core::Error::App(
+                human_money_core::error::AppError::StandardAlreadyInstalled {
+                    ref uuid,
+                    revision: 1,
+                }
+            )) if uuid == "audit-m03-0004-ctrl-uuid"
+        ),
+        "Identical re-import must fail with StandardAlreadyInstalled; got {second:?}"
+    );
+    let installed_file = standards_dir
+        .join("audit-m03-0004-ctrl-uuid")
+        .join("standard.toml");
     assert_eq!(
-        second.as_deref(),
-        Ok("audit-m03-0004-ctrl-uuid"),
-        "Idempotent re-import of identical standard content must remain allowed"
+        fs::read_to_string(&installed_file).expect("installed standard still readable"),
+        toml_a
+    );
+}
+
+#[test]
+fn reimport_with_sibling_folder_formatting_change_returns_already_installed_and_same_rev_mutation_fails_downgrade()
+ {
+    let dir = tempfile::tempdir().expect("tempdir failed");
+    let standards_dir = dir.path().join("voucher_standards");
+    let app = AppService::new(dir.path()).expect("AppService::new failed");
+    let issuer = test_issuer();
+
+    let unrelated_toml = signed_standard_toml("unrelated-standard-uuid", "Unrelated", 2, &issuer);
+    app.import_voucher_standard(unrelated_toml.as_bytes(), None, None, &standards_dir)
+        .expect("unrelated sibling import failed");
+
+    let target_uuid = "audit-m03-0004-mut-uuid";
+    let toml_a = signed_standard_toml(target_uuid, "Target Standard", 2, &issuer);
+    app.import_voucher_standard(toml_a.as_bytes(), None, None, &standards_dir)
+        .expect("target import failed");
+
+    // Re-importing logically identical TOML with extra whitespace alongside an existing sibling folder
+    // must still detect the target standard and reject with StandardAlreadyInstalled.
+    let toml_a_whitespace = format!("\n{toml_a}\n");
+    let identical_res =
+        app.import_voucher_standard(toml_a_whitespace.as_bytes(), None, None, &standards_dir);
+    assert!(
+        matches!(
+            identical_res,
+            Err(human_money_core::Error::App(
+                human_money_core::error::AppError::StandardAlreadyInstalled {
+                    ref uuid,
+                    revision: 1,
+                }
+            )) if uuid == target_uuid
+        ),
+        "Whitespace-changed identical re-import must fail with StandardAlreadyInstalled; got {identical_res:?}"
+    );
+
+    // Re-importing the SAME revision with altered mutable metadata (description) must fail with StandardRevisionDowngrade.
+    let mut modified_body = standard_body(target_uuid, "Target Standard", 2).replace(
+        "description = \"Audit probe test standard\"",
+        "description = \"Altered mutable description at same revision\"",
+    );
+    let mut def: human_money_core::VoucherStandardDefinition =
+        toml::from_str(&modified_body).expect("modified body must parse");
+    def.immutable.identity.issuer_id = issuer.user_id.clone();
+    def.signature = None;
+    let canonical_json = to_canonical_json(&def).expect("canonicalization failed");
+    let sig_hash = get_hash(canonical_json.as_bytes());
+    let sig = sign_ed25519(&issuer.signing_key, sig_hash.as_bytes());
+    def.signature = Some(
+        human_money_core::models::voucher_standard_definition::SignatureBlock {
+            signature: bs58::encode(sig.to_bytes()).into_string(),
+        },
+    );
+    modified_body = toml::to_string(&def).expect("toml serialization failed");
+
+    let downgraded_res =
+        app.import_voucher_standard(modified_body.as_bytes(), None, None, &standards_dir);
+    assert!(
+        matches!(
+            downgraded_res,
+            Err(human_money_core::Error::App(
+                human_money_core::error::AppError::StandardRevisionDowngrade {
+                    ref uuid,
+                    installed_revision: 1,
+                    incoming_revision: 1,
+                }
+            )) if uuid == target_uuid
+        ),
+        "Same-revision mutable change must fail with StandardRevisionDowngrade; got {downgraded_res:?}"
     );
 }
 
@@ -1036,9 +1129,9 @@ fn finding08_map_literal_comprehension_must_be_deterministic_or_fail_closed() {
             // only MIXED boolean verdicts prove non-determinism.
             Err(PolicyEngineError::EvaluationError(ref msg))
                 if msg.contains("cannot iterate non-array comprehension range") => {}
-            Err(other) => panic!(
-                "AUDIT-M03-008: unexpected error for map-literal comprehension: {other:?}"
-            ),
+            Err(other) => {
+                panic!("AUDIT-M03-008: unexpected error for map-literal comprehension: {other:?}")
+            }
             Ok(true) => saw_true = true,
             Ok(false) => saw_false = true,
         }

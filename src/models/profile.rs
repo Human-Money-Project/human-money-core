@@ -83,10 +83,16 @@ pub struct TransactionBundleHeader {
     pub sender_profile_name: Option<String>,
 }
 
+/// Current canonical schema version for `TransactionBundle` envelopes.
+pub const CURRENT_BUNDLE_SCHEMA_VERSION: u32 = 1;
+
 /// Represents a complete, signed bundle for an exchange of vouchers.
 /// This is the atomic unit exchanged between users.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct TransactionBundle {
+    /// Wire schema version (`1`).
+    pub schema_version: u32,
     /// A unique ID for this bundle, generated from the hash of its content (excluding signature).
     pub bundle_id: String,
     /// The user ID of the sender.
@@ -124,6 +130,7 @@ pub struct TransactionBundle {
     pub anchor_manifests: std::collections::BTreeMap<String, humoco_proto::AnchorManifest>,
 
     /// Server-signed offline `GenesisTicket`s for initial bucket creation.
+    #[serde(default)]
     pub genesis_tickets: Vec<humoco_proto::GenesisTicket>,
 
     /// Offline creator migration signatures authorizing `depth == 0` (`HUMOCO_ROOT_MIG_AUTH_V1`),
@@ -132,6 +139,7 @@ pub struct TransactionBundle {
     pub root_mig_sigs: std::collections::BTreeMap<String, String>,
 
     /// Verified hop `QuorumCertificate`s carried along offline/online transfers (`0..m`).
+    #[serde(default)]
     pub quorum_certificates: Vec<humoco_proto::QuorumCertificate>,
 
     /// Optional profile name of the sender.
@@ -148,7 +156,56 @@ pub struct TransactionBundle {
     pub contact_card_json: Option<String>,
 }
 
+impl Default for TransactionBundle {
+    fn default() -> Self {
+        Self {
+            schema_version: CURRENT_BUNDLE_SCHEMA_VERSION,
+            bundle_id: String::new(),
+            sender_id: String::new(),
+            recipient_id: String::new(),
+            vouchers: Vec::new(),
+            timestamp: String::new(),
+            notes: None,
+            sender_signature: String::new(),
+            forwarded_fingerprints: Vec::new(),
+            quarantine_pairs: Vec::new(),
+            causal_outputs: std::collections::BTreeMap::new(),
+            anchor_manifests: std::collections::BTreeMap::new(),
+            genesis_tickets: Vec::new(),
+            root_mig_sigs: std::collections::BTreeMap::new(),
+            quorum_certificates: Vec::new(),
+            sender_profile_name: None,
+            wot_sync_json: None,
+            contact_card_json: None,
+        }
+    }
+}
+
 impl TransactionBundle {
+    /// Deserializes a `TransactionBundle` from JSON bytes, validating both bundle and nested voucher versions.
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, crate::error::VoucherCoreError> {
+        crate::services::utils::deserialize_versioned_json(
+            bytes,
+            "transaction_bundle",
+            CURRENT_BUNDLE_SCHEMA_VERSION,
+            |bundle: &TransactionBundle| {
+                crate::services::utils::check_schema_version(
+                    "transaction_bundle",
+                    bundle.schema_version,
+                    CURRENT_BUNDLE_SCHEMA_VERSION,
+                )?;
+                for v in &bundle.vouchers {
+                    crate::services::utils::check_schema_version(
+                        "voucher",
+                        v.schema_version,
+                        crate::models::voucher::CURRENT_VOUCHER_SCHEMA_VERSION,
+                    )?;
+                }
+                Ok(())
+            },
+        )
+    }
+
     /// Creates a `TransactionBundleHeader` from a `TransactionBundle`.
     pub fn to_header(&self, direction: TransactionDirection) -> TransactionBundleHeader {
         TransactionBundleHeader {
@@ -279,9 +336,9 @@ pub struct PublicProfile {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub phone: Option<String>,
 
-    /// Geographical coordinates (e.g. "latitude, longitude").
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub coordinates: Option<String>,
+    /// Up to 3 canonical geo circles (`lat:lon:radius_km`) indicating coarse routing regions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub geo: Vec<String>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
@@ -297,6 +354,86 @@ pub struct PublicProfile {
     /// URL to a profile picture (optional).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub picture_url: Option<String>,
+}
+
+impl PublicProfile {
+    /// Validates `geo` entries (at most 3 unique canonical `lat:lon:radius_km` circles).
+    pub fn validate_geo(&self) -> Result<(), crate::error::ValidationError> {
+        crate::services::geo::validate_geo_list(&self.geo)
+    }
+
+    /// Normalizes a caller-supplied `PublicProfile` for embedding inside a detached
+    /// `VoucherSignature`: clears redundant `id`, trims empty strings and empty
+    /// addresses, and returns `None` when no meaningful field remains.
+    pub fn normalize_for_signature(self) -> Option<Self> {
+        let trim_opt = |opt: Option<String>| -> Option<String> {
+            opt.and_then(|s| {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            })
+        };
+
+        let first_name = trim_opt(self.first_name);
+        let last_name = trim_opt(self.last_name);
+        let organization = trim_opt(self.organization);
+        let community = trim_opt(self.community);
+        let address = self.address.and_then(Address::normalized_non_empty);
+        let gender = trim_opt(self.gender);
+        let email = trim_opt(self.email);
+        let phone = trim_opt(self.phone);
+        let geo: Vec<String> = self
+            .geo
+            .into_iter()
+            .map(|entry| entry.trim().to_string())
+            .filter(|entry| !entry.is_empty())
+            .collect();
+        let url = trim_opt(self.url);
+        let service_offer = trim_opt(self.service_offer);
+        let needs = trim_opt(self.needs);
+        let picture_url = trim_opt(self.picture_url);
+
+        let has_any_content = first_name.is_some()
+            || last_name.is_some()
+            || organization.is_some()
+            || community.is_some()
+            || address.is_some()
+            || gender.is_some()
+            || email.is_some()
+            || phone.is_some()
+            || !geo.is_empty()
+            || url.is_some()
+            || service_offer.is_some()
+            || needs.is_some()
+            || picture_url.is_some();
+
+        if !has_any_content {
+            return None;
+        }
+
+        Some(Self {
+            protocol_version: Some(
+                trim_opt(self.protocol_version).unwrap_or_else(|| "v1".to_string()),
+            ),
+            id: None,
+            first_name,
+            last_name,
+            organization,
+            community,
+            address,
+            gender,
+            email,
+            phone,
+            geo,
+            url,
+            service_offer,
+            needs,
+            picture_url,
+        })
+    }
 }
 
 /// The main structure representing the entire state of a user wallet.
@@ -323,8 +460,12 @@ pub struct UserProfile {
     pub email: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub phone: Option<String>,
+    /// Comfort-layer ~1 km coordinates (marketplace / local maps only, never placed on L1 vouchers).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub coordinates: Option<String>,
+    /// Up to 3 canonical geo circles (`lat:lon:radius_km`) for L1 vouchers and payment requests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub geo: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -412,7 +553,7 @@ impl UserProfile {
             gender: self.gender.clone(),
             email: self.email.clone(),
             phone: self.phone.clone(),
-            coordinates: self.coordinates.clone(),
+            geo: self.geo.clone(),
             url: self.url.clone(),
             service_offer: self.service_offer.clone(),
             needs: self.needs.clone(),
@@ -507,5 +648,182 @@ mod tests {
                 .l2_checkout_purchases
                 .contains_key("pending-expired")
         );
+    }
+
+    #[test]
+    fn normalize_for_signature_clears_id_trims_fields_and_collapses_empty_payloads() {
+        use super::PublicProfile;
+        use crate::models::voucher::Address;
+
+        let empty_profile = PublicProfile {
+            protocol_version: Some("v1".into()),
+            id: Some("did:key:z6MkRedundant".into()),
+            first_name: Some("   ".into()),
+            address: Some(Address {
+                street: " ".into(),
+                house_number: "".into(),
+                zip_code: "\t".into(),
+                city: "".into(),
+                country: "".into(),
+                full_address: "  ".into(),
+            }),
+            geo: vec![" ".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            empty_profile.normalize_for_signature(),
+            None,
+            "whitespace-only profile + redundant id must collapse to None"
+        );
+
+        let selective = PublicProfile {
+            protocol_version: None,
+            id: Some("did:key:z6MkMustBeStripped".into()),
+            first_name: Some("  Ada ".into()),
+            last_name: Some("".into()),
+            address: Some(Address {
+                street: "".into(),
+                house_number: "".into(),
+                zip_code: " 79098 ".into(),
+                city: " Freiburg ".into(),
+                country: "".into(),
+                full_address: ", , ".into(),
+            }),
+            gender: Some(" 2 ".into()),
+            ..Default::default()
+        };
+        let normalized = selective
+            .normalize_for_signature()
+            .expect("non-empty profile must remain Some");
+        assert_eq!(normalized.protocol_version.as_deref(), Some("v1"));
+        assert_eq!(normalized.id, None);
+        assert_eq!(normalized.first_name.as_deref(), Some("Ada"));
+        assert_eq!(normalized.last_name, None);
+        assert_eq!(normalized.gender.as_deref(), Some("2"));
+        let addr = normalized.address.expect("non-empty address must be kept");
+        assert_eq!(addr.zip_code, "79098");
+        assert_eq!(addr.city, "Freiburg");
+        assert_eq!(addr.full_address, "79098 Freiburg");
+    }
+
+    #[test]
+    fn normalize_for_signature_preserves_every_single_profile_field() {
+        use super::PublicProfile;
+        type FieldCheck = (
+            &'static str,
+            fn(&mut PublicProfile),
+            fn(&PublicProfile) -> bool,
+        );
+
+        let checks: &[FieldCheck] = &[
+            (
+                "first_name",
+                |p| p.first_name = Some("Ada".into()),
+                |p| p.first_name.as_deref() == Some("Ada"),
+            ),
+            (
+                "last_name",
+                |p| p.last_name = Some("Lovelace".into()),
+                |p| p.last_name.as_deref() == Some("Lovelace"),
+            ),
+            (
+                "organization",
+                |p| p.organization = Some("Co-op".into()),
+                |p| p.organization.as_deref() == Some("Co-op"),
+            ),
+            (
+                "community",
+                |p| p.community = Some("Regio".into()),
+                |p| p.community.as_deref() == Some("Regio"),
+            ),
+            (
+                "address",
+                |p| {
+                    p.address = Some(crate::models::voucher::Address {
+                        city: "Freiburg".into(),
+                        ..Default::default()
+                    });
+                },
+                |p| p.address.as_ref().map(|a| a.city.as_str()) == Some("Freiburg"),
+            ),
+            (
+                "gender",
+                |p| p.gender = Some("2".into()),
+                |p| p.gender.as_deref() == Some("2"),
+            ),
+            (
+                "email",
+                |p| p.email = Some("a@b.org".into()),
+                |p| p.email.as_deref() == Some("a@b.org"),
+            ),
+            (
+                "phone",
+                |p| p.phone = Some("+49123".into()),
+                |p| p.phone.as_deref() == Some("+49123"),
+            ),
+            (
+                "geo",
+                |p| p.geo = vec!["47.9990:7.8421:10".into()],
+                |p| p.geo == vec!["47.9990:7.8421:10".to_string()],
+            ),
+            (
+                "url",
+                |p| p.url = Some("https://example.org".into()),
+                |p| p.url.as_deref() == Some("https://example.org"),
+            ),
+            (
+                "service_offer",
+                |p| p.service_offer = Some("Bread".into()),
+                |p| p.service_offer.as_deref() == Some("Bread"),
+            ),
+            (
+                "needs",
+                |p| p.needs = Some("Wood".into()),
+                |p| p.needs.as_deref() == Some("Wood"),
+            ),
+            (
+                "picture_url",
+                |p| p.picture_url = Some("https://x/p.png".into()),
+                |p| p.picture_url.as_deref() == Some("https://x/p.png"),
+            ),
+        ];
+        for (label, set_field, verify_field) in checks {
+            let mut p = PublicProfile::default();
+            set_field(&mut p);
+            let normalized = p
+                .normalize_for_signature()
+                .unwrap_or_else(|| panic!("single-field PublicProfile ({label}) must remain Some"));
+            assert!(
+                verify_field(&normalized),
+                "normalized PublicProfile dropped or altered field ({label}): {normalized:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalized_address_preserves_every_single_component_and_formats_full_address() {
+        use crate::models::voucher::Address;
+        type AddressCase = (&'static str, fn(&mut Address), &'static str);
+
+        let cases: &[AddressCase] = &[
+            ("street", |a| a.street = "Main St".into(), "Main St"),
+            ("house_number", |a| a.house_number = "7a".into(), "7a"),
+            ("zip_code", |a| a.zip_code = "79098".into(), "79098"),
+            ("city", |a| a.city = "Freiburg".into(), "Freiburg"),
+            ("country", |a| a.country = "DE".into(), "DE"),
+            (
+                "full_address",
+                |a| a.full_address = "PO Box 42".into(),
+                "PO Box 42",
+            ),
+        ];
+        for (label, set_field, expected) in cases {
+            let mut a = Address::default();
+            set_field(&mut a);
+            let normalized = a
+                .normalized_non_empty()
+                .unwrap_or_else(|| panic!("single-component Address ({label}) must remain Some"));
+            assert_eq!(normalized.full_address, *expected, "mismatch for {label}");
+        }
     }
 }

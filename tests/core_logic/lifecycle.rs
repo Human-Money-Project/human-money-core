@@ -39,7 +39,7 @@ use human_money_core::test_utils;
 use human_money_core::error::ValidationError;
 use human_money_core::services::crypto::get_hash;
 use human_money_core::test_utils::{
-    ACTORS, FREETALER_STANDARD, MINUTO_STANDARD, create_custom_standard, setup_in_memory_wallet,
+    ACTORS, MINUTO_STANDARD, REGULAR_TEST_STANDARD, create_custom_standard, setup_in_memory_wallet,
 };
 use human_money_core::{
     Collateral, NewVoucherData, Transaction, ValueDefinition, Voucher, VoucherCoreError,
@@ -245,7 +245,9 @@ fn test_validation_fails_on_invalid_signature() {
     assert!(
         matches!(
             err,
-            Err(VoucherCoreError::Validation(ValidationError::SignatureDecodeError(_)))
+            Err(VoucherCoreError::Validation(
+                ValidationError::SignatureDecodeError(_)
+            ))
         ),
         "Expected SignatureDecodeError, got {:?}",
         err
@@ -305,7 +307,10 @@ fn test_validation_fails_on_missing_required_field() {
     // Positive baseline: creator with phone passes validation against the signed standard
     let voucher_with_phone = build_voucher_with_guarantors(Some("+49123456"));
     assert!(
-        matches!(validate_voucher_against_standard(&voucher_with_phone, &standard), Ok(())),
+        matches!(
+            validate_voucher_against_standard(&voucher_with_phone, &standard),
+            Ok(())
+        ),
         "Baseline voucher with creator_profile.phone must validate"
     );
 
@@ -328,10 +333,11 @@ fn test_validation_fails_on_inconsistent_unit() {
     };
     let voucher_data = human_money_core::test_utils::create_minuto_voucher_data(creator);
 
-    let (freetaler_standard, standard_hash) = create_custom_standard(&FREETALER_STANDARD.0, |s| {
-        s.immutable.features.privacy_mode =
-            human_money_core::models::voucher_standard_definition::PrivacyMode::Public;
-    });
+    let (freetaler_standard, standard_hash) =
+        create_custom_standard(&REGULAR_TEST_STANDARD.0, |s| {
+            s.immutable.features.privacy_mode =
+                human_money_core::models::voucher_standard_definition::PrivacyMode::Public;
+        });
 
     let expected_unit = freetaler_standard.immutable.blueprint.unit.clone();
     let (standard_with_rule, new_hash) = create_custom_standard(&freetaler_standard, |s| {
@@ -364,8 +370,9 @@ fn test_validation_fails_on_inconsistent_unit() {
     voucher_to_hash.signatures.clear();
     voucher.voucher_id = crypto::get_hash(to_canonical_json(&voucher_to_hash).unwrap());
 
-    let unit_err =
-        SignatureBypassGuard::run(|| validate_voucher_against_standard(&voucher, &standard_with_rule));
+    let unit_err = SignatureBypassGuard::run(|| {
+        validate_voucher_against_standard(&voucher, &standard_with_rule)
+    });
     assert!(
         matches!(
             unit_err,
@@ -463,7 +470,8 @@ fn test_canonical_json_is_deterministic_and_sorted() {
     // instead of using a hardcoded string.
     let expected_json = format!(
         r#"{{"abbreviation":"{}","amount":"60","description":"Qualitative Leistung","unit":"{}"}}"#,
-        minuto_standard.immutable.identity.abbreviation, minuto_standard.immutable.blueprint.unit
+        minuto_standard.display_abbreviation(),
+        minuto_standard.immutable.blueprint.unit
     );
     assert_eq!(canonical_json, expected_json);
 }
@@ -513,43 +521,34 @@ fn test_validation_succeeds_with_extra_fields_in_json() {
 
     let mut voucher_as_value: serde_json::Value = serde_json::to_value(&valid_voucher).unwrap();
 
-    // 2. Add an unknown field to the JSON object.
-    // This simulates a voucher created by a newer software version.
+    // 2. Under strict v1.0 consensus, unknown fields under `schema_version = 1`
+    // MUST be rejected (no silent stripping that breaks canonical signature hashing).
     voucher_as_value.as_object_mut().unwrap().insert(
         "unknown_future_field".to_string(),
         serde_json::json!("some_data"),
     );
+    let err_v1_unknown = Voucher::from_json_str(&voucher_as_value.to_string())
+        .expect_err("unknown field under schema_version = 1 must be rejected");
+    assert!(
+        matches!(err_v1_unknown, VoucherCoreError::Json(ref msg) if msg.contains("unknown field")),
+        "Expected Json unknown field error, got: {:?}",
+        err_v1_unknown
+    );
 
-    // Also add an unknown field into a nested object.
+    // 3. A future schema_version = 2 voucher (even with new unknown fields) MUST report UnsupportedFutureFormat.
     voucher_as_value
-        .get_mut("creator")
-        .unwrap()
         .as_object_mut()
         .unwrap()
-        .insert(
-            "creator_metadata".to_string(),
-            serde_json::json!({"rating": 5}),
-        );
-
-    let json_with_extra_fields = serde_json::to_string(&voucher_as_value).unwrap();
-
-    // 3. Deserialize this JSON string. `serde` should ignore unknown fields.
-    let deserialized_voucher: Voucher = Voucher::from_json_str(&json_with_extra_fields).unwrap();
-
-    // 4. The deserialized voucher should match the original exactly since
-    // extra fields were discarded.
-    assert_eq!(valid_voucher, deserialized_voucher);
-
-    // 5. Validation must succeed. The `verify_creator_signature` function
-    // will internally compute the canonical form of `deserialized_voucher` (without extra fields),
-    // and this must match the original signature.
-    let validation_result =
-        validate_voucher_against_standard(&deserialized_voucher, minuto_standard);
-
-    assert!(
-        validation_result.is_ok(),
-        "Validation failed unexpectedly with extra fields: {:?}",
-        validation_result.err()
+        .insert("schema_version".to_string(), serde_json::json!(2));
+    let err_v2 = Voucher::from_json_str(&voucher_as_value.to_string())
+        .expect_err("schema_version = 2 must return UnsupportedFutureFormat");
+    assert_eq!(
+        err_v2,
+        VoucherCoreError::UnsupportedFutureFormat {
+            component: "voucher".to_string(),
+            found: 2,
+            max_supported: 1,
+        }
     );
 }
 
@@ -560,7 +559,7 @@ fn test_split_transaction_cycle_and_balance_check() {
     // 1. Setup: FreeTaler standard, as it is divisible and requires no guarantors.
     // Re-sign the mutated clone so it stays self-consistent at validation time
     // (AUDIT-M03-010 enforces signature validity when the standard enters validation).
-    let (standard_obj, standard_hash_val) = create_custom_standard(&FREETALER_STANDARD.0, |s| {
+    let (standard_obj, standard_hash_val) = create_custom_standard(&REGULAR_TEST_STANDARD.0, |s| {
         s.immutable.features.privacy_mode =
             human_money_core::models::voucher_standard_definition::PrivacyMode::Public;
     });
@@ -657,7 +656,7 @@ fn test_split_fails_on_insufficient_funds() {
     voucher_data.nominal_value.amount = "50.0".to_string(); // Initial value 50
 
     // Re-signed mutated clone (see AUDIT-M03-010 note above).
-    let (standard_obj, standard_hash_val) = create_custom_standard(&FREETALER_STANDARD.0, |s| {
+    let (standard_obj, standard_hash_val) = create_custom_standard(&REGULAR_TEST_STANDARD.0, |s| {
         s.immutable.features.privacy_mode =
             human_money_core::models::voucher_standard_definition::PrivacyMode::Public;
     });
@@ -755,7 +754,7 @@ fn test_split_fails_on_non_allow_partial_transfers_voucher() {
     // Manipulate the standard to make it non-divisible.
     // Re-sign the mutated clone so it stays self-consistent at validation time
     // (AUDIT-M03-010 enforces signature validity when the standard enters validation).
-    let (standard, new_hash) = create_custom_standard(&FREETALER_STANDARD.0, |s| {
+    let (standard, new_hash) = create_custom_standard(&REGULAR_TEST_STANDARD.0, |s| {
         s.immutable.features.allow_partial_transfers = false;
     });
     assert!(!standard.immutable.features.allow_partial_transfers);
@@ -914,7 +913,7 @@ fn test_double_spend_detection_logic() {
     // We use a FreeTaler voucher here, as it is divisible and meant to demonstrate
     // the double spend logic.
     // Re-signed mutated clone (see AUDIT-M03-010 note above).
-    let (standard_obj, standard_hash_val) = create_custom_standard(&FREETALER_STANDARD.0, |s| {
+    let (standard_obj, standard_hash_val) = create_custom_standard(&REGULAR_TEST_STANDARD.0, |s| {
         s.immutable.features.privacy_mode =
             human_money_core::models::voucher_standard_definition::PrivacyMode::Public;
     });
@@ -1083,10 +1082,11 @@ fn test_secure_voucher_transfer_via_encrypted_bundle() {
         collateral: Some(Collateral::default()),
         creator_profile: alice_creator,
         layer2_anchor: None,
+        required_signatures: std::collections::BTreeMap::new(),
     };
 
     // Re-signed mutated clone (see AUDIT-M03-010 note above).
-    let (standard_obj, standard_hash_val) = create_custom_standard(&FREETALER_STANDARD.0, |s| {
+    let (standard_obj, standard_hash_val) = create_custom_standard(&REGULAR_TEST_STANDARD.0, |s| {
         s.immutable.features.privacy_mode =
             human_money_core::models::voucher_standard_definition::PrivacyMode::Public;
     });

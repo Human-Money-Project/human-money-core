@@ -12,7 +12,7 @@ use human_money_core::{
         voucher::{Transaction, ValueDefinition},
     },
     services::crypto,
-    test_utils::{self, ACTORS, FREETALER_STANDARD, generate_signed_standard_toml},
+    test_utils::{self, ACTORS, REGULAR_TEST_STANDARD},
 };
 
 use chrono::{Duration, Utc};
@@ -111,14 +111,17 @@ fn setup_alice_and_bob_with_bob_voucher() -> (
         test_utils::setup_service_with_profile(dir_bob.path(), bob, "Bob", "pwd");
     service_alice.unlock_session("pwd", 60).unwrap();
     service_bob.unlock_session("pwd", 60).unwrap();
-    let id_alice = service_alice.with_wallet(|w| w.get_user_id().to_string()).unwrap();
-    let id_bob = service_bob.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+    let id_alice = service_alice
+        .with_wallet(|w| w.get_user_id().to_string())
+        .unwrap();
+    let id_bob = service_bob
+        .with_wallet(|w| w.get_user_id().to_string())
+        .unwrap();
 
-    let freetaler_toml =
-        generate_signed_standard_toml("voucher_standards/freetaler_v1/standard.toml");
+    let freetaler_toml = human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML.clone();
     let mut standards_map = HashMap::new();
     standards_map.insert(
-        FREETALER_STANDARD.0.immutable.identity.uuid.clone(),
+        REGULAR_TEST_STANDARD.0.immutable.identity.uuid.clone(),
         freetaler_toml.clone(),
     );
 
@@ -147,7 +150,13 @@ fn setup_alice_and_bob_with_bob_voucher() -> (
         .clone();
     let voucher_base = {
         let (wallet_bob, _) = service_bob.get_unlocked_mut_for_test();
-        wallet_bob.voucher_store.vouchers.get(&bob_v_id).unwrap().voucher.clone()
+        wallet_bob
+            .voucher_store
+            .vouchers
+            .get(&bob_v_id)
+            .unwrap()
+            .voucher
+            .clone()
     };
 
     (
@@ -203,9 +212,8 @@ fn test_integration_detects_victim_role() {
         .with_wallet(|w| w.get_user_id().to_string())
         .unwrap();
 
-    let freetaler_toml =
-        generate_signed_standard_toml("voucher_standards/freetaler_v1/standard.toml");
-    let (standard, _) = (&FREETALER_STANDARD.0, &FREETALER_STANDARD.1);
+    let freetaler_toml = human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML.clone();
+    let (standard, _) = (&REGULAR_TEST_STANDARD.0, &REGULAR_TEST_STANDARD.1);
     let mut standards_map = HashMap::new();
     standards_map.insert(
         standard.immutable.identity.uuid.clone(),
@@ -349,11 +357,10 @@ fn test_integration_detects_victim_role() {
     );
 }
 
-/// Tests whether a user is correctly identified as a WITNESS.
-/// Scenario: Alice receives two payments for the same amount, one of which is a double spend.
-/// She retains an active voucher and is therefore only a witness to the fraud attempt.
+/// Tests whether a user receiving both competing branches of a double spend is classified as
+/// `Victim`, while retaining spendability on the `Active` Earliest-Wins survivor (Option B).
 #[test]
-fn test_integration_detects_witness_role_on_split_win() {
+fn test_integration_detects_victim_role_and_keeps_active_survivor_on_split_win() {
     // --- 1-2. Setup Alice, Bob & Bob's voucher ---
     let (
         _dir_alice,
@@ -437,14 +444,49 @@ fn test_integration_detects_witness_role_on_split_win() {
 
     // --- 5. ASSERT ---
     let conflicts = service_alice.list_conflicts().unwrap();
-    let Some(witness_conflict) = conflicts
-        .iter()
-        .find(|c| c.conflict_role == ConflictRole::Witness)
-    else {
-        panic!("Alice must be identified as Witness, got conflicts: {conflicts:?}");
-    };
-    assert_eq!(witness_conflict.conflict_role, ConflictRole::Witness);
     assert_eq!(conflicts.len(), 1);
+    assert_eq!(
+        conflicts[0].conflict_role,
+        ConflictRole::Victim,
+        "Alice receiving both double-spend branches must be classified as Victim, got: {conflicts:?}"
+    );
+    service_alice
+        .with_wallet(|w| {
+            let active: Vec<_> = w
+                .voucher_store
+                .vouchers
+                .values()
+                .filter(|v| {
+                    matches!(
+                        v.status,
+                        human_money_core::wallet::instance::VoucherStatus::Active
+                    )
+                })
+                .collect();
+            let quarantined: Vec<_> = w
+                .voucher_store
+                .vouchers
+                .values()
+                .filter(|v| {
+                    matches!(
+                        v.status,
+                        human_money_core::wallet::instance::VoucherStatus::Quarantined { .. }
+                    )
+                })
+                .collect();
+            assert_eq!(active.len(), 1, "expected 1 Active Earliest-Wins survivor");
+            assert_eq!(quarantined.len(), 1, "expected 1 Quarantined duplicate branch");
+            w.assert_no_upstream_conflict(&active[0].voucher)
+                .expect("Active Earliest-Wins survivor must remain spendable");
+            assert!(
+                matches!(
+                    w.assert_no_upstream_conflict(&quarantined[0].voucher),
+                    Err(human_money_core::error::VoucherCoreError::VoucherInQuarantine)
+                ),
+                "Quarantined branch must remain blocked"
+            );
+        })
+        .unwrap();
 }
 
 /// Tests whether a user is correctly identified as a VICTIM when they ONLY possess the losing voucher

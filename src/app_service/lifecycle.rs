@@ -9,7 +9,6 @@ use crate::Error;
 use crate::models::profile::PublicProfile;
 use crate::models::seal::{LocalSealRecord, SyncStatus, WalletSeal};
 use crate::models::storage_integrity::StorageIntegrityRecord;
-use crate::services::crypto::{generate_mnemonic, validate_mnemonic_phrase};
 use crate::services::mnemonic::MnemonicLanguage;
 use crate::storage::{AccessMode, AuthMethod, FileStorage, SecondaryScope, WalletLockGuard};
 use crate::wallet::Wallet;
@@ -18,8 +17,68 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 const PROFILES_INDEX_FILE: &str = "profiles.json";
+#[cfg(not(target_arch = "wasm32"))]
+const PROFILES_INDEX_LOCK_FILE: &str = ".profiles.lock";
+const MAX_PROFILE_NAME_CHARS: usize = 80;
+
+#[cfg(not(target_arch = "wasm32"))]
+static PROFILES_INDEX_PROCESS_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 impl AppService {
+    /// Serializes read-modify-write operations on `profiles.json` across threads and processes.
+    pub(crate) fn with_profiles_index_lock<T>(
+        &self,
+        f: impl FnOnce() -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use std::io::ErrorKind;
+            let _proc_guard = PROFILES_INDEX_PROCESS_MUTEX
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+            crate::storage::file_storage::create_dir_all_restricted(&self.base_storage_path)
+                .map_err(Error::from)?;
+            let lock_path = self.base_storage_path.join(PROFILES_INDEX_LOCK_FILE);
+            match fs::symlink_metadata(&lock_path) {
+                Ok(meta) if !meta.file_type().is_file() => {
+                    return Err(crate::storage::StorageError::IntegrityViolation(format!(
+                        "Refusing non-regular profiles lock file or symlink at {}",
+                        lock_path.display()
+                    ))
+                    .into());
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => return Err(Error::from(err)),
+            }
+
+            let mut opts = fs::OpenOptions::new();
+            opts.read(true).write(true).create(true).truncate(false);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let lock_file = opts.open(&lock_path).map_err(Error::from)?;
+            #[cfg(target_os = "android")]
+            if let Err(err) = lock_file.lock() {
+                if err.kind() != ErrorKind::Unsupported {
+                    return Err(Error::from(err));
+                }
+            }
+            #[cfg(not(target_os = "android"))]
+            lock_file.lock().map_err(Error::from)?;
+            // Hold `lock_file` and `_proc_guard` until `f()` completes.
+            let res = f();
+            drop(lock_file);
+            res
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            f()
+        }
+    }
     fn persist_lifecycle_wallet_and_seal(
         storage: &mut FileStorage,
         wallet: &mut Wallet,
@@ -129,7 +188,7 @@ impl AppService {
     ///
     /// This method is static and can be called without a loaded wallet.
     pub fn generate_mnemonic(word_count: u32, language: MnemonicLanguage) -> Result<String, Error> {
-        generate_mnemonic(word_count as usize, language).map_err(|e| Error::Crypto(e.to_string()))
+        crate::services::mnemonic::MnemonicProcessor::generate(word_count as usize, language)
     }
 
     /// Returns the word list for a specific language.
@@ -141,7 +200,7 @@ impl AppService {
     ///
     /// This method is static and can be called without a loaded wallet.
     pub fn validate_mnemonic(mnemonic: &str, language: MnemonicLanguage) -> Result<(), Error> {
-        validate_mnemonic_phrase(mnemonic, language).map_err(|e| Error::Crypto(e.to_string()))
+        crate::services::mnemonic::MnemonicProcessor::validate(mnemonic, language)
     }
 
     /// Creates a completely new user profile and wallet and stores it encrypted.
@@ -177,7 +236,7 @@ impl AppService {
             }));
         }
 
-        let mut profiles = self.list_profiles()?;
+        let profiles = self.list_profiles()?;
         if profiles.iter().any(|p| p.profile_name == profile_name) {
             return Err(Error::ProfileAlreadyExists(format!(
                 "A profile with the name '{}' already exists.",
@@ -248,21 +307,27 @@ impl AppService {
             storage.save_integrity(&initial_integrity)?;
             // --- WALLET SEAL END ---
 
-            // Initialize the "session anchor" (excluded from WalletSeal/StorageIntegrityRecord).
-            storage.save_arbitrary_data(
-                &AuthMethod::Password(password),
-                "__storage_session_anchor",
-                b"init",
-            )?;
-
-            // Add the new profile to the index file
-            profiles.push(ProfileInfo {
-                profile_name: profile_name.to_string(),
-                folder_name,
-            });
-            let updated_index = serde_json::to_string_pretty(&profiles)?;
-            FileStorage::new(self.base_storage_path.clone())
-                .write_atomic(PROFILES_INDEX_FILE, updated_index.as_bytes())?;
+            // Add the new profile to the index file under the profiles index lock.
+            self.with_profiles_index_lock(|| {
+                let mut current_profiles = self.list_profiles()?;
+                if current_profiles
+                    .iter()
+                    .any(|p| p.profile_name == profile_name)
+                {
+                    return Err(Error::ProfileAlreadyExists(format!(
+                        "A profile with the name '{}' already exists.",
+                        profile_name
+                    )));
+                }
+                current_profiles.push(ProfileInfo {
+                    profile_name: profile_name.to_string(),
+                    folder_name,
+                });
+                let updated_index = serde_json::to_string_pretty(&current_profiles)?;
+                FileStorage::new(self.base_storage_path.clone())
+                    .write_atomic(PROFILES_INDEX_FILE, updated_index.as_bytes())?;
+                Ok(())
+            })?;
 
             Ok(())
         })();
@@ -337,21 +402,22 @@ impl AppService {
 
         // Lock before recovery, authentication gates, or wallet reads.
         let mut login_guard = crate::storage::WalletLockGuard::new(&storage)?;
-        storage.recover_wallet_transaction(&AuthMethod::Password(password))?;
+        let derived_pk = zeroize::Zeroizing::new(
+            storage
+                .derive_key_for_session(password)
+                .map_err(|e| Error::Crypto(format!("Login failed (check password): {}", e)))?,
+        );
+        let auth = AuthMethod::SessionKey(*derived_pk);
+        storage.recover_wallet_transaction(&auth)?;
 
-        let (mut wallet, identity) = Wallet::load(
-            &storage,
-            &AuthMethod::Password(password),
-            local_instance_id.clone(),
-        )
-        .map_err(|e| Error::Crypto(format!("Login failed (check password): {}", e)))?;
+        let (mut wallet, identity) = Wallet::load(&storage, &auth, local_instance_id.clone())
+            .map_err(|e| Error::Crypto(format!("Login failed (check password): {}", e)))?;
 
         // --- WALLET SEAL: Load seal and verify RAW state hash ---
-        Self::verify_seal_on_login(&storage, password, &local_instance_id)?;
+        Self::verify_seal_on_login_with_auth(&storage, &auth, &local_instance_id)?;
         // --- WALLET SEAL: Pre-Check END ---
 
         // --- EVENT FLUSH ---
-        let auth = AuthMethod::Password(password);
         if !wallet.pending_events.is_empty() {
             Self::persist_lifecycle_wallet_and_seal(&mut storage, &mut wallet, &identity, &auth)?;
         }
@@ -406,15 +472,11 @@ impl AppService {
             base_access_mode: AccessMode::Full,
         });
 
-        // BUG-FIX: Initialize the "session anchor". (See create_profile)
-        // This ensures that Mode A / Mode B operations work after a
-        // login.
-        let _ = self.save_encrypted_data("__storage_session_anchor", b"init", Some(password));
-
         Ok(())
     }
 
-    /// Recovers a wallet using the mnemonic phrase and sets a new password.
+    /// Recovers a wallet using the mnemonic phrase and sets a new password, clearing any lock reason
+    /// and advancing the seal epoch.
     ///
     /// # Arguments
     /// * `folder_name` - The anonymous folder name of the profile to recover.
@@ -430,6 +492,55 @@ impl AppService {
         language: MnemonicLanguage,
         local_instance_id: String,
     ) -> Result<(), Error> {
+        self.recover_wallet_and_set_new_password_inner(
+            folder_name,
+            mnemonic,
+            passphrase,
+            new_password,
+            language,
+            local_instance_id,
+            false,
+        )
+        .map(|_| ())
+    }
+
+    /// Resets the local profile password using mnemonic credentials inside an atomic wallet
+    /// transaction while preserving any pre-existing `SealLockReason` (such as `ForkDetected` or
+    /// `SupersededByHandover`) and its seal epoch without unlocking the wallet into memory.
+    ///
+    /// Returns `Ok(Some(lock_reason))` if a pre-existing seal lock was preserved on disk, or
+    /// `Ok(None)` if no lock existed (in which case the profile is recovered and unlocked).
+    pub fn reset_local_password_with_mnemonic(
+        &mut self,
+        folder_name: &str,
+        mnemonic: &str,
+        passphrase: Option<&str>,
+        new_password: &str,
+        language: MnemonicLanguage,
+        local_instance_id: String,
+    ) -> Result<Option<crate::models::seal::SealLockReason>, Error> {
+        self.recover_wallet_and_set_new_password_inner(
+            folder_name,
+            mnemonic,
+            passphrase,
+            new_password,
+            language,
+            local_instance_id,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn recover_wallet_and_set_new_password_inner(
+        &mut self,
+        folder_name: &str,
+        mnemonic: &str,
+        passphrase: Option<&str>,
+        new_password: &str,
+        language: MnemonicLanguage,
+        local_instance_id: String,
+        preserve_lock_reason: bool,
+    ) -> Result<Option<crate::models::seal::SealLockReason>, Error> {
         Self::validate_profile_folder_name(folder_name)?;
         let profile_path = self.base_storage_path.join(folder_name);
         if !profile_path.exists() {
@@ -458,10 +569,15 @@ impl AppService {
             })?;
 
         // 2. Load any pre-existing seal fail-closed BEFORE mutating password/profile so a corrupt
-        // or tampered seal.enc cannot silently reset the epoch counter back to 1.
+        // or tampered seal.enc cannot silently reset the epoch counter or drop a seal lock.
         let existing_seal = storage.load_seal(&auth_method)?;
+        let preserved_lock_reason = if preserve_lock_reason {
+            existing_seal.as_ref().and_then(|r| r.lock_reason.clone())
+        } else {
+            None
+        };
 
-        // 3. Wrap multi-file password reset, seal epoch recovery, and integrity update in an
+        // 3. Wrap multi-file password reset, seal update, and integrity update in an
         // undo-journaled WalletTransaction.
         let initial_gen = storage.read_generation()?;
         let tx = storage.begin_wallet_transaction(&auth_method)?;
@@ -473,53 +589,65 @@ impl AppService {
             Wallet::reset_password(&mut storage, &identity, new_password)?;
 
             let auth_for_seal = AuthMethod::Password(new_password);
-            let merkle_root =
-                crate::models::seal::calculate_voucher_merkle_root(&wallet.voucher_store.vouchers);
-            let own_fp_hash = crate::storage::seal_service::SealService::calculate_state_hash(
-                &wallet.own_fingerprints,
-            )?;
-            let next_epoch = existing_seal
-                .as_ref()
-                .map_or(1, |r| (r.seal.payload.epoch as u64) + 1);
-            let comp_hash =
-                crate::storage::seal_service::SealService::calculate_comprehensive_state_hash(
-                    next_epoch,
-                    0,
-                    &merkle_root,
-                    &own_fp_hash,
+            let sealed_record = if preserved_lock_reason.is_some() {
+                // Keep the locked seal, epoch, recent_seals, and lock_reason completely intact,
+                // re-encrypted under the new password within the same atomic transaction.
+                let existing_record = existing_seal
+                    .as_ref()
+                    .expect("preserved_lock_reason implies existing_seal");
+                storage.save_seal(&auth_for_seal, existing_record)?;
+                existing_record.seal.clone()
+            } else {
+                let merkle_root = crate::models::seal::calculate_voucher_merkle_root(
+                    &wallet.voucher_store.vouchers,
                 );
+                let own_fp_hash = crate::storage::seal_service::SealService::calculate_state_hash(
+                    &wallet.own_fingerprints,
+                )?;
+                let next_epoch = existing_seal
+                    .as_ref()
+                    .map_or(1, |r| (r.seal.payload.epoch as u64) + 1);
+                let comp_hash =
+                    crate::storage::seal_service::SealService::calculate_comprehensive_state_hash(
+                        next_epoch,
+                        0,
+                        &merkle_root,
+                        &own_fp_hash,
+                    );
 
-            let recovered_seal = WalletSeal::recover_epoch(
-                existing_seal.as_ref().map(|r| &r.seal),
-                &identity.user_id,
-                &identity,
-                &comp_hash,
-                &local_instance_id,
-            )?;
-            let mut recent_seals = existing_seal
-                .as_ref()
-                .map(|r| r.recent_seals.clone())
-                .unwrap_or_default();
+                let recovered_seal = WalletSeal::recover_epoch(
+                    existing_seal.as_ref().map(|r| &r.seal),
+                    &identity.user_id,
+                    &identity,
+                    &comp_hash,
+                    &local_instance_id,
+                )?;
+                let mut recent_seals = existing_seal
+                    .as_ref()
+                    .map(|r| r.recent_seals.clone())
+                    .unwrap_or_default();
 
-            let mut new_record = LocalSealRecord {
-                seal: recovered_seal.clone(),
-                sync_status: SyncStatus::PendingUpload,
-                lock_reason: None, // Recovery lifts any fork/lock reason!
-                recent_seals: Vec::new(),
+                let mut new_record = LocalSealRecord {
+                    seal: recovered_seal.clone(),
+                    sync_status: SyncStatus::PendingUpload,
+                    lock_reason: None, // Explicit recovery lifts any fork/lock reason!
+                    recent_seals: Vec::new(),
+                };
+                new_record.recent_seals = std::mem::take(&mut recent_seals);
+                if new_record.recent_seals.is_empty()
+                    && let Some(prev) = existing_seal.as_ref()
+                {
+                    new_record.push_seal(prev.seal.clone());
+                }
+                new_record.push_seal(recovered_seal.clone());
+                storage.save_seal(&auth_for_seal, &new_record)?;
+                new_record.seal
             };
-            new_record.recent_seals = std::mem::take(&mut recent_seals);
-            if new_record.recent_seals.is_empty()
-                && let Some(prev) = existing_seal.as_ref()
-            {
-                new_record.push_seal(prev.seal.clone());
-            }
-            new_record.push_seal(recovered_seal.clone());
-            storage.save_seal(&auth_for_seal, &new_record)?;
 
             // --- INTEGRITY UPDATE ---
             let item_hashes = storage.get_all_item_hashes()?;
             let integrity_record =
-                StorageIntegrityRecord::create_record(&identity, &new_record.seal, item_hashes)?;
+                StorageIntegrityRecord::create_record(&identity, &sealed_record, item_hashes)?;
             storage.save_integrity(&integrity_record)?;
 
             if storage.read_generation()? == initial_gen {
@@ -536,6 +664,12 @@ impl AppService {
             return Err(err);
         }
 
+        if let Some(lock_reason) = preserved_lock_reason {
+            drop(recovery_guard);
+            self.logout();
+            return Ok(Some(lock_reason));
+        }
+
         // Acquire lock
         storage.lock()?;
         recovery_guard.keep_session_lock();
@@ -550,7 +684,7 @@ impl AppService {
             base_access_mode: AccessMode::Full,
         });
 
-        Ok(())
+        Ok(None)
     }
 
     /// Locks the wallet and removes sensitive data (private key, session key) from memory.
@@ -784,7 +918,12 @@ impl AppService {
 
         let mut storage = FileStorage::new(profile_path);
         let mut login_guard = crate::storage::WalletLockGuard::new(&storage)?;
-        let auth = AuthMethod::Secondary(secondary_secret);
+        let derived_sk = zeroize::Zeroizing::new(
+            storage
+                .derive_secondary_key_for_session(secondary_secret)
+                .map_err(|e| Error::Crypto(format!("Secondary login failed: {}", e)))?,
+        );
+        let auth = AuthMethod::SecondarySessionKey(*derived_sk);
         storage.recover_wallet_transaction(&auth)?;
 
         let (mut wallet, identity) = Wallet::load(&storage, &auth, local_instance_id.clone())
@@ -846,9 +985,6 @@ impl AppService {
             session_cache: None,
             base_access_mode: granted_mode,
         });
-
-        let _ =
-            self.save_encrypted_data("__storage_session_anchor", b"init", Some(secondary_secret));
 
         Ok(granted_mode)
     }
@@ -1061,8 +1197,6 @@ impl AppService {
             base_access_mode: AccessMode::Full,
         });
 
-        let _ = self.save_encrypted_data("__storage_session_anchor", b"init", Some(password));
-
         Ok(())
     }
 
@@ -1118,20 +1252,23 @@ impl AppService {
             ))
         })?;
 
-        // 3. Remove profile from the index (profiles.json) atomically.
-        let mut profiles = self.list_profiles()?;
-        let original_len = profiles.len();
-        profiles.retain(|p| p.folder_name != folder_name);
+        // 3. Remove profile from the index (profiles.json) atomically under the index lock.
+        self.with_profiles_index_lock(|| {
+            let mut profiles = self.list_profiles()?;
+            let original_len = profiles.len();
+            profiles.retain(|p| p.folder_name != folder_name);
 
-        if profiles.len() == original_len {
-            return Err(Error::ProfileNotFound(
-                "Profile not found in index.".to_string(),
-            ));
-        }
+            if profiles.len() == original_len {
+                return Err(Error::ProfileNotFound(
+                    "Profile not found in index.".to_string(),
+                ));
+            }
 
-        let updated_index = serde_json::to_string_pretty(&profiles)?;
-        FileStorage::new(self.base_storage_path.clone())
-            .write_atomic(PROFILES_INDEX_FILE, updated_index.as_bytes())?;
+            let updated_index = serde_json::to_string_pretty(&profiles)?;
+            FileStorage::new(self.base_storage_path.clone())
+                .write_atomic(PROFILES_INDEX_FILE, updated_index.as_bytes())?;
+            Ok(())
+        })?;
 
         // 4. Physically delete directory while holding lock (Windows drops handle before dir removal).
         #[cfg(not(windows))]
@@ -1162,6 +1299,58 @@ impl AppService {
         }
 
         Ok(())
+    }
+
+    /// Renames a local profile display name in `profiles.json` without changing its
+    /// anonymous folder or touching encrypted wallet files.
+    pub fn rename_profile(
+        &self,
+        folder_name: &str,
+        new_profile_name: &str,
+    ) -> Result<ProfileInfo, Error> {
+        Self::validate_profile_folder_name(folder_name)?;
+        let trimmed = new_profile_name.trim();
+        if trimmed.is_empty() {
+            return Err(Error::ValidationFailed(
+                "Profile name must not be empty.".to_string(),
+            ));
+        }
+        if trimmed.chars().count() > MAX_PROFILE_NAME_CHARS {
+            return Err(Error::ValidationFailed(format!(
+                "Profile name must not exceed {} characters.",
+                MAX_PROFILE_NAME_CHARS
+            )));
+        }
+        if trimmed.chars().any(char::is_control) {
+            return Err(Error::ValidationFailed(
+                "Profile name must not contain control characters.".to_string(),
+            ));
+        }
+
+        self.with_profiles_index_lock(|| {
+            let mut profiles = self.list_profiles()?;
+            if profiles
+                .iter()
+                .any(|p| p.folder_name != folder_name && p.profile_name == trimmed)
+            {
+                return Err(Error::ProfileAlreadyExists(format!(
+                    "A profile with the name '{}' already exists.",
+                    trimmed
+                )));
+            }
+
+            let entry = profiles
+                .iter_mut()
+                .find(|p| p.folder_name == folder_name)
+                .ok_or_else(|| Error::ProfileNotFound("Profile not found in index.".to_string()))?;
+            entry.profile_name = trimmed.to_string();
+            let updated = entry.clone();
+
+            let updated_index = serde_json::to_string_pretty(&profiles)?;
+            FileStorage::new(self.base_storage_path.clone())
+                .write_atomic(PROFILES_INDEX_FILE, updated_index.as_bytes())?;
+            Ok(updated)
+        })
     }
 
     /// Verifies profile password and returns the user ID (DID).
@@ -1251,6 +1440,7 @@ impl AppService {
         companion_blobs: Vec<(String, Vec<u8>)>,
         password: Option<&str>,
     ) -> Result<(), AppFacadeError> {
+        profile.validate_geo().map_err(crate::Error::Validation)?;
         self.require_access_mode(AccessMode::Full, password)?;
         self.with_transactional_mut(password, |temp_wallet, _, _, _| {
             temp_wallet.profile.first_name = profile.first_name;
@@ -1261,7 +1451,7 @@ impl AppService {
             temp_wallet.profile.gender = profile.gender;
             temp_wallet.profile.email = profile.email;
             temp_wallet.profile.phone = profile.phone;
-            temp_wallet.profile.coordinates = profile.coordinates;
+            temp_wallet.profile.geo = profile.geo;
             temp_wallet.profile.url = profile.url;
             temp_wallet.profile.service_offer = profile.service_offer;
             temp_wallet.profile.needs = profile.needs;
@@ -1270,7 +1460,50 @@ impl AppService {
             if companion_blobs.is_empty() {
                 TransactionOutcome::Commit(())
             } else {
-                TransactionOutcome::CommitWithCompanionBlobs((), companion_blobs)
+                TransactionOutcome::CommitWithCompanionChanges {
+                    value: (),
+                    writes: companion_blobs,
+                    deletes: Vec::new(),
+                }
+            }
+        })
+    }
+
+    /// Atomically updates the wallet's `PublicProfile`, comfort-layer `coordinates`, and companion
+    /// encrypted blobs inside a single undo-journaled transaction and seal update.
+    pub fn update_profile_with_coordinates_and_companions(
+        &mut self,
+        profile: PublicProfile,
+        coordinates: Option<String>,
+        companion_blobs: Vec<(String, Vec<u8>)>,
+        password: Option<&str>,
+    ) -> Result<(), AppFacadeError> {
+        profile.validate_geo().map_err(crate::Error::Validation)?;
+        self.require_access_mode(AccessMode::Full, password)?;
+        self.with_transactional_mut(password, |temp_wallet, _, _, _| {
+            temp_wallet.profile.first_name = profile.first_name;
+            temp_wallet.profile.last_name = profile.last_name;
+            temp_wallet.profile.organization = profile.organization;
+            temp_wallet.profile.community = profile.community;
+            temp_wallet.profile.address = profile.address;
+            temp_wallet.profile.gender = profile.gender;
+            temp_wallet.profile.email = profile.email;
+            temp_wallet.profile.phone = profile.phone;
+            temp_wallet.profile.coordinates = coordinates;
+            temp_wallet.profile.geo = profile.geo;
+            temp_wallet.profile.url = profile.url;
+            temp_wallet.profile.service_offer = profile.service_offer;
+            temp_wallet.profile.needs = profile.needs;
+            temp_wallet.profile.picture_url = profile.picture_url;
+
+            if companion_blobs.is_empty() {
+                TransactionOutcome::Commit(())
+            } else {
+                TransactionOutcome::CommitWithCompanionChanges {
+                    value: (),
+                    writes: companion_blobs,
+                    deletes: Vec::new(),
+                }
             }
         })
     }
@@ -1303,8 +1536,7 @@ impl AppService {
         match (&vault.mnemonic_entropy, vault.mnemonic_language) {
             (Some(entropy), Some(lang)) => {
                 let phrase =
-                    crate::services::mnemonic::MnemonicProcessor::from_entropy(entropy, lang)
-                        .map_err(|e| Error::Crypto(e.to_string()))?;
+                    crate::services::mnemonic::MnemonicProcessor::from_entropy(entropy, lang)?;
                 Ok(Some((phrase, lang, vault.has_bip39_passphrase)))
             }
             _ => Ok(None),
@@ -1401,7 +1633,7 @@ mod tests {
         backdate_session(&mut app, Duration::from_secs(2));
         assert!(app.is_session_active());
         assert!(matches!(
-            app.load_encrypted_data("missing_key", None),
+            app.load_blob(crate::StorageTier::Sealed, "missing_key", None),
             Err(Error::Storage(crate::storage::StorageError::NotFound))
         ));
 
@@ -1413,7 +1645,7 @@ mod tests {
             Err(Error::SessionExpired(ref msg)) if msg == "Session expired."
         ));
         assert!(matches!(
-            app.load_encrypted_data("missing_key", None),
+            app.load_blob(crate::StorageTier::Sealed, "missing_key", None),
             Err(Error::SessionNotActive(_))
         ));
     }
@@ -1427,7 +1659,7 @@ mod tests {
 
         backdate_session(&mut app, Duration::from_secs(2));
         let backdated_1 = current_session_activity(&app);
-        app.save_encrypted_data("k", b"v", None)
+        app.save_blob(crate::StorageTier::Sealed, "k", b"v", None)
             .expect("save within 3s window must succeed");
         assert!(current_session_activity(&app) > backdated_1);
         assert!(app.is_session_active());
@@ -1435,6 +1667,228 @@ mod tests {
         // Advancing another 2s (4s total) stays valid thanks to save sliding the window
         backdate_session(&mut app, Duration::from_secs(2));
         assert!(app.is_session_active());
-        assert_eq!(app.load_encrypted_data("k", None).unwrap(), b"v");
+        assert_eq!(
+            app.load_blob(crate::StorageTier::Sealed, "k", None)
+                .unwrap(),
+            b"v"
+        );
+    }
+
+    #[test]
+    fn test_validate_mnemonic_german_no_double_crypto_prefix() {
+        let valid = AppService::generate_mnemonic(12, MnemonicLanguage::German)
+            .expect("German 12-word mnemonic generation must succeed");
+        AppService::validate_mnemonic(&valid, MnemonicLanguage::German)
+            .expect("Freshly generated German mnemonic must validate");
+
+        let mut words: Vec<&str> = valid.split_whitespace().collect();
+        words[0] = "ungueltig";
+        let broken = words.join(" ");
+
+        let err = AppService::validate_mnemonic(&broken, MnemonicLanguage::German)
+            .expect_err("Invalid German word must fail validation");
+        assert!(
+            matches!(&err, Error::Crypto(msg) if msg == "Ungültiges Wort Nummer 1"),
+            "Expected exact single-wrapped Error::Crypto, got: {err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "Cryptography error: Ungültiges Wort Nummer 1",
+            "Formatted error must not duplicate 'Cryptography error:' prefix"
+        );
+    }
+
+    #[test]
+    fn test_login_with_secondary_accepts_valid_and_rejects_wrong_secret() {
+        let dir = tempdir().unwrap();
+        let (mut app, _) =
+            setup_service_with_profile(dir.path(), &ACTORS.alice, "SecLogin", "pw123");
+        let folder = app.list_profiles().unwrap()[0].folder_name.clone();
+        let device_id = "test-id".to_string();
+
+        app.enable_secondary_auth(
+            "pw123",
+            "sec-pin-ok",
+            crate::storage::SecondaryScope::DailyPay,
+        )
+        .expect("enabling secondary auth must succeed");
+        app.logout();
+
+        let granted = app
+            .login_with_secondary(&folder, "sec-pin-ok", true, device_id.clone())
+            .expect("valid secondary credential must unlock DailyPay");
+        assert_eq!(granted, AccessMode::DailyPay);
+        assert_eq!(app.get_access_mode().unwrap(), AccessMode::DailyPay);
+
+        app.logout();
+        let err = app
+            .login_with_secondary(&folder, "sec-pin-wrong", true, device_id)
+            .expect_err("wrong secondary credential must fail closed");
+        assert!(
+            matches!(&err, Error::Crypto(msg) if msg.contains("Secondary login failed")),
+            "Expected Secondary login failed Crypto error, got: {err:?}"
+        );
+        assert!(matches!(app.state, AppState::Locked));
+    }
+
+    #[test]
+    fn test_rename_profile_validation_and_persistence() {
+        let dir = tempdir().unwrap();
+        let (app, _) = setup_service_with_profile(dir.path(), &ACTORS.alice, "Alice", "pw123");
+        let mut bob_app = AppService::new(dir.path()).unwrap();
+        bob_app
+            .create_profile(
+                "Bob",
+                &ACTORS.bob.mnemonic,
+                None,
+                Some("bo"),
+                "pw456",
+                MnemonicLanguage::English,
+                "test-id".to_string(),
+                true,
+            )
+            .unwrap();
+        drop(bob_app);
+
+        let profiles_before = app.list_profiles().unwrap();
+        let alice_folder = profiles_before
+            .iter()
+            .find(|p| p.profile_name == "Alice")
+            .unwrap()
+            .folder_name
+            .clone();
+
+        // Happy path + trimming
+        let renamed = app
+            .rename_profile(&alice_folder, "  Alice Renamed  ")
+            .expect("valid rename must succeed");
+        assert_eq!(renamed.profile_name, "Alice Renamed");
+        assert_eq!(renamed.folder_name, alice_folder);
+
+        // Persists across reload and leaves folder/wallet intact
+        let mut reloaded = AppService::new(dir.path()).unwrap();
+        let listed = reloaded.list_profiles().unwrap();
+        assert!(
+            listed
+                .iter()
+                .any(|p| p.folder_name == alice_folder && p.profile_name == "Alice Renamed")
+        );
+        reloaded
+            .login(&alice_folder, "pw123", false, "test-id".to_string())
+            .expect("wallet login still works after profile rename");
+        reloaded.logout();
+
+        // Exact max boundary (80 chars) must succeed
+        let exact_max = "a".repeat(80);
+        let renamed_max = app
+            .rename_profile(&alice_folder, &exact_max)
+            .expect("exact 80-char profile name must succeed");
+        assert_eq!(renamed_max.profile_name, exact_max);
+
+        // Reject empty / whitespace / overlong / control chars / duplicate / missing
+        assert!(matches!(
+            app.rename_profile(&alice_folder, "   "),
+            Err(Error::ValidationFailed(_))
+        ));
+        let overlong = "a".repeat(81);
+        assert!(matches!(
+            app.rename_profile(&alice_folder, &overlong),
+            Err(Error::ValidationFailed(_))
+        ));
+        assert!(matches!(
+            app.rename_profile(&alice_folder, "Alice\nBad"),
+            Err(Error::ValidationFailed(_))
+        ));
+        assert!(matches!(
+            app.rename_profile(&alice_folder, "Bob"),
+            Err(Error::ProfileAlreadyExists(_))
+        ));
+        assert!(matches!(
+            app.rename_profile("nonexistent_folder", "NewName"),
+            Err(Error::ProfileNotFound(_))
+        ));
+
+        #[cfg(unix)]
+        {
+            let lock_path = dir.path().join(PROFILES_INDEX_LOCK_FILE);
+            fs::remove_file(&lock_path).expect("remove profiles lock before symlink test");
+            std::os::unix::fs::symlink(dir.path().join("profiles.json"), &lock_path).unwrap();
+            assert!(matches!(
+                app.rename_profile(&alice_folder, "AfterSymlink"),
+                Err(Error::Storage(
+                    crate::storage::StorageError::IntegrityViolation(_)
+                ))
+            ));
+        }
+    }
+
+    #[test]
+    fn test_profiles_index_lock_concurrent_updates() {
+        let dir = tempdir().unwrap();
+        let (app_a, _) = setup_service_with_profile(dir.path(), &ACTORS.alice, "Alpha", "pw123");
+        let mut app_b = AppService::new(dir.path()).unwrap();
+        app_b
+            .create_profile(
+                "Beta",
+                &ACTORS.bob.mnemonic,
+                None,
+                Some("bo"),
+                "pw456",
+                MnemonicLanguage::English,
+                "test-id".to_string(),
+                true,
+            )
+            .unwrap();
+
+        let profiles = app_a.list_profiles().unwrap();
+        let folder_a = profiles
+            .iter()
+            .find(|p| p.profile_name == "Alpha")
+            .unwrap()
+            .folder_name
+            .clone();
+        let folder_b = profiles
+            .iter()
+            .find(|p| p.profile_name == "Beta")
+            .unwrap()
+            .folder_name
+            .clone();
+        drop(app_a);
+        drop(app_b);
+
+        let path_a = dir.path().to_path_buf();
+        let path_b = dir.path().to_path_buf();
+        let fa = folder_a.clone();
+        let fb = folder_b.clone();
+
+        let t1 = std::thread::spawn(move || {
+            let svc = AppService::new(&path_a).unwrap();
+            for i in 0..10 {
+                svc.rename_profile(&fa, &format!("Alpha-{i}")).unwrap();
+            }
+        });
+        let t2 = std::thread::spawn(move || {
+            let svc = AppService::new(&path_b).unwrap();
+            for i in 0..10 {
+                svc.rename_profile(&fb, &format!("Beta-{i}")).unwrap();
+            }
+        });
+
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        let checker = AppService::new(dir.path()).unwrap();
+        let final_profiles = checker.list_profiles().unwrap();
+        assert_eq!(final_profiles.len(), 2);
+        assert!(
+            final_profiles
+                .iter()
+                .any(|p| p.folder_name == folder_a && p.profile_name == "Alpha-9")
+        );
+        assert!(
+            final_profiles
+                .iter()
+                .any(|p| p.folder_name == folder_b && p.profile_name == "Beta-9")
+        );
     }
 }

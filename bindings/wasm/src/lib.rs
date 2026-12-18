@@ -7,11 +7,13 @@
 use human_money_core::{
     MnemonicLanguage,
     crypto::{self, get_hash},
-    models::voucher_standard_definition::{SignatureBlock, VoucherStandardDefinition},
+    models::voucher_standard_definition::{
+        CURRENT_STANDARD_SCHEMA_VERSION, SignatureBlock, VoucherStandardDefinition,
+    },
+    services::utils::probe_future_toml_schema_version,
     to_canonical_json,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
 use wasm_bindgen::prelude::*;
 
 /// Sign standard response payload.
@@ -49,24 +51,24 @@ pub struct StandardSummary {
     pub name: String,
     pub abbreviation: String,
     pub unit: String,
-    pub primary_redemption_type: String,
-    pub collateral_type: String,
+    pub collateral_type: Option<String>,
     pub allow_partial_transfers: bool,
     pub balances_are_summable: bool,
     pub amount_decimal_places: u8,
     pub privacy_mode: String,
     pub allowed_t_types: Vec<String>,
+    pub test_only: bool,
     pub validity_duration_range: Vec<String>,
     pub issuance_minimum_validity_duration: String,
     pub additional_signatures_range: Vec<u32>,
     pub allowed_signature_roles: Vec<String>,
+    pub revision: u64,
     pub issuer_name: String,
     pub homepage_url: Option<String>,
     pub documentation_url: Option<String>,
     pub keywords: Vec<String>,
     pub default_validity_duration: Option<String>,
     pub round_up_validity_to: Option<String>,
-    pub server_history_retention: Option<String>,
     pub i18n_languages: Vec<String>,
 }
 
@@ -108,9 +110,21 @@ pub fn sanitize_toml_content(raw: &str) -> String {
         }
     }
 
-    // Case 2: Extract text starting from first section header '[' if present
+    // Case 2: Extract text starting from `schema_version = ...` (if present before '[')
+    // or from first section header '[' if present
     if let Some(first_bracket) = text.find('[') {
-        let candidate = text[first_bracket..].trim();
+        let start_idx = text[..first_bracket]
+            .match_indices('\n')
+            .map(|(idx, _)| idx + 1)
+            .chain(std::iter::once(0))
+            .filter(|&line_start| {
+                text[line_start..first_bracket]
+                    .trim_start()
+                    .starts_with("schema_version")
+            })
+            .min()
+            .unwrap_or(first_bracket);
+        let candidate = text[start_idx..].trim();
         // Check if there are trailing markdown blocks or fences
         if let Some(end_fence) = candidate.find("```") {
             let extracted = candidate[..end_fence].trim();
@@ -215,11 +229,31 @@ pub fn parse_and_diagnose_standard(raw_input: &str) -> Result<String, JsError> {
     let mut warnings = Vec::new();
 
     // 1. Parse into VoucherStandardDefinition
-    let standard_opt: Option<VoucherStandardDefinition> = match toml::from_str(&clean_toml) {
-        Ok(std) => Some(std),
-        Err(err) => {
-            errors.push(format!("TOML-Schemafehler: {}", err));
-            None
+    let standard_opt: Option<VoucherStandardDefinition> = if let Err(future_err) =
+        probe_future_toml_schema_version(
+            &clean_toml,
+            "VoucherStandardDefinition",
+            CURRENT_STANDARD_SCHEMA_VERSION,
+        ) {
+        errors.push(future_err.to_string());
+        None
+    } else {
+        match toml::from_str::<VoucherStandardDefinition>(&clean_toml) {
+            Ok(std) => {
+                if std.schema_version != CURRENT_STANDARD_SCHEMA_VERSION {
+                    errors.push(format!(
+                        "Ungültige schema_version: {} (erwartet {})",
+                        std.schema_version, CURRENT_STANDARD_SCHEMA_VERSION
+                    ));
+                    None
+                } else {
+                    Some(std)
+                }
+            }
+            Err(err) => {
+                errors.push(format!("TOML-Schemafehler: {}", err));
+                None
+            }
         }
     };
 
@@ -288,36 +322,16 @@ pub fn parse_and_diagnose_standard(raw_input: &str) -> Result<String, JsError> {
             warnings.push("Signaturblock ist vorhanden, aber die Signatur ist ungültig oder passt nicht zum Inhalt.".to_string());
         }
 
-        // 5. Extract language keys
-        let mut languages_set: HashSet<String> = HashSet::new();
-        for k in standard.mutable.i18n.descriptions.keys() {
-            languages_set.insert(k.clone());
-        }
-        for k in standard.mutable.i18n.footnotes.keys() {
-            languages_set.insert(k.clone());
-        }
-        for k in standard.mutable.i18n.collateral_descriptions.keys() {
-            languages_set.insert(k.clone());
-        }
-        let mut i18n_languages: Vec<String> = languages_set.into_iter().collect();
-        i18n_languages.sort();
+        // 5. Extract sorted language keys
+        let i18n_languages: Vec<String> = standard.mutable.i18n.keys().cloned().collect();
 
         // 6. Build summary
         let summary = StandardSummary {
             uuid: standard.immutable.identity.uuid.clone(),
             name: standard.immutable.identity.name.clone(),
-            abbreviation: standard.immutable.identity.abbreviation.clone(),
+            abbreviation: standard.display_abbreviation().to_string(),
             unit: standard.immutable.blueprint.unit.clone(),
-            primary_redemption_type: serde_json::to_value(
-                &standard.immutable.blueprint.primary_redemption_type,
-            )
-            .ok()
-            .and_then(|v| v.as_str().map(|s| s.to_string()))
-            .unwrap_or_else(|| "goods_or_services".to_string()),
-            collateral_type: serde_json::to_value(&standard.immutable.blueprint.collateral_type)
-                .ok()
-                .and_then(|v| v.as_str().map(|s| s.to_string()))
-                .unwrap_or_else(|| "personal_guarantee".to_string()),
+            collateral_type: standard.immutable.blueprint.collateral_type.clone(),
             allow_partial_transfers: standard.immutable.features.allow_partial_transfers,
             balances_are_summable: standard.immutable.features.balances_are_summable,
             amount_decimal_places: standard.immutable.features.amount_decimal_places,
@@ -326,6 +340,7 @@ pub fn parse_and_diagnose_standard(raw_input: &str) -> Result<String, JsError> {
                 .and_then(|v| v.as_str().map(|s| s.to_string()))
                 .unwrap_or_else(|| "flexible".to_string()),
             allowed_t_types: standard.immutable.features.allowed_t_types.clone(),
+            test_only: standard.immutable.features.test_only,
             validity_duration_range: standard.immutable.issuance.validity_duration_range.clone(),
             issuance_minimum_validity_duration: standard
                 .immutable
@@ -338,6 +353,7 @@ pub fn parse_and_diagnose_standard(raw_input: &str) -> Result<String, JsError> {
                 .additional_signatures_range
                 .clone(),
             allowed_signature_roles: standard.immutable.issuance.allowed_signature_roles.clone(),
+            revision: standard.mutable.revision,
             issuer_name: standard.mutable.metadata.issuer_name.clone(),
             homepage_url: standard.mutable.metadata.homepage_url.clone(),
             documentation_url: standard.mutable.metadata.documentation_url.clone(),
@@ -348,7 +364,6 @@ pub fn parse_and_diagnose_standard(raw_input: &str) -> Result<String, JsError> {
                 .default_validity_duration
                 .clone(),
             round_up_validity_to: standard.immutable.issuance.round_up_validity_to.clone(),
-            server_history_retention: standard.mutable.app_config.server_history_retention.clone(),
             i18n_languages,
         };
 
@@ -484,6 +499,18 @@ pub fn verify_standard(toml_content: &str) -> Result<String, JsError> {
     serde_json::to_string(&result).map_err(|e| JsError::new(&format!("JSON response error: {}", e)))
 }
 
+/// Returns canonical signature role metadata (guarantor, approver, witness, auditor, trustee, notary) as JSON.
+#[wasm_bindgen]
+pub fn get_known_signature_roles() -> Result<String, JsError> {
+    let roles: Vec<human_money_core::SignatureRoleMetadata> =
+        human_money_core::KnownSignatureRole::all_additional()
+            .iter()
+            .map(|r| r.metadata())
+            .collect();
+    serde_json::to_string(&roles)
+        .map_err(|e| JsError::new(&format!("JSON serialization error: {}", e)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -524,14 +551,15 @@ Hope that helps!
     #[test]
     fn test_diagnose_valid_standard() {
         let toml_sample = r#"
+schema_version = 1
+
 [immutable.identity]
 uuid = "123e4567-e89b-12d3-a456-426614174000"
 name = "Minuto Regional"
-abbreviation = "MIN"
 
 [immutable.blueprint]
 unit = "Minuten"
-primary_redemption_type = "goods_or_services"
+abbreviation = "MIN"
 collateral_type = "personal_guarantee"
 
 [immutable.features]
@@ -551,18 +579,21 @@ allowed_signature_roles = ["guarantor"]
 expression = "Voucher.transactions.all(t, t.t_type == 'init' || t.amount != '0')"
 message = "Transactions must have positive amount"
 
+[mutable]
+revision = 1
+
 [mutable.metadata]
 issuer_name = "Minuto Association"
 
 [mutable.app_config]
 default_validity_duration = "P5Y"
 
-[mutable.i18n.descriptions]
-de = "Beschreibung"
-en = "Description"
+[mutable.i18n.de]
+description = "Beschreibung"
+footnote = "Fussnote"
 
-[mutable.i18n.footnotes]
-de = "Fussnote"
+[mutable.i18n.en]
+description = "Description"
 "#;
         let diag_json = parse_and_diagnose_standard(toml_sample).unwrap();
         let diag: StandardDiagnosticResult = serde_json::from_str(&diag_json).unwrap();
@@ -578,14 +609,15 @@ de = "Fussnote"
     #[test]
     fn test_diagnose_invalid_cel() {
         let toml_sample = r#"
+schema_version = 1
+
 [immutable.identity]
 uuid = "123e4567-e89b-12d3-a456-426614174000"
 name = "Minuto Regional"
-abbreviation = "MIN"
 
 [immutable.blueprint]
 unit = "Minuten"
-primary_redemption_type = "goods_or_services"
+abbreviation = "MIN"
 collateral_type = "personal_guarantee"
 
 [immutable.features]
@@ -605,6 +637,9 @@ allowed_signature_roles = ["guarantor"]
 expression = "Voucher.nominal_value.amount <<<<< '5000'"
 message = "Invalid"
 
+[mutable]
+revision = 1
+
 [mutable.metadata]
 issuer_name = "Minuto Association"
 "#;
@@ -614,5 +649,26 @@ issuer_name = "Minuto Association"
         assert!(!diag.errors.is_empty());
         assert_eq!(diag.cel_diagnostics.len(), 1);
         assert!(!diag.cel_diagnostics[0].valid);
+    }
+
+    #[test]
+    fn test_diagnose_future_schema_version_rejected() {
+        let toml_sample = r#"
+schema_version = 2
+
+[immutable.identity]
+uuid = "123e4567-e89b-12d3-a456-426614174000"
+name = "Future Standard"
+"#;
+        let diag_json = parse_and_diagnose_standard(toml_sample).unwrap();
+        let diag: StandardDiagnosticResult = serde_json::from_str(&diag_json).unwrap();
+        assert!(!diag.valid);
+        assert!(
+            diag.errors
+                .iter()
+                .any(|e| e.contains("VoucherStandardDefinition") && e.contains("format version 2")),
+            "expected future format diagnostic, got errors: {:?}",
+            diag.errors
+        );
     }
 }

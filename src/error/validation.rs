@@ -275,6 +275,12 @@ pub enum ValidationError {
     )]
     DeceptiveNaming { reason: String },
 
+    /// The standard requires `non_redeemable_test_voucher = true` (`immutable.features.test_only = true`).
+    #[error(
+        "Standard '{standard_name}' ({uuid}) is restricted to test vouchers only (non_redeemable_test_voucher must be true)."
+    )]
+    TestVoucherRequiredForStandard { standard_name: String, uuid: String },
+
     // --- User ID & Identity validation errors ---
     /// The prefix is too long (maximum 63 characters allowed).
     #[error("Prefix is too long: {0} characters (maximum is 63).")]
@@ -400,6 +406,18 @@ pub enum ValidationError {
         valid_until: String,
         min_required: String,
     },
+
+    /// A `PublicProfile.geo` list contains invalid geo circles (`lat:lon:radius_km`), duplicates, or exceeds 3 entries.
+    #[error("Invalid geo field: {0}")]
+    InvalidGeo(String),
+
+    /// Per-voucher `required_signatures` violates the standard's allowed roles or signature bounds.
+    #[error("Invalid required_signatures configuration: {0}")]
+    InvalidRequiredSignatures(String),
+
+    /// A `VoucherSignature.statement` exceeds bounds, contains forbidden control/BiDi characters, or is unnormalized.
+    #[error("Invalid signature statement: {0}")]
+    InvalidSignatureStatement(String),
 }
 
 impl From<GetPubkeyError> for ValidationError {

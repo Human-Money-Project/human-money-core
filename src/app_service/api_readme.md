@@ -132,12 +132,13 @@ Methods for handling multi-role signatures (e.g., guarantors, notaries).
     * `password`: Optional password if the container was symmetrically encrypted.
 * **Auth:** Read-only, no password needed.
 
-#### `pub fn create_detached_signature_response_bundle(voucher_to_sign: &Voucher, role: &str, include_details: bool, config: ContainerConfig, password: Option<&str>) -> Result<Vec<u8>, String>`
+#### `pub fn create_detached_signature_response_bundle(voucher_to_sign: &Voucher, role: &str, statement: Option<&str>, signer_details: Option<PublicProfile>, config: ContainerConfig, password: Option<&str>) -> Result<Vec<u8>, Error>`
 * **Description:** (Called by the signer). Creates an encrypted response bundle containing only the detached signature. Additionally, stores the endorsed voucher in the signer's wallet with status `Endorsed` as a legal record.
 * **Parameters:**
     * `voucher_to_sign`: The voucher object received in the signing request.
     * `role`: The semantic role of the signer (e.g., `"guarantor"`, `"notary"`).
-    * `include_details`: If `true`, the signer's public profile is embedded.
+    * `statement`: Optional short public statement (max 200 chars / 256 UTF-8 bytes).
+    * `signer_details`: Optional caller-selected `PublicProfile` fields to embed (normalized; empty profiles collapse to `None`).
     * `config`: Encryption configuration for the response (usually returning to the requester).
     * `password`: The password for authentication (Wallet Password).
 * **Auth:** Requires `password: Option<&str>`.
@@ -223,17 +224,18 @@ Methods for handling double-spend conflicts.
 
 ---
 
-### 7. Encrypted Data Storage
+### 7. Tiered Encrypted Data Storage
 
-Securely save and load arbitrary application data (like contact lists or settings) using the wallet's encryption.
+Securely save, load, and delete arbitrary application data using AEAD-encrypted storage tiers (`StorageTier::{Sealed, DeviceState, Cache}`):
 
-#### `pub fn save_encrypted_data(...) -> Result<(), String>`
-* **Description:** Encrypts and saves a byte slice under a specific name.
-* **Auth:** Requires `password: Option<&str>`.
+#### `pub fn save_blob(&mut self, tier: StorageTier, name: &str, data: &[u8], password: Option<&str>) -> Result<(), AppError>`
+* **Description:** Encrypts and saves a byte slice in the given storage tier (`Sealed` is included in `WalletSeal` and backups; `DeviceState` and `Cache` are local-only).
 
-#### `pub fn load_encrypted_data(...) -> Result<Vec<u8>, String>`
-* **Description:** Loads and decrypts a previously saved byte slice.
-* **Auth:** Requires `password: Option<&str>`.
+#### `pub fn load_blob(&self, tier: StorageTier, name: &str, password: Option<&str>) -> Result<Vec<u8>, AppError>`
+* **Description:** Loads and decrypts a previously saved byte slice from the specified tier.
+
+#### `pub fn delete_blob(&mut self, tier: StorageTier, name: &str, password: Option<&str>) -> Result<(), AppError>` / `clear_cache` / `get_storage_usage_summary`
+* **Description:** Deletes a blob (requires `AccessMode::DailyPay`), clears `StorageTier::Cache` safely without touching `DeviceState` or `Sealed`, or summarizes per-tier storage usage.
 
 ---
 

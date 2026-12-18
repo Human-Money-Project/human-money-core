@@ -26,9 +26,7 @@ use human_money_core::services::jws_profile_service::{
 };
 use human_money_core::services::utils::to_canonical_json;
 use human_money_core::storage::{AccessMode, SecondaryScope};
-use human_money_core::test_utils::{
-    ACTORS, FREETALER_STANDARD, generate_signed_standard_toml, setup_service_with_profile,
-};
+use human_money_core::test_utils::{ACTORS, REGULAR_TEST_STANDARD, setup_service_with_profile};
 use human_money_core::wallet::types::{MultiTransferRequest, SourceTransfer};
 use human_money_core::{Error, MnemonicLanguage};
 use humoco_proto::{AnchorAuthority, NominatedBy, ServerEntry, derive_bucket, encode_quarter};
@@ -49,9 +47,12 @@ fn test_identity(seed: &str, prefix: Option<&str>) -> UserIdentity {
 }
 
 fn freetaler_map() -> HashMap<String, String> {
-    let toml = generate_signed_standard_toml("voucher_standards/freetaler_v1/standard.toml");
+    let toml = human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML.clone();
     let mut map = HashMap::new();
-    map.insert(FREETALER_STANDARD.0.immutable.identity.uuid.clone(), toml);
+    map.insert(
+        REGULAR_TEST_STANDARD.0.immutable.identity.uuid.clone(),
+        toml,
+    );
     map
 }
 
@@ -80,6 +81,7 @@ fn build_forged_jwe_with_header(
     let (iv, ct, tag) = encrypt_data_with_aad(&cek, payload, protected_b64.as_bytes()).unwrap();
 
     let mut c = SecureContainer {
+        schema_version: 1,
         protected: protected_b64,
         unprotected: None,
         recipients: vec![JweRecipient {
@@ -422,6 +424,7 @@ fn create_ft_voucher(
             creator_profile: PublicProfile::default(),
             collateral: None,
             layer2_anchor: None,
+            required_signatures: std::collections::BTreeMap::new(),
         },
         Some(pw),
     )
@@ -1020,6 +1023,7 @@ fn s05_q3_secure_container_kek_binds_epk_and_recipient_transcript() {
         encrypt_data_with_aad(&cek, b"tampered", honest.protected.as_bytes()).unwrap();
 
     let mut crafted = SecureContainer {
+        schema_version: 1,
         protected: honest.protected.clone(),
         unprotected: None,
         recipients: vec![JweRecipient {

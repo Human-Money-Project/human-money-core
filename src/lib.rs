@@ -67,24 +67,34 @@ pub use models::seal::{
 pub use models::secure_container::{
     ContainerConfig, EncryptionType, PayloadType, PrivacyMode, SecureContainer,
 };
-pub use models::signature::{MAX_ANCHOR_DELEGATIONS_JSON_BYTES, SigningRequestBundle};
+pub use models::signature::{
+    KnownSignatureRole, MAX_ANCHOR_DELEGATIONS_JSON_BYTES, MAX_SIGNATURE_STATEMENT_BYTES,
+    MAX_SIGNATURE_STATEMENT_CHARS, RoleCategory, SignatureRoleMetadata, SigningRequestBundle,
+    validate_and_normalize_signature_statement,
+};
 pub use models::storage_integrity::{
     IntegrityPayload, IntegrityReport, LocalIntegrityRecord, StorageIntegrityRecord,
 };
 pub use models::voucher::{
-    Address, Collateral, NewVoucherData, Transaction, TransactionSecrets, ValueDefinition, Voucher,
-    VoucherSignature, VoucherStandard,
+    Address, Collateral, DEFAULT_L2_HISTORY_RETENTION, NewVoucherData, Transaction,
+    TransactionSecrets, ValueDefinition, Voucher, VoucherSignature, VoucherStandard,
 };
-pub use models::voucher_standard_definition::VoucherStandardDefinition;
+pub use models::voucher_standard_definition::{
+    BUILTIN_FREETALER_V1_TOML, BUILTIN_MINUTO_V1_TOML, LocalizedStandardText,
+    VoucherStandardDefinition,
+};
 pub use models::wallet_event::{EventBffData, WalletEvent, WalletEventType};
 pub use services::latency_router::{PeerLatencyInfo, compute_median_latency, update_ema_latency};
 pub use wallet::instance::{ValidationFailureReason, VoucherInstance, VoucherStatus};
 
 // Wallet & Storage Facades
 pub use services::mnemonic::MnemonicLanguage;
-pub use storage::file_storage::FileStorage;
+pub use storage::file_storage::{FileStorage, StorageBlobEntry, StorageTier, StorageUsageSummary};
 pub use storage::{AccessMode, AuthMethod, SecondaryScope, StorageError};
-pub use wallet::{L2TransferMode, Wallet};
+pub use wallet::{
+    EndorsementCounterpartySummary, EndorsementDirection, EndorsementGroup, EndorsementOverview,
+    EndorsementStatus, EndorsementVoucherEntry, L2TransferMode, Wallet,
+};
 
 // Archive
 pub use archive::file_archive::FileVoucherArchive;

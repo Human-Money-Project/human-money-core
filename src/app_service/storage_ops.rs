@@ -13,7 +13,10 @@ use crate::models::seal::{SealSyncState, SyncStatus, WalletSeal};
 use crate::models::secure_container::{ContainerConfig, PayloadType, SecureContainer};
 use crate::models::storage_integrity::StorageIntegrityRecord;
 use crate::models::voucher_standard_definition::VoucherStandardDefinition;
-use crate::storage::{AccessMode, AuthMethod, FileStorage, WalletLockGuard};
+use crate::storage::{
+    AccessMode, AuthMethod, FileStorage, StorageBlobEntry, StorageTier, StorageUsageSummary,
+    WalletLockGuard,
+};
 use std::fs;
 use std::path::Path;
 
@@ -53,6 +56,83 @@ fn write_standard_file_atomic(dest: &Path, data: &[u8]) -> Result<(), Error> {
         let _ = fs::remove_file(&tmp);
     }
     write_res
+}
+
+fn find_installed_standard_by_uuid(
+    target_dir: &Path,
+    standard_uuid: &str,
+) -> Result<Option<std::path::PathBuf>, Error> {
+    match fs::symlink_metadata(target_dir) {
+        Ok(meta) => {
+            if !meta.is_dir() {
+                return Err(Error::Storage(
+                    crate::storage::StorageError::IntegrityViolation(format!(
+                        "Standards target '{}' is a symlink or non-directory",
+                        target_dir.display()
+                    )),
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Error::from(e)),
+    }
+
+    let mut children: Vec<std::path::PathBuf> = fs::read_dir(target_dir)?
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .collect();
+    children.sort();
+
+    let mut alias_match: Option<std::path::PathBuf> = None;
+
+    for child_path in children {
+        let is_exact_folder =
+            child_path.file_name().and_then(|n| n.to_str()) == Some(standard_uuid);
+        let child_meta = match fs::symlink_metadata(&child_path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if !child_meta.is_dir() {
+            if is_exact_folder {
+                return Err(Error::Storage(
+                    crate::storage::StorageError::IntegrityViolation(format!(
+                        "Standard folder '{}' is a symlink or non-directory",
+                        child_path.display()
+                    )),
+                ));
+            }
+            continue;
+        }
+
+        let candidate = child_path.join("standard.toml");
+        match fs::symlink_metadata(&candidate) {
+            Ok(fmeta) => {
+                if !fmeta.file_type().is_file() {
+                    if is_exact_folder {
+                        return Err(Error::Storage(
+                            crate::storage::StorageError::IntegrityViolation(format!(
+                                "Standard file '{}' is a symlink or non-regular file",
+                                candidate.display()
+                            )),
+                        ));
+                    }
+                    continue;
+                }
+                if is_exact_folder {
+                    return Ok(Some(candidate));
+                }
+                if alias_match.is_none()
+                    && let Ok(content) = fs::read_to_string(&candidate)
+                    && let Ok((def, _)) = VoucherStandardDefinition::from_toml(&content)
+                    && def.immutable.identity.uuid == standard_uuid
+                {
+                    alias_match = Some(candidate);
+                }
+            }
+            Err(_) => continue,
+        }
+    }
+
+    Ok(alias_match)
 }
 
 impl AppService {
@@ -561,15 +641,6 @@ impl AppService {
         }
     }
 
-    pub(super) fn verify_seal_on_login(
-        storage: &FileStorage,
-        password: &str,
-        local_instance_id: &str,
-    ) -> Result<(), Error> {
-        let auth = AuthMethod::Password(password);
-        Self::verify_seal_on_login_with_auth(storage, &auth, local_instance_id)
-    }
-
     pub(super) fn verify_raw_state_matches_seal(
         storage: &FileStorage,
         auth: &AuthMethod<'_>,
@@ -696,7 +767,7 @@ impl AppService {
                 )),
             ));
         }
-        let toml_str = match serde_json::from_slice::<SecureContainer>(container_bytes) {
+        let toml_str = match SecureContainer::from_json_bytes(container_bytes) {
             Ok(container) => {
                 if container.c != PayloadType::VoucherStandardDefinition {
                     return Err(Error::App(
@@ -718,6 +789,9 @@ impl AppService {
                         reason: e.to_string(),
                     })
                 })?
+            }
+            Err(e @ Error::UnsupportedFutureFormat { .. }) | Err(e @ Error::InvalidPayload(_)) => {
+                return Err(e);
             }
             Err(_) => String::from_utf8(container_bytes.to_vec()).map_err(|e| {
                 Error::App(crate::error::AppError::InvalidUtf8InStandardFile {
@@ -762,7 +836,7 @@ impl AppService {
                 )),
             ));
         }
-        let toml_str = match serde_json::from_slice::<SecureContainer>(container_bytes) {
+        let toml_str = match SecureContainer::from_json_bytes(container_bytes) {
             Ok(container) => {
                 if container.c != PayloadType::VoucherStandardDefinition {
                     return Err(Error::App(
@@ -785,6 +859,9 @@ impl AppService {
                     })
                 })?
             }
+            Err(e @ Error::UnsupportedFutureFormat { .. }) | Err(e @ Error::InvalidPayload(_)) => {
+                return Err(e);
+            }
             Err(_) => String::from_utf8(container_bytes.to_vec()).map_err(|e| {
                 Error::App(crate::error::AppError::InvalidUtf8InStandardFile {
                     reason: e.to_string(),
@@ -792,8 +869,9 @@ impl AppService {
             })?,
         };
 
-        let (verified_standard, _) = VoucherStandardDefinition::from_toml(&toml_str)?;
-        let standard_uuid = verified_standard.immutable.identity.uuid;
+        let (verified_standard, incoming_logic_hash) =
+            VoucherStandardDefinition::from_toml(&toml_str)?;
+        let standard_uuid = verified_standard.immutable.identity.uuid.clone();
 
         if !is_single_normal_path_component(&standard_uuid) {
             return Err(Error::App(crate::error::AppError::InvalidStandardUuid {
@@ -801,56 +879,60 @@ impl AppService {
             }));
         }
 
-        let standard_folder = target_dir.join(&standard_uuid);
-        match fs::symlink_metadata(&standard_folder) {
-            Ok(meta) => {
-                if !meta.is_dir() {
-                    return Err(Error::Storage(
-                        crate::storage::StorageError::IntegrityViolation(format!(
-                            "Standard folder '{}' is a symlink or non-directory",
-                            standard_folder.display()
-                        )),
-                    ));
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                crate::storage::file_storage::create_dir_all_restricted(&standard_folder)?;
-            }
-            Err(e) => return Err(Error::from(e)),
-        }
+        let existing_file_path = find_installed_standard_by_uuid(target_dir, &standard_uuid)?;
 
-        let file_path = standard_folder.join("standard.toml");
-
-        match fs::symlink_metadata(&file_path) {
-            Ok(meta) => {
-                if !meta.file_type().is_file() {
-                    return Err(Error::Storage(
-                        crate::storage::StorageError::IntegrityViolation(format!(
-                            "Standard file '{}' is a symlink or non-regular file",
-                            file_path.display()
-                        )),
-                    ));
-                }
-                let existing_content = fs::read_to_string(&file_path).map_err(|e| {
-                    crate::storage::StorageError::Io(format!(
-                        "Installed standard.toml for uuid '{}' exists but cannot be read: {}",
-                        standard_uuid, e
-                    ))
-                })?;
-                if existing_content != toml_str {
+        let target_file_path = if let Some(file_path) = existing_file_path {
+            let existing_content = fs::read_to_string(&file_path).map_err(|e| {
+                crate::storage::StorageError::Io(format!(
+                    "Installed standard.toml for uuid '{}' exists but cannot be read: {}",
+                    standard_uuid, e
+                ))
+            })?;
+            let (installed_standard, installed_logic_hash) =
+                VoucherStandardDefinition::from_toml(&existing_content)?;
+            if installed_logic_hash != incoming_logic_hash {
+                return Err(Error::App(
+                    crate::error::AppError::StandardImmutableConflict {
+                        uuid: standard_uuid,
+                    },
+                ));
+            }
+            if verified_standard.mutable.revision == installed_standard.mutable.revision {
+                let is_identical = installed_standard.mutable == verified_standard.mutable
+                    && installed_standard.signature == verified_standard.signature;
+                if is_identical {
                     return Err(Error::App(
                         crate::error::AppError::StandardAlreadyInstalled {
-                            uuid: standard_uuid.clone(),
+                            uuid: standard_uuid,
+                            revision: installed_standard.mutable.revision,
                         },
                     ));
                 }
-                return Ok(standard_uuid);
+                return Err(Error::App(
+                    crate::error::AppError::StandardRevisionDowngrade {
+                        uuid: standard_uuid,
+                        installed_revision: installed_standard.mutable.revision,
+                        incoming_revision: verified_standard.mutable.revision,
+                    },
+                ));
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(Error::from(e)),
-        }
+            if verified_standard.mutable.revision < installed_standard.mutable.revision {
+                return Err(Error::App(
+                    crate::error::AppError::StandardRevisionDowngrade {
+                        uuid: standard_uuid,
+                        installed_revision: installed_standard.mutable.revision,
+                        incoming_revision: verified_standard.mutable.revision,
+                    },
+                ));
+            }
+            file_path
+        } else {
+            let standard_folder = target_dir.join(&standard_uuid);
+            crate::storage::file_storage::create_dir_all_restricted(&standard_folder)?;
+            standard_folder.join("standard.toml")
+        };
 
-        write_standard_file_atomic(&file_path, toml_str.as_bytes())?;
+        write_standard_file_atomic(&target_file_path, toml_str.as_bytes())?;
 
         Ok(standard_uuid)
     }
@@ -944,24 +1026,55 @@ impl AppService {
         Ok(())
     }
 
-    // --- Generic Data Encryption (from data_encryption) ---
+    // --- Tiered Encrypted Blob Storage ---
 
-    /// Saves an arbitrary byte slice encrypted on the disk atomically alongside the wallet seal.
-    ///
-    /// Regular blocks route through the undo-journaled [`Self::save_encrypted_batch`] transaction
-    /// so a seal failure cannot leave an orphaned or torn blob update on disk. The internal
-    /// `"__storage_session_anchor"` bootstrap marker is excluded from `WalletSeal` and uses the
-    /// direct write path.
-    pub fn save_encrypted_data(
+    /// Saves a single encrypted blob in the given [`StorageTier`].
+    pub fn save_blob(
         &mut self,
+        tier: StorageTier,
         name: &str,
         data: &[u8],
         password: Option<&str>,
     ) -> Result<(), Error> {
-        if name != "__storage_session_anchor" {
-            return self.save_encrypted_batch(&[(name, data)], password);
-        }
+        self.save_blobs(tier, &[(name, data)], password)
+    }
+
+    /// Saves multiple encrypted blobs in the given [`StorageTier`].
+    ///
+    /// For [`StorageTier::Sealed`], routes through [`Self::commit_sealed_changes`] (`CommitCompanionOnly`)
+    /// with an undo-journaled transaction and `WalletSeal` update without re-encrypting L1 files.
+    /// For [`StorageTier::DeviceState`] and [`StorageTier::Cache`], validates all entries before writing
+    /// under `WalletLockGuard` without touching `WalletSeal` or `.wallet.generation`.
+    pub fn save_blobs(
+        &mut self,
+        tier: StorageTier,
+        items: &[(&str, &[u8])],
+        password: Option<&str>,
+    ) -> Result<(), Error> {
         self.require_access_mode(AccessMode::ReceiveOnly, password)?;
+        if tier == StorageTier::Sealed {
+            return self.commit_sealed_changes(items, &[], password);
+        }
+        if items.is_empty() {
+            if password.is_none() {
+                self.refresh_session_activity()?;
+            }
+            return Ok(());
+        }
+        for (name, data) in items {
+            FileStorage::validate_data_block_name(name)?;
+            if data
+                .len()
+                .checked_add(crate::storage::file_storage::AEAD_OVERHEAD_BYTES)
+                .is_none_or(|n| n > crate::storage::file_storage::MAX_STORAGE_FILE_BYTES)
+            {
+                return Err(Error::Storage(crate::StorageError::InvalidFormat(format!(
+                    "Encrypted blob '{}' exceeds {} byte limit",
+                    name,
+                    crate::storage::file_storage::MAX_STORAGE_FILE_BYTES
+                ))));
+            }
+        }
         let mut session_auth_override: Option<AuthMethod<'static>> = None;
         if password.is_none() {
             session_auth_override = Some(self.get_session_auth_method()?);
@@ -983,35 +1096,131 @@ impl AppService {
                     )?,
                 };
                 let _lock_guard = WalletLockGuard::new(storage)?;
-                storage.save_arbitrary_data(&auth_method, name, data)?;
+                for (name, data) in items {
+                    storage.save_blob(tier, &auth_method, name, data)?;
+                }
                 Ok(())
             }
             AppState::Locked => Err(Error::WalletLocked),
         }
     }
 
-    /// Persists multiple named encrypted data blocks (`generic_<name>.enc`) atomically under a
-    /// single undo-journaled `WalletTransaction` and one seal update.
-    ///
-    /// Either every block in `items` commits or none are left written on disk.
-    pub fn save_encrypted_batch(
+    /// Loads and decrypts a named blob from the specified [`StorageTier`].
+    pub fn load_blob(
         &mut self,
-        items: &[(&str, &[u8])],
+        tier: StorageTier,
+        name: &str,
+        password: Option<&str>,
+    ) -> Result<Vec<u8>, Error> {
+        let mut session_auth_override: Option<AuthMethod<'static>> = None;
+        if password.is_none() {
+            session_auth_override = Some(self.get_session_auth_method()?);
+        }
+        match &self.state {
+            AppState::Unlocked {
+                storage,
+                session_cache,
+                base_access_mode,
+                ..
+            } => {
+                let auth_method = match session_auth_override {
+                    Some(a) => a,
+                    None => Self::resolve_auth_method_for_state(
+                        password,
+                        session_cache,
+                        *base_access_mode,
+                        storage,
+                    )?,
+                };
+                storage
+                    .load_blob(tier, &auth_method, name)
+                    .map_err(Error::from)
+            }
+            AppState::Locked => Err(Error::WalletLocked),
+        }
+    }
+
+    /// Deletes a single named blob from the specified [`StorageTier`].
+    /// Strictly requires `AccessMode::DailyPay`.
+    pub fn delete_blob(
+        &mut self,
+        tier: StorageTier,
+        name: &str,
         password: Option<&str>,
     ) -> Result<(), Error> {
-        self.require_access_mode(AccessMode::ReceiveOnly, password)?;
-        if items.is_empty() {
+        self.delete_blobs(tier, &[name], password)
+    }
+
+    /// Deletes multiple named blobs from the specified [`StorageTier`].
+    /// Strictly requires `AccessMode::DailyPay`.
+    pub fn delete_blobs(
+        &mut self,
+        tier: StorageTier,
+        names: &[&str],
+        password: Option<&str>,
+    ) -> Result<(), Error> {
+        self.require_access_mode(AccessMode::DailyPay, password)?;
+        if tier == StorageTier::Sealed {
+            return self.commit_sealed_changes(&[], names, password);
+        }
+        if names.is_empty() {
             if password.is_none() {
                 self.refresh_session_activity()?;
             }
             return Ok(());
         }
-        let owned_blobs: Vec<(String, Vec<u8>)> = items
+        for name in names {
+            FileStorage::validate_data_block_name(name)?;
+        }
+        match &mut self.state {
+            AppState::Unlocked { storage, .. } => {
+                let _lock_guard = WalletLockGuard::new(storage)?;
+                for name in names {
+                    storage.delete_blob(tier, name)?;
+                }
+            }
+            AppState::Locked => return Err(Error::WalletLocked),
+        }
+        if password.is_none() {
+            self.refresh_session_activity()?;
+        }
+        Ok(())
+    }
+
+    /// Atomically applies sealed blob writes and deletes in one undo-journaled `CommitCompanionOnly`
+    /// transaction without re-encrypting the 7 unchanged L1 wallet files.
+    ///
+    /// Requires `AccessMode::ReceiveOnly` when `deletes` is empty, and `AccessMode::DailyPay` when
+    /// any deletion is requested.
+    pub fn commit_sealed_changes(
+        &mut self,
+        writes: &[(&str, &[u8])],
+        deletes: &[&str],
+        password: Option<&str>,
+    ) -> Result<(), Error> {
+        let required = if deletes.is_empty() {
+            AccessMode::ReceiveOnly
+        } else {
+            AccessMode::DailyPay
+        };
+        self.require_access_mode(required, password)?;
+        if writes.is_empty() && deletes.is_empty() {
+            if password.is_none() {
+                self.refresh_session_activity()?;
+            }
+            return Ok(());
+        }
+        let owned_writes: Vec<(String, Vec<u8>)> = writes
             .iter()
             .map(|(name, data)| ((*name).to_string(), data.to_vec()))
             .collect();
+        let owned_deletes: Vec<String> = deletes.iter().map(|name| (*name).to_string()).collect();
         self.with_transactional_mut(password, |_, _, _, _| {
-            TransactionOutcome::CommitWithCompanionBlobs((), owned_blobs)
+            TransactionOutcome::CommitCompanionOnly {
+                value: (),
+                writes: owned_writes,
+                deletes: owned_deletes,
+            }
         })?;
         if password.is_none() {
             self.refresh_session_activity()?;
@@ -1019,108 +1228,35 @@ impl AppService {
         Ok(())
     }
 
-    /// Loads and decrypts a previously saved, arbitrary data block.
-    #[allow(unused_variables)]
-    pub fn load_encrypted_data(
-        &mut self,
-        name: &str,
-        password: Option<&str>,
-    ) -> Result<Vec<u8>, Error> {
-        let mut session_auth_override: Option<AuthMethod<'static>> = None;
-        if password.is_none() {
-            session_auth_override = Some(self.get_session_auth_method()?);
-        }
+    /// Lists all blobs currently stored in the specified [`StorageTier`].
+    pub fn list_blobs(&self, tier: StorageTier) -> Result<Vec<StorageBlobEntry>, Error> {
         match &self.state {
-            AppState::Unlocked {
-                storage,
-                session_cache,
-                base_access_mode,
-                ..
-            } => {
-                let auth_method = match session_auth_override {
-                    Some(a) => a,
-                    None => Self::resolve_auth_method_for_state(
-                        password,
-                        session_cache,
-                        *base_access_mode,
-                        storage,
-                    )?,
-                };
-                storage
-                    .load_arbitrary_data(&auth_method, name)
-                    .map_err(Error::from)
-            }
+            AppState::Unlocked { storage, .. } => storage.list_blobs(tier).map_err(Error::from),
             AppState::Locked => Err(Error::WalletLocked),
         }
     }
 
-    /// Saves device-local encrypted sidecar data (`.local_<name>.enc`) without triggering
-    /// `update_seal_after_state_change` or backup dirtying.
-    pub fn save_local_sidecar_data(
-        &mut self,
-        name: &str,
-        data: &[u8],
-        password: Option<&str>,
-    ) -> Result<(), Error> {
+    /// Removes all discardable cache files (`cache/*.enc`). Strictly requires `AccessMode::DailyPay`.
+    pub fn clear_cache(&mut self, password: Option<&str>) -> Result<usize, Error> {
         self.require_access_mode(AccessMode::DailyPay, password)?;
-        let mut session_auth_override: Option<AuthMethod<'static>> = None;
-        if password.is_none() {
-            session_auth_override = Some(self.get_session_auth_method()?);
-        }
-        match &mut self.state {
-            AppState::Unlocked {
-                storage,
-                session_cache,
-                base_access_mode,
-                ..
-            } => {
-                let auth_method = match session_auth_override {
-                    Some(a) => a,
-                    None => Self::resolve_auth_method_for_state(
-                        password,
-                        session_cache,
-                        *base_access_mode,
-                        storage,
-                    )?,
-                };
+        let removed = match &mut self.state {
+            AppState::Unlocked { storage, .. } => {
                 let _lock_guard = WalletLockGuard::new(storage)?;
-                storage
-                    .save_local_sidecar_data(&auth_method, name, data)
-                    .map_err(Error::from)
+                storage.clear_cache_dir()?
             }
-            AppState::Locked => Err(Error::WalletLocked),
+            AppState::Locked => return Err(Error::WalletLocked),
+        };
+        if password.is_none() {
+            self.refresh_session_activity()?;
         }
+        Ok(removed)
     }
 
-    /// Loads device-local encrypted sidecar data (`.local_<name>.enc`).
-    pub fn load_local_sidecar_data(
-        &mut self,
-        name: &str,
-        password: Option<&str>,
-    ) -> Result<Vec<u8>, Error> {
-        let mut session_auth_override: Option<AuthMethod<'static>> = None;
-        if password.is_none() {
-            session_auth_override = Some(self.get_session_auth_method()?);
-        }
+    /// Computes aggregate disk footprint across `Sealed`, `DeviceState`, and `Cache` tiers.
+    pub fn get_storage_usage_summary(&self) -> Result<StorageUsageSummary, Error> {
         match &self.state {
-            AppState::Unlocked {
-                storage,
-                session_cache,
-                base_access_mode,
-                ..
-            } => {
-                let auth_method = match session_auth_override {
-                    Some(a) => a,
-                    None => Self::resolve_auth_method_for_state(
-                        password,
-                        session_cache,
-                        *base_access_mode,
-                        storage,
-                    )?,
-                };
-                storage
-                    .load_local_sidecar_data(&auth_method, name)
-                    .map_err(Error::from)
+            AppState::Unlocked { storage, .. } => {
+                storage.compute_storage_usage_summary().map_err(Error::from)
             }
             AppState::Locked => Err(Error::WalletLocked),
         }
@@ -1236,15 +1372,16 @@ mod tests {
     }
 
     const SAMPLE_TOML: &str = r#"
+schema_version = 1
+
 [immutable.identity]
 uuid = "test-standard-uuid-12345"
 name = "Test Currency Standard"
-abbreviation = "TCS"
 issuer_id = "0:riw@did:key:z6Mki8QqVMb66hjtTwcceVXbZuSHTk61jqiprRvEhuotZmSA"
 
 [immutable.blueprint]
 unit = "TestUnit"
-primary_redemption_type = "goods_or_services"
+abbreviation = "TCS"
 collateral_type = "personal_guarantee"
 
 [immutable.features]
@@ -1260,11 +1397,17 @@ issuance_minimum_validity_duration = "P1M"
 additional_signatures_range = [0, 1]
 allowed_signature_roles = ["issuer"]
 
+[mutable]
+revision = 1
+
 [mutable.metadata]
 issuer_name = "Test Issuer"
 
+[mutable.i18n.en]
+description = "Test Currency Standard description"
+
 [signature]
-signature = "5aomSjj76rEb4VVjhAd6p6qvmU79wkkTpj84AnY3D9p8xRDNfxBqKL4EbEHTKfPevggafJeJuzhgYV4rvhLgMs5m"
+signature = "placeholder"
 "#;
 
     #[test]
@@ -1445,7 +1588,9 @@ signature = "5aomSjj76rEb4VVjhAd6p6qvmU79wkkTpj84AnY3D9p8xRDNfxBqKL4EbEHTKfPevgg
         let delete_err = app.delete_voucher_standard(&uuid, None, &target_standards_dir);
         assert!(matches!(
             delete_err,
-            Err(Error::App(crate::error::AppError::StandardInUse { count: 1 }))
+            Err(Error::App(crate::error::AppError::StandardInUse {
+                count: 1
+            }))
         ));
 
         assert!(target_standards_dir.join(&uuid).exists());
@@ -1488,7 +1633,9 @@ signature = "5aomSjj76rEb4VVjhAd6p6qvmU79wkkTpj84AnY3D9p8xRDNfxBqKL4EbEHTKfPevgg
         let delete_err = app.delete_voucher_standard("minuto_v1", None, &target_standards_dir);
         assert!(matches!(
             delete_err,
-            Err(Error::App(crate::error::AppError::StandardInUse { count: 1 }))
+            Err(Error::App(crate::error::AppError::StandardInUse {
+                count: 1
+            }))
         ));
 
         assert!(custom_folder.exists());
@@ -1515,10 +1662,13 @@ signature = "5aomSjj76rEb4VVjhAd6p6qvmU79wkkTpj84AnY3D9p8xRDNfxBqKL4EbEHTKfPevgg
         let (app, temp_dir) = setup_test_app();
         let target_standards_dir = temp_dir.path().join("voucher_standards");
 
-        let traversal_err = app.delete_voucher_standard("../other_dir", None, &target_standards_dir);
+        let traversal_err =
+            app.delete_voucher_standard("../other_dir", None, &target_standards_dir);
         assert!(matches!(
             traversal_err,
-            Err(Error::App(crate::error::AppError::InvalidStandardIdForDeletion))
+            Err(Error::App(
+                crate::error::AppError::InvalidStandardIdForDeletion
+            ))
         ));
     }
 
@@ -1659,7 +1809,16 @@ signature = "5aomSjj76rEb4VVjhAd6p6qvmU79wkkTpj84AnY3D9p8xRDNfxBqKL4EbEHTKfPevgg
         // Signature verification MUST fail because container was signed by Alice!
         let open_err =
             bob.open_trust_container(&container_bytes, Some(password), |_| Ok(bob_id.clone()));
-        assert!(matches!(open_err, Err(Error::Validation(crate::error::ValidationError::InvalidContainerSignature))), "Expected InvalidContainerSignature, got: {:?}", open_err);
+        assert!(
+            matches!(
+                open_err,
+                Err(Error::Validation(
+                    crate::error::ValidationError::InvalidContainerSignature
+                ))
+            ),
+            "Expected InvalidContainerSignature, got: {:?}",
+            open_err
+        );
     }
 
     #[test]
@@ -1667,7 +1826,10 @@ signature = "5aomSjj76rEb4VVjhAd6p6qvmU79wkkTpj84AnY3D9p8xRDNfxBqKL4EbEHTKfPevgg
         let (alice, _alice_dir) = setup_test_app();
         let seal_err =
             alice.seal_trust_container(b"cleartext_data", ContainerConfig::Cleartext, None);
-        assert!(matches!(seal_err, Err(Error::PlaintextNotAllowedForFinancialPayload)));
+        assert!(matches!(
+            seal_err,
+            Err(Error::PlaintextNotAllowedForFinancialPayload)
+        ));
 
         // open_trust_container must also reject wrong payload type and unencrypted containers
         let identity = alice.get_identity().unwrap();
@@ -1701,18 +1863,29 @@ signature = "5aomSjj76rEb4VVjhAd6p6qvmU79wkkTpj84AnY3D9p8xRDNfxBqKL4EbEHTKfPevgg
     }
 
     #[test]
-    fn test_atomic_save_encrypted_batch_and_companion_rollback() {
+    fn test_atomic_save_blobs_and_companion_rollback() {
         let (mut app, _temp_dir) = setup_test_app();
 
         // 1. Happy path batch commit + load roundtrip
-        app.save_encrypted_batch(&[("alpha", b"v1"), ("beta", b"v2")], None)
-            .unwrap();
-        assert_eq!(app.load_encrypted_data("alpha", None).unwrap(), b"v1");
-        assert_eq!(app.load_encrypted_data("beta", None).unwrap(), b"v2");
+        app.save_blobs(
+            StorageTier::Sealed,
+            &[("alpha", b"v1"), ("beta", b"v2")],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            app.load_blob(StorageTier::Sealed, "alpha", None).unwrap(),
+            b"v1"
+        );
+        assert_eq!(
+            app.load_blob(StorageTier::Sealed, "beta", None).unwrap(),
+            b"v2"
+        );
 
-        // 2. Partial batch failure (2nd item invalid key) must roll back 1st item AND new 3rd key
+        // 2. Partial batch failure (invalid key) must roll back 1st item AND new 3rd key
         let rollback_err = app
-            .save_encrypted_batch(
+            .save_blobs(
+                StorageTier::Sealed,
                 &[
                     ("alpha", b"mutated"),
                     ("gamma", b"should-not-exist"),
@@ -1722,19 +1895,29 @@ signature = "5aomSjj76rEb4VVjhAd6p6qvmU79wkkTpj84AnY3D9p8xRDNfxBqKL4EbEHTKfPevgg
             )
             .unwrap_err();
         assert!(matches!(rollback_err, Error::Storage(_)));
-        assert_eq!(app.load_encrypted_data("alpha", None).unwrap(), b"v1");
+        assert_eq!(
+            app.load_blob(StorageTier::Sealed, "alpha", None).unwrap(),
+            b"v1"
+        );
         assert!(matches!(
-            app.load_encrypted_data("gamma", None),
+            app.load_blob(StorageTier::Sealed, "gamma", None),
             Err(Error::Storage(crate::StorageError::NotFound))
         ));
 
         // 3. Oversized companion batch (>16 MiB) rejects cleanly before mutating existing data
         let oversized = vec![0x55u8; 16 * 1024 * 1024 + 64];
         let cap_err = app
-            .save_encrypted_batch(&[("alpha", b"too-big"), ("huge", &oversized)], None)
+            .save_blobs(
+                StorageTier::Sealed,
+                &[("alpha", b"too-big"), ("huge", &oversized)],
+                None,
+            )
             .unwrap_err();
         assert!(matches!(cap_err, Error::Storage(_)));
-        assert_eq!(app.load_encrypted_data("alpha", None).unwrap(), b"v1");
+        assert_eq!(
+            app.load_blob(StorageTier::Sealed, "alpha", None).unwrap(),
+            b"v1"
+        );
 
         // 4. update_public_profile_with_companions rolls back both profile and earlier companions on failure
         let mut bad_profile = app.with_wallet(|w| w.profile.to_public_profile()).unwrap();
@@ -1755,7 +1938,10 @@ signature = "5aomSjj76rEb4VVjhAd6p6qvmU79wkkTpj84AnY3D9p8xRDNfxBqKL4EbEHTKfPevgg
             app.with_wallet(|w| w.profile.first_name.clone()).unwrap(),
             orig_name
         );
-        assert_eq!(app.load_encrypted_data("alpha", None).unwrap(), b"v1");
+        assert_eq!(
+            app.load_blob(StorageTier::Sealed, "alpha", None).unwrap(),
+            b"v1"
+        );
 
         // 5. Happy-path update_public_profile_with_companions commits both atomically
         let mut ok_profile = app.with_wallet(|w| w.profile.to_public_profile()).unwrap();
@@ -1772,13 +1958,17 @@ signature = "5aomSjj76rEb4VVjhAd6p6qvmU79wkkTpj84AnY3D9p8xRDNfxBqKL4EbEHTKfPevgg
                 .as_deref(),
             Some("AtomicUpdated")
         );
-        assert_eq!(app.load_encrypted_data("alpha", None).unwrap(), b"v2");
+        assert_eq!(
+            app.load_blob(StorageTier::Sealed, "alpha", None).unwrap(),
+            b"v2"
+        );
     }
 
     #[test]
-    fn test_save_encrypted_data_rolls_back_on_seal_failure() {
+    fn test_save_blob_rolls_back_on_seal_failure() {
         let (mut app, temp_dir) = setup_test_app();
-        app.save_encrypted_data("alpha", b"v1", None).unwrap();
+        app.save_blob(StorageTier::Sealed, "alpha", b"v1", None)
+            .unwrap();
 
         // F1 regression: orphaned legacy `.tmp` directory/file must NEVER block atomic writes.
         let profiles = app.list_profiles().unwrap();
@@ -1787,18 +1977,407 @@ signature = "5aomSjj76rEb4VVjhAd6p6qvmU79wkkTpj84AnY3D9p8xRDNfxBqKL4EbEHTKfPevgg
             .join(&profiles[0].folder_name)
             .join("seal.enc.tmp");
         fs::create_dir_all(&legacy_seal_tmp).unwrap();
-        app.save_encrypted_data("alpha", b"v1b", None).unwrap();
-        assert_eq!(app.load_encrypted_data("alpha", None).unwrap(), b"v1b");
+        app.save_blob(StorageTier::Sealed, "alpha", b"v1b", None)
+            .unwrap();
+        assert_eq!(
+            app.load_blob(StorageTier::Sealed, "alpha", None).unwrap(),
+            b"v1b"
+        );
         fs::remove_dir(&legacy_seal_tmp)
             .unwrap_or_else(|e| assert_eq!(e.kind(), std::io::ErrorKind::NotFound));
 
         crate::storage::file_storage::inject_write_fault_once("seal.enc");
 
         let err = app
-            .save_encrypted_data("alpha", b"mutated", None)
+            .save_blob(StorageTier::Sealed, "alpha", b"mutated", None)
             .unwrap_err();
         assert!(matches!(err, Error::Storage(_)));
 
-        assert_eq!(app.load_encrypted_data("alpha", None).unwrap(), b"v1b");
+        assert_eq!(
+            app.load_blob(StorageTier::Sealed, "alpha", None).unwrap(),
+            b"v1b"
+        );
+    }
+
+    #[test]
+    fn test_delete_blob_sealed_rollback_and_16mib_budget_with_deletes() {
+        let (mut app, temp_dir) = setup_test_app();
+        let profile_dir = temp_dir
+            .path()
+            .join(&app.list_profiles().unwrap()[0].folder_name);
+
+        // 1. Seed two large sealed blobs totaling ~11 MiB so replacing one with ~6 MiB
+        //    only fits within the 16 MiB (64 MiB / 4) undo snapshot cap if deletes are
+        //    subtracted BEFORE writes are added in `precheck_companion_changes`.
+        let large_a = vec![0x11u8; 5 * 1024 * 1024];
+        let large_b = vec![0x22u8; 6 * 1024 * 1024];
+        let replacement_c = vec![0x33u8; 6 * 1024 * 1024];
+        app.save_blobs(
+            StorageTier::Sealed,
+            &[("large_a", &large_a), ("large_b", &large_b)],
+            None,
+        )
+        .unwrap();
+
+        // 2. delete_blob(Sealed) rolls back completely when seal.enc write fails
+        crate::storage::file_storage::inject_write_fault_once("seal.enc");
+        let del_fault = app
+            .delete_blob(StorageTier::Sealed, "large_a", None)
+            .unwrap_err();
+        assert!(matches!(
+            del_fault,
+            Error::Storage(crate::StorageError::Io(_))
+        ));
+        assert!(profile_dir.join("generic_large_a.enc").exists());
+        assert_eq!(
+            app.load_blob(StorageTier::Sealed, "large_a", None)
+                .unwrap()
+                .len(),
+            large_a.len()
+        );
+        assert_eq!(
+            app.check_integrity(None).unwrap(),
+            crate::models::storage_integrity::IntegrityReport::Valid
+        );
+
+        // 3. Atomic replacement via commit_sealed_changes(write C, delete B) succeeds near 16 MiB cap
+        app.commit_sealed_changes(&[("large_c", &replacement_c)], &["large_b"], None)
+            .unwrap();
+        assert!(!profile_dir.join("generic_large_b.enc").exists());
+        assert_eq!(
+            app.load_blob(StorageTier::Sealed, "large_c", None).unwrap(),
+            replacement_c
+        );
+        assert_eq!(
+            app.check_integrity(None).unwrap(),
+            crate::models::storage_integrity::IntegrityReport::Valid
+        );
+    }
+
+    #[test]
+    fn test_clear_cache_preserves_device_state_and_sealed_with_usage_summary() {
+        let (mut app, temp_dir) = setup_test_app();
+        let profile_dir = temp_dir
+            .path()
+            .join(&app.list_profiles().unwrap()[0].folder_name);
+
+        let sealed_secret = b"sealed-plaintext-sentinel-1234";
+        let device_secret = b"device-plaintext-sentinel-5678";
+        let cache_secret = b"cache-plaintext-sentinel-9012";
+
+        app.save_blob(StorageTier::Sealed, "sealed_item", sealed_secret, None)
+            .unwrap();
+        app.save_blob(
+            StorageTier::DeviceState,
+            "known_lock_heads",
+            device_secret,
+            None,
+        )
+        .unwrap();
+        app.save_blob(StorageTier::Cache, "media_abc", cache_secret, None)
+            .unwrap();
+        app.save_blob(StorageTier::Cache, "market_card_store", b"cards", None)
+            .unwrap();
+
+        // No plaintext leakage in any tier
+        for path in [
+            profile_dir.join("generic_sealed_item.enc"),
+            profile_dir.join("device/known_lock_heads.enc"),
+            profile_dir.join("cache/media_abc.enc"),
+        ] {
+            let raw = fs::read(&path).unwrap();
+            assert!(!raw.windows(9).any(|w| w == b"plaintext"));
+        }
+
+        let summary_before = app.get_storage_usage_summary().unwrap();
+        assert!(summary_before.sealed_bytes > 0);
+        assert!(summary_before.device_state_bytes > 0);
+        assert_eq!(summary_before.device_state_file_count, 1);
+        assert!(summary_before.cache_bytes > 0);
+        assert_eq!(summary_before.cache_file_count, 2);
+
+        let removed = app.clear_cache(None).unwrap();
+        assert_eq!(removed, 2);
+        assert!(app.list_blobs(StorageTier::Cache).unwrap().is_empty());
+        assert_eq!(
+            app.load_blob(StorageTier::DeviceState, "known_lock_heads", None)
+                .unwrap(),
+            device_secret
+        );
+        assert_eq!(
+            app.load_blob(StorageTier::Sealed, "sealed_item", None)
+                .unwrap(),
+            sealed_secret
+        );
+
+        let summary_after = app.get_storage_usage_summary().unwrap();
+        assert_eq!(summary_after.cache_bytes, 0);
+        assert_eq!(summary_after.cache_file_count, 0);
+        assert_eq!(
+            summary_after.device_state_bytes,
+            summary_before.device_state_bytes
+        );
+        assert_eq!(summary_after.sealed_bytes, summary_before.sealed_bytes);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_symlink_fail_closed_across_device_and_cache_tiers() {
+        use std::os::unix::fs::symlink;
+
+        let (mut app, temp_dir) = setup_test_app();
+        let profile_dir = temp_dir
+            .path()
+            .join(&app.list_profiles().unwrap()[0].folder_name);
+        let outside_dir = temp_dir.path().join("outside");
+        fs::create_dir_all(&outside_dir).unwrap();
+        let outside_file = outside_dir.join("victim.enc");
+        fs::write(&outside_file, b"outside").unwrap();
+
+        // 1. Symlinked cache/ directory fails closed on save, load, list, delete, clear, summary
+        symlink(&outside_dir, profile_dir.join("cache")).unwrap();
+        for err in [
+            app.save_blob(StorageTier::Cache, "x", b"1", None)
+                .unwrap_err(),
+            app.load_blob(StorageTier::Cache, "x", None).unwrap_err(),
+            app.list_blobs(StorageTier::Cache).unwrap_err(),
+            app.delete_blob(StorageTier::Cache, "x", None).unwrap_err(),
+            app.clear_cache(None).unwrap_err(),
+            app.get_storage_usage_summary().unwrap_err(),
+        ] {
+            assert!(
+                matches!(
+                    err,
+                    Error::Storage(crate::StorageError::IntegrityViolation(_))
+                ),
+                "symlinked cache/ dir must fail closed with IntegrityViolation, got: {err:?}"
+            );
+        }
+        fs::remove_file(profile_dir.join("cache")).unwrap();
+
+        // 2. Symlinked file inside device/ fails closed on save, load, list, delete
+        fs::create_dir_all(profile_dir.join("device")).unwrap();
+        symlink(&outside_file, profile_dir.join("device/evil.enc")).unwrap();
+        for err in [
+            app.save_blob(StorageTier::DeviceState, "evil", b"1", None)
+                .unwrap_err(),
+            app.load_blob(StorageTier::DeviceState, "evil", None)
+                .unwrap_err(),
+            app.list_blobs(StorageTier::DeviceState).unwrap_err(),
+            app.delete_blob(StorageTier::DeviceState, "evil", None)
+                .unwrap_err(),
+        ] {
+            assert!(
+                matches!(
+                    err,
+                    Error::Storage(crate::StorageError::IntegrityViolation(_))
+                ),
+                "symlinked file in device/ must fail closed with IntegrityViolation, got: {err:?}"
+            );
+        }
+        assert_eq!(fs::read(&outside_file).unwrap(), b"outside");
+    }
+
+    #[test]
+    fn test_import_standard_revision_update_same_logic_hash_preserves_existing_vouchers() {
+        let base: VoucherStandardDefinition = toml::from_str(SAMPLE_TOML).unwrap();
+        let (rev1_def, rev1_hash) = crate::test_utils::create_custom_standard(&base, |_| {});
+        let rev1_toml = toml::to_string(&rev1_def).unwrap();
+
+        let (app, temp_dir) = setup_test_app();
+        let target_standards_dir = temp_dir.path().join("voucher_standards");
+        let uuid = app
+            .import_voucher_standard(rev1_toml.as_bytes(), None, None, &target_standards_dir)
+            .expect("rev 1 import must succeed");
+
+        let identity = app.get_identity().unwrap();
+        let mut creator_profile = crate::models::profile::PublicProfile::default();
+        creator_profile.id = Some(identity.user_id.clone());
+        let voucher = crate::models::voucher::Voucher::create(
+            identity,
+            &rev1_def,
+            &rev1_hash,
+            crate::models::voucher::NewVoucherData {
+                creator_profile,
+                non_redeemable_test_voucher: true,
+                nominal_value: crate::models::voucher::ValueDefinition {
+                    unit: rev1_def.immutable.blueprint.unit.clone(),
+                    amount: "50.00".to_string(),
+                    ..Default::default()
+                },
+                validity_duration: Some("P6M".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("rev-1 voucher creation must succeed");
+
+        let (rev2_def, rev2_hash) = crate::test_utils::create_custom_standard(&base, |s| {
+            s.mutable.revision = 2;
+            s.mutable.metadata.issuer_name = "Updated Test Issuer".to_string();
+            s.mutable.i18n.get_mut("en").expect("en block").description =
+                "Updated description v2".to_string();
+        });
+        assert_eq!(rev1_hash, rev2_hash);
+        let rev2_toml = toml::to_string(&rev2_def).unwrap();
+
+        let updated_uuid = app
+            .import_voucher_standard(rev2_toml.as_bytes(), None, None, &target_standards_dir)
+            .expect("rev 2 in-place update must succeed");
+        assert_eq!(updated_uuid, uuid);
+
+        let on_disk = fs::read_to_string(target_standards_dir.join(&uuid).join("standard.toml"))
+            .expect("updated file readable");
+        let (parsed_disk, _) = VoucherStandardDefinition::from_toml(&on_disk).unwrap();
+        assert_eq!(parsed_disk.mutable.revision, 2);
+        assert_eq!(
+            parsed_disk.mutable.i18n["en"].description,
+            "Updated description v2"
+        );
+        crate::services::voucher_validation::validate_voucher_against_standard(
+            &voucher,
+            &parsed_disk,
+        )
+        .expect("existing rev-1 voucher must remain valid under rev-2 standard");
+    }
+
+    #[test]
+    fn test_import_standard_rejects_revision_downgrade_and_immutable_conflict() {
+        let base: VoucherStandardDefinition = toml::from_str(SAMPLE_TOML).unwrap();
+        let (rev1_def, _) = crate::test_utils::create_custom_standard(&base, |s| {
+            s.mutable.revision = 1;
+        });
+        let (rev2_def, _) = crate::test_utils::create_custom_standard(&base, |s| {
+            s.mutable.revision = 2;
+            s.mutable.metadata.issuer_name = "Issuer v2".to_string();
+        });
+        let (rev2_modified_same_rev, _) = crate::test_utils::create_custom_standard(&base, |s| {
+            s.mutable.revision = 2;
+            s.mutable.metadata.issuer_name = "Different mutable at same rev 2".to_string();
+        });
+        let (immutable_conflict_def, _) = crate::test_utils::create_custom_standard(&base, |s| {
+            s.mutable.revision = 3;
+            s.immutable.blueprint.unit = "HijackedUnit".to_string();
+        });
+
+        let rev2_toml = toml::to_string(&rev2_def).unwrap();
+        let (app, temp_dir) = setup_test_app();
+        let target_standards_dir = temp_dir.path().join("voucher_standards");
+        let uuid = app
+            .import_voucher_standard(rev2_toml.as_bytes(), None, None, &target_standards_dir)
+            .expect("rev 2 install must succeed");
+
+        // Equal revision (2 <= 2) with changed mutable content -> StandardRevisionDowngrade
+        let same_rev_err = app
+            .import_voucher_standard(
+                toml::to_string(&rev2_modified_same_rev).unwrap().as_bytes(),
+                None,
+                None,
+                &target_standards_dir,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                same_rev_err,
+                Error::App(crate::error::AppError::StandardRevisionDowngrade {
+                    uuid: ref u,
+                    installed_revision: 2,
+                    incoming_revision: 2,
+                }) if u == &uuid
+            ),
+            "expected StandardRevisionDowngrade(2, 2), got: {same_rev_err:?}"
+        );
+
+        // Lower revision (1 < 2) -> StandardRevisionDowngrade
+        let downgrade_err = app
+            .import_voucher_standard(
+                toml::to_string(&rev1_def).unwrap().as_bytes(),
+                None,
+                None,
+                &target_standards_dir,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                downgrade_err,
+                Error::App(crate::error::AppError::StandardRevisionDowngrade {
+                    uuid: ref u,
+                    installed_revision: 2,
+                    incoming_revision: 1,
+                }) if u == &uuid
+            ),
+            "expected StandardRevisionDowngrade(2, 1), got: {downgrade_err:?}"
+        );
+
+        // Differing logic_hash -> StandardImmutableConflict
+        let conflict_err = app
+            .import_voucher_standard(
+                toml::to_string(&immutable_conflict_def).unwrap().as_bytes(),
+                None,
+                None,
+                &target_standards_dir,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                conflict_err,
+                Error::App(crate::error::AppError::StandardImmutableConflict { uuid: ref u })
+                    if u == &uuid
+            ),
+            "expected StandardImmutableConflict, got: {conflict_err:?}"
+        );
+
+        let persisted =
+            fs::read_to_string(target_standards_dir.join(&uuid).join("standard.toml")).unwrap();
+        assert_eq!(persisted, rev2_toml);
+    }
+
+    #[test]
+    fn test_import_standard_rejects_identical_reimport_including_non_uuid_builtin_folder() {
+        let base: VoucherStandardDefinition = toml::from_str(SAMPLE_TOML).unwrap();
+        let (rev1_def, _) = crate::test_utils::create_custom_standard(&base, |s| {
+            s.mutable.revision = 1;
+        });
+        let rev1_toml = toml::to_string(&rev1_def).unwrap();
+        let uuid = rev1_def.immutable.identity.uuid.clone();
+
+        let (app, temp_dir) = setup_test_app();
+        let target_standards_dir = temp_dir.path().join("voucher_standards");
+        let builtin_dir = target_standards_dir.join("freetaler_v1");
+        fs::create_dir_all(&builtin_dir).unwrap();
+        fs::write(builtin_dir.join("standard.toml"), &rev1_toml).unwrap();
+
+        // Identical re-import when standard lives in a non-UUID folder (e.g. `freetaler_v1/`)
+        // must fail with StandardAlreadyInstalled and must NOT create a duplicate UUID folder.
+        let dup_err = app
+            .import_voucher_standard(rev1_toml.as_bytes(), None, None, &target_standards_dir)
+            .unwrap_err();
+        assert!(
+            matches!(
+                dup_err,
+                Error::App(crate::error::AppError::StandardAlreadyInstalled {
+                    uuid: ref u,
+                    revision: 1,
+                }) if u == &uuid
+            ),
+            "expected StandardAlreadyInstalled, got: {dup_err:?}"
+        );
+        assert!(
+            !target_standards_dir.join(&uuid).exists(),
+            "duplicate UUID folder must not be created when built-in folder already holds the UUID"
+        );
+
+        // Positive control: newer revision (rev 2) updates the existing `freetaler_v1/standard.toml` in place.
+        let (rev2_def, _) = crate::test_utils::create_custom_standard(&base, |s| {
+            s.mutable.revision = 2;
+            s.mutable.metadata.issuer_name = "Updated Builtin Issuer".to_string();
+        });
+        let rev2_toml = toml::to_string(&rev2_def).unwrap();
+        let updated_uuid = app
+            .import_voucher_standard(rev2_toml.as_bytes(), None, None, &target_standards_dir)
+            .expect("rev 2 upgrade on existing non-UUID folder must succeed");
+        assert_eq!(updated_uuid, uuid);
+        assert!(!target_standards_dir.join(&uuid).exists());
+        let updated_disk = fs::read_to_string(builtin_dir.join("standard.toml")).unwrap();
+        assert_eq!(updated_disk, rev2_toml);
     }
 }

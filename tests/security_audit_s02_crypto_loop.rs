@@ -30,7 +30,9 @@ use human_money_core::services::mnemonic::{MnemonicLanguage, MnemonicProcessor};
 use human_money_core::services::voucher_validation::{
     evaluate_signature_impact, validate_voucher_against_standard, verify_signatures,
 };
-use human_money_core::test_utils::{ACTORS, FREETALER_STANDARD, create_voucher_for_manipulation};
+use human_money_core::test_utils::{
+    ACTORS, REGULAR_TEST_STANDARD, create_voucher_for_manipulation,
+};
 use human_money_core::{NewVoucherData, VoucherCoreError};
 
 #[test]
@@ -168,7 +170,7 @@ fn create_valid_freetaler_voucher_for_s02() -> (
     human_money_core::Voucher,
     human_money_core::VoucherStandardDefinition,
 ) {
-    let (standard, standard_hash) = &*FREETALER_STANDARD;
+    let (standard, standard_hash) = &*REGULAR_TEST_STANDARD;
     let alice = &ACTORS.alice.identity;
     let data = NewVoucherData {
         validity_duration: Some("P3Y".to_string()),
@@ -176,7 +178,7 @@ fn create_valid_freetaler_voucher_for_s02() -> (
         nominal_value: ValueDefinition {
             unit: standard.immutable.blueprint.unit.clone(),
             amount: "50.00".to_string(),
-            abbreviation: Some(standard.immutable.identity.abbreviation.clone()),
+            abbreviation: Some(standard.display_abbreviation().to_string()),
             description: None,
         },
         creator_profile: PublicProfile {
@@ -246,6 +248,7 @@ fn s02_f2_verify_signatures_rejects_mismatched_signature_voucher_id() {
             signature_time: voucher.creation_date.clone(),
             role: "guarantor".to_string(),
             details: None,
+            statement: None,
         },
         &bob.signing_key,
         &init_t_id,
@@ -284,6 +287,7 @@ fn s02_f2_verify_signatures_rejects_whitespace_obfuscated_signer_and_creator_ids
             signature_time: base_voucher.creation_date.clone(),
             role: "guarantor".to_string(),
             details: None,
+            statement: None,
         },
         &bob.signing_key,
         &init_t_id,
@@ -307,7 +311,9 @@ fn s02_f2_verify_signatures_rejects_whitespace_obfuscated_signer_and_creator_ids
     assert!(
         matches!(
             ws_creator_res,
-            Err(VoucherCoreError::Validation(ValidationError::InvalidCreatorId(_)))
+            Err(VoucherCoreError::Validation(
+                ValidationError::InvalidCreatorId(_)
+            ))
         ),
         "S02-F2: verify_signatures must reject whitespace-obfuscated creator_profile.id, got: {ws_creator_res:?}"
     );
@@ -347,6 +353,7 @@ fn s02_f3_detached_signature_rejects_non_canonical_signer_and_creator_role() {
                 signature_time: voucher.creation_date.clone(),
                 role: "guarantor".to_string(),
                 details: None,
+                statement: None,
             },
             &bob.signing_key,
             &init_t_id,
@@ -387,6 +394,7 @@ fn s02_f3_detached_signature_rejects_non_canonical_signer_and_creator_role() {
                 signature_time: voucher.creation_date.clone(),
                 role: bad_role.to_string(),
                 details: None,
+                statement: None,
             },
             &bob.signing_key,
             &init_t_id,
@@ -839,12 +847,12 @@ fn s02_f9_get_pubkey_from_user_id_enforces_strict_canonical_validation() {
 fn s02_f10_evaluate_signature_impact_matches_real_profile_fields_without_false_positives() {
     let mut custom_rules = std::collections::HashMap::new();
     custom_rules.insert(
-        "coords_and_address".to_string(),
+        "geo_and_address".to_string(),
         DynamicRule {
             expression:
-                "Voucher.signatures.exists(s, has(s.details) && has(s.details.coordinates) && s.details.coordinates == 'Berlin' && s.details['address'] == 'Berlin')"
+                "Voucher.signatures.exists(s, has(s.details) && has(s.details.geo) && '52.52:13.4:5' in s.details.geo && s.details['address'] == 'Berlin')"
                     .to_string(),
-            message: "Coordinates and address required.".to_string(),
+            message: "Geo region and address required.".to_string(),
         },
     );
     custom_rules.insert(
@@ -879,16 +887,18 @@ fn s02_f10_evaluate_signature_impact_matches_real_profile_fields_without_false_p
         ..Default::default()
     };
 
-    let impact =
-        evaluate_signature_impact(&voucher, &standard, "guarantor", &PublicProfile::default())
-            .expect("evaluate_signature_impact must succeed");
+    let impact = evaluate_signature_impact(
+        &voucher,
+        &standard,
+        "guarantor",
+        None,
+        Some(&PublicProfile::default()),
+    )
+    .expect("evaluate_signature_impact must succeed");
 
     assert!(
-        impact
-            .gentle_hints
-            .iter()
-            .any(|h| h.contains("coordinates")),
-        "S02-F10: expected hint for real field 'coordinates', got {:?}",
+        impact.gentle_hints.iter().any(|h| h.contains("geo")),
+        "S02-F10: expected hint for real field 'geo', got {:?}",
         impact.gentle_hints
     );
     assert!(

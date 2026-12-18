@@ -35,8 +35,8 @@ use human_money_core::services::crypto::{
 use human_money_core::services::mnemonic::MnemonicLanguage;
 use human_money_core::services::utils::to_canonical_json;
 use human_money_core::test_utils::{
-    ACTORS, FREETALER_STANDARD, create_voucher_for_manipulation, generate_signed_standard_toml,
-    resign_transaction_ext, setup_service_with_profile,
+    ACTORS, REGULAR_TEST_STANDARD, create_voucher_for_manipulation, resign_transaction_ext,
+    setup_service_with_profile,
 };
 use human_money_core::wallet::instance::VoucherStatus;
 use human_money_core::wallet::{MultiTransferRequest, SourceTransfer};
@@ -46,7 +46,6 @@ use tempfile::tempdir;
 const PASSWORD: &str = "wave4-wildcard-password-123";
 const RECOVERY_PASSWORD: &str = "wave4-wildcard-recovery-pw-456";
 const INSTANCE_ID: &str = "test-id";
-const FREETALER_TOML_PATH: &str = "voucher_standards/freetaler_v1/standard.toml";
 
 /// Attacker-chosen ds_tag for the WH4-00-002 poison transaction.
 const ATTACKER_DS_TAG_002: &str = "W4WC002ATTACKERDSTAG0000000000000000000000";
@@ -78,8 +77,8 @@ fn attacker_minted_voucher(attacker: &UserIdentity) -> Voucher {
             validity_duration: Some("P1Y".to_string()),
             ..Default::default()
         },
-        &FREETALER_STANDARD.0,
-        &FREETALER_STANDARD.1,
+        &REGULAR_TEST_STANDARD.0,
+        &REGULAR_TEST_STANDARD.1,
         &attacker.signing_key,
     )
 }
@@ -128,7 +127,8 @@ fn endorse_via_signing_workflow(
     let response = service_victim.create_detached_signature_response_bundle(
         voucher,
         "guarantor",
-        false,
+        None,
+        None,
         ContainerConfig::TargetDid(attacker.user_id.clone(), PrivacyMode::TrialDecryption),
         Some(PASSWORD),
     );
@@ -554,8 +554,8 @@ fn stage2_attach_attacker_signature_raw(
     let bytes = serde_json::to_vec(&container).expect("serialize container");
 
     let standards_map = HashMap::from([(
-        FREETALER_STANDARD.0.immutable.identity.uuid.clone(),
-        generate_signed_standard_toml(FREETALER_TOML_PATH),
+        REGULAR_TEST_STANDARD.0.immutable.identity.uuid.clone(),
+        human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML.clone(),
     )]);
     service.process_and_attach_signature(&bytes, &standards_map, None, Some(PASSWORD))
 }
@@ -679,8 +679,8 @@ fn w4_wc_003_spending_garbage_ttime_voucher_must_fail_gracefully_regression_guar
     };
     let mut standards_toml = HashMap::new();
     standards_toml.insert(
-        FREETALER_STANDARD.0.immutable.identity.uuid.clone(),
-        generate_signed_standard_toml(FREETALER_TOML_PATH),
+        REGULAR_TEST_STANDARD.0.immutable.identity.uuid.clone(),
+        human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML.clone(),
     );
 
     let outcome = service.create_transfer_bundle(request, &standards_toml, None, Some(PASSWORD));
@@ -775,8 +775,12 @@ fn w4_wc_004_swallowed_seal_failure_in_persisting_commands_must_keep_integrity_c
 
     // Persisting command OUTSIDE the transactional discipline -> now routed transactionally,
     // so injected seal I/O failure MUST surface as StorageError::Io and roll back atomically.
-    let outcome =
-        service.save_encrypted_data("wave4_audit_settings", b"top-secret", Some(PASSWORD));
+    let outcome = service.save_blob(
+        human_money_core::StorageTier::Sealed,
+        "wave4_audit_settings",
+        b"top-secret",
+        Some(PASSWORD),
+    );
     match outcome {
         Err(VoucherCoreError::Storage(StorageError::Io(_))) => {}
         other => panic!(
@@ -806,10 +810,14 @@ fn w4_wc_004_swallowed_seal_failure_in_persisting_commands_must_keep_integrity_c
             report,
             human_money_core::models::storage_integrity::IntegrityReport::Valid
         ),
-        "AUDIT-W4-WC-004 VIOLATION: integrity degraded after failed save_encrypted_data: {:?}",
+        "AUDIT-W4-WC-004 VIOLATION: integrity degraded after failed save_blob(Sealed): {:?}",
         report
     );
-    match service.load_encrypted_data("wave4_audit_settings", Some(PASSWORD)) {
+    match service.load_blob(
+        human_money_core::StorageTier::Sealed,
+        "wave4_audit_settings",
+        Some(PASSWORD),
+    ) {
         Err(VoucherCoreError::Storage(StorageError::NotFound)) => {}
         other => panic!(
             "AUDIT-W4-WC-004: rolled-back block must return StorageError::NotFound, got: {:?}",

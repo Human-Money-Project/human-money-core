@@ -11,10 +11,17 @@ use ed25519_dalek::SigningKey;
 use rand_core::{OsRng, RngCore};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::str::FromStr;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub use crate::wallet::instance::VoucherInstance;
+
+/// Default L2 history retention duration appended after `valid_until` when setting `init.deletable_at`.
+pub const DEFAULT_L2_HISTORY_RETENTION: &str = "P3M";
+
+/// Current canonical schema version for `Voucher` documents.
+pub const CURRENT_VOUCHER_SCHEMA_VERSION: u32 = 1;
 
 /// Helper structure bundling all necessary data for creating a new voucher.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
@@ -32,6 +39,10 @@ pub struct NewVoucherData {
     /// mint distinct domain tags without changing the Layer-1 `Voucher` schema.
     #[serde(with = "humoco_proto::types::serde_hex_opt_32")]
     pub layer2_anchor: Option<[u8; 32]>,
+    /// Optional per-voucher minimum signature counts keyed by role (e.g. `{"guarantor": 5}`).
+    /// Must use roles allowed by the standard, positive counts (`>= 1`), and sum `<= max_sigs`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub required_signatures: BTreeMap<String, u32>,
 }
 
 /// Contains the sensitive secrets generated during transaction creation.
@@ -53,6 +64,7 @@ pub const CONSOLIDATION_ZONE_THRESHOLD: usize = 128;
 
 /// Defines the standard to which a voucher belongs.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
 pub struct VoucherStandard {
     /// The name of the standard (e.g. "Minuto-Gutschein").
     pub name: String,
@@ -65,6 +77,7 @@ pub struct VoucherStandard {
 /// Defines a value (amount and unit),
 /// used for nominal values or collateral.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
 pub struct ValueDefinition {
     pub unit: String,
     pub amount: String,
@@ -113,9 +126,63 @@ pub struct Address {
     pub full_address: String,
 }
 
+impl Address {
+    /// Trims all address components, rebuilds `full_address` cleanly from non-empty
+    /// parts, and returns `None` when every component is empty.
+    pub fn normalized_non_empty(self) -> Option<Self> {
+        let street = self.street.trim().to_string();
+        let house_number = self.house_number.trim().to_string();
+        let zip_code = self.zip_code.trim().to_string();
+        let city = self.city.trim().to_string();
+        let country = self.country.trim().to_string();
+        let raw_full = self.full_address.trim().to_string();
+
+        if street.is_empty()
+            && house_number.is_empty()
+            && zip_code.is_empty()
+            && city.is_empty()
+            && country.is_empty()
+            && raw_full.is_empty()
+        {
+            return None;
+        }
+
+        let street_line = [street.as_str(), house_number.as_str()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let city_line = [zip_code.as_str(), city.as_str()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let computed_full = [street_line.as_str(), city_line.as_str(), country.as_str()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        let full_address = if !computed_full.is_empty() {
+            computed_full
+        } else {
+            raw_full
+        };
+
+        Some(Self {
+            street,
+            house_number,
+            zip_code,
+            city,
+            country,
+            full_address,
+        })
+    }
+}
+
 /// Data for the identity trap (fraud detection).
 ///
-/// # V3 Protocol (Shared-Signature Trap / SST)
+/// # V4 Protocol (Shared-Signature Trap / SST)
 /// A transaction stores only its *shard* of a shared Schnorr signature
 /// $\sigma = (R_{sig}, s_{sig})$ over the spend input:
 ///
@@ -203,6 +270,7 @@ pub struct RecipientPayload {
 
 /// Represents a single transaction in the voucher's transaction chain.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
 pub struct Transaction {
     /// Unique ID of the transaction.
     pub t_id: String,
@@ -268,6 +336,7 @@ pub struct Transaction {
 /// attached to the voucher. It can be semantically distinguished
 /// via the `role` field (e.g. "guarantor").
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
 pub struct VoucherSignature {
     /// The unique ID of the voucher to which this signature refers.
     pub voucher_id: String,
@@ -286,6 +355,10 @@ pub struct VoucherSignature {
     /// Optional detailed profile information about the signer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<PublicProfile>,
+
+    /// Optional short signer statement (e.g. reference number, quota/audit note; max 200 chars).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statement: Option<String>,
 }
 
 impl VoucherSignature {
@@ -309,8 +382,11 @@ impl VoucherSignature {
 
 /// The main struct representing the universal voucher container.
 /// It combines all other structures and fields according to the general JSON schema.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct Voucher {
+    /// Wire schema version (`1`).
+    pub schema_version: u32,
     /// Defines the standard followed by this voucher.
     pub voucher_standard: VoucherStandard,
     /// The unique ID of this specific voucher.
@@ -342,6 +418,30 @@ pub struct Voucher {
     pub transactions: Vec<Transaction>,
     /// An array for all signatures (incl. guarantors).
     pub signatures: Vec<VoucherSignature>,
+    /// Optional per-voucher minimum signature counts keyed by role (e.g. `{"guarantor": 5}`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub required_signatures: BTreeMap<String, u32>,
+}
+
+impl Default for Voucher {
+    fn default() -> Self {
+        Self {
+            schema_version: CURRENT_VOUCHER_SCHEMA_VERSION,
+            voucher_standard: VoucherStandard::default(),
+            voucher_id: String::new(),
+            voucher_nonce: String::new(),
+            creation_date: String::new(),
+            valid_until: String::new(),
+            non_redeemable_test_voucher: false,
+            layer2_anchor: None,
+            nominal_value: ValueDefinition::default(),
+            collateral: None,
+            creator_profile: PublicProfile::default(),
+            transactions: Vec::new(),
+            signatures: Vec::new(),
+            required_signatures: BTreeMap::new(),
+        }
+    }
 }
 
 impl ValueDefinition {
@@ -397,6 +497,21 @@ impl Voucher {
                 "immutable.blueprint.unit cannot be empty".to_string(),
             ));
         }
+        if verified_standard.immutable.features.test_only && !data.non_redeemable_test_voucher {
+            return Err(
+                crate::error::ValidationError::TestVoucherRequiredForStandard {
+                    standard_name: verified_standard.immutable.identity.name.clone(),
+                    uuid: verified_standard.immutable.identity.uuid.clone(),
+                }
+                .into(),
+            );
+        }
+        data.creator_profile.validate_geo()?;
+
+        crate::services::voucher_validation::validate_required_signatures_policy(
+            &data.required_signatures,
+            verified_standard,
+        )?;
 
         let creation_date_str = crate::services::utils::get_current_timestamp();
         let mut nonce_bytes = [0u8; 16];
@@ -497,20 +612,17 @@ impl Voucher {
 
         if final_nominal_value.abbreviation.is_none() {
             final_nominal_value.abbreviation =
-                Some(verified_standard.immutable.identity.abbreviation.clone());
+                Some(verified_standard.display_abbreviation().to_string());
         }
 
-        let final_collateral = data.collateral.map(|user_collateral| {
-            let col_type_str =
-                serde_json::to_value(&verified_standard.immutable.blueprint.collateral_type)
-                    .ok()
-                    .and_then(|v| v.as_str().map(|s| s.to_string()));
-
-            Collateral {
-                value: user_collateral.value,
-                collateral_type: col_type_str,
-                redeem_condition: None,
-            }
+        let final_collateral = data.collateral.map(|user_collateral| Collateral {
+            value: user_collateral.value,
+            collateral_type: verified_standard
+                .immutable
+                .blueprint
+                .collateral_type
+                .clone(),
+            redeem_condition: None,
         });
 
         let voucher_standard = VoucherStandard {
@@ -520,6 +632,7 @@ impl Voucher {
         };
 
         let mut temp_voucher = Voucher {
+            schema_version: CURRENT_VOUCHER_SCHEMA_VERSION,
             voucher_standard,
             voucher_id: "".to_string(),
             voucher_nonce: nonce,
@@ -532,6 +645,7 @@ impl Voucher {
             creator_profile: data.creator_profile,
             transactions: vec![],
             signatures: vec![],
+            required_signatures: data.required_signatures,
         };
 
         let creator_id = temp_voucher
@@ -574,25 +688,13 @@ impl Voucher {
             privacy_guard: None,
             trap_data: None,
             layer2_signature: None,
-            deletable_at: {
-                let retention_period = verified_standard
-                    .mutable
-                    .app_config
-                    .server_history_retention
-                    .as_ref();
-
-                if let Some(duration) = retention_period {
-                    Some(
-                        crate::services::utils::add_iso8601_duration(
-                            final_valid_until_dt,
-                            duration,
-                        )?
-                        .to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
-                    )
-                } else {
-                    Some(temp_voucher.valid_until.clone())
-                }
-            },
+            deletable_at: Some(
+                crate::services::utils::add_iso8601_duration(
+                    final_valid_until_dt,
+                    DEFAULT_L2_HISTORY_RETENTION,
+                )?
+                .to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+            ),
             change_ephemeral_pub_hash: None,
             sender_identity_signature: None,
         };
@@ -684,6 +786,7 @@ impl Voucher {
             signature_time: creation_date_str.clone(),
             role: "creator".to_string(),
             details: None,
+            statement: None,
         };
 
         creator_sig_obj.signature_id = creator_sig_obj.calculate_signature_id(&init_tx_hash)?;
@@ -721,6 +824,32 @@ impl Voucher {
             use_privacy_mode,
             Some("redeem"),
             false,
+        )
+    }
+
+    /// Creates a 'redeem' transaction guaranteeing strict timestamp monotonicity relative to the
+    /// preceding transaction, even under frozen or sub-microsecond clocks.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_redeem_transaction_monotonic(
+        &self,
+        standard: &VoucherStandardDefinition,
+        sender_id: &str,
+        sender_permanent_key: &SigningKey,
+        sender_ephemeral_key: impl Into<crate::services::crypto::EphemeralKey>,
+        recipient_id: &str,
+        amount_to_send_str: &str,
+        use_privacy_mode: Option<bool>,
+    ) -> Result<(Voucher, TransactionSecrets), VoucherCoreError> {
+        self.create_transaction_internal(
+            standard,
+            sender_id,
+            sender_permanent_key,
+            &sender_ephemeral_key.into(),
+            recipient_id,
+            amount_to_send_str,
+            use_privacy_mode,
+            Some("redeem"),
+            true,
         )
     }
 
@@ -954,7 +1083,12 @@ impl Voucher {
             false
         };
 
-        let auto_redeem = is_to_creator && (in_consolidation_zone || is_expired_issuance);
+        let is_post_expiry = chrono::DateTime::parse_from_rfc3339(&self.valid_until)
+            .ok()
+            .is_some_and(|vu| vu.with_timezone(&chrono::Utc) <= t_time_dt);
+
+        let auto_redeem =
+            is_to_creator && (in_consolidation_zone || is_expired_issuance || is_post_expiry);
 
         let (t_type, sender_remaining_amount) = match explicit_t_type {
             Some("redeem") => {
@@ -1617,7 +1751,9 @@ impl Voucher {
     /// Checks whether `user_id` matches any signed guarantor on this voucher (prefix/SAI-tolerant).
     pub fn is_guarantor_user_id(&self, user_id: &str) -> bool {
         self.signatures.iter().any(|sig| {
-            if sig.role != "guarantor" {
+            let allows_claim = crate::models::signature::KnownSignatureRole::parse(&sig.role)
+                .is_some_and(|r| r.allows_claim());
+            if !allows_claim {
                 return false;
             }
             if sig.signer_id == user_id {
@@ -1638,9 +1774,20 @@ impl Voucher {
         Ok(serde_json::to_string_pretty(self)?)
     }
 
-    /// Deserializes a voucher from JSON.
+    /// Deserializes a voucher from JSON with explicit schema version checking.
     pub fn from_json_str(json_str: &str) -> Result<Self, VoucherCoreError> {
-        Ok(serde_json::from_str(json_str)?)
+        crate::services::utils::deserialize_versioned_json(
+            json_str.as_bytes(),
+            "voucher",
+            CURRENT_VOUCHER_SCHEMA_VERSION,
+            |v: &Voucher| {
+                crate::services::utils::check_schema_version(
+                    "voucher",
+                    v.schema_version,
+                    CURRENT_VOUCHER_SCHEMA_VERSION,
+                )
+            },
+        )
     }
 }
 
@@ -1674,7 +1821,6 @@ mod tests {
     use super::*;
     use crate::models::profile::PublicProfile;
     use crate::test_utils::ACTORS;
-    use crate::test_utils::standards::FREETALER_STANDARD;
     use rust_decimal_macros::dec;
 
     #[test]
@@ -1737,7 +1883,7 @@ mod tests {
     fn test_voucher_create_balance_and_transaction_flow() {
         let alice = &ACTORS.alice.identity;
         let bob = &ACTORS.bob.identity;
-        let (standard, standard_hash) = &*FREETALER_STANDARD;
+        let (standard, standard_hash) = &*crate::test_utils::REGULAR_TEST_STANDARD;
 
         let data = NewVoucherData {
             validity_duration: Some("P4Y".to_string()),
@@ -1755,6 +1901,7 @@ mod tests {
                 ..Default::default()
             },
             layer2_anchor: None,
+            required_signatures: BTreeMap::new(),
         };
 
         // 1. Create voucher via model method
@@ -1790,5 +1937,134 @@ mod tests {
         sec.zeroize();
         assert!(sec.recipient_seed.is_empty());
         assert!(sec.change_seed.as_ref().is_none_or(String::is_empty));
+    }
+
+    #[test]
+    fn test_default_l2_history_retention_sets_deletable_at_valid_until_plus_p3m() {
+        let alice = &ACTORS.alice.identity;
+        let (standard, standard_hash) = &*crate::test_utils::REGULAR_TEST_STANDARD;
+        let data = NewVoucherData {
+            validity_duration: Some("P1Y".to_string()),
+            non_redeemable_test_voucher: false,
+            nominal_value: ValueDefinition {
+                unit: standard.immutable.blueprint.unit.clone(),
+                amount: "10.00".to_string(),
+                ..Default::default()
+            },
+            creator_profile: PublicProfile {
+                id: Some(alice.user_id.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let voucher = Voucher::create(alice, standard, standard_hash, data)
+            .expect("voucher creation must succeed");
+        let valid_until_dt = chrono::DateTime::parse_from_rfc3339(&voucher.valid_until)
+            .expect("valid_until must be RFC3339")
+            .with_timezone(&chrono::Utc);
+        let expected_deletable = crate::services::utils::add_iso8601_duration(
+            valid_until_dt,
+            crate::DEFAULT_L2_HISTORY_RETENTION,
+        )
+        .expect("P3M duration addition must succeed");
+        let actual_deletable = voucher.transactions[0]
+            .deletable_at
+            .as_deref()
+            .expect("init.deletable_at must be set");
+        let actual_dt = chrono::DateTime::parse_from_rfc3339(actual_deletable)
+            .expect("deletable_at must be RFC3339")
+            .with_timezone(&chrono::Utc);
+        assert_eq!(actual_dt, expected_deletable);
+    }
+
+    #[test]
+    fn test_open_collateral_type_omitted_and_custom_string_propagated_and_validated() {
+        let alice = &ACTORS.alice.identity;
+        let (no_col_std, no_col_hash) = crate::test_utils::create_custom_standard(
+            &crate::test_utils::REGULAR_TEST_STANDARD.0,
+            |s| {
+                s.immutable.blueprint.collateral_type = None;
+            },
+        );
+        no_col_std
+            .validate_invariants()
+            .expect("standard without collateral_type must validate");
+        let no_col_voucher = Voucher::create(
+            alice,
+            &no_col_std,
+            &no_col_hash,
+            NewVoucherData {
+                validity_duration: Some("P1Y".to_string()),
+                nominal_value: ValueDefinition {
+                    unit: no_col_std.immutable.blueprint.unit.clone(),
+                    amount: "25.00".to_string(),
+                    ..Default::default()
+                },
+                creator_profile: PublicProfile {
+                    id: Some(alice.user_id.clone()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .expect("voucher without collateral_type must succeed");
+        assert!(no_col_voucher.collateral.is_none());
+
+        let (silver_std, silver_hash) = crate::test_utils::create_custom_standard(
+            &crate::test_utils::REGULAR_TEST_STANDARD.0,
+            |s| {
+                s.immutable.blueprint.collateral_type = Some("physical_asset:silver".to_string());
+                s.immutable.custom_rules.insert(
+                    "silver_backing".to_string(),
+                    crate::models::voucher_standard_definition::DynamicRule {
+                        expression: "Voucher.collateral.type == 'physical_asset:silver'"
+                            .to_string(),
+                        message: "Silver collateral required".to_string(),
+                    },
+                );
+            },
+        );
+        silver_std
+            .validate_invariants()
+            .expect("custom collateral_type must validate");
+        let silver_voucher = Voucher::create(
+            alice,
+            &silver_std,
+            &silver_hash,
+            NewVoucherData {
+                validity_duration: Some("P1Y".to_string()),
+                nominal_value: ValueDefinition {
+                    unit: silver_std.immutable.blueprint.unit.clone(),
+                    amount: "25.00".to_string(),
+                    ..Default::default()
+                },
+                collateral: Some(Collateral {
+                    value: ValueDefinition {
+                        unit: "g".to_string(),
+                        amount: "10".to_string(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+                creator_profile: PublicProfile {
+                    id: Some(alice.user_id.clone()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .expect("silver voucher creation must succeed");
+        assert_eq!(
+            silver_voucher
+                .collateral
+                .as_ref()
+                .and_then(|c| c.collateral_type.as_deref()),
+            Some("physical_asset:silver")
+        );
+        crate::services::voucher_validation::validate_voucher_against_standard(
+            &silver_voucher,
+            &silver_std,
+        )
+        .expect("silver voucher must satisfy CEL rule");
     }
 }

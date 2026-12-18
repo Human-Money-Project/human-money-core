@@ -30,7 +30,9 @@ pub fn validate_voucher_structure(
     identity::verify_nominal_value(voucher, standard)?;
     identity::verify_standard_name(voucher, standard)?;
     identity::verify_voucher_hash(voucher)?;
+    voucher.creator_profile.validate_geo()?;
     identity::verify_anti_spoofing(voucher)?;
+    identity::verify_test_only_policy(voucher, standard)?;
 
     let creation_dt = chrono::DateTime::parse_from_rfc3339(&voucher.creation_date)
         .map_err(|_| ValidationError::InvalidDateLogic {

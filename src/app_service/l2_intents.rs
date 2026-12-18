@@ -658,6 +658,7 @@ mod tests {
                     },
                     validity_duration: Some("P2Y".into()),
                     layer2_anchor: Some(anchor_id),
+                    non_redeemable_test_voucher: true,
                     ..Default::default()
                 },
                 Some("pw"),
@@ -892,6 +893,7 @@ mod tests {
                 },
                 validity_duration: Some("P2Y".into()),
                 layer2_anchor: None,
+                non_redeemable_test_voucher: true,
                 ..Default::default()
             },
             Some("pw"),
@@ -956,7 +958,13 @@ mod tests {
         keys: &[SigningKey; 3],
         manifest: &AnchorManifest,
         standards: &HashMap<String, String>,
-    ) -> (tempfile::TempDir, tempfile::TempDir, AppService, String, String) {
+    ) -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        AppService,
+        String,
+        String,
+    ) {
         let anchor_id = manifest.rev1_anchor_id().unwrap();
 
         let dir_g = tempdir().unwrap();
@@ -988,11 +996,15 @@ mod tests {
         let init_t_id = v_init.transactions[0].t_id.clone();
 
         // Guarantor signs v_init and Alice attaches signature
+        let guarantor_details = app_g
+            .with_wallet(|w| w.profile.to_public_profile_with_id(false))
+            .unwrap();
         let sig_bytes = app_g
             .create_detached_signature_response_bundle(
                 &v_init,
                 "guarantor",
-                true,
+                None,
+                Some(guarantor_details),
                 crate::models::secure_container::ContainerConfig::TargetDid(
                     alice_uid,
                     crate::models::secure_container::PrivacyMode::TrialDecryption,

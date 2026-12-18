@@ -1,13 +1,13 @@
+schema_version = 1
+
 # tests/test_data/standards/standard_no_split.toml
 [immutable.identity]
 uuid = "TEST-NO-SPLIT-V1"
 name = "No Split Standard"
-abbreviation = "NST"
-issuer_id = "issuer:3iQ@did:key:z6Mkis9kjqMUCyP1nM6MmyTgN6JGpG9XyUYYCfQSwr9CVPox"
-
+issuer_id = "0:8mp@did:key:z6Mkea1UhGgahJn59UEhv6CvYDPzYTofk32wbQcGjnDsNBsE"
 [immutable.blueprint]
 unit = "Unit"
-primary_redemption_type = "goods_or_services"
+abbreviation = "NST"
 collateral_type = "personal_guarantee"
 
 [immutable.features]
@@ -26,15 +26,18 @@ allowed_signature_roles = ["guarantor"]
 
 [immutable.custom_rules]
 
+[mutable]
+revision = 1
+
 [mutable.metadata]
 issuer_name = "Human-Money-Core Test Suite"
 
 [mutable.app_config]
 default_validity_duration = "P1Y"
 
-[mutable.i18n]
-descriptions = { en = "No Split Test" }
+[mutable.i18n.en]
+description = "No Split Test"
 
 [signature]
 # The final Base58-encoded Ed25519 signature bound to immutable.identity.issuer_id.
-signature = "Ym2hp7H9ZdGYrF4QYiEJsEjbtMigZKayGKnq1n16KrCuZ3YAoMcLVRSa6LDU7TQueDnL3JkvhF8nN5GNodau3PD"
+signature = "636FnJtG2PaSo3TrZ48LJN9T8xpT8YRbd4Ex2nYepFG4Wq2d3FhHdjMorF3Y112VJA5pfy6oaewC7mYHLSRPH6S5"

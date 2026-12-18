@@ -20,7 +20,9 @@ use human_money_core::models::voucher::{
 use human_money_core::models::voucher_standard_definition::VoucherStandardDefinition;
 use human_money_core::services::crypto::get_hash;
 use human_money_core::services::utils::to_canonical_json;
-use human_money_core::test_utils::{ACTORS, FREETALER_STANDARD, MINUTO_STANDARD};
+use human_money_core::test_utils::{
+    ACTORS, FREETALER_STANDARD, MINUTO_STANDARD, REGULAR_TEST_STANDARD,
+};
 use rust_decimal::Decimal;
 
 #[must_use]
@@ -89,6 +91,7 @@ fn build_base_voucher(
     let initial_amount = format!("{:.1$}", 100.0, decimal_places);
 
     let mut voucher = Voucher {
+        schema_version: 1,
         voucher_standard: VoucherStandard {
             name: standard.immutable.identity.name.clone(),
             uuid: standard.immutable.identity.uuid.clone(),
@@ -102,7 +105,7 @@ fn build_base_voucher(
         nominal_value: ValueDefinition {
             unit: standard.immutable.blueprint.unit.clone(),
             amount: initial_amount.clone(),
-            abbreviation: Some(standard.immutable.identity.abbreviation.clone()),
+            abbreviation: Some(standard.display_abbreviation().to_string()),
             description: None,
         },
         collateral: None,
@@ -113,6 +116,7 @@ fn build_base_voucher(
         layer2_anchor: None,
         transactions: vec![],
         signatures: vec![],
+        required_signatures: std::collections::BTreeMap::new(),
     };
     voucher.voucher_id = get_hash(to_canonical_json(&voucher).unwrap());
 
@@ -157,6 +161,7 @@ fn build_base_voucher(
         signature_time: creation_date,
         role: "creator".to_string(),
         details: None,
+        statement: None,
     };
     creator_sig.signature_id = creator_sig.calculate_signature_id(&init_tx_hash).unwrap();
     let sig_bytes = human_money_core::services::crypto::sign_ed25519(
@@ -234,7 +239,7 @@ fn test_all_standards_are_signed_and_contain_redeem() {
 fn test_terminal_state_transaction_after_redeem_forbidden() {
     #[allow(unused_variables)]
     let bypass_guard = enable_bypass();
-    let (standard, std_hash) = &*FREETALER_STANDARD;
+    let (standard, std_hash) = &*REGULAR_TEST_STANDARD;
     let mut voucher = build_base_voucher(standard, std_hash, "2031-01-01T00:00:00.000000Z");
 
     let creator_id = ACTORS.alice.identity.user_id.clone();
@@ -350,7 +355,7 @@ fn test_terminal_state_transaction_after_redeem_forbidden() {
 fn test_redeem_to_non_creator_fails() {
     #[allow(unused_variables)]
     let bypass_guard = enable_bypass();
-    let (standard, std_hash) = &*FREETALER_STANDARD;
+    let (standard, std_hash) = &*REGULAR_TEST_STANDARD;
     let mut voucher = build_base_voucher(standard, std_hash, "2031-01-01T00:00:00.000000Z");
 
     let creator_id = ACTORS.alice.identity.user_id.clone();
@@ -434,7 +439,7 @@ fn test_redeem_to_non_creator_fails() {
 fn test_consolidation_zone_to_creator_requires_redeem() {
     #[allow(unused_variables)]
     let bypass_guard = enable_bypass();
-    let (standard, std_hash) = &*FREETALER_STANDARD;
+    let (standard, std_hash) = &*REGULAR_TEST_STANDARD;
     let mut voucher = build_base_voucher(standard, std_hash, "2031-01-01T00:00:00.000000Z");
 
     let creator_id = ACTORS.alice.identity.user_id.clone();
@@ -687,7 +692,7 @@ fn test_expired_issuance_to_creator_requires_redeem() {
 fn test_spendable_balance_and_split_before_redeem() {
     #[allow(unused_variables)]
     let bypass_guard = enable_bypass();
-    let (standard, std_hash) = &*FREETALER_STANDARD;
+    let (standard, std_hash) = &*REGULAR_TEST_STANDARD;
     let mut voucher = build_base_voucher(standard, std_hash, "2031-01-01T00:00:00.000000Z");
 
     let creator_id = ACTORS.alice.identity.user_id.clone();

@@ -22,8 +22,8 @@ pub fn setup_voucher_with_one_tx() -> (
     TransactionSecrets,
 ) {
     let (standard, standard_hash) = (
-        &super::standards::FREETALER_STANDARD.0,
-        &super::standards::FREETALER_STANDARD.1,
+        &super::standards::REGULAR_TEST_STANDARD.0,
+        &super::standards::REGULAR_TEST_STANDARD.1,
     );
     let creator = &ACTORS.alice.identity;
     let recipient = &ACTORS.bob.identity;
@@ -180,6 +180,7 @@ pub fn create_minuto_voucher_data(creator_profile: PublicProfile) -> NewVoucherD
         }),
         creator_profile,
         layer2_anchor: None,
+        required_signatures: std::collections::BTreeMap::new(),
     }
 }
 
@@ -216,7 +217,7 @@ pub fn create_voucher_for_manipulation(
 
     let mut final_nominal_value = data.nominal_value;
     final_nominal_value.unit = standard.immutable.blueprint.unit.clone();
-    final_nominal_value.abbreviation = Some(standard.immutable.identity.abbreviation.clone());
+    final_nominal_value.abbreviation = Some(standard.display_abbreviation().to_string());
 
     let final_collateral = Some(Collateral {
         value: ValueDefinition {
@@ -237,13 +238,12 @@ pub fn create_voucher_for_manipulation(
                 .as_ref()
                 .and_then(|c| c.value.description.clone()),
         },
-        collateral_type: serde_json::to_value(&standard.immutable.blueprint.collateral_type)
-            .ok()
-            .and_then(|v| v.as_str().map(|s| s.to_string())),
+        collateral_type: standard.immutable.blueprint.collateral_type.clone(),
         redeem_condition: None,
     });
 
     let mut voucher = Voucher {
+        schema_version: crate::models::voucher::CURRENT_VOUCHER_SCHEMA_VERSION,
         voucher_standard: crate::models::voucher::VoucherStandard {
             name: standard.immutable.identity.name.clone(),
             uuid: standard.immutable.identity.uuid.clone(),
@@ -260,6 +260,7 @@ pub fn create_voucher_for_manipulation(
         layer2_anchor: data.layer2_anchor,
         transactions: vec![],
         signatures: vec![],
+        required_signatures: data.required_signatures,
     };
 
     let voucher_json = to_canonical_json(&voucher).unwrap();
@@ -327,6 +328,7 @@ pub fn create_voucher_for_manipulation(
         signature_time: creation_date_str.clone(),
         role: "creator".to_string(),
         details: None,
+        statement: None,
     };
 
     creator_sig_obj.signature_id = creator_sig_obj

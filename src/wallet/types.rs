@@ -13,12 +13,16 @@ use std::collections::HashMap;
 /// Internal helper function to format names for the user interface (BFF pattern).
 /// Ensures that test vouchers receive a consistent "TEST-" prefix.
 pub(crate) fn format_bff_name(raw_name: &str, is_test: bool) -> String {
-    if is_test && !raw_name.starts_with("TEST-") {
+    let already_test_prefixed = raw_name
+        .trim_start()
+        .to_ascii_uppercase()
+        .starts_with("TEST");
+    if is_test && !already_test_prefixed {
         format!("TEST-{}", raw_name)
     } else {
-        if !is_test && raw_name.starts_with("TEST-") {
+        if !is_test && already_test_prefixed {
             log::warn!(
-                "format_bff_name: name '{}' has TEST- prefix but is_test=false. \
+                "format_bff_name: name '{}' has TEST prefix but is_test=false. \
                  Possible data inconsistency in voucher standard definition.",
                 raw_name
             );
@@ -299,7 +303,9 @@ pub struct VoucherSummary {
     pub creator_first_name: String,
     /// Last name of the original creator.
     pub creator_last_name: String,
-    pub creator_coordinates: String,
+    /// Coarse creator routing geo circles (`0..=3`, canonical `lat:lon:radius_km`).
+    #[serde(default)]
+    pub creator_geo: Vec<String>,
     /// Marker for whether it is a test voucher.
     pub is_test_voucher: bool,
     /// Formatted currency for display.
@@ -352,9 +358,103 @@ pub struct VoucherDetails {
     pub is_test_voucher: bool,
 }
 
+/// Lifecycle state of an endorsement entry in the endorsement overview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EndorsementStatus {
+    Active,
+    Draft,
+    ExpiredOrSettled,
+}
+
+/// Direction of an endorsement relative to the wallet owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EndorsementDirection {
+    /// The wallet owner signed someone else's voucher.
+    Given,
+    /// Someone else signed a voucher created by the wallet owner.
+    Received,
+}
+
+/// Single voucher endorsement record deduplicated by `(voucher_id, direction, counterparty, role)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndorsementVoucherEntry {
+    pub local_instance_id: String,
+    pub voucher_id: String,
+    pub direction: EndorsementDirection,
+    pub status: EndorsementStatus,
+    pub role: String,
+    pub nominal_amount: String,
+    pub valid_until: String,
+    pub signature_time: Option<String>,
+    pub statement: Option<String>,
+    pub counterparty_did: String,
+    pub counterparty_name: Option<String>,
+    pub is_fully_redeemed: bool,
+}
+
+/// Per-counterparty reciprocity summary within one `(standard_uuid, is_test_voucher, role)` group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndorsementCounterpartySummary {
+    pub counterparty_key_hex: String,
+    pub counterparty_did: String,
+    pub counterparty_name: Option<String>,
+    pub given_active_amount: String,
+    pub given_active_count: u32,
+    pub received_active_amount: String,
+    pub received_active_count: u32,
+    pub net_active_balance: String,
+    pub given_all_amount: String,
+    pub given_all_count: u32,
+    pub received_all_amount: String,
+    pub received_all_count: u32,
+    pub net_all_balance: String,
+    pub draft_count: u32,
+    pub earliest_active_valid_until: Option<String>,
+    pub latest_active_valid_until: Option<String>,
+    pub entries: Vec<EndorsementVoucherEntry>,
+}
+
+/// Endorsement overview group scoped strictly to one `(standard_uuid, is_test_voucher, role)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndorsementGroup {
+    pub standard_uuid: String,
+    pub display_standard_name: String,
+    pub display_currency: String,
+    pub is_test_voucher: bool,
+    pub role: String,
+    pub role_category: crate::models::signature::RoleCategory,
+    pub carries_liability: bool,
+    pub given_active_total: String,
+    pub given_active_count: u32,
+    pub received_active_total: String,
+    pub received_active_count: u32,
+    pub given_all_total: String,
+    pub given_all_count: u32,
+    pub received_all_total: String,
+    pub received_all_count: u32,
+    pub draft_count: u32,
+    pub counterparties: Vec<EndorsementCounterpartySummary>,
+    pub all_entries: Vec<EndorsementVoucherEntry>,
+}
+
+/// Aggregated overview of all given and received co-signatures in the wallet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct EndorsementOverview {
+    pub groups: Vec<EndorsementGroup>,
+    pub own_incomplete_drafts_count: u32,
+}
+
 #[cfg(test)]
 mod tests {
-    use super::TransferSummary;
+    use super::{TransferSummary, format_bff_name};
+
+    #[test]
+    fn test_format_bff_name_normalizes_test_prefix_without_double_prefix() {
+        assert_eq!(format_bff_name("FreeTaler", true), "TEST-FreeTaler");
+        assert_eq!(format_bff_name("TEST-FreeTaler", true), "TEST-FreeTaler");
+        assert_eq!(format_bff_name("  test foo", true), "  test foo");
+        assert_eq!(format_bff_name("Minuto", false), "Minuto");
+    }
 
     #[test]
     fn test_h9_transfer_summary_add_voucher_entry_exact_decimals_and_counts() {

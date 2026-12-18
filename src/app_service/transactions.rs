@@ -10,6 +10,7 @@ use crate::Error;
 use crate::archive::FileVoucherArchive;
 use crate::error::ValidationError;
 use crate::models::conflict::ResolutionEndorsement;
+use crate::models::profile::PublicProfile;
 use crate::models::secure_container::ContainerConfig;
 use crate::models::signature::DetachedSignature;
 use crate::models::voucher::{NewVoucherData, Voucher, VoucherSignature};
@@ -568,7 +569,11 @@ impl AppService {
             ) {
                 Ok(res) => match build_companions(&res, temp_wallet) {
                     Ok(companions) if companions.is_empty() => TransactionOutcome::Commit(res),
-                    Ok(companions) => TransactionOutcome::CommitWithCompanionBlobs(res, companions),
+                    Ok(companions) => TransactionOutcome::CommitWithCompanionChanges {
+                        value: res,
+                        writes: companions,
+                        deletes: Vec::new(),
+                    },
                     Err(e) => TransactionOutcome::Rollback(e),
                 },
                 Err(Error::DoubleSpendAttemptBlocked { local_instance_id }) => {
@@ -626,9 +631,11 @@ impl AppService {
                         Ok(companions) if companions.is_empty() => {
                             TransactionOutcome::Commit(create_result)
                         }
-                        Ok(companions) => {
-                            TransactionOutcome::CommitWithCompanionBlobs(create_result, companions)
-                        }
+                        Ok(companions) => TransactionOutcome::CommitWithCompanionChanges {
+                            value: create_result,
+                            writes: companions,
+                            deletes: Vec::new(),
+                        },
                         Err(e) => TransactionOutcome::Rollback(e),
                     },
                     // --- SELF-HEALING ---
@@ -707,10 +714,11 @@ impl AppService {
                 ),
             )));
         }
-        let is_detached_sig = serde_json::from_slice::<
-            crate::models::secure_container::SecureContainer,
-        >(bundle_data)
-        .is_ok_and(|c| c.c == crate::models::secure_container::PayloadType::DetachedSignature);
+        let is_detached_sig =
+            crate::models::secure_container::SecureContainer::from_json_bytes(bundle_data)
+                .is_ok_and(|c| {
+                    c.c == crate::models::secure_container::PayloadType::DetachedSignature
+                });
         if is_detached_sig {
             self.require_access_mode(AccessMode::DailyPay, password)?;
             if l2_evidence.is_some_and(|ev| {
@@ -778,9 +786,11 @@ impl AppService {
 
             match build_companions(&proc_result, temp_wallet) {
                 Ok(companions) if companions.is_empty() => TransactionOutcome::Commit(proc_result),
-                Ok(companions) => {
-                    TransactionOutcome::CommitWithCompanionBlobs(proc_result, companions)
-                }
+                Ok(companions) => TransactionOutcome::CommitWithCompanionChanges {
+                    value: proc_result,
+                    writes: companions,
+                    deletes: Vec::new(),
+                },
                 Err(e) => TransactionOutcome::Rollback(e),
             }
         })
@@ -860,8 +870,8 @@ impl AppService {
         }
 
         self.with_unlocked_ref(|_, identity, _| {
-            let container: crate::models::secure_container::SecureContainer =
-                serde_json::from_slice(container_bytes).map_err(Error::from)?;
+            let container =
+                crate::models::secure_container::SecureContainer::from_json_bytes(container_bytes)?;
 
             if !matches!(
                 container.c,
@@ -887,8 +897,8 @@ impl AppService {
             }
 
             // Strict canonical SigningRequestBundle deserialization (zero legacy bare-Voucher fallback).
-            let mut bundle: crate::models::signature::SigningRequestBundle =
-                serde_json::from_slice(&payload).map_err(Error::from)?;
+            let mut bundle =
+                crate::models::signature::SigningRequestBundle::from_json_bytes(&payload)?;
 
             // SECURITY (AUDIT-00-WILDCARD-37 / S05-F6 / P1-OP-07): Fail closed whenever creator_profile.id is missing,
             // and verify container envelope signature against the creator identity.
@@ -931,7 +941,8 @@ impl AppService {
         &mut self,
         voucher_to_sign: &Voucher,
         role: &str,
-        include_details: bool,
+        statement: Option<&str>,
+        signer_details: Option<PublicProfile>,
         config: ContainerConfig,
         password: Option<&str>,
     ) -> Result<Vec<u8>, Error> {
@@ -940,22 +951,33 @@ impl AppService {
             // Create wrapper object with metadata
             let signature_data = DetachedSignature::Signature(VoucherSignature {
                 role: role.to_string(),
+                statement: statement.map(str::to_string),
                 ..Default::default()
             });
 
             // Create signature
-            let bundle_bytes = match temp_wallet.create_detached_signature_response(
-                identity,
-                voucher_to_sign,
-                signature_data,
-                include_details,
-                config,
-            ) {
-                Ok(bytes) => bytes,
+            let (bundle_bytes, signed_sig) = match temp_wallet
+                .create_detached_signature_response_inner(
+                    identity,
+                    voucher_to_sign,
+                    signature_data,
+                    signer_details,
+                    config,
+                ) {
+                Ok(res) => res,
                 Err(e) => return TransactionOutcome::Rollback(e),
             };
 
-            // Store witnessed voucher in local wallet
+            // Store endorsed voucher copy in local wallet WITH our newly created signature attached
+            let mut endorsed_voucher = voucher_to_sign.clone();
+            if !endorsed_voucher
+                .signatures
+                .iter()
+                .any(|s| s.signature_id == signed_sig.signature_id)
+            {
+                endorsed_voucher.signatures.push(signed_sig);
+            }
+
             use crate::services::crypto::get_hash_from_slices;
             let voucher_id_bytes = voucher_to_sign.voucher_id.as_bytes();
             let signer_id_bytes = temp_wallet.profile.user_id.as_bytes();
@@ -963,7 +985,7 @@ impl AppService {
             let local_id = get_hash_from_slices(&[voucher_id_bytes, signer_id_bytes, role_bytes]);
             temp_wallet.add_voucher_instance(
                 local_id,
-                voucher_to_sign.clone(),
+                endorsed_voucher,
                 crate::wallet::instance::VoucherStatus::Endorsed {
                     role: role.to_string(),
                 },
@@ -1071,15 +1093,19 @@ impl AppService {
                 Ok(companions) if companions.is_empty() => {
                     TransactionOutcome::Commit(updated_instance_id)
                 }
-                Ok(companions) => {
-                    TransactionOutcome::CommitWithCompanionBlobs(updated_instance_id, companions)
-                }
+                Ok(companions) => TransactionOutcome::CommitWithCompanionChanges {
+                    value: updated_instance_id,
+                    writes: companions,
+                    deletes: Vec::new(),
+                },
                 Err(e) => TransactionOutcome::Rollback(e),
             }
         })
     }
 
-    /// Evaluates the impact of a proposed signature (role and the user's current profile)
+    /// Evaluates the hypothetical impact of adding a signature with the given role and
+    /// caller-selected `signer_details` (`None` evaluates a signature with `details: None`,
+    /// mirroring `create_detached_signature_response_bundle`).
     ///
     /// # Returns
     /// The `SignatureImpact` detailing if the role is allowed, and any resulting conflicts, resolved rules, or gentle hints.
@@ -1088,12 +1114,20 @@ impl AppService {
         voucher: &Voucher,
         role: &str,
         standard_toml_content: &str,
+        signer_details: Option<PublicProfile>,
     ) -> Result<voucher_validation::SignatureImpact, Error> {
         let (verified_standard, _) = VoucherStandardDefinition::from_toml(standard_toml_content)?;
 
-        let profile = self.with_wallet(|w| w.profile.to_public_profile())?;
+        let user_id = self.with_wallet(|w| w.profile.user_id.clone())?;
+        let normalized_details = signer_details.and_then(PublicProfile::normalize_for_signature);
 
-        voucher_validation::evaluate_signature_impact(voucher, &verified_standard, role, &profile)
+        voucher_validation::evaluate_signature_impact(
+            voucher,
+            &verified_standard,
+            role,
+            Some(user_id.as_str()),
+            normalized_details.as_ref(),
+        )
     }
 
     /// Removes an additional signature (e.g. from guarantors or witnesses) from a voucher.
@@ -1206,10 +1240,12 @@ impl AppService {
             recipient_id,
             wot_bonuses,
             None,
+            None,
         )
     }
 
-    /// Ranks vouchers for coin selection enforcing optional per-standard rules.
+    /// Ranks vouchers for coin selection enforcing optional per-standard rules and recipient geo.
+    #[allow(clippy::too_many_arguments)]
     pub fn rank_vouchers_with_rules(
         &self,
         target_amount: &str,
@@ -1220,6 +1256,7 @@ impl AppService {
         standard_rules: Option<
             &HashMap<String, crate::wallet::coin_selection::StandardSelectionRules>,
         >,
+        recipient_geo: Option<&[String]>,
     ) -> Result<Vec<crate::wallet::coin_selection::RankedVoucher>, Error> {
         self.with_wallet_and_identity(|wallet, identity| {
             wallet.rank_vouchers_with_rules(
@@ -1230,6 +1267,7 @@ impl AppService {
                 recipient_id,
                 wot_bonuses,
                 standard_rules,
+                recipient_geo,
             )
         })?
     }
@@ -1283,10 +1321,12 @@ impl AppService {
             recipient_id,
             wot_bonuses,
             None,
+            None,
         )
     }
 
-    /// Prepares a gravitational transfer plan enforcing optional per-standard rules.
+    /// Prepares a gravitational transfer plan enforcing optional per-standard rules and recipient geo.
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare_transfer_with_rules(
         &self,
         target_amount: &str,
@@ -1297,6 +1337,7 @@ impl AppService {
         standard_rules: Option<
             &HashMap<String, crate::wallet::coin_selection::StandardSelectionRules>,
         >,
+        recipient_geo: Option<&[String]>,
     ) -> Result<crate::wallet::coin_selection::TransferPlan, Error> {
         self.with_wallet_and_identity(|wallet, identity| {
             wallet.prepare_transfer_with_rules(
@@ -1307,7 +1348,14 @@ impl AppService {
                 recipient_id,
                 wot_bonuses,
                 standard_rules,
+                recipient_geo,
             )
         })?
+    }
+
+    /// Returns a deduplicated overview of all given and received co-signatures in the wallet.
+    pub fn get_endorsement_overview(&self) -> Result<crate::wallet::EndorsementOverview, Error> {
+        let now = crate::services::utils::get_current_timestamp();
+        self.with_wallet(|wallet| wallet.get_endorsement_overview(&now))?
     }
 }

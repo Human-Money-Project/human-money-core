@@ -103,6 +103,7 @@ fn test_cryptographic_mnemonic_vault_isolation_and_elevate_session() {
             non_redeemable_test_voucher: true,
             collateral: None,
             layer2_anchor: None,
+            required_signatures: std::collections::BTreeMap::new(),
         },
         None,
     );
@@ -117,13 +118,19 @@ fn test_cryptographic_mnemonic_vault_isolation_and_elevate_session() {
         Err(Error::App(AppError::InsufficientAccessMode { .. }))
     ));
 
-    // 5. Unlock secondary session and perform a storage write (save_encrypted_data) ->
+    // 5. Unlock secondary session and perform a storage write (save_blob) ->
     // MUST NOT wipe the isolated mnemonic vault on disk!
     app.unlock_secondary_session(pin_secret, 300).unwrap();
-    app.save_encrypted_data("ui_prefs", b"{\"theme\":\"light\"}", None)
-        .unwrap();
+    app.save_blob(
+        human_money_core::StorageTier::Sealed,
+        "ui_prefs",
+        b"{\"theme\":\"light\"}",
+        None,
+    )
+    .unwrap();
     assert_eq!(
-        app.load_encrypted_data("ui_prefs", None).unwrap(),
+        app.load_blob(human_money_core::StorageTier::Sealed, "ui_prefs", None)
+            .unwrap(),
         b"{\"theme\":\"light\"}"
     );
 
@@ -156,9 +163,7 @@ fn test_receive_only_and_daily_pay_access_enforcement() {
         .unwrap();
 
     // Alice creates an active test voucher using freetaler_v1 (no external guarantors needed)
-    let freetaler_toml = human_money_core::test_utils::generate_signed_standard_toml(
-        "voucher_standards/freetaler_v1/standard.toml",
-    );
+    let freetaler_toml = human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML.clone();
     let voucher = alice
         .create_new_voucher(
             &freetaler_toml,
@@ -176,6 +181,7 @@ fn test_receive_only_and_daily_pay_access_enforcement() {
                 non_redeemable_test_voucher: true,
                 collateral: None,
                 layer2_anchor: None,
+                required_signatures: std::collections::BTreeMap::new(),
             },
             Some(alice_pw),
         )
@@ -409,7 +415,10 @@ fn test_hash_smoke() {
     assert_eq!(h1, h2, "hash output must be deterministic");
     assert_ne!(h1, h_other, "distinct inputs must produce distinct hashes");
     assert_eq!(
-        bs58::decode(&h1).into_vec().expect("valid base58 hash").len(),
+        bs58::decode(&h1)
+            .into_vec()
+            .expect("valid base58 hash")
+            .len(),
         32
     );
 }
@@ -449,9 +458,7 @@ fn test_elevate_session_zero_duration_keeps_base_mode_and_no_ram_entropy() {
     );
 
     // Per-call master password override works for Full-protected operations without mutating mode.
-    let freetaler_toml = human_money_core::test_utils::generate_signed_standard_toml(
-        "voucher_standards/freetaler_v1/standard.toml",
-    );
+    let freetaler_toml = human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML.clone();
     let standards_dir = dir.path().join("voucher_standards");
     let imported_uuid = app
         .import_voucher_standard(
@@ -480,6 +487,7 @@ fn test_elevate_session_zero_duration_keeps_base_mode_and_no_ram_entropy() {
             non_redeemable_test_voucher: true,
             collateral: None,
             layer2_anchor: None,
+            required_signatures: std::collections::BTreeMap::new(),
         },
         Some(master_pw),
     );
@@ -577,16 +585,28 @@ fn test_unlock_secondary_session_renews_expired_pin_session() {
     app.unlock_secondary_session(pin_secret, 300).unwrap();
     assert!(app.is_session_active());
     assert_eq!(app.get_access_mode().unwrap(), AccessMode::DailyPay);
-    app.save_encrypted_data("pin_renewed", b"ok", None).unwrap();
-    assert_eq!(app.load_encrypted_data("pin_renewed", None).unwrap(), b"ok");
+    app.save_blob(
+        human_money_core::StorageTier::Sealed,
+        "pin_renewed",
+        b"ok",
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        app.load_blob(human_money_core::StorageTier::Sealed, "pin_renewed", None)
+            .unwrap(),
+        b"ok"
+    );
 
     // duration_seconds == 0 validates secondary_secret without caching a key
     app.unlock_secondary_session(pin_secret, 0).unwrap();
     assert!(!app.is_session_active());
-    let no_session_err = app.load_encrypted_data("pin_renewed", None).unwrap_err();
+    let no_session_err = app
+        .load_blob(human_money_core::StorageTier::Sealed, "pin_renewed", None)
+        .unwrap_err();
     assert!(
         matches!(no_session_err, Error::SessionNotActive(_)),
-        "cleared session must reject load_encrypted_data with SessionNotActive, got: {no_session_err:?}"
+        "cleared session must reject load_blob with SessionNotActive, got: {no_session_err:?}"
     );
 }
 
@@ -617,7 +637,10 @@ fn test_pin_session_unlock_blocked_on_full_baseline_and_wrong_override_rejected(
         .require_access_mode(AccessMode::Full, Some("wrong-master"))
         .unwrap_err();
     assert!(
-        matches!(wrong_pw_err, Error::Storage(StorageError::AuthenticationFailed)),
+        matches!(
+            wrong_pw_err,
+            Error::Storage(StorageError::AuthenticationFailed)
+        ),
         "wrong master override must fail with AuthenticationFailed, got: {wrong_pw_err:?}"
     );
     app.require_access_mode(AccessMode::Full, Some(master_pw))

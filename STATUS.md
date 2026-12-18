@@ -3,10 +3,22 @@ project: human-money-core
 version: "0.5.7"
 phase: "active-development"
 health: "green"
-last_updated: "2026-11-22"
+last_updated: "2026-11-27"
 blocks: []
 blocked_by: []
 priority_tasks:
+  - id: "CORE-028"
+    title: "v1.0 Future-Format Version Guards (`UnsupportedFutureFormat`) & Android Lock/TLS Readiness"
+    status: "completed"
+    priority: "high"
+    depends_on: ["CORE-027"]
+    description: "Added v1.0 pre-freeze format version guards and Android code readiness: 1) Defined `Error::UnsupportedFutureFormat { component, found, max_supported }` in `src/error/mod.rs` plus `CURRENT_BACKUP_FORMAT_VERSION` (`src/models/backup.rs`), `CURRENT_SEAL_VERSION` (`src/models/seal.rs`), and `CURRENT_STORAGE_INTEGRITY_VERSION` (`src/models/storage_integrity.rs`), returning typed `UnsupportedFutureFormat` errors on future backup/integrity/seal versions (`> 1`) while preserving invalid-format rejection for `0`; 2) Extracted `is_pid_alive` in `src/storage/lock.rs` so Android SELinux `/proc` restrictions bypass `sysinfo` process scans (relying on OS `flock` + single-process app sandbox) and added `webpki-root-certs` TLS roots for `#[cfg(target_os = \"android\")]` in `Cargo.toml` and `src/bin/wallet_cli/conflict_cmd.rs`; 3) Added targeted unit tests in `backup_ops.rs` and `seal.rs`. Verified `cargo fmt --all -- --check`, `cargo clippy --all-targets --offline -- -D warnings` (0 warnings), `cargo check --target wasm32-unknown-unknown --offline`, and `cargo test --offline -- --test-threads=1` (`1162` passed, `0` failed, `2` pre-existing ignored)."
+  - id: "CORE-027"
+    title: "Payment Routing Geo-Gravitation (`ManualGeo`), `V8_Firewall_Redeem`, and Post-Expiry Courtesy `redeem`"
+    status: "completed"
+    priority: "high"
+    depends_on: ["CORE-026", "WOT-016"]
+    description: "Implemented v1.0 L1 routing and post-expiry redemption enhancements: 1) Replaced `PublicProfile.coordinates` cleanly (`/zero-compat`) with validated `geo: Vec<String>` (`0..=3` lowercase Base32 geohashes len `2..=5`) while preserving comfort `UserProfile.coordinates` via `update_profile_with_coordinates_and_companions`; 2) Added `src/services/geo.rs` with antimeridian-safe Haversine, `pair_len = min(len(g), len(c))` precision protection (`len=2 <= 0.33`, `len=4 == len=5`), and guarantor `0.85` fallback; 3) Implemented `V8_Firewall_Redeem` in `src/wallet/coin_selection.rs` (`is_eigen && in_firewall` exclusion, `14_500/11_000/10_000/8_500/8_000` closure hierarchy, `s_geo = round(900 * H)`, `Soft-Combine`, affinity-driven hyperbolic aging + firewall boost, `recipient_geo` threading across `wallet/queries.rs` & `app_service/transactions.rs`); 4) Enabled terminal post-expiry courtesy `redeem` (full spendable balance directly to creator) in `src/wallet/transactions/transfer.rs` & `voucher.rs` while keeping 3rd-party transfers, partial splits, and guarantor claims strictly blocked. Verified sequentially (`--lib -- --test-threads=1` 218 passed, all integration test binaries passed incl. `payment_routing_geo_and_expiry_redeem`, `cargo clippy --all-targets -- -D warnings` 0 warnings)."
   - id: "CORE-026"
     title: "Resolved Audit Open Points (`P1-OP-*`, `P2-OP-*`), 128/256 Chain Limits & `zero-compat` Removals"
     status: "completed"

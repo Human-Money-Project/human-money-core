@@ -11,7 +11,7 @@ mod tests {
     use human_money_core::app_service::AppService;
     use human_money_core::models::secure_container::{ContainerConfig, PrivacyMode};
     use human_money_core::test_utils;
-    use human_money_core::test_utils::{ACTORS, TestUser, generate_signed_standard_toml};
+    use human_money_core::test_utils::{ACTORS, TestUser};
     use human_money_core::wallet::instance::VoucherStatus;
     use tempfile::tempdir;
 
@@ -43,8 +43,7 @@ mod tests {
             validity_duration: Some("P1Y".to_string()),
             ..Default::default()
         };
-        let signed_standard =
-            generate_signed_standard_toml("voucher_standards/freetaler_v1/standard.toml");
+        let signed_standard = human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML.clone();
 
         let _voucher = service
             .create_new_voucher(&signed_standard, voucher_data, Some(password))
@@ -99,11 +98,15 @@ mod tests {
         // Bob signs the voucher (this stores it as Endorsed)
         // Note: In practice, this would occur via the signing request workflow,
         // but for this test we simulate direct invocation.
+        let bob_details = service_b
+            .with_wallet(|w| w.profile.to_public_profile_with_id(false))
+            .unwrap();
         let _signature_bundle = service_b
             .create_detached_signature_response_bundle(
                 &voucher_to_sign,
                 "guarantor",
-                true,
+                None,
+                Some(bob_details),
                 ContainerConfig::TargetDid(
                     ACTORS.alice.user_id.clone(),
                     PrivacyMode::TrialDecryption,
@@ -173,11 +176,15 @@ mod tests {
             .unwrap();
         let voucher_to_sign = voucher_details.voucher;
 
+        let bob_details = service_b
+            .with_wallet(|w| w.profile.to_public_profile_with_id(false))
+            .unwrap();
         let _signature_bundle = service_b
             .create_detached_signature_response_bundle(
                 &voucher_to_sign,
                 "guarantor",
-                true,
+                None,
+                Some(bob_details),
                 ContainerConfig::TargetDid(
                     ACTORS.alice.user_id.clone(),
                     PrivacyMode::TrialDecryption,
@@ -223,11 +230,15 @@ mod tests {
         let voucher_to_sign = voucher_details.voucher;
 
         // Bob signs Alice's voucher
+        let bob_details = service_b
+            .with_wallet(|w| w.profile.to_public_profile_with_id(false))
+            .unwrap();
         let _signature_bundle = service_b
             .create_detached_signature_response_bundle(
                 &voucher_to_sign,
                 "guarantor",
-                true,
+                None,
+                Some(bob_details),
                 ContainerConfig::TargetDid(
                     ACTORS.alice.user_id.clone(),
                     PrivacyMode::TrialDecryption,

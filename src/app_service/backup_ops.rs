@@ -69,7 +69,26 @@ fn validate(payload: &BackupManifestPayload, key: &[u8; 32]) -> Result<(), Error
     if payload.blob_map.len() > 4096 {
         return Err(invalid("Backup inventory exceeds file limit"));
     }
-    if payload.format_version != 1 || payload.integrity.payload.version != 1 {
+    if payload.format_version > crate::models::backup::CURRENT_BACKUP_FORMAT_VERSION {
+        return Err(Error::UnsupportedFutureFormat {
+            component: "backup".to_string(),
+            found: payload.format_version,
+            max_supported: crate::models::backup::CURRENT_BACKUP_FORMAT_VERSION,
+        });
+    }
+    if payload.integrity.payload.version
+        > crate::models::storage_integrity::CURRENT_STORAGE_INTEGRITY_VERSION
+    {
+        return Err(Error::UnsupportedFutureFormat {
+            component: "storage_integrity".to_string(),
+            found: payload.integrity.payload.version,
+            max_supported: crate::models::storage_integrity::CURRENT_STORAGE_INTEGRITY_VERSION,
+        });
+    }
+    if payload.format_version != crate::models::backup::CURRENT_BACKUP_FORMAT_VERSION
+        || payload.integrity.payload.version
+            != crate::models::storage_integrity::CURRENT_STORAGE_INTEGRITY_VERSION
+    {
         return Err(invalid("Unsupported backup version"));
     }
     let name = &payload.profile_name;
@@ -400,7 +419,7 @@ impl AppService {
         }
         let integrity = StorageIntegrityRecord::create_record(identity, &seal, hashes)?;
         let payload = BackupManifestPayload {
-            format_version: 1,
+            format_version: crate::models::backup::CURRENT_BACKUP_FORMAT_VERSION,
             profile_name,
             folder_name,
             seal: seal.clone(),
@@ -680,24 +699,28 @@ impl AppService {
             let mut candidate = AppService::new(&self.base_storage_path)?;
             let activation = (|| {
                 candidate.login(&folder_name, new_local_password, false, local_instance_id)?;
-                let mut profiles = self.list_profiles()?;
-                let mut target_name = payload.profile_name.clone();
-                if profiles.iter().any(|p| p.profile_name == target_name) {
-                    let mut disambiguated = format!("{} (Restored)", payload.profile_name);
-                    let mut counter = 2;
-                    while profiles.iter().any(|p| p.profile_name == disambiguated) {
-                        disambiguated = format!("{} (Restored {})", payload.profile_name, counter);
-                        counter += 1;
+                self.with_profiles_index_lock(|| {
+                    let mut profiles = self.list_profiles()?;
+                    let mut target_name = payload.profile_name.clone();
+                    if profiles.iter().any(|p| p.profile_name == target_name) {
+                        let mut disambiguated = format!("{} (Restored)", payload.profile_name);
+                        let mut counter = 2;
+                        while profiles.iter().any(|p| p.profile_name == disambiguated) {
+                            disambiguated =
+                                format!("{} (Restored {})", payload.profile_name, counter);
+                            counter += 1;
+                        }
+                        target_name = disambiguated;
                     }
-                    target_name = disambiguated;
-                }
-                profiles.push(ProfileInfo {
-                    profile_name: target_name,
-                    folder_name: folder_name.clone(),
-                });
-                let index_storage = FileStorage::new(self.base_storage_path.clone());
-                index_storage
-                    .write_atomic("profiles.json", &serde_json::to_vec_pretty(&profiles)?)?;
+                    profiles.push(ProfileInfo {
+                        profile_name: target_name,
+                        folder_name: folder_name.clone(),
+                    });
+                    let index_storage = FileStorage::new(self.base_storage_path.clone());
+                    index_storage
+                        .write_atomic("profiles.json", &serde_json::to_vec_pretty(&profiles)?)?;
+                    Ok(())
+                })?;
                 self.logout();
                 self.state = std::mem::replace(&mut candidate.state, AppState::Locked);
                 Ok::<_, Error>(RestoreOutcome {
@@ -707,7 +730,7 @@ impl AppService {
             })();
             if activation.is_err() {
                 candidate.logout();
-                // A failed index write leaves a recoverable orphan, never replaces an existing profile.
+                let _ = fs::remove_dir_all(&target);
             }
             activation
         })();
@@ -895,8 +918,13 @@ mod tests {
     #[test]
     fn differential_inventory_reuses_unchanged_files_and_deletes_removed_blobs() {
         let (_dir, mut app) = setup();
-        app.save_encrypted_data("backup-test", b"one", Some("1234"))
-            .unwrap();
+        app.save_blob(
+            crate::StorageTier::Sealed,
+            "backup-test",
+            b"one",
+            Some("1234"),
+        )
+        .unwrap();
         let first = app
             .create_differential_backup(None, BackupProtection::MnemonicOnly, Some("1234"))
             .unwrap();
@@ -904,10 +932,8 @@ mod tests {
             .inspect_backup(&first.encrypted_manifest_bytes, &mnemonic())
             .unwrap()
             .manifest;
-        if let AppState::Unlocked { storage, .. } = &app.state {
-            fs::remove_file(storage.user_storage_path.join("generic_backup-test.enc")).unwrap();
-        }
-        app.repair_integrity(Some("1234")).unwrap();
+        app.delete_blob(crate::StorageTier::Sealed, "backup-test", Some("1234"))
+            .unwrap();
         let next = app
             .create_differential_backup(
                 Some(&first.encrypted_manifest_bytes),
@@ -915,7 +941,10 @@ mod tests {
                 Some("1234"),
             )
             .unwrap();
-        assert!(next.put_blobs.is_empty());
+        // Only seal.enc changed after delete_blob(Sealed); all 7 L1 core files stayed byte-identical.
+        assert_eq!(next.put_blobs.len(), 1);
+        let seal_blob_id = next.put_blobs.keys().next().unwrap().clone();
+        assert_eq!(next.summary.changed_blobs, 1);
         assert_eq!(
             next.delete_blobs,
             vec![
@@ -926,6 +955,18 @@ mod tests {
                     .0
                     .clone()
             ]
+        );
+        // Verify the only uploaded blob is indeed seal.enc
+        let next_manifest = app
+            .inspect_backup(&next.encrypted_manifest_bytes, &mnemonic())
+            .unwrap()
+            .manifest;
+        assert_eq!(
+            next_manifest
+                .blob_map
+                .get(&seal_blob_id)
+                .map(String::as_str),
+            Some("seal.enc")
         );
     }
     #[test]
@@ -946,6 +987,7 @@ mod tests {
                     amount: "100".into(),
                     ..Default::default()
                 },
+                non_redeemable_test_voucher: true,
                 layer2_anchor: Some([0xAB; 32]),
                 ..Default::default()
             },
@@ -992,7 +1034,7 @@ mod tests {
     }
 
     #[test]
-    fn local_sidecar_is_isolated_from_seal_integrity_and_backups() {
+    fn device_state_and_cache_are_isolated_from_seal_integrity_and_backups() {
         let (_dir, mut app) = setup();
         let before_nonce = match &app.state {
             AppState::Unlocked { storage, .. } => {
@@ -1007,10 +1049,22 @@ mod tests {
             _ => panic!("expected unlocked"),
         };
 
-        app.save_local_sidecar_data("sync_meta", br#"{"seq":7}"#, Some("1234"))
-            .unwrap();
+        app.save_blob(
+            crate::StorageTier::DeviceState,
+            "sync_meta",
+            br#"{"seq":7}"#,
+            Some("1234"),
+        )
+        .unwrap();
+        app.save_blob(
+            crate::StorageTier::Cache,
+            "market_card_store",
+            br#"{"cards":{}}"#,
+            Some("1234"),
+        )
+        .unwrap();
         let loaded = app
-            .load_local_sidecar_data("sync_meta", Some("1234"))
+            .load_blob(crate::StorageTier::DeviceState, "sync_meta", Some("1234"))
             .unwrap();
         assert_eq!(loaded, br#"{"seq":7}"#);
 
@@ -1028,7 +1082,7 @@ mod tests {
         };
         assert_eq!(
             before_nonce, after_nonce,
-            "local sidecar write must not increment WalletSeal tx_nonce"
+            "DeviceState/Cache writes must not increment WalletSeal tx_nonce"
         );
         assert_eq!(
             app.check_integrity(Some("1234")).unwrap(),
@@ -1050,8 +1104,74 @@ mod tests {
                 .manifest
                 .blob_map
                 .values()
-                .any(|p| p.contains("sync_meta")),
-            "local sidecar must never be exported inside backups"
+                .any(|p| p.contains("sync_meta") || p.contains("market_card_store")),
+            "DeviceState and Cache must never be exported inside backups"
+        );
+    }
+
+    #[test]
+    fn commit_companion_only_preserves_l1_core_hashes_and_minimizes_differential_backup() {
+        let (_dir, mut app) = setup();
+        let folder = app.list_profiles().unwrap()[0].folder_name.clone();
+        let base_backup = app
+            .create_differential_backup(None, BackupProtection::MnemonicOnly, Some("1234"))
+            .unwrap();
+
+        let l1_files = [
+            "profile.enc",
+            "vouchers.enc",
+            "bundles.meta.enc",
+            "known_fingerprints.enc",
+            "own_fingerprints.enc",
+            "proofs.enc",
+            "active_gossip.enc",
+        ];
+        let hash_l1 = |folder_path: &std::path::Path| -> Vec<Option<String>> {
+            l1_files
+                .iter()
+                .map(|name| {
+                    let p = folder_path.join(name);
+                    fs::read(p).ok().map(|bytes| crypto::get_hash(&bytes))
+                })
+                .collect()
+        };
+        let profile_dir = app.base_storage_path.join(&folder);
+        let hashes_before = hash_l1(&profile_dir);
+
+        app.save_blob(
+            crate::StorageTier::Sealed,
+            "address_book",
+            br#"{"contacts":{"a":"b"}}"#,
+            Some("1234"),
+        )
+        .unwrap();
+
+        let hashes_after = hash_l1(&profile_dir);
+        assert_eq!(
+            hashes_before, hashes_after,
+            "CommitCompanionOnly must keep all 7 L1 core files byte-identical"
+        );
+
+        let diff = app
+            .create_differential_backup(
+                Some(&base_backup.encrypted_manifest_bytes),
+                BackupProtection::MnemonicOnly,
+                Some("1234"),
+            )
+            .unwrap();
+        let manifest = app
+            .inspect_backup(&diff.encrypted_manifest_bytes, &mnemonic())
+            .unwrap()
+            .manifest;
+        let uploaded_paths: std::collections::BTreeSet<&str> = diff
+            .put_blobs
+            .keys()
+            .map(|blob| manifest.blob_map[blob].as_str())
+            .collect();
+        assert_eq!(
+            uploaded_paths,
+            std::collections::BTreeSet::from(["generic_address_book.enc", "seal.enc"]),
+            "differential backup after CommitCompanionOnly must upload only changed companion + seal.enc"
         );
     }
 
@@ -1083,8 +1203,13 @@ mod tests {
 
         // Advance `app` by 4 steps -> gap > 1
         for i in 0..4 {
-            app.save_encrypted_data(&format!("step_{i}"), b"v", Some("1234"))
-                .unwrap();
+            app.save_blob(
+                crate::StorageTier::Sealed,
+                &format!("step_{i}"),
+                b"v",
+                Some("1234"),
+            )
+            .unwrap();
         }
         let newer_backup = app
             .create_differential_backup(None, BackupProtection::MnemonicOnly, Some("1234"))
@@ -1115,7 +1240,12 @@ mod tests {
 
         // Divergent mutation on stale copy -> ForkDetected
         stale_app
-            .save_encrypted_data("fork_step", b"diverge", Some("1234"))
+            .save_blob(
+                crate::StorageTier::Sealed,
+                "fork_step",
+                b"diverge",
+                Some("1234"),
+            )
             .unwrap();
         assert_eq!(
             stale_app
@@ -1125,6 +1255,105 @@ mod tests {
                 .unwrap()
                 .sync_state,
             Some(crate::models::seal::SealSyncState::ForkDetected)
+        );
+    }
+
+    #[test]
+    fn backup_validate_rejects_future_format_version_with_typed_error() {
+        // Invariant: backups or integrity payloads produced by a newer schema version fail with
+        // `Error::UnsupportedFutureFormat` instead of generic corruption errors, while version 0
+        // remains rejected as invalid format and version 1 passes.
+        let (_dir, mut app) = setup();
+        let backup = app
+            .create_differential_backup(None, BackupProtection::MnemonicOnly, Some("1234"))
+            .unwrap();
+        let key = credentials_key(&backup.encrypted_manifest_bytes, &mnemonic()).unwrap();
+        let valid_payload = open_with_key(&backup.encrypted_manifest_bytes, &key).unwrap();
+        assert!(validate(&valid_payload, &key).is_ok());
+
+        let mut future_backup = valid_payload.clone();
+        future_backup.format_version = 2;
+        assert!(matches!(
+            validate(&future_backup, &key),
+            Err(Error::UnsupportedFutureFormat {
+                ref component,
+                found: 2,
+                max_supported: 1,
+            }) if component == "backup"
+        ));
+
+        let mut future_integrity = valid_payload.clone();
+        future_integrity.integrity.payload.version = 2;
+        assert!(matches!(
+            validate(&future_integrity, &key),
+            Err(Error::UnsupportedFutureFormat {
+                ref component,
+                found: 2,
+                max_supported: 1,
+            }) if component == "storage_integrity"
+        ));
+
+        let mut zero_backup = valid_payload;
+        zero_backup.format_version = 0;
+        assert!(matches!(
+            validate(&zero_backup, &key),
+            Err(Error::Storage(StorageError::IntegrityViolation(_)))
+        ));
+    }
+
+    #[test]
+    fn restore_backup_cleans_up_orphan_dir_when_profiles_index_update_fails() {
+        let (dir, mut app) = setup();
+        let backup = app
+            .create_differential_backup(None, BackupProtection::MnemonicOnly, Some("1234"))
+            .unwrap();
+        let profiles_before: Vec<(String, String)> = app
+            .list_profiles()
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.profile_name, p.folder_name))
+            .collect();
+        let entries_before: std::collections::HashSet<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+
+        crate::storage::file_storage::inject_write_fault_once("profiles.json");
+        let err = app
+            .restore_backup(
+                &backup.encrypted_manifest_bytes,
+                &backup.put_blobs,
+                mnemonic(),
+                "newpw123",
+                "device-b".into(),
+            )
+            .expect_err("injected profiles.json write failure must fail restore_backup");
+        assert!(matches!(err, Error::Storage(StorageError::Io(_))));
+
+        // Ensure profiles.json was untouched and no orphan restore_<uuid> directory remains.
+        let profiles_after: Vec<(String, String)> = app
+            .list_profiles()
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.profile_name, p.folder_name))
+            .collect();
+        assert_eq!(profiles_after, profiles_before);
+        let leftover_restores: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| {
+                let name = e.ok()?.file_name();
+                let s = name.to_string_lossy().to_string();
+                if s.starts_with("restore_") && !entries_before.contains(&name) {
+                    Some(s)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(
+            leftover_restores.is_empty(),
+            "failed restore_backup must clean up orphan dirs, found: {:?}",
+            leftover_restores
         );
     }
     proptest::proptest! {

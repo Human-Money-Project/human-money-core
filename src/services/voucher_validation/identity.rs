@@ -39,6 +39,23 @@ pub fn verify_standard_identity(
         ));
     }
 
+    verify_test_only_policy(voucher, standard)?;
+
+    Ok(())
+}
+
+/// Enforces that standards marked `immutable.features.test_only = true` reject live vouchers.
+pub fn verify_test_only_policy(
+    voucher: &Voucher,
+    standard: &VoucherStandardDefinition,
+) -> Result<(), VoucherCoreError> {
+    if standard.immutable.features.test_only && !voucher.non_redeemable_test_voucher {
+        return Err(ValidationError::TestVoucherRequiredForStandard {
+            standard_name: standard.immutable.identity.name.clone(),
+            uuid: standard.immutable.identity.uuid.clone(),
+        }
+        .into());
+    }
     Ok(())
 }
 
@@ -58,6 +75,11 @@ pub fn verify_standard_name(
 }
 
 pub fn verify_voucher_hash(voucher: &Voucher) -> Result<(), VoucherCoreError> {
+    crate::services::utils::check_schema_version(
+        "voucher",
+        voucher.schema_version,
+        crate::models::voucher::CURRENT_VOUCHER_SCHEMA_VERSION,
+    )?;
     let mut voucher_to_hash = voucher.clone();
     voucher_to_hash.voucher_id = "".to_string();
     voucher_to_hash.transactions.clear();

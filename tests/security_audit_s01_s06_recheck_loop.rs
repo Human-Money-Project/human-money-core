@@ -42,8 +42,8 @@ use human_money_core::services::voucher_validation::{
 use human_money_core::storage::seal_service::SealService;
 use human_money_core::storage::{AuthMethod, FileStorage, SecondaryScope, WalletLockGuard};
 use human_money_core::test_utils::{
-    ACTORS, FREETALER_STANDARD, create_guarantor_signature_data, create_voucher_for_manipulation,
-    derive_holder_key, generate_signed_standard_toml, setup_service_with_profile,
+    ACTORS, REGULAR_TEST_STANDARD, create_guarantor_signature_data,
+    create_voucher_for_manipulation, derive_holder_key, setup_service_with_profile,
 };
 use human_money_core::wallet::L2TransferMode;
 use human_money_core::wallet::instance::VoucherStatus;
@@ -95,6 +95,7 @@ fn s02_r2_detached_signature_rejects_mixed_case_and_whitespace_roles() {
         role: "guarantor".to_string(),
         signature_time: "2026-11-22T00:00:00Z".into(),
         details: None,
+        statement: None,
     })
     .complete_and_sign(&signer, None, "v-1", "init-1")
     .expect("canonical lowercase role 'guarantor' must sign cleanly");
@@ -117,6 +118,7 @@ fn s02_r2_detached_signature_rejects_mixed_case_and_whitespace_roles() {
             role: bad_role.to_string(),
             signature_time: "2026-11-22T00:00:00Z".into(),
             details: None,
+            statement: None,
         });
         let sign_res = sig_obj
             .clone()
@@ -275,8 +277,8 @@ fn s03_r4_verify_transaction_basics_rejects_init_with_sender_remaining_amount() 
             validity_duration: Some("P1Y".into()),
             ..Default::default()
         },
-        &FREETALER_STANDARD.0,
-        &FREETALER_STANDARD.1,
+        &REGULAR_TEST_STANDARD.0,
+        &REGULAR_TEST_STANDARD.1,
         &ACTORS.alice.signing_key,
     );
     voucher.transactions[0].sender_remaining_amount = Some("50.00".into());
@@ -292,9 +294,12 @@ fn s03_r4_verify_transaction_basics_rejects_init_with_sender_remaining_amount() 
 }
 
 fn freetaler_map() -> HashMap<String, String> {
-    let toml = generate_signed_standard_toml("voucher_standards/freetaler_v1/standard.toml");
+    let toml = human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML.clone();
     let mut map = HashMap::new();
-    map.insert(FREETALER_STANDARD.0.immutable.identity.uuid.clone(), toml);
+    map.insert(
+        REGULAR_TEST_STANDARD.0.immutable.identity.uuid.clone(),
+        toml,
+    );
     map
 }
 
@@ -486,8 +491,8 @@ fn s01_r1_assert_no_upstream_conflict_ignores_foreign_endorsements_and_checks_ds
             validity_duration: Some("P1Y".into()),
             ..Default::default()
         },
-        &FREETALER_STANDARD.0,
-        &FREETALER_STANDARD.1,
+        &REGULAR_TEST_STANDARD.0,
+        &REGULAR_TEST_STANDARD.1,
         &alice.signing_key,
     );
     let prev_b58 = bs58::encode([0x11u8; 32]).into_string();
@@ -600,7 +605,7 @@ fn build_competing_hop1_entry(
     let holder_key = derive_holder_key(voucher, &ACTORS.alice.signing_key);
     let (v_fork, _) = voucher
         .create_transaction(
-            &FREETALER_STANDARD.0,
+            &REGULAR_TEST_STANDARD.0,
             alice_id,
             &ACTORS.alice.signing_key,
             &holder_key,
@@ -679,8 +684,12 @@ fn s01_r2_genesis_competing_entry_builds_valid_fingerprint() {
         "gen_pub",
     )
     .unwrap();
-    let init_rms =
-        l2_gateway::sign_root_mig_auth(&SigningKey::from_bytes(&seed), &anchor_id, &root_slot, &gen_pub);
+    let init_rms = l2_gateway::sign_root_mig_auth(
+        &SigningKey::from_bytes(&seed),
+        &anchor_id,
+        &root_slot,
+        &gen_pub,
+    );
 
     let gen_entry =
         l2_gateway::build_hop_lock_entry(&voucher, 0, &init_outputs, Some(init_rms), 0).unwrap();
@@ -1095,8 +1104,8 @@ fn s01_r4_run_storage_cleanup_persists_atomically_and_login_cleanup_updates_seal
                 validity_duration: Some("P1Y".into()),
                 ..Default::default()
             },
-            &FREETALER_STANDARD.0,
-            &FREETALER_STANDARD.1,
+            &REGULAR_TEST_STANDARD.0,
+            &REGULAR_TEST_STANDARD.1,
             &ACTORS.alice.signing_key,
         );
         expired_v.valid_until = "2020-01-01T00:00:00Z".into();
@@ -1147,8 +1156,8 @@ fn s01_r4_run_storage_cleanup_persists_atomically_and_login_cleanup_updates_seal
                 validity_duration: Some("P1Y".into()),
                 ..Default::default()
             },
-            &FREETALER_STANDARD.0,
-            &FREETALER_STANDARD.1,
+            &REGULAR_TEST_STANDARD.0,
+            &REGULAR_TEST_STANDARD.1,
             &ACTORS.bob.signing_key,
         );
         expired_v.valid_until = "2020-01-01T00:00:00Z".into();
@@ -1194,8 +1203,8 @@ fn s01_r5_get_proof_id_for_voucher_prioritizes_tx_id_over_recipient_id() {
             validity_duration: Some("P1Y".into()),
             ..Default::default()
         },
-        &FREETALER_STANDARD.0,
-        &FREETALER_STANDARD.1,
+        &REGULAR_TEST_STANDARD.0,
+        &REGULAR_TEST_STANDARD.1,
         &alice.signing_key,
     );
     v.transactions.push(Transaction {
@@ -1586,7 +1595,7 @@ fn setup_anchored_alice_and_send_to_bob(
 fn s04_r1_bundle_l2_sidecar_staging_ticket_committee_check_and_non_destructive_merge() {
     let alice = &ACTORS.alice;
     let bob = &ACTORS.bob;
-    let (standard, std_hash) = (&FREETALER_STANDARD.0, &FREETALER_STANDARD.1);
+    let (standard, std_hash) = (&REGULAR_TEST_STANDARD.0, &REGULAR_TEST_STANDARD.1);
     let mut standards_map = HashMap::new();
     standards_map.insert(standard.immutable.identity.uuid.clone(), standard.clone());
 
@@ -1712,7 +1721,7 @@ fn s04_r1_bundle_l2_sidecar_staging_ticket_committee_check_and_non_destructive_m
 fn s04_r2_outbound_bundle_filters_and_deduplicates_qcs_by_voucher_slots() {
     let alice = &ACTORS.alice;
     let bob = &ACTORS.bob;
-    let (standard, std_hash) = (&FREETALER_STANDARD.0, &FREETALER_STANDARD.1);
+    let (standard, std_hash) = (&REGULAR_TEST_STANDARD.0, &REGULAR_TEST_STANDARD.1);
 
     let mig_sk = SigningKey::from_bytes(&[61; 32]);
     let srv_keys = [
@@ -1875,7 +1884,7 @@ fn s04_r3_guarantor_claim_locked_until_monotonic_split_claim_time_and_standard_n
     let alice = &ACTORS.alice;
     let bob = &ACTORS.bob;
     let charlie = &ACTORS.charlie;
-    let (standard, std_hash) = (&FREETALER_STANDARD.0, &FREETALER_STANDARD.1);
+    let (standard, std_hash) = (&REGULAR_TEST_STANDARD.0, &REGULAR_TEST_STANDARD.1);
 
     let make_guaranteed_voucher_for_charlie = |tx_time_str: &str| -> Voucher {
         set_mock_time(Some("2026-11-22T11:58:00.000000Z".to_string()));
@@ -1892,7 +1901,7 @@ fn s04_r3_guarantor_claim_locked_until_monotonic_split_claim_time_and_standard_n
                 nominal_value: ValueDefinition {
                     amount: "100.00".into(),
                     unit: standard.immutable.blueprint.unit.clone(),
-                    abbreviation: Some(standard.immutable.identity.abbreviation.clone()),
+                    abbreviation: Some(standard.display_abbreviation().to_string()),
                     description: None,
                 },
                 validity_duration: Some("P2Y".into()),
@@ -2005,7 +2014,7 @@ fn s04_r3_guarantor_claim_locked_until_monotonic_split_claim_time_and_standard_n
 fn s04_r4_multi_transfer_canonical_recipient_and_deterministic_sig_attach() {
     let alice = &ACTORS.alice;
     let bob = &ACTORS.bob;
-    let (standard, std_hash) = (&FREETALER_STANDARD.0, &FREETALER_STANDARD.1);
+    let (standard, std_hash) = (&REGULAR_TEST_STANDARD.0, &REGULAR_TEST_STANDARD.1);
     let mut standards_map = HashMap::new();
     standards_map.insert(standard.immutable.identity.uuid.clone(), standard.clone());
 
@@ -2120,6 +2129,7 @@ fn s04_r4_multi_transfer_canonical_recipient_and_deterministic_sig_attach() {
         role: "additional".to_string(),
         signature_time: "2026-11-22T00:00:00Z".into(),
         details: None,
+        statement: None,
     })
     .complete_and_sign(
         &bob.identity,
@@ -2168,10 +2178,10 @@ fn s05_r1_companion_blob_encrypted_size_and_snapshot_budget_enforced_pre_commit(
     let (mut alice, _) =
         setup_service_with_profile(&dir.path().join("a"), &ACTORS.alice, "Alice", pw);
     let (mut bob, _) = setup_service_with_profile(&dir.path().join("b"), &ACTORS.bob, "Bob", pw);
-    let toml = generate_signed_standard_toml("voucher_standards/freetaler_v1/standard.toml");
+    let toml = human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML.clone();
     let mut standards = HashMap::new();
     standards.insert(
-        FREETALER_STANDARD.0.immutable.identity.uuid.clone(),
+        REGULAR_TEST_STANDARD.0.immutable.identity.uuid.clone(),
         toml.clone(),
     );
 
@@ -2309,7 +2319,7 @@ fn s06_r1_s06_r2_s06_r3_storage_archive_backup_and_symlink_hardening() {
     let (mut bob, _) = setup_service_with_profile(&dir.path().join("bob"), &ACTORS.bob, "Bob", pw);
 
     // Create a voucher so events/ directory is created and included in backup.
-    let toml = generate_signed_standard_toml("voucher_standards/freetaler_v1/standard.toml");
+    let toml = human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML.clone();
     let _ = alice
         .create_new_voucher(
             &toml,
@@ -2586,8 +2596,8 @@ mod open_points_and_removals {
         // Self-signing detached guarantor signatures must stay unblocked after own-slot quarantine.
         let foreign_v = Voucher::create(
             &ACTORS.bob.identity,
-            &FREETALER_STANDARD.0,
-            &FREETALER_STANDARD.1,
+            &REGULAR_TEST_STANDARD.0,
+            &REGULAR_TEST_STANDARD.1,
             NewVoucherData {
                 creator_profile: PublicProfile {
                     id: Some(bob_id.clone()),
@@ -2606,7 +2616,8 @@ mod open_points_and_removals {
             .create_detached_signature_response_bundle(
                 &foreign_v,
                 "guarantor",
-                false,
+                None,
+                None,
                 ContainerConfig::TargetDid(bob_id, PrivacyMode::TrialDecryption),
                 Some(pw),
             )
@@ -2618,8 +2629,8 @@ mod open_points_and_removals {
         human_money_core::set_signature_bypass(false);
         let mut guar_v = Voucher::create(
             &ACTORS.alice.identity,
-            &FREETALER_STANDARD.0,
-            &FREETALER_STANDARD.1,
+            &REGULAR_TEST_STANDARD.0,
+            &REGULAR_TEST_STANDARD.1,
             NewVoucherData {
                 creator_profile: PublicProfile {
                     id: Some(ACTORS.alice.user_id.clone()),
@@ -2651,7 +2662,7 @@ mod open_points_and_removals {
         let guar_holder_key = derive_holder_key(&guar_v, &ACTORS.alice.signing_key);
         let (v_at_charlie, _) = guar_v
             .create_transaction(
-                &FREETALER_STANDARD.0,
+                &REGULAR_TEST_STANDARD.0,
                 &ACTORS.alice.user_id,
                 &ACTORS.alice.signing_key,
                 &guar_holder_key,
@@ -2675,7 +2686,7 @@ mod open_points_and_removals {
         let (claim_res, _) = charlie_w
             .execute_guarantor_claim(
                 &ACTORS.charlie.identity,
-                &FREETALER_STANDARD.0,
+                &REGULAR_TEST_STANDARD.0,
                 &claim_lid,
                 &ACTORS.bob.user_id,
                 "40.00",
@@ -2707,7 +2718,7 @@ mod open_points_and_removals {
         let (mut alice, _) =
             setup_service_with_profile(&dir.path().join("a"), &ACTORS.alice, "Alice", pw);
         let (bob, _) = setup_service_with_profile(&dir.path().join("b"), &ACTORS.bob, "Bob", pw);
-        let toml = generate_signed_standard_toml("voucher_standards/freetaler_v1/standard.toml");
+        let toml = human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML.clone();
         let standards = freetaler_map();
 
         let created = alice
@@ -2765,6 +2776,7 @@ mod open_points_and_removals {
             role: "additional".to_string(),
             signature_time: "2026-11-22T00:00:00Z".into(),
             details: None,
+            statement: None,
         })
         .complete_and_sign(
             &bob_slow.identity,
@@ -2839,7 +2851,7 @@ mod open_points_and_removals {
             "P1-OP-09: CEL comprehension over full MAX_PATH_DEPTH+1 (257) chain must succeed"
         );
 
-        let mut draft_std = FREETALER_STANDARD.0.clone();
+        let mut draft_std = REGULAR_TEST_STANDARD.0.clone();
         draft_std.signature = None;
         let orig_issuer = draft_std.immutable.identity.issuer_id.clone();
         draft_std.immutable.identity.issuer_id.clear();
@@ -2949,7 +2961,7 @@ mod open_points_and_removals {
         );
 
         // P2-OP-01: PrivacyMode::Public partial guarantor self-split + claim
-        let (pub_std, pub_hash) = create_custom_standard(&FREETALER_STANDARD.0, |s| {
+        let (pub_std, pub_hash) = create_custom_standard(&REGULAR_TEST_STANDARD.0, |s| {
             s.immutable.features.privacy_mode = StdPrivacyMode::Public;
             s.immutable.features.allow_partial_transfers = true;
             s.immutable.features.allowed_t_types = vec![
@@ -3039,8 +3051,8 @@ mod open_points_and_removals {
         set_mock_time(Some("2026-11-22T12:00:00.000000Z".to_string()));
         let v_mono = Voucher::create(
             &ACTORS.alice.identity,
-            &FREETALER_STANDARD.0,
-            &FREETALER_STANDARD.1,
+            &REGULAR_TEST_STANDARD.0,
+            &REGULAR_TEST_STANDARD.1,
             NewVoucherData {
                 creator_profile: PublicProfile {
                     id: Some(ACTORS.alice.user_id.clone()),
@@ -3062,7 +3074,7 @@ mod open_points_and_removals {
         let step1 = alice_w
             ._execute_single_transfer(
                 &ACTORS.alice.identity,
-                &FREETALER_STANDARD.0,
+                &REGULAR_TEST_STANDARD.0,
                 &alice_lid,
                 &ACTORS.bob.user_id,
                 "50.00",
@@ -3071,7 +3083,7 @@ mod open_points_and_removals {
                 None,
             )
             .unwrap();
-        validate_voucher_against_standard(&step1, &FREETALER_STANDARD.0).unwrap();
+        validate_voucher_against_standard(&step1, &REGULAR_TEST_STANDARD.0).unwrap();
         assert!(
             step1.transactions[1].t_time > step1.transactions[0].t_time,
             "Transfer at identical frozen init timestamp must advance +1ms"
@@ -3083,7 +3095,7 @@ mod open_points_and_removals {
         let step2 = bob_w
             ._execute_single_transfer(
                 &ACTORS.bob.identity,
-                &FREETALER_STANDARD.0,
+                &REGULAR_TEST_STANDARD.0,
                 &bob_lid,
                 &ACTORS.charlie.user_id,
                 "50.00",
@@ -3092,7 +3104,7 @@ mod open_points_and_removals {
                 None,
             )
             .expect("Consecutive Wallet transfer at identical coarse clock tick must advance +1ms");
-        validate_voucher_against_standard(&step2, &FREETALER_STANDARD.0).unwrap();
+        validate_voucher_against_standard(&step2, &REGULAR_TEST_STANDARD.0).unwrap();
         assert!(step2.transactions[2].t_time > step2.transactions[1].t_time);
         drop(_mock_guard);
 
@@ -3126,7 +3138,7 @@ mod open_points_and_removals {
             pw,
         );
         let bob_id = ACTORS.bob.user_id.clone();
-        let toml = generate_signed_standard_toml("voucher_standards/freetaler_v1/standard.toml");
+        let toml = human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML.clone();
 
         // P2-OP-04(1): DailyPay CAN call export_voucher_standard & seal_trust_container.
         alice
@@ -3236,7 +3248,7 @@ mod open_points_and_removals {
             ACTORS.alice.prefix.unwrap_or("alice"),
             pw,
         );
-        let toml = generate_signed_standard_toml("voucher_standards/freetaler_v1/standard.toml");
+        let toml = human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML.clone();
 
         let server_keys = [
             SigningKey::from_bytes(&[71u8; 32]),

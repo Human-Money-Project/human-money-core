@@ -66,7 +66,10 @@ fn test_privacy_guard_tampering() {
     let decrypt_result =
         decrypt_recipient_payload(tampered_guard, &recipient.signing_key, &recipient.user_id);
     assert!(
-        matches!(decrypt_result, Err(VoucherCoreError::SymmetricEncryption(_))),
+        matches!(
+            decrypt_result,
+            Err(VoucherCoreError::SymmetricEncryption(_))
+        ),
         "Expected SymmetricEncryption AEAD error on tampered privacy guard, got: {:?}",
         decrypt_result
     );
@@ -116,7 +119,7 @@ fn test_premature_reveal() {
     let eph_point = derive_stealth_ephemeral_point(&recipient.public_key, &seed_arr).unwrap();
     let eph_bytes = eph_point.compress().to_bytes();
     let recipient_eph_b58 = bs58::encode(&eph_bytes).into_string();
-    let expected_hash = get_hash(&eph_bytes);
+    let expected_hash = get_hash(eph_bytes);
 
     let json = serde_json::to_string(tx).unwrap();
     assert!(

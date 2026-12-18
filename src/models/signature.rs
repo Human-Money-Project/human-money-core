@@ -14,6 +14,208 @@ use serde::{Deserialize, Serialize};
 /// inside an encrypted [`SigningRequestBundle`].
 pub const MAX_ANCHOR_DELEGATIONS_JSON_BYTES: usize = 65_536;
 
+/// Maximum permitted Unicode scalar count for an optional `VoucherSignature.statement`.
+pub const MAX_SIGNATURE_STATEMENT_CHARS: usize = 200;
+/// Maximum permitted UTF-8 byte length for an optional `VoucherSignature.statement`.
+pub const MAX_SIGNATURE_STATEMENT_BYTES: usize = 256;
+
+/// High-level semantic category of a signature role.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum RoleCategory {
+    Liability,
+    Authorization,
+    Verification,
+    Custody,
+    Custom,
+}
+
+/// Canonical signature roles recognized across the HuMoCo ecosystem.
+///
+/// The wire field `VoucherSignature.role` remains an open `String` so standards
+/// can define custom domain roles, while well-known roles provide standardized
+/// semantics and UX/liability guarantees.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum KnownSignatureRole {
+    Creator,
+    Guarantor,
+    Approver,
+    Witness,
+    Auditor,
+    Trustee,
+    Notary,
+}
+
+/// Machine-readable semantics for a signature role.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct SignatureRoleMetadata {
+    pub role: String,
+    pub category: RoleCategory,
+    pub carries_liability: bool,
+    pub allows_claim: bool,
+}
+
+const ALL_ADDITIONAL_KNOWN_ROLES: [KnownSignatureRole; 6] = [
+    KnownSignatureRole::Guarantor,
+    KnownSignatureRole::Approver,
+    KnownSignatureRole::Witness,
+    KnownSignatureRole::Auditor,
+    KnownSignatureRole::Trustee,
+    KnownSignatureRole::Notary,
+];
+
+impl KnownSignatureRole {
+    /// Returns the canonical lowercase wire identifier for this role.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Creator => "creator",
+            Self::Guarantor => "guarantor",
+            Self::Approver => "approver",
+            Self::Witness => "witness",
+            Self::Auditor => "auditor",
+            Self::Trustee => "trustee",
+            Self::Notary => "notary",
+        }
+    }
+
+    /// Parses a canonical role identifier (case-insensitive, trimmed).
+    pub fn parse(role: &str) -> Option<Self> {
+        match role.trim().to_ascii_lowercase().as_str() {
+            "creator" => Some(Self::Creator),
+            "guarantor" => Some(Self::Guarantor),
+            "approver" => Some(Self::Approver),
+            "witness" => Some(Self::Witness),
+            "auditor" => Some(Self::Auditor),
+            "trustee" => Some(Self::Trustee),
+            "notary" => Some(Self::Notary),
+            _ => None,
+        }
+    }
+
+    /// Returns the semantic category for this role.
+    pub const fn category(self) -> RoleCategory {
+        match self {
+            Self::Creator | Self::Guarantor => RoleCategory::Liability,
+            Self::Approver => RoleCategory::Authorization,
+            Self::Witness | Self::Auditor | Self::Notary => RoleCategory::Verification,
+            Self::Trustee => RoleCategory::Custody,
+        }
+    }
+
+    /// Returns `true` if signing in this role creates direct financial liability.
+    pub const fn carries_liability(self) -> bool {
+        matches!(self, Self::Creator | Self::Guarantor)
+    }
+
+    /// Returns `true` if this role may be targeted by a `Tx_claim` default claim.
+    pub const fn allows_claim(self) -> bool {
+        matches!(self, Self::Guarantor)
+    }
+
+    /// Lists all canonical co-signer roles (excluding the reserved `creator` role).
+    pub const fn all_additional() -> &'static [KnownSignatureRole] {
+        &ALL_ADDITIONAL_KNOWN_ROLES
+    }
+
+    /// Returns the full metadata descriptor for this canonical role.
+    pub fn metadata(self) -> SignatureRoleMetadata {
+        SignatureRoleMetadata {
+            role: self.as_str().to_string(),
+            category: self.category(),
+            carries_liability: self.carries_liability(),
+            allows_claim: self.allows_claim(),
+        }
+    }
+}
+
+impl SignatureRoleMetadata {
+    /// Resolves metadata for any wire role string (canonical or custom).
+    pub fn for_role(role: &str) -> Self {
+        if let Some(known) = KnownSignatureRole::parse(role) {
+            known.metadata()
+        } else {
+            Self {
+                role: role.to_string(),
+                category: RoleCategory::Custom,
+                carries_liability: false,
+                allows_claim: false,
+            }
+        }
+    }
+}
+
+fn is_forbidden_statement_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}'
+        )
+}
+
+/// Validates and normalizes an optional `VoucherSignature.statement`.
+///
+/// Trims leading/trailing whitespace and collapses empty values to `None`.
+/// Rejects control characters, Unicode BiDi overrides, and inputs exceeding
+/// `MAX_SIGNATURE_STATEMENT_CHARS` (200) or `MAX_SIGNATURE_STATEMENT_BYTES` (256).
+pub fn validate_and_normalize_signature_statement(
+    raw: Option<&str>,
+) -> Result<Option<String>, VoucherCoreError> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().any(is_forbidden_statement_char) {
+        return Err(VoucherCoreError::Validation(
+            ValidationError::InvalidSignatureStatement(
+                "Statement contains forbidden control or directional formatting characters"
+                    .to_string(),
+            ),
+        ));
+    }
+    let char_count = trimmed.chars().count();
+    if char_count > MAX_SIGNATURE_STATEMENT_CHARS {
+        return Err(VoucherCoreError::Validation(
+            ValidationError::InvalidSignatureStatement(format!(
+                "Statement exceeds maximum length ({} > {} chars)",
+                char_count, MAX_SIGNATURE_STATEMENT_CHARS
+            )),
+        ));
+    }
+    if trimmed.len() > MAX_SIGNATURE_STATEMENT_BYTES {
+        return Err(VoucherCoreError::Validation(
+            ValidationError::InvalidSignatureStatement(format!(
+                "Statement exceeds maximum UTF-8 size ({} > {} bytes)",
+                trimmed.len(),
+                MAX_SIGNATURE_STATEMENT_BYTES
+            )),
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+/// Validates an already-attached `VoucherSignature.statement` fail-closed,
+/// rejecting invalid characters/bounds as well as unnormalized whitespace or empty strings.
+pub(crate) fn validate_attached_signature_statement(
+    statement: Option<&str>,
+) -> Result<(), VoucherCoreError> {
+    let Some(raw) = statement else {
+        return Ok(());
+    };
+    let normalized = validate_and_normalize_signature_statement(Some(raw))?;
+    if normalized.as_deref() != Some(raw) {
+        return Err(VoucherCoreError::Validation(
+            ValidationError::InvalidSignatureStatement(
+                "Attached signature statement must be non-empty and trimmed".to_string(),
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Canonical encrypted payload for `PayloadType::VoucherForSigning` (`.ask`) containers.
 ///
 /// Bundles the voucher submitted for co-signing together with optional Layer-2
@@ -59,9 +261,28 @@ pub fn normalize_anchor_delegations_json(
 }
 
 impl SigningRequestBundle {
+    /// Deserializes a `SigningRequestBundle` from JSON bytes, surfacing future nested voucher versions.
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, VoucherCoreError> {
+        crate::services::utils::deserialize_versioned_json(
+            bytes,
+            "voucher",
+            crate::models::voucher::CURRENT_VOUCHER_SCHEMA_VERSION,
+            |bundle: &SigningRequestBundle| {
+                crate::services::utils::check_schema_version(
+                    "voucher",
+                    bundle.voucher.schema_version,
+                    crate::models::voucher::CURRENT_VOUCHER_SCHEMA_VERSION,
+                )
+            },
+        )
+    }
+
     /// Enforces fail-closed invariants on `anchor_manifest` and `anchor_delegations_json`
     /// and normalizes empty/whitespace delegation strings to `None`.
     pub fn validate_and_normalize(&mut self) -> Result<(), VoucherCoreError> {
+        for sig in &self.voucher.signatures {
+            validate_attached_signature_statement(sig.statement.as_deref())?;
+        }
         self.anchor_delegations_json =
             normalize_anchor_delegations_json(self.anchor_delegations_json.as_deref())?;
 
@@ -157,6 +378,10 @@ impl DetachedSignature {
             ));
         }
 
+        if let Some(ref d) = self.inner().details {
+            d.validate_geo()?;
+        }
+
         match &mut self {
             DetachedSignature::Signature(sig) => {
                 sig.signer_id = signer_identity.user_id.clone();
@@ -183,7 +408,7 @@ impl DetachedSignature {
                                     gender,
                                     email,
                                     phone,
-                                    coordinates,
+                                    geo,
                                     url,
                                     service_offer,
                                     needs,
@@ -221,8 +446,8 @@ impl DetachedSignature {
                                 if let Some(v) = phone {
                                     merged_details.phone = Some(v.clone());
                                 }
-                                if let Some(v) = coordinates {
-                                    merged_details.coordinates = Some(v.clone());
+                                if !geo.is_empty() {
+                                    merged_details.geo = geo.clone();
                                 }
                                 if let Some(v) = url {
                                     merged_details.url = Some(v.clone());
@@ -250,6 +475,11 @@ impl DetachedSignature {
                         sig.details = None;
                     }
                 }
+                if let Some(ref d) = sig.details {
+                    d.validate_geo()?;
+                }
+                sig.statement =
+                    validate_and_normalize_signature_statement(sig.statement.as_deref())?;
             }
         }
 
@@ -295,6 +525,11 @@ impl DetachedSignature {
                     .to_string(),
             ));
         }
+
+        if let Some(ref d) = self.inner().details {
+            d.validate_geo()?;
+        }
+        validate_attached_signature_statement(self.inner().statement.as_deref())?;
 
         // --- BYPASS CHECK START ---
         #[cfg(feature = "test-utils")]

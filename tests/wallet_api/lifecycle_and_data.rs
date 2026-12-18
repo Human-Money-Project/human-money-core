@@ -75,6 +75,7 @@ mod tests {
                 ..Default::default()
             },
             validity_duration: Some("P1Y".to_string()),
+            non_redeemable_test_voucher: true,
             ..Default::default()
         };
         let signed_standard =
@@ -116,12 +117,21 @@ mod tests {
         let data_name = "user_settings";
         let original_data = b"some secret application data".to_vec();
         service
-            .save_encrypted_data(data_name, &original_data, Some(PASSWORD))
+            .save_blob(
+                human_money_core::StorageTier::Sealed,
+                data_name,
+                &original_data,
+                Some(PASSWORD),
+            )
             .expect("Saving data should succeed");
 
         // 3. Load data (with Mode B)
         let loaded_data = service
-            .load_encrypted_data(data_name, Some(PASSWORD))
+            .load_blob(
+                human_money_core::StorageTier::Sealed,
+                data_name,
+                Some(PASSWORD),
+            )
             .expect("Loading data should succeed");
 
         // 4. Assert: Loaded data must match original data
@@ -145,10 +155,24 @@ mod tests {
         service.logout();
 
         // 3. Attempt to save and load (with Mode A or B - all must fail with WalletLocked)
-        let save_none = service.save_encrypted_data("any_data", &[1, 2, 3], None);
-        let load_none = service.load_encrypted_data("any_data", None);
-        let save_pw = service.save_encrypted_data("any_data", &[1, 2, 3], Some(PASSWORD));
-        let load_pw = service.load_encrypted_data("any_data", Some(PASSWORD));
+        let save_none = service.save_blob(
+            human_money_core::StorageTier::Sealed,
+            "any_data",
+            &[1, 2, 3],
+            None,
+        );
+        let load_none = service.load_blob(human_money_core::StorageTier::Sealed, "any_data", None);
+        let save_pw = service.save_blob(
+            human_money_core::StorageTier::Sealed,
+            "any_data",
+            &[1, 2, 3],
+            Some(PASSWORD),
+        );
+        let load_pw = service.load_blob(
+            human_money_core::StorageTier::Sealed,
+            "any_data",
+            Some(PASSWORD),
+        );
 
         assert!(matches!(save_none, Err(Error::WalletLocked)));
         assert!(matches!(load_none, Err(Error::WalletLocked)));
@@ -174,18 +198,32 @@ mod tests {
         let original_data = b"some config".to_vec();
         // Save with Mode A (Some(PASSWORD))
         service
-            .save_encrypted_data(data_name, &original_data, Some(PASSWORD))
+            .save_blob(
+                human_money_core::StorageTier::Sealed,
+                data_name,
+                &original_data,
+                Some(PASSWORD),
+            )
             .expect("Saving data with correct password should work");
 
         // 2. Assert: Attempting to load with wrong password (Mode A) fails
-        let load_res = service.load_encrypted_data(data_name, Some(WRONG_PASSWORD));
+        let load_res = service.load_blob(
+            human_money_core::StorageTier::Sealed,
+            data_name,
+            Some(WRONG_PASSWORD),
+        );
         assert!(matches!(
             load_res,
             Err(Error::Storage(StorageError::AuthenticationFailed))
         ));
 
         // 3. Assert: Attempting to write with wrong password (Mode A) fails
-        let save_res = service.save_encrypted_data("other_data", &[0], Some(WRONG_PASSWORD));
+        let save_res = service.save_blob(
+            human_money_core::StorageTier::Sealed,
+            "other_data",
+            &[0],
+            Some(WRONG_PASSWORD),
+        );
         assert!(matches!(
             save_res,
             Err(Error::Storage(StorageError::AuthenticationFailed))
@@ -270,8 +308,13 @@ mod tests {
             false,
             "test-id".to_string(),
         );
-        assert!(matches!(login_err, Err(Error::Crypto(ref msg)) if msg.contains("Login failed (check password)")));
-        assert!(matches!(service.with_wallet(|w| w.get_user_id().to_string()), Err(Error::WalletLocked)));
+        assert!(
+            matches!(login_err, Err(Error::Crypto(ref msg)) if msg.contains("Login failed (check password)"))
+        );
+        assert!(matches!(
+            service.with_wallet(|w| w.get_user_id().to_string()),
+            Err(Error::WalletLocked)
+        ));
     }
 
     /// **Test 6: test_recovery_preserves_wallet_data()** (Adapted for Mode B)
@@ -304,6 +347,7 @@ mod tests {
                 ..Default::default()
             },
             validity_duration: Some("P1Y".to_string()),
+            non_redeemable_test_voucher: true,
             ..Default::default()
         };
 
@@ -352,6 +396,132 @@ mod tests {
             integrity_report,
             human_money_core::models::storage_integrity::IntegrityReport::Valid,
             "Integrity must be Valid after recovery"
+        );
+    }
+
+    #[test]
+    fn test_reset_local_password_with_mnemonic_preserves_fork_lock_and_epoch_while_unlocked_recovers()
+     {
+        let dir = tempdir().unwrap();
+
+        // Positive control: unlocked profile (no lock_reason) resets password, advances epoch, and unlocks.
+        let unlocked_dir = dir.path().join("unlocked");
+        let (mut unlocked_service, unlocked_profile) = test_utils::setup_service_with_profile(
+            &unlocked_dir,
+            &ACTORS.test_user,
+            "Unlocked",
+            PASSWORD,
+        );
+        unlocked_service.logout();
+        let unlocked_res = unlocked_service
+            .reset_local_password_with_mnemonic(
+                &unlocked_profile.folder_name,
+                &ACTORS.test_user.mnemonic,
+                ACTORS.test_user.passphrase,
+                "new_password_unlocked",
+                MnemonicLanguage::English,
+                "test-id".to_string(),
+            )
+            .expect("unlocked password reset must succeed");
+        assert_eq!(unlocked_res, None);
+        assert!(
+            unlocked_service.is_wallet_unlocked(),
+            "unlocked profile must remain unlocked after reset without prior lock"
+        );
+        assert_eq!(
+            unlocked_service
+                .check_integrity(Some("new_password_unlocked"))
+                .unwrap(),
+            human_money_core::models::storage_integrity::IntegrityReport::Valid
+        );
+
+        // Security invariant: fork-locked profile resets password atomically while keeping lock_reason,
+        // seal epoch unchanged, and leaving AppService locked.
+        let locked_dir = dir.path().join("locked");
+        let (mut locked_service, locked_profile) =
+            test_utils::setup_service_with_profile(&locked_dir, &ACTORS.alice, "Locked", PASSWORD);
+        locked_service
+            .persist_seal_lock_reason(
+                human_money_core::models::seal::SealLockReason::ForkDetected,
+                Some(PASSWORD),
+            )
+            .unwrap();
+        let storage_before = human_money_core::storage::FileStorage::new(
+            locked_dir.join(&locked_profile.folder_name),
+        );
+        let seal_before = storage_before
+            .load_seal(&human_money_core::storage::AuthMethod::Password(PASSWORD))
+            .unwrap()
+            .expect("seal before reset must exist");
+        locked_service.logout();
+
+        let locked_res = locked_service
+            .reset_local_password_with_mnemonic(
+                &locked_profile.folder_name,
+                &ACTORS.alice.mnemonic,
+                ACTORS.alice.passphrase,
+                "new_password_locked",
+                MnemonicLanguage::English,
+                "test-id".to_string(),
+            )
+            .expect("lock-preserving password reset must persist new password and return lock");
+        assert_eq!(
+            locked_res,
+            Some(human_money_core::models::seal::SealLockReason::ForkDetected)
+        );
+        assert!(
+            !locked_service.is_wallet_unlocked(),
+            "fork-locked profile must NOT remain unlocked in memory"
+        );
+
+        let seal_after = storage_before
+            .load_seal(&human_money_core::storage::AuthMethod::Password(
+                "new_password_locked",
+            ))
+            .unwrap()
+            .expect("seal must be readable with new password");
+        assert_eq!(
+            seal_after.lock_reason,
+            Some(human_money_core::models::seal::SealLockReason::ForkDetected),
+            "SealLockReason::ForkDetected must remain latched after password reset"
+        );
+        assert_eq!(
+            seal_after.seal.payload.epoch, seal_before.seal.payload.epoch,
+            "seal epoch must NOT advance when lock_reason is preserved"
+        );
+
+        let login_old_err = locked_service
+            .login(
+                &locked_profile.folder_name,
+                PASSWORD,
+                false,
+                "test-id".to_string(),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                login_old_err,
+                human_money_core::Error::Crypto(_)
+                    | human_money_core::Error::SymmetricEncryption(_)
+                    | human_money_core::Error::Storage(_)
+            ),
+            "old password must no longer decrypt profile; got {login_old_err:?}"
+        );
+
+        let login_new_err = locked_service
+            .login(
+                &locked_profile.folder_name,
+                "new_password_locked",
+                false,
+                "test-id".to_string(),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                login_new_err,
+                human_money_core::Error::WalletLockedDueToFork
+            ),
+            "login with new password must fail with WalletLockedDueToFork; got {login_new_err:?}"
         );
     }
 
@@ -404,7 +574,7 @@ mod tests {
             generate_signed_standard_toml("voucher_standards/freetaler_v1/standard.toml");
         let mut standard_definitions = HashMap::new();
         standard_definitions.insert(
-            "a1b2c3d4-e5f6-4789-8012-3456789abcde".to_string(),
+            "b8f3c6a2-4d91-4f7a-9b2e-1c5d8a3f6e90".to_string(),
             signed_standard,
         );
 
@@ -423,7 +593,7 @@ mod tests {
             generate_signed_standard_toml("voucher_standards/freetaler_v1/standard.toml");
         let mut standard_definitions = HashMap::new();
         standard_definitions.insert(
-            "a1b2c3d4-e5f6-4789-8012-3456789abcde".to_string(),
+            "b8f3c6a2-4d91-4f7a-9b2e-1c5d8a3f6e90".to_string(),
             signed_standard,
         );
 
@@ -433,7 +603,10 @@ mod tests {
             None,
             Some(WRONG_PASSWORD),
         );
-        assert!(matches!(auth_err, Err(Error::Storage(StorageError::AuthenticationFailed))));
+        assert!(matches!(
+            auth_err,
+            Err(Error::Storage(StorageError::AuthenticationFailed))
+        ));
     }
 
     /// --- 5.3 Mode B: "Remember password" (Argument `None` + Active Session) ---
@@ -450,11 +623,12 @@ mod tests {
             generate_signed_standard_toml("voucher_standards/freetaler_v1/standard.toml");
         let mut standard_definitions = HashMap::new();
         standard_definitions.insert(
-            "a1b2c3d4-e5f6-4789-8012-3456789abcde".to_string(),
+            "b8f3c6a2-4d91-4f7a-9b2e-1c5d8a3f6e90".to_string(),
             signed_standard,
         );
 
-        let transfer_err = service.create_transfer_bundle(request, &standard_definitions, None, None);
+        let transfer_err =
+            service.create_transfer_bundle(request, &standard_definitions, None, None);
         assert!(matches!(
             transfer_err,
             Err(Error::App(AppError::SessionNotActive { ref reason }))
@@ -474,7 +648,7 @@ mod tests {
             generate_signed_standard_toml("voucher_standards/freetaler_v1/standard.toml");
         let mut standard_definitions = HashMap::new();
         standard_definitions.insert(
-            "a1b2c3d4-e5f6-4789-8012-3456789abcde".to_string(),
+            "b8f3c6a2-4d91-4f7a-9b2e-1c5d8a3f6e90".to_string(),
             signed_standard,
         );
 
@@ -493,11 +667,12 @@ mod tests {
             generate_signed_standard_toml("voucher_standards/freetaler_v1/standard.toml");
         let mut standard_definitions = HashMap::new();
         standard_definitions.insert(
-            "a1b2c3d4-e5f6-4789-8012-3456789abcde".to_string(),
+            "b8f3c6a2-4d91-4f7a-9b2e-1c5d8a3f6e90".to_string(),
             signed_standard,
         );
 
-        let expired_err = service.create_transfer_bundle(request, &standard_definitions, None, None);
+        let expired_err =
+            service.create_transfer_bundle(request, &standard_definitions, None, None);
         assert!(matches!(
             expired_err,
             Err(Error::App(AppError::SessionExpired { ref reason }))
@@ -518,13 +693,13 @@ mod tests {
             generate_signed_standard_toml("voucher_standards/freetaler_v1/standard.toml");
         let mut standard_definitions = HashMap::new();
         standard_definitions.insert(
-            "a1b2c3d4-e5f6-4789-8012-3456789abcde".to_string(),
+            "b8f3c6a2-4d91-4f7a-9b2e-1c5d8a3f6e90".to_string(),
             signed_standard,
         );
 
         let bundle_res = service.create_transfer_bundle(request, &standard_definitions, None, None);
         assert!(
-            matches!(bundle_res, Ok(_)),
+            bundle_res.is_ok(),
             "Session must allow transfer after refresh_session_activity: {:?}",
             bundle_res.err()
         );
@@ -552,7 +727,7 @@ mod tests {
         ));
 
         // 3. Subsequent access without password fails with SessionNotActive (cache cleared)
-        let load_err = service.load_encrypted_data("test_data", None);
+        let load_err = service.load_blob(human_money_core::StorageTier::Sealed, "test_data", None);
         assert!(matches!(
             load_err,
             Err(Error::SessionNotActive(ref msg)) if msg.contains("Password required")
@@ -565,12 +740,17 @@ mod tests {
 
         service.unlock_session(PASSWORD, 60).unwrap();
         service
-            .save_encrypted_data("pre_logout", b"data", None)
+            .save_blob(
+                human_money_core::StorageTier::Sealed,
+                "pre_logout",
+                b"data",
+                None,
+            )
             .expect("Session should work");
 
         service.logout();
 
-        let load_err = service.load_encrypted_data("pre_logout", None);
+        let load_err = service.load_blob(human_money_core::StorageTier::Sealed, "pre_logout", None);
         assert!(matches!(load_err, Err(Error::WalletLocked)));
     }
 
@@ -580,15 +760,22 @@ mod tests {
         let (mut service, _profile) =
             test_utils::setup_service_with_profile(dir.path(), &ACTORS.test_user, "Test", PASSWORD);
         service.unlock_session(PASSWORD, 3).unwrap();
-        service.save_encrypted_data("test1", b"data", None).unwrap();
+        service
+            .save_blob(
+                human_money_core::StorageTier::Sealed,
+                "test1",
+                b"data",
+                None,
+            )
+            .unwrap();
         let loaded = service
-            .load_encrypted_data("test1", None)
+            .load_blob(human_money_core::StorageTier::Sealed, "test1", None)
             .expect("Active session must allow load after save");
         assert_eq!(loaded, b"data");
 
         service.expire_session_cache_for_test();
         assert!(matches!(
-            service.load_encrypted_data("test1", None),
+            service.load_blob(human_money_core::StorageTier::Sealed, "test1", None),
             Err(Error::SessionExpired(ref msg)) if msg.contains("Session timed out.")
         ));
     }
@@ -604,7 +791,7 @@ mod tests {
             generate_signed_standard_toml("voucher_standards/freetaler_v1/standard.toml");
         let mut standard_definitions = HashMap::new();
         standard_definitions.insert(
-            "a1b2c3d4-e5f6-4789-8012-3456789abcde".to_string(),
+            "b8f3c6a2-4d91-4f7a-9b2e-1c5d8a3f6e90".to_string(),
             signed_standard,
         );
 
@@ -630,7 +817,7 @@ mod tests {
             generate_signed_standard_toml("voucher_standards/freetaler_v1/standard.toml");
         let mut standard_definitions = HashMap::new();
         standard_definitions.insert(
-            "a1b2c3d4-e5f6-4789-8012-3456789abcde".to_string(),
+            "b8f3c6a2-4d91-4f7a-9b2e-1c5d8a3f6e90".to_string(),
             signed_standard,
         );
 
@@ -652,7 +839,7 @@ mod tests {
             generate_signed_standard_toml("voucher_standards/freetaler_v1/standard.toml");
         let mut standard_definitions = HashMap::new();
         standard_definitions.insert(
-            "a1b2c3d4-e5f6-4789-8012-3456789abcde".to_string(),
+            "b8f3c6a2-4d91-4f7a-9b2e-1c5d8a3f6e90".to_string(),
             signed_standard,
         );
 

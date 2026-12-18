@@ -27,7 +27,7 @@ use human_money_core::services::mnemonic::MnemonicLanguage;
 use human_money_core::services::trap_manager::{fingerprints_conflict, generate_sst_trap};
 use human_money_core::services::utils::{parse_timestamp_ms, to_canonical_json};
 use human_money_core::test_utils::{
-    ACTORS, FREETALER_STANDARD, add_voucher_to_wallet, create_voucher_for_manipulation,
+    ACTORS, REGULAR_TEST_STANDARD, add_voucher_to_wallet, create_voucher_for_manipulation,
     disclose_proof_receipt, setup_in_memory_wallet, setup_service_with_profile,
     sign_proof_fingerprints,
 };
@@ -276,8 +276,8 @@ fn s01_f2_init_fingerprint_cannot_forge_double_spend_proof_or_alias_voucher_id()
             },
             ..Default::default()
         },
-        &FREETALER_STANDARD.0,
-        &FREETALER_STANDARD.1,
+        &REGULAR_TEST_STANDARD.0,
+        &REGULAR_TEST_STANDARD.1,
         &creator.signing_key,
     );
 
@@ -457,8 +457,8 @@ fn s01_f4_import_proof_equal_timestamp_tie_breaker_is_order_independent() {
             },
             ..Default::default()
         },
-        &FREETALER_STANDARD.0,
-        &FREETALER_STANDARD.1,
+        &REGULAR_TEST_STANDARD.0,
+        &REGULAR_TEST_STANDARD.1,
         &alice.signing_key,
     );
     let vid = extract_layer2_voucher_id(&base_voucher).unwrap();
@@ -560,8 +560,8 @@ fn s01_f4_import_proof_does_not_quarantine_when_all_candidates_disqualified() {
             },
             ..Default::default()
         },
-        &FREETALER_STANDARD.0,
-        &FREETALER_STANDARD.1,
+        &REGULAR_TEST_STANDARD.0,
+        &REGULAR_TEST_STANDARD.1,
         &alice.signing_key,
     );
     voucher.creation_date = "2030-01-01T00:00:00Z".into();
@@ -740,8 +740,8 @@ fn s01_f5_quarantine_pairs_propagate_junk_shard_and_fresh_nonce_conflicts() {
             },
             ..Default::default()
         },
-        &FREETALER_STANDARD.0,
-        &FREETALER_STANDARD.1,
+        &REGULAR_TEST_STANDARD.0,
+        &REGULAR_TEST_STANDARD.1,
         &ACTORS.bob.signing_key,
     );
 
@@ -828,8 +828,8 @@ fn s01_f5_quarantine_pairs_reject_foreign_ephemeral_key_poisoning_local_ds_tag()
             },
             ..Default::default()
         },
-        &FREETALER_STANDARD.0,
-        &FREETALER_STANDARD.1,
+        &REGULAR_TEST_STANDARD.0,
+        &REGULAR_TEST_STANDARD.1,
         &ACTORS.bob.signing_key,
     );
 
@@ -909,8 +909,8 @@ fn s01_f5_same_id_trap_equivocation_preserved_across_rebuild_and_dedup() {
             },
             ..Default::default()
         },
-        &FREETALER_STANDARD.0,
-        &FREETALER_STANDARD.1,
+        &REGULAR_TEST_STANDARD.0,
+        &REGULAR_TEST_STANDARD.1,
         &ACTORS.bob.signing_key,
     );
 
@@ -1056,7 +1056,7 @@ fn s01_f6_expired_foreign_fingerprint_must_not_wipe_non_expired_own_or_local_his
 fn s01_f7_rebuild_derived_stores_populates_own_history_local_history_and_purges_forged_foreign() {
     let alice = &ACTORS.alice.identity;
     let mut wallet = setup_in_memory_wallet(alice);
-    add_voucher_to_wallet(&mut wallet, alice, "100", &FREETALER_STANDARD.0, true).unwrap();
+    add_voucher_to_wallet(&mut wallet, alice, "100", &REGULAR_TEST_STANDARD.0, true).unwrap();
 
     wallet.known_fingerprints.foreign_fingerprints.insert(
         "forged_foreign_tag".into(),
@@ -1113,7 +1113,7 @@ fn s01_f7_scan_and_rebuild_fingerprints_preserves_archived_own_history_and_dedup
     let alice = &ACTORS.alice.identity;
     let mut wallet = setup_in_memory_wallet(alice);
     let lid =
-        add_voucher_to_wallet(&mut wallet, alice, "100", &FREETALER_STANDARD.0, true).unwrap();
+        add_voucher_to_wallet(&mut wallet, alice, "100", &REGULAR_TEST_STANDARD.0, true).unwrap();
     let v = wallet.voucher_store.vouchers[&lid].voucher.clone();
     let active_fp = create_fingerprint_for_transaction(&v.transactions[0], &v).unwrap();
     let active_tag = active_fp.ds_tag.clone();
@@ -1929,4 +1929,83 @@ fn s01_q1_invariant_6_immune_atomic_endorsement_merging_and_app_service_full_acc
     let summary = app.list_conflicts().unwrap();
     assert_eq!(summary[0].endorsement_count, 1);
     assert!(summary[0].local_override);
+}
+
+#[test]
+fn s01_r2_double_victim_keeps_active_survivor_spendable_and_blocks_quarantined_branch() {
+    let offender = &ACTORS.hacker.identity;
+    let victim = &ACTORS.victim.identity;
+    let mut wallet = setup_in_memory_wallet(&ACTORS.alice.identity);
+
+    let proof = build_verified_sst_proof(211, offender, victim);
+    let tx_a = proof.conflicting_transactions[0].clone();
+    let tx_b = proof.conflicting_transactions[1].clone();
+
+    let mut active_voucher = Voucher::default();
+    active_voucher.voucher_id = "double-victim-voucher-1".into();
+    active_voucher.transactions.push(tx_a.clone());
+
+    let mut quarantined_voucher = Voucher::default();
+    quarantined_voucher.voucher_id = "double-victim-voucher-1".into();
+    quarantined_voucher.transactions.push(tx_b.clone());
+
+    wallet.voucher_store.vouchers.insert(
+        "lid-active".into(),
+        VoucherInstance {
+            voucher: active_voucher.clone(),
+            status: VoucherStatus::Active,
+            local_instance_id: "lid-active".into(),
+        },
+    );
+    wallet.voucher_store.vouchers.insert(
+        "lid-quarantined".into(),
+        VoucherInstance {
+            voucher: quarantined_voucher.clone(),
+            status: VoucherStatus::Quarantined {
+                reason: "Double-spend fork duplicate".into(),
+            },
+            local_instance_id: "lid-quarantined".into(),
+        },
+    );
+
+    wallet
+        .import_proof(proof.clone())
+        .expect("Importing SST proof for double-victim wallet must succeed");
+
+    let stored = wallet
+        .proof_store
+        .proofs
+        .get(&proof.proof_id)
+        .expect("Imported proof must be stored");
+    assert_eq!(
+        stored.conflict_role,
+        ConflictRole::Victim,
+        "Wallet holding both Active survivor and Quarantined duplicate must be classified as Victim, not Witness"
+    );
+
+    wallet
+        .assert_no_upstream_conflict(&active_voucher)
+        .expect("Earliest-Wins Active survivor must remain spendable for double-victim");
+
+    let q_err = wallet.assert_no_upstream_conflict(&quarantined_voucher);
+    assert!(
+        matches!(q_err, Err(human_money_core::error::VoucherCoreError::VoucherInQuarantine)),
+        "Quarantined branch must remain blocked, got {q_err:?}"
+    );
+
+    // An unrelated branch sharing only ds_tag (not on the Active Earliest-Wins t_id) must remain blocked.
+    let mut foreign_sibling = Voucher::default();
+    foreign_sibling.voucher_id = "double-victim-voucher-1".into();
+    foreign_sibling.transactions.push(Transaction {
+        t_id: "tx-unrecorded-third-fork".into(),
+        prev_hash: proof.fork_point_prev_hash.clone(),
+        t_type: "transfer".into(),
+        trap_data: tx_a.trap_data.clone(),
+        ..Default::default()
+    });
+    let sib_err = wallet.assert_no_upstream_conflict(&foreign_sibling);
+    assert!(
+        matches!(sib_err, Err(human_money_core::error::VoucherCoreError::VoucherInQuarantine)),
+        "Unrecognized fork branch sharing ds_tag must remain blocked, got {sib_err:?}"
+    );
 }

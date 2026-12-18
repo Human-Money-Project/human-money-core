@@ -218,19 +218,21 @@ fn audit_attacker() -> UserIdentity {
 fn standard_body(uuid: &str, name: &str) -> String {
     format!(
         r#"
+schema_version = 1
+
 [immutable.identity]
 uuid = "{uuid}"
 name = "{name}"
-abbreviation = "W4T"
 
 [immutable.blueprint]
 unit = "AuditUnit"
-primary_redemption_type = "goods_or_services"
+abbreviation = "W4T"
 collateral_type = "personal_guarantee"
 
 [immutable.features]
 allow_partial_transfers = true
 balances_are_summable = true
+test_only = false
 amount_decimal_places = 2
 privacy_mode = "public"
 allowed_t_types = ["init", "transfer"]
@@ -243,8 +245,14 @@ allowed_signature_roles = ["issuer"]
 
 [immutable.custom_rules]
 
+[mutable]
+revision = 1
+
 [mutable.metadata]
 issuer_name = "Legit Community Issuer"
+
+[mutable.i18n.en]
+description = "Wave 4 security audit probe standard"
 "#
     )
 }

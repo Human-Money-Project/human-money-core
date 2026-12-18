@@ -4,11 +4,11 @@
 //! Tests the behavior of vouchers in various states,
 //! especially restrictions for Quarantine.
 
+use human_money_core::error::ValidationError;
 use human_money_core::models::secure_container::{ContainerConfig, PrivacyMode};
 use human_money_core::test_utils::{
     ACTORS, MINUTO_STANDARD, add_voucher_to_wallet, setup_in_memory_wallet,
 };
-use human_money_core::error::ValidationError;
 use human_money_core::{VoucherCoreError, VoucherStatus};
 
 #[test]
@@ -164,7 +164,10 @@ fn test_detached_signature_reception_in_process_bundle() {
             guarantor1,
             &voucher,
             sig1_data,
-            true,
+            Some(human_money_core::models::profile::PublicProfile {
+                gender: Some("1".to_string()),
+                ..Default::default()
+            }),
             ContainerConfig::TargetDid(alice.user_id.clone(), PrivacyMode::TrialDecryption),
         )
         .unwrap();
@@ -200,7 +203,10 @@ fn test_detached_signature_reception_in_process_bundle() {
             guarantor2,
             &voucher_with_g1,
             sig2_data,
-            true,
+            Some(human_money_core::models::profile::PublicProfile {
+                gender: Some("2".to_string()),
+                ..Default::default()
+            }),
             ContainerConfig::TargetDid(alice.user_id.clone(), PrivacyMode::TrialDecryption),
         )
         .unwrap();

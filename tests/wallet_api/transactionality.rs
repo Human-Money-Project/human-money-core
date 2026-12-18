@@ -25,12 +25,12 @@ use human_money_core::{
     },
     services::crypto,
     test_utils::{
-        ACTORS, FREETALER_STANDARD, create_custom_standard, generate_signed_standard_toml,
+        ACTORS, REGULAR_TEST_STANDARD, create_custom_standard, generate_signed_standard_toml,
     },
 };
 
 fn setup_flexible_freetaler() -> (VoucherStandardDefinition, String) {
-    let (flexible_standard, _) = create_custom_standard(&FREETALER_STANDARD.0, |s| {
+    let (flexible_standard, _) = create_custom_standard(&REGULAR_TEST_STANDARD.0, |s| {
         s.immutable.features.privacy_mode =
             human_money_core::models::voucher_standard_definition::PrivacyMode::Flexible;
     });
@@ -39,8 +39,15 @@ fn setup_flexible_freetaler() -> (VoucherStandardDefinition, String) {
     (flexible_standard, flexible_toml)
 }
 
-fn create_simple_voucher(service: &mut AppService, standard_toml: &str, amount: &str, pw: &str) -> String {
-    let user_id = service.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+fn create_simple_voucher(
+    service: &mut AppService,
+    standard_toml: &str,
+    amount: &str,
+    pw: &str,
+) -> String {
+    let user_id = service
+        .with_wallet(|w| w.get_user_id().to_string())
+        .unwrap();
     service
         .create_new_voucher(
             standard_toml,
@@ -73,7 +80,11 @@ fn relogin_clean(service: &mut AppService, password: &str) {
         .unwrap();
 }
 
-fn build_request(recipient_id: &str, local_id: &str, amount: &str) -> human_money_core::wallet::MultiTransferRequest {
+fn build_request(
+    recipient_id: &str,
+    local_id: &str,
+    amount: &str,
+) -> human_money_core::wallet::MultiTransferRequest {
     human_money_core::wallet::MultiTransferRequest {
         recipient_id: recipient_id.to_string(),
         sources: vec![human_money_core::wallet::SourceTransfer {
@@ -108,14 +119,20 @@ fn create_detached_sig_for_voucher(
     let (_, signer_identity_ref) = service_signer.get_unlocked_mut_for_test();
     let signer_identity = signer_identity_ref.to_owned();
     let request_container: SecureContainer = serde_json::from_slice(&bundle_req).unwrap();
-    let payload = request_container.open(Some(&signer_identity), None).unwrap();
+    let payload = request_container
+        .open(Some(&signer_identity), None)
+        .unwrap();
     let req_bundle: human_money_core::SigningRequestBundle =
         serde_json::from_slice(&payload).unwrap();
+    let signer_details = service_signer
+        .with_wallet(|w| w.profile.to_public_profile_with_id(false))
+        .unwrap();
     service_signer
         .create_detached_signature_response_bundle(
             &req_bundle.voucher,
             "guarantor",
-            true,
+            None,
+            Some(signer_details),
             ContainerConfig::TargetDid(id_creator.to_string(), PrivacyMode::TrialDecryption),
             Some(signer_pw),
         )
@@ -169,7 +186,9 @@ fn test_transfer_bundle_is_transactional_on_save_failure() {
     let recipient = &ACTORS.recipient1;
     let (service_recipient, _) =
         test_utils::setup_service_with_profile(dir.path(), recipient, "Recipient", "pwd");
-    let rcpt_id = service_recipient.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+    let rcpt_id = service_recipient
+        .with_wallet(|w| w.get_user_id().to_string())
+        .unwrap();
 
     let mut standards_toml = HashMap::new();
     standards_toml.insert(flex_standard.immutable.identity.uuid.to_owned(), flex_toml);
@@ -188,7 +207,10 @@ fn test_transfer_bundle_is_transactional_on_save_failure() {
         Error::Storage(StorageError::AuthenticationFailed) => fail_err.to_string(),
         other => panic!("Expected StorageError::AuthenticationFailed, got: {other:?}"),
     };
-    assert!(fail_msg.contains("Authentication failed"), "Unexpected auth msg: {fail_msg}");
+    assert!(
+        fail_msg.contains("Authentication failed"),
+        "Unexpected auth msg: {fail_msg}"
+    );
     assert!(!fail_msg.is_empty());
 
     // Rejecting a wrong step-up password pre-flight leaves both the live wallet and disk untouched.
@@ -238,7 +260,11 @@ fn test_transfer_bundle_is_transactional_on_save_failure() {
     assert_eq!(summaries_comp_after.len(), 1);
     assert_eq!(summaries_comp_after[0].current_amount, "100.00");
     assert!(matches!(
-        service.load_encrypted_data("outgoing_bundles", Some(correct_password)),
+        service.load_blob(
+            human_money_core::StorageTier::Sealed,
+            "outgoing_bundles",
+            Some(correct_password),
+        ),
         Err(Error::Storage(StorageError::NotFound))
     ));
 }
@@ -263,9 +289,12 @@ fn test_receive_bundle_is_transactional_on_save_failure() {
     );
 
     let (flex_standard, flex_toml) = setup_flexible_freetaler();
-    let rcpt_id = service_recipient.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+    let rcpt_id = service_recipient
+        .with_wallet(|w| w.get_user_id().to_string())
+        .unwrap();
     let voucher_id = create_simple_voucher(&mut service_sender, &flex_toml, "100", "pwd");
-    let standards_map = HashMap::from([(flex_standard.immutable.identity.uuid.to_owned(), flex_toml)]);
+    let standards_map =
+        HashMap::from([(flex_standard.immutable.identity.uuid.to_owned(), flex_toml)]);
     let send_req = build_request(&rcpt_id, &voucher_id, "100");
     let bundle = service_sender
         .create_transfer_bundle(send_req, &standards_map, None, Some("pwd"))
@@ -286,7 +315,10 @@ fn test_receive_bundle_is_transactional_on_save_failure() {
         Error::Storage(StorageError::AuthenticationFailed) => receive_err.to_string(),
         other => panic!("Expected StorageError::AuthenticationFailed, got: {other:?}"),
     };
-    assert!(receive_msg.contains("Authentication failed"), "Unexpected msg: {receive_msg}");
+    assert!(
+        receive_msg.contains("Authentication failed"),
+        "Unexpected msg: {receive_msg}"
+    );
     assert!(!receive_msg.is_empty());
 
     // H9: Pre-mutation auth failure preserves live unlocked wallet and leaves both RAM & disk untouched.
@@ -325,9 +357,8 @@ fn test_attach_signature_is_transactional_on_save_failure() {
         .with_wallet(|w| w.get_user_id().to_string())
         .unwrap();
 
-    let freetaler_toml =
-        generate_signed_standard_toml("voucher_standards/freetaler_v1/standard.toml");
-    let (freetaler_standard, _) = (&FREETALER_STANDARD.0, &FREETALER_STANDARD.1);
+    let freetaler_toml = human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML.clone();
+    let (freetaler_standard, _) = (&REGULAR_TEST_STANDARD.0, &REGULAR_TEST_STANDARD.1);
     let mut standards_map = HashMap::new();
     standards_map.insert(
         freetaler_standard.immutable.identity.uuid.clone(),
@@ -425,7 +456,10 @@ fn test_attach_signature_is_transactional_on_save_failure() {
 
     // 3. ASSERT: Operation fails, state remains unchanged.
     assert!(
-        matches!(attach_err, Error::Storage(StorageError::AuthenticationFailed)),
+        matches!(
+            attach_err,
+            Error::Storage(StorageError::AuthenticationFailed)
+        ),
         "Expected StorageError::AuthenticationFailed on wrong password, got: {attach_err:?}"
     );
 
@@ -487,10 +521,9 @@ fn test_import_endorsement_is_transactional_on_save_failure() {
             },
         );
     }
-    // FIX: `wallet.save` is not directly usable. Perform another `AppService` action
-    // to save the state (including the manually added proof). (Mode A)
+    // Flush the manually mutated in-memory wallet (`proof_store`) via a FullWallet seal update.
     service_reporter
-        .save_encrypted_data("dummy", b"data", Some(correct_password))
+        .update_seal_after_state_change(Some(correct_password))
         .unwrap();
 
     let conflicts_before = service_reporter.list_conflicts().unwrap();
@@ -523,7 +556,10 @@ fn test_import_endorsement_is_transactional_on_save_failure() {
 
     // 3. ASSERT: Operation fails, conflict remains untouched.
     assert!(
-        matches!(import_err, Error::Storage(StorageError::AuthenticationFailed)),
+        matches!(
+            import_err,
+            Error::Storage(StorageError::AuthenticationFailed)
+        ),
         "Expected StorageError::AuthenticationFailed on wrong password, got: {import_err:?}"
     );
 
@@ -581,7 +617,7 @@ fn build_signed_conflict_bundles_for_david(
     let make_conflict_bundle = || {
         let (voucher_spent, _) = human_money_core::models::voucher::Transaction::create(
             &voucher_v1,
-            &FREETALER_STANDARD.0,
+            &REGULAR_TEST_STANDARD.0,
             &id_alice,
             &identity_alice.signing_key,
             &alice_holder_key,
@@ -614,11 +650,10 @@ fn test_receive_bundle_is_transactional_on_conflict_and_save_failure() {
         .with_wallet(|w| w.get_user_id().to_string())
         .unwrap();
 
-    let freetaler_toml =
-        generate_signed_standard_toml("voucher_standards/freetaler_v1/standard.toml");
+    let freetaler_toml = human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML.clone();
     let mut standards_map = HashMap::new();
     standards_map.insert(
-        FREETALER_STANDARD.0.immutable.identity.uuid.clone(),
+        REGULAR_TEST_STANDARD.0.immutable.identity.uuid.clone(),
         freetaler_toml.clone(),
     );
 
@@ -713,22 +748,24 @@ fn test_balances_are_summable_behavior() {
         .unwrap();
 
     // 1. Create summable standard (balances_are_summable = true)
-    let (summable_standard, _) = create_custom_standard(&FREETALER_STANDARD.0, |s| {
+    let (summable_standard, _) = create_custom_standard(&REGULAR_TEST_STANDARD.0, |s| {
         s.immutable.identity.uuid = "SUMMABLE-V1".to_string();
         s.immutable.identity.name = "Summable Standard".to_string();
-        s.immutable.identity.abbreviation = "EUR".to_string();
+        s.immutable.blueprint.abbreviation = Some("EUR".to_string());
         s.immutable.blueprint.unit = "EUR".to_string();
         s.immutable.features.balances_are_summable = true;
+        s.immutable.features.test_only = false;
     });
     let summable_toml = toml::to_string(&summable_standard).unwrap();
 
     // 2. Create non-summable standard (balances_are_summable = false)
-    let (non_summable_standard, _) = create_custom_standard(&FREETALER_STANDARD.0, |s| {
+    let (non_summable_standard, _) = create_custom_standard(&REGULAR_TEST_STANDARD.0, |s| {
         s.immutable.identity.uuid = "NON-SUMMABLE-V1".to_string();
         s.immutable.identity.name = "Non-Summable Standard".to_string();
-        s.immutable.identity.abbreviation = "ITEM".to_string();
+        s.immutable.blueprint.abbreviation = Some("ITEM".to_string());
         s.immutable.blueprint.unit = "ITEM".to_string();
         s.immutable.features.balances_are_summable = false;
+        s.immutable.features.test_only = false;
     });
     let non_summable_toml = toml::to_string(&non_summable_standard).unwrap();
 
@@ -859,10 +896,9 @@ fn test_process_and_attach_signature_selects_exact_standard_and_rolls_back_misma
         test_utils::setup_service_with_profile(dir_g1.path(), &ACTORS.guarantor1, "G1", "pwd");
 
     let minuto_toml = generate_signed_standard_toml("voucher_standards/minuto_v1/standard.toml");
-    let freetaler_toml =
-        generate_signed_standard_toml("voucher_standards/freetaler_v1/standard.toml");
+    let freetaler_toml = human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML.clone();
     let minuto_uuid = MINUTO_STANDARD.0.immutable.identity.uuid.clone();
-    let freetaler_uuid = FREETALER_STANDARD.0.immutable.identity.uuid.clone();
+    let freetaler_uuid = REGULAR_TEST_STANDARD.0.immutable.identity.uuid.clone();
 
     service_creator
         .create_new_voucher(
@@ -899,11 +935,15 @@ fn test_process_and_attach_signature_selects_exact_standard_and_rolls_back_misma
         VoucherStatus::Incomplete { .. }
     ));
 
+    let g1_details = service_g1
+        .with_wallet(|w| w.profile.to_public_profile_with_id(false))
+        .unwrap();
     let sig_bytes = service_g1
         .create_detached_signature_response_bundle(
             &voucher,
             "guarantor",
-            true,
+            None,
+            Some(g1_details),
             ContainerConfig::TargetDid(creator_id, PrivacyMode::TrialDecryption),
             Some("pwd"),
         )

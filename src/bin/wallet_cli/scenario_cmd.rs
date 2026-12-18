@@ -428,12 +428,13 @@ fn execute_step(
                 nominal_value: ValueDefinition {
                     unit: verified_standard.immutable.blueprint.unit.clone(),
                     amount,
-                    abbreviation: Some(verified_standard.immutable.identity.abbreviation.clone()),
+                    abbreviation: Some(verified_standard.display_abbreviation().to_string()),
                     description,
                 },
                 collateral: None,
                 creator_profile,
                 layer2_anchor: None,
+                required_signatures: std::collections::BTreeMap::new(),
             };
 
             let created = actor.app.create_new_voucher(
@@ -534,10 +535,14 @@ fn execute_step(
                 let resp_config =
                     ContainerConfig::TargetDid(creator_user_id, PrivacyMode::TrialDecryption);
 
+                let signer_details = signer_actor
+                    .app
+                    .with_wallet(|w| w.profile.to_public_profile_with_id(false))?;
                 signer_actor.app.create_detached_signature_response_bundle(
                     &voucher_to_sign,
                     endorsement_role,
-                    true,
+                    None,
+                    Some(signer_details),
                     resp_config,
                     Some(&signer_actor.password),
                 )?

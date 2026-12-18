@@ -18,14 +18,12 @@ use human_money_core::models::secure_container::{
 };
 use human_money_core::models::voucher::{NewVoucherData, ValueDefinition};
 use human_money_core::services::utils::to_canonical_json;
-use human_money_core::test_utils::{
-    ACTORS, generate_signed_standard_toml, setup_service_with_profile,
-};
+use human_money_core::test_utils::{ACTORS, setup_service_with_profile};
 use human_money_core::{MAX_ANCHOR_DELEGATIONS_JSON_BYTES, SigningRequestBundle, Wallet};
 use tempfile::TempDir;
 
 fn freetaler_toml() -> String {
-    generate_signed_standard_toml("voucher_standards/freetaler_v1/standard.toml")
+    human_money_core::test_utils::REGULAR_TEST_STANDARD_TOML.clone()
 }
 
 fn make_manifest(seed_base: u8, url_tag: &str) -> (AnchorManifest, [u8; 32], String) {
@@ -92,6 +90,7 @@ fn create_test_voucher(
                 },
                 collateral: None,
                 layer2_anchor,
+                required_signatures: std::collections::BTreeMap::new(),
             },
             Some(pw),
         )
@@ -285,8 +284,8 @@ fn s06_f10_n0_voucher_rejects_anchor_metadata_on_create_and_open() {
         PayloadType::VoucherForSigning,
     )
     .unwrap();
-    let err_n0_manifest_open =
-        bob.open_voucher_signing_request(&serde_json::to_vec(&bad_manifest_container).unwrap(), None);
+    let err_n0_manifest_open = bob
+        .open_voucher_signing_request(&serde_json::to_vec(&bad_manifest_container).unwrap(), None);
     assert!(
         matches!(
             err_n0_manifest_open,
@@ -357,8 +356,9 @@ fn s06_f10_fail_closed_on_tampering_and_manifest_mismatch() {
     assert!(
         matches!(
             err_tamper,
-            Err(Error::Validation(ValidationError::InvalidContainerSignature))
-                | Err(Error::SymmetricEncryption(_))
+            Err(Error::Validation(
+                ValidationError::InvalidContainerSignature
+            )) | Err(Error::SymmetricEncryption(_))
         ),
         "Tampered ciphertext must fail AEAD/integrity verification, got: {err_tamper:?}"
     );
@@ -377,8 +377,8 @@ fn s06_f10_fail_closed_on_tampering_and_manifest_mismatch() {
         PayloadType::VoucherForSigning,
     )
     .unwrap();
-    let err_mismatch_open = bob
-        .open_voucher_signing_request(&serde_json::to_vec(&mismatched_container).unwrap(), None);
+    let err_mismatch_open =
+        bob.open_voucher_signing_request(&serde_json::to_vec(&mismatched_container).unwrap(), None);
     assert!(
         matches!(
             err_mismatch_open,
@@ -506,7 +506,7 @@ fn s06_f10_fail_closed_on_oversize_legacy_and_outer_keys() {
         "Legacy bare Voucher payload inside VoucherForSigning must fail closed with Json error, got: {err_legacy_open:?}"
     );
 
-    // 5. Bogus outer JSON keys appended to SecureContainer have ZERO effect
+    // 5. Bogus outer JSON keys appended to SecureContainer fail closed under strict v1 schema
     let mut with_outer: serde_json::Value = serde_json::from_slice(&valid_bytes).unwrap();
     with_outer.as_object_mut().unwrap().insert(
         "anchor_manifest_json".to_string(),
@@ -516,12 +516,11 @@ fn s06_f10_fail_closed_on_oversize_legacy_and_outer_keys() {
         "anchor_delegations_json".to_string(),
         serde_json::Value::String("[{\"evil\":true}]".to_string()),
     );
-    let opened = bob
+    let err_outer = bob
         .open_voucher_signing_request(&serde_json::to_vec(&with_outer).unwrap(), None)
-        .unwrap();
-    assert_eq!(opened.anchor_manifest.as_ref(), Some(&manifest_a));
-    assert_eq!(
-        opened.anchor_delegations_json.as_deref(),
-        Some("[{\"lock_pub\":\"cc\"}]")
+        .expect_err("Bogus outer JSON keys on SecureContainer must fail closed");
+    assert!(
+        matches!(err_outer, Error::Json(ref msg) if msg.contains("unknown field")),
+        "Expected Json unknown field error, got: {err_outer:?}"
     );
 }

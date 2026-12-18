@@ -102,11 +102,7 @@ impl Wallet {
                         .last_name
                         .clone()
                         .unwrap_or_default(),
-                    creator_coordinates: voucher
-                        .creator_profile
-                        .coordinates
-                        .clone()
-                        .unwrap_or_default(),
+                    creator_geo: voucher.creator_profile.geo.clone(),
                     is_test_voucher: voucher.non_redeemable_test_voucher,
                     display_currency: format_bff_name(
                         voucher
@@ -709,10 +705,11 @@ impl Wallet {
             recipient_id,
             wot_bonuses,
             None,
+            None,
         )
     }
 
-    /// Returns ranked list sorted descending enforcing optional per-standard rules.
+    /// Returns ranked list sorted descending enforcing optional per-standard rules and recipient geo.
     #[allow(clippy::too_many_arguments)]
     pub fn rank_vouchers_with_rules(
         &self,
@@ -725,6 +722,7 @@ impl Wallet {
         standard_rules: Option<
             &HashMap<String, crate::wallet::coin_selection::StandardSelectionRules>,
         >,
+        recipient_geo: Option<&[String]>,
     ) -> Result<Vec<crate::wallet::coin_selection::RankedVoucher>, VoucherCoreError> {
         let target = Decimal::from_str(target_amount).map_err(|e| {
             crate::error::VoucherCoreError::Wallet(crate::error::WalletError::InvalidAmount {
@@ -740,6 +738,7 @@ impl Wallet {
             recipient_id,
             wot_bonuses,
             standard_rules,
+            recipient_geo,
         );
         Ok(ranked)
     }
@@ -790,10 +789,11 @@ impl Wallet {
             recipient_id,
             wot_bonuses,
             None,
+            None,
         )
     }
 
-    /// Prepares a gravitational transfer plan enforcing optional per-standard rules.
+    /// Prepares a gravitational transfer plan enforcing optional per-standard rules and recipient geo.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_transfer_with_rules(
         &self,
@@ -806,6 +806,7 @@ impl Wallet {
         standard_rules: Option<
             &HashMap<String, crate::wallet::coin_selection::StandardSelectionRules>,
         >,
+        recipient_geo: Option<&[String]>,
     ) -> Result<crate::wallet::coin_selection::TransferPlan, VoucherCoreError> {
         let target = Decimal::from_str(target_amount).map_err(|e| {
             crate::error::VoucherCoreError::Wallet(crate::error::WalletError::InvalidAmount {
@@ -821,7 +822,624 @@ impl Wallet {
             recipient_id,
             wot_bonuses,
             standard_rules,
+            recipient_geo,
         )?;
         Ok(plan)
     }
+
+    /// Computes a deduplicated, exact-decimal overview of all given and received co-signatures
+    /// grouped strictly by `(standard_uuid, is_test_voucher, role)`.
+    pub fn get_endorsement_overview(
+        &self,
+        now_rfc3339: &str,
+    ) -> Result<super::types::EndorsementOverview, VoucherCoreError> {
+        use super::types::{
+            EndorsementCounterpartySummary, EndorsementDirection, EndorsementGroup,
+            EndorsementOverview, EndorsementStatus, EndorsementVoucherEntry,
+        };
+        use crate::models::signature::SignatureRoleMetadata;
+        use crate::models::voucher::VoucherSignature;
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let now_dt = chrono::DateTime::parse_from_rfc3339(now_rfc3339)
+            .map_err(|e| {
+                VoucherCoreError::Validation(crate::error::ValidationError::InvalidTransaction(
+                    format!("Invalid reference timestamp '{}': {}", now_rfc3339, e),
+                ))
+            })?
+            .with_timezone(&chrono::Utc);
+
+        let own_pk_bytes =
+            crate::services::crypto::ValidatedUserId::parse_exact(&self.profile.user_id)?
+                .public_key()
+                .to_bytes();
+
+        // 1. Group all wallet instances deterministically by `voucher_id`.
+        let mut buckets: BTreeMap<&str, Vec<&crate::wallet::instance::VoucherInstance>> =
+            BTreeMap::new();
+        for inst in self.voucher_store.vouchers.values() {
+            buckets
+                .entry(inst.voucher.voucher_id.as_str())
+                .or_default()
+                .push(inst);
+        }
+
+        struct CounterpartyAccum {
+            did: String,
+            name: Option<String>,
+            given_active: Decimal,
+            given_active_count: u32,
+            received_active: Decimal,
+            received_active_count: u32,
+            given_all: Decimal,
+            given_all_count: u32,
+            received_all: Decimal,
+            received_all_count: u32,
+            draft_count: u32,
+            earliest_active_valid_until: Option<String>,
+            latest_active_valid_until: Option<String>,
+            entries: Vec<EndorsementVoucherEntry>,
+        }
+
+        struct GroupAccum {
+            standard_uuid: String,
+            display_standard_name: String,
+            display_currency: String,
+            is_test_voucher: bool,
+            role: String,
+            given_active: Decimal,
+            given_active_count: u32,
+            received_active: Decimal,
+            received_active_count: u32,
+            given_all: Decimal,
+            given_all_count: u32,
+            received_all: Decimal,
+            received_all_count: u32,
+            draft_count: u32,
+            received_active_voucher_ids: BTreeSet<String>,
+            received_all_voucher_ids: BTreeSet<String>,
+            draft_voucher_ids: BTreeSet<String>,
+            counterparties: BTreeMap<String, CounterpartyAccum>,
+            all_entries: Vec<EndorsementVoucherEntry>,
+        }
+
+        let mut group_accums: BTreeMap<(String, bool, String), GroupAccum> = BTreeMap::new();
+        let mut own_incomplete_drafts_count: u32 = 0;
+
+        for instances in buckets.into_values() {
+            if instances
+                .iter()
+                .all(|i| matches!(i.status, VoucherStatus::Quarantined { .. }))
+            {
+                continue;
+            }
+            let Some(rep) = pick_representative_instance(&instances) else {
+                continue;
+            };
+            let voucher = &rep.voucher;
+            let nominal = Decimal::from_str(&voucher.nominal_value.amount).unwrap_or(Decimal::ZERO);
+            let is_expired = chrono::DateTime::parse_from_rfc3339(&voucher.valid_until)
+                .map(|dt| dt.with_timezone(&chrono::Utc) <= now_dt)
+                .unwrap_or(false);
+
+            // Deduplicate terminal outflow transactions across non-quarantined instances of the same voucher_id.
+            let mut terminal_txs: BTreeMap<&str, Decimal> = BTreeMap::new();
+            for inst in &instances {
+                if matches!(inst.status, VoucherStatus::Quarantined { .. }) {
+                    continue;
+                }
+                for tx in &inst.voucher.transactions {
+                    if tx.t_type == "redeem" || tx.t_type == "claim" {
+                        if let Ok(amt) = Decimal::from_str(&tx.amount) {
+                            terminal_txs.entry(tx.t_id.as_str()).or_insert(amt);
+                        }
+                    }
+                }
+            }
+            let redeemed_sum = terminal_txs
+                .values()
+                .copied()
+                .fold(Decimal::ZERO, |acc, v| acc.saturating_add(v));
+            let is_fully_redeemed = nominal > Decimal::ZERO && redeemed_sum >= nominal;
+
+            let creator_id_opt = voucher.creator_profile.id.as_deref().or_else(|| {
+                voucher
+                    .transactions
+                    .first()
+                    .and_then(|tx| tx.sender_id.as_deref())
+            });
+            let creator_pk = creator_id_opt.and_then(resolve_pubkey_bytes);
+            let is_own_voucher = creator_pk == Some(own_pk_bytes);
+
+            let mut pending_entries: Vec<(String, String, EndorsementVoucherEntry)> = Vec::new();
+
+            if is_own_voucher {
+                let has_circulated_or_active = instances
+                    .iter()
+                    .filter(|inst| !matches!(inst.status, VoucherStatus::Quarantined { .. }))
+                    .any(|inst| {
+                        !matches!(inst.status, VoucherStatus::Incomplete { .. })
+                            || inst.voucher.transactions.len() > 1
+                    });
+                if matches!(rep.status, VoucherStatus::Incomplete { .. })
+                    && !has_circulated_or_active
+                    && !is_expired
+                {
+                    own_incomplete_drafts_count += 1;
+                }
+
+                let entry_status = if is_expired || is_fully_redeemed {
+                    EndorsementStatus::ExpiredOrSettled
+                } else if !has_circulated_or_active {
+                    EndorsementStatus::Draft
+                } else {
+                    EndorsementStatus::Active
+                };
+
+                // Deduplicate non-creator signatures across instances by `(signer_key_hex, role)`.
+                let mut seen_sigs: BTreeSet<(String, String)> = BTreeSet::new();
+                for inst in &instances {
+                    for sig in &inst.voucher.signatures {
+                        if sig.role.eq_ignore_ascii_case("creator") {
+                            continue;
+                        }
+                        let Some(signer_pk) = resolve_pubkey_bytes(&sig.signer_id) else {
+                            continue;
+                        };
+                        if signer_pk == own_pk_bytes {
+                            continue;
+                        }
+                        let key_hex = hex::encode(signer_pk);
+                        let role = sig.role.trim().to_ascii_lowercase();
+                        if role.is_empty() || role == "creator" {
+                            continue;
+                        }
+                        if !seen_sigs.insert((key_hex.clone(), role.clone())) {
+                            continue;
+                        }
+                        let counterparty_name =
+                            sig.details.as_ref().and_then(format_public_profile_name);
+                        pending_entries.push((
+                            key_hex,
+                            role.clone(),
+                            EndorsementVoucherEntry {
+                                local_instance_id: rep.local_instance_id.clone(),
+                                voucher_id: voucher.voucher_id.clone(),
+                                direction: EndorsementDirection::Received,
+                                status: entry_status,
+                                role,
+                                nominal_amount: nominal.normalize().to_string(),
+                                valid_until: voucher.valid_until.clone(),
+                                signature_time: Some(sig.signature_time.clone()),
+                                statement: sig.statement.clone(),
+                                counterparty_did: sig.signer_id.clone(),
+                                counterparty_name,
+                                is_fully_redeemed,
+                            },
+                        ));
+                    }
+                }
+            } else {
+                // Foreign voucher: collect roles signed by own identity (either Endorsed instance or attached sig).
+                let mut own_roles: BTreeMap<String, Option<&VoucherSignature>> = BTreeMap::new();
+                for inst in &instances {
+                    if let VoucherStatus::Endorsed { role } = &inst.status {
+                        let role_key = role.trim().to_ascii_lowercase();
+                        if !role_key.is_empty() && role_key != "creator" {
+                            own_roles.entry(role_key).or_insert(None);
+                        }
+                    }
+                    for sig in &inst.voucher.signatures {
+                        if sig.role.eq_ignore_ascii_case("creator") {
+                            continue;
+                        }
+                        if resolve_pubkey_bytes(&sig.signer_id) == Some(own_pk_bytes) {
+                            let role_key = sig.role.trim().to_ascii_lowercase();
+                            if role_key.is_empty() {
+                                continue;
+                            }
+                            if let Some(slot) = own_roles.get_mut(&role_key) {
+                                if slot.is_none() {
+                                    *slot = Some(sig);
+                                }
+                            } else {
+                                own_roles.insert(role_key, Some(sig));
+                            }
+                        }
+                    }
+                }
+                if own_roles.is_empty() {
+                    continue;
+                }
+
+                let (counterparty_key_hex, counterparty_did) = match (creator_pk, creator_id_opt) {
+                    (Some(pk), Some(did)) => (hex::encode(pk), did.to_string()),
+                    _ => (
+                        "unknown".to_string(),
+                        creator_id_opt.unwrap_or("unknown").to_string(),
+                    ),
+                };
+                let counterparty_name = format_public_profile_name(&voucher.creator_profile);
+                let entry_status = if is_expired || is_fully_redeemed {
+                    EndorsementStatus::ExpiredOrSettled
+                } else {
+                    EndorsementStatus::Active
+                };
+
+                for (role, sig_opt) in own_roles {
+                    pending_entries.push((
+                        counterparty_key_hex.clone(),
+                        role.clone(),
+                        EndorsementVoucherEntry {
+                            local_instance_id: rep.local_instance_id.clone(),
+                            voucher_id: voucher.voucher_id.clone(),
+                            direction: EndorsementDirection::Given,
+                            status: entry_status,
+                            role,
+                            nominal_amount: nominal.normalize().to_string(),
+                            valid_until: voucher.valid_until.clone(),
+                            signature_time: sig_opt.map(|s| s.signature_time.clone()),
+                            statement: sig_opt.and_then(|s| s.statement.clone()),
+                            counterparty_did: counterparty_did.clone(),
+                            counterparty_name: counterparty_name.clone(),
+                            is_fully_redeemed,
+                        },
+                    ));
+                }
+            }
+
+            if pending_entries.is_empty() {
+                continue;
+            }
+
+            let raw_unit = voucher
+                .nominal_value
+                .abbreviation
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&voucher.nominal_value.unit);
+            let display_currency = format_bff_name(raw_unit, voucher.non_redeemable_test_voucher);
+            let display_standard_name = format_bff_name(
+                &voucher.voucher_standard.name,
+                voucher.non_redeemable_test_voucher,
+            );
+
+            for (cp_key_hex, role, entry) in pending_entries {
+                let group_key = (
+                    voucher.voucher_standard.uuid.clone(),
+                    voucher.non_redeemable_test_voucher,
+                    role.clone(),
+                );
+                let group = group_accums.entry(group_key).or_insert_with(|| GroupAccum {
+                    standard_uuid: voucher.voucher_standard.uuid.clone(),
+                    display_standard_name: display_standard_name.clone(),
+                    display_currency: display_currency.clone(),
+                    is_test_voucher: voucher.non_redeemable_test_voucher,
+                    role,
+                    given_active: Decimal::ZERO,
+                    given_active_count: 0,
+                    received_active: Decimal::ZERO,
+                    received_active_count: 0,
+                    given_all: Decimal::ZERO,
+                    given_all_count: 0,
+                    received_all: Decimal::ZERO,
+                    received_all_count: 0,
+                    draft_count: 0,
+                    received_active_voucher_ids: BTreeSet::new(),
+                    received_all_voucher_ids: BTreeSet::new(),
+                    draft_voucher_ids: BTreeSet::new(),
+                    counterparties: BTreeMap::new(),
+                    all_entries: Vec::new(),
+                });
+
+                let cp =
+                    group
+                        .counterparties
+                        .entry(cp_key_hex)
+                        .or_insert_with(|| CounterpartyAccum {
+                            did: entry.counterparty_did.clone(),
+                            name: entry.counterparty_name.clone(),
+                            given_active: Decimal::ZERO,
+                            given_active_count: 0,
+                            received_active: Decimal::ZERO,
+                            received_active_count: 0,
+                            given_all: Decimal::ZERO,
+                            given_all_count: 0,
+                            received_all: Decimal::ZERO,
+                            received_all_count: 0,
+                            draft_count: 0,
+                            earliest_active_valid_until: None,
+                            latest_active_valid_until: None,
+                            entries: Vec::new(),
+                        });
+                if cp.name.is_none() && entry.counterparty_name.is_some() {
+                    cp.name = entry.counterparty_name.clone();
+                }
+
+                match entry.direction {
+                    EndorsementDirection::Given => {
+                        group.given_all = group.given_all.saturating_add(nominal);
+                        group.given_all_count += 1;
+                        cp.given_all = cp.given_all.saturating_add(nominal);
+                        cp.given_all_count += 1;
+                    }
+                    EndorsementDirection::Received => {
+                        if group
+                            .received_all_voucher_ids
+                            .insert(entry.voucher_id.clone())
+                        {
+                            group.received_all = group.received_all.saturating_add(nominal);
+                            group.received_all_count += 1;
+                        }
+                        cp.received_all = cp.received_all.saturating_add(nominal);
+                        cp.received_all_count += 1;
+                    }
+                }
+
+                match entry.status {
+                    EndorsementStatus::Active => {
+                        match entry.direction {
+                            EndorsementDirection::Given => {
+                                group.given_active = group.given_active.saturating_add(nominal);
+                                group.given_active_count += 1;
+                                cp.given_active = cp.given_active.saturating_add(nominal);
+                                cp.given_active_count += 1;
+                            }
+                            EndorsementDirection::Received => {
+                                if group
+                                    .received_active_voucher_ids
+                                    .insert(entry.voucher_id.clone())
+                                {
+                                    group.received_active =
+                                        group.received_active.saturating_add(nominal);
+                                    group.received_active_count += 1;
+                                }
+                                cp.received_active = cp.received_active.saturating_add(nominal);
+                                cp.received_active_count += 1;
+                            }
+                        }
+                        update_valid_until_bounds(
+                            &mut cp.earliest_active_valid_until,
+                            &mut cp.latest_active_valid_until,
+                            &entry.valid_until,
+                        );
+                    }
+                    EndorsementStatus::Draft => {
+                        let count_draft_in_group = match entry.direction {
+                            EndorsementDirection::Given => true,
+                            EndorsementDirection::Received => {
+                                group.draft_voucher_ids.insert(entry.voucher_id.clone())
+                            }
+                        };
+                        if count_draft_in_group {
+                            group.draft_count += 1;
+                        }
+                        cp.draft_count += 1;
+                    }
+                    EndorsementStatus::ExpiredOrSettled => {}
+                }
+
+                cp.entries.push(entry.clone());
+                group.all_entries.push(entry);
+            }
+        }
+
+        let mut groups: Vec<EndorsementGroup> = group_accums
+            .into_values()
+            .map(|mut g| {
+                let role_meta = SignatureRoleMetadata::for_role(&g.role);
+                let mut name_by_pk: BTreeMap<[u8; 32], String> = BTreeMap::new();
+                for cp in g.counterparties.values() {
+                    if let (Some(name), Some(pk)) = (&cp.name, resolve_pubkey_bytes(&cp.did)) {
+                        name_by_pk.entry(pk).or_insert_with(|| name.clone());
+                    }
+                }
+                for entry in &mut g.all_entries {
+                    if entry.counterparty_name.is_none() {
+                        if let Some(pk) = resolve_pubkey_bytes(&entry.counterparty_did) {
+                            if let Some(name) = name_by_pk.get(&pk) {
+                                entry.counterparty_name = Some(name.clone());
+                            }
+                        }
+                    }
+                }
+                sort_endorsement_entries(&mut g.all_entries);
+                let mut counterparties: Vec<EndorsementCounterpartySummary> = g
+                    .counterparties
+                    .into_iter()
+                    .map(|(key_hex, mut cp)| {
+                        for entry in &mut cp.entries {
+                            if entry.counterparty_name.is_none() {
+                                entry.counterparty_name = cp.name.clone();
+                            }
+                        }
+                        sort_endorsement_entries(&mut cp.entries);
+                        let net = cp.received_active.saturating_sub(cp.given_active);
+                        let net_all = cp.received_all.saturating_sub(cp.given_all);
+                        EndorsementCounterpartySummary {
+                            counterparty_key_hex: key_hex,
+                            counterparty_did: cp.did,
+                            counterparty_name: cp.name,
+                            given_active_amount: cp.given_active.normalize().to_string(),
+                            given_active_count: cp.given_active_count,
+                            received_active_amount: cp.received_active.normalize().to_string(),
+                            received_active_count: cp.received_active_count,
+                            net_active_balance: net.normalize().to_string(),
+                            given_all_amount: cp.given_all.normalize().to_string(),
+                            given_all_count: cp.given_all_count,
+                            received_all_amount: cp.received_all.normalize().to_string(),
+                            received_all_count: cp.received_all_count,
+                            net_all_balance: net_all.normalize().to_string(),
+                            draft_count: cp.draft_count,
+                            earliest_active_valid_until: cp.earliest_active_valid_until,
+                            latest_active_valid_until: cp.latest_active_valid_until,
+                            entries: cp.entries,
+                        }
+                    })
+                    .collect();
+
+                counterparties.sort_by(|a, b| {
+                    let vol_a = Decimal::from_str(&a.given_active_amount)
+                        .unwrap_or(Decimal::ZERO)
+                        .saturating_add(
+                            Decimal::from_str(&a.received_active_amount).unwrap_or(Decimal::ZERO),
+                        );
+                    let vol_b = Decimal::from_str(&b.given_active_amount)
+                        .unwrap_or(Decimal::ZERO)
+                        .saturating_add(
+                            Decimal::from_str(&b.received_active_amount).unwrap_or(Decimal::ZERO),
+                        );
+                    vol_b
+                        .cmp(&vol_a)
+                        .then_with(|| b.draft_count.cmp(&a.draft_count))
+                        .then_with(|| a.counterparty_did.cmp(&b.counterparty_did))
+                });
+
+                EndorsementGroup {
+                    standard_uuid: g.standard_uuid,
+                    display_standard_name: g.display_standard_name,
+                    display_currency: g.display_currency,
+                    is_test_voucher: g.is_test_voucher,
+                    role: g.role,
+                    role_category: role_meta.category,
+                    carries_liability: role_meta.carries_liability,
+                    given_active_total: g.given_active.normalize().to_string(),
+                    given_active_count: g.given_active_count,
+                    received_active_total: g.received_active.normalize().to_string(),
+                    received_active_count: g.received_active_count,
+                    given_all_total: g.given_all.normalize().to_string(),
+                    given_all_count: g.given_all_count,
+                    received_all_total: g.received_all.normalize().to_string(),
+                    received_all_count: g.received_all_count,
+                    draft_count: g.draft_count,
+                    counterparties,
+                    all_entries: g.all_entries,
+                }
+            })
+            .collect();
+
+        groups.sort_by(|a, b| {
+            a.is_test_voucher
+                .cmp(&b.is_test_voucher)
+                .then_with(|| a.display_standard_name.cmp(&b.display_standard_name))
+                .then_with(|| (a.role != "guarantor").cmp(&(b.role != "guarantor")))
+                .then_with(|| a.role.cmp(&b.role))
+        });
+
+        Ok(EndorsementOverview {
+            groups,
+            own_incomplete_drafts_count,
+        })
+    }
+}
+
+fn pick_representative_instance<'a>(
+    instances: &[&'a crate::wallet::instance::VoucherInstance],
+) -> Option<&'a crate::wallet::instance::VoucherInstance> {
+    let status_prio = |s: &VoucherStatus| -> u8 {
+        match s {
+            VoucherStatus::Active => 0,
+            VoucherStatus::Incomplete { .. } => 1,
+            VoucherStatus::Endorsed { .. } => 2,
+            VoucherStatus::Archived => 3,
+            VoucherStatus::Expired => 4,
+            VoucherStatus::Quarantined { .. } => 5,
+        }
+    };
+    instances.iter().copied().min_by(|a, b| {
+        status_prio(&a.status)
+            .cmp(&status_prio(&b.status))
+            .then_with(|| a.local_instance_id.cmp(&b.local_instance_id))
+    })
+}
+
+fn resolve_pubkey_bytes(user_id: &str) -> Option<[u8; 32]> {
+    crate::services::crypto::ValidatedUserId::parse_exact(user_id)
+        .map(|v| v.public_key().to_bytes())
+        .ok()
+        .or_else(|| {
+            crate::services::crypto::get_pubkey_from_user_id(user_id)
+                .map(|pk| pk.to_bytes())
+                .ok()
+        })
+}
+
+fn format_public_profile_name(profile: &crate::models::profile::PublicProfile) -> Option<String> {
+    let first = profile.first_name.as_deref().unwrap_or("").trim();
+    let last = profile.last_name.as_deref().unwrap_or("").trim();
+    let full = match (first.is_empty(), last.is_empty()) {
+        (false, false) => format!("{first} {last}"),
+        (false, true) => first.to_string(),
+        (true, false) => last.to_string(),
+        (true, true) => String::new(),
+    };
+    if !full.is_empty() {
+        return Some(full);
+    }
+    let org = profile.organization.as_deref().unwrap_or("").trim();
+    if !org.is_empty() {
+        return Some(org.to_string());
+    }
+    None
+}
+
+fn update_valid_until_bounds(
+    earliest: &mut Option<String>,
+    latest: &mut Option<String>,
+    candidate: &str,
+) {
+    let cand_dt = chrono::DateTime::parse_from_rfc3339(candidate)
+        .ok()
+        .map(|dt| dt.with_timezone(&chrono::Utc));
+    match earliest {
+        None => *earliest = Some(candidate.to_string()),
+        Some(curr) => {
+            let curr_dt = chrono::DateTime::parse_from_rfc3339(curr)
+                .ok()
+                .map(|dt| dt.with_timezone(&chrono::Utc));
+            if matches!((cand_dt, curr_dt), (Some(a), Some(b)) if a < b)
+                || (cand_dt.is_none() && candidate < curr.as_str())
+            {
+                *earliest = Some(candidate.to_string());
+            }
+        }
+    }
+    match latest {
+        None => *latest = Some(candidate.to_string()),
+        Some(curr) => {
+            let curr_dt = chrono::DateTime::parse_from_rfc3339(curr)
+                .ok()
+                .map(|dt| dt.with_timezone(&chrono::Utc));
+            if matches!((cand_dt, curr_dt), (Some(a), Some(b)) if a > b)
+                || (cand_dt.is_none() && candidate > curr.as_str())
+            {
+                *latest = Some(candidate.to_string());
+            }
+        }
+    }
+}
+
+fn sort_endorsement_entries(entries: &mut [super::types::EndorsementVoucherEntry]) {
+    use super::types::EndorsementStatus;
+    let status_prio = |s: EndorsementStatus| -> u8 {
+        match s {
+            EndorsementStatus::Active => 0,
+            EndorsementStatus::Draft => 1,
+            EndorsementStatus::ExpiredOrSettled => 2,
+        }
+    };
+    entries.sort_by(|a, b| {
+        status_prio(a.status)
+            .cmp(&status_prio(b.status))
+            .then_with(|| {
+                let da = chrono::DateTime::parse_from_rfc3339(&a.valid_until)
+                    .ok()
+                    .map(|dt| dt.with_timezone(&chrono::Utc));
+                let db = chrono::DateTime::parse_from_rfc3339(&b.valid_until)
+                    .ok()
+                    .map(|dt| dt.with_timezone(&chrono::Utc));
+                da.cmp(&db).then_with(|| a.valid_until.cmp(&b.valid_until))
+            })
+            .then_with(|| a.voucher_id.cmp(&b.voucher_id))
+    });
 }

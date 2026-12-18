@@ -11,8 +11,22 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
 use sysinfo::{Pid, System};
+
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+fn is_pid_alive(pid_val: u32) -> bool {
+    let mut s = System::new();
+    s.refresh_processes();
+    s.process(Pid::from_u32(pid_val)).is_some()
+}
+
+/// On WASM there are no OS processes; on Android the app runs single-process in its sandbox,
+/// OS `flock` on `.wallet.transaction.lock` already guards active operations, and SELinux restricts `/proc`.
+#[cfg(any(target_arch = "wasm32", target_os = "android"))]
+fn is_pid_alive(_pid_val: u32) -> bool {
+    false
+}
 
 use super::StorageError;
 use crate::storage::file_storage::{FileStorage, create_dir_all_restricted};
@@ -82,6 +96,30 @@ fn write_new_lock_file(path: &Path, pid_str: &str) -> Result<(), std::io::Error>
 // RAII guard (moved from `storage::mod`)
 // ---------------------------------------------------------------------------
 
+#[cfg(not(target_arch = "wasm32"))]
+fn classify_tx_lock_result(
+    is_android: bool,
+    res: Result<(), std::fs::TryLockError>,
+) -> Result<bool, StorageError> {
+    match res {
+        Ok(()) => Ok(true),
+        Err(std::fs::TryLockError::WouldBlock) => Err(StorageError::LockFailed(
+            "Wallet transaction is busy: lock is held by another instance".to_string(),
+        )),
+        Err(std::fs::TryLockError::Error(io_err))
+            if is_android && io_err.kind() == std::io::ErrorKind::Unsupported =>
+        {
+            eprintln!(
+                "Warning: OS flock unavailable on Android ({io_err}); relying on in-process lock"
+            );
+            Ok(false)
+        }
+        Err(std::fs::TryLockError::Error(io_err)) => Err(StorageError::LockFailed(format!(
+            "Wallet transaction lock I/O error: {io_err}"
+        ))),
+    }
+}
+
 /// An RAII guard that ensures a lock is automatically released when the guard
 /// goes out of scope.
 ///
@@ -145,10 +183,13 @@ impl WalletLockGuard {
                 opts.mode(0o600);
             }
             let file = opts.open(&tx_lock_path)?;
-            file.try_lock().map_err(|e| {
-                StorageError::LockFailed(format!("Wallet transaction is busy: {e}"))
-            })?;
-            Ok::<_, StorageError>(file)
+            let locked_file =
+                if classify_tx_lock_result(cfg!(target_os = "android"), file.try_lock())? {
+                    Some(file)
+                } else {
+                    None
+                };
+            Ok::<_, StorageError>(locked_file)
         })();
         #[cfg(not(target_arch = "wasm32"))]
         let transaction_lock = match transaction_lock {
@@ -167,9 +208,9 @@ impl WalletLockGuard {
                 // Unlock the open file description explicitly before removing from
                 // the process table so concurrent fork()/execve() cannot extend the flock.
                 #[cfg(not(target_arch = "wasm32"))]
-                {
-                    let _ = transaction_lock.unlock();
-                    drop(transaction_lock);
+                if let Some(file) = transaction_lock {
+                    let _ = file.unlock();
+                    drop(file);
                 }
                 if let Ok(mut table) = PROCESS_LOCK_TABLE.lock() {
                     table.remove(&canonical_path);
@@ -184,7 +225,7 @@ impl WalletLockGuard {
             canonical_path,
             was_already_locked: !is_newly_locked,
             #[cfg(not(target_arch = "wasm32"))]
-            _transaction_lock: Some(transaction_lock),
+            _transaction_lock: transaction_lock,
         })
     }
 }
@@ -253,16 +294,11 @@ pub(crate) fn acquire_lock(storage: &FileStorage) -> Result<bool, StorageError> 
                         if pid_val == current_pid {
                             return Ok(false);
                         }
-                        #[cfg(not(target_arch = "wasm32"))]
-                        {
-                            let mut s = System::new();
-                            s.refresh_processes();
-                            if s.process(Pid::from_u32(pid_val)).is_some() {
-                                return Err(StorageError::LockFailed(format!(
-                                    "Wallet is already in use by another process (PID: {}).",
-                                    pid_val
-                                )));
-                            }
+                        if is_pid_alive(pid_val) {
+                            return Err(StorageError::LockFailed(format!(
+                                "Wallet is already in use by another process (PID: {}).",
+                                pid_val
+                            )));
                         }
                         eprintln!("Stale lock from dead PID {} found and removed.", pid_val);
                     }
@@ -302,16 +338,11 @@ fn release_lock_at(lock_file_path: &Path) -> Result<(), StorageError> {
                 && pid_val > 0
                 && pid_val != std::process::id()
             {
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    let mut s = System::new();
-                    s.refresh_processes();
-                    if s.process(Pid::from_u32(pid_val)).is_some() {
-                        return Err(StorageError::LockFailed(format!(
-                            "Refusing to release wallet lock held by another live process (PID: {}).",
-                            pid_val
-                        )));
-                    }
+                if is_pid_alive(pid_val) {
+                    return Err(StorageError::LockFailed(format!(
+                        "Refusing to release wallet lock held by another live process (PID: {}).",
+                        pid_val
+                    )));
                 }
             }
         }
@@ -337,4 +368,42 @@ fn release_lock_at(lock_file_path: &Path) -> Result<(), StorageError> {
 /// recovery keeps working.
 pub(crate) fn release_lock(storage: &FileStorage) -> Result<(), StorageError> {
     release_lock_at(storage.get_lock_file_path())
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use std::fs::TryLockError;
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn test_classify_tx_lock_result_only_ignores_android_unsupported() {
+        assert!(classify_tx_lock_result(true, Ok(())).unwrap());
+        assert!(
+            !classify_tx_lock_result(
+                true,
+                Err(TryLockError::Error(Error::from(ErrorKind::Unsupported))),
+            )
+            .unwrap()
+        );
+
+        assert!(matches!(
+            classify_tx_lock_result(true, Err(TryLockError::WouldBlock)),
+            Err(StorageError::LockFailed(ref msg)) if msg.contains("busy")
+        ));
+        assert!(matches!(
+            classify_tx_lock_result(
+                true,
+                Err(TryLockError::Error(Error::from(ErrorKind::PermissionDenied))),
+            ),
+            Err(StorageError::LockFailed(ref msg)) if msg.contains("I/O error")
+        ));
+        assert!(matches!(
+            classify_tx_lock_result(
+                false,
+                Err(TryLockError::Error(Error::from(ErrorKind::Unsupported))),
+            ),
+            Err(StorageError::LockFailed(ref msg)) if msg.contains("I/O error")
+        ));
+    }
 }
