@@ -113,13 +113,12 @@ fn is_budget_metadata_file(name: &str) -> bool {
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) const L1_CORE_FILES: [&str; 6] = [
+pub(crate) const L1_CORE_FILES: [&str; 5] = [
     "vouchers.enc",
     "bundles.meta.enc",
     "known_fingerprints.enc",
     "own_fingerprints.enc",
     "proofs.enc",
-    "active_gossip.enc",
 ];
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -270,7 +269,6 @@ fn managed_base(name: &str) -> bool {
             | "known_fingerprints.enc"
             | "own_fingerprints.enc"
             | "proofs.enc"
-            | "active_gossip.enc"
             | "seal.enc"
             | "storage_integrity.json"
             | ".wallet.generation"
@@ -898,22 +896,27 @@ impl WalletTransaction {
             return self.remove_journal(storage);
         }
 
-        // Ensure rollback does not delete or unlock an active fork-locked seal
-        // before checking commit-chain preconditions.
+        // Ensure rollback does not delete, unlock, or downgrade an active locked seal
+        // before checking commit-chain preconditions (W8-#13a).
         if let Some(current_seal) = load_seal_record(storage, &self.key)?
-            && current_seal.is_locked()
+            && let Some(ref current_reason) = current_seal.lock_reason
         {
-            let undo_seal_locked = self
+            let undo_seal = self
                 .undo
                 .files
                 .get(super::file_storage::SEAL_FILE_NAME)
                 .ok_or_else(|| invalid("refusing rollback that would remove an active locked seal"))
-                .and_then(|file| decode_seal_bytes(&self.key, &file.0))?
-                .is_locked();
-            if !undo_seal_locked {
-                return Err(invalid(
-                    "refusing to restore unlocked seal over active fork lock",
-                ));
+                .and_then(|file| decode_seal_bytes(&self.key, &file.0))?;
+            if crate::models::seal::SealLockReason::would_downgrade(
+                current_reason,
+                undo_seal.lock_reason.as_ref(),
+            ) {
+                let msg = if undo_seal.lock_reason.is_none() {
+                    "refusing to restore unlocked seal over active fork lock"
+                } else {
+                    "refusing to downgrade active seal lock"
+                };
+                return Err(invalid(msg));
             }
         }
         if current_commit.as_ref().map(|m| &m.id) != self.undo.previous_commit.as_ref() {
@@ -985,12 +988,10 @@ impl WalletTransaction {
         let sync_res = (|| -> Result<(), StorageError> {
             #[cfg(all(test, feature = "test-utils"))]
             {
-                if let Ok(inject_target) = std::env::var("HMC_INJECT_COMMIT_DIR_FSYNC_FAIL") {
-                    if inject_target == "1" || dest.to_string_lossy().contains(&inject_target) {
-                        return Err(StorageError::Io(
-                            "injected directory fsync failure".to_string(),
-                        ));
-                    }
+                if should_inject_commit_dir_fsync_fail(&dest) {
+                    return Err(StorageError::Io(
+                        "injected directory fsync failure".to_string(),
+                    ));
                 }
             }
             if let Some(parent) = dest.parent() {
@@ -1019,6 +1020,50 @@ impl WalletTransaction {
     fn remove_journal(&self, storage: &FileStorage) -> Result<(), StorageError> {
         storage.remove_durable(JOURNAL)
     }
+}
+
+/// Scoped, thread-safe directory fsync fault injection for unit tests (`#[cfg(all(test, feature = "test-utils"))]`).
+#[cfg(all(test, feature = "test-utils"))]
+static COMMIT_DIR_FSYNC_FAULTS: std::sync::Mutex<Vec<(u64, String)>> =
+    std::sync::Mutex::new(Vec::new());
+#[cfg(all(test, feature = "test-utils"))]
+static NEXT_COMMIT_FSYNC_FAULT_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(all(test, feature = "test-utils"))]
+pub(crate) struct CommitDirFsyncFaultGuard {
+    id: u64,
+}
+
+#[cfg(all(test, feature = "test-utils"))]
+impl Drop for CommitDirFsyncFaultGuard {
+    fn drop(&mut self) {
+        if let Ok(mut list) = COMMIT_DIR_FSYNC_FAULTS.lock() {
+            list.retain(|(id, _)| *id != self.id);
+        }
+    }
+}
+
+#[cfg(all(test, feature = "test-utils"))]
+pub(crate) fn inject_commit_dir_fsync_fault(
+    path_substr: impl Into<String>,
+) -> CommitDirFsyncFaultGuard {
+    let id = NEXT_COMMIT_FSYNC_FAULT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut list = COMMIT_DIR_FSYNC_FAULTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    list.push((id, path_substr.into()));
+    CommitDirFsyncFaultGuard { id }
+}
+
+#[cfg(all(test, feature = "test-utils"))]
+fn should_inject_commit_dir_fsync_fail(dest: &Path) -> bool {
+    let dest_str = dest.to_string_lossy();
+    let list = COMMIT_DIR_FSYNC_FAULTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    list.iter()
+        .any(|(_, target)| target == "1" || dest_str.contains(target.as_str()))
 }
 
 /// Deterministic child-process barriers; physically absent from release builds.
@@ -1199,7 +1244,6 @@ mod tests {
             "write:known_fingerprints.enc",
             "write:own_fingerprints.enc",
             "delete:proofs.enc",
-            "write:active_gossip.enc",
             &event,
             "write:.wallet.generation",
             "write:seal.enc",
@@ -1376,9 +1420,12 @@ mod tests {
 
         // Inject directory fsync failure on commit marker for this test directory only
         let test_dir_str = dir.path().to_string_lossy().to_string();
-        unsafe { std::env::set_var("HMC_INJECT_COMMIT_DIR_FSYNC_FAIL", &test_dir_str) };
-        let create_res = service.create_new_voucher(&standard, data, Some(PASSWORD));
-        unsafe { std::env::remove_var("HMC_INJECT_COMMIT_DIR_FSYNC_FAIL") };
+        let create_res = {
+            let fault_guard = inject_commit_dir_fsync_fault(&test_dir_str);
+            let res = service.create_new_voucher(&standard, data, Some(PASSWORD));
+            drop(fault_guard);
+            res
+        };
 
         // 1. Must return an explicit UncertainOutcome error, not an ordinary rollback error
         match create_res {

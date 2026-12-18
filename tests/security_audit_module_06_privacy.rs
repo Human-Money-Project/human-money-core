@@ -1667,7 +1667,7 @@ fn sa06_12_unverified_endorsements_and_verdicts_must_not_flip_reputation() {
     let offender_1 = proof_1.offender_id.clone();
     let proof_id_1 = proof_1.proof_id.clone();
 
-    SignatureBypassGuard::run(|| wallet.import_proof(proof_1))
+    SignatureBypassGuard::run(|| wallet.import_proof(proof_1, &ACTORS.bob.identity))
         .expect("well-formed soft proof must import (baseline)");
     // Baseline control: unresolved proof => KnownOffender.
     assert!(
@@ -1754,7 +1754,7 @@ fn sa06_13_suspected_identity_must_be_bound_or_neutralized_on_import() {
     // valid SST V5 / reporter proof-id binding -> must be rejected fail-closed!
     tampered.offender_id = innocent_third_party.user_id.clone();
 
-    let outcome = SignatureBypassGuard::run(|| wallet.import_proof(tampered));
+    let outcome = SignatureBypassGuard::run(|| wallet.import_proof(tampered, &ACTORS.bob.identity));
     assert!(
         matches!(
             outcome,
@@ -1840,7 +1840,17 @@ fn sa06_14_l2_lock_request_anchors_must_be_absent_or_digest_bound() {
         deletable_at_ms: None,
         layer2_signature: [0xAAu8; 64],
     };
-    let blob = encrypt_hop_payload(&anchor_id, &ds_bytes, &slot, &child_lock, &eph, &pt).unwrap();
+    let v_secret = [0x91u8; 32];
+    let blob = encrypt_hop_payload(
+        &anchor_id,
+        &v_secret,
+        &ds_bytes,
+        &slot,
+        &child_lock,
+        &eph,
+        &pt,
+    )
+    .unwrap();
     assert_eq!(blob.len(), HOP_ENCRYPTED_PAYLOAD_LEN);
     assert!(
         !blob
@@ -1865,14 +1875,14 @@ fn sa06_14_l2_lock_request_anchors_must_be_absent_or_digest_bound() {
     };
 
     // Positive round-trip baseline under full verification
-    let decrypted = decrypt_hop_payload(&anchor_id, &ds_bytes, &entry)
+    let decrypted = decrypt_hop_payload(&anchor_id, &v_secret, &ds_bytes, &entry)
         .expect("untampered LockEntry hop payload must decrypt and verify");
     assert_eq!(decrypted, pt);
 
     // Tamper 1: mutating child_lock breaks AEAD AAD authentication
     let mut bad_child = entry.clone();
     bad_child.child_lock[0] ^= 0xFF;
-    let res_child = decrypt_hop_payload(&anchor_id, &ds_bytes, &bad_child);
+    let res_child = decrypt_hop_payload(&anchor_id, &v_secret, &ds_bytes, &bad_child);
     assert!(
         matches!(
             res_child,
@@ -1886,7 +1896,7 @@ fn sa06_14_l2_lock_request_anchors_must_be_absent_or_digest_bound() {
     // Tamper 2: flipping a byte in encrypted_payload breaks AEAD authentication
     let mut bad_ct = entry.clone();
     bad_ct.encrypted_payload[30] ^= 0x01;
-    let res_ct = decrypt_hop_payload(&anchor_id, &ds_bytes, &bad_ct);
+    let res_ct = decrypt_hop_payload(&anchor_id, &v_secret, &ds_bytes, &bad_ct);
     assert!(
         matches!(
             res_ct,
@@ -1900,7 +1910,7 @@ fn sa06_14_l2_lock_request_anchors_must_be_absent_or_digest_bound() {
     // Tamper 3: mutating slot breaks explicit slot-derivation binding check
     let mut bad_slot = entry;
     bad_slot.slot[0] ^= 0x01;
-    let res_slot = decrypt_hop_payload(&anchor_id, &ds_bytes, &bad_slot);
+    let res_slot = decrypt_hop_payload(&anchor_id, &v_secret, &ds_bytes, &bad_slot);
     assert!(
         matches!(
             res_slot,
@@ -1981,20 +1991,17 @@ fn sa06_15_gossip_wireformat_must_not_link_family_spends_via_deletable_at() {
         .process_encrypted_transaction_bundle(charlie, &bundle_2, None, &standards_map)
         .expect("hop-2 bundle must process");
 
-    // Rebuild + export the GOSSIP WIRE blobs of both family members.
-    alice_wallet.scan_and_rebuild_fingerprints().unwrap();
-    bob_wallet.scan_and_rebuild_fingerprints().unwrap();
-    let blob_a = alice_wallet.export_own_fingerprints().expect("export A");
-    let blob_b = bob_wallet.export_own_fingerprints().expect("export B");
-
-    let history_a: HashMap<
-        String,
-        Vec<human_money_core::models::conflict::TransactionFingerprint>,
-    > = serde_json::from_slice(&blob_a).expect("blob A deserializes");
-    let history_b: HashMap<
-        String,
-        Vec<human_money_core::models::conflict::TransactionFingerprint>,
-    > = serde_json::from_slice(&blob_b).expect("blob B deserializes");
+    // Inspect the actual outbound wire gossip traces emitted by select_fingerprints_for_bundle.
+    let carrier = human_money_core::models::voucher::Voucher {
+        voucher_id: "unrelated_carrier".into(),
+        ..Default::default()
+    };
+    let (wire_a, _) = alice_wallet
+        .select_fingerprints_for_bundle("peer", std::slice::from_ref(&carrier))
+        .expect("alice outbound gossip selection");
+    let (wire_b, _) = bob_wallet
+        .select_fingerprints_for_bundle("peer", std::slice::from_ref(&carrier))
+        .expect("bob outbound gossip selection");
 
     // Spend fingerprints carry real SST V5 proofs (genesis entries use "none").
     let is_spend = |fp: &human_money_core::models::conflict::TransactionFingerprint| {
@@ -2003,16 +2010,18 @@ fn sa06_15_gossip_wireformat_must_not_link_family_spends_via_deletable_at() {
             && !fp.trap_p.is_empty()
             && fp.trap_p != "none"
     };
-    let spend_a = history_a
-        .values()
-        .flatten()
+    let spend_a = wire_a
+        .iter()
         .find(|fp| is_spend(fp))
-        .expect("alice's export must contain her spend fingerprint");
-    let spend_b = history_b
-        .values()
-        .flatten()
+        .expect("alice's outbound wire gossip must contain her offline spend fingerprint");
+    let spend_b = wire_b
+        .iter()
         .find(|fp| is_spend(fp))
-        .expect("bob's export must contain his spend fingerprint");
+        .expect("bob's outbound wire gossip must contain his offline spend fingerprint");
+
+    // Outbound wire gossip neutralizes deletable_at to "" so voucher-family valid_until never leaks.
+    assert_eq!(spend_a.deletable_at, "");
+    assert_eq!(spend_b.deletable_at, "");
 
     // The published values look like coarse RFC3339 timestamps (month-end
     // rounding of the shared voucher.valid_until).

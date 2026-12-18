@@ -76,7 +76,6 @@ fn make_l2_fixture() -> (
                 NominatedBy::Cosigner(0),
             ),
         ],
-        successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub: creator_mig.verifying_key().to_bytes(),
             cosigner_mig_pubs: vec![g_mig.verifying_key().to_bytes()],
@@ -934,24 +933,33 @@ fn test_h12_complete_checkout_with_companions_honors_force_accept_tolerance_bund
         .unwrap();
 
     let now_ms = 1_760_000_000_000;
-    let ctx = restored
-        .begin_checkout_purchase("p-tol-1", &bundle_bytes, now_ms, Some(PW))
+    let (ctx, reqs) = restored
+        .prepare_checkout_requests(
+            "p-tol-1",
+            &bundle_bytes,
+            0,
+            now_ms,
+            &HashMap::new(),
+            Some(PW),
+        )
         .unwrap();
     let trusted: Vec<[u8; 32]> = server_keys
         .iter()
         .map(|sk| sk.verifying_key().to_bytes())
         .collect();
-    let receipts: Vec<LockReceipt> = server_keys[1..3]
-        .iter()
-        .map(|sk| {
+    let mut receipts: Vec<LockReceipt> = Vec::new();
+    for entry_hex in &reqs[0].1.entries {
+        let entry = human_money_core::humoco_proto::LockEntry::from_wire_hex(entry_hex).unwrap();
+        let entry_hash = entry.entry_hash().unwrap();
+        for sk in &server_keys[1..3] {
             let lp = sk.verifying_key().to_bytes();
             let mut r = LockReceipt {
                 kind: LockReceiptKind::FirstWrite,
                 lock_pub: lp,
                 bucket: derive_bucket(&ctx.anchor_id, &lp),
-                slot: ctx.target_slot,
-                child_lock: ctx.target_child_lock,
-                entry_hash: ctx.target_entry_hash,
+                slot: entry.slot,
+                child_lock: entry.child_lock,
+                entry_hash,
                 retain_until_quarter: ctx.manifest.retain_until_quarter,
                 manifest_revision: ctx.manifest.revision,
                 write_seq: 1,
@@ -960,9 +968,9 @@ fn test_h12_complete_checkout_with_companions_honors_force_accept_tolerance_bund
                 sig: [0; 64],
             };
             r.sig = sk.sign(&r.digest()).to_bytes();
-            r
-        })
-        .collect();
+            receipts.push(r);
+        }
+    }
 
     // 1. Without force_accept_tolerance_bundle -> MUST fail with BundleInRecoveryToleranceZone.
     let guarantor_ids = [test_utils::ACTORS.male_guarantor.identity.user_id.clone()];
@@ -970,6 +978,7 @@ fn test_h12_complete_checkout_with_companions_honors_force_accept_tolerance_bund
         "p-tol-1",
         &bundle_bytes,
         &receipts,
+        &[],
         &trusted,
         &[],
         &guarantor_ids,
@@ -999,6 +1008,7 @@ fn test_h12_complete_checkout_with_companions_honors_force_accept_tolerance_bund
             "p-tol-1",
             &bundle_bytes,
             &receipts,
+            &[],
             &trusted,
             &[],
             &guarantor_ids,

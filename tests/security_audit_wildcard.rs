@@ -188,8 +188,27 @@ fn audit_00_wildcard_02_comprehensive_seal_must_detect_voucher_store_changes() {
         "Merkle roots must differ for distinct voucher sets"
     );
 
-    let comp_a = SealService::calculate_comprehensive_state_hash(1, 0, &merkle_a, &own_hash);
-    let comp_b = SealService::calculate_comprehensive_state_hash(1, 0, &merkle_b, &own_hash);
+    let empty_known = SealService::calculate_known_fingerprints_hash(&Default::default()).unwrap();
+    let empty_proofs = SealService::calculate_proof_store_hash(&Default::default()).unwrap();
+    let empty_l2 = SealService::calculate_l2_profile_hash(&Default::default()).unwrap();
+    let comp_a = SealService::calculate_comprehensive_state_hash(
+        1,
+        0,
+        &merkle_a,
+        &own_hash,
+        &empty_known,
+        &empty_proofs,
+        &empty_l2,
+    );
+    let comp_b = SealService::calculate_comprehensive_state_hash(
+        1,
+        0,
+        &merkle_b,
+        &own_hash,
+        &empty_known,
+        &empty_proofs,
+        &empty_l2,
+    );
     assert_ne!(
         comp_a, comp_b,
         "AUDIT-00-WILDCARD-02: comprehensive hashes must differ when voucher_store differs"
@@ -268,7 +287,6 @@ fn audit_00_wildcard_04_corrupted_voucher_must_not_be_spendable() {
 
 #[test]
 fn audit_00_wildcard_05_gossip_ingress_must_enforce_global_cap() {
-    use std::collections::HashMap;
     let (alice_pk, alice_sk) =
         human_money_core::services::crypto::keys::generate_ed25519_keypair_for_tests(None);
     let alice_id = human_money_core::services::crypto::identity::create_user_id(&alice_pk).unwrap();
@@ -282,15 +300,15 @@ fn audit_00_wildcard_05_gossip_ingress_must_enforce_global_cap() {
     };
     let mut wallet = human_money_core::test_utils::setup_in_memory_wallet(&identity);
 
-    // Fill foreign_fingerprints up to 3000
-    for i in 0..human_money_core::services::conflict_manager::MAX_TOTAL_FOREIGN_FINGERPRINTS {
-        let tag = format!("tag_{}", i);
-        wallet.known_fingerprints.foreign_fingerprints.insert(
-            tag.clone(),
-            vec![TransactionFingerprint {
-                ds_tag: tag,
+    // Fill disposable OfflineGossipCache up to MAX_FOREIGN_GOSSIP_CACHE (2,000)
+    for i in 0..human_money_core::models::conflict::MAX_FOREIGN_GOSSIP_CACHE {
+        wallet
+            .gossip_cache
+            .foreign_traces
+            .push(TransactionFingerprint {
+                ds_tag: format!("tag_{}", i),
                 t_id: format!("t_{}", i),
-                commitment_c: "none".to_string(),
+                commitment_c: format!("c_{}", i),
                 trap_p: "none".to_string(),
                 sigma_c: "none".to_string(),
                 sigma_z_x: "none".to_string(),
@@ -303,15 +321,14 @@ fn audit_00_wildcard_05_gossip_ingress_must_enforce_global_cap() {
                 privacy_guard_hash: "".to_string(),
                 deletable_at: "2099-01-01T00:00:00Z".to_string(),
                 non_redeemable_test_voucher: false,
-            }],
-        );
+            });
     }
 
-    // Try to import additional fingerprints via conflict_manager
-    let extra_fp = TransactionFingerprint {
-        ds_tag: "tag_extra_99999".to_string(),
-        t_id: "t_extra".to_string(),
-        commitment_c: "none".to_string(),
+    // Unsigned/forged entry must be rejected without mutating the cache
+    let forged_fp = TransactionFingerprint {
+        ds_tag: "tag_extra_forged".to_string(),
+        t_id: "t_extra_forged".to_string(),
+        commitment_c: "c_forged".to_string(),
         trap_p: "none".to_string(),
         sigma_c: "none".to_string(),
         sigma_z_x: "none".to_string(),
@@ -325,33 +342,29 @@ fn audit_00_wildcard_05_gossip_ingress_must_enforce_global_cap() {
         deletable_at: "2099-01-01T00:00:00Z".to_string(),
         non_redeemable_test_voucher: false,
     };
-
-    let mut incoming = HashMap::new();
-    incoming.insert("tag_extra_99999".to_string(), vec![extra_fp]);
-    let incoming_bytes = serde_json::to_vec(&incoming).unwrap();
-
-    let result = human_money_core::services::conflict_manager::import_foreign_fingerprints(
-        &mut wallet.known_fingerprints,
-        &incoming_bytes,
+    assert_eq!(
+        human_money_core::services::conflict_manager::insert_foreign_gossip_trace(
+            &mut wallet.gossip_cache,
+            forged_fp,
+        ),
+        human_money_core::services::conflict_manager::ForeignGossipOutcome::Rejected,
+        "AUDIT-00-WILDCARD-05: forged trace must be Rejected"
     );
 
-    // Must report Ok(0) imported (cap reached)
+    // Validly signed trace triggers random eviction so total stays strictly <= MAX_FOREIGN_GOSSIP_CACHE
+    let valid_extra =
+        human_money_core::test_utils::make_signed_fingerprint("tag_extra_99999", "t_extra", 1000);
     assert_eq!(
-        result.unwrap(),
-        0,
-        "AUDIT-00-WILDCARD-05: import_foreign_fingerprints must return Ok(0) when MAX_TOTAL_FOREIGN_FINGERPRINTS is reached"
+        human_money_core::services::conflict_manager::insert_foreign_gossip_trace(
+            &mut wallet.gossip_cache,
+            valid_extra,
+        ),
+        human_money_core::services::conflict_manager::ForeignGossipOutcome::Inserted
     );
-
-    let total_foreign: usize = wallet
-        .known_fingerprints
-        .foreign_fingerprints
-        .values()
-        .map(|v| v.len())
-        .sum();
     assert_eq!(
-        total_foreign,
-        human_money_core::services::conflict_manager::MAX_TOTAL_FOREIGN_FINGERPRINTS,
-        "AUDIT-00-WILDCARD-05: foreign_fingerprints count must not exceed MAX_TOTAL_FOREIGN_FINGERPRINTS"
+        wallet.gossip_cache.foreign_traces.len(),
+        human_money_core::models::conflict::MAX_FOREIGN_GOSSIP_CACHE,
+        "AUDIT-00-WILDCARD-05: foreign_traces count must never exceed MAX_FOREIGN_GOSSIP_CACHE"
     );
 }
 
@@ -738,8 +751,8 @@ fn audit_00_wildcard_r2_09_seal_persist_must_be_comprehensive() {
     let merkle_b = calculate_voucher_merkle_root(&wallet_b.voucher_store.vouchers);
     assert_ne!(merkle_a, merkle_b, "Merkle roots must differ");
 
-    let comp_a = SealService::calculate_comprehensive_state_hash(0, 0, &merkle_a, &narrow_a);
-    let comp_b = SealService::calculate_comprehensive_state_hash(0, 0, &merkle_b, &narrow_b);
+    let comp_a = SealService::calculate_wallet_state_hash(&wallet_a, 0, 0).unwrap();
+    let comp_b = SealService::calculate_wallet_state_hash(&wallet_b, 0, 0).unwrap();
     assert_ne!(
         comp_a, comp_b,
         "AUDIT-00-WILDCARD-R2-09: comprehensive hashes must differ when voucher_store differs"
@@ -1191,22 +1204,28 @@ fn audit_00_wildcard_40_foreign_gossip_must_survive_wallet_load() {
         "t_foreign_40",
         1000,
     );
-    wallet
-        .known_fingerprints
-        .foreign_fingerprints
-        .insert("ds_tag_foreign_40".to_string(), vec![valid_fp]);
+    let expected_tag = valid_fp.ds_tag.clone();
+    assert_eq!(
+        human_money_core::services::conflict_manager::insert_foreign_gossip_trace(
+            &mut wallet.gossip_cache,
+            valid_fp,
+        ),
+        human_money_core::services::conflict_manager::ForeignGossipOutcome::Inserted
+    );
     storage
         .commit_wallet_atomic(&mut wallet, &identity, &auth)
         .unwrap();
+    storage.persist_non_sealed_tiers(&auth, &wallet).unwrap();
     let (reloaded_wallet, _) =
         human_money_core::wallet::Wallet::load(&storage, &auth, "device-40".to_string()).unwrap();
     let has_foreign = reloaded_wallet
-        .known_fingerprints
-        .foreign_fingerprints
-        .contains_key("ds_tag_foreign_40");
+        .gossip_cache
+        .foreign_traces
+        .iter()
+        .any(|fp| fp.ds_tag == expected_tag);
     assert!(
         has_foreign,
-        "AUDIT-00-WILDCARD-40: foreign gossip must survive Wallet::load"
+        "AUDIT-00-WILDCARD-40: foreign gossip cache must survive Wallet::load"
     );
 }
 
@@ -1273,7 +1292,7 @@ fn audit_00_wildcard_41_saturating_add_must_not_hide_overflow() {
         .voucher_store
         .vouchers
         .insert("w41-1".to_string(), make_big_voucher(1));
-    let single = wallet.get_total_balance_by_currency(Some(alice));
+    let single = wallet.get_total_balance_by_currency(alice);
     assert_eq!(single.len(), 1);
     assert_eq!(single[0].total_amount, half_plus.to_string());
 
@@ -1282,7 +1301,7 @@ fn audit_00_wildcard_41_saturating_add_must_not_hide_overflow() {
         .voucher_store
         .vouchers
         .insert("w41-2".to_string(), make_big_voucher(2));
-    let summed = wallet.get_total_balance_by_currency(Some(alice));
+    let summed = wallet.get_total_balance_by_currency(alice);
     assert_eq!(summed.len(), 1);
     assert_eq!(
         summed[0].total_amount,
@@ -1438,7 +1457,7 @@ fn audit_00_wildcard_42_proof_store_must_enforce_cap() {
     for i in 0..ATTEMPTED {
         let proof = w42_build_signed_proof(&identity, &eph_sk, &eph_b58, i, base_ts);
         wallet
-            .import_proof(proof)
+            .import_proof(proof, &identity)
             .unwrap_or_else(|e| panic!("valid signed proof {i} must import, got {e:?}"));
     }
 
@@ -1476,7 +1495,6 @@ fn audit_00_wildcard_43_l2_ephemeral_must_be_random() {
             s1,
             NominatedBy::Creator,
         )],
-        successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
             cosigner_mig_pubs: vec![],

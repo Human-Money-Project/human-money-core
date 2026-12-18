@@ -55,11 +55,12 @@ pub use error::{
 };
 pub use hex;
 pub use humoco_proto;
+pub use models::conflict::{ForkKey, OfflineGossipCache, WitnessProofStore};
 pub use models::layer2_api::{
     CheckoutReleaseVerdict, DurablePurchaseBinding, L2ProcessingOutcome, ObservedSlotState,
     ReceiveGreenCheckout, ReceiveL2Evidence, VoucherReconciliationResult,
 };
-pub use models::profile::{UserIdentity, UserProfile, VoucherStore};
+pub use models::profile::{FinalizedHopEntry, UserIdentity, UserProfile, VoucherStore};
 pub use models::seal::{
     LocalSealRecord, MAX_PINNED_BACKUP_HASHES, MAX_RECENT_SEALS, ProfileCreationOrigin,
     SealPayload, SealSyncState, SyncStatus, WalletSeal, seal_state_hash_bytes,
@@ -85,7 +86,6 @@ pub use models::voucher_standard_definition::{
 };
 pub use models::wallet_event::{EventBffData, WalletEvent, WalletEventType};
 pub use services::l2_gateway::CheckoutTrustPolicy;
-pub use services::latency_router::{PeerLatencyInfo, compute_median_latency, update_ema_latency};
 pub use wallet::instance::{ValidationFailureReason, VoucherInstance, VoucherStatus};
 
 // Wallet & Storage Facades

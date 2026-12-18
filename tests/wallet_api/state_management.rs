@@ -88,6 +88,9 @@ fn api_app_service_full_conflict_resolution_workflow() {
             origin: Default::default(),
         },
     );
+    service_reporter
+        .flush_wallet_and_seal_for_test(Some(password))
+        .unwrap();
 
     // --- 3. Action 1 (Reporter): List conflict as unresolved ---
     let conflicts_before = service_reporter.list_conflicts().unwrap();
@@ -232,9 +235,12 @@ fn build_test_v4_spend_tx(
     .unwrap();
 
     let (chg_pub_hash, chg_commit_hash) = if t_type == "split" {
-        let chg_sk =
-            crypto::derive_deterministic_change_key(&sender_identity.signing_key, &prev_hash)
-                .unwrap();
+        let chg_sk = crypto::derive_deterministic_change_key(
+            &sender_identity.signing_key,
+            &prev_hash,
+            &holder_pub,
+        )
+        .unwrap();
         (
             Some(crypto::get_hash(chg_sk.verifying_key().to_bytes())),
             Some(crypto::get_hash(chg_sk.commitment_bytes().unwrap())),
@@ -405,7 +411,7 @@ fn api_wallet_reactive_double_spend_earliest_wins() {
         .receive_bundle(&bundle_charlie, &standards_map, None, Some("pwd"), false)
         .unwrap();
     let summaries_before = service_david
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap();
     assert_eq!(summaries_before.len(), 1);
     assert_eq!(summaries_before[0].status, VoucherStatus::Active);
@@ -418,7 +424,7 @@ fn api_wallet_reactive_double_spend_earliest_wins() {
 
     // --- 6. Assertions ---
     let summaries_after = service_david
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap();
     assert_eq!(
         summaries_after.len(),
@@ -560,7 +566,7 @@ fn api_wallet_reactive_double_spend_identical_timestamps() {
 
     // --- 4. Assertions ---
     let summaries_after = service_david
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap();
     assert_eq!(
         summaries_after.len(),
@@ -617,7 +623,7 @@ fn create_bob_return_transfer_bundle(
         )
         .unwrap();
     let local_id = service_bob
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap()[0]
         .local_instance_id
         .clone();
@@ -654,7 +660,7 @@ fn send_active_voucher_amount(
     password: &str,
 ) -> Result<(), human_money_core::Error> {
     let summaries = sender
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap();
     let local_id = summaries
         .iter()
@@ -774,7 +780,7 @@ fn api_wallet_save_and_load_fidelity() {
 
     // --- 4. Assertions ---
     let summaries = service_b
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap();
     assert_eq!(
         summaries.len(),
@@ -797,7 +803,7 @@ fn api_wallet_save_and_load_fidelity() {
     );
 
     let balances = service_b
-        .with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(Some(id)))
+        .with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(id))
         .unwrap();
     let silver_balance = balances
         .iter()
@@ -828,7 +834,7 @@ fn test_create_voucher_adds_exactly_one_instance() {
         .unwrap();
 
     let initial_summaries = app_service
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap();
     assert_eq!(
         initial_summaries.len(),
@@ -860,7 +866,7 @@ fn test_create_voucher_adds_exactly_one_instance() {
 
     // 3. ASSERT
     let final_summaries = app_service
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap();
 
     assert_eq!(
@@ -927,7 +933,7 @@ fn test_create_voucher_is_transactional_on_save_failure() {
     );
     // Rejecting a wrong step-up password pre-flight leaves both the live session and disk untouched.
     let live_after_fail = app_service
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap();
     assert_eq!(live_after_fail.len(), 0);
     app_service.logout();
@@ -941,7 +947,7 @@ fn test_create_voucher_is_transactional_on_save_failure() {
         )
         .unwrap();
     let summaries_after_fail = app_service
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap();
     assert_eq!(
         summaries_after_fail.len(),
@@ -956,7 +962,7 @@ fn test_create_voucher_is_transactional_on_save_failure() {
 
     // 5. ASSERT 2
     let final_summaries = app_service
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap();
     assert_eq!(
         final_summaries.len(),
@@ -1018,7 +1024,7 @@ fn test_concurrent_app_service_causes_stale_state_double_spend() {
         .unwrap();
 
     let voucher_to_spend_id = service_initial
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap()[0]
         .local_instance_id
         .clone();

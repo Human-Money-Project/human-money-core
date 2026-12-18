@@ -22,11 +22,12 @@ pub(super) use crate::wallet::{format_bff_name, types};
 
 mod bundle_outbound;
 mod claims;
-mod conflicts;
-pub(in crate::wallet) use conflicts::quarantine_pair_key;
+pub(crate) mod conflicts;
 mod ingress;
 mod signatures;
 mod transfer;
+
+pub use signatures::SignatureAttachPolicy;
 
 const MAX_COUNTERPARTY_NAME_CHARS: usize = 64;
 
@@ -67,15 +68,20 @@ pub(super) fn sanitize_display_name(raw: Option<String>) -> Option<String> {
 // Helper functions for de-nesting and deduplication (refactoring plan)
 // ---------------------------------------------------------------------------
 
-/// Derives the identity-bound change key using the identity's IKM and the
-/// transaction's `prev_hash`.
+/// Derives the identity-bound change key using the identity's IKM, `prev_hash`,
+/// and the spent input's `sender_ephemeral_pub`.
 ///
 /// Delegates to the canonical implementation in `crate::services::crypto`.
 pub(crate) fn derive_deterministic_change_key(
     identity: &UserIdentity,
     prev_hash: &str,
+    input_eph_pub: &str,
 ) -> Result<crate::services::crypto::EphemeralKey, VoucherCoreError> {
-    crate::services::crypto::derive_deterministic_change_key(&identity.signing_key, prev_hash)
+    crate::services::crypto::derive_deterministic_change_key(
+        &identity.signing_key,
+        prev_hash,
+        input_eph_pub,
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,31 +103,26 @@ impl Wallet {
         voucher: &Voucher,
     ) -> Result<(), VoucherCoreError> {
         if let Some(last_tx) = voucher.transactions.last() {
-            let now_str = crate::services::utils::get_current_timestamp();
-            if let (Ok(last_dt), Ok(now_dt)) = (
-                crate::services::voucher_validation::parse_rfc3339_instant(
-                    &last_tx.t_time,
-                    "Transaction",
-                    &last_tx.t_id,
-                ),
-                chrono::DateTime::parse_from_rfc3339(&now_str),
-            ) {
-                let last_utc = last_dt.with_timezone(&chrono::Utc);
-                let now_utc = now_dt.with_timezone(&chrono::Utc);
-                if last_utc > now_utc {
-                    let diff = last_utc.signed_duration_since(now_utc);
-                    let wait_duration = format!(
-                        "{}h {}m {}s",
-                        diff.num_hours(),
-                        diff.num_minutes() % 60,
-                        diff.num_seconds() % 60
-                    );
-                    return Err(VoucherCoreError::VoucherLockedUntil {
-                        until: last_tx.t_time.clone(),
-                        now: now_str,
-                        wait_duration,
-                    });
-                }
+            let last_dt = crate::services::voucher_validation::parse_rfc3339_instant(
+                &last_tx.t_time,
+                "Transaction",
+                &last_tx.t_id,
+            )?
+            .with_timezone(&chrono::Utc);
+            let now_utc = crate::services::utils::now_utc();
+            if last_dt > now_utc {
+                let diff = last_dt.signed_duration_since(now_utc);
+                let wait_duration = format!(
+                    "{}h {}m {}s",
+                    diff.num_hours(),
+                    diff.num_minutes() % 60,
+                    diff.num_seconds() % 60
+                );
+                return Err(VoucherCoreError::VoucherLockedUntil {
+                    until: last_tx.t_time.clone(),
+                    now: now_utc.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+                    wait_duration,
+                });
             }
         }
         Ok(())

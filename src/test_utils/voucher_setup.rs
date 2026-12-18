@@ -219,28 +219,33 @@ pub fn create_voucher_for_manipulation(
     final_nominal_value.unit = standard.immutable.blueprint.unit.clone();
     final_nominal_value.abbreviation = Some(standard.display_abbreviation().to_string());
 
-    let final_collateral = Some(Collateral {
-        value: ValueDefinition {
-            unit: data
-                .collateral
-                .as_ref()
-                .map_or(String::new(), |c| c.value.unit.clone()),
-            amount: data
-                .collateral
-                .as_ref()
-                .map_or(String::new(), |c| c.value.amount.clone()),
-            abbreviation: data
-                .collateral
-                .as_ref()
-                .and_then(|c| c.value.abbreviation.clone()),
-            description: data
-                .collateral
-                .as_ref()
-                .and_then(|c| c.value.description.clone()),
-        },
-        collateral_type: standard.immutable.blueprint.collateral_type.clone(),
-        redeem_condition: None,
-    });
+    let final_collateral = standard
+        .immutable
+        .blueprint
+        .collateral_type
+        .as_ref()
+        .map(|col_type| Collateral {
+            value: ValueDefinition {
+                unit: data
+                    .collateral
+                    .as_ref()
+                    .map_or(String::new(), |c| c.value.unit.clone()),
+                amount: data
+                    .collateral
+                    .as_ref()
+                    .map_or(String::new(), |c| c.value.amount.clone()),
+                abbreviation: data
+                    .collateral
+                    .as_ref()
+                    .and_then(|c| c.value.abbreviation.clone()),
+                description: data
+                    .collateral
+                    .as_ref()
+                    .and_then(|c| c.value.description.clone()),
+            },
+            collateral_type: Some(col_type.clone()),
+            redeem_condition: None,
+        });
 
     let mut voucher = Voucher {
         schema_version: crate::models::voucher::CURRENT_VOUCHER_SCHEMA_VERSION,

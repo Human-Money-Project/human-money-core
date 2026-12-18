@@ -217,18 +217,41 @@ impl AppService {
                 let _guard = crate::storage::WalletLockGuard::new(storage)?;
 
                 // 0. Settle any interrupted journal or orphaned .tmp.* files before signing hashes,
-                //    and refresh in-memory wallet if recovery modified disk state.
-                if storage.recover_wallet_transaction(&auth)? {
-                    let local_instance_id = wallet.local_instance_id.clone();
-                    let (fresh_wallet, _) =
-                        crate::wallet::Wallet::load(storage, &auth, local_instance_id)?;
-                    *wallet = fresh_wallet;
-                }
+                //    then enforce an unlocked valid seal BEFORE loading/checking disk state so a locked
+                //    seal always surfaces `WalletLockedDueToFork` cleanly even with dirty side files (#6A).
+                let _ = storage.recover_wallet_transaction(&auth)?;
+                let local_instance_id = wallet.local_instance_id.clone();
 
-                // 1. Load current seal (base point for the integrity record)
+                // 1. Load current seal (base point for the integrity record) and enforce unlocked valid seal
                 let record = storage.load_seal(&auth)?.ok_or_else(|| {
                     Error::App(crate::error::AppError::MissingSealForIntegrityRepair)
                 })?;
+                if record.is_locked() {
+                    if let Some(reason) = &record.lock_reason {
+                        return Err(reason.to_error());
+                    }
+                    return Err(Error::WalletLockedDueToFork);
+                }
+                match record.seal.verify_integrity(
+                    &identity.user_id,
+                    &identity.user_id,
+                    &local_instance_id,
+                )? {
+                    crate::models::seal::SealValidationResult::Valid => {}
+                    other => {
+                        return Err(Error::App(crate::error::AppError::SealIntegrityFailed {
+                            details: format!("{other:?}"),
+                        }));
+                    }
+                }
+                let (fresh_wallet, _) =
+                    crate::wallet::Wallet::load(storage, &auth, local_instance_id.clone())?;
+                crate::storage::seal_service::SealService::verify_raw_disk_state_matches_seal(
+                    storage,
+                    &auth,
+                    &record.seal,
+                )?;
+                *wallet = fresh_wallet;
 
                 // 2. Read current hashes from disk
                 let hashes = storage.get_all_item_hashes()?;
@@ -464,10 +487,17 @@ impl AppService {
 
                 let wrote_lock = if sync_state == SealSyncState::ForkDetected {
                     let mut locked_record = record;
-                    locked_record.lock_reason =
-                        Some(crate::models::seal::SealLockReason::ForkDetected);
-                    storage.save_seal(auth, &locked_record)?;
-                    true
+                    let next_reason = crate::models::seal::SealLockReason::escalate(
+                        locked_record.lock_reason.clone(),
+                        crate::models::seal::SealLockReason::ForkDetected,
+                    );
+                    if locked_record.lock_reason.as_ref() != Some(&next_reason) {
+                        locked_record.lock_reason = Some(next_reason);
+                        storage.save_seal(auth, &locked_record)?;
+                        true
+                    } else {
+                        false
+                    }
                 } else {
                     false
                 };
@@ -477,7 +507,8 @@ impl AppService {
         )
     }
 
-    /// Persists an explicit lock reason into the local seal record on disk.
+    /// Persists an explicit lock reason into the local seal record on disk (monotonic escalation,
+    /// W8-#13a: hard locks can never be downgraded to `ForkDetected`).
     pub fn persist_seal_lock_reason(
         &mut self,
         reason: crate::models::seal::SealLockReason,
@@ -489,9 +520,16 @@ impl AppService {
             password,
             |storage, auth, _wallet, _identity| {
                 if let Some(mut record) = storage.load_seal(auth)? {
-                    record.lock_reason = Some(reason);
-                    storage.save_seal(auth, &record)?;
-                    return Ok((true, true));
+                    let next_reason = crate::models::seal::SealLockReason::escalate(
+                        record.lock_reason.clone(),
+                        reason,
+                    );
+                    if record.lock_reason.as_ref() != Some(&next_reason) {
+                        record.lock_reason = Some(next_reason);
+                        storage.save_seal(auth, &record)?;
+                        return Ok((true, true));
+                    }
+                    return Ok((true, false));
                 }
                 Ok((false, false))
             },
@@ -585,16 +623,13 @@ impl AppService {
             else {
                 return TransactionOutcome::Rollback(Error::VoucherNotActive(inst.status));
             };
-            match temp_wallet.find_verified_own_spend_evidence(&inst.voucher, identity) {
+            match temp_wallet.find_verified_own_spend_fingerprint(&inst.voucher, identity) {
                 Ok(Some(_)) => {
-                    temp_wallet.update_voucher_status(
+                    super::transactions::quarantine_self_healing_instance(
+                        temp_wallet,
+                        identity,
                         &local_id,
-                        crate::wallet::instance::VoucherStatus::Quarantined {
-                            reason:
-                                "Verified own prior spend evidence detected on restored voucher."
-                                    .to_string(),
-                            conflict_tx_id: None,
-                        },
+                        "Verified own prior spend evidence detected on restored voucher.",
                     );
                     return TransactionOutcome::CommitAndReturnError(
                         Error::DoubleSpendAttemptBlocked {
@@ -604,6 +639,16 @@ impl AppService {
                 }
                 Ok(None) => {}
                 Err(e) => return TransactionOutcome::Rollback(e),
+            }
+            if temp_wallet
+                .quarantine_on_upstream_conflict(
+                    &local_id,
+                    "Upstream double-spend conflict detected during restore unlock",
+                    identity,
+                )
+                .is_some()
+            {
+                return TransactionOutcome::CommitAndReturnError(Error::VoucherInQuarantine);
             }
             let next_status = restore_status.resolve_for_voucher(&inst.voucher);
             temp_wallet.update_voucher_status(&local_id, next_status.clone());
@@ -675,39 +720,7 @@ impl AppService {
                 // reconciled rollback states are unmistakably separated from normal epochs.
                 let record_opt = storage.load_seal(auth)?;
                 let next_nonce = remote_nonce.unwrap_or(0);
-                let next_epoch = match &record_opt {
-                    Some(r) => u64::from(r.seal.payload.epoch.checked_add(1).ok_or_else(|| {
-                        Error::Storage(crate::StorageError::IntegrityViolation(
-                            "WalletSeal epoch overflow during reconciliation".to_string(),
-                        ))
-                    })?),
-                    None => 1,
-                };
-
-                let merkle_root = crate::models::seal::calculate_voucher_merkle_root(
-                    &temp_wallet.voucher_store.vouchers,
-                );
-                let of_hash = crate::storage::seal_service::SealService::calculate_state_hash(
-                    &temp_wallet.own_fingerprints,
-                )?;
-                let consolidated_hash =
-                    crate::storage::seal_service::SealService::calculate_comprehensive_state_hash(
-                        next_epoch,
-                        next_nonce,
-                        &merkle_root,
-                        &of_hash,
-                    );
-
-                let updated_seal = WalletSeal::recover_epoch_with_nonce(
-                    record_opt.as_ref().map(|r| &r.seal),
-                    &identity.user_id,
-                    identity,
-                    &consolidated_hash,
-                    &temp_wallet.local_instance_id,
-                    next_nonce,
-                )?;
-
-                let mut recent_seals = record_opt
+                let recent_seals = record_opt
                     .as_ref()
                     .map(|r| r.recent_seals.clone())
                     .unwrap_or_default();
@@ -715,28 +728,26 @@ impl AppService {
                     .as_ref()
                     .map(|r| r.pinned_backup_hashes.clone())
                     .unwrap_or_default();
-                let mut new_record = crate::models::seal::LocalSealRecord {
-                    seal: updated_seal.clone(),
-                    sync_status: SyncStatus::PendingUpload,
-                    lock_reason: None,
-                    recent_seals: Vec::new(),
-                    pinned_backup_hashes,
-                };
-                new_record.recent_seals = std::mem::take(&mut recent_seals);
-                if new_record.recent_seals.is_empty()
-                    && let Some(prev) = record_opt.as_ref()
-                {
-                    new_record.push_seal(prev.seal.clone());
-                }
-                new_record.push_seal(updated_seal.clone());
-                storage.save_seal(auth, &new_record)?;
-
+                let updated_seal =
+                    crate::storage::seal_service::SealService::persist_recovered_epoch_seal(
+                        storage,
+                        identity,
+                        auth,
+                        temp_wallet,
+                        crate::storage::seal_service::EpochRecoveryParams {
+                            previous_seal: record_opt.as_ref().map(|r| &r.seal),
+                            initial_tx_nonce: next_nonce,
+                            recent_seals,
+                            pinned_backup_hashes,
+                            write_integrity: false,
+                        },
+                    )?;
                 let report = crate::models::seal::RollbackReconciliationReport {
                     quarantined_voucher_ids: quarantined,
                     archived_voucher_ids: archived.clone(),
                     retained_voucher_ids: retained,
                     new_tx_nonce: next_nonce,
-                    consolidated_state_hash: consolidated_hash,
+                    consolidated_state_hash: updated_seal.payload.state_hash.clone(),
                     message: format!(
                         "Backup successfully reconciled with network: {} spent voucher(s) archived, remaining balance secured.",
                         archived.len()
@@ -772,36 +783,12 @@ impl AppService {
         }
     }
 
-    pub(super) fn verify_raw_state_matches_seal(
-        storage: &FileStorage,
-        auth: &AuthMethod<'_>,
-        seal: &WalletSeal,
-    ) -> Result<(), Error> {
-        let raw_own_fingerprints = storage.load_own_fingerprints(auth)?;
-        let own_fp_hash =
-            crate::storage::seal_service::SealService::calculate_state_hash(&raw_own_fingerprints)?;
-        let (_, voucher_store, _) = storage.load_wallet(auth)?;
-        let merkle_root =
-            crate::models::seal::calculate_voucher_merkle_root(&voucher_store.vouchers);
-        let comp_hash =
-            crate::storage::seal_service::SealService::calculate_comprehensive_state_hash(
-                seal.payload.epoch as u64,
-                seal.payload.tx_nonce,
-                &merkle_root,
-                &own_fp_hash,
-            );
-        if seal.payload.state_hash != comp_hash {
-            return Err(Error::StateRollbackDetected);
-        }
-        Ok(())
-    }
-
     pub(super) fn verify_seal_on_login_with_auth(
         storage: &FileStorage,
         auth: &AuthMethod<'_>,
         local_instance_id: &str,
         wallet: &crate::wallet::Wallet,
-    ) -> Result<(), Error> {
+    ) -> Result<crate::models::seal::WalletSeal, Error> {
         let record = storage
             .load_seal(auth)?
             .ok_or(Error::App(crate::error::AppError::MissingLocalSeal))?;
@@ -816,8 +803,8 @@ impl AppService {
 
         // Check seal integrity and instance ID
         let validation = record.seal.verify_integrity(
-            &record.seal.payload.user_id,
-            &record.seal.payload.user_id,
+            &wallet.profile.user_id,
+            &wallet.profile.user_id,
             local_instance_id,
         )?;
 
@@ -844,18 +831,22 @@ impl AppService {
             }
         }
 
-        Self::verify_raw_state_matches_seal(storage, auth, &record.seal)?;
+        crate::storage::seal_service::SealService::verify_raw_disk_state_matches_seal(
+            storage,
+            auth,
+            &record.seal,
+        )?;
         if !wallet.needs_lifecycle_persist {
             crate::storage::seal_service::SealService::verify_state_matches_seal(
                 storage, auth, wallet,
             )?;
         }
-        Ok(())
+        Ok(record.seal)
     }
 
     /// Test-only helper persisting direct in-memory `wallet` mutations alongside seal,
     /// integrity record, and generation advance without triggering the strict `prepare()` seal gate.
-    #[cfg(feature = "test-utils")]
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn flush_wallet_and_seal_for_test(&mut self, password: Option<&str>) -> Result<(), Error> {
         let old_state = std::mem::replace(&mut self.state, AppState::Locked);
         let AppState::Unlocked {
@@ -878,12 +869,15 @@ impl AppService {
                 &storage,
             )?;
             storage.commit_wallet_atomic(&mut wallet, &identity, &auth)?;
-            crate::storage::seal_service::SealService::persist_seal_for_wallet_state(
-                &mut storage,
-                &identity,
-                &auth,
-                &wallet,
-            )?;
+            let updated_seal =
+                crate::storage::seal_service::SealService::persist_seal_for_wallet_state(
+                    &mut storage,
+                    &identity,
+                    &auth,
+                    &wallet,
+                )?;
+            storage.persist_non_sealed_tiers(&auth, &wallet)?;
+            wallet.adopt_committed_seal(&updated_seal);
             Ok(())
         })();
         self.state = AppState::unlocked(storage, wallet, identity, session_cache, base_access_mode);
@@ -1184,8 +1178,7 @@ impl AppService {
         }
 
         // 4. Query wallet vouchers matching resolved UUIDs
-        let matching_vouchers =
-            wallet.list_vouchers(Some(identity), Some(&uuid_to_check), None, None);
+        let matching_vouchers = wallet.list_vouchers(identity, Some(&uuid_to_check), None, None);
 
         if !matching_vouchers.is_empty() {
             return Err(Error::App(crate::error::AppError::StandardInUse {
@@ -1417,9 +1410,13 @@ impl AppService {
     pub fn clear_cache(&mut self, password: Option<&str>) -> Result<usize, Error> {
         self.require_access_mode(AccessMode::DailyPay, password)?;
         let removed = match &mut self.state {
-            AppState::Unlocked { storage, .. } => {
+            AppState::Unlocked {
+                storage, wallet, ..
+            } => {
                 let _lock_guard = WalletLockGuard::new(storage)?;
-                storage.clear_cache_dir()?
+                let n = storage.clear_cache_dir()?;
+                wallet.gossip_cache = crate::models::conflict::OfflineGossipCache::default();
+                n
             }
             AppState::Locked => return Err(Error::WalletLocked),
         };
@@ -2818,11 +2815,7 @@ signature = "placeholder"
                         local_instance_id: local_id.clone(),
                     },
                 );
-                w.known_fingerprints
-                    .foreign_fingerprints
-                    .entry(real_fp.ds_tag.clone())
-                    .or_default()
-                    .push(real_fp.clone());
+                w.gossip_cache.foreign_traces.push(real_fp.clone());
                 TransactionOutcome::Commit(())
             })
             .unwrap();
@@ -2849,7 +2842,7 @@ signature = "placeholder"
             .unwrap_err();
         assert!(
             matches!(tx_err, Error::DoubleSpendAttemptBlocked { .. }),
-            "verified own spend in foreign_fingerprints must block transfer, got: {tx_err:?}"
+            "verified own spend in gossip_cache.foreign_traces must block transfer, got: {tx_err:?}"
         );
 
         // 2. ConfirmedEmpty reconciliation must detect verified own spend -> AlreadySpent.
@@ -2924,10 +2917,7 @@ signature = "placeholder"
         );
         let mut fake_fp = real_fp;
         fake_fp.layer2_signature = bs58::encode([0xAAu8; 64]).into_string();
-        forged
-            .known_fingerprints
-            .foreign_fingerprints
-            .insert(fake_fp.ds_tag.clone(), vec![fake_fp]);
+        forged.gossip_cache.foreign_traces.push(fake_fp);
         forged
             ._execute_single_transfer(
                 alice,
@@ -3040,7 +3030,7 @@ signature = "placeholder"
             },
         );
         alice_wallet
-            .import_proof_with_priority(proof_with_fps, |_| false)
+            .import_proof_with_priority(proof_with_fps, |_| false, alice)
             .unwrap();
         assert!(
             alice_wallet.proof_store.proofs.is_empty(),
@@ -3048,10 +3038,11 @@ signature = "placeholder"
         );
         assert!(
             alice_wallet
-                .known_fingerprints
-                .foreign_fingerprints
-                .contains_key(&fp_bob.ds_tag),
-            "P1-OP-01: verified fingerprints from self-offender proof must still be retained"
+                .gossip_cache
+                .foreign_traces
+                .iter()
+                .any(|f| f.ds_tag == fp_bob.ds_tag),
+            "P1-OP-01: verified fingerprints from self-offender proof must still be retained in gossip_cache"
         );
     }
 }

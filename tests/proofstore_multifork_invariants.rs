@@ -3,7 +3,7 @@
 //! Covers `#10(a)`:
 //! 1. Unified `ds_tag`-bound `proof_id` across gossip placeholder & full-tx proofs, while distinct
 //!    split outputs sharing the same `prev_hash` derive distinct `proof_id`s.
-//! 2. `ProofStore` <-> `KnownFingerprints` split-brain closed (> 180d `foreign_fingerprints` expiry)
+//! 2. `ProofStore` <-> `OfflineGossipCache` split-brain closed (> 180d `gossip_cache.foreign_traces` expiry)
 //!    for losing branch (`TxB`), earliest branch (`TxA`), and 3rd branch (`TxC`) even via innocent relays.
 //! 3. 3-way & N-way (20-branch) fork merging preserves branches (capped at `MAX_CONFLICT_BRANCHES = 16`
 //!    with local branch survival), preserves `ConflictRole::Victim`, and keeps `reporter_signature` valid.
@@ -353,8 +353,11 @@ fn unified_ds_tag_proof_id_across_gossip_and_full_tx_while_split_outputs_distinc
         let ds_tag_out1 = crypto::get_ds_tag(&same_parent_prev_hash, &eph_1_b58).unwrap();
         let ds_tag_out2 = crypto::get_ds_tag(&same_parent_prev_hash, &eph_2_b58).unwrap();
 
-        let id_out1 = derive_proof_id(&offender.user_id, &ds_tag_out1, false).unwrap();
-        let id_out2 = derive_proof_id(&offender.user_id, &ds_tag_out2, false).unwrap();
+        let dummy_c = bs58::encode([0xC1; 32]).into_string();
+        let id_out1 =
+            derive_proof_id(&offender.user_id, &ds_tag_out1, &eph_1_b58, &dummy_c, false).unwrap();
+        let id_out2 =
+            derive_proof_id(&offender.user_id, &ds_tag_out2, &eph_2_b58, &dummy_c, false).unwrap();
         assert_ne!(
             id_out1, id_out2,
             "#10a-1: distinct split outputs of the same parent prev_hash must derive distinct proof_ids"
@@ -363,7 +366,7 @@ fn unified_ds_tag_proof_id_across_gossip_and_full_tx_while_split_outputs_distinc
 }
 
 #[test]
-fn proof_store_blocks_losing_and_third_branch_after_foreign_fingerprints_expired() {
+fn proof_store_blocks_losing_and_third_branch_after_gossip_cache_expired() {
     SignatureBypassGuard::run(|| {
         let dir = tempdir().unwrap();
         let pw = "pw-p05-2";
@@ -375,7 +378,7 @@ fn proof_store_blocks_losing_and_third_branch_after_foreign_fingerprints_expired
             build_signed_proof_from_txs(&fx.tx_a, &fx.tx_b, &fx.base_voucher, reporter, false);
 
         // Innocent relays (RelayA/B/C) forward TxA/TxB/TxC to Bob/Dave/Issuer AFTER
-        // foreign_fingerprints has been cleared (> 180d simulation).
+        // `gossip_cache.foreign_traces` has been cleared (> 180d simulation).
         // KnownOffender check on bundle.sender_id does NOT trigger because relays are innocent;
         // ProofStore check MUST still block all three branches!
         for (tag, fwd_bundle, actor, name) in [
@@ -387,7 +390,7 @@ fn proof_store_blocks_losing_and_third_branch_after_foreign_fingerprints_expired
             recv.import_proof(proof_ab.clone(), Some(pw)).unwrap();
             {
                 let (w, _) = recv.get_unlocked_mut_for_test();
-                w.known_fingerprints.foreign_fingerprints.clear();
+                w.gossip_cache.foreign_traces.clear();
                 assert_eq!(
                     w.proof_store.proofs[&proof_ab.proof_id].conflict_role,
                     ConflictRole::Witness
@@ -748,6 +751,8 @@ fn merged_ephemeral_proof_without_fingerprints_reimports_and_synthesizes_rfc3339
         )
         .unwrap();
         assert!(empty_fp_entry.fingerprints.is_empty());
+        let expected_fk =
+            human_money_core::services::conflict_manager::fork_key_for_fingerprint(&fp_2).unwrap();
         let mut own = human_money_core::models::conflict::OwnFingerprints::default();
         own.history.entry(ds_tag.clone()).or_default().push(fp_2);
         let mut store = human_money_core::models::conflict::ProofStore::default();
@@ -765,10 +770,11 @@ fn merged_ephemeral_proof_without_fingerprints_reimports_and_synthesizes_rfc3339
             &own,
             &human_money_core::models::conflict::KnownFingerprints::default(),
             &store,
+            &human_money_core::models::conflict::OfflineGossipCache::default(),
         );
         let colliding = ds_res
             .verifiable_conflicts
-            .get(&ds_tag)
+            .get(&expected_fk)
             .expect("empty-fp RFC3339 ProofStore entry must synthesize valid timestamps and expose conflict");
         assert!(colliding.iter().all(|f| f.encrypted_timestamp != 0));
     });

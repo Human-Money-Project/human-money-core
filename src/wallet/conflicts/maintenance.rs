@@ -11,125 +11,77 @@ use crate::wallet::instance::VoucherStatus;
 use chrono::{DateTime, Duration, Utc};
 
 impl Wallet {
-    /// Removes all expired fingerprints from storage.
-    /// Returns the number of removed entries.
-    pub fn cleanup_expired_fingerprints(&mut self) -> usize {
-        conflict_manager::cleanup_known_fingerprints(&mut self.known_fingerprints)
+    /// Returns the conservative UTC timestamp for storage/cache purging (`#11`).
+    ///
+    /// Returns `None` (fail-closed, zero deletions) whenever clock drift was already detected
+    /// or the system clock moved backward behind `last_seal_timestamp`. Otherwise returns
+    /// `min(now, last_seal_timestamp)` so an arbitrary forward clock jump before a regular
+    /// wallet commit can never prematurely purge histories, proofs, or manifests.
+    pub(crate) fn conservative_cleanup_now(&mut self) -> Option<DateTime<Utc>> {
+        if self.is_clock_drift_detected() {
+            self.clock_drift_detected = true;
+            log::warn!(
+                "System clock drift detected during cleanup (seal ts: {:?}, current ts: {}); skipping purge",
+                self.last_seal_timestamp.map(|dt| dt.to_rfc3339()),
+                crate::services::utils::now_utc().to_rfc3339()
+            );
+            return None;
+        }
+        let now = crate::services::utils::now_utc();
+        if let Some(seal_ts) = self.last_seal_timestamp {
+            return Some(now.min(seal_ts));
+        }
+        Some(now)
     }
 
-    /// Performs complete storage cleanup for fingerprints and archive data.
-    ///
-    /// This function implements a multi-stage cleanup process:
-    ///
-    /// **Phase 1: Deletion of expired entries**
-    /// First, all fingerprints from histories whose `valid_until` date lies in the past are removed.
-    ///
-    /// **Phase 2: Selective, limit-based cleanup**
-    /// If the total number of fingerprints exceeds a hard limit (`MAX_FINGERPRINTS`),
-    /// a percentage-based reduction (`CLEANUP_PERCENTAGE`) is performed.
-    ///
-    /// **Phase 3: Archive cleanup**
-    /// Removes outdated voucher instances and double-spend proofs from the archive
-    /// once they have exceeded a configurable grace period (`archive_grace_period_years`).
-    ///
-    /// # Arguments
-    /// * `max_fingerprints_override` - Optional value to override the fingerprint limit (for tests).
-    /// * `archive_grace_period_years` - Retention period for archive data in years.
-    ///
-    /// # Returns
-    /// A `CleanupReport` summarizing the number of removed entries across all phases.
+    pub(crate) fn conservative_cleanup_now_ms(&mut self) -> Option<u64> {
+        self.conservative_cleanup_now()
+            .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
+    }
+
+    /// Monotonic UTC floor (`max(now_utc(), last_seal_timestamp)`) for assigning
+    /// retention deadlines and 404 retention cutoffs so a temporary backward RTC jump
+    /// cannot backdate proofs or spoof server GC cutoffs (#11, #12).
+    pub(crate) fn monotonic_guard_now(&self) -> DateTime<Utc> {
+        let now = crate::services::utils::now_utc();
+        self.last_seal_timestamp.map_or(now, |seal| now.max(seal))
+    }
+
+    pub(crate) fn monotonic_guard_now_ms(&self) -> u64 {
+        let now = self.monotonic_guard_now();
+        u64::try_from(now.timestamp_millis()).unwrap_or(0)
+    }
+
+    /// Removes expired/invalid traces from the discardable offline gossip cache.
+    pub fn cleanup_expired_fingerprints(&mut self) -> usize {
+        let Some(now) = self.conservative_cleanup_now() else {
+            return 0;
+        };
+        conflict_manager::cleanup_gossip_cache(&mut self.gossip_cache, &now)
+    }
+
+    /// Performs complete storage cleanup for gossip cache, histories, archive data, and L2 sidecars.
     pub fn run_storage_cleanup(
         &mut self,
-        max_fingerprints_override: Option<usize>,
+        _max_fingerprints_override: Option<usize>,
         archive_grace_period_years: i64,
     ) -> Result<CleanupReport, VoucherCoreError> {
-        const MAX_FINGERPRINTS_CONST: usize =
-            crate::services::conflict_manager::MAX_TOTAL_FOREIGN_FINGERPRINTS;
-        const CLEANUP_PERCENTAGE: f32 = 0.10;
-
         let mut report = CleanupReport::default();
-        let now = Utc::now();
-
-        // --- Phase 1: Deletion of expired volatile/known entries (per-entry, never cross-store bucket wipe) ---
-        // Note: `own_fingerprints.history` is preserved until Phase 3 (`cleanup_expired_histories`)
-        // so expired own-spend fingerprints remain verifiable throughout `archive_grace_period_years`.
-        let is_expired = |deletable_at: &str| {
-            DateTime::parse_from_rfc3339(deletable_at)
-                .is_ok_and(|valid_until| valid_until.with_timezone(&Utc) < now)
+        let Some(now) = self.conservative_cleanup_now() else {
+            return Ok(report);
         };
 
-        // Phase 1 prunes ONLY volatile `foreign_fingerprints` (plus `active_gossip` queues).
-        // `known_fingerprints.local_history` stays protected alongside `own_fingerprints.history`
-        // until Phase 3 (`cleanup_expired_histories`) enforces `archive_grace_period_years`.
-        let mut foreign_expired_removed = 0usize;
-        self.known_fingerprints
-            .foreign_fingerprints
-            .retain(|_, fps| {
-                let before = fps.len();
-                fps.retain(|fp| !is_expired(&fp.deletable_at));
-                foreign_expired_removed += before - fps.len();
-                !fps.is_empty()
-            });
-        report.expired_fingerprints_removed = foreign_expired_removed;
+        // --- Phase 1: Prune expired/invalid entries in discardable OfflineGossipCache ---
+        report.expired_fingerprints_removed =
+            conflict_manager::cleanup_gossip_cache(&mut self.gossip_cache, &now);
 
-        self.active_gossip
-            .direct_queue
-            .retain(|d| !is_expired(&d.fingerprint.deletable_at));
-        self.active_gossip
-            .fresh_gossip_pool
-            .retain(|fp| !is_expired(&fp.deletable_at));
-        self.active_gossip.quarantine_direct_queue.retain(|q| {
-            !(is_expired(&q.pair[0].deletable_at) && is_expired(&q.pair[1].deletable_at))
-        });
-        self.active_gossip.quarantine_relay_pool.retain(|pair| {
-            !(is_expired(&pair[0].deletable_at) && is_expired(&pair[1].deletable_at))
-        });
-
-        // --- Phase 2: Selective deletion by recency (decoupled foreign cap + 256 local reserve) ---
-        let foreign_count: usize = self
-            .known_fingerprints
-            .foreign_fingerprints
-            .values()
-            .map(|v| v.len())
-            .sum();
-
-        let max_foreign = max_fingerprints_override.unwrap_or(MAX_FINGERPRINTS_CONST);
-        if foreign_count > max_foreign {
-            let mut local_keys: std::collections::HashSet<(String, bool)> = self
-                .own_fingerprints
-                .history
-                .iter()
-                .chain(self.known_fingerprints.local_history.iter())
-                .flat_map(|(tag, fps)| {
-                    fps.iter()
-                        .map(move |fp| (tag.clone(), fp.non_redeemable_test_voucher))
-                })
-                .collect();
-            for inst in self.voucher_store.vouchers.values() {
-                for tx in &inst.voucher.transactions {
-                    if let Some(td) = &tx.trap_data {
-                        local_keys
-                            .insert((td.ds_tag.clone(), inst.voucher.non_redeemable_test_voucher));
-                    }
-                }
-            }
-            let pct_target = (foreign_count as f32 * CLEANUP_PERCENTAGE).ceil() as usize;
-            report.limit_based_fingerprints_removed = conflict_manager::trim_foreign_fingerprints(
-                &mut self.known_fingerprints,
-                &local_keys,
-                max_foreign,
-                Some(pct_target),
-            );
-        }
-
+        // (Legacy Phase 2 limit-based foreign_fingerprints eviction removed under Law 1.)
         // --- Phase 3: Archive cleanup ---
         let grace_days = archive_grace_period_years.max(0).saturating_mul(365);
         let grace_period = Duration::try_days(grace_days).unwrap_or(Duration::MAX);
         let mut archived_removed = 0;
 
-        // 1. Clean up volatile stores via ConflictManager (uses internal grace period)
-        archived_removed +=
-            conflict_manager::cleanup_known_fingerprints(&mut self.known_fingerprints);
+        // 1. Clean up expired sealed histories
         archived_removed += conflict_manager::cleanup_expired_histories(
             &mut self.own_fingerprints,
             &mut self.known_fingerprints,
@@ -137,10 +89,42 @@ impl Wallet {
             &grace_period,
         );
 
-        // 2. Clean up voucher instances in archive
+        // 2. Clean up voucher instances in archive (preserving Archived parents/change referenced by
+        // unresolved L2 send intents, #15b).
+        let unresolved_intent_lids: std::collections::HashSet<&str> = self
+            .profile
+            .l2_send_intents
+            .values()
+            .filter(|intent| intent.terminal_resolution.is_none())
+            .flat_map(|intent| {
+                std::iter::once(intent.local_instance_id.as_str())
+                    .chain(intent.created_change_local_id.as_deref())
+            })
+            .collect();
+        let unresolved_intent_tids: std::collections::HashSet<String> = self
+            .profile
+            .l2_send_intents
+            .values()
+            .filter(|intent| intent.terminal_resolution.is_none())
+            .flat_map(|intent| {
+                intent
+                    .entries
+                    .iter()
+                    .map(|e| bs58::encode(e.child_lock).into_string())
+            })
+            .collect();
         let before_vouchers = self.voucher_store.vouchers.len();
         self.voucher_store.vouchers.retain(|_, instance| {
             if !matches!(instance.status, VoucherStatus::Archived) {
+                return true;
+            }
+            if unresolved_intent_lids.contains(instance.local_instance_id.as_str())
+                || instance
+                    .voucher
+                    .transactions
+                    .iter()
+                    .any(|tx| unresolved_intent_tids.contains(&tx.t_id))
+            {
                 return true;
             }
             if let Ok(rounded_eom) = crate::services::conflict_manager::end_of_month_rfc3339(
@@ -158,19 +142,42 @@ impl Wallet {
             true
         });
         archived_removed += before_vouchers - self.voucher_store.vouchers.len();
-        let active_init_ids: std::collections::HashSet<&str> = self
+
+        // 3. Clean up old double-spend proofs (preserving manual `local_override` and proofs
+        // still referenced by any unpruned `Quarantined` voucher in `voucher_store`).
+        let quarantined: Vec<(&crate::models::voucher::Voucher, Option<&str>)> = self
             .voucher_store
             .vouchers
             .values()
-            .filter_map(|inst| inst.voucher.transactions.first().map(|t| t.t_id.as_str()))
+            .filter_map(|inst| match &inst.status {
+                VoucherStatus::Quarantined { conflict_tx_id, .. } => {
+                    Some((&inst.voucher, conflict_tx_id.as_deref()))
+                }
+                _ => None,
+            })
             .collect();
-        self.profile
-            .l2_finalized_hops
-            .retain(|init_tid, _| active_init_ids.contains(init_tid.as_str()));
-
-        // 3. Clean up old double-spend proofs
         let before_proofs = self.proof_store.proofs.len();
         self.proof_store.proofs.retain(|_, entry| {
+            if entry.local_override {
+                return true;
+            }
+            if quarantined.iter().any(|(v, ctx_id)| {
+                ctx_id.is_some_and(|tid| {
+                    entry
+                        .proof
+                        .conflicting_transactions
+                        .iter()
+                        .any(|t| t.t_id == tid)
+                }) || v.transactions.iter().any(|tx| {
+                    conflict_manager::tx_matches_proof_fork(
+                        tx,
+                        v.non_redeemable_test_voucher,
+                        &entry.proof,
+                    )
+                })
+            }) {
+                return true;
+            }
             let retention_ts = DateTime::parse_from_rfc3339(&entry.proof.deletable_at)
                 .map(|dt| dt.with_timezone(&Utc))
                 .ok()
@@ -195,6 +202,18 @@ impl Wallet {
             }
         });
         archived_removed += before_proofs - self.proof_store.proofs.len();
+
+        // 3b. Clean up expired foreign witness proofs in DeviceState store (non-sealed tier)
+        let before_witness = self.witness_proof_store.entries.len();
+        self.witness_proof_store.entries.retain(|proof| {
+            DateTime::parse_from_rfc3339(&proof.deletable_at)
+                .map(|dt| dt.with_timezone(&Utc))
+                .ok()
+                .and_then(|ts| ts.checked_add_signed(grace_period))
+                .is_none_or(|purge_date| now < purge_date)
+        });
+        report.expired_witness_proofs_removed =
+            before_witness - self.witness_proof_store.entries.len();
 
         // --- Phase 4: Prune expired/unreferenced L2 profile sidecars (#7) ---
         const MAX_CACHED_ANCHOR_MANIFESTS: usize = 256;
@@ -260,7 +279,8 @@ impl Wallet {
                 .filter(|(k, _)| !live_anchors.contains(*k))
                 .min_by(|(ka, ma), (kb, mb)| {
                     ma.issued_at_ms
-                        .cmp(&mb.issued_at_ms)
+                        .min(now_ms)
+                        .cmp(&mb.issued_at_ms.min(now_ms))
                         .then_with(|| ka.cmp(kb))
                 })
                 .map(|(k, _)| k.clone())
@@ -303,38 +323,22 @@ impl Wallet {
             .retain(|tid, _| live_t_ids.contains(tid));
         archived_removed += before_causal - self.profile.l2_causal_outputs.len();
 
+        let before_fin = self.profile.l2_finalized_hops.len();
+        self.profile
+            .l2_finalized_hops
+            .retain(|init_tid, _| live_init_t_ids.contains(init_tid));
+        archived_removed += before_fin - self.profile.l2_finalized_hops.len();
+
         report.archived_items_removed = archived_removed;
 
         Ok(report)
-    }
-
-    /// Rebuilds derived stores from the `VoucherStore`.
-    ///
-    /// Ensures that the state of own and known local fingerprints is consistent
-    /// with the stored vouchers and purges unauthenticated foreign entries.
-    pub fn rebuild_derived_stores(&mut self) -> Result<(), VoucherCoreError> {
-        let mut preserved_foreign_fingerprints =
-            std::mem::take(&mut self.known_fingerprints.foreign_fingerprints);
-        conflict_manager::purge_unauthenticated_foreign_fingerprints(
-            &mut preserved_foreign_fingerprints,
-        );
-
-        let (own, mut known) = conflict_manager::scan_and_rebuild_fingerprints(
-            &self.voucher_store,
-            &self.profile.user_id,
-        )?;
-        known.foreign_fingerprints = preserved_foreign_fingerprints;
-
-        self.own_fingerprints = own;
-        self.known_fingerprints = known;
-        Ok(())
     }
 }
 
 impl Wallet {
     /// Iterator over fingerprints for a single `ds_tag` across local wallet histories
     /// (`own_fingerprints.history` and `known_fingerprints.local_history`), excluding
-    /// passive gossip (`known_fingerprints.foreign_fingerprints`).
+    /// passive gossip (`OfflineGossipCache` / `gossip_cache.foreign_traces`).
     pub(crate) fn local_fingerprints_for_tag(
         &self,
         ds_tag: &str,

@@ -123,7 +123,7 @@ pub struct VoucherInstance {
 impl VoucherInstance {
     /// Returns the effective lifecycle status at `now` (`Utc::now()` when `None`).
     ///
-    /// Dynamically treats overdue `Active` or `Incomplete` instances as `VoucherStatus::Expired`
+    /// Dynamically treats overdue `Active` instances as `VoucherStatus::Expired`
     /// even when no login sweep ran (e.g., long-running sessions or skipped sweeps under drift).
     pub fn effective_status(&self, now: Option<&str>) -> VoucherStatus {
         if matches!(self.status, VoucherStatus::Active) && self.voucher.is_expired(now) {
@@ -156,6 +156,13 @@ impl Wallet {
     pub fn update_voucher_status(&mut self, local_instance_id: &str, new_status: VoucherStatus) {
         let event_info =
             if let Some(instance) = self.voucher_store.vouchers.get_mut(local_instance_id) {
+                let new_status = if matches!(new_status, VoucherStatus::Active)
+                    && instance.voucher.is_expired(None)
+                {
+                    VoucherStatus::Expired
+                } else {
+                    new_status
+                };
                 let old_status = std::mem::replace(&mut instance.status, new_status.clone());
 
                 // Event logging on important status changes

@@ -21,12 +21,12 @@
 //!
 //! ## Tested Behavior
 //!
-//! 1. **Gossip Persistence:** Received fingerprints from gossip bundles are permanently
-//!    stored in `foreign_fingerprints`.
-//! 2. **Decentralized Verification:** The `conflict_manager` identifies collisions as
-//!    `verifiable_conflict` even when the data originates exclusively from gossip sources.
-//! 3. **Soft-Proof Creation:** A `ProofOfDoubleSpend` (Gossip Soft Proof) is created for
-//!    conflicts known only via gossip, even if full transaction data is not locally available.
+//! 1. **Gossip Persistence:** Received traces from gossip bundles are stored in
+//!    the discardable `OfflineGossipCache` (`StorageTier::Cache`, `gossip_cache.foreign_traces`).
+//! 2. **Decentralized Verification:** `conflict_manager` / `trap_manager` detects collisions
+//!    against `OfflineGossipCache` as soon as a second valid trace arrives for the same `ForkKey`.
+//! 3. **Witness Proof Creation:** An SST-V5-verified `ProofOfDoubleSpend` is created and stored
+//!    in `WitnessProofStore` (`DeviceState`) even if full transaction data is not locally available.
 
 #[cfg(test)]
 mod tests {
@@ -92,7 +92,7 @@ mod tests {
                 id: Some(user_id.to_string()),
                 ..Default::default()
             },
-            non_redeemable_test_voucher: true,
+            non_redeemable_test_voucher: false,
             ..Default::default()
         };
         let voucher = service
@@ -132,7 +132,7 @@ mod tests {
             .unwrap();
         create_voucher_for_user(&mut u0, &u0_id, PASSWORD);
         let v_a0 = u0
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
             .unwrap()[0]
             .local_instance_id
             .to_owned();
@@ -153,7 +153,7 @@ mod tests {
         u1.login(&p1.folder_name, PASSWORD, false, "test-id".to_string())
             .unwrap();
         let v_a_fork = u1
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
             .unwrap()[0]
             .local_instance_id
             .to_owned();
@@ -264,7 +264,7 @@ mod tests {
         create_voucher_for_user(sender, sender_id, PASSWORD);
         let own_id = sender
             .with_wallet_and_identity(|w, id| {
-                w.list_vouchers(Some(id), None, None, None)
+                w.list_vouchers(id, None, None, None)
                     .into_iter()
                     .find(|s| {
                         let d = w.get_voucher_details(&s.local_instance_id).unwrap();
@@ -292,18 +292,8 @@ mod tests {
     }
 
     fn has_gossip_collision(wallet: &human_money_core::wallet::Wallet) -> bool {
-        let all = wallet
-            .known_fingerprints
-            .local_history
-            .iter()
-            .chain(wallet.known_fingerprints.foreign_fingerprints.iter());
-        let mut by_tag: HashMap<&str, std::collections::HashSet<&str>> = HashMap::new();
-        for (tag, list) in all {
-            by_tag
-                .entry(tag.as_str())
-                .or_default()
-                .extend(list.iter().map(|i| i.t_id.as_str()));
-        }
-        by_tag.values().any(|ids| ids.len() >= 2)
+        !wallet.gossip_cache.proven_live_pairs.is_empty()
+            && !wallet.witness_proof_store.entries.is_empty()
+            && wallet.proof_store.proofs.is_empty()
     }
 }

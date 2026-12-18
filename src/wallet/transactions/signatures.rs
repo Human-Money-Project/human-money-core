@@ -7,6 +7,20 @@ use crate::services::utils::to_canonical_json;
 use crate::wallet::Wallet;
 use crate::wallet::instance::VoucherStatus;
 
+/// Controls whether detached signatures may attach new signatures to already `Active` or
+/// `Endorsed` vouchers (`#8` / Law 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignatureAttachPolicy {
+    /// Explicit user-initiated manual import: allows optional additional signatures on
+    /// uncirculated (`transactions.len() == 1`) `Active` creator vouchers (plus `Incomplete`
+    /// and `Endorsed`), subject to future-time, `valid_until`, and standard signature bounds.
+    ManualImport,
+    /// Unattended background inbox polling: strictly allows NEW signatures ONLY on
+    /// `VoucherStatus::Incomplete`. Late `GenesisTicket` delivery for an already-attached
+    /// signature remains allowed regardless of status.
+    BackgroundInboxOnlyIncomplete,
+}
+
 impl Wallet {
     /// Creates a `SecureContainer` to send a voucher for signing.
     ///
@@ -64,18 +78,9 @@ impl Wallet {
                 }
                 (None, None)
             }
-            Some(aid) => {
-                let manifest = match self.profile.l2_anchor_manifests.get(&hex::encode(aid)) {
-                    Some(m) => {
-                        m.verify_anchor_id(&aid).map_err(|e| {
-                            VoucherCoreError::Validation(ValidationError::InvalidTransaction(
-                                format!("Local anchor manifest failed verify_anchor_id: {}", e),
-                            ))
-                        })?;
-                        Some(m.clone())
-                    }
-                    None => None,
-                };
+            Some(_) => {
+                let manifest =
+                    self.resolve_and_verify_voucher_manifest(&instance.voucher, None, false)?;
                 (manifest, delegations)
             }
         };
@@ -144,6 +149,7 @@ impl Wallet {
             signature_data,
             signer_details,
             config,
+            None,
         )?;
         Ok(bytes)
     }
@@ -195,6 +201,7 @@ impl Wallet {
         signature_data: DetachedSignature,
         signer_details: Option<crate::models::profile::PublicProfile>,
         config: ContainerConfig,
+        existing_sig: Option<crate::models::voucher::VoucherSignature>,
     ) -> Result<(Vec<u8>, crate::models::voucher::VoucherSignature), VoucherCoreError> {
         self.assert_not_known_offender(&identity.user_id)?;
         if let Some(creator_id) = voucher_to_sign.creator_profile.id.as_deref() {
@@ -229,12 +236,21 @@ impl Wallet {
             init_t_id,
         )?;
 
-        let signed_signature = signature_data.complete_and_sign(
-            identity,
-            details,
-            &voucher_to_sign.voucher_id,
-            init_t_id,
-        )?;
+        let signed_signature = if let Some(reused) = existing_sig {
+            let detached =
+                DetachedSignature::new(reused).with_genesis_tickets(signature_data.genesis_tickets);
+            detached.validate(init_t_id)?;
+            detached
+        } else {
+            signature_data.complete_and_sign_with_bounds(
+                identity,
+                details,
+                &voucher_to_sign.voucher_id,
+                init_t_id,
+                &voucher_to_sign.creation_date,
+                &voucher_to_sign.valid_until,
+            )?
+        };
 
         let payload = to_canonical_json(&signed_signature)?;
         if payload.len() > crate::services::bundle_processor::MAX_DECRYPTED_BUNDLE_BYTES {
@@ -282,6 +298,23 @@ impl Wallet {
         identity: &UserIdentity,
         container_bytes: &[u8],
         password: Option<&str>,
+    ) -> Result<String, VoucherCoreError> {
+        self.process_and_attach_signature_with_policy(
+            identity,
+            container_bytes,
+            password,
+            SignatureAttachPolicy::ManualImport,
+        )
+    }
+
+    /// Processes a `SecureContainer` containing a `DetachedSignature` and attaches it
+    /// to the corresponding local voucher under the specified [`SignatureAttachPolicy`] (`#8`).
+    pub fn process_and_attach_signature_with_policy(
+        &mut self,
+        identity: &UserIdentity,
+        container_bytes: &[u8],
+        password: Option<&str>,
+        policy: SignatureAttachPolicy,
     ) -> Result<String, VoucherCoreError> {
         // SECURITY (AUDIT-00-WILDCARD-R2-08): Enforce container size cap before
         // unauthenticated deserialization to prevent OOM DoS via DetachedSignature
@@ -393,6 +426,65 @@ impl Wallet {
                 .t_id
                 .clone();
             signature.validate(&init_t_id)?;
+
+            // #15: Reject creator self-signatures attached as detached non-creator signatures.
+            if best.voucher.is_to_creator(&signature_obj_inner.signer_id) {
+                return Err(VoucherCoreError::Validation(
+                    ValidationError::DuplicateIdentityDetected {
+                        signer_id: signature_obj_inner.signer_id.clone(),
+                    },
+                ));
+            }
+
+            // #8 + #15 (Law 4): Detached signatures must satisfy
+            // `voucher.creation_date <= signature_time <= voucher.valid_until`.
+            let sig_dt =
+                crate::services::utils::parse_rfc3339_utc(&signature_obj_inner.signature_time)
+                    .map_err(|_| {
+                        VoucherCoreError::Validation(ValidationError::InvalidDateLogic {
+                            creation: signature_obj_inner.signature_time.clone(),
+                            valid_until: best.voucher.valid_until.clone(),
+                        })
+                    })?;
+            let creation_dt = crate::services::utils::parse_rfc3339_utc(
+                &best.voucher.creation_date,
+            )
+            .map_err(|_| {
+                VoucherCoreError::Validation(ValidationError::InvalidDateLogic {
+                    creation: best.voucher.creation_date.clone(),
+                    valid_until: best.voucher.valid_until.clone(),
+                })
+            })?;
+            if sig_dt < creation_dt {
+                return Err(VoucherCoreError::Validation(
+                    ValidationError::InvalidTimeOrder {
+                        entity: "VoucherSignature".to_string(),
+                        id: signature_obj_inner.signature_id.clone(),
+                        time1: best.voucher.creation_date.clone(),
+                        time2: signature_obj_inner.signature_time.clone(),
+                    },
+                ));
+            }
+            let valid_until_dt = crate::services::utils::parse_rfc3339_utc(
+                &best.voucher.valid_until,
+            )
+            .map_err(|_| {
+                VoucherCoreError::Validation(ValidationError::InvalidDateLogic {
+                    creation: signature_obj_inner.signature_time.clone(),
+                    valid_until: best.voucher.valid_until.clone(),
+                })
+            })?;
+            if sig_dt > valid_until_dt {
+                return Err(VoucherCoreError::Validation(
+                    ValidationError::InvalidDateLogic {
+                        creation: signature_obj_inner.signature_time.clone(),
+                        valid_until: best.voucher.valid_until.clone(),
+                    },
+                ));
+            }
+            if best.voucher.is_expired(None) {
+                return Err(VoucherCoreError::VoucherNotActive(VoucherStatus::Expired));
+            }
             (
                 best.local_instance_id.clone(),
                 best.voucher.layer2_anchor,
@@ -474,6 +566,33 @@ impl Wallet {
                 )));
             }
         } else {
+            // #15: Reject duplicate non-creator signer on the same voucher in public L1 API.
+            if target_instance
+                .voucher
+                .signatures
+                .iter()
+                .any(|sig| sig.signer_id == signature_obj.signer_id)
+            {
+                return Err(VoucherCoreError::Validation(
+                    ValidationError::DuplicateIdentityDetected {
+                        signer_id: signature_obj.signer_id,
+                    },
+                ));
+            }
+            // #8 (Law 4): Unattended background inbox polling must never attach a NEW signature
+            // to an already `Active` or `Endorsed` voucher (late GenesisTicket delivery for an
+            // already-attached signature is handled by the branch above).
+            // DESIGN INTENT (#7): `Incomplete` drafts intentionally continue accepting background
+            // signatures because offline QR signing requests do not pre-bind target signer DIDs;
+            // unsolicited hijacking is neutralized because the creator can always remove unwanted
+            // signatures or delete an unspent single-`init` voucher even after it turns `Active`.
+            if policy == SignatureAttachPolicy::BackgroundInboxOnlyIncomplete
+                && !matches!(target_instance.status, VoucherStatus::Incomplete { .. })
+            {
+                return Err(VoucherCoreError::VoucherNotActive(
+                    target_instance.status.clone(),
+                ));
+            }
             target_instance.voucher.signatures.push(signature_obj);
         }
 
@@ -519,11 +638,36 @@ impl Wallet {
     ///
     /// # Errors
     /// * `VoucherNotFound` - The voucher was not found.
-    /// * `SignatureRemovalRequiresIncomplete` - Removal only allowed in 'Incomplete' status.
+    /// * `SignatureRemovalRequiresIncomplete` - Removal only allowed in 'Incomplete' or uncirculated creator 'Active' status (#7).
     /// * `NotTheCreator` - The requesting identity is not the voucher creator.
     /// * `VoucherAlreadyInCirculation` - The voucher already has more than one transaction (is in circulation).
     /// * `CannotRemoveCreatorSignature` - An attempt was made to remove the creator's core signature.
     pub fn remove_signature(
+        &mut self,
+        identity: &UserIdentity,
+        local_instance_id: &str,
+        signature_id: &str,
+    ) -> Result<(), VoucherCoreError> {
+        self.remove_signature_preserving_status(identity, local_instance_id, signature_id)?;
+
+        // 6. Status re-evaluation: Removing a signature from an Active unspent voucher conservatively
+        // marks it Incomplete (full standard revalidation happens in AppService::remove_voucher_signature).
+        if let Some(instance) = self.voucher_store.vouchers.get_mut(local_instance_id)
+            && matches!(instance.status, VoucherStatus::Active)
+        {
+            instance.status = VoucherStatus::Incomplete {
+                reasons: vec![
+                    crate::wallet::instance::ValidationFailureReason::BusinessRule {
+                        message: "Signature removed; standard revalidation required".to_string(),
+                    },
+                ],
+            };
+        }
+
+        Ok(())
+    }
+
+    pub(crate) fn remove_signature_preserving_status(
         &mut self,
         identity: &UserIdentity,
         local_instance_id: &str,
@@ -535,8 +679,11 @@ impl Wallet {
             .get_mut(local_instance_id)
             .ok_or_else(|| VoucherCoreError::VoucherNotFound(local_instance_id.to_string()))?;
 
-        // 1. Status check: Only Incomplete allowed
-        if !matches!(instance.status, VoucherStatus::Incomplete { .. }) {
+        // 1. Status check: Incomplete or unspent creator Active allowed (#7)
+        if !matches!(
+            instance.status,
+            VoucherStatus::Incomplete { .. } | VoucherStatus::Active
+        ) {
             return Err(VoucherCoreError::SignatureRemovalRequiresIncomplete(
                 instance.status.clone(),
             ));
@@ -584,18 +731,25 @@ impl Wallet {
         if signature_to_remove.role == "creator" {
             return Err(VoucherCoreError::CannotRemoveCreatorSignature);
         }
+        // #1b: L2 committee co-signer seats and L1 liability are anchored together in `layer2_anchor`.
+        // Allowing post-hoc guarantor stripping on an anchored voucher decouples L1 liability from
+        // the frozen L2 committee without invalidating `voucher_id`.
+        if instance.voucher.layer2_anchor.is_some()
+            && crate::models::signature::KnownSignatureRole::parse(&signature_to_remove.role)
+                == Some(crate::models::signature::KnownSignatureRole::Guarantor)
+        {
+            return Err(VoucherCoreError::Validation(
+                crate::error::ValidationError::SecurityViolation(
+                    "Cannot remove guarantor signature from an L2-anchored voucher (L1 liability is bound to the frozen L2 committee)".to_string(),
+                ),
+            ));
+        }
 
         // 5. Remove signature
         instance
             .voucher
             .signatures
             .retain(|sig| sig.signature_id != signature_id);
-
-        // 6. Status re-evaluation: If required signatures are missing, set to Incomplete
-        // Note: Full validation against standard requires access to the standard,
-        // which is not available at this layer. We conservatively set to Incomplete
-        // when signatures are removed. The AppService layer can revalidate as needed.
-        // (`Incomplete` status is already enforced in step 1 above.)
 
         Ok(())
     }

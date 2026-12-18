@@ -33,9 +33,7 @@ use human_money_core::error::{AppError, Error, StorageError, VoucherCoreError};
 use human_money_core::models::backup::{BackupProtection, BackupRestoreCredentials};
 use human_money_core::models::l2_intent::L2SendIntent;
 use human_money_core::models::profile::{PublicProfile, TransactionBundleHeader, UserIdentity};
-use human_money_core::models::seal::{
-    MAX_PINNED_BACKUP_HASHES, SealLockReason, SealSyncState, calculate_voucher_merkle_root,
-};
+use human_money_core::models::seal::{MAX_PINNED_BACKUP_HASHES, SealLockReason, SealSyncState};
 use human_money_core::models::storage_integrity::StorageIntegrityRecord;
 use human_money_core::models::voucher::{NewVoucherData, Voucher, VoucherSignature};
 use human_money_core::services::conflict_manager::create_fingerprint_for_transaction;
@@ -169,7 +167,6 @@ fn mk_test_manifest(
             lock_sk.verifying_key().to_bytes(),
             NominatedBy::Creator,
         )],
-        successors: vec![],
         migration_chain: vec![],
         issued_at_ms: 1_760_000_000_000 + u64::from(seed),
         threshold: 1,
@@ -217,7 +214,10 @@ fn k3_05_recovery_locks_vouchers_blocks_hard_locks_and_resets_keep_seal_intact()
                     created_at_ms: 100,
                     root_valid_until_ms: 999_999_999_999,
                     collected_receipts: vec![],
+                    mismatched_first_write_receipts: vec![],
                     created_change_local_id: None,
+                    excluded_equivocating_pubs: vec![],
+                    conflict_seen_receipts: vec![],
                     terminal_resolution: None,
                 },
             );
@@ -471,23 +471,19 @@ fn k3_06_pinned_backup_hash_survives_300_offline_mutations_while_clone_fork_fail
 
         // Advance seal chain >260 steps offline (beyond MAX_RECENT_SEALS=256) with valid state hashes.
         let alice_id = real_identity(&ACTORS.alice);
-        let (merkle_root, fp_hash) = app
-            .with_wallet(|w| {
-                (
-                    calculate_voucher_merkle_root(&w.voucher_store.vouchers),
-                    SealService::calculate_state_hash(&w.own_fingerprints).unwrap(),
-                )
-            })
-            .unwrap();
         let mut rec = storage.load_seal(&auth).unwrap().unwrap();
         for _ in 1..=265u64 {
             let next_nonce = rec.seal.payload.tx_nonce + 1;
-            let comp_hash = SealService::calculate_comprehensive_state_hash(
-                rec.seal.payload.epoch as u64,
-                next_nonce,
-                &merkle_root,
-                &fp_hash,
-            );
+            let comp_hash = app
+                .with_wallet(|w| {
+                    SealService::calculate_wallet_state_hash(
+                        w,
+                        rec.seal.payload.epoch as u64,
+                        next_nonce,
+                    )
+                    .unwrap()
+                })
+                .unwrap();
             let next_seal = rec
                 .seal
                 .update(&alice_id, &comp_hash, &rec.seal.payload.instance_id)
@@ -507,7 +503,10 @@ fn k3_06_pinned_backup_hash_survives_300_offline_mutations_while_clone_fork_fail
         assert_eq!(cmp_res, SealSyncState::LocalIsNewer);
 
         let inspect = app
-            .inspect_mnemonic_backup_with_unlocked_identity(&diff_old.encrypted_manifest_bytes)
+            .inspect_mnemonic_backup_with_unlocked_identity(
+                &diff_old.encrypted_manifest_bytes,
+                Some(pw),
+            )
             .unwrap();
         assert_eq!(inspect.sync_state, Some(SealSyncState::LocalIsNewer));
 
@@ -599,11 +598,13 @@ fn k3_07_checkout_manifest_unbloat_l2_gc_and_16_32_mib_recovery_shrink() {
 
         // 1. Aborted begin_checkout_purchase on unknown anchor never persists into l2_anchor_manifests.
         let anchor_hex = hex::encode(anchor_id);
-        let ctx = buyer
-            .begin_checkout_purchase(
+        let (ctx, reqs) = buyer
+            .prepare_checkout_requests(
                 "p-abort",
                 &sent.bundle_bytes,
+                0,
                 current_unix_timestamp_ms(),
+                &HashMap::new(),
                 Some(pw),
             )
             .unwrap();
@@ -612,26 +613,37 @@ fn k3_07_checkout_manifest_unbloat_l2_gc_and_16_32_mib_recovery_shrink() {
             .unwrap();
 
         // 2. Completing checkout commits the manifest cleanly.
-        let mut receipt = LockReceipt {
-            kind: LockReceiptKind::FirstWrite,
-            lock_pub: lp,
-            bucket: derive_bucket(&anchor_id, &lp),
-            slot: ctx.target_slot,
-            child_lock: ctx.target_child_lock,
-            entry_hash: ctx.target_entry_hash,
-            retain_until_quarter: retain_q,
-            manifest_revision: 1,
-            write_seq: 1,
-            bucket_head: [7; 32],
-            recipient_nonce: ctx.recipient_nonce,
-            sig: [0; 64],
-        };
-        receipt.sig = sk.sign(&receipt.digest()).to_bytes();
+        let receipts: Vec<LockReceipt> = reqs[0]
+            .1
+            .entries
+            .iter()
+            .map(|entry_hex| {
+                let entry =
+                    human_money_core::humoco_proto::LockEntry::from_wire_hex(entry_hex).unwrap();
+                let mut receipt = LockReceipt {
+                    kind: LockReceiptKind::FirstWrite,
+                    lock_pub: lp,
+                    bucket: derive_bucket(&anchor_id, &lp),
+                    slot: entry.slot,
+                    child_lock: entry.child_lock,
+                    entry_hash: entry.entry_hash().unwrap(),
+                    retain_until_quarter: retain_q,
+                    manifest_revision: 1,
+                    write_seq: 1,
+                    bucket_head: [7; 32],
+                    recipient_nonce: ctx.recipient_nonce,
+                    sig: [0; 64],
+                };
+                receipt.sig = sk.sign(&receipt.digest()).to_bytes();
+                receipt
+            })
+            .collect();
         let completion = buyer
             .complete_checkout_purchase(
                 "p-abort",
                 &sent.bundle_bytes,
-                &[receipt],
+                &receipts,
+                &[],
                 &[lp],
                 &[lp],
                 &[],

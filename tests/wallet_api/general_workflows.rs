@@ -107,7 +107,7 @@ fn api_app_service_full_lifecycle() {
         )
         .expect("Voucher creation failed");
     let summaries_alice = service_alice
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap();
     let local_id_alice = summaries_alice[0].local_instance_id.clone();
 
@@ -156,7 +156,7 @@ fn api_app_service_full_lifecycle() {
         .receive_bundle(&transfer_bundle, &standards, None, Some("password"), false)
         .unwrap();
     let balance_bob = service_bob
-        .with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(Some(id)))
+        .with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(id))
         .unwrap();
     // CORRECTION: The balance is now grouped by currency abbreviation, not by unit.
     let silver_abbreviation = "Taler"; // Corrected, static abbreviation for the FreeTaler standard.
@@ -524,7 +524,7 @@ fn api_wallet_transfer_full_amount() {
         .unwrap();
 
     let summary = alice_wallet
-        .list_vouchers(Some(&alice.identity), None, None, None)
+        .list_vouchers(&alice.identity, None, None, None)
         .into_iter()
         .find(|s| s.status == VoucherStatus::Archived)
         .unwrap();
@@ -546,7 +546,7 @@ fn api_wallet_transfer_full_amount() {
         .unwrap();
 
     let summary = bob_wallet
-        .list_vouchers(Some(&bob.identity), None, None, None)
+        .list_vouchers(&bob.identity, None, None, None)
         .pop()
         .unwrap();
     assert_eq!(summary.current_amount, "100");
@@ -601,7 +601,7 @@ fn api_wallet_transfer_split_amount() {
         .unwrap();
 
     let active_summary = alice_wallet
-        .list_vouchers(Some(&alice.identity), None, None, None)
+        .list_vouchers(&alice.identity, None, None, None)
         .into_iter()
         .find(|s| s.status == VoucherStatus::Active)
         .unwrap();
@@ -622,7 +622,7 @@ fn api_wallet_transfer_split_amount() {
         )
         .unwrap();
     let bob_summary = bob_wallet
-        .list_vouchers(Some(&bob.identity), None, None, None)
+        .list_vouchers(&bob.identity, None, None, None)
         .pop()
         .unwrap();
     assert_eq!(bob_summary.current_amount, "30");
@@ -877,7 +877,7 @@ fn api_wallet_create_voucher_and_get_id() {
         .unwrap();
 
     let summary = wallet
-        .list_vouchers(Some(&issuer.identity), None, None, None)
+        .list_vouchers(&issuer.identity, None, None, None)
         .pop()
         .expect("Wallet should contain one voucher");
     assert_eq!(summary.current_amount, "500.00");
@@ -942,7 +942,7 @@ fn api_wallet_query_total_balance() {
     add_voucher("1.25", VoucherStatus::Active, freetaler_standard);
     add_voucher("0.75", VoucherStatus::Active, freetaler_standard);
 
-    let balances = wallet.get_total_balance_by_currency(Some(&issuer.identity));
+    let balances = wallet.get_total_balance_by_currency(&issuer.identity);
 
     assert_eq!(balances.len(), 2, "Two currencies should be present");
     // CORRECTION: Tests must use the correct currency abbreviations from standards.
@@ -1150,7 +1150,7 @@ fn api_app_service_get_voucher_details_returns_correct_data() {
 
     // 3. Determine local ID of voucher
     let summaries_alice = service_alice
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap();
     assert_eq!(summaries_alice.len(), 1, "Should have one voucher");
     let local_id = &summaries_alice[0].local_instance_id;
@@ -1257,7 +1257,7 @@ fn api_wallet_transfer_multi_source() {
         .unwrap();
 
     // 3. VERIFICATION (Alice)
-    let alice_summaries = alice_wallet.list_vouchers(Some(&alice.identity), None, None, None);
+    let alice_summaries = alice_wallet.list_vouchers(&alice.identity, None, None, None);
     let mut remaining_amounts_alice: Vec<_> = alice_summaries
         .iter()
         .filter(|s| s.status == VoucherStatus::Active)
@@ -1290,7 +1290,7 @@ fn api_wallet_transfer_multi_source() {
             &standards_for_bob,
         )
         .unwrap();
-    let balances = bob_wallet.get_total_balance_by_currency(Some(&bob.identity));
+    let balances = bob_wallet.get_total_balance_by_currency(&bob.identity);
     let minuto_balance = balances.iter().find(|b| b.unit == "Minuto").unwrap();
     assert_eq!(
         minuto_balance.total_amount, "50",
@@ -1298,7 +1298,7 @@ fn api_wallet_transfer_multi_source() {
     );
     assert_eq!(
         bob_wallet
-            .list_vouchers(Some(&bob.identity), None, None, None)
+            .list_vouchers(&bob.identity, None, None, None)
             .len(),
         2,
         "Bob should have received two new vouchers"
@@ -1344,7 +1344,7 @@ fn test_app_service_transfer_with_contact_card_roundtrip() {
         .unwrap();
 
     let summaries_alice = service_alice
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap();
     let local_id_alice = summaries_alice[0].local_instance_id.clone();
 
@@ -1386,7 +1386,7 @@ fn test_app_service_transfer_with_contact_card_roundtrip() {
 
     assert_eq!(receive_res.contact_card_json, Some(card_json));
     let bob_vouchers = service_bob
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap();
     assert_eq!(bob_vouchers.len(), 1);
     assert_eq!(bob_vouchers[0].status, VoucherStatus::Active);
@@ -1425,7 +1425,7 @@ fn test_app_service_transfer_with_oversized_contact_card_fails_creation() {
         .unwrap();
 
     let summaries_alice = service_alice
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap();
     let local_id_alice = summaries_alice[0].local_instance_id.clone();
 
@@ -1513,7 +1513,7 @@ fn test_app_service_receive_oversized_contact_card_succeeds_and_drops_field() {
         .unwrap();
 
     let summaries_alice = service_alice
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap();
     let local_id_alice = summaries_alice[0].local_instance_id.clone();
 
@@ -1596,7 +1596,7 @@ fn test_app_service_receive_oversized_contact_card_succeeds_and_drops_field() {
 
     // Voucher is correctly accepted into Bob's wallet!
     let bob_vouchers = service_bob
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap();
     assert_eq!(bob_vouchers.len(), 1);
     assert_eq!(bob_vouchers[0].status, VoucherStatus::Active);

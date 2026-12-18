@@ -352,7 +352,6 @@ fn setup_anchored_alice(
                 NominatedBy::Cosigner(0),
             ),
         ],
-        successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub,
             cosigner_mig_pubs: vec![g_mig_sk.verifying_key().to_bytes()],
@@ -754,21 +753,6 @@ fn s01_r2_genesis_competing_entry_builds_valid_fingerprint() {
         human_money_core::services::utils::parse_timestamp_ms(&voucher.transactions[0].t_time)
             .unwrap();
     let del_ms = human_money_core::services::utils::parse_timestamp_ms(del_str).unwrap();
-    let mut causal_proof = humoco_proto::causal::CausalOutputProof {
-        anchor_id,
-        slot: root_slot,
-        parent_slot: [0u8; 32],
-        output_branch: 0,
-        depth: 0,
-        child_lock: forged_child,
-        sender_pubkey: gen_pub,
-        receiver_pubkey_hash: gen_entry.receiver_pubkey_hash,
-        change_pubkey_hash: None,
-        causal_sig: [0u8; 64],
-    };
-    causal_proof.causal_sig = genesis_secret
-        .sign(&causal_proof.digest().unwrap())
-        .to_bytes();
     let payload_hash = l2_gateway::calculate_l2_payload_hash_raw(
         "none",
         &bs58::encode(forged_child).into_string(),
@@ -801,8 +785,10 @@ fn s01_r2_genesis_competing_entry_builds_valid_fingerprint() {
         deletable_at_ms: Some(del_ms),
         layer2_signature: l2_sig,
     };
+    let v_secret = l2_gateway::extract_hop_aead_secret(&voucher).unwrap();
     let encrypted_payload = l2_gateway::encrypt_hop_payload(
         &anchor_id,
+        &v_secret,
         &gen_ds,
         &root_slot,
         &forged_child,
@@ -810,6 +796,22 @@ fn s01_r2_genesis_competing_entry_builds_valid_fingerprint() {
         &pt,
     )
     .unwrap();
+    let mut causal_proof = humoco_proto::causal::CausalOutputProof {
+        anchor_id,
+        slot: root_slot,
+        parent_slot: [0u8; 32],
+        output_branch: 0,
+        depth: 0,
+        child_lock: forged_child,
+        sender_pubkey: gen_pub,
+        receiver_pubkey_hash: gen_entry.receiver_pubkey_hash,
+        change_pubkey_hash: None,
+        encrypted_payload_hash: humoco_proto::causal::hash_encrypted_payload(&encrypted_payload),
+        causal_sig: [0u8; 64],
+    };
+    causal_proof.causal_sig = genesis_secret
+        .sign(&causal_proof.digest().unwrap())
+        .to_bytes();
     let forged_gen_entry = humoco_proto::LockEntry {
         slot: root_slot,
         parent_slot: [0u8; 32],
@@ -1109,7 +1111,6 @@ fn s01_r3_record_intent_server_receipts_quarantines_full_transfer_and_upstream_c
             &nonce,
             &[conflict_receipt],
             std::slice::from_ref(&competing_hop1_entry),
-            0,
             1_760_000_100_000,
             Some(pw),
         )
@@ -1405,85 +1406,39 @@ fn s01_r5_phase2_cleanup_sorts_rfc3339_instants_without_collateral_equivocation_
     )
     .unwrap();
 
-    // RFC3339 instant sorting: 2099-01-01T01:00:00+05:00 == 2098-12-31T20:00:00Z (older than Z instant).
-    let mut fp_oldest_plus5 =
+    // RFC3339 instant expiry: 2020-01-01T01:00:00+05:00 == 2019-12-31T20:00:00Z (expired),
+    // while 2099-01-01T01:00:00+05:00 and 2099-02-01T00:00:00Z remain valid.
+    let mut fp_expired_plus5 =
         human_money_core::test_utils::make_signed_fingerprint("tag-tz", "tid-tz", 1);
-    fp_oldest_plus5.deletable_at = "2099-01-01T01:00:00+05:00".into();
-    let tz_tag = fp_oldest_plus5.ds_tag.clone();
+    fp_expired_plus5.deletable_at = "2020-01-01T01:00:00+05:00".into();
+    let tz_tid = fp_expired_plus5.t_id.clone();
 
-    let mut fp_equiv_1 =
+    let mut fp_valid_1 =
         human_money_core::test_utils::make_signed_fingerprint("tag-eq", "tid-fork-a", 1);
-    fp_equiv_1.deletable_at = "2099-01-01T00:00:00Z".into();
-    let eq_tag = fp_equiv_1.ds_tag.clone();
+    fp_valid_1.deletable_at = "2099-01-01T01:00:00+05:00".into();
 
-    let mut fp_equiv_2 =
-        human_money_core::test_utils::make_signed_fingerprint(&eq_tag, "tid-fork-b", 1);
-    fp_equiv_2.deletable_at = "2099-02-01T00:00:00Z".into();
+    let mut fp_valid_2 =
+        human_money_core::test_utils::make_signed_fingerprint("tag-eq2", "tid-fork-b", 1);
+    fp_valid_2.deletable_at = "2099-02-01T00:00:00Z".into();
 
-    wallet
-        .known_fingerprints
-        .foreign_fingerprints
-        .insert(tz_tag.clone(), vec![fp_oldest_plus5]);
-    wallet
-        .known_fingerprints
-        .foreign_fingerprints
-        .insert(eq_tag.clone(), vec![fp_equiv_1, fp_equiv_2]);
+    wallet.gossip_cache.foreign_traces.push(fp_expired_plus5);
+    wallet.gossip_cache.foreign_traces.push(fp_valid_1.clone());
+    wallet.gossip_cache.foreign_traces.push(fp_valid_2.clone());
 
-    let report = wallet.run_storage_cleanup(Some(2), 5).unwrap();
-    assert_eq!(report.limit_based_fingerprints_removed, 1);
+    let report = wallet.run_storage_cleanup(None, 5).unwrap();
+    assert_eq!(report.expired_fingerprints_removed, 1);
     assert!(
         !wallet
-            .known_fingerprints
-            .foreign_fingerprints
-            .contains_key(&tz_tag),
-        "Chronologically oldest +05:00 instant must be evicted before later Z instant"
+            .gossip_cache
+            .foreign_traces
+            .iter()
+            .any(|fp| fp.t_id == tz_tid),
+        "Expired +05:00 RFC3339 instant must be purged during cleanup"
     );
     assert_eq!(
-        wallet
-            .known_fingerprints
-            .foreign_fingerprints
-            .get(&eq_tag)
-            .map(|v| v.len()),
-        Some(2)
-    );
-
-    // Distinct-t_id conflict cleanup: evicting oldest must NOT wipe its sibling.
-    wallet.known_fingerprints.local_history.clear();
-    wallet.known_fingerprints.foreign_fingerprints.clear();
-    let mut eq_old =
-        human_money_core::test_utils::make_signed_fingerprint("tag-eq2", "tid-fork-old", 1);
-    eq_old.deletable_at = "2098-01-01T00:00:00Z".into();
-    let eq2_tag = eq_old.ds_tag.clone();
-
-    let mut eq_new =
-        human_money_core::test_utils::make_signed_fingerprint(&eq2_tag, "tid-fork-new", 1);
-    eq_new.deletable_at = "2099-06-01T00:00:00Z".into();
-
-    let mut other =
-        human_money_core::test_utils::make_signed_fingerprint("tag-other", "tid-other", 1);
-    other.deletable_at = "2099-06-02T00:00:00Z".into();
-    let other_tag = other.ds_tag.clone();
-
-    wallet
-        .known_fingerprints
-        .foreign_fingerprints
-        .insert(eq2_tag.clone(), vec![eq_old, eq_new]);
-    wallet
-        .known_fingerprints
-        .foreign_fingerprints
-        .insert(other_tag, vec![other]);
-    let report2 = wallet.run_storage_cleanup(Some(2), 5).unwrap();
-    assert_eq!(
-        report2.limit_based_fingerprints_removed, 1,
-        "Evicting one conflicting fork entry must not collaterally wipe its sibling"
-    );
-    assert_eq!(
-        wallet
-            .known_fingerprints
-            .foreign_fingerprints
-            .get(&eq2_tag)
-            .map(|v| v.len()),
-        Some(1)
+        wallet.gossip_cache.foreign_traces.len(),
+        2,
+        "Non-expired traces must be preserved without collateral wipe"
     );
 }
 
@@ -1576,7 +1531,6 @@ fn build_committee_for_pass2(
                 NominatedBy::Cosigner(0),
             ),
         ],
-        successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub,
             cosigner_mig_pubs: vec![SigningKey::from_bytes(&[99; 32]).verifying_key().to_bytes()],
@@ -2082,6 +2036,7 @@ fn s04_r3_guarantor_claim_locked_until_monotonic_split_claim_time_and_standard_n
             Some(false),
             None,
             L2TransferMode::Offline,
+            None,
         )
         .expect_err("Future-dated voucher must be rejected by execute_guarantor_claim");
     assert!(
@@ -2113,6 +2068,7 @@ fn s04_r3_guarantor_claim_locked_until_monotonic_split_claim_time_and_standard_n
             Some(false),
             None,
             L2TransferMode::Offline,
+            None,
         )
         .unwrap();
     set_mock_time(None);
@@ -2694,7 +2650,6 @@ mod open_points_and_removals {
                 &nonce,
                 &[conf_r],
                 std::slice::from_ref(&competing_hop1_entry),
-                0,
                 1_760_000_200_000,
                 Some(pw),
             )
@@ -2799,12 +2754,7 @@ mod open_points_and_removals {
             Wallet::calculate_local_instance_id(&v_at_charlie, &ACTORS.charlie.user_id).unwrap();
         charlie_w.add_voucher_instance(claim_lid.clone(), v_at_charlie, VoucherStatus::Active);
         let gossip_fp = make_signed_fingerprint("gossip-tag-1", "gossip-tid-1", 1_760_000_000);
-        charlie_w.active_gossip.direct_queue.push_back(
-            human_money_core::models::conflict::DirectEntry {
-                fingerprint: gossip_fp,
-                sent_to: Vec::new(),
-            },
-        );
+        charlie_w.gossip_cache.push_local_tip(gossip_fp);
 
         let (claim_res, _) = charlie_w
             .execute_guarantor_claim(
@@ -2816,6 +2766,7 @@ mod open_points_and_removals {
                 Some(false),
                 None,
                 L2TransferMode::Offline,
+                None,
             )
             .unwrap();
         let opened_claim = open_and_verify_bundle(&ACTORS.bob.identity, &claim_res.bundle_bytes)
@@ -3057,9 +3008,17 @@ mod open_points_and_removals {
             err_qc,
             VoucherCoreError::Validation(ValidationError::InvalidL2Proof)
         ));
+        let v_a = Voucher {
+            voucher_id: "v1".to_string(),
+            ..Default::default()
+        };
+        let v_b = Voucher {
+            voucher_id: "v2".to_string(),
+            ..Default::default()
+        };
         let ok_multi_qc = create_and_encrypt_bundle_with_sync_locks(
             &ACTORS.alice.identity,
-            vec![Voucher::default(), Voucher::default()],
+            vec![v_a, v_b],
             &ACTORS.bob.user_id,
             None,
             Vec::new(),
@@ -3151,6 +3110,7 @@ mod open_points_and_removals {
                 Some(false),
                 None,
                 L2TransferMode::Offline,
+                None,
             )
             .expect("P2-OP-01: Public partial guarantor claim must succeed");
         let opened_pub_claim =
@@ -3293,6 +3253,7 @@ mod open_points_and_removals {
             alice.complete_checkout_purchase(
                 "",
                 b"",
+                &[],
                 &[],
                 &[],
                 &[],

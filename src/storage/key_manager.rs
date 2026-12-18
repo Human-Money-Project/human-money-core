@@ -59,6 +59,28 @@ pub(crate) fn get_file_key(
     get_file_key_with_secondary(auth, container, None)
 }
 
+/// Domain separation label for HKDF-SHA256 secondary wrap key derivation (`#17`).
+const SECONDARY_WRAP_HKDF_INFO: &[u8] = b"HMC_SECONDARY_WRAP_V2";
+
+/// Binds raw secondary KDF output (`sec_key`) to the local profile's `password_kdf_salt`
+/// via `HKDF-SHA256`, so rotating the master password (`change_password` / `reset_password`)
+/// cryptographically invalidates both `.secondary_auth.json` and any cached `SecondarySessionKey`
+/// in the exact same atomic `profile.enc` commit (`#17`).
+pub(crate) fn derive_secondary_wrap_key(
+    sec_key: &[u8; KEY_SIZE],
+    password_kdf_salt: &[u8; SALT_SIZE],
+) -> Result<[u8; KEY_SIZE], StorageError> {
+    let hk =
+        hkdf::Hkdf::<sha2::Sha256>::new(Some(password_kdf_salt.as_slice()), sec_key.as_slice());
+    let mut wrap_key = [0u8; KEY_SIZE];
+    hk.expand(SECONDARY_WRAP_HKDF_INFO, &mut wrap_key)
+        .map_err(|e| StorageError::KeyDerivationFailed {
+            method: "secondary_hkdf".to_string(),
+            reason: e.to_string(),
+        })?;
+    Ok(wrap_key)
+}
+
 /// Decrypts the master file key (`file_key`) using any supported authentication method,
 /// including an optional on-disk [`SecondaryKeySlot`].
 pub(crate) fn get_file_key_with_secondary(
@@ -96,13 +118,21 @@ pub(crate) fn get_file_key_with_secondary(
                 slot.t_cost,
                 slot.p_cost,
             )?);
-            crypto::decrypt_data(&sec_key, &slot.wrapped_file_key_with_nonce)
+            let wrap_key = zeroize::Zeroizing::new(derive_secondary_wrap_key(
+                &sec_key,
+                &container.password_kdf_salt,
+            )?);
+            crypto::decrypt_data(&wrap_key, &slot.wrapped_file_key_with_nonce)
                 .map(zeroize::Zeroizing::new)
                 .map_err(|_| StorageError::AuthenticationFailed)
         }
-        AuthMethod::SecondarySessionKey(session_key) => {
+        AuthMethod::SecondarySessionKey(raw_sec_key) => {
             let slot = secondary_slot.ok_or(StorageError::AuthenticationFailed)?;
-            crypto::decrypt_data(session_key, &slot.wrapped_file_key_with_nonce)
+            let wrap_key = zeroize::Zeroizing::new(derive_secondary_wrap_key(
+                raw_sec_key,
+                &container.password_kdf_salt,
+            )?);
+            crypto::decrypt_data(&wrap_key, &slot.wrapped_file_key_with_nonce)
                 .map(zeroize::Zeroizing::new)
                 .map_err(|_| StorageError::AuthenticationFailed)
         }

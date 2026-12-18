@@ -24,6 +24,10 @@ pub enum ReloadPolicy {
     /// `ForkDetected` and bypasses `verify_state_matches_seal` because the seal is
     /// being intentionally re-anchored to the recovered state).
     RollbackRecovery,
+    /// Irreversible seal lock-latch mode (W8-#13a): permits monotonic lock escalation
+    /// regardless of existing `lock_reason` and skips `Wallet::load` + seal-state verification
+    /// so locks always latch even when disk state is dirty, rolled back, or already fork-locked.
+    LockLatch,
 }
 
 pub(crate) struct TxPreamble<'a> {
@@ -74,13 +78,14 @@ impl StateMergeHook {
             }
             fresh_wallet.pending_events = merged;
         }
+        fresh_wallet.clock_drift_detected |= ram_wallet.clock_drift_detected;
     }
 }
 
 /// RAII guard restoring `AppState::Unlocked` if a pre-mutation preamble exits via `?` or early error.
-struct StateRestoreGuard<'a> {
-    slot: &'a mut AppState,
-    saved: Option<AppState>,
+pub(super) struct StateRestoreGuard<'a> {
+    pub(super) slot: &'a mut AppState,
+    pub(super) saved: Option<AppState>,
 }
 
 impl Drop for StateRestoreGuard<'_> {
@@ -101,7 +106,7 @@ impl Drop for StateRestoreGuard<'_> {
 /// 3. Generation-CAS Reload-Before-Write with `SealService::verify_state_matches_seal`
 /// 4. 3-Wege `TransactionOutcome`: Commit, CommitAndReturnError (Proof-Persistenz), Rollback
 /// 5. Authenticated undo recovery covering closure writes, wallet files and seal/integrity.
-fn verify_loaded_or_raw_seal(
+pub(super) fn verify_loaded_or_raw_seal(
     storage: &crate::storage::FileStorage,
     auth: &crate::storage::AuthMethod,
     wallet: &Wallet,
@@ -110,7 +115,7 @@ fn verify_loaded_or_raw_seal(
         let record = storage
             .load_seal(auth)?
             .ok_or(crate::Error::App(crate::error::AppError::MissingLocalSeal))?;
-        AppService::verify_raw_state_matches_seal(storage, auth, &record.seal)
+        SealService::verify_raw_disk_state_matches_seal(storage, auth, &record.seal)
     } else {
         SealService::verify_state_matches_seal(storage, auth, wallet)
     }
@@ -185,7 +190,8 @@ impl TransactionOrchestrator {
                 // Recovery precedes every disk gate while the OS lock is held.
                 let recovered = storage.recover_wallet_transaction(&auth)?;
                 let seal_record = storage.load_seal(&auth)?;
-                if let Some(ref record) = seal_record
+                if policy != ReloadPolicy::LockLatch
+                    && let Some(ref record) = seal_record
                     && let Some(ref reason) = record.lock_reason
                 {
                     let allow_fork = matches!(
@@ -200,14 +206,19 @@ impl TransactionOrchestrator {
                 }
 
                 // Reload-Before-Write with policy
-                let should_reload = recovered
-                    || match policy {
-                        ReloadPolicy::IfGenerationMismatch => {
-                            let disk_gen = storage.read_generation()?;
-                            disk_gen != wallet.loaded_generation
+                let should_reload = if policy == ReloadPolicy::LockLatch {
+                    false
+                } else {
+                    recovered
+                        || match policy {
+                            ReloadPolicy::IfGenerationMismatch => {
+                                let disk_gen = storage.read_generation()?;
+                                disk_gen != wallet.loaded_generation
+                            }
+                            ReloadPolicy::VoucherReconcile | ReloadPolicy::RollbackRecovery => true,
+                            ReloadPolicy::LockLatch => false,
                         }
-                        ReloadPolicy::VoucherReconcile | ReloadPolicy::RollbackRecovery => true,
-                    };
+                };
 
                 let reloaded_wallet = if should_reload {
                     let local_instance_id = wallet.local_instance_id.clone();
@@ -228,7 +239,7 @@ impl TransactionOrchestrator {
                                         },
                                     )
                                 }
-                                ReloadPolicy::IfGenerationMismatch => {
+                                ReloadPolicy::IfGenerationMismatch | ReloadPolicy::LockLatch => {
                                     crate::Error::App(crate::error::AppError::ReloadFailed {
                                         reason: e.to_string(),
                                     })
@@ -237,7 +248,10 @@ impl TransactionOrchestrator {
                         }
                     }
                 } else {
-                    if policy != ReloadPolicy::RollbackRecovery {
+                    if !matches!(
+                        policy,
+                        ReloadPolicy::RollbackRecovery | ReloadPolicy::LockLatch
+                    ) {
                         verify_loaded_or_raw_seal(storage, &auth, wallet)?;
                     }
                     None
@@ -369,13 +383,16 @@ impl TransactionOrchestrator {
         let mut temp_wallet = current_wallet.clone();
         let outcome = f(&mut temp_wallet, &identity, &storage, &auth);
         enum CommitMode {
-            FullWallet,
+            FullWallet(crate::storage::seal_service::SealTimestampPolicy),
             CompanionOnly,
+            NonSealedOnly,
         }
         let (result, commit_mode, companion_writes, companion_deletes) = match outcome {
             TransactionOutcome::Commit(value) => (
                 Ok(value),
-                Some(CommitMode::FullWallet),
+                Some(CommitMode::FullWallet(
+                    crate::storage::seal_service::SealTimestampPolicy::Normal,
+                )),
                 Vec::new(),
                 Vec::new(),
             ),
@@ -383,15 +400,48 @@ impl TransactionOrchestrator {
                 value,
                 writes,
                 deletes,
-            } => (Ok(value), Some(CommitMode::FullWallet), writes, deletes),
+            } => (
+                Ok(value),
+                Some(CommitMode::FullWallet(
+                    crate::storage::seal_service::SealTimestampPolicy::Normal,
+                )),
+                writes,
+                deletes,
+            ),
+            TransactionOutcome::CommitWithSealPolicy { value, policy } => (
+                Ok(value),
+                Some(CommitMode::FullWallet(policy)),
+                Vec::new(),
+                Vec::new(),
+            ),
+            TransactionOutcome::CommitNonSealedOnly(value) => (
+                Ok(value),
+                Some(CommitMode::NonSealedOnly),
+                Vec::new(),
+                Vec::new(),
+            ),
             TransactionOutcome::CommitCompanionOnly {
                 value,
                 writes,
                 deletes,
-            } => (Ok(value), Some(CommitMode::CompanionOnly), writes, deletes),
+            } => {
+                // W8-#2: Under Seal V2 (voucher statuses are sealed), never seal a RAM-swept
+                // `current_wallet` (`needs_lifecycle_persist == true`) without also flushing
+                // `voucher_store.enc` to disk — promote atomically to `FullWallet(Normal)`.
+                let mode = if current_wallet.needs_lifecycle_persist {
+                    CommitMode::FullWallet(
+                        crate::storage::seal_service::SealTimestampPolicy::Normal,
+                    )
+                } else {
+                    CommitMode::CompanionOnly
+                };
+                (Ok(value), Some(mode), writes, deletes)
+            }
             TransactionOutcome::CommitAndReturnError(error) => (
                 Err(error),
-                Some(CommitMode::FullWallet),
+                Some(CommitMode::FullWallet(
+                    crate::storage::seal_service::SealTimestampPolicy::Normal,
+                )),
                 Vec::new(),
                 Vec::new(),
             ),
@@ -409,9 +459,23 @@ impl TransactionOrchestrator {
             return result;
         };
 
+        if matches!(commit_mode, CommitMode::NonSealedOnly) {
+            if let Err(e) = storage.persist_non_sealed_tiers(&auth, &temp_wallet) {
+                log::warn!("Non-sealed tier persistence failed: {}", e);
+            }
+            service.state = AppState::Unlocked {
+                storage,
+                wallet: temp_wallet,
+                identity,
+                session_cache,
+                base_access_mode,
+            };
+            return result;
+        }
+
         let write_names: Vec<String> = companion_writes.iter().map(|(n, _)| n.clone()).collect();
         let scope = match commit_mode {
-            CommitMode::FullWallet => {
+            CommitMode::FullWallet(_) => {
                 let event_months: std::collections::BTreeSet<String> = temp_wallet
                     .pending_events
                     .iter()
@@ -429,6 +493,7 @@ impl TransactionOrchestrator {
                     deletes: companion_deletes.clone(),
                 }
             }
+            CommitMode::NonSealedOnly => unreachable!(),
         };
         let effective_budget =
             if matches!(commit_mode, CommitMode::CompanionOnly) && !companion_deletes.is_empty() {
@@ -453,7 +518,7 @@ impl TransactionOrchestrator {
             };
         let pre_budget = transaction.pre_budget_snapshot();
 
-        let persistence = (|| -> Result<(), crate::Error> {
+        let persistence = (|| -> Result<crate::models::seal::WalletSeal, crate::Error> {
             storage.precheck_companion_changes_scoped(
                 &scope,
                 effective_budget,
@@ -462,13 +527,14 @@ impl TransactionOrchestrator {
                 &companion_deletes,
             )?;
             match commit_mode {
-                CommitMode::FullWallet => {
+                CommitMode::FullWallet(_) => {
                     storage.commit_wallet_atomic(&mut temp_wallet, &identity, &auth)?;
                 }
                 CommitMode::CompanionOnly => {
                     let next_gen = storage.advance_generation(current_wallet.loaded_generation)?;
                     current_wallet.loaded_generation = next_gen;
                 }
+                CommitMode::NonSealedOnly => unreachable!(),
             }
             for name in &companion_deletes {
                 storage.delete_blob(crate::storage::StorageTier::Sealed, name)?;
@@ -477,27 +543,59 @@ impl TransactionOrchestrator {
                 storage.save_blob(crate::storage::StorageTier::Sealed, &auth, name, bytes)?;
             }
             let seal_wallet = match commit_mode {
-                CommitMode::FullWallet => &temp_wallet,
+                CommitMode::FullWallet(_) => &temp_wallet,
                 CommitMode::CompanionOnly => &current_wallet,
+                CommitMode::NonSealedOnly => unreachable!(),
             };
-            SealService::persist_seal_for_wallet_state(
+            let seal_policy = match commit_mode {
+                CommitMode::FullWallet(policy) => policy,
+                CommitMode::CompanionOnly => {
+                    crate::storage::seal_service::SealTimestampPolicy::Normal
+                }
+                CommitMode::NonSealedOnly => unreachable!(),
+            };
+            let updated_seal = SealService::persist_seal_for_wallet_state_with_policy(
                 &mut storage,
                 &identity,
                 &auth,
                 seal_wallet,
+                seal_policy,
             )?;
             storage.verify_scope_snapshot_budget(&scope, effective_budget, pre_budget)?;
             transaction.commit(&storage)?;
-            Ok(())
+            Ok(updated_seal)
         })();
         match persistence {
-            Ok(()) => {
+            Ok(updated_seal) => {
+                let is_full_wallet = matches!(commit_mode, CommitMode::FullWallet(_));
+                let mut committed_wallet = match commit_mode {
+                    CommitMode::FullWallet(_) => temp_wallet,
+                    CommitMode::CompanionOnly => current_wallet,
+                    CommitMode::NonSealedOnly => unreachable!(),
+                };
+                if is_full_wallet {
+                    // #14b: Sealed wallet file has just been committed, clear login-persist flag.
+                    committed_wallet.needs_lifecycle_persist = false;
+                    if let Err(e) = storage.persist_non_sealed_tiers(&auth, &committed_wallet) {
+                        log::warn!(
+                            "Non-sealed tier persistence failed after durable commit: {}",
+                            e
+                        );
+                    }
+                }
+                if matches!(
+                    commit_mode,
+                    CommitMode::FullWallet(
+                        crate::storage::seal_service::SealTimestampPolicy::ConfirmForwardAdvance
+                    )
+                ) {
+                    committed_wallet.adopt_confirmed_clock_seal(&updated_seal);
+                } else {
+                    committed_wallet.adopt_committed_seal(&updated_seal);
+                }
                 service.state = AppState::Unlocked {
                     storage,
-                    wallet: match commit_mode {
-                        CommitMode::FullWallet => temp_wallet,
-                        CommitMode::CompanionOnly => current_wallet,
-                    },
+                    wallet: committed_wallet,
                     identity,
                     session_cache,
                     base_access_mode,
@@ -724,7 +822,7 @@ impl TransactionOrchestrator {
             _guard,
             session_cache,
             base_access_mode,
-        } = Self::prepare(service, password, ReloadPolicy::IfGenerationMismatch, false)?;
+        } = Self::prepare(service, password, ReloadPolicy::LockLatch, false)?;
 
         let initial_gen = match storage.read_generation() {
             Ok(g) => g,
@@ -819,7 +917,11 @@ impl TransactionOrchestrator {
             .iter()
             .map(|ev| ev.timestamp.format("%Y_%m").to_string())
             .collect();
-        event_months.insert(chrono::Utc::now().format("%Y_%m").to_string());
+        event_months.insert(
+            crate::services::utils::now_utc()
+                .format("%Y_%m")
+                .to_string(),
+        );
         if let Ok(ts_dt) =
             chrono::DateTime::parse_from_rfc3339(&crate::services::utils::get_current_timestamp())
         {
@@ -874,11 +976,22 @@ impl TransactionOrchestrator {
                                 crate::storage::StorageError::IntegrityViolation(e.to_string())
                             })?;
                         storage.save_integrity(&record)?;
-                        storage.verify_scope_snapshot_budget(&scope, budget, pre_budget)
+                        storage.verify_scope_snapshot_budget(&scope, budget, pre_budget)?;
+                        Ok(seal.seal)
                     })
-                    .and_then(|()| transaction.commit(&storage));
+                    .and_then(|committed_seal| {
+                        transaction.commit(&storage)?;
+                        Ok(committed_seal)
+                    });
                 match commit_res {
-                    Ok(()) => {
+                    Ok(committed_seal) => {
+                        temp_wallet.adopt_committed_seal(&committed_seal);
+                        if let Err(e) = storage.persist_non_sealed_tiers(&auth, &temp_wallet) {
+                            log::warn!(
+                                "Non-sealed tier persistence failed after reconciliation commit: {}",
+                                e
+                            );
+                        }
                         service.state = AppState::Unlocked {
                             storage,
                             wallet: temp_wallet,
@@ -1102,12 +1215,10 @@ mod tests {
         );
         let profile_dir = dir.path().join(&profile.folder_name);
 
-        // Tamper known_fingerprints.enc directly on disk (breaking storage_integrity.json).
-        let kf_path = profile_dir.join("known_fingerprints.enc");
-        assert!(kf_path.exists());
-        std::fs::write(&kf_path, b"corrupted-kf-bytes").unwrap();
-
-        // Any mutating transaction must be blocked with IntegrityViolation instead of whitewashing proofs.enc!
+        // Step 1: Unsealed extra `.enc` file blocks TransactionOrchestrator, while explicit repair_integrity
+        // still succeeds when disk state and seal remain valid & unlocked (#6A, W8-#13d).
+        let extra_path = profile_dir.join("manual_extra_item.enc");
+        std::fs::write(&extra_path, b"extra").unwrap();
         let mut closure_ran = false;
         let tx_err =
             super::TransactionOrchestrator::execute(&mut service, Some(pw), |_w, _, _, _| {
@@ -1115,26 +1226,58 @@ mod tests {
                 crate::app_service::TransactionOutcome::Commit(())
             })
             .unwrap_err();
+        assert!(!closure_ran);
+        assert!(matches!(
+            tx_err,
+            crate::Error::Storage(crate::StorageError::IntegrityViolation(_))
+        ));
+        service
+            .repair_integrity(Some(pw))
+            .expect("explicit repair_integrity must succeed on valid unlocked seal-matching state");
+
+        // Step 2: Corrupt known_fingerprints.enc directly on disk -> both TransactionOrchestrator
+        // AND repair_integrity fail closed, while persist_seal_lock_reason latch stays operational.
+        let kf_path = profile_dir.join("known_fingerprints.enc");
+        assert!(kf_path.exists());
+        std::fs::write(&kf_path, b"corrupted-kf-bytes").unwrap();
+
+        let mut closure_ran_2 = false;
+        let tx_err_2 =
+            super::TransactionOrchestrator::execute(&mut service, Some(pw), |_w, _, _, _| {
+                closure_ran_2 = true;
+                crate::app_service::TransactionOutcome::Commit(())
+            })
+            .unwrap_err();
         assert!(
-            !closure_ran,
+            !closure_ran_2,
             "closure must never execute when disk integrity fails"
         );
         assert!(
             matches!(
-                tx_err,
+                tx_err_2,
                 crate::Error::Storage(crate::StorageError::IntegrityViolation(_))
             ),
-            "orchestrator must fail closed with IntegrityViolation, got: {tx_err:?}"
+            "orchestrator must fail closed with IntegrityViolation, got: {tx_err_2:?}"
+        );
+        let repair_err = service.repair_integrity(Some(pw)).unwrap_err();
+        assert!(
+            matches!(
+                repair_err,
+                crate::Error::Storage(
+                    crate::StorageError::InvalidFormat(_)
+                        | crate::StorageError::EncryptionFailed { .. }
+                )
+            ),
+            "#6A: repair_integrity must refuse corrupted encrypted wallet files, got: {repair_err:?}"
         );
 
-        // Positive baseline 1: execute_seal_lock_latch (persist_seal_lock_reason) must still work!
         service
             .persist_seal_lock_reason(crate::models::seal::SealLockReason::ForkDetected, Some(pw))
             .expect("persist_seal_lock_reason must remain functional even when another storage file is dirty");
-
-        // Positive baseline 2: explicit user repair_integrity still works!
-        service
-            .repair_integrity(Some(pw))
-            .expect("explicit repair_integrity must remain unblocked");
+        let locked_repair_err = service.repair_integrity(Some(pw)).unwrap_err();
+        assert!(
+            matches!(locked_repair_err, crate::Error::WalletLockedDueToFork),
+            "#6A: repair_integrity must refuse locked seal even if disk files exist, got: {locked_repair_err:?}"
+        );
     }
 }

@@ -9,7 +9,7 @@
 //! Run with: `cargo run --example playground_wallet`
 
 use human_money_core::models::profile::UserIdentity;
-use human_money_core::models::voucher::{Address, Collateral, ValueDefinition};
+use human_money_core::models::voucher::{Address, ValueDefinition};
 use human_money_core::models::voucher_standard_definition::VoucherStandardDefinition;
 use human_money_core::services::crypto;
 use human_money_core::wallet::Wallet;
@@ -62,7 +62,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             amount: "1.5".to_string(),
             ..Default::default()
         }, // 1.5 Taler
-        collateral: Some(Collateral::default()),
+        collateral: None,
         creator_profile: human_money_core::models::profile::PublicProfile {
             id: Some(alice_identity.user_id.clone()),
             first_name: Some("Alice".into()),

@@ -97,8 +97,10 @@ fn build_signed_proof(
 ) -> ProofOfDoubleSpend {
     let reporter = &ACTORS.charlie;
     let ds_tag = txs[0].trap_data.as_ref().unwrap().ds_tag.clone();
+    let eph = txs[0].sender_ephemeral_pub.as_deref().unwrap_or("");
+    let comm_c = &txs[0].trap_data.as_ref().unwrap().commitment_c;
     let fork_prev = txs[0].prev_hash.clone();
-    let proof_id = derive_proof_id(&offender.user_id, &ds_tag, false).unwrap();
+    let proof_id = derive_proof_id(&offender.user_id, &ds_tag, eph, comm_c, false).unwrap();
     let mut proof = ProofOfDoubleSpend {
         fingerprints,
         relay_evidence: None,
@@ -221,7 +223,9 @@ fn expired_losing_voucher_is_quarantined_by_import_proof_fully_verified() {
     let mut w_full = setup_in_memory_wallet(&ACTORS.bob);
     w_full.add_voucher_instance("exp_win".to_string(), v_early, VoucherStatus::Expired);
     w_full.add_voucher_instance("exp_lose".to_string(), v_late, VoucherStatus::Expired);
-    w_full.import_proof(full_proof.clone()).unwrap();
+    w_full
+        .import_proof(full_proof.clone(), &ACTORS.bob)
+        .unwrap();
 
     assert_eq!(
         w_full.voucher_store.vouchers["exp_win"].status,
@@ -297,7 +301,7 @@ fn expired_losing_voucher_is_quarantined_by_offline_fingerprint_resolution() {
     let mut w_off = setup_in_memory_wallet(&ACTORS.david);
     w_off.add_voucher_instance("exp_win".to_string(), v_early, VoucherStatus::Expired);
     w_off.add_voucher_instance("exp_lose".to_string(), v_late, VoucherStatus::Expired);
-    w_off.import_proof(fp_proof.clone()).unwrap();
+    w_off.import_proof(fp_proof.clone(), &ACTORS.david).unwrap();
 
     assert_eq!(
         w_off.voucher_store.vouchers["exp_win"].status,
@@ -474,7 +478,7 @@ fn archived_terminal_redeem_loser_is_quarantined_in_fully_verified_while_transfe
         f.v_transfer_lose,
         VoucherStatus::Archived,
     );
-    w.import_proof(f.proof1_full).unwrap();
+    w.import_proof(f.proof1_full, &ACTORS.guarantor1).unwrap();
 
     assert_eq!(
         w.voucher_store.vouchers["arch_redeem_win"].status,
@@ -524,8 +528,8 @@ fn archived_terminal_redeem_and_claim_losers_are_quarantined_in_offline_resoluti
         VoucherStatus::Archived,
     );
 
-    w.import_proof(f.proof1_fp).unwrap();
-    w.import_proof(f.proof2_fp).unwrap();
+    w.import_proof(f.proof1_fp, &ACTORS.guarantor1).unwrap();
+    w.import_proof(f.proof2_fp, &ACTORS.guarantor1).unwrap();
 
     assert_eq!(
         w.voucher_store.vouchers["arch_redeem_win"].status,
@@ -752,7 +756,7 @@ fn fingerprint_only_rejects_backdated_tx_before_predecessor_floor() {
         f.v_honest.clone(),
         VoucherStatus::Active,
     );
-    w1.import_proof(p_before).unwrap();
+    w1.import_proof(p_before, &ACTORS.charlie).unwrap();
     assert_eq!(
         w1.voucher_store.vouchers["honest"].status,
         VoucherStatus::Active
@@ -769,7 +773,7 @@ fn fingerprint_only_rejects_backdated_tx_before_predecessor_floor() {
     );
     let mut w2 = setup_in_memory_wallet(&ACTORS.charlie);
     w2.add_voucher_instance("honest".to_string(), f.v_honest, VoucherStatus::Active);
-    w2.import_proof(p_valid).unwrap();
+    w2.import_proof(p_valid, &ACTORS.charlie).unwrap();
     assert!(matches!(
         w2.voucher_store.vouchers["honest"].status,
         VoucherStatus::Quarantined { .. }
@@ -795,7 +799,7 @@ fn fingerprint_only_and_fully_verified_enforce_strict_greater_predecessor_floor(
         f.v_honest.clone(),
         VoucherStatus::Active,
     );
-    w_fp.import_proof(p_equal_fp).unwrap();
+    w_fp.import_proof(p_equal_fp, &ACTORS.charlie).unwrap();
     assert_eq!(
         w_fp.voucher_store.vouchers["honest"].status,
         VoucherStatus::Active,
@@ -809,7 +813,7 @@ fn fingerprint_only_and_fully_verified_enforce_strict_greater_predecessor_floor(
     );
     let mut w_full = setup_in_memory_wallet(&ACTORS.charlie);
     w_full.add_voucher_instance("honest".to_string(), f.v_honest, VoucherStatus::Active);
-    w_full.import_proof(p_equal_full).unwrap();
+    w_full.import_proof(p_equal_full, &ACTORS.charlie).unwrap();
     assert_eq!(
         w_full.voucher_store.vouchers["honest"].status,
         VoucherStatus::Active,
@@ -914,7 +918,7 @@ fn malleated_winner_fingerprint_after_dedup_never_quarantines_real_winner() {
     let mut w = setup_in_memory_wallet(bob);
     w.add_voucher_instance("win_local".to_string(), v_early, VoucherStatus::Active);
     w.add_voucher_instance("lose_local".to_string(), v_late, VoucherStatus::Active);
-    w.import_proof(proof).unwrap();
+    w.import_proof(proof, bob).unwrap();
 
     assert_eq!(
         w.voucher_store.vouchers["win_local"].status,

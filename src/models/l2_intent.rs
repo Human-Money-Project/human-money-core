@@ -11,7 +11,7 @@ use std::collections::HashSet;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum IntentTerminalResolution {
-    /// Committee completion confirmed across all reachable members without conflict.
+    /// Committee completion confirmed across at least quorum threshold (`>= Q`) members without conflict.
     Confirmed { resolved_at_ms: u64 },
     /// A server reported a conflicting `ConflictSeen` spend on the same slot.
     Conflicted {
@@ -20,6 +20,8 @@ pub enum IntentTerminalResolution {
     },
     /// Voucher lifetime expired before full committee completion.
     Expired { resolved_at_ms: u64 },
+    /// User explicitly abandoned an unreachable/dead-quorum intent so split change can proceed offline.
+    AbandonedByUser { resolved_at_ms: u64 },
 }
 
 /// Backend-owned pending Sync Lock completion state (`CORE-020`),
@@ -45,18 +47,43 @@ pub struct L2SendIntent {
     pub root_valid_until_ms: u64,
     /// Distinct committee `FirstWrite` / `ConflictSeen` receipts collected so far.
     pub collected_receipts: Vec<LockReceipt>,
+    /// Conflicting `FirstWrite` receipts whose `(child_lock, entry_hash)` differed from
+    /// this intent's target entry (`#8` — retained so later dispatch waves detect equivocation).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mismatched_first_write_receipts: Vec<LockReceipt>,
     /// Local instance ID of any split-change voucher created during this transfer.
     pub created_change_local_id: Option<String>,
+    /// Committee keys that self-equivocated during earlier attempts of this intent (#10).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_equivocating_pubs: Vec<LockPubKey>,
+    /// Verified active-revision `ConflictSeen` receipts preserved across waves so a single
+    /// trusted server reporting a competing lock without a full `LockEntry` still blocks
+    /// false Pool-2 (`l2_finalized_hops`) promotion (`#1`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflict_seen_receipts: Vec<LockReceipt>,
     /// Terminal completion state once finalized.
     pub terminal_resolution: Option<IntentTerminalResolution>,
 }
 
+/// Optional checkout trust policy passed when completing L2 send intents (`#9`).
+/// Only intents backed by an explicit trust policy may promote Pool-2 (`l2_finalized_hops`)
+/// after running the full chain checkout evaluation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IntentCheckoutTrustPolicy {
+    pub base_trusted_keys: Vec<LockPubKey>,
+    pub independently_pinned_creator_keys: Vec<LockPubKey>,
+    pub trusted_guarantor_ids: Vec<String>,
+}
+
 impl L2SendIntent {
     /// Returns `true` when verified `FirstWrite` receipts from at least `manifest.threshold`
-    /// committee members confirm the intent's target spend slot and no conflict was observed.
+    /// committee members confirm the intent's target spend slot (`child_lock` + `entry_hash`),
+    /// no self-equivocating server is counted, and no conflict was observed.
     ///
     /// Allows split-change outputs to become spendable at quorum (`Q/N`) while keeping the
     /// underlying `L2SendIntent` active until all `N/N` committee servers are healed.
+    /// Note (#8): Delta upload batches (`start > 0`) intentionally skip already-confirmed prefix hops,
+    /// so `self.entries.last()` always identifies the newly appended target spend slot.
     pub fn has_target_slot_quorum(&self) -> bool {
         if matches!(
             self.terminal_resolution,
@@ -64,7 +91,11 @@ impl L2SendIntent {
         ) {
             return false;
         }
-        let Some(target_slot) = self.entries.last().map(|e| e.slot) else {
+        let Some(target_entry) = self.entries.last() else {
+            return false;
+        };
+        let target_slot = target_entry.slot;
+        let Ok(target_entry_hash) = target_entry.entry_hash() else {
             return false;
         };
         let threshold = usize::from(self.manifest.threshold);
@@ -73,6 +104,8 @@ impl L2SendIntent {
         }
         let committee_pubs: HashSet<LockPubKey> =
             self.manifest.servers.iter().map(|s| s.lock_pub).collect();
+        let excluded_pubs: HashSet<LockPubKey> =
+            self.excluded_equivocating_pubs.iter().copied().collect();
         let active_revision = self.manifest.revision;
         let confirmed_pubs: HashSet<LockPubKey> = self
             .collected_receipts
@@ -80,8 +113,11 @@ impl L2SendIntent {
             .filter(|r| {
                 r.kind == LockReceiptKind::FirstWrite
                     && r.slot == target_slot
+                    && r.child_lock == target_entry.child_lock
+                    && r.entry_hash == target_entry_hash
                     && r.manifest_revision == active_revision
                     && committee_pubs.contains(&r.lock_pub)
+                    && !excluded_pubs.contains(&r.lock_pub)
             })
             .map(|r| r.lock_pub)
             .collect();

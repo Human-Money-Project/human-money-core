@@ -93,24 +93,37 @@ fn test_delete_incomplete_voucher() {
         matches!(
             foreign_del,
             Err(VoucherCoreError::Validation(ValidationError::InvalidTransaction(ref msg)))
-                if msg.contains("Cannot delete active, circulating, or foreign voucher")
+                if msg.contains("Cannot delete circulating, endorsed, quarantined, or foreign voucher")
         ),
         "Foreign user must not be allowed to delete voucher, got: {foreign_del:?}"
     );
     assert!(wallet.voucher_store.vouchers.contains_key(&incomplete_id));
 
-    // 3. Create active voucher - cannot be deleted
+    // 3. Create unspent single-`init` active voucher (#7) - creator CAN clean up unused drafts,
+    //    while circulating/endorsed/foreign vouchers remain undeletable.
     let active_id = add_voucher_to_wallet(&mut wallet, alice, "100", standard, true).unwrap();
-    let active_del = wallet.delete_incomplete_voucher(&active_id, &alice.user_id);
+    let endorsed_id = add_voucher_to_wallet(&mut wallet, alice, "100", standard, false).unwrap();
+    wallet.update_voucher_status(
+        &endorsed_id,
+        VoucherStatus::Endorsed {
+            role: "guarantor".to_string(),
+        },
+    );
+    let endorsed_del = wallet.delete_incomplete_voucher(&endorsed_id, &alice.user_id);
     assert!(
         matches!(
-            active_del,
-            Err(VoucherCoreError::Validation(ValidationError::InvalidTransaction(ref msg)))
-                if msg.contains("Cannot delete active, circulating, or foreign voucher")
+            endorsed_del,
+            Err(VoucherCoreError::Validation(
+                ValidationError::InvalidTransaction(_)
+            ))
         ),
-        "Active voucher must not be allowed to be deleted, got: {active_del:?}"
+        "Endorsed voucher must not be allowed to be deleted, got: {endorsed_del:?}"
     );
-    assert!(wallet.voucher_store.vouchers.contains_key(&active_id));
+    assert!(wallet.voucher_store.vouchers.contains_key(&endorsed_id));
+    wallet
+        .delete_incomplete_voucher(&active_id, &alice.user_id)
+        .expect("#7: unspent single-init creator Active voucher must be deletable");
+    assert!(!wallet.voucher_store.vouchers.contains_key(&active_id));
 
     // 4. Non-existent voucher cannot be deleted
     let non_existent_del = wallet.delete_incomplete_voucher("non-existent-id", &alice.user_id);
@@ -118,7 +131,7 @@ fn test_delete_incomplete_voucher() {
         matches!(
             non_existent_del,
             Err(VoucherCoreError::Validation(ValidationError::InvalidTransaction(ref msg)))
-                if msg.contains("Cannot delete active, circulating, or foreign voucher")
+                if msg.contains("Cannot delete circulating, endorsed, quarantined, or foreign voucher")
         ),
         "Non-existent voucher deletion must fail with InvalidTransaction, got: {non_existent_del:?}"
     );
@@ -176,15 +189,28 @@ fn test_detached_signature_reception_in_process_bundle() {
     let mut standards_map = std::collections::HashMap::new();
     standards_map.insert(standard.immutable.identity.uuid.clone(), standard.clone());
 
-    // Process first signature via process_encrypted_transaction_bundle
+    // #12 / Law 4: process_encrypted_transaction_bundle must reject DetachedSignature with InvalidPayloadType.
     let res1 =
         wallet.process_encrypted_transaction_bundle(alice, &sig1_container, None, &standards_map);
     assert!(
-        res1.is_ok(),
-        "Processing first detached signature must succeed: {:?}",
-        res1.err()
+        matches!(
+            res1,
+            Err(human_money_core::VoucherCoreError::InvalidPayloadType)
+        ),
+        "General bundle ingress must reject DetachedSignature with InvalidPayloadType, got: {res1:?}"
     );
-    // Still needs second guarantor -> Incomplete
+
+    // Explicit detached signature attachment works via process_and_attach_signature.
+    wallet
+        .process_and_attach_signature(alice, &sig1_container, None)
+        .expect("Explicit process_and_attach_signature for G1 must succeed");
+    assert_eq!(
+        wallet.voucher_store.vouchers[&local_id]
+            .voucher
+            .signatures
+            .len(),
+        2
+    );
     assert!(matches!(
         wallet.voucher_store.vouchers[&local_id].status,
         VoucherStatus::Incomplete { .. }
@@ -212,17 +238,24 @@ fn test_detached_signature_reception_in_process_bundle() {
         )
         .unwrap();
 
-    // Process second signature via process_encrypted_transaction_bundle
+    // General bundle ingress must also reject G2 DetachedSignature; explicit attach succeeds.
     let res2 =
         wallet.process_encrypted_transaction_bundle(alice, &sig2_container, None, &standards_map);
     assert!(
-        res2.is_ok(),
-        "Processing second detached signature must succeed: {:?}",
-        res2.err()
+        matches!(
+            res2,
+            Err(human_money_core::VoucherCoreError::InvalidPayloadType)
+        ),
+        "General bundle ingress must reject DetachedSignature with InvalidPayloadType, got: {res2:?}"
     );
-    // All signatures present -> Active!
-    assert!(matches!(
-        wallet.voucher_store.vouchers[&local_id].status,
-        VoucherStatus::Active
-    ));
+    wallet
+        .process_and_attach_signature(alice, &sig2_container, None)
+        .expect("Explicit process_and_attach_signature for G2 must succeed");
+    assert_eq!(
+        wallet.voucher_store.vouchers[&local_id]
+            .voucher
+            .signatures
+            .len(),
+        3
+    );
 }

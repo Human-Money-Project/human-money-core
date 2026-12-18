@@ -12,6 +12,19 @@ use rust_decimal::prelude::Zero;
 use std::collections::HashMap;
 use std::str::FromStr;
 
+/// Result of the single canonical voucher spendability evaluator (`#20` / Law 4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpendabilityEvaluation {
+    /// Resolved spendable decimal amount (`> 0`).
+    pub amount: Decimal,
+    /// Parsed `valid_until` UTC instant (`> now`).
+    pub valid_until: chrono::DateTime<chrono::Utc>,
+    /// `true` iff the voucher was created by the wallet owner.
+    pub is_eigen: bool,
+    /// `true` iff the voucher is in the consolidation zone or standard time firewall.
+    pub in_firewall: bool,
+}
+
 /// View-model / convenience functions for client applications.
 impl Wallet {
     /// Returns a list of summaries of all vouchers in the wallet.
@@ -22,7 +35,7 @@ impl Wallet {
     /// A `Vec<VoucherSummary>` containing the key data of each voucher.
     pub fn list_vouchers(
         &self,
-        identity: Option<&crate::models::profile::UserIdentity>,
+        identity: &crate::models::profile::UserIdentity,
         voucher_standard_uuid_filter: Option<&[String]>,
         status_filter: Option<&[VoucherStatus]>,
         test_filter: Option<bool>,
@@ -91,8 +104,12 @@ impl Wallet {
                     // Count transactions excluding initial "init" transaction.
                     transaction_count: (voucher.transactions.len() as u32).saturating_sub(1),
                     signatures_count: voucher.signatures.len() as u32,
-                    // A voucher is considered collateralized if the `collateral` object exists and has a `collateral_type`.
-                    has_collateral: voucher.collateral.is_some(),
+                    // A voucher is considered collateralized if `collateral` exists and has a non-empty `collateral_type`.
+                    has_collateral: voucher
+                        .collateral
+                        .as_ref()
+                        .and_then(|c| c.collateral_type.as_deref())
+                        .is_some_and(|t| !t.trim().is_empty()),
                     creator_first_name: voucher
                         .creator_profile
                         .first_name
@@ -236,10 +253,21 @@ impl Wallet {
                                 crate::wallet::transactions::derive_deterministic_change_key(
                                     identity,
                                     &tx.prev_hash,
+                                    tx.sender_ephemeral_pub.as_deref().unwrap_or(""),
                                 )
                                 .is_ok_and(|k| {
-                                    crate::services::crypto::get_hash(k.verifying_key().to_bytes())
-                                        == exp
+                                    let eph_ok = crate::services::crypto::get_hash(
+                                        k.verifying_key().to_bytes(),
+                                    ) == exp;
+                                    let commit_ok =
+                                        tx.change_commitment_hash.as_deref().is_some_and(|exp_c| {
+                                            k.commitment_bytes()
+                                                .map(|c| {
+                                                    crate::services::crypto::get_hash(c) == exp_c
+                                                })
+                                                .unwrap_or(false)
+                                        });
+                                    eph_ok && commit_ok
                                 })
                             });
 
@@ -287,58 +315,56 @@ impl Wallet {
     /// default to `"0"` or the voucher's nominal value.
     pub fn resolve_last_tx_spendable_amount(
         &self,
-        identity: Option<&crate::models::profile::UserIdentity>,
+        identity: &crate::models::profile::UserIdentity,
         voucher: &crate::models::voucher::Voucher,
     ) -> Option<String> {
         let tx = voucher.transactions.last()?;
 
-        if let Some(id) = identity {
-            return match self.rederive_secret_seed(voucher, id) {
-                Ok(key) => {
-                    let hash = crate::services::crypto::get_hash(key.verifying_key().to_bytes());
-                    if Some(&hash) == tx.receiver_ephemeral_pub_hash.as_ref() {
-                        Some(tx.amount.clone())
-                    } else if Some(&hash) == tx.change_ephemeral_pub_hash.as_ref() {
-                        Some(
-                            tx.sender_remaining_amount
-                                .clone()
-                                .unwrap_or_else(|| "0".to_string()),
-                        )
-                    } else {
-                        // Identity derived an active key that matches neither output: fail closed.
-                        Some("0".to_string())
-                    }
+        match self.rederive_secret_seed(voucher, identity) {
+            Ok(key) => {
+                let hash = crate::services::crypto::get_hash(key.verifying_key().to_bytes());
+                if Some(&hash) == tx.receiver_ephemeral_pub_hash.as_ref() {
+                    Some(tx.amount.clone())
+                } else if Some(&hash) == tx.change_ephemeral_pub_hash.as_ref() {
+                    Some(
+                        tx.sender_remaining_amount
+                            .clone()
+                            .unwrap_or_else(|| "0".to_string()),
+                    )
+                } else {
+                    // Identity derived an active key that matches neither output: fail closed.
+                    Some("0".to_string())
                 }
-                Err(_) => Some("0".to_string()),
-            };
-        }
-
-        let is_own_sender = tx.sender_id.as_ref() == Some(&self.profile.user_id);
-        if is_own_sender && tx.sender_remaining_amount.is_some() {
-            Some(
-                tx.sender_remaining_amount
-                    .clone()
-                    .unwrap_or_else(|| "0".to_string()),
-            )
-        } else if tx.sender_id.is_none() && tx.sender_remaining_amount.is_some() {
-            // Anonymous/stealth split whose ephemeral key did not resolve: fail closed.
-            Some("0".to_string())
-        } else {
-            Some(tx.amount.clone())
+            }
+            Err(_) => Some("0".to_string()),
         }
     }
 
-    /// Returns `true` iff `inst` is unconditionally spendable (active, non-expired, unredeemed,
-    /// not blocked by a pending/conflicted L2 send intent or upstream conflict, below max hop
-    /// depth, not issued by a `KnownOffender`, and not an own voucher in the consolidation zone).
-    pub fn is_instance_spendable(
+    /// Single canonical voucher spendability evaluator (`#20` / Law 4).
+    ///
+    /// Shared across balance aggregation (`queries.rs` & App `balance_service`), coin selection
+    /// (`coin_selection.rs`), and aligned with transfer execution (`transfer.rs`). Enforces:
+    /// - `Active` status and `valid_until > now` (fail-closed on unparseable timestamps)
+    /// - no terminal `"redeem"` or `"claim"` transaction
+    /// - no blocking L2 send intent and no upstream conflict
+    /// - creator not marked `KnownOffender`
+    /// - `hop_depth < MAX_PATH_DEPTH`, and at `hop_depth + 1 == MAX_PATH_DEPTH` only selectable
+    ///   for a creator `redeem` when `recipient_id` is specified
+    /// - `last_tx.t_time <= now` (**fail-closed** on parse error)
+    /// - own circulation firewall (`is_eigen`: consolidation zone OR standard time firewall)
+    /// - positive resolved spendable amount (`>= min_transfer_amount` when configured)
+    pub fn evaluate_voucher_spendability(
         &self,
         local_id: &str,
         inst: &crate::wallet::instance::VoucherInstance,
-        now: Option<&str>,
-    ) -> bool {
-        if !matches!(inst.effective_status(now), VoucherStatus::Active) {
-            return false;
+        identity: &crate::models::profile::UserIdentity,
+        recipient_id: Option<&str>,
+        rule: Option<&crate::wallet::coin_selection::StandardSelectionRules>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Option<SpendabilityEvaluation> {
+        let now_str = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        if !matches!(inst.effective_status(Some(&now_str)), VoucherStatus::Active) {
+            return None;
         }
         if inst
             .voucher
@@ -346,16 +372,20 @@ impl Wallet {
             .iter()
             .any(|tx| tx.t_type == "redeem" || tx.t_type == "claim")
         {
-            return false;
+            return None;
         }
         if self.assert_no_blocking_l2_intent(local_id).is_err()
             || self.assert_no_upstream_conflict(&inst.voucher).is_err()
+            || self
+                .find_verified_own_spend_evidence(&inst.voucher, identity)
+                .ok()
+                .flatten()
+                .is_some()
         {
-            return false;
+            return None;
         }
-        if inst.voucher.hop_depth() >= crate::models::voucher::MAX_PATH_DEPTH {
-            return false;
-        }
+        // DESIGN INTENT (#13 deferred): CreatorKnownOffender is intentionally excluded from spendability
+        // queries (red/blocked), while direct manual `_execute_single_transfer_internal` leaves recipient/redemption checks explicit.
         if inst
             .voucher
             .creator_profile
@@ -368,71 +398,117 @@ impl Wallet {
                 )
             })
         {
-            return false;
+            return None;
         }
-        let is_eigen = inst.voucher.is_to_creator(&self.profile.user_id);
-        if is_eigen
-            && inst.voucher.transactions.len()
-                >= crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD
+
+        let hop_depth = inst.voucher.hop_depth();
+        if hop_depth >= crate::models::voucher::MAX_PATH_DEPTH {
+            return None;
+        }
+        if let Some(rid) = recipient_id
+            && hop_depth + 1 == crate::models::voucher::MAX_PATH_DEPTH
+            && (rid.is_empty() || !inst.voucher.is_to_creator(rid))
         {
-            return false;
+            return None;
         }
-        true
+
+        let vu = crate::services::utils::parse_rfc3339_utc(&inst.voucher.valid_until).ok()?;
+        if vu <= now {
+            return None;
+        }
+
+        let last_tx = inst.voucher.transactions.last()?;
+        let last_tx_dt = crate::services::voucher_validation::parse_rfc3339_instant(
+            &last_tx.t_time,
+            "Transaction",
+            &last_tx.t_id,
+        )
+        .ok()?
+        .with_timezone(&chrono::Utc);
+        if last_tx_dt > now {
+            return None;
+        }
+
+        let is_eigen = inst.voucher.is_to_creator(&self.profile.user_id);
+        let in_consolidation_zone =
+            inst.voucher.transactions.len() >= crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD;
+        let in_time_firewall = rule
+            .and_then(|r| r.issuance_minimum_validity_duration.as_deref())
+            .is_some_and(|dur| {
+                crate::services::utils::add_iso8601_duration(now, dur)
+                    .ok()
+                    .is_some_and(|req_end| vu < req_end)
+            });
+        let in_firewall = in_consolidation_zone || in_time_firewall;
+        if is_eigen && in_firewall {
+            return None;
+        }
+
+        let amount_str = self.resolve_last_tx_spendable_amount(identity, &inst.voucher)?;
+        let amount =
+            crate::services::voucher_validation::parse_canonical_decimal_amount(&amount_str)
+                .ok()?;
+        if amount <= Decimal::ZERO {
+            return None;
+        }
+        if let Some(min_amt) = rule.and_then(|r| r.min_transfer_amount)
+            && amount < min_amt
+        {
+            return None;
+        }
+
+        Some(SpendabilityEvaluation {
+            amount,
+            valid_until: vu,
+            is_eigen,
+            in_firewall,
+        })
     }
 
-    /// Returns aggregated balances across all active vouchers.
-    ///
-    /// Alias / convenience wrapper around [`Wallet::get_total_balance_by_currency`].
-    pub fn get_aggregated_balances(&self) -> Vec<AggregatedBalance> {
-        self.get_total_balance_by_currency(None)
-    }
-
-    /// Aggregates the balances of all active vouchers, grouped by currency/unit.
-    ///
-    /// This function sums up the values of all vouchers with status `Active`
-    /// and returns a list mapping currency units (e.g. "Minutes", "EUR")
-    /// to the total amount.
-    ///
-    /// # Returns
-    /// A `Vec<AggregatedBalance>` containing total amounts per voucher standard and currency.
+    /// Aggregates the spendable balances of all active vouchers, grouped by currency/unit.
     pub fn get_total_balance_by_currency(
         &self,
-        identity: Option<&crate::models::profile::UserIdentity>,
+        identity: &crate::models::profile::UserIdentity,
     ) -> Vec<AggregatedBalance> {
-        // Key: AssetClass (standard_uuid, unit_abbreviation, is_test_voucher)
-        // Value: (total_amount, standard_name)
+        self.get_total_balance_by_currency_with_rules(identity, None)
+    }
+
+    /// Aggregates spendable balances enforcing per-standard `StandardSelectionRules`
+    /// (own time firewall and `min_transfer_amount`) via [`Wallet::evaluate_voucher_spendability`].
+    pub fn get_total_balance_by_currency_with_rules(
+        &self,
+        identity: &crate::models::profile::UserIdentity,
+        standard_rules: Option<
+            &HashMap<String, crate::wallet::coin_selection::StandardSelectionRules>,
+        >,
+    ) -> Vec<AggregatedBalance> {
+        let now = crate::services::utils::now_utc();
         let mut balances: HashMap<AssetClass, (Decimal, String)> = HashMap::new();
 
         for (local_id, instance) in &self.voucher_store.vouchers {
-            if self.is_instance_spendable(local_id, instance, None) {
-                let voucher = &instance.voucher;
-                let amount_str = self
-                    .resolve_last_tx_spendable_amount(identity, voucher)
-                    .unwrap_or_else(|| "0".to_string());
+            let rule = standard_rules.and_then(|m| m.get(&instance.voucher.voucher_standard.uuid));
+            let Some(eval) =
+                self.evaluate_voucher_spendability(local_id, instance, identity, None, rule, now)
+            else {
+                continue;
+            };
+            let voucher = &instance.voucher;
+            let asset_class = AssetClass {
+                standard_uuid: voucher.voucher_standard.uuid.clone(),
+                unit: voucher
+                    .nominal_value
+                    .abbreviation
+                    .clone()
+                    .unwrap_or_else(|| voucher.nominal_value.unit.clone()),
+                is_test_voucher: voucher.non_redeemable_test_voucher,
+            };
 
-                if let Ok(amount) = Decimal::from_str(&amount_str) {
-                    // Skip vouchers with zero balance.
-                    if amount.is_zero() {
-                        continue;
-                    }
-
-                    let asset_class = AssetClass {
-                        standard_uuid: voucher.voucher_standard.uuid.clone(),
-                        unit: voucher
-                            .nominal_value
-                            .abbreviation
-                            .clone()
-                            .unwrap_or_else(|| voucher.nominal_value.unit.clone()),
-                        is_test_voucher: voucher.non_redeemable_test_voucher,
-                    };
-
-                    let entry = balances.entry(asset_class).or_insert_with(|| {
-                        (Decimal::zero(), voucher.voucher_standard.name.clone())
-                    });
-                    // Use saturating_add to avoid panic on overflow (AUDIT-00-WILDCARD-10)
-                    entry.0 = entry.0.saturating_add(amount);
-                }
-            }
+            let entry = balances
+                .entry(asset_class)
+                .or_insert_with(|| (Decimal::zero(), voucher.voucher_standard.name.clone()));
+            entry.0 =
+                crate::services::voucher_validation::exact_add_nonneg_decimal(entry.0, eval.amount)
+                    .unwrap_or(Decimal::MAX);
         }
 
         balances
@@ -454,39 +530,44 @@ impl Wallet {
             .collect()
     }
 
-    /// Determines all active asset classes in the wallet (standard + test status).
-    /// Serves the UI for properly populating filter dropdowns.
-    pub fn get_active_asset_classes(&self) -> Vec<super::types::AssetClassSummary> {
+    /// Determines all active, spendable asset classes in the wallet (standard + test status)
+    /// using the unified [`Wallet::evaluate_voucher_spendability`] rules (`#17a.2`).
+    pub fn get_active_asset_classes(
+        &self,
+        identity: &crate::models::profile::UserIdentity,
+        standard_rules: Option<
+            &HashMap<String, crate::wallet::coin_selection::StandardSelectionRules>,
+        >,
+    ) -> Vec<super::types::AssetClassSummary> {
+        let now = crate::services::utils::now_utc();
         let mut classes = std::collections::HashSet::new();
 
-        for instance in self.voucher_store.vouchers.values() {
-            if matches!(instance.effective_status(None), VoucherStatus::Active) {
-                let voucher = &instance.voucher;
-                if voucher
-                    .transactions
-                    .iter()
-                    .any(|tx| tx.t_type == "redeem" || tx.t_type == "claim")
-                {
-                    continue;
-                }
-                let unit = voucher
-                    .nominal_value
-                    .abbreviation
-                    .clone()
-                    .unwrap_or_else(|| voucher.nominal_value.unit.clone());
-
-                let is_test = voucher.non_redeemable_test_voucher;
-
-                classes.insert(super::types::AssetClassSummary {
-                    standard_uuid: voucher.voucher_standard.uuid.clone(),
-                    is_test_voucher: is_test,
-                    display_standard_name: super::format_bff_name(
-                        &voucher.voucher_standard.name,
-                        is_test,
-                    ),
-                    display_currency: super::format_bff_name(&unit, is_test),
-                });
+        for (local_id, instance) in &self.voucher_store.vouchers {
+            let rule = standard_rules.and_then(|m| m.get(&instance.voucher.voucher_standard.uuid));
+            if self
+                .evaluate_voucher_spendability(local_id, instance, identity, None, rule, now)
+                .is_none()
+            {
+                continue;
             }
+            let voucher = &instance.voucher;
+            let unit = voucher
+                .nominal_value
+                .abbreviation
+                .clone()
+                .unwrap_or_else(|| voucher.nominal_value.unit.clone());
+
+            let is_test = voucher.non_redeemable_test_voucher;
+
+            classes.insert(super::types::AssetClassSummary {
+                standard_uuid: voucher.voucher_standard.uuid.clone(),
+                is_test_voucher: is_test,
+                display_standard_name: super::format_bff_name(
+                    &voucher.voucher_standard.name,
+                    is_test,
+                ),
+                display_currency: super::format_bff_name(&unit, is_test),
+            });
         }
 
         classes.into_iter().collect()
@@ -500,6 +581,9 @@ impl Wallet {
         &self.profile.user_id
     }
 
+    // DESIGN INTENT (#9): `human-money-core` stays below `humoco-wot`; double-spend reputation is
+    // queried here over local `proof_store` / `witness_proof_store` and optional external
+    // `TrustProvider`, never wired back into `conflict_manager`.
     /// Checks the reputation of a user ID based on locally stored proofs.
     ///
     /// This function implements the implicit Web-of-Trust. It searches the
@@ -544,6 +628,15 @@ impl Wallet {
                     // Foreign resolution endorsements never automatically override KnownOffender.
                     return TrustStatus::KnownOffender(entry.proof.proof_id.clone());
                 }
+            }
+        }
+
+        // 1b. Check separated `DeviceState` witness proof store across ALL matching offender proofs
+        //     (never overriding sealed `local_override` decisions!) (#2, #9).
+        for witness in self.non_overridden_witness_proofs() {
+            if !witness.non_redeemable_test_voucher && witness.offender_id.trim() == target_offender
+            {
+                return TrustStatus::KnownOffender(witness.proof_id.clone());
             }
         }
 
@@ -640,38 +733,10 @@ impl Wallet {
     /// - S_chain only for own
     /// - S_fit Exact Match +300 / Split -100
     ///
-    /// Returns ranked list sorted descending (deterministic tie-break by local_instance_id).
-    pub fn rank_vouchers(
-        &self,
-        target_amount: &str,
-        standard_uuid_filter: Option<&str>,
-        recipient_id: &str,
-    ) -> Result<Vec<crate::wallet::coin_selection::RankedVoucher>, VoucherCoreError> {
-        self.rank_vouchers_with_wot(target_amount, standard_uuid_filter, recipient_id, None)
-    }
-
-    /// Returns ranked list sorted descending with optional WoT score bonuses.
-    pub fn rank_vouchers_with_wot(
-        &self,
-        target_amount: &str,
-        standard_uuid_filter: Option<&str>,
-        recipient_id: &str,
-        wot_bonuses: Option<&HashMap<String, i64>>,
-    ) -> Result<Vec<crate::wallet::coin_selection::RankedVoucher>, VoucherCoreError> {
-        self.rank_vouchers_with_context(
-            None,
-            target_amount,
-            standard_uuid_filter,
-            None,
-            recipient_id,
-            wot_bonuses,
-        )
-    }
-
     /// Returns ranked list sorted descending with identity, test-realm filter, and WoT bonuses.
     pub fn rank_vouchers_with_context(
         &self,
-        identity: Option<&crate::models::profile::UserIdentity>,
+        identity: &crate::models::profile::UserIdentity,
         target_amount: &str,
         standard_uuid_filter: Option<&str>,
         is_test_filter: Option<bool>,
@@ -694,7 +759,7 @@ impl Wallet {
     #[allow(clippy::too_many_arguments)]
     pub fn rank_vouchers_with_rules(
         &self,
-        identity: Option<&crate::models::profile::UserIdentity>,
+        identity: &crate::models::profile::UserIdentity,
         target_amount: &str,
         standard_uuid_filter: Option<&str>,
         is_test_filter: Option<bool>,
@@ -705,11 +770,15 @@ impl Wallet {
         >,
         recipient_geo: Option<&[String]>,
     ) -> Result<Vec<crate::wallet::coin_selection::RankedVoucher>, VoucherCoreError> {
-        let target = Decimal::from_str(target_amount).map_err(|e| {
-            crate::error::VoucherCoreError::Wallet(crate::error::WalletError::InvalidAmount {
-                reason: format!("Invalid target amount '{}': {}", target_amount, e),
-            })
-        })?;
+        let target =
+            crate::services::voucher_validation::parse_canonical_decimal_amount(target_amount)
+                .map_err(|e| {
+                    crate::error::VoucherCoreError::Wallet(
+                        crate::error::WalletError::InvalidAmount {
+                            reason: format!("Invalid target amount '{}': {}", target_amount, e),
+                        },
+                    )
+                })?;
         let ranked = crate::wallet::coin_selection::rank_vouchers_with_rules(
             self,
             identity,
@@ -724,38 +793,10 @@ impl Wallet {
         Ok(ranked)
     }
 
-    /// Prepares a gravitational transfer plan (3-stage: exact → subset-sum → greedy-split).
-    pub fn prepare_transfer(
-        &self,
-        target_amount: &str,
-        standard_uuid_filter: Option<&str>,
-        recipient_id: &str,
-    ) -> Result<crate::wallet::coin_selection::TransferPlan, VoucherCoreError> {
-        self.prepare_transfer_with_wot(target_amount, standard_uuid_filter, recipient_id, None)
-    }
-
-    /// Prepares a gravitational transfer plan with optional WoT score bonuses.
-    pub fn prepare_transfer_with_wot(
-        &self,
-        target_amount: &str,
-        standard_uuid_filter: Option<&str>,
-        recipient_id: &str,
-        wot_bonuses: Option<&HashMap<String, i64>>,
-    ) -> Result<crate::wallet::coin_selection::TransferPlan, VoucherCoreError> {
-        self.prepare_transfer_with_context(
-            None,
-            target_amount,
-            standard_uuid_filter,
-            Some(false),
-            recipient_id,
-            wot_bonuses,
-        )
-    }
-
     /// Prepares a gravitational transfer plan with identity, test-realm filter, and WoT bonuses.
     pub fn prepare_transfer_with_context(
         &self,
-        identity: Option<&crate::models::profile::UserIdentity>,
+        identity: &crate::models::profile::UserIdentity,
         target_amount: &str,
         standard_uuid_filter: Option<&str>,
         is_test_filter: Option<bool>,
@@ -778,7 +819,7 @@ impl Wallet {
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_transfer_with_rules(
         &self,
-        identity: Option<&crate::models::profile::UserIdentity>,
+        identity: &crate::models::profile::UserIdentity,
         target_amount: &str,
         standard_uuid_filter: Option<&str>,
         is_test_filter: Option<bool>,
@@ -789,11 +830,15 @@ impl Wallet {
         >,
         recipient_geo: Option<&[String]>,
     ) -> Result<crate::wallet::coin_selection::TransferPlan, VoucherCoreError> {
-        let target = Decimal::from_str(target_amount).map_err(|e| {
-            crate::error::VoucherCoreError::Wallet(crate::error::WalletError::InvalidAmount {
-                reason: format!("Invalid target amount '{}': {}", target_amount, e),
-            })
-        })?;
+        let target =
+            crate::services::voucher_validation::parse_canonical_decimal_amount(target_amount)
+                .map_err(|e| {
+                    crate::error::VoucherCoreError::Wallet(
+                        crate::error::WalletError::InvalidAmount {
+                            reason: format!("Invalid target amount '{}': {}", target_amount, e),
+                        },
+                    )
+                })?;
         let plan = crate::wallet::coin_selection::prepare_transfer_with_rules(
             self,
             identity,
@@ -893,7 +938,10 @@ impl Wallet {
                 .iter()
                 .any(|inst| matches!(inst.status, VoucherStatus::Quarantined { .. }));
             let voucher = &rep.voucher;
-            let nominal = Decimal::from_str(&voucher.nominal_value.amount).unwrap_or(Decimal::ZERO);
+            let nominal = crate::services::voucher_validation::parse_canonical_decimal_amount(
+                &voucher.nominal_value.amount,
+            )
+            .unwrap_or(Decimal::ZERO);
             let is_expired = voucher.is_expired(Some(now_rfc3339));
 
             // Deduplicate terminal outflow transactions across non-quarantined instances of the same voucher_id.
@@ -904,7 +952,11 @@ impl Wallet {
                 }
                 for tx in &inst.voucher.transactions {
                     if tx.t_type == "redeem" || tx.t_type == "claim" {
-                        if let Ok(amt) = Decimal::from_str(&tx.amount) {
+                        if let Ok(amt) =
+                            crate::services::voucher_validation::parse_canonical_decimal_amount(
+                                &tx.amount,
+                            )
+                        {
                             terminal_txs.entry(tx.t_id.as_str()).or_insert(amt);
                         }
                     }
@@ -913,7 +965,10 @@ impl Wallet {
             let redeemed_sum = terminal_txs
                 .values()
                 .copied()
-                .fold(Decimal::ZERO, |acc, v| acc.saturating_add(v));
+                .fold(Decimal::ZERO, |acc, v| {
+                    crate::services::voucher_validation::exact_add_nonneg_decimal(acc, v)
+                        .unwrap_or(Decimal::MAX)
+                });
             let is_fully_redeemed = nominal > Decimal::ZERO && redeemed_sum >= nominal;
 
             let creator_id_opt = voucher.creator_profile.id.as_deref().or_else(|| {
@@ -1132,11 +1187,15 @@ impl Wallet {
                     cp.name = entry.counterparty_name.clone();
                 }
 
+                let sat_add = |a: Decimal, b: Decimal| {
+                    crate::services::voucher_validation::exact_add_nonneg_decimal(a, b)
+                        .unwrap_or(Decimal::MAX)
+                };
                 match entry.direction {
                     EndorsementDirection::Given => {
-                        group.given_all = group.given_all.saturating_add(nominal);
+                        group.given_all = sat_add(group.given_all, nominal);
                         group.given_all_count += 1;
-                        cp.given_all = cp.given_all.saturating_add(nominal);
+                        cp.given_all = sat_add(cp.given_all, nominal);
                         cp.given_all_count += 1;
                     }
                     EndorsementDirection::Received => {
@@ -1144,10 +1203,10 @@ impl Wallet {
                             .received_all_voucher_ids
                             .insert(entry.voucher_id.clone())
                         {
-                            group.received_all = group.received_all.saturating_add(nominal);
+                            group.received_all = sat_add(group.received_all, nominal);
                             group.received_all_count += 1;
                         }
-                        cp.received_all = cp.received_all.saturating_add(nominal);
+                        cp.received_all = sat_add(cp.received_all, nominal);
                         cp.received_all_count += 1;
                     }
                 }
@@ -1156,9 +1215,9 @@ impl Wallet {
                     EndorsementStatus::Active => {
                         match entry.direction {
                             EndorsementDirection::Given => {
-                                group.given_active = group.given_active.saturating_add(nominal);
+                                group.given_active = sat_add(group.given_active, nominal);
                                 group.given_active_count += 1;
-                                cp.given_active = cp.given_active.saturating_add(nominal);
+                                cp.given_active = sat_add(cp.given_active, nominal);
                                 cp.given_active_count += 1;
                             }
                             EndorsementDirection::Received => {
@@ -1166,11 +1225,10 @@ impl Wallet {
                                     .received_active_voucher_ids
                                     .insert(entry.voucher_id.clone())
                                 {
-                                    group.received_active =
-                                        group.received_active.saturating_add(nominal);
+                                    group.received_active = sat_add(group.received_active, nominal);
                                     group.received_active_count += 1;
                                 }
-                                cp.received_active = cp.received_active.saturating_add(nominal);
+                                cp.received_active = sat_add(cp.received_active, nominal);
                                 cp.received_active_count += 1;
                             }
                         }
@@ -1511,6 +1569,7 @@ mod block_3d2_tests {
             v.valid_until = "2099-01-01T00:00:00Z".into();
             v.transactions.push(Transaction {
                 t_type: "init".into(),
+                t_time: "2024-01-01T00:00:00Z".into(),
                 amount: "25.00".into(),
                 sender_id: Some(alice.user_id.clone()),
                 recipient_id: alice.user_id.clone(),
@@ -1535,6 +1594,7 @@ mod block_3d2_tests {
         v_same_std.valid_until = "2099-01-01T00:00:00Z".into();
         v_same_std.transactions.push(Transaction {
             t_type: "init".into(),
+            t_time: "2024-01-01T00:00:00Z".into(),
             amount: "10.00".into(),
             sender_id: Some(alice.user_id.clone()),
             recipient_id: alice.user_id.clone(),
@@ -1543,7 +1603,7 @@ mod block_3d2_tests {
         });
         wallet.add_voucher_instance("v-std-a-2".into(), v_same_std, VoucherStatus::Active);
 
-        let balances = wallet.get_total_balance_by_currency(Some(alice));
+        let balances = wallet.get_total_balance_by_currency(alice);
         assert_eq!(
             balances.len(),
             2,
@@ -1601,7 +1661,7 @@ mod block_3d2_tests {
             "get_voucher_details must report effective status Expired"
         );
 
-        let list = wallet.list_vouchers(Some(alice), None, None, None);
+        let list = wallet.list_vouchers(alice, None, None, None);
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].status, VoucherStatus::Expired);
         assert_eq!(
@@ -1610,15 +1670,15 @@ mod block_3d2_tests {
         );
 
         let expired_filtered =
-            wallet.list_vouchers(Some(alice), None, Some(&[VoucherStatus::Expired]), None);
+            wallet.list_vouchers(alice, None, Some(&[VoucherStatus::Expired]), None);
         assert_eq!(expired_filtered.len(), 1);
 
         assert!(
-            wallet.get_total_balance_by_currency(Some(alice)).is_empty(),
+            wallet.get_total_balance_by_currency(alice).is_empty(),
             "Spendable balance must exclude effectively expired vouchers"
         );
         assert!(
-            wallet.get_active_asset_classes().is_empty(),
+            wallet.get_active_asset_classes(alice, None).is_empty(),
             "Active asset classes must exclude effectively expired vouchers"
         );
     }

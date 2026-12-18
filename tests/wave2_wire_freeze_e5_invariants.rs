@@ -30,7 +30,8 @@ use human_money_core::services::crypto::{
 use human_money_core::services::l2_gateway::{
     HMC_TX_AUTH_V5_DOMAIN, HMC_TX_AUTH_V5_TEST_DOMAIN, HOP_PLAINTEXT_LEN, HopPlaintextPayload,
     build_hop_lock_entry, calculate_l2_payload_hash_raw, derive_challenge_tag_bytes,
-    extract_layer2_voucher_id, sign_root_mig_auth, verify_lock_entry_proof,
+    extract_hop_aead_secret, extract_layer2_voucher_id, sign_root_mig_auth,
+    verify_lock_entry_proof,
 };
 use human_money_core::services::utils::{current_unix_timestamp_ms, to_canonical_json};
 use human_money_core::services::{
@@ -289,13 +290,67 @@ fn mint_test_voucher_proof_pair(
         .receive_bundle(&gossip_b.bundle_bytes, &standards, None, Some(pw), false)
         .unwrap();
 
-    // Also build a local proof at Relay A if Relay A sees both branches (or take witness proof).
-    let witness_proof = witness
+    // Law 1 (Ein-Topf-Offline-Gossip): Test vouchers NEVER enter offline gossip, so witness
+    // must receive ZERO Test traces and mint ZERO Test/Live proofs via gossip carriers.
+    witness
+        .with_wallet(|w| {
+            assert!(
+                w.proof_store.proofs.is_empty() && w.witness_proof_store.entries.is_empty(),
+                "Law 1: Test vouchers must never enter gossip or mint proofs at an unrelated witness"
+            );
+            assert!(
+                w.gossip_cache
+                    .foreign_traces
+                    .iter()
+                    .all(|fp| !fp.non_redeemable_test_voucher),
+                "Law 1: OfflineGossipCache must never hold Test voucher traces"
+            );
+        })
+        .unwrap();
+
+    // Forward Relay B's conflicting Test voucher branch to Relay A so Relay A detects the local
+    // Test double-spend directly via `receive_bundle` and creates an authentic cryptographic Test
+    // `ProofOfDoubleSpend` (`non_redeemable_test_voucher == true`) for downstream E5a/E5b tests.
+    let test_b_lid = relay_b
+        .with_wallet(|w| {
+            w.voucher_store
+                .vouchers
+                .iter()
+                .find(|(_, inst)| inst.voucher.non_redeemable_test_voucher)
+                .map(|(lid, _)| lid.clone())
+                .expect("relay_b holds branch_b test voucher")
+        })
+        .unwrap();
+    let relay_b_to_a = relay_b
+        .create_transfer_bundle(
+            MultiTransferRequest {
+                recipient_id: relay_a_id.clone(),
+                sources: vec![SourceTransfer {
+                    local_instance_id: test_b_lid,
+                    amount_to_send: "50.00".into(),
+                }],
+                ..Default::default()
+            },
+            &standards,
+            None,
+            Some(pw),
+        )
+        .unwrap();
+    relay_a
+        .receive_bundle(
+            &relay_b_to_a.bundle_bytes,
+            &standards,
+            None,
+            Some(pw),
+            false,
+        )
+        .unwrap();
+    let witness_proof = relay_a
         .with_wallet(|w| {
             assert_eq!(
                 w.proof_store.proofs.len(),
                 1,
-                "Witness must detect the SST V5 double-spend delivered via gossip"
+                "Relay A seeing both conflicting Test branches must mint a Test ProofOfDoubleSpend"
             );
             w.proof_store.proofs.values().next().unwrap().proof.clone()
         })
@@ -550,7 +605,6 @@ fn setup_l2_anchored_alice(
             lock_sk.verifying_key().to_bytes(),
             NominatedBy::Creator,
         )],
-        successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub,
             cosigner_mig_pubs: vec![g_mig_pub],
@@ -799,10 +853,12 @@ fn e5a_verify_lock_entry_proof_rejects_test_vs_live_mismatch() {
             let rms = sign_root_mig_auth(&cmig, &anchor_id, &root_slot, &init_eph);
             let entry = build_hop_lock_entry(v, 0, &outputs, Some(rms), 0).unwrap();
             let l2_vid = extract_layer2_voucher_id(v).unwrap();
+            let v_secret = extract_hop_aead_secret(v).unwrap();
 
             let hp_match = verify_lock_entry_proof(
                 &entry,
                 &anchor_id,
+                &v_secret,
                 &init_ds,
                 &l2_vid,
                 Some(&manifest.authority.creator_mig_pub),
@@ -821,6 +877,7 @@ fn e5a_verify_lock_entry_proof_rejects_test_vs_live_mismatch() {
             let mismatch_err = verify_lock_entry_proof(
                 &entry,
                 &anchor_id,
+                &v_secret,
                 &init_ds,
                 &l2_vid,
                 Some(&manifest.authority.creator_mig_pub),
@@ -1098,7 +1155,7 @@ fn e5a_import_proof_rejects_test_to_live_relabelling_all_variants() {
 
         // Variant (d): local test voucher present in wallet + did:key false proof with valid live sig -> Gate 4 ProofImport.
         let (mut wallet_d, var_d) = build_relabelling_variant_d(&relay_a);
-        let res_d = wallet_d.import_proof(var_d);
+        let res_d = wallet_d.import_proof(var_d, &ACTORS.issuer.identity);
         assert!(
             matches!(res_d, Err(VoucherCoreError::ProofImport(_))),
             "Variant (d) MUST fail Gate 4 local test-voucher check with ProofImport, got {res_d:?}"
@@ -1337,7 +1394,8 @@ fn assert_conflict_endorsement_standard_domains(dir: &std::path::Path, pw: &str)
         false,
     )
     .unwrap();
-    w_ok.import_proof(proof.clone()).unwrap();
+    w_ok.import_proof(proof.clone(), &ACTORS.issuer.identity)
+        .unwrap();
     w_ok.add_resolution_endorsement(endorsement.clone())
         .expect("baseline ENDORSEMENT must verify");
 
@@ -1355,7 +1413,9 @@ fn assert_conflict_endorsement_standard_domains(dir: &std::path::Path, pw: &str)
             false,
         )
         .unwrap();
-        w_bad.import_proof(proof.clone()).unwrap();
+        w_bad
+            .import_proof(proof.clone(), &ACTORS.issuer.identity)
+            .unwrap();
         let res_end = w_bad.add_resolution_endorsement(bad_end);
         assert!(
             matches!(

@@ -149,16 +149,55 @@ pub fn verify_nominal_value(
         }
         .into());
     }
-    if let Some(ref collateral) = voucher.collateral
-        && collateral.collateral_type.as_deref()
-            != standard.immutable.blueprint.collateral_type.as_deref()
-    {
-        return Err(ValidationError::FieldValueMismatch {
-            field: "collateral.collateral_type".to_string(),
-            expected: serde_json::json!(standard.immutable.blueprint.collateral_type),
-            found: serde_json::json!(collateral.collateral_type),
+    let decimal_places = standard.immutable.features.amount_decimal_places as u32;
+    let nom_amt = super::chain::parse_and_validate_standard_amount(
+        &voucher.nominal_value.amount,
+        decimal_places,
+    )
+    .map_err(|err| match err {
+        VoucherCoreError::AmountPrecisionExceeded { allowed, found } => {
+            ValidationError::InvalidAmountPrecision {
+                path: "nominal_value.amount".to_string(),
+                max_places: allowed as u8,
+                found,
+            }
+            .into()
         }
-        .into());
+        other => other,
+    })?;
+    if let Some(min_str) = &standard.immutable.features.min_transfer_amount {
+        let min_amt = super::chain::parse_and_validate_standard_amount(min_str, decimal_places)?;
+        if nom_amt < min_amt {
+            return Err(ValidationError::MinTransferAmountViolated {
+                amount: voucher.nominal_value.amount.clone(),
+                min_allowed: min_str.clone(),
+            }
+            .into());
+        }
+    }
+    match (
+        &voucher.collateral,
+        &standard.immutable.blueprint.collateral_type,
+    ) {
+        (Some(collateral), Some(expected_type)) => {
+            if collateral.collateral_type.as_deref() != Some(expected_type.as_str()) {
+                return Err(ValidationError::FieldValueMismatch {
+                    field: "collateral.collateral_type".to_string(),
+                    expected: serde_json::json!(Some(expected_type)),
+                    found: serde_json::json!(collateral.collateral_type),
+                }
+                .into());
+            }
+        }
+        (Some(collateral), None) => {
+            return Err(ValidationError::FieldValueMismatch {
+                field: "collateral".to_string(),
+                expected: serde_json::Value::Null,
+                found: serde_json::json!(collateral),
+            }
+            .into());
+        }
+        (None, _) => {}
     }
     Ok(())
 }
@@ -278,6 +317,7 @@ mod tests {
         let mut voucher = Voucher::default();
         voucher.nominal_value.unit = "Minuten".to_string();
         voucher.nominal_value.abbreviation = Some("Minuten".to_string());
+        voucher.nominal_value.amount = "10.00".to_string();
 
         let mut standard = VoucherStandardDefinition::default();
         standard.immutable.blueprint.unit = "Minuten".to_string();
@@ -292,6 +332,7 @@ mod tests {
         let mut voucher = Voucher::default();
         voucher.nominal_value.unit = "Minuten".to_string();
         voucher.nominal_value.abbreviation = Some("Minuten".to_string());
+        voucher.nominal_value.amount = "10.00".to_string();
 
         let mut standard = VoucherStandardDefinition::default();
         standard.immutable.blueprint.unit = "Minuten".to_string();

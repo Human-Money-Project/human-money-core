@@ -224,54 +224,52 @@ fn wave5_foreign_equivocation_same_tid_divergent_shards_both_stored_and_detected
     assert!(conflict_manager::verify_fingerprint_signature(&fp_a2_reenc));
     assert!(conflict_manager::verify_fingerprint_signature(&fp_b));
 
-    let import = |w: &mut human_money_core::Wallet, fp: &TransactionFingerprint| {
-        let payload = HashMap::from([(ds_tag.clone(), vec![fp.clone()])]);
-        let data = serde_json::to_vec(&payload).unwrap();
-        conflict_manager::import_foreign_fingerprints(&mut w.known_fingerprints, &data).unwrap()
-    };
-
     let (wallet, _) = service.get_unlocked_mut_for_test();
-    assert_eq!(import(wallet, &fp_a1), 1, "first spend entry admitted");
     assert_eq!(
-        import(wallet, &fp_a2_reenc),
-        0,
+        conflict_manager::insert_foreign_gossip_trace(&mut wallet.gossip_cache, fp_a1.clone()),
+        conflict_manager::ForeignGossipOutcome::Inserted,
+        "first spend entry admitted"
+    );
+    assert_eq!(
+        conflict_manager::insert_foreign_gossip_trace(&mut wallet.gossip_cache, fp_a2_reenc),
+        conflict_manager::ForeignGossipOutcome::Duplicate,
         "re-encrypted variant of identical t_id must deduplicate cleanly"
     );
-    assert_eq!(
-        import(wallet, &fp_b),
-        1,
-        "distinct conflicting t_id under same ds_tag must be admitted"
+    assert!(
+        matches!(
+            conflict_manager::insert_foreign_gossip_trace(&mut wallet.gossip_cache, fp_b.clone()),
+            conflict_manager::ForeignGossipOutcome::Collision { .. }
+        ),
+        "distinct conflicting t_id under same ForkKey must trigger immediate Collision"
     );
     assert_eq!(
-        wallet
-            .known_fingerprints
-            .foreign_fingerprints
-            .get(&ds_tag)
-            .unwrap()
-            .len(),
-        2
+        wallet.gossip_cache.foreign_traces.len(),
+        1,
+        "Ein-Topf gossip_cache keeps strictly 1 trace per ForkKey"
     );
 
     wallet
         .known_fingerprints
         .local_history
-        .insert(ds_tag.clone(), vec![fp_a1.clone()]);
+        .insert(ds_tag.clone(), vec![fp_a1.clone(), fp_b]);
+    let expected_fk = conflict_manager::fork_key_for_fingerprint(&fp_a1).unwrap();
     let result = conflict_manager::check_for_double_spend(
         &wallet.own_fingerprints,
         &wallet.known_fingerprints,
         &wallet.proof_store,
+        &wallet.gossip_cache,
     );
     assert!(
-        result.verifiable_conflicts.contains_key(&ds_tag),
-        "two distinct t_ids sharing ds_tag must trigger verifiable conflict"
+        result.verifiable_conflicts.contains_key(&expected_fk),
+        "two distinct t_ids sharing ForkKey must trigger verifiable conflict"
     );
 }
 
 // ---------------------------------------------------------------------------
-// 3. Bucket cap enforcement — 151st entry rejected
+// 3. Ein-Topf 1-entry-per-ForkKey invariant — no bucket accumulation possible
 // ---------------------------------------------------------------------------
 #[test]
-fn wave5_foreign_bucket_cap_150_is_enforced() {
+fn wave5_foreign_gossip_cache_enforces_single_entry_per_fork_key() {
     let dir = tempdir().unwrap();
     let (mut service, _) =
         setup_service_with_profile(dir.path(), &ACTORS.charlie, "WV5B", PASSWORD);
@@ -283,33 +281,31 @@ fn wave5_foreign_bucket_cap_150_is_enforced() {
         EphemeralKey::from_stealth_components(*x_eph, *h_blind, e_pt, c_pt, seed).unwrap();
     let ds_tag = random_b58_32();
 
-    // Build 151 distinct SST V5 fingerprints under same ds_tag (distinct t_ids)
-    let mut payload: HashMap<String, Vec<TransactionFingerprint>> = HashMap::new();
-    let mut fps = Vec::new();
-    for _ in 0..151 {
+    let (wallet, _) = service.get_unlocked_mut_for_test();
+    let mut collisions = 0usize;
+    for i in 0..151 {
         let t_id = random_b58_32();
         let trap =
             generate_sst_v5_proof(owner_sk, &h_blind, &e_pt, &c_pt, &ds_tag, &t_id, "").unwrap();
         let fp = build_signed_v5_fingerprint(&ds_tag, &t_id, &eph_key, &trap, "");
         assert!(conflict_manager::verify_fingerprint_signature(&fp));
-        fps.push(fp);
+        let outcome = conflict_manager::insert_foreign_gossip_trace(&mut wallet.gossip_cache, fp);
+        if i == 0 {
+            assert_eq!(outcome, conflict_manager::ForeignGossipOutcome::Inserted);
+        } else {
+            assert!(matches!(
+                outcome,
+                conflict_manager::ForeignGossipOutcome::Collision { .. }
+            ));
+            collisions += 1;
+        }
     }
-    payload.insert(ds_tag.clone(), fps);
-    let data = serde_json::to_vec(&payload).unwrap();
-    let (wallet, _) = service.get_unlocked_mut_for_test();
-    let imported =
-        conflict_manager::import_foreign_fingerprints(&mut wallet.known_fingerprints, &data)
-            .unwrap();
+    assert_eq!(collisions, 150);
     assert_eq!(
-        imported, 150,
-        "only 150 of 151 should be admitted (bucket cap)"
+        wallet.gossip_cache.foreign_traces.len(),
+        1,
+        "151 colliding traces for the same ForkKey must never accumulate a bucket beyond 1 entry"
     );
-    let bucket = wallet
-        .known_fingerprints
-        .foreign_fingerprints
-        .get(&ds_tag)
-        .unwrap();
-    assert_eq!(bucket.len(), 150);
 }
 
 // ---------------------------------------------------------------------------
@@ -349,7 +345,7 @@ fn wave5_bundle_receive_atomicity_on_unknown_standard() {
             .unwrap();
     }
     let summaries = alice
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap();
     assert_eq!(summaries.len(), 2);
     let sources: Vec<SourceTransfer> = summaries
@@ -400,7 +396,7 @@ fn wave5_bundle_receive_atomicity_on_unknown_standard() {
     )
     .unwrap();
     let before_count = bob
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap()
         .len();
     let before_pending = bob.with_wallet(|w| w.pending_events.len());
@@ -426,7 +422,7 @@ fn wave5_bundle_receive_atomicity_on_unknown_standard() {
 
     // Assert atomic rollback: no new vouchers, no leaked pending events
     let after_count = bob
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap()
         .len();
     assert_eq!(
@@ -452,7 +448,7 @@ fn wave5_bundle_receive_atomicity_on_unknown_standard() {
     )
     .expect("receive with valid standard map must succeed");
     let control_count = bob
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap()
         .len();
     assert_eq!(

@@ -109,22 +109,39 @@ fn validate_attached_signature_entry(
         .into());
     }
 
-    // SECURITY (AUDIT-W4-INT-502): instant-based comparison, mirroring
-    // the chain-level time-ordering hardening (offset confusion).
-    if super::chain::parse_rfc3339_instant(
+    // SECURITY (AUDIT-W4-INT-502 & #18): instant-based bounds check `creation_date <= signature_time <= valid_until`.
+    let sig_dt = super::chain::parse_rfc3339_instant(
         &signature_obj.signature_time,
         "Signature",
         &signature_obj.signature_id,
-    )? < super::chain::parse_rfc3339_instant(
-        &voucher.creation_date,
-        "Signature",
-        &signature_obj.signature_id,
-    )? {
+    )?;
+    if sig_dt
+        < super::chain::parse_rfc3339_instant(
+            &voucher.creation_date,
+            "Signature",
+            &signature_obj.signature_id,
+        )?
+    {
         return Err(ValidationError::InvalidTimeOrder {
             entity: "Signature".to_string(),
             id: signature_obj.signature_id.clone(),
             time1: voucher.creation_date.clone(),
             time2: signature_obj.signature_time.clone(),
+        }
+        .into());
+    }
+    if sig_dt
+        > super::chain::parse_rfc3339_instant(
+            &voucher.valid_until,
+            "Signature",
+            &signature_obj.signature_id,
+        )?
+    {
+        return Err(ValidationError::InvalidTimeOrder {
+            entity: "Signature".to_string(),
+            id: signature_obj.signature_id.clone(),
+            time1: signature_obj.signature_time.clone(),
+            time2: voucher.valid_until.clone(),
         }
         .into());
     }
@@ -216,6 +233,31 @@ pub(crate) fn verify_signing_request_voucher_integrity(
             data_hash: init_tx_hash,
         }
         .into());
+    }
+
+    // #13: Centralize signing-request expiry and far-future timestamp checks here once structural
+    // and cryptographic checks succeed.
+    if voucher.is_expired(None) {
+        return Err(VoucherCoreError::VoucherNotActive(
+            crate::wallet::instance::VoucherStatus::Expired,
+        ));
+    }
+    crate::services::utils::verify_not_far_in_future(
+        &voucher.creation_date,
+        "Voucher",
+        &voucher.voucher_id,
+    )?;
+    crate::services::utils::verify_not_far_in_future(
+        &init_tx.t_time,
+        "Initial Transaction",
+        &init_tx.t_id,
+    )?;
+    for signature_obj in &voucher.signatures {
+        crate::services::utils::verify_not_far_in_future(
+            &signature_obj.signature_time,
+            "Signature",
+            &signature_obj.signature_id,
+        )?;
     }
 
     Ok(())

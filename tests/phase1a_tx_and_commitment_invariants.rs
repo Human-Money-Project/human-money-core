@@ -6,16 +6,14 @@
 //! 2. `#2` (Option 2A): Strict `commitment_c` binding across local ingress, proof verification,
 //!    pure-gossip collision detection, spend guards, and dedup without changing `get_ds_tag`.
 
-use std::collections::HashMap;
-
 use chrono::{Duration, Utc};
 use curve25519_dalek::constants::ED25519_BASEPOINT_POINT;
 use ed25519_dalek::SigningKey;
 use human_money_core::VoucherStatus;
 use human_money_core::error::{ValidationError, VoucherCoreError};
 use human_money_core::models::conflict::{
-    ConflictRole, KnownFingerprints, OwnFingerprints, ProofOfDoubleSpend, ProofStore,
-    TransactionFingerprint,
+    ConflictRole, ForkKey, KnownFingerprints, OfflineGossipCache, OwnFingerprints,
+    ProofOfDoubleSpend, ProofStore, TransactionFingerprint,
 };
 use human_money_core::models::profile::{
     PublicProfile, TransactionBundleHeader, TransactionDirection,
@@ -24,8 +22,9 @@ use human_money_core::models::voucher::{
     NewVoucherData, Transaction, TrapData, ValueDefinition, Voucher,
 };
 use human_money_core::services::conflict_manager::{
-    check_for_double_spend, create_fingerprint_for_transaction, derive_proof_id,
-    import_foreign_fingerprints, verify_fingerprint_signature, verify_proof_structure,
+    ForeignGossipOutcome, check_for_double_spend, create_fingerprint_for_transaction,
+    derive_proof_id, insert_foreign_gossip_trace, verify_fingerprint_signature,
+    verify_proof_structure,
 };
 use human_money_core::services::crypto::{
     EphemeralKey, decode_bs58_fixed, derive_owned_ephemeral_key, ed25519_pk_to_curve_point,
@@ -152,7 +151,14 @@ fn build_signed_proof(
 ) -> ProofOfDoubleSpend {
     let reporter = &ACTORS.charlie;
     let ds_tag = fps[0].ds_tag.clone();
-    let proof_id = derive_proof_id(offender_id, &ds_tag, false).unwrap();
+    let proof_id = derive_proof_id(
+        offender_id,
+        &ds_tag,
+        &fps[0].sender_ephemeral_pub,
+        &fps[0].commitment_c,
+        false,
+    )
+    .unwrap();
     let mut proof = ProofOfDoubleSpend {
         fingerprints: fps,
         relay_evidence: None,
@@ -242,12 +248,18 @@ fn malleated_tx_with_same_tid_produces_identical_child_prev_hash_and_colliding_d
 
     let fp_a = create_fingerprint_for_transaction(tx2a, &v2a).unwrap();
     let fp_b = create_fingerprint_for_transaction(tx2b, &v2b).unwrap();
+    let fk = ForkKey::from_fingerprint(&fp_a);
     let mut known = KnownFingerprints::default();
     known
-        .foreign_fingerprints
+        .local_history
         .insert(fp_a.ds_tag.clone(), vec![fp_a.clone(), fp_b.clone()]);
-    let chk = check_for_double_spend(&OwnFingerprints::default(), &known, &ProofStore::default());
-    assert!(chk.verifiable_conflicts.contains_key(&fp_a.ds_tag));
+    let chk = check_for_double_spend(
+        &OwnFingerprints::default(),
+        &known,
+        &ProofStore::default(),
+        &OfflineGossipCache::default(),
+    );
+    assert!(chk.verifiable_conflicts.contains_key(&fk));
     let expected_pt = ed25519_pk_to_curve_point(&bob.signing_key.verifying_key()).unwrap();
     assert_eq!(extract_sst_v5_identity(&fp_a, &fp_b).unwrap(), expected_pt);
 }
@@ -385,10 +397,7 @@ fn resplit_commitment_gossip_cannot_quarantine_or_evade_trap() {
         .process_received_fingerprints(&header, std::slice::from_ref(&v2), &[fp_fake], &[])
         .unwrap();
     assert!(
-        charlie_wallet
-            .known_fingerprints
-            .foreign_fingerprints
-            .is_empty(),
+        charlie_wallet.gossip_cache.foreign_traces.is_empty(),
         "#2: mismatched C_dummy gossip MUST be rejected at ingress"
     );
     assert_eq!(
@@ -451,14 +460,18 @@ fn resplit_same_dummy_commitment_proof_rejected_locally_and_isolated_on_prearriv
 
     let mut holder_wallet = setup_in_memory_wallet(&ACTORS.charlie);
     holder_wallet.add_voucher_instance("v2-holder".into(), v2.clone(), VoucherStatus::Active);
-    let err = holder_wallet.import_proof(proof.clone()).unwrap_err();
+    let err = holder_wallet
+        .import_proof(proof.clone(), &ACTORS.charlie.identity)
+        .unwrap_err();
     assert!(
         matches!(err, VoucherCoreError::ProofImport(_)),
         "#2: local holder must reject C_dummy proof with ProofImport error, got: {err:?}"
     );
 
     let mut david_wallet = setup_in_memory_wallet(&ACTORS.david);
-    david_wallet.import_proof(proof.clone()).unwrap();
+    david_wallet
+        .import_proof(proof.clone(), &ACTORS.david.identity)
+        .unwrap();
     assert_eq!(
         david_wallet.proof_store.proofs[&proof.proof_id].conflict_role,
         ConflictRole::Witness
@@ -517,18 +530,17 @@ fn pure_gossip_witness_rejects_mismatched_commitment_pair_and_extracts_matching_
     );
     assert_ne!(fp_real_a.commitment_c, fp_dummy.commitment_c);
 
-    let mut known_mixed = KnownFingerprints::default();
-    known_mixed.foreign_fingerprints.insert(
-        fp_real_a.ds_tag.clone(),
-        vec![fp_real_a.clone(), fp_dummy.clone()],
-    );
+    let mut gossip_mixed = OfflineGossipCache::default();
+    gossip_mixed.foreign_traces.push(fp_real_a.clone());
+    gossip_mixed.foreign_traces.push(fp_dummy.clone());
     let chk_mixed = check_for_double_spend(
         &OwnFingerprints::default(),
-        &known_mixed,
+        &KnownFingerprints::default(),
         &ProofStore::default(),
+        &gossip_mixed,
     );
     assert!(
-        chk_mixed.verifiable_conflicts.is_empty() && chk_mixed.unverifiable_warnings.is_empty(),
+        chk_mixed.verifiable_conflicts.is_empty(),
         "#2: mismatched commitment pair must NOT collide in check_for_double_spend"
     );
 
@@ -545,21 +557,20 @@ fn pure_gossip_witness_rejects_mismatched_commitment_pair_and_extracts_matching_
     let err = verify_proof_structure(&mixed_proof).unwrap_err();
     assert!(matches!(err, VoucherCoreError::ProofImport(_)));
 
+    let fk_real = ForkKey::from_fingerprint(&fp_real_a);
     let mut known_real = KnownFingerprints::default();
-    known_real.foreign_fingerprints.insert(
-        fp_real_a.ds_tag.clone(),
-        vec![fp_real_a.clone(), fp_real_b.clone()],
-    );
+    known_real
+        .local_history
+        .insert(fp_real_a.ds_tag.clone(), vec![fp_real_a.clone()]);
+    let mut gossip_real = OfflineGossipCache::default();
+    gossip_real.foreign_traces.push(fp_real_b.clone());
     let chk_real = check_for_double_spend(
         &OwnFingerprints::default(),
         &known_real,
         &ProofStore::default(),
+        &gossip_real,
     );
-    assert!(
-        chk_real
-            .verifiable_conflicts
-            .contains_key(&fp_real_a.ds_tag)
-    );
+    assert!(chk_real.verifiable_conflicts.contains_key(&fk_real));
     let expected_pt = ed25519_pk_to_curve_point(&b.signing_key.verifying_key()).unwrap();
     assert_eq!(
         extract_sst_v5_identity(&fp_real_a, &fp_real_b).unwrap(),
@@ -596,17 +607,17 @@ fn resplit_cannot_shadow_real_fingerprint_during_dedup() {
         1,
     );
 
-    let blob = serde_json::to_vec(&HashMap::from([(
-        fp_real.ds_tag.clone(),
-        vec![fp_real.clone(), fp_diff_c],
-    )]))
-    .unwrap();
-    let mut k = KnownFingerprints::default();
-    let accepted = import_foreign_fingerprints(&mut k, &blob).unwrap();
+    let mut gossip = OfflineGossipCache::default();
     assert_eq!(
-        accepted, 2,
-        "#2: same_spend_evidence must NOT drop distinct-commitment variant as duplicate"
+        insert_foreign_gossip_trace(&mut gossip, fp_real),
+        ForeignGossipOutcome::Inserted
     );
+    assert_eq!(
+        insert_foreign_gossip_trace(&mut gossip, fp_diff_c),
+        ForeignGossipOutcome::Inserted,
+        "#2: ForkKey must NOT drop distinct-commitment variant as duplicate"
+    );
+    assert_eq!(gossip.foreign_traces.len(), 2);
 }
 
 #[test]
@@ -664,6 +675,24 @@ fn merge_proof_of_double_spend_rejects_mismatched_commitment_c() {
     .unwrap();
     incoming.fingerprints = vec![fp_b];
 
+    assert_ne!(
+        existing.proof_id, incoming.proof_id,
+        "#4: distinct commitment_c on same ds_tag must produce distinct proof_ids"
+    );
+    let id_mismatch = human_money_core::services::conflict_manager::merge_proof_of_double_spend(
+        &mut existing,
+        incoming.clone(),
+        &std::collections::HashSet::new(),
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(id_mismatch, VoucherCoreError::ProofImport(_)),
+        "expected ProofImport on differing proof_id, got {id_mismatch:?}"
+    );
+
+    incoming.proof_id = existing.proof_id.clone();
     let err = human_money_core::services::conflict_manager::merge_proof_of_double_spend(
         &mut existing,
         incoming,

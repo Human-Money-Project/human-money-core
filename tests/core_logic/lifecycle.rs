@@ -42,8 +42,8 @@ use human_money_core::test_utils::{
     ACTORS, MINUTO_STANDARD, REGULAR_TEST_STANDARD, create_custom_standard, setup_in_memory_wallet,
 };
 use human_money_core::{
-    Collateral, NewVoucherData, Transaction, ValueDefinition, Voucher, VoucherCoreError,
-    VoucherInstance, VoucherStatus, crypto, models::profile::PublicProfile, to_canonical_json,
+    NewVoucherData, Transaction, ValueDefinition, Voucher, VoucherCoreError, VoucherInstance,
+    VoucherStatus, crypto, models::profile::PublicProfile, to_canonical_json,
     validate_voucher_against_standard,
 };
 use rust_decimal::Decimal;
@@ -1079,7 +1079,7 @@ fn test_secure_voucher_transfer_via_encrypted_bundle() {
             amount: "500".to_string(),
             ..Default::default()
         },
-        collateral: Some(Collateral::default()),
+        collateral: None,
         creator_profile: alice_creator,
         layer2_anchor: None,
         required_signatures: std::collections::BTreeMap::new(),

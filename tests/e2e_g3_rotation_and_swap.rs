@@ -453,7 +453,7 @@ creator_inactivity_secs = {creator_inactivity_secs}
         let mut prop = base_prop.clone();
         loop {
             prop.proposed_at = unix_now_secs();
-            prop.proposer_sig = Some(g_sk.sign(&prop.core_digest().unwrap()).to_bytes());
+            prop.proposer_sig = g_sk.sign(&prop.core_digest().unwrap()).to_bytes();
             let (code, val) = propose_on_node(self, &prop, rev1).await;
             if code == 200 {
                 return prop;
@@ -732,7 +732,6 @@ fn make_rev1_manifest(
         revision: 1,
         threshold,
         servers,
-        successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
             cosigner_mig_pubs,
@@ -887,7 +886,6 @@ async fn rotate_creator_servers(
         prev,
         prev.threshold,
         new_servers,
-        vec![],
         unix_now_secs(),
         creator_mig_sk,
     )
@@ -914,21 +912,17 @@ async fn confirm_checkout_and_collect_qcs(
     Vec<QuorumCertificate>,
 ) {
     let client = reqwest::Client::new();
-    let (ctx, reqs) = merchant
+    let (_ctx, reqs) = merchant
         .prepare_checkout_requests(pos_id, bundle, POW_BITS, now_ms, &HashMap::new(), Some(pw))
         .unwrap();
     let (receipts, _) = post_checkout_to_servers(&client, &reqs).await;
-    let target_receipts: Vec<LockReceipt> = receipts
-        .iter()
-        .filter(|r| r.slot == ctx.target_slot)
-        .cloned()
-        .collect();
 
     // LÜCKE-03 check: passing &[] for independently_pinned_creator_keys must reject unpinned Creator servers
     let unpinned_err = merchant.complete_checkout_purchase(
         pos_id,
         bundle,
-        &target_receipts,
+        &receipts,
+        &[],
         trusted_keys,
         &[],
         &[],
@@ -950,7 +944,8 @@ async fn confirm_checkout_and_collect_qcs(
         .complete_checkout_purchase(
             pos_id,
             bundle,
-            &target_receipts,
+            &receipts,
+            &[],
             trusted_keys,
             trusted_keys,
             &[],
@@ -1081,7 +1076,6 @@ async fn g3_01_server_outage_triggers_rotation_without_qc_lock_loss_and_epoch_fe
             s4.server_entry(NominatedBy::Cosigner(0)),
             s6.server_entry(NominatedBy::Creator),
         ],
-        vec![],
         unix_now_secs(),
         &creator_mig_sk,
     )
@@ -1314,7 +1308,6 @@ async fn assert_crash_resilient_rotation(
             s2.server_entry(NominatedBy::Creator),
             s4.server_entry(NominatedBy::Creator),
         ],
-        vec![],
         unix_now_secs(),
         creator_mig_sk,
     )
@@ -1335,7 +1328,6 @@ async fn assert_crash_resilient_rotation(
             s1.server_entry(NominatedBy::Creator),
             s2.server_entry(NominatedBy::Creator),
         ],
-        vec![],
         unix_now_secs(),
         creator_mig_sk,
     )
@@ -1440,7 +1432,6 @@ async fn g3_03_malicious_creator_cannot_replace_guarantor_seat_and_shrink_flags_
             s2.server_entry(NominatedBy::Cosigner(0)),
             s3.server_entry(NominatedBy::Cosigner(0)),
         ],
-        successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
             cosigner_mig_pubs: vec![g_mig_sk.verifying_key().to_bytes()],
@@ -1462,22 +1453,19 @@ async fn g3_03_malicious_creator_cannot_replace_guarantor_seat_and_shrink_flags_
             s2.server_entry(NominatedBy::Cosigner(0)),
             s4.server_entry(NominatedBy::Creator),
         ],
-        new_successors: vec![],
         retain_until_quarter: retain_q,
         proposed_at: unix_now_secs(),
         initiator: ProposalInitiator::Creator,
-        proposer_sig: None,
+        proposer_sig: [0u8; 64],
         cosigner_cosigs: vec![],
     };
-    evil_prop.proposer_sig = Some(
-        creator_mig_sk
-            .sign(&evil_prop.core_digest().unwrap())
-            .to_bytes(),
-    );
+    evil_prop.proposer_sig = creator_mig_sk
+        .sign(&evil_prop.core_digest().unwrap())
+        .to_bytes();
 
     assert_eq!(
         verify_nomination_binding(&rev1, &evil_prop),
-        Err("cannot expand creator-nominated seats without all cosigners co-signing")
+        Err("cannot expand creator-nominated seats without all active cosigners co-signing")
     );
     let (evil_code, evil_val) = s1
         .post_freeze(&serde_json::json!({
@@ -1500,7 +1488,6 @@ async fn g3_03_malicious_creator_cannot_replace_guarantor_seat_and_shrink_flags_
             s1.server_entry(NominatedBy::Creator),
             s2.server_entry(NominatedBy::Cosigner(0)),
         ],
-        vec![],
         unix_now_secs(),
         &creator_mig_sk,
     )
@@ -1535,7 +1522,6 @@ async fn g3_04_stolen_creator_key_evil_rotation_blocked_by_guarantor_veto() {
             s2.server_entry(NominatedBy::Cosigner(0)),
             s3.server_entry(NominatedBy::Creator),
         ],
-        successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub: stolen_creator_sk.verifying_key().to_bytes(),
             cosigner_mig_pubs: vec![bob_g_sk.verifying_key().to_bytes()],
@@ -1555,7 +1541,6 @@ async fn g3_04_stolen_creator_key_evil_rotation_blocked_by_guarantor_veto() {
             s1.server_entry(NominatedBy::Creator),
             s3.server_entry(NominatedBy::Creator),
         ],
-        vec![],
         unix_now_secs(),
         &stolen_creator_sk,
     )
@@ -1639,7 +1624,6 @@ async fn g3_05_guarantor_emergency_takeover_after_30d_creator_inactivity_and_hea
             s2.server_entry(NominatedBy::Cosigner(0)),
             s3.server_entry(NominatedBy::Creator),
         ],
-        successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub: creator_sk.verifying_key().to_bytes(),
             cosigner_mig_pubs: vec![g_sk.verifying_key().to_bytes()],
@@ -1661,7 +1645,6 @@ async fn g3_05_guarantor_emergency_takeover_after_30d_creator_inactivity_and_hea
             s2.server_entry(NominatedBy::Cosigner(0)),
             s4.server_entry(NominatedBy::Cosigner(0)),
         ],
-        vec![],
         t_base + CREATOR_INACTIVITY_TAKEOVER_SECS - 1,
         0,
         &g_sk,
@@ -1685,7 +1668,6 @@ async fn g3_05_guarantor_emergency_takeover_after_30d_creator_inactivity_and_hea
             s2.server_entry(NominatedBy::Cosigner(0)),
             s4.server_entry(NominatedBy::Cosigner(0)),
         ],
-        vec![],
         unix_now_secs(),
         0,
         &g_sk,
@@ -1754,6 +1736,7 @@ fn verify_dead_anchor_partial_claim_and_return(
             Some(true),
             Some("Partial G3 claim".into()),
             human_money_core::L2TransferMode::Offline,
+            None,
             Some(pw),
         )
         .unwrap();
@@ -1982,7 +1965,7 @@ async fn g3_07_long_term_drawer_find_across_three_revisions_rev1_to_rev4_reaches
         .unwrap();
 
     let now_ms = current_unix_timestamp_ms();
-    let (ctx, reqs) = charlie
+    let (_ctx, reqs) = charlie
         .prepare_checkout_requests(
             "pos-g3-07",
             &b_bc,
@@ -1999,17 +1982,21 @@ async fn g3_07_long_term_drawer_find_across_three_revisions_rev1_to_rev4_reaches
     );
     let client = reqwest::Client::new();
     let (receipts, _) = post_checkout_to_servers(&client, &reqs).await;
-    let target_receipts: Vec<LockReceipt> = receipts
-        .iter()
-        .filter(|r| r.slot == ctx.target_slot)
-        .cloned()
-        .collect();
-    let trusted = vec![s4.lock_pub, s5.lock_pub];
+    // CommitSigGreenRule (#1 / RotationTrustChain.tla): Charlie must independently trust
+    // historical committee transitions (`Rev 1..=3` -> `Rev 4`), not only the terminal Rev 4 seats.
+    let trusted = vec![
+        s1.lock_pub,
+        s2.lock_pub,
+        s3.lock_pub,
+        s4.lock_pub,
+        s5.lock_pub,
+    ];
     let completion = charlie
         .complete_checkout_purchase(
             "pos-g3-07",
             &b_bc,
-            &target_receipts,
+            &receipts,
+            &[],
             &trusted,
             &trusted,
             &[],

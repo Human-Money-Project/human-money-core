@@ -6,8 +6,8 @@ use crate::models::profile::UserIdentity;
 use ed25519_dalek::{Signer, SigningKey};
 use humoco_proto::{
     AnchorManifest, CREATOR_INACTIVITY_TAKEOVER_SECS, CommitteeSignature, CosignerCosig,
-    CreatorHeartbeat, ImportAck, LockPubKey, MigrationCert, MigrationProposal, MigrationVeto,
-    NominatedBy, ProposalInitiator, ServerEntry, verify_nomination_binding,
+    CreatorHeartbeat, ImportAck, MigrationCert, MigrationProposal, MigrationVeto, NominatedBy,
+    ProposalInitiator, ServerEntry, verify_nomination_binding,
 };
 
 fn rot_err(msg: impl Into<String>) -> VoucherCoreError {
@@ -33,17 +33,14 @@ pub fn derive_cosigner_mig_signing_key(
     Ok(SigningKey::from_bytes(&seed))
 }
 
-/// Builds and signs a `Creator`-initiated committee rotation proposal and validates it against
-/// `prev_manifest` (including nomination-binding checks).
-#[allow(clippy::too_many_arguments)]
-pub fn build_creator_rotation_proposal(
+fn make_unsigned_rotation_proposal(
     anchor_id: [u8; 32],
     prev_manifest: &AnchorManifest,
     new_threshold: u8,
     new_servers: Vec<ServerEntry>,
-    new_successors: Vec<ServerEntry>,
     proposed_at: u64,
-    creator_mig_sk: &SigningKey,
+    initiator: ProposalInitiator,
+    signer_sk: &SigningKey,
 ) -> Result<MigrationProposal, VoucherCoreError> {
     let mut proposal = MigrationProposal {
         anchor_id,
@@ -54,17 +51,65 @@ pub fn build_creator_rotation_proposal(
             .ok_or_else(|| rot_err("manifest revision overflow"))?,
         new_threshold,
         new_servers,
-        new_successors,
         retain_until_quarter: prev_manifest.retain_until_quarter,
         proposed_at,
-        initiator: ProposalInitiator::Creator,
-        proposer_sig: None,
+        initiator,
+        proposer_sig: [0u8; 64],
         cosigner_cosigs: Vec::new(),
     };
     let digest = proposal.core_digest().map_err(rot_err)?;
-    proposal.proposer_sig = Some(creator_mig_sk.sign(&digest).to_bytes());
+    proposal.proposer_sig = signer_sk.sign(&digest).to_bytes();
+    Ok(proposal)
+}
+
+/// Builds and signs a `Creator`-initiated committee rotation proposal and validates it against
+/// `prev_manifest` (requiring unanimity — use [`build_creator_rotation_draft`] for multi-cosigner flows).
+#[allow(clippy::too_many_arguments)]
+pub fn build_creator_rotation_proposal(
+    anchor_id: [u8; 32],
+    prev_manifest: &AnchorManifest,
+    new_threshold: u8,
+    new_servers: Vec<ServerEntry>,
+    proposed_at: u64,
+    creator_mig_sk: &SigningKey,
+) -> Result<MigrationProposal, VoucherCoreError> {
+    let proposal = make_unsigned_rotation_proposal(
+        anchor_id,
+        prev_manifest,
+        new_threshold,
+        new_servers,
+        proposed_at,
+        ProposalInitiator::Creator,
+        creator_mig_sk,
+    )?;
     proposal
         .verify_against_manifest(&anchor_id, prev_manifest)
+        .map_err(rot_err)?;
+    Ok(proposal)
+}
+
+/// Builds and signs a `Creator`-initiated committee rotation draft for multi-cosigner
+/// co-signing (#10a), validating draft invariants without yet requiring co-signer unanimity.
+#[allow(clippy::too_many_arguments)]
+pub fn build_creator_rotation_draft(
+    anchor_id: [u8; 32],
+    prev_manifest: &AnchorManifest,
+    new_threshold: u8,
+    new_servers: Vec<ServerEntry>,
+    proposed_at: u64,
+    creator_mig_sk: &SigningKey,
+) -> Result<MigrationProposal, VoucherCoreError> {
+    let proposal = make_unsigned_rotation_proposal(
+        anchor_id,
+        prev_manifest,
+        new_threshold,
+        new_servers,
+        proposed_at,
+        ProposalInitiator::Creator,
+        creator_mig_sk,
+    )?;
+    proposal
+        .verify_draft_against_manifest(&anchor_id, prev_manifest)
         .map_err(rot_err)?;
     Ok(proposal)
 }
@@ -77,7 +122,6 @@ pub fn build_cosigner_takeover_proposal(
     prev_manifest: &AnchorManifest,
     new_threshold: u8,
     new_servers: Vec<ServerEntry>,
-    new_successors: Vec<ServerEntry>,
     proposed_at: u64,
     cosigner_index: u8,
     cosigner_mig_sk: &SigningKey,
@@ -90,78 +134,57 @@ pub fn build_cosigner_takeover_proposal(
             "creator 30-day inactivity period has not elapsed ({now_secs} < {threshold})"
         )));
     }
-    let mut proposal = MigrationProposal {
+    let proposal = make_unsigned_rotation_proposal(
         anchor_id,
-        from_rev: prev_manifest.revision,
-        to_rev: prev_manifest
-            .revision
-            .checked_add(1)
-            .ok_or_else(|| rot_err("manifest revision overflow"))?,
+        prev_manifest,
         new_threshold,
         new_servers,
-        new_successors,
-        retain_until_quarter: prev_manifest.retain_until_quarter,
         proposed_at,
-        initiator: ProposalInitiator::Cosigner { cosigner_index },
-        proposer_sig: None,
-        cosigner_cosigs: Vec::new(),
-    };
-    let digest = proposal.core_digest().map_err(rot_err)?;
-    proposal.proposer_sig = Some(cosigner_mig_sk.sign(&digest).to_bytes());
+        ProposalInitiator::Cosigner { cosigner_index },
+        cosigner_mig_sk,
+    )?;
     proposal
         .verify_against_manifest(&anchor_id, prev_manifest)
         .map_err(rot_err)?;
     Ok(proposal)
 }
 
-/// Builds an authority-free `HolderStandby` rotation proposal promoting the next declared standby
-/// `successor` of matching `NominatedBy` origin for each `LockPubKey` listed in `failed_lock_pubs`.
-pub fn build_holder_standby_proposal(
+/// Builds and signs a `Cosigner`-initiated committee takeover draft for multi-cosigner co-signing
+/// after confirming the 30-day (`2_592_000 s`) creator inactivity window has elapsed (#10a).
+#[allow(clippy::too_many_arguments)]
+pub fn build_cosigner_takeover_draft(
     anchor_id: [u8; 32],
     prev_manifest: &AnchorManifest,
-    failed_lock_pubs: &[LockPubKey],
+    new_threshold: u8,
+    new_servers: Vec<ServerEntry>,
     proposed_at: u64,
+    cosigner_index: u8,
+    cosigner_mig_sk: &SigningKey,
+    last_creator_activity_secs: u64,
+    now_secs: u64,
 ) -> Result<MigrationProposal, VoucherCoreError> {
-    let mut standby_pool = prev_manifest.successors.clone();
-    let mut new_servers = Vec::with_capacity(prev_manifest.servers.len());
-
-    for srv in &prev_manifest.servers {
-        if failed_lock_pubs.contains(&srv.lock_pub) {
-            let pos = standby_pool
-                .iter()
-                .position(|cand| cand.nominated_by == srv.nominated_by)
-                .ok_or_else(|| {
-                    rot_err("no declared standby successor available for failed server role")
-                })?;
-            new_servers.push(standby_pool.remove(pos));
-        } else {
-            new_servers.push(srv.clone());
-        }
+    let threshold = last_creator_activity_secs.saturating_add(CREATOR_INACTIVITY_TAKEOVER_SECS);
+    if now_secs < threshold {
+        return Err(rot_err(format!(
+            "creator 30-day inactivity period has not elapsed ({now_secs} < {threshold})"
+        )));
     }
-
-    let proposal = MigrationProposal {
+    let proposal = make_unsigned_rotation_proposal(
         anchor_id,
-        from_rev: prev_manifest.revision,
-        to_rev: prev_manifest
-            .revision
-            .checked_add(1)
-            .ok_or_else(|| rot_err("manifest revision overflow"))?,
-        new_threshold: prev_manifest.threshold,
+        prev_manifest,
+        new_threshold,
         new_servers,
-        new_successors: standby_pool,
-        retain_until_quarter: prev_manifest.retain_until_quarter,
         proposed_at,
-        initiator: ProposalInitiator::HolderStandby,
-        proposer_sig: None,
-        cosigner_cosigs: Vec::new(),
-    };
+        ProposalInitiator::Cosigner { cosigner_index },
+        cosigner_mig_sk,
+    )?;
     proposal
-        .verify_against_manifest(&anchor_id, prev_manifest)
+        .verify_draft_against_manifest(&anchor_id, prev_manifest)
         .map_err(rot_err)?;
     Ok(proposal)
 }
 
-/// Appends a co-signer co-signature to an existing `MigrationProposal` and validates it against `prev_manifest`.
+/// Appends a co-signer co-signature to an existing `MigrationProposal` draft and validates draft invariants (#10a).
 pub fn cosign_proposal_as_cosigner(
     proposal: &mut MigrationProposal,
     prev_manifest: &AnchorManifest,
@@ -192,7 +215,7 @@ pub fn cosign_proposal_as_cosigner(
         });
     }
     candidate
-        .verify_against_manifest(&expected_anchor_id, prev_manifest)
+        .verify_draft_against_manifest(&expected_anchor_id, prev_manifest)
         .map_err(rot_err)?;
     *proposal = candidate;
     Ok(())
@@ -220,7 +243,7 @@ pub fn build_creator_heartbeat(
 ///
 /// Returns `Some(reason)` if `proposal` fails nomination/authority checks, reduces co-signer
 /// protection without consent, or drops/alters `Cosigner(cosigner_index)` seats without that
-/// co-signer's consent or standby replacement.
+/// co-signer's consent.
 pub fn evaluate_cosigner_veto_reason(
     prev_manifest: &AnchorManifest,
     proposal: &MigrationProposal,
@@ -234,9 +257,9 @@ pub fn evaluate_cosigner_veto_reason(
         Ok(o) => o,
         Err(reason) => return Some(reason),
     };
-    if outcome.cosigner_protection_reduced {
-        return Some("proposal reduces cosigner protection without co-signature or successor");
-    }
+    // #3: Explicit self-consent (proposer or co-signer) MUST be checked BEFORE
+    // `cosigner_protection_reduced` so a surviving co-signer who co-signed a dead co-signer's
+    // seat removal does not trigger an automatic self-veto against their own signature.
     if matches!(
         proposal.initiator,
         ProposalInitiator::Cosigner {
@@ -248,6 +271,9 @@ pub fn evaluate_cosigner_veto_reason(
         .any(|c| c.cosigner_index == cosigner_index)
     {
         return None;
+    }
+    if outcome.cosigner_protection_reduced {
+        return Some("proposal reduces cosigner protection without co-signature");
     }
 
     if proposal.new_threshold != prev_manifest.threshold {
@@ -274,29 +300,26 @@ pub fn evaluate_cosigner_veto_reason(
             .iter()
             .all(|ns| prev_seats.iter().any(|ps| ps.same_identity(ns)));
     if !seats_unchanged {
-        // Check whether a purely standby promotion from the co-signer's own standby list explains the delta
-        let valid_standby_only = next_seats.iter().all(|s| {
-            prev_seats.iter().any(|ps| ps.same_identity(s))
-                || prev_manifest
-                    .successors
-                    .iter()
-                    .any(|succ| succ.same_identity(s) && succ.nominated_by == role)
-        }) && next_seats.len() == prev_seats.len();
-        if !valid_standby_only {
-            return Some("unauthorized modification of cosigner-nominated server seat");
-        }
+        return Some("unauthorized modification of cosigner-nominated server seat");
     }
 
-    // #12: Auto-veto any unconsented foreign seat additions (e.g., Creator expanding own seats).
+    // #12 (Law 3): Auto-veto any unconsented seat-count expansion by another nominator role
+    // (1-for-1 self-replacement of a foreign role's own seat keeps count <= prev and is allowed).
     for srv in &proposal.new_servers {
-        if srv.nominated_by != role
-            && !prev_manifest.servers.iter().any(|ps| ps.same_identity(srv))
-            && !prev_manifest
-                .successors
+        if srv.nominated_by != role {
+            let prev_cnt = prev_manifest
+                .servers
                 .iter()
-                .any(|succ| succ.same_identity(srv) && succ.nominated_by == srv.nominated_by)
-        {
-            return Some("unconsented expansion or addition of foreign server seat");
+                .filter(|ps| ps.nominated_by == srv.nominated_by)
+                .count();
+            let next_cnt = proposal
+                .new_servers
+                .iter()
+                .filter(|ns| ns.nominated_by == srv.nominated_by)
+                .count();
+            if next_cnt > prev_cnt {
+                return Some("unconsented expansion or addition of foreign server seat");
+            }
         }
     }
     None
@@ -399,11 +422,10 @@ mod tests {
         let s4_hijack = mk_srv(13, "https://s4.example/sync.php", NominatedBy::Cosigner(0));
 
         let quarter = humoco_proto::encode_quarter(2035, 1).unwrap();
-        let mut prev = AnchorManifest {
+        let prev = AnchorManifest {
             revision: 1,
             threshold: 2,
             servers: vec![s1.clone(), s2.clone(), s3.clone()],
-            successors: Vec::new(),
             authority: AnchorAuthority {
                 creator_mig_pub: creator_sk.verifying_key().to_bytes(),
                 cosigner_mig_pubs: vec![cosigner_sk.verifying_key().to_bytes()],
@@ -426,63 +448,26 @@ mod tests {
             to_rev: 2,
             new_threshold: 2,
             new_servers: vec![s1.clone(), s3.clone(), s2_moved],
-            new_successors: Vec::new(),
             retain_until_quarter: quarter,
             proposed_at: 1_795_000_100,
             initiator: ProposalInitiator::Creator,
-            proposer_sig: None,
+            proposer_sig: [0u8; 64],
             cosigner_cosigs: Vec::new(),
         };
-        prop_reloc.proposer_sig = Some(
-            creator_sk
-                .sign(&prop_reloc.core_digest().unwrap())
-                .to_bytes(),
-        );
+        prop_reloc.proposer_sig = creator_sk
+            .sign(&prop_reloc.core_digest().unwrap())
+            .to_bytes();
         assert_eq!(evaluate_cosigner_veto_reason(&prev, &prop_reloc, 0), None);
 
-        // Standby promotion with relocated URL matches declared successor via same_identity -> NO veto
-        let s2_standby = mk_srv(
-            14,
-            "https://s2-standby-old.example/sync.php",
-            NominatedBy::Cosigner(0),
-        );
-        let s2_standby_relocated = mk_srv(
-            14,
-            "https://s2-standby-new.example/sync.php",
-            NominatedBy::Cosigner(0),
-        );
-        let mut prev_with_standby = prev.clone();
-        prev_with_standby.successors = vec![s2_standby];
-        let prop_standby = MigrationProposal {
-            anchor_id: prev_with_standby.rev1_anchor_id().unwrap(),
-            from_rev: 1,
-            to_rev: 2,
-            new_threshold: 2,
-            new_servers: vec![s1.clone(), s2_standby_relocated, s3],
-            new_successors: Vec::new(),
-            retain_until_quarter: quarter,
-            proposed_at: 1_795_000_120,
-            initiator: ProposalInitiator::HolderStandby,
-            proposer_sig: None,
-            cosigner_cosigs: Vec::new(),
-        };
-        assert_eq!(
-            evaluate_cosigner_veto_reason(&prev_with_standby, &prop_standby, 0),
-            None
-        );
-
-        // Unauthorized replacement with undeclared server -> exact VETO reason
-        prev.successors.clear();
+        // Unauthorized replacement of cosigner seat without cosigner sig -> exact VETO reason
         let mut prop_hijack = prop_reloc;
         prop_hijack.new_servers = vec![s1, s2, s4_hijack];
-        prop_hijack.proposer_sig = Some(
-            creator_sk
-                .sign(&prop_hijack.core_digest().unwrap())
-                .to_bytes(),
-        );
+        prop_hijack.proposer_sig = creator_sk
+            .sign(&prop_hijack.core_digest().unwrap())
+            .to_bytes();
         assert_eq!(
             evaluate_cosigner_veto_reason(&prev, &prop_hijack, 0),
-            Some("replacement server is not in declared standby successors")
+            Some("cannot replace seat of an un-signed nominator")
         );
     }
 
@@ -499,7 +484,6 @@ mod tests {
             revision: 1,
             threshold: 2,
             servers: vec![s1.clone(), s2.clone()],
-            successors: Vec::new(),
             authority: AnchorAuthority {
                 creator_mig_pub: creator_sk.verifying_key().to_bytes(),
                 cosigner_mig_pubs: vec![g_sk.verifying_key().to_bytes()],
@@ -517,21 +501,18 @@ mod tests {
             to_rev: 2,
             new_threshold: 2,
             new_servers: vec![s1.clone(), s2.clone(), s3_creator.clone()],
-            new_successors: Vec::new(),
             retain_until_quarter: quarter,
             proposed_at: 1_795_000_100,
             initiator: ProposalInitiator::Creator,
-            proposer_sig: None,
+            proposer_sig: [0u8; 64],
             cosigner_cosigs: Vec::new(),
         };
-        prop_expand_creator.proposer_sig = Some(
-            creator_sk
-                .sign(&prop_expand_creator.core_digest().unwrap())
-                .to_bytes(),
-        );
+        prop_expand_creator.proposer_sig = creator_sk
+            .sign(&prop_expand_creator.core_digest().unwrap())
+            .to_bytes();
         assert_eq!(
             evaluate_cosigner_veto_reason(&prev, &prop_expand_creator, 0),
-            Some("cannot expand creator-nominated seats without all cosigners co-signing"),
+            Some("cannot expand creator-nominated seats without all active cosigners co-signing"),
             "#12: Unconsented foreign Creator seat expansion MUST trigger cosigner auto-veto"
         );
 
@@ -540,7 +521,6 @@ mod tests {
             revision: 1,
             threshold: 2,
             servers: vec![s1, s2, s3_creator],
-            successors: Vec::new(),
             authority: prev.authority.clone(),
             migration_chain: Vec::new(),
             issued_at_ms: 1_795_000_000_000,
@@ -552,22 +532,108 @@ mod tests {
             to_rev: 2,
             new_threshold: 3,
             new_servers: prev_3.servers.clone(),
-            new_successors: vec![],
             retain_until_quarter: quarter,
             proposed_at: 1_795_000_200,
             initiator: ProposalInitiator::Creator,
-            proposer_sig: None,
+            proposer_sig: [0u8; 64],
             cosigner_cosigs: vec![],
         };
-        prop_raise_thresh.proposer_sig = Some(
-            creator_sk
-                .sign(&prop_raise_thresh.core_digest().unwrap())
-                .to_bytes(),
-        );
+        prop_raise_thresh.proposer_sig = creator_sk
+            .sign(&prop_raise_thresh.core_digest().unwrap())
+            .to_bytes();
         assert_eq!(
             evaluate_cosigner_veto_reason(&prev_3, &prop_raise_thresh, 0),
-            Some("cannot alter committee threshold without creator and all cosigners signing"),
+            Some(
+                "cannot alter committee threshold without creator and all active cosigners signing"
+            ),
             "#12: Unconsented threshold change (!=) MUST trigger cosigner auto-veto"
+        );
+    }
+
+    #[test]
+    fn test_cosigner_auto_veto_allows_creator_one_for_one_own_seat_replacement() {
+        let quarter = humoco_proto::encode_quarter(2030, 4).unwrap();
+        let creator_sk = SigningKey::from_bytes(&[91u8; 32]);
+        let g_sk = SigningKey::from_bytes(&[92u8; 32]);
+        let s1 = mk_srv(93, "https://s1.example/sync.php", NominatedBy::Creator);
+        let s2 = mk_srv(94, "https://s2.example/sync.php", NominatedBy::Cosigner(0));
+        let s3_replacement = mk_srv(95, "https://s3.example/sync.php", NominatedBy::Creator);
+
+        let prev = AnchorManifest {
+            revision: 1,
+            threshold: 2,
+            servers: vec![s1, s2.clone()],
+            authority: AnchorAuthority {
+                creator_mig_pub: creator_sk.verifying_key().to_bytes(),
+                cosigner_mig_pubs: vec![g_sk.verifying_key().to_bytes()],
+            },
+            migration_chain: Vec::new(),
+            issued_at_ms: 1_795_000_000_000,
+            retain_until_quarter: quarter,
+        };
+        let aid = prev.rev1_anchor_id().unwrap();
+        let prop_swap = build_creator_rotation_proposal(
+            aid,
+            &prev,
+            2,
+            vec![s3_replacement, s2],
+            1_795_000_100,
+            &creator_sk,
+        )
+        .unwrap();
+        assert_eq!(
+            evaluate_cosigner_veto_reason(&prev, &prop_swap, 0),
+            None,
+            "Law 3: 1-for-1 self-replacement of Creator's own seat must NOT trigger cosigner auto-veto"
+        );
+    }
+
+    #[test]
+    fn issue3_cosigner_co_signed_dead_shrink_does_not_auto_veto() {
+        let quarter = humoco_proto::encode_quarter(2030, 4).unwrap();
+        let creator_sk = SigningKey::from_bytes(&[101u8; 32]);
+        let g0_sk = SigningKey::from_bytes(&[102u8; 32]);
+        let g1_sk = SigningKey::from_bytes(&[103u8; 32]);
+        let s1 = mk_srv(104, "https://s1.example/sync.php", NominatedBy::Creator);
+        let s2 = mk_srv(105, "https://s2.example/sync.php", NominatedBy::Cosigner(0));
+        let s3_dead = mk_srv(106, "https://s3.example/sync.php", NominatedBy::Cosigner(1));
+
+        let prev = AnchorManifest {
+            revision: 1,
+            threshold: 2,
+            servers: vec![s1.clone(), s2.clone(), s3_dead],
+            authority: AnchorAuthority {
+                creator_mig_pub: creator_sk.verifying_key().to_bytes(),
+                cosigner_mig_pubs: vec![
+                    g0_sk.verifying_key().to_bytes(),
+                    g1_sk.verifying_key().to_bytes(),
+                ],
+            },
+            migration_chain: Vec::new(),
+            issued_at_ms: 1_795_000_000_000,
+            retain_until_quarter: quarter,
+        };
+        let aid = prev.rev1_anchor_id().unwrap();
+        let mut shrink_prop = build_creator_rotation_proposal(
+            aid,
+            &prev,
+            2,
+            vec![s1, s2],
+            1_795_000_100,
+            &creator_sk,
+        )
+        .unwrap();
+        cosign_proposal_as_cosigner(&mut shrink_prop, &prev, 0, &g0_sk).unwrap();
+
+        assert_eq!(
+            evaluate_cosigner_veto_reason(&prev, &shrink_prop, 0),
+            None,
+            "#3: co-signing Cosigner(0) must NOT auto-veto a shrink proposal it co-signed"
+        );
+        assert_eq!(
+            evaluate_cosigner_veto_reason(&prev, &shrink_prop, 1),
+            Some("proposal reduces cosigner protection without co-signature"),
+            "non-signing Cosigner(1) whose protection/seat is reduced MUST still auto-veto"
         );
     }
 }

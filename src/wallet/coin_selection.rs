@@ -22,7 +22,6 @@ use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::str::FromStr;
 
 use crate::models::profile::UserIdentity;
 
@@ -79,12 +78,18 @@ impl StandardSelectionRules {
         def: &crate::models::voucher_standard_definition::VoucherStandardDefinition,
     ) -> Result<Self, crate::error::VoucherCoreError> {
         let min_transfer_amount = match &def.immutable.features.min_transfer_amount {
-            Some(s) => Some(Decimal::from_str(s).map_err(|e| {
-                crate::error::StandardDefinitionError::InvalidMinTransferAmount(format!(
-                    "Cannot parse min_transfer_amount '{}': {}",
-                    s, e
-                ))
-            })?),
+            Some(s) => Some(
+                crate::services::voucher_validation::parse_and_validate_standard_amount(
+                    s,
+                    def.immutable.features.amount_decimal_places as u32,
+                )
+                .map_err(|e| {
+                    crate::error::StandardDefinitionError::InvalidMinTransferAmount(format!(
+                        "Cannot parse min_transfer_amount '{}': {}",
+                        s, e
+                    ))
+                })?,
+            ),
             None => None,
         };
         let min_dur = def
@@ -195,7 +200,9 @@ impl TransferPlan {
                 local_instance_id: rv.local_instance_id.clone(),
                 amount_to_send: amt.to_string(),
             });
-            remaining -= amt;
+            remaining =
+                crate::services::voucher_validation::exact_sub_nonneg_decimal(remaining, amt)
+                    .unwrap_or(Decimal::ZERO);
         }
         sources
     }
@@ -268,41 +275,11 @@ pub fn score_voucher(
 
 /// Rank all active vouchers for a given target and recipient.
 ///
-/// Returns a vector sorted descending by score (deterministic tie-break by
-/// local_instance_id lexicographically).
-pub fn rank_vouchers(
-    wallet: &crate::wallet::Wallet,
-    target: Decimal,
-    standard_uuid_filter: Option<&str>,
-    recipient_id: &str,
-) -> Vec<RankedVoucher> {
-    rank_vouchers_with_wot(wallet, target, standard_uuid_filter, recipient_id, None)
-}
-
-/// Rank all active vouchers for a given target, recipient, and optional WoT score bonuses.
-pub fn rank_vouchers_with_wot(
-    wallet: &crate::wallet::Wallet,
-    target: Decimal,
-    standard_uuid_filter: Option<&str>,
-    recipient_id: &str,
-    wot_bonuses: Option<&HashMap<String, i64>>,
-) -> Vec<RankedVoucher> {
-    rank_vouchers_with_context(
-        wallet,
-        None,
-        target,
-        standard_uuid_filter,
-        None,
-        recipient_id,
-        wot_bonuses,
-    )
-}
-
 /// Rank all active, non-expired, non-offender vouchers with full identity and test-realm context.
 #[allow(clippy::too_many_arguments)]
 pub fn rank_vouchers_with_context(
     wallet: &crate::wallet::Wallet,
-    identity: Option<&UserIdentity>,
+    identity: &UserIdentity,
     target: Decimal,
     standard_uuid_filter: Option<&str>,
     is_test_filter: Option<bool>,
@@ -326,7 +303,7 @@ pub fn rank_vouchers_with_context(
 #[allow(clippy::too_many_arguments)]
 pub fn rank_vouchers_with_rules(
     wallet: &crate::wallet::Wallet,
-    identity: Option<&UserIdentity>,
+    identity: &UserIdentity,
     target: Decimal,
     standard_uuid_filter: Option<&str>,
     is_test_filter: Option<bool>,
@@ -345,7 +322,7 @@ pub fn rank_vouchers_with_rules(
         wot_bonuses,
         standard_rules,
         recipient_geo,
-        Utc::now(),
+        crate::services::utils::now_utc(),
     )
 }
 
@@ -358,30 +335,10 @@ struct CandidateVoucher<'a> {
     in_firewall: bool,
 }
 
-fn resolve_spendable_amount(
-    wallet: &crate::wallet::Wallet,
-    identity: Option<&UserIdentity>,
-    voucher: &crate::models::voucher::Voucher,
-) -> Decimal {
-    if voucher
-        .transactions
-        .iter()
-        .any(|tx| tx.t_type == "redeem" || tx.t_type == "claim")
-    {
-        return Decimal::ZERO;
-    }
-
-    let amount_str = wallet
-        .resolve_last_tx_spendable_amount(identity, voucher)
-        .unwrap_or_else(|| voucher.nominal_value.amount.clone());
-
-    Decimal::from_str(&amount_str).unwrap_or(Decimal::ZERO)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn rank_vouchers_internal(
     wallet: &crate::wallet::Wallet,
-    identity: Option<&UserIdentity>,
+    identity: &UserIdentity,
     target: Decimal,
     standard_uuid_filter: Option<&str>,
     is_test_filter: Option<bool>,
@@ -393,11 +350,7 @@ fn rank_vouchers_internal(
 ) -> Vec<RankedVoucher> {
     let mut candidates: Vec<CandidateVoucher<'_>> = Vec::new();
 
-    let now_str = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     for (lid, inst) in &wallet.voucher_store.vouchers {
-        if !wallet.is_instance_spendable(lid, inst, Some(&now_str)) {
-            continue;
-        }
         if let Some(filter) = standard_uuid_filter
             && inst.voucher.voucher_standard.uuid != filter
         {
@@ -414,72 +367,34 @@ fn rank_vouchers_internal(
         {
             continue;
         }
-        let hop_depth = inst.voucher.hop_depth();
-        if hop_depth + 1 == crate::models::voucher::MAX_PATH_DEPTH
-            && (recipient_id.is_empty() || !inst.voucher.is_to_creator(recipient_id))
-        {
-            continue;
-        }
-
-        let Some(vu) = DateTime::parse_from_rfc3339(&inst.voucher.valid_until)
-            .ok()
-            .map(|dt| dt.with_timezone(&Utc))
-        else {
-            continue;
-        };
-        if vu <= now {
-            continue;
-        }
-        if inst
-            .voucher
-            .transactions
-            .last()
-            .and_then(|tx| DateTime::parse_from_rfc3339(&tx.t_time).ok())
-            .is_some_and(|dt| dt.with_timezone(&Utc) > now)
-        {
-            continue;
-        }
 
         let rule = standard_rules.and_then(|m| m.get(&inst.voucher.voucher_standard.uuid));
-        let is_eigen = inst.voucher.is_to_creator(&wallet.profile.user_id);
-        let in_consolidation_zone =
-            inst.voucher.transactions.len() >= crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD;
-        let in_time_firewall = rule
-            .and_then(|r| r.issuance_minimum_validity_duration.as_deref())
-            .is_some_and(|dur| {
-                crate::services::utils::add_iso8601_duration(now, dur)
-                    .ok()
-                    .is_some_and(|req_end| vu < req_end)
-            });
-        let in_firewall = in_consolidation_zone || in_time_firewall;
-
-        // Circulation Firewall: never select own vouchers that entered consolidation or time firewall.
-        if is_eigen && in_firewall {
+        let Some(eval) = wallet.evaluate_voucher_spendability(
+            lid,
+            inst,
+            identity,
+            Some(recipient_id),
+            rule,
+            now,
+        ) else {
             continue;
-        }
-
-        let amount = resolve_spendable_amount(wallet, identity, &inst.voucher);
-        if amount <= Decimal::ZERO {
+        };
+        if target > Decimal::ZERO
+            && eval.amount > target
+            && (rule.is_some_and(|r| !r.allow_partial_transfers)
+                || inst.voucher.transactions.len()
+                    >= crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD)
+        {
             continue;
-        }
-        if let Some(rule) = rule {
-            if let Some(min_amt) = rule.min_transfer_amount
-                && amount < min_amt
-            {
-                continue;
-            }
-            if !rule.allow_partial_transfers && target > Decimal::ZERO && amount > target {
-                continue;
-            }
         }
 
         candidates.push(CandidateVoucher {
             lid,
             inst,
-            amount,
-            valid_until: vu,
-            is_eigen,
-            in_firewall,
+            amount: eval.amount,
+            valid_until: eval.valid_until,
+            is_eigen: eval.is_eigen,
+            in_firewall: eval.in_firewall,
         });
     }
 
@@ -500,33 +415,13 @@ fn rank_vouchers_internal(
             && inst.voucher.is_guarantor_user_id(recipient_id);
         let is_boomerang = if is_creator_return || is_guarantor_return || recipient_id.is_empty() {
             false
-        } else if let Some(id) = identity {
+        } else {
             wallet
-                .get_voucher_source_sender(lid, id)
+                .get_voucher_source_sender(lid, identity)
                 .ok()
                 .flatten()
                 .as_deref()
                 == Some(recipient_id)
-        } else {
-            let mut found_boomerang = false;
-            for tx in inst.voucher.transactions.iter().rev() {
-                if tx.privacy_guard.is_some() && tx.sender_id.is_none() {
-                    break;
-                }
-                if tx.sender_identity_signature.is_some()
-                    && let Some(ref sid) = tx.sender_id
-                {
-                    if sid == &wallet.profile.user_id {
-                        continue;
-                    } else if sid == recipient_id {
-                        found_boomerang = true;
-                        break;
-                    } else {
-                        break;
-                    }
-                }
-            }
-            found_boomerang
         };
 
         // 1. Firewall-aware closure hierarchy (V8_Firewall_Redeem)
@@ -640,45 +535,11 @@ fn rank_vouchers_internal(
 /// Maximum allowed DP states in subset-sum search to prevent DoS / high memory usage.
 pub const MAX_DP_STATES: usize = 2000;
 
-/// Prepare a transfer plan for a given target amount.
-///
-/// Implements 3-stage logic:
-/// 1. Exact-Match-First: if any single voucher == target, pick highest-ranked such.
-/// 2. Subset-Sum: search subset of vouchers that sums to exactly target (bounded search).
-/// 3. Greedy-Split: take ranked vouchers greedily until target reached, last one may be split.
-pub fn prepare_transfer(
-    wallet: &crate::wallet::Wallet,
-    target: Decimal,
-    standard_uuid_filter: Option<&str>,
-    recipient_id: &str,
-) -> Result<TransferPlan, crate::error::VoucherCoreError> {
-    prepare_transfer_with_wot(wallet, target, standard_uuid_filter, recipient_id, None)
-}
-
-/// Prepare a transfer plan for a given target amount with optional WoT score bonuses.
-pub fn prepare_transfer_with_wot(
-    wallet: &crate::wallet::Wallet,
-    target: Decimal,
-    standard_uuid_filter: Option<&str>,
-    recipient_id: &str,
-    wot_bonuses: Option<&HashMap<String, i64>>,
-) -> Result<TransferPlan, crate::error::VoucherCoreError> {
-    prepare_transfer_with_context(
-        wallet,
-        None,
-        target,
-        standard_uuid_filter,
-        Some(false),
-        recipient_id,
-        wot_bonuses,
-    )
-}
-
 /// Prepare a transfer plan with full identity, test-realm isolation, and WoT score bonuses.
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_transfer_with_context(
     wallet: &crate::wallet::Wallet,
-    identity: Option<&UserIdentity>,
+    identity: &UserIdentity,
     target: Decimal,
     standard_uuid_filter: Option<&str>,
     is_test_filter: Option<bool>,
@@ -703,7 +564,7 @@ pub fn prepare_transfer_with_context(
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_transfer_with_rules(
     wallet: &crate::wallet::Wallet,
-    identity: Option<&UserIdentity>,
+    identity: &UserIdentity,
     target: Decimal,
     standard_uuid_filter: Option<&str>,
     is_test_filter: Option<bool>,
@@ -759,10 +620,33 @@ pub fn prepare_transfer_with_rules(
         }
     }
 
-    // Quick insufficient funds check (safe saturating summation)
+    // #6: Reject mixing distinct voucher standards (e.g. Minuto + FreeTaler) in a single plan.
+    // DESIGN INTENT (#13 deferred): `StandardSelectionRules` stays minimal without an extra
+    // `amount_decimal_places` field; callers pass `standard_rules` when selecting per standard.
+    let mut plan_standard_uuid: Option<&str> = None;
+    for r in &ranked {
+        if let Some(inst) = wallet.voucher_store.vouchers.get(&r.local_instance_id) {
+            let uuid = inst.voucher.voucher_standard.uuid.as_str();
+            if let Some(first) = plan_standard_uuid {
+                if first != uuid {
+                    return Err(crate::error::VoucherCoreError::Validation(
+                        crate::error::ValidationError::MixedStandardsInBundleForbidden,
+                    ));
+                }
+            } else {
+                plan_standard_uuid = Some(uuid);
+            }
+        }
+    }
+
+    let sat_add = |a: Decimal, b: Decimal| {
+        crate::services::voucher_validation::exact_add_nonneg_decimal(a, b).unwrap_or(Decimal::MAX)
+    };
+
+    // Quick insufficient funds check (exact saturating summation)
     let total_available: Decimal = ranked
         .iter()
-        .fold(Decimal::ZERO, |acc, r| acc.saturating_add(r.amount));
+        .fold(Decimal::ZERO, |acc, r| sat_add(acc, r.amount));
     if total_available < target {
         return Err(crate::error::VoucherCoreError::InsufficientFunds {
             available: total_available,
@@ -770,9 +654,67 @@ pub fn prepare_transfer_with_rules(
         });
     }
 
-    let (exact_plan_opt, tried_full_subset) = select_exact_plan(&ranked, target);
+    // Wave-8 #8: Prefer homogeneous L2-anchored vs offline pools so bundles do not mix anchored
+    // and offline vouchers (which downgrades Online-Green to MultiVoucherManualApproval), while
+    // preserving higher-priority offline pools (e.g. creator-return/boomerang > TRUST_BAND_MARGIN).
+    let (anchored, offline): (Vec<RankedVoucher>, Vec<RankedVoucher>) =
+        ranked.iter().cloned().partition(|rv| {
+            wallet
+                .voucher_store
+                .vouchers
+                .get(&rv.local_instance_id)
+                .is_some_and(|inst| inst.voucher.layer2_anchor.is_some())
+        });
+
+    if !anchored.is_empty() && !offline.is_empty() {
+        let (first_pool, second_pool) =
+            if anchored[0].score.saturating_add(TRUST_BAND_MARGIN) >= offline[0].score {
+                (&anchored, &offline)
+            } else {
+                (&offline, &anchored)
+            };
+        for pool in [
+            first_pool.as_slice(),
+            second_pool.as_slice(),
+            ranked.as_slice(),
+        ] {
+            if let Some(plan) = select_plan_for_pool(wallet, pool, target, standard_rules) {
+                return Ok(plan);
+            }
+        }
+        return Err(crate::error::VoucherCoreError::InsufficientFunds {
+            available: total_available,
+            needed: target,
+        });
+    }
+
+    select_plan_for_pool(wallet, &ranked, target, standard_rules).ok_or(
+        crate::error::VoucherCoreError::InsufficientFunds {
+            available: total_available,
+            needed: target,
+        },
+    )
+}
+
+fn select_plan_for_pool(
+    wallet: &crate::wallet::Wallet,
+    pool: &[RankedVoucher],
+    target: Decimal,
+    standard_rules: Option<&HashMap<String, StandardSelectionRules>>,
+) -> Option<TransferPlan> {
+    let sat_add = |a: Decimal, b: Decimal| {
+        crate::services::voucher_validation::exact_add_nonneg_decimal(a, b).unwrap_or(Decimal::MAX)
+    };
+    let pool_total = pool
+        .iter()
+        .fold(Decimal::ZERO, |acc, r| sat_add(acc, r.amount));
+    if pool_total < target {
+        return None;
+    }
+
+    let (exact_plan_opt, tried_full_subset) = select_exact_plan(pool, target);
     if let Some((selected, plan_reason)) = exact_plan_opt {
-        return Ok(TransferPlan {
+        return Some(TransferPlan {
             total_selected: target,
             target,
             needs_split: false,
@@ -790,15 +732,15 @@ pub fn prepare_transfer_with_rules(
         })
     };
     let mut selected_opt =
-        run_greedy_split(&ranked, target, max_per_bundle, &can_split, standard_rules);
+        run_greedy_split(pool, target, max_per_bundle, &can_split, standard_rules);
 
     // Fallback Cascade ONLY when primary Greedy-Split could not satisfy `target`
     if selected_opt.is_none() {
-        // Fallback A: Full-wallet single exact match outside TRUST_BAND_MARGIN
-        if let Some(exact) = ranked.iter().find(|r| r.amount == target) {
+        // Fallback A: Full-pool single exact match outside TRUST_BAND_MARGIN
+        if let Some(exact) = pool.iter().find(|r| r.amount == target) {
             let mut chosen = exact.clone();
             chosen.reason = SelectionReason::ExactMatch;
-            return Ok(TransferPlan {
+            return Some(TransferPlan {
                 total_selected: target,
                 target,
                 needs_split: false,
@@ -808,12 +750,12 @@ pub fn prepare_transfer_with_rules(
             });
         }
 
-        // Fallback B1: Full-wallet subset match if Stage 2 skipped it due to trusted_band_total >= target
-        if !tried_full_subset && let Some(mut subset) = find_exact_subset(&ranked, target) {
+        // Fallback B1: Full-pool subset match if Stage 2 skipped it due to trusted_band_total >= target
+        if !tried_full_subset && let Some(mut subset) = find_exact_subset(pool, target) {
             for r in &mut subset {
                 r.reason = SelectionReason::SubsetExact;
             }
-            return Ok(TransferPlan {
+            return Some(TransferPlan {
                 total_selected: target,
                 target,
                 needs_split: false,
@@ -824,7 +766,7 @@ pub fn prepare_transfer_with_rules(
         }
 
         // Largest-first view (lazy: built only when primary path + Fallbacks A/B1 failed)
-        let mut by_amount_desc = ranked.clone();
+        let mut by_amount_desc = pool.to_vec();
         by_amount_desc.sort_by(|a, b| {
             b.amount
                 .cmp(&a.amount)
@@ -833,13 +775,13 @@ pub fn prepare_transfer_with_rules(
         });
 
         // Fallback B2: Largest-first exact subset match when > 20 vouchers exist
-        if ranked.len() > 20
+        if pool.len() > 20
             && let Some(mut subset) = find_exact_subset(&by_amount_desc, target)
         {
             for r in &mut subset {
                 r.reason = SelectionReason::SubsetExact;
             }
-            return Ok(TransferPlan {
+            return Some(TransferPlan {
                 total_selected: target,
                 target,
                 needs_split: false,
@@ -851,7 +793,7 @@ pub fn prepare_transfer_with_rules(
 
         // Fallback C1: Non-splittable vouchers first (by ranked order) to avoid wasting splits early.
         let ranked_non_split_first =
-            partition_non_splittable_first(&ranked, &can_split, standard_rules);
+            partition_non_splittable_first(pool, &can_split, standard_rules);
         selected_opt = run_greedy_split(
             &ranked_non_split_first,
             target,
@@ -896,25 +838,20 @@ pub fn prepare_transfer_with_rules(
         });
     }
 
-    let Some(selected) = selected_opt else {
-        return Err(crate::error::VoucherCoreError::InsufficientFunds {
-            available: total_available,
-            needed: target,
-        });
-    };
+    let selected = selected_opt?;
 
     // total_selected is sum of selected voucher amounts (before split)
     let total_selected: Decimal = selected
         .iter()
-        .fold(Decimal::ZERO, |acc, r| acc.saturating_add(r.amount));
+        .fold(Decimal::ZERO, |acc, r| sat_add(acc, r.amount));
     let needs_split = total_selected > target;
     let round_up_options = if needs_split {
-        find_round_up_options(&ranked, &selected, target, total_selected)
+        find_round_up_options(pool, &selected, target, total_selected)
     } else {
         Vec::new()
     };
 
-    Ok(TransferPlan {
+    Some(TransferPlan {
         selected,
         total_selected,
         target,
@@ -938,7 +875,11 @@ fn run_greedy_split(
         if acc >= target || selected.len() >= max_per_bundle {
             break;
         }
-        let remaining = target - acc;
+        let Some(remaining) =
+            crate::services::voucher_validation::exact_sub_nonneg_decimal(target, acc)
+        else {
+            break;
+        };
         if rv.amount < remaining && selected.len() + 1 >= max_per_bundle {
             continue;
         }
@@ -949,17 +890,33 @@ fn run_greedy_split(
                 continue;
             }
             if let Some(min_amt) = rule.and_then(|r| r.min_transfer_amount) {
-                let sender_remainder = rv.amount - remaining;
+                let Some(sender_remainder) =
+                    crate::services::voucher_validation::exact_sub_nonneg_decimal(
+                        rv.amount, remaining,
+                    )
+                else {
+                    continue;
+                };
                 if remaining < min_amt || sender_remainder < min_amt {
                     continue;
                 }
             }
         } else if rv.amount < remaining {
-            let after = remaining - rv.amount;
+            let Some(after) =
+                crate::services::voucher_validation::exact_sub_nonneg_decimal(remaining, rv.amount)
+            else {
+                continue;
+            };
             let later_can_satisfy = ordered[idx + 1..].iter().any(|later| {
                 let l_rule = standard_rules.and_then(|m| m.get(&later.standard_uuid));
                 let l_min_ok = l_rule.and_then(|r| r.min_transfer_amount).is_none_or(|m| {
-                    after >= m && (later.amount <= after || (later.amount - after) >= m)
+                    after >= m
+                        && (later.amount <= after
+                            || crate::services::voucher_validation::exact_sub_nonneg_decimal(
+                                later.amount,
+                                after,
+                            )
+                            .is_some_and(|rem| rem >= m))
                 });
                 let l_split_ok = later.amount <= after
                     || (can_split(&later.local_instance_id)
@@ -973,7 +930,8 @@ fn run_greedy_split(
         let covers_remaining = rv.amount >= remaining;
         let mut chosen = rv.clone();
         chosen.reason = SelectionReason::Greedy;
-        acc = acc.saturating_add(chosen.amount);
+        acc = crate::services::voucher_validation::exact_add_nonneg_decimal(acc, chosen.amount)
+            .unwrap_or(Decimal::MAX);
         selected.push(chosen);
         if covers_remaining {
             break;
@@ -1030,9 +988,10 @@ fn select_exact_plan(
         .filter(|r| best_score - r.score <= TRUST_BAND_MARGIN)
         .cloned()
         .collect();
-    let trusted_band_total: Decimal = trusted_band
-        .iter()
-        .fold(Decimal::ZERO, |acc, r| acc.saturating_add(r.amount));
+    let trusted_band_total: Decimal = trusted_band.iter().fold(Decimal::ZERO, |acc, r| {
+        crate::services::voucher_validation::exact_add_nonneg_decimal(acc, r.amount)
+            .unwrap_or(Decimal::MAX)
+    });
 
     if let Some(mut subset) = find_exact_subset(&trusted_band, target) {
         for r in &mut subset {
@@ -1251,7 +1210,9 @@ fn find_round_up_options(
     else {
         return Vec::new();
     };
-    let Some(upper_bound) = target.checked_add(extra) else {
+    let Some(upper_bound) =
+        crate::services::voucher_validation::exact_add_nonneg_decimal(target, extra)
+    else {
         return Vec::new();
     };
     if upper_bound <= target {
@@ -1273,10 +1234,13 @@ fn find_round_up_options(
         .iter()
         .map(|v| v.local_instance_id.as_str())
         .collect();
-    let prefix_sum: Decimal = prefix
-        .iter()
-        .fold(Decimal::ZERO, |acc, v| acc.saturating_add(v.amount));
-    let Some(rem_upper) = upper_bound.checked_sub(prefix_sum) else {
+    let prefix_sum: Decimal = prefix.iter().fold(Decimal::ZERO, |acc, v| {
+        crate::services::voucher_validation::exact_add_nonneg_decimal(acc, v.amount)
+            .unwrap_or(Decimal::MAX)
+    });
+    let Some(rem_upper) =
+        crate::services::voucher_validation::exact_sub_nonneg_decimal(upper_bound, prefix_sum)
+    else {
         return Vec::new();
     };
 
@@ -1317,7 +1281,9 @@ fn find_round_up_options(
                 if count >= ROUND_UP_MAX_FREE_VOUCHERS || prefix.len() + count >= max_per_bundle {
                     continue;
                 }
-                let Some(new_sum) = sum.checked_add(rv.amount) else {
+                let Some(new_sum) =
+                    crate::services::voucher_validation::exact_add_nonneg_decimal(sum, rv.amount)
+                else {
                     continue;
                 };
                 if new_sum > rem_upper {
@@ -1345,7 +1311,8 @@ fn find_round_up_options(
 
         if !overflowed {
             for &s in dp.keys() {
-                if let Some(total) = prefix_sum.checked_add(s)
+                if let Some(total) =
+                    crate::services::voucher_validation::exact_add_nonneg_decimal(prefix_sum, s)
                     && total > target
                     && total <= upper_bound
                 {
@@ -1363,9 +1330,10 @@ fn find_round_up_options(
         let (Some((verified_sel, _)), _) = select_exact_plan(&rescored, cand) else {
             continue;
         };
-        let verified_sum = verified_sel
-            .iter()
-            .fold(Decimal::ZERO, |acc, r| acc.saturating_add(r.amount));
+        let verified_sum = verified_sel.iter().fold(Decimal::ZERO, |acc, r| {
+            crate::services::voucher_validation::exact_add_nonneg_decimal(acc, r.amount)
+                .unwrap_or(Decimal::MAX)
+        });
         if verified_sum != cand {
             continue;
         }
@@ -1387,9 +1355,14 @@ fn find_round_up_options(
         if !all_in_trust_band {
             continue;
         }
+        let Some(delta) =
+            crate::services::voucher_validation::exact_sub_nonneg_decimal(cand, target)
+        else {
+            continue;
+        };
         verified.push(RoundUpOption {
             amount: cand,
-            delta: cand - target,
+            delta,
             voucher_count: verified_sel.len(),
         });
     }
@@ -1399,47 +1372,64 @@ fn find_round_up_options(
 
 /// Bounded exact subset search.
 ///
-/// Uses DP with HashMap from sum -> best subset (by higher score sum and fewer items).
-/// Limited to n <= 20 for exhaustive; for larger n, uses greedy windowed search.
-/// Returns subset that sums exactly to target, preferring higher total score.
+/// Uses DP with BTreeMap from sum -> best subset maximizing amount-weighted quality
+/// (`Σ scaled_amount_i * score_i`, `#13e`) and breaking ties by fewer vouchers.
 fn find_exact_subset(ranked: &[RankedVoucher], target: Decimal) -> Option<Vec<RankedVoucher>> {
     let n = ranked.len();
     if n == 0 {
         return None;
     }
-    // For performance, limit exhaustive search to 20 vouchers (2^20 ~ 1M combos).
-    // For larger sets, consider only top 20 ranked candidates for subset-sum.
     let candidates: Vec<RankedVoucher> = if n > 20 {
         ranked.iter().take(20).cloned().collect()
     } else {
         ranked.to_vec()
     };
 
-    // DP: map sum -> (score_sum, subset_indices)
-    // Deterministic BTreeMap ordering.
-    let mut dp: std::collections::BTreeMap<Decimal, (i64, Vec<usize>)> =
+    // Align all candidate amounts onto a common scale so weighted scores `amount_i * score_i`
+    // are strictly additive across exact subsets (`Σ amount_i == target`), handle negative scores
+    // cleanly, and never overflow silently (falling back to None -> Greedy on extreme inputs).
+    let common_scale = candidates
+        .iter()
+        .map(|c| c.amount.normalize().scale())
+        .max()
+        .unwrap_or(0);
+    let mut weights: Vec<i128> = Vec::with_capacity(candidates.len());
+    for rv in &candidates {
+        let norm = rv.amount.normalize();
+        let shift = common_scale - norm.scale();
+        let scale_factor = 10i128.checked_pow(shift)?;
+        let scaled_mantissa = norm.mantissa().checked_mul(scale_factor)?;
+        weights.push(scaled_mantissa.checked_mul(i128::from(rv.score))?);
+    }
+
+    // DP: map sum -> (weighted_score_sum, subset_indices)
+    let mut dp: std::collections::BTreeMap<Decimal, (i128, Vec<usize>)> =
         std::collections::BTreeMap::new();
     dp.insert(Decimal::ZERO, (0, Vec::new()));
 
     for (idx, rv) in candidates.iter().enumerate() {
         if dp.len() > MAX_DP_STATES {
-            // Early fallback to None -> Greedy on state explosion
             return None;
         }
+        let rv_weight = weights[idx];
 
-        let mut new_entries: std::collections::BTreeMap<Decimal, (i64, Vec<usize>)> =
+        let mut new_entries: std::collections::BTreeMap<Decimal, (i128, Vec<usize>)> =
             std::collections::BTreeMap::new();
         for (sum, (score_sum, subset)) in &dp {
             if subset.len() >= crate::services::bundle_processor::MAX_VOUCHERS_PER_BUNDLE {
                 continue;
             }
-            let Some(new_sum) = sum.checked_add(rv.amount) else {
+            let Some(new_sum) =
+                crate::services::voucher_validation::exact_add_nonneg_decimal(*sum, rv.amount)
+            else {
                 continue;
             };
             if new_sum > target {
                 continue;
             }
-            let new_score = *score_sum + rv.score;
+            let Some(new_score) = score_sum.checked_add(rv_weight) else {
+                continue;
+            };
             let mut new_subset = subset.clone();
             new_subset.push(idx);
             let better_than_dp = match dp.get(&new_sum) {
@@ -1479,6 +1469,7 @@ fn find_exact_subset(ranked: &[RankedVoucher], target: Decimal) -> Option<Vec<Ra
 mod tests {
     use super::*;
     use rust_decimal_macros::dec;
+    use std::str::FromStr;
 
     #[test]
     fn test_score_boomerang_dominates() {
@@ -1601,6 +1592,35 @@ mod tests {
         assert!(result.is_none());
     }
 
+    fn bind_tx_to_owner(tx: &mut crate::Transaction, owner: &UserIdentity, sender_did: &str) {
+        if tx.t_time.is_empty() {
+            tx.t_time = "2024-01-01T00:00:00Z".to_string();
+        }
+        let seed_arr = [0x42u8; 32];
+        let recv_key =
+            crate::services::crypto::derive_owned_ephemeral_key(&owner.signing_key, &seed_arr)
+                .unwrap();
+        let payload = crate::models::voucher::RecipientPayload {
+            next_key_seed: bs58::encode(seed_arr).into_string(),
+            sender_permanent_did: sender_did.to_string(),
+            timestamp: 1_704_067_200,
+            input_key_seed: None,
+        };
+        tx.privacy_guard = Some(
+            crate::services::crypto::encrypt_recipient_payload(
+                &serde_json::to_vec(&payload).unwrap(),
+                &owner.signing_key.verifying_key(),
+            )
+            .unwrap(),
+        );
+        tx.receiver_ephemeral_pub_hash = Some(crate::services::crypto::get_hash(
+            recv_key.verifying_key().to_bytes(),
+        ));
+        tx.receiver_commitment_hash = Some(crate::services::crypto::get_hash(
+            recv_key.commitment_bytes().unwrap(),
+        ));
+    }
+
     #[test]
     fn test_rank_vouchers_with_wot_bonus_clamping_and_ordering() {
         use crate::test_utils::{ACTORS, setup_in_memory_wallet};
@@ -1608,15 +1628,8 @@ mod tests {
         let bob_id = ACTORS.bob.identity.user_id.clone();
         let mut wallet = setup_in_memory_wallet(alice);
 
-        let mut v1 = crate::Voucher::default();
-        v1.voucher_id = "v1".to_string();
-        v1.voucher_standard.uuid = "std-1".to_string();
-        v1.nominal_value.amount = "10.00".to_string();
-        v1.creation_date = "2024-01-01T00:00:00Z".to_string();
-        v1.valid_until = "2099-01-01T00:00:00Z".to_string();
-
-        let mut v2 = v1.clone();
-        v2.voucher_id = "v2".to_string();
+        let v1 = make_test_voucher("v1", "std-1", "10.00", None);
+        let v2 = make_test_voucher("v2", "std-1", "10.00", None);
 
         wallet.add_voucher_instance(
             "inst-a".to_string(),
@@ -1630,15 +1643,30 @@ mod tests {
         );
 
         // Without WoT bonus: lexicographic tie-break: inst-a before inst-b
-        let unranked = rank_vouchers(&wallet, dec!(10), Some("std-1"), &bob_id);
+        let unranked = rank_vouchers_with_context(
+            &wallet,
+            alice,
+            dec!(10),
+            Some("std-1"),
+            None,
+            &bob_id,
+            None,
+        );
         assert_eq!(unranked[0].local_instance_id, "inst-a");
         assert_eq!(unranked[0].breakdown.s_wot, 0);
 
         // With WoT bonus: inst-b gets 500 bonus, should now rank first
         let mut bonuses = HashMap::new();
         bonuses.insert("inst-b".to_string(), 500);
-        let ranked =
-            rank_vouchers_with_wot(&wallet, dec!(10), Some("std-1"), &bob_id, Some(&bonuses));
+        let ranked = rank_vouchers_with_context(
+            &wallet,
+            alice,
+            dec!(10),
+            Some("std-1"),
+            None,
+            &bob_id,
+            Some(&bonuses),
+        );
         assert_eq!(ranked[0].local_instance_id, "inst-b");
         assert_eq!(ranked[0].breakdown.s_wot, 500);
         assert_eq!(ranked[1].local_instance_id, "inst-a");
@@ -1649,10 +1677,12 @@ mod tests {
         let mut clamped_bonuses = HashMap::new();
         clamped_bonuses.insert("inst-a".to_string(), 9000); // should clamp to MAX_WOT_BONUS (6000)
         clamped_bonuses.insert("inst-b".to_string(), -1); // should exclude inst-b (KnownOffender veto)
-        let ranked_clamped = rank_vouchers_with_wot(
+        let ranked_clamped = rank_vouchers_with_context(
             &wallet,
+            alice,
             dec!(10),
             Some("std-1"),
+            None,
             &bob_id,
             Some(&clamped_bonuses),
         );
@@ -1668,15 +1698,8 @@ mod tests {
         let bob_id = ACTORS.bob.identity.user_id.clone();
         let mut wallet = setup_in_memory_wallet(alice);
 
-        let mut v1 = crate::Voucher::default();
-        v1.voucher_id = "v1".to_string();
-        v1.voucher_standard.uuid = "std-1".to_string();
-        v1.nominal_value.amount = "10.00".to_string();
-        v1.creation_date = "2024-01-01T00:00:00Z".to_string();
-        v1.valid_until = "2099-01-01T00:00:00Z".to_string();
-
-        let mut v2 = v1.clone();
-        v2.voucher_id = "v2".to_string();
+        let v1 = make_test_voucher("v1", "std-1", "10.00", None);
+        let v2 = make_test_voucher("v2", "std-1", "10.00", None);
 
         wallet.add_voucher_instance(
             "inst-a".to_string(),
@@ -1692,9 +1715,16 @@ mod tests {
         let mut bonuses = HashMap::new();
         bonuses.insert("inst-b".to_string(), 750);
 
-        let plan =
-            prepare_transfer_with_wot(&wallet, dec!(10), Some("std-1"), &bob_id, Some(&bonuses))
-                .unwrap();
+        let plan = prepare_transfer_with_context(
+            &wallet,
+            alice,
+            dec!(10),
+            Some("std-1"),
+            None,
+            &bob_id,
+            Some(&bonuses),
+        )
+        .unwrap();
         assert_eq!(plan.selected[0].local_instance_id, "inst-b");
         assert_eq!(plan.selected[0].breakdown.s_wot, 750);
     }
@@ -1715,32 +1745,11 @@ mod tests {
         v.valid_until = "2099-01-01T00:00:00Z".to_string();
         let mut tx = crate::Transaction::default();
         tx.t_type = "split".to_string();
+        tx.t_time = "2024-01-01T00:00:00Z".to_string();
         tx.sender_id = Some(bob_id.clone());
         tx.amount = "10.00".to_string();
         tx.sender_remaining_amount = Some("90.00".to_string());
-        let seed_arr = [0x42u8; 32];
-        let recv_key =
-            crate::services::crypto::derive_owned_ephemeral_key(&alice.signing_key, &seed_arr)
-                .unwrap();
-        let payload = crate::models::voucher::RecipientPayload {
-            next_key_seed: bs58::encode(seed_arr).into_string(),
-            sender_permanent_did: bob_id.clone(),
-            timestamp: 1_704_067_200,
-            input_key_seed: None,
-        };
-        tx.privacy_guard = Some(
-            crate::services::crypto::encrypt_recipient_payload(
-                &serde_json::to_vec(&payload).unwrap(),
-                &alice.signing_key.verifying_key(),
-            )
-            .unwrap(),
-        );
-        tx.receiver_ephemeral_pub_hash = Some(crate::services::crypto::get_hash(
-            recv_key.verifying_key().to_bytes(),
-        ));
-        tx.receiver_commitment_hash = Some(crate::services::crypto::get_hash(
-            recv_key.commitment_bytes().unwrap(),
-        ));
+        bind_tx_to_owner(&mut tx, alice, &bob_id);
         v.transactions.push(tx);
 
         wallet.add_voucher_instance(
@@ -1751,7 +1760,7 @@ mod tests {
 
         let ranked = rank_vouchers_with_context(
             &wallet,
-            Some(alice),
+            alice,
             dec!(10),
             Some("std-split"),
             None,
@@ -1769,17 +1778,10 @@ mod tests {
         let bob_id = ACTORS.bob.identity.user_id.clone();
         let mut wallet = setup_in_memory_wallet(alice);
 
-        let mut v_real = crate::Voucher::default();
-        v_real.voucher_id = "v-real".to_string();
-        v_real.voucher_standard.uuid = "std-shared".to_string();
-        v_real.nominal_value.amount = "50.00".to_string();
+        let mut v_real = make_test_voucher("v-real", "std-shared", "50.00", None);
         v_real.non_redeemable_test_voucher = false;
-        v_real.creation_date = "2024-01-01T00:00:00Z".to_string();
-        v_real.valid_until = "2099-01-01T00:00:00Z".to_string();
 
-        let mut v_test = v_real.clone();
-        v_test.voucher_id = "v-test".to_string();
-        v_test.nominal_value.amount = "100.00".to_string();
+        let mut v_test = make_test_voucher("v-test", "std-shared", "100.00", None);
         v_test.non_redeemable_test_voucher = true;
 
         wallet.add_voucher_instance(
@@ -1795,7 +1797,7 @@ mod tests {
 
         let err = prepare_transfer_with_context(
             &wallet,
-            Some(alice),
+            alice,
             dec!(120),
             Some("std-shared"),
             Some(false),
@@ -1810,7 +1812,7 @@ mod tests {
 
         let plan_test = prepare_transfer_with_context(
             &wallet,
-            Some(alice),
+            alice,
             dec!(80),
             Some("std-shared"),
             Some(true),
@@ -1829,16 +1831,8 @@ mod tests {
         let bob_id = ACTORS.bob.identity.user_id.clone();
         let mut wallet = setup_in_memory_wallet(alice);
 
-        let mut v_trusted = crate::Voucher::default();
-        v_trusted.voucher_id = "v-trusted".to_string();
-        v_trusted.voucher_standard.uuid = "std-wot".to_string();
-        v_trusted.nominal_value.amount = "100.00".to_string();
-        v_trusted.creation_date = "2024-01-01T00:00:00Z".to_string();
-        v_trusted.valid_until = "2099-01-01T00:00:00Z".to_string();
-
-        let mut v_untrusted_exact = v_trusted.clone();
-        v_untrusted_exact.voucher_id = "v-untrusted".to_string();
-        v_untrusted_exact.nominal_value.amount = "60.00".to_string();
+        let v_trusted = make_test_voucher("v-trusted", "std-wot", "100.00", None);
+        let v_untrusted_exact = make_test_voucher("v-untrusted", "std-wot", "60.00", None);
 
         wallet.add_voucher_instance(
             "inst-trusted".to_string(),
@@ -1855,9 +1849,16 @@ mod tests {
         bonuses.insert("inst-trusted".to_string(), 4_000);
         bonuses.insert("inst-untrusted".to_string(), 0);
 
-        let plan =
-            prepare_transfer_with_wot(&wallet, dec!(60), Some("std-wot"), &bob_id, Some(&bonuses))
-                .unwrap();
+        let plan = prepare_transfer_with_context(
+            &wallet,
+            alice,
+            dec!(60),
+            Some("std-wot"),
+            None,
+            &bob_id,
+            Some(&bonuses),
+        )
+        .unwrap();
         assert_eq!(plan.selected.len(), 1);
         assert_eq!(plan.selected[0].local_instance_id, "inst-trusted");
         assert!(plan.needs_split);
@@ -1870,18 +1871,7 @@ mod tests {
         let bob_id = ACTORS.bob.identity.user_id.clone();
         let mut wallet = setup_in_memory_wallet(alice);
 
-        let mut v_stealth_bob = crate::Voucher::default();
-        v_stealth_bob.voucher_id = "v-bob".to_string();
-        v_stealth_bob.voucher_standard.uuid = "std-stealth".to_string();
-        v_stealth_bob.nominal_value.amount = "20.00".to_string();
-        v_stealth_bob.creator_profile.id = Some(bob_id.clone());
-        v_stealth_bob.creation_date = "2024-01-01T00:00:00Z".to_string();
-        v_stealth_bob.valid_until = "2099-01-01T00:00:00Z".to_string();
-        let mut tx = crate::Transaction::default();
-        tx.t_type = "transfer".to_string();
-        tx.privacy_guard = Some("encrypted".to_string());
-        tx.amount = "20.00".to_string();
-        v_stealth_bob.transactions.push(tx);
+        let v_stealth_bob = make_test_voucher("v-bob", "std-stealth", "20.00", Some(&bob_id));
 
         wallet.add_voucher_instance(
             "inst-bob".to_string(),
@@ -1889,7 +1879,15 @@ mod tests {
             crate::wallet::instance::VoucherStatus::Active,
         );
 
-        let ranked = rank_vouchers(&wallet, dec!(20), Some("std-stealth"), &bob_id);
+        let ranked = rank_vouchers_with_context(
+            &wallet,
+            alice,
+            dec!(20),
+            Some("std-stealth"),
+            None,
+            &bob_id,
+            None,
+        );
         assert_eq!(ranked.len(), 1);
         assert_eq!(ranked[0].breakdown.s_closure, 11_000);
     }
@@ -1901,20 +1899,17 @@ mod tests {
         let bob_id = ACTORS.bob.identity.user_id.clone();
         let mut wallet = setup_in_memory_wallet(alice);
 
-        // 1. Empty `valid_until` must be excluded fail-closed.
-        let mut v_empty_vu = crate::Voucher::default();
-        v_empty_vu.voucher_id = "v-empty-vu".to_string();
-        v_empty_vu.voucher_standard.uuid = "std-q4".to_string();
-        v_empty_vu.nominal_value.amount = "25.00".to_string();
-        v_empty_vu.creation_date = "2024-01-01T00:00:00Z".to_string();
+        // 1. Empty `valid_until` must be excluded fail-closed (even with valid ownership).
+        let mut v_empty_vu = make_test_voucher("v-empty-vu", "std-q4", "25.00", None);
+        v_empty_vu.valid_until.clear();
         wallet.add_voucher_instance(
             "inst-empty-vu".to_string(),
             v_empty_vu,
             crate::wallet::instance::VoucherStatus::Active,
         );
 
-        // 2. Anonymous split (`sender_id == None` and `sender_remaining_amount.is_some()`)
-        //    must fail closed to Decimal::ZERO / excluded when `identity` is `None`.
+        // 2. Unkeyed anonymous split (`sender_id == None`, no matching recipient/change key)
+        //    must fail closed to Decimal::ZERO / excluded.
         let mut v_ambig_split = crate::Voucher::default();
         v_ambig_split.voucher_id = "v-ambig-split".to_string();
         v_ambig_split.voucher_standard.uuid = "std-q4".to_string();
@@ -1923,6 +1918,7 @@ mod tests {
         v_ambig_split.valid_until = "2099-01-01T00:00:00Z".to_string();
         v_ambig_split.transactions.push(crate::Transaction {
             t_type: "split".to_string(),
+            t_time: "2024-01-01T00:00:00Z".to_string(),
             sender_id: None,
             amount: "10.00".to_string(),
             sender_remaining_amount: Some("90.00".to_string()),
@@ -1934,10 +1930,18 @@ mod tests {
             crate::wallet::instance::VoucherStatus::Active,
         );
 
-        let ranked = rank_vouchers(&wallet, dec!(10), Some("std-q4"), &bob_id);
+        let ranked = rank_vouchers_with_context(
+            &wallet,
+            alice,
+            dec!(10),
+            Some("std-q4"),
+            None,
+            &bob_id,
+            None,
+        );
         assert!(
             ranked.is_empty(),
-            "Both empty valid_until and ambiguous identityless split must be excluded, got {:?}",
+            "Both empty valid_until and unkeyed ambiguous split must be excluded, got {:?}",
             ranked
         );
     }
@@ -1948,6 +1952,9 @@ mod tests {
         amount: &str,
         creator_id: Option<&str>,
     ) -> crate::Voucher {
+        use crate::test_utils::ACTORS;
+        let alice = &ACTORS.alice.identity;
+        let default_sender = &ACTORS.charlie.identity.user_id;
         let mut v = crate::Voucher::default();
         v.voucher_id = id.to_string();
         v.voucher_standard.uuid = std_uuid.to_string();
@@ -1955,13 +1962,13 @@ mod tests {
         v.creator_profile.id = creator_id.map(str::to_string);
         v.creation_date = "2024-01-01T00:00:00Z".to_string();
         v.valid_until = "2099-01-01T00:00:00Z".to_string();
-        if let Some(cid) = creator_id {
-            let mut tx = crate::Transaction::default();
-            tx.t_type = "transfer".to_string();
-            tx.sender_id = Some(cid.to_string());
-            tx.amount = amount.to_string();
-            v.transactions.push(tx);
-        }
+        let mut tx = crate::Transaction::default();
+        tx.t_type = "transfer".to_string();
+        tx.t_time = "2024-01-01T00:00:00Z".to_string();
+        tx.sender_id = creator_id.map(str::to_string);
+        tx.amount = amount.to_string();
+        bind_tx_to_owner(&mut tx, alice, creator_id.unwrap_or(default_sender));
+        v.transactions.push(tx);
         v
     }
 
@@ -1987,17 +1994,44 @@ mod tests {
         }
 
         // ExactMatch -> empty round_up_options
-        let exact_plan = prepare_transfer(&wallet, dec!(10), Some("std-ru"), &bob_id).unwrap();
+        let exact_plan = prepare_transfer_with_context(
+            &wallet,
+            alice,
+            dec!(10),
+            Some("std-ru"),
+            None,
+            &bob_id,
+            None,
+        )
+        .unwrap();
         assert!(!exact_plan.needs_split);
         assert!(exact_plan.round_up_options.is_empty());
 
         // SubsetExact -> empty round_up_options
-        let subset_plan = prepare_transfer(&wallet, dec!(19), Some("std-ru"), &bob_id).unwrap();
+        let subset_plan = prepare_transfer_with_context(
+            &wallet,
+            alice,
+            dec!(19),
+            Some("std-ru"),
+            None,
+            &bob_id,
+            None,
+        )
+        .unwrap();
         assert!(!subset_plan.needs_split);
         assert!(subset_plan.round_up_options.is_empty());
 
         // Split needed at 18.50 -> exact 3 spaced round-up tiers: [19.00 (2), 20.00 (2), 22.00 (1)]
-        let plan = prepare_transfer(&wallet, dec!(18.50), Some("std-ru"), &bob_id).unwrap();
+        let plan = prepare_transfer_with_context(
+            &wallet,
+            alice,
+            dec!(18.50),
+            Some("std-ru"),
+            None,
+            &bob_id,
+            None,
+        )
+        .unwrap();
         assert!(plan.needs_split);
         assert_eq!(
             plan.round_up_options,
@@ -2020,7 +2054,16 @@ mod tests {
             ]
         );
         for opt in &plan.round_up_options {
-            let roundtrip = prepare_transfer(&wallet, opt.amount, Some("std-ru"), &bob_id).unwrap();
+            let roundtrip = prepare_transfer_with_context(
+                &wallet,
+                alice,
+                opt.amount,
+                Some("std-ru"),
+                None,
+                &bob_id,
+                None,
+            )
+            .unwrap();
             assert!(!roundtrip.needs_split);
             assert_eq!(roundtrip.selected.len(), opt.voucher_count);
         }
@@ -2045,7 +2088,16 @@ mod tests {
             crate::wallet::instance::VoucherStatus::Active,
         );
 
-        let plan = prepare_transfer(&wallet, dec!(20), Some("std-b"), &bob_id).unwrap();
+        let plan = prepare_transfer_with_context(
+            &wallet,
+            alice,
+            dec!(20),
+            Some("std-b"),
+            None,
+            &bob_id,
+            None,
+        )
+        .unwrap();
         assert!(plan.needs_split);
         assert_eq!(plan.round_up_options.len(), 1);
         assert_eq!(plan.round_up_options[0].amount, dec!(25.00));
@@ -2075,10 +2127,12 @@ mod tests {
         bonuses.insert("inst-trusted".to_string(), 4_000);
         bonuses.insert("inst-untrusted-fit".to_string(), 0);
 
-        let plan = prepare_transfer_with_wot(
+        let plan = prepare_transfer_with_context(
             &wallet,
+            alice,
             dec!(18.50),
             Some("std-tb"),
+            None,
             &bob_id,
             Some(&bonuses),
         )
@@ -2097,13 +2151,13 @@ mod tests {
         let alice = &ACTORS.alice.identity;
         let bob_id = ACTORS.bob.identity.user_id.clone();
 
-        // Case A: 4 x 5 (WoT 6000 -> sum 24000) beats both 10 (Creator 11000) + 5 + 5 (sum 23000)
-        // and 10 (Creator 11000) + 10 (WoT 6000) = 17000 in Stage 2 subset-sum!
-        // Prefix protection must catch this and NOT suggest 20.00.
+        // Case A: Creator-return voucher `creator-12` (12.00) cannot participate in exact 20.00
+        // made of `wot-10` + `wot-5-1` + `wot-5-2` (or `4x5`), so Stage 2 for 20.00 would drop
+        // `creator-12`. Prefix protection must catch this and NOT suggest 20.00!
         let mut wallet_trap = setup_in_memory_wallet(alice);
         wallet_trap.add_voucher_instance(
-            "creator-10".to_string(),
-            make_test_voucher("vc", "std-cr", "10.00", Some(&bob_id)),
+            "creator-12".to_string(),
+            make_test_voucher("vc", "std-cr", "12.00", Some(&bob_id)),
             crate::wallet::instance::VoucherStatus::Active,
         );
         wallet_trap.add_voucher_instance(
@@ -2124,28 +2178,32 @@ mod tests {
             high_wot.insert(format!("wot-5-{}", i), 6_000);
         }
 
-        let plan_trap = prepare_transfer_with_wot(
+        let plan_trap = prepare_transfer_with_context(
             &wallet_trap,
+            alice,
             dec!(18.50),
             Some("std-cr"),
+            None,
             &bob_id,
             Some(&high_wot),
         )
         .unwrap();
         assert!(plan_trap.needs_split);
-        assert_eq!(plan_trap.selected[0].local_instance_id, "creator-10");
+        assert_eq!(plan_trap.selected[0].local_instance_id, "creator-12");
         assert!(
             plan_trap
                 .round_up_options
                 .iter()
                 .all(|o| o.amount != dec!(20)),
-            "20.00 must be rejected when Stage 2 would drop creator-10 for 4x5"
+            "20.00 must be rejected when Stage 2 would drop creator-12"
         );
         for opt in &plan_trap.round_up_options {
-            let rt = prepare_transfer_with_wot(
+            let rt = prepare_transfer_with_context(
                 &wallet_trap,
+                alice,
                 opt.amount,
                 Some("std-cr"),
+                None,
                 &bob_id,
                 Some(&high_wot),
             )
@@ -2154,23 +2212,43 @@ mod tests {
             assert!(
                 rt.selected
                     .iter()
-                    .any(|v| v.local_instance_id == "creator-10"),
-                "Any offered round-up option must preserve creator-10"
+                    .any(|v| v.local_instance_id == "creator-12"),
+                "Any offered round-up option must preserve creator-12"
             );
         }
 
-        // Case B: When wot-10 has higher WoT (4000) and 5s have 1500, creator-10 + wot-10 (15000)
-        // beats both creator-10 + 5 + 5 (14000) and 4x5 (6000), so 20.00 IS safely suggested with
-        // voucher_count == 2 and creator-10 preserved!
+        // Case B: With `creator-10` (10.00) + `wot-10` (10.00) + `4x5`, value-weighted scoring
+        // (W8-#13e) gives `creator-10 + wot-10` a strictly higher score than `4x5`, so 20.00 IS
+        // safely suggested with `voucher_count == 2` and `creator-10` preserved!
+        let mut wallet_safe = setup_in_memory_wallet(alice);
+        wallet_safe.add_voucher_instance(
+            "creator-10".to_string(),
+            make_test_voucher("vc", "std-cr", "10.00", Some(&bob_id)),
+            crate::wallet::instance::VoucherStatus::Active,
+        );
+        wallet_safe.add_voucher_instance(
+            "wot-10".to_string(),
+            make_test_voucher("vw10", "std-cr", "10.00", None),
+            crate::wallet::instance::VoucherStatus::Active,
+        );
+        for i in 1..=4 {
+            wallet_safe.add_voucher_instance(
+                format!("wot-5-{}", i),
+                make_test_voucher(&format!("vw5-{}", i), "std-cr", "5.00", None),
+                crate::wallet::instance::VoucherStatus::Active,
+            );
+        }
         let mut safe_wot = HashMap::new();
         safe_wot.insert("wot-10".to_string(), 4_000);
         for i in 1..=4 {
             safe_wot.insert(format!("wot-5-{}", i), 1_500);
         }
-        let plan_safe = prepare_transfer_with_wot(
-            &wallet_trap,
+        let plan_safe = prepare_transfer_with_context(
+            &wallet_safe,
+            alice,
             dec!(18.50),
             Some("std-cr"),
+            None,
             &bob_id,
             Some(&safe_wot),
         )
@@ -2183,10 +2261,12 @@ mod tests {
             .expect("20.00 round-up option must be offered when creator-10 is preserved");
         assert_eq!(opt_20.delta, dec!(1.50));
         assert_eq!(opt_20.voucher_count, 2);
-        let rt_20 = prepare_transfer_with_wot(
-            &wallet_trap,
+        let rt_20 = prepare_transfer_with_context(
+            &wallet_safe,
+            alice,
             dec!(20),
             Some("std-cr"),
+            None,
             &bob_id,
             Some(&safe_wot),
         )
@@ -2303,7 +2383,16 @@ mod tests {
                 crate::wallet::instance::VoucherStatus::Active,
             );
         }
-        let plan = prepare_transfer(&wallet, dec!(4.80), Some("std-cap"), &bob_id).unwrap();
+        let plan = prepare_transfer_with_context(
+            &wallet,
+            alice,
+            dec!(4.80),
+            Some("std-cap"),
+            None,
+            &bob_id,
+            None,
+        )
+        .unwrap();
         assert!(plan.needs_split);
         assert_eq!(
             plan.round_up_options
@@ -2337,9 +2426,16 @@ mod tests {
         wot_sb.insert("v-top".to_string(), 4_000);
         wot_sb.insert("v-edge".to_string(), 2_700);
         wot_sb.insert("v-safe".to_string(), 2_900);
-        let plan_sb =
-            prepare_transfer_with_wot(&w_band, dec!(18.50), Some("std-sb"), &bob_id, Some(&wot_sb))
-                .unwrap();
+        let plan_sb = prepare_transfer_with_context(
+            &w_band,
+            alice,
+            dec!(18.50),
+            Some("std-sb"),
+            None,
+            &bob_id,
+            Some(&wot_sb),
+        )
+        .unwrap();
         assert!(plan_sb.needs_split);
         assert_eq!(
             plan_sb.round_up_options,
@@ -2378,7 +2474,7 @@ mod tests {
                 + if has_fraction { dec!(0.50) } else { Decimal::ZERO };
             proptest::prop_assume!(target <= total_avail);
 
-            let plan = prepare_transfer(&wallet, target, Some("std-prop"), &bob_id).unwrap();
+            let plan = prepare_transfer_with_context(&wallet, alice, target, Some("std-prop"), None, &bob_id, None).unwrap();
             if !plan.needs_split {
                 proptest::prop_assert!(plan.round_up_options.is_empty());
             } else {
@@ -2390,7 +2486,7 @@ mod tests {
                 for opt in &plan.round_up_options {
                     proptest::prop_assert!(opt.amount > target && opt.amount <= upper);
                     proptest::prop_assert_eq!(opt.delta, opt.amount - target);
-                    let rt = prepare_transfer(&wallet, opt.amount, Some("std-prop"), &bob_id).unwrap();
+                    let rt = prepare_transfer_with_context(&wallet, alice, opt.amount, Some("std-prop"), None, &bob_id, None).unwrap();
                     proptest::prop_assert!(!rt.needs_split);
                     proptest::prop_assert_eq!(rt.selected.len(), opt.voucher_count);
                 }
@@ -2425,7 +2521,8 @@ mod tests {
     #[test]
     fn test_stage3_handles_more_than_32_small_vouchers_plus_large_voucher() {
         use crate::test_utils::{ACTORS, setup_in_memory_wallet};
-        let mut wallet = setup_in_memory_wallet(&ACTORS.alice.identity);
+        let alice = &ACTORS.alice.identity;
+        let mut wallet = setup_in_memory_wallet(alice);
         for i in 0..35 {
             wallet.add_voucher_instance(
                 format!("s-{i}"),
@@ -2438,8 +2535,16 @@ mod tests {
             make_test_voucher("bv", "std-c5", "200.00", None),
             crate::wallet::instance::VoucherStatus::Active,
         );
-        let plan =
-            prepare_transfer(&wallet, dec!(100), Some("std-c5"), &ACTORS.bob.user_id).unwrap();
+        let plan = prepare_transfer_with_context(
+            &wallet,
+            alice,
+            dec!(100),
+            Some("std-c5"),
+            None,
+            &ACTORS.bob.user_id,
+            None,
+        )
+        .unwrap();
         assert!(plan.total_selected >= dec!(100));
         assert_plan_covers_target(&plan, dec!(100), None);
     }
@@ -2447,7 +2552,8 @@ mod tests {
     #[test]
     fn test_stage3_handles_more_than_32_small_vouchers_plus_two_non_splittable_large() {
         use crate::test_utils::{ACTORS, setup_in_memory_wallet};
-        let mut wallet = setup_in_memory_wallet(&ACTORS.alice.identity);
+        let alice = &ACTORS.alice.identity;
+        let mut wallet = setup_in_memory_wallet(alice);
         for i in 0..35 {
             wallet.add_voucher_instance(
                 format!("s-{i}"),
@@ -2472,7 +2578,7 @@ mod tests {
         );
         let plan = prepare_transfer_with_rules(
             &wallet,
-            None,
+            alice,
             dec!(100),
             Some("std-c5-ns"),
             None,
@@ -2490,7 +2596,8 @@ mod tests {
     #[test]
     fn test_stage3_min_transfer_amount_avoids_dead_end_prefix_and_finds_valid_combination() {
         use crate::test_utils::{ACTORS, setup_in_memory_wallet};
-        let mut wallet = setup_in_memory_wallet(&ACTORS.alice.identity);
+        let alice = &ACTORS.alice.identity;
+        let mut wallet = setup_in_memory_wallet(alice);
         for i in 0..20 {
             wallet.add_voucher_instance(
                 format!("d-{i}"),
@@ -2525,7 +2632,7 @@ mod tests {
         );
         let plan = prepare_transfer_with_rules(
             &wallet,
-            None,
+            alice,
             dec!(25),
             Some("std-c5-min"),
             None,
@@ -2542,7 +2649,8 @@ mod tests {
     #[test]
     fn test_stage3_outside_trust_band_exact_single_match_when_non_splittable() {
         use crate::test_utils::{ACTORS, setup_in_memory_wallet};
-        let mut wallet = setup_in_memory_wallet(&ACTORS.alice.identity);
+        let alice = &ACTORS.alice.identity;
+        let mut wallet = setup_in_memory_wallet(alice);
         for id in ["hi-a", "hi-b"] {
             wallet.add_voucher_instance(
                 id.into(),
@@ -2569,7 +2677,7 @@ mod tests {
         );
         let plan = prepare_transfer_with_rules(
             &wallet,
-            None,
+            alice,
             dec!(25),
             Some("std-c5-tb"),
             None,
@@ -2588,7 +2696,8 @@ mod tests {
     #[test]
     fn test_stage3_truly_unsolvable_min_transfer_amount_still_returns_insufficient_funds() {
         use crate::test_utils::{ACTORS, setup_in_memory_wallet};
-        let mut wallet = setup_in_memory_wallet(&ACTORS.alice.identity);
+        let alice = &ACTORS.alice.identity;
+        let mut wallet = setup_in_memory_wallet(alice);
         for (id, amt) in [("a", "18.00"), ("b", "18.00"), ("c", "30.00")] {
             wallet.add_voucher_instance(
                 id.into(),
@@ -2607,7 +2716,7 @@ mod tests {
         );
         let err = prepare_transfer_with_rules(
             &wallet,
-            None,
+            alice,
             dec!(25),
             Some("std-c5-neg"),
             None,
@@ -2642,6 +2751,7 @@ mod tests {
             tx.t_time = "2025-01-01T00:00:00Z".to_string();
             v.transactions.push(tx);
         }
+        bind_tx_to_owner(v.transactions.last_mut().unwrap(), bob, &alice.user_id);
         assert_eq!(v.hop_depth(), 255);
         wallet.add_voucher_instance(
             "hop255".into(),
@@ -2650,8 +2760,16 @@ mod tests {
         );
 
         // Non-creator target (charlie) cannot receive a normal transfer at hop 256 -> excluded.
-        let non_creator_err =
-            prepare_transfer(&wallet, dec!(50), Some("std-hop255"), &charlie.user_id).unwrap_err();
+        let non_creator_err = prepare_transfer_with_context(
+            &wallet,
+            bob,
+            dec!(50),
+            Some("std-hop255"),
+            None,
+            &charlie.user_id,
+            None,
+        )
+        .unwrap_err();
         assert!(
             matches!(
                 non_creator_err,
@@ -2662,8 +2780,16 @@ mod tests {
         );
 
         // Creator target (alice) CAN redeem at hop 256 -> selected.
-        let creator_plan = prepare_transfer(&wallet, dec!(50), Some("std-hop255"), &alice.user_id)
-            .expect("hop_depth == 255 voucher MUST remain selectable for creator redeem");
+        let creator_plan = prepare_transfer_with_context(
+            &wallet,
+            bob,
+            dec!(50),
+            Some("std-hop255"),
+            None,
+            &alice.user_id,
+            None,
+        )
+        .expect("hop_depth == 255 voucher MUST remain selectable for creator redeem");
         assert_eq!(creator_plan.selected.len(), 1);
         assert_eq!(creator_plan.selected[0].local_instance_id, "hop255");
     }
@@ -2695,6 +2821,11 @@ mod tests {
             tx.t_time = "2025-01-01T00:00:00Z".to_string();
             non_split_80.transactions.push(tx);
         }
+        bind_tx_to_owner(
+            non_split_80.transactions.last_mut().unwrap(),
+            alice,
+            &ACTORS.charlie.user_id,
+        );
         wallet.add_voucher_instance(
             "nonsplit-80".into(),
             non_split_80,
@@ -2702,7 +2833,16 @@ mod tests {
         );
 
         // Target 100.00: only solvable by picking nonsplit-80 first (full 80) + splitting split-80 for 20.
-        let plan = prepare_transfer(&wallet, dec!(100), Some("std-s35"), &bob.user_id).expect(
+        let plan = prepare_transfer_with_context(
+            &wallet,
+            alice,
+            dec!(100),
+            Some("std-s35"),
+            None,
+            &bob.user_id,
+            None,
+        )
+        .expect(
             "partition_non_splittable_first fallback MUST solve 80(non-split) + 80(split) for 100",
         );
         assert_plan_covers_target(&plan, dec!(100), None);

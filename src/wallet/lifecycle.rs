@@ -4,10 +4,11 @@
 //! (creation, loading, saving) and the creation of new vouchers.
 
 use crate::error::{ValidationError, VoucherCoreError};
-use crate::models::seal::WalletSeal;
 use crate::models::voucher_standard_definition::VoucherStandardDefinition;
 use crate::models::{
-    conflict::{ActiveGossipState, KnownFingerprints, OwnFingerprints, ProofStore},
+    conflict::{
+        KnownFingerprints, OfflineGossipCache, OwnFingerprints, ProofStore, WitnessProofStore,
+    },
     profile::{BundleMetadataStore, UserIdentity, UserProfile, VoucherStore},
     voucher::NewVoucherData,
 };
@@ -119,7 +120,8 @@ impl Wallet {
         let known_fingerprints = KnownFingerprints::default();
         let own_fingerprints = OwnFingerprints::default();
         let proof_store = ProofStore::default();
-        let active_gossip = ActiveGossipState::default();
+        let gossip_cache = OfflineGossipCache::default();
+        let witness_proof_store = WitnessProofStore::default();
 
         let wallet = Wallet {
             profile,
@@ -128,12 +130,14 @@ impl Wallet {
             known_fingerprints,
             own_fingerprints,
             proof_store,
-            active_gossip,
+            gossip_cache,
+            witness_proof_store,
             local_instance_id,
             pending_events: Vec::new(),
             loaded_generation: 0,
             needs_lifecycle_persist: false,
             clock_drift_detected: false,
+            last_seal_timestamp: None,
         };
 
         Ok((wallet, identity))
@@ -159,7 +163,8 @@ impl Wallet {
         let known_fingerprints = storage.load_known_fingerprints(auth)?;
         let own_fingerprints = storage.load_own_fingerprints(auth)?;
         let proof_store = storage.load_proofs(auth)?;
-        let active_gossip = storage.load_active_gossip(auth)?;
+        let gossip_cache = storage.load_gossip_cache(auth)?;
+        let witness_proof_store = storage.load_witness_proofs(auth)?;
         let seal_record = storage.load_seal(auth)?;
 
         // Security check to ensure that the decrypted identity
@@ -177,12 +182,14 @@ impl Wallet {
             known_fingerprints,
             own_fingerprints,
             proof_store,
-            active_gossip,
+            gossip_cache,
+            witness_proof_store,
             local_instance_id,
             pending_events: Vec::new(),
             loaded_generation,
             needs_lifecycle_persist: false,
             clock_drift_detected: false,
+            last_seal_timestamp: None,
         };
 
         // --- EXPIRATION SWEEP ---
@@ -192,24 +199,30 @@ impl Wallet {
         // so unparseable or expired vouchers are consistently marked/handled
         // (fail-closed). Previously `is_expired` treated unparseable as expired
         // while the load sweep left it Active, yielding never-expiring vouchers.
-        let now = chrono::Utc::now();
+        let now = crate::services::utils::now_utc();
         let now_str = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
 
         // Sanity-check system time against existing seal to prevent clock drift from
         // irreversibly invalidating active vouchers or triggering premature cleanup.
-        const MAX_FORWARD_CLOCK_DRIFT_DAYS: i64 = 365 * 5;
         let mut skip_expiration_sweep = false;
         if let Some(record) = &seal_record {
-            if let Ok(seal_dt) =
-                chrono::DateTime::parse_from_rfc3339(&record.seal.payload.timestamp)
-            {
-                let seal_utc = seal_dt.with_timezone(&chrono::Utc);
-                let max_forward_drift = chrono::Duration::days(MAX_FORWARD_CLOCK_DRIFT_DAYS);
-                if now < seal_utc || now > seal_utc + max_forward_drift {
+            match crate::services::utils::parse_rfc3339_utc(&record.seal.payload.timestamp) {
+                Ok(seal_utc) => {
+                    wallet.last_seal_timestamp = Some(seal_utc);
+                    if Self::is_clock_drift_at(now, seal_utc) {
+                        log::warn!(
+                            "System clock drift detected; skipping voucher expiration sweep and cleanup to prevent irreversible invalidation (seal ts: {}, current ts: {})",
+                            record.seal.payload.timestamp,
+                            now_str
+                        );
+                        skip_expiration_sweep = true;
+                        wallet.clock_drift_detected = true;
+                    }
+                }
+                Err(_) => {
                     log::warn!(
-                        "System clock drift detected; skipping voucher expiration sweep and cleanup to prevent irreversible invalidation (seal ts: {}, current ts: {})",
-                        record.seal.payload.timestamp,
-                        now_str
+                        "Unparseable WalletSeal timestamp '{}'; treating as clock drift fail-closed",
+                        record.seal.payload.timestamp
                     );
                     skip_expiration_sweep = true;
                     wallet.clock_drift_detected = true;
@@ -218,58 +231,7 @@ impl Wallet {
         }
 
         if !skip_expiration_sweep {
-            let expired_local_ids: Vec<(
-                String,
-                String,
-                crate::models::wallet_event::EventBffData,
-            )> = {
-                let mut expired = Vec::new();
-                for instance in wallet.voucher_store.vouchers.values() {
-                    if matches!(instance.status, VoucherStatus::Active)
-                        && instance.voucher.is_expired(Some(&now_str))
-                    {
-                        let bff_data = crate::models::wallet_event::EventBffData {
-                            display_currency: crate::wallet::format_bff_name(
-                                instance
-                                    .voucher
-                                    .nominal_value
-                                    .abbreviation
-                                    .as_deref()
-                                    .unwrap_or(&instance.voucher.nominal_value.unit),
-                                instance.voucher.non_redeemable_test_voucher,
-                            ),
-                            amount: wallet
-                                .resolve_last_tx_spendable_amount(
-                                    Some(&identity),
-                                    &instance.voucher,
-                                )
-                                .unwrap_or_else(|| "0".to_string()),
-                            is_test_voucher: instance.voucher.non_redeemable_test_voucher,
-                            counterparty_id: None,
-                            counterparty_name: None,
-                        };
-                        expired.push((
-                            instance.local_instance_id.clone(),
-                            instance.voucher.voucher_id.clone(),
-                            bff_data,
-                        ));
-                    }
-                }
-                expired
-            };
-
-            for (local_id, voucher_id, bff_data) in expired_local_ids {
-                if let Some(instance) = wallet.voucher_store.vouchers.get_mut(&local_id) {
-                    instance.status = VoucherStatus::Expired;
-                    wallet.needs_lifecycle_persist = true;
-                }
-                wallet.emit_event(
-                    crate::models::wallet_event::WalletEventType::VoucherExpired,
-                    &local_id,
-                    &voucher_id,
-                    bff_data,
-                );
-            }
+            wallet.run_expiration_sweep(&identity, now);
         }
         // --- END EXPIRATION SWEEP ---
 
@@ -327,9 +289,6 @@ impl Wallet {
         }
         // --- END PROTOCOL-EPOCH SWEEP ---
 
-        crate::services::conflict_manager::purge_unauthenticated_foreign_fingerprints(
-            &mut wallet.known_fingerprints.foreign_fingerprints,
-        );
         Ok((wallet, identity))
     }
 
@@ -346,8 +305,88 @@ impl Wallet {
         auth: &AuthMethod,
     ) -> Result<(), StorageError> {
         storage.commit_wallet_atomic(self, identity, auth)?;
+        storage.persist_non_sealed_tiers(auth, self)?;
         self.needs_lifecycle_persist = false;
         Ok(())
+    }
+
+    /// Sweeps `Active` <-> `Expired` voucher statuses at `now`, emitting `VoucherExpired` events
+    /// and healing non-terminal `Expired` vouchers whose `valid_until` is still in the future.
+    pub(crate) fn run_expiration_sweep(
+        &mut self,
+        identity: &UserIdentity,
+        now: chrono::DateTime<chrono::Utc>,
+    ) {
+        let now_str = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let expired_local_ids: Vec<(String, String, crate::models::wallet_event::EventBffData)> = {
+            let mut expired = Vec::new();
+            for instance in self.voucher_store.vouchers.values() {
+                if matches!(instance.status, VoucherStatus::Active)
+                    && instance.voucher.is_expired(Some(&now_str))
+                {
+                    let bff_data = crate::models::wallet_event::EventBffData {
+                        display_currency: crate::wallet::format_bff_name(
+                            instance
+                                .voucher
+                                .nominal_value
+                                .abbreviation
+                                .as_deref()
+                                .unwrap_or(&instance.voucher.nominal_value.unit),
+                            instance.voucher.non_redeemable_test_voucher,
+                        ),
+                        amount: self
+                            .resolve_last_tx_spendable_amount(identity, &instance.voucher)
+                            .unwrap_or_else(|| "0".to_string()),
+                        is_test_voucher: instance.voucher.non_redeemable_test_voucher,
+                        counterparty_id: None,
+                        counterparty_name: None,
+                    };
+                    expired.push((
+                        instance.local_instance_id.clone(),
+                        instance.voucher.voucher_id.clone(),
+                        bff_data,
+                    ));
+                }
+            }
+            expired
+        };
+
+        for (local_id, voucher_id, bff_data) in expired_local_ids {
+            if let Some(instance) = self.voucher_store.vouchers.get_mut(&local_id) {
+                instance.status = VoucherStatus::Expired;
+                self.needs_lifecycle_persist = true;
+            }
+            self.emit_event(
+                crate::models::wallet_event::WalletEventType::VoucherExpired,
+                &local_id,
+                &voucher_id,
+                bff_data,
+            );
+        }
+
+        // #4 (Law 4): Self-heal non-terminal `Expired` vouchers if the system clock
+        // returned from an earlier moderate forward jump before actual `valid_until`.
+        let healed_local_ids: Vec<String> = self
+            .voucher_store
+            .vouchers
+            .iter()
+            .filter(|(_, instance)| {
+                matches!(instance.status, VoucherStatus::Expired)
+                    && !instance.voucher.is_expired(Some(&now_str))
+                    && !instance
+                        .voucher
+                        .transactions
+                        .last()
+                        .is_some_and(|tx| matches!(tx.t_type.as_str(), "redeem" | "claim"))
+            })
+            .map(|(local_id, _)| local_id.clone())
+            .collect();
+        for local_id in healed_local_ids {
+            if let Some(instance) = self.voucher_store.vouchers.get_mut(&local_id) {
+                instance.status = VoucherStatus::Active;
+                self.needs_lifecycle_persist = true;
+            }
+        }
     }
 
     /// Resets the password for a wallet in a `Storage` backend.
@@ -436,10 +475,14 @@ impl Wallet {
             .insert(init_t_id.clone(), proof);
 
         if let Some(anchor_id) = new_voucher.layer2_anchor {
+            // #18: Whenever the voucher's AnchorManifest is registered locally, verify its
+            // migration chain and retention coverage immediately upon voucher creation.
+            let resolved_manifest =
+                self.resolve_and_verify_voucher_manifest(&new_voucher, None, false)?;
             let anchor_hex = hex::encode(anchor_id);
             if let (Some(nonce_hex), Some(manifest)) = (
                 self.profile.l2_anchor_nonces.get(&anchor_hex),
-                self.profile.l2_anchor_manifests.get(&anchor_hex),
+                resolved_manifest.as_ref(),
             ) {
                 if let Ok(nonce_bytes) = hex::decode(nonce_hex) {
                     let mig_sk = crate::services::l2_gateway::derive_anchor_mig_signing_key(
@@ -528,40 +571,6 @@ impl Wallet {
         Ok(new_voucher)
     }
 
-    /// Pure in-memory device handover: increments epoch and binds to `self.local_instance_id`.
-    ///
-    /// **Decoupled:** This method mutates only in-memory state and takes no
-    /// `&mut FileStorage`. Persistence (loading the old seal and saving the new
-    /// `LocalSealRecord`) is owned by the caller / `FileStorage`.
-    pub fn force_device_handover(
-        &self,
-        identity: &UserIdentity,
-        old_seal: Option<&crate::models::seal::WalletSeal>,
-    ) -> Result<crate::models::seal::WalletSeal, VoucherCoreError> {
-        let merkle_root =
-            crate::models::seal::calculate_voucher_merkle_root(&self.voucher_store.vouchers);
-        let own_fp_hash = crate::storage::seal_service::SealService::calculate_state_hash(
-            &self.own_fingerprints,
-        )?;
-        let next_epoch = old_seal.map_or(1, |s| (s.payload.epoch as u64) + 1);
-        let next_nonce = 0;
-        let comp_hash =
-            crate::storage::seal_service::SealService::calculate_comprehensive_state_hash(
-                next_epoch,
-                next_nonce,
-                &merkle_root,
-                &own_fp_hash,
-            );
-
-        WalletSeal::recover_epoch(
-            old_seal,
-            &identity.user_id,
-            identity,
-            &comp_hash,
-            &self.local_instance_id,
-        )
-    }
-
     /// Deletes an incomplete voucher from the wallet.
     ///
     /// This operation is only permitted if:
@@ -579,13 +588,19 @@ impl Wallet {
             None => {
                 return Err(VoucherCoreError::Validation(
                     ValidationError::InvalidTransaction(
-                        "Cannot delete active, circulating, or foreign voucher".into(),
+                        "Cannot delete circulating, endorsed, quarantined, or foreign voucher"
+                            .into(),
                     ),
                 ));
             }
         };
 
-        let is_incomplete = matches!(instance.status, VoucherStatus::Incomplete { .. });
+        // #7: Permit creator cleanup for unspent single-`init` vouchers even if already `Active`
+        // (e.g., if an unsolicited signature flipped an unused draft from Incomplete -> Active).
+        let is_deletable_status = matches!(
+            instance.status,
+            VoucherStatus::Incomplete { .. } | VoucherStatus::Active
+        );
         let has_single_init = instance.voucher.transactions.len() == 1
             && instance
                 .voucher
@@ -594,10 +609,10 @@ impl Wallet {
                 .is_some_and(|tx| tx.t_type == "init");
         let is_creator = instance.voucher.creator_profile.id.as_deref() == Some(user_id);
 
-        if !is_incomplete || !has_single_init || !is_creator {
+        if !is_deletable_status || !has_single_init || !is_creator {
             return Err(VoucherCoreError::Validation(
                 ValidationError::InvalidTransaction(
-                    "Cannot delete active, circulating, or foreign voucher".into(),
+                    "Cannot delete circulating, endorsed, quarantined, or foreign voucher".into(),
                 ),
             ));
         }

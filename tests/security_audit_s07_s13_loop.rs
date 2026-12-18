@@ -243,15 +243,14 @@ fn s10_f1_terminal_redeem_and_claim_excluded_from_active_balance() {
         ..Default::default()
     });
 
-    let mut wallet = Wallet::new_from_mnemonic(
+    let (mut wallet, identity) = Wallet::new_from_mnemonic(
         "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
         None,
         human_money_core::MnemonicLanguage::English,
         "inst-1".to_string(),
         false,
     )
-    .unwrap()
-    .0;
+    .unwrap();
 
     wallet.voucher_store.vouchers.insert(
         "redeemed-1".to_string(),
@@ -262,11 +261,11 @@ fn s10_f1_terminal_redeem_and_claim_excluded_from_active_balance() {
         },
     );
 
-    let list = wallet.list_vouchers(None, None, None, None);
+    let list = wallet.list_vouchers(&identity, None, None, None);
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].current_amount, "0");
 
-    let totals = wallet.get_total_balance_by_currency(None);
+    let totals = wallet.get_total_balance_by_currency(&identity);
     assert!(
         totals.is_empty(),
         "terminal redeem must not count toward active balance"
@@ -695,7 +694,6 @@ mod s07_s13_open_points_regressions {
                         NominatedBy::Cosigner(0),
                     ),
                 ],
-                successors: vec![],
                 authority: AnchorAuthority {
                     creator_mig_pub: cmig.verifying_key().to_bytes(),
                     cosigner_mig_pubs: vec![gmig.verifying_key().to_bytes()],
@@ -862,27 +860,30 @@ mod s07_s13_open_points_regressions {
 
         // PoS checkout for terminal `redeem` must accept Archived creator-return cleanly!
         let now = 1_760_000_000_000u64;
-        let ctx = fx
+        let (ctx, reqs) = fx
             .alice
-            .begin_checkout_purchase("p-redeem", &redeem_bytes, now, Some(PW))
+            .prepare_checkout_requests("p-redeem", &redeem_bytes, 0, now, &HashMap::new(), Some(PW))
             .unwrap();
         let trusted: Vec<LockPubKey> = fx
             .keys
             .iter()
             .map(|k| k.verifying_key().to_bytes())
             .collect();
-        let receipts: Vec<LockReceipt> = [0usize, 1]
-            .iter()
-            .map(|&i| {
+        let mut receipts: Vec<LockReceipt> = Vec::new();
+        for entry_hex in &reqs[0].1.entries {
+            let entry =
+                human_money_core::humoco_proto::LockEntry::from_wire_hex(entry_hex).unwrap();
+            let entry_hash = entry.entry_hash().unwrap();
+            for &i in &[0usize, 1] {
                 let sk = &fx.keys[i];
                 let lp = sk.verifying_key().to_bytes();
                 let mut r = LockReceipt {
                     kind: LockReceiptKind::FirstWrite,
                     lock_pub: lp,
                     bucket: derive_bucket(&ctx.anchor_id, &lp),
-                    slot: ctx.target_slot,
-                    child_lock: ctx.target_child_lock,
-                    entry_hash: ctx.target_entry_hash,
+                    slot: entry.slot,
+                    child_lock: entry.child_lock,
+                    entry_hash,
                     retain_until_quarter: ctx.manifest.retain_until_quarter,
                     manifest_revision: ctx.manifest.revision,
                     write_seq: 1,
@@ -891,14 +892,15 @@ mod s07_s13_open_points_regressions {
                     sig: [0; 64],
                 };
                 r.sig = sk.sign(&r.digest()).to_bytes();
-                r
-            })
-            .collect();
+                receipts.push(r);
+            }
+        }
         fx.alice
             .complete_checkout_purchase(
                 "p-redeem",
                 &redeem_bytes,
                 &receipts,
+                &[],
                 &trusted,
                 &[],
                 &[],
@@ -910,8 +912,8 @@ mod s07_s13_open_points_regressions {
 
         // Verify stored as Archived and excluded from active balance
         fx.alice
-            .with_wallet(|w| {
-                assert!(w.get_total_balance_by_currency(None).is_empty());
+            .with_wallet_and_identity(|w, id| {
+                assert!(w.get_total_balance_by_currency(id).is_empty());
                 assert!(w.voucher_store.vouchers.values().any(|i| {
                     i.voucher.voucher_id == fx.voucher_id
                         && matches!(i.status, VoucherStatus::Archived)
@@ -1089,7 +1091,6 @@ mod s07_s13_open_points_regressions {
                         revision: 1,
                         threshold: 1,
                         servers: vec![],
-                        successors: vec![],
                         authority: AnchorAuthority {
                             creator_mig_pub: [0u8; 32],
                             cosigner_mig_pubs: vec![],
@@ -1103,7 +1104,10 @@ mod s07_s13_open_points_regressions {
                     created_at_ms: 100,
                     root_valid_until_ms: 200,
                     collected_receipts: vec![],
+                    mismatched_first_write_receipts: vec![],
                     created_change_local_id: None,
+                    excluded_equivocating_pubs: vec![],
+                    conflict_seen_receipts: vec![],
                     terminal_resolution: Some(IntentTerminalResolution::Conflicted {
                         resolved_at_ms: 10,
                         observed_child: "aa".repeat(32),
@@ -1111,7 +1115,7 @@ mod s07_s13_open_points_regressions {
                 },
             );
         }
-        svc.update_seal_after_state_change(Some(PW)).unwrap();
+        svc.flush_wallet_and_seal_for_test(Some(PW)).unwrap();
 
         let removed = svc.cleanup_terminal_intents(1, 100_000, Some(PW)).unwrap();
         assert_eq!(removed, 0);
@@ -1195,6 +1199,7 @@ mod s07_s13_open_points_regressions {
         let mut def = VoucherStandardDefinition::default();
         def.immutable.identity.uuid = "valid-uuid".into();
         def.immutable.features.amount_decimal_places = 2;
+        def.immutable.features.allowed_t_types = vec!["init".into(), "transfer".into()];
         assert!(def.validate_draft_invariants().is_ok());
         let err_empty_issuer = def.validate_invariants().unwrap_err();
         assert!(

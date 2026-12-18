@@ -420,7 +420,7 @@ fn api_app_service_full_signature_workflow() {
         )
         .unwrap();
     let local_id = service_creator
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap()[0]
         .local_instance_id
         .clone();
@@ -722,7 +722,7 @@ fn test_full_guarantor_workflow_via_app_service() {
         .expect("create_new_voucher should succeed for incomplete vouchers");
 
     let summary = service_creator
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .expect("Failed to get summaries")
         .pop()
         .expect("Wallet should contain one voucher");
@@ -935,7 +935,7 @@ fn api_app_service_symmetric_signature_workflow() {
         )
         .unwrap();
     let local_id = service_creator
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap()[0]
         .local_instance_id
         .clone();
@@ -1157,27 +1157,33 @@ fn test_remove_signature_fails_active_state() {
             .unwrap();
     }
 
-    // Add a third (surplus) signature
+    // Add a third (surplus) signature from a distinct third signer (#15 forbids duplicate signer_id)
+    let surplus_signer = &ACTORS.guarantor1;
+    let surplus_wallet = setup_in_memory_wallet(&surplus_signer.identity);
     let request_bytes = alice_wallet
         .create_signing_request(
             &alice.identity,
             &voucher_id,
-            ContainerConfig::TargetDid(bob.identity.user_id.clone(), PrivacyMode::TrialDecryption),
+            ContainerConfig::TargetDid(
+                surplus_signer.identity.user_id.clone(),
+                PrivacyMode::TrialDecryption,
+            ),
             None,
         )
         .unwrap();
 
-    let voucher_for_signing = debug_open_container(&request_bytes, &bob.identity).unwrap();
+    let voucher_for_signing =
+        debug_open_container(&request_bytes, &surplus_signer.identity).unwrap();
 
     let signature_data_enum = test_utils::create_guarantor_signature_data(
-        &bob.identity,
-        "1",
+        &surplus_signer.identity,
+        "2",
         &voucher_for_signing.voucher_id,
     );
 
-    let response_bytes = bob_wallet
+    let response_bytes = surplus_wallet
         .create_detached_signature_response(
-            &bob.identity,
+            &surplus_signer.identity,
             &voucher_for_signing,
             signature_data_enum,
             None,
@@ -1205,22 +1211,32 @@ fn test_remove_signature_fails_active_state() {
     assert_eq!(instance_before.voucher.signatures.len(), 4);
     let extra_signature_id = instance_before.voucher.signatures[3].signature_id.clone();
 
-    // Remove surplus signature
+    // #7: Removing surplus/unwanted signature from an unspent single-`init` Active voucher succeeds cleanly
     let result = alice_wallet.remove_signature(&alice.identity, &voucher_id, &extra_signature_id);
+    assert!(
+        result.is_ok(),
+        "Creator must be able to remove surplus signature on unspent single-init Active voucher, got: {result:?}"
+    );
 
-    assert!(matches!(
-        result.expect_err("Should fail to remove signature from active voucher"),
-        VoucherCoreError::SignatureRemovalRequiresIncomplete(VoucherStatus::Active)
-    ));
-
-    // Verify that the signature is still present
+    // Verify that the surplus signature was removed; L1 Wallet::remove_signature conservatively
+    // marks Active -> Incomplete (AppService revalidates against standard).
     let instance_after = alice_wallet
         .voucher_store
         .vouchers
         .get(&voucher_id)
         .unwrap();
-    assert_eq!(instance_after.voucher.signatures.len(), 4);
-    assert_eq!(instance_after.status, VoucherStatus::Active);
+    assert_eq!(instance_after.voucher.signatures.len(), 3);
+    assert!(matches!(
+        instance_after.status,
+        VoucherStatus::Incomplete { .. }
+    ));
+    assert!(
+        instance_after
+            .voucher
+            .signatures
+            .iter()
+            .all(|s| s.signature_id != extra_signature_id)
+    );
 }
 
 /// Tests that guarantor signatures cannot be removed once a voucher reaches `Active` status.
@@ -1316,23 +1332,35 @@ fn test_remove_signature_triggers_status_downgrade() {
         .signature_id
         .clone();
 
-    // Remove one of the guarantors -> Should fail because Active
+    // #7: Removing a guarantor signature from an unspent single-`init` Active voucher succeeds cleanly
+    // (AppService::remove_signature also re-evaluates status back to Incomplete when min_sigs drops below threshold).
     let result =
         alice_wallet.remove_signature(&alice.identity, &voucher_id, &guarantor_signature_id);
 
-    assert!(matches!(
-        result.expect_err("Should fail to remove signature from active voucher"),
-        VoucherCoreError::SignatureRemovalRequiresIncomplete(VoucherStatus::Active)
-    ));
+    assert!(
+        result.is_ok(),
+        "Creator must be able to remove signature on unspent single-init Active voucher, got: {result:?}"
+    );
 
-    // Verify that status remained Active and nothing was removed
+    // Verify that the guarantor signature was removed cleanly and status conservatively downgraded to Incomplete (#7 + C4)
     let instance_final = alice_wallet
         .voucher_store
         .vouchers
         .get(&voucher_id)
         .unwrap();
-    assert_eq!(instance_final.status, VoucherStatus::Active);
-    assert_eq!(instance_final.voucher.signatures.len(), 3);
+    assert_eq!(instance_final.voucher.signatures.len(), 2);
+    assert!(
+        matches!(instance_final.status, VoucherStatus::Incomplete { .. }),
+        "Removing guarantor signature via L1 Wallet::remove_signature from Active MUST conservatively downgrade status to Incomplete, got: {:?}",
+        instance_final.status
+    );
+    assert!(
+        instance_final
+            .voucher
+            .signatures
+            .iter()
+            .all(|s| s.signature_id != guarantor_signature_id)
+    );
 }
 
 /// Tests that the creator signature cannot be removed.
@@ -1716,7 +1744,7 @@ fn test_per_voucher_required_signatures_incomplete_to_active_lifecycle() {
         .expect("create_new_voucher must succeed");
 
     let local_id = svc_creator
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap()
         .pop()
         .unwrap()
@@ -1887,8 +1915,9 @@ fn test_evaluate_signature_suitability_uses_caller_signer_details_snapshot() {
         setup_minuto_signing_pair(dir_c.path(), dir_g.path(), "pw");
     let minuto_toml = generate_signed_standard_toml("voucher_standards/minuto_v1/standard.toml");
 
-    // None MUST NOT falsely resolve the gender rule and MUST surface the real CEL
-    // NoSuchKey("details") fatal conflict matching an actual details:None signature.
+    // #16a: Under `has(s.details) &&`, None signer_details MUST NOT raise NoSuchKey("details")
+    // or resolve the gender rule from any hidden wallet profile; instead it yields 0 fatal
+    // conflicts and surfaces the gender gentle hint cleanly.
     let impact_none = svc_guarantor
         .evaluate_signature_suitability(&voucher, "guarantor", &minuto_toml, None)
         .unwrap();
@@ -1897,11 +1926,15 @@ fn test_evaluate_signature_suitability_uses_caller_signer_details_snapshot() {
         "None signer_details must not resolve gender rule from hidden wallet profile: {impact_none:?}"
     );
     assert!(
+        impact_none.fatal_conflicts.is_empty(),
+        "#16a: None signer_details must not cause CEL NoSuchKey(\"details\") crash: {impact_none:?}"
+    );
+    assert!(
         impact_none
-            .fatal_conflicts
+            .gentle_hints
             .iter()
-            .any(|msg| msg.contains("NoSuchKey") && msg.contains("details")),
-        "None signer_details must surface the real CEL NoSuchKey(\"details\") conflict: {impact_none:?}"
+            .any(|h| h.contains("gender")),
+        "#16a: None signer_details should surface gentle hint mentioning gender: {impact_none:?}"
     );
 
     // Explicit snapshot with gender="1" MUST resolve the Minuto male guarantor rule cleanly.

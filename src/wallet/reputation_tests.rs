@@ -6,8 +6,9 @@ mod tests {
     use crate::VoucherStatus;
     use crate::error::{ValidationError, VoucherCoreError};
     use crate::models::conflict::{
-        ActiveGossipState, ConflictRole, DirectEntry, ProofOfDoubleSpend, ProofOrigin,
-        ProofStoreEntry, QuarantineEntry, TransactionFingerprint,
+        ConflictRole, MAX_FOREIGN_GOSSIP_CACHE, MAX_LOCAL_OFFLINE_TIPS, MAX_OUTBOUND_GOSSIP_TOTAL,
+        OfflineGossipCache, ProofOfDoubleSpend, ProofOrigin, ProofStoreEntry,
+        TransactionFingerprint, WitnessProofStore,
     };
     use crate::models::profile::TransactionBundleHeader;
     use crate::models::voucher::{Transaction, Voucher};
@@ -76,6 +77,7 @@ mod tests {
                 } else {
                     Some(crate::models::voucher::TrapData {
                         ds_tag,
+                        commitment_c: bs58::encode([i as u8 + 90; 32]).into_string(),
                         ..Default::default()
                     })
                 },
@@ -135,7 +137,7 @@ mod tests {
         );
 
         proof.reporter_id = "malicious_reporter".to_string();
-        wallet.import_proof(proof).unwrap();
+        wallet.import_proof(proof, &identity.identity).unwrap();
 
         let entry = wallet.proof_store.proofs.get(&proof_id).unwrap();
         assert!(entry.local_override);
@@ -246,7 +248,9 @@ mod tests {
         };
 
         let proof_a = mk_proof([1u8; 32], 0x10);
-        wallet.import_proof(proof_a.clone()).unwrap();
+        wallet
+            .import_proof(proof_a.clone(), &identity.identity)
+            .unwrap();
         wallet
             .set_conflict_local_override(
                 &wallet.list_conflicts()[0].proof_id.clone(),
@@ -257,7 +261,7 @@ mod tests {
 
         let proof_b = mk_proof([2u8; 32], 0x20);
         assert_ne!(proof_b.proof_id, proof_a.proof_id);
-        wallet.import_proof(proof_b).unwrap();
+        wallet.import_proof(proof_b, &identity.identity).unwrap();
 
         use crate::models::conflict::TrustStatus;
         let status = wallet.check_reputation(&offender);
@@ -410,68 +414,69 @@ mod tests {
     //==============================================================================
 
     #[test]
-    fn test_quarantine_egress_proportional_to_vouchers() {
+    fn test_ein_topf_egress_caps_at_8_traces_and_1_proven_pair_and_zero_when_empty() {
         let identity = &ACTORS.alice;
         let mut wallet = setup_in_memory_wallet(identity);
-
-        // Fill quarantine direct queue with 20 entries
-        for i in 0..20 {
-            let fp1 = make_signed_fingerprint(&format!("ds_q_{}", i), &format!("t1_{}", i), 0);
-            let fp2 = make_signed_fingerprint(&format!("ds_q_{}", i), &format!("t2_{}", i), 0);
-            wallet
-                .active_gossip
-                .quarantine_direct_queue
-                .push(QuarantineEntry {
-                    pair: [fp1, fp2],
-                    sent_to: Vec::new(),
-                });
-        }
-
-        // Case A: 1 voucher in bundle -> max 3 quarantine pairs
         let v1 = create_dummy_voucher_with_txs(2);
-        let (_, q_pairs_1) = wallet
+
+        // Empty gossip cache -> 0 bytes / 0 traces / 0 pairs
+        let (empty_fps, empty_pairs) = wallet
             .select_fingerprints_for_bundle("bob", std::slice::from_ref(&v1))
             .unwrap();
-        assert_eq!(
-            q_pairs_1.len(),
-            3,
-            "1 voucher must yield exactly 3 quarantine pairs (V * 3)"
-        );
+        assert!(empty_fps.is_empty());
+        assert!(empty_pairs.is_empty());
 
-        // Reset wallet quarantine queue with fresh entries
-        wallet.active_gossip.quarantine_direct_queue.clear();
-        for i in 0..20 {
-            let fp1 = make_signed_fingerprint(&format!("ds_q2_{}", i), &format!("t1_{}", i), 0);
-            let fp2 = make_signed_fingerprint(&format!("ds_q2_{}", i), &format!("t2_{}", i), 0);
-            wallet
-                .active_gossip
-                .quarantine_direct_queue
-                .push(QuarantineEntry {
-                    pair: [fp1, fp2],
-                    sent_to: Vec::new(),
-                });
+        // Seed 20 proven Live pairs, 10 local tips, and 80 foreign traces
+        for i in 0..20u64 {
+            let pair = crate::test_utils::make_conflicting_fingerprint_pair(
+                &ACTORS.bob.signing_key,
+                100 + i,
+                1,
+                2,
+            );
+            wallet.gossip_cache.push_proven_live_pair(pair);
+        }
+        for i in 0..10 {
+            wallet.gossip_cache.push_local_tip(make_signed_fingerprint(
+                &format!("ds_lt_{i}"),
+                &format!("lt_{i}"),
+                0,
+            ));
+        }
+        for i in 0..80 {
+            let fp = make_signed_fingerprint(&format!("ds_fg_{i}"), &format!("fg_{i}"), 0);
+            assert_eq!(
+                crate::services::conflict_manager::insert_foreign_gossip_trace(
+                    &mut wallet.gossip_cache,
+                    fp,
+                ),
+                crate::services::conflict_manager::ForeignGossipOutcome::Inserted
+            );
         }
 
-        // Case B: 5 vouchers in bundle -> max 15 quarantine pairs
+        // Regardless of 1 or 5 vouchers in bundle: hard cap <= 8 traces and <= 1 proven pair
+        let (fps_1, pairs_1) = wallet
+            .select_fingerprints_for_bundle("bob", std::slice::from_ref(&v1))
+            .unwrap();
+        assert_eq!(fps_1.len(), MAX_OUTBOUND_GOSSIP_TOTAL);
+        assert_eq!(pairs_1.len(), 1);
+
         let vouchers_5: Vec<Voucher> = (0..5)
             .map(|i| {
                 let mut v = create_dummy_voucher_with_txs(2);
-                v.voucher_id = format!("v_5_{}", i);
+                v.voucher_id = format!("v_5_{i}");
                 v
             })
             .collect();
-        let (_, q_pairs_5) = wallet
+        let (fps_5, pairs_5) = wallet
             .select_fingerprints_for_bundle("bob", &vouchers_5)
             .unwrap();
-        assert_eq!(
-            q_pairs_5.len(),
-            15,
-            "5 vouchers must yield exactly 15 quarantine pairs (5 * 3)"
-        );
+        assert_eq!(fps_5.len(), MAX_OUTBOUND_GOSSIP_TOTAL);
+        assert_eq!(pairs_5.len(), 1);
     }
 
     #[test]
-    fn test_quarantine_ingress_hard_rejection_proportional_excess() {
+    fn test_quarantine_ingress_hard_rejection_above_bundle_cap() {
         let identity = &ACTORS.alice;
         let mut wallet = setup_in_memory_wallet(identity);
         let header = TransactionBundleHeader {
@@ -479,29 +484,39 @@ mod tests {
             ..Default::default()
         };
 
-        // Bundle with 1 voucher and 4 quarantine pairs (> 1 * 3)
         let v1 = create_dummy_voucher_with_txs(2);
-        let q_pairs: Vec<[TransactionFingerprint; 2]> = (0..4)
+        // Bundle with 2 quarantine pairs (> hard per-bundle cap of 1)
+        let q_pairs: Vec<[TransactionFingerprint; 2]> = (0..2)
             .map(|i| {
-                let fp1 =
-                    make_signed_fingerprint(&format!("ds_spam_{}", i), &format!("t1_{}", i), 0);
-                let fp2 =
-                    make_signed_fingerprint(&format!("ds_spam_{}", i), &format!("t2_{}", i), 0);
+                let fp1 = make_signed_fingerprint(&format!("ds_spam_{i}"), &format!("t1_{i}"), 0);
+                let fp2 = make_signed_fingerprint(&format!("ds_spam_{i}"), &format!("t2_{i}"), 0);
                 [fp1, fp2]
             })
             .collect();
 
         let Err(VoucherCoreError::Validation(ValidationError::SecurityViolation(msg))) =
-            wallet.process_received_fingerprints(&header, &[v1], &[], &q_pairs)
+            wallet.process_received_fingerprints(&header, std::slice::from_ref(&v1), &[], &q_pairs)
         else {
-            panic!("Must reject bundle with excessive quarantine pairs with SecurityViolation");
+            panic!("Must reject bundle with >1 quarantine pairs with SecurityViolation");
         };
-        assert!(msg.contains("quarantine pairs (4)"));
-        assert!(msg.contains("3 pairs per voucher (3)"));
+        assert!(msg.contains("quarantine pairs (2)"));
+        assert!(msg.contains("maximum allowed per bundle (1)"));
+
+        // Bundle with 9 forwarded fingerprints (> hard per-bundle cap of 8)
+        let fps_9: Vec<TransactionFingerprint> = (0..9)
+            .map(|i| make_signed_fingerprint(&format!("ds_fp9_{i}"), &format!("tx_fp9_{i}"), 0))
+            .collect();
+        let Err(VoucherCoreError::Validation(ValidationError::SecurityViolation(msg_fp))) =
+            wallet.process_received_fingerprints(&header, &[v1], &fps_9, &[])
+        else {
+            panic!("Must reject bundle with >8 forwarded fingerprints with SecurityViolation");
+        };
+        assert!(msg_fp.contains("forwarded fingerprints (9)"));
+        assert!(msg_fp.contains("maximum allowed per bundle (8)"));
     }
 
     #[test]
-    fn test_bundle_own_fingerprints_bypass_lottery_and_preserved_for_subsequent_transfers() {
+    fn test_bundle_own_fingerprints_excluded_from_outbound_mix_and_preserved_in_cache() {
         let identity = &ACTORS.alice;
         let mut wallet = setup_in_memory_wallet(identity);
 
@@ -512,46 +527,39 @@ mod tests {
             .map(|t| t.ds_tag.clone())
             .unwrap();
 
-        // Put a fingerprint sharing bundle's ds_tag into fresh_gossip_pool
         let fp_bundle = make_signed_fingerprint(&bundle_tag, "tx_own_pool", 0);
-        wallet
-            .active_gossip
-            .fresh_gossip_pool
-            .push_back(fp_bundle.clone());
+        wallet.gossip_cache.foreign_traces.push(fp_bundle);
 
-        // Put another foreign fingerprint into pool
         let fp_foreign = make_signed_fingerprint("foreign_ds_tag", "tx_foreign_pool", 0);
-        wallet
-            .active_gossip
-            .fresh_gossip_pool
-            .push_back(fp_foreign.clone());
+        let expected_foreign_tag = fp_foreign.ds_tag.clone();
+        wallet.gossip_cache.foreign_traces.push(fp_foreign);
 
-        // Run selection for v1
         let (selected, _) = wallet.select_fingerprints_for_bundle("bob", &[v1]).unwrap();
 
-        // fp_bundle must not be in selected gossip
         assert!(
             !selected.iter().any(|f| f.ds_tag == bundle_tag),
-            "Bundle-own fingerprint must not be selected"
+            "Bundle-own fingerprint must not be selected into outbound gossip"
         );
-
-        // fp_bundle must be PRESERVED in fresh_gossip_pool for subsequent transfers
+        assert!(
+            selected.iter().any(|f| f.ds_tag == expected_foreign_tag),
+            "Unrelated foreign trace must be selected"
+        );
         assert!(
             wallet
-                .active_gossip
-                .fresh_gossip_pool
+                .gossip_cache
+                .foreign_traces
                 .iter()
                 .any(|f| f.ds_tag == bundle_tag),
-            "Bundle-own fingerprint must remain preserved in pool"
+            "Bundle-own fingerprint must remain preserved in gossip cache for future transfers"
         );
     }
 
     //==============================================================================
-    // Testsuite 2: Ingress-Reinheit, FIFO-Drain & Fließgleichgewicht
+    // Testsuite 2: Ein-Topf Ingress Purity & Local Tips
     //==============================================================================
 
     #[test]
-    fn test_ingress_only_tip_to_direct_queue_predecessors_to_archive() {
+    fn test_ingress_offline_voucher_non_init_hops_enter_local_tips_and_all_enter_local_history() {
         let identity = &ACTORS.alice;
         let mut wallet = setup_in_memory_wallet(identity);
         let header = TransactionBundleHeader {
@@ -559,82 +567,77 @@ mod tests {
             ..Default::default()
         };
 
-        // Construct voucher with 5 transactions (init + 3 predecessors + tip)
         let voucher = create_dummy_voucher_with_txs(5);
         let init_t_id = voucher.transactions[0].t_id.clone();
-        let tip_t_id = voucher.transactions[4].t_id.clone();
 
         wallet
             .process_received_fingerprints(&header, std::slice::from_ref(&voucher), &[], &[])
             .unwrap();
 
-        // Baustein A: tip (Tx_5) first in direct_queue + 3 unseen non-init predecessors (K <= 8), no init
-        assert_eq!(wallet.active_gossip.direct_queue.len(), 4);
-        assert_eq!(
-            wallet.active_gossip.direct_queue[0].fingerprint.t_id,
-            tip_t_id
-        );
+        assert_eq!(wallet.gossip_cache.local_tips.len(), 4);
         assert!(
             wallet
-                .active_gossip
-                .direct_queue
+                .gossip_cache
+                .local_tips
                 .iter()
-                .all(|e| e.fingerprint.t_id != init_t_id),
-            "Genesis init transaction must never enter direct_queue"
+                .all(|fp| fp.t_id != init_t_id),
+            "Genesis init transaction must never enter local_tips"
         );
-        for pred in &voucher.transactions[1..4] {
+        for tx in &voucher.transactions[1..] {
             assert!(
                 wallet
-                    .active_gossip
-                    .direct_queue
+                    .gossip_cache
+                    .local_tips
                     .iter()
-                    .any(|e| e.fingerprint.t_id == pred.t_id),
-                "Unseen predecessor {} must be enqueued via Baustein A",
-                pred.t_id
+                    .any(|fp| fp.t_id == tx.t_id),
+                "Offline spend hop {} must enter local_tips",
+                tx.t_id
             );
         }
+        assert!(wallet.gossip_cache.foreign_traces.is_empty());
 
-        // fresh_gossip_pool must remain empty (no pollution)
-        assert!(wallet.active_gossip.fresh_gossip_pool.is_empty());
-
-        // Passive archive (local_history) must contain all transactions
         let total_archived: usize = wallet
             .known_fingerprints
             .local_history
             .values()
-            .map(|v| v.len())
+            .map(Vec::len)
             .sum();
         assert_eq!(total_archived, 5);
     }
 
     #[test]
-    fn test_fifo_drain_preserves_untested_gossips() {
+    fn test_ein_topf_selection_non_destructive_and_bounded_at_8() {
         let identity = &ACTORS.alice;
         let mut wallet = setup_in_memory_wallet(identity);
 
-        // Fill fresh_gossip_pool with 30 fingerprints
         for i in 0..30 {
-            let fp = make_signed_fingerprint(&format!("foreign_{}", i), &format!("tx_{}", i), 0);
-            wallet.active_gossip.fresh_gossip_pool.push_back(fp);
+            let fp = make_signed_fingerprint(&format!("foreign_{i}"), &format!("tx_{i}"), 0);
+            assert_eq!(
+                crate::services::conflict_manager::insert_foreign_gossip_trace(
+                    &mut wallet.gossip_cache,
+                    fp,
+                ),
+                crate::services::conflict_manager::ForeignGossipOutcome::Inserted
+            );
         }
 
         let v1 = create_dummy_voucher_with_txs(2);
-        // Budget M = 1 * 10 = 10 fingerprints
         let (selected, _) = wallet.select_fingerprints_for_bundle("bob", &[v1]).unwrap();
 
-        assert!(
-            selected.len() <= 10,
-            "Selected fingerprints must not exceed proportional budget of 10"
+        assert_eq!(
+            selected.len(),
+            MAX_OUTBOUND_GOSSIP_TOTAL,
+            "Selected traces must respect Ein-Topf cap of 8"
         );
-        // Untested entries remain in pool
-        assert!(
-            !wallet.active_gossip.fresh_gossip_pool.is_empty(),
-            "Untested entries must remain in fresh_gossip_pool"
+        assert_eq!(
+            wallet.gossip_cache.foreign_traces.len(),
+            30,
+            "Selection must not destructively drain gossip_cache.foreign_traces"
         );
     }
 
     #[test]
-    fn test_redemption_transaction_enqueued_in_direct_queue() {
+    fn test_redemption_transaction_enqueued_in_local_tips_for_offline_voucher() {
         let identity = &ACTORS.alice;
         let mut wallet = setup_in_memory_wallet(identity);
         let header = TransactionBundleHeader {
@@ -650,85 +653,56 @@ mod tests {
             .process_received_fingerprints(&header, &[voucher], &[], &[])
             .unwrap();
 
-        // Baustein A enqueues the redeem tip plus the 1 unseen non-init predecessor.
-        assert_eq!(wallet.active_gossip.direct_queue.len(), 2);
-        assert_eq!(
-            wallet.active_gossip.direct_queue[0].fingerprint.t_id,
-            redeem_t_id
+        assert_eq!(wallet.gossip_cache.local_tips.len(), 2);
+        assert!(
+            wallet
+                .gossip_cache
+                .local_tips
+                .iter()
+                .any(|fp| fp.t_id == redeem_t_id)
         );
     }
 
     //==============================================================================
-    // Testsuite 3: Unique Recipient & Persistenz
+    // Testsuite 3: Local Tip Cap & Cache / Witness Persistence
     //==============================================================================
 
     #[test]
-    fn test_direct_queue_distinct_recipient_filter() {
+    fn test_local_tips_capped_at_20_and_test_traces_ignored() {
         let identity = &ACTORS.alice;
         let mut wallet = setup_in_memory_wallet(identity);
 
-        let fp = make_signed_fingerprint("tip_ds_tag", "tip_tx_id", 0);
-        let tip_tid = fp.t_id.clone();
-        wallet.active_gossip.direct_queue.push_back(DirectEntry {
-            fingerprint: fp.clone(),
-            sent_to: Vec::new(),
-        });
+        for i in 0..30 {
+            wallet.gossip_cache.push_local_tip(make_signed_fingerprint(
+                &format!("lt_ds_{i}"),
+                &format!("lt_tx_{i}"),
+                0,
+            ));
+        }
+        assert_eq!(wallet.gossip_cache.local_tips.len(), MAX_LOCAL_OFFLINE_TIPS);
 
-        let v1 = create_dummy_voucher_with_txs(2);
-
-        // 1st payment to Bob: direct tip is selected
-        let (sel1, _) = wallet
-            .select_fingerprints_for_bundle("bob", std::slice::from_ref(&v1))
-            .unwrap();
+        let mut test_fp = make_signed_fingerprint("lt_test_ds", "lt_test_tx", 0);
+        test_fp.non_redeemable_test_voucher = true;
+        wallet.gossip_cache.push_local_tip(test_fp);
         assert!(
-            sel1.iter().any(|f| f.t_id == tip_tid),
-            "Tip must be sent to Bob on first transfer"
-        );
-
-        // 2nd payment to Bob: direct tip is NOT selected (already known by Bob)
-        let (sel2, _) = wallet
-            .select_fingerprints_for_bundle("bob", std::slice::from_ref(&v1))
-            .unwrap();
-        assert!(
-            !sel2.iter().any(|f| f.t_id == tip_tid),
-            "Tip must NOT be sent to Bob again"
-        );
-
-        // 1st payment to Charlie: direct tip IS selected
-        let (sel3, _) = wallet
-            .select_fingerprints_for_bundle("charlie", std::slice::from_ref(&v1))
-            .unwrap();
-        assert!(
-            sel3.iter().any(|f| f.t_id == tip_tid),
-            "Tip must be sent to Charlie on first transfer"
-        );
-
-        // 1st payment to Dave: direct tip IS selected (3rd distinct recipient)
-        let (sel4, _) = wallet
-            .select_fingerprints_for_bundle("dave", std::slice::from_ref(&v1))
-            .unwrap();
-        assert!(
-            sel4.iter().any(|f| f.t_id == tip_tid),
-            "Tip must be sent to Dave on first transfer"
-        );
-
-        // After reaching 3 distinct recipients (Bob, Charlie, Dave), entry must be evicted from direct_queue
-        assert!(
-            wallet.active_gossip.direct_queue.is_empty(),
-            "Direct tip must be evicted after 3 distinct recipients"
+            wallet
+                .gossip_cache
+                .local_tips
+                .iter()
+                .all(|fp| !fp.non_redeemable_test_voucher),
+            "Test traces must never enter local_tips"
         );
     }
 
     #[test]
-    fn test_active_gossip_state_persistence_roundtrip() {
+    fn test_gossip_cache_and_witness_store_persistence_roundtrip() {
         let dir = tempdir().unwrap();
         let user_id = ACTORS.alice.identity.user_id.clone();
         let mut storage = FileStorage::new(dir.path());
         let auth = AuthMethod::Password("test_pw_123");
 
-        // Initialize wallet storage first
         let profile = crate::models::profile::UserProfile {
-            user_id: user_id.clone(),
+            user_id,
             ..Default::default()
         };
         let voucher_store = crate::models::profile::VoucherStore::default();
@@ -736,27 +710,38 @@ mod tests {
             .save_wallet(&profile, &voucher_store, &ACTORS.alice, &auth)
             .unwrap();
 
-        let mut gossip = ActiveGossipState::default();
+        let mut gossip = OfflineGossipCache::default();
         let fp1 = make_signed_fingerprint("tag_1", "tx_1", 0);
         let fp2 = make_signed_fingerprint("tag_2", "tx_2", 0);
-        gossip.direct_queue.push_back(DirectEntry {
-            fingerprint: fp1.clone(),
-            sent_to: vec![[1, 2, 3, 4]],
-        });
-        gossip.fresh_gossip_pool.push_back(fp2.clone());
+        gossip.push_local_tip(fp1.clone());
+        assert_eq!(
+            crate::services::conflict_manager::insert_foreign_gossip_trace(
+                &mut gossip,
+                fp2.clone()
+            ),
+            crate::services::conflict_manager::ForeignGossipOutcome::Inserted
+        );
 
-        storage.save_active_gossip(&auth, &gossip).unwrap();
-        let loaded = storage.load_active_gossip(&auth).unwrap();
+        storage.save_gossip_cache(&auth, &gossip).unwrap();
+        let loaded = storage.load_gossip_cache(&auth).unwrap();
 
-        assert_eq!(loaded.direct_queue.len(), 1);
-        assert_eq!(loaded.direct_queue[0].fingerprint.t_id, fp1.t_id);
-        assert_eq!(loaded.direct_queue[0].sent_to, vec![[1, 2, 3, 4]]);
-        assert_eq!(loaded.fresh_gossip_pool.len(), 1);
-        assert_eq!(loaded.fresh_gossip_pool[0].t_id, fp2.t_id);
+        assert_eq!(loaded.local_tips.len(), 1);
+        assert_eq!(loaded.local_tips[0].t_id, fp1.t_id);
+        assert_eq!(loaded.foreign_traces.len(), 1);
+        assert_eq!(loaded.foreign_traces[0].t_id, fp2.t_id);
+
+        let mut witnesses = WitnessProofStore::default();
+        let wp = create_signed_proof(&ACTORS.bob.user_id);
+        let wp_id = wp.proof_id.clone();
+        assert!(witnesses.insert_live_witness(wp));
+        storage.save_witness_proofs(&auth, &witnesses).unwrap();
+        let loaded_w = storage.load_witness_proofs(&auth).unwrap();
+        assert_eq!(loaded_w.entries.len(), 1);
+        assert_eq!(loaded_w.entries[0].proof_id, wp_id);
     }
 
     #[test]
-    fn test_bundle_scaling_32_vouchers_with_320_fingerprints() {
+    fn test_bundle_scaling_32_vouchers_with_ein_topf_8_fps_and_1_pair_hard_cap() {
         use crate::services::bundle_processor::{
             create_and_encrypt_bundle, open_and_verify_bundle,
         };
@@ -764,65 +749,46 @@ mod tests {
         let alice = &ACTORS.alice.identity;
         let bob = &ACTORS.bob.identity;
 
-        // Create 32 dummy vouchers
         let vouchers_32: Vec<Voucher> = (0..32)
             .map(|i| {
                 let mut v = create_dummy_voucher_with_txs(2);
-                v.voucher_id = format!("voucher_{}", i);
+                v.voucher_id = format!("voucher_{i}");
                 v
             })
             .collect();
 
-        // 320 fingerprints (32 vouchers * 10 max per voucher)
-        let fps_320: Vec<TransactionFingerprint> = (0..320)
-            .map(|i| {
-                make_signed_fingerprint(&format!("ds_scale_{}", i), &format!("tx_scale_{}", i), 0)
-            })
+        let fps_8: Vec<TransactionFingerprint> = (0..8)
+            .map(|i| make_signed_fingerprint(&format!("ds_scale_{i}"), &format!("tx_scale_{i}"), 0))
             .collect();
+        let q_pair_1 = vec![[
+            make_signed_fingerprint("ds_qscale_0", "tx_q1_0", 0),
+            make_signed_fingerprint("ds_qscale_0", "tx_q2_0", 0),
+        ]];
 
-        // 96 quarantine pairs (32 vouchers * 3 max per voucher)
-        let q_pairs_96: Vec<[TransactionFingerprint; 2]> = (0..96)
-            .map(|i| {
-                let f1 = make_signed_fingerprint(
-                    &format!("ds_qscale_{}", i),
-                    &format!("tx_q1_{}", i),
-                    0,
-                );
-                let f2 = make_signed_fingerprint(
-                    &format!("ds_qscale_{}", i),
-                    &format!("tx_q2_{}", i),
-                    0,
-                );
-                [f1, f2]
-            })
-            .collect();
-
-        // 1. Bundle creation with 32 vouchers, 320 fps and 96 q-pairs MUST succeed
         let (bundle_bytes, bundle) = create_and_encrypt_bundle(
             alice,
             vouchers_32.clone(),
             &bob.user_id,
             None,
-            fps_320.clone(),
-            q_pairs_96.clone(),
+            fps_8.clone(),
+            q_pair_1.clone(),
             None,
         )
-        .expect("Bundle creation with 32 vouchers and 320 fingerprints must succeed");
+        .expect("Bundle creation with 32 vouchers, 8 traces, and 1 pair must succeed");
 
         assert_eq!(bundle.vouchers.len(), 32);
-        assert_eq!(bundle.forwarded_fingerprints.len(), 320);
-        assert_eq!(bundle.quarantine_pairs.len(), 96);
+        assert_eq!(bundle.forwarded_fingerprints.len(), 8);
+        assert_eq!(bundle.quarantine_pairs.len(), 1);
 
-        // 2. Open and verify on recipient side MUST succeed
         let received_bundle = open_and_verify_bundle(bob, &bundle_bytes)
-            .expect("Bundle opening with 32 vouchers and 320 fingerprints must succeed");
+            .expect("Bundle opening with 32 vouchers, 8 traces, and 1 pair must succeed");
         assert_eq!(received_bundle.vouchers.len(), 32);
-        assert_eq!(received_bundle.forwarded_fingerprints.len(), 320);
-        assert_eq!(received_bundle.quarantine_pairs.len(), 96);
+        assert_eq!(received_bundle.forwarded_fingerprints.len(), 8);
+        assert_eq!(received_bundle.quarantine_pairs.len(), 1);
 
-        // 3. Exceeding 320 fingerprints (e.g. 321) MUST be rejected
-        let mut fps_321 = fps_320.clone();
-        fps_321.push(make_signed_fingerprint(
+        // Exceeding 8 forwarded fingerprints (e.g. 9) MUST be rejected regardless of voucher count
+        let mut fps_9 = fps_8;
+        fps_9.push(make_signed_fingerprint(
             "ds_scale_extra",
             "tx_scale_extra",
             0,
@@ -830,24 +796,24 @@ mod tests {
         let Err(VoucherCoreError::Validation(ValidationError::InvalidTransaction(msg))) =
             create_and_encrypt_bundle(
                 alice,
-                vouchers_32.clone(),
+                vouchers_32,
                 &bob.user_id,
                 None,
-                fps_321,
-                q_pairs_96,
+                fps_9,
+                q_pair_1,
                 None,
             )
         else {
-            panic!("Bundle with 321 fingerprints for 32 vouchers must fail InvalidTransaction");
+            panic!("Bundle with 9 fingerprints must fail InvalidTransaction");
         };
         assert!(
-            msg.contains("321 exceeds maximum allowed (10 per voucher: 320)"),
+            msg.contains("9 exceeds maximum allowed (8)"),
             "unexpected error message: {msg}"
         );
     }
 
     #[test]
-    fn test_active_gossip_queue_capacity_bounds() {
+    fn test_gossip_cache_foreign_traces_capped_at_2000_via_random_eviction() {
         let identity = &ACTORS.alice;
         let mut wallet = setup_in_memory_wallet(identity);
         let header = TransactionBundleHeader {
@@ -855,75 +821,54 @@ mod tests {
             ..Default::default()
         };
 
-        // Send 3500 foreign gossip fingerprints accompanied by 350 carrier vouchers (cap 3000 in pool)
-        let carrier_vouchers = vec![Voucher::default(); 350];
-        let fps_3500: Vec<TransactionFingerprint> = (0..3500)
-            .map(|i| {
-                make_signed_fingerprint(&format!("ds_bound_{}", i), &format!("tx_bound_{}", i), 0)
-            })
-            .collect();
-
-        wallet
-            .process_received_fingerprints(&header, &carrier_vouchers, &fps_3500, &[])
-            .unwrap();
+        // Feed 2,200 distinct foreign Live traces in batches of 8
+        for batch in 0..275 {
+            let fps: Vec<TransactionFingerprint> = (0..8)
+                .map(|j| {
+                    let idx = batch * 8 + j;
+                    make_signed_fingerprint(
+                        &format!("ds_bound_{idx}"),
+                        &format!("tx_bound_{idx}"),
+                        0,
+                    )
+                })
+                .collect();
+            wallet
+                .process_received_fingerprints(&header, &[Voucher::default()], &fps, &[])
+                .unwrap();
+        }
 
         assert_eq!(
-            wallet.active_gossip.fresh_gossip_pool.len(),
-            3000,
-            "Fresh gossip pool must be capped at 3000 entries (FIFO bounded)"
+            wallet.gossip_cache.foreign_traces.len(),
+            MAX_FOREIGN_GOSSIP_CACHE,
+            "Disposable gossip_cache.foreign_traces must stay capped at 2,000 entries"
         );
     }
 
     #[test]
-    fn test_storage_cleanup_phase_2_chronological_retention() {
+    fn test_storage_cleanup_prunes_only_expired_gossip_cache_entries() {
         let identity = &ACTORS.alice;
         let mut wallet = setup_in_memory_wallet(identity);
 
-        // Add 12 fingerprints in foreign_fingerprints with distinct deletable_at dates:
-        // 2030, 2031, ..., 2041.
         for i in 0..12 {
-            let year = 2030 + i;
-            let tag = format!("ds_tag_{:02}", i);
-            let mut fp = make_signed_fingerprint(&tag, &format!("tx_id_{:02}", i), 0);
-            fp.deletable_at = format!("{}-06-01T00:00:00Z", year);
-            wallet
-                .known_fingerprints
-                .foreign_fingerprints
-                .insert(tag, vec![fp]);
+            let year = if i < 2 { 2020 + i } else { 2030 + i };
+            let tag = format!("ds_tag_{i:02}");
+            let mut fp = make_signed_fingerprint(&tag, &format!("tx_id_{i:02}"), 0);
+            fp.deletable_at = format!("{year}-06-01T00:00:00Z");
+            wallet.gossip_cache.foreign_traces.push(fp);
         }
 
-        assert_eq!(wallet.known_fingerprints.foreign_fingerprints.len(), 12);
-
-        // Run cleanup with max_limit = 10 (target removal = ceil(12 * 0.15) = 2 entries)
-        let report = wallet.run_storage_cleanup(Some(10), 50).unwrap();
-        assert_eq!(report.limit_based_fingerprints_removed, 2);
-        assert_eq!(wallet.known_fingerprints.foreign_fingerprints.len(), 10);
-
-        // The oldest 2 entries (2030 and 2031: ds_tag_00 and ds_tag_01) MUST have been removed
-        assert!(
-            !wallet
-                .known_fingerprints
-                .foreign_fingerprints
-                .contains_key("ds_tag_00")
-        );
-        assert!(
-            !wallet
-                .known_fingerprints
-                .foreign_fingerprints
-                .contains_key("ds_tag_01")
-        );
-        // Later entries (2032..2041) MUST still be present
+        assert_eq!(wallet.gossip_cache.foreign_traces.len(), 12);
+        let report = wallet.run_storage_cleanup(Some(5), 50).unwrap();
+        assert_eq!(report.expired_fingerprints_removed, 2);
+        assert_eq!(report.limit_based_fingerprints_removed, 0);
+        assert_eq!(wallet.gossip_cache.foreign_traces.len(), 10);
         assert!(
             wallet
-                .known_fingerprints
-                .foreign_fingerprints
-                .contains_key("ds_tag_02")
-        );
-        assert!(
-            wallet
-                .known_fingerprints
-                .foreign_fingerprints
-                .contains_key("ds_tag_11")
+                .gossip_cache
+                .foreign_traces
+                .iter()
+                .all(|fp| fp.ds_tag != "ds_tag_00" && fp.ds_tag != "ds_tag_01")
         );
     }
 
@@ -1057,6 +1002,7 @@ mod tests {
             lock_reason: None,
             recent_seals: Vec::new(),
             pinned_backup_hashes: Vec::new(),
+            pending_clock_advance: None,
         };
         storage.save_seal(&auth, &seal_record).unwrap();
 
@@ -1092,6 +1038,7 @@ mod tests {
             lock_reason: None,
             recent_seals: Vec::new(),
             pinned_backup_hashes: Vec::new(),
+            pending_clock_advance: None,
         };
         storage.save_seal(&auth, &seal_record_past).unwrap();
 
@@ -1488,7 +1435,6 @@ mod tests {
                     )
                 })
                 .collect(),
-            successors: vec![],
             authority: AnchorAuthority {
                 creator_mig_pub: SigningKey::from_bytes(&[74; 32]).verifying_key().to_bytes(),
                 cosigner_mig_pubs: vec![
@@ -1611,17 +1557,17 @@ mod tests {
     }
 
     #[test]
-    fn test_fresh_gossip_pool_deduplicates_and_prevents_fifo_eviction() {
+    fn test_gossip_cache_deduplicates_replay_without_eviction() {
         let mut wallet = setup_in_memory_wallet(&ACTORS.alice.identity);
         let header = TransactionBundleHeader {
             sender_id: "sender".to_string(),
             ..Default::default()
         };
-        // Seed 3000 distinct entries using 300 batches of (10 fps + 1 dummy voucher).
-        for batch in 0..300 {
-            let fps: Vec<TransactionFingerprint> = (0..10)
+        // Seed 2,000 distinct entries using 250 batches of 8 traces.
+        for batch in 0..250 {
+            let fps: Vec<TransactionFingerprint> = (0..8)
                 .map(|j| {
-                    let idx = batch * 10 + j;
+                    let idx = batch * 8 + j;
                     make_signed_fingerprint(&format!("ds_uniq_{idx}"), &format!("tx_uniq_{idx}"), 0)
                 })
                 .collect();
@@ -1629,63 +1575,99 @@ mod tests {
                 .process_received_fingerprints(&header, &[Voucher::default()], &fps, &[])
                 .unwrap();
         }
-        assert_eq!(wallet.active_gossip.fresh_gossip_pool.len(), 3000);
-        let head_before = wallet.active_gossip.fresh_gossip_pool[0].clone();
+        assert_eq!(
+            wallet.gossip_cache.foreign_traces.len(),
+            MAX_FOREIGN_GOSSIP_CACHE
+        );
+        let snapshot_tags: std::collections::HashSet<String> = wallet
+            .gossip_cache
+            .foreign_traces
+            .iter()
+            .map(|f| f.ds_tag.clone())
+            .collect();
+        let existing_fp = wallet.gossip_cache.foreign_traces[0].clone();
 
-        // Replay the same fingerprint repeated 500 times -> MUST deduplicate and preserve oldest entry!
-        let dup_fps = vec![head_before.clone(); 10];
+        // Replay the same fingerprint 400 times -> MUST deduplicate with zero evictions!
+        let dup_fps = vec![existing_fp; 8];
         for _ in 0..50 {
             wallet
                 .process_received_fingerprints(&header, &[Voucher::default()], &dup_fps, &[])
                 .unwrap();
         }
-        assert_eq!(wallet.active_gossip.fresh_gossip_pool.len(), 3000);
         assert_eq!(
-            wallet.active_gossip.fresh_gossip_pool[0].ds_tag, head_before.ds_tag,
-            "duplicate gossip replay must not evict oldest entry from fresh_gossip_pool"
+            wallet.gossip_cache.foreign_traces.len(),
+            MAX_FOREIGN_GOSSIP_CACHE
+        );
+        let after_tags: std::collections::HashSet<String> = wallet
+            .gossip_cache
+            .foreign_traces
+            .iter()
+            .map(|f| f.ds_tag.clone())
+            .collect();
+        assert_eq!(
+            after_tags, snapshot_tags,
+            "duplicate gossip replay must not evict any existing entry from gossip_cache"
         );
     }
 
     #[test]
-    fn test_fresh_gossip_pool_admits_conflicting_spend_under_same_ds_tag() {
+    fn test_gossip_cache_triggers_immediate_collision_on_second_trace_for_same_fork_key() {
         let mut wallet = setup_in_memory_wallet(&ACTORS.alice.identity);
         let header = TransactionBundleHeader {
             sender_id: "sender".to_string(),
             ..Default::default()
         };
-        let fp1 = make_signed_fingerprint("ds_same", "tx_fork_1", 1);
-        let fp2 = make_signed_fingerprint("ds_same", "tx_fork_2", 2);
-        wallet
-            .process_received_fingerprints(&header, &[Voucher::default()], &[fp1, fp2], &[])
+        let [fp1, fp2] = crate::test_utils::make_conflicting_fingerprint_pair(
+            &ACTORS.bob.signing_key,
+            701,
+            1,
+            2,
+        );
+        let delta = wallet
+            .process_received_fingerprints_with_delta(
+                &header,
+                &[Voucher::default()],
+                &[fp1.clone(), fp2.clone()],
+                &[],
+            )
             .unwrap();
         assert_eq!(
-            wallet.active_gossip.fresh_gossip_pool.len(),
-            2,
-            "conflicting spends sharing ds_tag must both be admitted"
+            wallet.gossip_cache.foreign_traces.len(),
+            1,
+            "Ein-Topf cache stores at most 1 trace per ForkKey"
         );
+        assert_eq!(
+            delta.immediate_gossip_collisions.len(),
+            1,
+            "Second distinct trace for same ForkKey must trigger immediate SST-V5 collision"
+        );
+        assert_eq!(delta.immediate_gossip_collisions[0][0].t_id, fp1.t_id);
+        assert_eq!(delta.immediate_gossip_collisions[0][1].t_id, fp2.t_id);
     }
 
     #[test]
-    fn phase5b_14a_own_spend_and_l2_retry_not_requeued_after_3x_delivery() {
+    fn phase5b_14a_proven_live_pair_dedups_reversed_order_in_gossip_cache() {
         let mut wallet = setup_in_memory_wallet(&ACTORS.alice.identity);
-        let p0 = make_signed_fingerprint("ds-own", "tx-a", 10);
-        let p1 = make_signed_fingerprint("ds-own", "tx-b", 20);
-        wallet.enqueue_quarantine_direct_pair(p0.clone(), p1.clone());
-        assert_eq!(wallet.active_gossip.quarantine_direct_queue.len(), 1);
+        let [p0, p1] = crate::test_utils::make_conflicting_fingerprint_pair(
+            &ACTORS.bob.signing_key,
+            702,
+            1,
+            2,
+        );
+        wallet
+            .gossip_cache
+            .push_proven_live_pair([p0.clone(), p1.clone()]);
+        assert_eq!(wallet.gossip_cache.proven_live_pairs.len(), 1);
+
+        // Reversed pair must deduplicate cleanly without creating duplicates
+        wallet.gossip_cache.push_proven_live_pair([p1, p0]);
+        assert_eq!(wallet.gossip_cache.proven_live_pairs.len(), 1);
 
         let dummy_v = vec![Voucher::default()];
-        for r in ["did:key:r1", "did:key:r2", "did:key:r3"] {
-            let (_fps, pairs) = wallet.select_fingerprints_for_bundle(r, &dummy_v).unwrap();
-            assert_eq!(pairs.len(), 1);
-        }
-        assert!(wallet.active_gossip.quarantine_direct_queue.is_empty());
-
-        // Reversed pair re-enqueue (e.g. L2 retry / repeated detection without proof_store) MUST be suppressed
-        wallet.enqueue_quarantine_direct_pair(p1, p0);
-        assert!(
-            wallet.active_gossip.quarantine_direct_queue.is_empty(),
-            "#14a: already-dispatched quarantine pair must not re-enqueue"
-        );
+        let (_fps, pairs) = wallet
+            .select_fingerprints_for_bundle("did:key:r1", &dummy_v)
+            .unwrap();
+        assert_eq!(pairs.len(), 1);
     }
 
     #[test]
@@ -1871,7 +1853,7 @@ mod tests {
         backdated_did.deletable_at = "1970-01-01T00:00:00Z".into();
         let did_id = backdated_did.proof_id.clone();
         wallet
-            .import_proof_with_priority(backdated_did, |_| false)
+            .import_proof_with_priority(backdated_did, |_| false, bob)
             .unwrap();
         let stored_did_del = wallet.proof_store.proofs[&did_id]
             .proof
@@ -1899,7 +1881,7 @@ mod tests {
         )
         .unwrap();
         let err = wallet
-            .import_proof_with_priority(eph_proof, |_| false)
+            .import_proof_with_priority(eph_proof, |_| false, bob)
             .unwrap_err();
         assert!(
             matches!(

@@ -58,26 +58,40 @@ impl WalletSeal {
     /// * `identity` - The cryptographic identity for signing.
     /// * `initial_state_hash` - Hash of the initial OwnFingerprints store.
     /// * `local_instance_id` - Unique ID of the local device.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn create_initial(
         user_id: &str,
         identity: &UserIdentity,
         initial_state_hash: &str,
         local_instance_id: &str,
     ) -> Result<Self, VoucherCoreError> {
-        Self::create_with_epoch(user_id, identity, initial_state_hash, local_instance_id, 0)
+        Self::create_with_epoch_internal(
+            user_id,
+            identity,
+            initial_state_hash,
+            local_instance_id,
+            0,
+        )
     }
 
     /// Creates an initial WalletSeal for a seed-only recovery (Epoch 1, `tx_nonce = 0`).
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn create_seed_recovery_initial(
         user_id: &str,
         identity: &UserIdentity,
         initial_state_hash: &str,
         local_instance_id: &str,
     ) -> Result<Self, VoucherCoreError> {
-        Self::create_with_epoch(user_id, identity, initial_state_hash, local_instance_id, 1)
+        Self::create_with_epoch_internal(
+            user_id,
+            identity,
+            initial_state_hash,
+            local_instance_id,
+            1,
+        )
     }
 
-    fn create_with_epoch(
+    pub(crate) fn create_with_epoch_internal(
         user_id: &str,
         identity: &UserIdentity,
         initial_state_hash: &str,
@@ -109,22 +123,42 @@ impl WalletSeal {
         Self::sign_payload(payload, identity)
     }
 
-    /// Updates a seal after a transaction.
-    ///
-    /// - Increments `tx_nonce` by 1
-    /// - Chains the hash of the previous seal into `prev_seal_hash`
-    /// - Updates `state_hash` and `timestamp`
-    /// - Epoch and `epoch_start_time` remain unchanged
-    ///
-    /// # Arguments
-    /// * `identity` - The cryptographic identity for signing.
-    /// * `new_state_hash` - Hash of the updated OwnFingerprints store.
-    /// * `local_instance_id` - Unique ID of the local device.
+    /// Updates a seal after a transaction (test-only direct entry point; production code
+    /// MUST route through `SealService`).
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn update(
         &self,
         identity: &UserIdentity,
         new_state_hash: &str,
         local_instance_id: &str,
+    ) -> Result<Self, VoucherCoreError> {
+        self.update_with_timestamp_internal(identity, new_state_hash, local_instance_id, None)
+    }
+
+    /// Creates a new sequential `WalletSeal`, optionally preserving a specific RFC3339 timestamp
+    /// (test-only direct entry point; production code MUST route through `SealService`).
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn update_with_timestamp(
+        &self,
+        identity: &UserIdentity,
+        new_state_hash: &str,
+        local_instance_id: &str,
+        timestamp_override: Option<&str>,
+    ) -> Result<Self, VoucherCoreError> {
+        self.update_with_timestamp_internal(
+            identity,
+            new_state_hash,
+            local_instance_id,
+            timestamp_override,
+        )
+    }
+
+    pub(crate) fn update_with_timestamp_internal(
+        &self,
+        identity: &UserIdentity,
+        new_state_hash: &str,
+        local_instance_id: &str,
+        timestamp_override: Option<&str>,
     ) -> Result<Self, VoucherCoreError> {
         if local_instance_id.trim().is_empty() {
             return Err(VoucherCoreError::Validation(
@@ -158,7 +192,9 @@ impl WalletSeal {
             tx_nonce: next_nonce,
             prev_seal_hash: prev_hash,
             state_hash: new_state_hash.to_string(),
-            timestamp: get_current_timestamp(),
+            timestamp: timestamp_override
+                .map(str::to_string)
+                .unwrap_or_else(get_current_timestamp),
             instance_id: local_instance_id.to_string(),
         };
 
@@ -256,7 +292,8 @@ impl WalletSeal {
     /// * `identity` - The cryptographic identity for signing.
     /// * `current_state_hash` - Hash of current OwnFingerprints store after recovery.
     /// * `local_instance_id` - Unique ID of the local device.
-    /// Initiates a new epoch (Recovery). Epoch is strictly incremented and `tx_nonce` resets to `0`.
+    /// Initiates a new epoch (Recovery; test-only direct entry point, production code MUST route through `SealService`).
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn recover_epoch(
         last_known_seal: Option<&Self>,
         user_id: &str,
@@ -264,17 +301,22 @@ impl WalletSeal {
         current_state_hash: &str,
         local_instance_id: &str,
     ) -> Result<Self, VoucherCoreError> {
-        Self::recover_epoch_with_nonce(
+        let now = get_current_timestamp();
+        Self::recover_epoch_with_timestamps_internal(
             last_known_seal,
             user_id,
             identity,
             current_state_hash,
             local_instance_id,
             0,
+            &now,
+            &now,
         )
     }
 
-    /// Initiates a new epoch with an explicit starting `tx_nonce` (e.g. from L2 rollback reconciliation).
+    /// Initiates a new epoch with an explicit starting `tx_nonce` (test-only direct entry point;
+    /// production code MUST route through `SealService`).
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn recover_epoch_with_nonce(
         last_known_seal: Option<&Self>,
         user_id: &str,
@@ -283,6 +325,30 @@ impl WalletSeal {
         local_instance_id: &str,
         initial_tx_nonce: u64,
     ) -> Result<Self, VoucherCoreError> {
+        let now = get_current_timestamp();
+        Self::recover_epoch_with_timestamps_internal(
+            last_known_seal,
+            user_id,
+            identity,
+            current_state_hash,
+            local_instance_id,
+            initial_tx_nonce,
+            &now,
+            &now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn recover_epoch_with_timestamps_internal(
+        last_known_seal: Option<&Self>,
+        user_id: &str,
+        identity: &UserIdentity,
+        current_state_hash: &str,
+        local_instance_id: &str,
+        initial_tx_nonce: u64,
+        epoch_start_time: &str,
+        timestamp: &str,
+    ) -> Result<Self, VoucherCoreError> {
         if local_instance_id.trim().is_empty() {
             return Err(VoucherCoreError::Validation(
                 crate::error::ValidationError::InvalidTransaction(
@@ -290,8 +356,6 @@ impl WalletSeal {
                 ),
             ));
         }
-
-        let now = get_current_timestamp();
 
         // SECURITY (AUDIT-00-WILDCARD-22 / CWE-190): checked epoch bump — wrap
         // at u32::MAX would collide with genesis epoch 0.
@@ -318,11 +382,11 @@ impl WalletSeal {
             version: CURRENT_SEAL_VERSION,
             user_id: user_id.to_string(),
             epoch: new_epoch,
-            epoch_start_time: now.clone(),
+            epoch_start_time: epoch_start_time.to_string(),
             tx_nonce: initial_tx_nonce,
             prev_seal_hash: prev_hash,
             state_hash: current_state_hash.to_string(),
-            timestamp: now,
+            timestamp: timestamp.to_string(),
             instance_id: local_instance_id.to_string(),
         };
 
@@ -627,6 +691,92 @@ pub enum SealLockReason {
 }
 
 impl SealLockReason {
+    /// Strict monotonic lockdown severity rank (W8-#13a):
+    /// `ForkDetected (1) < SupersededByHandover (2) < ConcurrentCloneDetected (3)`.
+    pub fn severity(&self) -> u8 {
+        match self {
+            Self::ForkDetected => 1,
+            Self::SupersededByHandover { .. } => 2,
+            Self::ConcurrentCloneDetected { .. } => 3,
+        }
+    }
+
+    /// Monotonically combines an existing lock reason with an incoming lock reason so hard
+    /// locks (`SupersededByHandover`, `ConcurrentCloneDetected`) can never be downgraded to
+    /// `ForkDetected` (or lower handover epoch).
+    pub fn escalate(existing: Option<Self>, incoming: Self) -> Self {
+        let Some(curr) = existing else {
+            return incoming;
+        };
+        if incoming.severity() > curr.severity() {
+            return incoming;
+        }
+        if incoming.severity() < curr.severity() {
+            return curr;
+        }
+        match (curr, incoming) {
+            (
+                Self::SupersededByHandover {
+                    target_epoch: curr_epoch,
+                    is_seed_recovery: curr_seed,
+                    detected_at: curr_at,
+                },
+                Self::SupersededByHandover {
+                    target_epoch: inc_epoch,
+                    is_seed_recovery: inc_seed,
+                    detected_at: inc_at,
+                },
+            ) => {
+                if inc_epoch > curr_epoch {
+                    Self::SupersededByHandover {
+                        target_epoch: inc_epoch,
+                        is_seed_recovery: inc_seed,
+                        detected_at: inc_at,
+                    }
+                } else if inc_epoch == curr_epoch {
+                    Self::SupersededByHandover {
+                        target_epoch: curr_epoch,
+                        is_seed_recovery: curr_seed || inc_seed,
+                        detected_at: curr_at,
+                    }
+                } else {
+                    Self::SupersededByHandover {
+                        target_epoch: curr_epoch,
+                        is_seed_recovery: curr_seed,
+                        detected_at: curr_at,
+                    }
+                }
+            }
+            (curr, _) => curr,
+        }
+    }
+
+    /// Returns `true` iff replacing `current` with `candidate` would strictly weaken the lock
+    /// (lower severity, lower `SupersededByHandover.target_epoch`, or clearing `is_seed_recovery`).
+    pub(crate) fn would_downgrade(current: &Self, candidate: Option<&Self>) -> bool {
+        let Some(cand) = candidate else {
+            return true;
+        };
+        if cand.severity() != current.severity() {
+            return cand.severity() < current.severity();
+        }
+        match (current, cand) {
+            (
+                Self::SupersededByHandover {
+                    target_epoch: cur_ep,
+                    is_seed_recovery: cur_seed,
+                    ..
+                },
+                Self::SupersededByHandover {
+                    target_epoch: cand_ep,
+                    is_seed_recovery: cand_seed,
+                    ..
+                },
+            ) => cand_ep < cur_ep || (cand_ep == cur_ep && *cur_seed && !*cand_seed),
+            _ => false,
+        }
+    }
+
     /// Maps a persistent seal lock reason to the corresponding public [`crate::Error`].
     pub fn to_error(&self) -> crate::Error {
         match self {
@@ -667,6 +817,10 @@ pub struct LocalSealRecord {
     pub recent_seals: Vec<WalletSeal>,
     /// Local backup-pinned ancestor seal hashes (FIFO-bounded to `MAX_PINNED_BACKUP_HASHES`).
     pub pinned_backup_hashes: Vec<String>,
+    /// Uncorroborated moderate forward OS clock jump (`> 1h..=5y`) awaiting 24h confirmation
+    /// before advancing the monotonic seal timestamp (never serialized onto wire seals).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_clock_advance: Option<String>,
 }
 
 impl LocalSealRecord {
@@ -798,21 +952,16 @@ pub fn seal_state_hash_bytes(state_hash: &str) -> [u8; 32] {
     *blake3::hash(state_hash.as_bytes()).as_bytes()
 }
 
-/// Calculates the Merkle root of all active (non-archived) vouchers in the wallet.
+/// Calculates the V2 Merkle root over ALL voucher instances in the wallet (including `Archived`,
+/// W8-#2) binding `(voucher_id, current_leaf_tx_id, canonical_status_json)` per instance.
 ///
-/// Hashes `(voucher_id || current_leaf_hash)` for each non-archived voucher with
-/// length prefixes, sorts them lexicographically, and hashes them with the count.
+/// Sorting the 32-byte leaves lexicographically and hashing them with the leaf count commits
+/// deterministically to both voucher chains and their exact lifecycle/quarantine/archive statuses.
 pub fn calculate_voucher_merkle_root(
     vouchers: &std::collections::HashMap<String, crate::models::voucher::VoucherInstance>,
 ) -> String {
-    let mut leaf_hashes: Vec<[u8; 32]> = Vec::new();
+    let mut leaf_hashes: Vec<[u8; 32]> = Vec::with_capacity(vouchers.len());
     for instance in vouchers.values() {
-        if matches!(
-            instance.status,
-            crate::wallet::instance::VoucherStatus::Archived
-        ) {
-            continue;
-        }
         let voucher_id = &instance.voucher.voucher_id;
         let leaf_tx_hash = instance
             .voucher
@@ -820,12 +969,16 @@ pub fn calculate_voucher_merkle_root(
             .last()
             .map(|t| t.t_id.as_str())
             .unwrap_or("");
+        let status_json =
+            to_canonical_json(&instance.status).expect("VoucherStatus serialization is infallible");
         let mut h = blake3::Hasher::new();
-        h.update(b"HMC_VOUCHER_LEAF_V1");
+        h.update(b"HMC_VOUCHER_LEAF_V2");
         h.update(&(voucher_id.len() as u32).to_le_bytes());
         h.update(voucher_id.as_bytes());
         h.update(&(leaf_tx_hash.len() as u32).to_le_bytes());
         h.update(leaf_tx_hash.as_bytes());
+        h.update(&(status_json.len() as u32).to_le_bytes());
+        h.update(status_json.as_bytes());
         leaf_hashes.push(*h.finalize().as_bytes());
     }
 

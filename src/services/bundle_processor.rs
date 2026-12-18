@@ -19,14 +19,41 @@ use crate::services::utils::{get_current_timestamp, to_canonical_json};
 use zeroize::Zeroizing;
 
 pub const MAX_VOUCHERS_PER_BUNDLE: usize = 32;
-pub const MAX_FINGERPRINTS_PER_VOUCHER: usize = 10;
-pub const MAX_QUARANTINE_PAIRS_PER_VOUCHER: usize = 3;
+/// Hard per-bundle cap for single-pot offline gossip traces (Law 1).
+pub const MAX_FORWARDED_FINGERPRINTS_PER_BUNDLE: usize =
+    crate::models::conflict::MAX_OUTBOUND_GOSSIP_TOTAL;
+/// Hard per-bundle cap for proven Live conflict pairs (Law 1).
+pub const MAX_QUARANTINE_PAIRS_PER_BUNDLE: usize =
+    crate::models::conflict::MAX_PROVEN_PAIRS_PER_BUNDLE;
 pub const MAX_GENESIS_TICKETS_PER_BUNDLE: usize = humoco_proto::MAX_COMMITTEE_SIZE;
 pub const MAX_QUORUM_CERTIFICATES_PER_VOUCHER: usize = crate::models::voucher::MAX_PATH_DEPTH + 1;
 pub const MAX_QUORUM_CERTIFICATES_PER_BUNDLE: usize =
     MAX_VOUCHERS_PER_BUNDLE * MAX_QUORUM_CERTIFICATES_PER_VOUCHER;
 pub const MAX_WOT_SYNC_BYTES: usize = 65_536; // 64 KiB
 pub const MAX_CONTACT_CARD_JSON_BYTES: usize = 8192; // 8 KiB
+
+/// Rejects identical voucher instances (`(voucher_id, last_tx.t_id)`) within one bundle so
+/// single vouchers cannot be multiplied across checkout or summary totals (#1), while
+/// preserving split siblings and conflicting forks that carry distinct `last_tx.t_id`s.
+fn reject_duplicate_bundle_vouchers(vouchers: &[Voucher]) -> Result<(), VoucherCoreError> {
+    let mut seen = std::collections::HashSet::with_capacity(vouchers.len());
+    for voucher in vouchers {
+        let last_tid = voucher
+            .transactions
+            .last()
+            .map(|tx| tx.t_id.as_str())
+            .unwrap_or("");
+        if !seen.insert((voucher.voucher_id.as_str(), last_tid)) {
+            return Err(VoucherCoreError::Validation(
+                ValidationError::InvalidTransaction(format!(
+                    "Duplicate voucher instance in bundle: voucher '{}' tip '{}'",
+                    voucher.voucher_id, last_tid
+                )),
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// Creates a `TransactionBundle`, wraps it in a `SecureContainer` and serializes it.
 /// This function is stateless and does not modify any wallet.
@@ -142,22 +169,31 @@ pub fn create_and_encrypt_bundle_with_sync_locks(
             )),
         ));
     }
-    let max_forwarded_fps = vouchers.len() * MAX_FINGERPRINTS_PER_VOUCHER;
+    reject_duplicate_bundle_vouchers(&vouchers)?;
+    let live_gossip_allowed = bundle_allows_live_gossip(&vouchers);
+    let max_forwarded_fps = if live_gossip_allowed {
+        MAX_FORWARDED_FINGERPRINTS_PER_BUNDLE
+    } else {
+        0
+    };
     if forwarded_fingerprints.len() > max_forwarded_fps {
         return Err(VoucherCoreError::Validation(
             ValidationError::InvalidTransaction(format!(
-                "Too many forwarded fingerprints in bundle: {} exceeds maximum allowed ({} per voucher: {})",
+                "Too many forwarded fingerprints in bundle: {} exceeds maximum allowed ({})",
                 forwarded_fingerprints.len(),
-                MAX_FINGERPRINTS_PER_VOUCHER,
                 max_forwarded_fps
             )),
         ));
     }
-    let max_quarantine = vouchers.len() * MAX_QUARANTINE_PAIRS_PER_VOUCHER;
+    let max_quarantine = if live_gossip_allowed {
+        MAX_QUARANTINE_PAIRS_PER_BUNDLE
+    } else {
+        0
+    };
     if quarantine_pairs.len() > max_quarantine {
         return Err(VoucherCoreError::Validation(
             ValidationError::SecurityViolation(format!(
-                "Too many quarantine pairs in bundle: {} exceeds maximum allowed (3 per voucher: {})",
+                "Too many quarantine pairs in bundle: {} exceeds maximum allowed ({})",
                 quarantine_pairs.len(),
                 max_quarantine
             )),
@@ -165,7 +201,7 @@ pub fn create_and_encrypt_bundle_with_sync_locks(
     }
     if anchor_manifests.len() > MAX_VOUCHERS_PER_BUNDLE
         || root_mig_sigs.len() > MAX_VOUCHERS_PER_BUNDLE
-        || genesis_tickets.len() > anchor_manifests.len().max(1) * MAX_GENESIS_TICKETS_PER_BUNDLE
+        || genesis_tickets.len() > vouchers.len().max(1) * MAX_GENESIS_TICKETS_PER_BUNDLE
         || quorum_certificates.len() > vouchers.len().max(1) * MAX_QUORUM_CERTIFICATES_PER_VOUCHER
     {
         return Err(VoucherCoreError::Validation(
@@ -196,6 +232,7 @@ pub fn create_and_encrypt_bundle_with_sync_locks(
     }
     validate_bundle_privacy_homogeneity(&vouchers)?;
     validate_bundle_realm_homogeneity(&vouchers)?;
+    validate_bundle_standard_homogeneity(&vouchers)?;
     let validated_recipient = ValidatedUserId::parse(recipient_id)?;
     let canonical_recipient = validated_recipient.as_str();
 
@@ -313,6 +350,19 @@ fn validate_bundle_realm_homogeneity(vouchers: &[Voucher]) -> Result<(), Validat
     Ok(())
 }
 
+/// Validates that all vouchers in a bundle share the same standard UUID (`#6`).
+/// Mixed-standard bundles are rejected on both egress creation and ingress open.
+fn validate_bundle_standard_homogeneity(vouchers: &[Voucher]) -> Result<(), ValidationError> {
+    if let Some(first_uuid) = vouchers.first().map(|v| v.voucher_standard.uuid.as_str())
+        && vouchers
+            .iter()
+            .any(|v| v.voucher_standard.uuid.as_str() != first_uuid)
+    {
+        return Err(ValidationError::MixedStandardsInBundleForbidden);
+    }
+    Ok(())
+}
+
 /// Determines whether a bundle contains at least one anonymous
 /// (privacy mode / stealth) transaction chain. HMSEC-SA06-08: ANY semantics —
 /// a single anonymous chain forces suppression of the permanent-key envelope
@@ -342,6 +392,12 @@ pub const MAX_DECRYPTED_BUNDLE_BYTES: usize = 2 * 1024 * 1024;
 /// unauthenticated `from_slice` before integrity verification while accommodating
 /// Base64url expansion of `MAX_DECRYPTED_BUNDLE_BYTES`.
 pub const MAX_CONTAINER_BYTES: usize = 3 * 1024 * 1024;
+
+/// Returns `true` iff live offline gossip (`forwarded_fingerprints` / `quarantine_pairs`) may travel
+/// in this bundle: non-empty voucher list with zero test vouchers (`#9`).
+pub(crate) fn bundle_allows_live_gossip(vouchers: &[Voucher]) -> bool {
+    !vouchers.is_empty() && vouchers.iter().all(|v| !v.non_redeemable_test_voucher)
+}
 
 pub fn open_and_verify_bundle(
     identity: &UserIdentity,
@@ -409,6 +465,7 @@ pub fn open_and_verify_bundle(
             )),
         ));
     }
+    reject_duplicate_bundle_vouchers(&bundle.vouchers)?;
     for voucher in &bundle.vouchers {
         let depth = voucher.hop_depth();
         if depth > crate::models::voucher::MAX_PATH_DEPTH {
@@ -423,7 +480,7 @@ pub fn open_and_verify_bundle(
     if bundle.anchor_manifests.len() > MAX_VOUCHERS_PER_BUNDLE
         || bundle.root_mig_sigs.len() > MAX_VOUCHERS_PER_BUNDLE
         || bundle.genesis_tickets.len()
-            > bundle.anchor_manifests.len().max(1) * MAX_GENESIS_TICKETS_PER_BUNDLE
+            > bundle.vouchers.len().max(1) * MAX_GENESIS_TICKETS_PER_BUNDLE
         || bundle.quorum_certificates.len()
             > bundle.vouchers.len().max(1) * MAX_QUORUM_CERTIFICATES_PER_VOUCHER
     {
@@ -431,22 +488,30 @@ pub fn open_and_verify_bundle(
             ValidationError::InvalidL2Proof,
         ));
     }
-    let max_forwarded_fps = bundle.vouchers.len() * MAX_FINGERPRINTS_PER_VOUCHER;
+    let live_gossip_allowed = bundle_allows_live_gossip(&bundle.vouchers);
+    let max_forwarded_fps = if live_gossip_allowed {
+        MAX_FORWARDED_FINGERPRINTS_PER_BUNDLE
+    } else {
+        0
+    };
     if bundle.forwarded_fingerprints.len() > max_forwarded_fps {
         return Err(VoucherCoreError::Validation(
             ValidationError::InvalidTransaction(format!(
-                "Too many forwarded fingerprints in bundle: {} exceeds maximum allowed ({} per voucher: {})",
+                "Too many forwarded fingerprints in bundle: {} exceeds maximum allowed ({})",
                 bundle.forwarded_fingerprints.len(),
-                MAX_FINGERPRINTS_PER_VOUCHER,
                 max_forwarded_fps
             )),
         ));
     }
-    let max_quarantine = bundle.vouchers.len() * MAX_QUARANTINE_PAIRS_PER_VOUCHER;
+    let max_quarantine = if live_gossip_allowed {
+        MAX_QUARANTINE_PAIRS_PER_BUNDLE
+    } else {
+        0
+    };
     if bundle.quarantine_pairs.len() > max_quarantine {
         return Err(VoucherCoreError::Validation(
             ValidationError::SecurityViolation(format!(
-                "Too many quarantine pairs in bundle: {} exceeds maximum allowed (3 per voucher: {})",
+                "Too many quarantine pairs in bundle: {} exceeds maximum allowed ({})",
                 bundle.quarantine_pairs.len(),
                 max_quarantine
             )),
@@ -455,6 +520,7 @@ pub fn open_and_verify_bundle(
 
     validate_bundle_privacy_homogeneity(&bundle.vouchers)?;
     validate_bundle_realm_homogeneity(&bundle.vouchers)?;
+    validate_bundle_standard_homogeneity(&bundle.vouchers)?;
 
     // HMC-SEC-06-01 (bundle level): Recompute `bundle_id` from the received
     // content and require an exact match. `bundle_id` and `sender_signature`
@@ -1385,5 +1451,32 @@ mod tests {
             ),
             "opening 0-voucher bundle with quarantine_pairs must fail, got: {open_err:?}"
         );
+    }
+
+    #[test]
+    fn w6_09_bundle_allows_live_gossip_rejects_empty_test_and_mixed_bundles() {
+        let std_def = &crate::test_utils::MINUTO_STANDARD.0;
+        let std_hash = &crate::test_utils::MINUTO_STANDARD.1;
+        let alice = &crate::test_utils::ACTORS.alice;
+        let mut v_data =
+            crate::test_utils::create_minuto_voucher_data(crate::models::profile::PublicProfile {
+                id: Some(alice.user_id.clone()),
+                ..Default::default()
+            });
+        v_data.nominal_value.amount = "10.00".into();
+        let mut live = crate::test_utils::create_voucher_for_manipulation(
+            v_data,
+            std_def,
+            std_hash,
+            &alice.signing_key,
+        );
+        live.non_redeemable_test_voucher = false;
+        let mut test_v = live.clone();
+        test_v.non_redeemable_test_voucher = true;
+
+        assert!(!bundle_allows_live_gossip(&[]));
+        assert!(bundle_allows_live_gossip(std::slice::from_ref(&live)));
+        assert!(!bundle_allows_live_gossip(std::slice::from_ref(&test_v)));
+        assert!(!bundle_allows_live_gossip(&[live, test_v]));
     }
 }

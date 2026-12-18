@@ -34,7 +34,7 @@
 //!
 //! // 3. Perform an action (e.g., check balance).
 //! let balance = app.with_wallet_and_identity(|wallet, identity| {
-//!     wallet.get_total_balance_by_currency(Some(identity))
+//!     wallet.get_total_balance_by_currency(identity)
 //! }).unwrap();
 //! assert!(balance.is_empty());
 //!
@@ -80,7 +80,7 @@ pub mod transactions;
 
 pub use crate::models::l2_intent::IntentTerminalResolution;
 pub use crate::storage::{StorageBlobEntry, StorageTier, StorageUsageSummary};
-pub use checkout::{CheckoutCompletion, CheckoutPurchase};
+pub use checkout::{CheckoutCompletion, CheckoutPurchase, VoucherCheckoutTrustPolicy};
 
 /// Represents the publicly visible information of a profile.
 /// Used to pass a list of available profiles to the frontend.
@@ -186,6 +186,15 @@ pub(super) enum TransactionOutcome<T, E> {
         writes: Vec<(String, Vec<u8>)>,
         deletes: Vec<String>,
     },
+    /// Commits the wallet state under an explicit [`SealTimestampPolicy`] (e.g. preserving the
+    /// seal timestamp during passive intent/cleanup maintenance under clock drift).
+    CommitWithSealPolicy {
+        value: T,
+        policy: crate::storage::seal_service::SealTimestampPolicy,
+    },
+    /// Persists ONLY non-sealed device tiers (`gossip_cache` / `witness_proof_store`) without
+    /// rewriting the sealed wallet or advancing the `WalletSeal` timestamp.
+    CommitNonSealedOnly(T),
     /// Commits ONLY sealed companion blob writes/deletes (`generic_<name>.enc`), advancing the
     /// generation counter and updating `WalletSeal` / `StorageIntegrityRecord` without re-encrypting
     /// the 7 unchanged L1 wallet files.

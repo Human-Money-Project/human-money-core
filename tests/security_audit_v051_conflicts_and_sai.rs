@@ -103,7 +103,15 @@ fn build_test_proof(
             })
         })
         .unwrap_or_else(|| fork_point_prev_hash.to_string());
-    let proof_id = derive_proof_id(offender_id, &ds_tag, false).unwrap();
+    let eph = txs
+        .first()
+        .and_then(|tx| tx.sender_ephemeral_pub.as_deref())
+        .unwrap_or("");
+    let comm_c = txs
+        .first()
+        .and_then(|tx| tx.trap_data.as_ref().map(|t| t.commitment_c.as_str()))
+        .unwrap_or("");
+    let proof_id = derive_proof_id(offender_id, &ds_tag, eph, comm_c, false).unwrap();
     let mut proof = ProofOfDoubleSpend {
         fingerprints: Vec::new(),
         relay_evidence: None,
@@ -559,7 +567,7 @@ fn test_v051_03_import_proof_never_resurrects_quarantined_or_archived_voucher() 
     conflict_manager::resign_proof_of_double_spend(&mut proof, &ACTORS.charlie.identity).unwrap();
 
     wallet
-        .import_proof(proof)
+        .import_proof(proof, alice)
         .expect("signed proof import must succeed without bypass");
 
     assert_eq!(
@@ -702,7 +710,7 @@ fn test_v051_03_import_proof_disqualifies_epoch_backdated_transaction() {
         .unwrap();
 
     wallet
-        .import_proof(backdated_proof)
+        .import_proof(backdated_proof, alice)
         .expect("signed proof import must succeed without bypass");
 
     assert_eq!(
@@ -726,7 +734,7 @@ fn test_v051_03_import_proof_disqualifies_epoch_backdated_transaction() {
     conflict_manager::resign_proof_of_double_spend(&mut earlier_proof, &ACTORS.charlie.identity)
         .unwrap();
     control_wallet
-        .import_proof(earlier_proof)
+        .import_proof(earlier_proof, alice)
         .expect("control proof import must succeed");
     assert_eq!(
         control_wallet
@@ -850,7 +858,7 @@ fn test_v051_04_proof_store_eviction_protects_known_offender_against_ephemeral_s
             (ts_base - Duration::seconds(2000 - i64::from(i))).to_rfc3339(),
         );
         wallet
-            .import_proof(witness_proof)
+            .import_proof(witness_proof, alice)
             .expect("signed witness proof must be imported");
     }
 
@@ -865,7 +873,7 @@ fn test_v051_04_proof_store_eviction_protects_known_offender_against_ephemeral_s
         make_signed_witness_proof("ancient", (Utc::now() - Duration::hours(2)).to_rfc3339());
     let ancient_id = ancient_witness_proof.proof_id.clone();
     wallet
-        .import_proof(ancient_witness_proof)
+        .import_proof(ancient_witness_proof, alice)
         .expect("valid ancient witness proof import must return Ok(())");
     assert!(
         !wallet.proof_store.proofs.contains_key(&ancient_id),
@@ -942,7 +950,7 @@ fn test_v051_04_import_proof_clamps_future_report_timestamp() {
     .into_string();
 
     // #17b: report_timestamp > now + 5m is rejected fail-closed instead of being silently overwritten.
-    let err = wallet.import_proof(proof.clone()).unwrap_err();
+    let err = wallet.import_proof(proof.clone(), alice).unwrap_err();
     assert!(
         matches!(
             err,
@@ -966,7 +974,7 @@ fn test_v051_04_import_proof_clamps_future_report_timestamp() {
     )
     .into_string();
     let proof_id = proof.proof_id.clone();
-    wallet.import_proof(proof).unwrap();
+    wallet.import_proof(proof, alice).unwrap();
     assert_eq!(
         wallet
             .get_proof_of_double_spend(&proof_id)
@@ -1050,26 +1058,9 @@ fn test_v051_05_quarantine_pairs_ingress_deduplicates_across_time_and_respects_b
     wallet
         .process_received_fingerprints(&header, &vouchers, &[], &[[fp1.clone(), fp2.clone()]])
         .expect("initial quarantine pair processing must succeed");
-    assert_eq!(
-        wallet
-            .known_fingerprints
-            .foreign_fingerprints
-            .get(&tag)
-            .expect("bucket should exist")
-            .len(),
-        2
-    );
-    assert_eq!(wallet.active_gossip.quarantine_relay_pool.len(), 1);
+    assert_eq!(wallet.gossip_cache.proven_live_pairs.len(), 1);
 
-    for fp in wallet
-        .known_fingerprints
-        .foreign_fingerprints
-        .get_mut(&tag)
-        .unwrap()
-    {
-        fp.deletable_at = "2026-01-01T00:00:00.000000Z".to_string();
-    }
-    for pair in &mut wallet.active_gossip.quarantine_relay_pool {
+    for pair in &mut wallet.gossip_cache.proven_live_pairs {
         pair[0].deletable_at = "2026-01-01T00:00:00.000000Z".to_string();
         pair[1].deletable_at = "2026-01-01T00:00:00.000000Z".to_string();
     }
@@ -1080,25 +1071,14 @@ fn test_v051_05_quarantine_pairs_ingress_deduplicates_across_time_and_respects_b
             .expect("repeat processing should succeed");
     }
 
-    let bucket = wallet
-        .known_fingerprints
-        .foreign_fingerprints
-        .get(&tag)
-        .expect("bucket should exist");
-
     assert_eq!(
-        bucket.len(),
-        2,
-        "Exact duplicate quarantine pair must be deduplicated across differing retention timestamps!"
-    );
-    assert_eq!(
-        wallet.active_gossip.quarantine_relay_pool.len(),
+        wallet.gossip_cache.proven_live_pairs.len(),
         1,
-        "quarantine_relay_pool must also deduplicate identical pairs across retention timestamps"
+        "proven_live_pairs must deduplicate identical pairs across differing retention timestamps"
     );
 
-    // Deliver 100 distinct validly signed pairs (200 entries) to hit MAX_FOREIGN_BUCKET_CAP (150)
-    for i in 0..100usize {
+    // Deliver 40 distinct validly signed pairs to hit MAX_PROVEN_PAIR_CACHE (32)
+    for i in 0..40usize {
         let bulk_id_a = crypto::get_hash(format!("bulk_spend_{i}_a").as_bytes());
         let bulk_id_b = crypto::get_hash(format!("bulk_spend_{i}_b").as_bytes());
         let bulk_trap_a = generate_sst_v5_proof(
@@ -1153,18 +1133,10 @@ fn test_v051_05_quarantine_pairs_ingress_deduplicates_across_time_and_respects_b
             .expect("bulk processing should succeed");
     }
 
-    let bucket_after = wallet
-        .known_fingerprints
-        .foreign_fingerprints
-        .get(&tag)
-        .unwrap();
-
     assert_eq!(
-        bucket_after.len(),
-        conflict_manager::MAX_FOREIGN_BUCKET_CAP,
-        "Bucket must fill to MAX_FOREIGN_BUCKET_CAP ({}) and stop there (got {})",
-        conflict_manager::MAX_FOREIGN_BUCKET_CAP,
-        bucket_after.len()
+        wallet.gossip_cache.proven_live_pairs.len(),
+        human_money_core::models::conflict::MAX_PROVEN_PAIR_CACHE,
+        "proven_live_pairs must stay strictly bounded at MAX_PROVEN_PAIR_CACHE"
     );
 }
 

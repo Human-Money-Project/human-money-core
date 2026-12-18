@@ -129,7 +129,7 @@ impl WalletEvent {
             event_id: uuid::Uuid::new_v4().to_string(),
             local_instance_id,
             voucher_id,
-            timestamp: Utc::now(),
+            timestamp: crate::services::utils::now_utc(),
             event_type,
             bff_data,
         }

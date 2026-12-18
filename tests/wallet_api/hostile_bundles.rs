@@ -198,7 +198,7 @@ fn test_rejection_of_broken_transaction_chain() {
     assert!(chain_err_msg.contains("prev_hash does not match"));
     assert!(
         service_recipient
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
             .unwrap()
             .is_empty()
     );
@@ -293,7 +293,7 @@ fn test_rejection_of_inconsistent_split_math() {
     assert_eq!(needed, "110.00");
     assert_eq!(available, "100.00");
     let remaining_vouchers = service_recipient
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap();
     assert!(
         remaining_vouchers.is_empty(),
@@ -343,7 +343,7 @@ fn test_rejection_of_self_received_bundle() {
 
     // FIX for E0609: local_instance_id must be retrieved from summaries.
     let summaries = service_sender
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap();
     let local_id = summaries
         .first()
@@ -397,7 +397,7 @@ fn test_rejection_of_self_received_bundle() {
     // Ensure that the original voucher (now with remaining amount)
     // remained in 'Active' status and no new voucher was created.
     let summaries = service_sender
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap();
     assert_eq!(summaries.len(), 1);
     assert_eq!(summaries[0].status, VoucherStatus::Active);
@@ -414,7 +414,7 @@ fn test_rejection_of_self_received_bundle() {
     assert!(result_recipient.is_ok());
     assert_eq!(
         service_recipient
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
             .unwrap()
             .len(),
         1
@@ -462,7 +462,7 @@ fn test_rejection_of_identical_bundle_replay() {
         .unwrap();
 
     let summaries = service_sender
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap();
     let local_id = summaries.first().unwrap().local_instance_id.clone();
 
@@ -493,7 +493,7 @@ fn test_rejection_of_identical_bundle_replay() {
     assert!(result_first.is_ok());
     assert_eq!(
         service_recipient
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
             .unwrap()
             .len(),
         1
@@ -518,7 +518,7 @@ fn test_rejection_of_identical_bundle_replay() {
     // Wallet state must not have changed
     assert_eq!(
         service_recipient
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
             .unwrap()
             .len(),
         1
@@ -599,7 +599,7 @@ fn test_rejection_of_voucher_replay_in_new_bundle() {
     assert!(result_first.is_ok());
     assert_eq!(
         service_recipient
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
             .unwrap()
             .len(),
         1
@@ -625,7 +625,7 @@ fn test_rejection_of_voucher_replay_in_new_bundle() {
     );
     assert_eq!(
         service_recipient
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
             .unwrap()
             .len(),
         1
@@ -699,7 +699,7 @@ fn test_rejection_of_anonymous_voucher_smuggled_for_wrong_recipient() {
     assert_eq!(found_rcpt, "anonymous_but_payload_decryption_failed");
     assert!(
         service_recipient
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
             .unwrap()
             .is_empty()
     );

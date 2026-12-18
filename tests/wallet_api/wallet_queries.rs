@@ -27,6 +27,7 @@ fn test_balance_aggregation_strictly_separates_test_and_live_money() {
     v1.non_redeemable_test_voucher = false;
     v1.transactions.push(Transaction {
         t_type: "init".to_string(),
+        t_time: "2024-01-01T00:00:00Z".to_string(),
         sender_id: Some(identity.user_id.clone()),
         recipient_id: identity.user_id.clone(),
         receiver_ephemeral_pub_hash: Some(holder_pub_hash),
@@ -68,7 +69,7 @@ fn test_balance_aggregation_strictly_separates_test_and_live_money() {
         },
     );
 
-    let balances = wallet.get_total_balance_by_currency(Some(identity));
+    let balances = wallet.get_total_balance_by_currency(identity);
 
     assert_eq!(balances.len(), 2);
 
@@ -136,21 +137,16 @@ fn test_list_vouchers_respects_test_filter() {
     );
 
     // None -> 5
-    assert_eq!(
-        wallet.list_vouchers(Some(identity), None, None, None).len(),
-        5
-    );
+    assert_eq!(wallet.list_vouchers(identity, None, None, None).len(), 5);
     // Some(true) -> 3
     assert_eq!(
-        wallet
-            .list_vouchers(Some(identity), None, None, Some(true))
-            .len(),
+        wallet.list_vouchers(identity, None, None, Some(true)).len(),
         3
     );
     // Some(false) -> 2
     assert_eq!(
         wallet
-            .list_vouchers(Some(identity), None, None, Some(false))
+            .list_vouchers(identity, None, None, Some(false))
             .len(),
         2
     );
@@ -161,15 +157,39 @@ fn test_asset_class_listing() {
     let identity = &ACTORS.alice;
     let mut wallet = setup_in_memory_wallet(identity);
 
+    let nonce_bytes = [11u8; 32];
+    let holder_key = human_money_core::services::crypto::derive_holder_ephemeral_key(
+        &identity.signing_key,
+        &nonce_bytes,
+    )
+    .unwrap();
+    let holder_pub_hash =
+        human_money_core::services::crypto::get_hash(holder_key.verifying_key().to_bytes());
+
     let mut v1 = human_money_core::models::voucher::Voucher::default();
+    v1.voucher_nonce = bs58::encode(nonce_bytes).into_string();
     v1.voucher_standard.uuid = "std-1".to_string();
     v1.voucher_standard.name = "Minuto".to_string();
     v1.nominal_value.unit = "Minuto".to_string();
     v1.valid_until = "2099-01-01T00:00:00Z".to_string();
     v1.non_redeemable_test_voucher = false;
+    v1.transactions.push(Transaction {
+        t_type: "init".to_string(),
+        t_time: "2024-01-01T00:00:00Z".to_string(),
+        sender_id: Some(identity.user_id.clone()),
+        recipient_id: identity.user_id.clone(),
+        receiver_ephemeral_pub_hash: Some(holder_pub_hash),
+        amount: "10".to_string(),
+        ..Default::default()
+    });
 
     let mut v2 = v1.clone();
     v2.non_redeemable_test_voucher = true;
+
+    let mut v3_unspendable = v1.clone();
+    v3_unspendable.voucher_standard.uuid = "std-expired".to_string();
+    v3_unspendable.voucher_standard.name = "Abgelaufen".to_string();
+    v3_unspendable.valid_until = "2020-01-01T00:00:00Z".to_string();
 
     wallet.voucher_store.vouchers.insert(
         "v1".to_string(),
@@ -187,8 +207,16 @@ fn test_asset_class_listing() {
             local_instance_id: "v2".to_string(),
         },
     );
+    wallet.voucher_store.vouchers.insert(
+        "v3".to_string(),
+        VoucherInstance {
+            voucher: v3_unspendable,
+            status: VoucherStatus::Active,
+            local_instance_id: "v3".to_string(),
+        },
+    );
 
-    let classes = wallet.get_active_asset_classes();
+    let classes = wallet.get_active_asset_classes(identity, None);
     assert_eq!(classes.len(), 2);
 
     assert!(

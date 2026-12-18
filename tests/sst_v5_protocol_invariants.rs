@@ -235,7 +235,6 @@ fn setup_l2_committee_for_alice(
             lock_sk.verifying_key().to_bytes(),
             NominatedBy::Creator,
         )],
-        successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub,
             cosigner_mig_pubs: vec![g_mig_pub],
@@ -1078,12 +1077,14 @@ fn test_v5_l2_lock_entry_rejects_swapped_output_branch() {
 fn test_v5_l2_lock_entry_rejects_mismatched_parent_commitment_c() {
     let f = build_split_fork_fixture();
     let expected_vid = extract_layer2_voucher_id(&f.v_bob_to_david).unwrap();
+    let expected_secret = l2_gateway::extract_hop_aead_secret(&f.v_bob_to_david).unwrap();
     let expected_commit_hash = f.v_bob_to_david.transactions[1]
         .receiver_commitment_hash
         .as_deref();
     verify_lock_entry_proof(
         &f.entry_branch_0,
         &f.anchor_id,
+        &expected_secret,
         &f.ds_tag_bob,
         &expected_vid,
         None,
@@ -1099,6 +1100,7 @@ fn test_v5_l2_lock_entry_rejects_mismatched_parent_commitment_c() {
     let err = verify_lock_entry_proof(
         &f.entry_branch_0,
         &f.anchor_id,
+        &expected_secret,
         &f.ds_tag_bob,
         &expected_vid,
         None,
@@ -1191,7 +1193,14 @@ fn test_v5_import_proof_rejects_cross_fork_replay() {
     let fp_b1 = create_fingerprint_for_transaction(&tx_b1, &v_b1).unwrap();
 
     // Positive baseline: valid proof on (tx_a1, tx_a2) imports cleanly.
-    let valid_proof_id = derive_proof_id(&bob.user_id, &fp_a1.ds_tag, false).unwrap();
+    let valid_proof_id = derive_proof_id(
+        &bob.user_id,
+        &fp_a1.ds_tag,
+        &fp_a1.sender_ephemeral_pub,
+        &fp_a1.commitment_c,
+        false,
+    )
+    .unwrap();
     let mut valid_proof = ProofOfDoubleSpend {
         proof_id: valid_proof_id.clone(),
         offender_id: bob.user_id.clone(),
@@ -1220,7 +1229,7 @@ fn test_v5_import_proof_rejects_cross_fork_replay() {
     valid_proof.reporter_signature = bs58::encode(valid_sig.to_bytes()).into_string();
     let mut wallet_ok = setup_in_memory_wallet(david);
     wallet_ok
-        .import_proof_with_priority(valid_proof, |_| true)
+        .import_proof_with_priority(valid_proof, |_| true, david)
         .expect("positive baseline proof import");
 
     // Cross-fork replay: splice tx_a1 (voucher A) with tx_b1 (voucher B) under voucher A's fork_point_prev_hash
@@ -1253,7 +1262,7 @@ fn test_v5_import_proof_rejects_cross_fork_replay() {
     .into_string();
     let mut wallet_bad = setup_in_memory_wallet(david);
     let err = wallet_bad
-        .import_proof_with_priority(replay_proof, |_| true)
+        .import_proof_with_priority(replay_proof, |_| true, david)
         .expect_err("cross-fork replay proof must be rejected");
     assert!(
         matches!(
@@ -1352,17 +1361,18 @@ fn test_v5_gossip_15_hop_voucher_enqueues_tip_and_8_non_init_predecessors() {
         .process_encrypted_transaction_bundle(david, &bundle, None, &standards)
         .expect("ingest 15-hop voucher");
 
-    // 1 tip + 8 randomly sampled non-init predecessors = 9 entries
-    assert_eq!(wallet.active_gossip.direct_queue.len(), 9);
+    // Ein-Topf-Offline-Gossip: all 15 non-init offline hops enter local_tips (capped at 20),
+    // init tx is NEVER queued, and the tip is always present.
+    assert_eq!(wallet.gossip_cache.local_tips.len(), 15);
     let queued_tids: Vec<&str> = wallet
-        .active_gossip
-        .direct_queue
+        .gossip_cache
+        .local_tips
         .iter()
-        .map(|d| d.fingerprint.t_id.as_str())
+        .map(|fp| fp.t_id.as_str())
         .collect();
     assert!(
         !queued_tids.contains(&chain.transactions[0].t_id.as_str()),
-        "init tx must NEVER be queued for active gossip"
+        "init tx must NEVER be queued for offline gossip"
     );
     assert!(
         queued_tids.contains(&chain.transactions.last().unwrap().t_id.as_str()),
@@ -1374,7 +1384,7 @@ fn test_v5_gossip_15_hop_voucher_enqueues_tip_and_8_non_init_predecessors() {
 fn test_v5_gossip_bundle_caps_total_predecessors_at_32() {
     let standards = standards_def_map();
     let receiver = &ACTORS.alice.identity;
-    // 5 independent 12-hop chains (each has 11 unseen non-init predecessors; 5 * 8 = 40 > 32).
+    // 5 independent 12-hop chains (60 non-init hops total > MAX_LOCAL_OFFLINE_TIPS = 20).
     let mut vouchers = Vec::with_capacity(5);
     let actors = [
         &ACTORS.alice.identity,
@@ -1414,8 +1424,11 @@ fn test_v5_gossip_bundle_caps_total_predecessors_at_32() {
         .process_encrypted_transaction_bundle(receiver, &bundle, None, &standards)
         .expect("ingest 5 long vouchers");
 
-    // 5 tips + at most 32 predecessors = 37 entries total
-    assert_eq!(wallet.active_gossip.direct_queue.len(), 37);
+    // Ein-Topf-Offline-Gossip caps local offline tips strictly at MAX_LOCAL_OFFLINE_TIPS (20)
+    assert_eq!(
+        wallet.gossip_cache.local_tips.len(),
+        human_money_core::models::conflict::MAX_LOCAL_OFFLINE_TIPS
+    );
 }
 
 #[test]
@@ -1456,33 +1469,23 @@ fn test_v5_gossip_skips_predecessors_already_in_local_history() {
         Some(true),
     );
 
-    // Seed David's local_history with hop 1 and hop 2 before bundle arrives, clearing direct_queue.
+    // Seed David's local_tips with hop 1 and hop 2 before bundle arrives.
     let mut wallet = setup_in_memory_wallet(david);
     let fp1 = create_fingerprint_for_transaction(&v3.transactions[1], &v3).unwrap();
     let fp2 = create_fingerprint_for_transaction(&v3.transactions[2], &v3).unwrap();
-    wallet
-        .known_fingerprints
-        .local_history
-        .entry(fp1.ds_tag.clone())
-        .or_default()
-        .push(fp1);
-    wallet
-        .known_fingerprints
-        .local_history
-        .entry(fp2.ds_tag.clone())
-        .or_default()
-        .push(fp2);
-    assert!(wallet.active_gossip.direct_queue.is_empty());
+    wallet.gossip_cache.push_local_tip(fp1);
+    wallet.gossip_cache.push_local_tip(fp2);
+    assert_eq!(wallet.gossip_cache.local_tips.len(), 2);
 
     let bundle = create_test_bundle(charlie, vec![v3.clone()], &david.user_id, None).unwrap();
     wallet
         .process_encrypted_transaction_bundle(david, &bundle, None, &standards)
         .expect("ingest v3");
 
-    // Only tip (hop 3) should be queued; already-seen predecessors (hop 1, 2) must be skipped.
-    assert_eq!(wallet.active_gossip.direct_queue.len(), 1);
+    // Ein-Topf deduplicates by ForkKey: hops 1, 2, 3 appear exactly once each, never init.
+    assert_eq!(wallet.gossip_cache.local_tips.len(), 3);
     assert_eq!(
-        wallet.active_gossip.direct_queue[0].fingerprint.t_id,
+        wallet.gossip_cache.local_tips.last().unwrap().t_id,
         v3.transactions[3].t_id
     );
     let _ = k3;
@@ -1494,6 +1497,7 @@ fn test_v5_gossip_skips_predecessors_already_in_local_history() {
 
 fn craft_depth0_spoof_entry_for_spend_slot(
     anchor_id: [u8; 32],
+    voucher_secret: &[u8; 32],
     creator_mig_sk: &SigningKey,
     holder_key: &EphemeralKey,
     spend_tx: &human_money_core::models::voucher::Transaction,
@@ -1546,6 +1550,7 @@ fn craft_depth0_spoof_entry_for_spend_slot(
     };
     let encrypted_payload = l2_gateway::encrypt_hop_payload(
         &anchor_id,
+        voucher_secret,
         &ds_tag,
         &slot,
         &bogus_child_lock,
@@ -1564,6 +1569,7 @@ fn craft_depth0_spoof_entry_for_spend_slot(
         sender_pubkey,
         receiver_pubkey_hash: bogus_recv_hash,
         change_pubkey_hash: None,
+        encrypted_payload_hash: humoco_proto::causal::hash_encrypted_payload(&encrypted_payload),
         causal_sig: [0u8; 64],
     };
     causal.causal_sig = holder_key.sign(&causal.digest().unwrap()).to_bytes();
@@ -1684,9 +1690,11 @@ fn test_v5_l2_competing_entry_rejects_depth0_genesis_spoof_on_spend_slot() {
     let mig_seed = derive_anchor_mig_seed(&alice_sk.to_bytes(), b"sst-v5-test-nonce").unwrap();
     let creator_mig_sk = SigningKey::from_bytes(&mig_seed);
     let l2_vid = l2_gateway::extract_layer2_voucher_id_bytes(&v_to_bob).unwrap();
+    let v_secret = l2_gateway::extract_hop_aead_secret(&v_to_bob).unwrap();
     let gen_del = v_to_bob.transactions[0].deletable_at.as_deref().unwrap();
     let (_, spoofed_entry) = craft_depth0_spoof_entry_for_spend_slot(
         anchor_id,
+        &v_secret,
         &creator_mig_sk,
         &alice_k0,
         &v_to_bob.transactions[1],
@@ -1717,6 +1725,7 @@ fn test_v5_l2_competing_entry_rejects_depth0_genesis_spoof_on_spend_slot() {
     let direct_err = verify_lock_entry_proof(
         &spoofed_entry,
         &anchor_id,
+        &v_secret,
         &ds_tag_1,
         &hex::encode(l2_vid),
         Some(&manifest.authority.creator_mig_pub),
@@ -1830,8 +1839,10 @@ fn test_v5_reconcile_voucher_state_rejects_wrong_depth_and_swapped_branch() {
         &derive_anchor_mig_seed(&alice_sk.to_bytes(), b"sst-v5-test-nonce").unwrap(),
     );
     let l2_vid = l2_gateway::extract_layer2_voucher_id_bytes(&v0).unwrap();
+    let v_secret = l2_gateway::extract_hop_aead_secret(&v0).unwrap();
     let (_, spoofed_depth0) = craft_depth0_spoof_entry_for_spend_slot(
         anchor_id,
+        &v_secret,
         &creator_mig_sk,
         &alice_k0,
         &v_spend.transactions[1],
@@ -1958,8 +1969,10 @@ fn test_v5_reconcile_voucher_hop_entry_rejects_depth0_spoof_on_spend_hop() {
         &derive_anchor_mig_seed(&alice_sk.to_bytes(), b"sst-v5-test-nonce").unwrap(),
     );
     let l2_vid = l2_gateway::extract_layer2_voucher_id_bytes(&v_at_bob).unwrap();
+    let v_secret = l2_gateway::extract_hop_aead_secret(&v_at_bob).unwrap();
     let (_, spoofed_depth0) = craft_depth0_spoof_entry_for_spend_slot(
         anchor_id,
+        &v_secret,
         &creator_mig_sk,
         &alice_k0,
         &v_at_bob.transactions[1],

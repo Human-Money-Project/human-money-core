@@ -216,6 +216,14 @@ impl CheckoutReleaseVerdict {
 pub enum ObservedSlotState<'a> {
     /// A 701-byte `LockEntry` returned by a committee server.
     Entry(&'a LockEntry),
+    /// A matching 701-byte `LockEntry` confirmed uniformly across `responded_matching` of
+    /// `total_servers` active committee members (used to prove N-of-N finality for restored splits).
+    ConfirmedEntry {
+        entry: &'a LockEntry,
+        responded_matching: usize,
+        total_servers: usize,
+        threshold: u16,
+    },
     // DESIGN INTENT (not a vulnerability): Core performs zero network I/O (DESIGN_INTENT_TRIAGE #6) and static
     // PHP hosting cannot sign HTTP 404s; the trusted in-process host supplies observed 404 counts while Core
     // validates committee quorum-intersection geometry against the verified AnchorManifest.
@@ -287,20 +295,19 @@ pub enum VoucherReconciliationResult {
 
 /// Per-voucher Green checkout receipts + local trust policy evaluated atomically inside
 /// `AppService::receive_bundle_with_companions` to establish Pool-2 finality BEFORE conflict
-/// detection runs.
+/// detection runs. Target `(slot, child_lock, entry_hash)` for every hop `0..=k` is derived
+/// deterministically inside Core from the voucher deed and verified sidecars (#4b).
 #[derive(Debug)]
 pub struct ReceiveGreenCheckout<'a> {
     pub voucher_init_t_id: &'a str,
     pub voucher_tip_t_id: &'a str,
     pub manifest: &'a AnchorManifest,
-    pub target_slot: &'a [u8; 32],
-    pub target_child_lock: &'a [u8; 32],
-    pub target_entry_hash: &'a [u8; 32],
     pub expected_recipient_nonce: &'a [u8; 32],
     pub receipts: &'a [LockReceipt],
     pub base_trusted_servers: &'a [LockPubKey],
     pub independently_pinned_creator_keys: &'a [LockPubKey],
     pub trusted_guarantor_ids: &'a [String],
+    pub extra_excluded_pubs: &'a [LockPubKey],
 }
 
 /// Verified Layer-2 Sync Lock evidence supplied to an atomic bundle receive commit.

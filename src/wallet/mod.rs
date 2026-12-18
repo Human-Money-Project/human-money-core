@@ -12,7 +12,7 @@ pub mod instance;
 mod lifecycle;
 mod queries;
 pub mod reconciliation;
-mod transactions;
+pub(crate) mod transactions;
 pub mod types;
 
 // in src/wallet/mod.rs
@@ -27,9 +27,19 @@ pub use lifecycle::MAX_PENDING_EVENTS;
 pub use types::*;
 
 pub(crate) use crate::wallet::types::format_bff_name;
-pub use transactions::L2TransferMode;
+pub use queries::SpendabilityEvaluation;
 
-use crate::models::conflict::{ActiveGossipState, KnownFingerprints, OwnFingerprints, ProofStore};
+/// Maximum forward jump relative to `WalletSeal.payload.timestamp` treated as normal elapsed time
+/// rather than a system clock jump (5 years).
+pub(crate) const MAX_FORWARD_CLOCK_DRIFT_DAYS: i64 = 365 * 5;
+/// Maximum backward RTC/NTP skew relative to `WalletSeal.payload.timestamp` tolerated
+/// without flagging clock drift (60 seconds).
+pub(crate) const MAX_BACKWARD_NTP_DRIFT_SECS: i64 = 60;
+pub use transactions::{L2TransferMode, SignatureAttachPolicy};
+
+use crate::models::conflict::{
+    KnownFingerprints, OfflineGossipCache, OwnFingerprints, ProofStore, WitnessProofStore,
+};
 use crate::models::profile::{BundleMetadataStore, UserProfile, VoucherStore};
 
 // ALL STRUCT DEFINITIONS WERE MOVED TO src/wallet/types.rs.
@@ -44,14 +54,16 @@ pub struct Wallet {
     pub voucher_store: VoucherStore,
     /// History of transaction metadata.
     pub bundle_meta_store: BundleMetadataStore,
-    /// Storage for all known (own and foreign) transaction fingerprints.
+    /// Storage for locally witnessed voucher transaction fingerprints (Sealed).
     pub known_fingerprints: KnownFingerprints,
-    /// The critical, persistent history of own **sent** transactions.
+    /// The critical, persistent history of own **sent** transactions (Sealed).
     pub own_fingerprints: OwnFingerprints,
-    /// Storage for cryptographically proven double-spend conflicts.
+    /// Sealed storage for own Victim proofs, user-imported proofs, and manual `local_override` decisions.
     pub proof_store: ProofStore,
-    /// Active gossip state for 30/70 KISS-Gossip protocol.
-    pub active_gossip: ActiveGossipState,
+    /// Single-pot offline gossip cache (`StorageTier::Cache` — never Sealed or backed up).
+    pub gossip_cache: OfflineGossipCache,
+    /// Strictly separated foreign SST-V5 witness proof store (`StorageTier::DeviceState`, max 100, 1/offender).
+    pub witness_proof_store: WitnessProofStore,
     /// Unique ID of the local device for clone protection.
     pub local_instance_id: String,
     /// In-RAM events that have not yet been persistently flushed to disk.
@@ -65,9 +77,61 @@ pub struct Wallet {
     pub(crate) needs_lifecycle_persist: bool,
     /// True when `Wallet::load` detected plausible system clock drift against `WalletSeal`.
     pub(crate) clock_drift_detected: bool,
+    /// UTC timestamp of the last verified `WalletSeal` loaded or persisted for this wallet.
+    /// Used as conservative upper bound (`min(now, last_seal_timestamp)`) during storage cleanup
+    /// so arbitrary forward clock jumps can never prematurely purge histories or proofs (`#11`).
+    pub(crate) last_seal_timestamp: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl Wallet {
+    /// Returns `true` when `now` exhibits clock drift relative to `seal_ts`
+    /// (backward beyond `MAX_BACKWARD_NTP_DRIFT_SECS` or forward beyond `MAX_FORWARD_CLOCK_DRIFT_DAYS`).
+    pub(crate) fn is_clock_drift_at(
+        now: chrono::DateTime<chrono::Utc>,
+        seal_ts: chrono::DateTime<chrono::Utc>,
+    ) -> bool {
+        let backward_tolerance = chrono::Duration::seconds(MAX_BACKWARD_NTP_DRIFT_SECS);
+        let max_forward = chrono::Duration::days(MAX_FORWARD_CLOCK_DRIFT_DAYS);
+        now + backward_tolerance < seal_ts || now > seal_ts + max_forward
+    }
+
+    /// Returns `true` when the system clock is ahead of `last_seal_timestamp` by more than
+    /// `MAX_FORWARD_CLOCK_DRIFT_DAYS`.
+    pub(crate) fn is_forward_clock_drift(&self) -> bool {
+        self.last_seal_timestamp.is_some_and(|seal_ts| {
+            crate::services::utils::now_utc()
+                > seal_ts + chrono::Duration::days(MAX_FORWARD_CLOCK_DRIFT_DAYS)
+        })
+    }
+
+    /// Returns `true` when plausible system clock drift against the local `WalletSeal` was detected
+    /// (including a live mid-session backward jump behind `last_seal_timestamp` beyond NTP tolerance
+    /// or a forward jump exceeding `MAX_FORWARD_CLOCK_DRIFT_DAYS`).
+    pub fn is_clock_drift_detected(&self) -> bool {
+        self.clock_drift_detected
+            || self.last_seal_timestamp.is_some_and(|seal_ts| {
+                Self::is_clock_drift_at(crate::services::utils::now_utc(), seal_ts)
+            })
+    }
+
+    pub(crate) fn adopt_committed_seal(&mut self, seal: &crate::models::seal::WalletSeal) {
+        if self.is_clock_drift_detected() {
+            self.clock_drift_detected = true;
+        } else {
+            self.last_seal_timestamp =
+                crate::services::utils::parse_rfc3339_utc(&seal.payload.timestamp).ok();
+        }
+    }
+
+    /// Adopts a user-confirmed forward clock seal, resetting `clock_drift_detected` strictly
+    /// relative to the newly confirmed `WalletSeal` timestamp.
+    pub(crate) fn adopt_confirmed_clock_seal(&mut self, seal: &crate::models::seal::WalletSeal) {
+        if let Ok(seal_ts) = crate::services::utils::parse_rfc3339_utc(&seal.payload.timestamp) {
+            self.last_seal_timestamp = Some(seal_ts);
+            self.clock_drift_detected =
+                Self::is_clock_drift_at(crate::services::utils::now_utc(), seal_ts);
+        }
+    }
     // Wallet methods are organized across focused submodules:
     // - `lifecycle`: wallet creation, loading, persistence, password changes, voucher creation
     // - `transactions`: transfer execution, bundle processing, guarantor claims, detached signatures
@@ -116,27 +180,33 @@ impl Wallet {
         voucher_ids_to_check
     }
 
-    /// Checks whether `own_fingerprints`, `local_history`, or `foreign_fingerprints` contain
-    /// cryptographically verified own-ephemeral spend evidence (`t_type != "init"`) for
-    /// `voucher`'s current outgoing tip. Returns `Some((ds_tag, successor_t_id))` if found.
-    pub(crate) fn find_verified_own_spend_evidence(
+    /// Checks whether any of the 6 Law-1/proof stores (`own_fingerprints`, `local_history`,
+    /// `gossip_cache.foreign_traces`, `gossip_cache.proven_live_pairs`, `proof_store`,
+    /// `witness_proof_store`) contain cryptographically verified own-ephemeral spend evidence
+    /// (`t_type != "init"`, matching `is_test`) for `voucher`'s current outgoing tip.
+    pub(crate) fn find_verified_own_spend_fingerprint(
         &self,
         voucher: &crate::models::voucher::Voucher,
         identity: &crate::models::profile::UserIdentity,
-    ) -> Result<Option<(String, String)>, crate::error::VoucherCoreError> {
+    ) -> Result<
+        Option<(String, crate::models::conflict::TransactionFingerprint)>,
+        crate::error::VoucherCoreError,
+    > {
         let last_tx = voucher.transactions.last().ok_or(crate::Error::Wallet(
             crate::error::WalletError::MissingTransactions,
         ))?;
         let ephem_key = self.rederive_secret_seed(voucher, identity)?;
         let ephem_pub_str = bs58::encode(ephem_key.verifying_key().to_bytes()).into_string();
         let ds_tag = crate::services::crypto::get_ds_tag(&last_tx.t_id, &ephem_pub_str)?;
-        if let Some(own_fp) = self
-            .own_fingerprints
-            .history
-            .get(&ds_tag)
-            .and_then(|v| v.first())
-        {
-            return Ok(Some((ds_tag, own_fp.t_id.clone())));
+        let is_test = voucher.non_redeemable_test_voucher;
+        if let Some(own_fp) = self.own_fingerprints.history.get(&ds_tag).and_then(|v| {
+            v.iter().find(|fp| {
+                !crate::services::conflict_manager::is_init_fingerprint(fp)
+                    && fp.non_redeemable_test_voucher == is_test
+                    && fp.sender_ephemeral_pub == ephem_pub_str
+            })
+        }) {
+            return Ok(Some((ds_tag, own_fp.clone())));
         }
         let matching = self
             .known_fingerprints
@@ -144,21 +214,140 @@ impl Wallet {
             .get(&ds_tag)
             .into_iter()
             .flatten()
+            .chain(self.gossip_cache.foreign_traces.iter())
             .chain(
-                self.known_fingerprints
-                    .foreign_fingerprints
-                    .get(&ds_tag)
-                    .into_iter()
-                    .flatten(),
+                self.gossip_cache
+                    .proven_live_pairs
+                    .iter()
+                    .flat_map(|pair| pair.iter()),
+            )
+            .chain(
+                self.proof_store
+                    .proofs
+                    .values()
+                    .flat_map(|entry| entry.proof.fingerprints.iter()),
+            )
+            .chain(
+                self.witness_proof_store
+                    .entries
+                    .iter()
+                    .flat_map(|proof| proof.fingerprints.iter()),
             )
             .find(|fp| {
                 !crate::services::conflict_manager::is_init_fingerprint(fp)
+                    && fp.non_redeemable_test_voucher == is_test
                     && fp.ds_tag == ds_tag
                     && fp.sender_ephemeral_pub == ephem_pub_str
                     && crate::services::conflict_manager::verify_fingerprint_signature(fp)
             });
-        Ok(matching.map(|fp| (ds_tag, fp.t_id.clone())))
+        Ok(matching.cloned().map(|fp| (ds_tag, fp)))
+    }
+
+    /// Convenience wrapper over [`Self::find_verified_own_spend_fingerprint`] returning `(ds_tag, t_id)`.
+    pub(crate) fn find_verified_own_spend_evidence(
+        &self,
+        voucher: &crate::models::voucher::Voucher,
+        identity: &crate::models::profile::UserIdentity,
+    ) -> Result<Option<(String, String)>, crate::error::VoucherCoreError> {
+        Ok(self
+            .find_verified_own_spend_fingerprint(voucher, identity)?
+            .map(|(ds_tag, fp)| (ds_tag, fp.t_id)))
+    }
+
+    /// Promotes a verified own-spend fingerprint into sealed `own_fingerprints.history` and
+    /// `known_fingerprints.local_history`, clamping `deletable_at >= min_valid_until` (#3/#5).
+    pub(crate) fn record_promoted_own_spend(
+        &mut self,
+        mut fp: crate::models::conflict::TransactionFingerprint,
+        min_valid_until: Option<&str>,
+    ) {
+        if let Some(min_vu) = min_valid_until
+            && let Some(min_ms) = crate::services::utils::parse_timestamp_ms(min_vu).ok()
+        {
+            let fp_ms = crate::services::utils::parse_timestamp_ms(&fp.deletable_at).ok();
+            if fp_ms.is_none_or(|ms| ms < min_ms) {
+                fp.deletable_at = min_vu.to_string();
+            }
+        }
+        let known_entry = self
+            .known_fingerprints
+            .local_history
+            .entry(fp.ds_tag.clone())
+            .or_default();
+        if !known_entry
+            .iter()
+            .any(|e| crate::services::conflict_manager::same_spend_evidence(e, &fp))
+        {
+            known_entry.push(fp.clone());
+        }
+        crate::services::conflict_manager::sort_and_dedup_fingerprints(known_entry);
+
+        let own_entry = self
+            .own_fingerprints
+            .history
+            .entry(fp.ds_tag.clone())
+            .or_default();
+        if !own_entry
+            .iter()
+            .any(|e| crate::services::conflict_manager::same_spend_evidence(e, &fp))
+        {
+            own_entry.push(fp);
+        }
+        crate::services::conflict_manager::sort_and_dedup_fingerprints(own_entry);
+    }
+
+    /// Scans local vouchers against all 6 evidence stores, promoting verified own spends into
+    /// sealed `own_fingerprints` and archiving stale `Active`/`PendingReconciliation` vouchers
+    /// while preserving `Quarantined` status (#3/#5).
+    pub(crate) fn promote_verified_own_spends_from_caches(
+        &mut self,
+        identity: &crate::models::profile::UserIdentity,
+    ) {
+        let candidates: Vec<(
+            String,
+            crate::models::conflict::TransactionFingerprint,
+            String,
+            bool,
+        )> = self
+            .voucher_store
+            .vouchers
+            .iter()
+            .filter(|(_, inst)| {
+                !matches!(
+                    inst.status,
+                    crate::wallet::instance::VoucherStatus::Endorsed { .. }
+                )
+            })
+            .filter_map(|(local_id, inst)| {
+                let (_, fp) = self
+                    .find_verified_own_spend_fingerprint(&inst.voucher, identity)
+                    .ok()
+                    .flatten()?;
+                let should_archive = matches!(
+                    inst.status,
+                    crate::wallet::instance::VoucherStatus::Active
+                        | crate::wallet::instance::VoucherStatus::Expired
+                        | crate::wallet::instance::VoucherStatus::PendingReconciliation { .. }
+                );
+                Some((
+                    local_id.clone(),
+                    fp,
+                    inst.voucher.valid_until.clone(),
+                    should_archive,
+                ))
+            })
+            .collect();
+
+        for (local_id, fp, valid_until, should_archive) in candidates {
+            self.record_promoted_own_spend(fp, Some(&valid_until));
+            if should_archive {
+                self.update_voucher_status(
+                    &local_id,
+                    crate::wallet::instance::VoucherStatus::Archived,
+                );
+            }
+        }
     }
 }
 
-mod l2_intents;
+pub(crate) mod l2_intents;

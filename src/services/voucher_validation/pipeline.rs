@@ -161,7 +161,8 @@ impl ValidationPipeline {
     ) -> Result<(), VoucherCoreError> {
         Self::step1_standard_and_nominal(bundle, registry)?;
         Self::step2_time_and_epoch(bundle, epoch_start_time, epoch, force_accept)?;
-        let decrypted_payloads = Self::step3_privacy_and_recipient(bundle, identity, registry)?;
+        let decrypted_payloads =
+            Self::step3_privacy_and_recipient(bundle, identity, registry, force_accept)?;
         Self::step4_sst_witness_and_shard(bundle, &decrypted_payloads)?;
         Ok(())
     }
@@ -270,7 +271,12 @@ impl ValidationPipeline {
                     const ZONE_2_LIMIT_HOURS: i64 = 24;
                     const ZONE_3_LIMIT_DAYS: i64 = 28;
 
-                    if delta > chrono::Duration::days(ZONE_3_LIMIT_DAYS) {
+                    let epoch_is_in_future = epoch_dt
+                        > crate::services::utils::now_utc()
+                            + chrono::Duration::seconds(
+                                crate::services::utils::MAX_FUTURE_GRACE_PERIOD_SECONDS,
+                            );
+                    if delta > chrono::Duration::days(ZONE_3_LIMIT_DAYS) && !epoch_is_in_future {
                         return Err(crate::Error::BundlePredatesCurrentEpoch);
                     } else if delta > chrono::Duration::hours(ZONE_2_LIMIT_HOURS) {
                         if !force_accept {
@@ -299,6 +305,7 @@ impl ValidationPipeline {
         bundle: &TransactionBundle,
         identity: &UserIdentity,
         registry: &StandardRegistry,
+        force_accept: bool,
     ) -> Result<Vec<Option<crate::models::voucher::RecipientPayload>>, VoucherCoreError> {
         let mut payloads = Vec::with_capacity(bundle.vouchers.len());
         for voucher in &bundle.vouchers {
@@ -436,6 +443,36 @@ impl ValidationPipeline {
                 None
             };
 
+            // #6: Reject foreign split transactions whose change anchor collides with this
+            // recipient's own deterministic change key (self-splits keep sender_id == own_user_id).
+            if last_tx.t_type == "split"
+                && bundle.sender_id != *own_user_id
+                && let Ok(own_chg_key) = crate::services::crypto::derive_deterministic_change_key(
+                    &identity.signing_key,
+                    &last_tx.prev_hash,
+                    last_tx.sender_ephemeral_pub.as_deref().unwrap_or(""),
+                )
+            {
+                let own_chg_pub_hash =
+                    crate::services::crypto::get_hash(own_chg_key.verifying_key().to_bytes());
+                let own_chg_commit_hash = own_chg_key
+                    .commitment_bytes()
+                    .ok()
+                    .map(crate::services::crypto::get_hash);
+                let collides = last_tx.change_ephemeral_pub_hash.as_deref()
+                    == Some(own_chg_pub_hash.as_str())
+                    || (own_chg_commit_hash.is_some()
+                        && last_tx.change_commitment_hash == own_chg_commit_hash);
+                if collides {
+                    return Err(VoucherCoreError::Validation(
+                        ValidationError::SecurityViolation(
+                            "Foreign split change anchor collides with recipient deterministic change key"
+                                .to_string(),
+                        ),
+                    ));
+                }
+            }
+
             if last_tx.t_type == "claim" {
                 if voucher.is_to_creator(&bundle.sender_id)
                     || voucher
@@ -467,16 +504,66 @@ impl ValidationPipeline {
                 .into());
             }
 
+            // #16 & Wave-8 #4: Receive-side async transit tolerance (72h).
+            const RECEIVE_FIREWALL_TRANSIT_TOLERANCE_SECONDS: i64 = 72 * 3600;
+
             let is_valid_courtesy_redeem = last_tx.t_type == "redeem"
                 && voucher.is_to_creator(own_user_id)
                 && !voucher.is_past_courtesy_redeem_grace(None);
+            let is_timely_guarantor_claim = voucher
+                .is_incoming_guarantor_claim_for(own_user_id, &bundle.sender_id)
+                && crate::services::l2_gateway::is_post_expiry_settlement_eligible_for_recipient(
+                    voucher,
+                    own_user_id,
+                )
+                && !voucher.is_past_courtesy_redeem_grace(None);
+
             if voucher.is_expired(None) && !is_valid_courtesy_redeem {
-                return Err(ValidationError::VoucherExpired {
-                    valid_until: voucher.valid_until.clone(),
-                    tx_time: last_tx.t_time.clone(),
+                if is_timely_guarantor_claim {
+                    let within_auto_grace =
+                        chrono::DateTime::parse_from_rfc3339(&voucher.valid_until)
+                            .ok()
+                            .and_then(|vu| {
+                                vu.with_timezone(&chrono::Utc).checked_add_signed(
+                                    chrono::Duration::seconds(
+                                        RECEIVE_FIREWALL_TRANSIT_TOLERANCE_SECONDS,
+                                    ),
+                                )
+                            })
+                            .is_some_and(|grace_end| crate::services::utils::now_utc() < grace_end);
+                    if !within_auto_grace && !force_accept {
+                        return Err(ValidationError::DelayedGuarantorClaimPastExpiry {
+                            valid_until: voucher.valid_until.clone(),
+                            tx_time: last_tx.t_time.clone(),
+                        }
+                        .into());
+                    }
+                } else {
+                    return Err(ValidationError::VoucherExpired {
+                        valid_until: voucher.valid_until.clone(),
+                        tx_time: last_tx.t_time.clone(),
+                    }
+                    .into());
                 }
-                .into());
             }
+
+            let effective_firewall_time = if force_accept {
+                last_tx.t_time.clone()
+            } else {
+                let last_tx_dt = crate::services::voucher_validation::parse_rfc3339_instant(
+                    &last_tx.t_time,
+                    "Transaction",
+                    &last_tx.t_id,
+                )?
+                .with_timezone(&chrono::Utc);
+                let receiver_floor_dt = crate::services::utils::now_utc()
+                    - chrono::Duration::seconds(RECEIVE_FIREWALL_TRANSIT_TOLERANCE_SECONDS);
+                if receiver_floor_dt > last_tx_dt {
+                    receiver_floor_dt.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+                } else {
+                    last_tx.t_time.clone()
+                }
+            };
 
             let last_tx_idx = voucher.transactions.len() - 1;
             if matches!(last_tx.t_type.as_str(), "transfer" | "split")
@@ -491,7 +578,7 @@ impl ValidationPipeline {
                 }
                 if let Some(min_required) =
                     crate::services::voucher_validation::chain::check_min_issuance_validity(
-                        &last_tx.t_time,
+                        &effective_firewall_time,
                         &last_tx.t_id,
                         &voucher.valid_until,
                         &voucher.creation_date,
@@ -520,7 +607,7 @@ impl ValidationPipeline {
                 && voucher.is_to_creator(&bundle.sender_id)
                 && let Some(min_required) =
                     crate::services::voucher_validation::chain::check_min_issuance_validity(
-                        &last_tx.t_time,
+                        &effective_firewall_time,
                         &last_tx.t_id,
                         &voucher.valid_until,
                         &voucher.creation_date,

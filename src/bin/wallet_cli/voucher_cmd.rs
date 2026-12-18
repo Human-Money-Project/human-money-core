@@ -409,8 +409,10 @@ pub fn handle_standards(ctx: &CliContext, args: StandardsArgs) -> Result<()> {
 /// Handles the `balance` subcommand: displays aggregated balances across active vouchers.
 pub fn handle_balance(ctx: &CliContext, args: BalanceArgs) -> Result<()> {
     let (app, profile_info, _pwd) = ctx.unlock_profile(&args.profile)?;
-    let balances =
-        app.with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(Some(id)))?;
+    let rules_map = ctx.load_standard_selection_rules(&[])?;
+    let balances = app.with_wallet_and_identity(|w, id| {
+        w.get_total_balance_by_currency_with_rules(id, Some(&rules_map))
+    })?;
 
     ctx.output(&balances, |list| {
         println!("Balances for profile '{}':", profile_info.profile_name);
@@ -453,7 +455,7 @@ pub fn handle_voucher(ctx: &CliContext, cmd: VoucherCommand) -> Result<()> {
             };
 
             let summaries = app.with_wallet_and_identity(|w, id| {
-                w.list_vouchers(Some(id), standard_filter.as_deref(), None, None)
+                w.list_vouchers(id, standard_filter.as_deref(), None, None)
             })?;
 
             if let Some(ref status_req) = status {
@@ -1245,12 +1247,6 @@ pub fn handle_tx(ctx: &CliContext, cmd: TxCommand) -> Result<()> {
                         r.check_result.verifiable_conflicts.len()
                     );
                 }
-                if !r.check_result.unverifiable_warnings.is_empty() {
-                    println!(
-                        "  WARNING: Unverifiable warnings detected: {}",
-                        r.check_result.unverifiable_warnings.len()
-                    );
-                }
             })?;
         }
     }
@@ -1333,7 +1329,7 @@ mod tests {
             Some(data_dir),
             Some(std_dir),
             Some(pw.to_string()),
-            None,
+            Some("test-id".to_string()),
             true,
             false,
         );
@@ -1440,7 +1436,7 @@ mod tests {
             Some(data_dir),
             Some(std_dir),
             Some(pw.to_string()),
-            None,
+            Some("test-id".to_string()),
             true,
             false,
         );

@@ -387,7 +387,8 @@ fn audit_3_time_shifted_double_spends_are_now_fully_attributable() {
         ..Default::default()
     };
     let empty_store = human_money_core::models::conflict::ProofStore::default();
-    let result = check_for_double_spend(&own, &known, &empty_store);
+    let empty_gossip = human_money_core::models::conflict::OfflineGossipCache::default();
+    let result = check_for_double_spend(&own, &known, &empty_store, &empty_gossip);
     assert_eq!(result.verifiable_conflicts.len(), 1, "conflict detected");
 
     // ...and mathematical unmasking now SUCCEEDS, recovering the true sender.
@@ -591,7 +592,7 @@ fn audit_5_forged_proof_import_is_rejected_and_victim_stays_active() {
     };
 
     // FIX: the forged proof is REJECTED, not applied.
-    let res_import = wallet.import_proof(forged_proof);
+    let res_import = wallet.import_proof(forged_proof, &_victim_identity);
     assert!(
         matches!(
             res_import,
@@ -698,7 +699,7 @@ fn audit_6_genuine_signed_proof_still_quarantines_the_loser() {
     )
     .unwrap();
     wallet
-        .import_proof(genuine_proof)
+        .import_proof(genuine_proof, &_identity)
         .expect("genuine proof must be accepted");
 
     // The loser held locally is quarantined by the authentic evidence.

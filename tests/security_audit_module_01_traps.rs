@@ -510,7 +510,7 @@ mod security_audit_module_01 {
             )
             .expect("voucher creation failed");
         let summaries = alice
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
             .unwrap();
         assert!(!summaries.is_empty(), "alice must hold a voucher");
         let local_id = summaries[0].local_instance_id.clone();
@@ -549,7 +549,7 @@ mod security_audit_module_01 {
             .expect("victim must accept the honest transfer");
 
         let victim_summaries = victim
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
             .unwrap();
         assert_eq!(
             victim_summaries.len(),
@@ -631,9 +631,7 @@ mod security_audit_module_01 {
         // quarantined by unauthenticated gossip data.
         let target_uuids: Vec<String> = standards_map.keys().cloned().collect();
         let status_after = victim
-            .with_wallet_and_identity(|w, id| {
-                w.list_vouchers(Some(id), Some(&target_uuids), None, None)
-            })
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, Some(&target_uuids), None, None))
             .unwrap()[0]
             .status
             .clone();
@@ -729,7 +727,8 @@ mod security_audit_module_01 {
 
         let conflicting_transactions = vec![make_tx(random_b58_32()), make_tx(random_b58_32())];
 
-        let proof_id = derive_proof_id(&offender_id, &ds_tag, false).unwrap();
+        let proof_id =
+            derive_proof_id(&offender_id, &ds_tag, &shared_eph, &shared_c, false).unwrap();
         let mut proof = ProofOfDoubleSpend {
             fingerprints: Vec::new(),
             relay_evidence: None,
@@ -824,7 +823,14 @@ mod security_audit_module_01 {
             &mut conflicting_transactions,
             &eph_key,
         );
-        let proof_id = derive_proof_id(&offender_id, &ds_tag, false).unwrap();
+        let proof_id = derive_proof_id(
+            &offender_id,
+            &ds_tag,
+            &fps[0].sender_ephemeral_pub,
+            &fps[0].commitment_c,
+            false,
+        )
+        .unwrap();
         let mut proof = ProofOfDoubleSpend {
             fingerprints: fps,
             relay_evidence: None,
@@ -863,9 +869,9 @@ mod security_audit_module_01 {
         {
             let (wallet, _) = victim.get_unlocked_mut_for_test();
             wallet
-                .import_proof(valid_eph_proof)
+                .import_proof(valid_eph_proof, &ACTORS.charlie.identity)
                 .expect("control: signed ephemeral offender proof stays importable");
-            let anon_res = wallet.import_proof(unauthenticated_anon);
+            let anon_res = wallet.import_proof(unauthenticated_anon, &ACTORS.charlie.identity);
             assert!(
                 matches!(
                     anon_res,
@@ -883,7 +889,7 @@ mod security_audit_module_01 {
         let forged_claim = build_structural_proof(framed_did, &reporter);
 
         let (wallet, _) = victim.get_unlocked_mut_for_test();
-        let result = wallet.import_proof(forged_claim);
+        let result = wallet.import_proof(forged_claim, &ACTORS.charlie.identity);
         assert!(
             matches!(
                 result,
@@ -951,7 +957,14 @@ mod security_audit_module_01 {
             make_tx("gossip_soft_placeholder", "10.00"),
             make_tx("transfer", "11.00"),
         ];
-        let proof_id = derive_proof_id(&offender_did, &ds_tag, false).unwrap();
+        let proof_id = derive_proof_id(
+            &offender_did,
+            &ds_tag,
+            conflicting[0].sender_ephemeral_pub.as_deref().unwrap(),
+            &conflicting[0].trap_data.as_ref().unwrap().commitment_c,
+            false,
+        )
+        .unwrap();
         let mut proof = ProofOfDoubleSpend {
             fingerprints: human_money_core::test_utils::sign_proof_fingerprints(
                 &mut conflicting,
@@ -981,7 +994,7 @@ mod security_audit_module_01 {
         // transaction carrying real trap_data and persists the did:key offender attribution.
         let (wallet, _) = victim.get_unlocked_mut_for_test();
         wallet
-            .import_proof(proof.clone())
+            .import_proof(proof.clone(), &ACTORS.charlie.identity)
             .expect("AUDIT-01-F06: placeholder-typed real shard must still verify and import");
         let conflicts = wallet.list_conflicts();
         assert_eq!(conflicts.len(), 1);
@@ -1077,7 +1090,14 @@ mod security_audit_module_01 {
         );
 
         let ctrl_offender = reporter.user_id.clone();
-        let ctrl_proof_id = derive_proof_id(&ctrl_offender, &ctrl_ds_tag, false).unwrap();
+        let ctrl_proof_id = derive_proof_id(
+            &ctrl_offender,
+            &ctrl_ds_tag,
+            ctrl_txs[0].sender_ephemeral_pub.as_deref().unwrap(),
+            &ctrl_txs[0].trap_data.as_ref().unwrap().commitment_c,
+            false,
+        )
+        .unwrap();
         let mut ctrl_proof = ProofOfDoubleSpend {
             relay_evidence: None,
             fingerprints: human_money_core::test_utils::sign_proof_fingerprints(
@@ -1118,7 +1138,7 @@ mod security_audit_module_01 {
         {
             let (wallet, _) = victim.get_unlocked_mut_for_test();
             wallet
-                .import_proof(honest_proof)
+                .import_proof(honest_proof, &ACTORS.charlie.identity)
                 .expect("control: genuinely bound did:key attribution stays importable");
         }
 
@@ -1200,7 +1220,14 @@ mod security_audit_module_01 {
             "fabricated shards must fail SST V5 Sigma verification deterministically, got {extract_res:?}"
         );
 
-        let forged_proof_id = derive_proof_id(&framed_did, &atk_ds_tag, false).unwrap();
+        let forged_proof_id = derive_proof_id(
+            &framed_did,
+            &atk_ds_tag,
+            attack_txs[0].sender_ephemeral_pub.as_deref().unwrap(),
+            &attack_txs[0].trap_data.as_ref().unwrap().commitment_c,
+            false,
+        )
+        .unwrap();
         let mut forged_framing = ProofOfDoubleSpend {
             fingerprints: human_money_core::test_utils::sign_proof_fingerprints(
                 &mut attack_txs,
@@ -1228,7 +1255,7 @@ mod security_audit_module_01 {
         .unwrap();
 
         let (wallet, _) = victim.get_unlocked_mut_for_test();
-        let result = wallet.import_proof(forged_framing);
+        let result = wallet.import_proof(forged_framing, &ACTORS.charlie.identity);
         assert!(
             matches!(
                 result,
@@ -1420,10 +1447,12 @@ mod security_audit_module_01 {
         let reporter = ACTORS.hacker.identity.clone();
 
         // --- Unit level: render variants must collapse to ONE proof id. -----
-        let canonical = derive_proof_id("anonymous", &fork, false).unwrap();
+        let dummy_eph = bs58::encode([0xE1; 32]).into_string();
+        let dummy_c = bs58::encode([0xC1; 32]).into_string();
+        let canonical = derive_proof_id("anonymous", &fork, &dummy_eph, &dummy_c, false).unwrap();
         for variant in ["anonymous ", " anonymous", "\tanonymous\n"] {
             assert_eq!(
-                derive_proof_id(variant, &fork, false).unwrap(),
+                derive_proof_id(variant, &fork, &dummy_eph, &dummy_c, false).unwrap(),
                 canonical,
                 "AUDIT-01-F10: offender render variant '{variant}' must derive \
                  the same proof_id as the canonical form"
@@ -1433,9 +1462,9 @@ mod security_audit_module_01 {
         // did:key render variants (whitespace inside the identifier) must
         // also collapse; the pubkey extraction already tolerates them.
         let did = ACTORS.charlie.identity.user_id.clone();
-        let did_canonical = derive_proof_id(&did, &fork, false).unwrap();
+        let did_canonical = derive_proof_id(&did, &fork, &dummy_eph, &dummy_c, false).unwrap();
         assert_eq!(
-            derive_proof_id(&format!(" {}", did), &fork, false).unwrap(),
+            derive_proof_id(&format!(" {}", did), &fork, &dummy_eph, &dummy_c, false).unwrap(),
             did_canonical,
             "AUDIT-01-F10: whitespace-prefixed did:key must derive the same \
              proof_id as the canonical form"
@@ -1459,12 +1488,12 @@ mod security_audit_module_01 {
         {
             let (wallet, _) = victim.get_unlocked_mut_for_test();
             wallet
-                .import_proof(proof_a)
+                .import_proof(proof_a, &ACTORS.charlie.identity)
                 .expect("canonical conflict must import");
 
             // Second import: identical proof_id must be ignored via immunity/dedup.
             wallet
-                .import_proof(proof_b)
+                .import_proof(proof_b, &ACTORS.charlie.identity)
                 .expect("duplicate proof_id must not create a second entry");
             let count = wallet.list_conflicts().len();
             assert_eq!(
@@ -1475,14 +1504,27 @@ mod security_audit_module_01 {
 
             // Whitespace-obfuscated ephemeral and non-canonical "anonymous" claims fail closed.
             let mut ws_proof = build_structural_proof(format!(" {eph_offender}"), &reporter);
-            ws_proof.proof_id =
-                derive_proof_id(&ws_proof.offender_id, &ws_proof.ds_tag, false).unwrap();
+            ws_proof.proof_id = derive_proof_id(
+                &ws_proof.offender_id,
+                &ws_proof.ds_tag,
+                ws_proof.conflicting_transactions[0]
+                    .sender_ephemeral_pub
+                    .as_deref()
+                    .unwrap(),
+                &ws_proof.conflicting_transactions[0]
+                    .trap_data
+                    .as_ref()
+                    .unwrap()
+                    .commitment_c,
+                false,
+            )
+            .unwrap();
             human_money_core::services::conflict_manager::resign_proof_of_double_spend(
                 &mut ws_proof,
                 &reporter,
             )
             .unwrap();
-            let ws_res = wallet.import_proof(ws_proof);
+            let ws_res = wallet.import_proof(ws_proof, &ACTORS.charlie.identity);
             assert!(
                 matches!(
                     ws_res,
@@ -1491,8 +1533,10 @@ mod security_audit_module_01 {
                 ),
                 "whitespace-obfuscated ephemeral offender_id must fail closed, got {ws_res:?}"
             );
-            let anon_res =
-                wallet.import_proof(build_structural_proof("anonymous ".to_string(), &reporter));
+            let anon_res = wallet.import_proof(
+                build_structural_proof("anonymous ".to_string(), &reporter),
+                &ACTORS.charlie.identity,
+            );
             assert!(
                 matches!(
                     anon_res,
@@ -1547,7 +1591,7 @@ mod security_audit_module_01 {
                 .unwrap_or_else(|e| panic!("voucher creation {i} failed: {e}"));
         }
         let sources = alice
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
             .unwrap()
             .into_iter()
             .map(|s| SourceTransfer {
@@ -1636,19 +1680,28 @@ mod security_audit_module_01 {
             );
         }
 
-        // ATTACK: stuff both genuine fingerprints under ONE arbitrary map key.
-        let mut stuffed: HashMap<String, Vec<TransactionFingerprint>> = HashMap::new();
-        stuffed.insert("stuffkey".to_string(), genuine_fps.clone());
-        let blob = serde_json::to_vec(&stuffed).unwrap();
+        // Admit both genuine unrelated fingerprints into victim's disposable gossip_cache.
         victim.unlock_session(PASSWORD, 300).unwrap();
         let imported = {
             let (vw, _) = victim.get_unlocked_mut_for_test();
-            vw.import_foreign_fingerprints(&blob).expect("import ok")
+            let mut cnt = 0usize;
+            for fp in &genuine_fps {
+                if matches!(
+                    human_money_core::services::conflict_manager::insert_foreign_gossip_trace(
+                        &mut vw.gossip_cache,
+                        fp.clone(),
+                    ),
+                    human_money_core::services::conflict_manager::ForeignGossipOutcome::Inserted
+                ) {
+                    cnt += 1;
+                }
+            }
+            cnt
         };
         assert_eq!(imported, 2, "attack precondition: both entries admitted");
 
         let statuses_before: Vec<bool> = victim
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
             .unwrap()
             .iter()
             .map(|s| s.status == human_money_core::VoucherStatus::Active)
@@ -1658,37 +1711,28 @@ mod security_audit_module_01 {
             "precondition: both victim vouchers are active before processing"
         );
 
-        // Trigger conflict processing with an unrelated gossip bundle (the
-        // receive path re-runs check_for_double_spend + offline resolution).
         send_gossip(&mut victim, &mut hacker, &id_victim, vec![], &standards_map);
 
-        // SECURE INVARIANT (Soll-Verhalten): content-incoherent buckets must
-        // never mutate voucher states — BOTH instances stay Active...
         let summaries_after = victim
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
             .unwrap();
         for s in &summaries_after {
             assert_eq!(
                 s.status,
                 human_money_core::VoucherStatus::Active,
-                "AUDIT-01-F11: bucket-stuffed import data must never quarantine \
-                 an innocent instance (voucher {} lost the fabricated race)",
+                "AUDIT-01-F11: distinct-ForkKey traces must never quarantine an innocent instance (voucher {})",
                 s.local_instance_id
             );
         }
-        // ...and no junk soft proof may be persisted that links the innocent
-        // vouchers to a fabricated cross-ds_tag conflict (WH3-01-107).
         let conflicts = {
             let (vw, _) = victim.get_unlocked_mut_for_test();
             let conflicts = vw.list_conflicts();
-            // The invariant also demands content-addressed buckets: no
-            // attacker-controlled transport key may survive as bucket identity.
             assert!(
-                !vw.known_fingerprints
-                    .foreign_fingerprints
-                    .contains_key("stuffkey"),
-                "AUDIT-01-F11: imported fingerprints must be re-keyed by their \
-                 content ds_tag, never by the attacker-controlled map key"
+                vw.gossip_cache
+                    .foreign_traces
+                    .iter()
+                    .all(|f| f.ds_tag != "stuffkey"),
+                "AUDIT-01-F11: traces must be keyed by content ForkKey, never arbitrary transport keys"
             );
             conflicts
         };
@@ -1875,7 +1919,7 @@ mod security_audit_module_01 {
         };
         let input_key = derive_holder_key(&init_voucher, &ACTORS.alice.identity.signing_key);
         let local_id = alice
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
             .unwrap()[0]
             .local_instance_id
             .clone();
@@ -1906,7 +1950,7 @@ mod security_audit_module_01 {
             .expect("CONTROL: honest transfer with witness-carrying guard accepted");
         assert_eq!(
             victim
-                .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+                .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
                 .unwrap()[0]
                 .status,
             human_money_core::VoucherStatus::Active,
@@ -2011,7 +2055,21 @@ mod security_audit_module_01 {
 
         // SST V5: an invalid-Sigma junk fingerprint in the proof's own fingerprint list
         // fails the self-authenticating V5 ingress/fingerprint gate fail-closed.
-        let junk_proof_id = derive_proof_id(&offender_did, &ds_tag, false).unwrap();
+        let junk_proof_id = derive_proof_id(
+            &offender_did,
+            &ds_tag,
+            conflicting_with_junk[0]
+                .sender_ephemeral_pub
+                .as_deref()
+                .unwrap(),
+            &conflicting_with_junk[0]
+                .trap_data
+                .as_ref()
+                .unwrap()
+                .commitment_c,
+            false,
+        )
+        .unwrap();
         let mut junk_proof = ProofOfDoubleSpend {
             fingerprints: human_money_core::test_utils::sign_proof_fingerprints(
                 &mut conflicting_with_junk,
@@ -2044,7 +2102,7 @@ mod security_audit_module_01 {
             "invalid Sigma junk fingerprint must fail V5 ingress signature gate"
         );
         let (wallet, _) = victim.get_unlocked_mut_for_test();
-        let junk_res = wallet.import_proof(junk_proof);
+        let junk_res = wallet.import_proof(junk_proof, &ACTORS.charlie.identity);
         assert!(
             matches!(
                 junk_res,
@@ -2061,7 +2119,14 @@ mod security_audit_module_01 {
             make_canonical_tx("16.00", None),
             make_canonical_tx("17.00", None),
         ];
-        let proof_id = derive_proof_id(&offender_did, &ds_tag, false).unwrap();
+        let proof_id = derive_proof_id(
+            &offender_did,
+            &ds_tag,
+            conflicting_3way[0].sender_ephemeral_pub.as_deref().unwrap(),
+            &conflicting_3way[0].trap_data.as_ref().unwrap().commitment_c,
+            false,
+        )
+        .unwrap();
         let mut proof = ProofOfDoubleSpend {
             fingerprints: human_money_core::test_utils::sign_proof_fingerprints(
                 &mut conflicting_3way,
@@ -2086,7 +2151,7 @@ mod security_audit_module_01 {
             &mut proof, &reporter,
         )
         .unwrap();
-        wallet.import_proof(proof).expect(
+        wallet.import_proof(proof, &ACTORS.charlie.identity).expect(
             "AUDIT-01-F13: a 3rd valid colliding spend must not block the \
                      import of an honestly attributed double-spend proof",
         );
@@ -2107,7 +2172,7 @@ mod security_audit_module_01 {
 
         assert_eq!(
             victim
-                .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+                .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
                 .unwrap()[0]
                 .status,
             human_money_core::VoucherStatus::Active,
@@ -2143,9 +2208,7 @@ mod security_audit_module_01 {
         // the candidate must be discarded and the honest branch stays Active.
         let target_uuids: Vec<String> = standards_map.keys().cloned().collect();
         let status_after = victim
-            .with_wallet_and_identity(|w, id| {
-                w.list_vouchers(Some(id), Some(&target_uuids), None, None)
-            })
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, Some(&target_uuids), None, None))
             .unwrap()[0]
             .status
             .clone();
@@ -2389,7 +2452,7 @@ mod security_audit_module_01 {
         );
 
         let local_id = alice
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
             .unwrap()[0]
             .local_instance_id
             .clone();
@@ -2526,7 +2589,7 @@ mod security_audit_module_01 {
 
         assert_eq!(
             victim
-                .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+                .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
                 .unwrap()[0]
                 .status,
             human_money_core::VoucherStatus::Active,
@@ -2561,9 +2624,7 @@ mod security_audit_module_01 {
 
         let target_uuids: Vec<String> = standards_map.keys().cloned().collect();
         let status_after = victim
-            .with_wallet_and_identity(|w, id| {
-                w.list_vouchers(Some(id), Some(&target_uuids), None, None)
-            })
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, Some(&target_uuids), None, None))
             .unwrap()[0]
             .status
             .clone();
@@ -2613,9 +2674,7 @@ mod security_audit_module_01 {
 
         let target_uuids: Vec<String> = standards_map.keys().cloned().collect();
         let status_after = victim
-            .with_wallet_and_identity(|w, id| {
-                w.list_vouchers(Some(id), Some(&target_uuids), None, None)
-            })
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, Some(&target_uuids), None, None))
             .unwrap()[0]
             .status
             .clone();
@@ -2676,12 +2735,13 @@ mod security_audit_module_01 {
 
         let (vw, _) = victim.get_unlocked_mut_for_test();
         assert!(
-            vw.known_fingerprints.foreign_fingerprints.is_empty(),
+            vw.gossip_cache.foreign_traces.is_empty(),
             "MALLEABILITY FIREWALL: every tampered / unsigned / init-style \
              fingerprint must be silently discarded at ingress, stored: {:?}",
-            vw.known_fingerprints
-                .foreign_fingerprints
-                .keys()
+            vw.gossip_cache
+                .foreign_traces
+                .iter()
+                .map(|f| &f.ds_tag)
                 .collect::<Vec<_>>()
         );
     }
@@ -2726,9 +2786,7 @@ mod security_audit_module_01 {
 
         let target_uuids: Vec<String> = standards_map.keys().cloned().collect();
         let status_after = victim
-            .with_wallet_and_identity(|w, id| {
-                w.list_vouchers(Some(id), Some(&target_uuids), None, None)
-            })
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, Some(&target_uuids), None, None))
             .unwrap()[0]
             .status
             .clone();
@@ -2868,11 +2926,21 @@ mod security_audit_module_01 {
             &standards_map,
         );
 
-        // The witness auto-created a Gossip Soft Proof from placeholders.
+        // The foreign witness auto-created a Gossip Soft Proof strictly in DeviceState witness_proof_store
+        // (never polluting sealed proof_store — Law 1 hard firewall).
         let proof = {
             let (ww, _) = witness.get_unlocked_mut_for_test();
-            assert_eq!(ww.proof_store.proofs.len(), 1, "soft proof must be created");
-            ww.proof_store.proofs.values().next().unwrap().proof.clone()
+            assert_eq!(
+                ww.proof_store.proofs.len(),
+                0,
+                "foreign witness proof must never pollute sealed proof_store"
+            );
+            assert_eq!(
+                ww.witness_proof_store.entries.len(),
+                1,
+                "soft witness proof must be created in witness_proof_store"
+            );
+            ww.witness_proof_store.entries[0].clone()
         };
         let expected_owner_did =
             human_money_core::services::crypto::create_user_id(&owner_sk_a.verifying_key())
@@ -2972,7 +3040,15 @@ mod security_audit_module_01 {
 
         let mut proof = {
             let (ww, _) = witness.get_unlocked_mut_for_test();
-            ww.proof_store.proofs.values().next().unwrap().proof.clone()
+            assert!(
+                ww.proof_store.proofs.is_empty(),
+                "foreign witness must store extracted proof in witness_proof_store, not sealed proof_store"
+            );
+            ww.witness_proof_store
+                .entries
+                .first()
+                .expect("foreign witness proof must exist")
+                .clone()
         };
 
         let (mut importer, _) = setup_service_with_profile(dir.path(), &ACTORS.bob, "I", PASSWORD);
@@ -2986,8 +3062,21 @@ mod security_audit_module_01 {
         // Gate 3b (SST shard-consistency attribution) must reject it.
         proof.offender_id = ACTORS.alice.identity.user_id.clone();
         proof.reporter_id = ACTORS.hacker.identity.user_id.clone();
-        proof.proof_id =
-            derive_proof_id(&proof.offender_id, &proof.fork_point_prev_hash, false).unwrap();
+        proof.proof_id = derive_proof_id(
+            &proof.offender_id,
+            &proof.ds_tag,
+            proof.conflicting_transactions[0]
+                .sender_ephemeral_pub
+                .as_deref()
+                .unwrap(),
+            &proof.conflicting_transactions[0]
+                .trap_data
+                .as_ref()
+                .unwrap()
+                .commitment_c,
+            false,
+        )
+        .unwrap();
         human_money_core::services::conflict_manager::resign_proof_of_double_spend(
             &mut proof,
             &ACTORS.hacker.identity,
@@ -3093,8 +3182,8 @@ mod security_audit_module_01 {
 
         let (vw, _) = victim.get_unlocked_mut_for_test();
         assert!(
-            vw.known_fingerprints.foreign_fingerprints.is_empty(),
-            "INGRESS FILTER: init fingerprints must never enter foreign stores"
+            vw.gossip_cache.foreign_traces.is_empty(),
+            "INGRESS FILTER: init fingerprints must never enter gossip cache"
         );
     }
 
@@ -3243,12 +3332,14 @@ mod security_audit_module_01 {
 
         let proof = {
             let (ww, _) = witness.get_unlocked_mut_for_test();
-            ww.proof_store
-                .proofs
-                .values()
-                .next()
-                .expect("autonomous did:key proof must exist")
-                .proof
+            assert!(
+                ww.proof_store.proofs.is_empty(),
+                "foreign witness proof must reside in witness_proof_store"
+            );
+            ww.witness_proof_store
+                .entries
+                .first()
+                .expect("autonomous did:key witness proof must exist")
                 .clone()
         };
         assert_eq!(
@@ -3475,25 +3566,27 @@ mod security_audit_module_01 {
         let fork = get_hash_from_slices(&[b"audit-f15-fork"]);
 
         let did = "did:key:zQmjnmQWCU3eJQFjPu3eVvqf4RqazjSmC6xdW";
-        let did_canonical = derive_proof_id(did, &fork, false).unwrap();
+        let dummy_eph = bs58::encode([0xE2; 32]).into_string();
+        let dummy_c = bs58::encode([0xC2; 32]).into_string();
+        let did_canonical = derive_proof_id(did, &fork, &dummy_eph, &dummy_c, false).unwrap();
 
         // Leading whitespace.
         assert_eq!(
-            derive_proof_id(&format!(" {}", did), &fork, false).unwrap(),
+            derive_proof_id(&format!(" {}", did), &fork, &dummy_eph, &dummy_c, false).unwrap(),
             did_canonical,
             "AUDIT-01-F15: leading whitespace must be stripped before 
          @did:key:z marker detection"
         );
         // Trailing whitespace.
         assert_eq!(
-            derive_proof_id(&format!("{} ", did), &fork, false).unwrap(),
+            derive_proof_id(&format!("{} ", did), &fork, &dummy_eph, &dummy_c, false).unwrap(),
             did_canonical,
             "AUDIT-01-F15: trailing whitespace must be stripped before 
          @did:key:z marker detection"
         );
         // Internal whitespace (between characters) must be stripped.
         assert_eq!(
-            derive_proof_id(&format!(" {} ", did), &fork, false).unwrap(),
+            derive_proof_id(&format!(" {} ", did), &fork, &dummy_eph, &dummy_c, false).unwrap(),
             did_canonical,
             "AUDIT-01-F15: internal whitespace must be stripped before 
          @did:key:z marker detection"
@@ -3507,6 +3600,8 @@ mod security_audit_module_01 {
                     did
                 ),
                 &fork,
+                &dummy_eph,
+                &dummy_c,
                 false
             )
             .unwrap(),
@@ -3516,15 +3611,15 @@ mod security_audit_module_01 {
         );
 
         // Anonymous fallback: offender_id with no @did:key:z marker uses hash.
-        let anon = derive_proof_id("anonymous", &fork, false).unwrap();
-        let anon_again = derive_proof_id("anonymous", &fork, false).unwrap();
+        let anon = derive_proof_id("anonymous", &fork, &dummy_eph, &dummy_c, false).unwrap();
+        let anon_again = derive_proof_id("anonymous", &fork, &dummy_eph, &dummy_c, false).unwrap();
         assert_eq!(
             anon, anon_again,
             "AUDIT-01-F15: anonymous proof_id must be deterministic"
         );
 
         // Whitespace around anonymous must also be deterministic.
-        let anon_ws = derive_proof_id(" anonymous ", &fork, false).unwrap();
+        let anon_ws = derive_proof_id(" anonymous ", &fork, &dummy_eph, &dummy_c, false).unwrap();
         assert_eq!(
             anon, anon_ws,
             "AUDIT-01-F15: anonymous with whitespace must hash identically"

@@ -172,6 +172,12 @@ pub enum ValidationError {
     )]
     MixedTestAndLiveVouchersInBundleForbidden,
 
+    /// Mixed voucher standards in a transaction bundle or selection plan are forbidden (`#6`).
+    #[error(
+        "Mixed voucher standards in transaction bundle are forbidden: a bundle cannot mix vouchers of different standards."
+    )]
+    MixedStandardsInBundleForbidden,
+
     /// Error during signature decoding (e.g. Base58).
     #[error("Failed to decode signature: {0}")]
     SignatureDecodeError(String),
@@ -383,6 +389,17 @@ pub enum ValidationError {
 
     #[error("Creator cannot invoke a guarantor claim against their own voucher.")]
     CreatorClaimForbidden,
+
+    /// A timely guarantor claim (`t_time < valid_until`) arrived past the 72h automatic post-expiry
+    /// delivery window, but still within the 180-day courtesy/retention window; guarantor may
+    /// explicitly accept via `force_accept = true` (`#4`).
+    #[error(
+        "Delayed guarantor claim arrived past automatic post-expiry grace: valid_until '{valid_until}', tx_time '{tx_time}'."
+    )]
+    DelayedGuarantorClaimPastExpiry {
+        valid_until: String,
+        tx_time: String,
+    },
 
     #[error(
         "Consolidation zone: Transaction at depth {depth} (threshold: {threshold}) to creator must be of type 'redeem'."

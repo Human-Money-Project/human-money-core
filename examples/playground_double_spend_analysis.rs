@@ -151,7 +151,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         voucher_id = voucher.voucher_id.clone();
 
         let summaries = service_creator
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))?;
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))?;
         let summary = summaries.first().expect("Creator should have voucher");
         local_instance_id = summary.local_instance_id.clone();
 
@@ -214,7 +214,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // Get the voucher from Alice to see the transaction
         let alice_summaries = service_alice
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))?;
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))?;
         let alice_summary = alice_summaries.first().unwrap();
         let alice_details = service_alice
             .with_wallet(|w| w.get_voucher_details(&alice_summary.local_instance_id))??;
@@ -250,7 +250,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // Check if voucher is "back"
         let summaries = service_creator
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))?;
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))?;
         println!(
             "   Creator wallet has {} vouchers (should be 1).",
             summaries.len()
@@ -286,8 +286,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             false,
         )?;
 
-        let bob_summaries = service_bob
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))?;
+        let bob_summaries =
+            service_bob.with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))?;
         let bob_summary = bob_summaries.first().unwrap();
         let bob_details = service_bob
             .with_wallet(|w| w.get_voucher_details(&bob_summary.local_instance_id))??;

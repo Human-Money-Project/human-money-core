@@ -15,14 +15,13 @@ use human_money_core::services::crypto::{
     self, decode_bs58_fixed, derive_stealth_secret_and_commitment,
 };
 use human_money_core::services::l2_gateway::{
-    CheckoutTrustPolicy, build_voucher_lock_batch, derive_anchor_mig_signing_key,
-    derive_challenge_tag_bytes, evaluate_bundle_checkout, first_unconfirmed_hop_index,
-    sign_root_mig_auth,
+    CheckoutTrustPolicy, ExpectedHopLock, build_voucher_lock_batch, derive_anchor_mig_signing_key,
+    derive_challenge_tag_bytes, evaluate_voucher_chain_checkout, sign_root_mig_auth,
 };
 use human_money_core::services::l2_rotation::{
     assemble_migrated_manifest, build_cosigner_takeover_proposal, build_creator_heartbeat,
-    build_creator_rotation_proposal, build_holder_standby_proposal, cosign_proposal_as_cosigner,
-    derive_cosigner_mig_signing_key, evaluate_cosigner_veto_reason, sign_migration_veto,
+    build_creator_rotation_proposal, cosign_proposal_as_cosigner, derive_cosigner_mig_signing_key,
+    evaluate_cosigner_veto_reason, sign_migration_veto,
 };
 use human_money_core::services::voucher_validation::StandardRegistry;
 use human_money_core::storage::StorageError;
@@ -228,7 +227,6 @@ fn build_rotation_fixture() -> RotationFixture {
         revision: 1,
         threshold: 2,
         servers: vec![s1.clone(), s2.clone(), s3.clone()],
-        successors: vec![s4_g_succ.clone()],
         authority: AnchorAuthority {
             creator_mig_pub: c_mig_sk.verifying_key().to_bytes(),
             cosigner_mig_pubs: vec![g_mig_sk.verifying_key().to_bytes()],
@@ -261,14 +259,29 @@ fn build_rotation_fixture() -> RotationFixture {
 }
 
 fn build_3rev_chain(f: &RotationFixture) -> (AnchorManifest, AnchorManifest, AnchorManifest) {
-    let prop_1_2 =
-        build_holder_standby_proposal(f.anchor_id, &f.rev1, &[f.s3.lock_pub], f.t0 + 1_000)
-            .unwrap();
+    let mut prop_1_2 = MigrationProposal {
+        anchor_id: f.anchor_id,
+        from_rev: 1,
+        to_rev: 2,
+        new_threshold: 2,
+        new_servers: vec![f.s1.clone(), f.s2.clone(), f.s4_g_succ.clone()],
+        retain_until_quarter: f.retain_q,
+        proposed_at: f.t0 + 1_000,
+        initiator: ProposalInitiator::Creator,
+        proposer_sig: [0u8; 64],
+        cosigner_cosigs: Vec::new(),
+    };
+    let d12 = prop_1_2.core_digest().unwrap();
+    prop_1_2.proposer_sig = f.c_mig_sk.sign(&d12).to_bytes();
+    cosign_proposal_as_cosigner(&mut prop_1_2, &f.rev1, 0, &f.g_mig_sk).unwrap();
+    prop_1_2
+        .verify_against_manifest(&f.anchor_id, &f.rev1)
+        .unwrap();
     assert!(evaluate_cosigner_veto_reason(&f.rev1, &prop_1_2, 0).is_none());
     let rev2 = simulate_phase2_and_3(
         &f.anchor_id,
         &f.rev1,
-        &[&f.sk1, &f.sk2],
+        &[&f.sk1, &f.sk2, &f.sk3],
         &[&f.sk1, &f.sk2, &f.sk4],
         prop_1_2,
         f.t0 + 260_000,
@@ -279,7 +292,6 @@ fn build_3rev_chain(f: &RotationFixture) -> (AnchorManifest, AnchorManifest, Anc
         &rev2,
         2,
         vec![f.s1.clone(), f.s5_c.clone(), f.s4_g_succ.clone()],
-        Vec::new(),
         f.t0 + 300_000,
         &f.c_mig_sk,
     )
@@ -287,7 +299,7 @@ fn build_3rev_chain(f: &RotationFixture) -> (AnchorManifest, AnchorManifest, Anc
     let rev3 = simulate_phase2_and_3(
         &f.anchor_id,
         &rev2,
-        &[&f.sk1, &f.sk2],
+        &[&f.sk1, &f.sk2, &f.sk4],
         &[&f.sk1, &f.sk5, &f.sk4],
         prop_2_3,
         f.t0 + 560_000,
@@ -298,7 +310,6 @@ fn build_3rev_chain(f: &RotationFixture) -> (AnchorManifest, AnchorManifest, Anc
         &rev3,
         2,
         vec![f.s1.clone(), f.s6_c.clone(), f.s4_g_succ.clone()],
-        Vec::new(),
         f.t0 + 600_000,
         &f.c_mig_sk,
     )
@@ -306,7 +317,7 @@ fn build_3rev_chain(f: &RotationFixture) -> (AnchorManifest, AnchorManifest, Anc
     let rev4 = simulate_phase2_and_3(
         &f.anchor_id,
         &rev3,
-        &[&f.sk1, &f.sk5],
+        &[&f.sk1, &f.sk5, &f.sk4],
         &[&f.sk1, &f.sk6, &f.sk4],
         prop_3_4,
         f.t0 + 860_000,
@@ -326,17 +337,16 @@ fn test_core021_rotation_authority_veto_and_30d_takeover() {
         to_rev: 2,
         new_threshold: 2,
         new_servers: vec![f.s1.clone(), f.s2.clone(), f.s6_c.clone()],
-        new_successors: vec![f.s4_g_succ.clone()],
         retain_until_quarter: f.retain_q,
         proposed_at: f.t0 + 100,
         initiator: ProposalInitiator::Creator,
-        proposer_sig: None,
+        proposer_sig: [0u8; 64],
         cosigner_cosigs: Vec::new(),
     };
-    bad_prop.proposer_sig = Some(f.c_mig_sk.sign(&bad_prop.core_digest().unwrap()).to_bytes());
+    bad_prop.proposer_sig = f.c_mig_sk.sign(&bad_prop.core_digest().unwrap()).to_bytes();
     assert_eq!(
         bad_prop.verify_against_manifest(&f.anchor_id, &f.rev1),
-        Err("cannot shrink nominator seat while unused standby successors remain")
+        Err("cannot expand creator-nominated seats without all active cosigners co-signing")
     );
     assert!(evaluate_cosigner_veto_reason(&f.rev1, &bad_prop, 0).is_some());
 
@@ -348,8 +358,7 @@ fn test_core021_rotation_authority_veto_and_30d_takeover() {
         f.t0 + 200,
     )
     .unwrap();
-    veto.verify(&f.rev1.authority, &ProposalInitiator::Creator)
-        .unwrap();
+    veto.verify(&f.rev1, &bad_prop).unwrap();
 
     // Co-signed Creator rotation keeping Guarantor(0) seats passes veto check.
     let mut cosigned_prop = build_creator_rotation_proposal(
@@ -357,7 +366,6 @@ fn test_core021_rotation_authority_veto_and_30d_takeover() {
         &f.rev1,
         2,
         vec![f.s1.clone(), f.s2.clone(), f.s3.clone()],
-        vec![f.s4_g_succ.clone()],
         f.t0 + 250,
         &f.c_mig_sk,
     )
@@ -374,7 +382,6 @@ fn test_core021_rotation_authority_veto_and_30d_takeover() {
         &f.rev1,
         2,
         vec![f.s1.clone(), f.s2.clone(), f.s4_g_succ.clone()],
-        Vec::new(),
         f.t0 + 500 + CREATOR_INACTIVITY_TAKEOVER_SECS - 1,
         0,
         &f.g_mig_sk,
@@ -395,7 +402,6 @@ fn test_core021_rotation_authority_veto_and_30d_takeover() {
         &f.rev1,
         2,
         vec![f.s1.clone(), f.s2.clone(), f.s4_g_succ.clone()],
-        Vec::new(),
         f.t0 + 500 + CREATOR_INACTIVITY_TAKEOVER_SECS,
         0,
         &f.g_mig_sk,
@@ -506,10 +512,50 @@ fn test_core021_3rev_chain_drawer_voucher_and_monotonic_manifest() {
             ),
         ],
     };
-    assert_eq!(
-        first_unconfirmed_hop_index(&voucher, &rev4, &[qc_rev1]).unwrap(),
-        0
+    let expected_hops = vec![ExpectedHopLock {
+        slot: slot0,
+        child_lock: child0,
+        expected_entry_hash: eh0,
+    }];
+    // CommitSigGreenRule (#1 / RotationTrustChain.tla): Trusting only Rev-4 servers [sk4, sk6]
+    // leaves Rev 1->2..3->4 below historical `needed_trusted()` and stays Yellow.
+    let trusted_rev4_only = vec![
+        f.sk4.verifying_key().to_bytes(),
+        f.sk6.verifying_key().to_bytes(),
+    ];
+    // Full historical trust across Rev 1..=4 transitions confirms Green once active Rev-4 QCs verify.
+    let trusted = vec![
+        f.sk1.verifying_key().to_bytes(),
+        f.sk2.verifying_key().to_bytes(),
+        f.sk3.verifying_key().to_bytes(),
+        f.sk4.verifying_key().to_bytes(),
+        f.sk5.verifying_key().to_bytes(),
+        f.sk6.verifying_key().to_bytes(),
+    ];
+    let policy_rev4_only = CheckoutTrustPolicy {
+        merchant_id: creator_id.user_id.as_str(),
+        base_trusted_keys: &trusted_rev4_only,
+        independently_pinned_creator_keys: &[],
+        trusted_guarantor_ids: &[],
+    };
+    let policy = CheckoutTrustPolicy {
+        merchant_id: creator_id.user_id.as_str(),
+        base_trusted_keys: &trusted,
+        independently_pinned_creator_keys: &[],
+        trusted_guarantor_ids: &[],
+    };
+    // Historical Rev-1 QC receipts must NOT confirm checkout under active Rev-4 manifest (B2).
+    let outcome_hist = evaluate_voucher_chain_checkout(
+        &voucher,
+        &rev4,
+        &expected_hops,
+        None,
+        &[0xA1; 32],
+        &qc_rev1.receipts,
+        &[],
+        policy,
     );
+    assert!(matches!(outcome_hist, L2ProcessingOutcome::Yellow { .. }));
 
     // Current checkout on Rev-4 committee [sk1, sk4, sk6]
     let nonce_now = [0xBB; 32];
@@ -545,24 +591,29 @@ fn test_core021_3rev_chain_drawer_voucher_and_monotonic_manifest() {
             nonce_now,
         ),
     ];
-    let trusted = vec![
-        f.sk4.verifying_key().to_bytes(),
-        f.sk6.verifying_key().to_bytes(),
-    ];
-    let outcome = evaluate_bundle_checkout(
+    let outcome_rev4_only = evaluate_voucher_chain_checkout(
         &voucher,
         &rev4,
-        &slot0,
-        &child0,
-        &eh0,
+        &expected_hops,
+        None,
         &nonce_now,
         &rcpts_rev4,
-        CheckoutTrustPolicy {
-            merchant_id: creator_id.user_id.as_str(),
-            base_trusted_keys: &trusted,
-            independently_pinned_creator_keys: &[],
-            trusted_guarantor_ids: &[],
-        },
+        &[],
+        policy_rev4_only,
+    );
+    assert!(matches!(
+        outcome_rev4_only,
+        L2ProcessingOutcome::Yellow { .. }
+    ));
+    let outcome = evaluate_voucher_chain_checkout(
+        &voucher,
+        &rev4,
+        &expected_hops,
+        None,
+        &nonce_now,
+        &rcpts_rev4,
+        &[],
+        policy,
     );
     assert!(matches!(outcome, L2ProcessingOutcome::Confirmed { .. }));
 
@@ -733,6 +784,7 @@ fn test_core021_tx_claim_partial_split_and_validator_guards() {
         Some(true),
         None,
         human_money_core::L2TransferMode::Offline,
+        None,
         Some("pw"),
     );
     assert!(
@@ -776,11 +828,12 @@ fn test_core021_tx_claim_partial_split_and_validator_guards() {
             Some(true),
             Some("Partial claim #1".into()),
             human_money_core::L2TransferMode::Offline,
+            None,
             Some("pw"),
         )
         .expect("partial claim to guarantor 1 must succeed");
     let bal1 = app_bob
-        .with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(Some(id)))
+        .with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(id))
         .unwrap();
     assert_eq!(bal1.len(), 1);
     assert_eq!(bal1[0].total_amount, "40.00");
@@ -804,12 +857,13 @@ fn test_core021_tx_claim_partial_split_and_validator_guards() {
             Some(true),
             Some("Partial claim #2".into()),
             human_money_core::L2TransferMode::Offline,
+            None,
             Some("pw"),
         )
         .expect("partial claim to guarantor 2 must succeed");
     assert!(
         app_bob
-            .with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(Some(id)))
+            .with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(id))
             .unwrap()
             .is_empty()
     );
@@ -916,7 +970,6 @@ fn checkout_upgrades_incomplete_purchase_manifest_and_completes_on_rev2() {
         revision: 1,
         threshold: 2,
         servers: vec![s1.clone(), s2.clone()],
-        successors: vec![s3.clone()],
         authority: AnchorAuthority {
             creator_mig_pub: c_mig_sk.verifying_key().to_bytes(),
             cosigner_mig_pubs: vec![
@@ -1004,8 +1057,15 @@ fn checkout_upgrades_incomplete_purchase_manifest_and_completes_on_rev2() {
         .unwrap();
 
     // Rotate committee Rev 1 -> Rev 2 = [S3(Creator), S2(Guarantor)].
-    let prop =
-        build_holder_standby_proposal(anchor_id, &rev1, &[s1.lock_pub], 1_760_000_100).unwrap();
+    let prop = build_creator_rotation_proposal(
+        anchor_id,
+        &rev1,
+        2,
+        vec![s3.clone(), s2.clone()],
+        1_760_000_100,
+        &c_mig_sk,
+    )
+    .unwrap();
     let rev2 = simulate_phase2_and_3(
         &anchor_id,
         &rev1,
@@ -1051,34 +1111,30 @@ fn checkout_upgrades_incomplete_purchase_manifest_and_completes_on_rev2() {
 
     let (target_child, eh) =
         extract_checkout_target_child_and_hash(&app_merchant, &created.bundle_bytes);
-
-    let receipts = vec![
-        sign_lock_receipt(
-            &sk3,
-            &anchor_id,
-            retain_q,
-            2,
-            ctx2.target_slot,
-            target_child,
-            eh,
-            ctx2.recipient_nonce,
-        ),
-        sign_lock_receipt(
-            &sk2,
-            &anchor_id,
-            retain_q,
-            2,
-            ctx2.target_slot,
-            target_child,
-            eh,
-            ctx2.recipient_nonce,
-        ),
-    ];
+    let _ = (target_child, eh);
+    let mut receipts = Vec::new();
+    for entry_hex in &reqs2[0].1.entries {
+        let entry = humoco_proto::LockEntry::from_wire_hex(entry_hex).unwrap();
+        let entry_eh = entry.entry_hash().unwrap();
+        for sk in [&sk3, &sk2] {
+            receipts.push(sign_lock_receipt(
+                sk,
+                &anchor_id,
+                retain_q,
+                2,
+                entry.slot,
+                entry.child_lock,
+                entry_eh,
+                ctx2.recipient_nonce,
+            ));
+        }
+    }
     let completion = app_merchant
         .complete_checkout_purchase(
             "purchase-upgrade",
             &created.bundle_bytes,
             &receipts,
+            &[],
             &[s3.lock_pub, s2.lock_pub],
             &[s3.lock_pub, s2.lock_pub],
             &[],

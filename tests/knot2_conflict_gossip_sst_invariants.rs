@@ -2,12 +2,12 @@
 //!
 //! Each test isolates one invariant from Knot 2 (`#3`, `#4a`, `#4b`, `#10`, `#13a`, `#13b`, `M5`, `M6`):
 //! 1. `#3` (E5a): Test vs Live `proof_id`, spend check & reputation complete isolation.
-//! 2. `#4a`: 2-Wave foreign gossip never escalates to Tier 3 (`Local`), stays <=16/sender, never floods direct queue.
+//! 2. `#4a`: 2-Wave foreign gossip never escalates to Tier 3 (`Local`) and stays strictly capped in `OfflineGossipCache` / `WitnessProofStore`.
 //! 3. `#4b`: Fresh Test proofs never evict older Live proofs across `MAX_PROOFS`; Live evicts Test.
 //! 4. `#10`: Extractable SST-V5 `ephemeral:` proofs rejected at Gate 3c and self-endorsement blocked.
 //! 5. `#13a`: Mixed Live + Test bundles and mixed `is_test_filter: None` coin selection fail closed.
 //! 6. `#13b`: Multi-conflict `record_intent_server_receipts` records/quarantines all verified competing entries.
-//! 7. `M5`: Unified `trim_foreign_fingerprints` / cleanup reserve keyed by `(ds_tag, is_test)` without cross-realm theft.
+//! 7. `M5`: Unified `OfflineGossipCache` cleanup & `ForkKey` isolation without cross-realm theft.
 //! 8. `M6`: `merge_proof_of_double_spend` enforces causal predecessor floor against backdated decoy floods.
 
 use std::collections::{BTreeMap, HashMap};
@@ -25,9 +25,9 @@ use human_money_core::models::profile::{PublicProfile, UserIdentity};
 use human_money_core::models::voucher::{NewVoucherData, Transaction, ValueDefinition, Voucher};
 use human_money_core::services::bundle_processor::create_and_encrypt_bundle;
 use human_money_core::services::conflict_manager::{
-    create_and_sign_resolution_endorsement, create_fingerprint_for_transaction,
-    create_proof_of_double_spend, derive_proof_id, encrypt_transaction_timestamp,
-    resign_proof_of_double_spend,
+    ForeignGossipOutcome, create_and_sign_resolution_endorsement,
+    create_fingerprint_for_transaction, create_proof_of_double_spend, derive_proof_id,
+    encrypt_transaction_timestamp, insert_foreign_gossip_trace, resign_proof_of_double_spend,
 };
 use human_money_core::services::crypto::{
     EphemeralKey, create_user_id, decode_bs58_fixed, derive_ed25519_keypair,
@@ -44,8 +44,7 @@ use human_money_core::services::utils::{
 };
 use human_money_core::test_utils::{
     self, ACTORS, REGULAR_TEST_STANDARD, REGULAR_TEST_STANDARD_TOML, derive_holder_key,
-    make_signed_fingerprint, setup_in_memory_wallet, setup_service_with_profile,
-    signed_server_entry,
+    setup_in_memory_wallet, setup_service_with_profile, signed_server_entry,
 };
 use human_money_core::wallet::coin_selection::StandardSelectionRules;
 use human_money_core::wallet::instance::{VoucherInstance, VoucherStatus};
@@ -315,6 +314,7 @@ fn k2_03_test_proof_isolated_from_live_proof_id_spend_and_reputation() {
             setup_service_with_profile(&dir.path().join("a"), &ACTORS.alice, "A", pw);
         let (mut bob, _) = setup_service_with_profile(&dir.path().join("b"), &ACTORS.bob, "B", pw);
         let alice_real = real_identity(&ACTORS.alice);
+        bob.flush_wallet_and_seal_for_test(Some(pw)).unwrap();
         let bob_id = bob.with_wallet(|w| w.get_user_id().to_string()).unwrap();
         let (v0_alice, lid_a) = mint_standard_voucher(&mut alice, pw, "100.00", false, None);
         let b_ab = transfer_voucher_to(&mut alice, pw, &lid_a, &bob_id, "100.00");
@@ -346,9 +346,11 @@ fn k2_03_test_proof_isolated_from_live_proof_id_spend_and_reputation() {
         let tx_live2 = v_live2.transactions[1].clone();
         let fp_live2 = create_fingerprint_for_transaction(&tx_live2, &v_live2).unwrap();
         let fp_live1 = create_fingerprint_for_transaction(&tx_live, &v_live).unwrap();
+        let dummy_eph = bs58::encode([0xE1; 32]).into_string();
+        let dummy_c = bs58::encode([0xC1; 32]).into_string();
         assert_ne!(
-            derive_proof_id(&alice_real.user_id, &ds_tag, false).unwrap(),
-            derive_proof_id(&alice_real.user_id, &ds_tag, true).unwrap()
+            derive_proof_id(&alice_real.user_id, &ds_tag, &dummy_eph, &dummy_c, false).unwrap(),
+            derive_proof_id(&alice_real.user_id, &ds_tag, &dummy_eph, &dummy_c, true).unwrap()
         );
 
         let (tx_t1, fp_t1) = mk_sst_branch(
@@ -434,7 +436,7 @@ fn k2_03_test_proof_isolated_from_live_proof_id_spend_and_reputation() {
 }
 
 #[test]
-fn k2_04a_two_wave_gossip_never_escalates_to_tier3_or_floods_direct_queue() {
+fn k2_04a_two_wave_gossip_never_escalates_to_tier3_or_floods_cache() {
     StrictEnvGuard::run(|| {
         let dir = TempDir::new().unwrap();
         let pw = "pw-k2-04a";
@@ -470,6 +472,7 @@ fn k2_04a_two_wave_gossip_never_escalates_to_tier3_or_floods_direct_queue() {
             })
             .collect();
 
+        bob.flush_wallet_and_seal_for_test(Some(pw)).unwrap();
         let bob_id = bob.with_wallet(|w| w.get_user_id().to_string()).unwrap();
         let (mut wave1, mut wave2, mut foreign_tags) = (Vec::new(), Vec::new(), Vec::new());
         for i in 0..25u8 {
@@ -503,77 +506,74 @@ fn k2_04a_two_wave_gossip_never_escalates_to_tier3_or_floods_direct_queue() {
         let mut charlie_id_struct = real_identity(&ACTORS.charlie);
         charlie_id_struct.user_id = charlie_id.clone();
         let mk_carrier = |c: &mut AppService| -> Vec<Voucher> {
-            (0..3)
-                .map(|_| {
-                    let (v, _) = mint_standard_voucher(c, pw, "10.00", false, None);
-                    let hk = derive_holder_key(&v, &charlie_id_struct.signing_key);
-                    v.create_transaction(
-                        &REGULAR_TEST_STANDARD.0,
-                        &charlie_id_struct.user_id,
-                        &charlie_id_struct.signing_key,
-                        hk,
-                        &bob_id,
-                        "10.00",
-                        None,
-                    )
-                    .unwrap()
-                    .0
-                })
-                .collect()
+            let (v, _) = mint_standard_voucher(c, pw, "10.00", false, None);
+            let hk = derive_holder_key(&v, &charlie_id_struct.signing_key);
+            vec![
+                v.create_transaction(
+                    &REGULAR_TEST_STANDARD.0,
+                    &charlie_id_struct.user_id,
+                    &charlie_id_struct.signing_key,
+                    hk,
+                    &bob_id,
+                    "10.00",
+                    None,
+                )
+                .unwrap()
+                .0,
+            ]
         };
-        let b1 = create_and_encrypt_bundle(
-            &charlie_id_struct,
-            mk_carrier(&mut charlie),
-            &bob_id,
-            None,
-            wave1,
-            vec![],
-            None,
-        )
-        .unwrap()
-        .0;
-        let b2 = create_and_encrypt_bundle(
-            &charlie_id_struct,
-            mk_carrier(&mut charlie),
-            &bob_id,
-            None,
-            wave2,
-            vec![],
-            None,
-        )
-        .unwrap()
-        .0;
-        bob.receive_bundle(&b1, &freetaler_map(), None, Some(pw), false)
-            .unwrap();
-        bob.receive_bundle(&b2, &freetaler_map(), None, Some(pw), false)
-            .unwrap();
+        // Send in Ein-Topf-compliant chunks of <= 8 traces per bundle.
+        for chunk in wave1.chunks(8) {
+            let b = create_and_encrypt_bundle(
+                &charlie_id_struct,
+                mk_carrier(&mut charlie),
+                &bob_id,
+                None,
+                chunk.to_vec(),
+                vec![],
+                None,
+            )
+            .unwrap()
+            .0;
+            bob.receive_bundle(&b, &freetaler_map(), None, Some(pw), false)
+                .unwrap();
+        }
+        for chunk in wave2.chunks(8) {
+            let b = create_and_encrypt_bundle(
+                &charlie_id_struct,
+                mk_carrier(&mut charlie),
+                &bob_id,
+                None,
+                chunk.to_vec(),
+                vec![],
+                None,
+            )
+            .unwrap()
+            .0;
+            bob.receive_bundle(&b, &freetaler_map(), None, Some(pw), false)
+                .unwrap();
+        }
 
         bob.with_wallet(|w| {
-            let mut from_charlie = 0usize;
-            for entry in w.proof_store.proofs.values() {
-                if foreign_tags.contains(&entry.proof.ds_tag) {
-                    assert_eq!(
-                        entry.origin,
-                        ProofOrigin::GossipWitness {
-                            via_sender: Some(charlie_id.clone())
-                        }
-                    );
-                    from_charlie += 1;
-                }
-            }
+            // Law 1 firewall: purely foreign 2-wave gossip collisions NEVER enter sealed `proof_store`;
+            // verified Live DID proofs enter separated `witness_proof_store` (capped at MAX_WITNESS_PROOFS_PER_OFFENDER = 5 per offender!).
             assert!(
-                from_charlie > 0 && from_charlie <= 16,
-                "2-wave witness proofs must be capped at <=16, got {from_charlie}"
+                w.proof_store
+                    .proofs
+                    .values()
+                    .all(|e| !foreign_tags.contains(&e.proof.ds_tag)),
+                "foreign 2-wave witness proofs must NEVER enter sealed proof_store"
+            );
+            assert_eq!(
+                w.witness_proof_store.entries.len(),
+                human_money_core::models::conflict::MAX_WITNESS_PROOFS_PER_OFFENDER,
+                "WitnessProofStore must admit at most MAX_WITNESS_PROOFS_PER_OFFENDER (5) distinct proofs per offender DID (hacker)"
             );
             assert!(
                 seeded_ids
                     .iter()
                     .all(|id| w.proof_store.proofs.contains_key(id)),
-                "older Tier-3 proofs must survive"
-            );
-            assert!(
-                w.active_gossip.quarantine_direct_queue.is_empty(),
-                "foreign 2-wave must not flood direct queue"
+                "older sealed proofs must survive 100% intact"
             );
         })
         .unwrap();
@@ -613,7 +613,9 @@ fn k2_04b_test_proofs_never_evict_live_proofs_across_caps() {
             true,
         );
         let test_id = fresh_test.proof_id.clone();
-        wallet.import_proof(fresh_test).unwrap();
+        wallet
+            .import_proof(fresh_test, &ACTORS.alice.identity)
+            .unwrap();
         assert!(
             !wallet.proof_store.proofs.contains_key(&test_id),
             "fresh Test proof must not evict older Live proof"
@@ -650,7 +652,9 @@ fn k2_04b_test_proofs_never_evict_live_proofs_across_caps() {
             false,
         );
         let live_id = fresh_live.proof_id.clone();
-        wallet.import_proof(fresh_live).unwrap();
+        wallet
+            .import_proof(fresh_live, &ACTORS.alice.identity)
+            .unwrap();
         assert!(
             wallet.proof_store.proofs.contains_key(&live_id),
             "Live proof must evict older Test proof"
@@ -696,7 +700,9 @@ fn k2_10_extractable_sst_v5_ephemeral_rejected_and_self_endorsement_blocked() {
         )
         .unwrap();
 
-        let err = wallet.import_proof(eph_proof.clone()).unwrap_err();
+        let err = wallet
+            .import_proof(eph_proof.clone(), &ACTORS.bob.identity)
+            .unwrap_err();
         assert!(
             matches!(err, VoucherCoreError::Wallet(WalletError::InvariantViolation { ref message }) if message.contains("ephemeral:<pubkey> attribution is not allowed")),
             "Gate 3c must reject disguised ephemeral SST-V5 proof, got {err:?}"
@@ -869,7 +875,6 @@ fn k2_13b_record_intent_server_receipts_processes_multiple_competing_entries() {
                     NominatedBy::Cosigner(0),
                 ),
             ],
-            successors: vec![],
             migration_chain: vec![],
             issued_at_ms: 1_760_000_000_000,
             threshold: 2,
@@ -968,7 +973,6 @@ fn k2_13b_record_intent_server_receipts_processes_multiple_competing_entries() {
                 &nonce,
                 &[mk_cs(&sks[0], &comp1), mk_cs(&sks[1], &comp2)],
                 &[comp1, comp2],
-                0,
                 current_unix_timestamp_ms(),
                 Some(pw),
             )
@@ -978,16 +982,15 @@ fn k2_13b_record_intent_server_receipts_processes_multiple_competing_entries() {
             Some(IntentTerminalResolution::Conflicted { .. })
         ));
         app.with_wallet(|w| {
-            let f_ids: Vec<&str> = w
-                .known_fingerprints
-                .foreign_fingerprints
-                .values()
-                .flatten()
-                .map(|f| f.t_id.as_str())
+            let pair_ids: Vec<&str> = w
+                .gossip_cache
+                .proven_live_pairs
+                .iter()
+                .flat_map(|p| [p[0].t_id.as_str(), p[1].t_id.as_str()])
                 .collect();
             assert!(
-                f_ids.contains(&tid1.as_str()) && f_ids.contains(&tid2.as_str()),
-                "both competing branches must be preserved: {f_ids:?}"
+                pair_ids.contains(&tid1.as_str()) && pair_ids.contains(&tid2.as_str()),
+                "both competing branches must be preserved in proven_live_pairs: {pair_ids:?}"
             );
         })
         .unwrap();
@@ -995,7 +998,7 @@ fn k2_13b_record_intent_server_receipts_processes_multiple_competing_entries() {
 }
 
 #[test]
-fn k2_m5_foreign_reserve_keyed_by_realm_and_cleanup_parity() {
+fn k2_m5_test_traces_never_enter_live_gossip_cache_and_cleanup_preserves_local_history() {
     StrictEnvGuard::run(|| {
         let dir = TempDir::new().unwrap();
         let pw = "pw-k2-m5";
@@ -1010,7 +1013,7 @@ fn k2_m5_foreign_reserve_keyed_by_realm_and_cleanup_parity() {
             &bs58::encode(eph.verifying_key().to_bytes()).into_string(),
         )
         .unwrap();
-        let (tx_live, fp_live) = mk_sst_branch(
+        let (tx_live, mut fp_live) = mk_sst_branch(
             &ACTORS.alice.identity.signing_key,
             &eph,
             &fork,
@@ -1019,6 +1022,18 @@ fn k2_m5_foreign_reserve_keyed_by_realm_and_cleanup_parity() {
             "2026-08-24T12:00:00Z",
             false,
         );
+        fp_live.deletable_at = "2040-01-01T00:00:00Z".into();
+        let mut fp_test = mk_sst_branch(
+            &ACTORS.alice.identity.signing_key,
+            &eph,
+            &fork,
+            &ds_t,
+            "20.00",
+            "2026-08-24T12:01:00Z",
+            true,
+        )
+        .1;
+        fp_test.deletable_at = "2041-01-01T00:00:00Z".into();
         v_live.transactions.push(tx_live);
         let w = app.get_wallet_mut().unwrap();
         w.voucher_store.vouchers.insert(
@@ -1029,50 +1044,27 @@ fn k2_m5_foreign_reserve_keyed_by_realm_and_cleanup_parity() {
                 local_instance_id: "local-live-m5".into(),
             },
         );
-        w.known_fingerprints.foreign_fingerprints.insert(
-            ds_t.clone(),
-            vec![
-                {
-                    let mut f = fp_live.clone();
-                    f.deletable_at = "2040-01-01T00:00:00Z".into();
-                    f
-                },
-                {
-                    let mut f = mk_sst_branch(
-                        &ACTORS.alice.identity.signing_key,
-                        &eph,
-                        &fork,
-                        &ds_t,
-                        "20.00",
-                        "2026-08-24T12:01:00Z",
-                        true,
-                    )
-                    .1;
-                    f.deletable_at = "2041-01-01T00:00:00Z".into();
-                    f
-                },
-            ],
+        assert_eq!(
+            insert_foreign_gossip_trace(&mut w.gossip_cache, fp_live),
+            ForeignGossipOutcome::Inserted
         );
-        for i in 0..300u64 {
-            let mut b = [0x88; 32];
-            b[..8].copy_from_slice(&i.to_le_bytes());
-            let tag = bs58::encode(b).into_string();
-            let mut f = make_signed_fingerprint(&tag, &tag, 2000 + u128::from(i));
-            f.deletable_at = "2042-01-01T00:00:00Z".into();
-            w.known_fingerprints
-                .foreign_fingerprints
-                .insert(tag, vec![f]);
-        }
-        let rep = w.run_storage_cleanup(Some(256), 50).unwrap();
-        assert_eq!(rep.limit_based_fingerprints_removed, 46);
-        let rem = &w.known_fingerprints.foreign_fingerprints[&ds_t];
-        assert!(
-            rem.iter().any(|f| !f.non_redeemable_test_voucher),
-            "Live local-reserve entry must survive cleanup"
+        assert_eq!(
+            insert_foreign_gossip_trace(&mut w.gossip_cache, fp_test),
+            ForeignGossipOutcome::Rejected,
+            "Test trace must NEVER enter Live OfflineGossipCache"
+        );
+        let rep = w.run_storage_cleanup(Some(10), 50).unwrap();
+        assert_eq!(rep.limit_based_fingerprints_removed, 0);
+        assert_eq!(
+            w.gossip_cache.foreign_traces.len(),
+            1,
+            "Live trace must survive cleanup untouched while Test trace was never admitted"
         );
         assert!(
-            !rem.iter().any(|f| f.non_redeemable_test_voucher),
-            "Test entry on same ds_tag must NOT steal Live reserve slot"
+            w.gossip_cache
+                .foreign_traces
+                .iter()
+                .all(|f| !f.non_redeemable_test_voucher)
         );
     });
 }
@@ -1158,7 +1150,7 @@ fn k2_m6_merge_proof_enforces_causal_predecessor_floor() {
         init_p.fingerprints = vec![fp_valid_a.clone(), decoys[0].1.clone()];
         resign_proof_of_double_spend(&mut init_p, &ACTORS.alice.identity).unwrap();
         let pid = init_p.proof_id.clone();
-        wallet.import_proof(init_p).unwrap();
+        wallet.import_proof(init_p, &ACTORS.bob.identity).unwrap();
 
         for decoy in decoys.iter().take(15).skip(1) {
             let mut inc = create_proof_of_double_spend(
@@ -1173,7 +1165,7 @@ fn k2_m6_merge_proof_enforces_causal_predecessor_floor() {
             .unwrap();
             inc.fingerprints = vec![fp_valid_a.clone(), decoy.1.clone()];
             resign_proof_of_double_spend(&mut inc, &ACTORS.alice.identity).unwrap();
-            wallet.import_proof(inc).unwrap();
+            wallet.import_proof(inc, &ACTORS.bob.identity).unwrap();
         }
         let (mut plausible_tx, plausible_fp) = mk_sst_branch(
             &ACTORS.hacker.signing_key,
@@ -1198,7 +1190,9 @@ fn k2_m6_merge_proof_enforces_causal_predecessor_floor() {
         .unwrap();
         plausible_inc.fingerprints = vec![fp_valid_a, plausible_fp];
         resign_proof_of_double_spend(&mut plausible_inc, &ACTORS.alice.identity).unwrap();
-        wallet.import_proof(plausible_inc).unwrap();
+        wallet
+            .import_proof(plausible_inc, &ACTORS.bob.identity)
+            .unwrap();
 
         let kept_tids: Vec<&str> = wallet.proof_store.proofs[&pid]
             .proof

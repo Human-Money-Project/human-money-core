@@ -16,14 +16,16 @@
 use human_money_core::test_utils::{ACTORS, MINUTO_STANDARD};
 use human_money_core::{
     models::{
-        conflict::{KnownFingerprints, OwnFingerprints, TransactionFingerprint},
+        conflict::{
+            ForkKey, KnownFingerprints, OfflineGossipCache, OwnFingerprints, ProofStore,
+            TransactionFingerprint,
+        },
         voucher::Transaction,
     },
     services::conflict_manager::{
-        check_for_double_spend, cleanup_expired_histories, cleanup_known_fingerprints,
-        create_fingerprint_for_transaction, create_proof_of_double_spend,
-        decrypt_transaction_timestamp, encrypt_transaction_timestamp, export_own_fingerprints,
-        import_foreign_fingerprints,
+        ForeignGossipOutcome, check_for_double_spend, cleanup_expired_histories,
+        cleanup_gossip_cache, create_fingerprint_for_transaction, create_proof_of_double_spend,
+        decrypt_transaction_timestamp, encrypt_transaction_timestamp, insert_foreign_gossip_trace,
     },
 };
 
@@ -71,7 +73,7 @@ fn make_fingerprint(ds_tag: &str, t_id: &str, deletable_at: &str) -> Transaction
         sigma_z_x: "none".to_string(),
         sigma_z_h: "none".to_string(),
         layer2_signature: String::new(),
-        sender_ephemeral_pub: String::new(),
+        sender_ephemeral_pub: "shared_eph".to_string(),
         deletable_at: deletable_at.to_string(),
         encrypted_timestamp: 0,
         created_at_ms: 0,
@@ -229,16 +231,16 @@ fn test_scan_rebuild_does_not_duplicate_fingerprints_in_known_history() {
 // check_for_double_spend — Detecting conflicts
 // =============================================================================
 
-/// Two different t_ids with the same ds_tag must be recognized as a conflict.
-/// The conflict must end up in `verifiable_conflicts` if the ds_tag is in `local_history`.
-/// If not -> `unverifiable_warnings`.
+/// Two different t_ids with the same ForkKey must be recognized as a verifiable conflict
+/// regardless of which combination of own/local/gossip stores holds them (zero `unverifiable_warnings`).
 #[test]
 fn test_double_spend_detection_classifies_conflicts_correctly() {
     let tag = "test-ds-tag-abc123";
     let fp_a = make_fingerprint(tag, "tid-alice-spend", "2030-12-31T23:59:59.999999Z");
     let fp_b = make_fingerprint(tag, "tid-bob-spend", "2030-12-31T23:59:59.999999Z");
+    let fk = ForkKey::from_fingerprint(&fp_a);
 
-    // Scenario 1: Hash in local_history -> verifiable
+    // Scenario 1: local_history + gossip_cache -> verifiable conflict keyed by ForkKey
     let mut own = OwnFingerprints::default();
     own.history.insert(tag.to_string(), vec![fp_a.clone()]);
 
@@ -246,60 +248,32 @@ fn test_double_spend_detection_classifies_conflicts_correctly() {
     known
         .local_history
         .insert(tag.to_string(), vec![fp_a.clone()]);
-    known
-        .foreign_fingerprints
-        .insert(tag.to_string(), vec![fp_b.clone()]);
+    let mut gossip = OfflineGossipCache::default();
+    gossip.foreign_traces.push(fp_b.clone());
 
-    let result = check_for_double_spend(
-        &own,
-        &known,
-        &human_money_core::models::conflict::ProofStore::default(),
-    );
+    let result = check_for_double_spend(&own, &known, &ProofStore::default(), &gossip);
     assert!(
-        result.verifiable_conflicts.contains_key(tag),
-        "Conflict known from local_history must be verifiable"
+        result.verifiable_conflicts.contains_key(&fk),
+        "Conflict across local_history + gossip_cache must be flagged under ForkKey"
     );
-    assert!(!result.unverifiable_warnings.contains_key(tag));
 
-    // Scenario 2: Hash only in foreign_fingerprints (gossip) -> verifiable
-    // The fingerprints carry the cryptographic data (u, blinded_id)
-    // for DID key extraction, regardless of whether they originate locally or via gossip.
-    let own2 = OwnFingerprints::default();
-    let mut known2 = KnownFingerprints::default();
-    known2
-        .foreign_fingerprints
-        .insert(tag.to_string(), vec![fp_a.clone(), fp_b.clone()]);
-
+    // Scenario 2: Two distinct spends in own.history -> also verifiable under ForkKey (no unverifiable_warnings)
+    let mut own2 = OwnFingerprints::default();
+    own2.history.insert(tag.to_string(), vec![fp_a, fp_b]);
     let result2 = check_for_double_spend(
         &own2,
-        &known2,
-        &human_money_core::models::conflict::ProofStore::default(),
+        &KnownFingerprints::default(),
+        &ProofStore::default(),
+        &OfflineGossipCache::default(),
     );
     assert!(
-        result2.verifiable_conflicts.contains_key(tag),
-        "Gossip-only conflict must also be verifiable"
+        result2.verifiable_conflicts.contains_key(&fk),
+        "Own double-spend must be reported under verifiable_conflicts keyed by ForkKey"
     );
-    assert!(!result2.unverifiable_warnings.contains_key(tag));
-
-    // Scenario 3: Hash only in own.history (without local_history/foreign_fingerprints) -> unverifiable
-    let mut own3 = OwnFingerprints::default();
-    own3.history.insert(tag.to_string(), vec![fp_a, fp_b]);
-    let known3 = KnownFingerprints::default();
-
-    let result3 = check_for_double_spend(
-        &own3,
-        &known3,
-        &human_money_core::models::conflict::ProofStore::default(),
-    );
-    assert!(
-        result3.unverifiable_warnings.contains_key(tag),
-        "Conflict only in own.history without local/foreign must be unverifiable"
-    );
-    assert!(!result3.verifiable_conflicts.contains_key(tag));
 }
 
 /// No false positives: When there is only one t_id (no conflict),
-/// neither verifiable_conflicts nor unverifiable_warnings may be populated.
+/// verifiable_conflicts must remain empty.
 #[test]
 fn test_double_spend_detection_no_false_positives() {
     let tag = "single-tag-no-conflict";
@@ -316,54 +290,37 @@ fn test_double_spend_detection_no_false_positives() {
     let result = check_for_double_spend(
         &own,
         &known,
-        &human_money_core::models::conflict::ProofStore::default(),
+        &ProofStore::default(),
+        &OfflineGossipCache::default(),
     );
     assert!(
         result.verifiable_conflicts.is_empty(),
         "No conflict for single t_id"
     );
-    assert!(
-        result.unverifiable_warnings.is_empty(),
-        "No warnings for single t_id"
-    );
 }
 
-/// All three sources (own.history, known.local_history, known.foreign_fingerprints)
-/// are merged correctly. A conflict visible only via source merge
-/// must be detected.
+/// All three sources (own.history, known.local_history, gossip_cache.foreign_traces)
+/// are merged cleanly under ForkKey.
 #[test]
 fn test_double_spend_detection_merges_all_three_sources() {
     let tag = "cross-source-tag";
-    // fp_a only in own.history, fp_b only in foreign_fingerprints
     let fp_a = make_fingerprint(tag, "tid-own", "2030-12-31T23:59:59.999999Z");
     let fp_b = make_fingerprint(tag, "tid-foreign", "2030-12-31T23:59:59.999999Z");
+    let fk = ForkKey::from_fingerprint(&fp_a);
 
     let mut own = OwnFingerprints::default();
     own.history.insert(tag.to_string(), vec![fp_a]);
 
-    let mut known = KnownFingerprints::default();
-    known.local_history.insert(tag.to_string(), vec![]);
-    known
-        .foreign_fingerprints
-        .insert(tag.to_string(), vec![fp_b]);
+    let known = KnownFingerprints::default();
+    let mut gossip = OfflineGossipCache::default();
+    gossip.foreign_traces.push(fp_b);
 
-    let result = check_for_double_spend(
-        &own,
-        &known,
-        &human_money_core::models::conflict::ProofStore::default(),
-    );
+    let result = check_for_double_spend(&own, &known, &ProofStore::default(), &gossip);
 
-    // Conflict must arise from merge of own.history + foreign_fingerprints
-    // local_history has the tag -> verifiable
-    // (empty local_history entry suffices: contains_key is true)
     let all = result
         .verifiable_conflicts
-        .get(tag)
-        .expect("Cross-source conflict with local_history entry must be verifiable");
-    assert!(
-        result.unverifiable_warnings.is_empty(),
-        "Verifiable cross-source conflict must not be downgraded to unverifiable_warnings"
-    );
+        .get(&fk)
+        .expect("Cross-source conflict must be verifiable under ForkKey");
     let unique: std::collections::HashSet<_> = all.iter().map(|fp| &fp.t_id).collect();
     assert_eq!(unique.len(), 2, "Must contain both conflicting t_ids");
 }
@@ -498,50 +455,38 @@ fn test_proof_creation_fallback_for_anonymous_offender_id() {
 /// Fingerprints with `deletable_at` in the future must be retained.
 /// Mutant: `replace > with >=` -> would remove fingerprints with `deletable_at == now`.
 #[test]
-fn test_cleanup_known_fingerprints_removes_expired_only() {
-    let mut known = KnownFingerprints::default();
+fn test_cleanup_gossip_cache_removes_expired_only() {
+    let mut gossip = OfflineGossipCache::default();
 
-    // Expired: lies far in the past
     let fp_expired = make_fingerprint("tag-expired", "tid-old", "2000-01-01T00:00:00.000000Z");
-    // Active: lies far in the future
-    // V2: the surviving active entry must pass the signature purge.
     let fp_active = make_signed_foreign_fp("tag-active", "2099-01-01T00:00:00.000000Z");
+    let active_tag = fp_active.ds_tag.clone();
 
-    known
-        .foreign_fingerprints
-        .insert("tag-expired".to_string(), vec![fp_expired]);
-    known
-        .foreign_fingerprints
-        .insert("tag-active".to_string(), vec![fp_active]);
+    gossip.foreign_traces.push(fp_expired);
+    gossip.foreign_traces.push(fp_active);
 
-    cleanup_known_fingerprints(&mut known);
+    let removed = cleanup_gossip_cache(&mut gossip, &chrono::Utc::now());
 
-    assert!(
-        !known.foreign_fingerprints.contains_key("tag-expired"),
-        "Expired fingerprint must be removed"
-    );
-    assert!(
-        known.foreign_fingerprints.contains_key("tag-active"),
-        "Active fingerprint must be retained"
+    assert_eq!(removed, 1);
+    assert_eq!(gossip.foreign_traces.len(), 1);
+    assert_eq!(
+        gossip.foreign_traces[0].ds_tag, active_tag,
+        "Active trace must be retained while expired trace is removed"
     );
 }
 
-/// When all fingerprints of a ds_tag are expired, the entire entry
-/// must be removed from the map (not just the fingerprints).
-/// Mutant: `delete !` before `fps.is_empty()` -> would retain empty entries.
 #[test]
-fn test_cleanup_removes_empty_entries_from_map() {
-    let mut known = KnownFingerprints::default();
+fn test_cleanup_gossip_cache_empties_when_all_expired() {
+    let mut gossip = OfflineGossipCache::default();
     let fp_expired = make_fingerprint("empty-after-purge", "tid", "2000-01-01T00:00:00.000000Z");
-    known
-        .foreign_fingerprints
-        .insert("empty-after-purge".to_string(), vec![fp_expired]);
+    gossip.foreign_traces.push(fp_expired);
 
-    cleanup_known_fingerprints(&mut known);
+    let removed = cleanup_gossip_cache(&mut gossip, &chrono::Utc::now());
 
+    assert_eq!(removed, 1);
     assert!(
-        !known.foreign_fingerprints.contains_key("empty-after-purge"),
-        "Map entry must be removed when all fingerprints are purged"
+        gossip.foreign_traces.is_empty(),
+        "Cache must be empty when all traces are expired"
     );
 }
 
@@ -642,55 +587,25 @@ fn test_cleanup_long_grace_period_retains_all() {
 }
 
 // =============================================================================
-// export_own_fingerprints / import_foreign_fingerprints
+// insert_foreign_gossip_trace admission & deduplication
 // =============================================================================
 
-/// Export and import of fingerprints is symmetric.
-/// After export->import the same fingerprints are present.
 #[test]
-fn test_export_import_fingerprints_roundtrip() {
-    let tag = "export-import-tag";
-    let fp = make_signed_foreign_fp(tag, "2030-12-31T23:59:59.999999Z");
+fn test_gossip_trace_admission_and_deduplication() {
+    let fp = make_signed_foreign_fp("dedup-tag", "2030-12-31T23:59:59.999999Z");
+    let expected_ds = fp.ds_tag.clone();
 
-    let mut own = OwnFingerprints::default();
-    own.history.insert(tag.to_string(), vec![fp.clone()]);
-
-    let exported = export_own_fingerprints(&own).unwrap();
-    assert!(!exported.is_empty(), "Exported data must not be empty");
-
-    let mut known = KnownFingerprints::default();
-    let count = import_foreign_fingerprints(&mut known, &exported).unwrap();
-
-    assert_eq!(count, 1, "One fingerprint must be imported");
-    assert!(
-        known.foreign_fingerprints.contains_key(&fp.ds_tag),
-        "Imported fingerprint must be findable by ds_tag"
-    );
-}
-
-/// Double import of the same fingerprint must not produce duplicates.
-/// Mutant: `delete !` before `entry.contains(fp)` -> would be inserted twice.
-#[test]
-fn test_import_foreign_fingerprints_deduplication() {
-    let tag = "dedup-tag";
-    let fp = make_signed_foreign_fp(tag, "2030-12-31T23:59:59.999999Z");
-    let ds_tag = fp.ds_tag.clone();
-
-    let mut own = OwnFingerprints::default();
-    own.history.insert(ds_tag.clone(), vec![fp]);
-    let exported = export_own_fingerprints(&own).unwrap();
-
-    let mut known = KnownFingerprints::default();
-    import_foreign_fingerprints(&mut known, &exported).unwrap();
-    let count2 = import_foreign_fingerprints(&mut known, &exported).unwrap();
-
-    // Second import -> 0 new fingerprints (all already known)
+    let mut gossip = OfflineGossipCache::default();
     assert_eq!(
-        count2, 0,
-        "Re-importing known fingerprints must not increase count"
+        insert_foreign_gossip_trace(&mut gossip, fp.clone()),
+        ForeignGossipOutcome::Inserted
     );
-    let fps = known.foreign_fingerprints.get(&ds_tag).unwrap();
-    assert_eq!(fps.len(), 1, "No duplicates after double import");
+    assert_eq!(
+        insert_foreign_gossip_trace(&mut gossip, fp),
+        ForeignGossipOutcome::Duplicate
+    );
+    assert_eq!(gossip.foreign_traces.len(), 1);
+    assert_eq!(gossip.foreign_traces[0].ds_tag, expected_ds);
 }
 
 // =============================================================================
@@ -810,20 +725,13 @@ fn test_replay_deduplication_across_sources() {
     known
         .local_history
         .insert(tag.to_string(), vec![fp.clone()]);
-    known
-        .foreign_fingerprints
-        .insert(tag.to_string(), vec![fp.clone()]);
+    let mut gossip = OfflineGossipCache::default();
+    gossip.foreign_traces.push(fp);
 
-    let result = check_for_double_spend(
-        &own,
-        &known,
-        &human_money_core::models::conflict::ProofStore::default(),
-    );
+    let result = check_for_double_spend(&own, &known, &ProofStore::default(), &gossip);
 
-    // Even though the tag exists in all three sources, it is always the same t_id
-    // -> after HashSet deduplication only 1 unique t_id remains -> no conflict
     assert!(
-        result.verifiable_conflicts.is_empty() && result.unverifiable_warnings.is_empty(),
+        result.verifiable_conflicts.is_empty(),
         "Same t_id across all sources must NOT trigger a conflict (deduplication must work)"
     );
 }

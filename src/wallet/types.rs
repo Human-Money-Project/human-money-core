@@ -102,33 +102,34 @@ impl TransferSummary {
         amount: &str,
         balances_are_summable: bool,
     ) -> Result<(), crate::Error> {
-        use rust_decimal::Decimal;
-        use std::str::FromStr;
-
         if balances_are_summable {
             let current_sum = self
                 .summable_amounts
                 .entry(display_currency)
                 .or_insert_with(|| "0.0".to_string());
 
-            let val1 = Decimal::from_str(current_sum).map_err(|e| {
-                crate::Error::Wallet(crate::error::WalletError::InvalidAmount {
-                    reason: format!("Invalid decimal amount in summary: {}", e),
-                })
-            })?;
-            let val2 = Decimal::from_str(amount).map_err(|e| {
-                crate::Error::Wallet(crate::error::WalletError::InvalidAmount {
-                    reason: format!("Invalid decimal amount in transaction: {}", e),
-                })
-            })?;
+            let val1 =
+                crate::services::voucher_validation::parse_canonical_decimal_amount(current_sum)
+                    .map_err(|e| {
+                        crate::Error::Wallet(crate::error::WalletError::InvalidAmount {
+                            reason: format!("Invalid decimal amount in summary: {}", e),
+                        })
+                    })?;
+            let val2 = crate::services::voucher_validation::parse_canonical_decimal_amount(amount)
+                .map_err(|e| {
+                    crate::Error::Wallet(crate::error::WalletError::InvalidAmount {
+                        reason: format!("Invalid decimal amount in transaction: {}", e),
+                    })
+                })?;
 
-            // SECURITY (HMC-SEC-04-01): checked_add to avoid panic on overflow.
-            let new_sum = val1.checked_add(val2).ok_or_else(|| {
-                crate::Error::Wallet(crate::error::WalletError::AmountOverflow {
-                    details: "Amount overflow while aggregating received voucher amounts."
-                        .to_string(),
-                })
-            })?;
+            // SECURITY (HMC-SEC-04-01 / Wave-8 #1): exact u128 addition avoids silent mixed-scale rounding and overflow panic.
+            let new_sum = crate::services::voucher_validation::exact_add_nonneg_decimal(val1, val2)
+                .ok_or_else(|| {
+                    crate::Error::Wallet(crate::error::WalletError::AmountOverflow {
+                        details: "Amount overflow while aggregating received voucher amounts."
+                            .to_string(),
+                    })
+                })?;
             *current_sum = new_sum.to_string();
         } else {
             let count = self.countable_items.entry(display_currency).or_insert(0);
@@ -168,7 +169,6 @@ impl TransferSummaryBuilder {
         balances_are_summable: bool,
     ) -> Result<(), crate::Error> {
         use rust_decimal::Decimal;
-        use std::str::FromStr;
 
         let key = (
             standard_uuid.to_string(),
@@ -185,12 +185,17 @@ impl TransferSummaryBuilder {
             });
 
         if balances_are_summable {
-            let val = Decimal::from_str(amount).map_err(|e| {
+            let val = crate::services::voucher_validation::parse_canonical_decimal_amount(amount)
+                .map_err(|e| {
                 crate::Error::Wallet(crate::error::WalletError::InvalidAmount {
                     reason: format!("Invalid decimal amount in transaction: {}", e),
                 })
             })?;
-            bucket.summable_total = bucket.summable_total.checked_add(val).ok_or_else(|| {
+            bucket.summable_total = crate::services::voucher_validation::exact_add_nonneg_decimal(
+                bucket.summable_total,
+                val,
+            )
+            .ok_or_else(|| {
                 crate::Error::Wallet(crate::error::WalletError::AmountOverflow {
                     details: "Amount overflow while aggregating received voucher amounts."
                         .to_string(),
@@ -273,11 +278,11 @@ pub struct ProcessBundleResult {
     pub contact_card_json: Option<String>,
 }
 
-/// The result of a double-spend check.
+/// The result of a double-spend check (keyed strictly by indivisible `ForkKey` — Law 1).
 #[derive(Serialize, Deserialize, Debug, Default, Clone)]
 pub struct DoubleSpendCheckResult {
-    pub verifiable_conflicts: HashMap<String, Vec<TransactionFingerprint>>,
-    pub unverifiable_warnings: HashMap<String, Vec<TransactionFingerprint>>,
+    pub verifiable_conflicts:
+        HashMap<crate::models::conflict::ForkKey, Vec<TransactionFingerprint>>,
 }
 
 /// Contains detailed information about a single voucher involved in a
@@ -343,6 +348,22 @@ pub struct CleanupReport {
     pub expired_fingerprints_removed: usize,
     pub limit_based_fingerprints_removed: usize,
     pub archived_items_removed: usize,
+    #[serde(default)]
+    pub expired_witness_proofs_removed: usize,
+}
+
+impl CleanupReport {
+    /// Returns `true` when cleanup modified sealed state (`voucher_store`, `own_fingerprints`,
+    /// `known_fingerprints`, `proof_store`, `profile`) requiring a sealed commit and `WalletSeal` bump.
+    pub fn has_sealed_changes(&self) -> bool {
+        self.limit_based_fingerprints_removed > 0 || self.archived_items_removed > 0
+    }
+
+    /// Returns `true` when cleanup modified non-sealed state (`gossip_cache`, `witness_proof_store`)
+    /// that must never rewrite `wallet.enc` or bump `WalletSeal` on its own.
+    pub fn has_non_sealed_changes(&self) -> bool {
+        self.expired_fingerprints_removed > 0 || self.expired_witness_proofs_removed > 0
+    }
 }
 
 /// Serves as a type-safe key for aggregating balances.

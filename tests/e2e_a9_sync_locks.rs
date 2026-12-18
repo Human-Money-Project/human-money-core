@@ -29,7 +29,7 @@ use human_money_core::models::profile::PublicProfile;
 use human_money_core::models::voucher::{NewVoucherData, ValueDefinition, Voucher};
 use human_money_core::services::crypto::derive_ed25519_keypair;
 use human_money_core::services::l2_gateway::{
-    CheckoutTrustPolicy, detect_equivocation, evaluate_bundle_checkout,
+    CheckoutTrustPolicy, ExpectedHopLock, detect_equivocation, evaluate_voucher_chain_checkout,
 };
 use human_money_core::services::utils::current_unix_timestamp_ms;
 use human_money_core::test_utils::{self, ACTORS, REGULAR_TEST_STANDARD};
@@ -399,7 +399,6 @@ async fn setup_committee_and_voucher(
         revision: 1,
         threshold,
         servers,
-        successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub,
             cosigner_mig_pubs: vec![g_mig_sk.verifying_key().to_bytes()],
@@ -900,11 +899,11 @@ async fn a9_scenario_1_normal_purchase_2of3_and_3of4_with_leap_lock() {
 
     let (receipts3, conflicting3) = post_checkout_to_servers(&client, &reqs3).await;
     assert!(conflicting3.is_empty());
-    let target_receipts3: Vec<LockReceipt> = receipts3
-        .into_iter()
+    let target_receipts3_count = receipts3
+        .iter()
         .filter(|r| r.slot == ctx3.target_slot)
-        .collect();
-    assert_eq!(target_receipts3.len(), 3);
+        .count();
+    assert_eq!(target_receipts3_count, 3);
 
     let trusted3 = vec![s1.lock_pub, s2.lock_pub, s3.lock_pub];
     let guarantor_ids = [ACTORS.male_guarantor.identity.user_id.clone()];
@@ -912,7 +911,8 @@ async fn a9_scenario_1_normal_purchase_2of3_and_3of4_with_leap_lock() {
         .complete_checkout_purchase(
             "pos-1a",
             &b_bc,
-            &target_receipts3,
+            &receipts3,
+            &[],
             &trusted3,
             &[],
             &guarantor_ids,
@@ -974,18 +974,19 @@ async fn a9_scenario_1_normal_purchase_2of3_and_3of4_with_leap_lock() {
     assert_eq!(reqs4.len(), 4);
     let (receipts4, conflicting4) = post_checkout_to_servers(&client, &reqs4).await;
     assert!(conflicting4.is_empty());
-    let target_receipts4: Vec<LockReceipt> = receipts4
-        .into_iter()
+    let target_receipts4_count = receipts4
+        .iter()
         .filter(|r| r.slot == ctx4.target_slot)
-        .collect();
-    assert_eq!(target_receipts4.len(), 4);
+        .count();
+    assert_eq!(target_receipts4_count, 4);
 
     let trusted4 = vec![s2.lock_pub, s3.lock_pub, s4.lock_pub];
     let completion4 = charlie
         .complete_checkout_purchase(
             "pos-1b",
             &b4,
-            &target_receipts4,
+            &receipts4,
+            &[],
             &trusted4,
             &[],
             &guarantor_ids,
@@ -1082,17 +1083,15 @@ async fn a9_scenario_2_parallel_double_spend_2to1_split_and_sst_v4_exposure() {
     assert!(conf_c_s3.is_empty());
 
     // Winner (Bob) achieves 2/3 Green on trusted servers S1 & S2
-    let target_b: Vec<LockReceipt> = receipts_b_2of3
-        .into_iter()
-        .filter(|r| r.slot == ctx_b.target_slot)
-        .collect();
+    let _ = ctx_b.target_slot;
     let trusted = vec![s1.lock_pub, s2.lock_pub, s3.lock_pub];
     let guarantor_ids = [ACTORS.male_guarantor.identity.user_id.clone()];
     let win = bob
         .complete_checkout_purchase(
             "pos-bob",
             &bundle_bob,
-            &target_b,
+            &receipts_b_2of3,
+            &[],
             &trusted,
             &[s1.lock_pub],
             &guarantor_ids,
@@ -1106,18 +1105,16 @@ async fn a9_scenario_2_parallel_double_spend_2to1_split_and_sst_v4_exposure() {
     // Loser (Charlie) queries S1 & S2 and gets ConflictSeen carrying Bob's competing LockEntry
     let (receipts_c_rest, conf_c_s12) = post_checkout_to_servers(&client, &reqs_c[0..2]).await;
     assert_eq!(conf_c_s12.len(), 2, "S1 & S2 must return ConflictSeen");
-    let mut all_c: Vec<LockReceipt> = receipts_c_1of3
-        .into_iter()
-        .chain(receipts_c_rest)
-        .filter(|r| r.slot == ctx_c.target_slot)
-        .collect();
-    all_c.dedup_by_key(|r| (r.lock_pub, r.kind as u8));
+    let _ = ctx_c.target_slot;
+    let mut all_c: Vec<LockReceipt> = receipts_c_1of3.into_iter().chain(receipts_c_rest).collect();
+    all_c.dedup_by_key(|r| (r.slot, r.lock_pub, r.kind as u8));
 
     let charlie_err = charlie
         .complete_checkout_purchase(
             "pos-charlie",
             &bundle_charlie,
             &all_c,
+            &[],
             &trusted,
             &[s1.lock_pub],
             &guarantor_ids,
@@ -1233,26 +1230,57 @@ async fn a9_scenario_3_three_way_tie_1_1_1_hard_freeze() {
     );
 
     // Now all three query all 3 servers -> each receives 1 FirstWrite + 2 ConflictSeen -> Quarantined!
+    let _ = v;
+    let v_b1 = human_money_core::services::bundle_processor::open_and_verify_bundle(
+        bob.get_unlocked_mut_for_test().1,
+        &b1,
+    )
+    .unwrap()
+    .vouchers
+    .remove(0);
+    let v_b2 = human_money_core::services::bundle_processor::open_and_verify_bundle(
+        charlie.get_unlocked_mut_for_test().1,
+        &b2,
+    )
+    .unwrap()
+    .vouchers
+    .remove(0);
+    let v_b3 = human_money_core::services::bundle_processor::open_and_verify_bundle(
+        david.get_unlocked_mut_for_test().1,
+        &b3,
+    )
+    .unwrap()
+    .vouchers
+    .remove(0);
     let trusted = vec![s1.lock_pub, s2.lock_pub, s3.lock_pub];
-    for (merchant_did, ctx, reqs) in [
-        (&bob_did, &c1, &r1),
-        (&charlie_did, &c2, &r2),
-        (&david_did, &c3, &r3),
+    for (merchant_did, branch_v, ctx, reqs) in [
+        (&bob_did, &v_b1, &c1, &r1),
+        (&charlie_did, &v_b2, &c2, &r2),
+        (&david_did, &v_b3, &c3, &r3),
     ] {
         let (all_r, conf) = post_checkout_to_servers(&client, reqs).await;
         assert_eq!(conf.len(), 2, "each branch collides on the other 2 servers");
-        let slot_r: Vec<LockReceipt> = all_r
-            .into_iter()
-            .filter(|r| r.slot == ctx.target_slot)
+        let expected_hops: Vec<ExpectedHopLock> = reqs[0]
+            .1
+            .entries
+            .iter()
+            .map(|h| {
+                let e = LockEntry::from_wire_hex(h).unwrap();
+                ExpectedHopLock {
+                    slot: e.slot,
+                    child_lock: e.child_lock,
+                    expected_entry_hash: e.entry_hash().unwrap(),
+                }
+            })
             .collect();
-        let outcome = evaluate_bundle_checkout(
-            &v,
+        let outcome = evaluate_voucher_chain_checkout(
+            branch_v,
             &manifest,
-            &ctx.target_slot,
-            &ctx.target_child_lock,
-            &ctx.target_entry_hash,
+            &expected_hops,
+            None,
             &ctx.recipient_nonce,
-            &slot_r,
+            &all_r,
+            &[],
             CheckoutTrustPolicy {
                 merchant_id: merchant_did,
                 base_trusted_keys: &trusted,
@@ -1294,7 +1322,6 @@ async fn a9_scenario_4_lying_server_equivocation_proof() {
             s2.server_entry(NominatedBy::Cosigner(0)),
             s3_fake.server_entry(NominatedBy::Cosigner(0)),
         ],
-        successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub: actor_mig_pub(&ACTORS.alice, anchor_nonce),
             cosigner_mig_pubs: vec![[0x77; 32]],
@@ -1304,15 +1331,10 @@ async fn a9_scenario_4_lying_server_equivocation_proof() {
         retain_until_quarter: retain_q,
     };
     let anchor_id = manifest.rev1_anchor_id().unwrap();
-    let tickets = vec![
-        s1.acquire_ticket(anchor_id, retain_q).await,
-        s2.acquire_ticket(anchor_id, retain_q).await,
-        s3_fake.genesis_ticket(anchor_id, retain_q),
-    ];
     alice
         .register_l2_anchor_template_with_nonce(
             manifest.clone(),
-            tickets,
+            Vec::new(),
             Some(anchor_nonce),
             Some(pw),
         )
@@ -1338,6 +1360,46 @@ async fn a9_scenario_4_lying_server_equivocation_proof() {
             Some(pw),
         )
         .unwrap();
+    let gsig = test_utils::create_guarantor_signature_with_time(
+        &v,
+        &ACTORS.male_guarantor.identity,
+        "Martin",
+        "guarantor",
+        "1",
+        &v.creation_date,
+    );
+    let detached = human_money_core::models::signature::DetachedSignature::new(gsig);
+    let gwallet = test_utils::setup_in_memory_wallet(&ACTORS.male_guarantor.identity);
+    let sig_bytes = gwallet
+        .create_detached_signature_response(
+            &ACTORS.male_guarantor.identity,
+            &v,
+            detached,
+            None,
+            human_money_core::ContainerConfig::Cleartext,
+        )
+        .unwrap();
+    alice
+        .process_and_attach_signature(&sig_bytes, &standards, None, Some(pw))
+        .unwrap();
+    let init_ds = bs58::decode(&v.transactions[0].t_id).into_vec().unwrap();
+    let init_ds_32: [u8; 32] = init_ds.try_into().unwrap();
+    let root_slot = derive_slot(&anchor_id, &init_ds_32);
+    let tickets = vec![
+        s1.acquire_ticket_with_slot(anchor_id, retain_q, Some(root_slot))
+            .await,
+        s2.acquire_ticket_with_slot(anchor_id, retain_q, Some(root_slot))
+            .await,
+        s3_fake.genesis_ticket(anchor_id, retain_q),
+    ];
+    alice
+        .register_l2_anchor_template_with_nonce(
+            manifest.clone(),
+            tickets,
+            Some(anchor_nonce),
+            Some(pw),
+        )
+        .unwrap();
     let local_a = alice
         .with_wallet(|w| w.voucher_store.vouchers.keys().next().unwrap().clone())
         .unwrap();
@@ -1354,21 +1416,49 @@ async fn a9_scenario_4_lying_server_equivocation_proof() {
             Some(pw),
         )
         .unwrap();
+    let _ = v;
+    let transferred_v = human_money_core::services::bundle_processor::open_and_verify_bundle(
+        bob.get_unlocked_mut_for_test().1,
+        &bundle,
+    )
+    .unwrap()
+    .vouchers
+    .remove(0);
     let client = reqwest::Client::new();
-    let target_r = post_slot_receipts(&client, &reqs, ctx.target_slot).await;
+    let (all_r, _) = post_checkout_to_servers(&client, &reqs).await;
+    let target_r: Vec<_> = all_r
+        .iter()
+        .filter(|r| r.slot == ctx.target_slot)
+        .cloned()
+        .collect();
 
     let proof: EquivocationProof = detect_equivocation(&target_r).expect("equivocation detected");
     assert_eq!(proof.verify().unwrap(), s3_fake.lock_pub);
 
     let trusted = vec![s1.lock_pub, s2.lock_pub, s3_fake.lock_pub];
-    let eval = evaluate_bundle_checkout(
-        &v,
+    let expected_hops: Vec<ExpectedHopLock> = reqs[0]
+        .1
+        .entries
+        .iter()
+        .map(|h| {
+            let e = LockEntry::from_wire_hex(h).unwrap();
+            ExpectedHopLock {
+                slot: e.slot,
+                child_lock: e.child_lock,
+                expected_entry_hash: e.entry_hash().unwrap(),
+            }
+        })
+        .collect();
+    // Without pinning creator server s1, LÜCKE-03 strips s1 so excluding equivocating s3_fake
+    // yields Yellow (never falsely Quarantined by a single lying server).
+    let eval_unpinned = evaluate_voucher_chain_checkout(
+        &transferred_v,
         &manifest,
-        &ctx.target_slot,
-        &ctx.target_child_lock,
-        &ctx.target_entry_hash,
+        &expected_hops,
+        None,
         &ctx.recipient_nonce,
-        &target_r,
+        &all_r,
+        &[],
         CheckoutTrustPolicy {
             merchant_id: &bob_did,
             base_trusted_keys: &trusted,
@@ -1376,7 +1466,39 @@ async fn a9_scenario_4_lying_server_equivocation_proof() {
             trusted_guarantor_ids: std::slice::from_ref(&ACTORS.male_guarantor.identity.user_id),
         },
     );
-    assert!(matches!(eval, L2ProcessingOutcome::Quarantined { .. }));
+    assert!(
+        matches!(eval_unpinned, L2ProcessingOutcome::Yellow { .. }),
+        "#1c: excluding single equivocator s3_fake without pinned s1 must return Yellow, got {eval_unpinned:?}"
+    );
+
+    // When creator server s1 is independently pinned, honest (s1, s2) satisfy 2-of-3 Green-Rule
+    // and confirm Confirmed despite s3_fake equivocating.
+    let eval = evaluate_voucher_chain_checkout(
+        &transferred_v,
+        &manifest,
+        &expected_hops,
+        None,
+        &ctx.recipient_nonce,
+        &all_r,
+        &[],
+        CheckoutTrustPolicy {
+            merchant_id: &bob_did,
+            base_trusted_keys: &trusted,
+            independently_pinned_creator_keys: &[s1.lock_pub],
+            trusted_guarantor_ids: std::slice::from_ref(&ACTORS.male_guarantor.identity.user_id),
+        },
+    );
+    assert!(
+        matches!(
+            &eval,
+            L2ProcessingOutcome::Confirmed { quorum_certificates }
+                if !quorum_certificates.is_empty()
+                    && quorum_certificates.iter().all(|qc| {
+                        qc.receipts.iter().all(|r| r.lock_pub != s3_fake.lock_pub)
+                    })
+        ),
+        "#1c: 1 lying equivocating server in a 2-of-3 committee must be excluded so remaining honest quorum (s1, s2) confirms Confirmed, got {eval:?}"
+    );
 
     s3_fake.shutdown();
 }
@@ -1405,13 +1527,20 @@ async fn verify_a9_s5_outage_green_phase(
     let (ctx1, reqs1) = bob
         .prepare_checkout_requests("outage-1", &b1, POW_BITS, now_ms, &HashMap::new(), Some(pw))
         .unwrap();
-    let target_r1 = post_slot_receipts(client, &reqs1, ctx1.target_slot).await;
+    let (all_r1, conf_r1) = post_checkout_to_servers(client, &reqs1).await;
+    assert!(conf_r1.is_empty());
+    let target_r1: Vec<_> = all_r1
+        .iter()
+        .filter(|r| r.slot == ctx1.target_slot)
+        .cloned()
+        .collect();
     assert_eq!(target_r1.len(), 2);
     let comp1 = bob
         .complete_checkout_purchase(
             "outage-1",
             &b1,
-            &target_r1,
+            &all_r1,
+            &[],
             trusted,
             &[s1.lock_pub],
             std::slice::from_ref(&ACTORS.male_guarantor.identity.user_id),
@@ -1496,14 +1625,25 @@ async fn a9_scenario_5_outage_green_yellow_and_recovery_catchup() {
         .unwrap();
     let target_r_outage = post_slot_receipts(&client, &reqs_outage, target_slot).await;
     assert_eq!(target_r_outage.len(), 1);
-    let eval_y = evaluate_bundle_checkout(
+    let expected_hops_v2: Vec<ExpectedHopLock> = intent_before
+        .entries
+        .iter()
+        .take(v2.transactions.len())
+        .map(|e| ExpectedHopLock {
+            slot: e.slot,
+            child_lock: e.child_lock,
+            expected_entry_hash: e.entry_hash().unwrap(),
+        })
+        .collect();
+    let _ = (target_child, target_eh);
+    let eval_y = evaluate_voucher_chain_checkout(
         &v2,
         &m2,
-        &target_slot,
-        &target_child,
-        &target_eh,
+        &expected_hops_v2,
+        None,
         &nonce_y,
         &target_r_outage,
+        &[],
         CheckoutTrustPolicy {
             merchant_id: &bob_did,
             base_trusted_keys: &trusted,
@@ -1520,13 +1660,12 @@ async fn a9_scenario_5_outage_green_yellow_and_recovery_catchup() {
             &nonce_y,
             &target_r_outage,
             &[],
-            POW_BITS,
             now_ms + 50,
             Some(pw),
         )
         .unwrap();
     assert!(term_partial.is_none());
-    assert!(eq_p.is_none());
+    assert!(eq_p.is_empty());
 
     // 5c: Recover S2 & S3 -> catch-up completes 3/3 (including idempotent S1 replay with unchanged write_seq)
     s2.start().await;
@@ -1552,12 +1691,11 @@ async fn a9_scenario_5_outage_green_yellow_and_recovery_catchup() {
             &nonce_rec,
             &target_r_rec,
             &[],
-            POW_BITS,
             now_ms + 100,
             Some(pw),
         )
         .unwrap();
-    assert!(eq_f.is_none());
+    assert!(eq_f.is_empty());
     assert!(matches!(
         term_full,
         Some(IntentTerminalResolution::Confirmed { .. })
@@ -1645,7 +1783,7 @@ async fn a9_scenario_6_mid_batch_abort_and_byte_identical_retry() {
     assert!(partial_r.iter().all(|r| r.write_seq == 1));
 
     // Retry full byte-identical batch 0..=2 -> entry 0 idempotent (write_seq=1), entries 1 & 2 written (seq 2,3)!
-    let mut all_target_receipts = Vec::new();
+    let mut all_receipts = Vec::new();
     for (srv, req) in &reqs {
         let resp: SyncLockBatchResponse = client
             .post(format!("{}?lock", srv.write_url))
@@ -1663,7 +1801,7 @@ async fn a9_scenario_6_mid_batch_abort_and_byte_identical_retry() {
         assert_eq!(resp.receipts[1].write_seq, 2);
         assert_eq!(resp.receipts[2].write_seq, 3);
         assert_eq!(resp.receipts[2].slot, ctx.target_slot);
-        all_target_receipts.push(resp.receipts[2].clone());
+        all_receipts.extend(resp.receipts);
     }
 
     let trusted = vec![s1.lock_pub, s2.lock_pub, s3.lock_pub];
@@ -1672,7 +1810,8 @@ async fn a9_scenario_6_mid_batch_abort_and_byte_identical_retry() {
         .complete_checkout_purchase(
             "pos-abort",
             &b_bc,
-            &all_target_receipts,
+            &all_receipts,
+            &[],
             &trusted,
             &[],
             &guarantor_ids,
@@ -1696,7 +1835,6 @@ async fn a9_scenario_7_simulated_hoster_rollback_triggers_self_freeze() {
         revision: 1,
         threshold: 1,
         servers: vec![s1.server_entry(NominatedBy::Creator)],
-        successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub: admin_mig_pub,
             cosigner_mig_pubs: vec![],
@@ -1716,6 +1854,7 @@ async fn a9_scenario_7_simulated_hoster_rollback_triggers_self_freeze() {
         let g_sk = SigningKey::from_bytes(&[seed.wrapping_add(20); 32]);
         let g_pub = g_sk.verifying_key().to_bytes();
         let recv_hash = [seed.wrapping_add(30); 32];
+        let encrypted_payload = [0x55; humoco_proto::HOP_ENCRYPTED_PAYLOAD_LEN];
         let mut causal = humoco_proto::CausalOutputProof {
             anchor_id,
             slot,
@@ -1726,6 +1865,9 @@ async fn a9_scenario_7_simulated_hoster_rollback_triggers_self_freeze() {
             sender_pubkey: g_pub,
             receiver_pubkey_hash: recv_hash,
             change_pubkey_hash: None,
+            encrypted_payload_hash: humoco_proto::causal::hash_encrypted_payload(
+                &encrypted_payload,
+            ),
             causal_sig: [0u8; 64],
         };
         causal.causal_sig = g_sk.sign(&causal.digest().unwrap()).to_bytes();
@@ -1744,7 +1886,7 @@ async fn a9_scenario_7_simulated_hoster_rollback_triggers_self_freeze() {
             change_pubkey_hash: None,
             causal_sig: causal.causal_sig,
             root_mig_sig: Some(root_mig_sig),
-            encrypted_payload: [0x55; humoco_proto::HOP_ENCRYPTED_PAYLOAD_LEN],
+            encrypted_payload,
             pow_nonce,
         }
     };
@@ -1833,6 +1975,122 @@ async fn a9_scenario_7_simulated_hoster_rollback_triggers_self_freeze() {
     assert!(body4.contains("bucket_self_frozen"));
 }
 
+fn verify_a9_s8a_short_retention_rejected(
+    alice: &mut AppService,
+    bob: &mut AppService,
+    s1: &SyncServerNode,
+    bob_did: &str,
+    standards: &HashMap<String, String>,
+    pw: &str,
+) {
+    let short_q = encode_quarter(2020, 1).unwrap();
+    let short_nonce = b"a9-s8-short";
+    let short_manifest = AnchorManifest {
+        revision: 1,
+        threshold: 1,
+        servers: vec![s1.server_entry(NominatedBy::Creator)],
+        authority: AnchorAuthority {
+            creator_mig_pub: actor_mig_pub(&ACTORS.alice, short_nonce),
+            cosigner_mig_pubs: vec![],
+        },
+        migration_chain: vec![],
+        issued_at_ms: 1_760_000_000_000,
+        retain_until_quarter: short_q,
+    };
+    let short_anchor_id = short_manifest.rev1_anchor_id().unwrap();
+    alice
+        .register_l2_anchor_template_with_nonce(
+            short_manifest.clone(),
+            Vec::new(),
+            Some(short_nonce),
+            Some(pw),
+        )
+        .unwrap();
+    let alice_did = alice.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+    let create_short_err = alice
+        .create_new_voucher(
+            standards.values().next().unwrap(),
+            NewVoucherData {
+                creator_profile: PublicProfile {
+                    id: Some(alice_did.clone()),
+                    ..Default::default()
+                },
+                nominal_value: ValueDefinition {
+                    amount: "10.00".into(),
+                    ..Default::default()
+                },
+                validity_duration: Some("P2Y".into()),
+                layer2_anchor: Some(short_anchor_id),
+                ..Default::default()
+            },
+            Some(pw),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            create_short_err,
+            VoucherCoreError::Validation(ValidationError::SecurityViolation(ref msg))
+                if msg == "manifest retain_until_quarter does not cover voucher.valid_until"
+        ),
+        "#18: create_new_voucher must fail closed on short retention manifest, got: {create_short_err:?}"
+    );
+    let (std_def, std_hash) = &*REGULAR_TEST_STANDARD;
+    let b_short = {
+        let (_, alice_id_obj) = alice.get_unlocked_mut_for_test();
+        let rogue_short_v = Voucher::create_with_key(
+            NewVoucherData {
+                creator_profile: PublicProfile {
+                    id: Some(alice_did),
+                    ..Default::default()
+                },
+                nominal_value: ValueDefinition {
+                    amount: "10.00".into(),
+                    ..Default::default()
+                },
+                validity_duration: Some("P2Y".into()),
+                layer2_anchor: Some(short_anchor_id),
+                ..Default::default()
+            },
+            std_def,
+            std_hash,
+            &alice_id_obj.signing_key,
+        )
+        .unwrap();
+        let mut manifests = std::collections::BTreeMap::new();
+        manifests.insert(hex::encode(short_anchor_id), short_manifest);
+        human_money_core::services::bundle_processor::create_and_encrypt_bundle_with_sync_locks(
+            alice_id_obj,
+            vec![rogue_short_v],
+            bob_did,
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+            std::collections::BTreeMap::new(),
+            manifests,
+            Vec::new(),
+            std::collections::BTreeMap::new(),
+            Vec::new(),
+            None,
+            None,
+        )
+        .unwrap()
+        .0
+    };
+    let now_ms = current_unix_timestamp_ms();
+    let short_err = bob
+        .begin_checkout_purchase("pos-short", &b_short, now_ms, Some(pw))
+        .unwrap_err();
+    assert!(
+        matches!(
+            short_err,
+            VoucherCoreError::Validation(ValidationError::SecurityViolation(ref msg))
+                if msg == "manifest retain_until_quarter does not cover voucher.valid_until"
+        ),
+        "Expected exact short-retention SecurityViolation, got: {short_err:?}"
+    );
+}
+
 #[tokio::test]
 async fn a9_scenario_8_retention_short_manifest_gc_and_account_immunity() {
     human_money_core::set_signature_bypass(false);
@@ -1848,24 +2106,9 @@ async fn a9_scenario_8_retention_short_manifest_gc_and_account_immunity() {
     let bob_did = bob.with_wallet(|w| w.get_user_id().to_string()).unwrap();
     let standards = freetaler_map();
 
-    // 8a: Manipulated manifest with retain_until_quarter before init.deletable_at -> Red / rejected!
-    let short_q = encode_quarter(2020, 1).unwrap();
-    let (_v_short, local_short, _, _) =
-        setup_committee_and_voucher(&mut alice, pw, &[&s1], 1, short_q, "10.00", b"a9-s8-short")
-            .await;
-    let b_short = make_transfer_bundle(&mut alice, &local_short, &bob_did, "10.00", &standards, pw);
+    // 8a: Manipulated manifest with retain_until_quarter before valid_until -> blocked at creation (#18) AND at receiver checkout!
+    verify_a9_s8a_short_retention_rejected(&mut alice, &mut bob, &s1, &bob_did, &standards, pw);
     let now_ms = current_unix_timestamp_ms();
-    let short_err = bob
-        .begin_checkout_purchase("pos-short", &b_short, now_ms, Some(pw))
-        .unwrap_err();
-    assert!(
-        matches!(
-            short_err,
-            VoucherCoreError::Validation(ValidationError::SecurityViolation(ref msg))
-                if msg == "manifest retain_until_quarter does not cover voucher.valid_until"
-        ),
-        "Expected exact short-retention SecurityViolation, got: {short_err:?}"
-    );
 
     // 8b: Simulated clock GC at purge_at - 1 vs purge_at using real `lock-gc` CLI on stopped S1
     let valid_q = encode_quarter(2031, 2).unwrap();
@@ -1981,7 +2224,6 @@ async fn a9_server_url_relocation_preserves_anchor_id_and_receipt_verification()
             lock_sk.verifying_key().to_bytes(),
             NominatedBy::Creator,
         )],
-        successors: Vec::new(),
         authority: AnchorAuthority {
             creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
             cosigner_mig_pubs: Vec::new(),

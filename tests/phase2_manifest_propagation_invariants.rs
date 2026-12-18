@@ -103,7 +103,6 @@ fn make_rev2_manifest_at(
         rev1,
         rev1.threshold,
         new_servers,
-        Vec::new(),
         ts_secs,
         cmig,
     )
@@ -200,13 +199,6 @@ fn setup_phase2_env(root: &std::path::Path) -> Phase2Env {
                 NominatedBy::Cosigner(0),
             ),
         ],
-        successors: vec![signed_server_entry(
-            "https://s4.example/sync.php",
-            "https://s4.example/locks",
-            &keys[3],
-            keys[3].verifying_key().to_bytes(),
-            NominatedBy::Creator,
-        )],
         authority: AnchorAuthority {
             creator_mig_pub: cmig.verifying_key().to_bytes(),
             cosigner_mig_pubs: vec![gmig.verifying_key().to_bytes()],
@@ -215,17 +207,20 @@ fn setup_phase2_env(root: &std::path::Path) -> Phase2Env {
         issued_at_ms: 1_760_000_000_000,
         retain_until_quarter: retain_q,
     };
+    let s4 = signed_server_entry(
+        "https://s4.example/sync.php",
+        "https://s4.example/locks",
+        &keys[3],
+        keys[3].verifying_key().to_bytes(),
+        NominatedBy::Creator,
+    );
     let anchor_id = rev1.rev1_anchor_id().unwrap();
     let rev2 = make_rev2_manifest(
         &anchor_id,
         &rev1,
         &[&keys[0], &keys[1]],
         &[&keys[3], &keys[1], &keys[2]],
-        vec![
-            rev1.successors[0].clone(),
-            rev1.servers[1].clone(),
-            rev1.servers[2].clone(),
-        ],
+        vec![s4, rev1.servers[1].clone(), rev1.servers[2].clone()],
         &cmig,
     );
     let tickets: Vec<GenesisTicket> = keys
@@ -351,7 +346,7 @@ fn setup_phase2_env(root: &std::path::Path) -> Phase2Env {
     };
     r1.sig = keys[0].sign(&r1.digest()).to_bytes();
     alice
-        .record_intent_server_receipts(&v1_lid, &[0x22; 32], &[r1], &[], 0, 100, Some(pw))
+        .record_intent_server_receipts(&v1_lid, &[0x22; 32], &[r1], &[], 100, Some(pw))
         .unwrap();
 
     // Voucher 1b created by Bob at Rev 1 -> sent to Alice so Alice has a Rev-1 checkout purchase
@@ -592,6 +587,9 @@ fn test_update_l2_anchor_manifest_heals_lagging_intent_even_when_cache_already_a
             .profile
             .l2_anchor_manifests
             .insert(anchor_hex, env.rev2.clone());
+        env.alice
+            .flush_wallet_and_seal_for_test(Some("pw"))
+            .unwrap();
 
         env.alice
             .update_l2_anchor_manifest(env.rev2.clone(), Some("pw"))
@@ -796,6 +794,9 @@ fn test_prepare_checkout_challenge_existing_purchase_rejects_conflicting_same_re
             .profile
             .l2_anchor_manifests
             .insert(anchor_hex, rev2_alt);
+        env.alice
+            .flush_wallet_and_seal_for_test(Some("pw"))
+            .unwrap();
 
         let err = env
             .alice

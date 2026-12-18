@@ -5,8 +5,11 @@
 //! - Exact-Match-First / Subset-Sum before Greedy-Split
 //! - Relative FEFO wealth protection (AgeRatio*1000)
 
+use human_money_core::models::profile::UserIdentity;
 use human_money_core::test_utils::{ACTORS, setup_in_memory_wallet};
-use human_money_core::wallet::coin_selection::{SelectionReason, prepare_transfer, rank_vouchers};
+use human_money_core::wallet::coin_selection::{
+    SelectionReason, prepare_transfer_with_context, rank_vouchers_with_context,
+};
 use human_money_core::wallet::instance::{VoucherInstance, VoucherStatus};
 use rust_decimal_macros::dec;
 
@@ -14,6 +17,39 @@ use rust_decimal_macros::dec;
 // Helpers
 // ---------------------------------------------------------------------------
 
+fn bind_tx_to_owner(
+    tx: &mut human_money_core::Transaction,
+    owner: &UserIdentity,
+    sender_did: &str,
+) {
+    let seed_arr = [0x42u8; 32];
+    let recv_key = human_money_core::services::crypto::derive_owned_ephemeral_key(
+        &owner.signing_key,
+        &seed_arr,
+    )
+    .unwrap();
+    let payload = human_money_core::models::voucher::RecipientPayload {
+        next_key_seed: bs58::encode(seed_arr).into_string(),
+        sender_permanent_did: sender_did.to_string(),
+        timestamp: 1_704_067_200,
+        input_key_seed: None,
+    };
+    tx.privacy_guard = Some(
+        human_money_core::services::crypto::encrypt_recipient_payload(
+            &serde_json::to_vec(&payload).unwrap(),
+            &owner.signing_key.verifying_key(),
+        )
+        .unwrap(),
+    );
+    tx.receiver_ephemeral_pub_hash = Some(human_money_core::services::crypto::get_hash(
+        recv_key.verifying_key().to_bytes(),
+    ));
+    tx.receiver_commitment_hash = Some(human_money_core::services::crypto::get_hash(
+        recv_key.commitment_bytes().unwrap(),
+    ));
+}
+
+#[allow(clippy::too_many_arguments)]
 fn make_voucher(
     voucher_id: &str,
     standard_uuid: &str,
@@ -22,6 +58,7 @@ fn make_voucher(
     amount: &str,
     txs: Vec<(&str, &str, Option<&str>)>, // (t_id, sender_id, amount)
     creation_date: &str,
+    owner: &UserIdentity,
 ) -> human_money_core::Voucher {
     let mut v = human_money_core::Voucher::default();
     v.voucher_id = voucher_id.to_string();
@@ -43,9 +80,9 @@ fn make_voucher(
         tx.prev_hash = human_money_core::crypto::get_hash(t_id);
         tx.sender_id = Some(sender_id.to_string());
         tx.sender_identity_signature = Some("dummy_sig".to_string());
-        tx.recipient_id = "dummy".to_string();
+        tx.recipient_id = owner.user_id.clone();
         tx.amount = tx_amount.unwrap_or(amount).to_string();
-        tx.receiver_ephemeral_pub_hash = Some("hash".to_string());
+        bind_tx_to_owner(&mut tx, owner, sender_id);
         v.transactions.push(tx);
     }
     // Ensure at least one tx
@@ -57,8 +94,9 @@ fn make_voucher(
         tx.prev_hash = human_money_core::crypto::get_hash("prev");
         tx.sender_id = Some(creator_id.to_string());
         tx.sender_identity_signature = Some("dummy_sig".to_string());
-        tx.recipient_id = creator_id.to_string();
+        tx.recipient_id = owner.user_id.clone();
         tx.amount = amount.to_string();
+        bind_tx_to_owner(&mut tx, owner, creator_id);
         v.transactions.push(tx);
     }
     v
@@ -101,6 +139,7 @@ fn test_bumerang_priority_dominates() {
         "50.00",
         vec![("t-a", &charlie_id, Some("50.00"))],
         "2024-01-01T00:00:00.000000Z",
+        alice,
     );
     insert_active(&mut wallet, "local-a", v_a);
 
@@ -113,10 +152,19 @@ fn test_bumerang_priority_dominates() {
         "50.00",
         vec![("t-b", &bob_id, Some("50.00"))],
         "2024-01-01T00:00:00.000000Z",
+        alice,
     );
     insert_active(&mut wallet, "local-b", v_b);
 
-    let ranked = rank_vouchers(&wallet, dec!(10), Some(std_uuid), &bob_id);
+    let ranked = rank_vouchers_with_context(
+        &wallet,
+        alice,
+        dec!(10),
+        Some(std_uuid),
+        None,
+        &bob_id,
+        None,
+    );
     assert_eq!(ranked.len(), 2);
     // B (boomerang) must be first
     assert_eq!(ranked[0].local_instance_id, "local-b");
@@ -135,24 +183,75 @@ fn test_unsigned_sender_id_does_not_get_boomerang_priority() {
     let mut wallet = setup_in_memory_wallet(alice);
     let std_uuid = "11111111-1111-1111-1111-111111111111";
 
-    // Voucher with unsigned sender_id = bob_id (unauthenticated / spoofed)
+    // Public-mode previous tx with unsigned sender_id = bob_id (spoofed), followed by Alice's change split.
     let mut v_spoofed = make_voucher(
         "vid-spoofed",
         std_uuid,
         "Freetaler",
         &charlie_id,
         "50.00",
-        vec![("t-spoof", &bob_id, Some("50.00"))],
+        vec![],
         "2024-01-01T00:00:00.000000Z",
+        alice,
     );
-    // Strip the sender_identity_signature
-    v_spoofed.transactions[0].sender_identity_signature = None;
+    v_spoofed.transactions.clear();
+    let mut tx_spoof = human_money_core::Transaction::default();
+    tx_spoof.t_id = "t-spoof".to_string();
+    tx_spoof.t_type = "transfer".to_string();
+    tx_spoof.t_time = "2024-01-01T00:00:00.000000Z".to_string();
+    tx_spoof.prev_hash = human_money_core::crypto::get_hash("t-spoof");
+    tx_spoof.sender_id = Some(bob_id.clone());
+    tx_spoof.sender_identity_signature = None;
+    tx_spoof.recipient_id = alice.user_id.clone();
+    tx_spoof.amount = "100.00".to_string();
+    v_spoofed.transactions.push(tx_spoof);
+
+    let mut tx_self = human_money_core::Transaction::default();
+    tx_self.t_id = "t-self".to_string();
+    tx_self.t_type = "transfer".to_string();
+    tx_self.t_time = "2024-01-02T00:00:00.000000Z".to_string();
+    tx_self.prev_hash = human_money_core::crypto::get_hash("t-self");
+    tx_self.sender_id = Some(alice.user_id.clone());
+    tx_self.recipient_id = alice.user_id.clone();
+    tx_self.amount = "50.00".to_string();
+    bind_tx_to_owner(&mut tx_self, alice, &alice.user_id);
+    v_spoofed.transactions.push(tx_self);
+
     insert_active(&mut wallet, "local-spoofed", v_spoofed);
 
-    let ranked = rank_vouchers(&wallet, dec!(10), Some(std_uuid), &bob_id);
+    let ranked = rank_vouchers_with_context(
+        &wallet,
+        alice,
+        dec!(10),
+        Some(std_uuid),
+        None,
+        &bob_id,
+        None,
+    );
     assert_eq!(ranked.len(), 1);
-    // Must NOT receive boomerang closure score
+    // Must NOT receive boomerang closure score when sender_identity_signature is missing
     assert_eq!(ranked[0].breakdown.s_closure, 0);
+
+    // Positive control: once sender_identity_signature is present on the public-mode tx, boomerang applies.
+    wallet
+        .voucher_store
+        .vouchers
+        .get_mut("local-spoofed")
+        .unwrap()
+        .voucher
+        .transactions[0]
+        .sender_identity_signature = Some("sig".to_string());
+    let ranked_signed = rank_vouchers_with_context(
+        &wallet,
+        alice,
+        dec!(10),
+        Some(std_uuid),
+        None,
+        &bob_id,
+        None,
+    );
+    assert_eq!(ranked_signed.len(), 1);
+    assert_eq!(ranked_signed[0].breakdown.s_closure, 8_000);
 }
 
 // ---------------------------------------------------------------------------
@@ -175,6 +274,7 @@ fn test_exact_match_single_avoids_split() {
         "100.00",
         vec![("t-100", &bob_id, Some("100.00"))],
         "2024-01-01T00:00:00.000000Z",
+        alice,
     );
     let v60 = make_voucher(
         "vid-60",
@@ -184,11 +284,21 @@ fn test_exact_match_single_avoids_split() {
         "60.00",
         vec![("t-60", &bob_id, Some("60.00"))],
         "2024-01-01T00:00:00.000000Z",
+        alice,
     );
     insert_active(&mut wallet, "local-100", v100);
     insert_active(&mut wallet, "local-60", v60);
 
-    let plan = prepare_transfer(&wallet, dec!(60), Some(std_uuid), &bob_id).unwrap();
+    let plan = prepare_transfer_with_context(
+        &wallet,
+        alice,
+        dec!(60),
+        Some(std_uuid),
+        None,
+        &bob_id,
+        None,
+    )
+    .unwrap();
     assert_eq!(plan.plan_reason, SelectionReason::ExactMatch);
     assert_eq!(plan.selected.len(), 1);
     assert_eq!(plan.selected[0].local_instance_id, "local-60");
@@ -212,6 +322,7 @@ fn test_subset_sum_preferred_over_greedy_split() {
         "50.00",
         vec![("t-50", &bob_id, Some("50.00"))],
         "2024-01-01T00:00:00.000000Z",
+        alice,
     );
     let v30a = make_voucher(
         "vid-30a",
@@ -221,6 +332,7 @@ fn test_subset_sum_preferred_over_greedy_split() {
         "30.00",
         vec![("t-30a", &bob_id, Some("30.00"))],
         "2024-01-01T00:00:00.000000Z",
+        alice,
     );
     let v30b = make_voucher(
         "vid-30b",
@@ -230,6 +342,7 @@ fn test_subset_sum_preferred_over_greedy_split() {
         "30.00",
         vec![("t-30b", &bob_id, Some("30.00"))],
         "2024-01-01T00:00:00.000000Z",
+        alice,
     );
     let v100 = make_voucher(
         "vid-100b",
@@ -239,13 +352,23 @@ fn test_subset_sum_preferred_over_greedy_split() {
         "100.00",
         vec![("t-100b", &bob_id, Some("100.00"))],
         "2024-01-01T00:00:00.000000Z",
+        alice,
     );
     insert_active(&mut wallet, "local-50", v50);
     insert_active(&mut wallet, "local-30a", v30a);
     insert_active(&mut wallet, "local-30b", v30b);
     insert_active(&mut wallet, "local-100b", v100);
 
-    let plan = prepare_transfer(&wallet, dec!(60), Some(std_uuid), &bob_id).unwrap();
+    let plan = prepare_transfer_with_context(
+        &wallet,
+        alice,
+        dec!(60),
+        Some(std_uuid),
+        None,
+        &bob_id,
+        None,
+    )
+    .unwrap();
     // Should find exact subset 30+30, not greedy
     assert_eq!(plan.plan_reason, SelectionReason::SubsetExact);
     assert!(!plan.needs_split);
@@ -278,6 +401,7 @@ fn test_greedy_split_when_no_exact_available() {
         "50.00",
         vec![("t-50c", &bob_id, Some("50.00"))],
         "2024-01-01T00:00:00.000000Z",
+        alice,
     );
     let v40 = make_voucher(
         "vid-40",
@@ -287,11 +411,21 @@ fn test_greedy_split_when_no_exact_available() {
         "40.00",
         vec![("t-40", &bob_id, Some("40.00"))],
         "2024-01-01T00:00:00.000000Z",
+        alice,
     );
     insert_active(&mut wallet, "local-50c", v50);
     insert_active(&mut wallet, "local-40", v40);
 
-    let plan = prepare_transfer(&wallet, dec!(60), Some(std_uuid), &bob_id).unwrap();
+    let plan = prepare_transfer_with_context(
+        &wallet,
+        alice,
+        dec!(60),
+        Some(std_uuid),
+        None,
+        &bob_id,
+        None,
+    )
+    .unwrap();
     assert_eq!(plan.plan_reason, SelectionReason::Greedy);
     assert!(plan.needs_split);
     // Total selected > target (50+40=90) and last will be split
@@ -319,6 +453,7 @@ fn test_relative_fefo_older_scores_higher() {
         "20.00",
         vec![("t-soon", &bob_id, Some("20.00"))],
         "2024-01-01T00:00:00.000000Z",
+        alice,
     );
     v_soon.valid_until = (chrono::Utc::now() + chrono::Duration::days(30)).to_rfc3339();
     let mut v_later = make_voucher(
@@ -329,12 +464,21 @@ fn test_relative_fefo_older_scores_higher() {
         "20.00",
         vec![("t-later", &bob_id, Some("20.00"))],
         "2024-01-01T00:00:00.000000Z",
+        alice,
     );
     v_later.valid_until = (chrono::Utc::now() + chrono::Duration::days(720)).to_rfc3339();
     insert_active(&mut wallet, "local-soon", v_soon);
     insert_active(&mut wallet, "local-later", v_later);
 
-    let ranked = rank_vouchers(&wallet, dec!(10), Some(std_uuid), &bob_id);
+    let ranked = rank_vouchers_with_context(
+        &wallet,
+        alice,
+        dec!(10),
+        Some(std_uuid),
+        None,
+        &bob_id,
+        None,
+    );
     assert_eq!(ranked.len(), 2);
     let soon_entry = ranked
         .iter()
@@ -396,6 +540,7 @@ fn test_deterministic_ranking_tie_break() {
         "10.00",
         vec![("t-1", &bob_id, Some("10.00"))],
         "2024-01-01T00:00:00.000000Z",
+        alice,
     );
     let v2 = make_voucher(
         "vid-2",
@@ -405,11 +550,14 @@ fn test_deterministic_ranking_tie_break() {
         "10.00",
         vec![("t-2", &bob_id, Some("10.00"))],
         "2024-01-01T00:00:00.000000Z",
+        alice,
     );
     insert_active(&mut wallet, "local-a", v1);
     insert_active(&mut wallet, "local-b", v2);
-    let r1 = rank_vouchers(&wallet, dec!(5), Some(std_uuid), &bob_id);
-    let r2 = rank_vouchers(&wallet, dec!(5), Some(std_uuid), &bob_id);
+    let r1 =
+        rank_vouchers_with_context(&wallet, alice, dec!(5), Some(std_uuid), None, &bob_id, None);
+    let r2 =
+        rank_vouchers_with_context(&wallet, alice, dec!(5), Some(std_uuid), None, &bob_id, None);
     assert_eq!(
         r1[0].local_instance_id, r2[0].local_instance_id,
         "ranking must be deterministic"
@@ -432,17 +580,18 @@ fn test_wallet_rank_and_prepare_integration() {
         "42.00",
         vec![("t-int", &bob_id, Some("42.00"))],
         "2024-01-01T00:00:00.000000Z",
+        alice,
     );
     insert_active(&mut wallet, "local-int", v);
 
     // Use Wallet facade methods (queries.rs)
     let ranked = wallet
-        .rank_vouchers("10.00", Some(std_uuid), &bob_id)
+        .rank_vouchers_with_context(alice, "10.00", Some(std_uuid), None, &bob_id, None)
         .unwrap();
     assert_eq!(ranked.len(), 1);
 
     let plan = wallet
-        .prepare_transfer("42.00", Some(std_uuid), &bob_id)
+        .prepare_transfer_with_context(alice, "42.00", Some(std_uuid), None, &bob_id, None)
         .unwrap();
     assert_eq!(plan.plan_reason, SelectionReason::ExactMatch);
     assert_eq!(plan.selected[0].local_instance_id, "local-int");
@@ -462,6 +611,7 @@ fn test_wallet_rank_and_prepare_with_wot_facade() {
         "20.00",
         vec![("t-1", &bob_id, Some("20.00"))],
         "2024-01-01T00:00:00.000000Z",
+        alice,
     );
     let v2 = make_voucher(
         "vid-2",
@@ -471,6 +621,7 @@ fn test_wallet_rank_and_prepare_with_wot_facade() {
         "20.00",
         vec![("t-2", &bob_id, Some("20.00"))],
         "2024-01-01T00:00:00.000000Z",
+        alice,
     );
     insert_active(&mut wallet, "local-1", v1);
     insert_active(&mut wallet, "local-2", v2);
@@ -479,13 +630,27 @@ fn test_wallet_rank_and_prepare_with_wot_facade() {
     bonuses.insert("local-2".to_string(), 1200);
 
     let ranked = wallet
-        .rank_vouchers_with_wot("20.00", Some(std_uuid), &bob_id, Some(&bonuses))
+        .rank_vouchers_with_context(
+            alice,
+            "20.00",
+            Some(std_uuid),
+            None,
+            &bob_id,
+            Some(&bonuses),
+        )
         .unwrap();
     assert_eq!(ranked[0].local_instance_id, "local-2");
     assert_eq!(ranked[0].breakdown.s_wot, 1200);
 
     let plan = wallet
-        .prepare_transfer_with_wot("20.00", Some(std_uuid), &bob_id, Some(&bonuses))
+        .prepare_transfer_with_context(
+            alice,
+            "20.00",
+            Some(std_uuid),
+            None,
+            &bob_id,
+            Some(&bonuses),
+        )
         .unwrap();
     assert_eq!(plan.selected[0].local_instance_id, "local-2");
     assert_eq!(plan.selected[0].breakdown.s_wot, 1200);

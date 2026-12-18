@@ -5,7 +5,160 @@ use crate::services::crypto::{get_hash, get_hash_from_slices};
 use crate::services::utils::to_canonical_json;
 use ed25519_dalek::Signature;
 use rust_decimal::Decimal;
-use std::str::FromStr;
+
+const MAX_DECIMAL_MANTISSA_U128: u128 = 0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF;
+
+/// Parses a strictly canonical ASCII decimal amount string (`[0-9]+(\.[0-9]+)?`)
+/// without underscores, signs, whitespace, leading/trailing dots, or silent rounding (`#17`).
+pub fn parse_canonical_decimal_amount(s: &str) -> Result<Decimal, crate::error::VoucherCoreError> {
+    if s.is_empty() || s.starts_with('.') || s.ends_with('.') {
+        return Err(crate::error::VoucherCoreError::AmountConversion(format!(
+            "Non-canonical decimal amount string '{}'",
+            s
+        )));
+    }
+    let mut seen_dot = false;
+    for b in s.bytes() {
+        match b {
+            b'0'..=b'9' => {}
+            b'.' if !seen_dot => seen_dot = true,
+            _ => {
+                return Err(crate::error::VoucherCoreError::AmountConversion(format!(
+                    "Non-canonical decimal amount string '{}'",
+                    s
+                )));
+            }
+        }
+    }
+    Decimal::from_str_exact(s)
+        .map_err(|e| crate::error::VoucherCoreError::AmountConversion(e.to_string()))
+}
+
+/// Checks whether a non-negative `Decimal` fits exactly inside 96-bit `rust_decimal` precision
+/// when represented at `allowed_decimal_places` (preventing `format!("{:.dp}")` self-brick and
+/// silent rounding on mixed-scale arithmetic).
+fn decimal_fits_at_scale(val: Decimal, allowed_decimal_places: u32) -> bool {
+    if val.is_sign_negative() {
+        return false;
+    }
+    let norm = val.normalize();
+    if norm.scale() > allowed_decimal_places {
+        return false;
+    }
+    let shift = allowed_decimal_places - norm.scale();
+    10u128
+        .checked_pow(shift)
+        .and_then(|p| u128::try_from(norm.mantissa()).ok()?.checked_mul(p))
+        .is_some_and(|m| m <= MAX_DECIMAL_MANTISSA_U128)
+}
+
+/// Parses a canonical non-negative decimal amount string and enforces both precision
+/// (`<= allowed_decimal_places`) and exact 96-bit fit at `allowed_decimal_places` (`#1`).
+pub fn parse_and_validate_standard_amount(
+    s: &str,
+    allowed_decimal_places: u32,
+) -> Result<Decimal, crate::error::VoucherCoreError> {
+    let val = parse_canonical_decimal_amount(s)?;
+    let norm = val.normalize();
+    if norm.scale() > allowed_decimal_places {
+        return Err(crate::error::VoucherCoreError::AmountPrecisionExceeded {
+            allowed: allowed_decimal_places,
+            found: norm.scale(),
+        });
+    }
+    if !decimal_fits_at_scale(val, allowed_decimal_places) {
+        return Err(crate::error::VoucherCoreError::AmountConversion(format!(
+            "Decimal amount '{}' overflows 96-bit precision at {} decimal places",
+            s, allowed_decimal_places
+        )));
+    }
+    Ok(val)
+}
+
+/// Formats a non-negative `Decimal` at `allowed_decimal_places`, guaranteeing exact
+/// roundtrip parseability under `parse_and_validate_standard_amount` (`#1`).
+pub fn format_exact_decimal_amount(
+    val: Decimal,
+    allowed_decimal_places: u32,
+) -> Result<String, crate::error::VoucherCoreError> {
+    if val.is_sign_negative() {
+        return Err(crate::error::VoucherCoreError::AmountConversion(
+            "Negative decimal amount cannot be formatted".to_string(),
+        ));
+    }
+    let norm = val.normalize();
+    if norm.scale() > allowed_decimal_places {
+        return Err(crate::error::VoucherCoreError::AmountPrecisionExceeded {
+            allowed: allowed_decimal_places,
+            found: norm.scale(),
+        });
+    }
+    if !decimal_fits_at_scale(norm, allowed_decimal_places) {
+        return Err(crate::error::VoucherCoreError::AmountConversion(format!(
+            "Decimal amount '{}' overflows 96-bit precision at {} decimal places",
+            norm, allowed_decimal_places
+        )));
+    }
+    Ok(format!("{:.1$}", norm, allowed_decimal_places as usize))
+}
+
+fn build_exact_nonneg_decimal(
+    mantissa: u128,
+    min_scale: u32,
+    desired_scale: u32,
+) -> Option<Decimal> {
+    if mantissa > MAX_DECIMAL_MANTISSA_U128 {
+        return None;
+    }
+    if desired_scale > min_scale
+        && let Some(scaled) = 10u128
+            .checked_pow(desired_scale - min_scale)
+            .and_then(|p| mantissa.checked_mul(p))
+            .filter(|&m| m <= MAX_DECIMAL_MANTISSA_U128)
+        && let Ok(d) =
+            Decimal::try_from_i128_with_scale(i128::try_from(scaled).ok()?, desired_scale)
+    {
+        return Some(d);
+    }
+    Decimal::try_from_i128_with_scale(i128::try_from(mantissa).ok()?, min_scale).ok()
+}
+
+/// Exact non-negative `Decimal` addition without `rust_decimal`'s silent mixed-scale rounding (`#1`).
+/// Normalizes both operands first so trailing zeros (e.g. `0.000000000`) never cause false overflows,
+/// while preserving `max(a.scale(), b.scale())` whenever the result still fits in 96 bits.
+pub fn exact_add_nonneg_decimal(a: Decimal, b: Decimal) -> Option<Decimal> {
+    if a.is_sign_negative() || b.is_sign_negative() {
+        return None;
+    }
+    let desired_scale = a.scale().max(b.scale());
+    let a = a.normalize();
+    let b = b.normalize();
+    let s = a.scale().max(b.scale());
+    let pow_a = 10u128.checked_pow(s - a.scale())?;
+    let pow_b = 10u128.checked_pow(s - b.scale())?;
+    let ma = u128::try_from(a.mantissa()).ok()?.checked_mul(pow_a)?;
+    let mb = u128::try_from(b.mantissa()).ok()?.checked_mul(pow_b)?;
+    let sum = ma.checked_add(mb)?;
+    build_exact_nonneg_decimal(sum, s, desired_scale)
+}
+
+/// Exact non-negative `Decimal` subtraction (`a - b`, requiring `a >= b >= 0`) without
+/// `rust_decimal`'s silent mixed-scale rounding (`#1`).
+pub fn exact_sub_nonneg_decimal(a: Decimal, b: Decimal) -> Option<Decimal> {
+    if a.is_sign_negative() || b.is_sign_negative() {
+        return None;
+    }
+    let desired_scale = a.scale().max(b.scale());
+    let a = a.normalize();
+    let b = b.normalize();
+    let s = a.scale().max(b.scale());
+    let pow_a = 10u128.checked_pow(s - a.scale())?;
+    let pow_b = 10u128.checked_pow(s - b.scale())?;
+    let ma = u128::try_from(a.mantissa()).ok()?.checked_mul(pow_a)?;
+    let mb = u128::try_from(b.mantissa()).ok()?.checked_mul(pow_b)?;
+    let diff = ma.checked_sub(mb)?;
+    build_exact_nonneg_decimal(diff, s, desired_scale)
+}
 
 /// SECURITY (AUDIT-W4-INT-502): parses an RFC 3339 timestamp into an instant
 /// for ordering comparisons. Chain time-ordering invariants must hold on
@@ -197,6 +350,18 @@ pub(crate) fn check_min_issuance_validity(
     }
 }
 
+fn parse_tx_amount_with_negative_error(s: &str) -> Result<Decimal, crate::error::VoucherCoreError> {
+    if let Some(unsigned) = s.strip_prefix('-')
+        && parse_canonical_decimal_amount(unsigned).is_ok()
+    {
+        return Err(ValidationError::NegativeOrZeroAmount {
+            amount: s.to_string(),
+        }
+        .into());
+    }
+    parse_canonical_decimal_amount(s)
+}
+
 pub fn verify_transactions(
     voucher: &Voucher,
     standard: &VoucherStandardDefinition,
@@ -218,7 +383,7 @@ pub fn verify_transactions(
     let allowed_decimal_places = standard.immutable.features.amount_decimal_places as u32;
 
     for (i, tx) in voucher.transactions.iter().enumerate() {
-        let amt = Decimal::from_str(&tx.amount)?;
+        let amt = parse_tx_amount_with_negative_error(&tx.amount)?;
         let amt_scale = amt.normalize().scale();
         if amt_scale > allowed_decimal_places {
             return Err(ValidationError::InvalidAmountPrecision {
@@ -233,7 +398,7 @@ pub fn verify_transactions(
             .into());
         }
         if let Some(rem) = &tx.sender_remaining_amount {
-            let rem_amt = Decimal::from_str(rem)?;
+            let rem_amt = parse_tx_amount_with_negative_error(rem)?;
             let rem_scale = rem_amt.normalize().scale();
             if rem_scale > allowed_decimal_places {
                 return Err(ValidationError::InvalidAmountPrecision {
@@ -272,7 +437,7 @@ pub fn verify_transactions(
         .with_timezone(&chrono::Utc);
     let courtesy_deadline_dt = voucher.courtesy_redeem_deadline();
 
-    let mut valid_previous_outputs = vec![Decimal::from_str(&init_tx.amount)?];
+    let mut valid_previous_outputs = vec![parse_canonical_decimal_amount(&init_tx.amount)?];
     let mut redeem_depth: Option<usize> = None;
 
     for (i, tx) in voucher.transactions.iter().enumerate().skip(1) {
@@ -392,8 +557,8 @@ pub fn verify_transactions(
             .into());
         }
         if let Some(min_str) = &standard.immutable.features.min_transfer_amount {
-            let min_amt = Decimal::from_str(min_str)?;
-            let amt = Decimal::from_str(&tx.amount)?;
+            let min_amt = parse_canonical_decimal_amount(min_str)?;
+            let amt = parse_canonical_decimal_amount(&tx.amount)?;
             if amt < min_amt {
                 return Err(ValidationError::MinTransferAmountViolated {
                     amount: tx.amount.clone(),
@@ -403,7 +568,7 @@ pub fn verify_transactions(
             }
             if tx.t_type == "split" {
                 if let Some(rem) = &tx.sender_remaining_amount {
-                    let rem_amt = Decimal::from_str(rem)?;
+                    let rem_amt = parse_canonical_decimal_amount(rem)?;
                     if rem_amt < min_amt {
                         return Err(ValidationError::MinTransferAmountViolated {
                             amount: rem.clone(),
@@ -444,17 +609,16 @@ pub fn verify_transactions(
             .into());
         }
 
-        let current_amount = Decimal::from_str(&tx.amount)?;
+        let current_amount = parse_canonical_decimal_amount(&tx.amount)?;
         let current_remainder = if let Some(rem) = &tx.sender_remaining_amount {
-            Decimal::from_str(rem)?
+            parse_canonical_decimal_amount(rem)?
         } else {
             Decimal::ZERO
         };
-        // SECURITY (HMC-SEC-04-02): Both amounts are attacker-controlled and
-        // their sum may exceed the Decimal range. The addition must be checked
-        // BEFORE the conservation comparison, otherwise rust_decimal panics
-        // instead of rejecting the hostile chain.
-        let total_input_needed = match current_amount.checked_add(current_remainder) {
+        // SECURITY (HMC-SEC-04-02 / Wave-8 #1): Both amounts are attacker-controlled and
+        // rust_decimal's checked_add silently rounds on mixed-scale overflow. Use exact u128
+        // arithmetic so impossible sums are always rejected as InsufficientFundsInChain.
+        let total_input_needed = match exact_add_nonneg_decimal(current_amount, current_remainder) {
             Some(sum) => sum,
             None => {
                 return Err(ValidationError::InsufficientFundsInChain {
@@ -503,7 +667,7 @@ pub fn verify_transactions(
         valid_previous_outputs.clear();
         valid_previous_outputs.push(current_amount);
         if let Some(rem) = &tx.sender_remaining_amount {
-            valid_previous_outputs.push(Decimal::from_str(rem)?);
+            valid_previous_outputs.push(parse_canonical_decimal_amount(rem)?);
         }
 
         if let Some(revealed_pub) = &tx.sender_ephemeral_pub {
@@ -635,15 +799,17 @@ pub fn verify_transactions(
             };
 
             if Some(&my_revealed_pub_hash) == prev_tx.receiver_ephemeral_pub_hash.as_ref() {
-                Decimal::from_str(&prev_tx.amount)?
+                parse_canonical_decimal_amount(&prev_tx.amount)?
             } else if Some(&my_revealed_pub_hash) == prev_tx.change_ephemeral_pub_hash.as_ref() {
-                Decimal::from_str(prev_tx.sender_remaining_amount.as_deref().unwrap_or("0"))?
+                parse_canonical_decimal_amount(
+                    prev_tx.sender_remaining_amount.as_deref().unwrap_or("0"),
+                )?
             } else {
                 Decimal::ZERO
             }
         };
 
-        let amount_to_send = Decimal::from_str(&tx.amount)?;
+        let amount_to_send = parse_canonical_decimal_amount(&tx.amount)?;
         if sender_balance_before_tx < amount_to_send {
             return Err(ValidationError::InsufficientFundsInChain {
                 user_id: tx.sender_id.clone().unwrap_or("anonymous".to_string()),
@@ -696,7 +862,7 @@ pub fn verify_transactions(
             }
 
             let remaining_amount = match tx.sender_remaining_amount.as_deref() {
-                Some(rem_str) => Decimal::from_str(rem_str)?,
+                Some(rem_str) => parse_canonical_decimal_amount(rem_str)?,
                 None => {
                     return Err(ValidationError::InvalidTransaction(
                         "Split transaction must have a sender_remaining_amount.".to_string(),
@@ -705,10 +871,9 @@ pub fn verify_transactions(
                 }
             };
 
-            // SECURITY (HMC-SEC-04-02): The split sum is attacker-controlled
-            // and may overflow the Decimal range; compute it checked to avoid
-            // a panic on impossible split declarations.
-            let split_total = match amount_to_send.checked_add(remaining_amount) {
+            // SECURITY (HMC-SEC-04-02 / Wave-8 #1): Exact u128 addition prevents
+            // rust_decimal mixed-scale silent rounding from bypassing split conservation.
+            let split_total = match exact_add_nonneg_decimal(amount_to_send, remaining_amount) {
                 Some(sum) => sum,
                 None => {
                     return Err(ValidationError::InvalidTransaction(format!(
@@ -859,8 +1024,8 @@ pub fn verify_transaction_basics(
             }
             .into());
         }
-        let nominal_amount = Decimal::from_str(&voucher.nominal_value.amount)?;
-        let init_amount = Decimal::from_str(&tx.amount)?;
+        let nominal_amount = parse_canonical_decimal_amount(&voucher.nominal_value.amount)?;
+        let init_amount = parse_canonical_decimal_amount(&tx.amount)?;
         if init_amount.normalize() != nominal_amount.normalize() {
             return Err(ValidationError::InitAmountMismatch {
                 expected: nominal_amount.to_string(),
@@ -868,15 +1033,31 @@ pub fn verify_transaction_basics(
             }
             .into());
         }
-        // SECURITY (AUDIT-W4-INT-502): instant-based comparison (see above).
-        if parse_rfc3339_instant(&tx.t_time, "Initial Transaction", &tx.t_id)?
-            < parse_rfc3339_instant(&voucher.creation_date, "Initial Transaction", &tx.t_id)?
-        {
+        // SECURITY (AUDIT-W4-INT-502 / #13): instant-based comparison; enforce init < valid_until
+        // alongside creation_date <= init_t_time without wall-clock checks in chain validation.
+        let init_dt = parse_rfc3339_instant(&tx.t_time, "Initial Transaction", &tx.t_id)?;
+        let creation_dt =
+            parse_rfc3339_instant(&voucher.creation_date, "Initial Transaction", &tx.t_id)?;
+        if init_dt < creation_dt {
             return Err(ValidationError::InvalidTimeOrder {
                 entity: "Initial Transaction".to_string(),
                 id: tx.t_id.clone(),
                 time1: voucher.creation_date.clone(),
                 time2: tx.t_time.clone(),
+            }
+            .into());
+        }
+        let valid_until_dt =
+            chrono::DateTime::parse_from_rfc3339(&voucher.valid_until).map_err(|_| {
+                ValidationError::InvalidDateLogic {
+                    creation: voucher.creation_date.clone(),
+                    valid_until: voucher.valid_until.clone(),
+                }
+            })?;
+        if init_dt >= valid_until_dt.with_timezone(&chrono::Utc) {
+            return Err(ValidationError::InvalidDateLogic {
+                creation: tx.t_time.clone(),
+                valid_until: voucher.valid_until.clone(),
             }
             .into());
         }
@@ -1029,7 +1210,7 @@ pub fn verify_transaction_basics(
         .into());
     }
 
-    if Decimal::from_str(&tx.amount)? <= Decimal::ZERO {
+    if parse_canonical_decimal_amount(&tx.amount)? <= Decimal::ZERO {
         return Err(ValidationError::NegativeOrZeroAmount {
             amount: tx.amount.clone(),
         }
@@ -1037,7 +1218,7 @@ pub fn verify_transaction_basics(
     }
 
     if let Some(rem) = &tx.sender_remaining_amount {
-        if Decimal::from_str(rem)? <= Decimal::ZERO {
+        if parse_canonical_decimal_amount(rem)? <= Decimal::ZERO {
             return Err(ValidationError::NegativeOrZeroAmount {
                 amount: rem.clone(),
             }

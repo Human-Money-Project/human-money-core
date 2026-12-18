@@ -166,7 +166,6 @@ fn build_committee(
                 )
             })
             .collect(),
-        successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub,
             cosigner_mig_pubs: vec![],
@@ -679,30 +678,34 @@ fn force_accept_tolerance_bundle_requires_full_access_mode() {
             false,
             t_now - Duration::hours(2),
         );
-        let ctx = bob
-            .begin_checkout_purchase(
+        let (ctx, reqs) = bob
+            .prepare_checkout_requests(
                 "p-plan06-access",
                 &checkout_bundle,
+                0,
                 1_760_000_000_000,
+                &HashMap::new(),
                 Some(pw),
             )
             .unwrap();
         let trusted: Vec<[u8; 32]> = keys.iter().map(|k| k.verifying_key().to_bytes()).collect();
-        let receipts: Vec<LockReceipt> = keys[0..2]
-            .iter()
-            .map(|sk| {
-                sign_first_write_receipt(
+        let mut receipts: Vec<LockReceipt> = Vec::new();
+        for entry_hex in &reqs[0].1.entries {
+            let entry = LockEntry::from_wire_hex(entry_hex).unwrap();
+            let entry_hash = entry.entry_hash().unwrap();
+            for sk in &keys[0..2] {
+                receipts.push(sign_first_write_receipt(
                     sk,
                     &ctx.anchor_id,
-                    ctx.target_slot,
-                    ctx.target_child_lock,
-                    ctx.target_entry_hash,
+                    entry.slot,
+                    entry.child_lock,
+                    entry_hash,
                     ctx.manifest.retain_until_quarter,
                     ctx.manifest.revision,
                     ctx.recipient_nonce,
-                )
-            })
-            .collect();
+                ));
+            }
+        }
 
         let folder = bob.list_profiles().unwrap()[0].folder_name.clone();
 
@@ -735,6 +738,7 @@ fn force_accept_tolerance_bundle_requires_full_access_mode() {
                 "p-plan06-access",
                 &checkout_bundle,
                 &receipts,
+                &[],
                 &trusted,
                 &trusted,
                 &[],
@@ -785,6 +789,7 @@ fn force_accept_tolerance_bundle_requires_full_access_mode() {
                 "p-plan06-access",
                 &checkout_bundle,
                 &receipts,
+                &[],
                 &trusted,
                 &trusted,
                 &[],
@@ -1236,7 +1241,6 @@ fn multi_split_bundle_with_same_voucher_id_detects_second_spent_split() {
                 &nonce1,
                 &batch1,
                 &[],
-                0,
                 1_760_000_000_000,
                 Some(pw),
             )
@@ -1437,31 +1441,41 @@ fn checkout_force_accept_enforces_outgoing_slot_and_missing_manifest_graceful_fa
                 ProfileCreationOrigin::SeedOnlyRecovery,
             )
         });
-        let ctx = bob
-            .begin_checkout_purchase("p-chk-spent", &bundle_bytes, 1_760_000_000_000, Some(pw))
+        let (ctx, reqs) = bob
+            .prepare_checkout_requests(
+                "p-chk-spent",
+                &bundle_bytes,
+                0,
+                1_760_000_000_000,
+                &HashMap::new(),
+                Some(pw),
+            )
             .unwrap();
         let trusted: Vec<[u8; 32]> = keys.iter().map(|k| k.verifying_key().to_bytes()).collect();
-        let receipts: Vec<LockReceipt> = keys[0..2]
-            .iter()
-            .map(|sk| {
-                sign_first_write_receipt(
+        let mut receipts: Vec<LockReceipt> = Vec::new();
+        for entry_hex in &reqs[0].1.entries {
+            let entry = LockEntry::from_wire_hex(entry_hex).unwrap();
+            let entry_hash = entry.entry_hash().unwrap();
+            for sk in &keys[0..2] {
+                receipts.push(sign_first_write_receipt(
                     sk,
                     &ctx.anchor_id,
-                    ctx.target_slot,
-                    ctx.target_child_lock,
-                    ctx.target_entry_hash,
+                    entry.slot,
+                    entry.child_lock,
+                    entry_hash,
                     ctx.manifest.retain_until_quarter,
                     ctx.manifest.revision,
                     ctx.recipient_nonce,
-                )
-            })
-            .collect();
+                ));
+            }
+        }
 
         // 1. Checkout with &[] outgoing states -> cannot leave Active -> fails cleanly (rolled back)
         let missing_res = bob.complete_checkout_purchase_with_companions(
             "p-chk-spent",
             &bundle_bytes,
             &receipts,
+            &[],
             &trusted,
             &trusted,
             &[],
@@ -1483,6 +1497,7 @@ fn checkout_force_accept_enforces_outgoing_slot_and_missing_manifest_graceful_fa
             "p-chk-spent",
             &bundle_bytes,
             &receipts,
+            &[],
             &trusted,
             &trusted,
             &[],

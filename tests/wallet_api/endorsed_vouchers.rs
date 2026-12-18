@@ -61,14 +61,14 @@ mod tests {
         // User A creates a voucher
         let (service_a, _dir_a) = setup_service_with_voucher(PASSWORD, &ACTORS.alice, "Alice");
         let voucher_summary = service_a
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
             .unwrap()
             .pop()
             .expect("Alice should have a voucher");
 
         // Verify that Alice has a balance
         let balance_a = service_a
-            .with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(Some(id)))
+            .with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(id))
             .unwrap();
         assert!(!balance_a.is_empty(), "Alice should have a balance");
 
@@ -79,7 +79,7 @@ mod tests {
 
         // Bob should have no balance
         let balance_b_before = service_b
-            .with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(Some(id)))
+            .with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(id))
             .unwrap();
         assert!(
             balance_b_before.is_empty(),
@@ -117,7 +117,7 @@ mod tests {
 
         // Verify that Bob's balance is still 0
         let balance_b_after = service_b
-            .with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(Some(id)))
+            .with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(id))
             .unwrap();
         assert!(
             balance_b_after.is_empty(),
@@ -126,7 +126,7 @@ mod tests {
 
         // Verify that the voucher was stored in Bob's wallet with Endorsed status
         let vouchers_b = service_b
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
             .unwrap();
         let endorsed_voucher = vouchers_b
             .iter()
@@ -157,7 +157,7 @@ mod tests {
         // User A creates a voucher
         let (service_a, _dir_a) = setup_service_with_voucher(PASSWORD, &ACTORS.alice, "Alice");
         let voucher_summary = service_a
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
             .unwrap()
             .pop()
             .expect("Alice should have a voucher");
@@ -211,7 +211,7 @@ mod tests {
         // User A creates a voucher
         let (service_a, _dir_a) = setup_service_with_voucher(PASSWORD, &ACTORS.alice, "Alice");
         let voucher_summary = service_a
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
             .unwrap()
             .pop()
             .expect("Alice should have a voucher");
@@ -249,7 +249,7 @@ mod tests {
 
         // Verify that the endorsed voucher is present
         let vouchers_before = service_b
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
             .unwrap();
         let endorsed_count_before = vouchers_before
             .iter()
@@ -275,7 +275,7 @@ mod tests {
 
         // Verify that the endorsed voucher is still present
         let vouchers_after = service_b
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
             .unwrap();
         let endorsed_count_after = vouchers_after
             .iter()

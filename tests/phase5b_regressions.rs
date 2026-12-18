@@ -51,7 +51,6 @@ fn make_signed_test_manifest(keys: &[SigningKey; 3]) -> (AnchorManifest, [u8; 32
         revision: 1,
         threshold: 2,
         servers,
-        successors: Vec::new(),
         authority: AnchorAuthority {
             creator_mig_pub: cmig.verifying_key().to_bytes(),
             cosigner_mig_pubs: vec![gmig.verifying_key().to_bytes()],
@@ -206,24 +205,22 @@ fn phase5b_14a_historical_conflict_not_requeued_after_3x_delivery() {
 
     let dummy_bundle_v = vec![Voucher::default()];
     let w = bob.get_wallet_mut().unwrap();
-    assert_eq!(w.active_gossip.quarantine_direct_queue.len(), 1);
-    for r in ["did:key:r1", "did:key:r2", "did:key:r3"] {
-        let (_fps, q_pairs) = w
-            .select_fingerprints_for_bundle(r, &dummy_bundle_v)
-            .unwrap();
-        assert_eq!(q_pairs.len(), 1);
-    }
-    assert!(w.active_gossip.quarantine_direct_queue.is_empty());
+    assert_eq!(w.gossip_cache.proven_live_pairs.len(), 1);
+    let (_fps, q_pairs) = w
+        .select_fingerprints_for_bundle("did:key:r1", &dummy_bundle_v)
+        .unwrap();
+    assert_eq!(q_pairs.len(), 1);
 
-    // Unrelated honest bundle -> historical conflict must NOT re-enqueue!
+    // Unrelated honest bundle -> historical conflict must NOT duplicate proven pair!
     let b3 = mint_and_transfer_bundle(&ACTORS.alice.identity, &bob_id, "15", Vec::new());
     bob.receive_bundle(&b3, &standards, None, Some(pw), false)
         .unwrap();
 
     bob.with_wallet(|w| {
-        assert!(
-            w.active_gossip.quarantine_direct_queue.is_empty(),
-            "#14a: historical conflict in proof_store must NOT be re-queued after 3x delivery"
+        assert_eq!(
+            w.gossip_cache.proven_live_pairs.len(),
+            1,
+            "#14a: historical conflict in proof_store must NOT duplicate proven pair on unrelated bundle"
         );
     })
     .unwrap();
@@ -335,11 +332,11 @@ fn phase5b_14b_gossip_witness_proof_purges_after_expiry_and_grace() {
 }
 
 // =========================================================================
-// #14c: Phase 2 Evicts All foreign_fingerprints Before local_history
+// #14c: Storage Cleanup Prunes Expired gossip_cache.foreign_traces Without Dropping local_history
 // =========================================================================
 
 #[test]
-fn phase5b_14c_phase2_evicts_newer_foreign_before_older_local_history() {
+fn phase5b_14c_phase2_never_evicts_local_history_and_prunes_expired_gossip_only() {
     let mut wallet = setup_in_memory_wallet(&ACTORS.bob);
     for i in 0..6u32 {
         let tid = format!("loc-{i}");
@@ -353,23 +350,28 @@ fn phase5b_14c_phase2_evicts_newer_foreign_before_older_local_history() {
     }
     for i in 0..6u32 {
         let tid = format!("for-{i}");
-        let ts = format!("209{i}-01-01T00:00:00Z");
+        let ts = if i < 2 {
+            format!("202{i}-01-01T00:00:00Z")
+        } else {
+            format!("209{i}-01-01T00:00:00Z")
+        };
         wallet
-            .known_fingerprints
-            .foreign_fingerprints
-            .entry("tag-for".into())
-            .or_default()
+            .gossip_cache
+            .foreign_traces
             .push(fp_with_ts("tag-for", &tid, "eph-f", &ts));
     }
 
     let report = wallet.run_storage_cleanup(Some(4), 2).unwrap();
-    assert_eq!(report.limit_based_fingerprints_removed, 2);
+    assert_eq!(report.expired_fingerprints_removed, 2);
+    assert_eq!(report.limit_based_fingerprints_removed, 0);
     assert_eq!(
         wallet.known_fingerprints.local_history["tag-loc"].len(),
         6,
-        "#14c: local_history must not be evicted before foreign"
+        "#14c: sealed local_history must never be evicted by limit-based cleanup"
     );
-    let rem_ts: Vec<&str> = wallet.known_fingerprints.foreign_fingerprints["tag-for"]
+    let rem_ts: Vec<&str> = wallet
+        .gossip_cache
+        .foreign_traces
         .iter()
         .map(|f| f.deletable_at.as_str())
         .collect();
@@ -386,49 +388,20 @@ fn phase5b_14c_phase2_evicts_newer_foreign_before_older_local_history() {
 
 #[test]
 fn phase5b_14c_phase2_never_evicts_local_history_even_above_cap() {
-    let seed = || {
-        let mut wallet = setup_in_memory_wallet(&ACTORS.bob);
-        for i in 0..10u32 {
-            let tid = format!("loc-{i}");
-            let ts = format!("203{i}-01-01T00:00:00Z");
-            wallet
-                .known_fingerprints
-                .local_history
-                .entry("tag-loc".into())
-                .or_default()
-                .push(fp_with_ts("tag-loc", &tid, "eph-l", &ts));
-        }
-        for i in 0..3u32 {
-            let tid = format!("for-{i}");
-            let ts = format!("209{i}-01-01T00:00:00Z");
-            wallet
-                .known_fingerprints
-                .foreign_fingerprints
-                .entry("tag-for".into())
-                .or_default()
-                .push(fp_with_ts("tag-for", &tid, "eph-f", &ts));
-        }
+    let mut wallet = setup_in_memory_wallet(&ACTORS.bob);
+    for i in 0..10u32 {
+        let tid = format!("loc-{i}");
+        let ts = format!("203{i}-01-01T00:00:00Z");
         wallet
-    };
-
-    // M5: local_history=10 does not starve foreign cap=8 (only 3 foreign exist -> 0 removed).
-    let mut w_under = seed();
-    let report_under = w_under.run_storage_cleanup(Some(8), 2).unwrap();
-    assert_eq!(report_under.limit_based_fingerprints_removed, 0);
-    assert_eq!(
-        w_under.known_fingerprints.local_history["tag-loc"].len(),
-        10
-    );
-
-    // When foreign count (3) exceeds decoupled foreign cap (2), 1 oldest foreign is evicted while all 10 local_history survive.
-    let mut w_over = seed();
-    let report = w_over.run_storage_cleanup(Some(2), 2).unwrap();
-    assert_eq!(report.limit_based_fingerprints_removed, 1);
-    assert_eq!(
-        w_over.known_fingerprints.foreign_fingerprints["tag-for"].len(),
-        2
-    );
-    assert_eq!(w_over.known_fingerprints.local_history["tag-loc"].len(), 10);
+            .known_fingerprints
+            .local_history
+            .entry("tag-loc".into())
+            .or_default()
+            .push(fp_with_ts("tag-loc", &tid, "eph-l", &ts));
+    }
+    let report = wallet.run_storage_cleanup(Some(2), 2).unwrap();
+    assert_eq!(report.limit_based_fingerprints_removed, 0);
+    assert_eq!(wallet.known_fingerprints.local_history["tag-loc"].len(), 10);
 }
 
 // =========================================================================
@@ -528,6 +501,7 @@ fn phase5b_18d_ingress_rejects_offender_before_sidecars() {
         sender_pubkey: [0; 32],
         receiver_pubkey_hash: [0; 32],
         change_pubkey_hash: None,
+        encrypted_payload_hash: [0; 32],
         causal_sig: [0; 64],
     };
     let poisoned_map = BTreeMap::from([("nonexistent-tx-id".to_string(), poisoned_causal)]);
@@ -554,6 +528,7 @@ fn phase5b_18d_ingress_rejects_offender_before_sidecars() {
             origin: Default::default(),
         },
     );
+    bob.flush_wallet_and_seal_for_test(Some(pw)).unwrap();
     let bundle_hacker = create_and_encrypt_bundle_with_causal_outputs(
         &ACTORS.hacker.identity,
         vec![v_honest],
@@ -632,6 +607,7 @@ fn phase5b_18d_checkout_blocks_known_offender_before_sidecars_and_reservations()
             origin: Default::default(),
         },
     );
+    bob.flush_wallet_and_seal_for_test(Some(pw)).unwrap();
     // Bundle missing AnchorManifest (would error "bundle missing AnchorManifest sidecar" if KnownOffender check doesn't run first)
     let bundle_bytes = create_and_encrypt_bundle(
         &ACTORS.hacker.identity,
@@ -782,24 +758,24 @@ fn phase5b_18c1_resolve_last_tx_spendable_amount_public_stealth_split() {
     );
 
     assert_eq!(
-        w_alice.list_vouchers(None, None, None, None)[0].current_amount,
-        "0"
+        w_alice.list_vouchers(alice, None, None, None)[0].current_amount,
+        "60.00"
     );
     assert_eq!(
-        w_bob.list_vouchers(None, None, None, None)[0].current_amount,
-        "0"
+        w_bob.list_vouchers(bob, None, None, None)[0].current_amount,
+        "40.00"
     );
 
     assert_eq!(
         w_alice
-            .resolve_last_tx_spendable_amount(Some(alice), &split_v)
+            .resolve_last_tx_spendable_amount(alice, &split_v)
             .as_deref(),
         Some("60.00"),
         "#18c-1: public resolve_last_tx_spendable_amount must resolve stealth change 60.00"
     );
     assert_eq!(
         w_bob
-            .resolve_last_tx_spendable_amount(Some(bob), &split_v)
+            .resolve_last_tx_spendable_amount(bob, &split_v)
             .as_deref(),
         Some("40.00"),
         "#18c-1: public resolve_last_tx_spendable_amount must resolve stealth receiver 40.00"

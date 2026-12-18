@@ -116,27 +116,23 @@ Da der Empfänger diesen Beweis auf jedem Hop `0..=k` öffentlich prüfen kann, 
 
 ---
 
-## 5. Peer-to-Peer-Verbreitung (30/70 KISS-Immunsystem + Baustein A)
+## 5. Peer-to-Peer-Verbreitung (Law 1: Ein-Topf-Offline-Gossip im `Cache`-Tier)
 
-Neben der zentralisierten Erkennung über einen Layer-2-Server ermöglicht die Architektur eine dezentrale, rein Peer-to-Peer-basierte Verbreitung von Fingerprints über ein schlankes, budget-proportionales 30/70-Gossip-Protokoll:
+Neben der optionalen Online-Absicherung über Layer-2-Sync-Locks ermöglicht die Architektur eine schlanke, rein Offline-getriebene Verbreitung von Live-Transaktionsspuren (`OfflineGossipCache` strikt im löschbaren `Cache`-Tier, niemals im `Sealed`-Backup):
 
-### 1. Budget-Proportionalität
-Pro versendetem Gutschein $V$ in einem Bündel werden:
-- Maximal $V \times 10$ Standard-Fingerprints weitergeleitet (bei $V=0$ Handshake-Bundles gilt $v_{\text{eff}} = 1$, also 10 Standard-Fingerprints als Baseline-Austausch).
-- Maximal $V \times 3$ Quarantäne-Paare übertragen (Notfall-Beweise lokaler oder weitergeleiteter Betrugsfälle).
+### 1. Quelle („Online schaltet Gossip stumm“) & Speicher-Budget
+- **Eigene Offline-Tipps (`local_tips`, max. `20`):** Aufgenommen werden ausschließlich Live-Schritte ohne Online-Grün (alle Schritte reiner Offline-Gutscheine mit $N = 0$ sowie im Funkloch gelb/offline angenommene Schritte bei $N \ge 1$, die bei späterem Online-Grün wieder entfernt werden). Genesis-Schritte (`depth = 0`) und Test-Gutscheine (`is_test = true`) landen nie im Gossip.
+- **Fremde Live-Spuren (`foreign_traces`, max. `2.000`):** Einheitlicher Ringpuffer mit unteilbarem Schlüssel `ForkKey { ds_tag, sender_ephemeral_pub, commitment_c, is_test }` (genau `1` Eintrag pro `ForkKey`, Zufalls-Verdrängung bei vollem Cache).
+- **Getrennter Zeugen-Speicher (`WitnessProofStore` im `DeviceState`):** Bewiesene fremde Betrugsbeweise (`did:key`) liegen lokal verschlüsselt im `DeviceState` (überlebt „Cache leeren“, max. `100` Einträge, max. `1` Eintrag pro Täter-DID, FIFO) — strikt getrennt von eigenen Opfer-Beweisen (`Sealed`).
 
-### 2. DirectQueue (30 %) & Fresh Gossip Pool (70 %)
-- **DirectQueue (30 % Spitzen + Baustein A Vorgänger)**: Eingehende Gutscheine reihen die Tip-Transaktion $Tx_N$ sowie bis zu $K = 8$ zufällig ausgewählte, bisher ungesehene Non-`init`-Vorgänger-Hops (auf 32 pro Bündel gedeckelt) in die `direct_queue` ein; sie werden garantiert an bis zu 3 verschiedene Empfänger weiterverteilt. Alle Hops wandern parallel in das passive Langzeit-Archiv `known_fingerprints.local_history`.
-- **Fresh Gossip Pool (70 % Lotterie)**: Fremde Fingerprints im `fresh_gossip_pool` durchlaufen bei Zahlungen einen 70 % Bernoulli-Münzwurf. Fingerprints von Gutscheinen, die im aktuellen Bündel versendet werden, werden von der Lotterie verschont und verbleiben unberührt im Pool.
+### 2. Versand (Neuheits-Mix)
+- Ist der Gossip-Topf leer, beträgt der Anhang `0` Bytes.
+- Andernfalls enthält jede ausgehende Zahlung maximal **`8` Live-Spuren** (`3` frische eigene Offline-Tipps + `3` zufällige aus den neuesten `~50` fremden + `2` zufällige aus dem gesamten Cache, ohne eigene Tags des aktuellen Bündels) sowie maximal **`1` bereits bewiesenes Live-Betrugspaar**.
 
-### 3. Quarantäne-Verbreitung (Origin & Relay)
-- Lokale Betrugsfunde landen in der `quarantine_direct_queue` und werden $3\times$ garantiert an Peers weitergegeben.
-- Weitergeleitete fremde Quarantäne-Paare landen im `quarantine_relay_pool` (70 % Lotterie).
-
-### 4. Ingress-Gates & Validierung
-- **V5 SST Authentifizierung**: Nur Fingerprints mit gültiger `HMC_TX_AUTH_V5`-Signatur, gültigem SST-V5-Sigma-Beweis und Spend-Typ (`commitment_c != "none"`) werden aufgenommen.
-- **Wire-Deadline Neutralisierung**: Untrusted Wire-Deadlines werden auf dem Wire neutralisiert (`""`) und lokal einheitlich auf $+180$ Tage gesetzt (HMSEC-SA06-15).
-- **Ingress Firewall**: Bündel mit mehr als $V \times 3$ Quarantäne-Paaren oder fehlerhaften Signaturen werden sofort hart abgewiesen (Fail-Closed).
+### 3. Ingress-Gates & Validierung
+- **V5 SST Authentifizierung:** Jede fremde Spur wird vor Aufnahme vollständig auf gültige `HMC_TX_AUTH_V5`-Signatur, gültigen SST-V5-Sigma-Beweis und Spend-Typ (`commitment_c != "none"`) geprüft; pro *gültig angenommener* Zahlung werden höchstens `8` fremde Live-Spuren und `1` Betrugspaar übernommen.
+- **Wire-Deadline Neutralisierung:** Untrusted Wire-Deadlines werden auf dem Wire neutralisiert (`""`) und lokal einheitlich auf $+180$ Tage gesetzt (`FOREIGN_FINGERPRINT_RETENTION_DAYS`, HMSEC-SA06-15).
+- **Brandmauer zu Online-Grün:** Unbewiesene Gossip-Spuren blockieren niemals ein Online-Grün (`unverifiable_warnings` entfernt) und überschreiben niemals bestätigtes Online-Grün (`l2_finalized_hops`).
 
 ---
 

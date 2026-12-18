@@ -58,7 +58,6 @@ fn make_l2_fixture() -> (AnchorManifest, [u8; 32], Vec<GenesisTicket>) {
                 NominatedBy::Cosigner(0),
             ),
         ],
-        successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub: creator_mig.verifying_key().to_bytes(),
             cosigner_mig_pubs: vec![g_mig.verifying_key().to_bytes()],
@@ -94,7 +93,7 @@ fn p3_9b_archive_cleanup_within_31d_and_p3m_window_then_companion_commit_and_rel
 
     // Pick a `valid_until` in the middle of the previous month minus `grace_years`
     // so `end_of_month(valid_until) + grace` is in the past (archived voucher evicted),
-    // while `init.deletable_at = end_of_month(valid_until) + P3M` keeps the init
+    // while `init.deletable_at = end_of_month(valid_until) + P6M` keeps the init
     // fingerprint alive across cleanup. Without persisted `own_fingerprints`, next
     // `Wallet::load` wipes the init fingerprint in RAM and `CommitCompanionOnly`
     // permanently locks out the wallet with `StateRollbackDetected`.
@@ -158,7 +157,7 @@ fn p3_9b_archive_cleanup_within_31d_and_p3m_window_then_companion_commit_and_rel
     assert!(
         app.with_wallet(|w| w.own_fingerprints.history.contains_key(&init_tag))
             .unwrap(),
-        "init fingerprint within P3M grace window must stay in own_fingerprints after cleanup"
+        "init fingerprint within P6M grace window must stay in own_fingerprints after cleanup"
     );
 
     app.logout();

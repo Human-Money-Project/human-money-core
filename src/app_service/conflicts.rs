@@ -151,8 +151,7 @@ impl AppService {
     {
         self.require_access_mode(AccessMode::ReceiveOnly, password)?;
         self.with_transactional_mut(password, |temp_wallet, identity, _, _| {
-            match temp_wallet.import_proof_with_priority_and_identity(proof, &is_trusted, identity)
-            {
+            match temp_wallet.import_proof_with_priority(proof, &is_trusted, identity) {
                 Ok(outcome) => TransactionOutcome::Commit(outcome),
                 Err(e) => TransactionOutcome::Rollback(e),
             }
@@ -246,27 +245,39 @@ impl AppService {
     /// or an error if the process fails.
     pub fn run_storage_cleanup(&mut self, password: Option<&str>) -> Result<CleanupReport, Error> {
         self.require_access_mode(AccessMode::ReceiveOnly, password)?;
-        crate::app_service::orchestrator::TransactionOrchestrator::execute_with_policy_and_budget(
+        let mut drift_observed = false;
+        let result = crate::app_service::orchestrator::TransactionOrchestrator::execute_with_policy_and_budget(
             self,
             password,
             ReloadPolicy::IfGenerationMismatch,
             crate::storage::wallet_transaction::BudgetMode::Shrinking,
-            |wallet, _, _, _| match wallet
-                .run_storage_cleanup(None, super::DEFAULT_ARCHIVE_GRACE_PERIOD_YEARS)
-            {
-                Ok(report) => {
-                    if report.expired_fingerprints_removed > 0
-                        || report.limit_based_fingerprints_removed > 0
-                        || report.archived_items_removed > 0
-                    {
-                        TransactionOutcome::Commit(report)
-                    } else {
-                        TransactionOutcome::Abort(report)
-                    }
+            |wallet, _, _, _| {
+                let res =
+                    wallet.run_storage_cleanup(None, super::DEFAULT_ARCHIVE_GRACE_PERIOD_YEARS);
+                if wallet.clock_drift_detected {
+                    drift_observed = true;
                 }
-                Err(e) => TransactionOutcome::Rollback(e),
+                match res {
+                    Ok(report) => {
+                        if report.has_sealed_changes() {
+                            TransactionOutcome::CommitWithSealPolicy {
+                                value: report,
+                                policy: crate::storage::seal_service::SealTimestampPolicy::AlwaysPreserve,
+                            }
+                        } else if report.has_non_sealed_changes() {
+                            TransactionOutcome::CommitNonSealedOnly(report)
+                        } else {
+                            TransactionOutcome::Abort(report)
+                        }
+                    }
+                    Err(e) => TransactionOutcome::Rollback(e),
+                }
             },
-        )
+        );
+        if drift_observed && let super::AppState::Unlocked { wallet, .. } = &mut self.state {
+            wallet.clock_drift_detected = true;
+        }
+        result
     }
 
     /// Finds the associated double-spend conflict proof ID for a voucher using cascading match strategies.
@@ -370,8 +381,6 @@ impl AppService {
             .get(&root.t_id)
             .map(|v| v.as_slice())
             .unwrap_or(&[]);
-        let first_unconfirmed =
-            l2_gateway::first_unconfirmed_hop_index(&instance.voucher, manifest, qcs)?;
         let root_mig_sig = wallet
             .profile
             .l2_root_mig_sigs
@@ -379,9 +388,9 @@ impl AppService {
             .map(|h| humoco_proto::types::decode_hex_fixed::<64>(h))
             .transpose()
             .map_err(|e| Error::Crypto(e.into()))?;
-        let entries = l2_gateway::build_voucher_lock_batch_prefer_hop0(
+        let entries = l2_gateway::build_voucher_lock_batch(
             &instance.voucher,
-            first_unconfirmed,
+            0,
             &wallet.profile.l2_causal_outputs,
             root_mig_sig,
             pow_base_bits,
@@ -475,6 +484,57 @@ impl AppService {
                 ) {
                 Ok(result) => TransactionOutcome::Commit(result),
                 Err(e) => TransactionOutcome::Rollback(e),
+            },
+        )
+    }
+
+    /// Verifies signed L2 `LockReceipt`s (`0..=k`) for an offline-quarantined or unfinalized
+    /// `PendingReconciliation` own-split-change voucher under `CheckoutTrustPolicy` and records
+    /// Pool-2 `l2_finalized_hops` ONLY when `Confirmed` (#7 / #9).
+    #[allow(clippy::too_many_arguments)]
+    pub fn confirm_voucher_chain_l2(
+        &mut self,
+        local_instance_id: &str,
+        manifest: &AnchorManifest,
+        expected_recipient_nonce: &[u8; 32],
+        receipts: &[humoco_proto::LockReceipt],
+        competing_entries: &[humoco_proto::LockEntry],
+        base_trusted_keys: &[humoco_proto::LockPubKey],
+        independently_pinned_creator_keys: &[humoco_proto::LockPubKey],
+        trusted_guarantor_ids: &[String],
+        extra_excluded_pubs: &[humoco_proto::LockPubKey],
+        password: Option<&str>,
+    ) -> Result<crate::models::layer2_api::L2ProcessingOutcome, Error> {
+        self.require_access_mode(AccessMode::ReceiveOnly, password)?;
+        let local_id = local_instance_id.to_string();
+        let policy_base = base_trusted_keys.to_vec();
+        let policy_pinned = independently_pinned_creator_keys.to_vec();
+        let policy_guarantors = trusted_guarantor_ids.to_vec();
+        let extra_excluded = extra_excluded_pubs.to_vec();
+        TransactionOrchestrator::execute_with_policy(
+            self,
+            password,
+            ReloadPolicy::VoucherReconcile,
+            move |temp_wallet, identity, _storage, _auth| {
+                let policy = crate::services::l2_gateway::CheckoutTrustPolicy {
+                    merchant_id: &identity.user_id,
+                    base_trusted_keys: &policy_base,
+                    independently_pinned_creator_keys: &policy_pinned,
+                    trusted_guarantor_ids: &policy_guarantors,
+                };
+                match temp_wallet.confirm_voucher_chain_l2(
+                    identity,
+                    &local_id,
+                    manifest,
+                    expected_recipient_nonce,
+                    receipts,
+                    competing_entries,
+                    policy,
+                    &extra_excluded,
+                ) {
+                    Ok(outcome) => TransactionOutcome::Commit(outcome),
+                    Err(e) => TransactionOutcome::Rollback(e),
+                }
             },
         )
     }

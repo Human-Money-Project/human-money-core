@@ -141,8 +141,10 @@ fn build_signed_proof(
 ) -> ProofOfDoubleSpend {
     let reporter = &ACTORS.charlie;
     let ds_tag = txs[0].trap_data.as_ref().unwrap().ds_tag.clone();
+    let eph = txs[0].sender_ephemeral_pub.as_deref().unwrap_or("");
+    let comm_c = &txs[0].trap_data.as_ref().unwrap().commitment_c;
     let fork_prev = txs[0].prev_hash.clone();
-    let proof_id = derive_proof_id(&offender.user_id, &ds_tag, false).unwrap();
+    let proof_id = derive_proof_id(&offender.user_id, &ds_tag, eph, comm_c, false).unwrap();
     let mut proof = ProofOfDoubleSpend {
         fingerprints,
         relay_evidence: None,
@@ -223,7 +225,6 @@ fn build_l2_committee_env(
                 NominatedBy::Cosigner(0),
             ),
         ],
-        successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub: cmig.verifying_key().to_bytes(),
             cosigner_mig_pubs: vec![gmig.verifying_key().to_bytes()],
@@ -266,18 +267,21 @@ fn build_l2_committee_env(
 fn sign_checkout_receipts(
     keys: &[SigningKey; 3],
     ctx: &CheckoutChallengeContext,
+    entries: &[String],
 ) -> Vec<LockReceipt> {
-    keys[1..3]
-        .iter()
-        .map(|sk| {
+    let mut out = Vec::new();
+    for entry_hex in entries {
+        let entry = human_money_core::humoco_proto::LockEntry::from_wire_hex(entry_hex).unwrap();
+        let entry_hash = entry.entry_hash().unwrap();
+        for sk in &keys[1..3] {
             let lp = sk.verifying_key().to_bytes();
             let mut r = LockReceipt {
                 kind: LockReceiptKind::FirstWrite,
                 lock_pub: lp,
                 bucket: derive_bucket(&ctx.anchor_id, &lp),
-                slot: ctx.target_slot,
-                child_lock: ctx.target_child_lock,
-                entry_hash: ctx.target_entry_hash,
+                slot: entry.slot,
+                child_lock: entry.child_lock,
+                entry_hash,
                 retain_until_quarter: ctx.manifest.retain_until_quarter,
                 manifest_revision: ctx.manifest.revision,
                 write_seq: 1,
@@ -286,9 +290,10 @@ fn sign_checkout_receipts(
                 sig: [0; 64],
             };
             r.sig = sk.sign(&r.digest()).to_bytes();
-            r
-        })
-        .collect()
+            out.push(r);
+        }
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -521,15 +526,16 @@ fn test_3a_stealth_foreign_l2_conflict_exposes_offender_while_self_clone_stays_c
 
         // Bob settles bundle_a on L2 (obtaining FirstWrite LockEntry for tx_A)
         let now_ms = 1_760_000_000_000u64;
-        let ctx_a = bob
-            .begin_checkout_purchase("p-a", &bundle_a, now_ms, Some(pw))
+        let (ctx_a, reqs_a) = bob
+            .prepare_checkout_requests("p-a", &bundle_a, 0, now_ms, &HashMap::new(), Some(pw))
             .unwrap();
         let trusted: Vec<LockPubKey> = keys.iter().map(|k| k.verifying_key().to_bytes()).collect();
-        let receipts_a = sign_checkout_receipts(&keys, &ctx_a);
+        let receipts_a = sign_checkout_receipts(&keys, &ctx_a, &reqs_a[0].1.entries);
         bob.complete_checkout_purchase(
             "p-a",
             &bundle_a,
             &receipts_a,
+            &[],
             &trusted,
             &[],
             std::slice::from_ref(&ACTORS.male_guarantor.identity.user_id),
@@ -666,16 +672,17 @@ fn test_3b_honest_l2_qc_winner_survives_competing_conflict_and_stays_spendable()
 
         // Alice settles bundle_a with Q=2/3 L2 QC
         let now_ms = 1_760_000_000_000u64;
-        let ctx_a = alice
-            .begin_checkout_purchase("p-alice", &bundle_a, now_ms, Some(pw))
+        let (ctx_a, reqs_a) = alice
+            .prepare_checkout_requests("p-alice", &bundle_a, 0, now_ms, &HashMap::new(), Some(pw))
             .unwrap();
         let trusted: Vec<LockPubKey> = keys.iter().map(|k| k.verifying_key().to_bytes()).collect();
-        let receipts_a = sign_checkout_receipts(&keys, &ctx_a);
+        let receipts_a = sign_checkout_receipts(&keys, &ctx_a, &reqs_a[0].1.entries);
         alice
             .complete_checkout_purchase(
                 "p-alice",
                 &bundle_a,
                 &receipts_a,
+                &[],
                 &trusted,
                 &[],
                 std::slice::from_ref(&ACTORS.male_guarantor.identity.user_id),
@@ -852,7 +859,7 @@ fn test_11_two_victim_offline_winner_stays_spendable_while_loser_and_relay_stay_
     // Alice holds ONLY v_alice (Earliest-Wins winner) and imports {tx_alice, tx_bob}
     let mut w_alice = setup_in_memory_wallet(&ACTORS.alice);
     w_alice.add_voucher_instance("v_a".to_string(), v_alice.clone(), VoucherStatus::Active);
-    w_alice.import_proof(proof.clone()).unwrap();
+    w_alice.import_proof(proof.clone(), alice).unwrap();
     assert_eq!(
         w_alice.voucher_store.vouchers["v_a"].status,
         VoucherStatus::Active
@@ -860,11 +867,14 @@ fn test_11_two_victim_offline_winner_stays_spendable_while_loser_and_relay_stay_
     w_alice
         .assert_no_upstream_conflict(&v_alice)
         .expect("#11: Honest offline 2-victim winner must pass assert_no_upstream_conflict");
-    let plan = coin_selection::prepare_transfer(
+    let plan = coin_selection::prepare_transfer_with_context(
         &w_alice,
+        alice,
         Decimal::from(100),
         None,
+        Some(false),
         &ACTORS.charlie.user_id,
+        None,
     )
     .expect("#11: Coin selection must plan transfer with Alice's winning voucher");
     assert_eq!(plan.selected.len(), 1);
@@ -880,7 +890,7 @@ fn test_11_two_victim_offline_winner_stays_spendable_while_loser_and_relay_stay_
 
     // Negative control 1: Bob holding loser v_bob (even if artificially left Active!) is blocked
     let mut w_bob = setup_in_memory_wallet(&ACTORS.bob);
-    w_bob.import_proof(proof.clone()).unwrap();
+    w_bob.import_proof(proof.clone(), &ACTORS.bob).unwrap();
     w_bob.add_voucher_instance("v_b".to_string(), v_bob.clone(), VoucherStatus::Active);
     assert!(matches!(
         w_bob.assert_no_upstream_conflict(&v_bob),
@@ -893,7 +903,7 @@ fn test_11_two_victim_offline_winner_stays_spendable_while_loser_and_relay_stay_
 
     // Negative control 2: Dave (third party owning neither branch) blocks incoming v_alice at ingress
     let mut w_dave = setup_in_memory_wallet(&ACTORS.david);
-    w_dave.import_proof(proof).unwrap();
+    w_dave.import_proof(proof, &ACTORS.david).unwrap();
     assert!(matches!(
         w_dave.assert_no_upstream_conflict(&v_alice),
         Err(VoucherCoreError::VoucherInQuarantine)
@@ -1027,7 +1037,7 @@ fn test_4a_proof_admission_cap_enforces_max_conflict_branches() {
     .unwrap();
     let mut w_cap = setup_in_memory_wallet(&ACTORS.bob);
     w_cap
-        .import_proof(cap16.clone())
+        .import_proof(cap16.clone(), &ACTORS.bob)
         .expect("MAX_CONFLICT_BRANCHES (16) must import cleanly");
 
     let mut cap17 = cap16;
@@ -1043,7 +1053,7 @@ fn test_4a_proof_admission_cap_enforces_max_conflict_branches() {
     )
     .unwrap();
     let err = w_cap
-        .import_proof(cap17)
+        .import_proof(cap17, &ACTORS.bob)
         .expect_err("17th branch must exceed admission cap");
     assert!(
         matches!(err, VoucherCoreError::ProofImport(ref m) if m.contains("exceeds the admission limit"))
@@ -1145,7 +1155,9 @@ fn test_4b_cross_voucher_tid_framing_leaves_unrelated_vouchers_clean() {
     w_bob.add_voucher_instance("v1".into(), v1.clone(), VoucherStatus::Active);
     w_bob.add_voucher_instance("v2".into(), v2.clone(), VoucherStatus::Active);
     w_bob.add_voucher_instance("v3".into(), v3.clone(), VoucherStatus::Active);
-    w_bob.import_proof(exploit_proof.clone()).unwrap();
+    w_bob
+        .import_proof(exploit_proof.clone(), &ACTORS.bob)
+        .unwrap();
 
     for lid in ["v1", "v2", "v3"] {
         assert_eq!(

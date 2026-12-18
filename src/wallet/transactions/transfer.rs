@@ -65,6 +65,7 @@ impl Wallet {
         ) {
             return Err(VoucherCoreError::VoucherNotActive(instance.status.clone()));
         }
+        self.assert_no_blocking_l2_intent(local_instance_id)?;
         self.assert_no_upstream_conflict(&instance.voucher)?;
 
         // --- Expiration Gate (with Post-Expiry Courtesy `redeem` exception) ---
@@ -112,7 +113,7 @@ impl Wallet {
 
         // CHECK AGAINST ALL KNOWN FINGERPRINTS:
         // Reuses `find_verified_own_spend_evidence` covering own_fingerprints, local_history,
-        // and verified foreign_fingerprints signed under our derived ephemeral key.
+        // and verified `gossip_cache.foreign_traces` signed under our derived ephemeral key.
         if self
             .find_verified_own_spend_evidence(&voucher_to_spend, identity)?
             .is_some()
@@ -132,7 +133,16 @@ impl Wallet {
             standard_definition,
             Some(&revealed_pub_hash),
         )?;
-        let amount_dec = <rust_decimal::Decimal as std::str::FromStr>::from_str(amount_to_send)?;
+        let amount_dec = crate::services::voucher_validation::parse_and_validate_standard_amount(
+            amount_to_send,
+            standard_definition.immutable.features.amount_decimal_places as u32,
+        )
+        .map_err(|err| match err {
+            VoucherCoreError::AmountConversion(reason) => {
+                crate::Error::Wallet(crate::error::WalletError::InvalidAmount { reason })
+            }
+            other => other,
+        })?;
         let min_duration_str = &standard_definition
             .immutable
             .issuance
@@ -267,8 +277,9 @@ impl Wallet {
                 redeemed.clone(),
                 VoucherStatus::Archived,
             );
+            let is_pure_offline = redeemed.layer2_anchor.is_none();
             for fp in [split_fp, redeem_fp] {
-                self.record_own_spend_fingerprint(fp);
+                self.record_own_spend_fingerprint(fp, is_pure_offline);
             }
             self.emit_event(
                 crate::models::wallet_event::WalletEventType::TransferSent,
@@ -317,7 +328,15 @@ impl Wallet {
         let is_sender = created_tx.sender_id.as_ref() == Some(&identity.user_id)
             || (created_tx.sender_id.is_none()
                 && created_tx.recipient_id == crate::models::voucher::ANONYMOUS_ID);
-        let new_status = if is_sender && created_tx.sender_remaining_amount.is_some() {
+        let at_consolidation_ceiling = new_voucher_state.transactions.len()
+            >= crate::models::voucher::CONSOLIDATION_ZONE_THRESHOLD;
+        let is_retired_creator_split = at_consolidation_ceiling
+            && created_tx.t_type == "split"
+            && new_voucher_state.is_to_creator(&identity.user_id);
+        let new_status = if is_sender
+            && created_tx.sender_remaining_amount.is_some()
+            && !is_retired_creator_split
+        {
             VoucherStatus::Active
         } else {
             VoucherStatus::Archived
@@ -339,7 +358,7 @@ impl Wallet {
         // a temporary wallet clone inside a simulated transaction; archiving is
         // a side effect that cannot be rolled back and therefore happens in
         // `execute_multi_transfer_and_bundle` only AFTER the commit succeeded.
-        self.record_own_spend_fingerprint(fingerprint);
+        self.record_own_spend_fingerprint(fingerprint, new_voucher_state.layer2_anchor.is_none());
 
         // Generate TransferSent event for UI history.
         // ARCHITECTURAL DESIGN REQUIREMENT (Offline Forensics & Hop-by-Hop Traceability):
@@ -363,7 +382,15 @@ impl Wallet {
     fn record_own_spend_fingerprint(
         &mut self,
         fingerprint: crate::models::conflict::TransactionFingerprint,
+        is_pure_offline: bool,
     ) {
+        if is_pure_offline
+            && !fingerprint.non_redeemable_test_voucher
+            && !conflict_manager::is_init_fingerprint(&fingerprint)
+        {
+            self.gossip_cache.push_local_tip(fingerprint.clone());
+        }
+
         let known_entry = self
             .known_fingerprints
             .local_history
@@ -679,6 +706,21 @@ impl Wallet {
                 request.contact_card_json,
             )?;
 
+        // #6: Reject mixing distinct voucher standards in a single multi-transfer bundle
+        // (checked after privacy-mode & live/test realm guards in bundle creation so those
+        // security invariants keep their established error precedence).
+        if let Some(first_uuid) = transferred_states
+            .first()
+            .map(|v| v.voucher_standard.uuid.as_str())
+            && transferred_states
+                .iter()
+                .any(|v| v.voucher_standard.uuid.as_str() != first_uuid)
+        {
+            return Err(VoucherCoreError::Validation(
+                crate::error::ValidationError::MixedStandardsInBundleForbidden,
+            ));
+        }
+
         // 4. **Commit:** If all operations were successful, replace the
         //    original wallet state with that of the temporary instance.
         *self = temp_wallet;
@@ -733,7 +775,8 @@ impl Wallet {
 
         // 1. Check if we are the SENDER (change) via crypto matching (E and C anchors)
         let prev_hash = &last_tx.prev_hash;
-        if let Ok(candidate_key) = derive_deterministic_change_key(identity, prev_hash) {
+        let input_eph = last_tx.sender_ephemeral_pub.as_deref().unwrap_or("");
+        if let Ok(candidate_key) = derive_deterministic_change_key(identity, prev_hash, input_eph) {
             let candidate_hash =
                 crate::services::crypto::get_hash(candidate_key.verifying_key().to_bytes());
             let commit_match = last_tx

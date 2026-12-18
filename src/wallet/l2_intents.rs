@@ -13,6 +13,71 @@ fn invalid(reason: &str) -> Error {
 }
 
 impl Wallet {
+    /// Single canonical wallet gatekeeper for external `AnchorManifest` admission enforcing:
+    /// (a) `verify_anchor_id` on both cached and incoming manifests,
+    /// (b) `verify_incoming_manifest_not_future` on `incoming` (via `validate_external_manifest`),
+    /// (c) `AnchorManifest::merge_verified_pair` against `self.profile.l2_anchor_manifests`
+    ///     (plus optional `reject_stale_incoming` revision monotonicity check),
+    /// (d) `verify_voucher_l2_retention_coverage` on the resolved manifest when `voucher` is `Some`.
+    pub(crate) fn admit_external_manifest(
+        &self,
+        anchor_id: &[u8; 32],
+        incoming: Option<&AnchorManifest>,
+        voucher: Option<&Voucher>,
+        reject_stale_incoming: bool,
+    ) -> Result<Option<AnchorManifest>, Error> {
+        let anchor_hex = hex::encode(anchor_id);
+        let cached = self.profile.l2_anchor_manifests.get(&anchor_hex);
+        if let Some(c) = cached {
+            c.verify_anchor_id(anchor_id).map_err(|e| {
+                invalid(&format!(
+                    "invalid cached AnchorManifest migration chain in wallet: {e}"
+                ))
+            })?;
+        }
+        if let Some(inc) = incoming {
+            l2_gateway::validate_external_manifest(anchor_id, inc, None)?;
+        }
+        if reject_stale_incoming
+            && let (Some(c), Some(inc)) = (cached, incoming)
+            && inc.revision < c.revision
+        {
+            return Err(invalid(&format!(
+                "stale AnchorManifest revision {} rejected (wallet already knows revision {})",
+                inc.revision, c.revision
+            )));
+        }
+        let resolved = AnchorManifest::merge_verified_pair(anchor_id, cached, incoming)
+            .map_err(|e| invalid(&format!("Conflicting AnchorManifest for {anchor_hex}: {e}")))?;
+        if let (Some(v), Some(manifest)) = (voucher, resolved.as_ref()) {
+            if v.layer2_anchor != Some(*anchor_id) {
+                return Err(invalid(
+                    "AnchorManifest anchor_id mismatches voucher.layer2_anchor",
+                ));
+            }
+            l2_gateway::verify_voucher_l2_retention_coverage(v, manifest)?;
+        }
+        Ok(resolved)
+    }
+
+    /// Thin `N=0`-aware voucher wrapper delegating directly to `admit_external_manifest`.
+    pub(crate) fn resolve_and_verify_voucher_manifest(
+        &self,
+        voucher: &Voucher,
+        incoming: Option<&AnchorManifest>,
+        reject_stale_incoming: bool,
+    ) -> Result<Option<AnchorManifest>, Error> {
+        let Some(anchor_id) = voucher.layer2_anchor else {
+            if incoming.is_some() {
+                return Err(invalid(
+                    "offline (N=0) voucher cannot carry an AnchorManifest",
+                ));
+            }
+            return Ok(None);
+        };
+        self.admit_external_manifest(&anchor_id, incoming, Some(voucher), reject_stale_incoming)
+    }
+
     /// Rejects operations on vouchers blocked by an unresolved or conflicted durable Sync Lock intent,
     /// including split change branches created before their parent intent reached target-slot quorum.
     pub fn assert_no_blocking_l2_intent(&self, local_instance_id: &str) -> Result<(), Error> {
@@ -66,10 +131,7 @@ impl Wallet {
             .ok_or_else(|| invalid("offline voucher (N=0) does not produce L2SyncIntent"))?;
         let anchor_hex = hex::encode(anchor_id);
         let manifest = self
-            .profile
-            .l2_anchor_manifests
-            .get(&anchor_hex)
-            .cloned()
+            .resolve_and_verify_voucher_manifest(voucher, None, false)?
             .ok_or_else(|| invalid("missing AnchorManifest for voucher layer2_anchor"))?;
         let stored_tickets = self
             .profile
@@ -100,17 +162,10 @@ impl Wallet {
             .map(|h| humoco_proto::types::decode_hex_fixed::<64>(h))
             .transpose()
             .map_err(|e| invalid(&format!("invalid root_mig_sig hex: {e}")))?;
-        let qcs = self
-            .profile
-            .l2_quorum_certificates
-            .get(&root.t_id)
-            .map(|v| v.as_slice())
-            .unwrap_or(&[]);
 
-        let first_unconfirmed = l2_gateway::first_unconfirmed_hop_index(voucher, &manifest, qcs)?;
-        let entries = l2_gateway::build_voucher_lock_batch_prefer_hop0(
+        let entries = l2_gateway::build_voucher_lock_batch(
             voucher,
-            first_unconfirmed,
+            0,
             &self.profile.l2_causal_outputs,
             root_mig_sig,
             pow_base_bits,
@@ -145,9 +200,31 @@ impl Wallet {
             created_at_ms,
             root_valid_until_ms,
             collected_receipts: Vec::new(),
+            mismatched_first_write_receipts: Vec::new(),
             created_change_local_id,
+            excluded_equivocating_pubs: Vec::new(),
+            conflict_seen_receipts: Vec::new(),
             terminal_resolution: None,
         })
+    }
+
+    /// Returns `true` when neither the source nor any split-change voucher referenced by a
+    /// `Conflicted` intent still exists as a non-Archived, non-Quarantined voucher.
+    pub(crate) fn is_conflicted_intent_orphaned(&self, intent: &L2SendIntent) -> bool {
+        let is_live_ref = |lid: &str| {
+            self.voucher_store.vouchers.get(lid).is_some_and(|inst| {
+                !matches!(
+                    inst.status,
+                    crate::wallet::instance::VoucherStatus::Archived
+                        | crate::wallet::instance::VoucherStatus::Quarantined { .. }
+                )
+            })
+        };
+        !is_live_ref(&intent.local_instance_id)
+            && !intent
+                .created_change_local_id
+                .as_deref()
+                .is_some_and(is_live_ref)
     }
 
     pub(crate) fn stage_l2_send_intent(
@@ -172,27 +249,86 @@ impl Wallet {
             return Ok(intent.clone());
         }
         if self.profile.l2_send_intents.len() >= 256 {
-            let now_ms = crate::services::utils::current_unix_timestamp_ms();
-            self.profile.l2_send_intents.retain(|_, intent| {
-                if let Some(res) = &intent.terminal_resolution {
-                    let resolved_at = match res {
-                        crate::models::l2_intent::IntentTerminalResolution::Conflicted {
-                            ..
-                        } => {
-                            return true;
+            if let Some(bound_ms) = self.conservative_cleanup_now_ms() {
+                self.profile.l2_send_intents.retain(|_, intent| {
+                    if let Some(res) = &intent.terminal_resolution {
+                        let resolved_at = match res {
+                            crate::models::l2_intent::IntentTerminalResolution::Conflicted {
+                                ..
+                            } => {
+                                return true;
+                            }
+                            crate::models::l2_intent::IntentTerminalResolution::Confirmed {
+                                resolved_at_ms,
+                            }
+                            | crate::models::l2_intent::IntentTerminalResolution::Expired {
+                                resolved_at_ms,
+                            }
+                            | crate::models::l2_intent::IntentTerminalResolution::AbandonedByUser {
+                                resolved_at_ms,
+                            } => *resolved_at_ms,
+                        };
+                        bound_ms < resolved_at.saturating_add(60_000)
+                    } else {
+                        true
+                    }
+                });
+                // Capacity relief step 2: evict oldest resolved Confirmed/Expired/AbandonedByUser intents.
+                if self.profile.l2_send_intents.len() >= 256 {
+                    let mut evictable_terminal: Vec<(u64, String)> = self
+                        .profile
+                        .l2_send_intents
+                        .iter()
+                        .filter_map(|(id, intent)| match &intent.terminal_resolution {
+                            Some(
+                                crate::models::l2_intent::IntentTerminalResolution::Confirmed {
+                                    resolved_at_ms,
+                                }
+                                | crate::models::l2_intent::IntentTerminalResolution::Expired {
+                                    resolved_at_ms,
+                                }
+                                | crate::models::l2_intent::IntentTerminalResolution::AbandonedByUser {
+                                    resolved_at_ms,
+                                },
+                            ) => Some((*resolved_at_ms, id.clone())),
+                            _ => None,
+                        })
+                        .collect();
+                    evictable_terminal.sort();
+                    for (_, id) in evictable_terminal {
+                        if self.profile.l2_send_intents.len() < 256 {
+                            break;
                         }
-                        crate::models::l2_intent::IntentTerminalResolution::Confirmed {
-                            resolved_at_ms,
-                        }
-                        | crate::models::l2_intent::IntentTerminalResolution::Expired {
-                            resolved_at_ms,
-                        } => *resolved_at_ms,
-                    };
-                    now_ms < resolved_at.saturating_add(60_000)
-                } else {
-                    true
+                        self.profile.l2_send_intents.remove(&id);
+                    }
                 }
-            });
+                // Capacity relief step 3: evict oldest orphaned Conflicted intents.
+                if self.profile.l2_send_intents.len() >= 256 {
+                    let mut evictable_orphans: Vec<(u64, String)> = self
+                        .profile
+                        .l2_send_intents
+                        .iter()
+                        .filter_map(|(id, intent)| match &intent.terminal_resolution {
+                            Some(
+                                crate::models::l2_intent::IntentTerminalResolution::Conflicted {
+                                    resolved_at_ms,
+                                    ..
+                                },
+                            ) if self.is_conflicted_intent_orphaned(intent) => {
+                                Some((*resolved_at_ms, id.clone()))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    evictable_orphans.sort();
+                    for (_, id) in evictable_orphans {
+                        if self.profile.l2_send_intents.len() < 256 {
+                            break;
+                        }
+                        self.profile.l2_send_intents.remove(&id);
+                    }
+                }
+            }
             if self.profile.l2_send_intents.len() >= 256 {
                 return Err(invalid("pending intent capacity exhausted"));
             }
@@ -424,34 +560,19 @@ impl Wallet {
         anchor_id: [u8; 32],
         manifest: humoco_proto::AnchorManifest,
     ) -> Result<bool, Error> {
-        manifest.verify_anchor_id(&anchor_id).map_err(invalid)?;
+        let effective_manifest = self
+            .admit_external_manifest(&anchor_id, Some(&manifest), None, false)?
+            .expect("incoming manifest argument is Some");
         let anchor_hex = hex::encode(anchor_id);
         let mut changed = false;
+        if self.profile.l2_anchor_manifests.get(&anchor_hex) != Some(&effective_manifest) {
+            self.profile
+                .l2_anchor_manifests
+                .insert(anchor_hex.clone(), effective_manifest.clone());
+            changed = true;
+        }
 
-        let effective_manifest = match AnchorManifest::merge_verified_pair(
-            &anchor_id,
-            self.profile.l2_anchor_manifests.get(&anchor_hex),
-            Some(&manifest),
-        ) {
-            Ok(Some(merged)) => {
-                if self.profile.l2_anchor_manifests.get(&anchor_hex) != Some(&merged) {
-                    self.profile
-                        .l2_anchor_manifests
-                        .insert(anchor_hex.clone(), merged.clone());
-                    changed = true;
-                }
-                merged
-            }
-            Ok(None) => unreachable!("manifest argument is Some"),
-            Err(reason) => {
-                return Err(invalid(&format!(
-                    "Conflicting AnchorManifest for anchor {}: {reason}",
-                    anchor_hex
-                )));
-            }
-        };
-
-        let eff_committee = effective_manifest.committee().map_err(invalid)?;
+        let _eff_committee = effective_manifest.committee().map_err(invalid)?;
 
         for purchase in self.profile.l2_checkout_purchases.values_mut() {
             if !purchase.completed {
@@ -483,30 +604,8 @@ impl Wallet {
         let cached_tickets = self.profile.l2_genesis_tickets.get(&anchor_hex).cloned();
         for intent in self.profile.l2_send_intents.values_mut() {
             if intent.terminal_resolution.is_none() && intent.anchor_id == anchor_id {
-                match AnchorManifest::merge_verified_pair(
-                    &anchor_id,
-                    Some(&intent.manifest),
-                    Some(&effective_manifest),
-                ) {
-                    Ok(Some(merged)) => {
-                        if merged != intent.manifest {
-                            if merged.revision != intent.manifest.revision {
-                                intent.collected_receipts.retain(|r| {
-                                    eff_committee.contains(&r.lock_pub)
-                                        && r.manifest_revision == merged.revision
-                                        && r.retain_until_quarter == merged.retain_until_quarter
-                                });
-                            }
-                            intent.manifest = merged;
-                            changed = true;
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(reason) => {
-                        return Err(invalid(&format!(
-                            "Conflicting AnchorManifest on send intent: {reason}"
-                        )));
-                    }
+                if Self::sync_unresolved_intent_manifest(intent, &effective_manifest)? {
+                    changed = true;
                 }
                 if let Some(ref tickets) = cached_tickets {
                     for t in tickets {
@@ -542,5 +641,49 @@ impl Wallet {
         }
 
         Ok(changed)
+    }
+
+    /// Canonical single manifest-sync helper for unresolved `L2SendIntent`s (`#12b`).
+    /// Preserves already-`Confirmed` intents' historical receipts untouched while keeping
+    /// unresolved intents' receipts (including `conflict_seen_receipts`) pruned to the active rev.
+    pub(crate) fn sync_unresolved_intent_manifest(
+        intent: &mut L2SendIntent,
+        incoming: &AnchorManifest,
+    ) -> Result<bool, crate::error::VoucherCoreError> {
+        if intent.terminal_resolution.is_some() {
+            return Ok(false);
+        }
+        let merged = match AnchorManifest::merge_verified_pair(
+            &intent.anchor_id,
+            Some(&intent.manifest),
+            Some(incoming),
+        ) {
+            Ok(Some(m)) => m,
+            Ok(None) => return Ok(false),
+            Err(reason) => {
+                return Err(crate::error::VoucherCoreError::Validation(
+                    crate::error::ValidationError::InvalidTransaction(format!(
+                        "Conflicting AnchorManifest on send intent: {reason}"
+                    )),
+                ));
+            }
+        };
+        if merged == intent.manifest {
+            return Ok(false);
+        }
+        if merged.revision != intent.manifest.revision
+            && let Ok(eff_committee) = merged.committee()
+        {
+            let retain_fn = |r: &humoco_proto::LockReceipt| {
+                eff_committee.contains(&r.lock_pub)
+                    && r.manifest_revision == merged.revision
+                    && r.retain_until_quarter == merged.retain_until_quarter
+            };
+            intent.collected_receipts.retain(retain_fn);
+            intent.mismatched_first_write_receipts.retain(retain_fn);
+            intent.conflict_seen_receipts.retain(retain_fn);
+        }
+        intent.manifest = merged;
+        Ok(true)
     }
 }

@@ -218,6 +218,10 @@ impl<'a> VoucherCausalIndex<'a> {
             .as_deref()
             .map(|hash| decode(hash, "change_pubkey_hash"))
             .transpose()?;
+        let expected_encrypted_payload =
+            crate::services::l2_gateway::encrypt_hop_payload_for_tx(self.voucher, pos, &anchor_id)?;
+        let expected_encrypted_payload_hash =
+            humoco_proto::hash_encrypted_payload(&expected_encrypted_payload);
 
         if !proof.verify()
             || proof.anchor_id != anchor_id
@@ -229,6 +233,7 @@ impl<'a> VoucherCausalIndex<'a> {
             || proof.sender_pubkey != expected_sender
             || proof.receiver_pubkey_hash != expected_receiver
             || proof.change_pubkey_hash != expected_change
+            || proof.encrypted_payload_hash != expected_encrypted_payload_hash
         {
             return Err(invalid(
                 "L2 output sidecar does not match the immutable L1 deed",
@@ -289,6 +294,10 @@ pub fn create_output_proof(
         .map(|hash| decode(hash, "change_pubkey_hash"))
         .transpose()?;
 
+    let encrypted_payload =
+        crate::services::l2_gateway::encrypt_hop_payload_for_tx(voucher, pos, &anchor_id)?;
+    let encrypted_payload_hash = humoco_proto::hash_encrypted_payload(&encrypted_payload);
+
     let mut proof = CausalOutputProof {
         anchor_id,
         slot,
@@ -299,6 +308,7 @@ pub fn create_output_proof(
         sender_pubkey: sender,
         receiver_pubkey_hash,
         change_pubkey_hash,
+        encrypted_payload_hash,
         causal_sig: [0; 64],
     };
     proof.causal_sig = key.sign(&proof.digest().map_err(invalid)?).to_bytes();

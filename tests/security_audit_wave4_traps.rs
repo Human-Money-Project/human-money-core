@@ -114,8 +114,8 @@ use human_money_core::models::conflict::{ProofOfDoubleSpend, TransactionFingerpr
 use human_money_core::models::profile::PublicProfile;
 use human_money_core::models::voucher::{TrapData, ValueDefinition};
 use human_money_core::services::conflict_manager::{
-    create_fingerprint_for_transaction, derive_proof_id, import_foreign_fingerprints,
-    is_init_fingerprint,
+    ForeignGossipOutcome, create_fingerprint_for_transaction, derive_proof_id,
+    insert_foreign_gossip_trace, is_init_fingerprint,
 };
 use human_money_core::services::crypto::keys::{
     derive_ephemeral_key_pair, derive_stealth_secret_and_commitment,
@@ -126,10 +126,8 @@ use human_money_core::services::voucher_validation::validate_voucher_against_sta
 use human_money_core::test_utils::{ACTORS, create_test_wallet};
 use rand::RngCore;
 
-/// Proposed inbound admission bound, symmetric to the existing outbound cap
-/// `MAX_FINGERPRINTS_TO_SEND = 150`
-/// (src/wallet/conflict_handler.rs::select_fingerprints_for_bundle).
-/// The concrete value is a design decision; SOME hard bound must exist.
+/// Historical upper-bound label from the legacy `MAX_FINGERPRINTS_TO_SEND = 150`
+/// cap; under Law 1 (`OfflineGossipCache`), each `ForkKey` admits strictly 1 trace.
 const PROPOSED_INBOUND_BUCKET_CAP: usize = 150;
 
 fn fresh_key() -> SigningKey {
@@ -197,7 +195,12 @@ fn wh4_01_201_import_rejects_unverified_ephemeral_offender_claims() {
 
     // Reporter authentication is genuinely signed BY THE ATTACKER — every
     // structural/reporter gate passes; only evidence-authenticity is missing.
-    let proof_id = derive_proof_id(&offender_claim, &ds_tag, false).expect("proof_id");
+    let first_eph = conflicting_transactions[0]
+        .sender_ephemeral_pub
+        .as_deref()
+        .unwrap_or("");
+    let proof_id =
+        derive_proof_id(&offender_claim, &ds_tag, first_eph, &shared_c, false).expect("proof_id");
     let mut forged = ProofOfDoubleSpend {
         fingerprints: Vec::new(),
         relay_evidence: None,
@@ -221,7 +224,7 @@ fn wh4_01_201_import_rejects_unverified_ephemeral_offender_claims() {
     )
     .unwrap();
 
-    let import_result = wallet.import_proof(forged);
+    let import_result = wallet.import_proof(forged, &_identity);
     let reputation = wallet.check_reputation(&offender_claim);
 
     // SECURE INVARIANT (Soll-Verhalten): the forged proof MUST be rejected at
@@ -430,27 +433,34 @@ fn wh4_01_203_foreign_ingress_admission_must_be_capacity_bounded() {
          valid V3 ingress signatures"
     );
 
-    // Gossip-style transport blob keyed by the attacker-chosen bucket.
-    let blob = serde_json::to_vec(&std::collections::HashMap::from([(ds_tag.clone(), fps)]))
-        .expect("serialize export blob");
-
-    let accepted = import_foreign_fingerprints(&mut wallet.known_fingerprints, &blob)
-        .expect("import must not error");
-    let bucket_len = wallet
-        .known_fingerprints
-        .foreign_fingerprints
-        .get(&ds_tag)
-        .map(Vec::len)
-        .unwrap_or(0);
+    // Under Law 1 (Ein-Topf-Offline-Gossip), at most 1 entry per ForkKey is stored in
+    // `OfflineGossipCache.foreign_traces`; subsequent distinct traces for the same ForkKey
+    // return `ForeignGossipOutcome::Collision` for immediate SST-V5 extraction instead of
+    // accumulating unbounded buckets.
+    let mut inserted = 0usize;
+    let mut collisions = 0usize;
+    for fp in fps {
+        match insert_foreign_gossip_trace(&mut wallet.gossip_cache, fp) {
+            ForeignGossipOutcome::Inserted => inserted += 1,
+            ForeignGossipOutcome::Collision { .. } => collisions += 1,
+            other => panic!("unexpected gossip admission outcome: {:?}", other),
+        }
+    }
 
     assert_eq!(
-        accepted, PROPOSED_INBOUND_BUCKET_CAP,
-        "AUDIT-W4-TRAP-203: expected exact capped admission of {} entries, got {} (bucket_len={})",
-        PROPOSED_INBOUND_BUCKET_CAP, accepted, bucket_len
+        inserted, 1,
+        "AUDIT-W4-TRAP-203: Law 1 stores strictly 1 entry per ForkKey (got {})",
+        inserted
     );
     assert_eq!(
-        bucket_len, PROPOSED_INBOUND_BUCKET_CAP,
-        "AUDIT-W4-TRAP-203: bucket '{}' length mismatch after capped admission",
-        ds_tag
+        collisions,
+        N - 1,
+        "AUDIT-W4-TRAP-203: subsequent conflicting traces under same ForkKey must trigger immediate Collision"
+    );
+    assert_eq!(
+        wallet.gossip_cache.foreign_traces.len(),
+        1,
+        "AUDIT-W4-TRAP-203: foreign_traces must remain bounded at 1 entry for a single ForkKey (strictly <= {})",
+        PROPOSED_INBOUND_BUCKET_CAP
     );
 }

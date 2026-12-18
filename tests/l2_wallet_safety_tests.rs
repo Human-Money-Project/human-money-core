@@ -14,8 +14,8 @@ use human_money_core::models::profile::PublicProfile;
 use human_money_core::models::seal::calculate_voucher_merkle_root;
 use human_money_core::models::voucher::{NewVoucherData, ValueDefinition, Voucher};
 use human_money_core::services::l2_gateway::{
-    CheckoutTrustPolicy, build_hop_lock_entry, evaluate_bundle_checkout, is_l2_success_http_status,
-    sign_root_mig_auth,
+    CheckoutTrustPolicy, ExpectedHopLock, build_hop_lock_entry, evaluate_voucher_chain_checkout,
+    is_l2_success_http_status, sign_root_mig_auth,
 };
 use human_money_core::test_utils::{self, ACTORS, REGULAR_TEST_STANDARD};
 use human_money_core::wallet::instance::VoucherStatus;
@@ -62,7 +62,6 @@ fn make_manifest() -> (
                 NominatedBy::Creator,
             ),
         ],
-        successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub: creator_mig.verifying_key().to_bytes(),
             cosigner_mig_pubs: vec![g_mig.verifying_key().to_bytes()],
@@ -151,26 +150,47 @@ fn test_gateway_retry_preserves_identical_payload_and_handles_200_and_201() {
     assert!(!is_l2_success_http_status(500));
 
     let nonce = [0x42; 32];
-    let eh = entry1.entry_hash().unwrap();
-    let mut receipts = Vec::new();
-    for sk in [&s1, &s2] {
-        let lp = sk.verifying_key().to_bytes();
-        let mut r = LockReceipt {
-            kind: LockReceiptKind::FirstWrite,
-            lock_pub: lp,
-            bucket: derive_bucket(&anchor_id, &lp),
+    let hop0_child = human_money_core::services::crypto::decode_bs58_fixed::<32>(
+        &spent.transactions[0].t_id,
+        "init.t_id",
+    )
+    .unwrap();
+    let hop0_slot = derive_slot(&anchor_id, &hop0_child);
+    let eh0 = [0x10; 32];
+    let eh1 = entry1.entry_hash().unwrap();
+    let expected_hops = vec![
+        ExpectedHopLock {
+            slot: hop0_slot,
+            child_lock: hop0_child,
+            expected_entry_hash: eh0,
+        },
+        ExpectedHopLock {
             slot: entry1.slot,
             child_lock: entry1.child_lock,
-            entry_hash: eh,
-            retain_until_quarter: manifest.retain_until_quarter,
-            manifest_revision: manifest.revision,
-            write_seq: 1,
-            bucket_head: [0x11; 32],
-            recipient_nonce: nonce,
-            sig: [0; 64],
-        };
-        r.sig = sk.sign(&r.digest()).to_bytes();
-        receipts.push(r);
+            expected_entry_hash: eh1,
+        },
+    ];
+    let mut receipts = Vec::new();
+    for hop in &expected_hops {
+        for sk in [&s1, &s2] {
+            let lp = sk.verifying_key().to_bytes();
+            let mut r = LockReceipt {
+                kind: LockReceiptKind::FirstWrite,
+                lock_pub: lp,
+                bucket: derive_bucket(&anchor_id, &lp),
+                slot: hop.slot,
+                child_lock: hop.child_lock,
+                entry_hash: hop.expected_entry_hash,
+                retain_until_quarter: manifest.retain_until_quarter,
+                manifest_revision: manifest.revision,
+                write_seq: 1,
+                bucket_head: [0x11; 32],
+                recipient_nonce: nonce,
+                sig: [0; 64],
+            };
+            r.sig = sk.sign(&r.digest()).to_bytes();
+            receipts.push(r);
+        }
     }
     let trusted = vec![
         s1.verifying_key().to_bytes(),
@@ -178,14 +198,14 @@ fn test_gateway_retry_preserves_identical_payload_and_handles_200_and_201() {
         s3.verifying_key().to_bytes(),
     ];
     let guarantor_ids = [ACTORS.male_guarantor.identity.user_id.clone()];
-    let verdict = evaluate_bundle_checkout(
+    let verdict = evaluate_voucher_chain_checkout(
         &spent,
         &manifest,
-        &entry1.slot,
-        &entry1.child_lock,
-        &eh,
+        &expected_hops,
+        None,
         &nonce,
         &receipts,
+        &[],
         CheckoutTrustPolicy {
             merchant_id: &ACTORS.bob.identity.user_id,
             base_trusted_keys: &trusted,
@@ -197,12 +217,14 @@ fn test_gateway_retry_preserves_identical_payload_and_handles_200_and_201() {
         L2ProcessingOutcome::Confirmed {
             quorum_certificates,
         } => {
-            assert_eq!(quorum_certificates.len(), 1);
+            assert_eq!(quorum_certificates.len(), 2);
             assert_eq!(quorum_certificates[0].slot, entry1.slot);
             assert_eq!(quorum_certificates[0].child_lock, entry1.child_lock);
             assert_eq!(quorum_certificates[0].receipts.len(), 2);
+            assert_eq!(quorum_certificates[1].slot, hop0_slot);
+            assert_eq!(quorum_certificates[1].child_lock, hop0_child);
         }
-        other => panic!("Expected Confirmed outcome with 2-receipt QC, got: {other:?}"),
+        other => panic!("Expected Confirmed outcome with 2-hop QCs, got: {other:?}"),
     }
 }
 
@@ -317,7 +339,7 @@ fn test_wallet_backup_restore_reconciles_already_spent_voucher_via_status_query(
         wallet.get_voucher_instance(&local_id).unwrap().status,
         VoucherStatus::Archived
     );
-    assert!(wallet.get_aggregated_balances().is_empty());
+    assert!(wallet.get_total_balance_by_currency(&identity).is_empty());
     assert_ne!(
         initial_root,
         calculate_voucher_merkle_root(&wallet.voucher_store.vouchers)

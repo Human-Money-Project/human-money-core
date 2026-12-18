@@ -14,4 +14,4 @@ mod proofs;
 pub(in crate::wallet) use ingress::ReceivedFingerprintDelta;
 #[cfg(test)]
 pub(crate) use ingress::resolve_conflict_offline;
-pub(crate) use ingress::resolve_conflict_offline_with_protected;
+pub(crate) use ingress::resolve_conflict_offline_with_protected_mode;

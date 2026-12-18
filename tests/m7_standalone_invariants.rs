@@ -172,7 +172,7 @@ fn m7a_private_boomerang_routing_and_private_split_change() {
     // 1. With identity: Bob paying Alice MUST recognize the private voucher as boomerang (s_closure == 8_000).
     let ranked_priv = bob
         .with_wallet_and_identity(|w, id| {
-            rank_vouchers_with_context(w, Some(id), Decimal::from(50), None, None, &alice_id, None)
+            rank_vouchers_with_context(w, id, Decimal::from(50), None, None, &alice_id, None)
         })
         .unwrap();
     assert_eq!(
@@ -228,10 +228,10 @@ fn m7a_private_boomerang_routing_and_private_split_change() {
 }
 
 /// M7a (part 2): Mixed chain guard — Dave (creator) -> Alice (public) -> Bob (public) -> Carol (full private).
-/// Without identity, Carol's private hop from Bob must halt the boomerang scan instead of
-/// walking past it and falsely matching Alice's older public hop.
+/// Carol's private hop from Bob must resolve Bob (s_closure == 8_000) and MUST NOT walk past it
+/// to falsely match Alice's older public hop (`s_closure == 0`).
 #[test]
-fn m7a_mixed_chain_without_identity_halts_boomerang_at_private_hop() {
+fn m7a_mixed_chain_resolves_direct_private_sender_not_earlier_public_hop() {
     let dir = tempfile::tempdir().unwrap();
     let pw = "pw-m7a-mixed";
     let (mut alice, _) =
@@ -244,6 +244,7 @@ fn m7a_mixed_chain_without_identity_halts_boomerang_at_private_hop() {
 
     let stds = standards_map_regular();
     let alice_id = alice.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+    let bob_id = bob.with_wallet(|w| w.get_user_id().to_string()).unwrap();
     let dave_id = dave.with_wallet(|w| w.get_user_id().to_string()).unwrap();
 
     let lid_dm = mint_regular_voucher(&mut dave, &dave_id, "20.00", pw);
@@ -252,17 +253,31 @@ fn m7a_mixed_chain_without_identity_halts_boomerang_at_private_hop() {
     let lid_cm = send_single(&mut bob, &mut carol, &lid_bm, "20.00", true, &stds, pw);
 
     let ranked_mixed_alice = carol
-        .with_wallet(|w| {
-            rank_vouchers_with_context(w, None, Decimal::from(20), None, None, &alice_id, None)
+        .with_wallet_and_identity(|w, id| {
+            rank_vouchers_with_context(w, id, Decimal::from(20), None, None, &alice_id, None)
         })
         .unwrap();
     let mixed_entry = ranked_mixed_alice
         .iter()
         .find(|r| r.local_instance_id == lid_cm)
-        .expect("Carol's full private voucher must be selectable without identity");
+        .expect("Carol's full private voucher must be selectable with her identity");
     assert_eq!(
         mixed_entry.breakdown.s_closure, 0,
-        "M7a: without identity, private hop must halt boomerang scan instead of matching Alice's older public hop"
+        "M7a: private hop from Bob must not match Alice's older public hop"
+    );
+
+    let ranked_mixed_bob = carol
+        .with_wallet_and_identity(|w, id| {
+            rank_vouchers_with_context(w, id, Decimal::from(20), None, None, &bob_id, None)
+        })
+        .unwrap();
+    let bob_entry = ranked_mixed_bob
+        .iter()
+        .find(|r| r.local_instance_id == lid_cm)
+        .unwrap();
+    assert_eq!(
+        bob_entry.breakdown.s_closure, 8_000,
+        "M7a: private hop from Bob must give boomerang priority to Bob"
     );
 }
 
@@ -299,17 +314,13 @@ fn m7b_fail_closed_spendable_amount_and_balance_excludes_intent_blocked_vouchers
         )
         .unwrap();
     let alice_amt = alice
-        .with_wallet_and_identity(|w, id| {
-            w.resolve_last_tx_spendable_amount(Some(id), &alice_voucher)
-        })
+        .with_wallet_and_identity(|w, id| w.resolve_last_tx_spendable_amount(id, &alice_voucher))
         .unwrap();
     assert_eq!(alice_amt.as_deref(), Some("50.00"));
 
     // Negative guard: Bob does NOT own Alice's voucher -> rederive_secret_seed fails -> MUST return "0".
     let bob_amt = bob
-        .with_wallet_and_identity(|w, id| {
-            w.resolve_last_tx_spendable_amount(Some(id), &alice_voucher)
-        })
+        .with_wallet_and_identity(|w, id| w.resolve_last_tx_spendable_amount(id, &alice_voucher))
         .unwrap();
     assert_eq!(
         bob_amt.as_deref(),
@@ -352,7 +363,7 @@ fn m7b_fail_closed_spendable_amount_and_balance_excludes_intent_blocked_vouchers
 
     // Baseline before intent: 50 + 30 = 80.
     let bal_before = alice
-        .with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(Some(id)))
+        .with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(id))
         .unwrap();
     assert_eq!(
         Decimal::from_str(&bal_before[0].total_amount).unwrap(),
@@ -375,7 +386,7 @@ fn m7b_fail_closed_spendable_amount_and_balance_excludes_intent_blocked_vouchers
 
     // Total spendable balance must count ONLY the unblocked 50.00 voucher, NOT the intent-blocked 20.00 change!
     let bal_after = alice
-        .with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(Some(id)))
+        .with_wallet_and_identity(|w, id| w.get_total_balance_by_currency(id))
         .unwrap();
     assert_eq!(
         Decimal::from_str(&bal_after[0].total_amount).unwrap(),
@@ -405,7 +416,6 @@ fn register_single_server_anchor(
         revision: 1,
         threshold: 1,
         servers: vec![signed_server(&srv_sk, url, NominatedBy::Creator)],
-        successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub,
             cosigner_mig_pubs: vec![],
@@ -540,6 +550,7 @@ fn m7c_guarantor_claim_stages_l2_intent_under_input_local_instance_id() {
             Some(true),
             None,
             L2TransferMode::DurableIntent(0),
+            None,
             Some(pw),
         )
         .unwrap();

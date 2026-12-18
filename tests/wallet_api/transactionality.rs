@@ -66,7 +66,7 @@ fn create_simple_voucher(
         )
         .unwrap();
     service
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap()[0]
         .local_instance_id
         .clone()
@@ -215,13 +215,13 @@ fn test_transfer_bundle_is_transactional_on_save_failure() {
 
     // Rejecting a wrong step-up password pre-flight leaves both the live wallet and disk untouched.
     let live_summaries = service
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap();
     assert_eq!(live_summaries.len(), 1);
     assert_eq!(live_summaries[0].current_amount, "100.00");
     relogin_clean(&mut service, correct_password);
     let summaries_after = service
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap();
     assert_eq!(
         summaries_after.len(),
@@ -255,7 +255,7 @@ fn test_transfer_bundle_is_transactional_on_save_failure() {
         .unwrap_err();
     assert!(matches!(comp_err, Error::Storage(_)));
     let summaries_comp_after = service
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap();
     assert_eq!(summaries_comp_after.len(), 1);
     assert_eq!(summaries_comp_after[0].current_amount, "100.00");
@@ -323,7 +323,7 @@ fn test_receive_bundle_is_transactional_on_save_failure() {
 
     // H9: Pre-mutation auth failure preserves live unlocked wallet and leaves both RAM & disk untouched.
     let live_summaries = service_recipient
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap();
     assert!(
         live_summaries.is_empty(),
@@ -331,7 +331,7 @@ fn test_receive_bundle_is_transactional_on_save_failure() {
     );
     relogin_clean(&mut service_recipient, correct_password);
     let summaries_after = service_recipient
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap();
     assert!(
         summaries_after.is_empty(),
@@ -398,7 +398,7 @@ fn test_attach_signature_is_transactional_on_save_failure() {
         .unwrap();
 
     let local_id = service_creator
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap()[0]
         .local_instance_id
         .clone();
@@ -439,13 +439,23 @@ fn test_attach_signature_is_transactional_on_save_failure() {
     );
     assert!(matches!(details_mid.status, VoucherStatus::Active));
 
-    // 2. Prepare second signature from external signer & attempt with wrong password
+    // 2. Prepare second signature from a distinct external signer & attempt with wrong password
+    let dir_signer2 = tempdir().unwrap();
+    let (mut service_signer2, _) = test_utils::setup_service_with_profile(
+        dir_signer2.path(),
+        &ACTORS.guarantor2,
+        "Signer2",
+        "pwd",
+    );
+    let id_signer2 = service_signer2
+        .with_wallet(|w| w.get_user_id().to_string())
+        .unwrap();
     let detached_sig2 = create_detached_sig_for_voucher(
         &mut service_creator,
-        &mut service_signer,
+        &mut service_signer2,
         &local_id,
         &id_creator,
-        &id_signer,
+        &id_signer2,
         correct_password,
         "pwd",
     );
@@ -522,9 +532,9 @@ fn test_import_endorsement_is_transactional_on_save_failure() {
             },
         );
     }
-    // Flush the manually mutated in-memory wallet (`proof_store`) via a FullWallet seal update.
+    // Flush the manually mutated in-memory wallet (`proof_store`) alongside V2 seal.
     service_reporter
-        .update_seal_after_state_change(Some(correct_password))
+        .flush_wallet_and_seal_for_test(Some(correct_password))
         .unwrap();
 
     let conflicts_before = service_reporter.list_conflicts().unwrap();
@@ -674,7 +684,7 @@ fn test_receive_bundle_is_transactional_on_conflict_and_save_failure() {
         .unwrap();
     assert_eq!(
         service_david
-            .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+            .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
             .unwrap()
             .len(),
         1
@@ -700,14 +710,14 @@ fn test_receive_bundle_is_transactional_on_conflict_and_save_failure() {
 
     // H9: Pre-mutation auth failure preserves live unlocked wallet and leaves both RAM & disk untouched.
     let live_summaries = service_david
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap();
     assert_eq!(live_summaries.len(), 1);
     assert_eq!(live_summaries[0].status, VoucherStatus::Active);
     assert!(service_david.list_conflicts().unwrap().is_empty());
     relogin_clean(&mut service_david, correct_password);
     let summaries_after = service_david
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap();
     assert_eq!(
         summaries_after.len(),
@@ -822,36 +832,73 @@ fn test_balances_are_summable_behavior() {
             .unwrap();
     }
 
-    // 4. Sender transfers all vouchers to Recipient
+    // 4. Sender transfers each standard in its own single-standard bundle (#6 forbids mixing standards in one bundle)
     let source_vouchers = service_sender
-        .with_wallet_and_identity(|w, id| w.list_vouchers(Some(id), None, None, None))
+        .with_wallet_and_identity(|w, id| w.list_vouchers(id, None, None, None))
         .unwrap();
-    let sources = source_vouchers
-        .into_iter()
+    let summable_sources = source_vouchers
+        .iter()
+        .filter(|s| s.voucher_standard_uuid == "SUMMABLE-V1")
         .map(|s| human_money_core::wallet::SourceTransfer {
-            local_instance_id: s.local_instance_id,
-            amount_to_send: s.current_amount,
+            local_instance_id: s.local_instance_id.clone(),
+            amount_to_send: s.current_amount.clone(),
+        })
+        .collect::<Vec<_>>();
+    let non_summable_sources = source_vouchers
+        .iter()
+        .filter(|s| s.voucher_standard_uuid == "NON-SUMMABLE-V1")
+        .map(|s| human_money_core::wallet::SourceTransfer {
+            local_instance_id: s.local_instance_id.clone(),
+            amount_to_send: s.current_amount.clone(),
         })
         .collect::<Vec<_>>();
 
-    let request = human_money_core::wallet::MultiTransferRequest {
-        recipient_id: user_id.clone(),
-        sources,
-        notes: None,
-        sender_profile_name: None,
-        use_privacy_mode: None,
-        wot_sync_json: None,
-        contact_card_json: None,
-    };
-
-    let bundle_res = service_sender
-        .create_transfer_bundle(request, &standards_map, None, Some("pwd"))
+    let bundle_summable = service_sender
+        .create_transfer_bundle(
+            human_money_core::wallet::MultiTransferRequest {
+                recipient_id: user_id.clone(),
+                sources: summable_sources,
+                notes: None,
+                sender_profile_name: None,
+                use_privacy_mode: None,
+                wot_sync_json: None,
+                contact_card_json: None,
+            },
+            &standards_map,
+            None,
+            Some("pwd"),
+        )
+        .unwrap();
+    let bundle_non_summable = service_sender
+        .create_transfer_bundle(
+            human_money_core::wallet::MultiTransferRequest {
+                recipient_id: user_id.clone(),
+                sources: non_summable_sources,
+                notes: None,
+                sender_profile_name: None,
+                use_privacy_mode: None,
+                wot_sync_json: None,
+                contact_card_json: None,
+            },
+            &standards_map,
+            None,
+            Some("pwd"),
+        )
         .unwrap();
 
-    // 5. Process bundle in Recipient wallet
-    let result = service
+    // 5. Process both bundles in Recipient wallet
+    let result_summable = service
         .receive_bundle(
-            &bundle_res.bundle_bytes,
+            &bundle_summable.bundle_bytes,
+            &standards_map,
+            None,
+            Some("pwd"),
+            false,
+        )
+        .unwrap();
+    let result_non_summable = service
+        .receive_bundle(
+            &bundle_non_summable.bundle_bytes,
             &standards_map,
             None,
             Some("pwd"),
@@ -863,18 +910,31 @@ fn test_balances_are_summable_behavior() {
     // Summable (EUR): 10.0 + 10.0 = 20.0 (in summable_amounts)
     // Note: current_amount in summaries is formatted with 4 decimal places, hence "20.00"
     assert_eq!(
-        result.transfer_summary.summable_amounts.get("EUR").unwrap(),
+        result_summable
+            .transfer_summary
+            .summable_amounts
+            .get("EUR")
+            .unwrap(),
         "20.00"
     );
-    assert!(!result.transfer_summary.countable_items.contains_key("EUR"));
+    assert!(
+        !result_summable
+            .transfer_summary
+            .countable_items
+            .contains_key("EUR")
+    );
 
     // Non-Summable (ITEM): 2 items (in countable_items)
     assert_eq!(
-        *result.transfer_summary.countable_items.get("ITEM").unwrap(),
+        *result_non_summable
+            .transfer_summary
+            .countable_items
+            .get("ITEM")
+            .unwrap(),
         2
     );
     assert!(
-        !result
+        !result_non_summable
             .transfer_summary
             .summable_amounts
             .contains_key("ITEM")

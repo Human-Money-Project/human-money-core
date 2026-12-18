@@ -128,16 +128,14 @@ fn attach_detached_sig(
     let signer_details = signer
         .with_wallet(|w| w.profile.to_public_profile())
         .unwrap();
-    let resp = signer
-        .create_detached_signature_response_bundle(
-            &opened.voucher,
-            role,
-            None,
-            Some(signer_details),
-            ContainerConfig::TargetDid(creator_id, PrivacyMode::TrialDecryption),
-            Some(pw),
-        )
-        .unwrap();
+    let resp = signer.create_detached_signature_response_bundle(
+        &opened.voucher,
+        role,
+        None,
+        Some(signer_details),
+        ContainerConfig::TargetDid(creator_id, PrivacyMode::TrialDecryption),
+        Some(pw),
+    )?;
     creator.process_and_attach_signature(&resp, standards, None, Some(pw))?;
     Ok(())
 }
@@ -373,6 +371,13 @@ fn fix_12c_remove_voucher_signature_revalidates_status() {
         wallet.voucher_store.vouchers.get_mut(&lid).unwrap().status =
             VoucherStatus::Incomplete { reasons: vec![] };
         wallet.save(&mut storage, &identity, &auth).unwrap();
+        human_money_core::storage::seal_service::SealService::persist_seal_for_wallet_state(
+            &mut storage,
+            &identity,
+            &auth,
+            &wallet,
+        )
+        .unwrap();
         drop(wallet);
 
         let mut alice_reloaded = AppService::new(&dir.path().join("a")).unwrap();
@@ -896,7 +901,7 @@ fn fix_16a_duplicate_local_id_ingress_never_double_credits() {
         let auth = AuthMethod::Password(pw);
         let (mut w_a, id_a) = Wallet::load(&st, &auth, "test-id".into()).unwrap();
         w_a.known_fingerprints.local_history.clear();
-        w_a.known_fingerprints.foreign_fingerprints.clear();
+        w_a.gossip_cache.foreign_traces.clear();
         w_a.own_fingerprints.history.clear();
         let pending_before = w_a.pending_events.len();
 
@@ -952,7 +957,9 @@ fn fix_11a2_login_checks_integrity_before_flushing_pending_events() {
         );
         alice.logout();
 
-        // Corrupt/delete known_fingerprints.enc while logged out and expire voucher so pending_events triggers.
+        // Delete an integrity-tracked file that is NOT inside WalletSeal V2 (`bundles.meta.enc`,
+        // since `known_fingerprints.enc` is now seal-protected under W8-#2) and expire voucher so
+        // pending_events triggers on login without tripping the V2 seal check first.
         let mut storage = FileStorage::new(dir.path().join(&profile.folder_name));
         let auth = AuthMethod::Password(pw);
         let (mut w, ident) = Wallet::load(&storage, &auth, "test-id".into()).unwrap();
@@ -967,11 +974,11 @@ fn fix_11a2_login_checks_integrity_before_flushing_pending_events() {
         w.save(&mut storage, &ident, &auth).unwrap();
         drop(w);
 
-        let kf_path = dir
+        let meta_path = dir
             .path()
             .join(&profile.folder_name)
-            .join("known_fingerprints.enc");
-        std::fs::remove_file(&kf_path).unwrap();
+            .join("bundles.meta.enc");
+        std::fs::remove_file(&meta_path).unwrap();
 
         alice
             .login(&profile.folder_name, pw, false, "test-id".into())
@@ -1129,6 +1136,13 @@ fn fix_19b3_endorsement_overview_retains_quarantined_guarantees() {
             conflict_tx_id: None,
         };
         bob_w.save(&mut storage, &bob_ident, &auth).unwrap();
+        human_money_core::storage::seal_service::SealService::persist_seal_for_wallet_state(
+            &mut storage,
+            &bob_ident,
+            &auth,
+            &bob_w,
+        )
+        .unwrap();
         drop(bob_w);
         bob.login(&bob_folder, pw, false, "test-id".into()).unwrap();
 

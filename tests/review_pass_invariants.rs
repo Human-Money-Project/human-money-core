@@ -28,8 +28,8 @@ use human_money_core::services::crypto::{
 };
 use human_money_core::services::l2_causality::create_output_proof;
 use human_money_core::services::l2_gateway::{
-    CheckoutTrustPolicy, TRAP_NONE_PLACEHOLDER, build_hop_lock_entry,
-    calculate_l2_payload_hash_raw, evaluate_bundle_checkout, merge_quorum_certificates,
+    CheckoutTrustPolicy, ExpectedHopLock, TRAP_NONE_PLACEHOLDER, build_hop_lock_entry,
+    calculate_l2_payload_hash_raw, evaluate_voucher_chain_checkout, merge_quorum_certificates,
     privacy_guard_commitment, sign_root_mig_auth,
 };
 use human_money_core::services::l2_rotation::{
@@ -169,7 +169,6 @@ fn build_committee_with_sks(
         revision: 1,
         threshold,
         servers,
-        successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub: cmig.verifying_key().to_bytes(),
             cosigner_mig_pubs: vec![gmig.verifying_key().to_bytes()],
@@ -213,14 +212,13 @@ fn rotate_rev1_to_rev2(
         to_rev: 2,
         new_threshold: 2,
         new_servers,
-        new_successors: vec![],
         retain_until_quarter: retain_q,
         proposed_at: 1_760_000_100,
         initiator: ProposalInitiator::Creator,
-        proposer_sig: None,
+        proposer_sig: [0u8; 64],
         cosigner_cosigs: vec![],
     };
-    p.proposer_sig = Some(cmig.sign(&p.core_digest().unwrap()).to_bytes());
+    p.proposer_sig = cmig.sign(&p.core_digest().unwrap()).to_bytes();
     cosign_proposal_as_cosigner(&mut p, rev1, 0, gmig).unwrap();
     let ph = p.core_digest().unwrap();
     let empty = compute_import_union_state_hash(&anchor_id, 2, None, &Default::default()).unwrap();
@@ -730,6 +728,7 @@ fn f1_equivocating_bundle_qc_against_profile_qc_quarantines_checkout_and_blocks_
                 "p-f1",
                 &bundle_evil,
                 &hop2_only,
+                &[],
                 &trusted,
                 &[],
                 &gids,
@@ -941,14 +940,31 @@ fn f2_cross_revision_conflicting_qcs_rejected_in_merge_and_checkout() {
             independently_pinned_creator_keys: &[],
             trusted_guarantor_ids: &gids,
         };
-        let outcome = evaluate_bundle_checkout(
+        let expected_hops = vec![
+            ExpectedHopLock {
+                slot: e0.slot,
+                child_lock: e0.child_lock,
+                expected_entry_hash: e0.entry_hash().unwrap(),
+            },
+            ExpectedHopLock {
+                slot: e1.slot,
+                child_lock: e1.child_lock,
+                expected_entry_hash: e1.entry_hash().unwrap(),
+            },
+            ExpectedHopLock {
+                slot: e2.slot,
+                child_lock: e2.child_lock,
+                expected_entry_hash: e2.entry_hash().unwrap(),
+            },
+        ];
+        let outcome = evaluate_voucher_chain_checkout(
             &v2,
             &rev2,
-            &e2.slot,
-            &e2.child_lock,
-            &e2.entry_hash().unwrap(),
+            &expected_hops,
+            None,
             &nonce,
             &receipts,
+            &[],
             policy,
         );
         assert!(
@@ -1006,14 +1022,14 @@ fn f2_cross_revision_conflicting_qcs_rejected_in_merge_and_checkout() {
                 nonce,
             ));
         }
-        let outcome_no_cs = evaluate_bundle_checkout(
+        let outcome_no_cs = evaluate_voucher_chain_checkout(
             &v2,
             &rev2,
-            &e2.slot,
-            &e2.child_lock,
-            &e2.entry_hash().unwrap(),
+            &expected_hops,
+            None,
             &nonce,
             &cross_no_cs,
+            &[],
             policy,
         );
         assert!(
@@ -1047,14 +1063,14 @@ fn f2_cross_revision_conflicting_qcs_rejected_in_merge_and_checkout() {
             ),
         ];
         clean_cross.extend(cross_no_cs.into_iter().skip(2));
-        let ok_outcome = evaluate_bundle_checkout(
+        let ok_outcome = evaluate_voucher_chain_checkout(
             &v2,
             &rev2,
-            &e2.slot,
-            &e2.child_lock,
-            &e2.entry_hash().unwrap(),
+            &expected_hops,
+            None,
             &nonce,
             &clean_cross,
+            &[],
             policy,
         );
         assert!(
@@ -1205,7 +1221,6 @@ fn f4_l2_intent_receipts_never_suppress_ancestor_conflict_via_unverified_pool1_q
                 &nonce,
                 &receipts,
                 &[comp_rival],
-                0,
                 current_unix_timestamp_ms(),
                 Some(pw),
             )
@@ -1216,14 +1231,13 @@ fn f4_l2_intent_receipts_never_suppress_ancestor_conflict_via_unverified_pool1_q
         );
         bob.with_wallet(|w| {
             let has_rival = w
-                .known_fingerprints
-                .foreign_fingerprints
-                .values()
-                .flatten()
+                .gossip_cache
+                .foreign_traces
+                .iter()
                 .any(|f| f.t_id == v1_rival.transactions[1].t_id);
             assert!(
                 has_rival,
-                "conflicting ancestor fingerprint must be recorded when Pool-1 QC is ignored"
+                "conflicting ancestor fingerprint must be recorded in gossip_cache when Pool-1 QC is ignored"
             );
         })
         .unwrap();
@@ -1341,14 +1355,12 @@ fn f6_receive_bundle_with_companions_propagates_manifest_conflict_error() {
             voucher_init_t_id: &v0.transactions[0].t_id,
             voucher_tip_t_id: &v1.transactions.last().unwrap().t_id,
             manifest: &rev2_b,
-            target_slot: &e1.slot,
-            target_child_lock: &e1.child_lock,
-            target_entry_hash: &e1.entry_hash().unwrap(),
             expected_recipient_nonce: &nonce,
             receipts: &rcpts,
             base_trusted_servers: &trusted,
             independently_pinned_creator_keys: &[],
             trusted_guarantor_ids: &gids,
+            extra_excluded_pubs: &[],
         };
         let ev = ReceiveL2Evidence {
             green_checkouts: &[gc],
@@ -1454,7 +1466,7 @@ fn r2_1_gate4_rejects_cross_realm_test_proof_colliding_with_live_ds_tag_despite_
             },
         );
 
-        let err = w.import_proof_with_priority(proof, |_| false)
+        let err = w.import_proof_with_priority(proof, |_| false, &bob_id)
             .expect_err("R2-1: cross-realm Test proof colliding with local Live ds_tag must be rejected despite Test decoy");
         assert!(
             matches!(err, VoucherCoreError::ProofImport(_)),
@@ -1490,10 +1502,10 @@ fn r2_2_unsolicited_test_voucher_does_not_brick_live_prepare_transfer() {
         assert_eq!(ok_live.selected[0].local_instance_id, live_lid);
 
         let mixed = alice
-            .with_wallet(|w| {
+            .with_wallet_and_identity(|w, id| {
                 human_money_core::wallet::coin_selection::prepare_transfer_with_rules(
                     w,
-                    None,
+                    id,
                     Decimal::from(60),
                     None,
                     None,
@@ -1533,9 +1545,7 @@ fn r2_4_import_double_spend_proof_upgrades_gossip_witness_to_imported() {
                 local_override: false,
                 local_note: None,
                 conflict_role: ConflictRole::Witness,
-                origin: ProofOrigin::GossipWitness {
-                    via_sender: Some("did:key:s1".into()),
-                },
+                origin: ProofOrigin::Local,
             },
         );
 
@@ -1558,11 +1568,13 @@ fn r2_4_import_double_spend_proof_upgrades_gossip_witness_to_imported() {
             &reporter,
             false,
         );
-        let outcome = w.import_proof_with_priority(up_proof, |_| false).unwrap();
+        let outcome = w
+            .import_proof_with_priority(up_proof, |_| false, &real_identity(&ACTORS.alice))
+            .unwrap();
         assert!(outcome.already_known);
         assert!(matches!(
             w.proof_store.proofs[&proof_id].origin,
-            ProofOrigin::Imported
+            ProofOrigin::Local
         ));
     });
 }

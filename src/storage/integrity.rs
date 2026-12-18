@@ -62,11 +62,32 @@ pub(crate) fn get_item_hash(storage: &FileStorage, name: &str) -> Result<String,
     Ok(crypto::get_hash(&bytes))
 }
 
+/// Returns `true` iff a regular top-level file in the profile directory is an encrypted
+/// wallet data file tracked by `StorageIntegrityRecord` (W8-#13d).
+///
+/// Matches `backup_ops::validate` (`.enc` allowlist), ignoring OS clutter such as `Thumbs.db`
+/// or `desktop.ini`, dotfiles, recognized temp files, `storage_integrity.json`, and `seal.enc`.
+pub(crate) fn is_integrity_tracked_root_file(name: &str) -> bool {
+    !name.starts_with('.')
+        && name != INTEGRITY_FILE_NAME
+        && name != crate::storage::file_storage::SEAL_FILE_NAME
+        && !crate::storage::wallet_transaction::is_recognized_temp_file(name)
+        && name.ends_with(".enc")
+}
+
+/// Returns `true` iff a regular file under `events/` is a tracked encrypted event log chunk
+/// (W8-#13d: excludes dotfiles and recognized temp files in addition to requiring `.json.enc`).
+pub(crate) fn is_integrity_tracked_event_file(name: &str) -> bool {
+    !name.starts_with('.')
+        && !crate::storage::wallet_transaction::is_recognized_temp_file(name)
+        && name.ends_with(".json.enc")
+}
+
 /// Collects hashes of all integrity-relevant items under the wallet directory.
 ///
 /// Mirrors `FileStorage::get_all_item_hashes`: scans the top-level directory
-/// (ignoring lock/integrity/seal/session-anchor/hidden files) and the
-/// `events/` subdirectory for `*.json.enc` chunks.
+/// for encrypted `*.enc` wallet files (ignoring lock/integrity/seal/hidden/temp/OS clutter)
+/// and the `events/` subdirectory for non-hidden `*.json.enc` chunks, failing closed on symlinks.
 pub(crate) fn get_all_item_hashes(
     storage: &FileStorage,
 ) -> Result<HashMap<String, String>, StorageError> {
@@ -87,23 +108,7 @@ pub(crate) fn get_all_item_hashes(
             )));
         }
 
-        // Ignore non-regular files (directories, etc.)
-        if !ft.is_file() {
-            continue;
-        }
-
-        // Ignore the integrity file itself (avoid circular reference)
-        if name_str == INTEGRITY_FILE_NAME {
-            continue;
-        }
-
-        // Ignore hidden files (e.g. .lock)
-        if name_str.starts_with('.') {
-            continue;
-        }
-
-        // Ignore seal files (these are already logically protected via the seal_hash in the IntegrityRecord)
-        if name_str == crate::storage::file_storage::SEAL_FILE_NAME {
+        if !ft.is_file() || !is_integrity_tracked_root_file(&name_str) {
             continue;
         }
 
@@ -134,7 +139,7 @@ pub(crate) fn get_all_item_hashes(
                         name_str
                     )));
                 }
-                if ft.is_file() && name_str.ends_with(".json.enc") {
+                if ft.is_file() && is_integrity_tracked_event_file(&name_str) {
                     let relative_path = format!(
                         "{}/{}",
                         crate::storage::file_storage::EVENTS_DIR_NAME,

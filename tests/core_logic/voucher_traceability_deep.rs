@@ -103,7 +103,7 @@ mod tests {
             "40",
             "Bob",
         );
-        let bob_vouchers = bob_wallet.list_vouchers(Some(&bob.identity), None, None, None);
+        let bob_vouchers = bob_wallet.list_vouchers(&bob.identity, None, None, None);
         let bob_new_local_id = bob_vouchers
             .iter()
             .find(|v| v.current_amount == "60")
@@ -137,7 +137,7 @@ mod tests {
             "20",
             "Bob",
         );
-        let bob_vouchers = bob_wallet.list_vouchers(Some(&bob.identity), None, None, None);
+        let bob_vouchers = bob_wallet.list_vouchers(&bob.identity, None, None, None);
         let bob_final_local_id = bob_vouchers
             .iter()
             .find(|v| {

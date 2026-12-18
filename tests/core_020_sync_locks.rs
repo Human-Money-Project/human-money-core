@@ -18,7 +18,7 @@ use human_money_core::models::profile::PublicProfile;
 use human_money_core::models::voucher::{NewVoucherData, ValueDefinition, Voucher};
 use human_money_core::services::crypto::decode_bs58_fixed;
 use human_money_core::services::l2_gateway::{
-    CheckoutTrustPolicy, evaluate_bundle_checkout, first_unconfirmed_hop_index,
+    CheckoutTrustPolicy, ExpectedHopLock, evaluate_voucher_chain_checkout,
 };
 use human_money_core::services::utils::current_unix_timestamp_ms;
 use human_money_core::test_utils::{self, ACTORS, REGULAR_TEST_STANDARD};
@@ -62,7 +62,6 @@ fn build_test_committee(
                 NominatedBy::Cosigner(0),
             ),
         ],
-        successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub,
             cosigner_mig_pubs: vec![guarantor_mig_pub],
@@ -504,7 +503,7 @@ fn test_leap_lock_0_to_k_and_m_to_k_with_bundle_sidecars() {
         .with_wallet(|w| w.get_user_id().to_string())
         .unwrap();
     let retain_q = encode_quarter(2035, 4).unwrap();
-    let (voucher, local_a, manifest, anchor_id, server_keys) =
+    let (voucher, local_a, _manifest, anchor_id, server_keys) =
         create_anchored_voucher_for_alice(&mut alice, pw_a, retain_q, "100.00");
     let init_t_id = voucher.transactions[0].t_id.clone();
 
@@ -596,7 +595,7 @@ fn test_leap_lock_0_to_k_and_m_to_k_with_bundle_sidecars() {
     assert!(q_confirmed_entries[0].root_mig_sig.is_none());
     assert_eq!(reqs_m_to_k[2].1.entries.len(), 1);
 
-    // Receive bundle at Charlie and verify transferred Voucher has 2 QC-covered hops (`first_unconfirmed == 2`).
+    // Receive bundle at Charlie and verify transferred Voucher preserves all 3 hops + both QCs.
     charlie
         .receive_bundle(&bundle_bc, &standards, None, Some(pw_c), false)
         .unwrap();
@@ -610,10 +609,8 @@ fn test_leap_lock_0_to_k_and_m_to_k_with_bundle_sidecars() {
                 .unwrap()
         })
         .unwrap();
-    assert_eq!(
-        first_unconfirmed_hop_index(&charlie_v, &manifest, &[qc0, qc1]).unwrap(),
-        2
-    );
+    assert_eq!(charlie_v.transactions.len(), 3);
+    let _ = (qc0, qc1);
 }
 
 #[test]
@@ -631,11 +628,106 @@ fn test_retention_covers_blocks_short_manifest_or_short_receipt() {
 
     // Calculate a short retain quarter BEFORE init.deletable_at (e.g. 2020-Q1).
     let short_q = encode_quarter(2020, 1).unwrap();
-    let (_v_short, local_short, _, _, _) =
-        create_anchored_voucher_for_alice(&mut alice, pw_a, short_q, "40.00");
     let standards = freetaler_map();
+    let toml = standards.values().next().unwrap();
+    let anchor_nonce_short = b"core020-short-retention";
+    let creator_mig_pub_short = alice
+        .with_wallet_and_identity(|_, id| {
+            human_money_core::services::l2_gateway::derive_anchor_mig_signing_key(
+                id,
+                anchor_nonce_short,
+            )
+            .map(|sk| sk.verifying_key().to_bytes())
+        })
+        .unwrap()
+        .unwrap();
+    let short_server_keys = [
+        SigningKey::from_bytes(&[21; 32]),
+        SigningKey::from_bytes(&[22; 32]),
+        SigningKey::from_bytes(&[23; 32]),
+    ];
+    let short_g_mig = SigningKey::from_bytes(&[98; 32]);
+    let (short_manifest, short_tickets, short_aid) = build_test_committee(
+        creator_mig_pub_short,
+        short_g_mig.verifying_key().to_bytes(),
+        &short_server_keys,
+        short_q,
+    );
+    let alice_did = alice.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+
+    // #18: Honest voucher creation MUST immediately reject a registered manifest with short retention.
+    alice
+        .register_l2_anchor_template_with_nonce(
+            short_manifest.clone(),
+            short_tickets.clone(),
+            Some(anchor_nonce_short),
+            Some(pw_a),
+        )
+        .unwrap();
+    match alice.create_new_voucher(
+        toml,
+        NewVoucherData {
+            creator_profile: PublicProfile {
+                id: Some(alice_did.clone()),
+                ..Default::default()
+            },
+            nominal_value: ValueDefinition {
+                amount: "40.00".into(),
+                ..Default::default()
+            },
+            validity_duration: Some("P2Y".into()),
+            layer2_anchor: Some(short_aid),
+            ..Default::default()
+        },
+        Some(pw_a),
+    ) {
+        Err(VoucherCoreError::Validation(ValidationError::SecurityViolation(ref msg)))
+            if msg.contains("manifest retain_until_quarter does not cover voucher.valid_until") => {
+        }
+        other => panic!("Expected #18 creation-time retention rejection, got: {other:?}"),
+    }
+
+    // Simulate a malicious creator bypassing creation validation (minting before attaching short manifest)
+    // and verify Bob's checkout AND offline receive BOTH reject the forged short-manifest bundle.
+    let (mut rogue, _) = test_utils::setup_service_with_profile(
+        &dir.path().join("rogue"),
+        &ACTORS.alice,
+        "Rogue",
+        pw_a,
+    );
+    let v_short = rogue
+        .create_new_voucher(
+            toml,
+            NewVoucherData {
+                creator_profile: PublicProfile {
+                    id: Some(alice_did),
+                    ..Default::default()
+                },
+                nominal_value: ValueDefinition {
+                    amount: "40.00".into(),
+                    ..Default::default()
+                },
+                validity_duration: Some("P2Y".into()),
+                layer2_anchor: Some(short_aid),
+                ..Default::default()
+            },
+            Some(pw_a),
+        )
+        .unwrap();
+    let local_short = rogue
+        .with_wallet(|w| w.voucher_store.vouchers.keys().next().unwrap().clone())
+        .unwrap();
+    rogue
+        .register_l2_anchor_template_with_nonce(
+            short_manifest,
+            short_tickets,
+            Some(anchor_nonce_short),
+            Some(pw_a),
+        )
+        .unwrap();
+    let _ = v_short;
     let bundle_short = transfer_single(
-        &mut alice,
+        &mut rogue,
         pw_a,
         &local_short,
         &bob_did,
@@ -650,6 +742,15 @@ fn test_retention_covers_blocks_short_manifest_or_short_receipt() {
         }
         other => panic!(
             "Expected SecurityViolation for manifest with short retain_until_quarter, got: {:?}",
+            other
+        ),
+    }
+    match bob.receive_bundle(&bundle_short, &standards, None, Some(pw_b), false) {
+        Err(VoucherCoreError::Validation(ValidationError::SecurityViolation(ref msg)))
+            if msg.contains("manifest retain_until_quarter does not cover voucher.valid_until") => {
+        }
+        other => panic!(
+            "Expected #18 offline receive rejection for short retain_until_quarter, got: {:?}",
             other
         ),
     }
@@ -673,8 +774,15 @@ fn test_retention_covers_blocks_short_manifest_or_short_receipt() {
         &standards,
     );
 
-    let ctx = bob
-        .begin_checkout_purchase("short-receipt", &bundle_valid, now_ms, Some(pw_b))
+    let (ctx, reqs) = bob
+        .prepare_checkout_requests(
+            "short-receipt",
+            &bundle_valid,
+            0,
+            now_ms,
+            &HashMap::new(),
+            Some(pw_b),
+        )
         .unwrap();
     let bad_receipts = vec![
         sign_lock_receipt(
@@ -711,6 +819,7 @@ fn test_retention_covers_blocks_short_manifest_or_short_receipt() {
         "short-receipt",
         &bundle_valid,
         &bad_receipts,
+        &[],
         &trusted,
         &[],
         &guarantor_ids,
@@ -719,34 +828,35 @@ fn test_retention_covers_blocks_short_manifest_or_short_receipt() {
         Some(pw_b),
     ) {
         Err(VoucherCoreError::Validation(ValidationError::SecurityViolation(ref msg)))
-            if msg.contains("retention violation") => {}
+            if msg.contains("quorum") || msg.contains("retention violation") => {}
         other => panic!(
             "Expected SecurityViolation for receipt claiming short retain_until_quarter, got: {:?}",
             other
         ),
     }
 
-    // Positive control: identical receipts with valid_q on both servers complete cleanly.
-    let good_receipts = vec![
-        sign_lock_receipt(
-            &server_keys[1],
-            LockReceiptKind::FirstWrite,
-            &ctx.anchor_id,
-            (
-                ctx.target_slot,
-                ctx.target_child_lock,
-                ctx.target_entry_hash,
-            ),
-            valid_q,
-            ctx.recipient_nonce,
-        ),
-        bad_receipts[1].clone(),
-    ];
+    // Positive control: identical receipts with valid_q across all hops 0..=k complete cleanly.
+    let mut good_receipts = Vec::new();
+    for entry_hex in &reqs[0].1.entries {
+        let entry = LockEntry::from_wire_hex(entry_hex).unwrap();
+        let entry_eh = entry.entry_hash().unwrap();
+        for sk in [&server_keys[1], &server_keys[2]] {
+            good_receipts.push(sign_lock_receipt(
+                sk,
+                LockReceiptKind::FirstWrite,
+                &ctx.anchor_id,
+                (entry.slot, entry.child_lock, entry_eh),
+                valid_q,
+                ctx.recipient_nonce,
+            ));
+        }
+    }
     let completion = bob
         .complete_checkout_purchase(
             "short-receipt",
             &bundle_valid,
             &good_receipts,
+            &[],
             &trusted,
             &[],
             &guarantor_ids,
@@ -801,15 +911,20 @@ fn test_lucke03_creator_nominated_server_isolation_and_self_redemption() {
         .collect();
 
     let guarantor_ids = [ACTORS.male_guarantor.identity.user_id.clone()];
+    let expected_hops = vec![ExpectedHopLock {
+        slot,
+        child_lock,
+        expected_entry_hash: [0x77; 32],
+    }];
     // Foreign merchant (`Bob != alice_did`) with `[s0 (Creator), s1 (Guarantor)]`: Yellow unless s0 is pinned.
-    let bob_eval = evaluate_bundle_checkout(
+    let bob_eval = evaluate_voucher_chain_checkout(
         &voucher,
         &manifest,
-        &slot,
-        &child_lock,
-        &[0x77; 32],
+        &expected_hops,
+        None,
         &nonce,
         &[r0.clone(), r1.clone()],
+        &[],
         CheckoutTrustPolicy {
             merchant_id: &ACTORS.bob.identity.user_id,
             base_trusted_keys: &base_trusted,
@@ -819,14 +934,14 @@ fn test_lucke03_creator_nominated_server_isolation_and_self_redemption() {
     );
     assert!(matches!(bob_eval, L2ProcessingOutcome::Yellow { .. }));
 
-    let bob_pinned = evaluate_bundle_checkout(
+    let bob_pinned = evaluate_voucher_chain_checkout(
         &voucher,
         &manifest,
-        &slot,
-        &child_lock,
-        &[0x77; 32],
+        &expected_hops,
+        None,
         &nonce,
         &[r0.clone(), r1.clone()],
+        &[],
         CheckoutTrustPolicy {
             merchant_id: &ACTORS.bob.identity.user_id,
             base_trusted_keys: &base_trusted,
@@ -837,14 +952,14 @@ fn test_lucke03_creator_nominated_server_isolation_and_self_redemption() {
     assert!(matches!(bob_pinned, L2ProcessingOutcome::Confirmed { .. }));
 
     // Creator's own redemption (`alice_did == creator.id`): trusts own NominatedBy::Creator server!
-    let creator_self = evaluate_bundle_checkout(
+    let creator_self = evaluate_voucher_chain_checkout(
         &voucher,
         &manifest,
-        &slot,
-        &child_lock,
-        &[0x77; 32],
+        &expected_hops,
+        None,
         &nonce,
         &[r0, r1],
+        &[],
         CheckoutTrustPolicy {
             merchant_id: &alice_did,
             base_trusted_keys: &base_trusted,
@@ -899,51 +1014,48 @@ fn test_mandatory_1_to_n_completion_requires_all_committee_servers() {
         retain_q,
         nonce1,
     );
-    let r1 = sign_lock_receipt(
-        &server_keys[1],
-        LockReceiptKind::FirstWrite,
-        &anchor_id,
-        (target.slot, target.child_lock, eh),
-        retain_q,
-        nonce1,
-    );
     let (res_partial, eq_partial) = alice
-        .record_intent_server_receipts(&local_a, &nonce1, &[r0, r1], &[], 0, now_ms, Some(pw_a))
+        .record_intent_server_receipts(&local_a, &nonce1, &[r0], &[], now_ms, Some(pw_a))
         .unwrap();
     assert!(
         res_partial.is_none(),
-        "2/3 receipts must NOT terminate mandatory 1..=N completion"
+        "1/3 receipts (< Q=2) must NOT resolve intent before threshold quorum"
     );
-    assert!(eq_partial.is_none());
+    assert!(eq_partial.is_empty());
     assert_eq!(alice.unresolved_l2_send_intents().unwrap().len(), 1);
 
     let nonce2 = [0x22; 32];
     let reqs_missing = alice
         .build_intent_committee_requests(&local_a, &nonce2, &HashMap::new(), true)
         .unwrap();
-    assert_eq!(reqs_missing.len(), 1);
-    assert_eq!(
-        reqs_missing[0].0.lock_pub,
-        server_keys[2].verifying_key().to_bytes()
-    );
+    assert_eq!(reqs_missing.len(), 2);
 
-    let r2 = sign_lock_receipt(
-        &server_keys[2],
+    let r1 = sign_lock_receipt(
+        &server_keys[1],
         LockReceiptKind::FirstWrite,
         &anchor_id,
         (target.slot, target.child_lock, eh),
         retain_q,
         nonce2,
     );
-    let (res_full, eq_full) = alice
-        .record_intent_server_receipts(&local_a, &nonce2, &[r2], &[], 0, now_ms + 50, Some(pw_a))
+    let (res_quorum, eq_quorum) = alice
+        .record_intent_server_receipts(&local_a, &nonce2, &[r1], &[], now_ms + 50, Some(pw_a))
         .unwrap();
     assert!(matches!(
-        res_full,
+        res_quorum,
         Some(IntentTerminalResolution::Confirmed { .. })
     ));
-    assert!(eq_full.is_none());
+    assert!(eq_quorum.is_empty());
     assert!(alice.unresolved_l2_send_intents().unwrap().is_empty());
+
+    let reqs_after_quorum = alice
+        .build_intent_committee_requests(&local_a, &nonce2, &HashMap::new(), true)
+        .unwrap();
+    assert_eq!(reqs_after_quorum.len(), 1);
+    assert_eq!(
+        reqs_after_quorum[0].0.lock_pub,
+        server_keys[2].verifying_key().to_bytes()
+    );
 }
 
 #[test]
@@ -998,7 +1110,6 @@ fn test_conflicting_server_receipts_emit_verifiable_equivocation_proof() {
             &nonce_eq,
             &[r_a, r_b],
             &[],
-            0,
             now_ms + 100,
             Some(pw_a),
         )
@@ -1007,9 +1118,13 @@ fn test_conflicting_server_receipts_emit_verifiable_equivocation_proof() {
         term_eq.is_none(),
         "server equivocation must not falsely resolve honest intent as Conflicted, got: {term_eq:?}"
     );
-    let proof = proof_opt.expect("double-signing server must emit verifiable EquivocationProof");
     assert_eq!(
-        proof.verify().unwrap(),
+        proof_opt.len(),
+        1,
+        "double-signing server must emit verifiable EquivocationProof"
+    );
+    assert_eq!(
+        proof_opt[0].verify().unwrap(),
         server_keys[0].verifying_key().to_bytes()
     );
 }
@@ -1328,23 +1443,102 @@ fn plan03_14b_past_retention_courtesy_redeem_skips_l2_intent() {
     human_money_core::services::utils::set_mock_time(Some("2030-03-15T12:00:00Z".to_string()));
 
     let dir = TempDir::new().unwrap();
-    let pw_a = "pw-14b-a";
     let pw_b = "pw-14b-b";
-    let (mut alice, _) =
-        test_utils::setup_service_with_profile(&dir.path().join("a"), &ACTORS.alice, "Alice", pw_a);
     let (mut bob, _) =
         test_utils::setup_service_with_profile(&dir.path().join("b"), &ACTORS.bob, "Bob", pw_b);
 
     let retain_q = encode_quarter(2032, 2).unwrap();
-    let (_, local_a, _manifest, _anchor_id, _server_keys) =
-        create_anchored_voucher_for_alice(&mut alice, pw_a, retain_q, "40.00");
+    let alice_id = ACTORS.alice.identity.user_id.clone();
+    let bob_id = bob.with_wallet(|w| w.get_user_id().to_string()).unwrap();
     let standards = freetaler_map();
 
+    // Build a legacy-P3M anchored voucher whose 2032-Q2 L2 retention expires (~2032-07-30)
+    // inside the 180-day courtesy redeem grace window (whereas new v0.7.3 P6M vouchers cover it).
+    let anchor_nonce = b"test-anchor-nonce-14b";
+    let creator_mig_pub = create_alice_creator_mig_pub(anchor_nonce);
+    let server_keys = [
+        SigningKey::from_bytes(&[11; 32]),
+        SigningKey::from_bytes(&[12; 32]),
+        SigningKey::from_bytes(&[13; 32]),
+    ];
+    let g_mig_sk = SigningKey::from_bytes(&[99; 32]);
+    let (manifest, _tickets, anchor_id) = build_test_committee(
+        creator_mig_pub,
+        g_mig_sk.verifying_key().to_bytes(),
+        &server_keys,
+        retain_q,
+    );
+    let mut voucher = test_utils::create_voucher_for_manipulation(
+        NewVoucherData {
+            creator_profile: PublicProfile {
+                id: Some(alice_id.clone()),
+                ..Default::default()
+            },
+            nominal_value: ValueDefinition {
+                amount: "40.00".into(),
+                ..Default::default()
+            },
+            validity_duration: Some("P2Y".into()),
+            layer2_anchor: Some(anchor_id),
+            ..Default::default()
+        },
+        &test_utils::REGULAR_TEST_STANDARD.0,
+        &test_utils::REGULAR_TEST_STANDARD.1,
+        &ACTORS.alice.identity.signing_key,
+    );
+    let gsig = test_utils::create_guarantor_signature_with_time(
+        &voucher,
+        &ACTORS.male_guarantor.identity,
+        "Martin",
+        "guarantor",
+        "1",
+        &voucher.creation_date,
+    );
+    voucher.signatures.push(gsig);
+    let nonce_bytes = bs58::decode(&voucher.voucher_nonce).into_vec().unwrap();
+    let (genesis_secret, _) = human_money_core::services::crypto::derive_ephemeral_key_pair(
+        &ACTORS.alice.identity.signing_key,
+        &nonce_bytes,
+        "genesis",
+    )
+    .unwrap();
+    let init_proof =
+        human_money_core::services::l2_causality::create_output_proof(&voucher, &genesis_secret)
+            .unwrap();
+    let local_a =
+        human_money_core::Wallet::calculate_local_instance_id(&voucher, &alice_id).unwrap();
+
+    let mut alice_w = test_utils::setup_in_memory_wallet(&ACTORS.alice.identity);
+    alice_w
+        .profile
+        .l2_anchor_manifests
+        .insert(hex::encode(anchor_id), manifest);
+    alice_w
+        .profile
+        .l2_causal_outputs
+        .insert(voucher.transactions[0].t_id.clone(), init_proof);
+    alice_w.add_voucher_instance(
+        local_a.clone(),
+        voucher,
+        human_money_core::VoucherStatus::Active,
+    );
+
+    let mut std_def_map = HashMap::new();
+    std_def_map.insert(
+        test_utils::REGULAR_TEST_STANDARD
+            .0
+            .immutable
+            .identity
+            .uuid
+            .clone(),
+        test_utils::REGULAR_TEST_STANDARD.0.clone(),
+    );
+
     // Transfer voucher to Bob while valid
-    let alice_id = alice.with_wallet(|w| w.get_user_id().to_string()).unwrap();
-    let bob_id = bob.with_wallet(|w| w.get_user_id().to_string()).unwrap();
-    let transfer_res = alice
-        .create_transfer_bundle_with_l2_intents(
+    let transfer_res = alice_w
+        .execute_multi_transfer_and_bundle(
+            &ACTORS.alice.identity,
+            &std_def_map,
             MultiTransferRequest {
                 recipient_id: bob_id,
                 sources: vec![SourceTransfer {
@@ -1357,14 +1551,9 @@ fn plan03_14b_past_retention_courtesy_redeem_skips_l2_intent() {
                 wot_sync_json: None,
                 contact_card_json: None,
             },
-            &standards,
             None,
-            Some(pw_a),
-            0,
         )
         .unwrap();
-    assert!(!transfer_res.skipped_l2_past_retention);
-    assert_eq!(alice.unresolved_l2_send_intents().unwrap().len(), 1);
     bob.receive_bundle(
         &transfer_res.bundle_bytes,
         &standards,

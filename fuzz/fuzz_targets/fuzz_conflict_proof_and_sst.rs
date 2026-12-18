@@ -21,7 +21,7 @@ fuzz_target!(|data: &[u8]| {
 
         // Invariant: importing into wallet must handle all invariants without panicking
         let mut wallet = common::base_alice_wallet().clone();
-        let _ = wallet.import_proof(proof);
+        let _ = wallet.import_proof(proof, common::alice());
     }
 
     // 2. Fuzz deserialization and verification of TransactionFingerprint (gossip ingress + Sigma proof)

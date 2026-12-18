@@ -51,7 +51,6 @@ fn make_manifest(seed_base: u8, url_tag: &str) -> (AnchorManifest, [u8; 32], Str
                 NominatedBy::Cosigner(0),
             ),
         ],
-        successors: vec![],
         authority: AnchorAuthority {
             creator_mig_pub,
             cosigner_mig_pubs: vec![guar_mig_sk.verifying_key().to_bytes()],
@@ -382,7 +381,7 @@ fn s06_f10_fail_closed_on_tampering_and_manifest_mismatch() {
     assert!(
         matches!(
             err_mismatch_open,
-            Err(Error::Validation(ValidationError::InvalidTransaction(ref msg)))
+            Err(Error::Validation(ValidationError::SecurityViolation(ref msg)))
                 if msg.contains("verify_anchor_id")
         ),
         "Mismatched anchor_manifest for a different anchor_id must fail closed, got: {err_mismatch_open:?}"
@@ -405,8 +404,8 @@ fn s06_f10_fail_closed_on_tampering_and_manifest_mismatch() {
     assert!(
         matches!(
             err_mismatch_create,
-            Err(Error::Validation(ValidationError::InvalidTransaction(ref msg)))
-                if msg.contains("verify_anchor_id")
+            Err(Error::Validation(ValidationError::SecurityViolation(ref msg)))
+                if msg.contains("rev1_anchor_id mismatches expected anchor_id")
         ),
         "Corrupted local manifest failing verify_anchor_id must fail closed on create, got: {err_mismatch_create:?}"
     );
