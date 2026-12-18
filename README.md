@@ -1,6 +1,12 @@
+<div align="center">
+
+<img src="https://raw.githubusercontent.com/Human-Money-Project/.github/main/profile/assets/logo-256.png" alt="Human Money (HuMoCo) Logo" width="84" />
+
 # Human Money Core (`human_money_core`)
 
 **Version:** `0.8.0` · **WASM Bindings:** `0.6.0` · **Rust Edition:** `2024` · **License:** Apache-2.0
+
+</div>
 
 **Human Money Core** is the sovereign Layer-1 Rust engine powering the [Human Money (HuMoCo)](https://github.com/Human-Money-Project) ecosystem. It lets any desktop, mobile, CLI, or web client create, sign, verify, split, and settle human-backed value promises **100% offline** — putting real people and verifiable promises ahead of central servers or blockchains (*"Trust people, verify math"*).
 
