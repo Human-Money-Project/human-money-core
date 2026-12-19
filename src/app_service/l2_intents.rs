@@ -1082,7 +1082,7 @@ mod tests {
                         amount: "100.00".into(),
                         ..Default::default()
                     },
-                    validity_duration: Some("P2Y".into()),
+                    validity_duration: Some("P3M".into()),
                     layer2_anchor: Some(anchor_id),
                     non_redeemable_test_voucher: true,
                     ..Default::default()
@@ -1314,7 +1314,7 @@ mod tests {
                     amount: "50.00".into(),
                     ..Default::default()
                 },
-                validity_duration: Some("P2Y".into()),
+                validity_duration: Some("P3M".into()),
                 layer2_anchor: None,
                 non_redeemable_test_voucher: true,
                 ..Default::default()

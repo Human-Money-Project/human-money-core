@@ -79,8 +79,9 @@ pub use models::storage_integrity::{
     IntegrityPayload, IntegrityReport, LocalIntegrityRecord, StorageIntegrityRecord,
 };
 pub use models::voucher::{
-    Address, Collateral, DEFAULT_L2_HISTORY_RETENTION, NewVoucherData, Transaction,
-    TransactionSecrets, ValueDefinition, Voucher, VoucherSignature, VoucherStandard,
+    Address, Collateral, DEFAULT_L2_HISTORY_RETENTION, DEFAULT_TEST_L2_HISTORY_RETENTION,
+    NewVoucherData, Transaction, TransactionSecrets, ValueDefinition, Voucher, VoucherSignature,
+    VoucherStandard,
 };
 pub use models::voucher_standard_definition::{
     BUILTIN_FREETALER_V1_TOML, BUILTIN_MINUTO_V1_TOML, LocalizedStandardText,

@@ -20,6 +20,9 @@ pub use crate::wallet::instance::VoucherInstance;
 /// Default L2 history retention duration appended after `valid_until` when setting `init.deletable_at`.
 pub const DEFAULT_L2_HISTORY_RETENTION: &str = "P6M";
 
+/// Default L2 history retention duration appended after `valid_until` for non-redeemable test vouchers.
+pub const DEFAULT_TEST_L2_HISTORY_RETENTION: &str = "P7D";
+
 /// Current canonical schema version for `Voucher` documents.
 pub const CURRENT_VOUCHER_SCHEMA_VERSION: u32 = 1;
 
@@ -740,7 +743,11 @@ impl Voucher {
             deletable_at: Some(
                 crate::services::utils::add_iso8601_duration(
                     final_valid_until_dt,
-                    DEFAULT_L2_HISTORY_RETENTION,
+                    if data.non_redeemable_test_voucher {
+                        DEFAULT_TEST_L2_HISTORY_RETENTION
+                    } else {
+                        DEFAULT_L2_HISTORY_RETENTION
+                    },
                 )?
                 .to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
             ),
@@ -2092,6 +2099,49 @@ mod tests {
             .expect("deletable_at must be RFC3339")
             .with_timezone(&chrono::Utc);
         assert_eq!(actual_dt, expected_deletable);
+    }
+
+    #[test]
+    fn test_default_test_l2_history_retention_sets_deletable_at_valid_until_plus_p7d() {
+        let alice = &ACTORS.alice.identity;
+        let (standard, standard_hash) = &*crate::test_utils::FREETALER_STANDARD;
+        let data = NewVoucherData {
+            validity_duration: Some("P3M".to_string()),
+            non_redeemable_test_voucher: true,
+            nominal_value: ValueDefinition {
+                unit: standard.immutable.blueprint.unit.clone(),
+                amount: "10.00".to_string(),
+                ..Default::default()
+            },
+            creator_profile: PublicProfile {
+                id: Some(alice.user_id.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let voucher = Voucher::create(alice, standard, standard_hash, data)
+            .expect("test voucher creation must succeed");
+        let valid_until_dt = chrono::DateTime::parse_from_rfc3339(&voucher.valid_until)
+            .expect("valid_until must be RFC3339")
+            .with_timezone(&chrono::Utc);
+        let expected_deletable = crate::services::utils::add_iso8601_duration(
+            valid_until_dt,
+            crate::DEFAULT_TEST_L2_HISTORY_RETENTION,
+        )
+        .expect("P7D duration addition must succeed");
+        let actual_deletable = voucher.transactions[0]
+            .deletable_at
+            .as_deref()
+            .expect("init.deletable_at must be set");
+        let actual_dt = chrono::DateTime::parse_from_rfc3339(actual_deletable)
+            .expect("deletable_at must be RFC3339")
+            .with_timezone(&chrono::Utc);
+        assert_eq!(actual_dt, expected_deletable);
+        assert_eq!(
+            actual_dt - valid_until_dt,
+            chrono::Duration::days(7),
+            "test voucher deletable_at must be exactly valid_until + 7 days"
+        );
     }
 
     #[test]

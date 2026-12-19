@@ -1,6 +1,6 @@
 ---
 project: human-money-core
-version: "0.8.3"
+version: "0.8.4"
 phase: "active-development"
 health: "green"
 last_updated: "2026-12-19"

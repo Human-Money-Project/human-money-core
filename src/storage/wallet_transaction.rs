@@ -1215,7 +1215,7 @@ mod tests {
                 ..Default::default()
             },
             non_redeemable_test_voucher: true,
-            validity_duration: Some("P1Y".to_owned()),
+            validity_duration: Some("P3M".to_owned()),
             ..Default::default()
         };
         service
@@ -1414,7 +1414,7 @@ mod tests {
                 ..Default::default()
             },
             non_redeemable_test_voucher: true,
-            validity_duration: Some("P1Y".to_owned()),
+            validity_duration: Some("P3M".to_owned()),
             ..Default::default()
         };
 

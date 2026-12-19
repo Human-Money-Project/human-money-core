@@ -75,7 +75,7 @@ mod tests {
                 amount: "100.00".to_string(),
                 ..Default::default()
             },
-            validity_duration: Some("P1Y".to_string()),
+            validity_duration: Some("P3M".to_string()),
             non_redeemable_test_voucher: true,
             ..Default::default()
         };
@@ -348,7 +348,7 @@ mod tests {
                 amount: "100.00".to_string(),
                 ..Default::default()
             },
-            validity_duration: Some("P1Y".to_string()),
+            validity_duration: Some("P3M".to_string()),
             non_redeemable_test_voucher: true,
             ..Default::default()
         };

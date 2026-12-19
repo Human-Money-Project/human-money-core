@@ -1241,7 +1241,7 @@ mod tests {
 
         let alice = &ACTORS.alice.identity;
         let base_data = || NewVoucherData {
-            validity_duration: Some("P1Y".to_string()),
+            validity_duration: Some("P3M".to_string()),
             non_redeemable_test_voucher: true,
             nominal_value: ValueDefinition {
                 unit: standard.immutable.blueprint.unit.clone(),

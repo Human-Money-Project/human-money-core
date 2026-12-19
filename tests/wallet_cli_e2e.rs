@@ -655,7 +655,7 @@ fn test_cli_scenario_runner_playbook() {
                 "profile": "PlaybookAlice",
                 "standard": "freetaler",
                 "amount": "100.00",
-                "validity": "P1Y",
+                "validity": "P3M",
                 "test_voucher": true,
                 "save_ref": "voucher_alice"
             },
@@ -735,7 +735,7 @@ fn test_cli_freetaler_requires_test_voucher_flag() {
         "--amount",
         "10.00",
         "--validity",
-        "P1Y",
+        "P3M",
     ]);
     let causes = err["causes"].as_array().expect("error causes array");
     assert!(
@@ -756,7 +756,7 @@ fn test_cli_freetaler_requires_test_voucher_flag() {
         "--amount",
         "10.00",
         "--validity",
-        "P1Y",
+        "P3M",
         "--test-voucher",
     ]);
     assert_eq!(ok_data["status"], "Active");
@@ -781,7 +781,7 @@ fn test_cli_tx_send_uses_v8_selection_prioritizing_boomerang_over_larger_neutral
         "--amount",
         "80.00",
         "--validity",
-        "P1Y",
+        "P3M",
         "--test-voucher",
     ]);
     let c_id = c80["local_instance_id"].as_str().unwrap().to_string();
@@ -799,7 +799,7 @@ fn test_cli_tx_send_uses_v8_selection_prioritizing_boomerang_over_larger_neutral
         "--amount",
         "50.00",
         "--validity",
-        "P1Y",
+        "P3M",
         "--test-voucher",
     ]);
     let ba_bundle = tmp.path().join("ba.humoco");

@@ -42,6 +42,10 @@ lazy_static! {
             s.immutable.identity.uuid = "REGULAR-TEST-V1".to_string();
             s.immutable.identity.name = "RegularTaler".to_string();
             s.immutable.features.test_only = false;
+            s.immutable.issuance.validity_duration_range =
+                vec!["P1Y".to_string(), "P10Y".to_string()];
+            s.immutable.issuance.issuance_minimum_validity_duration = "P1M".to_string();
+            s.mutable.app_config.default_validity_duration = Some("P1Y".to_string());
         })
     };
 

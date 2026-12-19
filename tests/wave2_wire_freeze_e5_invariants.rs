@@ -133,7 +133,7 @@ fn mint_test_voucher_proof_pair(
                     id: Some(minter_id.clone()),
                     ..Default::default()
                 },
-                validity_duration: Some("P3Y".into()),
+                validity_duration: Some("P3M".into()),
                 non_redeemable_test_voucher: true,
                 ..Default::default()
             },

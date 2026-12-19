@@ -1730,7 +1730,7 @@ mod block_3c2_tests {
                     amount: "50.00".into(),
                     ..Default::default()
                 },
-                validity_duration: Some("P2Y".into()),
+                validity_duration: Some("P3M".into()),
                 non_redeemable_test_voucher: true,
                 layer2_anchor: Some(aid),
                 ..Default::default()
@@ -1937,7 +1937,7 @@ mod block_3c2_tests {
                     amount: "50.00".into(),
                     ..Default::default()
                 },
-                validity_duration: Some("P2Y".into()),
+                validity_duration: Some("P3M".into()),
                 non_redeemable_test_voucher: true,
                 layer2_anchor: Some(aid),
                 ..Default::default()
@@ -2076,7 +2076,7 @@ mod block_3c2_tests {
                     amount: "50.00".into(),
                     ..Default::default()
                 },
-                validity_duration: Some("P2Y".into()),
+                validity_duration: Some("P3M".into()),
                 non_redeemable_test_voucher: true,
                 layer2_anchor: Some(short_aid),
                 ..Default::default()
