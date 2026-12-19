@@ -607,6 +607,86 @@ impl AppService {
         }
     }
 
+    /// Returns `true` when the active wallet's current epoch originated from a seed-only
+    /// recovery (`epoch > 0`, earliest verified seal has `tx_nonce == 0 && prev_seal_hash == get_hash("")`).
+    pub fn is_current_epoch_seed_recovery(&self, password: Option<&str>) -> Result<bool, Error> {
+        match &self.state {
+            AppState::Unlocked {
+                storage,
+                identity,
+                session_cache,
+                base_access_mode,
+                ..
+            } => {
+                let auth = match Self::resolve_auth_method_for_state(
+                    password,
+                    session_cache,
+                    *base_access_mode,
+                    storage,
+                ) {
+                    Ok(a) => a,
+                    Err(Error::SessionNotActive(_)) => AuthMethod::RecoveryIdentity(identity),
+                    Err(e) => return Err(e),
+                };
+                let record = storage
+                    .load_seal(&auth)?
+                    .ok_or(Error::App(crate::error::AppError::MissingLocalSeal))?;
+                Ok(record.is_current_epoch_seed_recovery())
+            }
+            AppState::Locked => Err(Error::WalletLocked),
+        }
+    }
+
+    /// Verifies a remote `WalletSeal` and runs the unified 4-way classification against the
+    /// local seal record and `remote_chain` (single source of truth for backup/seal callers).
+    pub fn classify_remote_seal_chain(
+        &self,
+        remote_seal: &crate::models::seal::WalletSeal,
+        remote_chain: &[crate::models::seal::WalletSeal],
+        password: Option<&str>,
+    ) -> Result<crate::models::seal::RemoteSealClassification, Error> {
+        match &self.state {
+            AppState::Unlocked {
+                storage,
+                identity,
+                session_cache,
+                base_access_mode,
+                ..
+            } => {
+                match remote_seal.verify_integrity(
+                    &identity.user_id,
+                    &identity.user_id,
+                    &remote_seal.payload.instance_id,
+                ) {
+                    Ok(crate::models::seal::SealValidationResult::Valid) => {}
+                    Ok(other) => {
+                        return Err(Error::App(
+                            crate::error::AppError::RemoteSealIntegrityFailed {
+                                details: format!("{other:?}"),
+                            },
+                        ));
+                    }
+                    Err(e) => return Err(e),
+                }
+                let auth = match Self::resolve_auth_method_for_state(
+                    password,
+                    session_cache,
+                    *base_access_mode,
+                    storage,
+                ) {
+                    Ok(a) => a,
+                    Err(Error::SessionNotActive(_)) => AuthMethod::RecoveryIdentity(identity),
+                    Err(e) => return Err(e),
+                };
+                let record = storage
+                    .load_seal(&auth)?
+                    .ok_or(Error::App(crate::error::AppError::MissingLocalSeal))?;
+                Ok(record.classify_remote(remote_seal, remote_chain))
+            }
+            AppState::Locked => Err(Error::WalletLocked),
+        }
+    }
+
     /// Persists an explicit lock reason into the local seal record on disk (monotonic escalation,
     /// W8-#13a: hard locks can never be downgraded to `ForkDetected`).
     /// Also wipes any secondary Quick-PIN slot immediately on `SupersededByHandover` or

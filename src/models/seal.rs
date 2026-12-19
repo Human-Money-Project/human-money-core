@@ -977,6 +977,33 @@ impl LocalSealRecord {
         SealSyncState::ForkDetected
     }
 
+    /// Returns `true` when the earliest verified seal of the current epoch started from
+    /// deterministic genesis (`tx_nonce == 0 && prev_seal_hash == get_hash("")`), indicating
+    /// a seed-only recovery epoch that has no cryptographic chain link to an older epoch.
+    pub fn is_current_epoch_seed_recovery(&self) -> bool {
+        if self.seal.payload.epoch == 0 {
+            return false;
+        }
+        let genesis_hash = get_hash("");
+        let earliest_in_epoch = self
+            .recent_seals
+            .iter()
+            .filter(|s| {
+                s.payload.epoch == self.seal.payload.epoch
+                    && s.payload.user_id == self.seal.payload.user_id
+                    && s.verify_integrity(
+                        &self.seal.payload.user_id,
+                        &self.seal.payload.user_id,
+                        &s.payload.instance_id,
+                    )
+                    .is_ok_and(|r| r == SealValidationResult::Valid)
+            })
+            .min_by_key(|s| s.payload.tx_nonce)
+            .unwrap_or(&self.seal);
+        earliest_in_epoch.payload.tx_nonce == 0
+            && earliest_in_epoch.payload.prev_seal_hash == genesis_hash
+    }
+
     /// Unified 4-way classification shared across Postbox `seal`, Postbox `backup`, and
     /// HMNN virtual-voucher state anchors.
     ///
@@ -1016,7 +1043,11 @@ impl LocalSealRecord {
             if remote.payload.epoch == self.seal.payload.epoch {
                 return RemoteSealClassification::ConcurrentCloneDetected;
             }
-            // remote.epoch < local.epoch: accept only if local cryptographically builds on remote
+            // remote.epoch < local.epoch: a verified seed-recovery epoch legitimately supersedes
+            // older epochs without a hash-chain link; otherwise accept only if local chains from remote.
+            if self.is_current_epoch_seed_recovery() {
+                return RemoteSealClassification::LocalIsNewer;
+            }
             return match self.compare_with_remote(remote, remote_chain) {
                 SealSyncState::LocalIsNewer => RemoteSealClassification::LocalIsNewer,
                 SealSyncState::Synchronized => RemoteSealClassification::Synchronized,
@@ -1913,6 +1944,52 @@ mod tests {
                 target_epoch: 1,
                 is_seed_recovery: true,
             }
+        );
+    }
+
+    #[test]
+    fn seed_recovery_local_epoch_supersedes_older_remote_epoch_without_fork() {
+        let id = test_identity();
+        let s0_old =
+            WalletSeal::create_initial(&id.user_id, &id, &get_hash("s0"), "dev-a").unwrap();
+        let s_seed_local =
+            WalletSeal::create_seed_recovery_initial(&id.user_id, &id, &get_hash("seed"), "dev-b")
+                .unwrap();
+        let s_seed_advanced = s_seed_local
+            .update(&id, &get_hash("seed-1"), "dev-b")
+            .unwrap();
+        let seed_rec = LocalSealRecord {
+            seal: s_seed_advanced.clone(),
+            sync_status: SyncStatus::PendingUpload,
+            lock_reason: None,
+            recent_seals: vec![s_seed_local.clone(), s_seed_advanced],
+            pinned_backup_hashes: vec![],
+            pending_clock_advance: None,
+        };
+        assert!(seed_rec.is_current_epoch_seed_recovery());
+        assert_eq!(
+            seed_rec.classify_remote(&s0_old, &[]),
+            RemoteSealClassification::LocalIsNewer
+        );
+
+        // Non-seed-recovery epoch 1 that does not chain from s0_old MUST still fail closed as ForkDetected.
+        let s_other =
+            WalletSeal::create_initial(&id.user_id, &id, &get_hash("other-root"), "dev-x").unwrap();
+        let s_unlinked_ep1 =
+            WalletSeal::recover_epoch(Some(&s_other), &id.user_id, &id, &get_hash("h1"), "dev-b")
+                .unwrap();
+        let unlinked_rec = LocalSealRecord {
+            seal: s_unlinked_ep1.clone(),
+            sync_status: SyncStatus::PendingUpload,
+            lock_reason: None,
+            recent_seals: vec![s_unlinked_ep1],
+            pinned_backup_hashes: vec![],
+            pending_clock_advance: None,
+        };
+        assert!(!unlinked_rec.is_current_epoch_seed_recovery());
+        assert_eq!(
+            unlinked_rec.classify_remote(&s0_old, &[]),
+            RemoteSealClassification::ForkDetected
         );
     }
 }
