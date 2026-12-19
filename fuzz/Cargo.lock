@@ -1021,12 +1021,15 @@ version = "0.3.0"
 dependencies = [
  "bincode",
  "blake3",
+ "curve25519-dalek",
  "ed25519-dalek",
  "hex",
  "hmac",
+ "rand_core 0.6.4",
  "serde",
  "sha2",
  "sha3",
+ "thiserror 1.0.69",
 ]
 
 [[package]]

@@ -2114,7 +2114,9 @@ impl AppService {
             .map(|g| g.trim().to_string())
             .filter(|g| !g.is_empty());
         profile.validate_geo().map_err(crate::Error::Validation)?;
-        profile.validate_gender().map_err(crate::Error::Validation)?;
+        profile
+            .validate_gender()
+            .map_err(crate::Error::Validation)?;
         self.require_access_mode(AccessMode::Full, password)?;
         self.with_transactional_mut(password, |temp_wallet, _, _, _| {
             temp_wallet.profile.first_name = profile.first_name;
@@ -2157,7 +2159,9 @@ impl AppService {
             .map(|g| g.trim().to_string())
             .filter(|g| !g.is_empty());
         profile.validate_geo().map_err(crate::Error::Validation)?;
-        profile.validate_gender().map_err(crate::Error::Validation)?;
+        profile
+            .validate_gender()
+            .map_err(crate::Error::Validation)?;
         self.require_access_mode(AccessMode::Full, password)?;
         self.with_transactional_mut(password, |temp_wallet, _, _, _| {
             temp_wallet.profile.first_name = profile.first_name;

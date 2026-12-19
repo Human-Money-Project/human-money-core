@@ -644,8 +644,7 @@ mod tests {
         custom_rules.insert(
             "require_female".to_string(),
             DynamicRule {
-                expression: "Voucher.signatures.exists(s, s.details.gender == '2')"
-                    .to_string(),
+                expression: "Voucher.signatures.exists(s, s.details.gender == '2')".to_string(),
                 message: "A female profile is required.".to_string(),
             },
         );
