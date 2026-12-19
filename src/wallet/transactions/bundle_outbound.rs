@@ -96,6 +96,12 @@ impl Wallet {
                             }
                         }
                     }
+                    if let Some(init) = v.transactions.first()
+                        && let Some(sig_hex) = self.profile.l2_root_mig_sigs.get(&init.t_id)
+                        && humoco_proto::types::decode_hex_fixed::<64>(sig_hex).is_ok()
+                    {
+                        root_mig_sigs.insert(init.t_id.clone(), sig_hex.clone());
+                    }
                     if let Some(tx) = v.transactions.last()
                         && let Some(qc) = self.profile.l2_hmnn_commit_qcs.get(&tx.t_id)
                         && seen_hmnn_qc_slots.insert((qc.slot, qc.entry_hash))

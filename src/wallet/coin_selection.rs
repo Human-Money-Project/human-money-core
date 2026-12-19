@@ -825,7 +825,16 @@ fn select_ranked_vouchers(
                 .filter(|(k, _)| matches!(k, PoolKey::HmnnCell(_) | PoolKey::Offline))
                 .flat_map(|(_, p)| p.iter().cloned())
                 .collect();
-            for mut combined in [sync_plus_offline, hmnn_plus_offline] {
+            let prefer_hmnn = ordered_pools
+                .iter()
+                .find(|(k, _)| !matches!(k, PoolKey::Offline))
+                .is_some_and(|(k, _)| matches!(k, PoolKey::HmnnCell(_)));
+            let combined_order = if prefer_hmnn {
+                [hmnn_plus_offline, sync_plus_offline]
+            } else {
+                [sync_plus_offline, hmnn_plus_offline]
+            };
+            for mut combined in combined_order {
                 combined.sort_by(|a, b| {
                     b.score
                         .cmp(&a.score)
@@ -839,7 +848,10 @@ fn select_ranked_vouchers(
                     Err(PoolFailure::InsufficientOrUnmatchable) => {}
                 }
             }
-            if total_available >= target {
+            if capacity_reason.is_none()
+                && total_available >= target
+                && select_plan_for_pool(wallet, &ranked, target, standard_rules).is_ok()
+            {
                 return Err(crate::error::VoucherCoreError::Wallet(
                     crate::error::WalletError::MixedOnlineBackendsNotAllowed,
                 ));
@@ -4121,5 +4133,64 @@ mod tests {
             B7TransferPlan::Single(p) => assert_eq!(p.total_selected, dec!(80)),
             other => panic!("expected Single(Hmnn+Offline), got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_wallet_f12_capacity_exceeded_not_masked_by_mixed_online_error() {
+        let alice = &crate::test_utils::ACTORS.alice;
+        let mut wallet = crate::test_utils::setup_in_memory_wallet(&alice.identity);
+
+        let params = humoco_proto::hmnn::HmnnAnchorParams {
+            network_id: [0x11; 32],
+            creator_root_pub: [0x22; 32],
+            retain_until_quarter: humoco_proto::encode_quarter(2030, 1).unwrap(),
+        };
+        wallet
+            .profile
+            .l2_hmnn_anchor_params
+            .insert(hex::encode(params.anchor_id()), params.clone());
+
+        let max_v = crate::services::bundle_processor::MAX_VOUCHERS_PER_BUNDLE;
+        let mut ranked = Vec::new();
+        for i in 0..=max_v {
+            let id = format!("sync-{i}");
+            let mut v = make_test_voucher(&id, "std-f12", "1.00", Some(&alice.user_id));
+            v.layer2_anchor = Some([0x77; 32]);
+            wallet.add_voucher_instance(
+                id.clone(),
+                v,
+                crate::wallet::instance::VoucherStatus::Active,
+            );
+            ranked.push(RankedVoucher {
+                local_instance_id: id,
+                score: 2000 - i as i64,
+                breakdown: ScoreBreakdown::default(),
+                reason: SelectionReason::NotSelected,
+                amount: dec!(1),
+                standard_uuid: "std-f12".to_string(),
+            });
+        }
+        let mut v_hmnn = make_test_voucher("hmnn-1", "std-f12", "1.00", Some(&alice.user_id));
+        v_hmnn.layer2_anchor = Some(params.anchor_id());
+        wallet.add_voucher_instance(
+            "hmnn-1".to_string(),
+            v_hmnn,
+            crate::wallet::instance::VoucherStatus::Active,
+        );
+        ranked.push(RankedVoucher {
+            local_instance_id: "hmnn-1".to_string(),
+            score: 1000,
+            breakdown: ScoreBreakdown::default(),
+            reason: SelectionReason::NotSelected,
+            amount: dec!(1),
+            standard_uuid: "std-f12".to_string(),
+        });
+
+        let target = Decimal::from(max_v + 1);
+        let err = select_ranked_vouchers(&wallet, ranked, target, None).unwrap_err();
+        assert!(
+            matches!(err, crate::error::VoucherCoreError::BundleCapacityExceeded { .. }),
+            "expected BundleCapacityExceeded, got {err:?}"
+        );
     }
 }

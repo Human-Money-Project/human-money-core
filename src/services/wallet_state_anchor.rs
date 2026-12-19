@@ -621,6 +621,7 @@ pub enum HmnnStateAnchorOutcome {
 
 /// Strictly verifies `CommitQc`s (and competing conflict entries) against `roster`, decrypts
 /// the wallet's own hops, checks fail-closed expiry, and runs the unified 4-way classification.
+/// Prefer [`verify_and_classify_anchor_response_with_rosters`] when historical epochs are present.
 pub fn verify_and_classify_anchor_response(
     identity: &UserIdentity,
     local_record: &LocalSealRecord,
@@ -630,12 +631,40 @@ pub fn verify_and_classify_anchor_response(
     roster: &RosterCheckpoint,
     now_utc_secs: u64,
 ) -> Result<HmnnStateAnchorOutcome, VoucherCoreError> {
-    if roster.network_id != active.params.network_id {
-        return Err(anchor_sec_err(
-            "Roster network_id mismatch for state anchor",
-        ));
+    verify_and_classify_anchor_response_with_rosters(
+        identity,
+        local_record,
+        local_instance_id,
+        active,
+        fetched_slots,
+        std::slice::from_ref(roster),
+        now_utc_secs,
+    )
+}
+
+/// Multi-epoch variant of [`verify_and_classify_anchor_response`] that checks expiry on the tip
+/// roster and verifies each `Finalized` hop's `CommitQc` against the roster matching `qc.epoch_id`.
+pub fn verify_and_classify_anchor_response_with_rosters(
+    identity: &UserIdentity,
+    local_record: &LocalSealRecord,
+    local_instance_id: &str,
+    active: &ActiveHmnnStateAnchor,
+    fetched_slots: &[AnchorLockSlotView],
+    rosters: &[RosterCheckpoint],
+    now_utc_secs: u64,
+) -> Result<HmnnStateAnchorOutcome, VoucherCoreError> {
+    let tip_roster = rosters
+        .iter()
+        .max_by_key(|r| r.epoch_id)
+        .ok_or_else(|| anchor_sec_err("State anchor rosters must not be empty"))?;
+    for r in rosters {
+        if r.network_id != active.params.network_id {
+            return Err(anchor_sec_err(
+                "Roster network_id mismatch for state anchor",
+            ));
+        }
     }
-    if roster.roster_valid_until <= now_utc_secs {
+    if tip_roster.roster_valid_until <= now_utc_secs {
         return Err(anchor_sec_err("State anchor roster expired"));
     }
     let anchor_id = active.params.anchor_id();
@@ -659,16 +688,6 @@ pub fn verify_and_classify_anchor_response(
                 .verifying_key()
                 .to_bytes();
         let verify_state_entry = |entry: &LockEntry| -> Result<(), VoucherCoreError> {
-            let parent_pub = if depth == 0 {
-                None
-            } else {
-                Some(
-                    derive_anchor_step_key(&identity.signing_key, &anchor_id, depth - 1)
-                        .verifying_key()
-                        .to_bytes(),
-                )
-            };
-            let _ = parent_pub;
             let expected_parent_slot = if depth == 0 {
                 [0u8; 32]
             } else {
@@ -727,6 +746,7 @@ pub fn verify_and_classify_anchor_response(
         };
         match view.state {
             WireSlotStateTag::Finalized => {
+                verify_state_entry(&view.entry_a)?;
                 let qc = view.commit_qc.as_ref().ok_or_else(|| {
                     anchor_sec_err("Finalized state anchor slot missing CommitQc")
                 })?;
@@ -740,7 +760,16 @@ pub fn verify_and_classify_anchor_response(
                 {
                     return Err(anchor_sec_err("State anchor CommitQc binding mismatch"));
                 }
-                qc.verify_against_roster(roster, &[])
+                let hop_roster = rosters
+                    .iter()
+                    .find(|r| r.epoch_id == qc.epoch_id)
+                    .ok_or_else(|| {
+                        anchor_sec_err(format!(
+                            "Missing RosterCheckpoint for state anchor CommitQc epoch {}",
+                            qc.epoch_id
+                        ))
+                    })?;
+                qc.verify_against_roster(hop_roster, &[])
                     .map_err(|e| anchor_sec_err(format!("Invalid state anchor CommitQc: {e}")))?;
                 let payload = decrypt_hop_payload(
                     &identity.signing_key,
@@ -1409,5 +1438,88 @@ mod tests {
             VoucherCoreError::Validation(ValidationError::SecurityViolation(ref msg))
                 if msg.contains("distinct entry_hash")
         ));
+    }
+
+    #[test]
+    fn test_finalized_verifies_entry_signature_and_multi_epoch_rosters() {
+        let id = test_identity("finalized_multi_epoch");
+        let (lock_sks0, mut r0) = test_roster_n7();
+        let q = select_grid_retain_until_quarter(NOW_2026).unwrap();
+        let params =
+            build_state_anchor_params(&id.signing_key, r0.network_id, 0, 0, q).unwrap();
+        let s0 = WalletSeal::create_initial(&id.user_id, &id, &get_hash("s0"), "dev-a").unwrap();
+        let p0 = payload_from_seal(&s0, "dev-a", false, None);
+        let e0 = build_genesis_state_anchor_entry(&id, &params, 0, 0, &p0).unwrap();
+        let s1 = s0.update(&id, &get_hash("s1"), "dev-a").unwrap();
+        let p1 = payload_from_seal(&s1, "dev-a", false, None);
+        let e1 = build_next_state_anchor_entry(&id, &params, 0, 0, 0, &p1).unwrap();
+        let active = ActiveHmnnStateAnchor {
+            params,
+            seal_epoch: 0,
+            chain_gen: 0,
+            last_confirmed_depth: Some(1),
+            last_confirmed_seal_hash: Some(s1.compute_hash().unwrap()),
+            last_commit_qc: None,
+        };
+        let rec = LocalSealRecord {
+            seal: s1,
+            sync_status: SyncStatus::PendingUpload,
+            lock_reason: None,
+            recent_seals: vec![],
+            pinned_backup_hashes: vec![],
+            pending_clock_advance: None,
+        };
+
+        // Tampered causal_sig on Finalized entry_a (even with a matching QC) must be rejected
+        let mut forged_e0 = e0.clone();
+        forged_e0.causal_sig[0] ^= 0xFF;
+        let forged_view = make_finalized_view(&lock_sks0, &r0, forged_e0, 255);
+        let sig_err = verify_and_classify_anchor_response(
+            &id,
+            &rec,
+            "dev-a",
+            &active,
+            &[forged_view],
+            &r0,
+            NOW_2026,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            sig_err,
+            VoucherCoreError::Validation(ValidationError::SecurityViolation(ref msg))
+                if msg.contains("causal_sig")
+        ));
+
+        // Multi-epoch: hop 0 finalized in epoch 0 (expired roster), hop 1 finalized in epoch 1 (active tip roster)
+        let view0 = make_finalized_view(&lock_sks0, &r0, e0, 255);
+        let r0_hash = r0.roster_hash().unwrap();
+        r0.roster_valid_until = NOW_2026 - 10;
+        let mut r1 = r0.clone();
+        r1.epoch_id = 1;
+        r1.prev_roster_hash = r0_hash;
+        r1.issued_at = NOW_2026 - 5;
+        r1.roster_valid_until = NOW_2026 + 86_400;
+        let lock_sks1: Vec<SigningKey> = (0..7).map(|i| SigningKey::from_bytes(&[80 + i as u8; 32])).collect();
+        for (op, sk) in r1.operators.iter_mut().zip(lock_sks1.iter()) {
+            op.lock_pub = sk.verifying_key().to_bytes();
+        }
+        let view1 = make_finalized_view(&lock_sks1, &r1, e1, 254);
+
+        let out = verify_and_classify_anchor_response_with_rosters(
+            &id,
+            &rec,
+            "dev-a",
+            &active,
+            &[view0, view1],
+            &[r0, r1],
+            NOW_2026,
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            HmnnStateAnchorOutcome::Synchronized {
+                highest_depth: Some(1)
+            }
+        );
     }
 }

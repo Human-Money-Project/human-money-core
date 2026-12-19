@@ -515,7 +515,8 @@ impl Wallet {
             || !bundle.hmnn_commit_qcs.is_empty()
             || !bundle.hmnn_roster_chain.is_empty()
         {
-            if !bundle.anchor_manifests.is_empty()
+            if !effective_manifests.is_empty()
+                || !bundle.anchor_manifests.is_empty()
                 || !bundle.genesis_tickets.is_empty()
                 || !bundle.lock_receipts.is_empty()
             {
@@ -541,45 +542,48 @@ impl Wallet {
                         ),
                     ));
                 }
-                hmnn_anchor_params.insert(anchor_key.clone(), params.clone());
-            }
-            let mut rosters_by_net: std::collections::BTreeMap<
-                String,
-                Vec<humoco_proto::hmnn::RosterCheckpoint>,
-            > = std::collections::BTreeMap::new();
-            for r in &bundle.hmnn_roster_chain {
-                rosters_by_net
-                    .entry(hex::encode(r.network_id))
-                    .or_default()
-                    .push(r.clone());
-            }
-            for (net_hex, mut chain) in rosters_by_net {
-                chain.sort_by_key(|r| r.epoch_id);
-                chain.dedup_by_key(|r| r.epoch_id);
-                if let Some(existing_rosters) = self.profile.l2_hmnn_rosters.get(&net_hex) {
-                    if let Some(anchor) = existing_rosters.first() {
-                        let tail: Vec<_> = chain
-                            .iter()
-                            .filter(|r| r.epoch_id > anchor.epoch_id)
-                            .cloned()
-                            .collect();
-                        if !tail.is_empty()
-                            && humoco_proto::hmnn::verify_roster_chain(anchor, &tail).is_ok()
-                        {
-                            hmnn_roster_chain.insert(net_hex, tail);
-                        }
-                    }
-                } else if let Some(first) = chain.first() {
-                    if first.epoch_id == 0
-                        && humoco_proto::hmnn::verify_roster_chain(first, &chain[1..]).is_ok()
+                humoco_proto::decode_quarter(params.retain_until_quarter).map_err(|_| {
+                    VoucherCoreError::Validation(ValidationError::SecurityViolation(
+                        "bundle hmnn_anchor_params has invalid retain_until_quarter".into(),
+                    ))
+                })?;
+                for v in bundle.vouchers.iter().filter(|v| v.layer2_anchor == Some(aid)) {
+                    let valid_until_ms = crate::services::utils::parse_timestamp_ms(&v.valid_until)?;
+                    if !humoco_proto::retention_covers(valid_until_ms, params.retain_until_quarter)
                     {
-                        hmnn_roster_chain.insert(net_hex, chain);
+                        return Err(VoucherCoreError::Validation(
+                            ValidationError::SecurityViolation(
+                                "HMNN retain_until_quarter does not cover voucher.valid_until"
+                                    .into(),
+                            ),
+                        ));
+                    }
+                    let init_del_str = v
+                        .transactions
+                        .first()
+                        .and_then(|t| t.deletable_at.as_deref())
+                        .ok_or_else(|| {
+                            VoucherCoreError::Validation(ValidationError::SecurityViolation(
+                                "HMNN init transaction missing deletable_at".into(),
+                            ))
+                        })?;
+                    let init_del_ms = crate::services::utils::parse_timestamp_ms(init_del_str)?;
+                    if init_del_ms < valid_until_ms
+                        || !humoco_proto::retention_covers(init_del_ms, params.retain_until_quarter)
+                    {
+                        return Err(VoucherCoreError::Validation(
+                            ValidationError::SecurityViolation(
+                                "HMNN retain_until_quarter does not cover init.deletable_at".into(),
+                            ),
+                        ));
                     }
                 }
+                hmnn_anchor_params.insert(anchor_key.clone(), params.clone());
             }
-            // Build lookup of verified `(slot, network_id) -> t_id` for bundle vouchers
-            let mut slot_to_tid: std::collections::HashMap<([u8; 32], [u8; 32]), String> =
-                std::collections::HashMap::new();
+
+            // Collect referenced HMNN network_ids and verify/stage HMNN root_mig_sigs.
+            let mut allowed_network_ids: std::collections::HashSet<[u8; 32]> =
+                std::collections::HashSet::new();
             for v in &bundle.vouchers {
                 if let Some(aid) = v.layer2_anchor {
                     let a_hex = hex::encode(aid);
@@ -588,21 +592,127 @@ impl Wallet {
                         .get(&a_hex)
                         .or_else(|| self.profile.l2_hmnn_anchor_params.get(&a_hex))
                     {
-                        for tx in &v.transactions {
-                            if let Ok(ds) =
-                                crate::services::l2_gateway::derive_challenge_tag_bytes(tx)
+                        allowed_network_ids.insert(params.network_id);
+                        if let Some(init) = v.transactions.first()
+                            && let Some(rms_sig) = bundle.root_mig_sig_for(&init.t_id)
+                            && let (Ok(slot_ds), Ok(sender_pub)) = (
+                                crate::services::crypto::decode_bs58_fixed::<32>(
+                                    &init.t_id,
+                                    "init.t_id",
+                                ),
+                                init.sender_ephemeral_pub
+                                    .as_deref()
+                                    .ok_or(crate::Error::Wallet(
+                                        crate::error::WalletError::MissingSenderEphemeralPub,
+                                    ))
+                                    .and_then(|s| {
+                                        crate::services::crypto::decode_bs58_fixed::<32>(
+                                            s,
+                                            "init.sender_ephemeral_pub",
+                                        )
+                                    }),
+                            )
+                        {
+                            let root_slot = humoco_proto::derive_slot(&aid, &slot_ds);
+                            if humoco_proto::verify_root_mig_auth(
+                                &aid,
+                                &root_slot,
+                                &sender_pub,
+                                &params.creator_root_pub,
+                                &rms_sig,
+                            ) {
+                                rms.insert(init.t_id.clone(), hex::encode(rms_sig));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Only advance already-pinned rosters for network_ids referenced by bundle vouchers.
+            // Never admit an unpinned epoch-0 roster from an untrusted bundle.
+            let mut rosters_by_net: std::collections::BTreeMap<
+                String,
+                Vec<humoco_proto::hmnn::RosterCheckpoint>,
+            > = std::collections::BTreeMap::new();
+            for r in &bundle.hmnn_roster_chain {
+                if allowed_network_ids.contains(&r.network_id) {
+                    rosters_by_net
+                        .entry(hex::encode(r.network_id))
+                        .or_default()
+                        .push(r.clone());
+                }
+            }
+            for (net_hex, mut chain) in rosters_by_net {
+                chain.sort_by_key(|r| r.epoch_id);
+                chain.dedup_by_key(|r| r.epoch_id);
+                if let Some(existing_rosters) = self.profile.l2_hmnn_rosters.get(&net_hex)
+                    && let Some(latest) = existing_rosters.iter().max_by_key(|r| r.epoch_id)
+                {
+                    let tail: Vec<_> = chain
+                        .iter()
+                        .filter(|r| r.epoch_id > latest.epoch_id)
+                        .cloned()
+                        .collect();
+                    if !tail.is_empty()
+                        && humoco_proto::hmnn::verify_roster_chain(latest, &tail).is_ok()
+                    {
+                        hmnn_roster_chain.insert(net_hex, tail);
+                    }
+                }
+            }
+
+            // Build lookup of verified `(network_id, slot) -> (t_id, expected_entry_hash)` for bundle vouchers.
+            type SlotExpectedMap =
+                std::collections::HashMap<([u8; 32], [u8; 32]), (String, [u8; 32])>;
+            let mut slot_to_expected: SlotExpectedMap = std::collections::HashMap::new();
+            for v in &bundle.vouchers {
+                if let Some(aid) = v.layer2_anchor {
+                    let a_hex = hex::encode(aid);
+                    if let Some(params) = bundle
+                        .hmnn_anchor_params
+                        .get(&a_hex)
+                        .or_else(|| self.profile.l2_hmnn_anchor_params.get(&a_hex))
+                    {
+                        let root_mig_sig = v.transactions.first().and_then(|init| {
+                            rms.get(&init.t_id)
+                                .or_else(|| self.profile.l2_root_mig_sigs.get(&init.t_id))
+                                .and_then(|s| humoco_proto::types::decode_hex_fixed::<64>(s).ok())
+                        });
+                        for (tx_index, tx) in v.transactions.iter().enumerate() {
+                            let mut hop_outputs = std::collections::BTreeMap::new();
+                            if let Some(p) = causal_outputs
+                                .get(&tx.t_id)
+                                .or_else(|| self.profile.l2_causal_outputs.get(&tx.t_id))
                             {
-                                let slot = humoco_proto::derive_slot(&aid, &ds);
-                                slot_to_tid.insert((params.network_id, slot), tx.t_id.clone());
+                                hop_outputs.insert(tx.t_id.clone(), p.clone());
+                            }
+                            let hop_rms = if tx_index == 0 { root_mig_sig } else { None };
+                            if let Ok(expected) =
+                                crate::services::l2_gateway::compute_expected_hop_lock(
+                                    v,
+                                    tx_index,
+                                    &hop_outputs,
+                                    hop_rms,
+                                )
+                            {
+                                slot_to_expected.insert(
+                                    (params.network_id, expected.slot),
+                                    (tx.t_id.clone(), expected.expected_entry_hash),
+                                );
                             }
                         }
                     }
                 }
             }
             for qc in &bundle.hmnn_commit_qcs {
-                let Some(t_id) = slot_to_tid.get(&(qc.network_id, qc.slot)) else {
+                let Some((t_id, expected_entry_hash)) =
+                    slot_to_expected.get(&(qc.network_id, qc.slot))
+                else {
                     continue;
                 };
+                if qc.entry_hash != *expected_entry_hash {
+                    continue;
+                }
                 let net_hex = hex::encode(qc.network_id);
                 let roster_opt = self
                     .profile
@@ -1713,6 +1823,400 @@ mod block_3c2_tests {
         assert_eq!(
             res.detected_equivocation_proofs[0].verify().unwrap(),
             lock_pub
+        );
+    }
+
+    struct HmnnIngressFixture {
+        net_id: [u8; 32],
+        r0: humoco_proto::hmnn::RosterCheckpoint,
+        r1: humoco_proto::hmnn::RosterCheckpoint,
+        r2: humoco_proto::hmnn::RosterCheckpoint,
+        params: humoco_proto::hmnn::HmnnAnchorParams,
+        stds: std::collections::HashMap<String, crate::models::voucher_standard_definition::VoucherStandardDefinition>,
+        v1: Voucher,
+        init_tid: String,
+        tx1_tid: String,
+        rms_sig: [u8; 64],
+        causal_map: std::collections::BTreeMap<String, humoco_proto::CausalOutputProof>,
+        good_qc: humoco_proto::hmnn::CommitQc,
+        bad_qc: humoco_proto::hmnn::CommitQc,
+        creator_sk: ed25519_dalek::SigningKey,
+    }
+
+    fn build_hmnn_ingress_fixture() -> HmnnIngressFixture {
+        use ed25519_dalek::{Signer, SigningKey};
+        use humoco_proto::hmnn::{
+            CellGenesis, CellMode, CommitQc, DEFAULT_CELL_DAILY_OWN_CAP, HmnnAnchorParams,
+            HmnnShardReceipt, OperatorEntry, Q_GLOBAL_DAY, QuorumSigBundle,
+            ROSTER_MAX_VALIDITY_SECS, RosterCheckpoint,
+        };
+        use humoco_proto::{compute_root_mig_auth_digest, derive_slot, encode_quarter};
+
+        let alice = &ACTORS.alice.identity;
+        let bob = &ACTORS.bob.identity;
+        let now = 1_760_000_000u64;
+        let creator_sk = SigningKey::from_bytes(&[0x71; 32]);
+        let gov_sk = SigningKey::from_bytes(&[0x72; 32]);
+        let lock_sk0 = SigningKey::from_bytes(&[0x73; 32]);
+        let lock_sk1 = SigningKey::from_bytes(&[0x74; 32]);
+
+        let r0 = RosterCheckpoint {
+            network_id: [0u8; 32],
+            epoch_id: 0,
+            prev_roster_hash: [0u8; 32],
+            protocol_version: 1,
+            key_suite: 1,
+            cell_mode: CellMode::Active,
+            drain_until_quarter: 0,
+            issued_at: now,
+            roster_valid_until: now + ROSTER_MAX_VALIDITY_SECS,
+            notice_published_at: 0,
+            root_stamp_pub: SigningKey::from_bytes(&[0x75; 32]).verifying_key().to_bytes(),
+            prev_root_stamp_pub: None,
+            min_cert_seq: 1,
+            max_retention_quarters: 44,
+            snapshot_root: [0u8; 32],
+            cell_daily_own_cap: DEFAULT_CELL_DAILY_OWN_CAP,
+            cell_global_foreign_cap: Q_GLOBAL_DAY,
+            custom_partner_caps: Vec::new(),
+            revoked_servers: Vec::new(),
+            revoked_roaming_origins: Vec::new(),
+            operators: vec![OperatorEntry {
+                gov_pub: gov_sk.verifying_key().to_bytes(),
+                lock_pub: lock_sk0.verifying_key().to_bytes(),
+                base_url: "https://n0.cell.example".to_string(),
+            }],
+            gov_quorum_sigs: QuorumSigBundle {
+                signer_bitmap: 0,
+                sigs: Vec::new(),
+            },
+        };
+        let genesis =
+            CellGenesis::create_signed(now, [0x77; 32], "CoreCell".to_string(), r0, &[&gov_sk])
+                .unwrap();
+        let net_id = genesis.verify().unwrap();
+        let r0 = genesis.initial_roster;
+
+        let mut r1 = r0.clone();
+        r1.epoch_id = 1;
+        r1.prev_roster_hash = r0.roster_hash().unwrap();
+        r1.issued_at = now + 100;
+        r1.roster_valid_until = now + 100 + ROSTER_MAX_VALIDITY_SECS;
+        r1.operators[0].lock_pub = lock_sk1.verifying_key().to_bytes();
+        let d1 = r1.roster_hash().unwrap();
+        r1.gov_quorum_sigs =
+            QuorumSigBundle::from_indexed_sigs(1, [(0, gov_sk.sign(&d1).to_bytes())]).unwrap();
+
+        let mut r2 = r1.clone();
+        r2.epoch_id = 2;
+        r2.prev_roster_hash = r1.roster_hash().unwrap();
+        r2.issued_at = now + 200;
+        r2.roster_valid_until = now + 200 + ROSTER_MAX_VALIDITY_SECS;
+        let d2 = r2.roster_hash().unwrap();
+        r2.gov_quorum_sigs =
+            QuorumSigBundle::from_indexed_sigs(1, [(0, gov_sk.sign(&d2).to_bytes())]).unwrap();
+
+        let params = HmnnAnchorParams {
+            network_id: net_id,
+            creator_root_pub: creator_sk.verifying_key().to_bytes(),
+            retain_until_quarter: encode_quarter(2035, 4).unwrap(),
+        };
+        let aid = params.anchor_id();
+        let (std_def, std_hash) = (*crate::test_utils::FREETALER_STANDARD).clone();
+        let mut stds = std::collections::HashMap::new();
+        stds.insert(std_def.immutable.identity.uuid.clone(), std_def.clone());
+
+        let v0 = Voucher::create_with_key(
+            crate::models::voucher::NewVoucherData {
+                creator_profile: crate::models::profile::PublicProfile {
+                    id: Some(alice.user_id.clone()),
+                    ..Default::default()
+                },
+                nominal_value: crate::models::voucher::ValueDefinition {
+                    unit: std_def.immutable.blueprint.unit.clone(),
+                    amount: "50.00".into(),
+                    ..Default::default()
+                },
+                validity_duration: Some("P2Y".into()),
+                non_redeemable_test_voucher: true,
+                layer2_anchor: Some(aid),
+                ..Default::default()
+            },
+            &std_def,
+            &std_hash,
+            &alice.signing_key,
+        )
+        .unwrap();
+        let hk = crate::test_utils::derive_holder_key(&v0, &alice.signing_key);
+        let (v1, _secrets) = Voucher::create_transaction(
+            &v0,
+            &std_def,
+            &alice.user_id,
+            &alice.signing_key,
+            &hk,
+            &bob.user_id,
+            "50.00",
+            Some(false),
+        )
+        .unwrap();
+        let init_tx = &v1.transactions[0];
+        let init_tid = init_tx.t_id.clone();
+        let tx1_tid = v1.transactions[1].t_id.clone();
+        let slot0 = derive_slot(
+            &aid,
+            &crate::services::l2_gateway::derive_challenge_tag_bytes(init_tx).unwrap(),
+        );
+        let sender_pub = crate::services::crypto::decode_bs58_fixed::<32>(
+            init_tx.sender_ephemeral_pub.as_deref().unwrap(),
+            "sender_ephemeral_pub",
+        )
+        .unwrap();
+        let rms_sig = creator_sk
+            .sign(&compute_root_mig_auth_digest(&aid, &slot0, &sender_pub))
+            .to_bytes();
+        let causal_out = crate::services::l2_causality::create_output_proof(&v1, &hk).unwrap();
+        let mut causal_map = std::collections::BTreeMap::new();
+        causal_map.insert(tx1_tid.clone(), causal_out);
+        let expected =
+            crate::services::l2_gateway::compute_expected_hop_lock(&v1, 1, &causal_map, None)
+                .unwrap();
+
+        let good_rec = HmnnShardReceipt::sign(
+            net_id,
+            2,
+            expected.slot,
+            expected.expected_entry_hash,
+            now + 200,
+            0,
+            &lock_sk1,
+        );
+        let good_qc =
+            CommitQc::from_receipts(&[lock_sk1.verifying_key().to_bytes()], &[good_rec]).unwrap();
+        let bad_rec = HmnnShardReceipt::sign(
+            net_id,
+            2,
+            expected.slot,
+            [0xEE; 32],
+            now + 200,
+            0,
+            &lock_sk1,
+        );
+        let bad_qc =
+            CommitQc::from_receipts(&[lock_sk1.verifying_key().to_bytes()], &[bad_rec]).unwrap();
+
+        HmnnIngressFixture {
+            net_id,
+            r0,
+            r1,
+            r2,
+            params,
+            stds,
+            v1,
+            init_tid,
+            tx1_tid,
+            rms_sig,
+            causal_map,
+            good_qc,
+            bad_qc,
+            creator_sk,
+        }
+    }
+
+    #[test]
+    fn hmnn_ingress_rejects_unpinned_epoch_zero_roster() {
+        let fx = build_hmnn_ingress_fixture();
+        let alice = &ACTORS.alice.identity;
+        let bob = &ACTORS.bob.identity;
+        let net_hex = hex::encode(fx.net_id);
+        let (bytes, _) = crate::services::bundle_processor::create_and_encrypt_bundle_with_hmnn(
+            alice,
+            vec![fx.v1],
+            &bob.user_id,
+            None,
+            vec![],
+            vec![],
+            None,
+            fx.causal_map,
+            std::collections::BTreeMap::from([(fx.init_tid.clone(), hex::encode(fx.rms_sig))]),
+            std::collections::BTreeMap::from([(hex::encode(fx.params.anchor_id()), fx.params)]),
+            vec![fx.bad_qc],
+            vec![fx.r0],
+            None,
+            None,
+        )
+        .unwrap();
+        let mut wallet = setup_in_memory_wallet(bob);
+        wallet
+            .process_encrypted_transaction_bundle(bob, &bytes, None, &fx.stds)
+            .unwrap();
+        assert!(!wallet.profile.l2_hmnn_rosters.contains_key(&net_hex));
+        assert!(!wallet.profile.l2_hmnn_commit_qcs.contains_key(&fx.tx1_tid));
+    }
+
+    #[test]
+    fn hmnn_ingress_rejects_short_retention_quarter() {
+        let fx = build_hmnn_ingress_fixture();
+        let alice = &ACTORS.alice.identity;
+        let bob = &ACTORS.bob.identity;
+        let short_params = humoco_proto::hmnn::HmnnAnchorParams {
+            network_id: fx.net_id,
+            creator_root_pub: fx.creator_sk.verifying_key().to_bytes(),
+            retain_until_quarter: humoco_proto::encode_quarter(2020, 1).unwrap(),
+        };
+        let short_aid = short_params.anchor_id();
+        let (std_def, std_hash) = (*crate::test_utils::FREETALER_STANDARD).clone();
+        let short_v0 = Voucher::create_with_key(
+            crate::models::voucher::NewVoucherData {
+                creator_profile: crate::models::profile::PublicProfile {
+                    id: Some(alice.user_id.clone()),
+                    ..Default::default()
+                },
+                nominal_value: crate::models::voucher::ValueDefinition {
+                    unit: std_def.immutable.blueprint.unit.clone(),
+                    amount: "50.00".into(),
+                    ..Default::default()
+                },
+                validity_duration: Some("P2Y".into()),
+                non_redeemable_test_voucher: true,
+                layer2_anchor: Some(short_aid),
+                ..Default::default()
+            },
+            &std_def,
+            &std_hash,
+            &alice.signing_key,
+        )
+        .unwrap();
+        let hk = crate::test_utils::derive_holder_key(&short_v0, &alice.signing_key);
+        let (short_v1, _) = Voucher::create_transaction(
+            &short_v0,
+            &std_def,
+            &alice.user_id,
+            &alice.signing_key,
+            &hk,
+            &bob.user_id,
+            "50.00",
+            Some(false),
+        )
+        .unwrap();
+        let (bytes, _) = crate::services::bundle_processor::create_and_encrypt_bundle_with_hmnn(
+            alice,
+            vec![short_v1],
+            &bob.user_id,
+            None,
+            vec![],
+            vec![],
+            None,
+            std::collections::BTreeMap::new(),
+            std::collections::BTreeMap::new(),
+            std::collections::BTreeMap::from([(hex::encode(short_aid), short_params)]),
+            vec![],
+            vec![],
+            None,
+            None,
+        )
+        .unwrap();
+        let mut wallet = setup_in_memory_wallet(bob);
+        let err = wallet
+            .process_encrypted_transaction_bundle(bob, &bytes, None, &fx.stds)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::error::VoucherCoreError::Validation(
+                    crate::error::ValidationError::SecurityViolation(ref msg)
+                ) if msg.contains("retain_until_quarter")
+            ),
+            "expected retain_until_quarter SecurityViolation, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn hmnn_ingress_advances_unsorted_roster_via_max_epoch_and_rejects_wrong_qc_hash() {
+        let fx = build_hmnn_ingress_fixture();
+        let alice = &ACTORS.alice.identity;
+        let bob = &ACTORS.bob.identity;
+        let net_hex = hex::encode(fx.net_id);
+        let (bytes, _) = crate::services::bundle_processor::create_and_encrypt_bundle_with_hmnn(
+            alice,
+            vec![fx.v1],
+            &bob.user_id,
+            None,
+            vec![],
+            vec![],
+            None,
+            fx.causal_map,
+            std::collections::BTreeMap::from([(fx.init_tid.clone(), hex::encode(fx.rms_sig))]),
+            std::collections::BTreeMap::from([(hex::encode(fx.params.anchor_id()), fx.params)]),
+            vec![fx.bad_qc],
+            vec![fx.r2],
+            None,
+            None,
+        )
+        .unwrap();
+        let mut wallet = setup_in_memory_wallet(bob);
+        wallet
+            .profile
+            .l2_hmnn_rosters
+            .insert(net_hex.clone(), vec![fx.r1, fx.r0]);
+        wallet
+            .process_encrypted_transaction_bundle(bob, &bytes, None, &fx.stds)
+            .unwrap();
+        assert_eq!(
+            wallet
+                .profile
+                .l2_hmnn_rosters
+                .get(&net_hex)
+                .unwrap()
+                .iter()
+                .map(|r| r.epoch_id)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        assert!(!wallet.profile.l2_hmnn_commit_qcs.contains_key(&fx.tx1_tid));
+        assert_eq!(
+            wallet.profile.l2_root_mig_sigs.get(&fx.init_tid),
+            Some(&hex::encode(fx.rms_sig))
+        );
+    }
+
+    #[test]
+    fn hmnn_ingress_accepts_valid_qc_and_verified_root_mig_sig() {
+        let fx = build_hmnn_ingress_fixture();
+        let alice = &ACTORS.alice.identity;
+        let bob = &ACTORS.bob.identity;
+        let net_hex = hex::encode(fx.net_id);
+        let (bytes, _) = crate::services::bundle_processor::create_and_encrypt_bundle_with_hmnn(
+            alice,
+            vec![fx.v1],
+            &bob.user_id,
+            None,
+            vec![],
+            vec![],
+            None,
+            fx.causal_map,
+            std::collections::BTreeMap::from([(fx.init_tid.clone(), hex::encode(fx.rms_sig))]),
+            std::collections::BTreeMap::from([(hex::encode(fx.params.anchor_id()), fx.params)]),
+            vec![fx.good_qc.clone()],
+            vec![],
+            None,
+            None,
+        )
+        .unwrap();
+        let mut wallet = setup_in_memory_wallet(bob);
+        wallet
+            .profile
+            .l2_hmnn_rosters
+            .insert(net_hex, vec![fx.r1, fx.r0, fx.r2]);
+        wallet
+            .process_encrypted_transaction_bundle(bob, &bytes, None, &fx.stds)
+            .unwrap();
+        assert_eq!(
+            wallet.profile.l2_hmnn_commit_qcs.get(&fx.tx1_tid),
+            Some(&fx.good_qc)
+        );
+        assert_eq!(
+            wallet.profile.l2_root_mig_sigs.get(&fx.init_tid),
+            Some(&hex::encode(fx.rms_sig))
         );
     }
 }

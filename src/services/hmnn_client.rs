@@ -686,18 +686,14 @@ pub fn verify_and_extract_roaming_passes(
         revoked_servers: &[],
         revoked_roaming_origins: &[],
     };
-    let fallback_now = passes
-        .first()
-        .and_then(|p| humoco_proto::hmnn::decode_epoch_month(p.valid_from_month).ok())
-        .and_then(|(y, m)| humoco_proto::hmnn::ymd_first_utc_secs(y, m).ok())
-        .unwrap_or(0);
+    let now_utc_secs = chrono::Utc::now().timestamp().max(0) as u64;
     verify_and_extract_roaming_passes_with_policy(
         origin_roam_cert_hex,
         passes,
         holder_pairs,
         &policy,
         primary_server_id,
-        fallback_now,
+        now_utc_secs,
     )
 }
 
@@ -1023,14 +1019,55 @@ pub fn evaluate_hmnn_tip_only_checkout(
         };
     };
 
-    let deletable_at_ms = voucher
+    let valid_until_ms = match crate::services::utils::parse_timestamp_ms(&voucher.valid_until) {
+        Ok(ms) => ms,
+        Err(e) => {
+            return HmnnTipCheckoutVerdict {
+                outcome: L2ProcessingOutcome::Quarantined {
+                    reason: format!("HMNN voucher valid_until invalid: {e}"),
+                },
+                verified_epoch_id: None,
+                signer_count: 0,
+            };
+        }
+    };
+    let Some(init_del_str) = voucher
         .transactions
         .first()
         .and_then(|t| t.deletable_at.as_deref())
-        .and_then(|s| crate::services::utils::parse_timestamp_ms(s).ok());
+    else {
+        return HmnnTipCheckoutVerdict {
+            outcome: L2ProcessingOutcome::Quarantined {
+                reason: "HMNN init transaction missing deletable_at".to_string(),
+            },
+            verified_epoch_id: None,
+            signer_count: 0,
+        };
+    };
+    let deletable_at_ms = match crate::services::utils::parse_timestamp_ms(init_del_str) {
+        Ok(ms) => ms,
+        Err(e) => {
+            return HmnnTipCheckoutVerdict {
+                outcome: L2ProcessingOutcome::Quarantined {
+                    reason: format!("HMNN init deletable_at invalid: {e}"),
+                },
+                verified_epoch_id: None,
+                signer_count: 0,
+            };
+        }
+    };
+    if deletable_at_ms < valid_until_ms {
+        return HmnnTipCheckoutVerdict {
+            outcome: L2ProcessingOutcome::Quarantined {
+                reason: "HMNN init deletable_at precedes voucher valid_until".to_string(),
+            },
+            verified_epoch_id: None,
+            signer_count: 0,
+        };
+    }
     if let Err(e) = anchor_params.validate_retention(
         now_utc_secs,
-        deletable_at_ms,
+        Some(deletable_at_ms),
         target_roster.max_retention_quarters,
         voucher.transactions.len() <= 1,
     ) {
@@ -1698,6 +1735,44 @@ mod tests {
                 if reason.contains("retention invalid")
         ));
 
+        let mut no_del_v = v.clone();
+        no_del_v.transactions[0].deletable_at = None;
+        let no_del_verdict = evaluate_hmnn_tip_only_checkout(
+            &no_del_v,
+            &anchor_params,
+            &qc,
+            &r0,
+            std::slice::from_ref(&r0),
+            &entry_hash,
+            &empty_revoked,
+            60,
+            now,
+        );
+        assert!(matches!(
+            no_del_verdict.outcome,
+            L2ProcessingOutcome::Quarantined { ref reason }
+                if reason.contains("missing deletable_at")
+        ));
+
+        let mut early_del_v = v.clone();
+        early_del_v.transactions[0].deletable_at = Some("2020-01-01T00:00:00Z".to_string());
+        let early_del_verdict = evaluate_hmnn_tip_only_checkout(
+            &early_del_v,
+            &anchor_params,
+            &qc,
+            &r0,
+            std::slice::from_ref(&r0),
+            &entry_hash,
+            &empty_revoked,
+            60,
+            now,
+        );
+        assert!(matches!(
+            early_del_verdict.outcome,
+            L2ProcessingOutcome::Quarantined { ref reason }
+                if reason.contains("precedes voucher valid_until")
+        ));
+
         let stale = evaluate_hmnn_tip_only_checkout(
             &v,
             &anchor_params,
@@ -2113,14 +2188,21 @@ mod tests {
         let sp = make_test_roaming_pass(cell_id, m0, &root_sk);
         let holder_pairs = vec![(sp.holder_sk_bytes, sp.pass.holder_pub)];
 
-        let extracted = verify_and_extract_roaming_passes(
+        let policy = StampTrustPolicy {
+            cell_id,
+            root_stamp_pub: root_pub,
+            prev_root_stamp_pub: None,
+            min_cert_seq: 1,
+            revoked_servers: &[],
+            revoked_roaming_origins: &[],
+        };
+        let extracted = verify_and_extract_roaming_passes_with_policy(
             Some(&sp.origin_roam_cert_hex),
             std::slice::from_ref(&sp.pass),
             &holder_pairs,
-            &root_pub,
-            None,
-            &cell_id,
+            &policy,
             1,
+            now,
         )
         .unwrap();
         assert_eq!(extracted.len(), 1);
@@ -2128,14 +2210,13 @@ mod tests {
 
         // Wrong primary_server_id rejected
         assert!(matches!(
-            verify_and_extract_roaming_passes(
+            verify_and_extract_roaming_passes_with_policy(
                 Some(&sp.origin_roam_cert_hex),
                 std::slice::from_ref(&sp.pass),
                 &holder_pairs,
-                &root_pub,
-                None,
-                &cell_id,
+                &policy,
                 2,
+                now,
             ),
             Err(VoucherCoreError::Validation(
                 ValidationError::SecurityViolation(_)
@@ -2146,14 +2227,13 @@ mod tests {
         let mut forged_pass = sp.pass.clone();
         forged_pass.origin_sig[0] ^= 0xFF;
         assert!(matches!(
-            verify_and_extract_roaming_passes(
+            verify_and_extract_roaming_passes_with_policy(
                 Some(&sp.origin_roam_cert_hex),
                 &[forged_pass],
                 &holder_pairs,
-                &root_pub,
-                None,
-                &cell_id,
+                &policy,
                 1,
+                now,
             ),
             Err(VoucherCoreError::Validation(
                 ValidationError::SecurityViolation(_)
@@ -2162,14 +2242,13 @@ mod tests {
 
         // Unmatched holder_pub rejected
         assert!(matches!(
-            verify_and_extract_roaming_passes(
+            verify_and_extract_roaming_passes_with_policy(
                 Some(&sp.origin_roam_cert_hex),
                 std::slice::from_ref(&sp.pass),
                 &[([0x11; 32], [0x22; 32])],
-                &root_pub,
-                None,
-                &cell_id,
+                &policy,
                 1,
+                now,
             ),
             Err(VoucherCoreError::Validation(
                 ValidationError::SecurityViolation(_)
@@ -2178,18 +2257,37 @@ mod tests {
 
         // Duplicate holder_pub rejected (WALLET-F11)
         assert!(matches!(
-            verify_and_extract_roaming_passes(
+            verify_and_extract_roaming_passes_with_policy(
                 Some(&sp.origin_roam_cert_hex),
                 &[sp.pass.clone(), sp.pass.clone()],
                 &holder_pairs,
-                &root_pub,
-                None,
-                &cell_id,
+                &policy,
                 1,
+                now,
             ),
             Err(VoucherCoreError::Validation(
                 ValidationError::SecurityViolation(_)
             ))
+        ));
+
+        // Wrapper uses wall-clock UTC instead of untrusted passes[0].valid_from_month
+        let backdated_m = humoco_proto::hmnn::encode_epoch_month(2020, 1).unwrap();
+        let old_sp = make_test_roaming_pass(cell_id, backdated_m, &root_sk);
+        let old_holder_pairs = vec![(old_sp.holder_sk_bytes, old_sp.pass.holder_pub)];
+        let backdated_err = verify_and_extract_roaming_passes(
+            Some(&old_sp.origin_roam_cert_hex),
+            std::slice::from_ref(&old_sp.pass),
+            &old_holder_pairs,
+            &root_pub,
+            None,
+            &cell_id,
+            1,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            backdated_err,
+            VoucherCoreError::Validation(ValidationError::SecurityViolation(ref msg))
+                if msg.contains("expired") || msg.contains("not valid") || msg.contains("Roaming")
         ));
     }
 
