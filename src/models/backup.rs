@@ -74,4 +74,5 @@ pub struct BackupInspectionReport {
 pub struct RestoreOutcome {
     pub folder_name: String,
     pub voucher_ids_to_check: Vec<String>,
+    pub locally_reconciled_spent_count: usize,
 }

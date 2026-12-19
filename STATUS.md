@@ -1,12 +1,18 @@
 ---
 project: human-money-core
-version: "0.8.2"
+version: "0.8.3"
 phase: "active-development"
 health: "green"
 last_updated: "2026-12-19"
 blocks: []
 blocked_by: []
 priority_tasks:
+  - id: "CORE-036"
+    title: "Report locally reconciled spent voucher count in RestoreOutcome (`v0.8.3`)"
+    status: "completed"
+    priority: "high"
+    depends_on: []
+    description: "Added `locally_reconciled_spent_count: usize` to `RestoreOutcome` (`src/models/backup.rs`, `src/app_service/backup_ops.rs`) so callers include locally archived/quarantined vouchers from sibling own-spend/conflict merges in post-restore summaries."
   - id: "CORE-035"
     title: "HMNN v2+ Wallet Core Security & Contract Fixes (`v0.8.2`, Audit P4)"
     status: "completed"

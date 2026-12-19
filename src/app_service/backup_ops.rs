@@ -1116,6 +1116,7 @@ impl AppService {
                 .then_some(id.clone())
             })
             .collect();
+        let mut locally_reconciled_spent_count = 0usize;
         for id in pending_ids {
             let spent_found = {
                 let voucher = &wallet.voucher_store.vouchers[&id].voucher;
@@ -1133,6 +1134,7 @@ impl AppService {
                 wallet.record_promoted_own_spend(fp, Some(&valid_until));
                 wallet.update_voucher_status(&id, crate::wallet::instance::VoucherStatus::Archived);
                 voucher_ids_to_check.retain(|v_id| v_id != &id);
+                locally_reconciled_spent_count += 1;
             } else if wallet
                 .quarantine_on_upstream_conflict(
                     &id,
@@ -1142,6 +1144,7 @@ impl AppService {
                 .is_some()
             {
                 voucher_ids_to_check.retain(|v_id| v_id != &id);
+                locally_reconciled_spent_count += 1;
             }
         }
         wallet.save(&mut storage, &identity, &auth)?;
@@ -1276,6 +1279,7 @@ impl AppService {
         Ok(RestoreOutcome {
             folder_name,
             voucher_ids_to_check,
+            locally_reconciled_spent_count,
         })
     }
 }
@@ -1555,6 +1559,7 @@ mod tests {
             )
             .unwrap();
         assert!(outcome.voucher_ids_to_check.contains(&id));
+        assert_eq!(outcome.locally_reconciled_spent_count, 0);
         let report = restored
             .reconcile_rollback_with_diagnostics(std::slice::from_ref(&id), Some(42), Some("new"))
             .unwrap();
@@ -2428,6 +2433,79 @@ mod tests {
                 }
             ),
             "M4: even when newer epoch-1 sibling is locked, older epoch-0 sibling must stay blocked, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn restore_backup_counts_locally_reconciled_spent_voucher_from_sibling() {
+        let (_dir, mut app) = setup();
+        let owner_id = app.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+        let standard_str = crate::test_utils::generate_signed_standard_toml(
+            "voucher_standards/freetaler_v1/standard.toml",
+        );
+        let parsed_std: crate::models::voucher_standard_definition::VoucherStandardDefinition =
+            toml::from_str(&standard_str).unwrap();
+        let standards = std::collections::HashMap::from([(
+            parsed_std.immutable.identity.uuid.clone(),
+            standard_str.clone(),
+        )]);
+        app.create_new_voucher(
+            &standard_str,
+            crate::models::voucher::NewVoucherData {
+                creator_profile: crate::models::profile::PublicProfile {
+                    id: Some(owner_id),
+                    ..Default::default()
+                },
+                nominal_value: crate::models::voucher::ValueDefinition {
+                    amount: "100".into(),
+                    ..Default::default()
+                },
+                non_redeemable_test_voucher: true,
+                ..Default::default()
+            },
+            Some("1234"),
+        )
+        .unwrap();
+        let id = app
+            .with_wallet_and_identity(|w, ident| w.list_vouchers(ident, None, None, None))
+            .unwrap()[0]
+            .local_instance_id
+            .clone();
+        // Backup taken BEFORE spending the voucher.
+        let backup = app
+            .create_differential_backup(None, BackupProtection::MnemonicOnly, Some("1234"))
+            .unwrap();
+        // Spend the entire voucher in the current sibling profile on the same base_storage_path.
+        app.create_transfer_bundle(
+            crate::wallet::MultiTransferRequest {
+                recipient_id: crate::test_utils::ACTORS.bob.identity.user_id.clone(),
+                sources: vec![crate::wallet::SourceTransfer {
+                    local_instance_id: id.clone(),
+                    amount_to_send: "100.00".into(),
+                }],
+                use_privacy_mode: Some(false),
+                ..Default::default()
+            },
+            &standards,
+            None,
+            Some("1234"),
+        )
+        .unwrap();
+        let outcome = app
+            .restore_backup(
+                &backup.encrypted_manifest_bytes,
+                &backup.put_blobs,
+                mnemonic(),
+                "new-pw",
+                "device-b".into(),
+            )
+            .unwrap();
+        assert_eq!(outcome.locally_reconciled_spent_count, 1);
+        assert!(outcome.voucher_ids_to_check.is_empty());
+        assert_eq!(
+            app.with_wallet(|w| w.voucher_store.vouchers[&id].status.clone())
+                .unwrap(),
+            crate::wallet::instance::VoucherStatus::Archived
         );
     }
 }
