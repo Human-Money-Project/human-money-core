@@ -18,6 +18,9 @@ struct StagedBundleL2Sidecars {
     receipts: std::collections::BTreeMap<String, ([u8; 32], Vec<humoco_proto::LockReceipt>)>,
     tainted_finalized_slots: Vec<(String, String)>,
     detected_equivocation_proofs: Vec<humoco_proto::EquivocationProof>,
+    hmnn_anchor_params: std::collections::BTreeMap<String, humoco_proto::hmnn::HmnnAnchorParams>,
+    hmnn_commit_qcs: Vec<(String, humoco_proto::hmnn::CommitQc)>,
+    hmnn_roster_chain: std::collections::BTreeMap<String, Vec<humoco_proto::hmnn::RosterCheckpoint>>,
 }
 
 impl Wallet {
@@ -184,7 +187,10 @@ impl Wallet {
             && (!bundle.anchor_manifests.is_empty()
                 || !bundle.genesis_tickets.is_empty()
                 || !bundle.root_mig_sigs.is_empty()
-                || !bundle.lock_receipts.is_empty())
+                || !bundle.lock_receipts.is_empty()
+                || !bundle.hmnn_anchor_params.is_empty()
+                || !bundle.hmnn_commit_qcs.is_empty()
+                || !bundle.hmnn_roster_chain.is_empty())
         {
             return Err(VoucherCoreError::Validation(
                 ValidationError::SecurityViolation(
@@ -293,7 +299,10 @@ impl Wallet {
             && bundle.vouchers.iter().all(|v| v.layer2_anchor.is_none())
             && (!bundle.genesis_tickets.is_empty()
                 || !bundle.root_mig_sigs.is_empty()
-                || !bundle.lock_receipts.is_empty())
+                || !bundle.lock_receipts.is_empty()
+                || !bundle.hmnn_anchor_params.is_empty()
+                || !bundle.hmnn_commit_qcs.is_empty()
+                || !bundle.hmnn_roster_chain.is_empty())
         {
             return Err(VoucherCoreError::Validation(
                 ValidationError::SecurityViolation(
@@ -494,6 +503,125 @@ impl Wallet {
             }
         }
 
+        // Stage and verify HMNN v2+ sidecars (`WALLET-F6`): only admit rosters, anchor params,
+        // and CommitQCs that cryptographically bind to bundle vouchers and verified roster chains.
+        let mut hmnn_anchor_params = std::collections::BTreeMap::new();
+        let mut hmnn_commit_qcs: Vec<(String, humoco_proto::hmnn::CommitQc)> = Vec::new();
+        let mut hmnn_roster_chain: std::collections::BTreeMap<
+            String,
+            Vec<humoco_proto::hmnn::RosterCheckpoint>,
+        > = std::collections::BTreeMap::new();
+        if !bundle.hmnn_anchor_params.is_empty()
+            || !bundle.hmnn_commit_qcs.is_empty()
+            || !bundle.hmnn_roster_chain.is_empty()
+        {
+            if !bundle.anchor_manifests.is_empty()
+                || !bundle.genesis_tickets.is_empty()
+                || !bundle.lock_receipts.is_empty()
+            {
+                return Err(VoucherCoreError::Validation(
+                    ValidationError::SecurityViolation(
+                        "bundle must not mix Sync-Lock v1 and HMNN v2+ sidecars".into(),
+                    ),
+                ));
+            }
+            for (anchor_key, params) in &bundle.hmnn_anchor_params {
+                let aid = params.anchor_id();
+                if hex::encode(aid) != *anchor_key {
+                    return Err(VoucherCoreError::Validation(
+                        ValidationError::SecurityViolation(
+                            "bundle hmnn_anchor_params map key mismatches anchor_id".into(),
+                        ),
+                    ));
+                }
+                if !bundle.vouchers.iter().any(|v| v.layer2_anchor == Some(aid)) {
+                    return Err(VoucherCoreError::Validation(
+                        ValidationError::SecurityViolation(
+                            "bundle hmnn_anchor_params mismatches voucher.layer2_anchor".into(),
+                        ),
+                    ));
+                }
+                hmnn_anchor_params.insert(anchor_key.clone(), params.clone());
+            }
+            let mut rosters_by_net: std::collections::BTreeMap<
+                String,
+                Vec<humoco_proto::hmnn::RosterCheckpoint>,
+            > = std::collections::BTreeMap::new();
+            for r in &bundle.hmnn_roster_chain {
+                rosters_by_net
+                    .entry(hex::encode(r.network_id))
+                    .or_default()
+                    .push(r.clone());
+            }
+            for (net_hex, mut chain) in rosters_by_net {
+                chain.sort_by_key(|r| r.epoch_id);
+                chain.dedup_by_key(|r| r.epoch_id);
+                if let Some(existing_rosters) = self.profile.l2_hmnn_rosters.get(&net_hex) {
+                    if let Some(anchor) = existing_rosters.first() {
+                        let tail: Vec<_> = chain
+                            .iter()
+                            .filter(|r| r.epoch_id > anchor.epoch_id)
+                            .cloned()
+                            .collect();
+                        if !tail.is_empty()
+                            && humoco_proto::hmnn::verify_roster_chain(anchor, &tail).is_ok()
+                        {
+                            hmnn_roster_chain.insert(net_hex, tail);
+                        }
+                    }
+                } else if let Some(first) = chain.first() {
+                    if first.epoch_id == 0
+                        && humoco_proto::hmnn::verify_roster_chain(first, &chain[1..]).is_ok()
+                    {
+                        hmnn_roster_chain.insert(net_hex, chain);
+                    }
+                }
+            }
+            // Build lookup of verified `(slot, network_id) -> t_id` for bundle vouchers
+            let mut slot_to_tid: std::collections::HashMap<([u8; 32], [u8; 32]), String> =
+                std::collections::HashMap::new();
+            for v in &bundle.vouchers {
+                if let Some(aid) = v.layer2_anchor {
+                    let a_hex = hex::encode(aid);
+                    if let Some(params) = bundle
+                        .hmnn_anchor_params
+                        .get(&a_hex)
+                        .or_else(|| self.profile.l2_hmnn_anchor_params.get(&a_hex))
+                    {
+                        for tx in &v.transactions {
+                            if let Ok(ds) =
+                                crate::services::l2_gateway::derive_challenge_tag_bytes(tx)
+                            {
+                                let slot = humoco_proto::derive_slot(&aid, &ds);
+                                slot_to_tid.insert((params.network_id, slot), tx.t_id.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            for qc in &bundle.hmnn_commit_qcs {
+                let Some(t_id) = slot_to_tid.get(&(qc.network_id, qc.slot)) else {
+                    continue;
+                };
+                let net_hex = hex::encode(qc.network_id);
+                let roster_opt = self
+                    .profile
+                    .l2_hmnn_rosters
+                    .get(&net_hex)
+                    .and_then(|v| v.iter().find(|r| r.epoch_id == qc.epoch_id))
+                    .or_else(|| {
+                        hmnn_roster_chain
+                            .get(&net_hex)
+                            .and_then(|v| v.iter().find(|r| r.epoch_id == qc.epoch_id))
+                    });
+                if let Some(roster) = roster_opt {
+                    if qc.verify_against_roster(roster, &[]).is_ok() {
+                        hmnn_commit_qcs.push((t_id.clone(), qc.clone()));
+                    }
+                }
+            }
+        }
+
         Ok(StagedBundleL2Sidecars {
             causal_outputs,
             manifests,
@@ -502,6 +630,9 @@ impl Wallet {
             receipts,
             tainted_finalized_slots,
             detected_equivocation_proofs,
+            hmnn_anchor_params,
+            hmnn_commit_qcs,
+            hmnn_roster_chain,
         })
     }
 
@@ -787,6 +918,29 @@ impl Wallet {
                     .entry(init_t_id)
                     .or_insert(sig_hex);
             }
+        }
+
+        for (anchor_hex, params) in staged.hmnn_anchor_params {
+            self.profile
+                .l2_hmnn_anchor_params
+                .entry(anchor_hex)
+                .or_insert(params);
+        }
+        for (net_hex, new_rosters) in staged.hmnn_roster_chain {
+            let entry = self
+                .profile
+                .l2_hmnn_rosters
+                .entry(net_hex)
+                .or_default();
+            for r in new_rosters {
+                if !entry.iter().any(|existing| existing.epoch_id == r.epoch_id) {
+                    entry.push(r);
+                }
+            }
+            entry.sort_by_key(|r| r.epoch_id);
+        }
+        for (t_id, qc) in staged.hmnn_commit_qcs {
+            self.profile.l2_hmnn_commit_qcs.entry(t_id).or_insert(qc);
         }
 
         Ok(tainted_slots)

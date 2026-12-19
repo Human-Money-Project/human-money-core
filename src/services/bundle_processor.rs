@@ -274,6 +274,8 @@ pub fn create_and_encrypt_bundle_with_hmnn(
     forwarded_fingerprints: Vec<TransactionFingerprint>,
     quarantine_pairs: Vec<[TransactionFingerprint; 2]>,
     sender_profile_name: Option<String>,
+    causal_outputs: std::collections::BTreeMap<String, humoco_proto::causal::CausalOutputProof>,
+    root_mig_sigs: std::collections::BTreeMap<String, String>,
     hmnn_anchor_params: std::collections::BTreeMap<String, humoco_proto::hmnn::HmnnAnchorParams>,
     hmnn_commit_qcs: Vec<humoco_proto::hmnn::CommitQc>,
     hmnn_roster_chain: Vec<humoco_proto::hmnn::RosterCheckpoint>,
@@ -319,7 +321,10 @@ pub fn create_and_encrypt_bundle_with_hmnn(
             )),
         ));
     }
-    if hmnn_anchor_params.len() > MAX_VOUCHERS_PER_BUNDLE
+    let max_causal: usize = vouchers.iter().map(|v| v.transactions.len()).sum();
+    if causal_outputs.len() > max_causal
+        || root_mig_sigs.len() > MAX_VOUCHERS_PER_BUNDLE
+        || hmnn_anchor_params.len() > MAX_VOUCHERS_PER_BUNDLE
         || hmnn_commit_qcs.len() > MAX_VOUCHERS_PER_BUNDLE
         || hmnn_roster_chain.len() > 64
     {
@@ -374,10 +379,10 @@ pub fn create_and_encrypt_bundle_with_hmnn(
         forwarded_fingerprints,
         quarantine_pairs,
         sender_profile_name,
-        causal_outputs: std::collections::BTreeMap::new(),
+        causal_outputs,
         anchor_manifests: std::collections::BTreeMap::new(),
         genesis_tickets: Vec::new(),
-        root_mig_sigs: std::collections::BTreeMap::new(),
+        root_mig_sigs,
         lock_receipts: Vec::new(),
         wot_sync_json,
         contact_card_json,

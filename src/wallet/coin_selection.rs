@@ -808,7 +808,43 @@ fn select_ranked_vouchers(
             }
         }
         // B7 Tier-3 strict separation: NEVER fall back to mixing SyncLock and HMNN in one plan!
-        if !(has_sync && has_hmnn) {
+        // Try same-backend multi-pool fallback first (`WALLET-F12`).
+        if has_sync && has_hmnn {
+            let sync_plus_offline: Vec<RankedVoucher> = ordered_pools
+                .iter()
+                .filter(|(k, _)| {
+                    matches!(
+                        k,
+                        PoolKey::SyncServer(_) | PoolKey::AnchoredUnpinned(_) | PoolKey::Offline
+                    )
+                })
+                .flat_map(|(_, p)| p.iter().cloned())
+                .collect();
+            let hmnn_plus_offline: Vec<RankedVoucher> = ordered_pools
+                .iter()
+                .filter(|(k, _)| matches!(k, PoolKey::HmnnCell(_) | PoolKey::Offline))
+                .flat_map(|(_, p)| p.iter().cloned())
+                .collect();
+            for mut combined in [sync_plus_offline, hmnn_plus_offline] {
+                combined.sort_by(|a, b| {
+                    b.score
+                        .cmp(&a.score)
+                        .then_with(|| a.local_instance_id.cmp(&b.local_instance_id))
+                });
+                match select_plan_for_pool(wallet, &combined, target, standard_rules) {
+                    Ok(plan) => return Ok(plan),
+                    Err(PoolFailure::BundleCapacityExceeded(reason)) => {
+                        capacity_reason.get_or_insert(reason);
+                    }
+                    Err(PoolFailure::InsufficientOrUnmatchable) => {}
+                }
+            }
+            if total_available >= target {
+                return Err(crate::error::VoucherCoreError::Wallet(
+                    crate::error::WalletError::MixedOnlineBackendsNotAllowed,
+                ));
+            }
+        } else {
             match select_plan_for_pool(wallet, &ranked, target, standard_rules) {
                 Ok(plan) => return Ok(plan),
                 Err(PoolFailure::BundleCapacityExceeded(reason)) => {

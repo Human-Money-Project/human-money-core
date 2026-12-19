@@ -1,12 +1,18 @@
 ---
 project: human-money-core
-version: "0.8.0"
+version: "0.8.2"
 phase: "active-development"
 health: "green"
-last_updated: "2026-12-15"
+last_updated: "2026-12-19"
 blocks: []
 blocked_by: []
 priority_tasks:
+  - id: "CORE-035"
+    title: "HMNN v2+ Wallet Core Security & Contract Fixes (`v0.8.2`, Audit P4)"
+    status: "completed"
+    priority: "critical"
+    depends_on: ["PROTO-013"]
+    description: "Aligned `human-money-core` with `humoco-proto v0.3.2` and closed HMNN wallet audit findings: `WALLET-F1` (real `deletable_at` ms passed to `validate_retention` + `CommitQc::verify_against_roster`), `WALLET-F3` (`roster_valid_until > now`, `verify_against_roster`, distinct `entry_hash` + `LockEntry` causal/root signature checks on `Conflict`/`DualQcLocked`/`FirstWrite`), `WALLET-F4` (`humoco_proto::is_valid_locator_url`, `?`/`#` rejected, `<= 512B`), `WALLET-F6` (carry `causal_outputs`/`root_mig_sigs` on HMNN bundles, reject `hmnn_*` on empty/offline bundles, stage/verify/commit HMNN sidecars on ingress), `WALLET-F9` (deprecated `PendingStampRetry` pending P5 app cleanup), `WALLET-F10` (`switch_primary_issuer` no-op on same ID, zeroizes token & resets balance; roaming pass usable when token empty), `WALLET-F11` (`_with_policy` helpers, duplicate `holder_pub` rejected, `ZeroizeOnDrop` on `BlindStampUnblindState`), `WALLET-F12` (same-backend fallback in `select_ranked_vouchers` + `MixedOnlineBackendsNotAllowed`). Verified with targeted unit tests (74/74 across P4 modules) and `cargo clippy --lib --bins --offline -- -D warnings` (0 warnings)."
   - id: "CORE-034"
     title: "Split Path Cap (`MAX_SPLITS_PER_PATH = 6`), Consolidation Threshold (`32`), & Midpoint Split Selection (`aed0876`)"
     status: "completed"

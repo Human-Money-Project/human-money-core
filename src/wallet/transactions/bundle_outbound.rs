@@ -164,6 +164,8 @@ impl Wallet {
                 forwarded_fingerprints,
                 quarantine_pairs,
                 sender_profile_name,
+                causal_outputs,
+                root_mig_sigs,
                 hmnn_anchor_params,
                 hmnn_commit_qcs,
                 hmnn_roster_chain,

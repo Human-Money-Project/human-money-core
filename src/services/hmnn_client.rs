@@ -14,7 +14,7 @@ use humoco_proto::hmnn::{
     DelegationCert, HmnnAnchorParams, HmnnErrorBody, OnboardingIssuerEntry, OnboardingManifest,
     OnboardingResponse, RoamingDebitReceipt, RoamingIssuerCert, RoamingPass, RosterCheckpoint,
     StampAttachment, StampAuth, StampChallengeRequest, StampChallengeResponse, StampIssueRequest,
-    StampIssueResponse, StampPurpose, client_blind_message, client_unblind_stamp,
+    StampIssueResponse, StampPurpose, StampTrustPolicy, client_blind_message, client_unblind_stamp,
     compute_stamp_message, derive_tweaked_pubkey, verify_cell_stamp, verify_roster_chain,
 };
 use rand_core::OsRng;
@@ -59,28 +59,18 @@ fn validate_cell_http_url(raw: &str) -> Result<String, VoucherCoreError> {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty()
         || trimmed.len() > 512
+        || trimmed.contains('?')
+        || trimmed.contains('#')
         || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
     {
         return Err(hmnn_err("invalid cell bootstrap URL"));
     }
-    if let Some(host) = trimmed.strip_prefix("https://") {
-        if host.is_empty() || host.starts_with('/') {
-            return Err(hmnn_err("cell URL missing host"));
-        }
-        return Ok(trimmed.to_string());
-    }
-    if let Some(rest) = trimmed.strip_prefix("http://") {
-        let host = rest.split(['/', ':']).next().unwrap_or("");
-        if host == "127.0.0.1" || host == "localhost" || host == "[::1]" {
-            return Ok(trimmed.to_string());
-        }
+    if !humoco_proto::is_valid_locator_url(trimmed) {
         return Err(hmnn_sec_err(
-            "non-loopback http:// URLs are forbidden for HMNN cells; use https://",
+            "cell bootstrap URL failed locator validation (must be valid https:// or loopback http://)",
         ));
     }
-    Err(hmnn_err(
-        "cell bootstrap URL must use https:// (or loopback http://)",
-    ))
+    Ok(trimmed.to_string())
 }
 
 /// Parses a `humoco://cell?...` deep-link / QR URI into a `network_id`-pinned join request.
@@ -237,11 +227,9 @@ pub fn verify_onboarding_response(
     if manifest.network_id != *expected_network_id {
         return Err(hmnn_sec_err("OnboardingManifest network_id mismatch"));
     }
+    let trust_policy = StampTrustPolicy::from_roster(&resp.active_roster);
     manifest
-        .verify(
-            &resp.active_roster.root_stamp_pub,
-            resp.active_roster.prev_root_stamp_pub,
-        )
+        .verify(&trust_policy, now_utc_secs)
         .map_err(|e| {
             hmnn_sec_err(format!(
                 "OnboardingManifest failed root_stamp_pub signature check (phishing blocked): {e}"
@@ -327,6 +315,7 @@ impl StoredRoamingPass {
 }
 
 /// Crash-safe persistent record of an in-flight Round-2 stamp issue retry (`session_id` cache).
+#[deprecated(note = "unused write-only field; remove in P5 once human-money-app drops it")]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingStampRetry {
@@ -340,6 +329,7 @@ pub struct PendingStampRetry {
 }
 
 /// Device-local HMNN v2+ cell account, stamp budget, and roaming pass inventory (`DeviceState`).
+#[allow(deprecated)]
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 #[serde(rename_all = "camelCase")]
 pub struct HmnnCellAccount {
@@ -376,6 +366,7 @@ pub struct HmnnCellAccount {
     #[zeroize(skip)]
     pub roaming_passes: Vec<StoredRoamingPass>,
     #[zeroize(skip)]
+    #[allow(deprecated)]
     pub pending_retry: Option<PendingStampRetry>,
     #[zeroize(skip)]
     pub active_roster: Option<RosterCheckpoint>,
@@ -442,7 +433,8 @@ impl HmnnCellAccount {
         self.total_available_units < 64
     }
 
-    /// Returns `#1` direct issuer followed by valid, non-voided server-pinned roaming passes (`#2`, `#3`).
+    /// Returns `#1` direct issuer (only when `auth_token` is non-empty) followed by valid,
+    /// non-voided server-pinned roaming passes (`#2`, `#3`).
     pub fn ordered_issuer_candidates(
         &self,
         now_month: u16,
@@ -450,11 +442,14 @@ impl HmnnCellAccount {
         needed_units: u32,
     ) -> Vec<OrderedIssuerCandidate> {
         let mut out = Vec::new();
-        if let Some(primary) = self.primary_issuer() {
-            out.push(OrderedIssuerCandidate::Primary {
-                server_id: primary.server_id,
-                issuer_url: primary.issuer_url.clone(),
-            });
+        let has_primary_token = !self.auth_token.trim().is_empty();
+        if has_primary_token {
+            if let Some(primary) = self.primary_issuer() {
+                out.push(OrderedIssuerCandidate::Primary {
+                    server_id: primary.server_id,
+                    issuer_url: primary.issuer_url.clone(),
+                });
+            }
         }
         let purpose_bit = match purpose {
             StampPurpose::Postage => humoco_proto::hmnn::ROAMING_PURPOSE_POSTAGE,
@@ -462,7 +457,7 @@ impl HmnnCellAccount {
         };
         for (idx, sp) in self.roaming_passes.iter().enumerate() {
             if sp.voided
-                || sp.pass.target_server_id == self.primary_server_id
+                || (has_primary_token && sp.pass.target_server_id == self.primary_server_id)
                 || (sp.pass.allowed_purpose_mask & purpose_bit) == 0
                 || now_month < sp.pass.valid_from_month
                 || now_month > sp.pass.valid_until_month
@@ -547,6 +542,8 @@ impl HmnnCellAccount {
     }
 
     /// Switches primary issuer to `new_server_id` when provider `#1` exits permanently (`WP-4.2`).
+    /// No-op when `new_server_id == self.primary_server_id`; otherwise clears/zeroizes the old
+    /// issuer's bearer token and balance state so stale credentials are never sent to the new server.
     pub fn switch_primary_issuer(&mut self, new_server_id: u16) -> Result<(), VoucherCoreError> {
         if !self.issuers.iter().any(|e| e.server_id == new_server_id) {
             return Err(hmnn_err(format!(
@@ -554,20 +551,39 @@ impl HmnnCellAccount {
                 self.cell_name
             )));
         }
+        if self.primary_server_id == new_server_id {
+            return Ok(());
+        }
         self.primary_server_id = new_server_id;
+        self.auth_token.zeroize();
+        self.auth_token.clear();
+        self.initial_granted_units = 0;
+        self.total_available_units = 0;
+        self.escrowed_units = 0;
+        self.overdraft_debt_units = 0;
+        self.cert_valid_until_month = 0;
+        self.last_quota_refresh_utc = 0;
         Ok(())
     }
 }
 
 /// Client-side unblinding secret retained between Round 1 (`/challenge`) and Round 2 (`/issue`).
+#[derive(Zeroize, ZeroizeOnDrop)]
 pub struct BlindStampUnblindState {
+    #[zeroize(skip)]
     pub delegation_cert: DelegationCert,
+    #[zeroize(skip)]
     pub epoch_month: u16,
+    #[zeroize(skip)]
     pub purpose: StampPurpose,
+    #[zeroize(skip)]
     pub weight_class: u16,
+    #[zeroize(skip)]
     pub target_cell_id: [u8; 32],
     pub bundle_root: [u8; 32],
     pub session_id: [u8; 16],
+    /// `BlindSigningState` implements its own `Drop` zeroization in `humoco-proto`.
+    #[zeroize(skip)]
     pub blind_state: BlindSigningState,
 }
 
@@ -586,16 +602,15 @@ pub fn build_stamp_challenge_request(
     }
 }
 
-/// Verifies returned `RoamingPass`es and their origin `RoamingIssuerCert` against the cell's
-/// `root_stamp_pub`, `home_cell_id`, `primary_server_id`, and locally generated ephemeral `holder_pairs`.
-pub fn verify_and_extract_roaming_passes(
+/// Verifies returned `RoamingPass`es and their origin `RoamingIssuerCert` against a full
+/// [`StampTrustPolicy`], rejecting duplicate `holder_pub` values and enforcing expiry bounds.
+pub fn verify_and_extract_roaming_passes_with_policy(
     origin_roam_cert_hex: Option<&str>,
     passes: &[RoamingPass],
     holder_pairs: &[([u8; 32], [u8; 32])],
-    root_stamp_pub: &[u8; 32],
-    prev_root_stamp_pub: Option<([u8; 32], u16)>,
-    home_cell_id: &[u8; 32],
+    policy: &StampTrustPolicy<'_>,
     primary_server_id: u16,
+    now_utc_secs: u64,
 ) -> Result<Vec<StoredRoamingPass>, VoucherCoreError> {
     if passes.is_empty() {
         return Ok(Vec::new());
@@ -606,7 +621,7 @@ pub fn verify_and_extract_roaming_passes(
         .map_err(|e| hmnn_sec_err(format!("invalid origin_roam_cert_hex: {e}")))?;
     let origin_cert = RoamingIssuerCert::from_bytes(&cert_bytes)
         .map_err(|e| hmnn_sec_err(format!("malformed RoamingIssuerCert: {e}")))?;
-    if origin_cert.issuer_cell_id != *home_cell_id {
+    if origin_cert.issuer_cell_id != policy.cell_id {
         return Err(hmnn_sec_err(
             "RoamingIssuerCert issuer_cell_id mismatches home cell",
         ));
@@ -617,15 +632,21 @@ pub fn verify_and_extract_roaming_passes(
         ));
     }
     origin_cert
-        .verify_with_roster_or_overlap(root_stamp_pub, prev_root_stamp_pub)
+        .verify_with_policy(policy, true, now_utc_secs)
         .map_err(|e| {
             hmnn_sec_err(format!(
-                "RoamingIssuerCert failed root_stamp_pub verification: {e}"
+                "RoamingIssuerCert failed StampTrustPolicy verification: {e}"
             ))
         })?;
 
+    let mut seen_holders = BTreeSet::new();
     let mut out = Vec::with_capacity(passes.len());
     for pass in passes {
+        if !seen_holders.insert(pass.holder_pub) {
+            return Err(hmnn_sec_err(
+                "duplicate RoamingPass holder_pub rejected",
+            ));
+        }
         pass.verify(&origin_cert)
             .map_err(|e| hmnn_sec_err(format!("RoamingPass failed origin signature check: {e}")))?;
         let Some((sk_bytes, _)) = holder_pairs.iter().find(|(_, pk)| *pk == pass.holder_pub) else {
@@ -645,15 +666,48 @@ pub fn verify_and_extract_roaming_passes(
     Ok(out)
 }
 
-/// Verifies `DelegationCert` strictly against the cell's `root_stamp_pub` (and optional overlap key)
-/// BEFORE generating Round-2 blinded challenges & debit receipts, preventing wasted quota or
-/// rogue-key blind signing (`WP-4.1`).
-#[allow(clippy::too_many_arguments)]
-pub fn prepare_blind_stamp_issue_request(
-    challenge_resp: &StampChallengeResponse,
+/// Verifies returned `RoamingPass`es and their origin `RoamingIssuerCert` against the cell's
+/// `root_stamp_pub`, `home_cell_id`, `primary_server_id`, and locally generated ephemeral `holder_pairs`.
+/// Prefer [`verify_and_extract_roaming_passes_with_policy`] when full revocation lists are available.
+pub fn verify_and_extract_roaming_passes(
+    origin_roam_cert_hex: Option<&str>,
+    passes: &[RoamingPass],
+    holder_pairs: &[([u8; 32], [u8; 32])],
     root_stamp_pub: &[u8; 32],
     prev_root_stamp_pub: Option<([u8; 32], u16)>,
     home_cell_id: &[u8; 32],
+    primary_server_id: u16,
+) -> Result<Vec<StoredRoamingPass>, VoucherCoreError> {
+    let policy = StampTrustPolicy {
+        cell_id: *home_cell_id,
+        root_stamp_pub: *root_stamp_pub,
+        prev_root_stamp_pub,
+        min_cert_seq: 1,
+        revoked_servers: &[],
+        revoked_roaming_origins: &[],
+    };
+    let fallback_now = passes
+        .first()
+        .and_then(|p| humoco_proto::hmnn::decode_epoch_month(p.valid_from_month).ok())
+        .and_then(|(y, m)| humoco_proto::hmnn::ymd_first_utc_secs(y, m).ok())
+        .unwrap_or(0);
+    verify_and_extract_roaming_passes_with_policy(
+        origin_roam_cert_hex,
+        passes,
+        holder_pairs,
+        &policy,
+        primary_server_id,
+        fallback_now,
+    )
+}
+
+/// Verifies `DelegationCert` strictly against a full [`StampTrustPolicy`] (including optional
+/// `expected_server_id`) BEFORE generating Round-2 blinded challenges & debit receipts (`WP-4.1`).
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_blind_stamp_issue_request_with_policy(
+    challenge_resp: &StampChallengeResponse,
+    policy: &StampTrustPolicy<'_>,
+    expected_server_id: Option<u16>,
     target_cell_id: &[u8; 32],
     bundle_root: &[u8; 32],
     purpose: StampPurpose,
@@ -675,14 +729,15 @@ pub fn prepare_blind_stamp_issue_request(
         .map_err(|e| hmnn_err(format!("invalid delegation_cert hex: {e}")))?;
     let cert = DelegationCert::from_bytes(&cert_bytes)
         .map_err(|e| hmnn_sec_err(format!("malformed DelegationCert: {e}")))?;
-    cert.verify_for_stamp_request(
-        root_stamp_pub,
-        prev_root_stamp_pub,
-        Some(home_cell_id),
+    let effective_server_id = roaming_ctx
+        .map(|(p, _, _)| p.pass.target_server_id)
+        .or(expected_server_id);
+    cert.verify_for_stamp_request_with_policy(
+        policy,
         target_cell_id,
         purpose,
         epoch_month,
-        roaming_ctx.map(|(p, _, _)| p.pass.target_server_id),
+        effective_server_id,
         now_utc_secs,
     )
     .map_err(|e| {
@@ -764,6 +819,45 @@ pub fn prepare_blind_stamp_issue_request(
             blind_state,
         },
     ))
+}
+
+/// Compatibility wrapper calling [`prepare_blind_stamp_issue_request_with_policy`].
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_blind_stamp_issue_request(
+    challenge_resp: &StampChallengeResponse,
+    root_stamp_pub: &[u8; 32],
+    prev_root_stamp_pub: Option<([u8; 32], u16)>,
+    home_cell_id: &[u8; 32],
+    target_cell_id: &[u8; 32],
+    bundle_root: &[u8; 32],
+    purpose: StampPurpose,
+    epoch_month: u16,
+    weight_class: u16,
+    now_utc_secs: u64,
+    roaming_ctx: Option<(&StoredRoamingPass, u32, u32)>,
+    auth_token: Option<&str>,
+) -> Result<(StampIssueRequest, BlindStampUnblindState), VoucherCoreError> {
+    let policy = StampTrustPolicy {
+        cell_id: *home_cell_id,
+        root_stamp_pub: *root_stamp_pub,
+        prev_root_stamp_pub,
+        min_cert_seq: 1,
+        revoked_servers: &[],
+        revoked_roaming_origins: &[],
+    };
+    prepare_blind_stamp_issue_request_with_policy(
+        challenge_resp,
+        &policy,
+        None,
+        target_cell_id,
+        bundle_root,
+        purpose,
+        epoch_month,
+        weight_class,
+        now_utc_secs,
+        roaming_ctx,
+        auth_token,
+    )
 }
 
 /// Unblinds a Round-2 `StampIssueResponse` into a verified [`StampAttachment`].
@@ -929,9 +1023,14 @@ pub fn evaluate_hmnn_tip_only_checkout(
         };
     };
 
+    let deletable_at_ms = voucher
+        .transactions
+        .first()
+        .and_then(|t| t.deletable_at.as_deref())
+        .and_then(|s| crate::services::utils::parse_timestamp_ms(s).ok());
     if let Err(e) = anchor_params.validate_retention(
         now_utc_secs,
-        None,
+        deletable_at_ms,
         target_roster.max_retention_quarters,
         voucher.transactions.len() <= 1,
     ) {
@@ -945,7 +1044,7 @@ pub fn evaluate_hmnn_tip_only_checkout(
     }
 
     let lock_pubkeys: Vec<[u8; 32]> = target_roster.operators.iter().map(|o| o.lock_pub).collect();
-    if commit_qc.verify_with_lock_pubkeys(&lock_pubkeys).is_err() {
+    if commit_qc.verify_against_roster(target_roster, &[]).is_err() {
         return HmnnTipCheckoutVerdict {
             outcome: L2ProcessingOutcome::Quarantined {
                 reason: "Tip-Only CommitQc failed 2/3 quorum signature verification".to_string(),
@@ -1494,10 +1593,17 @@ mod tests {
         );
         tip_tx.recipient_id = bob.user_id.clone();
         v.transactions.push(tip_tx);
+        let del_ms = v
+            .transactions
+            .first()
+            .and_then(|t| t.deletable_at.as_deref())
+            .and_then(|s| crate::services::utils::parse_timestamp_ms(s).ok())
+            .unwrap();
+        let retain_q = humoco_proto::quarter_of_timestamp_ms(del_ms).unwrap() + 1;
         let anchor_params = HmnnAnchorParams {
             network_id: net_id,
             creator_root_pub: creator_id.verifying_key().to_bytes(),
-            retain_until_quarter: encode_quarter(2030, 1).unwrap(),
+            retain_until_quarter: retain_q,
         };
         let aid = anchor_params.anchor_id();
         v.layer2_anchor = Some(aid);
@@ -1547,6 +1653,50 @@ mod tests {
             L2ProcessingOutcome::Confirmed { .. }
         ));
         assert_eq!(green.signer_count, 1);
+
+        // Under-retained anchor_params (< init.deletable_at) MUST be quarantined (WALLET-F1)
+        let mut short_params = anchor_params.clone();
+        short_params.retain_until_quarter = encode_quarter(2027, 1).unwrap();
+        let short_aid = short_params.anchor_id();
+        let mut short_v = v.clone();
+        short_v.layer2_anchor = Some(short_aid);
+        let short_tip_ds = derive_challenge_tag_bytes(short_v.transactions.last().unwrap()).unwrap();
+        let short_tip_slot = humoco_proto::derive_slot(&short_aid, &short_tip_ds);
+        let short_entry = humoco_proto::LockEntry {
+            slot: short_tip_slot,
+            parent_slot: [0u8; 32],
+            output_branch: 0,
+            depth: 0,
+            child_lock: [0x11; 32],
+            sender_pubkey: SigningKey::from_bytes(&[41; 32]).verifying_key().to_bytes(),
+            receiver_pubkey_hash: [0x22; 32],
+            change_pubkey_hash: None,
+            causal_sig: [0xAA; 64],
+            root_mig_sig: Some([0xBB; 64]),
+            encrypted_payload: [0xCC; humoco_proto::HOP_ENCRYPTED_PAYLOAD_LEN],
+            pow_nonce: 0,
+        };
+        let short_hash = short_entry.entry_hash().unwrap();
+        let short_rec =
+            HmnnShardReceipt::sign(r0.network_id, 0, short_tip_slot, short_hash, now, 0, &lock_sk);
+        let short_qc =
+            CommitQc::from_receipts(&[lock_sk.verifying_key().to_bytes()], &[short_rec]).unwrap();
+        let short_verdict = evaluate_hmnn_tip_only_checkout(
+            &short_v,
+            &short_params,
+            &short_qc,
+            &r0,
+            std::slice::from_ref(&r0),
+            &short_hash,
+            &empty_revoked,
+            3_600,
+            now,
+        );
+        assert!(matches!(
+            short_verdict.outcome,
+            L2ProcessingOutcome::Quarantined { ref reason }
+                if reason.contains("retention invalid")
+        ));
 
         let stale = evaluate_hmnn_tip_only_checkout(
             &v,
@@ -2025,5 +2175,105 @@ mod tests {
                 ValidationError::SecurityViolation(_)
             ))
         ));
+
+        // Duplicate holder_pub rejected (WALLET-F11)
+        assert!(matches!(
+            verify_and_extract_roaming_passes(
+                Some(&sp.origin_roam_cert_hex),
+                &[sp.pass.clone(), sp.pass.clone()],
+                &holder_pairs,
+                &root_pub,
+                None,
+                &cell_id,
+                1,
+            ),
+            Err(VoucherCoreError::Validation(
+                ValidationError::SecurityViolation(_)
+            ))
+        ));
+    }
+
+    #[test]
+    fn p4_url_validation_and_primary_issuer_switch_invariants() {
+        // WALLET-F4: query/fragment/userinfo rejected; https allowed
+        assert_eq!(
+            validate_cell_http_url("https://cell.example.org").unwrap(),
+            "https://cell.example.org"
+        );
+        assert!(matches!(
+            validate_cell_http_url("https://cell.example.org?evil=1"),
+            Err(VoucherCoreError::Validation(ValidationError::InvalidTransaction(_)))
+        ));
+        assert!(matches!(
+            validate_cell_http_url("https://cell.example.org#frag"),
+            Err(VoucherCoreError::Validation(ValidationError::InvalidTransaction(_)))
+        ));
+        assert!(matches!(
+            validate_cell_http_url("https://user:pass@cell.example.org"),
+            Err(VoucherCoreError::Validation(ValidationError::SecurityViolation(_)))
+        ));
+        assert!(matches!(
+            validate_cell_http_url("http://evil.example.org"),
+            Err(VoucherCoreError::Validation(ValidationError::SecurityViolation(_)))
+        ));
+
+        // WALLET-F10: switch_primary_issuer no-op on same ID, clears token/balance on change,
+        // and ordered_issuer_candidates allows roaming pass targeting new primary while token is empty.
+        let now = humoco_proto::hmnn::ymd_first_utc_secs(2026, 10).unwrap() + 86_400;
+        let m0 = epoch_month_of_utc_secs(now).unwrap();
+        let root_sk = SigningKey::from_bytes(&[92; 32]);
+        let cell_id = [0xCC; 32];
+        let sp = make_test_roaming_pass(cell_id, m0, &root_sk);
+        let target_id = sp.pass.target_server_id;
+        let mut acct = HmnnCellAccount {
+            network_id: cell_id,
+            cell_name: "P4Cell".to_string(),
+            cell_tier: 1,
+            root_stamp_pub: root_sk.verifying_key().to_bytes(),
+            prev_root_stamp_pub: None,
+            notary_urls: vec!["https://n1.example".to_string()],
+            primary_server_id: 1,
+            issuers: vec![
+                HmnnIssuerEndpoint {
+                    server_id: 1,
+                    issuer_url: "https://i1.example".to_string(),
+                    register_url: None,
+                    topup_url: None,
+                },
+                HmnnIssuerEndpoint {
+                    server_id: target_id,
+                    issuer_url: "https://i2.example".to_string(),
+                    register_url: None,
+                    topup_url: None,
+                },
+            ],
+            auth_token: "secret-old-token".to_string(),
+            initial_granted_units: 512,
+            total_available_units: 400,
+            escrowed_units: 256,
+            overdraft_debt_units: 16,
+            cert_valid_until_month: m0 + 2,
+            roaming_passes: vec![sp],
+            pending_retry: None,
+            active_roster: None,
+            joined_at_utc: now,
+            last_quota_refresh_utc: now,
+        };
+        // No-op on same ID preserves token and balance
+        acct.switch_primary_issuer(1).unwrap();
+        assert_eq!(acct.auth_token, "secret-old-token");
+        assert_eq!(acct.total_available_units, 400);
+
+        // Switching to target_id clears token & balance and keeps roaming pass usable
+        acct.switch_primary_issuer(target_id).unwrap();
+        assert_eq!(acct.primary_server_id, target_id);
+        assert!(acct.auth_token.is_empty());
+        assert_eq!(acct.total_available_units, 0);
+        assert_eq!(acct.initial_granted_units, 0);
+        assert_eq!(acct.escrowed_units, 0);
+        assert_eq!(acct.overdraft_debt_units, 0);
+        let cands = acct.ordered_issuer_candidates(m0, StampPurpose::Postage, 4);
+        assert_eq!(cands.len(), 1);
+        assert!(matches!(cands[0], OrderedIssuerCandidate::Roaming { server_id, .. } if server_id == target_id));
     }
 }

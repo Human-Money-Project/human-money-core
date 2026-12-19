@@ -635,7 +635,9 @@ pub fn verify_and_classify_anchor_response(
             "Roster network_id mismatch for state anchor",
         ));
     }
-    let lock_pubkeys: Vec<[u8; 32]> = roster.operators.iter().map(|op| op.lock_pub).collect();
+    if roster.roster_valid_until <= now_utc_secs {
+        return Err(anchor_sec_err("State anchor roster expired"));
+    }
     let anchor_id = active.params.anchor_id();
     let local_epoch = local_record.seal.payload.epoch;
     let local_tx_nonce = local_record.seal.payload.tx_nonce;
@@ -652,6 +654,77 @@ pub fn verify_and_classify_anchor_response(
                 "State anchor slot does not match anchor_id/depth",
             ));
         }
+        let expected_step_pub =
+            derive_anchor_step_key(&identity.signing_key, &anchor_id, depth)
+                .verifying_key()
+                .to_bytes();
+        let verify_state_entry = |entry: &LockEntry| -> Result<(), VoucherCoreError> {
+            let parent_pub = if depth == 0 {
+                None
+            } else {
+                Some(
+                    derive_anchor_step_key(&identity.signing_key, &anchor_id, depth - 1)
+                        .verifying_key()
+                        .to_bytes(),
+                )
+            };
+            let _ = parent_pub;
+            let expected_parent_slot = if depth == 0 {
+                [0u8; 32]
+            } else {
+                derive_slot(&anchor_id, &derive_anchor_ds_tag(&anchor_id, depth - 1))
+            };
+            if entry.parent_slot != expected_parent_slot {
+                return Err(anchor_sec_err("State anchor entry parent_slot mismatch"));
+            }
+            if entry.sender_pubkey != expected_step_pub {
+                return Err(anchor_sec_err(
+                    "State anchor entry sender_pubkey does not match derived step key",
+                ));
+            }
+            let proof = CausalOutputProof {
+                anchor_id,
+                slot: entry.slot,
+                parent_slot: entry.parent_slot,
+                output_branch: entry.output_branch,
+                depth: entry.depth,
+                child_lock: entry.child_lock,
+                sender_pubkey: entry.sender_pubkey,
+                receiver_pubkey_hash: entry.receiver_pubkey_hash,
+                change_pubkey_hash: entry.change_pubkey_hash,
+                encrypted_payload_hash: hash_encrypted_payload(&entry.encrypted_payload),
+                causal_sig: entry.causal_sig,
+            };
+            let digest = proof
+                .digest()
+                .map_err(|e| anchor_sec_err(format!("state anchor proof digest error: {e}")))?;
+            if !humoco_proto::verify_ed25519_strict(
+                &entry.sender_pubkey,
+                &digest,
+                &entry.causal_sig,
+            ) {
+                return Err(anchor_sec_err(
+                    "State anchor entry causal_sig verification failed",
+                ));
+            }
+            if depth == 0 {
+                let root_sig = entry.root_mig_sig.as_ref().ok_or_else(|| {
+                    anchor_sec_err("State anchor genesis entry missing root_mig_sig")
+                })?;
+                let root_digest =
+                    compute_root_mig_auth_digest(&anchor_id, &entry.slot, &entry.sender_pubkey);
+                if !humoco_proto::verify_ed25519_strict(
+                    &active.params.creator_root_pub,
+                    &root_digest,
+                    root_sig,
+                ) {
+                    return Err(anchor_sec_err(
+                        "State anchor genesis root_mig_sig verification failed",
+                    ));
+                }
+            }
+            Ok(())
+        };
         match view.state {
             WireSlotStateTag::Finalized => {
                 let qc = view.commit_qc.as_ref().ok_or_else(|| {
@@ -667,7 +740,7 @@ pub fn verify_and_classify_anchor_response(
                 {
                     return Err(anchor_sec_err("State anchor CommitQc binding mismatch"));
                 }
-                qc.verify_with_lock_pubkeys(&lock_pubkeys)
+                qc.verify_against_roster(roster, &[])
                     .map_err(|e| anchor_sec_err(format!("Invalid state anchor CommitQc: {e}")))?;
                 let payload = decrypt_hop_payload(
                     &identity.signing_key,
@@ -678,31 +751,44 @@ pub fn verify_and_classify_anchor_response(
                 verified_hops.push((depth, payload, true));
             }
             WireSlotStateTag::Conflict | WireSlotStateTag::DualQcLocked => {
+                let eb = view.entry_b.as_ref().ok_or_else(|| {
+                    anchor_sec_err("Conflict/DualQcLocked state anchor slot missing entry_b")
+                })?;
+                if eb.slot != view.entry_a.slot || eb.depth != view.entry_a.depth {
+                    return Err(anchor_sec_err(
+                        "Conflict/DualQcLocked entry_b slot/depth mismatch",
+                    ));
+                }
+                let ha = view
+                    .entry_a
+                    .entry_hash()
+                    .map_err(|e| anchor_sec_err(format!("entry_a hash error: {e}")))?;
+                let hb = eb
+                    .entry_hash()
+                    .map_err(|e| anchor_sec_err(format!("entry_b hash error: {e}")))?;
+                if ha == hb {
+                    return Err(anchor_sec_err(
+                        "Conflict/DualQcLocked entries must have distinct entry_hash",
+                    ));
+                }
+                verify_state_entry(&view.entry_a)?;
+                verify_state_entry(eb)?;
                 let pa = decrypt_hop_payload(
                     &identity.signing_key,
                     &anchor_id,
                     depth,
                     &view.entry_a.encrypted_payload,
                 )?;
-                let pb = view
-                    .entry_b
-                    .as_ref()
-                    .map(|eb| {
-                        decrypt_hop_payload(
-                            &identity.signing_key,
-                            &anchor_id,
-                            depth,
-                            &eb.encrypted_payload,
-                        )
-                    })
-                    .transpose()?;
-                let foreign_device = pa.instance_id_hash != local_inst_hash
-                    || pb
-                        .as_ref()
-                        .is_some_and(|p| p.instance_id_hash != local_inst_hash);
-                let higher_epoch = [Some(&pa), pb.as_ref()]
+                let pb = decrypt_hop_payload(
+                    &identity.signing_key,
+                    &anchor_id,
+                    depth,
+                    &eb.encrypted_payload,
+                )?;
+                let foreign_device =
+                    pa.instance_id_hash != local_inst_hash || pb.instance_id_hash != local_inst_hash;
+                let higher_epoch = [pa, pb]
                     .into_iter()
-                    .flatten()
                     .find(|p| p.seal_epoch > local_epoch && p.instance_id_hash != local_inst_hash);
                 conflict_outcome = Some(if let Some(p) = higher_epoch {
                     HmnnStateAnchorOutcome::SupersededByHandover {
@@ -716,15 +802,16 @@ pub fn verify_and_classify_anchor_response(
                 });
             }
             WireSlotStateTag::FirstWrite => {
-                // Unfinalized FirstWrite without CommitQc is still authenticated by the user's AEAD key
-                // and step signature; never ignore a real conflicting device if present.
-                if let Ok(payload) = decrypt_hop_payload(
-                    &identity.signing_key,
-                    &anchor_id,
-                    depth,
-                    &view.entry_a.encrypted_payload,
-                ) {
-                    verified_hops.push((depth, payload, false));
+                // Unfinalized FirstWrite without CommitQc must still pass derived step/causal/root signature checks.
+                if verify_state_entry(&view.entry_a).is_ok() {
+                    if let Ok(payload) = decrypt_hop_payload(
+                        &identity.signing_key,
+                        &anchor_id,
+                        depth,
+                        &view.entry_a.encrypted_payload,
+                    ) {
+                        verified_hops.push((depth, payload, false));
+                    }
                 }
             }
         }
@@ -1223,5 +1310,104 @@ mod tests {
             .unwrap(),
             HmnnStateAnchorOutcome::ForkDetected
         );
+    }
+
+    #[test]
+    fn p4_wallet_f3_rejects_expired_roster_and_forged_conflict_without_entry_b() {
+        let id = test_identity("hmnn_anchor_f3");
+        let (lock_sks, roster) = test_roster_n7();
+        let q = select_grid_retain_until_quarter(NOW_2026).unwrap();
+        let params =
+            build_state_anchor_params(&id.signing_key, roster.network_id, 0, 0, q).unwrap();
+        let s0 = WalletSeal::create_initial(&id.user_id, &id, &get_hash("s0"), "dev-a").unwrap();
+        let active = ActiveHmnnStateAnchor {
+            params: params.clone(),
+            seal_epoch: 0,
+            chain_gen: 0,
+            last_confirmed_depth: Some(0),
+            last_confirmed_seal_hash: Some(s0.compute_hash().unwrap()),
+            last_commit_qc: None,
+        };
+        let rec = LocalSealRecord {
+            seal: s0.clone(),
+            sync_status: SyncStatus::Synced,
+            lock_reason: None,
+            recent_seals: vec![],
+            pinned_backup_hashes: vec![],
+            pending_clock_advance: None,
+        };
+        let e0 = build_genesis_state_anchor_entry(
+            &id,
+            &params,
+            0,
+            0,
+            &payload_from_seal(&s0, "dev-a", false, None),
+        )
+        .unwrap();
+
+        // Expired roster rejected
+        let expired_err = verify_and_classify_anchor_response(
+            &id,
+            &rec,
+            "dev-a",
+            &active,
+            &[make_finalized_view(&lock_sks, &roster, e0.clone(), 255)],
+            &roster,
+            roster.roster_valid_until,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            expired_err,
+            VoucherCoreError::Validation(ValidationError::SecurityViolation(ref msg))
+                if msg.contains("roster expired")
+        ));
+
+        // Conflict missing entry_b rejected
+        let conflict_missing_b = AnchorLockSlotView {
+            state: WireSlotStateTag::Conflict,
+            branch_allowance: 255,
+            entry_a: e0.clone(),
+            entry_b: None,
+            commit_qc: None,
+        };
+        let missing_b_err = verify_and_classify_anchor_response(
+            &id,
+            &rec,
+            "dev-a",
+            &active,
+            &[conflict_missing_b],
+            &roster,
+            NOW_2026,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            missing_b_err,
+            VoucherCoreError::Validation(ValidationError::SecurityViolation(ref msg))
+                if msg.contains("missing entry_b")
+        ));
+
+        // Conflict with identical entry_a/entry_b hash rejected
+        let conflict_same_hash = AnchorLockSlotView {
+            state: WireSlotStateTag::Conflict,
+            branch_allowance: 255,
+            entry_a: e0.clone(),
+            entry_b: Some(e0),
+            commit_qc: None,
+        };
+        let same_hash_err = verify_and_classify_anchor_response(
+            &id,
+            &rec,
+            "dev-a",
+            &active,
+            &[conflict_same_hash],
+            &roster,
+            NOW_2026,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            same_hash_err,
+            VoucherCoreError::Validation(ValidationError::SecurityViolation(ref msg))
+                if msg.contains("distinct entry_hash")
+        ));
     }
 }
