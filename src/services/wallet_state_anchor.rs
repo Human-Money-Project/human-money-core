@@ -790,26 +790,25 @@ pub fn verify_and_classify_anchor_response(
         });
     }
 
-    if let Some(loc_d) = local_depth {
-        if *highest_depth > loc_d || highest_payload.tx_nonce > local_tx_nonce {
-            return Ok(HmnnStateAnchorOutcome::StaleLocalBackup {
-                remote_epoch: highest_payload.seal_epoch,
-                remote_tx_nonce: highest_payload.tx_nonce,
-                remote_depth: *highest_depth,
-            });
-        }
-        if *highest_depth < loc_d {
-            return Ok(HmnnStateAnchorOutcome::LocalIsNewer {
-                highest_depth: Some(*highest_depth),
-            });
-        }
-    } else if highest_payload.tx_nonce > local_tx_nonce {
+    if highest_payload.seal_epoch < local_epoch {
+        return Ok(HmnnStateAnchorOutcome::LocalIsNewer {
+            highest_depth: Some(*highest_depth),
+        });
+    }
+
+    if local_depth.is_some_and(|loc_d| *highest_depth > loc_d)
+        || highest_payload.tx_nonce > local_tx_nonce
+    {
         return Ok(HmnnStateAnchorOutcome::StaleLocalBackup {
             remote_epoch: highest_payload.seal_epoch,
             remote_tx_nonce: highest_payload.tx_nonce,
             remote_depth: *highest_depth,
         });
-    } else if highest_payload.tx_nonce < local_tx_nonce {
+    }
+
+    if local_depth.is_some_and(|loc_d| *highest_depth < loc_d)
+        || highest_payload.tx_nonce < local_tx_nonce
+    {
         return Ok(HmnnStateAnchorOutcome::LocalIsNewer {
             highest_depth: Some(*highest_depth),
         });
@@ -1144,6 +1143,85 @@ mod tests {
                 target_epoch: 1,
                 is_seed_recovery: false,
             }
+        );
+    }
+
+    #[test]
+    fn same_depth_higher_local_tx_nonce_is_local_is_newer_while_same_nonce_hash_mismatch_is_fork() {
+        let id = test_identity("hmnn_anchor_same_depth");
+        let (lock_sks, roster) = test_roster_n7();
+        let q = select_grid_retain_until_quarter(NOW_2026).unwrap();
+        let params =
+            build_state_anchor_params(&id.signing_key, roster.network_id, 0, 0, q).unwrap();
+        let s0 = WalletSeal::create_initial(&id.user_id, &id, &get_hash("s0"), "dev-a").unwrap();
+        let s1 = s0.update(&id, &get_hash("s1"), "dev-a").unwrap();
+        let s1_fork = s0.update(&id, &get_hash("s1-fork"), "dev-a").unwrap();
+
+        let active = ActiveHmnnStateAnchor {
+            params: params.clone(),
+            seal_epoch: 0,
+            chain_gen: 0,
+            last_confirmed_depth: Some(0),
+            last_confirmed_seal_hash: Some(s0.compute_hash().unwrap()),
+            last_commit_qc: None,
+        };
+        let remote_depth0 = build_genesis_state_anchor_entry(
+            &id,
+            &params,
+            0,
+            0,
+            &payload_from_seal(&s0, "dev-a", false, None),
+        )
+        .unwrap();
+        let local_newer_rec = LocalSealRecord {
+            seal: s1.clone(),
+            sync_status: SyncStatus::Synced,
+            lock_reason: None,
+            recent_seals: vec![],
+            pinned_backup_hashes: vec![],
+            pending_clock_advance: None,
+        };
+        assert_eq!(
+            verify_and_classify_anchor_response(
+                &id,
+                &local_newer_rec,
+                "dev-a",
+                &active,
+                &[make_finalized_view(&lock_sks, &roster, remote_depth0, 255)],
+                &roster,
+                NOW_2026,
+            )
+            .unwrap(),
+            HmnnStateAnchorOutcome::LocalIsNewer {
+                highest_depth: Some(0),
+            }
+        );
+
+        let remote_fork_same_nonce = build_genesis_state_anchor_entry(
+            &id,
+            &params,
+            0,
+            0,
+            &payload_from_seal(&s1_fork, "dev-a", false, None),
+        )
+        .unwrap();
+        assert_eq!(
+            verify_and_classify_anchor_response(
+                &id,
+                &local_newer_rec,
+                "dev-a",
+                &active,
+                &[make_finalized_view(
+                    &lock_sks,
+                    &roster,
+                    remote_fork_same_nonce,
+                    255,
+                )],
+                &roster,
+                NOW_2026,
+            )
+            .unwrap(),
+            HmnnStateAnchorOutcome::ForkDetected
         );
     }
 }
