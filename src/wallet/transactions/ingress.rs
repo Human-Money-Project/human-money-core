@@ -20,7 +20,8 @@ struct StagedBundleL2Sidecars {
     detected_equivocation_proofs: Vec<humoco_proto::EquivocationProof>,
     hmnn_anchor_params: std::collections::BTreeMap<String, humoco_proto::hmnn::HmnnAnchorParams>,
     hmnn_commit_qcs: Vec<(String, humoco_proto::hmnn::CommitQc)>,
-    hmnn_roster_chain: std::collections::BTreeMap<String, Vec<humoco_proto::hmnn::RosterCheckpoint>>,
+    hmnn_roster_chain:
+        std::collections::BTreeMap<String, Vec<humoco_proto::hmnn::RosterCheckpoint>>,
 }
 
 impl Wallet {
@@ -547,8 +548,13 @@ impl Wallet {
                         "bundle hmnn_anchor_params has invalid retain_until_quarter".into(),
                     ))
                 })?;
-                for v in bundle.vouchers.iter().filter(|v| v.layer2_anchor == Some(aid)) {
-                    let valid_until_ms = crate::services::utils::parse_timestamp_ms(&v.valid_until)?;
+                for v in bundle
+                    .vouchers
+                    .iter()
+                    .filter(|v| v.layer2_anchor == Some(aid))
+                {
+                    let valid_until_ms =
+                        crate::services::utils::parse_timestamp_ms(&v.valid_until)?;
                     if !humoco_proto::retention_covers(valid_until_ms, params.retain_until_quarter)
                     {
                         return Err(VoucherCoreError::Validation(
@@ -1037,11 +1043,7 @@ impl Wallet {
                 .or_insert(params);
         }
         for (net_hex, new_rosters) in staged.hmnn_roster_chain {
-            let entry = self
-                .profile
-                .l2_hmnn_rosters
-                .entry(net_hex)
-                .or_default();
+            let entry = self.profile.l2_hmnn_rosters.entry(net_hex).or_default();
             for r in new_rosters {
                 if !entry.iter().any(|existing| existing.epoch_id == r.epoch_id) {
                     entry.push(r);
@@ -1832,7 +1834,10 @@ mod block_3c2_tests {
         r1: humoco_proto::hmnn::RosterCheckpoint,
         r2: humoco_proto::hmnn::RosterCheckpoint,
         params: humoco_proto::hmnn::HmnnAnchorParams,
-        stds: std::collections::HashMap<String, crate::models::voucher_standard_definition::VoucherStandardDefinition>,
+        stds: std::collections::HashMap<
+            String,
+            crate::models::voucher_standard_definition::VoucherStandardDefinition,
+        >,
         v1: Voucher,
         init_tid: String,
         tx1_tid: String,
@@ -1871,7 +1876,9 @@ mod block_3c2_tests {
             issued_at: now,
             roster_valid_until: now + ROSTER_MAX_VALIDITY_SECS,
             notice_published_at: 0,
-            root_stamp_pub: SigningKey::from_bytes(&[0x75; 32]).verifying_key().to_bytes(),
+            root_stamp_pub: SigningKey::from_bytes(&[0x75; 32])
+                .verifying_key()
+                .to_bytes(),
             prev_root_stamp_pub: None,
             min_cert_seq: 1,
             max_retention_quarters: 44,

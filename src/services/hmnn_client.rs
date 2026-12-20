@@ -228,13 +228,11 @@ pub fn verify_onboarding_response(
         return Err(hmnn_sec_err("OnboardingManifest network_id mismatch"));
     }
     let trust_policy = StampTrustPolicy::from_roster(&resp.active_roster);
-    manifest
-        .verify(&trust_policy, now_utc_secs)
-        .map_err(|e| {
-            hmnn_sec_err(format!(
-                "OnboardingManifest failed root_stamp_pub signature check (phishing blocked): {e}"
-            ))
-        })?;
+    manifest.verify(&trust_policy, now_utc_secs).map_err(|e| {
+        hmnn_sec_err(format!(
+            "OnboardingManifest failed root_stamp_pub signature check (phishing blocked): {e}"
+        ))
+    })?;
     if manifest.stamp_issuers.is_empty() {
         return Err(hmnn_err("OnboardingManifest lists zero stamp issuers"));
     }
@@ -643,9 +641,7 @@ pub fn verify_and_extract_roaming_passes_with_policy(
     let mut out = Vec::with_capacity(passes.len());
     for pass in passes {
         if !seen_holders.insert(pass.holder_pub) {
-            return Err(hmnn_sec_err(
-                "duplicate RoamingPass holder_pub rejected",
-            ));
+            return Err(hmnn_sec_err("duplicate RoamingPass holder_pub rejected"));
         }
         pass.verify(&origin_cert)
             .map_err(|e| hmnn_sec_err(format!("RoamingPass failed origin signature check: {e}")))?;
@@ -1697,7 +1693,8 @@ mod tests {
         let short_aid = short_params.anchor_id();
         let mut short_v = v.clone();
         short_v.layer2_anchor = Some(short_aid);
-        let short_tip_ds = derive_challenge_tag_bytes(short_v.transactions.last().unwrap()).unwrap();
+        let short_tip_ds =
+            derive_challenge_tag_bytes(short_v.transactions.last().unwrap()).unwrap();
         let short_tip_slot = humoco_proto::derive_slot(&short_aid, &short_tip_ds);
         let short_entry = humoco_proto::LockEntry {
             slot: short_tip_slot,
@@ -1714,8 +1711,15 @@ mod tests {
             pow_nonce: 0,
         };
         let short_hash = short_entry.entry_hash().unwrap();
-        let short_rec =
-            HmnnShardReceipt::sign(r0.network_id, 0, short_tip_slot, short_hash, now, 0, &lock_sk);
+        let short_rec = HmnnShardReceipt::sign(
+            r0.network_id,
+            0,
+            short_tip_slot,
+            short_hash,
+            now,
+            0,
+            &lock_sk,
+        );
         let short_qc =
             CommitQc::from_receipts(&[lock_sk.verifying_key().to_bytes()], &[short_rec]).unwrap();
         let short_verdict = evaluate_hmnn_tip_only_checkout(
@@ -2300,19 +2304,27 @@ mod tests {
         );
         assert!(matches!(
             validate_cell_http_url("https://cell.example.org?evil=1"),
-            Err(VoucherCoreError::Validation(ValidationError::InvalidTransaction(_)))
+            Err(VoucherCoreError::Validation(
+                ValidationError::InvalidTransaction(_)
+            ))
         ));
         assert!(matches!(
             validate_cell_http_url("https://cell.example.org#frag"),
-            Err(VoucherCoreError::Validation(ValidationError::InvalidTransaction(_)))
+            Err(VoucherCoreError::Validation(
+                ValidationError::InvalidTransaction(_)
+            ))
         ));
         assert!(matches!(
             validate_cell_http_url("https://user:pass@cell.example.org"),
-            Err(VoucherCoreError::Validation(ValidationError::SecurityViolation(_)))
+            Err(VoucherCoreError::Validation(
+                ValidationError::SecurityViolation(_)
+            ))
         ));
         assert!(matches!(
             validate_cell_http_url("http://evil.example.org"),
-            Err(VoucherCoreError::Validation(ValidationError::SecurityViolation(_)))
+            Err(VoucherCoreError::Validation(
+                ValidationError::SecurityViolation(_)
+            ))
         ));
 
         // WALLET-F10: switch_primary_issuer no-op on same ID, clears token/balance on change,
@@ -2372,6 +2384,8 @@ mod tests {
         assert_eq!(acct.overdraft_debt_units, 0);
         let cands = acct.ordered_issuer_candidates(m0, StampPurpose::Postage, 4);
         assert_eq!(cands.len(), 1);
-        assert!(matches!(cands[0], OrderedIssuerCandidate::Roaming { server_id, .. } if server_id == target_id));
+        assert!(
+            matches!(cands[0], OrderedIssuerCandidate::Roaming { server_id, .. } if server_id == target_id)
+        );
     }
 }

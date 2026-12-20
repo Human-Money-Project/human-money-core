@@ -683,10 +683,9 @@ pub fn verify_and_classify_anchor_response_with_rosters(
                 "State anchor slot does not match anchor_id/depth",
             ));
         }
-        let expected_step_pub =
-            derive_anchor_step_key(&identity.signing_key, &anchor_id, depth)
-                .verifying_key()
-                .to_bytes();
+        let expected_step_pub = derive_anchor_step_key(&identity.signing_key, &anchor_id, depth)
+            .verifying_key()
+            .to_bytes();
         let verify_state_entry = |entry: &LockEntry| -> Result<(), VoucherCoreError> {
             let expected_parent_slot = if depth == 0 {
                 [0u8; 32]
@@ -814,8 +813,8 @@ pub fn verify_and_classify_anchor_response_with_rosters(
                     depth,
                     &eb.encrypted_payload,
                 )?;
-                let foreign_device =
-                    pa.instance_id_hash != local_inst_hash || pb.instance_id_hash != local_inst_hash;
+                let foreign_device = pa.instance_id_hash != local_inst_hash
+                    || pb.instance_id_hash != local_inst_hash;
                 let higher_epoch = [pa, pb]
                     .into_iter()
                     .find(|p| p.seal_epoch > local_epoch && p.instance_id_hash != local_inst_hash);
@@ -1445,8 +1444,7 @@ mod tests {
         let id = test_identity("finalized_multi_epoch");
         let (lock_sks0, mut r0) = test_roster_n7();
         let q = select_grid_retain_until_quarter(NOW_2026).unwrap();
-        let params =
-            build_state_anchor_params(&id.signing_key, r0.network_id, 0, 0, q).unwrap();
+        let params = build_state_anchor_params(&id.signing_key, r0.network_id, 0, 0, q).unwrap();
         let s0 = WalletSeal::create_initial(&id.user_id, &id, &get_hash("s0"), "dev-a").unwrap();
         let p0 = payload_from_seal(&s0, "dev-a", false, None);
         let e0 = build_genesis_state_anchor_entry(&id, &params, 0, 0, &p0).unwrap();
@@ -1499,7 +1497,9 @@ mod tests {
         r1.prev_roster_hash = r0_hash;
         r1.issued_at = NOW_2026 - 5;
         r1.roster_valid_until = NOW_2026 + 86_400;
-        let lock_sks1: Vec<SigningKey> = (0..7).map(|i| SigningKey::from_bytes(&[80 + i as u8; 32])).collect();
+        let lock_sks1: Vec<SigningKey> = (0..7)
+            .map(|i| SigningKey::from_bytes(&[80 + i as u8; 32]))
+            .collect();
         for (op, sk) in r1.operators.iter_mut().zip(lock_sks1.iter()) {
             op.lock_pub = sk.verifying_key().to_bytes();
         }

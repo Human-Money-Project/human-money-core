@@ -4189,7 +4189,10 @@ mod tests {
         let target = Decimal::from(max_v + 1);
         let err = select_ranked_vouchers(&wallet, ranked, target, None).unwrap_err();
         assert!(
-            matches!(err, crate::error::VoucherCoreError::BundleCapacityExceeded { .. }),
+            matches!(
+                err,
+                crate::error::VoucherCoreError::BundleCapacityExceeded { .. }
+            ),
             "expected BundleCapacityExceeded, got {err:?}"
         );
     }
