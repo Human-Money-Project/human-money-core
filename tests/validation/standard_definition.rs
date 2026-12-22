@@ -1116,4 +1116,59 @@ mod specific_parameter_constraints {
             );
         }
     }
+
+    #[test]
+    fn test_builtin_freetalent_standard_parses_with_short_validity_and_i18n_plurals() {
+        let (std_def, logic_hash) =
+            VoucherStandardDefinition::from_toml(human_money_core::BUILTIN_FREETALENT_V1_TOML)
+                .expect("BUILTIN_FREETALENT_V1_TOML must parse and verify signature");
+        let (freetaler_def, freetaler_hash) =
+            VoucherStandardDefinition::from_toml(human_money_core::BUILTIN_FREETALER_V1_TOML)
+                .expect("BUILTIN_FREETALER_V1_TOML must parse");
+
+        assert_ne!(std_def.immutable.identity.uuid, freetaler_def.immutable.identity.uuid);
+        assert_ne!(logic_hash, freetaler_hash);
+        assert_eq!(std_def.immutable.identity.name, "FreeTalent");
+        assert_eq!(std_def.immutable.blueprint.unit, "Talent");
+        assert_eq!(std_def.immutable.blueprint.abbreviation.as_deref(), Some("Talent"));
+        assert!(std_def.immutable.features.test_only);
+        assert_eq!(std_def.immutable.features.amount_decimal_places, 2);
+        assert_eq!(
+            std_def.immutable.issuance.validity_duration_range,
+            vec!["P7D".to_string(), "P3M".to_string()]
+        );
+        assert_eq!(
+            std_def.immutable.issuance.issuance_minimum_validity_duration,
+            "P1D"
+        );
+        assert_eq!(
+            std_def.immutable.issuance.additional_signatures_range,
+            vec![0, 12]
+        );
+        assert_eq!(
+            std_def.immutable.issuance.allowed_signature_roles,
+            vec!["guarantor".to_string()]
+        );
+        assert_eq!(
+            std_def.mutable.app_config.default_validity_duration.as_deref(),
+            Some("P3M")
+        );
+
+        let expected_units = [
+            ("de", "Talent", "Talente"),
+            ("en", "Talent", "Talents"),
+            ("fr", "Talent", "Talents"),
+            ("es", "Talento", "Talentos"),
+            ("it", "Talento", "Talenti"),
+        ];
+        for (lang, singular, plural) in expected_units {
+            let block = std_def
+                .mutable
+                .i18n
+                .get(lang)
+                .unwrap_or_else(|| panic!("missing i18n block for {lang}"));
+            assert_eq!(block.unit_singular.as_deref(), Some(singular), "lang={lang} singular");
+            assert_eq!(block.unit_plural.as_deref(), Some(plural), "lang={lang} plural");
+        }
+    }
 }

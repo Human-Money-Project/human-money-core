@@ -84,8 +84,8 @@ pub use models::voucher::{
     VoucherStandard,
 };
 pub use models::voucher_standard_definition::{
-    BUILTIN_FREETALER_V1_TOML, BUILTIN_MINUTO_V1_TOML, LocalizedStandardText,
-    VoucherStandardDefinition,
+    BUILTIN_FREETALENT_V1_TOML, BUILTIN_FREETALER_V1_TOML, BUILTIN_MINUTO_V1_TOML,
+    LocalizedStandardText, VoucherStandardDefinition,
 };
 pub use models::wallet_event::{EventBffData, WalletEvent, WalletEventType};
 pub use services::l2_gateway::CheckoutTrustPolicy;

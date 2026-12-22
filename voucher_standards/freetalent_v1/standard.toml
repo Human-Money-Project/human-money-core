@@ -1,0 +1,84 @@
+# voucher_standards/freetalent_v1/standard.toml
+schema_version = 1
+
+# ==============================================================================
+# IMMUTABLE ZONE (Consensus Core)
+# All parameters in this zone determine the SHA-256 logic_hash of the standard.
+# ==============================================================================
+[immutable.identity]
+uuid = "0ca1088d-b4fa-4468-b45b-23b73d9e4ac2"
+name = "FreeTalent"
+issuer_id = "did:key:z6Mkis9kjqMUCyP1nM6MmyTgN6JGpG9XyUYYCfQSwr9CVPox"
+[immutable.blueprint]
+unit = "Talent"
+abbreviation = "Talent"
+
+[immutable.features]
+allow_partial_transfers = true
+balances_are_summable = true
+amount_decimal_places = 2
+privacy_mode = "flexible"
+allowed_t_types = ["init", "transfer", "split", "redeem", "claim"]
+test_only = true
+
+[immutable.issuance]
+validity_duration_range = ["P7D", "P3M"]
+issuance_minimum_validity_duration = "P1D"
+additional_signatures_range = [0, 12]
+allowed_signature_roles = ["guarantor"]
+
+[immutable.custom_rules]
+
+# ==============================================================================
+# MUTABLE ZONE (Presentation, Config & i18n)
+# Changes here do NOT alter the logic_hash.
+# ==============================================================================
+[mutable]
+revision = 1
+
+[mutable.metadata]
+issuer_name = "Human Money Project"
+homepage_url = "https://human-money.org"
+keywords = ["free", "talent", "example", "test", "community"]
+
+[mutable.app_config]
+default_validity_duration = "P3M"
+
+[mutable.i18n.en]
+description = "A universal, divisible test voucher for the exchange of goods and services. FreeTalent serves as a second sample standard for self-issued clearing units and exercises singular/plural display."
+footnote = "IMPORTANT NOTICE: This voucher standard ('FreeTalent') is a non-redeemable example template of the human_money_core library and carries no financial or legal value. Every voucher created under it is permanently marked as a test voucher."
+collateral_description = "Technical example standard without binding collateral. Additional guarantor signatures may still be added to explore Web of Trust workflows."
+unit_singular = "Talent"
+unit_plural = "Talents"
+
+[mutable.i18n.de]
+description = "Ein universeller, teilbarer Testgutschein für den Tausch von Waren und Dienstleistungen. FreeTalent dient als zweiter Beispiel-Standard für selbstgeschöpfte Verrechnungseinheiten und testet die Einzahl-/Mehrzahl-Darstellung."
+footnote = "WICHTIGER HINWEIS: Dieser Gutschein-Standard ('FreeTalent') ist eine nicht einlösbare Beispiel-Vorlage der Bibliothek human_money_core und besitzt keinen finanziellen oder rechtlichen Wert. Jeder damit erstellte Gutschein wird dauerhaft als Testgutschein markiert."
+collateral_description = "Technischer Beispiel-Standard ohne verbindliche Besicherung. Zusätzliche Bürgensignaturen sind dennoch möglich, um Vertrauenspfade im Web of Trust zu testen."
+unit_singular = "Talent"
+unit_plural = "Talente"
+
+[mutable.i18n.es]
+description = "Un vale de prueba universal y divisible para el intercambio de bienes y servicios. FreeTalent sirve como segundo estándar de ejemplo para unidades de compensación autoemitidas y prueba la visualización en singular/plural."
+footnote = "AVISO IMPORTANTE: Este estándar de vale ('FreeTalent') es una plantilla de ejemplo no canjeable de la biblioteca human_money_core y no tiene ningún valor financiero ni legal. Cada vale creado con él queda marcado permanentemente como vale de prueba."
+collateral_description = "Estándar técnico de ejemplo sin garantía vinculante. Aún se pueden añadir firmas de garantes para probar los flujos de la Red de Confianza."
+unit_singular = "Talento"
+unit_plural = "Talentos"
+
+[mutable.i18n.fr]
+description = "Un bon de test universel et divisible pour l'échange de biens et de services. FreeTalent sert de second standard d'exemple pour des unités de compensation auto-émises et teste l'affichage singulier/pluriel."
+footnote = "AVIS IMPORTANT : Ce standard de bon ('FreeTalent') est un modèle d'exemple non remboursable de la bibliothèque human_money_core et n'a aucune valeur financière ou juridique. Chaque bon créé avec ce standard est marqué en permanence comme bon de test."
+collateral_description = "Standard technique d'exemple sans garantie contraignante. Des signatures de garants supplémentaires restent possibles pour explorer les flux du Web of Trust."
+unit_singular = "Talent"
+unit_plural = "Talents"
+
+[mutable.i18n.it]
+description = "Un buono di prova universale e divisibile per lo scambio di beni e servizi. FreeTalent funge da secondo standard di esempio per unità di compensazione auto-emesse e verifica la visualizzazione singolare/plurale."
+footnote = "AVVISO IMPORTANTE: Questo standard di buono ('FreeTalent') è un modello di esempio non riscattabile della libreria human_money_core e non ha alcun valore finanziario o legale. Ogni buono creato con questo standard è contrassegnato permanentemente come buono di prova."
+collateral_description = "Standard tecnico di esempio senza garanzia vincolante. È comunque possibile aggiungere firme di garanti per esplorare i flussi del Web of Trust."
+unit_singular = "Talento"
+unit_plural = "Talenti"
+
+[signature]
+# The final Base58-encoded Ed25519 signature bound to immutable.identity.issuer_id.
+signature = "2E4EEqZhy88EDAVLZvuRgu4zH8kFqHYT8R6AXmBs5eEvsnmTALsP7ztfpUbFnCHi8JZ3xLNXjdVf84omiqqkytJG"

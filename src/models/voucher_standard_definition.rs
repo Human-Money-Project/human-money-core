@@ -30,6 +30,8 @@ pub const BUILTIN_MINUTO_V1_TOML: &str =
     include_str!("../../voucher_standards/minuto_v1/standard.toml");
 pub const BUILTIN_FREETALER_V1_TOML: &str =
     include_str!("../../voucher_standards/freetaler_v1/standard.toml");
+pub const BUILTIN_FREETALENT_V1_TOML: &str =
+    include_str!("../../voucher_standards/freetalent_v1/standard.toml");
 /// Current canonical schema version for `standard.toml` (`VoucherStandardDefinition`).
 pub const CURRENT_STANDARD_SCHEMA_VERSION: u32 = 1;
 /// Maximum allowed `standard.toml` byte size (1 MiB) before TOML deserialization.
