@@ -1,14 +1,14 @@
 <div align="center">
 
-<img src="https://raw.githubusercontent.com/Human-Money-Project/.github/main/profile/assets/logo-256.png" alt="Human Money (HuMoCo) Logo" width="84" />
+<img src="https://raw.githubusercontent.com/Human-Money-Project/.github/main/profile/assets/logo-256.png" alt="Human Money Logo" width="84" />
 
 # Human Money Core (`human_money_core`)
 
-**Version:** `0.8.0` · **WASM Bindings:** `0.6.0` · **Rust Edition:** `2024` · **License:** Apache-2.0
+**Version:** `0.8.6` · **WASM Bindings:** `0.6.1` · **Rust Edition:** `2024` · **License:** Apache-2.0
 
 </div>
 
-**Human Money Core** is the sovereign Layer-1 Rust engine powering the [Human Money (HuMoCo)](https://github.com/Human-Money-Project) ecosystem. It lets any desktop, mobile, CLI, or web client create, sign, verify, split, and settle human-backed value promises **100% offline** — putting real people and verifiable promises ahead of central servers or blockchains (*"Trust people, verify math"*).
+**Human Money Core** is the sovereign Layer-1 Rust engine powering the [Human Money](https://github.com/Human-Money-Project) ecosystem. It lets any desktop, mobile, CLI, or web client create, sign, verify, split, and settle human-backed value promises **100% offline** — putting real people and verifiable promises ahead of central servers or blockchains (*"Trust people, verify math"*).
 
 ---
 
@@ -16,7 +16,7 @@
 
 1. **Self-Contained Vouchers Instead of a Global Ledger:** Every voucher is an autonomous JSON `ProofChain` carrying its own cryptographic signature history. Transfers happen asynchronously via any medium — no internet, no mining, no gas fees, and no central custody.
 2. **Offline Fraud Detection (`SST V5`) + Social Reconciliation:** Because Layer 1 works without online consensus, conflicting double-spends embed Pedersen-VRF Sigma proofs (`HMC_TX_AUTH_V5`) that mathematically expose the offender's canonical `did:key` offline when paths converge. Honest mistakes (such as an accidental stale restore) also preserve a transparent `ResolutionEndorsement` social reconciliation path.
-3. **Flexible Standards via CEL:** Communities define their own rules in TOML + Common Expression Language (CEL) — from zero-guarantor test vouchers (**FreeTaler**) to time-backed mutual credit with guarantor signatures (**Minuto**) or custom regional standards.
+3. **Flexible Standards via CEL:** Communities define their own rules in TOML + Common Expression Language (CEL) — whether denominated in time, everyday currencies, specific goods/services, or zero-guarantor test vouchers (**FreeTaler**).
 4. **Optional Layer-2 Protection Without Lock-In:** Core integrates cleanly with both Launch v1.0 **Online-Postfach** (`human-money-postbox`, strictly `N = 1` static pubkey-pinned Sync-Locks) and Phase-2 **Notar-Netz** (`human-money-node` HMNN v2+ notary cells with `MAX_SPLITS_PER_PATH = 6` midpoint split accounting). Layer 1 always stays sovereign and functional offline.
 
 ---
@@ -28,7 +28,7 @@
 * **Unified Offline Immune System (`OfflineGossipCache`):** Law-1 single-pot fingerprint cache + `WitnessProofStore` with indivisible `ForkKey` tracking.
 * **Web of Trust & Routing:** Host-agnostic `TrustProvider` trait, WoT/contact-card piggybacking on transfers, privacy-preserving `ManualGeo` coarse geohashes (`0..=3`), `V8_Firewall_Redeem` coin selection, and post-expiry courtesy `redeem`.
 * **Cross-Platform & Tooling:**
-  * [`bindings/wasm/`](bindings/wasm/) — `human_money_wasm` (`v0.6.0`) for `wasm32-unknown-unknown`
+  * [`bindings/wasm/`](bindings/wasm/) — `human_money_wasm` (`v0.6.1`) for `wasm32-unknown-unknown`
   * **`wallet-cli`** & **`voucher-cli`** — Agent-native JSON CLI, scenario runner, and standard signing tools
   * [`tools/standard-builder/`](tools/standard-builder/) — Browser-based WASM standard authoring tool
   * [`fuzz/`](fuzz/) — 5 `cargo-fuzz` targets covering parsers, containers, bundles, backups, and SST V5 proofs
@@ -80,7 +80,7 @@ cargo run --example playground_wallet
 - [`humoco-proto`](https://github.com/Human-Money-Project/humoco-proto) — Shared `#![forbid(unsafe_code)]` L2 wire & verifier crate
 - [`humoco-web-of-trust`](https://github.com/Human-Money-Project/humoco-web-of-trust) — Standalone subjective Web of Trust crate (`humoco-wot`)
 - [`human-money-postbox`](https://github.com/Human-Money-Project/human-money-postbox) — Launch v1.0 comfort postbox & `N = 1` lock server (PHP & Rust)
-- [`human-money-node`](https://github.com/Human-Money-Project/human-money-node) — Phase-2 cooperative notary cells & alliances (`2.0.0-alpha.1`)
+- [`human-money-node`](https://github.com/Human-Money-Project/human-money-node) — Phase-2 cooperative notary cells & alliances (`2.0.0-alpha.4`)
 
 See [`STATUS.md`](STATUS.md) for current milestones and [`docs/de/README.md`](docs/de/README.md) for German architectural docs.
 
