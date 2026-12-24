@@ -604,7 +604,7 @@ fn validate_tag_name(tag: &str) -> Result<()> {
 fn acquire_snapshot_tx_lock(profile_dir: &Path, profile_name: &str) -> Result<Option<fs::File>> {
     let lock_file = profile_dir.join(".wallet.lock");
     if lock_file.exists() {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
         {
             if let Ok(content) = fs::read_to_string(&lock_file) {
                 if let Ok(pid) = content.trim().parse::<u32>() {
