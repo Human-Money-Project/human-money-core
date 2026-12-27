@@ -1113,6 +1113,7 @@ fn test_attack_full_transfer_amount_mismatch() {
         mnemonic_entropy: None,
         mnemonic_language: None,
         has_bip39_passphrase: false,
+        mnemonic_retained: false,
     };
     let creator = human_money_core::models::profile::PublicProfile {
         id: Some(user_id),
@@ -1224,6 +1225,7 @@ fn test_attack_remainder_in_full_transfer() {
         mnemonic_entropy: None,
         mnemonic_language: None,
         has_bip39_passphrase: false,
+        mnemonic_retained: false,
     };
     let creator = human_money_core::models::profile::PublicProfile {
         id: Some(user_id),

@@ -401,6 +401,7 @@ fn audit_00_wildcard_21_detached_signature_must_not_attach_to_arbitrary_instance
                 mnemonic_entropy: None,
                 mnemonic_language: None,
                 has_bip39_passphrase: false,
+                mnemonic_retained: false,
             },
             None,
             &voucher_id,
@@ -415,6 +416,7 @@ fn audit_00_wildcard_21_detached_signature_must_not_attach_to_arbitrary_instance
         mnemonic_entropy: None,
         mnemonic_language: None,
         has_bip39_passphrase: false,
+        mnemonic_retained: false,
     };
     let container = SecureContainer::seal(
         &attacker,
@@ -499,6 +501,7 @@ fn audit_00_wildcard_22_trial_decryption_recipient_loop_must_be_bounded() {
         mnemonic_entropy: None,
         mnemonic_language: None,
         has_bip39_passphrase: false,
+        mnemonic_retained: false,
     };
 
     // Honest container with one recipient
@@ -511,6 +514,7 @@ fn audit_00_wildcard_22_trial_decryption_recipient_loop_must_be_bounded() {
         mnemonic_entropy: None,
         mnemonic_language: None,
         has_bip39_passphrase: false,
+        mnemonic_retained: false,
     };
     let mut container = SecureContainer::seal(
         &sender,

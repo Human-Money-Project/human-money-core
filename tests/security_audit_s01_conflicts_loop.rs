@@ -1466,6 +1466,7 @@ fn make_synthetic_identity(label: &str) -> human_money_core::UserIdentity {
         mnemonic_entropy: None,
         mnemonic_language: None,
         has_bip39_passphrase: false,
+        mnemonic_retained: false,
     }
 }
 

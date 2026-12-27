@@ -36,6 +36,11 @@ pub struct UserIdentity {
     /// Note: The actual passphrase is NEVER stored.
     #[zeroize(skip)]
     pub has_bip39_passphrase: bool,
+    /// Encrypted metadata flag indicating whether the isolated mnemonic vault on disk still
+    /// retains recovery words. Preserved across `clear_mnemonic_cache()` so `DailyPay` sessions
+    /// can accurately report status without decrypting the mnemonic vault.
+    #[zeroize(skip)]
+    pub mnemonic_retained: bool,
 }
 
 impl UserIdentity {

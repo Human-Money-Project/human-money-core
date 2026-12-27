@@ -388,6 +388,7 @@ fn sa06_03_cleartext_financial_containers_must_be_rejected_on_receipt() {
         mnemonic_entropy: None,
         mnemonic_language: None,
         has_bip39_passphrase: false,
+        mnemonic_retained: false,
     };
     let charlie = &ACTORS.charlie.identity;
 
@@ -1015,6 +1016,7 @@ fn sa06_09a_signing_request_must_rebind_container_integrity_id() {
         mnemonic_entropy: None,
         mnemonic_language: None,
         has_bip39_passphrase: false,
+        mnemonic_retained: false,
     };
     let poisoned_voucher = Voucher {
         transactions: Vec::new(),
@@ -1214,6 +1216,7 @@ fn sa06_10_received_display_name_must_be_sanitized_and_bounded() {
         mnemonic_entropy: None,
         mnemonic_language: None,
         has_bip39_passphrase: false,
+        mnemonic_retained: false,
     };
     let (mut mallory_wallet, source_id) = funded_wallet(&mallory, "100", &standard_def);
 
@@ -1669,6 +1672,7 @@ fn sa06_12_unverified_endorsements_and_verdicts_must_not_flip_reputation() {
         mnemonic_entropy: None,
         mnemonic_language: None,
         has_bip39_passphrase: false,
+        mnemonic_retained: false,
     };
     let mut wallet = test_utils::setup_in_memory_wallet(&ACTORS.bob.identity);
 

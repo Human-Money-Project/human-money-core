@@ -22,6 +22,7 @@ fn test_event_chunking() {
         mnemonic_entropy: None,
         mnemonic_language: None,
         has_bip39_passphrase: false,
+        mnemonic_retained: false,
     };
     storage
         .save_wallet(&profile, &store, &identity, &auth)

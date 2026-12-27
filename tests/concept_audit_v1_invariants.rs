@@ -1807,6 +1807,7 @@ fn b5_foreign_witness_cap_512_protects_local_contacts_and_limits_one_per_bundle(
                 mnemonic_entropy: None,
                 mnemonic_language: None,
                 has_bip39_passphrase: false,
+                mnemonic_retained: false,
             };
             let mut p = build_signed_conflict_proof(alice_id, &off, 20);
             let mut raw_tag = [9u8; 32];

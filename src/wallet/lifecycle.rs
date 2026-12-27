@@ -86,6 +86,7 @@ impl Wallet {
             mnemonic_entropy,
             mnemonic_language,
             has_bip39_passphrase,
+            mnemonic_retained: retain_mnemonic,
         };
 
         let profile = UserProfile {

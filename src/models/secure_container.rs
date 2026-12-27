@@ -900,6 +900,7 @@ mod tests {
             mnemonic_entropy: None,
             mnemonic_language: None,
             has_bip39_passphrase: false,
+            mnemonic_retained: false,
         };
 
         // Positive baseline: 1-recipient seal + open succeeds before hitting recipient cap.
@@ -912,6 +913,7 @@ mod tests {
             mnemonic_entropy: None,
             mnemonic_language: None,
             has_bip39_passphrase: false,
+            mnemonic_retained: false,
         };
         let baseline = SecureContainer::seal(
             &sender,
@@ -1022,6 +1024,7 @@ mod tests {
             mnemonic_entropy: None,
             mnemonic_language: None,
             has_bip39_passphrase: false,
+            mnemonic_retained: false,
         };
 
         // Create 32 recipient identities (Dunbar subset)
@@ -1040,6 +1043,7 @@ mod tests {
                 mnemonic_entropy: None,
                 mnemonic_language: None,
                 has_bip39_passphrase: false,
+                mnemonic_retained: false,
             });
             recipient_dids.push(did);
         }
@@ -1054,6 +1058,7 @@ mod tests {
             mnemonic_entropy: None,
             mnemonic_language: None,
             has_bip39_passphrase: false,
+            mnemonic_retained: false,
         };
 
         let secret_trust_assertion_payload =
@@ -1120,6 +1125,7 @@ mod tests {
                 mnemonic_entropy: None,
                 mnemonic_language: None,
                 has_bip39_passphrase: false,
+                mnemonic_retained: false,
             });
             dunbar_recipient_dids.push(did);
         }
@@ -1178,6 +1184,7 @@ mod tests {
             mnemonic_entropy: None,
             mnemonic_language: None,
             has_bip39_passphrase: false,
+            mnemonic_retained: false,
         };
 
         let container = SecureContainer::seal(

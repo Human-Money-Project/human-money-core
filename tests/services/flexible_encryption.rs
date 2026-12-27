@@ -25,6 +25,7 @@ fn test_plaintext_blocked_for_financial_payloads() {
         mnemonic_entropy: None,
         mnemonic_language: None,
         has_bip39_passphrase: false,
+        mnemonic_retained: false,
     };
 
     let payload = b"test financial payload";
@@ -58,6 +59,7 @@ fn test_plaintext_allowed_for_non_financial_payloads() {
         mnemonic_entropy: None,
         mnemonic_language: None,
         has_bip39_passphrase: false,
+        mnemonic_retained: false,
     };
 
     let payload = b"test voucher for signing";
@@ -90,6 +92,7 @@ fn test_symmetric_encryption() {
         mnemonic_entropy: None,
         mnemonic_language: None,
         has_bip39_passphrase: false,
+        mnemonic_retained: false,
     };
 
     let payload = b"secret payload";

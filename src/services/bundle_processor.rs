@@ -693,6 +693,7 @@ mod tests {
             mnemonic_entropy: None,
             mnemonic_language: None,
             has_bip39_passphrase: false,
+            mnemonic_retained: false,
         };
 
         let (pub_key2, _sign_key2) = generate_ed25519_keypair_for_tests(None);
@@ -797,6 +798,7 @@ mod tests {
             mnemonic_entropy: None,
             mnemonic_language: None,
             has_bip39_passphrase: false,
+            mnemonic_retained: false,
         };
         let (pub_b, sign_b) = generate_ed25519_keypair_for_tests(None);
         let bob = UserIdentity {
@@ -806,6 +808,7 @@ mod tests {
             mnemonic_entropy: None,
             mnemonic_language: None,
             has_bip39_passphrase: false,
+            mnemonic_retained: false,
         };
 
         let wot_sync_payload = r#"{"version":1,"trust_list":["did:key:zTest"]}"#.to_string();
@@ -846,6 +849,7 @@ mod tests {
             mnemonic_entropy: None,
             mnemonic_language: None,
             has_bip39_passphrase: false,
+            mnemonic_retained: false,
         };
         let (pub_b, sign_b) = generate_ed25519_keypair_for_tests(None);
         let bob = UserIdentity {
@@ -855,6 +859,7 @@ mod tests {
             mnemonic_entropy: None,
             mnemonic_language: None,
             has_bip39_passphrase: false,
+            mnemonic_retained: false,
         };
 
         let (_, _, _, _, mut stealth_voucher, _) = crate::test_utils::setup_voucher_with_one_tx();
@@ -907,6 +912,7 @@ mod tests {
             mnemonic_entropy: None,
             mnemonic_language: None,
             has_bip39_passphrase: false,
+            mnemonic_retained: false,
         };
         let (pub_b, sign_b) = generate_ed25519_keypair_for_tests(None);
         let bob = UserIdentity {
@@ -916,6 +922,7 @@ mod tests {
             mnemonic_entropy: None,
             mnemonic_language: None,
             has_bip39_passphrase: false,
+            mnemonic_retained: false,
         };
 
         // 0. Exact MAX_WOT_SYNC_BYTES boundary must succeed at creation and receive
@@ -1028,6 +1035,7 @@ mod tests {
             mnemonic_entropy: None,
             mnemonic_language: None,
             has_bip39_passphrase: false,
+            mnemonic_retained: false,
         };
         let (pub_b, sign_b) = generate_ed25519_keypair_for_tests(None);
         let bob = UserIdentity {
@@ -1037,6 +1045,7 @@ mod tests {
             mnemonic_entropy: None,
             mnemonic_language: None,
             has_bip39_passphrase: false,
+            mnemonic_retained: false,
         };
 
         let card_payload = r#"{"name":"Alice Smith","email":"alice@example.com"}"#.to_string();
@@ -1085,6 +1094,7 @@ mod tests {
             mnemonic_entropy: None,
             mnemonic_language: None,
             has_bip39_passphrase: false,
+            mnemonic_retained: false,
         };
         let (pub_b, sign_b) = generate_ed25519_keypair_for_tests(None);
         let bob = UserIdentity {
@@ -1094,6 +1104,7 @@ mod tests {
             mnemonic_entropy: None,
             mnemonic_language: None,
             has_bip39_passphrase: false,
+            mnemonic_retained: false,
         };
 
         // Exact MAX_CONTACT_CARD_JSON_BYTES boundary must succeed at creation and receive
@@ -1153,6 +1164,7 @@ mod tests {
             mnemonic_entropy: None,
             mnemonic_language: None,
             has_bip39_passphrase: false,
+            mnemonic_retained: false,
         };
         let (pub_b, sign_b) = generate_ed25519_keypair_for_tests(None);
         let bob = UserIdentity {
@@ -1162,6 +1174,7 @@ mod tests {
             mnemonic_entropy: None,
             mnemonic_language: None,
             has_bip39_passphrase: false,
+            mnemonic_retained: false,
         };
 
         // Handcraft a bundle with >8192 bytes contact_card_json and sign it legitimately
@@ -1223,6 +1236,7 @@ mod tests {
             mnemonic_entropy: None,
             mnemonic_language: None,
             has_bip39_passphrase: false,
+            mnemonic_retained: false,
         };
         let (pub_b, sign_b) = generate_ed25519_keypair_for_tests(None);
         let bob = UserIdentity {
@@ -1232,6 +1246,7 @@ mod tests {
             mnemonic_entropy: None,
             mnemonic_language: None,
             has_bip39_passphrase: false,
+            mnemonic_retained: false,
         };
 
         // Garbage non-JSON string with control/unicode characters
@@ -1270,6 +1285,7 @@ mod tests {
             mnemonic_entropy: None,
             mnemonic_language: None,
             has_bip39_passphrase: false,
+            mnemonic_retained: false,
         };
         let (pub_b, sign_b) = generate_ed25519_keypair_for_tests(None);
         let bob = UserIdentity {
@@ -1279,6 +1295,7 @@ mod tests {
             mnemonic_entropy: None,
             mnemonic_language: None,
             has_bip39_passphrase: false,
+            mnemonic_retained: false,
         };
 
         let card_payload = r#"{"name":"Alice Smith"}"#.to_string();

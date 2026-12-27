@@ -251,6 +251,7 @@ pub(crate) struct ProfileStorageContainer {
 pub(crate) struct ProfilePayload {
     pub(crate) profile: UserProfile,
     pub(crate) signing_key_bytes: Vec<u8>,
+    pub(crate) mnemonic_retained: bool,
 }
 
 impl Drop for ProfilePayload {
@@ -629,6 +630,92 @@ impl FileStorage {
         Self::decrypt_mnemonic_vault(&profile_container, &vault_key_bytes)
     }
 
+    /// Permanently purges any retained BIP-39 mnemonic entropy from `profile.enc` after freshly
+    /// verifying `master_password` against the on-disk container.
+    ///
+    /// Replaces the encrypted mnemonic vault with `MnemonicVaultPayload::default()`, rotates its
+    /// vault key, overwrites `entropy_wrapped_vault_key_with_nonce` with random noise, and sets
+    /// `ProfilePayload.mnemonic_retained = false` atomically. Returns `Ok(true)` if data was
+    /// purged, or `Ok(false)` if already purged (idempotent).
+    pub(crate) fn purge_mnemonic_vault_with_password(
+        &mut self,
+        master_password: &str,
+    ) -> Result<bool, StorageError> {
+        if master_password.is_empty() {
+            return Err(StorageError::EmptyPassword);
+        }
+        let mut container = self.load_profile_container()?;
+        let password_key = Zeroizing::new(derive_key_from_password(
+            master_password,
+            &container.password_kdf_salt,
+        )?);
+        let file_key_bytes = Zeroizing::new(
+            crypto::decrypt_data(&password_key, &container.password_wrapped_key_with_nonce)
+                .map_err(|_| StorageError::AuthenticationFailed)?,
+        );
+        let file_key = Zeroizing::new(
+            <[u8; KEY_SIZE]>::try_from(file_key_bytes.as_slice())
+                .map_err(|_| StorageError::InvalidFormat("Invalid file key length".to_string()))?,
+        );
+        let vault_key_bytes = Zeroizing::new(
+            crypto::decrypt_data(
+                &password_key,
+                &container.password_wrapped_vault_key_with_nonce,
+            )
+            .map_err(|_| StorageError::AuthenticationFailed)?,
+        );
+        let vault = Self::decrypt_mnemonic_vault(&container, &vault_key_bytes)?;
+
+        let profile_subkey = derive_file_subkey(&file_key, PROFILE_FILE_NAME);
+        let payload_bytes = Zeroizing::new(
+            crypto::decrypt_data(&profile_subkey, &container.encrypted_profile_payload)
+                .map_err(|_| StorageError::AuthenticationFailed)?,
+        );
+        let mut payload: ProfilePayload = serde_json::from_slice(&payload_bytes)
+            .map_err(|e| StorageError::InvalidFormat(e.to_string()))?;
+
+        if !payload.mnemonic_retained && vault.mnemonic_entropy.is_none() {
+            return Ok(false);
+        }
+
+        let mut fresh_vault_key = Zeroizing::new([0u8; KEY_SIZE]);
+        OsRng.fill_bytes(fresh_vault_key.as_mut_slice());
+        let empty_vault = Zeroizing::new(
+            serde_json::to_vec(&MnemonicVaultPayload::default())
+                .map_err(|e| StorageError::InvalidFormat(e.to_string()))?,
+        );
+        container.encrypted_mnemonic_vault = crypto::encrypt_data(&fresh_vault_key, &empty_vault)
+            .map_err(|e| StorageError::EncryptionFailed {
+            reason: e.to_string(),
+        })?;
+        container.password_wrapped_vault_key_with_nonce =
+            crypto::encrypt_data(&password_key, fresh_vault_key.as_slice()).map_err(|e| {
+                StorageError::EncryptionFailed {
+                    reason: e.to_string(),
+                }
+            })?;
+        let mut noise = vec![0u8; 60];
+        OsRng.fill_bytes(&mut noise);
+        container.entropy_wrapped_vault_key_with_nonce = noise;
+
+        payload.mnemonic_retained = false;
+        let updated_plain = Zeroizing::new(
+            serde_json::to_vec(&payload).map_err(|e| StorageError::InvalidFormat(e.to_string()))?,
+        );
+        container.encrypted_profile_payload = crypto::encrypt_data(&profile_subkey, &updated_plain)
+            .map_err(|e| StorageError::EncryptionFailed {
+                reason: e.to_string(),
+            })?;
+
+        self.write_atomic(
+            PROFILE_FILE_NAME,
+            &serde_json::to_vec(&container)
+                .map_err(|e| StorageError::InvalidFormat(e.to_string()))?,
+        )?;
+
+        Ok(true)
+    }
+
     /// Writes `.secondary_auth.json` using an already-decrypted `file_key` and the active
     /// `password_kdf_salt` (avoids redundant Argon2id derivation during transactional salt rekey).
     pub(crate) fn write_secondary_auth_slot_with_key(
@@ -990,6 +1077,7 @@ impl FileStorage {
             mnemonic_entropy: mnemonic_vault.mnemonic_entropy.take(),
             mnemonic_language: mnemonic_vault.mnemonic_language,
             has_bip39_passphrase: mnemonic_vault.has_bip39_passphrase,
+            mnemonic_retained: payload.mnemonic_retained,
         };
 
         Ok((std::mem::take(&mut payload.profile), store, identity))
@@ -1011,6 +1099,7 @@ impl FileStorage {
         let payload = ProfilePayload {
             profile: profile.clone(),
             signing_key_bytes: identity.signing_key.to_bytes().to_vec(),
+            mnemonic_retained: identity.mnemonic_retained,
         };
 
         match read_file_if_exists(&profile_path)? {
@@ -1201,6 +1290,37 @@ impl FileStorage {
         Ok(())
     }
 
+    fn sync_profile_payload_mnemonic_retained(
+        file_key: &[u8],
+        container: &mut ProfileStorageContainer,
+        retained: bool,
+    ) -> Result<(), StorageError> {
+        let file_key_arr: [u8; KEY_SIZE] = file_key
+            .try_into()
+            .map_err(|_| StorageError::InvalidFormat("Invalid file key length".to_string()))?;
+        let profile_subkey = derive_file_subkey(&file_key_arr, PROFILE_FILE_NAME);
+        let payload_bytes = Zeroizing::new(
+            crypto::decrypt_data(&profile_subkey, &container.encrypted_profile_payload)
+                .map_err(|_| StorageError::AuthenticationFailed)?,
+        );
+        let mut payload: ProfilePayload = serde_json::from_slice(&payload_bytes)
+            .map_err(|e| StorageError::InvalidFormat(e.to_string()))?;
+        if payload.mnemonic_retained != retained {
+            payload.mnemonic_retained = retained;
+            let updated_plain = Zeroizing::new(
+                serde_json::to_vec(&payload)
+                    .map_err(|e| StorageError::InvalidFormat(e.to_string()))?,
+            );
+            container.encrypted_profile_payload =
+                crypto::encrypt_data(&profile_subkey, &updated_plain).map_err(|e| {
+                    StorageError::EncryptionFailed {
+                        reason: e.to_string(),
+                    }
+                })?;
+        }
+        Ok(())
+    }
+
     /// Re-wraps `file_key` and `vault_key` in `profile.enc` from `identity` to `new_password`
     /// and writes `profile.enc` atomically without touching `.secondary_auth.json` (`#13c`).
     pub(crate) fn reset_profile_password_container(
@@ -1283,6 +1403,7 @@ impl FileStorage {
                         }
                     })?;
             }
+            Self::sync_profile_payload_mnemonic_retained(&file_key, &mut container, true)?;
         } else {
             let mut fresh_vault_key = Zeroizing::new([0u8; KEY_SIZE]);
             OsRng.fill_bytes(fresh_vault_key.as_mut_slice());
@@ -1305,6 +1426,9 @@ impl FileStorage {
             let mut noise = vec![0u8; 60];
             OsRng.fill_bytes(&mut noise);
             container.entropy_wrapped_vault_key_with_nonce = noise;
+
+            // Keep encrypted ProfilePayload.mnemonic_retained consistent with the wiped vault.
+            Self::sync_profile_payload_mnemonic_retained(&file_key, &mut container, false)?;
         }
 
         container.password_kdf_salt = new_pw_salt;

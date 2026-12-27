@@ -2225,6 +2225,213 @@ impl AppService {
             _ => Ok(None),
         }
     }
+
+    /// Returns whether the on-disk isolated mnemonic vault still retains recovery words.
+    ///
+    /// Reads the encrypted `mnemonic_retained` metadata flag cached on `UserIdentity` so both
+    /// `DailyPay` and `Full` sessions can report status truthfully without decrypting the vault.
+    pub fn has_retained_mnemonic(&self) -> Result<bool, Error> {
+        match &self.state {
+            AppState::Unlocked { identity, .. } => Ok(identity.mnemonic_retained),
+            AppState::Locked => Err(Error::WalletLocked),
+        }
+    }
+
+    /// Permanently removes any retained BIP-39 mnemonic entropy from the local device after
+    /// freshly verifying `master_password` against `profile.enc` inside a crash-atomic
+    /// `WalletTransaction`.
+    ///
+    /// Updates `storage_integrity.json` and `.wallet.generation`, overwrites the vault and its
+    /// entropy-wrapped key with random noise, clears `ProfilePayload.mnemonic_retained`, and
+    /// wipes any cached mnemonic fields from RAM so later saves can never resurrect them.
+    /// Returns `Ok(true)` if words were purged, or `Ok(false)` if already removed (idempotent).
+    pub fn purge_retained_mnemonic(&mut self, master_password: &str) -> Result<bool, Error> {
+        self.require_access_mode(AccessMode::Full, Some(master_password))?;
+
+        let old_state = std::mem::replace(&mut self.state, AppState::Locked);
+        let AppState::Unlocked { .. } = old_state else {
+            return Err(Error::WalletLocked);
+        };
+        let mut restore = super::orchestrator::StateRestoreGuard {
+            slot: &mut self.state,
+            saved: Some(old_state),
+        };
+
+        let auth = AuthMethod::Password(master_password);
+        let (_lock_guard, existing_record, reloaded_wallet, tx, pre_budget, scope, initial_gen) = {
+            let (storage, wallet, identity) = match restore.saved.as_ref() {
+                Some(AppState::Unlocked {
+                    storage,
+                    wallet,
+                    identity,
+                    ..
+                }) => (storage, wallet, identity),
+                _ => unreachable!(),
+            };
+
+            let lock_guard = WalletLockGuard::new(storage)?;
+            let recovered = storage.recover_wallet_transaction(&auth)?;
+            storage.verify_password(master_password)?;
+
+            let existing_record = storage
+                .load_seal(&auth)?
+                .ok_or(Error::App(crate::error::AppError::MissingLocalSeal))?;
+            if let Some(ref reason) = existing_record.lock_reason {
+                return Err(reason.to_error());
+            }
+
+            match existing_record.seal.verify_integrity(
+                &identity.user_id,
+                &identity.user_id,
+                &wallet.local_instance_id,
+            )? {
+                crate::models::seal::SealValidationResult::Valid => {}
+                crate::models::seal::SealValidationResult::DeviceMismatch { expected, actual } => {
+                    return Err(Error::App(crate::error::AppError::DeviceMismatch {
+                        message: format!(
+                            "Device Mismatch: wallet is bound to '{}', cannot purge recovery words from '{}'.",
+                            expected, actual
+                        ),
+                    }));
+                }
+                other => {
+                    return Err(Error::App(crate::error::AppError::SealIntegrityFailed {
+                        details: format!("{:?}", other),
+                    }));
+                }
+            }
+
+            let initial_gen = storage.read_generation()?;
+            let should_reload = recovered || initial_gen != wallet.loaded_generation;
+            let reloaded_wallet = if should_reload {
+                let local_instance_id = wallet.local_instance_id.clone();
+                let (mut fresh_wallet, _) = Wallet::load(storage, &auth, local_instance_id)
+                    .map_err(|e| {
+                        Error::App(crate::error::AppError::ReloadFailed {
+                            reason: e.to_string(),
+                        })
+                    })?;
+                super::orchestrator::verify_loaded_or_raw_seal(storage, &auth, &fresh_wallet)?;
+                super::orchestrator::StateMergeHook::apply(wallet, &mut fresh_wallet);
+                Some(fresh_wallet)
+            } else {
+                super::orchestrator::verify_loaded_or_raw_seal(storage, &auth, wallet)?;
+                None
+            };
+
+            super::orchestrator::verify_storage_integrity_for_storage(
+                storage,
+                Some(&existing_record.seal),
+                &identity.user_id,
+            )?;
+
+            let scope = crate::storage::wallet_transaction::TransactionScope::CompanionOnly {
+                writes: Vec::new(),
+                deletes: Vec::new(),
+            };
+            let tx = storage.begin_wallet_transaction_scoped(
+                &auth,
+                &scope,
+                crate::storage::wallet_transaction::BudgetMode::Recovery,
+            )?;
+            let pre_budget = tx.pre_budget_snapshot();
+
+            (
+                lock_guard,
+                existing_record,
+                reloaded_wallet,
+                tx,
+                pre_budget,
+                scope,
+                initial_gen,
+            )
+        };
+
+        let Some(AppState::Unlocked {
+            mut storage,
+            mut wallet,
+            mut identity,
+            session_cache,
+            base_access_mode,
+        }) = restore.saved.take()
+        else {
+            unreachable!()
+        };
+        if let Some(fresh_wallet) = reloaded_wallet {
+            wallet = fresh_wallet;
+        }
+
+        let budget = crate::storage::wallet_transaction::BudgetMode::Recovery;
+        let persistence = (|| -> Result<(bool, u64), Error> {
+            let purged = storage.purge_mnemonic_vault_with_password(master_password)?;
+            if !purged {
+                return Ok((false, initial_gen));
+            }
+            let item_hashes = storage.get_all_item_hashes()?;
+            let integrity_record = StorageIntegrityRecord::create_record(
+                &identity,
+                &existing_record.seal,
+                item_hashes,
+            )?;
+            storage.save_integrity(&integrity_record)?;
+            let new_gen = storage.advance_generation(initial_gen)?;
+            storage.verify_scope_snapshot_budget(&scope, budget, pre_budget)?;
+            tx.commit(&storage)?;
+            Ok((true, new_gen))
+        })();
+
+        match persistence {
+            Ok((purged, new_gen)) => {
+                if !purged {
+                    let _ = tx.abort(&storage);
+                } else {
+                    wallet.loaded_generation = new_gen;
+                }
+                identity.mnemonic_retained = false;
+                identity.clear_mnemonic_cache();
+                restore.saved = Some(AppState::Unlocked {
+                    storage,
+                    wallet,
+                    identity,
+                    session_cache,
+                    base_access_mode,
+                });
+                Ok(purged)
+            }
+            Err(Error::Storage(crate::StorageError::UncertainCommit {
+                reason,
+                transaction_id,
+                generation,
+            })) => {
+                let _ = tx.abort(&storage);
+                wallet.loaded_generation = generation;
+                restore.saved = Some(AppState::Unlocked {
+                    storage,
+                    wallet,
+                    identity,
+                    session_cache,
+                    base_access_mode,
+                });
+                Err(Error::UncertainOutcome {
+                    reason,
+                    transaction_id,
+                    recovered_generation: generation,
+                })
+            }
+            Err(err) => {
+                let abort_res = tx.abort(&storage);
+                restore.saved = Some(AppState::Unlocked {
+                    storage,
+                    wallet,
+                    identity,
+                    session_cache,
+                    base_access_mode,
+                });
+                abort_res?;
+                Err(err)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2878,5 +3085,152 @@ mod tests {
             "F19: clock drift must suppress conservative_cleanup_now_utc"
         );
         let _ = folder;
+    }
+
+    #[test]
+    fn purge_retained_mnemonic_enforces_auth_is_idempotent_and_survives_save_and_reload() {
+        let dir = tempdir().unwrap();
+        let pw = "Strong-Purge-Pw-1";
+        let pin_secret = "secondary-secret-hex-0123456789abcdef";
+        let (mut app, folder) = setup_service_with_profile(dir.path(), &ACTORS.alice, "Purge", pw);
+
+        // Positive baseline: mnemonic is retained and exportable.
+        assert!(app.has_retained_mnemonic().unwrap());
+        let exported_before = app
+            .export_mnemonic(pw)
+            .unwrap()
+            .expect("retained mnemonic must export before purge");
+        assert_eq!(exported_before.0, ACTORS.alice.mnemonic);
+
+        // Wrong master password in Full session must fail with AuthenticationFailed and keep vault.
+        let wrong_err = app
+            .purge_retained_mnemonic("wrong-password")
+            .expect_err("wrong password must be rejected");
+        assert!(
+            matches!(
+                wrong_err,
+                Error::Storage(crate::storage::StorageError::AuthenticationFailed)
+            ),
+            "expected AuthenticationFailed, got {wrong_err:?}"
+        );
+        assert!(app.has_retained_mnemonic().unwrap());
+        assert!(app.export_mnemonic(pw).unwrap().is_some());
+
+        // DailyPay session with secondary secret must fail with InsufficientAccessMode and keep vault.
+        app.enable_secondary_auth(pw, pin_secret, crate::SecondaryScope::DailyPay)
+            .unwrap();
+        let instance_id = app.with_wallet(|w| w.local_instance_id.clone()).unwrap();
+        app.logout();
+        app.login_with_secondary(&folder.folder_name, pin_secret, false, instance_id.clone())
+            .unwrap();
+        assert!(
+            app.has_retained_mnemonic().unwrap(),
+            "DailyPay session must still read encrypted mnemonic_retained == true"
+        );
+        let sec_err = app
+            .purge_retained_mnemonic(pin_secret)
+            .expect_err("secondary secret must not purge mnemonic vault");
+        assert!(
+            matches!(
+                sec_err,
+                Error::App(crate::error::AppError::InsufficientAccessMode { .. })
+            ),
+            "expected InsufficientAccessMode, got {sec_err:?}"
+        );
+
+        // Re-login with Full access and purge cleanly.
+        app.logout();
+        app.login(&folder.folder_name, pw, false, instance_id.clone())
+            .unwrap();
+        assert!(app.purge_retained_mnemonic(pw).unwrap());
+        assert!(!app.has_retained_mnemonic().unwrap());
+        assert_eq!(app.export_mnemonic(pw).unwrap(), None);
+
+        // Idempotent second call returns Ok(false).
+        assert!(!app.purge_retained_mnemonic(pw).unwrap());
+        assert!(!app.has_retained_mnemonic().unwrap());
+
+        // Subsequent save_wallet and password rotation must never resurrect mnemonic from RAM.
+        app.with_transactional_mut(Some(pw), |_w, _, _, _| {
+            crate::app_service::TransactionOutcome::Commit(())
+        })
+        .unwrap();
+        let new_pw = "Strong-Purge-Pw-2";
+        app.change_password(pw, new_pw).unwrap();
+
+        app.logout();
+        app.login(&folder.folder_name, new_pw, false, instance_id.clone())
+            .unwrap();
+        assert!(!app.has_retained_mnemonic().unwrap());
+        assert_eq!(app.export_mnemonic(new_pw).unwrap(), None);
+
+        // Re-enable secondary auth and confirm DailyPay reload also reports false accurately.
+        app.enable_secondary_auth(new_pw, pin_secret, crate::SecondaryScope::DailyPay)
+            .unwrap();
+        app.logout();
+        app.login_with_secondary(&folder.folder_name, pin_secret, false, instance_id)
+            .unwrap();
+        assert!(!app.has_retained_mnemonic().unwrap());
+
+        // Storage integrity manifest must stay completely valid after transactional purge.
+        let report = app.check_integrity(Some(new_pw)).unwrap();
+        assert!(
+            matches!(
+                report,
+                crate::models::storage_integrity::IntegrityReport::Valid
+            ),
+            "expected IntegrityReport::Valid after purge, got {report:?}"
+        );
+    }
+
+    #[test]
+    fn recover_after_purge_keeps_mnemonic_retained_consistent_with_vault() {
+        let dir = tempdir().unwrap();
+        let pw = "Strong-Recover-Pw-1";
+        let (mut app, folder) =
+            setup_service_with_profile(dir.path(), &ACTORS.alice, "RecoverPurge", pw);
+        let instance_id = app.with_wallet(|w| w.local_instance_id.clone()).unwrap();
+
+        assert!(app.purge_retained_mnemonic(pw).unwrap());
+        assert!(!app.has_retained_mnemonic().unwrap());
+        assert_eq!(app.export_mnemonic(pw).unwrap(), None);
+
+        // 1. Recovering a purged wallet via AuthMethod::Mnemonic keeps the vault purged (no silent
+        // re-persistence of 12 words onto disk) and keeps mnemonic_retained == false in lockstep.
+        let recovered_pw = "Strong-Recover-Pw-2";
+        app.logout();
+        app.recover_wallet_and_set_new_password(
+            &folder.folder_name,
+            &ACTORS.alice.mnemonic,
+            ACTORS.alice.passphrase,
+            recovered_pw,
+            crate::services::mnemonic::MnemonicLanguage::English,
+            instance_id.clone(),
+            None,
+        )
+        .unwrap();
+        assert!(
+            !app.has_retained_mnemonic().unwrap(),
+            "recovering a purged wallet via mnemonic must not silently re-enable local word storage"
+        );
+        assert_eq!(app.export_mnemonic(recovered_pw).unwrap(), None);
+
+        // 2. When reset_profile_password_container receives Some(entropy) (re-populating the vault),
+        // sync_profile_payload_mnemonic_retained flips the encrypted flag back to true.
+        let mut storage = crate::storage::FileStorage::new(dir.path().join(&folder.folder_name));
+        let mut id = ACTORS.alice.identity.clone();
+        id.mnemonic_retained = false;
+        let recovered_pw2 = "Strong-Recover-Pw-3";
+        storage
+            .reset_profile_password_container(&id, recovered_pw2)
+            .unwrap();
+        app.logout();
+        app.login(&folder.folder_name, recovered_pw2, false, instance_id)
+            .unwrap();
+        assert!(
+            app.has_retained_mnemonic().unwrap(),
+            "re-populating the mnemonic vault must flip mnemonic_retained back to true"
+        );
+        assert!(app.export_mnemonic(recovered_pw2).unwrap().is_some());
     }
 }

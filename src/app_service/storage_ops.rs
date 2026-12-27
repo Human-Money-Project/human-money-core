@@ -710,6 +710,7 @@ impl AppService {
                         next_reason,
                         crate::models::seal::SealLockReason::SupersededByHandover { .. }
                             | crate::models::seal::SealLockReason::ConcurrentCloneDetected { .. }
+                            | crate::models::seal::SealLockReason::ForkDetected
                     );
                     let mut wrote = false;
                     if record.lock_reason.as_ref() != Some(&next_reason) {
@@ -3312,6 +3313,39 @@ signature = "placeholder"
         assert!(
             !app.has_secondary_auth(&folder_name).unwrap(),
             "SupersededByHandover must immediately wipe secondary Quick-PIN slot"
+        );
+    }
+
+    #[test]
+    fn persist_seal_lock_reason_fork_detected_wipes_secondary_auth_slot() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let mut app = AppService::new(temp_dir.path()).unwrap();
+        let pw = "pw-fork-wipe-1";
+        let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        app.create_profile(
+            "ForkWipe",
+            mnemonic,
+            None,
+            pw,
+            crate::services::mnemonic::MnemonicLanguage::English,
+            "dev-a".to_string(),
+            true,
+            crate::models::seal::ProfileCreationOrigin::Fresh,
+        )
+        .unwrap();
+        let folder_name = app.list_profiles().unwrap()[0].folder_name.clone();
+        app.unlock_session(pw, 3600).unwrap();
+        app.enable_secondary_auth(pw, "654321", crate::storage::SecondaryScope::DailyPay)
+            .unwrap();
+        assert!(app.has_secondary_auth(&folder_name).unwrap());
+
+        let wrote = app
+            .persist_seal_lock_reason(crate::models::seal::SealLockReason::ForkDetected, Some(pw))
+            .unwrap();
+        assert!(wrote);
+        assert!(
+            !app.has_secondary_auth(&folder_name).unwrap(),
+            "ForkDetected must immediately wipe secondary auth slot symmetrically with app lockdown"
         );
     }
 }

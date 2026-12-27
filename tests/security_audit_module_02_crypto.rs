@@ -489,6 +489,7 @@ mod security_audit_module_02 {
             mnemonic_entropy: None,
             mnemonic_language: None,
             has_bip39_passphrase: false,
+            mnemonic_retained: false,
         }
     }
 
@@ -1332,6 +1333,7 @@ mod security_audit_module_02 {
             mnemonic_entropy: None,
             mnemonic_language: None,
             has_bip39_passphrase: false,
+            mnemonic_retained: false,
         };
 
         let mut mc = vec![0xedu8, 0x01];

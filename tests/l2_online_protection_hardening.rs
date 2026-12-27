@@ -67,6 +67,7 @@ fn real_identity(actor: &test_utils::TestUser) -> UserIdentity {
         mnemonic_entropy: None,
         mnemonic_language: None,
         has_bip39_passphrase: false,
+        mnemonic_retained: false,
     }
 }
 

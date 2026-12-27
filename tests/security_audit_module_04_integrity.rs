@@ -1104,6 +1104,7 @@ fn sa04_06_forged_bundle_and_foreign_container_signatures_must_fail_end_to_end()
         mnemonic_entropy: None,
         mnemonic_language: None,
         has_bip39_passphrase: false,
+        mnemonic_retained: false,
     };
 
     // Step 1: Alice legitimately transfers to Bob (public/flexible flow),

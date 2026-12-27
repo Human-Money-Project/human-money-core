@@ -110,6 +110,7 @@ fn audit_00_wildcard_01_signing_request_oversized_must_be_rejected() {
         mnemonic_entropy: None,
         mnemonic_language: None,
         has_bip39_passphrase: false,
+        mnemonic_retained: false,
     };
 
     let large_payload =
@@ -297,6 +298,7 @@ fn audit_00_wildcard_05_gossip_ingress_must_enforce_global_cap() {
         mnemonic_entropy: None,
         mnemonic_language: None,
         has_bip39_passphrase: false,
+        mnemonic_retained: false,
     };
     let mut wallet = human_money_core::test_utils::setup_in_memory_wallet(&identity);
 
@@ -422,6 +424,7 @@ fn audit_00_wildcard_07_state_merge_must_not_preserve_attacker_l2_anchor_over_ho
         mnemonic_entropy: None,
         mnemonic_language: None,
         has_bip39_passphrase: false,
+        mnemonic_retained: false,
     };
     let attacker_identity = UserIdentity {
         user_id: attacker_id,
@@ -430,6 +433,7 @@ fn audit_00_wildcard_07_state_merge_must_not_preserve_attacker_l2_anchor_over_ho
         mnemonic_entropy: None,
         mnemonic_language: None,
         has_bip39_passphrase: false,
+        mnemonic_retained: false,
     };
 
     let mut ram_wallet = human_money_core::test_utils::setup_in_memory_wallet(&attacker_identity);
@@ -689,6 +693,7 @@ fn audit_00_wildcard_r2_08_detached_signature_oversized_must_be_rejected() {
         mnemonic_entropy: None,
         mnemonic_language: None,
         has_bip39_passphrase: false,
+        mnemonic_retained: false,
     };
     let mut wallet = human_money_core::test_utils::setup_in_memory_wallet(&identity);
 
@@ -1021,6 +1026,7 @@ fn audit_00_wildcard_37_tampered_envelope_signature_must_be_rejected() {
         mnemonic_entropy: None,
         mnemonic_language: None,
         has_bip39_passphrase: false,
+        mnemonic_retained: false,
     };
     use human_money_core::models::profile::PublicProfile;
     let (standard, standard_hash) =
@@ -1474,6 +1480,7 @@ fn audit_00_wildcard_42_proof_store_must_enforce_cap() {
         mnemonic_entropy: None,
         mnemonic_language: None,
         has_bip39_passphrase: false,
+        mnemonic_retained: false,
     };
     let (_, eph_sk) = human_money_core::services::crypto::keys::generate_ed25519_keypair_for_tests(
         Some("w42-eph"),

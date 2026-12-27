@@ -45,6 +45,7 @@ pub fn user_from_mnemonic_slow(mnemonic: &str, passphrase: Option<&'static str>)
         mnemonic_entropy,
         mnemonic_language,
         has_bip39_passphrase,
+        mnemonic_retained: true,
     };
 
     TestUser {
@@ -68,6 +69,7 @@ pub fn user_from_mnemonic_fast(mnemonic: &str) -> TestUser {
         mnemonic_entropy: None,
         mnemonic_language: None,
         has_bip39_passphrase: false,
+        mnemonic_retained: false,
     };
 
     TestUser {

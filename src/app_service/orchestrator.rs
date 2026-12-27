@@ -1170,6 +1170,7 @@ mod tests {
             mnemonic_entropy: None,
             mnemonic_language: None,
             has_bip39_passphrase: false,
+            mnemonic_retained: false,
         };
         let mut ram_wallet = crate::test_utils::setup_in_memory_wallet(&identity);
         let mut fresh_wallet = ram_wallet.clone();

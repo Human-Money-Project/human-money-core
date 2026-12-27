@@ -39,6 +39,7 @@ fn test_identity(seed: &str) -> UserIdentity {
         mnemonic_entropy: None,
         mnemonic_language: None,
         has_bip39_passphrase: false,
+        mnemonic_retained: false,
     }
 }
 

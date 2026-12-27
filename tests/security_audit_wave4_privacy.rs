@@ -157,6 +157,7 @@ fn wh4_06_701_received_notes_must_be_sanitized_and_bounded_in_bundle_history() {
         mnemonic_entropy: None,
         mnemonic_language: None,
         has_bip39_passphrase: false,
+        mnemonic_retained: false,
     };
     let (mut mallory_wallet, source_id) = funded_wallet(&mallory, "100", &standard_def);
 
