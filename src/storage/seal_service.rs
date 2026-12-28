@@ -39,6 +39,11 @@ pub(crate) struct EpochRecoveryParams<'a> {
     pub recent_seals: Vec<WalletSeal>,
     pub pinned_backup_hashes: Vec<String>,
     pub write_integrity: bool,
+    /// Optional floor for the new epoch when superseding a known higher remote epoch.
+    pub min_next_epoch: Option<u32>,
+    /// When `true`, starts a new genesis-rooted takeover epoch (`prev_seal_hash = get_hash("")`)
+    /// with monotonic timestamps derived from `previous_seal`.
+    pub reset_chain_root: bool,
 }
 
 fn format_utc(dt: DateTime<Utc>) -> String {
@@ -372,6 +377,7 @@ impl SealService {
         let initial_epoch = match origin {
             ProfileCreationOrigin::Fresh => 0,
             ProfileCreationOrigin::SeedOnlyRecovery => 1,
+            ProfileCreationOrigin::SeedRecoveryTakeover { min_epoch } => min_epoch.max(1),
         };
         let genesis_hash = Self::wallet_comprehensive_state_hash(wallet, initial_epoch as u64, 0)?;
         let initial_seal = WalletSeal::create_with_epoch_internal(
@@ -464,14 +470,19 @@ impl SealService {
         wallet: &Wallet,
         params: EpochRecoveryParams<'_>,
     ) -> Result<WalletSeal, Error> {
-        let next_epoch = match params.previous_seal {
-            Some(prev) => u64::from(prev.payload.epoch.checked_add(1).ok_or_else(|| {
+        let base_epoch: u32 = match params.previous_seal {
+            Some(prev) => prev.payload.epoch.checked_add(1).ok_or_else(|| {
                 Error::Storage(crate::StorageError::IntegrityViolation(
                     "WalletSeal epoch overflow during recovery".to_string(),
                 ))
-            })?),
+            })?,
             None => 1,
         };
+        let next_epoch_u32 = match params.min_next_epoch {
+            Some(min_ep) => base_epoch.max(min_ep),
+            None => base_epoch,
+        };
+        let next_epoch = u64::from(next_epoch_u32);
         let comp_hash =
             Self::wallet_comprehensive_state_hash(wallet, next_epoch, params.initial_tx_nonce)?;
         let (epoch_start_time, seal_timestamp, pending_clock_advance) =
@@ -481,29 +492,47 @@ impl SealService {
                 now_utc(),
             )?;
 
-        let recovered_seal = WalletSeal::recover_epoch_with_timestamps_internal(
-            params.previous_seal,
-            &identity.user_id,
-            identity,
-            &comp_hash,
-            &wallet.local_instance_id,
-            params.initial_tx_nonce,
-            &epoch_start_time,
-            &seal_timestamp,
-        )?;
+        let recovered_seal = if params.reset_chain_root {
+            WalletSeal::create_takeover_epoch_with_timestamps_internal(
+                next_epoch_u32,
+                &identity.user_id,
+                identity,
+                &comp_hash,
+                &wallet.local_instance_id,
+                params.initial_tx_nonce,
+                &epoch_start_time,
+                &seal_timestamp,
+            )?
+        } else {
+            WalletSeal::recover_epoch_with_timestamps_internal(
+                params.previous_seal,
+                &identity.user_id,
+                identity,
+                &comp_hash,
+                &wallet.local_instance_id,
+                params.initial_tx_nonce,
+                &epoch_start_time,
+                &seal_timestamp,
+            )?
+        };
 
         let mut new_record = LocalSealRecord {
             seal: recovered_seal.clone(),
             sync_status: SyncStatus::PendingUpload,
             lock_reason: None,
-            recent_seals: params.recent_seals,
+            recent_seals: if params.reset_chain_root {
+                vec![recovered_seal.clone()]
+            } else {
+                params.recent_seals
+            },
             pinned_backup_hashes: Vec::new(),
             pending_clock_advance,
         };
         for hash in params.pinned_backup_hashes {
             new_record.pin_backup_hash(hash);
         }
-        if new_record.recent_seals.is_empty()
+        if !params.reset_chain_root
+            && new_record.recent_seals.is_empty()
             && let Some(prev) = params.previous_seal
         {
             new_record.push_seal(prev.clone());

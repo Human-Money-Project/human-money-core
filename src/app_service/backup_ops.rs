@@ -883,6 +883,48 @@ impl AppService {
         new_local_password: &str,
         local_instance_id: String,
     ) -> Result<RestoreOutcome, Error> {
+        self.restore_backup_inner(
+            bytes,
+            blobs,
+            credentials,
+            new_local_password,
+            local_instance_id,
+            None,
+        )
+    }
+
+    /// Restores a verified backup with explicit device takeover semantics when
+    /// `takeover_remote_epoch` is `Some(remote_epoch)`: starts a genesis-rooted takeover epoch
+    /// strictly above `max(last_known_seal.epoch, remote_epoch)` so remote Postbox/HMNN servers
+    /// supersede any older or forked device state.
+    pub fn restore_backup_with_takeover(
+        &mut self,
+        bytes: &[u8],
+        blobs: &HashMap<String, Vec<u8>>,
+        credentials: BackupRestoreCredentials<'_>,
+        new_local_password: &str,
+        local_instance_id: String,
+        takeover_remote_epoch: Option<u32>,
+    ) -> Result<RestoreOutcome, Error> {
+        self.restore_backup_inner(
+            bytes,
+            blobs,
+            credentials,
+            new_local_password,
+            local_instance_id,
+            takeover_remote_epoch,
+        )
+    }
+
+    fn restore_backup_inner(
+        &mut self,
+        bytes: &[u8],
+        blobs: &HashMap<String, Vec<u8>>,
+        credentials: BackupRestoreCredentials<'_>,
+        new_local_password: &str,
+        local_instance_id: String,
+        takeover_remote_epoch: Option<u32>,
+    ) -> Result<RestoreOutcome, Error> {
         if new_local_password.is_empty() {
             return Err(StorageError::EmptyPassword.into());
         }
@@ -1150,6 +1192,22 @@ impl AppService {
         wallet.save(&mut storage, &identity, &auth)?;
         storage.reset_password(&identity, new_local_password)?;
         let last_known_hash = last_known_seal.compute_hash()?;
+        let takeover_min_next_epoch = match takeover_remote_epoch {
+            Some(remote_ep) => {
+                let next_ep = last_known_seal
+                    .payload
+                    .epoch
+                    .max(remote_ep)
+                    .checked_add(1)
+                    .ok_or_else(|| {
+                        Error::Storage(StorageError::IntegrityViolation(
+                            "WalletSeal epoch overflow during restore takeover".to_string(),
+                        ))
+                    })?;
+                Some(next_ep)
+            }
+            None => None,
+        };
         let recovered_seal =
             crate::storage::seal_service::SealService::persist_recovered_epoch_seal(
                 &mut storage,
@@ -1162,6 +1220,8 @@ impl AppService {
                     recent_seals: last_known_chain,
                     pinned_backup_hashes: vec![payload.seal.compute_hash()?, last_known_hash],
                     write_integrity: true,
+                    min_next_epoch: takeover_min_next_epoch,
+                    reset_chain_root: takeover_remote_epoch.is_some(),
                 },
             )?;
         storage.verify_scope_snapshot_budget(
@@ -2506,6 +2566,80 @@ mod tests {
             app.with_wallet(|w| w.voucher_store.vouchers[&id].status.clone())
                 .unwrap(),
             crate::wallet::instance::VoucherStatus::Archived
+        );
+    }
+
+    #[test]
+    fn restore_backup_with_takeover_supersedes_newer_unchained_remote_seal() {
+        use crate::models::seal::RemoteSealClassification;
+
+        let (_dir, mut app) = setup();
+        let backup = app
+            .create_differential_backup(None, BackupProtection::MnemonicOnly, Some("1234"))
+            .unwrap();
+        let base_seal = app.get_current_seal().unwrap().unwrap();
+        let id = app.with_wallet_and_identity(|_, id| id.clone()).unwrap();
+        // Simulate old device advancing past the backup snapshot before uninstall.
+        let unbacked_remote = base_seal
+            .update(
+                &id,
+                &crate::services::crypto::get_hash("tx-after-backup-1"),
+                "old-phone",
+            )
+            .unwrap()
+            .update(
+                &id,
+                &crate::services::crypto::get_hash("tx-after-backup-2"),
+                "old-phone",
+            )
+            .unwrap();
+
+        // Plain restore chains from base_seal -> classifies unbacked_remote as ForkDetected.
+        app.restore_backup(
+            &backup.encrypted_manifest_bytes,
+            &backup.put_blobs,
+            mnemonic(),
+            "plain-pw",
+            "new-phone-plain".into(),
+        )
+        .unwrap();
+        assert_eq!(
+            app.classify_remote_seal_chain(
+                &unbacked_remote,
+                std::slice::from_ref(&unbacked_remote),
+                Some("plain-pw"),
+            )
+            .unwrap(),
+            RemoteSealClassification::ForkDetected,
+            "baseline: plain restore without takeover must detect fork against unbacked-up remote seal"
+        );
+
+        // Takeover restore over remote epoch 3 starts at epoch 4 with genesis root -> LocalIsNewer.
+        app.restore_backup_with_takeover(
+            &backup.encrypted_manifest_bytes,
+            &backup.put_blobs,
+            mnemonic(),
+            "takeover-pw",
+            "new-phone-takeover".into(),
+            Some(3),
+        )
+        .unwrap();
+        let takeover_seal = app.get_current_seal().unwrap().unwrap();
+        assert_eq!(takeover_seal.payload.epoch, 4);
+        assert_eq!(takeover_seal.payload.tx_nonce, 0);
+        assert!(
+            app.is_current_epoch_seed_recovery(Some("takeover-pw"))
+                .unwrap()
+        );
+        assert_eq!(
+            app.classify_remote_seal_chain(
+                &unbacked_remote,
+                std::slice::from_ref(&unbacked_remote),
+                Some("takeover-pw"),
+            )
+            .unwrap(),
+            RemoteSealClassification::LocalIsNewer,
+            "takeover restore must supersede older unchained remote seal as LocalIsNewer"
         );
     }
 }

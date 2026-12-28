@@ -43,6 +43,9 @@ pub enum ProfileCreationOrigin {
     /// Identity reconstructed exclusively from an existing seed/mnemonic without local backup,
     /// starting at epoch 1 so pre-recovery incoming bundles hit tolerance-zone checks.
     SeedOnlyRecovery,
+    /// User-confirmed seed-only takeover over a known higher remote epoch;
+    /// initializes at `min_epoch.max(1)` with `prev_seal_hash = get_hash("")`.
+    SeedRecoveryTakeover { min_epoch: u32 },
 }
 
 impl WalletSeal {
@@ -424,6 +427,47 @@ impl WalletSeal {
             epoch_start_time: epoch_start_time.to_string(),
             tx_nonce: initial_tx_nonce,
             prev_seal_hash: prev_hash,
+            state_hash: current_state_hash.to_string(),
+            timestamp: timestamp.to_string(),
+            instance_id: local_instance_id.to_string(),
+        };
+
+        Self::sign_payload(payload, identity)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_takeover_epoch_with_timestamps_internal(
+        target_epoch: u32,
+        user_id: &str,
+        identity: &UserIdentity,
+        current_state_hash: &str,
+        local_instance_id: &str,
+        initial_tx_nonce: u64,
+        epoch_start_time: &str,
+        timestamp: &str,
+    ) -> Result<Self, VoucherCoreError> {
+        if local_instance_id.trim().is_empty() {
+            return Err(VoucherCoreError::Validation(
+                crate::error::ValidationError::InvalidTransaction(
+                    "Local instance ID cannot be empty".to_string(),
+                ),
+            ));
+        }
+        if target_epoch == 0 {
+            return Err(VoucherCoreError::Validation(
+                crate::error::ValidationError::InvalidTransaction(
+                    "Takeover epoch must be >= 1".to_string(),
+                ),
+            ));
+        }
+
+        let payload = SealPayload {
+            version: CURRENT_SEAL_VERSION,
+            user_id: user_id.to_string(),
+            epoch: target_epoch,
+            epoch_start_time: epoch_start_time.to_string(),
+            tx_nonce: initial_tx_nonce,
+            prev_seal_hash: get_hash(""),
             state_hash: current_state_hash.to_string(),
             timestamp: timestamp.to_string(),
             instance_id: local_instance_id.to_string(),

@@ -861,6 +861,8 @@ impl AppService {
                         recent_seals: existing_record.recent_seals.clone(),
                         pinned_backup_hashes: existing_record.pinned_backup_hashes.clone(),
                         write_integrity: false,
+                        min_next_epoch: None,
+                        reset_chain_root: false,
                     },
                 )?
             };
@@ -1573,6 +1575,40 @@ impl AppService {
         password: &str,
         local_instance_id: String,
     ) -> Result<(), Error> {
+        self.handover_to_this_device_inner(folder_name, password, local_instance_id, false, None)
+            .map(|_| ())
+    }
+
+    /// Explicitly takes over a wallet profile onto this device — including from a persisted
+    /// lockdown state (`SupersededByHandover`, `ConcurrentCloneDetected`, `ForkDetected`) —
+    /// advancing to a genesis-rooted takeover epoch strictly above local, lock-target, and
+    /// optional `min_remote_epoch` so remote Postbox/HMNN servers supersede any older device.
+    ///
+    /// Returns the newly committed seal epoch.
+    pub fn takeover_to_this_device(
+        &mut self,
+        folder_name: &str,
+        password: &str,
+        local_instance_id: String,
+        min_remote_epoch: Option<u32>,
+    ) -> Result<u32, Error> {
+        self.handover_to_this_device_inner(
+            folder_name,
+            password,
+            local_instance_id,
+            true,
+            min_remote_epoch,
+        )
+    }
+
+    fn handover_to_this_device_inner(
+        &mut self,
+        folder_name: &str,
+        password: &str,
+        local_instance_id: String,
+        allow_from_lock: bool,
+        min_remote_epoch: Option<u32>,
+    ) -> Result<u32, Error> {
         Self::validate_profile_folder_name(folder_name)?;
         let profile_path = self.base_storage_path.join(folder_name);
         if !profile_path.exists() {
@@ -1595,12 +1631,35 @@ impl AppService {
             .load_seal(&auth)?
             .ok_or(Error::RequiresSealRecovery)?;
         self.assert_no_newer_same_identity_sibling(folder_name, &identity, &old_record.seal)?;
-        if old_record.is_locked() {
+        if !allow_from_lock && old_record.is_locked() {
             if let Some(reason) = &old_record.lock_reason {
                 return Err(reason.to_error());
             }
             return Err(Error::WalletLockedDueToFork);
         }
+        let takeover_min_next_epoch = if allow_from_lock {
+            let lock_target_epoch = match &old_record.lock_reason {
+                Some(crate::models::seal::SealLockReason::SupersededByHandover {
+                    target_epoch,
+                    ..
+                }) => *target_epoch,
+                _ => 0,
+            };
+            let highest_base = old_record
+                .seal
+                .payload
+                .epoch
+                .max(lock_target_epoch)
+                .max(min_remote_epoch.unwrap_or(0));
+            let next_epoch = highest_base.checked_add(1).ok_or_else(|| {
+                Error::Storage(crate::StorageError::IntegrityViolation(
+                    "WalletSeal epoch overflow during device takeover".to_string(),
+                ))
+            })?;
+            Some(next_epoch)
+        } else {
+            None
+        };
         match old_record.seal.verify_integrity(
             &identity.user_id,
             &identity.user_id,
@@ -1677,6 +1736,8 @@ impl AppService {
                     recent_seals: old_record.recent_seals.clone(),
                     pinned_backup_hashes: old_record.pinned_backup_hashes.clone(),
                     write_integrity: true,
+                    min_next_epoch: takeover_min_next_epoch,
+                    reset_chain_root: allow_from_lock,
                 },
             )?;
 
@@ -1714,6 +1775,7 @@ impl AppService {
                 );
             }
         }
+        let committed_epoch = new_seal.payload.epoch;
         wallet.adopt_committed_seal(&new_seal);
 
         // 3. Perform login (release any prior unlocked session before re-locking, #17c.2).
@@ -1725,7 +1787,7 @@ impl AppService {
 
         self.state = AppState::unlocked(storage, wallet, identity, None, AccessMode::Full);
 
-        Ok(())
+        Ok(committed_epoch)
     }
 
     /// Checks whether the app developer stored `instance_id` insecurely as a file.
@@ -3232,5 +3294,282 @@ mod tests {
             "re-populating the mnemonic vault must flip mnemonic_retained back to true"
         );
         assert!(app.export_mnemonic(recovered_pw2).unwrap().is_some());
+    }
+
+    #[test]
+    fn takeover_to_this_device_unlocks_all_lock_reasons_and_supersedes_unchained_remote() {
+        use crate::models::seal::{RemoteSealClassification, SealLockReason, WalletSeal};
+        use crate::wallet::instance::VoucherStatus;
+
+        let dir = tempdir().unwrap();
+        let pw = "Strong-Takeover-Pw-1";
+
+        let cases = vec![
+            (
+                "superseded",
+                SealLockReason::SupersededByHandover {
+                    target_epoch: 5,
+                    is_seed_recovery: true,
+                    detected_at: "2026-12-28T00:00:00Z".to_string(),
+                },
+                Some(3u32),
+                6u32,
+            ),
+            (
+                "superseded_remote_higher",
+                SealLockReason::SupersededByHandover {
+                    target_epoch: 2,
+                    is_seed_recovery: false,
+                    detected_at: "2026-12-28T00:00:00Z".to_string(),
+                },
+                Some(7u32),
+                8u32,
+            ),
+            (
+                "clone",
+                SealLockReason::ConcurrentCloneDetected {
+                    detected_at: "2026-12-28T00:00:00Z".to_string(),
+                },
+                Some(4u32),
+                5u32,
+            ),
+            ("fork", SealLockReason::ForkDetected, None, 1u32),
+        ];
+
+        for (label, reason, min_remote, expected_epoch) in cases {
+            let sub = dir.path().join(label);
+            let (mut app, folder) =
+                setup_service_with_profile(&sub, &ACTORS.alice, "TakeoverAlice", pw);
+            let uid = app.with_wallet(|w| w.get_user_id().to_string()).unwrap();
+            let std_toml = crate::models::voucher_standard_definition::BUILTIN_MINUTO_V1_TOML;
+            app.create_new_voucher(
+                std_toml,
+                crate::NewVoucherData {
+                    creator_profile: crate::models::profile::PublicProfile {
+                        id: Some(uid),
+                        ..Default::default()
+                    },
+                    nominal_value: crate::models::voucher::ValueDefinition {
+                        amount: "10.00".into(),
+                        ..Default::default()
+                    },
+                    layer2_anchor: Some([0x22u8; 32]),
+                    ..Default::default()
+                },
+                Some(pw),
+            )
+            .unwrap();
+            app.enable_secondary_auth(pw, "123456", crate::SecondaryScope::DailyPay)
+                .unwrap();
+            let old_profile_bytes =
+                fs::read(sub.join(&folder.folder_name).join("profile.enc")).unwrap();
+
+            // Create an unchained remote seal in epoch 0 with a higher tx_nonce (simulating unbacked-up txs).
+            let orig_seal = app.get_current_seal().unwrap().unwrap();
+            let forked_remote = orig_seal
+                .update(
+                    &ACTORS.alice.identity,
+                    &crate::services::crypto::get_hash("remote-step-1"),
+                    "old-phone",
+                )
+                .unwrap()
+                .update(
+                    &ACTORS.alice.identity,
+                    &crate::services::crypto::get_hash("remote-step-2"),
+                    "old-phone",
+                )
+                .unwrap();
+
+            app.persist_seal_lock_reason(reason.clone(), Some(pw))
+                .unwrap();
+            app.logout();
+
+            // Plain handover_to_this_device (without takeover) must stay locked.
+            let plain_err = app
+                .handover_to_this_device(&folder.folder_name, pw, format!("new-{label}"))
+                .unwrap_err();
+            assert_eq!(
+                std::mem::discriminant(&plain_err),
+                std::mem::discriminant(&reason.to_error()),
+                "{label}: plain handover_to_this_device must still reject locked profile, got {plain_err:?}"
+            );
+
+            // Wrong password must fail closed.
+            let pw_err = app
+                .takeover_to_this_device(
+                    &folder.folder_name,
+                    "wrong-password",
+                    format!("new-{label}"),
+                    min_remote,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(
+                    pw_err,
+                    Error::Storage(crate::StorageError::AuthenticationFailed)
+                ),
+                "{label}: wrong password must fail with AuthenticationFailed, got {pw_err:?}"
+            );
+
+            // Explicit takeover must unlock at expected_epoch, clear lock, wipe PIN, rotate KDF salt,
+            // move anchored vouchers to PendingReconciliation, and supersede the unchained remote seal.
+            let new_epoch = app
+                .takeover_to_this_device(
+                    &folder.folder_name,
+                    pw,
+                    format!("new-{label}"),
+                    min_remote,
+                )
+                .unwrap();
+            assert_eq!(
+                new_epoch, expected_epoch,
+                "{label}: unexpected takeover epoch"
+            );
+            assert!(
+                app.is_wallet_unlocked(),
+                "{label}: wallet must be unlocked after takeover"
+            );
+            assert!(
+                app.get_seal_lock_reason(Some(pw)).unwrap().is_none(),
+                "{label}: lock_reason must be cleared"
+            );
+            assert!(
+                app.is_current_epoch_seed_recovery(Some(pw)).unwrap(),
+                "{label}: takeover epoch must be genesis-rooted so older forked epochs classify LocalIsNewer"
+            );
+            assert!(
+                !app.has_secondary_auth(&folder.folder_name).unwrap(),
+                "{label}: Quick-PIN slot must be wiped on takeover"
+            );
+            let new_profile_bytes =
+                fs::read(sub.join(&folder.folder_name).join("profile.enc")).unwrap();
+            assert_ne!(
+                old_profile_bytes, new_profile_bytes,
+                "{label}: profile.enc KDF salt must rotate on takeover"
+            );
+            let all_pending = app
+                .with_wallet(|w| {
+                    !w.voucher_store.vouchers.is_empty()
+                        && w.voucher_store.vouchers.values().all(|v| {
+                            matches!(
+                                v.status,
+                                VoucherStatus::PendingReconciliation {
+                                    has_l2_anchor: true,
+                                    ..
+                                }
+                            )
+                        })
+                })
+                .unwrap();
+            assert!(
+                all_pending,
+                "{label}: anchored vouchers must enter PendingReconciliation"
+            );
+
+            let cls = app
+                .classify_remote_seal_chain(
+                    &forked_remote,
+                    std::slice::from_ref(&forked_remote),
+                    Some(pw),
+                )
+                .unwrap();
+            assert_eq!(
+                cls,
+                RemoteSealClassification::LocalIsNewer,
+                "{label}: takeover epoch must supersede older unchained remote seal without ForkDetected"
+            );
+
+            // Compile-time check that WalletSeal stays intact for test expectations.
+            let _ = std::mem::size_of::<WalletSeal>();
+        }
+    }
+
+    #[test]
+    fn takeover_to_this_device_rejects_epoch_overflow() {
+        let dir = tempdir().unwrap();
+        let pw = "Strong-Overflow-Pw-1";
+        let (mut app, folder) =
+            setup_service_with_profile(dir.path(), &ACTORS.alice, "OverflowAlice", pw);
+        app.logout();
+
+        let err = app
+            .takeover_to_this_device(
+                &folder.folder_name,
+                pw,
+                "new-dev".to_string(),
+                Some(u32::MAX),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::Storage(crate::StorageError::IntegrityViolation(_))
+            ),
+            "u32::MAX takeover epoch must fail with IntegrityViolation, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn takeover_to_this_device_still_blocks_when_newer_same_identity_sibling_exists() {
+        let dir = tempdir().unwrap();
+        let pw = "Strong-Sib-Pw-1";
+        let (mut app, old_folder) =
+            setup_service_with_profile(dir.path(), &ACTORS.alice, "SibOld", pw);
+        let backup = app
+            .create_differential_backup(
+                None,
+                crate::models::backup::BackupProtection::MnemonicOnly,
+                Some(pw),
+            )
+            .unwrap();
+        app.restore_backup(
+            &backup.encrypted_manifest_bytes,
+            &backup.put_blobs,
+            crate::models::backup::BackupRestoreCredentials::Mnemonic {
+                phrase: &ACTORS.alice.mnemonic,
+                passphrase: ACTORS.alice.passphrase,
+                language: crate::MnemonicLanguage::English,
+            },
+            pw,
+            "new-sibling-dev".to_string(),
+        )
+        .unwrap();
+        app.logout();
+
+        let err = app
+            .takeover_to_this_device(&old_folder.folder_name, pw, "old-dev".to_string(), None)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::WalletSupersededByHandover {
+                    target_epoch: 1,
+                    ..
+                }
+            ),
+            "newer same-identity local sibling must still block takeover, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn seed_recovery_takeover_origin_initializes_at_requested_epoch() {
+        let dir = tempdir().unwrap();
+        let pw = "Strong-SeedTO-Pw-1";
+        let mut app = AppService::new(dir.path()).unwrap();
+        app.create_profile(
+            "SeedTakeoverAlice",
+            &ACTORS.alice.mnemonic,
+            ACTORS.alice.passphrase,
+            pw,
+            crate::MnemonicLanguage::English,
+            "dev-seed-to".to_string(),
+            true,
+            crate::ProfileCreationOrigin::SeedRecoveryTakeover { min_epoch: 4 },
+        )
+        .unwrap();
+        let seal = app.get_current_seal().unwrap().unwrap();
+        assert_eq!(seal.payload.epoch, 4);
+        assert_eq!(seal.payload.tx_nonce, 0);
+        assert!(app.is_current_epoch_seed_recovery(Some(pw)).unwrap());
     }
 }

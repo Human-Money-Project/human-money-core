@@ -932,6 +932,8 @@ impl AppService {
                             recent_seals,
                             pinned_backup_hashes,
                             write_integrity: false,
+                            min_next_epoch: None,
+                            reset_chain_root: false,
                         },
                     )?;
                 let report = crate::models::seal::RollbackReconciliationReport {
