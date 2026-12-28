@@ -251,7 +251,11 @@ pub(crate) struct ProfileStorageContainer {
 pub(crate) struct ProfilePayload {
     pub(crate) profile: UserProfile,
     pub(crate) signing_key_bytes: Vec<u8>,
-    pub(crate) mnemonic_retained: bool,
+    // TEMP-COMPAT(v0.13.1): remove before v1.0
+    // `v0.13.1` profiles predate `mnemonic_retained`; accept missing field on deserialize
+    // and infer it from the unwrapped mnemonic vault on load.
+    #[serde(default)]
+    pub(crate) mnemonic_retained: Option<bool>,
 }
 
 impl Drop for ProfilePayload {
@@ -674,7 +678,7 @@ impl FileStorage {
         let mut payload: ProfilePayload = serde_json::from_slice(&payload_bytes)
             .map_err(|e| StorageError::InvalidFormat(e.to_string()))?;
 
-        if !payload.mnemonic_retained && vault.mnemonic_entropy.is_none() {
+        if payload.mnemonic_retained == Some(false) && vault.mnemonic_entropy.is_none() {
             return Ok(false);
         }
 
@@ -698,7 +702,7 @@ impl FileStorage {
         OsRng.fill_bytes(&mut noise);
         container.entropy_wrapped_vault_key_with_nonce = noise;
 
-        payload.mnemonic_retained = false;
+        payload.mnemonic_retained = Some(false);
         let updated_plain = Zeroizing::new(
             serde_json::to_vec(&payload).map_err(|e| StorageError::InvalidFormat(e.to_string()))?,
         );
@@ -1070,6 +1074,12 @@ impl FileStorage {
         let signing_key = SigningKey::from_bytes(signing_key_bytes);
         let public_key = signing_key.verifying_key();
 
+        // TEMP-COMPAT(v0.13.1): remove before v1.0
+        // Infer `mnemonic_retained` from the unwrapped vault when loading a v0.13.1 profile.
+        let mnemonic_retained = payload
+            .mnemonic_retained
+            .unwrap_or_else(|| mnemonic_vault.mnemonic_entropy.is_some());
+
         let identity = UserIdentity {
             signing_key,
             public_key,
@@ -1077,7 +1087,7 @@ impl FileStorage {
             mnemonic_entropy: mnemonic_vault.mnemonic_entropy.take(),
             mnemonic_language: mnemonic_vault.mnemonic_language,
             has_bip39_passphrase: mnemonic_vault.has_bip39_passphrase,
-            mnemonic_retained: payload.mnemonic_retained,
+            mnemonic_retained,
         };
 
         Ok((std::mem::take(&mut payload.profile), store, identity))
@@ -1099,7 +1109,7 @@ impl FileStorage {
         let payload = ProfilePayload {
             profile: profile.clone(),
             signing_key_bytes: identity.signing_key.to_bytes().to_vec(),
-            mnemonic_retained: identity.mnemonic_retained,
+            mnemonic_retained: Some(identity.mnemonic_retained),
         };
 
         match read_file_if_exists(&profile_path)? {
@@ -1305,8 +1315,8 @@ impl FileStorage {
         );
         let mut payload: ProfilePayload = serde_json::from_slice(&payload_bytes)
             .map_err(|e| StorageError::InvalidFormat(e.to_string()))?;
-        if payload.mnemonic_retained != retained {
-            payload.mnemonic_retained = retained;
+        if payload.mnemonic_retained != Some(retained) {
+            payload.mnemonic_retained = Some(retained);
             let updated_plain = Zeroizing::new(
                 serde_json::to_vec(&payload)
                     .map_err(|e| StorageError::InvalidFormat(e.to_string()))?,
@@ -2475,5 +2485,78 @@ mod tests {
         );
         drop(perm_g);
         drop(perm_w);
+    }
+
+    #[test]
+    fn temp_compat_v0_13_1_profile_payload_without_mnemonic_retained_loads_and_upgrades() {
+        let dir = tempfile::tempdir().unwrap();
+        let pw = "pw-compat-131";
+        let (_app, folder) = crate::test_utils::setup_service_with_profile(
+            dir.path(),
+            &crate::test_utils::ACTORS.alice,
+            "Alice",
+            pw,
+        );
+        let profile_dir = dir.path().join(&folder.folder_name);
+        let storage = FileStorage::new(&profile_dir);
+        let auth = AuthMethod::Password(pw);
+
+        // Positive baseline: newly created profile has mnemonic_retained == true.
+        let (_, _, baseline_id) = storage.load_wallet(&auth).expect("baseline load");
+        assert!(baseline_id.mnemonic_retained);
+
+        // Rewrite encrypted_profile_payload without the `mnemonic_retained` JSON key (v0.13.1 layout).
+        let profile_path = profile_dir.join(PROFILE_FILE_NAME);
+        let mut container: ProfileStorageContainer =
+            serde_json::from_slice(&std::fs::read(&profile_path).unwrap()).unwrap();
+        let file_key = storage.get_master_key_from_auth(&auth).unwrap();
+        let subkey = derive_file_subkey(&file_key, PROFILE_FILE_NAME);
+        let plain = crypto::decrypt_data(&subkey, &container.encrypted_profile_payload).unwrap();
+        let mut json_val: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+        assert_eq!(
+            json_val
+                .as_object_mut()
+                .unwrap()
+                .remove("mnemonic_retained"),
+            Some(serde_json::Value::Bool(true)),
+            "baseline payload must serialize mnemonic_retained"
+        );
+        let legacy_plain = serde_json::to_vec(&json_val).unwrap();
+        container.encrypted_profile_payload = crypto::encrypt_data(&subkey, &legacy_plain).unwrap();
+        std::fs::write(&profile_path, serde_json::to_vec(&container).unwrap()).unwrap();
+
+        // Loading v0.13.1 payload succeeds across all ProfilePayload readers and infers retained=true.
+        assert_eq!(
+            storage.load_profile_user_id(&auth).unwrap(),
+            baseline_id.user_id
+        );
+        assert_eq!(
+            storage.load_profile_only(&auth).unwrap().user_id,
+            baseline_id.user_id
+        );
+        let (profile, store, legacy_loaded_id) = storage.load_wallet(&auth).expect("v0.13.1 load");
+        assert!(
+            legacy_loaded_id.mnemonic_retained,
+            "v0.13.1 profile with retained vault must infer mnemonic_retained == true"
+        );
+        assert_eq!(
+            legacy_loaded_id.mnemonic_entropy.as_deref(),
+            baseline_id.mnemonic_entropy.as_deref()
+        );
+
+        // Saving re-persists `mnemonic_retained` cleanly.
+        let mut storage_mut = FileStorage::new(&profile_dir);
+        storage_mut
+            .save_wallet(&profile, &store, &legacy_loaded_id, &auth)
+            .unwrap();
+        let upgraded_container: ProfileStorageContainer =
+            serde_json::from_slice(&std::fs::read(&profile_path).unwrap()).unwrap();
+        let upgraded_plain =
+            crypto::decrypt_data(&subkey, &upgraded_container.encrypted_profile_payload).unwrap();
+        let upgraded_json: serde_json::Value = serde_json::from_slice(&upgraded_plain).unwrap();
+        assert_eq!(
+            upgraded_json.get("mnemonic_retained"),
+            Some(&serde_json::Value::Bool(true))
+        );
     }
 }
