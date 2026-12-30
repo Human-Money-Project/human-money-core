@@ -1099,6 +1099,12 @@ impl LocalSealRecord {
             };
         }
 
+        // Same-device takeover / seed-recovery epochs (`reset_chain_root = true`) intentionally
+        // break the hash chain to older epochs on the same `instance_id` as well as other devices.
+        if remote.payload.epoch < self.seal.payload.epoch && self.is_current_epoch_seed_recovery() {
+            return RemoteSealClassification::LocalIsNewer;
+        }
+
         match self.compare_with_remote(remote, remote_chain) {
             SealSyncState::Synchronized => RemoteSealClassification::Synchronized,
             SealSyncState::LocalIsNewer => RemoteSealClassification::LocalIsNewer,
@@ -2034,6 +2040,92 @@ mod tests {
         assert!(!unlinked_rec.is_current_epoch_seed_recovery());
         assert_eq!(
             unlinked_rec.classify_remote(&s0_old, &[]),
+            RemoteSealClassification::ForkDetected
+        );
+    }
+
+    #[test]
+    fn same_device_takeover_epoch_supersedes_older_remote_epoch_without_fork() {
+        let id = test_identity();
+        let s0_old =
+            WalletSeal::create_initial(&id.user_id, &id, &get_hash("s0"), "dev-same").unwrap();
+        let s0_forked = s0_old
+            .update(&id, &get_hash("s1-remote"), "dev-same")
+            .unwrap();
+        let s_takeover = WalletSeal::create_takeover_epoch_with_timestamps_internal(
+            1,
+            &id.user_id,
+            &id,
+            &get_hash("takeover-1"),
+            "dev-same",
+            0,
+            "2026-12-30T00:00:00Z",
+            "2026-12-30T00:00:00Z",
+        )
+        .unwrap();
+        let takeover_rec = LocalSealRecord {
+            seal: s_takeover.clone(),
+            sync_status: SyncStatus::PendingUpload,
+            lock_reason: None,
+            recent_seals: vec![s_takeover],
+            pinned_backup_hashes: vec![],
+            pending_clock_advance: None,
+        };
+        assert!(takeover_rec.is_current_epoch_seed_recovery());
+        assert_eq!(
+            takeover_rec.classify_remote(&s0_forked, std::slice::from_ref(&s0_forked)),
+            RemoteSealClassification::LocalIsNewer
+        );
+
+        // Negative baselines on the same device: equal epoch, higher remote epoch, or non-takeover
+        // unlinked epoch must still fail closed.
+        let s_same_epoch_div = WalletSeal::create_takeover_epoch_with_timestamps_internal(
+            1,
+            &id.user_id,
+            &id,
+            &get_hash("other-ep1"),
+            "dev-same",
+            0,
+            "2026-12-30T00:05:00Z",
+            "2026-12-30T00:05:00Z",
+        )
+        .unwrap();
+        assert_eq!(
+            takeover_rec.classify_remote(&s_same_epoch_div, &[]),
+            RemoteSealClassification::ForkDetected
+        );
+
+        let s_higher_epoch = WalletSeal::create_takeover_epoch_with_timestamps_internal(
+            2,
+            &id.user_id,
+            &id,
+            &get_hash("ep2"),
+            "dev-same",
+            0,
+            "2026-12-30T00:10:00Z",
+            "2026-12-30T00:10:00Z",
+        )
+        .unwrap();
+        assert_eq!(
+            takeover_rec.classify_remote(&s_higher_epoch, &[]),
+            RemoteSealClassification::ForkDetected
+        );
+
+        let s_other =
+            WalletSeal::create_initial(&id.user_id, &id, &get_hash("other"), "dev-same").unwrap();
+        let s_unlinked_ep1 =
+            WalletSeal::recover_epoch(Some(&s_other), &id.user_id, &id, &get_hash("h1"), "dev-same")
+                .unwrap();
+        let unlinked_rec = LocalSealRecord {
+            seal: s_unlinked_ep1.clone(),
+            sync_status: SyncStatus::PendingUpload,
+            lock_reason: None,
+            recent_seals: vec![s_unlinked_ep1],
+            pinned_backup_hashes: vec![],
+            pending_clock_advance: None,
+        };
+        assert_eq!(
+            unlinked_rec.classify_remote(&s0_forked, &[]),
             RemoteSealClassification::ForkDetected
         );
     }

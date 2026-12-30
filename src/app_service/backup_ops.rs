@@ -2641,5 +2641,26 @@ mod tests {
             RemoteSealClassification::LocalIsNewer,
             "takeover restore must supersede older unchained remote seal as LocalIsNewer"
         );
+
+        // Same instance_id as the unbacked remote seal (e.g. Windows reinstall on same PC).
+        app.restore_backup_with_takeover(
+            &backup.encrypted_manifest_bytes,
+            &backup.put_blobs,
+            mnemonic(),
+            "takeover-same-pw",
+            "old-phone".into(),
+            Some(3),
+        )
+        .unwrap();
+        assert_eq!(
+            app.classify_remote_seal_chain(
+                &unbacked_remote,
+                std::slice::from_ref(&unbacked_remote),
+                Some("takeover-same-pw"),
+            )
+            .unwrap(),
+            RemoteSealClassification::LocalIsNewer,
+            "same-device takeover restore must also supersede older unchained remote seal"
+        );
     }
 }

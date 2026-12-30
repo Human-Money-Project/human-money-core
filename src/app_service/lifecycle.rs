@@ -3572,4 +3572,41 @@ mod tests {
         assert_eq!(seal.payload.tx_nonce, 0);
         assert!(app.is_current_epoch_seed_recovery(Some(pw)).unwrap());
     }
+
+    #[test]
+    fn takeover_to_this_device_same_instance_id_supersedes_unchained_remote_seal() {
+        use crate::models::seal::{RemoteSealClassification, SealLockReason};
+
+        let dir = tempdir().unwrap();
+        let pw = "Strong-SameDev-Pw-1";
+        let (mut app, folder) =
+            setup_service_with_profile(dir.path(), &ACTORS.alice, "SameDevAlice", pw);
+        let orig_seal = app.get_current_seal().unwrap().unwrap();
+        let same_instance_id = orig_seal.payload.instance_id.clone();
+        let forked_remote = orig_seal
+            .update(
+                &ACTORS.alice.identity,
+                &crate::services::crypto::get_hash("same-dev-remote-1"),
+                &same_instance_id,
+            )
+            .unwrap();
+
+        app.persist_seal_lock_reason(SealLockReason::ForkDetected, Some(pw))
+            .unwrap();
+        app.logout();
+
+        let new_epoch = app
+            .takeover_to_this_device(&folder.folder_name, pw, same_instance_id, None)
+            .unwrap();
+        assert_eq!(new_epoch, 1);
+
+        let cls = app
+            .classify_remote_seal_chain(
+                &forked_remote,
+                std::slice::from_ref(&forked_remote),
+                Some(pw),
+            )
+            .unwrap();
+        assert_eq!(cls, RemoteSealClassification::LocalIsNewer);
+    }
 }
