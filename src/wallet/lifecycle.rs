@@ -575,13 +575,14 @@ impl Wallet {
         Ok(new_voucher)
     }
 
-    /// Deletes an incomplete voucher from the wallet.
+    /// Deletes an unused own voucher (draft, active, or expired) from the wallet.
     ///
     /// This operation is only permitted if:
     /// - The voucher exists in `voucher_store.vouchers`.
-    /// - The voucher status is `VoucherStatus::Incomplete`.
+    /// - The voucher status is `Incomplete`, `Active`, or `Expired`.
     /// - Only the `init` transaction exists (`transactions.len() == 1`).
     /// - The requesting `user_id` matches the voucher creator ID.
+    /// - No unresolved L2 send intent references this instance or its `init` transaction.
     pub fn delete_incomplete_voucher(
         &mut self,
         local_instance_id: &str,
@@ -600,10 +601,11 @@ impl Wallet {
         };
 
         // #7: Permit creator cleanup for unspent single-`init` vouchers even if already `Active`
-        // (e.g., if an unsolicited signature flipped an unused draft from Incomplete -> Active).
+        // (e.g., if an unsolicited signature flipped an unused draft from Incomplete -> Active)
+        // or `Expired` (never circulated, safe for the creator to remove).
         let is_deletable_status = matches!(
             instance.status,
-            VoucherStatus::Incomplete { .. } | VoucherStatus::Active
+            VoucherStatus::Incomplete { .. } | VoucherStatus::Active | VoucherStatus::Expired
         );
         let has_single_init = instance.voucher.transactions.len() == 1
             && instance
@@ -617,6 +619,30 @@ impl Wallet {
             return Err(VoucherCoreError::Validation(
                 ValidationError::InvalidTransaction(
                     "Cannot delete circulating, endorsed, quarantined, or foreign voucher".into(),
+                ),
+            ));
+        }
+
+        let init_t_id_ref = instance
+            .voucher
+            .transactions
+            .first()
+            .map(|tx| tx.t_id.as_str());
+        let has_unresolved_l2_intent = self.profile.l2_send_intents.values().any(|intent| {
+            intent.terminal_resolution.is_none()
+                && (intent.local_instance_id == local_instance_id
+                    || intent.created_change_local_id.as_deref() == Some(local_instance_id)
+                    || init_t_id_ref.is_some_and(|tid| {
+                        intent
+                            .entries
+                            .iter()
+                            .any(|e| bs58::encode(e.child_lock).into_string() == tid)
+                    }))
+        });
+        if has_unresolved_l2_intent {
+            return Err(VoucherCoreError::Validation(
+                ValidationError::InvalidTransaction(
+                    "Cannot delete voucher referenced by an unresolved L2 send intent".into(),
                 ),
             ));
         }

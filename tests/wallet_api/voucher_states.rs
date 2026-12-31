@@ -147,6 +147,75 @@ fn test_delete_incomplete_voucher() {
         !wallet.voucher_store.vouchers.contains_key(&incomplete_id),
         "Deleted voucher must be removed from store"
     );
+
+    // 6. Creator can delete own unspent single-`init` Expired voucher
+    let expired_id = add_voucher_to_wallet(&mut wallet, alice, "100", standard, true).unwrap();
+    wallet.update_voucher_status(&expired_id, VoucherStatus::Expired);
+    wallet
+        .delete_incomplete_voucher(&expired_id, &alice.user_id)
+        .expect("unspent single-init creator Expired voucher must be deletable");
+    assert!(!wallet.voucher_store.vouchers.contains_key(&expired_id));
+
+    // 7. Voucher referenced by an unresolved L2 send intent must NOT be deleted
+    let guarded_id = add_voucher_to_wallet(&mut wallet, alice, "100", standard, true).unwrap();
+    let sample_manifest = human_money_core::humoco_proto::AnchorManifest {
+        server: human_money_core::humoco_proto::ServerEntry {
+            admin_pub: [0; 32],
+            lock_pub: [0; 32],
+            write_url: String::new(),
+            read_url: String::new(),
+            locator_issued_at: 0,
+            locator_sig: [0; 64],
+        },
+        creator_root_pub: [1; 32],
+        issued_at_ms: 0,
+        retain_until_quarter: 0,
+    };
+    wallet.profile.l2_send_intents.insert(
+        "intent-1".to_string(),
+        human_money_core::models::l2_intent::L2SendIntent {
+            local_instance_id: guarded_id.clone(),
+            anchor_id: [0u8; 32],
+            entries: vec![],
+            manifest: sample_manifest,
+            genesis_tickets: vec![],
+            transaction_bytes: vec![],
+            created_at_ms: 0,
+            root_valid_until_ms: 0,
+            collected_receipts: vec![],
+            mismatched_first_write_receipts: vec![],
+            created_change_local_id: None,
+            excluded_equivocating_pubs: vec![],
+            conflict_seen_receipts: vec![],
+            terminal_resolution: None,
+        },
+    );
+    let intent_del = wallet.delete_incomplete_voucher(&guarded_id, &alice.user_id);
+    assert!(
+        matches!(
+            intent_del,
+            Err(VoucherCoreError::Validation(ValidationError::InvalidTransaction(ref msg)))
+                if msg.contains("unresolved L2 send intent")
+        ),
+        "Voucher referenced by unresolved L2 intent must not be deleted, got: {intent_del:?}"
+    );
+    assert!(wallet.voucher_store.vouchers.contains_key(&guarded_id));
+
+    // Once resolved, deleting the unused single-init voucher succeeds cleanly.
+    wallet
+        .profile
+        .l2_send_intents
+        .get_mut("intent-1")
+        .unwrap()
+        .terminal_resolution = Some(
+        human_money_core::models::l2_intent::IntentTerminalResolution::AbandonedByUser {
+            resolved_at_ms: 0,
+        },
+    );
+    wallet
+        .delete_incomplete_voucher(&guarded_id, &alice.user_id)
+        .expect("resolved L2 intent must not block deleting unused voucher");
+    assert!(!wallet.voucher_store.vouchers.contains_key(&guarded_id));
 }
 
 #[test]
