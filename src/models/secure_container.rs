@@ -14,11 +14,13 @@ use crate::services::crypto::symmetric::{
 };
 use crate::services::crypto::{self, decode_base64, encode_base64, get_hash};
 use crate::services::utils::to_canonical_json;
+use flate2::{Compression, read::DeflateDecoder, write::DeflateEncoder};
 use hkdf::Hkdf;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::Sha256;
+use std::io::{Read, Write};
 use zeroize::Zeroize;
 
 pub const MAX_RECIPIENTS: usize = 256;
@@ -28,8 +30,38 @@ pub const MAX_RECIPIENT_SLOTS: usize = MAX_RECIPIENTS + 1;
 /// unauthenticated `from_slice` before integrity verification while accommodating
 /// Base64url expansion of `MAX_DECRYPTED_BUNDLE_BYTES`.
 pub const MAX_CONTAINER_BYTES: usize = 3 * 1024 * 1024;
+/// Hard safety cap when inflating `"zip": "DEF"` asymmetric container payloads (8 MiB zip-bomb guard).
+pub const MAX_DECOMPRESSED_BUNDLE_BYTES: usize = 8 * 1024 * 1024;
 /// Current canonical schema version for `SecureContainer` envelopes.
 pub const CURRENT_CONTAINER_SCHEMA_VERSION: u32 = 1;
+
+fn deflate_compress_if_smaller(data: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(data).ok()?;
+    let compressed = zeroize::Zeroizing::new(encoder.finish().ok()?);
+    (compressed.len() < data.len()).then_some(compressed)
+}
+
+fn deflate_decompress_bounded(
+    compressed: &[u8],
+    max_bytes: usize,
+) -> Result<Vec<u8>, VoucherCoreError> {
+    let decoder = DeflateDecoder::new(compressed);
+    let mut limited = decoder.take((max_bytes.saturating_add(1)) as u64);
+    let mut out = Vec::new();
+    limited.read_to_end(&mut out).map_err(|e| {
+        VoucherCoreError::ContainerValidation(format!("Invalid compressed container payload: {e}"))
+    })?;
+    if out.len() > max_bytes {
+        out.zeroize();
+        return Err(VoucherCoreError::Validation(
+            crate::error::ValidationError::InvalidTransaction(format!(
+                "Decompressed container payload exceeds safety limit ({max_bytes} bytes)"
+            )),
+        ));
+    }
+    Ok(out)
+}
 
 /// Defines the type of content transported in the `SecureContainer`.
 ///
@@ -317,13 +349,23 @@ impl SecureContainer {
                 // Ephemeral public key as Base64url for protected header
                 let epk_b64 = encode_base64(esk_pub.as_bytes());
 
+                // Compress payload before encryption when it strictly shrinks the plaintext.
+                let compressed_opt = deflate_compress_if_smaller(payload);
+                let plaintext_to_encrypt: &[u8] = compressed_opt
+                    .as_deref()
+                    .map(Vec::as_slice)
+                    .unwrap_or(payload);
+
                 // Build protected header (RFC 7516)
-                let protected_header = json!({
+                let mut protected_header = json!({
                     "alg": "ECDH-ES+A256KW",
                     "enc": "C20P", // ChaCha20-Poly1305
                     "typ": content_type.to_didcomm_uri(),
                     "epk": epk_b64
                 });
+                if compressed_opt.is_some() {
+                    protected_header["zip"] = json!("DEF");
+                }
                 let protected_json = serde_json::to_string(&protected_header).map_err(|e| {
                     VoucherCoreError::Crypto(format!("Failed to serialize protected header: {}", e))
                 })?;
@@ -413,7 +455,7 @@ impl SecureContainer {
                 // Encrypt payload with AAD (protected header)
                 // In JWE, AAD is the base64url-encoded protected header string (ASCII)
                 let (nonce_bytes, ciphertext_bytes, tag_bytes) =
-                    encrypt_data_with_aad(&payload_key, payload, protected_b64.as_bytes())
+                    encrypt_data_with_aad(&payload_key, plaintext_to_encrypt, protected_b64.as_bytes())
                         .map_err(VoucherCoreError::SymmetricEncryption)?;
 
                 let iv_b64 = encode_base64(&nonce_bytes);
@@ -646,6 +688,19 @@ impl SecureContainer {
                     ));
                 }
 
+                // Validate optional compression header strictly before decryption (fail-closed on unknown values).
+                let is_deflated = match protected_header_json.get("zip") {
+                    // Omitted "zip" means uncompressed (used for both legacy containers and
+                    // incompressible/high-entropy payloads sealed by v0.9.0+).
+                    None => false,
+                    Some(serde_json::Value::String(z)) if z == "DEF" => true,
+                    Some(other) => {
+                        return Err(VoucherCoreError::ContainerValidation(format!(
+                            "Unsupported or invalid zip header parameter: {other}"
+                        )));
+                    }
+                };
+
                 let epk_b64 = protected_header_json["epk"].as_str().ok_or_else(|| {
                     VoucherCoreError::Crypto("Missing epk in protected header".to_string())
                 })?;
@@ -722,10 +777,16 @@ impl SecureContainer {
                 let aad = self.protected.as_bytes();
 
                 // Decrypt payload with AAD
-                let plaintext = decrypt_data_with_aad(&payload_key, &iv, &ciphertext, &tag, aad)
-                    .map_err(VoucherCoreError::SymmetricEncryption)?;
+                let mut raw_plaintext = zeroize::Zeroizing::new(
+                    decrypt_data_with_aad(&payload_key, &iv, &ciphertext, &tag, aad)
+                        .map_err(VoucherCoreError::SymmetricEncryption)?,
+                );
 
-                Ok(plaintext)
+                if is_deflated {
+                    deflate_decompress_bounded(&raw_plaintext, MAX_DECOMPRESSED_BUNDLE_BYTES)
+                } else {
+                    Ok(std::mem::take(&mut *raw_plaintext))
+                }
             }
             EncryptionType::Symmetric => {
                 // Symmetric encryption with password
@@ -1224,5 +1285,171 @@ mod tests {
             "expected InvalidTransaction size error, got: {:?}",
             err
         );
+    }
+
+    #[test]
+    fn asymmetric_container_deflates_compressible_payload_and_skips_incompressible() {
+        let sender = test_identity_from_seed(11);
+        let recipient = test_identity_from_seed(12);
+        let compressible = format!("{{\"entries\":{}}}", "\"voucher_history_item_\",".repeat(4000));
+
+        let c_zip = SecureContainer::seal(
+            &sender,
+            &ContainerConfig::TargetDid(recipient.user_id.clone(), PrivacyMode::TrialDecryption),
+            compressible.as_bytes(),
+            PayloadType::TransactionBundle,
+        )
+        .expect("seal compressible payload");
+        let hdr_zip: serde_json::Value =
+            serde_json::from_slice(&decode_base64(&c_zip.protected).unwrap()).unwrap();
+        assert_eq!(hdr_zip["zip"], "DEF");
+        assert!(
+            c_zip.ciphertext.len() * 3 < compressible.len(),
+            "expected strong deflate ratio, got b64={} vs raw={}",
+            c_zip.ciphertext.len(),
+            compressible.len()
+        );
+        let opened = c_zip.open(Some(&recipient), None).expect("open zip container");
+        assert_eq!(opened, compressible.as_bytes());
+
+        // High-entropy payload should stay uncompressed (no "zip" header).
+        let mut rng_bytes = vec![0u8; 4096];
+        OsRng.fill_bytes(&mut rng_bytes);
+        let c_raw = SecureContainer::seal(
+            &sender,
+            &ContainerConfig::TargetDid(recipient.user_id.clone(), PrivacyMode::TrialDecryption),
+            &rng_bytes,
+            PayloadType::TransactionBundle,
+        )
+        .expect("seal incompressible payload");
+        let hdr_raw: serde_json::Value =
+            serde_json::from_slice(&decode_base64(&c_raw.protected).unwrap()).unwrap();
+        assert!(hdr_raw.get("zip").is_none());
+        assert_eq!(c_raw.open(Some(&recipient), None).unwrap(), rng_bytes);
+    }
+
+    #[test]
+    fn asymmetric_container_rejects_unknown_zip_and_legacy_uncompressed_still_opens() {
+        let recipient = test_identity_from_seed(14);
+        let payload = b"legacy-uncompressed-payload-bytes";
+
+        // Build legacy uncompressed header explicitly (no "zip" key).
+        let esk = x25519_dalek::StaticSecret::random_from_rng(OsRng);
+        let epk = x25519_dalek::PublicKey::from(&esk);
+        let legacy_hdr = serde_json::json!({
+            "alg": "ECDH-ES+A256KW",
+            "enc": "C20P",
+            "typ": PayloadType::TransactionBundle.to_didcomm_uri(),
+            "epk": encode_base64(epk.as_bytes())
+        });
+        let legacy_prot = encode_base64(serde_json::to_string(&legacy_hdr).unwrap().as_bytes());
+        let pk_key = zeroize::Zeroizing::new([0x42u8; 32]);
+        let r_pk_x = ed25519_pub_to_x25519(&recipient.public_key);
+        let kek = derive_kek(esk.diffie_hellman(&r_pk_x).as_bytes(), epk.as_bytes(), r_pk_x.as_bytes()).unwrap();
+        let enc_key = encrypt_data(&kek, pk_key.as_slice()).unwrap();
+        let (iv, ct, tag) = encrypt_data_with_aad(&pk_key, payload, legacy_prot.as_bytes()).unwrap();
+        let mut legacy = SecureContainer {
+            schema_version: CURRENT_CONTAINER_SCHEMA_VERSION,
+            protected: legacy_prot,
+            unprotected: None,
+            recipients: vec![JweRecipient {
+                header: None,
+                encrypted_key: encode_base64(&enc_key),
+            }],
+            iv: encode_base64(&iv),
+            ciphertext: encode_base64(&ct),
+            tag: encode_base64(&tag),
+            signature: String::new(),
+            et: EncryptionType::Asymmetric,
+            salt: None,
+            i: String::new(),
+            c: PayloadType::TransactionBundle,
+        };
+        legacy.i = get_hash(to_canonical_json(&legacy).unwrap());
+        assert_eq!(legacy.open(Some(&recipient), None).unwrap(), payload);
+
+        // Unknown zip value must fail closed before decryption.
+        let mut bad_hdr = legacy_hdr;
+        bad_hdr["zip"] = serde_json::json!("BR");
+        let bad_prot = encode_base64(serde_json::to_string(&bad_hdr).unwrap().as_bytes());
+        let mut bad = legacy;
+        bad.protected = bad_prot;
+        let err = bad
+            .open(Some(&recipient), None)
+            .expect_err("unknown zip header must be rejected");
+        assert!(
+            matches!(err, VoucherCoreError::ContainerValidation(ref m) if m.contains("Unsupported or invalid zip")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn asymmetric_container_zip_bomb_guard_rejects_over_8mib() {
+        let recipient = test_identity_from_seed(16);
+        let bomb_raw = vec![0u8; MAX_DECOMPRESSED_BUNDLE_BYTES + 1];
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(&bomb_raw).unwrap();
+        let bomb_zip = enc.finish().unwrap();
+        assert!(bomb_zip.len() < 100_000, "bomb payload should be tiny on wire");
+
+        let esk = x25519_dalek::StaticSecret::random_from_rng(OsRng);
+        let epk = x25519_dalek::PublicKey::from(&esk);
+        let hdr = serde_json::json!({
+            "alg": "ECDH-ES+A256KW",
+            "enc": "C20P",
+            "typ": PayloadType::TransactionBundle.to_didcomm_uri(),
+            "epk": encode_base64(epk.as_bytes()),
+            "zip": "DEF"
+        });
+        let prot = encode_base64(serde_json::to_string(&hdr).unwrap().as_bytes());
+        let pk_key = zeroize::Zeroizing::new([0x55u8; 32]);
+        let r_pk_x = ed25519_pub_to_x25519(&recipient.public_key);
+        let kek = derive_kek(esk.diffie_hellman(&r_pk_x).as_bytes(), epk.as_bytes(), r_pk_x.as_bytes()).unwrap();
+        let enc_key = encrypt_data(&kek, pk_key.as_slice()).unwrap();
+        let (iv, ct, tag) = encrypt_data_with_aad(&pk_key, &bomb_zip, prot.as_bytes()).unwrap();
+        let mut c = SecureContainer {
+            schema_version: CURRENT_CONTAINER_SCHEMA_VERSION,
+            protected: prot,
+            unprotected: None,
+            recipients: vec![JweRecipient {
+                header: None,
+                encrypted_key: encode_base64(&enc_key),
+            }],
+            iv: encode_base64(&iv),
+            ciphertext: encode_base64(&ct),
+            tag: encode_base64(&tag),
+            signature: String::new(),
+            et: EncryptionType::Asymmetric,
+            salt: None,
+            i: String::new(),
+            c: PayloadType::TransactionBundle,
+        };
+        c.i = get_hash(to_canonical_json(&c).unwrap());
+        let err = c
+            .open(Some(&recipient), None)
+            .expect_err("zip bomb > 8 MiB must be rejected");
+        assert!(
+            matches!(
+                err,
+                VoucherCoreError::Validation(crate::error::ValidationError::InvalidTransaction(ref m))
+                    if m.contains("Decompressed container payload exceeds safety limit")
+            ),
+            "unexpected zip-bomb error: {err:?}"
+        );
+    }
+
+    fn test_identity_from_seed(seed: u8) -> UserIdentity {
+        let sk = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+        let pk = sk.verifying_key();
+        let user_id = crate::services::crypto::create_user_id(&pk).unwrap();
+        UserIdentity {
+            user_id,
+            signing_key: sk,
+            public_key: pk,
+            mnemonic_entropy: None,
+            mnemonic_language: None,
+            has_bip39_passphrase: false,
+            mnemonic_retained: false,
+        }
     }
 }

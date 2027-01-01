@@ -1,6 +1,6 @@
 [package]
 name = "human_money_core"
-version = "0.8.10"
+version = "0.9.0"
 edition = "2024"
 license = "Apache-2.0"
 
@@ -51,6 +51,7 @@ regex = "1.10.4"
 uuid = { version = "1.8.0", features = ["v4", "serde"] }
 lazy_static = "1.4.0"
 cel = "0.12"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 log = "0.4"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
@@ -88,7 +89,7 @@ path = "src/bin/wallet_cli/main.rs"
 proptest = "1.11"
 aes-gcm = "0.10.3"
 rand = "0.8"
-human_money_core = { version = "0.8.5", path = ".", features = ["test-utils"] }
+human_money_core = { version = "0.9.0", path = ".", features = ["test-utils"] }
 regex = "1.10.4"
 tempfile = "3.10.1"
 lazy_static = "1.4.0"
